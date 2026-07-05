@@ -183,6 +183,26 @@ ingest the already-synced trees itself:
 bun run src/main.ts serve --config claude-usage.json   # local + remotes, per-host
 ```
 
+### Push mode (when the source can't run sshd, e.g. MDM)
+
+The pull above needs **Remote Login on the source machine**. Some machines can't
+allow that — e.g. a MDM-managed laptop where compliance forbids an open SSH
+server. In that case invert the transport: the source machine acts as an
+*outbound-only* rsync/ssh **client** and pushes its tree into the dashboard
+host's `data/remote/<host>/`, and the **dashboard host** runs sshd instead. No
+code changes — the dashboard's `serve` job already ingests `data/remote/<host>/`
+on its `--interval`, so once the pushed files land they're picked up
+automatically. Retire the pull job (`com.rune.claude-usage-sync`) on the
+dashboard host; its `sshTarget` in the config becomes unused (only the `root` is
+read for ingest).
+
+The push is the exact mirror of the pull — `rsync -az --delete
+~/.claude/projects/ <dashUser>@<dashIP>:<repo>/data/remote/<host>/` — installed
+as a LaunchAgent **on the source machine**:
+`deploy/com.rune.claude-usage-push.plist` (its header has the full one-time key +
+Remote-Login setup). This keeps the byte-for-byte mirror (deletions included) and
+needs neither bun nor a repo checkout on the source — just `/usr/bin/rsync`.
+
 ### Remote project attribution
 
 Project attribution normally uses each entry's `cwd` mapped up to the nearest

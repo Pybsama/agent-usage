@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd job: PUSH this machine's Claude transcripts to the dashboard host.
+
+  This is the inverse of com.rune.claude-usage-sync (the pull). It exists because
+  MDM compliance forbids running an SSH server (Remote Login) on the MacBook
+  Pro ("Mac Pro"), so the always-on mini can no longer pull from it. Instead this
+  machine acts as an *outbound* rsync/ssh client and pushes into the mini's
+  data/remote/<host>/ dir. The mini's `serve` job already ingests that dir on its
+  --interval, so nothing else is needed on the mini once the files land.
+
+  INSTALL THIS ON THE SOURCE MACHINE (the Mac Pro), NOT the mini.
+
+  It runs /usr/bin/rsync directly — no bun and no repo checkout required here.
+  The flags mirror the old pull exactly: `-az --delete` (see src/config.ts
+  rsyncArgs), so the mini's mirror of this host stays byte-for-byte in sync,
+  including deletions.
+
+  One-time setup on the Mac Pro:
+    1. Generate a dedicated push key (no passphrase, so launchd can use it):
+         ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519_claude_usage_push
+    2. Authorize its PUBLIC half on the mini (append to the mini's
+       ~/.ssh/authorized_keys). Print it and add it on the mini:
+         cat ~/.ssh/id_ed25519_claude_usage_push.pub
+    3. Enable Remote Login on the MINI (System Settings > General > Sharing >
+       Remote Login, or `sudo systemsetup -setremotelogin on` on the mini).
+    4. Seed the mini's host key so the first unattended run doesn't block:
+         ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@100.64.0.10 true
+
+  Install (per-user LaunchAgent, on the Mac Pro):
+    cp deploy/com.rune.claude-usage-push.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push.plist
+    launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push   # run once now
+
+  Logs: /tmp/claude-usage-push.{out,err}.log
+  Uninstall:
+    launchctl bootout gui/$(id -u)/com.rune.claude-usage-push
+
+  If your home dir / username / the mini's Tailscale IP differ, edit the paths
+  and the rune@100.64.0.10 target below.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.rune.claude-usage-push</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/rsync</string>
+    <string>-az</string>
+    <string>--delete</string>
+    <!-- Outbound ssh only: dedicated key, auto-accept the mini's host key the
+         first time, and never hang the launchd job on a sleeping/offline mini. -->
+    <string>-e</string>
+    <string>ssh -i /Users/rune/.ssh/id_ed25519_claude_usage_push -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes</string>
+    <!-- Trailing slashes: copy the *contents* of projects/ into the dest. -->
+    <string>/Users/rune/.claude/projects/</string>
+    <string>rune@100.64.0.10:/Users/rune/source/private/claude-usage/data/remote/macpro/</string>
+  </array>
+
+  <!-- Push every 10 minutes (matches the old pull cadence). -->
+  <key>StartInterval</key>
+  <integer>600</integer>
+
+  <!-- Also run once at load / login. -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/claude-usage-push.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/claude-usage-push.err.log</string>
+</dict>
+</plist>
