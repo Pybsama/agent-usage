@@ -41,31 +41,23 @@ export function stripWorktree(cwd: string): string {
 
 /**
  * Build an `IsProjectRoot` predicate for a REMOTE transcript tree from the set
- * of `cwd`s observed in that tree (each already worktree-stripped).
+ * of session START `cwd`s observed in that tree (the first cwd of each
+ * transcript file, already worktree-stripped).
  *
  * The default `.git` predicate can't be used on a rsync'd remote tree: those
  * `cwd`s point at the *remote* machine's filesystem, which doesn't exist here,
  * so `existsSync` would answer "no root" for every path and each subdirectory
- * cwd would become its own bogus project. Instead we derive roots purely from
- * the data: a cwd is a project root iff **no proper ancestor cwd is also
- * present** in the tree. Fed to `normalizeProject`, this maps every
- * subdirectory/worktree cwd up onto the nearest such root, mirroring what the
- * `.git` walk does locally. Keep-it-simple tradeoff: if some very shallow path
- * happens to appear as a cwd, everything beneath it collapses onto it — honest
- * and rare (documented in the README).
+ * cwd would become its own bogus project. Instead we treat every session start
+ * cwd as a project root — the same identity Claude Code itself groups
+ * transcripts by. Fed to `normalizeProject`, mid-session `cd` cwds fold up
+ * onto the NEAREST enclosing start cwd, so a stray session launched from a
+ * shallow directory (e.g. the home dir) claims only its own entries instead of
+ * swallowing every project beneath it. A session deliberately started in a
+ * subdirectory of a repo stays its own bucket — matching how Claude Code files
+ * its transcripts.
  */
-export function remoteProjectRoot(cwds: Set<string>): IsProjectRoot {
-  return (path: string) => {
-    if (!cwds.has(path)) return false;
-    let cur = path;
-    while (true) {
-      const idx = cur.lastIndexOf("/");
-      if (idx <= 0) break;
-      cur = cur.slice(0, idx);
-      if (cwds.has(cur)) return false; // a proper ancestor is also a cwd
-    }
-    return true;
-  };
+export function remoteProjectRoot(startCwds: Set<string>): IsProjectRoot {
+  return (path: string) => startCwds.has(path);
 }
 
 /**

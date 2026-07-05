@@ -191,11 +191,14 @@ Project attribution normally uses each entry's `cwd` mapped up to the nearest
 dashboard host, so the `.git` check would answer "no root" for every path and
 each subdirectory cwd would become a bogus separate project. For `remote: true`
 roots we therefore derive project roots **from the data**: a cheap pre-pass
-collects the tree's `cwd`s (worktree-stripped), and a cwd is treated as a
-project root iff no *proper ancestor* cwd is also present — every
-subdirectory/worktree cwd then folds up onto the nearest such root, mirroring
-what the `.git` walk does locally. Simple-and-honest tradeoff: if a very shallow
-path happens to appear as a cwd, everything beneath it collapses onto it.
+reads the head of each transcript file and collects its session **start** `cwd`
+(worktree-stripped) — the same identity Claude Code itself groups transcripts
+by. Every start cwd is a project root; mid-session `cd` cwds fold up onto the
+*nearest* enclosing start cwd. A stray session launched from a shallow
+directory (say, the home dir) therefore claims only its own entries instead of
+swallowing every project beneath it, and a session deliberately started in a
+repo subdirectory stays its own bucket, mirroring Claude Code's transcript
+layout.
 
 ### Same project on two machines / no double counting
 

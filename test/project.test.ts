@@ -76,41 +76,57 @@ describe("stripWorktree", () => {
 
 describe("remoteProjectRoot (data-derived roots for rsync'd trees)", () => {
   // Remote cwds reference the REMOTE filesystem, so the .git check can't be
-  // used; roots are derived from the observed cwd set instead. A cwd is a root
-  // iff no proper ancestor cwd is also present.
-  test("a cwd with no ancestor cwd is its own root", () => {
-    const cwds = new Set(["/remote/home/proj-a", "/remote/home/proj-b"]);
-    const isRoot = remoteProjectRoot(cwds);
+  // used; roots are the observed session START cwds (first cwd per transcript
+  // file), and normalizeProject maps mid-session cwds to the NEAREST one.
+  test("every session start cwd is a root; other paths are not", () => {
+    const starts = new Set(["/remote/home/proj-a", "/remote/home/proj-b"]);
+    const isRoot = remoteProjectRoot(starts);
     expect(isRoot("/remote/home/proj-a")).toBe(true);
     expect(isRoot("/remote/home/proj-b")).toBe(true);
-    // A path not in the set is never a root.
     expect(isRoot("/remote/home")).toBe(false);
   });
 
-  test("a subdir/nested cwd is NOT a root when an ancestor cwd exists", () => {
-    const cwds = new Set([
-      "/remote/home/proj",
-      "/remote/home/proj/deploy",
-      "/remote/home/proj/deploy/mac",
-    ]);
-    const isRoot = remoteProjectRoot(cwds);
-    expect(isRoot("/remote/home/proj")).toBe(true);
-    expect(isRoot("/remote/home/proj/deploy")).toBe(false);
-    expect(isRoot("/remote/home/proj/deploy/mac")).toBe(false);
-  });
-
-  test("feeding it to normalizeProject maps subdir cwds up to the root", () => {
-    const cwds = new Set(["/remote/home/proj", "/remote/home/proj/deploy/mac"]);
-    const isRoot = remoteProjectRoot(cwds);
+  test("mid-session subdir cwds map up to the enclosing start cwd", () => {
+    const starts = new Set(["/remote/home/proj"]);
+    const isRoot = remoteProjectRoot(starts);
     expect(normalizeProject("/remote/home/proj/deploy/mac", isRoot)).toBe(
       "/remote/home/proj",
     );
     expect(normalizeProject("/remote/home/proj", isRoot)).toBe("/remote/home/proj");
   });
 
+  test("a stray home-dir session does NOT swallow projects beneath it", () => {
+    // Regression: 5 tiny sessions started in /Users/rune must not absorb every
+    // project under the home directory (the old no-ancestor-cwd rule did).
+    const starts = new Set([
+      "/Users/rune",
+      "/Users/rune/source/private/aksje-trader",
+    ]);
+    const isRoot = remoteProjectRoot(starts);
+    expect(
+      normalizeProject("/Users/rune/source/private/aksje-trader", isRoot),
+    ).toBe("/Users/rune/source/private/aksje-trader");
+    expect(
+      normalizeProject("/Users/rune/source/private/aksje-trader/src", isRoot),
+    ).toBe("/Users/rune/source/private/aksje-trader");
+    // The home-dir sessions themselves keep their own (small) bucket.
+    expect(normalizeProject("/Users/rune", isRoot)).toBe("/Users/rune");
+  });
+
+  test("nearest start cwd wins when starts nest", () => {
+    const starts = new Set(["/remote/proj", "/remote/proj/deploy"]);
+    const isRoot = remoteProjectRoot(starts);
+    // A session deliberately started in a subdirectory stays its own bucket,
+    // matching how Claude Code files its transcripts.
+    expect(normalizeProject("/remote/proj/deploy/mac", isRoot)).toBe(
+      "/remote/proj/deploy",
+    );
+    expect(normalizeProject("/remote/proj/src", isRoot)).toBe("/remote/proj");
+  });
+
   test("unrelated siblings stay distinct", () => {
-    const cwds = new Set(["/a/one", "/b/two"]);
-    const isRoot = remoteProjectRoot(cwds);
+    const starts = new Set(["/a/one", "/b/two"]);
+    const isRoot = remoteProjectRoot(starts);
     expect(normalizeProject("/a/one", isRoot)).toBe("/a/one");
     expect(normalizeProject("/b/two", isRoot)).toBe("/b/two");
   });

@@ -147,6 +147,10 @@ export class SqliteStore implements RowStore, CursorStore {
     this.host = opts.host ?? shortHostname();
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
+    // Concurrent writers are routine: the serve process runs a periodic ingest
+    // while the launchd sync job runs its own. Without a busy timeout the
+    // second writer fails instantly with SQLITE_BUSY instead of queueing.
+    this.db.exec("PRAGMA busy_timeout = 60000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA);
 
