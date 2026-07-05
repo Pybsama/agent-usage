@@ -1,11 +1,11 @@
 # claude-usage
 
 Track Claude Code token usage and cost per project by parsing the local
-transcripts under `~/.claude/projects/**/*.jsonl`. This is **Track B, step B1**
-of [PLAN.md](./PLAN.md): a dependency-free Bun + TypeScript core library that
-turns raw JSONL into de-duplicated per-message usage rows and derived
-day/project/model aggregates. Later PRs add SQLite storage (B2), the webapp
-(B4), and cross-machine collection (B3).
+transcripts under `~/.claude/projects/**/*.jsonl`. This is **Track B, steps
+B1–B2** of [PLAN.md](./PLAN.md): a dependency-free Bun + TypeScript core library
+that turns raw JSONL into de-duplicated per-message usage rows and derived
+day/project/model aggregates, plus a SQLite store and a small `ingest`/`report`
+CLI. Later PRs add the webapp (B4) and cross-machine collection (B3).
 
 No runtime dependencies, no framework — just Bun and the standard library.
 
@@ -43,18 +43,40 @@ No runtime dependencies, no framework — just Bun and the standard library.
 | `src/parse.ts` | One JSONL line → a `UsageRow` (or null) |
 | `src/scan.ts` | Recursive incremental scanner + dedup |
 | `src/aggregate.ts` | Day / project / grand-total / unknown-model views |
-| `src/main.ts` | Sanity-check CLI |
+| `src/store.ts` | SQLite per-message store + cursor persistence + query helpers |
+| `src/main.ts` | `ingest` / `report` CLI |
 
 ## Run
 
 ```bash
 bun install            # dev types only (no runtime deps)
-
-# Sanity check: scan ~/.claude/projects and print per-project + daily totals
-bun run src/main.ts
-# or point it at specific roots:
-bun run src/main.ts /path/to/projects /path/to/another
 ```
+
+### Ingest and report (B2)
+
+`ingest` scans the transcripts and upserts one row per de-duplicated message
+into a SQLite DB (default `data/usage.db`, override with `--db`). It is
+idempotent — cursors (file offset/size/mtime) are persisted in the DB, so a
+re-run reads only appended bytes and inserts 0 new rows when nothing changed.
+Rows whose source file has aged out (step 0 cleanup) are **never** deleted.
+
+```bash
+# Scan ~/.claude/projects into data/usage.db
+bun run src/main.ts ingest
+
+# Custom DB path and/or explicit roots
+bun run src/main.ts ingest --db /path/to/usage.db /path/to/projects
+
+# Per-project and per-day totals straight from the DB
+bun run src/main.ts report
+```
+
+Storage details: per-message rows keyed on `(message_id, request_id)` with
+`timestamp`, `model`, `host` (this machine's short hostname by default),
+`project`, `source_file` and the split token fields. On a key conflict the
+newer-timestamp row wins (latest-occurrence dedup — see below). Day/project
+aggregates are derived on read (SQL views + pricing-aware query helpers),
+bucketing days in **local time** to match ccusage.
 
 ## Tests
 
@@ -65,15 +87,28 @@ bun test
 Fixtures under `test/fixtures/` cover duplicate `(message.id, requestId)` with
 differing usage, missing `requestId`, subagent nested paths, worktree cwd
 normalization, subdir→root mapping, the unknown-model bucket, 5m vs 1h cache
-pricing, and offset invalidation on file shrink/replace.
+pricing, and offset invalidation on file shrink/replace. `test/store.test.ts`
+covers the SQLite store: upsert conflict with older/newer timestamps, cursor
+persistence across scanner instances, aged-out file rows surviving re-ingest,
+the `host` column default, and local-time day bucketing across a UTC/local day
+boundary.
 
-## Validation against ccusage
+## Validation against ccusage (B2b)
 
-`bun run src/main.ts` reproduces `bun x ccusage claude daily --json` **to the
-token and to the cent** on every settled day (all 36 days on the reference
-machine; only the live current day drifts, since the two tools snapshot at
-different moments). Per-project splits differ from ccusage `--instances` where
-cwd correction reattributes worktree/subdir sessions — expected per PLAN.md B2b.
+`scripts/verify-ccusage.ts` ingests the real `~/.claude/projects`, checks that a
+second ingest inserts 0 new rows, then compares per-day grand token totals
+against `bun x ccusage claude daily --json`, excluding the current (unsettled)
+local day:
+
+```bash
+bun run scripts/verify-ccusage.ts
+```
+
+On the reference machine this reproduces ccusage **to the token** on every
+settled day (35/35 at time of writing; only the live current day drifts, since
+the two tools snapshot at different moments). Per-project splits differ from
+ccusage `--instances` where cwd correction reattributes worktree/subdir
+sessions — expected per PLAN.md B2b.
 
 ### Deviation from PLAN.md B1
 

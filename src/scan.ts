@@ -10,28 +10,89 @@ import { readFileSync, statSync, readdirSync } from "node:fs";
 import { parseLine, type UsageRow } from "./parse";
 import { gitProjectRoot, type IsProjectRoot } from "./project";
 
-interface FileCursor {
+export interface FileCursor {
   /** Byte offset up to which complete lines have been persisted. */
   offset: number;
   size: number;
   mtimeMs: number;
 }
 
+/**
+ * Pluggable per-file cursor storage. The default is in-memory (a Map); the
+ * SQLite store (src/store.ts) implements this so incremental ingest survives a
+ * process restart.
+ */
+export interface CursorStore {
+  get(file: string): FileCursor | undefined;
+  set(file: string, cursor: FileCursor): void;
+}
+
+/**
+ * Pluggable per-message row sink. `upsert` MUST apply latest-occurrence-by-
+ * timestamp-wins dedup keyed on `row.dedupKey`; `count` returns the number of
+ * distinct rows persisted. The default is in-memory; the SQLite store persists.
+ */
+export interface RowStore {
+  upsert(row: UsageRow): void;
+  count(): number;
+}
+
 export interface ScannerOptions {
   /** Predicate for project-root detection; defaults to a `.git` check. */
   isProjectRoot?: IsProjectRoot;
+  /** Cursor backend; defaults to in-memory (does not survive restarts). */
+  cursors?: CursorStore;
+  /** Row backend; defaults to in-memory. */
+  rows?: RowStore;
 }
 
 const NEWLINE = 0x0a;
 
+/** In-memory cursor backend (default) — the pre-B2 behavior. */
+class MapCursorStore implements CursorStore {
+  constructor(private readonly map: Map<string, FileCursor>) {}
+  get(file: string) {
+    return this.map.get(file);
+  }
+  set(file: string, cursor: FileCursor) {
+    this.map.set(file, cursor);
+  }
+}
+
+/** In-memory row backend (default), with latest-occurrence-wins dedup. */
+class MapRowStore implements RowStore {
+  constructor(private readonly map: Map<string, UsageRow>) {}
+  upsert(row: UsageRow) {
+    // Keep the LATEST occurrence per (message.id, requestId). Streaming writes
+    // the same pair several times with growing usage; the final (latest-
+    // timestamp) write carries the complete usage, and that is what ccusage
+    // counts. Comparing by timestamp (not scan order) keeps this deterministic
+    // and idempotent across incremental rescans-from-0.
+    const existing = this.map.get(row.dedupKey);
+    if (!existing || row.timestamp >= existing.timestamp) {
+      this.map.set(row.dedupKey, row);
+    }
+  }
+  count() {
+    return this.map.size;
+  }
+}
+
 export class UsageScanner {
-  /** dedupKey -> row, latest occurrence (by timestamp) wins. */
+  /**
+   * dedupKey -> row for the default in-memory backend. When a `rows` store is
+   * injected (e.g. SQLite), rows go there and this Map stays empty.
+   */
   readonly rows = new Map<string, UsageRow>();
-  private readonly cursors = new Map<string, FileCursor>();
+  private readonly memCursors = new Map<string, FileCursor>();
+  private readonly cursorStore: CursorStore;
+  private readonly rowStore: RowStore;
   private readonly isProjectRoot: IsProjectRoot;
 
   constructor(opts: ScannerOptions = {}) {
     this.isProjectRoot = opts.isProjectRoot ?? gitProjectRoot;
+    this.cursorStore = opts.cursors ?? new MapCursorStore(this.memCursors);
+    this.rowStore = opts.rows ?? new MapRowStore(this.rows);
   }
 
   /** Recursively scan every `*.jsonl` under each root directory. */
@@ -45,7 +106,7 @@ export class UsageScanner {
 
   /** Number of billable rows collected so far (post-dedup). */
   get rowCount(): number {
-    return this.rows.size;
+    return this.rowStore.count();
   }
 
   private scanFile(file: string, root: string): void {
@@ -58,7 +119,7 @@ export class UsageScanner {
     const size = st.size;
     const mtimeMs = st.mtimeMs;
 
-    const prev = this.cursors.get(file);
+    const prev = this.cursorStore.get(file);
     let start = 0;
     if (prev) {
       if (size < prev.offset || mtimeMs < prev.mtimeMs) {
@@ -100,19 +161,13 @@ export class UsageScanner {
       if (!line) continue;
       const row = parseLine(line, ctx);
       if (!row) continue;
-      // Dedup: keep the LATEST occurrence per (message.id, requestId). Streaming
-      // writes the same pair several times with growing usage; the final
-      // (latest-timestamp) write carries the complete usage, and that is what
-      // ccusage counts — see the dedup note in README / PLAN.md B1 deviation.
-      // Comparing by timestamp (not scan order) keeps this deterministic and
-      // idempotent across incremental rescans-from-0.
-      const existing = this.rows.get(row.dedupKey);
-      if (!existing || row.timestamp >= existing.timestamp) {
-        this.rows.set(row.dedupKey, row);
-      }
+      // Dedup policy (latest-occurrence-by-timestamp wins) lives in the row
+      // store's upsert so it is applied uniformly by both the in-memory and
+      // SQLite backends — see RowStore.
+      this.rowStore.upsert(row);
     }
 
-    this.cursors.set(file, { offset: persistOffset, size, mtimeMs });
+    this.cursorStore.set(file, { offset: persistOffset, size, mtimeMs });
   }
 }
 

@@ -27,7 +27,7 @@ export interface DayTotals extends Totals {
   date: string;
 }
 
-function emptyTotals(): Totals {
+export function emptyTotals(): Totals {
   return {
     input: 0,
     output: 0,
