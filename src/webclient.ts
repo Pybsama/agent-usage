@@ -201,6 +201,83 @@ function renderProjects(projects: ProjectSummary[]): HTMLElement {
   return panel;
 }
 
+// --- Usage-by-project bars (ranked horizontal bars) --------------------------
+
+type UsageMetric = "costUSD" | "totalTokens";
+let usageMetric: UsageMetric = "costUSD";
+
+function renderUsageBars(projects: ProjectSummary[]): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  const head = el("div", {
+    style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:12px",
+  });
+  head.append(el("h2", { style: "margin:0" }, "Usage by project"));
+
+  const toggle = el("div", { class: "toggle" });
+  const mkBtn = (label: string, metric: UsageMetric) => {
+    const b = el("button", metric === usageMetric ? { class: "active" } : {}, label);
+    b.onclick = () => {
+      usageMetric = metric;
+      void renderRoute();
+    };
+    return b;
+  };
+  toggle.append(mkBtn("Cost", "costUSD"), mkBtn("Tokens", "totalTokens"));
+  head.append(toggle);
+  panel.append(head);
+
+  if (!projects.length) {
+    panel.append(el("div", { class: "muted" }, "No data."));
+    return panel;
+  }
+
+  const sorted = [...projects].sort((a, b) => b[usageMetric] - a[usageMetric]);
+  const max = Math.max(...sorted.map((p) => p[usageMetric]), 1);
+  const fmt = usageMetric === "costUSD" ? formatUsd : formatTokens;
+
+  for (const p of sorted) {
+    const row = el("div", { class: "ubar-row" });
+    const track = el("div", { class: "ubar-track" });
+    const fill = el("div", { class: "ubar-fill" });
+    fill.style.width = `${Math.max(0.5, (p[usageMetric] / max) * 100)}%`;
+    track.append(fill);
+    row.append(
+      el("div", { class: "ubar-label", title: p.project }, projectLabel(p.project)),
+      track,
+      el("div", { class: "ubar-val" }, fmt(p[usageMetric])),
+    );
+    row.onclick = () => {
+      location.hash = "#/project/" + encodeURIComponent(p.project);
+    };
+    panel.append(row);
+  }
+  return panel;
+}
+
+// --- Overview tabs -----------------------------------------------------------
+
+type Tab = "projects" | "usage";
+let activeTab: Tab = "projects";
+
+function renderOverviewBody(projects: ProjectSummary[]): HTMLElement {
+  const wrap = el("div", {});
+  const tabs = el("div", { class: "tabs" });
+  const mkTab = (label: string, id: Tab) => {
+    const t = el("div", { class: id === activeTab ? "tab active" : "tab" }, label);
+    t.onclick = () => {
+      activeTab = id;
+      void renderRoute();
+    };
+    return t;
+  };
+  tabs.append(mkTab("Projects", "projects"), mkTab("Usage", "usage"));
+  wrap.append(tabs);
+  wrap.append(
+    activeTab === "usage" ? renderUsageBars(projects) : renderProjects(projects),
+  );
+  return wrap;
+}
+
 // --- Daily bar chart (hand-rolled SVG) ---------------------------------------
 
 function renderChart(days: DayTotals[], metric: "costUSD" | "totalTokens"): HTMLElement {
@@ -360,7 +437,7 @@ async function renderRoute(): Promise<void> {
       return;
     }
     if (!summary || !projects) await loadOverview();
-    app.replaceChildren(renderHeader(summary!), renderProjects(projects!));
+    app.replaceChildren(renderHeader(summary!), renderOverviewBody(projects!));
   } catch (err) {
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
   }

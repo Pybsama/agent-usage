@@ -247,6 +247,25 @@ const INDEX_HTML = `<!doctype html>
   .split-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
   .split-bar { height: 10px; border-radius: 3px; background: var(--accent); }
   .loading { color: var(--muted); padding: 24px 0; }
+  .tabs { display: flex; gap: 4px; margin: 20px 0 0; border-bottom: 1px solid var(--border); }
+  .tab { padding: 8px 14px; cursor: pointer; color: var(--muted);
+    border-bottom: 2px solid transparent; font-size: 13px; }
+  .tab:hover { color: var(--fg); }
+  .tab.active { color: var(--fg); border-bottom-color: var(--accent); }
+  .toggle { display: flex; gap: 4px; }
+  .toggle button { background: var(--panel2); border: 1px solid var(--border);
+    color: var(--muted); border-radius: 6px; padding: 4px 10px; cursor: pointer;
+    font: inherit; font-size: 12px; }
+  .toggle button.active { color: var(--fg); border-color: var(--accent); }
+  .ubar-row { display: flex; align-items: center; gap: 10px; margin: 5px 0; cursor: pointer; }
+  .ubar-row:hover .ubar-label { color: var(--fg); }
+  .ubar-label { width: 180px; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; color: var(--muted); font-size: 13px; }
+  .ubar-track { flex: 1; background: var(--panel2); border-radius: 4px; overflow: hidden; }
+  .ubar-fill { height: 16px; background: var(--accent); border-radius: 4px; }
+  .ubar-row:hover .ubar-fill { background: var(--accent2); }
+  .ubar-val { width: 92px; text-align: right; font-variant-numeric: tabular-nums;
+    font-size: 13px; }
 </style>
 </head>
 <body>
