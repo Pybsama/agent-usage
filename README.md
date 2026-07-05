@@ -6,8 +6,9 @@ B1–B4** of [PLAN.md](./PLAN.md): a dependency-free Bun + TypeScript core
 library that turns raw JSONL into de-duplicated per-message usage rows and
 derived day/project/model aggregates, a SQLite store, an
 `ingest`/`report`/`serve` CLI + web dashboard, and **cross-machine collection
-(B3)**: one dashboard host rsync-pulls other machines' transcripts over
-Tailscale SSH and attributes every row to the machine it came from.
+(B3)**: one dashboard host gathers other machines' transcripts over Tailscale
+(rsync-pull, or push from sources that can't run sshd) and attributes every row
+to the machine it came from.
 
 No runtime dependencies, no framework — just Bun and the standard library.
 
@@ -129,12 +130,14 @@ bucketing days in **local time** to match ccusage.
 
 ## Cross-machine collection (B3)
 
-The dashboard runs on one host (the "dashboard host") and **pulls** every other
-machine's transcripts to it with rsync over Tailscale SSH, so only the *source*
-machines need Remote Login enabled — the dashboard host needs no inbound SSH.
-Each transcript tree is ingested into the one DB and tagged with the machine it
-came from (the `host` column); the projects overview shows a project's `hosts[]`
-and the totals are combined, never double counted.
+The dashboard runs on one host (the "dashboard host") and gathers every other
+machine's transcripts with rsync over Tailscale. The default is a **pull** (the
+dashboard host pulls, so only the *source* machines need Remote Login enabled);
+for a source that can't run sshd, invert it to a **push** (see
+["Push mode"](#push-mode-when-the-source-cant-run-sshd-eg-mdm) below). Either
+way each transcript tree is ingested into the one DB and tagged with the machine
+it came from (the `host` column); the projects overview shows a project's
+`hosts[]` and the totals are combined, never double counted.
 
 ### Config
 
@@ -233,52 +236,76 @@ machines; in that case the newer-timestamp row's host wins (ties resolve to the
 last writer) and we don't merge hosts. Re-ingesting the same key from the same
 host keeps that host.
 
-### launchd (dashboard host)
+### launchd — which jobs run where
 
-Two LaunchAgent templates live in `deploy/`. Fill in the `__BUN__` (from
-`which bun`) and `__REPO__` (this checkout's absolute path) placeholders, then
-bootstrap them:
+Three LaunchAgent templates live in `deploy/`; fill in the `__BUN__` (from
+`which bun`) and `__REPO__` (this checkout's absolute path) placeholders where
+present. Which ones you install depends on the machine's role and whether the
+source can run sshd.
+
+**Dashboard host (always-on hub, e.g. the mini) — always:**
 
 ```bash
-# 1. sync every 10 minutes
-cp deploy/com.rune.claude-usage-sync.plist ~/Library/LaunchAgents/
-#    edit __BUN__ / __REPO__ in the copy
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-sync.plist
-launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-sync   # run once now
-
-# 2. keep the dashboard up (bound to 0.0.0.0 -> reachable over Tailscale)
+# Keep the dashboard up (bound to 0.0.0.0 -> reachable over Tailscale). It also
+# ingests the local tree + every data/remote/<host>/ dir every --interval min,
+# so pushed/pulled files are picked up with no separate job.
 cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
 #    edit __BUN__ / __REPO__ in the copy
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
 ```
 
-Logs go to `/tmp/claude-usage-{sync,serve}.{out,err}.log`. Remove a job with
-`launchctl bootout gui/$(id -u)/com.rune.claude-usage-sync`.
+**Then pick a transport per source machine:**
 
-### Mac Pro (source machine) setup, end to end
+- *Source can run sshd* → install the **pull** job on the dashboard host
+  (`com.rune.claude-usage-sync.plist`) and enable Remote Login on the source.
+  See ["Config"](#config) / ["Sync"](#sync) above.
+- *Source can't run sshd* (e.g. a MDM-managed laptop) → install the **push**
+  job on the *source* (`com.rune.claude-usage-push.plist`) and run sshd on the
+  dashboard host instead. See ["Push mode"](#push-mode-when-the-source-cant-run-sshd-eg-mdm).
 
-On the **Mac Pro** (the always-on source):
+> **This deployment (2026-07):** the Mac Pro is MDM-managed and cannot run
+> sshd, so it uses **push**. The pull job on the mini is retired (booted out,
+> its LaunchAgent renamed `.plist.disabled`). The mini runs only `serve` + sshd;
+> the Mac Pro runs `com.rune.claude-usage-push`.
+
+Logs go to `/tmp/claude-usage-{serve,sync,push}.{out,err}.log`. Remove a job with
+`launchctl bootout gui/$(id -u)/<label>`.
+
+### Mac Pro (source machine) setup, end to end — push transport
+
+The Mac Pro is MDM-managed, so it **pushes** (it can't accept the pull). On
+the **Mac Pro**:
 
 1. **Stop history loss** — set `cleanupPeriodDays` in `~/.claude/settings.json`
    so transcripts aren't deleted after ~30 days (PLAN.md step 0):
    ```json
    { "cleanupPeriodDays": 3650 }
    ```
-2. **Enable Remote Login** so the dashboard host can pull over SSH:
-   System Settings → General → Sharing → **Remote Login** on (or
-   `sudo systemsetup -setremotelogin on`). Confirm both machines are on the
-   same Tailscale tailnet.
-3. From the **dashboard host**, verify the SSH target works over Tailscale and
-   note the exact form to put in `sshTarget`:
+2. **Create a push key** (no passphrase, so launchd can use it unattended) and
+   print its public half:
    ```bash
-   rsync -az --dry-run --delete macpro:.claude/projects/ /tmp/pull-test/
+   ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519_claude_usage_push
+   cat ~/.ssh/id_ed25519_claude_usage_push.pub
    ```
-   Use whatever hostname/user resolves (`macpro`, `user@macpro`, or the
-   Tailscale MagicDNS name). That string is the remote's `sshTarget`.
+3. **On the dashboard host (mini):** enable Remote Login
+   (`sudo systemsetup -setremotelogin on`) and append that public key to
+   `~/.ssh/authorized_keys`. Confirm both machines are on the same tailnet.
+4. **Back on the Mac Pro:** seed the mini's host key and prove auth works, then
+   install + start the pusher:
+   ```bash
+   ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@100.64.0.10 true
+   cp deploy/com.rune.claude-usage-push.plist ~/Library/LaunchAgents/
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push.plist
+   launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push   # run once now
+   tail -f /tmp/claude-usage-push.err.log                           # watch it
+   ```
 
-The dashboard host then needs the same `cleanupPeriodDays` for its own local
-tree, the `claude-usage.json` above, and the two launchd jobs. That's it — sync
-pulls the Mac Pro every 10 minutes and the dashboard shows both machines.
+The push job needs neither bun nor a repo checkout on the Mac Pro — just
+`/usr/bin/rsync` and that one plist. If the mini's Tailscale IP / username / home
+path differ from `rune@100.64.0.10:/Users/rune/...`, edit the plist target.
+The dashboard host still needs the same `cleanupPeriodDays` for its own local
+tree and the `serve` job — that's it. Every 10 minutes the Mac Pro pushes into
+`data/remote/macpro/` and the mini's `serve` ingests it within `--interval`.
 
 ## Tests
 

@@ -3,6 +3,12 @@
   launchd job: pull each configured remote's transcripts and re-ingest, every
   10 minutes, on the DASHBOARD host (PLAN.md B3).
 
+  NOTE: this PULL requires Remote Login (sshd) on every source machine. For a
+  source that can't run sshd (e.g. a MDM-managed laptop), use the inverse
+  com.rune.claude-usage-push.plist instead, installed on that source. In the
+  current deployment the Mac Pro pushes and this pull job is retired — kept only
+  as a template for sources that can accept SSH.
+
   Template. Before installing, replace the __PLACEHOLDERS__:
     __BUN__  absolute path to the bun binary   (run: which bun)
     __REPO__ absolute path to this checkout     (e.g. /Users/rune/source/private/claude-usage)

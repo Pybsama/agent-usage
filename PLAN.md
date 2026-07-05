@@ -157,6 +157,15 @@ Two options, decide when we get here:
   exposing aggregated JSON over Tailscale; the dashboard fetches and merges.
   More moving parts, only worth it if rsync volume becomes a problem.
 
+**As built (2026-07):** started as the pull above, but MDM compliance forbids
+Remote Login (sshd) on the Mac Pro, so the pull's "only the source needs SSH"
+assumption failed. Inverted to a **push**: the Mac Pro is an outbound-only rsync
+client (`deploy/com.rune.claude-usage-push.plist`) pushing into the mini's
+`data/remote/macpro/`, and the mini runs sshd instead. The pull job is retired;
+`serve` still ingests `data/remote/<host>/`. See README "Push mode". If the
+`service` option is ever revisited, an HTTP push endpoint would drop SSH
+entirely (useful should the dashboard host also become MDM-managed).
+
 ### B4. Web dashboard
 - `Bun.serve` with a small JSON API: `/api/projects`, `/api/usage?project=&from=&to=`,
   `/api/sessions?project=`.
