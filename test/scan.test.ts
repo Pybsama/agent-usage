@@ -1,0 +1,156 @@
+import { expect, test, describe, beforeEach, afterEach } from "bun:test";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { UsageScanner } from "../src/scan";
+import {
+  grandTotals,
+  totalsByProject,
+  unknownModelTokens,
+} from "../src/aggregate";
+
+const FIXTURES = join(import.meta.dir, "fixtures", "projects");
+const ROOTS = new Set([
+  "/Users/rune/source/private/torrent-manager",
+  "/Users/rune/source/private/aksje-trader",
+]);
+const opts = { isProjectRoot: (p: string) => ROOTS.has(p) };
+
+describe("UsageScanner over fixtures", () => {
+  test("dedupes, skips synthetic/non-usage, and attributes by cwd", () => {
+    const s = new UsageScanner(opts);
+    s.scan([FIXTURES]);
+
+    // msg_1 (dup), msg_2, msg_3, msg_4, msg_5, msg_6 = 6 unique rows.
+    // The duplicate msg_1 and the <synthetic> line are excluded.
+    expect(s.rowCount).toBe(6);
+
+    // Latest occurrence of msg_1 wins: the earlier partial write (input 40) is
+    // dropped in favor of the final streamed usage (input 100) — matching
+    // ccusage's dedup.
+    const msg1 = s.rows.get("msg_1 req_1");
+    expect(msg1?.input).toBe(100);
+
+    const projects = new Map(totalsByProject([...s.rows.values()]).map((p) => [p.project, p]));
+
+    // torrent-manager gets msg_1, msg_2, msg_3 (subagent), msg_5 (subdir).
+    const tm = projects.get("/Users/rune/source/private/torrent-manager")!;
+    expect(tm.messages).toBe(4);
+    expect(tm.totalTokens).toBe(360 + 95 + 1200 + 40);
+
+    // worktree cwd normalizes to aksje-trader.
+    expect(projects.has("/Users/rune/source/private/aksje-trader")).toBe(true);
+    // unknown-model cwd has no ancestor root -> its own path.
+    expect(projects.has("/Users/rune/source/private/mystery")).toBe(true);
+  });
+
+  test("grand totals and cost", () => {
+    const s = new UsageScanner(opts);
+    s.scan([FIXTURES]);
+    const g = grandTotals([...s.rows.values()]);
+    expect(g.messages).toBe(6);
+    expect(g.totalTokens).toBe(2505);
+    // opus rows: 0.003005 + 0.000975 + 0.0007 + 0.0004; haiku: 0.002; zeta: 0
+    expect(g.costUSD).toBeCloseTo(0.00708, 8);
+  });
+
+  test("unknown model is bucketed, never priced", () => {
+    const s = new UsageScanner(opts);
+    s.scan([FIXTURES]);
+    const unknown = unknownModelTokens([...s.rows.values()]);
+    expect(unknown.get("claude-zeta-9")).toBe(750);
+  });
+
+  test("re-scan is idempotent (no double counting)", () => {
+    const s = new UsageScanner(opts);
+    s.scan([FIXTURES]);
+    const first = s.rowCount;
+    s.scan([FIXTURES]);
+    expect(s.rowCount).toBe(first);
+  });
+});
+
+describe("incremental offset tracking", () => {
+  let dir: string;
+  const line = (id: string, input: number) =>
+    JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-07-03T10:00:00.000Z",
+      cwd: "/Users/rune/source/private/torrent-manager",
+      requestId: `req_${id}`,
+      message: {
+        id,
+        model: "claude-opus-4-8",
+        usage: { input_tokens: input, output_tokens: 0 },
+      },
+    }) + "\n";
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("only new appended lines are read on re-scan", () => {
+    const file = join(dir, "a.jsonl");
+    writeFileSync(file, line("m1", 10));
+    const s = new UsageScanner(opts);
+    s.scan([dir]);
+    expect(s.rowCount).toBe(1);
+
+    // Append a new line; re-scan should pick it up.
+    writeFileSync(file, line("m1", 10) + line("m2", 20));
+    // Bump mtime forward so the change is detected.
+    const later = Date.now() / 1000 + 5;
+    // @ts-ignore Bun/node utimesSync
+    require("node:fs").utimesSync(file, later, later);
+    s.scan([dir]);
+    expect(s.rowCount).toBe(2);
+  });
+
+  test("latest occurrence wins for a differing-usage duplicate", () => {
+    const file = join(dir, "a.jsonl");
+    const dup = (ts: string, input: number) =>
+      JSON.stringify({
+        type: "assistant",
+        timestamp: ts,
+        cwd: "/Users/rune/source/private/torrent-manager",
+        requestId: "req_x",
+        message: {
+          id: "mx",
+          model: "claude-opus-4-8",
+          usage: { input_tokens: input, output_tokens: 0 },
+        },
+      }) + "\n";
+    // Earlier partial write then later complete write, same (id, requestId).
+    writeFileSync(
+      file,
+      dup("2026-07-03T10:00:00.000Z", 40) + dup("2026-07-03T10:00:01.000Z", 100),
+    );
+    const s = new UsageScanner(opts);
+    s.scan([dir]);
+    expect(s.rowCount).toBe(1);
+    expect(s.rows.get("mx req_x")?.input).toBe(100);
+  });
+
+  test("file shrink/replace forces a full re-read from offset 0", () => {
+    const file = join(dir, "a.jsonl");
+    writeFileSync(file, line("m1", 10) + line("m2", 20) + line("m3", 30));
+    const s = new UsageScanner(opts);
+    s.scan([dir]);
+    expect(s.rowCount).toBe(3);
+
+    // Replace with a shorter file whose single line is a brand-new message.
+    // Size < stored offset triggers a rescan from 0; dedup keeps it correct.
+    writeFileSync(file, line("m4", 40));
+    const fs = require("node:fs");
+    const past = Date.now() / 1000 - 100; // regress mtime, as temp+rename can
+    fs.utimesSync(file, past, past);
+    s.scan([dir]);
+
+    // m1..m3 rows remain (already collected), m4 is newly added.
+    expect(s.rows.has("m4 req_m4")).toBe(true);
+    expect(s.rowCount).toBe(4);
+  });
+});

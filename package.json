@@ -1,0 +1,15 @@
+{
+  "name": "claude-usage",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Parse ~/.claude/projects transcripts into per-project Claude Code token usage and cost.",
+  "module": "src/index.ts",
+  "scripts": {
+    "start": "bun run src/main.ts",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}

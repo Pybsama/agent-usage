@@ -106,8 +106,10 @@ drill-down. Same pattern as the other Bun apps here — pure TypeScript,
 - Dedupe repeated message ids (streaming writes the same usage several times —
   the mistake that makes naive parsers overcount; duplicates run up to ~10 per
   `(message.id, requestId)` pair in real data, sometimes with *differing*
-  usage values). Policy: **first occurrence wins** — this matches ccusage and
-  is required for B2b to pass. Tolerate missing `requestId` (rare).
+  usage values). Policy: **latest occurrence (by timestamp) wins** — streaming
+  rewrites append the complete usage last, and that is what ccusage keeps
+  (verified 36/36 days match to the token; first-wins undercounts on 22 of
+  them). Tolerate missing `requestId` (rare).
 - Cost calculation from a static model-pricing table, keyed to the model ids
   actually present in the data (`claude-opus-4-8`, `claude-fable-5`,
   `claude-opus-4-7`, …). `costUSD` in entries is null, so no fallback there.

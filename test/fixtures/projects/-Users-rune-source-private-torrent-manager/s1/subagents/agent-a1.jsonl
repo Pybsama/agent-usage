@@ -1,0 +1,2 @@
+{"type":"user","cwd":"/Users/rune/source/private/torrent-manager","sessionId":"s1"}
+{"type":"assistant","timestamp":"2026-07-03T11:00:00.000Z","cwd":"/Users/rune/source/private/torrent-manager","sessionId":"s1","requestId":"req_3","message":{"id":"msg_3","model":"claude-haiku-4-5-20251001","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
