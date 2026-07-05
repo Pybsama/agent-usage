@@ -4,3 +4,4 @@ export * from "./parse";
 export * from "./scan";
 export * from "./aggregate";
 export * from "./store";
+export * from "./config";

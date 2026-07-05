@@ -1,5 +1,9 @@
 import { expect, test, describe } from "bun:test";
-import { normalizeProject } from "../src/project";
+import {
+  normalizeProject,
+  remoteProjectRoot,
+  stripWorktree,
+} from "../src/project";
 
 const ROOTS = new Set([
   "/Users/rune/source/private/torrent-manager",
@@ -57,5 +61,57 @@ describe("normalizeProject", () => {
     expect(
       normalizeProject("/Users/rune/source/private/torrent-manager/", isRoot),
     ).toBe("/Users/rune/source/private/torrent-manager");
+  });
+});
+
+describe("stripWorktree", () => {
+  test("strips a worktree suffix and trailing slash", () => {
+    expect(
+      stripWorktree("/repo/proj/.claude/worktrees/agent-abc/src"),
+    ).toBe("/repo/proj");
+    expect(stripWorktree("/repo/proj/")).toBe("/repo/proj");
+    expect(stripWorktree("/repo/proj")).toBe("/repo/proj");
+  });
+});
+
+describe("remoteProjectRoot (data-derived roots for rsync'd trees)", () => {
+  // Remote cwds reference the REMOTE filesystem, so the .git check can't be
+  // used; roots are derived from the observed cwd set instead. A cwd is a root
+  // iff no proper ancestor cwd is also present.
+  test("a cwd with no ancestor cwd is its own root", () => {
+    const cwds = new Set(["/remote/home/proj-a", "/remote/home/proj-b"]);
+    const isRoot = remoteProjectRoot(cwds);
+    expect(isRoot("/remote/home/proj-a")).toBe(true);
+    expect(isRoot("/remote/home/proj-b")).toBe(true);
+    // A path not in the set is never a root.
+    expect(isRoot("/remote/home")).toBe(false);
+  });
+
+  test("a subdir/nested cwd is NOT a root when an ancestor cwd exists", () => {
+    const cwds = new Set([
+      "/remote/home/proj",
+      "/remote/home/proj/deploy",
+      "/remote/home/proj/deploy/mac",
+    ]);
+    const isRoot = remoteProjectRoot(cwds);
+    expect(isRoot("/remote/home/proj")).toBe(true);
+    expect(isRoot("/remote/home/proj/deploy")).toBe(false);
+    expect(isRoot("/remote/home/proj/deploy/mac")).toBe(false);
+  });
+
+  test("feeding it to normalizeProject maps subdir cwds up to the root", () => {
+    const cwds = new Set(["/remote/home/proj", "/remote/home/proj/deploy/mac"]);
+    const isRoot = remoteProjectRoot(cwds);
+    expect(normalizeProject("/remote/home/proj/deploy/mac", isRoot)).toBe(
+      "/remote/home/proj",
+    );
+    expect(normalizeProject("/remote/home/proj", isRoot)).toBe("/remote/home/proj");
+  });
+
+  test("unrelated siblings stay distinct", () => {
+    const cwds = new Set(["/a/one", "/b/two"]);
+    const isRoot = remoteProjectRoot(cwds);
+    expect(normalizeProject("/a/one", isRoot)).toBe("/a/one");
+    expect(normalizeProject("/b/two", isRoot)).toBe("/b/two");
   });
 });

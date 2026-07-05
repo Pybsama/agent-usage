@@ -8,7 +8,31 @@
 
 import { readFileSync, statSync, readdirSync } from "node:fs";
 import { parseLine, type UsageRow } from "./parse";
-import { gitProjectRoot, type IsProjectRoot } from "./project";
+import {
+  gitProjectRoot,
+  remoteProjectRoot,
+  stripWorktree,
+  type IsProjectRoot,
+} from "./project";
+
+/**
+ * A transcript root to scan, with the machine it belongs to. Plain strings are
+ * still accepted by `scan` (the pre-B3 single-host path): they get the store's
+ * default host and the default `.git` project-root detection.
+ */
+export interface RootConfig {
+  /** Directory to scan recursively for `*.jsonl`. */
+  dir: string;
+  /** Host label to attribute every row under this root to. */
+  host?: string;
+  /**
+   * When true this is a rsync'd copy of ANOTHER machine's tree: its `cwd`s
+   * reference the remote filesystem, so the `.git` project-root check can't
+   * resolve them. Project roots are instead derived from the data itself — see
+   * `remoteProjectRoot` — via a cheap pre-pass that collects the tree's cwds.
+   */
+  remote?: boolean;
+}
 
 export interface FileCursor {
   /** Byte offset up to which complete lines have been persisted. */
@@ -95,13 +119,39 @@ export class UsageScanner {
     this.rowStore = opts.rows ?? new MapRowStore(this.rows);
   }
 
-  /** Recursively scan every `*.jsonl` under each root directory. */
-  scan(roots: string[]): void {
-    for (const root of roots) {
-      for (const file of walkJsonl(root)) {
-        this.scanFile(file, root);
+  /**
+   * Recursively scan every `*.jsonl` under each root. Roots may be bare
+   * directory strings (default host + `.git` detection, the single-host path)
+   * or `RootConfig`s that pin a per-root host label and, for rsync'd remote
+   * trees, switch project-root detection to the data-derived heuristic.
+   */
+  scan(roots: Array<string | RootConfig>): void {
+    for (const r of roots) {
+      const cfg: RootConfig = typeof r === "string" ? { dir: r } : r;
+      const files = [...walkJsonl(cfg.dir)];
+      let isProjectRoot = this.isProjectRoot;
+      if (cfg.remote) {
+        // The cwd pre-pass reads the whole tree, so skip it (and the root
+        // entirely — no file can yield rows) when every cursor is current.
+        if (!files.some((f) => this.needsRead(f))) continue;
+        isProjectRoot = remoteProjectRoot(collectCwds(cfg.dir));
+      }
+      for (const file of files) {
+        this.scanFile(file, cfg.dir, isProjectRoot, cfg.host);
       }
     }
+  }
+
+  /** Whether a file has bytes the cursor hasn't persisted yet. */
+  private needsRead(file: string): boolean {
+    let st;
+    try {
+      st = statSync(file);
+    } catch {
+      return false;
+    }
+    const prev = this.cursorStore.get(file);
+    return !prev || st.size !== prev.size || st.mtimeMs !== prev.mtimeMs;
   }
 
   /** Number of billable rows collected so far (post-dedup). */
@@ -109,7 +159,12 @@ export class UsageScanner {
     return this.rowStore.count();
   }
 
-  private scanFile(file: string, root: string): void {
+  private scanFile(
+    file: string,
+    root: string,
+    isProjectRoot: IsProjectRoot,
+    host: string | undefined,
+  ): void {
     let st;
     try {
       st = statSync(file);
@@ -141,8 +196,9 @@ export class UsageScanner {
     const fallbackProject = projectDirName(file, root);
     const ctx = {
       sourceFile: file,
-      isProjectRoot: this.isProjectRoot,
+      isProjectRoot,
       fallbackProject,
+      host,
     };
 
     // Persist the offset only up to the last complete line (last newline), but
@@ -187,6 +243,35 @@ export function* walkJsonl(dir: string): Generator<string> {
       yield full;
     }
   }
+}
+
+/**
+ * Cheap pre-pass over a REMOTE tree: collect every distinct `cwd` (worktree-
+ * stripped) so `remoteProjectRoot` can decide which cwds are project roots.
+ * Only reads the `cwd` field, tolerating malformed lines. This is O(bytes) but
+ * runs once per remote root per scan, before the row-collecting pass.
+ */
+function collectCwds(root: string): Set<string> {
+  const cwds = new Set<string>();
+  for (const file of walkJsonl(root)) {
+    let text: string;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n")) {
+      if (!line) continue;
+      let cwd: unknown;
+      try {
+        cwd = JSON.parse(line)?.cwd;
+      } catch {
+        continue;
+      }
+      if (typeof cwd === "string" && cwd) cwds.add(stripWorktree(cwd));
+    }
+  }
+  return cwds;
 }
 
 /**

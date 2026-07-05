@@ -1,0 +1,123 @@
+import { expect, test, describe } from "bun:test";
+import {
+  parseConfig,
+  rootsFromConfig,
+  remoteRootDir,
+  localRootDir,
+  rsyncArgs,
+} from "../src/config";
+
+describe("parseConfig", () => {
+  test("parses a full config", () => {
+    const cfg = parseConfig(
+      JSON.stringify({
+        db: "data/usage.db",
+        localRoot: "/Users/rune/.claude/projects",
+        localHost: "mac",
+        remotes: [
+          { host: "macpro", sshTarget: "macpro:.claude/projects/", root: "data/remote/macpro" },
+        ],
+      }),
+    );
+    expect(cfg.db).toBe("data/usage.db");
+    expect(cfg.localHost).toBe("mac");
+    expect(cfg.remotes).toHaveLength(1);
+    expect(cfg.remotes[0]!.sshTarget).toBe("macpro:.claude/projects/");
+  });
+
+  test("defaults remotes to an empty array", () => {
+    const cfg = parseConfig("{}");
+    expect(cfg.remotes).toEqual([]);
+  });
+
+  test("rejects non-JSON", () => {
+    expect(() => parseConfig("not json")).toThrow(/not valid JSON/);
+  });
+
+  test("rejects a remote missing host", () => {
+    expect(() =>
+      parseConfig(JSON.stringify({ remotes: [{ sshTarget: "x:y/" }] })),
+    ).toThrow(/host is required/);
+  });
+
+  test("rejects a remote missing sshTarget", () => {
+    expect(() =>
+      parseConfig(JSON.stringify({ remotes: [{ host: "macpro" }] })),
+    ).toThrow(/sshTarget is required/);
+  });
+
+  test("rejects duplicate remote host labels", () => {
+    expect(() =>
+      parseConfig(
+        JSON.stringify({
+          remotes: [
+            { host: "macpro", sshTarget: "a:/" },
+            { host: "macpro", sshTarget: "b:/" },
+          ],
+        }),
+      ),
+    ).toThrow(/duplicate host/);
+  });
+
+  test("rejects wrong types", () => {
+    expect(() => parseConfig(JSON.stringify({ remotes: {} }))).toThrow(
+      /remotes must be an array/,
+    );
+    expect(() => parseConfig(JSON.stringify({ db: 5 }))).toThrow(/db must be a string/);
+  });
+});
+
+describe("root resolution", () => {
+  test("remoteRootDir defaults to data/remote/<host>", () => {
+    expect(remoteRootDir({ host: "macpro", sshTarget: "x:/" })).toBe(
+      "data/remote/macpro",
+    );
+    expect(
+      remoteRootDir({ host: "macpro", sshTarget: "x:/", root: "custom/dir" }),
+    ).toBe("custom/dir");
+  });
+
+  test("localRootDir defaults to ~/.claude/projects", () => {
+    expect(localRootDir({ remotes: [] })).toMatch(/\/\.claude\/projects$/);
+    expect(localRootDir({ localRoot: "/x/y", remotes: [] })).toBe("/x/y");
+  });
+
+  test("rootsFromConfig yields local (with host) + remote roots", () => {
+    const roots = rootsFromConfig({
+      localRoot: "/local/projects",
+      localHost: "mac",
+      remotes: [{ host: "macpro", sshTarget: "macpro:.claude/projects/" }],
+    });
+    expect(roots).toEqual([
+      { dir: "/local/projects", host: "mac" },
+      { dir: "data/remote/macpro", host: "macpro", remote: true },
+    ]);
+  });
+
+  test("rootsFromConfig fills a default local host when unset", () => {
+    const roots = rootsFromConfig({ localRoot: "/x", remotes: [] });
+    expect(roots).toHaveLength(1);
+    expect(typeof roots[0]!.host).toBe("string");
+    expect(roots[0]!.host!.length).toBeGreaterThan(0);
+    expect(roots[0]!.remote).toBeUndefined();
+  });
+});
+
+describe("rsyncArgs", () => {
+  test("builds -az --delete with a trailing-slash dest", () => {
+    expect(rsyncArgs({ host: "macpro", sshTarget: "macpro:.claude/projects/" })).toEqual([
+      "-az",
+      "--delete",
+      "macpro:.claude/projects/",
+      "data/remote/macpro/",
+    ]);
+  });
+
+  test("does not double a trailing slash on dest", () => {
+    const args = rsyncArgs(
+      { host: "macpro", sshTarget: "macpro:p/" },
+      "data/remote/macpro/",
+    );
+    expect(args[3]).toBe("data/remote/macpro/");
+  });
+});

@@ -6,7 +6,7 @@
 // On startup and every N minutes the server runs an incremental ingest against
 // the same store, so the dashboard stays current without a separate cron.
 
-import { UsageScanner } from "./scan";
+import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 
@@ -16,10 +16,12 @@ export interface StartServerOptions {
   port?: number;
   host?: string;
   /**
-   * Transcript roots to incrementally ingest. Empty disables ingest entirely
-   * (used by the tests, which pre-populate the store).
+   * Transcript roots to incrementally ingest. Bare strings use the store's
+   * default host; `RootConfig`s pin a per-host label (and remote detection) for
+   * multi-machine dashboards (B3). Empty disables ingest entirely (used by the
+   * tests, which pre-populate the store).
    */
-  roots?: string[];
+  roots?: Array<string | RootConfig>;
   /** Minutes between incremental ingests. 0 disables the recurring loop. */
   intervalMinutes?: number;
   /** Called after each ingest with the number of new rows (for logging). */
@@ -52,7 +54,10 @@ function unknownBucket(m: Map<string, number>): { model: string; tokens: number 
 }
 
 /** Run one incremental ingest of `roots` into the store; return new-row count. */
-export function runIngest(store: SqliteStore, roots: string[]): number {
+export function runIngest(
+  store: SqliteStore,
+  roots: Array<string | RootConfig>,
+): number {
   if (!roots.length) return 0;
   const before = store.count();
   const scanner = new UsageScanner({ cursors: store, rows: store });

@@ -27,6 +27,48 @@ function trimSlash(p: string): string {
 }
 
 /**
+ * Strip a `/.claude/worktrees/<agent-id>[/...]` suffix (and any trailing slash)
+ * from a cwd, leaving the underlying project directory. A no-op for cwds that
+ * aren't inside a worktree. Used both by `normalizeProject` and by the remote
+ * cwd-set collection so worktree copies collapse onto their real root.
+ */
+export function stripWorktree(cwd: string): string {
+  let base = trimSlash(cwd);
+  const wt = base.match(WORKTREE_RE);
+  if (wt) base = wt[1]!;
+  return trimSlash(base);
+}
+
+/**
+ * Build an `IsProjectRoot` predicate for a REMOTE transcript tree from the set
+ * of `cwd`s observed in that tree (each already worktree-stripped).
+ *
+ * The default `.git` predicate can't be used on a rsync'd remote tree: those
+ * `cwd`s point at the *remote* machine's filesystem, which doesn't exist here,
+ * so `existsSync` would answer "no root" for every path and each subdirectory
+ * cwd would become its own bogus project. Instead we derive roots purely from
+ * the data: a cwd is a project root iff **no proper ancestor cwd is also
+ * present** in the tree. Fed to `normalizeProject`, this maps every
+ * subdirectory/worktree cwd up onto the nearest such root, mirroring what the
+ * `.git` walk does locally. Keep-it-simple tradeoff: if some very shallow path
+ * happens to appear as a cwd, everything beneath it collapses onto it — honest
+ * and rare (documented in the README).
+ */
+export function remoteProjectRoot(cwds: Set<string>): IsProjectRoot {
+  return (path: string) => {
+    if (!cwds.has(path)) return false;
+    let cur = path;
+    while (true) {
+      const idx = cur.lastIndexOf("/");
+      if (idx <= 0) break;
+      cur = cur.slice(0, idx);
+      if (cwds.has(cur)) return false; // a proper ancestor is also a cwd
+    }
+    return true;
+  };
+}
+
+/**
  * Normalize a `cwd` to its canonical project root.
  *
  * 1. Strip any `/.claude/worktrees/<agent-id>[/...]` suffix.
@@ -36,10 +78,7 @@ function trimSlash(p: string): string {
  *    (so a one-off `cwd` still groups under itself rather than vanishing).
  */
 export function normalizeProject(cwd: string, isProjectRoot: IsProjectRoot): string {
-  let base = trimSlash(cwd);
-  const wt = base.match(WORKTREE_RE);
-  if (wt) base = wt[1];
-  base = trimSlash(base);
+  const base = stripWorktree(cwd);
 
   let cur = base;
   while (cur && cur !== "/") {

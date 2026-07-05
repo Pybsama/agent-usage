@@ -154,6 +154,16 @@ export class SqliteStore implements RowStore, CursorStore {
     // only overwrite when the incoming row is at least as new. Never lets an
     // older streaming write clobber the final complete usage; idempotent when
     // the same row is re-ingested (equal timestamp -> harmless self-update).
+    //
+    // Host precedence (B3): `host` follows the same rule — the newer-timestamp
+    // row's host wins, an older one never clobbers. Re-ingesting the same key
+    // from the SAME host keeps that host (self-update to the identical value).
+    // The same (message_id, request_id) can only appear under two DIFFERENT
+    // hosts if transcript files were manually copied between machines — the
+    // honest rsync case never collides, since each machine mints its own
+    // message ids (documented in the README). In that dishonest case the
+    // newest write wins and ties resolve to whoever ingested last; we do not
+    // merge hosts.
     this.upsertStmt = this.db.query(
       `INSERT INTO messages
          (message_id, request_id, timestamp, local_date, model, host,
@@ -200,7 +210,9 @@ export class SqliteStore implements RowStore, CursorStore {
       $timestamp: row.timestamp,
       $local_date: localDate(row.timestamp),
       $model: row.model,
-      $host: this.host,
+      // Per-root host (B3 multi-host ingest) if the scanner stamped one;
+      // otherwise this store's default host (the single-host path).
+      $host: row.host ?? this.host,
       $project: row.project,
       $session_id: row.sessionId,
       $source_file: row.sourceFile,

@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd job: keep the web dashboard running on the DASHBOARD host (PLAN.md
+  B4), bound to 0.0.0.0 so it is reachable over Tailscale from the other
+  machine. It also runs an incremental ingest of the local + already-synced
+  remote trees every --interval minutes.
+
+  Template. Before installing, replace the __PLACEHOLDERS__:
+    __BUN__  absolute path to the bun binary   (run: which bun)
+    __REPO__ absolute path to this checkout
+
+  Install (per-user LaunchAgent):
+    cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
+    # edit the two placeholders in the copy, then:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
+
+  The dashboard is then at http://<this-host>:8787/ (and over Tailscale).
+  Logs: /tmp/claude-usage-serve.{out,err}.log
+  Uninstall:
+    launchctl bootout gui/$(id -u)/com.rune.claude-usage-serve
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.rune.claude-usage-serve</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BUN__</string>
+    <string>run</string>
+    <string>__REPO__/src/main.ts</string>
+    <string>serve</string>
+    <string>--config</string>
+    <string>__REPO__/claude-usage.json</string>
+    <string>--port</string>
+    <string>8787</string>
+    <string>--interval</string>
+    <string>5</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+
+  <!-- Keep it up: relaunch if it exits. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/claude-usage-serve.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/claude-usage-serve.err.log</string>
+</dict>
+</plist>

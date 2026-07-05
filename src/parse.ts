@@ -13,6 +13,12 @@ export interface UsageRow {
   model: string;
   /** Normalized project root (from `cwd`), or the fallback below when absent. */
   project: string;
+  /**
+   * Host label this row is attributed to (which machine's transcript tree it
+   * came from). Undefined when the scanner didn't set a per-root host — the
+   * SQLite store then falls back to its own default host. See PLAN.md B3.
+   */
+  host?: string;
   sessionId: string | null;
   sourceFile: string;
   input: number;
@@ -38,6 +44,8 @@ export interface ParseContext {
    * from their parent session, and a missing cwd falls back to the dir name).
    */
   fallbackProject: string;
+  /** Host label to stamp on every row from this root (PLAN.md B3). */
+  host?: string;
 }
 
 /**
@@ -95,6 +103,7 @@ export function parseLine(line: string, ctx: ParseContext): UsageRow | null {
     timestamp: typeof obj.timestamp === "string" ? obj.timestamp : "",
     model,
     project,
+    host: ctx.host,
     sessionId: typeof obj.sessionId === "string" ? obj.sessionId : null,
     sourceFile: ctx.sourceFile,
     input: num(usage.input_tokens),

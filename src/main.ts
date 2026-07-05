@@ -1,23 +1,35 @@
-// CLI entrypoint (PLAN.md B2, B4):
+// CLI entrypoint (PLAN.md B2, B4, B3):
 //
-//   bun run src/main.ts ingest [--db <path>] [roots...]
+//   bun run src/main.ts ingest [--db <path>] [--config <path>] [roots...]
 //   bun run src/main.ts report [--db <path>]
-//   bun run src/main.ts serve  [--db <path>] [--port N] [--host H]
-//                              [--interval M] [roots...]
+//   bun run src/main.ts serve  [--db <path>] [--config <path>] [--port N]
+//                              [--host H] [--interval M] [roots...]
+//   bun run src/main.ts sync   [--config <path>] [--db <path>]
 //
 // `ingest` scans the given roots (default ~/.claude/projects) and upserts
 // per-message rows into a SQLite DB (default data/usage.db); it is idempotent
-// and reports how many new rows landed. `report` prints per-project and per-day
-// totals straight from the DB. `serve` starts the web dashboard, running an
-// incremental ingest on startup and every --interval minutes so it stays
-// current. Day buckets are local-time, to match ccusage.
+// and reports how many new rows landed. With `--config` it ingests the local
+// tree plus each configured remote tree, attributing rows per host (B3).
+// `report` prints per-project and per-day totals straight from the DB. `serve`
+// starts the web dashboard, running an incremental ingest on startup and every
+// --interval minutes so it stays current. `sync` rsync-pulls each configured
+// remote's transcripts over Tailscale SSH, then runs a multi-host ingest. Day
+// buckets are local-time, to match ccusage.
 
 import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { UsageScanner } from "./scan";
+import { UsageScanner, type RootConfig } from "./scan";
 import { SqliteStore } from "./store";
 import { startServer } from "./server";
+import {
+  DEFAULT_CONFIG_PATH,
+  loadConfig,
+  remoteRootDir,
+  rootsFromConfig,
+  rsyncArgs,
+  type SyncConfig,
+} from "./config";
 
 const DEFAULT_DB = "data/usage.db";
 const DEFAULT_PORT = 8787;
@@ -27,18 +39,34 @@ const DEFAULT_INTERVAL = 5;
 const usd = (n: number) => `$${n.toFixed(2)}`;
 const num = (n: number) => n.toLocaleString("en-US");
 
-/** Pull `--db <path>` out of argv; the rest are positional args (roots). */
-function parseArgs(argv: string[]): { db: string; rest: string[] } {
+/**
+ * Pull `--db <path>` and `--config <path>` out of argv; the rest are positional
+ * args (roots). `--config` with no value means "use the default config path".
+ */
+function parseArgs(argv: string[]): {
+  db: string;
+  config: string | undefined;
+  rest: string[];
+} {
   let db = DEFAULT_DB;
+  let config: string | undefined;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--db") {
       db = argv[++i] ?? DEFAULT_DB;
+    } else if (argv[i] === "--config") {
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) {
+        config = next;
+        i++;
+      } else {
+        config = DEFAULT_CONFIG_PATH;
+      }
     } else {
       rest.push(argv[i]!);
     }
   }
-  return { db, rest };
+  return { db, config, rest };
 }
 
 function openStore(db: string): SqliteStore {
@@ -46,9 +74,47 @@ function openStore(db: string): SqliteStore {
   return new SqliteStore(db);
 }
 
+function requireConfig(path: string): SyncConfig {
+  let cfg: SyncConfig | null;
+  try {
+    cfg = loadConfig(path);
+  } catch (e) {
+    console.error(`Invalid config ${path}: ${(e as Error).message}`);
+    process.exit(1);
+  }
+  if (!cfg) {
+    console.error(`Config not found: ${path}`);
+    console.error(
+      `Copy claude-usage.example.json to ${DEFAULT_CONFIG_PATH} and edit it.`,
+    );
+    process.exit(1);
+  }
+  return cfg;
+}
+
+/**
+ * Resolve the roots for ingest/serve: explicit positional roots win (each the
+ * store's default local host); otherwise a `--config` gives local + per-host
+ * remote roots; otherwise the single-host default (`~/.claude/projects`).
+ */
+function resolveRoots(
+  config: string | undefined,
+  positional: string[],
+): Array<string | RootConfig> {
+  if (positional.length) return positional;
+  if (config) return rootsFromConfig(requireConfig(config));
+  return [`${homedir()}/.claude/projects`];
+}
+
+function describeRoots(roots: Array<string | RootConfig>): string {
+  return roots
+    .map((r) => (typeof r === "string" ? r : `${r.dir} [${r.host ?? "local"}]`))
+    .join(", ");
+}
+
 function ingest(argv: string[]): void {
-  const { db, rest } = parseArgs(argv);
-  const roots = rest.length ? rest : [`${homedir()}/.claude/projects`];
+  const { db, config, rest } = parseArgs(argv);
+  const roots = resolveRoots(config, rest);
 
   const store = openStore(db);
   const before = store.count();
@@ -57,8 +123,8 @@ function ingest(argv: string[]): void {
   const after = store.count();
   store.close();
 
-  console.log(`Ingested into ${db} (host: ${store.host})`);
-  console.log(`Roots: ${roots.join(", ")}`);
+  console.log(`Ingested into ${db} (default host: ${store.host})`);
+  console.log(`Roots: ${describeRoots(roots)}`);
   console.log(`Rows: ${num(after)} total, ${num(after - before)} new`);
 }
 
@@ -106,12 +172,14 @@ function report(argv: string[]): void {
 /** Parse the serve flags out of argv; leftover positionals are roots. */
 function parseServeArgs(argv: string[]): {
   db: string;
+  config: string | undefined;
   port: number;
   host: string;
   interval: number;
   roots: string[];
 } {
   let db = DEFAULT_DB;
+  let config: string | undefined;
   let port = DEFAULT_PORT;
   let host = DEFAULT_HOST;
   let interval = DEFAULT_INTERVAL;
@@ -119,19 +187,23 @@ function parseServeArgs(argv: string[]): {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--db") db = argv[++i] ?? DEFAULT_DB;
-    else if (a === "--port") port = Number(argv[++i]);
+    else if (a === "--config") {
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) config = argv[++i];
+      else config = DEFAULT_CONFIG_PATH;
+    } else if (a === "--port") port = Number(argv[++i]);
     else if (a === "--host") host = argv[++i] ?? DEFAULT_HOST;
     else if (a === "--interval") interval = Number(argv[++i]);
     else roots.push(a!);
   }
   if (!Number.isFinite(port) || port < 0) port = DEFAULT_PORT;
   if (!Number.isFinite(interval) || interval < 0) interval = DEFAULT_INTERVAL;
-  return { db, port, host, interval, roots };
+  return { db, config, port, host, interval, roots };
 }
 
 async function serve(argv: string[]): Promise<void> {
-  const { db, port, host, interval, roots: rootArgs } = parseServeArgs(argv);
-  const roots = rootArgs.length ? rootArgs : [`${homedir()}/.claude/projects`];
+  const { db, config, port, host, interval, roots: rootArgs } = parseServeArgs(argv);
+  const roots = resolveRoots(config, rootArgs);
   const store = openStore(db);
 
   const running = await startServer({
@@ -149,7 +221,7 @@ async function serve(argv: string[]): Promise<void> {
 
   console.log(`Claude Usage dashboard on ${running.url}  (db: ${db})`);
   console.log(
-    `Ingesting ${roots.join(", ")} every ${interval} min` +
+    `Ingesting ${describeRoots(roots)} every ${interval} min` +
       (interval === 0 ? " (once, loop disabled)" : ""),
   );
 
@@ -163,6 +235,51 @@ async function serve(argv: string[]): Promise<void> {
   process.on("SIGTERM", shutdown);
 }
 
+/**
+ * `sync` (PLAN.md B3): rsync-pull each configured remote's transcript tree over
+ * Tailscale SSH into data/remote/<host>/, then run a multi-host ingest across
+ * the local + remote trees. Pulling from the dashboard host means only the
+ * source machines need Remote Login/SSH enabled. rsync replaces files via
+ * temp+rename, which the scanner's offset-invalidation rule already tolerates.
+ */
+function sync(argv: string[]): void {
+  const { db, config } = parseArgs(argv);
+  const cfg = requireConfig(config ?? DEFAULT_CONFIG_PATH);
+
+  if (!cfg.remotes.length) {
+    console.log("No remotes configured — nothing to pull. Running local ingest.");
+  }
+
+  for (const remote of cfg.remotes) {
+    const dest = remoteRootDir(remote);
+    mkdirSync(dest, { recursive: true });
+    const args = rsyncArgs(remote, dest);
+    console.log(`rsync ${remote.sshTarget} -> ${dest}/  (host: ${remote.host})`);
+    const proc = Bun.spawnSync(["rsync", ...args], {
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    if (!proc.success) {
+      console.error(
+        `rsync failed for ${remote.host} (exit ${proc.exitCode}); ` +
+          `ingesting whatever is already on disk.`,
+      );
+    }
+  }
+
+  // Ingest local + every remote tree into the one DB, attributing per host.
+  const roots = rootsFromConfig(cfg);
+  const store = openStore(db === DEFAULT_DB && cfg.db ? cfg.db : db);
+  const before = store.count();
+  const scanner = new UsageScanner({ cursors: store, rows: store });
+  scanner.scan(roots);
+  const after = store.count();
+  store.close();
+
+  console.log(`Ingested roots: ${describeRoots(roots)}`);
+  console.log(`Rows: ${num(after)} total, ${num(after - before)} new`);
+}
+
 function main(): void {
   const [cmd, ...argv] = process.argv.slice(2);
   switch (cmd) {
@@ -173,6 +290,8 @@ function main(): void {
     case "serve":
       void serve(argv);
       return;
+    case "sync":
+      return sync(argv);
     default:
       console.error(
         "Usage: bun run src/main.ts <ingest|report|serve> [--db <path>] [options] [roots...]",

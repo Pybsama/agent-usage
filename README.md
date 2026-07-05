@@ -2,10 +2,12 @@
 
 Track Claude Code token usage and cost per project by parsing the local
 transcripts under `~/.claude/projects/**/*.jsonl`. This is **Track B, steps
-B1–B2 and B4** of [PLAN.md](./PLAN.md): a dependency-free Bun + TypeScript core
+B1–B4** of [PLAN.md](./PLAN.md): a dependency-free Bun + TypeScript core
 library that turns raw JSONL into de-duplicated per-message usage rows and
-derived day/project/model aggregates, a SQLite store, an `ingest`/`report` CLI,
-and a `serve` web dashboard. A later PR adds cross-machine collection (B3).
+derived day/project/model aggregates, a SQLite store, an
+`ingest`/`report`/`serve` CLI + web dashboard, and **cross-machine collection
+(B3)**: one dashboard host rsync-pulls other machines' transcripts over
+Tailscale SSH and attributes every row to the machine it came from.
 
 No runtime dependencies, no framework — just Bun and the standard library.
 
@@ -47,7 +49,9 @@ No runtime dependencies, no framework — just Bun and the standard library.
 | `src/format.ts` | Token/cost formatting, date buckets, chart scaling (shared, tested) |
 | `src/server.ts` | `Bun.serve` dashboard: JSON API + inline HTML shell |
 | `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts |
-| `src/main.ts` | `ingest` / `report` / `serve` CLI |
+| `src/config.ts` | Sync config parse + root resolution + rsync argv (B3) |
+| `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI |
+| `deploy/*.plist` | launchd templates for the sync + serve jobs (B3) |
 
 ## Run
 
@@ -123,6 +127,136 @@ newer-timestamp row wins (latest-occurrence dedup — see below). Day/project
 aggregates are derived on read (SQL views + pricing-aware query helpers),
 bucketing days in **local time** to match ccusage.
 
+## Cross-machine collection (B3)
+
+The dashboard runs on one host (the "dashboard host") and **pulls** every other
+machine's transcripts to it with rsync over Tailscale SSH, so only the *source*
+machines need Remote Login enabled — the dashboard host needs no inbound SSH.
+Each transcript tree is ingested into the one DB and tagged with the machine it
+came from (the `host` column); the projects overview shows a project's `hosts[]`
+and the totals are combined, never double counted.
+
+### Config
+
+Copy the example and edit it (the real file is gitignored):
+
+```bash
+cp claude-usage.example.json claude-usage.json
+```
+
+```json
+{
+  "db": "data/usage.db",
+  "localRoot": "/Users/rune/.claude/projects",
+  "localHost": "mac",
+  "remotes": [
+    { "host": "macpro", "sshTarget": "macpro:.claude/projects/", "root": "data/remote/macpro" }
+  ]
+}
+```
+
+- `localRoot` / `localHost` — this machine's tree and its host label (default:
+  `~/.claude/projects` and this machine's short hostname).
+- `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
+  rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
+  `root` is where the pulled copy lands (default `data/remote/<host>`).
+
+### Sync
+
+```bash
+bun run src/main.ts sync                       # uses ./claude-usage.json
+bun run src/main.ts sync --config /path/to.json --db data/usage.db
+```
+
+`sync` runs `rsync -az --delete <sshTarget> data/remote/<host>/` for each remote
+(a is archive so mtimes are preserved for the scanner's cursor; `--delete`
+mirrors the source), then runs one multi-host ingest over the local + remote
+trees. rsync replaces files via temp+rename, which the scanner's
+offset-invalidation rule already tolerates (a file whose size/mtime regressed is
+re-read from 0; dedup makes that idempotent). If a remote's rsync fails, sync
+logs it and still ingests whatever is already on disk.
+
+`ingest` and `serve` also accept `--config`, so the always-on dashboard can
+ingest the already-synced trees itself:
+
+```bash
+bun run src/main.ts serve --config claude-usage.json   # local + remotes, per-host
+```
+
+### Remote project attribution
+
+Project attribution normally uses each entry's `cwd` mapped up to the nearest
+`.git` project root (see B1). That **can't** work for a rsync'd remote tree: its
+`cwd`s point at the *remote* machine's filesystem, which doesn't exist on the
+dashboard host, so the `.git` check would answer "no root" for every path and
+each subdirectory cwd would become a bogus separate project. For `remote: true`
+roots we therefore derive project roots **from the data**: a cheap pre-pass
+collects the tree's `cwd`s (worktree-stripped), and a cwd is treated as a
+project root iff no *proper ancestor* cwd is also present — every
+subdirectory/worktree cwd then folds up onto the nearest such root, mirroring
+what the `.git` walk does locally. Simple-and-honest tradeoff: if a very shallow
+path happens to appear as a cwd, everything beneath it collapses onto it.
+
+### Same project on two machines / no double counting
+
+A project you worked on from both machines appears as **one** project row
+listing both hosts *iff its cwd path is identical on both* (same username and
+layout, e.g. `/Users/rune/...`); otherwise the two machines' paths are honestly
+distinct projects. Rows are keyed on `(message_id, request_id)`, and each
+machine mints its own message ids, so the honest rsync case **never** collides —
+the local tree and a remote copy hold disjoint ids. The only way the same key
+lands under two hosts is if transcript files were *manually* copied between
+machines; in that case the newer-timestamp row's host wins (ties resolve to the
+last writer) and we don't merge hosts. Re-ingesting the same key from the same
+host keeps that host.
+
+### launchd (dashboard host)
+
+Two LaunchAgent templates live in `deploy/`. Fill in the `__BUN__` (from
+`which bun`) and `__REPO__` (this checkout's absolute path) placeholders, then
+bootstrap them:
+
+```bash
+# 1. sync every 10 minutes
+cp deploy/com.rune.claude-usage-sync.plist ~/Library/LaunchAgents/
+#    edit __BUN__ / __REPO__ in the copy
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-sync.plist
+launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-sync   # run once now
+
+# 2. keep the dashboard up (bound to 0.0.0.0 -> reachable over Tailscale)
+cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
+#    edit __BUN__ / __REPO__ in the copy
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
+```
+
+Logs go to `/tmp/claude-usage-{sync,serve}.{out,err}.log`. Remove a job with
+`launchctl bootout gui/$(id -u)/com.rune.claude-usage-sync`.
+
+### Mac Pro (source machine) setup, end to end
+
+On the **Mac Pro** (the always-on source):
+
+1. **Stop history loss** — set `cleanupPeriodDays` in `~/.claude/settings.json`
+   so transcripts aren't deleted after ~30 days (PLAN.md step 0):
+   ```json
+   { "cleanupPeriodDays": 3650 }
+   ```
+2. **Enable Remote Login** so the dashboard host can pull over SSH:
+   System Settings → General → Sharing → **Remote Login** on (or
+   `sudo systemsetup -setremotelogin on`). Confirm both machines are on the
+   same Tailscale tailnet.
+3. From the **dashboard host**, verify the SSH target works over Tailscale and
+   note the exact form to put in `sshTarget`:
+   ```bash
+   rsync -az --dry-run --delete macpro:.claude/projects/ /tmp/pull-test/
+   ```
+   Use whatever hostname/user resolves (`macpro`, `user@macpro`, or the
+   Tailscale MagicDNS name). That string is the remote's `sshTarget`.
+
+The dashboard host then needs the same `cleanupPeriodDays` for its own local
+tree, the `claude-usage.json` above, and the two launchd jobs. That's it — sync
+pulls the Mac Pro every 10 minutes and the dashboard shows both machines.
+
 ## Tests
 
 ```bash
@@ -139,7 +273,12 @@ the `host` column default, and local-time day bucketing across a UTC/local day
 boundary. `test/format.test.ts` covers the shared formatting/date/chart-scaling
 helpers, and `test/server.test.ts` starts the dashboard on an ephemeral port
 against a fixture-populated temp DB and exercises every JSON route plus the
-HTML/`app.js` static assets.
+HTML/`app.js` static assets. For B3, `test/config.test.ts` covers sync-config
+parsing (valid/invalid, duplicate hosts, root resolution, rsync argv),
+`test/project.test.ts` covers the remote data-derived project-root heuristic,
+and `test/sync.test.ts` covers multi-root ingest with distinct host labels
+(same project from two hosts → both hosts, no double count), remote project-root
+derivation end to end, and cross-host upsert precedence.
 
 ## Validation against ccusage (B2b)
 

@@ -1,0 +1,12 @@
+{
+  "db": "data/usage.db",
+  "localRoot": "/Users/rune/.claude/projects",
+  "localHost": "mac",
+  "remotes": [
+    {
+      "host": "macpro",
+      "sshTarget": "macpro:.claude/projects/",
+      "root": "data/remote/macpro"
+    }
+  ]
+}

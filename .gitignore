@@ -2,3 +2,6 @@ node_modules/
 data/
 *.log
 .DS_Store
+
+# Real sync config (secrets/paths); commit claude-usage.example.json instead.
+claude-usage.json

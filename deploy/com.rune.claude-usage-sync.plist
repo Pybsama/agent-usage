@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd job: pull each configured remote's transcripts and re-ingest, every
+  10 minutes, on the DASHBOARD host (PLAN.md B3).
+
+  Template. Before installing, replace the __PLACEHOLDERS__:
+    __BUN__  absolute path to the bun binary   (run: which bun)
+    __REPO__ absolute path to this checkout     (e.g. /Users/rune/source/private/claude-usage)
+
+  Install (per-user LaunchAgent):
+    cp deploy/com.rune.claude-usage-sync.plist ~/Library/LaunchAgents/
+    # edit the two placeholders in the copy, then:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-sync.plist
+    launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-sync   # run once now
+
+  Logs: /tmp/claude-usage-sync.{out,err}.log
+  Uninstall:
+    launchctl bootout gui/$(id -u)/com.rune.claude-usage-sync
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.rune.claude-usage-sync</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BUN__</string>
+    <string>run</string>
+    <string>__REPO__/src/main.ts</string>
+    <string>sync</string>
+    <string>--config</string>
+    <string>__REPO__/claude-usage.json</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+
+  <!-- Run every 10 minutes. -->
+  <key>StartInterval</key>
+  <integer>600</integer>
+
+  <!-- Also run once at load. -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/tmp/claude-usage-sync.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/claude-usage-sync.err.log</string>
+</dict>
+</plist>
