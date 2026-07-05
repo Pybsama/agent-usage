@@ -3,6 +3,7 @@ import {
   formatTokens,
   formatUsd,
   formatRelative,
+  formatCountdown,
   ymd,
   todayStr,
   weekStartStr,
@@ -11,6 +12,26 @@ import {
   chartScale,
   barHeights,
 } from "../src/format";
+
+describe("formatCountdown", () => {
+  test("sub-minute and non-positive read 'now'", () => {
+    expect(formatCountdown(0)).toBe("now");
+    expect(formatCountdown(-100)).toBe("now");
+    expect(formatCountdown(30)).toBe("now");
+  });
+  test("minutes only under an hour", () => {
+    expect(formatCountdown(60)).toBe("1m");
+    expect(formatCountdown(59 * 60)).toBe("59m");
+  });
+  test("hours and minutes under a day", () => {
+    expect(formatCountdown(3 * 3600 + 12 * 60)).toBe("3h 12m");
+    expect(formatCountdown(3600)).toBe("1h 0m");
+  });
+  test("days and hours past a day", () => {
+    expect(formatCountdown(2 * 86400 + 4 * 3600)).toBe("2d 4h");
+    expect(formatCountdown(6 * 86400 + 23 * 3600)).toBe("6d 23h");
+  });
+});
 
 describe("formatTokens", () => {
   test("small values are shown as-is", () => {

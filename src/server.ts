@@ -9,6 +9,14 @@
 import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
+import { freshestSnapshot, readSnapshots, type RateWindow } from "./ratelimits";
+
+/** Where `capture-ratelimits.sh` drops per-host snapshot files, by default. */
+export const DEFAULT_RATELIMITS_DIR = "data/ratelimits";
+/** SQL LIKE pattern matching every Fable model id (dated variants included). */
+const FABLE_MODEL_LIKE = "claude-fable%";
+const SEVEN_DAY_SECONDS = 7 * 24 * 3600;
+const FIVE_HOUR_SECONDS = 5 * 3600;
 
 export interface StartServerOptions {
   /** The (already-open) store to read from and ingest into. */
@@ -26,6 +34,16 @@ export interface StartServerOptions {
   intervalMinutes?: number;
   /** Called after each ingest with the number of new rows (for logging). */
   onIngest?: (added: number) => void;
+  /**
+   * Directory of per-host rate-limit snapshot files (see `ratelimits.ts`).
+   * Defaults to `DEFAULT_RATELIMITS_DIR`. Read fresh on each `/api/limits` hit.
+   */
+  rateLimitsDir?: string;
+  /**
+   * Calibration for the estimated Fable-5 weekly gauge (see
+   * `SyncConfig.fableWeeklyBudgetUSD`). Omit to hide the estimated Fable gauge.
+   */
+  fableWeeklyBudgetUSD?: number;
 }
 
 export interface RunningServer {
@@ -53,6 +71,114 @@ function unknownBucket(m: Map<string, number>): { model: string; tokens: number 
     .sort((a, b) => b.tokens - a.tokens);
 }
 
+/**
+ * Linear back-extrapolation of a limit from measured consumption and the
+ * reported "% used": if `usedPct`% of the window equals `costUsed`/`tokensUsed`
+ * of our own list-price measure, then 100% ~= that divided by the fraction.
+ * Returns null when the percentage is 0 (no signal to extrapolate from).
+ *
+ * The result is in THIS dashboard's units (list-price $ / raw tokens), NOT
+ * Anthropic's internal quota unit — a self-consistent projection of headroom,
+ * not a real dollar quota. Most reliable for a single model (no model-mix
+ * weighting drift); blended windows like all-models are rougher.
+ */
+function estimateLimit(costUsed: number, tokensUsed: number, usedPct: number) {
+  if (!(usedPct > 0)) return null;
+  const f = usedPct / 100;
+  const costBudgetUSD = costUsed / f;
+  const tokenBudget = tokensUsed / f;
+  return {
+    costBudgetUSD,
+    costRemainingUSD: Math.max(0, costBudgetUSD - costUsed),
+    tokenBudget: Math.round(tokenBudget),
+    tokenRemaining: Math.max(0, Math.round(tokenBudget - tokensUsed)),
+  };
+}
+
+/**
+ * Assemble the `/api/limits` payload: the freshest realtime 5h/weekly snapshot
+ * (with reset countdowns and estimated remaining), plus Fable-5 consumption over
+ * the weekly window. Claude Code's status line exposes only the shared 5h and
+ * "all models" weekly windows — the separate Fable weekly cap is Desktop-only,
+ * so its gauge is *estimated* from a calibrated `fableWeeklyBudgetUSD`.
+ */
+function buildLimits(
+  store: SqliteStore,
+  dir: string,
+  now: Date,
+  fableWeeklyBudgetUSD?: number,
+) {
+  const snap = freshestSnapshot(readSnapshots(dir));
+  const nowSec = Math.floor(now.getTime() / 1000);
+
+  // Align the weekly window to the real 7-day reset when we have one; otherwise
+  // fall back to a trailing 7 days.
+  const weeklyStartSec = snap?.sevenDay
+    ? snap.sevenDay.resetsAt - SEVEN_DAY_SECONDS
+    : nowSec - SEVEN_DAY_SECONDS;
+  const weeklyStartIso = new Date(weeklyStartSec * 1000).toISOString();
+
+  const total = store.usageSince(weeklyStartIso);
+  const fable = store.usageSince(weeklyStartIso, FABLE_MODEL_LIKE);
+
+  // The 5-hour window's own consumption (a different, shorter span than weekly).
+  const fiveHourUsage = snap?.fiveHour
+    ? store.usageSince(
+        new Date((snap.fiveHour.resetsAt - FIVE_HOUR_SECONDS) * 1000).toISOString(),
+      )
+    : null;
+
+  const win = (w: RateWindow | null, usage: { costUSD: number; totalTokens: number } | null) =>
+    w
+      ? {
+          usedPercentage: w.usedPercentage,
+          resetsAt: w.resetsAt,
+          resetsInSeconds: Math.max(0, w.resetsAt - nowSec),
+          estimate: usage
+            ? estimateLimit(usage.costUSD, usage.totalTokens, w.usedPercentage)
+            : null,
+        }
+      : null;
+
+  const snapshot = snap
+    ? {
+        host: snap.host,
+        capturedAt: new Date(snap.ts * 1000).toISOString(),
+        ageSeconds: Math.max(0, nowSec - snap.ts),
+        modelId: snap.modelId,
+        modelDisplay: snap.modelDisplay,
+        fiveHour: win(snap.fiveHour, fiveHourUsage),
+        sevenDay: win(snap.sevenDay, total),
+      }
+    : null;
+
+  // Estimated Fable weekly limit from the calibrated budget (Desktop-derived).
+  const fableEstimate =
+    fableWeeklyBudgetUSD && fableWeeklyBudgetUSD > 0
+      ? {
+          budgetUSD: fableWeeklyBudgetUSD,
+          estimatedUsedPercentage: (fable.costUSD / fableWeeklyBudgetUSD) * 100,
+          estimatedRemainingUSD: Math.max(0, fableWeeklyBudgetUSD - fable.costUSD),
+        }
+      : null;
+
+  return {
+    snapshot,
+    fable: {
+      windowStart: weeklyStartIso,
+      /** True when the window is pinned to the real limit reset, not a guess. */
+      alignedToLimit: !!snap?.sevenDay,
+      totalTokens: total.totalTokens,
+      totalCostUSD: total.costUSD,
+      fableTokens: fable.totalTokens,
+      fableCostUSD: fable.costUSD,
+      tokenShare: total.totalTokens > 0 ? fable.totalTokens / total.totalTokens : 0,
+      costShare: total.costUSD > 0 ? fable.costUSD / total.costUSD : 0,
+      estimate: fableEstimate,
+    },
+  };
+}
+
 /** Run one incremental ingest of `roots` into the store; return new-row count. */
 export function runIngest(
   store: SqliteStore,
@@ -71,6 +197,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const host = opts.host ?? "0.0.0.0";
   const port = opts.port ?? 8787;
   const intervalMinutes = opts.intervalMinutes ?? 5;
+  const rateLimitsDir = opts.rateLimitsDir ?? DEFAULT_RATELIMITS_DIR;
+  const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
 
   // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
   // so they never pay the bundle cost.
@@ -145,6 +273,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       const project = q.get("project");
       if (!project) return json({ error: "project is required" }, 400);
       return json({ models: store.modelSplit(project) });
+    }
+    if (path === "/api/limits") {
+      return json(
+        buildLimits(store, rateLimitsDir, new Date(), fableWeeklyBudgetUSD),
+      );
     }
 
     return json({ error: "not found" }, 404);
@@ -266,6 +399,26 @@ const INDEX_HTML = `<!doctype html>
   .ubar-row:hover .ubar-fill { background: var(--accent2); }
   .ubar-val { width: 92px; text-align: right; font-variant-numeric: tabular-nums;
     font-size: 13px; }
+  .limits-head { display: flex; justify-content: space-between; align-items: baseline;
+    gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+  .badge { display: inline-block; border-radius: 999px; padding: 1px 8px;
+    font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
+  .badge.stale { background: #3a2a12; border-color: var(--warn); color: #ffcf99; }
+  .gauge { margin: 14px 0; }
+  .gauge-top { display: flex; justify-content: space-between; align-items: baseline;
+    gap: 10px; margin-bottom: 5px; }
+  .gauge-name { font-size: 13px; font-weight: 600; }
+  .gauge-name .reset { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 6px; }
+  .gauge-pct { font-variant-numeric: tabular-nums; font-size: 13px; }
+  .gauge-pct .left { color: var(--muted); font-size: 12px; margin-left: 6px; }
+  .gauge-track { height: 12px; background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 999px; overflow: hidden; }
+  .gauge-fill { height: 100%; border-radius: 999px; transition: width .3s ease; }
+  .gauge-est { color: var(--muted); font-size: 12px; margin-top: 5px;
+    font-variant-numeric: tabular-nums; }
+  .fable { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .fable .fable-val { font-size: 15px; font-weight: 600; }
+  .fable .note { color: var(--muted); font-size: 12px; margin-top: 4px; }
 </style>
 </head>
 <body>

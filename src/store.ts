@@ -359,6 +359,19 @@ export class SqliteStore implements RowStore, CursorStore {
   }
 
   /**
+   * Totals for messages with `timestamp >= iso`, optionally restricted to models
+   * matching a SQL LIKE pattern (e.g. "claude-fable%"). Filters on the full ISO
+   * `timestamp` (not the `local_date` day bucket) so the window can start at an
+   * arbitrary time of day — needed to align with a rolling rate-limit window.
+   * The `timestamp` column is ISO8601 UTC, which sorts lexicographically.
+   */
+  usageSince(iso: string, modelLike?: string): Totals {
+    return modelLike
+      ? this.totalsWhere("timestamp >= ? AND model LIKE ?", [iso, modelLike])
+      : this.totalsWhere("timestamp >= ?", [iso]);
+  }
+
+  /**
    * Per-model cost restricted to a WHERE clause, folded per project. Used to
    * attach "cost this week" to each project without a second full-table fold.
    */

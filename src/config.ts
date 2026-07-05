@@ -41,6 +41,15 @@ export interface SyncConfig {
   localHost?: string;
   /** Remote machines to pull + ingest. */
   remotes: RemoteConfig[];
+  /**
+   * Calibration for the estimated Fable-5 weekly limit (dashboard only): the
+   * dollar consumption (in this dashboard's list-price units) that equals 100%
+   * of the Fable weekly cap. Claude Code's status line does not expose the Fable
+   * limit — only Claude Desktop/claude.ai does — so derive this from a Desktop
+   * reading: `fableWeeklyBudgetUSD = <Fable weekly $ spent> / <Fable used %>`.
+   * Omit to hide the estimated Fable gauge (consumption is still shown).
+   */
+  fableWeeklyBudgetUSD?: number;
 }
 
 /**
@@ -71,6 +80,14 @@ export function parseConfig(text: string): SyncConfig {
   }
   if (o.remotes !== undefined && !Array.isArray(o.remotes)) {
     throw new Error("config.remotes must be an array");
+  }
+  if (
+    o.fableWeeklyBudgetUSD !== undefined &&
+    (typeof o.fableWeeklyBudgetUSD !== "number" ||
+      !Number.isFinite(o.fableWeeklyBudgetUSD) ||
+      o.fableWeeklyBudgetUSD <= 0)
+  ) {
+    throw new Error("config.fableWeeklyBudgetUSD must be a positive number");
   }
 
   const remotes: RemoteConfig[] = ((o.remotes as unknown[]) ?? []).map((r, i) => {
@@ -106,6 +123,7 @@ export function parseConfig(text: string): SyncConfig {
     localRoot: o.localRoot as string | undefined,
     localHost: o.localHost as string | undefined,
     remotes,
+    fableWeeklyBudgetUSD: o.fableWeeklyBudgetUSD as number | undefined,
   };
 }
 

@@ -48,10 +48,12 @@ No runtime dependencies, no framework — just Bun and the standard library.
 | `src/aggregate.ts` | Day / project / grand-total / unknown-model views |
 | `src/store.ts` | SQLite per-message store + cursor persistence + query helpers |
 | `src/format.ts` | Token/cost formatting, date buckets, chart scaling (shared, tested) |
+| `src/ratelimits.ts` | Parse/read realtime 5h/weekly usage-limit snapshots |
 | `src/server.ts` | `Bun.serve` dashboard: JSON API + inline HTML shell |
 | `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts |
 | `src/config.ts` | Sync config parse + root resolution + rsync argv (B3) |
 | `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI |
+| `scripts/capture-ratelimits.sh` | Status-line hook: write a rate-limit snapshot per refresh |
 | `deploy/*.plist` | launchd templates for the sync + serve jobs (B3) |
 
 ## Run
@@ -105,7 +107,9 @@ activity, total tokens/cost, cost this week, session count, host. Click a row
 for the project detail: hand-rolled SVG daily cost/token bar charts, the
 per-model split, and recent sessions. A totals header shows all-time / this
 month / this week / today cost and tokens, with a visible warning banner when
-the unknown-model (unpriced) bucket is non-empty.
+the unknown-model (unpriced) bucket is non-empty. Above the tabs, a **realtime
+usage-limits** panel shows the 5-hour and weekly (7-day) limit gauges with reset
+countdowns, plus Fable-5 consumption for the week (see below).
 
 **JSON API.**
 
@@ -116,10 +120,66 @@ the unknown-model (unpriced) bucket is non-empty.
 | `GET /api/usage?project=&from=&to=` | `{ days[] }` — daily `Totals`, optionally filtered by project and inclusive local-date range |
 | `GET /api/sessions?project=&limit=` | `{ sessions[] }` — recent sessions with folded totals, newest first (default limit 50) |
 | `GET /api/models?project=` | `{ models[] }` — per-model token/cost split for a project (`priced` flags the unknown-model bucket) |
+| `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot (with reset countdowns + `ageSeconds`) and Fable-5 consumption over the weekly window |
 
 `GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
 is an addition beyond PLAN.md B4's three named routes — it backs the detail
 view's model split without overloading `/api/usage`.
+
+## Realtime usage limits (5-hour / weekly / Fable 5)
+
+The 5-hour and weekly (7-day) usage-limit percentages are **not** in the
+transcripts — the only machine-readable source is the JSON blob Claude Code pipes
+to the status-line command on each refresh (`rate_limits.five_hour` /
+`rate_limits.seven_day`, each `{ used_percentage, resets_at }`). So the dashboard
+captures them from the status line rather than the ingest pipeline:
+
+1. **Capture.** `scripts/capture-ratelimits.sh` reads that status-line blob on
+   stdin and writes a compact per-host snapshot to `data/ratelimits/<host>.json`
+   (atomic; skips API-key sessions that have no `rate_limits`). Wire it into
+   `~/.claude/statusline.sh` with one backgrounded line right after `input=$(cat)`
+   (so it never adds prompt latency):
+
+   ```bash
+   printf '%s' "$input" | /ABS/PATH/claude-usage/scripts/capture-ratelimits.sh &
+   ```
+
+2. **Serve.** `GET /api/limits` reads the snapshots dir (default
+   `data/ratelimits`, override via `startServer({ rateLimitsDir })`), picks the
+   **freshest** snapshot, and returns the two gauges plus reset countdowns and
+   the snapshot's age. The overview page renders them above the tabs, flagging a
+   snapshot older than 15 min as stale.
+
+Because the limit is account-global, one fresh snapshot from **any** machine is
+authoritative for the whole account — so capturing on the always-on dashboard
+host already reflects usage from every machine; syncing snapshots from other
+hosts would only improve freshness when the dashboard host is idle.
+
+### Estimated limits ("how much is left")
+
+The status line gives a **percentage**, not an absolute budget. So for each
+window the panel back-extrapolates a budget from your own measured consumption:
+if `used%` of the window equals `$X` of dashboard-measured (list-price) spend,
+then `100% ≈ $X / (used%/100)`, and the remainder is the headroom. Shown as
+`≈ $… left (est.)` under the 5-hour and weekly gauges. These are in **this
+dashboard's units, not Anthropic's internal quota unit** — a self-consistent
+projection of headroom, not a real dollar quota. It's roughest for the blended
+all-models window (models are weighted differently) and cleanest for a single
+model.
+
+### The separate Fable weekly limit
+
+Fable 5 **does** have its own weekly cap — but Claude Code's status line does
+**not** expose it (the `rate_limits` object only ever has `five_hour` and
+`seven_day` / "all models"; the API headers are all
+`anthropic-ratelimit-unified-*`). Only **Claude Desktop / claude.ai** shows the
+Fable bar. So the dashboard estimates it: set `fableWeeklyBudgetUSD` in the
+config, derived from a Desktop reading —
+`fableWeeklyBudgetUSD = <Fable weekly $ spent> ÷ <Fable used %>` (e.g. `$621 /
+0.70 ≈ 887`). The single-model estimate is the *most* reliable one (no model-mix
+drift). When set, an **estimated Fable weekly gauge** appears; recalibrate by
+re-reading Desktop as it drifts. Without it, the panel still shows Fable-5
+consumption (tokens/cost this week and its share of weekly spend).
 
 Storage details: per-message rows keyed on `(message_id, request_id)` with
 `timestamp`, `model`, `host` (this machine's short hostname by default),
@@ -152,6 +212,7 @@ cp claude-usage.example.json claude-usage.json
   "db": "data/usage.db",
   "localRoot": "/Users/rune/.claude/projects",
   "localHost": "mac",
+  "fableWeeklyBudgetUSD": 887,
   "remotes": [
     { "host": "macpro", "sshTarget": "macpro:.claude/projects/", "root": "data/remote/macpro" }
   ]
@@ -160,6 +221,8 @@ cp claude-usage.example.json claude-usage.json
 
 - `localRoot` / `localHost` — this machine's tree and its host label (default:
   `~/.claude/projects` and this machine's short hostname).
+- `fableWeeklyBudgetUSD` (optional) — calibration for the **estimated Fable
+  weekly gauge** (see below). Omit to hide that gauge.
 - `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).
@@ -321,10 +384,14 @@ covers the SQLite store: upsert conflict with older/newer timestamps, cursor
 persistence across scanner instances, aged-out file rows surviving re-ingest,
 the `host` column default, and local-time day bucketing across a UTC/local day
 boundary. `test/format.test.ts` covers the shared formatting/date/chart-scaling
-helpers, and `test/server.test.ts` starts the dashboard on an ephemeral port
-against a fixture-populated temp DB and exercises every JSON route plus the
-HTML/`app.js` static assets. For B3, `test/config.test.ts` covers sync-config
-parsing (valid/invalid, duplicate hosts, root resolution, rsync argv),
+helpers (including the limit reset `formatCountdown`), and `test/server.test.ts`
+starts the dashboard on an ephemeral port against a fixture-populated temp DB and
+exercises every JSON route plus the HTML/`app.js` static assets.
+`test/ratelimits.test.ts` covers snapshot parsing (malformed, window-less,
+freshest-wins) and `test/limits.test.ts` starts a server over a seeded store +
+temp snapshots dir to check `/api/limits` gauges, reset countdowns, and
+window-scoped Fable-5 consumption. For B3, `test/config.test.ts` covers
+sync-config parsing (valid/invalid, duplicate hosts, root resolution, rsync argv),
 `test/project.test.ts` covers the remote data-derived project-root heuristic,
 and `test/sync.test.ts` covers multi-root ingest with distinct host labels
 (same project from two hosts → both hosts, no double count), remote project-root

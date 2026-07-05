@@ -182,6 +182,19 @@ entirely (useful should the dashboard host also become MDM-managed).
 - Git info per project (branch, last commit) for the overview.
 - Export the same aggregates to Prometheus so Grafana gets history too.
 
+### B6. Realtime usage limits (done)
+5-hour + weekly (7-day) limit gauges with reset countdowns, plus Fable-5
+consumption for the week. The limit percentages are **not** in the transcripts —
+the only machine-readable source is the status-line JSON blob Claude Code pipes
+on each refresh (`rate_limits.five_hour` / `rate_limits.seven_day`). So
+`scripts/capture-ratelimits.sh` (wired into `~/.claude/statusline.sh`) writes a
+per-host snapshot to `data/ratelimits/<host>.json`, and `GET /api/limits` serves
+the freshest one. The limit is account-wide: **Fable 5 has no separate readable
+limit** (only `five_hour`/`seven_day` exist; API headers are all
+`anthropic-ratelimit-unified-*`), it just drains the shared windows ~2× faster —
+so the panel shows Fable-5 *consumption* (share of the weekly spend) instead of a
+non-existent Fable limit. See the README's "Realtime usage limits" section.
+
 ---
 
 ## Suggested order

@@ -61,6 +61,21 @@ export function formatRelative(iso: string, now: Date = new Date()): string {
   return `${Math.round(months / 12)}y ago`;
 }
 
+/**
+ * Compact countdown for a number of seconds until a reset: "2d 4h", "3h 12m",
+ * "5m". Sub-minute (or non-positive) reads "now". Mirrors the status line's
+ * `Nh Mm` / `Nd Nh` style so the dashboard and prompt agree.
+ */
+export function formatCountdown(secs: number): string {
+  if (!Number.isFinite(secs) || secs <= 30) return "now";
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
 // --- Local-date boundary helpers (drive /api/summary buckets) ----------------
 //
 // All buckets are in LOCAL time, matching the store's `local_date` column.

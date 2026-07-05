@@ -6,6 +6,7 @@
 import {
   barHeights,
   chartScale,
+  formatCountdown,
   formatRelative,
   formatTokens,
   formatUsd,
@@ -53,6 +54,44 @@ interface Summary {
   thisWeek: Totals;
   thisMonth: Totals;
   unknownModel: { model: string; tokens: number }[];
+}
+interface LimitEstimate {
+  costBudgetUSD: number;
+  costRemainingUSD: number;
+  tokenBudget: number;
+  tokenRemaining: number;
+}
+interface LimitWindow {
+  usedPercentage: number;
+  resetsAt: number;
+  resetsInSeconds: number;
+  estimate: LimitEstimate | null;
+}
+interface Limits {
+  snapshot: {
+    host: string;
+    capturedAt: string;
+    ageSeconds: number;
+    modelId: string;
+    modelDisplay: string;
+    fiveHour: LimitWindow | null;
+    sevenDay: LimitWindow | null;
+  } | null;
+  fable: {
+    windowStart: string;
+    alignedToLimit: boolean;
+    totalTokens: number;
+    totalCostUSD: number;
+    fableTokens: number;
+    fableCostUSD: number;
+    tokenShare: number;
+    costShare: number;
+    estimate: {
+      budgetUSD: number;
+      estimatedUsedPercentage: number;
+      estimatedRemainingUSD: number;
+    } | null;
+  };
 }
 
 const app = document.getElementById("app")!;
@@ -126,6 +165,162 @@ function renderHeader(s: Summary): HTMLElement {
     );
   }
   return wrap;
+}
+
+// --- Realtime usage limits (5h / weekly gauges + Fable consumption) ----------
+
+/** Snapshots older than this read as stale (no active session refreshing them). */
+const STALE_SECONDS = 15 * 60;
+
+/** Gauge fill color ramps green -> orange -> red as the window fills. */
+function gaugeColor(usedPct: number): string {
+  if (usedPct >= 80) return "var(--danger)";
+  if (usedPct >= 50) return "var(--warn)";
+  return "var(--accent2)";
+}
+
+function gauge(name: string, w: LimitWindow | null): HTMLElement {
+  const row = el("div", { class: "gauge" });
+  const top = el("div", { class: "gauge-top" });
+  if (!w) {
+    top.append(
+      el("div", { class: "gauge-name" }, name),
+      el("div", { class: "gauge-pct muted" }, "n/a"),
+    );
+    row.append(top, el("div", { class: "gauge-track" }));
+    return row;
+  }
+  const used = Math.round(w.usedPercentage);
+  const nameEl = el("div", { class: "gauge-name" }, name);
+  nameEl.append(el("span", { class: "reset" }, `resets in ${formatCountdown(w.resetsInSeconds)}`));
+  const pctEl = el("div", { class: "gauge-pct" }, `${used}% used`);
+  pctEl.append(el("span", { class: "left" }, `${Math.max(0, 100 - used)}% left`));
+  top.append(nameEl, pctEl);
+
+  const track = el("div", { class: "gauge-track" });
+  const fill = el("div", { class: "gauge-fill" });
+  fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
+  fill.style.background = gaugeColor(used);
+  track.append(fill);
+  row.append(top, track);
+
+  if (w.estimate) {
+    row.append(
+      el(
+        "div",
+        { class: "gauge-est" },
+        `≈ ${formatUsd(w.estimate.costRemainingUSD)} · ` +
+          `${formatTokens(w.estimate.tokenRemaining)} tok left (est.) ` +
+          `of ~${formatUsd(w.estimate.costBudgetUSD)}`,
+      ),
+    );
+  }
+  return row;
+}
+
+/**
+ * The estimated Fable gauge: Fable has no status-line %, so this is derived from
+ * the calibrated weekly budget (config `fableWeeklyBudgetUSD`). Visually marked
+ * "est." to distinguish it from the two measured gauges above.
+ */
+function fableGauge(f: Limits["fable"]): HTMLElement {
+  const est = f.estimate!;
+  const used = Math.round(est.estimatedUsedPercentage);
+  const row = el("div", { class: "gauge" });
+  const top = el("div", { class: "gauge-top" });
+  const nameEl = el("div", { class: "gauge-name" }, "Fable 5 weekly");
+  nameEl.append(el("span", { class: "reset" }, "estimated"));
+  const pctEl = el("div", { class: "gauge-pct" }, `~${used}% used`);
+  pctEl.append(el("span", { class: "left" }, `~${Math.max(0, 100 - used)}% left`));
+  top.append(nameEl, pctEl);
+
+  const track = el("div", { class: "gauge-track" });
+  const fill = el("div", { class: "gauge-fill" });
+  fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
+  fill.style.background = gaugeColor(used);
+  track.append(fill);
+  row.append(
+    top,
+    track,
+    el(
+      "div",
+      { class: "gauge-est" },
+      `${formatUsd(f.fableCostUSD)} of ~${formatUsd(est.budgetUSD)} used · ` +
+        `≈ ${formatUsd(est.estimatedRemainingUSD)} left (est.)`,
+    ),
+  );
+  return row;
+}
+
+function renderLimits(l: Limits): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  const head = el("div", { class: "limits-head" });
+  head.append(el("h2", { style: "margin:0" }, "Usage limits"));
+
+  const s = l.snapshot;
+  if (s) {
+    const meta = el("div", { class: "sub" });
+    const stale = s.ageSeconds > STALE_SECONDS;
+    meta.append(
+      el(
+        "span",
+        { class: stale ? "badge stale" : "badge" },
+        `as of ${formatRelative(s.capturedAt)}`,
+      ),
+      document.createTextNode(
+        ` · ${s.host}${s.modelDisplay ? " · " + s.modelDisplay : ""}`,
+      ),
+    );
+    head.append(meta);
+  }
+  panel.append(head);
+
+  if (!s) {
+    panel.append(
+      el(
+        "div",
+        { class: "muted", style: "margin-top:8px" },
+        "No rate-limit snapshot yet. Open a Claude Code session on the dashboard " +
+          "host with the status-line capture wired in. (Limits appear only for " +
+          "Pro/Max plans, not API-key auth.)",
+      ),
+    );
+    return panel;
+  }
+
+  panel.append(gauge("5-hour session", s.fiveHour), gauge("Weekly · all models", s.sevenDay));
+
+  // Fable 5: a separate weekly cap that the status line does NOT expose (only
+  // Claude Desktop does), so when calibrated we show an *estimated* gauge; the
+  // consumption line is always shown.
+  const f = l.fable;
+  const fable = el("div", { class: "fable" });
+  if (f.estimate) fable.append(fableGauge(f));
+
+  const share = Math.round(f.costShare * 100);
+  fable.append(
+    el("div", { class: "gauge-name" }, "Fable 5 this week"),
+    el(
+      "div",
+      { class: "fable-val" },
+      `${formatUsd(f.fableCostUSD)} · ${formatTokens(f.fableTokens)} tokens`,
+    ),
+    el(
+      "div",
+      { class: "note" },
+      f.estimate
+        ? `${share}% of your weekly spend. The estimated gauge above back-` +
+            `extrapolates the calibrated budget; recalibrate from Claude ` +
+            `Desktop's Fable % as usage drifts.`
+        : f.fableCostUSD > 0
+          ? `${share}% of your weekly spend. Fable has a separate weekly cap the ` +
+              `status line doesn't expose — set fableWeeklyBudgetUSD in the ` +
+              `config to show an estimated Fable gauge.`
+          : `No Fable 5 usage this window.`,
+    ),
+  );
+  panel.append(fable);
+  return panel;
 }
 
 // --- Projects overview (sortable table) --------------------------------------
@@ -418,14 +613,17 @@ function renderSessions(sessions: SessionSummary[]): HTMLElement {
 
 let summary: Summary | null = null;
 let projects: ProjectSummary[] | null = null;
+let limits: Limits | null = null;
 
 async function loadOverview(): Promise<void> {
-  const [s, p] = await Promise.all([
+  const [s, p, l] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
+    getJSON<Limits>("/api/limits"),
   ]);
   summary = s;
   projects = p.projects;
+  limits = l;
 }
 
 async function renderRoute(): Promise<void> {
@@ -436,8 +634,12 @@ async function renderRoute(): Promise<void> {
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
-    if (!summary || !projects) await loadOverview();
-    app.replaceChildren(renderHeader(summary!), renderOverviewBody(projects!));
+    if (!summary || !projects || !limits) await loadOverview();
+    app.replaceChildren(
+      renderHeader(summary!),
+      renderLimits(limits!),
+      renderOverviewBody(projects!),
+    );
   } catch (err) {
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
   }
@@ -477,6 +679,7 @@ setInterval(() => {
   if (!location.hash) {
     summary = null;
     projects = null;
+    limits = null;
     void renderRoute();
   }
 }, 60_000);

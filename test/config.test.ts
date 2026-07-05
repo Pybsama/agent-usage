@@ -65,6 +65,16 @@ describe("parseConfig", () => {
     );
     expect(() => parseConfig(JSON.stringify({ db: 5 }))).toThrow(/db must be a string/);
   });
+
+  test("parses fableWeeklyBudgetUSD and rejects non-positive/invalid values", () => {
+    expect(parseConfig(JSON.stringify({ fableWeeklyBudgetUSD: 887 })).fableWeeklyBudgetUSD).toBe(887);
+    expect(parseConfig("{}").fableWeeklyBudgetUSD).toBeUndefined();
+    for (const bad of [0, -5, "887"]) {
+      expect(() => parseConfig(JSON.stringify({ fableWeeklyBudgetUSD: bad }))).toThrow(
+        /fableWeeklyBudgetUSD must be a positive number/,
+      );
+    }
+  });
 });
 
 describe("root resolution", () => {
