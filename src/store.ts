@@ -98,6 +98,37 @@ interface GroupRow {
   messages: number;
 }
 
+/** Per-project overview row (PLAN.md B4, projects view). */
+export interface ProjectSummary extends ProjectTotals {
+  /** ISO timestamp of the most recent message in the project. */
+  lastActivity: string;
+  /** Distinct `session_id` count. */
+  sessionCount: number;
+  /** Hosts that contributed rows to this project (usually one). */
+  hosts: string[];
+  /** Cost since the start of the current local week. */
+  costThisWeek: number;
+}
+
+/** A recent session with folded totals (PLAN.md B4, detail view). */
+export interface SessionSummary extends Totals {
+  sessionId: string;
+  project: string;
+  lastActivity: string;
+  firstActivity: string;
+  hosts: string[];
+}
+
+/** Per-model token/cost split for the project detail view. */
+export interface ModelSplit {
+  model: string;
+  totalTokens: number;
+  costUSD: number;
+  messages: number;
+  /** False when the model has no pricing (its cost is $0 and unpriced). */
+  priced: boolean;
+}
+
 export interface SqliteStoreOptions {
   /** Overrides the `host` column default (this machine's short hostname). */
   host?: string;
@@ -206,7 +237,11 @@ export class SqliteStore implements RowStore, CursorStore {
   // --- Aggregate query helpers ----------------------------------------------
 
   /** Fold per-(bucket, model) token sums through the pricing table. */
-  private groupedTotals(groupCol: "local_date" | "project"): Map<string, Totals> {
+  private groupedTotals(
+    groupCol: "local_date" | "project",
+    where = "",
+    params: unknown[] = [],
+  ): Map<string, Totals> {
     const rows = this.db
       .query(
         `SELECT ${groupCol} AS k, model,
@@ -215,9 +250,9 @@ export class SqliteStore implements RowStore, CursorStore {
                 SUM(cache_write_5m) AS cacheWrite5m,
                 SUM(cache_write_1h) AS cacheWrite1h,
                 COUNT(*) AS messages
-         FROM messages GROUP BY ${groupCol}, model`,
+         FROM messages ${where ? `WHERE ${where}` : ""} GROUP BY ${groupCol}, model`,
       )
-      .all() as GroupRow[];
+      .all(...(params as never[])) as GroupRow[];
     const map = new Map<string, Totals>();
     for (const r of rows) {
       let t = map.get(r.k);
@@ -260,6 +295,225 @@ export class SqliteStore implements RowStore, CursorStore {
     return [...this.groupedTotals("project").entries()]
       .map(([project, t]) => ({ project, ...t }))
       .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
+  }
+
+  // --- Web dashboard query helpers (PLAN.md B4) ------------------------------
+
+  /**
+   * Fold per-model token sums matching a WHERE clause into one Totals. The base
+   * primitive behind the summary/date-filtered figures — grouping by model is
+   * required because cost is per-model (plus cache multipliers), not expressible
+   * in plain SQL. `where`/`params` are trusted, internal-only fragments.
+   */
+  private totalsWhere(where = "", params: unknown[] = []): Totals {
+    const rows = this.db
+      .query(
+        `SELECT model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages ${where ? `WHERE ${where}` : ""} GROUP BY model`,
+      )
+      .all(...(params as never[])) as GroupRow[];
+    const t = emptyTotals();
+    for (const r of rows) {
+      t.input += r.input;
+      t.output += r.output;
+      t.cacheRead += r.cacheRead;
+      t.cacheWrite5m += r.cacheWrite5m;
+      t.cacheWrite1h += r.cacheWrite1h;
+      t.totalTokens +=
+        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      t.costUSD += costForTokens(r.model, r);
+      t.messages += r.messages;
+    }
+    return t;
+  }
+
+  /** Totals for a single local day (YYYY-MM-DD). */
+  totalsForDate(date: string): Totals {
+    return this.totalsWhere("local_date = ?", [date]);
+  }
+
+  /** Totals from `date` (inclusive) onward, by local day. */
+  totalsSince(date: string): Totals {
+    return this.totalsWhere("local_date >= ?", [date]);
+  }
+
+  /**
+   * Per-model cost restricted to a WHERE clause, folded per project. Used to
+   * attach "cost this week" to each project without a second full-table fold.
+   */
+  private costByProjectWhere(where: string, params: unknown[]): Map<string, number> {
+    const rows = this.db
+      .query(
+        `SELECT project AS k, model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages WHERE ${where} GROUP BY project, model`,
+      )
+      .all(...(params as never[])) as GroupRow[];
+    const map = new Map<string, number>();
+    for (const r of rows) {
+      map.set(r.k, (map.get(r.k) ?? 0) + costForTokens(r.model, r));
+    }
+    return map;
+  }
+
+  /**
+   * Per-project rows for the overview: full totals plus last-activity
+   * timestamp, distinct-session count, contributing hosts, and cost since
+   * `weekStart` (local YYYY-MM-DD). Sorted most-recently-active first.
+   */
+  projectSummaries(weekStart: string): ProjectSummary[] {
+    const totals = this.groupedTotals("project");
+    const meta = this.db
+      .query(
+        `SELECT project,
+                MAX(timestamp) AS lastActivity,
+                COUNT(DISTINCT session_id) AS sessionCount,
+                GROUP_CONCAT(DISTINCT host) AS hosts
+         FROM messages GROUP BY project`,
+      )
+      .all() as {
+      project: string;
+      lastActivity: string;
+      sessionCount: number;
+      hosts: string | null;
+    }[];
+    const weekCost = this.costByProjectWhere("local_date >= ?", [weekStart]);
+
+    const out: ProjectSummary[] = [];
+    for (const m of meta) {
+      const t = totals.get(m.project) ?? emptyTotals();
+      out.push({
+        project: m.project,
+        ...t,
+        lastActivity: m.lastActivity ?? "",
+        sessionCount: m.sessionCount,
+        hosts: m.hosts ? m.hosts.split(",").filter(Boolean).sort() : [],
+        costThisWeek: weekCost.get(m.project) ?? 0,
+      });
+    }
+    return out.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
+  }
+
+  /**
+   * Daily totals, optionally filtered by project and/or a local-date range
+   * (`from`/`to` inclusive). Sorted ascending by date, like `dayTotals`.
+   */
+  dayTotalsFor(filter: {
+    project?: string;
+    from?: string;
+    to?: string;
+  } = {}): DayTotals[] {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter.project) {
+      clauses.push("project = ?");
+      params.push(filter.project);
+    }
+    if (filter.from) {
+      clauses.push("local_date >= ?");
+      params.push(filter.from);
+    }
+    if (filter.to) {
+      clauses.push("local_date <= ?");
+      params.push(filter.to);
+    }
+    const where = clauses.length ? clauses.join(" AND ") : "";
+    return [...this.groupedTotals("local_date", where, params).entries()]
+      .map(([date, t]) => ({ date, ...t }))
+      .sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  /** Per-model token/cost split for a project (for the detail view). */
+  modelSplit(project: string): ModelSplit[] {
+    const rows = this.db
+      .query(
+        `SELECT model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages WHERE project = ? GROUP BY model`,
+      )
+      .all(project) as GroupRow[];
+    return rows
+      .map((r) => ({
+        model: r.model,
+        totalTokens:
+          r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h,
+        costUSD: costForTokens(r.model, r),
+        messages: r.messages,
+        priced: priceForModel(r.model) !== null,
+      }))
+      .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
+  }
+
+  /**
+   * Recent sessions, optionally scoped to a project, newest activity first.
+   * Each carries full pricing-folded totals plus first/last activity and host.
+   */
+  sessions(filter: { project?: string; limit?: number } = {}): SessionSummary[] {
+    const where = filter.project ? "project = ? AND session_id IS NOT NULL" : "session_id IS NOT NULL";
+    const params: unknown[] = filter.project ? [filter.project] : [];
+    const rows = this.db
+      .query(
+        `SELECT session_id AS k, model, project,
+                MAX(timestamp) AS lastActivity,
+                MIN(timestamp) AS firstActivity,
+                GROUP_CONCAT(DISTINCT host) AS hosts,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages WHERE ${where} GROUP BY session_id, model`,
+      )
+      .all(...(params as never[])) as (GroupRow & {
+      project: string;
+      lastActivity: string;
+      firstActivity: string;
+      hosts: string | null;
+    })[];
+
+    const map = new Map<string, SessionSummary>();
+    for (const r of rows) {
+      let s = map.get(r.k);
+      if (!s) {
+        s = {
+          sessionId: r.k,
+          project: r.project,
+          lastActivity: r.lastActivity,
+          firstActivity: r.firstActivity,
+          hosts: r.hosts ? r.hosts.split(",").filter(Boolean).sort() : [],
+          ...emptyTotals(),
+        };
+        map.set(r.k, s);
+      }
+      if (r.lastActivity > s.lastActivity) s.lastActivity = r.lastActivity;
+      if (r.firstActivity < s.firstActivity) s.firstActivity = r.firstActivity;
+      s.input += r.input;
+      s.output += r.output;
+      s.cacheRead += r.cacheRead;
+      s.cacheWrite5m += r.cacheWrite5m;
+      s.cacheWrite1h += r.cacheWrite1h;
+      s.totalTokens +=
+        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      s.costUSD += costForTokens(r.model, r);
+      s.messages += r.messages;
+    }
+    const sorted = [...map.values()].sort((a, b) =>
+      b.lastActivity.localeCompare(a.lastActivity),
+    );
+    return filter.limit ? sorted.slice(0, filter.limit) : sorted;
   }
 
   /** Tokens attributed to models with no known price, keyed by raw model id. */

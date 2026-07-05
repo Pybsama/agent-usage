@@ -1,0 +1,405 @@
+// Browser entry for the dashboard (PLAN.md B4). Bundled to /app.js by Bun's
+// bundler (see server.ts), so it shares the tested `format.ts` helpers rather
+// than duplicating token/cost formatting and chart scaling. No framework, no
+// CDN — plain DOM + hand-rolled SVG bar charts.
+
+import {
+  barHeights,
+  chartScale,
+  formatRelative,
+  formatTokens,
+  formatUsd,
+} from "./format";
+
+interface Totals {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+  totalTokens: number;
+  costUSD: number;
+  messages: number;
+}
+interface ProjectSummary extends Totals {
+  project: string;
+  lastActivity: string;
+  sessionCount: number;
+  hosts: string[];
+  costThisWeek: number;
+}
+interface DayTotals extends Totals {
+  date: string;
+}
+interface SessionSummary extends Totals {
+  sessionId: string;
+  project: string;
+  lastActivity: string;
+  firstActivity: string;
+  hosts: string[];
+}
+interface ModelSplit {
+  model: string;
+  totalTokens: number;
+  costUSD: number;
+  messages: number;
+  priced: boolean;
+}
+interface Summary {
+  host: string;
+  generatedAt: string;
+  allTime: Totals;
+  today: Totals;
+  thisWeek: Totals;
+  thisMonth: Totals;
+  unknownModel: { model: string; tokens: number }[];
+}
+
+const app = document.getElementById("app")!;
+const sub = document.getElementById("sub")!;
+
+async function getJSON<T>(url: string): Promise<T> {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url}: ${r.status}`);
+  return (await r.json()) as T;
+}
+
+/** Short project label: last path segment (keep it readable in the table). */
+function projectLabel(p: string): string {
+  const parts = p.split("/").filter(Boolean);
+  return parts.length ? parts[parts.length - 1]! : p;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string> = {},
+  ...children: (Node | string)[]
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else node.setAttribute(k, v);
+  }
+  for (const c of children) node.append(c);
+  return node;
+}
+
+function svgEl(tag: string, attrs: Record<string, string> = {}): SVGElement {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
+}
+
+// --- Header (totals + unknown-model warning) ---------------------------------
+
+function renderHeader(s: Summary): HTMLElement {
+  sub.textContent = `host: ${s.host} · updated ${formatRelative(s.generatedAt)}`;
+
+  const cards = el("div", { class: "cards" });
+  const card = (label: string, t: Totals) =>
+    el(
+      "div",
+      { class: "card" },
+      el("div", { class: "label" }, label),
+      el("div", { class: "big" }, formatUsd(t.costUSD)),
+      el("div", { class: "small" }, `${formatTokens(t.totalTokens)} tokens`),
+    );
+  cards.append(
+    card("All time", s.allTime),
+    card("This month", s.thisMonth),
+    card("This week", s.thisWeek),
+    card("Today", s.today),
+  );
+
+  const wrap = el("div", {});
+  wrap.append(cards);
+  if (s.unknownModel.length) {
+    const total = s.unknownModel.reduce((n, u) => n + u.tokens, 0);
+    const names = s.unknownModel.map((u) => u.model).join(", ");
+    wrap.append(
+      el(
+        "div",
+        { class: "warn" },
+        `⚠ Unknown-model bucket: ${formatTokens(total)} unpriced tokens ` +
+          `(${names}). These are counted at $0 — add pricing to include them.`,
+      ),
+    );
+  }
+  return wrap;
+}
+
+// --- Projects overview (sortable table) --------------------------------------
+
+type SortKey =
+  | "project"
+  | "lastActivity"
+  | "totalTokens"
+  | "costUSD"
+  | "costThisWeek"
+  | "sessionCount";
+
+const sortState: { key: SortKey; dir: 1 | -1 } = { key: "lastActivity", dir: -1 };
+
+function renderProjects(projects: ProjectSummary[]): HTMLElement {
+  const cols: { key: SortKey; label: string; num: boolean; cell: (p: ProjectSummary) => string }[] = [
+    { key: "project", label: "Project", num: false, cell: (p) => projectLabel(p.project) },
+    { key: "lastActivity", label: "Last activity", num: false, cell: (p) => formatRelative(p.lastActivity) },
+    { key: "totalTokens", label: "Tokens", num: true, cell: (p) => formatTokens(p.totalTokens) },
+    { key: "costUSD", label: "Total cost", num: true, cell: (p) => formatUsd(p.costUSD) },
+    { key: "costThisWeek", label: "This week", num: true, cell: (p) => formatUsd(p.costThisWeek) },
+    { key: "sessionCount", label: "Sessions", num: true, cell: (p) => String(p.sessionCount) },
+  ];
+
+  const sorted = [...projects].sort((a, b) => {
+    const k = sortState.key;
+    const av = a[k];
+    const bv = b[k];
+    const cmp =
+      typeof av === "number" && typeof bv === "number"
+        ? av - bv
+        : String(av).localeCompare(String(bv));
+    return cmp * sortState.dir;
+  });
+
+  const thead = el("thead");
+  const htr = el("tr");
+  for (const c of cols) {
+    const arrow = sortState.key === c.key ? (sortState.dir === 1 ? " ▲" : " ▼") : "";
+    const th = el("th", c.num ? { class: "num" } : {}, c.label);
+    if (arrow) th.append(el("span", { class: "arrow" }, arrow));
+    th.onclick = () => {
+      if (sortState.key === c.key) sortState.dir = (sortState.dir * -1) as 1 | -1;
+      else {
+        sortState.key = c.key;
+        sortState.dir = c.num ? -1 : 1;
+      }
+      void renderRoute();
+    };
+    htr.append(th);
+  }
+  // Host column (not sortable — usually a single value).
+  htr.append(el("th", {}, "Host"));
+  thead.append(htr);
+
+  const tbody = el("tbody");
+  for (const p of sorted) {
+    const tr = el("tr");
+    for (const c of cols) {
+      tr.append(el("td", c.num ? { class: "num" } : {}, c.cell(p)));
+    }
+    tr.append(el("td", {}, el("span", { class: "pill" }, p.hosts.join(", ") || "—")));
+    tr.onclick = () => {
+      location.hash = "#/project/" + encodeURIComponent(p.project);
+    };
+    tbody.append(tr);
+  }
+
+  const table = el("table");
+  table.append(thead, tbody);
+  const panel = el("div", { class: "panel" });
+  panel.append(el("h2", {}, `Projects (${projects.length})`), table);
+  return panel;
+}
+
+// --- Daily bar chart (hand-rolled SVG) ---------------------------------------
+
+function renderChart(days: DayTotals[], metric: "costUSD" | "totalTokens"): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  panel.append(el("h2", {}, metric === "costUSD" ? "Daily cost" : "Daily tokens"));
+  if (!days.length) {
+    panel.append(el("div", { class: "muted" }, "No data."));
+    return panel;
+  }
+
+  const values = days.map((d) => d[metric]);
+  const W = Math.max(320, days.length * 22 + 60);
+  const H = 200;
+  const padL = 48;
+  const padB = 40;
+  const padT = 10;
+  const plotH = H - padB - padT;
+  const plotW = W - padL - 10;
+  const { max, ticks } = chartScale(values, 4);
+  const heights = barHeights(values, max, plotH);
+  const bw = Math.max(3, Math.min(28, plotW / days.length - 4));
+  const step = plotW / days.length;
+
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    width: "100%",
+    style: "max-width:100%;height:auto;overflow:visible",
+  });
+
+  const fmtTick = (v: number) =>
+    metric === "costUSD" ? formatUsd(v) : formatTokens(v);
+
+  for (const t of ticks) {
+    const y = padT + plotH - (t / max) * plotH;
+    svg.append(svgEl("line", { class: "gridline", x1: String(padL), y1: String(y), x2: String(W - 10), y2: String(y) }));
+    const label = svgEl("text", { x: String(padL - 6), y: String(y + 3), "text-anchor": "end" });
+    label.textContent = fmtTick(t);
+    svg.append(label);
+  }
+
+  days.forEach((d, i) => {
+    const x = padL + i * step + (step - bw) / 2;
+    const h = heights[i]!;
+    const y = padT + plotH - h;
+    const rect = svgEl("rect", {
+      class: "bar",
+      x: String(x),
+      y: String(y),
+      width: String(bw),
+      height: String(Math.max(0, h)),
+      rx: "2",
+    });
+    const title = svgEl("title");
+    title.textContent = `${d.date}: ${formatUsd(d.costUSD)} · ${formatTokens(d.totalTokens)} tok`;
+    rect.append(title);
+    svg.append(rect);
+
+    // Sparse x labels to avoid clutter.
+    if (days.length <= 14 || i % Math.ceil(days.length / 12) === 0) {
+      const lbl = svgEl("text", {
+        x: String(x + bw / 2),
+        y: String(H - padB + 14),
+        "text-anchor": "middle",
+      });
+      lbl.textContent = d.date.slice(5); // MM-DD
+      svg.append(lbl);
+    }
+  });
+
+  panel.append(svg);
+  return panel;
+}
+
+function renderModelSplit(models: ModelSplit[]): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  panel.append(el("h2", {}, "Model split"));
+  if (!models.length) {
+    panel.append(el("div", { class: "muted" }, "No data."));
+    return panel;
+  }
+  const maxCost = Math.max(...models.map((m) => m.costUSD), 0.0001);
+  for (const m of models) {
+    const row = el("div", { class: "split-row" });
+    const bar = el("div", { class: "split-bar" });
+    bar.style.width = `${Math.max(2, (m.costUSD / maxCost) * 200)}px`;
+    if (!m.priced) bar.style.background = "var(--warn)";
+    row.append(
+      el("div", { style: "width:180px" }, m.model + (m.priced ? "" : " (unpriced)")),
+      bar,
+      el("div", { class: "muted", style: "width:90px;text-align:right" }, formatUsd(m.costUSD)),
+      el("div", { class: "muted", style: "width:80px;text-align:right" }, formatTokens(m.totalTokens)),
+    );
+    panel.append(row);
+  }
+  return panel;
+}
+
+function renderSessions(sessions: SessionSummary[]): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  panel.append(el("h2", {}, `Recent sessions (${sessions.length})`));
+  if (!sessions.length) {
+    panel.append(el("div", { class: "muted" }, "No sessions."));
+    return panel;
+  }
+  const table = el("table");
+  const thead = el("thead");
+  thead.append(
+    (() => {
+      const tr = el("tr");
+      tr.append(
+        el("th", {}, "Session"),
+        el("th", {}, "Last activity"),
+        el("th", { class: "num" }, "Cost"),
+        el("th", { class: "num" }, "Tokens"),
+        el("th", { class: "num" }, "Messages"),
+      );
+      return tr;
+    })(),
+  );
+  const tbody = el("tbody");
+  for (const s of sessions) {
+    const tr = el("tr");
+    tr.append(
+      el("td", {}, el("span", { class: "muted" }, s.sessionId.slice(0, 8))),
+      el("td", {}, formatRelative(s.lastActivity)),
+      el("td", { class: "num" }, formatUsd(s.costUSD)),
+      el("td", { class: "num" }, formatTokens(s.totalTokens)),
+      el("td", { class: "num" }, String(s.messages)),
+    );
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  panel.append(table);
+  return panel;
+}
+
+// --- Routing -----------------------------------------------------------------
+
+let summary: Summary | null = null;
+let projects: ProjectSummary[] | null = null;
+
+async function loadOverview(): Promise<void> {
+  const [s, p] = await Promise.all([
+    getJSON<Summary>("/api/summary"),
+    getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
+  ]);
+  summary = s;
+  projects = p.projects;
+}
+
+async function renderRoute(): Promise<void> {
+  const hash = location.hash;
+  const detail = hash.match(/^#\/project\/(.+)$/);
+  try {
+    if (detail) {
+      await renderDetail(decodeURIComponent(detail[1]!));
+      return;
+    }
+    if (!summary || !projects) await loadOverview();
+    app.replaceChildren(renderHeader(summary!), renderProjects(projects!));
+  } catch (err) {
+    app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
+  }
+}
+
+async function renderDetail(project: string): Promise<void> {
+  app.replaceChildren(el("div", { class: "loading" }, "Loading project…"));
+  const [usage, models, sess] = await Promise.all([
+    getJSON<{ days: DayTotals[] }>("/api/usage?project=" + encodeURIComponent(project)),
+    getJSON<{ models: ModelSplit[] }>("/api/models?project=" + encodeURIComponent(project)),
+    getJSON<{ sessions: SessionSummary[] }>(
+      "/api/sessions?project=" + encodeURIComponent(project),
+    ),
+  ]);
+  sub.textContent = project;
+  const back = el("a", { class: "back" }, "← All projects");
+  back.onclick = () => {
+    location.hash = "";
+  };
+  app.replaceChildren(
+    back,
+    el("h1", { style: "font-size:20px;margin:4px 0 0" }, projectLabel(project)),
+    renderChart(usage.days, "costUSD"),
+    renderChart(usage.days, "totalTokens"),
+    renderModelSplit(models.models),
+    renderSessions(sess.sessions),
+  );
+}
+
+window.addEventListener("hashchange", () => {
+  void renderRoute();
+});
+void renderRoute();
+
+// Light auto-refresh of the overview so the recurring ingest shows up.
+setInterval(() => {
+  if (!location.hash) {
+    summary = null;
+    projects = null;
+    void renderRoute();
+  }
+}, 60_000);

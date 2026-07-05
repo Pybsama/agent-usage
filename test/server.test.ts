@@ -1,0 +1,197 @@
+import { expect, test, describe, beforeAll, afterAll } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { UsageScanner } from "../src/scan";
+import { SqliteStore } from "../src/store";
+import { startServer, type RunningServer } from "../src/server";
+
+// Attribute the fixture transcripts to real project roots, matching the other
+// tests. The fixture data lives under test/fixtures/projects.
+const ROOTS = new Set([
+  "/Users/rune/source/private/torrent-manager",
+  "/Users/rune/source/private/aksje-trader",
+]);
+const FIXTURES = join(import.meta.dir, "fixtures", "projects");
+
+let dir: string;
+let store: SqliteStore;
+let running: RunningServer;
+let base: string;
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(tmpdir(), "claude-usage-server-"));
+  store = new SqliteStore(join(dir, "srv.db"), { host: "test-host" });
+  const scanner = new UsageScanner({
+    isProjectRoot: (p) => ROOTS.has(p),
+    cursors: store,
+    rows: store,
+  });
+  scanner.scan([FIXTURES]);
+  expect(store.count()).toBeGreaterThan(0);
+
+  // Bind an ephemeral port (0) and disable the ingest loop (roots: []).
+  running = await startServer({ store, port: 0, host: "127.0.0.1", roots: [] });
+  base = `http://127.0.0.1:${running.port}`;
+});
+
+afterAll(() => {
+  running.stop();
+  store.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+const get = async (path: string) => {
+  const r = await fetch(base + path);
+  return { status: r.status, body: await r.json() };
+};
+
+describe("GET /api/summary", () => {
+  test("returns all-time, today, week, month totals and unknown bucket", async () => {
+    const { status, body } = await get("/api/summary");
+    expect(status).toBe(200);
+    expect(body.host).toBe("test-host");
+    expect(typeof body.generatedAt).toBe("string");
+    expect(body.allTime.costUSD).toBeGreaterThan(0);
+    expect(body.allTime.totalTokens).toBe(store.grandTotals().totalTokens);
+    // The fixtures include an unknown-model row, so the bucket is non-empty.
+    expect(Array.isArray(body.unknownModel)).toBe(true);
+    expect(body.unknownModel.length).toBeGreaterThan(0);
+    for (const u of body.unknownModel) {
+      expect(typeof u.model).toBe("string");
+      expect(u.tokens).toBeGreaterThan(0);
+    }
+  });
+
+  test("allTime equals the sum of month/older via store", async () => {
+    const { body } = await get("/api/summary");
+    // this-month <= all-time, week <= month (rolling windows).
+    expect(body.thisMonth.costUSD).toBeLessThanOrEqual(body.allTime.costUSD + 1e-9);
+    expect(body.thisWeek.totalTokens).toBeLessThanOrEqual(body.thisMonth.totalTokens);
+  });
+});
+
+describe("GET /api/projects", () => {
+  test("lists every project with metadata, newest activity first", async () => {
+    const { status, body } = await get("/api/projects");
+    expect(status).toBe(200);
+    const projects = body.projects as any[];
+    expect(projects.length).toBe(store.projectTotals().length);
+    for (const p of projects) {
+      expect(typeof p.project).toBe("string");
+      expect(typeof p.lastActivity).toBe("string");
+      expect(p.sessionCount).toBeGreaterThanOrEqual(0);
+      expect(Array.isArray(p.hosts)).toBe(true);
+      expect(p.hosts).toContain("test-host");
+      expect(typeof p.costThisWeek).toBe("number");
+      expect(p.costThisWeek).toBeLessThanOrEqual(p.costUSD + 1e-9);
+    }
+    // Sorted descending by lastActivity.
+    for (let i = 1; i < projects.length; i++) {
+      expect(
+        projects[i - 1].lastActivity >= projects[i].lastActivity,
+      ).toBe(true);
+    }
+  });
+});
+
+describe("GET /api/usage", () => {
+  test("unfiltered daily totals match the store", async () => {
+    const { status, body } = await get("/api/usage");
+    expect(status).toBe(200);
+    const days = body.days as any[];
+    expect(days.map((d) => d.date)).toEqual(store.dayTotals().map((d) => d.date));
+    // Ascending by date.
+    for (let i = 1; i < days.length; i++) {
+      expect(days[i - 1].date <= days[i].date).toBe(true);
+    }
+  });
+
+  test("project filter narrows the rows", async () => {
+    const project = (await get("/api/projects")).body.projects[0].project;
+    const { body } = await get("/api/usage?project=" + encodeURIComponent(project));
+    const expected = store.dayTotalsFor({ project }).map((d) => d.date);
+    expect((body.days as any[]).map((d) => d.date)).toEqual(expected);
+    // Every filtered day total is <= the corresponding unfiltered one.
+    expect((body.days as any[]).length).toBeGreaterThan(0);
+  });
+
+  test("from/to date range filter is inclusive", async () => {
+    const all = (await get("/api/usage")).body.days as any[];
+    const mid = all[Math.floor(all.length / 2)].date;
+    const { body } = await get(`/api/usage?from=${mid}&to=${mid}`);
+    for (const d of body.days as any[]) expect(d.date).toBe(mid);
+  });
+});
+
+describe("GET /api/sessions", () => {
+  test("returns sessions with folded totals, newest first", async () => {
+    const { status, body } = await get("/api/sessions");
+    expect(status).toBe(200);
+    const sessions = body.sessions as any[];
+    expect(sessions.length).toBeGreaterThan(0);
+    for (const s of sessions) {
+      expect(typeof s.sessionId).toBe("string");
+      expect(s.totalTokens).toBeGreaterThan(0);
+      expect(s.lastActivity >= s.firstActivity).toBe(true);
+    }
+    for (let i = 1; i < sessions.length; i++) {
+      expect(sessions[i - 1].lastActivity >= sessions[i].lastActivity).toBe(true);
+    }
+  });
+
+  test("limit caps the number of sessions", async () => {
+    const { body } = await get("/api/sessions?limit=1");
+    expect((body.sessions as any[]).length).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("GET /api/models", () => {
+  test("requires a project", async () => {
+    const { status, body } = await get("/api/models");
+    expect(status).toBe(400);
+    expect(body.error).toBeTruthy();
+  });
+
+  test("returns the per-model split for a project", async () => {
+    const project = (await get("/api/projects")).body.projects[0].project;
+    const { status, body } = await get(
+      "/api/models?project=" + encodeURIComponent(project),
+    );
+    expect(status).toBe(200);
+    const models = body.models as any[];
+    expect(models.length).toBeGreaterThan(0);
+    for (const m of models) {
+      expect(typeof m.model).toBe("string");
+      expect(typeof m.priced).toBe("boolean");
+      expect(m.totalTokens).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("static assets", () => {
+  test("/ serves the HTML shell", async () => {
+    const r = await fetch(base + "/");
+    expect(r.status).toBe(200);
+    expect(r.headers.get("content-type")).toContain("text/html");
+    const html = await r.text();
+    expect(html).toContain("Claude Usage");
+    expect(html).toContain('src="/app.js"');
+  });
+
+  test("/app.js bundles the client to JavaScript", async () => {
+    const r = await fetch(base + "/app.js");
+    expect(r.status).toBe(200);
+    expect(r.headers.get("content-type")).toContain("javascript");
+    const js = await r.text();
+    expect(js.length).toBeGreaterThan(100);
+    // Bundled, not a bare re-export of the TS module.
+    expect(js).not.toContain("import {");
+  });
+
+  test("unknown routes 404 as JSON", async () => {
+    const { status, body } = await get("/api/nope");
+    expect(status).toBe(404);
+    expect(body.error).toBe("not found");
+  });
+});

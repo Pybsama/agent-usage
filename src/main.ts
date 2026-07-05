@@ -1,20 +1,28 @@
-// CLI entrypoint (PLAN.md B2):
+// CLI entrypoint (PLAN.md B2, B4):
 //
 //   bun run src/main.ts ingest [--db <path>] [roots...]
 //   bun run src/main.ts report [--db <path>]
+//   bun run src/main.ts serve  [--db <path>] [--port N] [--host H]
+//                              [--interval M] [roots...]
 //
 // `ingest` scans the given roots (default ~/.claude/projects) and upserts
 // per-message rows into a SQLite DB (default data/usage.db); it is idempotent
 // and reports how many new rows landed. `report` prints per-project and per-day
-// totals straight from the DB. Day buckets are local-time, to match ccusage.
+// totals straight from the DB. `serve` starts the web dashboard, running an
+// incremental ingest on startup and every --interval minutes so it stays
+// current. Day buckets are local-time, to match ccusage.
 
 import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { UsageScanner } from "./scan";
 import { SqliteStore } from "./store";
+import { startServer } from "./server";
 
 const DEFAULT_DB = "data/usage.db";
+const DEFAULT_PORT = 8787;
+const DEFAULT_HOST = "0.0.0.0";
+const DEFAULT_INTERVAL = 5;
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
 const num = (n: number) => n.toLocaleString("en-US");
@@ -95,6 +103,66 @@ function report(argv: string[]): void {
   store.close();
 }
 
+/** Parse the serve flags out of argv; leftover positionals are roots. */
+function parseServeArgs(argv: string[]): {
+  db: string;
+  port: number;
+  host: string;
+  interval: number;
+  roots: string[];
+} {
+  let db = DEFAULT_DB;
+  let port = DEFAULT_PORT;
+  let host = DEFAULT_HOST;
+  let interval = DEFAULT_INTERVAL;
+  const roots: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--db") db = argv[++i] ?? DEFAULT_DB;
+    else if (a === "--port") port = Number(argv[++i]);
+    else if (a === "--host") host = argv[++i] ?? DEFAULT_HOST;
+    else if (a === "--interval") interval = Number(argv[++i]);
+    else roots.push(a!);
+  }
+  if (!Number.isFinite(port) || port < 0) port = DEFAULT_PORT;
+  if (!Number.isFinite(interval) || interval < 0) interval = DEFAULT_INTERVAL;
+  return { db, port, host, interval, roots };
+}
+
+async function serve(argv: string[]): Promise<void> {
+  const { db, port, host, interval, roots: rootArgs } = parseServeArgs(argv);
+  const roots = rootArgs.length ? rootArgs : [`${homedir()}/.claude/projects`];
+  const store = openStore(db);
+
+  const running = await startServer({
+    store,
+    port,
+    host,
+    roots,
+    intervalMinutes: interval,
+    onIngest: (added) =>
+      console.log(
+        `[${new Date().toISOString()}] ingest: ${num(added)} new rows ` +
+          `(${num(store.count())} total)`,
+      ),
+  });
+
+  console.log(`Claude Usage dashboard on ${running.url}  (db: ${db})`);
+  console.log(
+    `Ingesting ${roots.join(", ")} every ${interval} min` +
+      (interval === 0 ? " (once, loop disabled)" : ""),
+  );
+
+  const shutdown = () => {
+    console.log("\nShutting down…");
+    running.stop();
+    store.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
 function main(): void {
   const [cmd, ...argv] = process.argv.slice(2);
   switch (cmd) {
@@ -102,8 +170,13 @@ function main(): void {
       return ingest(argv);
     case "report":
       return report(argv);
+    case "serve":
+      void serve(argv);
+      return;
     default:
-      console.error("Usage: bun run src/main.ts <ingest|report> [--db <path>] [roots...]");
+      console.error(
+        "Usage: bun run src/main.ts <ingest|report|serve> [--db <path>] [options] [roots...]",
+      );
       process.exit(1);
   }
 }

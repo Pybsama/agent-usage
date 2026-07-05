@@ -1,0 +1,255 @@
+// Web dashboard server (PLAN.md B4): a dependency-free `Bun.serve` HTTP server
+// exposing a small JSON API over the SQLite store plus a single self-contained
+// HTML page (inline CSS; the JS is bundled from `webclient.ts` by Bun's own
+// bundler, so the browser code shares the tested `format.ts` module).
+//
+// On startup and every N minutes the server runs an incremental ingest against
+// the same store, so the dashboard stays current without a separate cron.
+
+import { UsageScanner } from "./scan";
+import type { SqliteStore } from "./store";
+import { monthStartStr, todayStr, weekStartStr } from "./format";
+
+export interface StartServerOptions {
+  /** The (already-open) store to read from and ingest into. */
+  store: SqliteStore;
+  port?: number;
+  host?: string;
+  /**
+   * Transcript roots to incrementally ingest. Empty disables ingest entirely
+   * (used by the tests, which pre-populate the store).
+   */
+  roots?: string[];
+  /** Minutes between incremental ingests. 0 disables the recurring loop. */
+  intervalMinutes?: number;
+  /** Called after each ingest with the number of new rows (for logging). */
+  onIngest?: (added: number) => void;
+}
+
+export interface RunningServer {
+  server: ReturnType<typeof Bun.serve>;
+  /** The actual bound port (resolves `port: 0` to the OS-assigned one). */
+  port: number;
+  url: string;
+  stop(): void;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+/** Serialize a Map<string, number> as [{ model, tokens }] for JSON. */
+function unknownBucket(m: Map<string, number>): { model: string; tokens: number }[] {
+  return [...m.entries()]
+    .map(([model, tokens]) => ({ model, tokens }))
+    .sort((a, b) => b.tokens - a.tokens);
+}
+
+/** Run one incremental ingest of `roots` into the store; return new-row count. */
+export function runIngest(store: SqliteStore, roots: string[]): number {
+  if (!roots.length) return 0;
+  const before = store.count();
+  const scanner = new UsageScanner({ cursors: store, rows: store });
+  scanner.scan(roots);
+  return store.count() - before;
+}
+
+export async function startServer(opts: StartServerOptions): Promise<RunningServer> {
+  const { store } = opts;
+  const roots = opts.roots ?? [];
+  const host = opts.host ?? "0.0.0.0";
+  const port = opts.port ?? 8787;
+  const intervalMinutes = opts.intervalMinutes ?? 5;
+
+  // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
+  // so they never pay the bundle cost.
+  let clientJs: string | null = null;
+  const buildClient = async (): Promise<string> => {
+    if (clientJs !== null) return clientJs;
+    const out = await Bun.build({
+      entrypoints: [new URL("./webclient.ts", import.meta.url).pathname],
+      target: "browser",
+      minify: true,
+    });
+    if (!out.success) {
+      throw new AggregateError(out.logs, "webclient bundle failed");
+    }
+    clientJs = await out.outputs[0]!.text();
+    return clientJs;
+  };
+
+  const handle = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    const q = url.searchParams;
+
+    if (path === "/" || path === "/index.html") {
+      return new Response(INDEX_HTML, {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
+    if (path === "/app.js") {
+      return new Response(await buildClient(), {
+        headers: {
+          "content-type": "text/javascript; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    }
+
+    if (path === "/api/summary") {
+      const now = new Date();
+      return json({
+        host: store.host,
+        generatedAt: now.toISOString(),
+        allTime: store.grandTotals(),
+        today: store.totalsForDate(todayStr(now)),
+        thisWeek: store.totalsSince(weekStartStr(now)),
+        thisMonth: store.totalsSince(monthStartStr(now)),
+        unknownModel: unknownBucket(store.unknownModelTokens()),
+      });
+    }
+    if (path === "/api/projects") {
+      return json({ projects: store.projectSummaries(weekStartStr()) });
+    }
+    if (path === "/api/usage") {
+      return json({
+        days: store.dayTotalsFor({
+          project: q.get("project") ?? undefined,
+          from: q.get("from") ?? undefined,
+          to: q.get("to") ?? undefined,
+        }),
+      });
+    }
+    if (path === "/api/sessions") {
+      const limit = Number(q.get("limit"));
+      return json({
+        sessions: store.sessions({
+          project: q.get("project") ?? undefined,
+          limit: Number.isFinite(limit) && limit > 0 ? limit : 50,
+        }),
+      });
+    }
+    if (path === "/api/models") {
+      const project = q.get("project");
+      if (!project) return json({ error: "project is required" }, 400);
+      return json({ models: store.modelSplit(project) });
+    }
+
+    return json({ error: "not found" }, 404);
+  };
+
+  const server = Bun.serve({
+    port,
+    hostname: host,
+    fetch: (req) =>
+      handle(req).catch(
+        (err) => json({ error: String(err?.message ?? err) }, 500),
+      ),
+  });
+
+  // Startup + recurring incremental ingest.
+  let timer: ReturnType<typeof setInterval> | undefined;
+  if (roots.length) {
+    const tick = () => {
+      try {
+        const added = runIngest(store, roots);
+        opts.onIngest?.(added);
+      } catch (err) {
+        console.error("ingest failed:", err);
+      }
+    };
+    tick();
+    if (intervalMinutes > 0) {
+      timer = setInterval(tick, intervalMinutes * 60_000);
+    }
+  }
+
+  return {
+    server,
+    port: server.port ?? port,
+    url: `http://${host}:${server.port ?? port}`,
+    stop() {
+      if (timer) clearInterval(timer);
+      server.stop(true);
+    },
+  };
+}
+
+// Single self-contained page. Inline CSS, dark-friendly; the JS is served from
+// /app.js (bundled from webclient.ts). No CDN, no external assets.
+const INDEX_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Claude Usage</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #171b22; --panel2: #1e242d; --border: #2a323d;
+    --fg: #e6edf3; --muted: #8b949e; --accent: #4c9aff; --accent2: #7ee787;
+    --warn: #f0a35e; --danger: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  header { padding: 20px 24px 0; }
+  h1 { font-size: 18px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; }
+  main { padding: 16px 24px 48px; max-width: 1100px; }
+  .cards { display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0 8px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 16px; min-width: 150px; flex: 1;
+  }
+  .card .label { color: var(--muted); font-size: 11px; text-transform: uppercase;
+    letter-spacing: .04em; }
+  .card .big { font-size: 22px; font-weight: 650; margin-top: 4px; }
+  .card .small { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .warn {
+    background: #3a2a12; border: 1px solid var(--warn); color: #ffcf99;
+    border-radius: 8px; padding: 10px 14px; margin: 12px 0; font-size: 13px;
+  }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase;
+    letter-spacing: .04em; cursor: pointer; user-select: none; white-space: nowrap; }
+  th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  th .arrow { opacity: .5; font-size: 9px; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: var(--panel2); }
+  .muted { color: var(--muted); }
+  .pill { display: inline-block; background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 999px; padding: 1px 8px; font-size: 11px; color: var(--muted); }
+  .back { display: inline-block; margin-bottom: 8px; cursor: pointer; }
+  .panel { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; margin: 16px 0; }
+  .panel h2 { font-size: 13px; margin: 0 0 12px; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .04em; }
+  svg text { fill: var(--muted); font-size: 10px; }
+  .bar { fill: var(--accent); }
+  .bar:hover { fill: var(--accent2); }
+  .gridline { stroke: var(--border); stroke-width: 1; }
+  .split-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+  .split-bar { height: 10px; border-radius: 3px; background: var(--accent); }
+  .loading { color: var(--muted); padding: 24px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Claude Usage</h1>
+  <div class="sub" id="sub">loading…</div>
+</header>
+<main id="app"><div class="loading">Loading…</div></main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>`;

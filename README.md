@@ -2,10 +2,10 @@
 
 Track Claude Code token usage and cost per project by parsing the local
 transcripts under `~/.claude/projects/**/*.jsonl`. This is **Track B, steps
-B1–B2** of [PLAN.md](./PLAN.md): a dependency-free Bun + TypeScript core library
-that turns raw JSONL into de-duplicated per-message usage rows and derived
-day/project/model aggregates, plus a SQLite store and a small `ingest`/`report`
-CLI. Later PRs add the webapp (B4) and cross-machine collection (B3).
+B1–B2 and B4** of [PLAN.md](./PLAN.md): a dependency-free Bun + TypeScript core
+library that turns raw JSONL into de-duplicated per-message usage rows and
+derived day/project/model aggregates, a SQLite store, an `ingest`/`report` CLI,
+and a `serve` web dashboard. A later PR adds cross-machine collection (B3).
 
 No runtime dependencies, no framework — just Bun and the standard library.
 
@@ -44,7 +44,10 @@ No runtime dependencies, no framework — just Bun and the standard library.
 | `src/scan.ts` | Recursive incremental scanner + dedup |
 | `src/aggregate.ts` | Day / project / grand-total / unknown-model views |
 | `src/store.ts` | SQLite per-message store + cursor persistence + query helpers |
-| `src/main.ts` | `ingest` / `report` CLI |
+| `src/format.ts` | Token/cost formatting, date buckets, chart scaling (shared, tested) |
+| `src/server.ts` | `Bun.serve` dashboard: JSON API + inline HTML shell |
+| `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts |
+| `src/main.ts` | `ingest` / `report` / `serve` CLI |
 
 ## Run
 
@@ -71,6 +74,48 @@ bun run src/main.ts ingest --db /path/to/usage.db /path/to/projects
 bun run src/main.ts report
 ```
 
+### Web dashboard (B4)
+
+`serve` starts a dependency-free `Bun.serve` HTTP server: a small JSON API over
+the SQLite store plus a single self-contained page (inline CSS; the browser JS
+is bundled from `src/webclient.ts` by Bun's own bundler, so it shares the tested
+`src/format.ts` helpers). On startup and every `--interval` minutes it runs an
+incremental ingest against the same DB, so the dashboard stays current without a
+separate cron.
+
+```bash
+# Serve data/usage.db on 0.0.0.0:8787, re-ingesting ~/.claude/projects every 5 min
+bun run src/main.ts serve
+
+# Custom db / port / host / interval and explicit roots
+bun run src/main.ts serve --db /path/to/usage.db --port 9000 \
+  --host 0.0.0.0 --interval 10 /path/to/projects
+```
+
+Defaults: `--port 8787`, `--host 0.0.0.0` (reachable over Tailscale from the
+other machine), `--interval 5` minutes (`0` = ingest once, no loop).
+
+**Views.** Projects overview (default): a sortable table of every project — last
+activity, total tokens/cost, cost this week, session count, host. Click a row
+for the project detail: hand-rolled SVG daily cost/token bar charts, the
+per-model split, and recent sessions. A totals header shows all-time / this
+month / this week / today cost and tokens, with a visible warning banner when
+the unknown-model (unpriced) bucket is non-empty.
+
+**JSON API.**
+
+| Route | Returns |
+|---|---|
+| `GET /api/summary` | `{ host, generatedAt, allTime, today, thisWeek, thisMonth, unknownModel[] }` — all `Totals`, buckets in local time |
+| `GET /api/projects` | `{ projects[] }` — per-project totals + `lastActivity`, `sessionCount`, `hosts[]`, `costThisWeek`, newest-active first |
+| `GET /api/usage?project=&from=&to=` | `{ days[] }` — daily `Totals`, optionally filtered by project and inclusive local-date range |
+| `GET /api/sessions?project=&limit=` | `{ sessions[] }` — recent sessions with folded totals, newest first (default limit 50) |
+| `GET /api/models?project=` | `{ models[] }` — per-model token/cost split for a project (`priced` flags the unknown-model bucket) |
+
+`GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
+is an addition beyond PLAN.md B4's three named routes — it backs the detail
+view's model split without overloading `/api/usage`.
+
 Storage details: per-message rows keyed on `(message_id, request_id)` with
 `timestamp`, `model`, `host` (this machine's short hostname by default),
 `project`, `source_file` and the split token fields. On a key conflict the
@@ -91,7 +136,10 @@ pricing, and offset invalidation on file shrink/replace. `test/store.test.ts`
 covers the SQLite store: upsert conflict with older/newer timestamps, cursor
 persistence across scanner instances, aged-out file rows surviving re-ingest,
 the `host` column default, and local-time day bucketing across a UTC/local day
-boundary.
+boundary. `test/format.test.ts` covers the shared formatting/date/chart-scaling
+helpers, and `test/server.test.ts` starts the dashboard on an ephemeral port
+against a fixture-populated temp DB and exercises every JSON route plus the
+HTML/`app.js` static assets.
 
 ## Validation against ccusage (B2b)
 
