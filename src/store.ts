@@ -461,8 +461,13 @@ export class SqliteStore implements RowStore, CursorStore {
       .sort((a, b) => a.date.localeCompare(b.date));
   }
 
-  /** Per-model token/cost split for a project (for the detail view). */
-  modelSplit(project: string): ModelSplit[] {
+  /**
+   * Per-model token/cost split. Scoped to one project for the detail view, or
+   * across all projects (pass no project) for the overview Models tab.
+   */
+  modelSplit(project?: string): ModelSplit[] {
+    const where = project ? "WHERE project = ?" : "";
+    const params = project ? [project] : [];
     const rows = this.db
       .query(
         `SELECT model,
@@ -471,9 +476,9 @@ export class SqliteStore implements RowStore, CursorStore {
                 SUM(cache_write_5m) AS cacheWrite5m,
                 SUM(cache_write_1h) AS cacheWrite1h,
                 COUNT(*) AS messages
-         FROM messages WHERE project = ? GROUP BY model`,
+         FROM messages ${where} GROUP BY model`,
       )
-      .all(project) as GroupRow[];
+      .all(...(params as never[])) as GroupRow[];
     return rows
       .map((r) => ({
         model: r.model,

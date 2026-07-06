@@ -270,8 +270,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       });
     }
     if (path === "/api/models") {
-      const project = q.get("project");
-      if (!project) return json({ error: "project is required" }, 400);
+      // No project => split across all projects (overview Models tab).
+      const project = q.get("project") ?? undefined;
       return json({ models: store.modelSplit(project) });
     }
     if (path === "/api/limits") {

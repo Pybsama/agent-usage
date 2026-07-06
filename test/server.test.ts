@@ -147,10 +147,16 @@ describe("GET /api/sessions", () => {
 });
 
 describe("GET /api/models", () => {
-  test("requires a project", async () => {
+  test("returns the all-projects split when no project is given", async () => {
     const { status, body } = await get("/api/models");
-    expect(status).toBe(400);
-    expect(body.error).toBeTruthy();
+    expect(status).toBe(200);
+    const models = body.models as any[];
+    expect(models.length).toBeGreaterThan(0);
+    for (const m of models) {
+      expect(typeof m.model).toBe("string");
+      expect(typeof m.priced).toBe("boolean");
+      expect(m.totalTokens).toBeGreaterThan(0);
+    }
   });
 
   test("returns the per-model split for a project", async () => {

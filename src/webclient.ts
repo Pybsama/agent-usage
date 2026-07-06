@@ -396,17 +396,26 @@ function renderProjects(projects: ProjectSummary[]): HTMLElement {
   return panel;
 }
 
-// --- Usage-by-project bars (ranked horizontal bars) --------------------------
+// --- Ranked usage bars (shared by the by-project and by-model tabs) -----------
 
 type UsageMetric = "costUSD" | "totalTokens";
 let usageMetric: UsageMetric = "costUSD";
 
-function renderUsageBars(projects: ProjectSummary[]): HTMLElement {
+interface UsageBarItem {
+  label: string;
+  title: string;
+  costUSD: number;
+  totalTokens: number;
+  muted?: boolean; // dim the bar (e.g. unpriced models)
+  onClick?: () => void;
+}
+
+function renderUsageBars(heading: string, items: UsageBarItem[]): HTMLElement {
   const panel = el("div", { class: "panel" });
   const head = el("div", {
     style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:12px",
   });
-  head.append(el("h2", { style: "margin:0" }, "Usage by project"));
+  head.append(el("h2", { style: "margin:0" }, heading));
 
   const toggle = el("div", { class: "toggle" });
   const mkBtn = (label: string, metric: UsageMetric) => {
@@ -421,40 +430,68 @@ function renderUsageBars(projects: ProjectSummary[]): HTMLElement {
   head.append(toggle);
   panel.append(head);
 
-  if (!projects.length) {
+  if (!items.length) {
     panel.append(el("div", { class: "muted" }, "No data."));
     return panel;
   }
 
-  const sorted = [...projects].sort((a, b) => b[usageMetric] - a[usageMetric]);
+  const sorted = [...items].sort((a, b) => b[usageMetric] - a[usageMetric]);
   const max = Math.max(...sorted.map((p) => p[usageMetric]), 1);
   const fmt = usageMetric === "costUSD" ? formatUsd : formatTokens;
 
-  for (const p of sorted) {
+  for (const it of sorted) {
     const row = el("div", { class: "ubar-row" });
     const track = el("div", { class: "ubar-track" });
     const fill = el("div", { class: "ubar-fill" });
-    fill.style.width = `${Math.max(0.5, (p[usageMetric] / max) * 100)}%`;
+    fill.style.width = `${Math.max(0.5, (it[usageMetric] / max) * 100)}%`;
+    if (it.muted) fill.style.background = "var(--warn)";
     track.append(fill);
     row.append(
-      el("div", { class: "ubar-label", title: p.project }, projectLabel(p.project)),
+      el("div", { class: "ubar-label", title: it.title }, it.label),
       track,
-      el("div", { class: "ubar-val" }, fmt(p[usageMetric])),
+      el("div", { class: "ubar-val" }, fmt(it[usageMetric])),
     );
-    row.onclick = () => {
-      location.hash = "#/project/" + encodeURIComponent(p.project);
-    };
+    if (it.onClick) row.onclick = it.onClick;
+    else row.style.cursor = "default";
     panel.append(row);
   }
   return panel;
 }
 
+function renderProjectUsageBars(projects: ProjectSummary[]): HTMLElement {
+  return renderUsageBars(
+    "Usage by project",
+    projects.map((p) => ({
+      label: projectLabel(p.project),
+      title: p.project,
+      costUSD: p.costUSD,
+      totalTokens: p.totalTokens,
+      onClick: () => {
+        location.hash = "#/project/" + encodeURIComponent(p.project);
+      },
+    })),
+  );
+}
+
+function renderModelUsageBars(models: ModelSplit[]): HTMLElement {
+  return renderUsageBars(
+    "Usage by model",
+    models.map((m) => ({
+      label: m.model + (m.priced ? "" : " (unpriced)"),
+      title: m.model,
+      costUSD: m.costUSD,
+      totalTokens: m.totalTokens,
+      muted: !m.priced,
+    })),
+  );
+}
+
 // --- Overview tabs -----------------------------------------------------------
 
-type Tab = "projects" | "usage";
+type Tab = "projects" | "usage" | "models";
 let activeTab: Tab = "projects";
 
-function renderOverviewBody(projects: ProjectSummary[]): HTMLElement {
+function renderOverviewBody(projects: ProjectSummary[], models: ModelSplit[]): HTMLElement {
   const wrap = el("div", {});
   const tabs = el("div", { class: "tabs" });
   const mkTab = (label: string, id: Tab) => {
@@ -465,10 +502,18 @@ function renderOverviewBody(projects: ProjectSummary[]): HTMLElement {
     };
     return t;
   };
-  tabs.append(mkTab("Projects", "projects"), mkTab("Usage", "usage"));
+  tabs.append(
+    mkTab("Projects", "projects"),
+    mkTab("Usage", "usage"),
+    mkTab("Models", "models"),
+  );
   wrap.append(tabs);
   wrap.append(
-    activeTab === "usage" ? renderUsageBars(projects) : renderProjects(projects),
+    activeTab === "models"
+      ? renderModelUsageBars(models)
+      : activeTab === "usage"
+        ? renderProjectUsageBars(projects)
+        : renderProjects(projects),
   );
   return wrap;
 }
@@ -613,16 +658,19 @@ function renderSessions(sessions: SessionSummary[]): HTMLElement {
 
 let summary: Summary | null = null;
 let projects: ProjectSummary[] | null = null;
+let models: ModelSplit[] | null = null;
 let limits: Limits | null = null;
 
 async function loadOverview(): Promise<void> {
-  const [s, p, l] = await Promise.all([
+  const [s, p, m, l] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
+    getJSON<{ models: ModelSplit[] }>("/api/models"),
     getJSON<Limits>("/api/limits"),
   ]);
   summary = s;
   projects = p.projects;
+  models = m.models;
   limits = l;
 }
 
@@ -634,11 +682,11 @@ async function renderRoute(): Promise<void> {
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
-    if (!summary || !projects || !limits) await loadOverview();
+    if (!summary || !projects || !models || !limits) await loadOverview();
     app.replaceChildren(
       renderHeader(summary!),
       renderLimits(limits!),
-      renderOverviewBody(projects!),
+      renderOverviewBody(projects!, models!),
     );
   } catch (err) {
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
@@ -679,6 +727,7 @@ setInterval(() => {
   if (!location.hash) {
     summary = null;
     projects = null;
+    models = null;
     limits = null;
     void renderRoute();
   }
