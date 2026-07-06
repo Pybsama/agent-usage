@@ -109,6 +109,9 @@ if [ -f "$STATUSLINE" ]; then
         inserted = 1
       }
     ' "$STATUSLINE" > "${STATUSLINE}.tmp" && mv "${STATUSLINE}.tmp" "$STATUSLINE"
+    # The awk>tmp>mv above yields a plain 0644 file; Claude Code silently renders
+    # nothing if the status line isn't executable, so restore the bit.
+    chmod +x "$STATUSLINE"
     echo "Wired capture into ${STATUSLINE} (backup saved alongside it)."
   else
     echo "NOTE: ${STATUSLINE} doesn't use \`input=\$(cat)\` — add this after you read stdin:" >&2
