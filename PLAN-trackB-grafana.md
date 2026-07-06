@@ -148,24 +148,48 @@ then does the obvious, correct thing:
 project/model/host at will (use a Grafana value-mapping or label_replace to show
 basenames).
 
+### Considered alternative — Grafana JSON datasource straight at `:8787`
+The plan above accepts "Grafana = live shape, `:8787` = exact history" because a
+scrape records growth at **ingest time**. There is a path that removes that
+caveat entirely: point a **JSON API datasource (the Infinity plugin)** at the
+serve process itself. Track B already serves message-time-bucketed,
+project-attributed, pricing-exact data — `store.dayTotalsFor` (`store.ts:541`)
+behind `/api/usage` and `recentByProjectModel` (`store.ts:414`) behind
+`/api/recent` — and Grafana runs in Docker on the same mini, so it can reach
+`:8787` locally. Panels built this way are *exact by construction*, including
+across rsync backfills, and have no Prometheus retention limit (SQLite is
+forever; Prometheus ages out).
+
+Trade-offs: panels are tied to endpoint shapes, no PromQL for ad-hoc slicing,
+no alerting/recording rules, plus a Grafana plugin dependency. `/metrics` keeps
+arbitrary label slicing and alerting, at the cost of ingest-time semantics (a
+10-min rsync catch-up from the Mac Pro lands as a spike at the wrong time).
+
+**Decision: build `/metrics` as the default** (PromQL flexibility means we don't
+pre-commit to panel shapes), and keep Infinity as the **designated escape
+hatch**: if the ingest-time caveat ever actually bites (e.g. we want an accurate
+"this week by project" *graph*, not a stat tile), add an Infinity panel hitting
+`/api/usage` (at most add an hourly-bucket parameter) — do NOT re-fight PromQL.
+This de-risks Q1 below to "don't care."
+
 ### Key design questions to resolve in the build session
 1. **Timestamp semantics.** A `/metrics` scrape reports *current* cumulative
-   totals; Prometheus records growth at **scrape time**, not message time. For
-   live/recent activity this is fine if ingest is near-real-time (serve ingests
-   every ~1 min). History stays owned by `:8787`. Confirm the ingest cadence and
-   whether "recent activity" alignment is good enough. (Do NOT try to backfill
-   historical message-time distribution into Prometheus — that's a losing game;
-   keep the current Track-A/Track-B division of labour: Grafana = live, `:8787` =
-   history.)
+   totals; Prometheus records growth at **scrape time**, not message time. Serve
+   ingests every **5 minutes** (launchd/ingest cadence), so the counters move in
+   5-minute stair-steps and `increase()` over short windows looks steppy — that's
+   the data cadence, not a bug. History stays owned by `:8787`, and the Infinity
+   escape hatch (above) covers any panel that needs exact message-time history.
+   (Do NOT try to backfill historical message-time distribution into Prometheus —
+   that's a losing game.)
 2. **Cardinality + scrape cost.** `project × model × host × type`. Estimate:
    projects (dozens) × models (~10) × hosts (3) × types (5) → low thousands of
    series. Fine for Prometheus. Consider dropping `type` from cost, and whether
    to cap/roll-up tiny projects. Check current project count: `SELECT
    COUNT(DISTINCT project) FROM messages`. Separately weigh **query cost**:
-   rendering `/metrics` is a full-table `GROUP BY messages` with no time bound,
-   and at Prometheus' ~15s default it runs several times/min. Likely cheap at
-   current volume, but cache the rendered text with a short TTL (or set a modest
-   scrape interval) rather than re-aggregating on every scrape.
+   rendering `/metrics` is a full-table `GROUP BY messages` with no time bound.
+   Since ingest only ticks every 5 min, a 15s scrape buys nothing — set the
+   scrape interval to **60s** and size the render-cache TTL to match, rather
+   than re-aggregating on every scrape.
 3. **Counter monotonicity.** A rescan-from-0 rebuilds SQLite — ensure the served
    counter never goes *backwards* mid-rescan (serve old DB until swap, or read
    totals transactionally). A second, subtler source: the upsert overwrites
@@ -179,7 +203,13 @@ basenames).
    `session_count`, `terminal_type`). Track B has `project` + exact cost. Options:
    (a) run both — native for operational labels, Track B for project/cost/tokens;
    (b) replace Track A entirely and drop the delta/deltatocumulative complexity.
-   Leaning (a) short-term, (b) if the native labels prove unused.
+   Decision: (a) short-term, with an **explicit sunset check-in**: if after
+   ~3–4 weeks (by early August 2026) nobody has actually looked at the
+   `query_source`/`agent_name`/`effort` panels, retire Track A's delta pipeline.
+   The experimental `deltatocumulative` Alloy component is the single most
+   fragile piece of the whole stack — removing it is a bigger win than "cheap to
+   keep both" suggests, so coexistence should have to *earn* its keep, not be
+   the default forever.
 5. **Scrape wiring.** Serve listens on `0.0.0.0:8787` by default
    (`main.ts:35-36`, `server.ts:205-207`), and `/metrics` is a one-route add
    inside the existing `handle` dispatch (`server.ts:228-300`) — not a new
@@ -214,7 +244,8 @@ Split by what's actually exact vs. approximate (per Q1):
 ---
 
 ## 4. Concrete next steps
-1. Decide coexist-vs-replace (Q4) — cheap to keep both initially.
+1. ~~Decide coexist-vs-replace (Q4)~~ Decided: coexist, with a sunset check-in
+   by early August 2026 (see Q4).
 2. Implement the `/metrics` endpoint in the serve process — a **new**
    `(project, model, host)` grouped query (`groupedTotals` is `private` and
    groups by a single column, so it isn't directly reusable; reuse
@@ -227,9 +258,10 @@ Split by what's actually exact vs. approximate (per Q1):
    `test/store.test.ts`, `test/server.test.ts`) asserting the render's summed
    token/cost series equal `grandTotals()`/`projectTotals()` over a fixed
    fixture — locks the invariant against future pricing/schema changes.
-6. If replacing Track A: retire the delta/deltatocumulative pipeline and the
-   windowed-delta queries (revert PR #2's dashboard, keep or drop the Alloy OTLP
-   receiver depending on whether native metrics are still wanted).
+6. At the Q4 sunset check-in, if Track A's extra labels went unused: retire the
+   delta/deltatocumulative pipeline and the windowed-delta queries (revert
+   PR #2's dashboard, keep or drop the Alloy OTLP receiver depending on whether
+   native metrics are still wanted).
 
 ## Related
 - Track A "as built" + the temporality reversal: `PLAN.md` §Track A, `README.md`.
