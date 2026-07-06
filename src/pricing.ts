@@ -30,6 +30,8 @@ export const PRICING: Record<string, ModelPrice> = {
   // Sonnet tier — $3 / $15 per 1M
   "claude-sonnet-5": { input: 3, output: 15 },
   "claude-sonnet-4-6": { input: 3, output: 15 },
+  "claude-sonnet-4-5": { input: 3, output: 15 },
+  "claude-sonnet-4": { input: 3, output: 15 },
   // Haiku tier — $1 / $5 per 1M
   "claude-haiku-4-5": { input: 1, output: 5 },
 };
