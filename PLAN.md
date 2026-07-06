@@ -33,7 +33,25 @@ aged-out data: never delete rows whose source file has disappeared (see B2).
 
 ## Track A: OTel telemetry → Grafana
 
-### A1. Stand up an OTel collector reachable from both machines
+**As built (2026-07-06 — DONE, mini live; Mac Pro one manual step):** Reused the
+existing Grafana/Prometheus/Loki stack in `netgate-monitoring`. Decided against
+exposing Prometheus's native OTLP receiver (would mean binding its port to the
+tailnet); instead the **existing Alloy container is the OTLP receiver** — it takes
+OTLP/HTTP on `:4318` and remote-writes to Prometheus over the internal docker
+network. Prometheus gained only `--web.enable-remote-write-receiver` and stays
+`127.0.0.1`-only. Alloy's `:4318` is published `0.0.0.0` (colima can't bind the
+Tailscale IP directly; mini is behind double-NAT so no internet inbound). Metrics
+land as `claude_code_*` series (note OTLP unit suffixes: `claude_code_cost_usage_USD_total`,
+`claude_code_token_usage_tokens_total`) labelled `host_name`, `model`, `type`, etc.
+Gotchas beyond the notes below: default temporality is **delta**, so we set
+`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` (Prometheus needs
+cumulative); and `session.id`/`account_uuid` labels are dropped
+(`OTEL_METRICS_INCLUDE_SESSION_ID/ACCOUNT_UUID=false`) to keep cardinality sane —
+Track B owns session-level detail. See `netgate-monitoring` commit for the receiver;
+Mac Pro is enabled by running `deploy/enable-telemetry-macpro.sh` on it (it has no
+sshd — MDM — so this can't be done remotely).
+
+### A1. Stand up an OTel collector reachable from both machines  ✅ done
 - Pick a host (the machine that already runs Grafana, or the Mac Pro since it's
   always on). Reachable via its Tailscale IP/hostname.
 - Run `otel-collector` (or Grafana Alloy) with an OTLP gRPC receiver on `:4317`,
@@ -45,7 +63,7 @@ aged-out data: never delete rows whose source file has disappeared (see B2).
 **Open question:** where does Grafana run today, and is there already a
 Prometheus/VictoriaMetrics instance to reuse? Decide before A1.
 
-### A2. Enable telemetry on both machines
+### A2. Enable telemetry on both machines  ✅ mini done; Mac Pro = run deploy/enable-telemetry-macpro.sh
 Add to shell profile (or `~/.claude/settings.json` env block) on BOTH machines:
 
 ```bash
@@ -60,20 +78,31 @@ export OTEL_RESOURCE_ATTRIBUTES="host.name=$(hostname -s)"
 `$(hostname -s)` command substitution only works in a shell profile — if using
 the `settings.json` `env` block instead, hard-code the hostname per machine.
 
-### A3. Per-project labels (optional but nice)
+### A3. Per-project labels (optional but nice)  — skipped; per-project left to Track B
 Metrics don't carry the project by default. Use direnv: an `.envrc` per repo
 setting `OTEL_RESOURCE_ATTRIBUTES="project=<name>,host.name=..."`. Alternative:
 skip this and leave per-project entirely to Track B.
 
-### A4. Dashboards
+### A4. Dashboards  ✅ done (provisioned, not imported)
+Built a file-provisioned dashboard **"Claude Code — Usage"** in
+`netgate-monitoring` (`core/grafana/dashboards/claude-code/claude-code-usage.json`,
+folder `claude-code`) rather than importing the community ones — matches how that
+repo provisions every other dashboard. Panels: total cost/tokens/sessions/active-time
+stats, cost over time by host + by model, tokens by type + by model, sessions and
+active time by host, with a `$host` template variable for the per-machine split.
 - Import community dashboard [25052](https://grafana.com/grafana/dashboards/25052-claude-code/)
   and/or [24993](https://grafana.com/grafana/dashboards/24993-claude-code-metrics/).
 - Panels we care about: cost/day, tokens by type (input/output/cache), usage by
   host, usage by model. Add alerting later if useful (e.g. daily cost > $X).
 
-### A5. Verify
-Run a Claude session on each machine, confirm datapoints arrive in Prometheus
-(`claude_code_*` metrics) and render in Grafana.
+### A5. Verify  ✅ done (mini)
+Ran a fresh `claude` session on the mini; `claude_code_*` metrics arrived in
+Prometheus within the 10s export interval, labelled `host_name=example-mini`, and
+the dashboard provisioned cleanly with no effect on the existing netgate dashboards.
+Cross-checked against Track B (`:8787`): expected large gap for 2026-07-06 (Track B
+$8.89 full-day history vs OTel $0.05 from the minutes since it was enabled) — OTel
+only counts from enablement forward, so daily totals converge from tomorrow on.
+Mac Pro verification pending its manual enable step.
 
 ---
 

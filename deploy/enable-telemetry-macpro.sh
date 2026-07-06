@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+#
+# Enable Claude Code OpenTelemetry metrics export ON THE MAC PRO (example-laptop-otel).
+#
+# WHY THIS IS A MANUAL STEP: the mini cannot SSH into the Mac Pro (MDM forbids
+# Remote Login / sshd on it — same reason claude-usage collection is push-based).
+# So unlike the mini, whose settings.json we edited directly, the Mac Pro has to be
+# configured from the Mac Pro. Telemetry itself needs no inbound access: Claude Code
+# pushes OTLP *outbound* over Tailscale to the mini's receiver — the same allowed
+# direction the rsync push job already uses.
+#
+# WHAT IT DOES: merges the telemetry env block into ~/.claude/settings.json (preserving
+# every existing key), pointing at the mini's Alloy OTLP/HTTP receiver over Tailscale.
+# Idempotent — safe to re-run. Backs up settings.json first. Values mirror the mini
+# exactly except host.name (see PLAN.md Track A / TRACK-A-PROMPT.md).
+#
+# RUN IT (on the Mac Pro):
+#   bash deploy/enable-telemetry-macpro.sh
+# then start a NEW `claude` session (existing ones keep the old env until restarted).
+#
+set -euo pipefail
+
+MINI_TS_IP="100.64.0.10"          # mini's Tailscale IP (MagicDNS doesn't resolve here)
+OTLP_ENDPOINT="http://${MINI_TS_IP}:4318"
+HOST_NAME="example-laptop-otel"  # per-machine split label in Grafana (host_name)
+SETTINGS="${HOME}/.claude/settings.json"
+
+command -v jq >/dev/null || { echo "ERROR: jq not found. brew install jq" >&2; exit 1; }
+
+# Pre-flight: can we actually reach the mini's OTLP port over Tailscale?
+# 404 on GET / is the expected healthy answer (the endpoint only accepts POST /v1/metrics).
+echo "Checking OTLP receiver reachability at ${OTLP_ENDPOINT} ..."
+code="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "${OTLP_ENDPOINT}/" || echo 000)"
+if [ "$code" = "000" ]; then
+  echo "WARNING: could not reach ${OTLP_ENDPOINT} (is Tailscale up? is the mini online?)." >&2
+  echo "         Continuing anyway — Claude Code will just drop metrics until it's reachable." >&2
+else
+  echo "  reachable (HTTP ${code} — 404 is expected and fine)."
+fi
+
+mkdir -p "$(dirname "$SETTINGS")"
+[ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
+
+# Back up, then merge the env block (existing keys preserved, env keys upserted).
+cp "$SETTINGS" "${SETTINGS}.bak.$(date +%Y%m%d%H%M%S)"
+tmp="$(mktemp)"
+jq --arg ep "$OTLP_ENDPOINT" --arg hn "$HOST_NAME" '
+  .env = ((.env // {}) + {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+    "OTEL_METRICS_EXPORTER": "otlp",
+    "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+    "OTEL_EXPORTER_OTLP_ENDPOINT": $ep,
+    "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE": "cumulative",
+    "OTEL_METRIC_EXPORT_INTERVAL": "10000",
+    "OTEL_METRICS_INCLUDE_SESSION_ID": "false",
+    "OTEL_METRICS_INCLUDE_ACCOUNT_UUID": "false",
+    "OTEL_RESOURCE_ATTRIBUTES": ("host.name=" + $hn)
+  })
+' "$SETTINGS" > "$tmp" && mv "$tmp" "$SETTINGS"
+
+echo
+echo "Done. ~/.claude/settings.json now has:"
+jq '.env' "$SETTINGS"
+echo
+echo "Next: start a NEW claude session, e.g.  claude -p 'say hi'"
+echo "Then on the mini, confirm this host appears:"
+echo "  curl -s --data-urlencode 'query=claude_code_cost_usage_USD_total{host_name=\"${HOST_NAME}\"}' http://127.0.0.1:9090/api/v1/query | jq '.data.result'"
+echo "Or open Grafana → 'Claude Code — Usage' → the Host dropdown should list ${HOST_NAME}."
