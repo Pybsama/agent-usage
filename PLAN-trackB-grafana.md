@@ -139,6 +139,13 @@ claudeusage_tokens_total{...,type="output|cacheRead|cacheWrite5m|cacheWrite1h"} 
 # HELP claudeusage_cost_usd_total Cumulative USD cost (pricing-folded).
 # TYPE claudeusage_cost_usd_total counter
 claudeusage_cost_usd_total{project=...,model=...,host=...} 12.34
+# --- optional: realtime rate-limit gauges (NOT counters — see Q8) ---
+# HELP claudeusage_ratelimit_used_ratio Fraction (0–1) of a usage-limit window consumed.
+# TYPE claudeusage_ratelimit_used_ratio gauge
+claudeusage_ratelimit_used_ratio{window="seven_day"} 0.70
+claudeusage_ratelimit_used_ratio{window="five_hour"} 0.07
+# HELP claudeusage_ratelimit_resets_seconds Seconds until the window resets.
+# TYPE claudeusage_ratelimit_resets_seconds gauge
 ```
 `project` is the normalized cwd — a full path like
 `/Users/rune/source/private/claude-usage`, not the basename shown above; the
@@ -222,6 +229,26 @@ This de-risks Q1 below to "don't care."
 7. **New Grafana dashboard** (or a second one): "Claude Code — Usage (by
    project)", panels split by `project`, reusing the same layout. Keep the
    existing native dashboard until (a)/(b) is decided.
+8. **Rate-limit gauges (optional; new since 2026-07-06).** The 5h/weekly
+   usage-limit %s are now cleanly available server-side: `/api/limits` merges the
+   **freshest snapshot across all hosts** (local `data/ratelimits/` + each
+   remote's `.claude-usage-ratelimits/`; `readSnapshotsFrom`/`buildLimits` in
+   `server.ts`) and flags `stale` (age > 15 min). If we want these on Grafana,
+   emit them from the same `/metrics` route — but they're a different beast from
+   the token/cost counters:
+   - **Gauges, not counters.** They're point-in-time %s that *drop* at each window
+     reset, so `increase()`/`rate()` must never touch them. Emit
+     `..._used_ratio` (0–1) and `..._resets_seconds` per `window`.
+   - **Source is the snapshot pool, not SQLite** — reuse `buildLimits`, not the
+     store query. Cardinality is trivial (2 windows, no project/model/host split;
+     the limit is account-wide).
+   - **Gate on staleness.** When the freshest snapshot is `stale`, emit a separate
+     `claudeusage_ratelimit_stale 1` (or omit the value) so Grafana never charts a
+     lagging % as current — the exact failure that made the on-page gauge look
+     "wrong" (53% vs a live 70%) before the cross-host merge.
+   - **Do NOT** run these through the back-extrapolation estimator — that's only
+     for the dashboard's *list-price budget projection*; these are already a % of
+     Anthropic's real quota.
 
 ### Verification plan
 Split by what's actually exact vs. approximate (per Q1):
