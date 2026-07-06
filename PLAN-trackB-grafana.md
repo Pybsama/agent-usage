@@ -114,12 +114,17 @@ from SQLite. Prometheus scrapes it; Grafana queries it.
 
 ### Why this is the *clean* architecture (not just a project workaround)
 - **One producer** (the serve process) → exactly **one series per label combo**
-  → the counters are genuinely **monotonic**. No multi-producer collision.
+  → the counters are **monotonic** (single writer; modulo rare row
+  reattribution — see Q3). No multi-producer collision.
 - Because they're real cumulative counters from a single writer, **native
   `increase()` / `rate()` just work** — no delta, no `deltatocumulative`, no
   windowed-delta hacks, no experimental Alloy component.
-- **Exact** numbers (same fold as `:8787`), and Grafana + the `:8787` dashboard
-  can no longer disagree — one source of truth.
+- **Exact totals** (same pricing fold as `:8787`): the counter *value* at any
+  instant equals `store.grandTotals()` / `projectTotals()`, so Grafana and
+  `:8787` can't disagree on totals. Caveat: the time-*distribution* on the
+  Grafana axis is **ingest time, not message time** (see Q1), so `increase()`
+  over a window is a live approximation, not an exact windowed total. That's the
+  accepted division of labour — Grafana = live shape, `:8787` = exact history.
 - Adds **`project`** (and anything else Track B knows: session counts, hosts).
 - Cost computed once, server-side, with the real pricing table.
 - Survives serve restarts cleanly: the counter is recomputed from SQLite, so it
@@ -135,7 +140,13 @@ claudeusage_tokens_total{...,type="output|cacheRead|cacheWrite5m|cacheWrite1h"} 
 # TYPE claudeusage_cost_usd_total counter
 claudeusage_cost_usd_total{project=...,model=...,host=...} 12.34
 ```
-Grafana then does the obvious, correct thing: `sum by(project)(increase(claudeusage_tokens_total[$__range]))`, split by project/model/host at will.
+`project` is the normalized cwd — a full path like
+`/Users/rune/source/private/claude-usage`, not the basename shown above; the
+renderer must apply Prometheus label-value escaping (`\`, `"`, newline). Grafana
+then does the obvious, correct thing:
+`sum by(project)(increase(claudeusage_tokens_total[$__range]))`, split by
+project/model/host at will (use a Grafana value-mapping or label_replace to show
+basenames).
 
 ### Key design questions to resolve in the build session
 1. **Timestamp semantics.** A `/metrics` scrape reports *current* cumulative
@@ -146,24 +157,35 @@ Grafana then does the obvious, correct thing: `sum by(project)(increase(claudeus
    historical message-time distribution into Prometheus — that's a losing game;
    keep the current Track-A/Track-B division of labour: Grafana = live, `:8787` =
    history.)
-2. **Cardinality.** `project × model × host × type`. Estimate: projects (dozens)
-   × models (~10) × hosts (3) × types (5) → low thousands of series. Fine for
-   Prometheus. Consider dropping `type` from cost, and whether to cap/roll-up
-   tiny projects. Check current project count: `SELECT COUNT(DISTINCT project)
-   FROM messages`.
-3. **Counter monotonicity under rescan.** A rescan-from-0 rebuilds SQLite. Ensure
-   the served counter never goes *backwards* mid-rescan (serve old DB until swap,
-   or read totals transactionally). Prometheus tolerates resets, but avoid noise.
+2. **Cardinality + scrape cost.** `project × model × host × type`. Estimate:
+   projects (dozens) × models (~10) × hosts (3) × types (5) → low thousands of
+   series. Fine for Prometheus. Consider dropping `type` from cost, and whether
+   to cap/roll-up tiny projects. Check current project count: `SELECT
+   COUNT(DISTINCT project) FROM messages`. Separately weigh **query cost**:
+   rendering `/metrics` is a full-table `GROUP BY messages` with no time bound,
+   and at Prometheus' ~15s default it runs several times/min. Likely cheap at
+   current volume, but cache the rendered text with a short TTL (or set a modest
+   scrape interval) rather than re-aggregating on every scrape.
+3. **Counter monotonicity.** A rescan-from-0 rebuilds SQLite — ensure the served
+   counter never goes *backwards* mid-rescan (serve old DB until swap, or read
+   totals transactionally). A second, subtler source: the upsert overwrites
+   `project`/`host`/`model` when a re-ingested row is newer
+   (`store.ts:209-222`), so a message reattributed to a different
+   project/host/model *decrements* one series and *increments* another
+   mid-stream. Both are rare and Prometheus tolerates resets, but they're why the
+   counters are "monotonic in practice", not strictly.
 4. **Coexist or replace Track A?** Native OTel has dims Track B lacks
    (`query_source`, `agent_name`, `skill_name`, `effort`, `active_time`,
    `session_count`, `terminal_type`). Track B has `project` + exact cost. Options:
    (a) run both — native for operational labels, Track B for project/cost/tokens;
    (b) replace Track A entirely and drop the delta/deltatocumulative complexity.
    Leaning (a) short-term, (b) if the native labels prove unused.
-5. **Scrape wiring.** Prometheus is 127.0.0.1-only on the mini; the serve process
-   runs on the mini. Add a scrape job hitting `localhost:<serveport>/metrics` (no
-   Tailscale/Alloy needed — it's local). Where does serve currently listen? Wire
-   a Prometheus `scrape_configs` / Alloy `prometheus.scrape` job.
+5. **Scrape wiring.** Serve listens on `0.0.0.0:8787` by default
+   (`main.ts:35-36`, `server.ts:205-207`), and `/metrics` is a one-route add
+   inside the existing `handle` dispatch (`server.ts:228-300`) — not a new
+   listener. Prometheus is 127.0.0.1-only on the mini and serve runs on the mini,
+   so a `localhost:8787/metrics` scrape is local (no Tailscale/Alloy needed). Add
+   a Prometheus `scrape_configs` / Alloy `prometheus.scrape` job pointing at it.
 6. **Multi-host.** Track B already ingests remote hosts (macpro via rsync push).
    So a *single* exporter on the mini already covers all hosts with the `host`
    label — no per-machine agent needed (unlike native OTel). Nice simplification.
@@ -172,21 +194,39 @@ Grafana then does the obvious, correct thing: `sum by(project)(increase(claudeus
    existing native dashboard until (a)/(b) is decided.
 
 ### Verification plan
-- Compare `increase(claudeusage_tokens_total[24h])` to `store.dayTotals()` and to
-  the `:8787` UI for the same window — should match to the token.
-- Compare `sum by(project)(...)` to `store.projectTotals()`.
-- Confirm cost matches `store.grandTotals().costUSD`.
+Split by what's actually exact vs. approximate (per Q1):
+- **Exact — counter value at an instant.** The raw cumulative values must equal
+  Track B's own aggregates read at the same moment (both fold the same SQLite):
+  `sum(claudeusage_tokens_total)` == `store.grandTotals().totalTokens` and
+  `sum by(project)(...)` == `store.projectTotals()` per project — exact (integer
+  tokens). Cost is `float64` and folded per a different grouping, so it matches
+  within a small tolerance (sub-cent), not bit-for-bit. When running this check,
+  bypass the render cache (or compare the store aggregate captured at render
+  time) so a stale cache can't cause a spurious mismatch.
+- **Approximate — `increase()` over a window.** `increase()` measures *ingest*
+  time, extrapolates to range edges, and diverges from message time whenever a
+  backfill/rsync catch-up lands — so do NOT expect it to equal a SQL SUM. Sanity-
+  check it only over a window with no backfill and near-real-time ingest, against
+  `store.usageSince(iso)` taken at the same instant (NOT `dayTotals()`, which
+  buckets by local *calendar day*, not a trailing window) — and expect ballpark
+  agreement, not exact.
 
 ---
 
 ## 4. Concrete next steps
 1. Decide coexist-vs-replace (Q4) — cheap to keep both initially.
-2. Implement the `/metrics` endpoint in the serve process (new module, read-only
-   over SQLite; reuse `groupedTotals`/pricing fold). Prometheus text format, no
-   deps.
+2. Implement the `/metrics` endpoint in the serve process — a **new**
+   `(project, model, host)` grouped query (`groupedTotals` is `private` and
+   groups by a single column, so it isn't directly reusable; reuse
+   `costForTokens` + the emit-per-model-then-fold pattern). Fold cost per model,
+   emit per-`type` token series. Prometheus text format, no deps; cache the
+   rendered text with a short TTL (see Q2).
 3. Add the Prometheus/Alloy scrape job on the mini (local, no push).
 4. Build the by-project Grafana dashboard with plain `increase()`.
-5. Verify against `:8787` + `store.*`.
+5. Verify against `:8787` + `store.*`. Add a unit test (repo has
+   `test/store.test.ts`, `test/server.test.ts`) asserting the render's summed
+   token/cost series equal `grandTotals()`/`projectTotals()` over a fixed
+   fixture — locks the invariant against future pricing/schema changes.
 6. If replacing Track A: retire the delta/deltatocumulative pipeline and the
    windowed-delta queries (revert PR #2's dashboard, keep or drop the Alloy OTLP
    receiver depending on whether native metrics are still wanted).
