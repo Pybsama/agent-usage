@@ -330,9 +330,19 @@ const INDEX_HTML = `<!doctype html>
 <title>Claude Usage</title>
 <style>
   :root {
+    color-scheme: dark light;
     --bg: #0e1116; --panel: #171b22; --panel2: #1e242d; --border: #2a323d;
     --fg: #e6edf3; --muted: #8b949e; --accent: #4c9aff; --accent2: #7ee787;
     --warn: #f0a35e; --danger: #f85149;
+    --warn-bg: #3a2a12; --warn-fg: #ffcf99;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #ffffff; --panel: #f6f8fa; --panel2: #eaeef2; --border: #d0d7de;
+      --fg: #1f2328; --muted: #656d76; --accent: #0969da; --accent2: #1a7f37;
+      --warn: #9a6700; --danger: #cf222e;
+      --warn-bg: #fff8c5; --warn-fg: #7d4e00;
+    }
   }
   * { box-sizing: border-box; }
   body {
@@ -354,7 +364,7 @@ const INDEX_HTML = `<!doctype html>
   .card .big { font-size: 22px; font-weight: 650; margin-top: 4px; }
   .card .small { color: var(--muted); font-size: 12px; margin-top: 2px; }
   .warn {
-    background: #3a2a12; border: 1px solid var(--warn); color: #ffcf99;
+    background: var(--warn-bg); border: 1px solid var(--warn); color: var(--warn-fg);
     border-radius: 8px; padding: 10px 14px; margin: 12px 0; font-size: 13px;
   }
   table { width: 100%; border-collapse: collapse; margin-top: 8px; }
@@ -403,7 +413,7 @@ const INDEX_HTML = `<!doctype html>
     gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
   .badge { display: inline-block; border-radius: 999px; padding: 1px 8px;
     font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
-  .badge.stale { background: #3a2a12; border-color: var(--warn); color: #ffcf99; }
+  .badge.stale { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }
   .gauge { margin: 14px 0; }
   .gauge-top { display: flex; justify-content: space-between; align-items: baseline;
     gap: 10px; margin-bottom: 5px; }
