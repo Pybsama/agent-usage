@@ -135,3 +135,79 @@ describe("GET /api/limits without a Fable calibration", () => {
     r.stop();
   });
 });
+
+describe("GET /api/limits marks a snapshot stale", () => {
+  test("a snapshot older than 15 min reads as stale", async () => {
+    const staleDir = mkdtempSync(join(tmpdir(), "claude-usage-stale-"));
+    writeFileSync(
+      join(staleDir, "old.json"),
+      JSON.stringify({
+        ts: nowSec - 20 * 60, // 20 min old
+        host: "mini",
+        model_id: "claude-opus-4-8",
+        model_display: "Opus 4.8",
+        seven_day: { used_percentage: 40, resets_at: nowSec + 86400 },
+      }),
+    );
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: staleDir,
+    });
+    const body = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    expect(body.snapshot.stale).toBe(true);
+    r.stop();
+    rmSync(staleDir, { recursive: true, force: true });
+  });
+});
+
+describe("GET /api/limits folds in remote-host snapshots", () => {
+  test("a fresher snapshot synced under a remote root wins", async () => {
+    // The dashboard host's own dir has an older snapshot; a push-only machine's
+    // snapshot rides its transcript rsync into
+    // data/remote/<host>/.claude-usage-ratelimits/ and, being fresher, wins.
+    const local = mkdtempSync(join(tmpdir(), "claude-usage-local-"));
+    writeFileSync(
+      join(local, "mini.json"),
+      JSON.stringify({
+        ts: nowSec - 600, // 10 min old
+        host: "mini",
+        model_id: "claude-opus-4-8",
+        model_display: "Opus 4.8",
+        seven_day: { used_percentage: 52, resets_at: nowSec + 86400 },
+      }),
+    );
+
+    const remoteRoot = mkdtempSync(join(tmpdir(), "claude-usage-remote-"));
+    const remoteSnap = join(remoteRoot, ".claude-usage-ratelimits");
+    mkdirSync(remoteSnap, { recursive: true });
+    writeFileSync(
+      join(remoteSnap, "macpro.json"),
+      JSON.stringify({
+        ts: nowSec - 30, // fresher than the mini's
+        host: "macpro",
+        model_id: "claude-opus-4-8",
+        model_display: "Opus 4.8",
+        seven_day: { used_percentage: 70, resets_at: nowSec + 86400 },
+      }),
+    );
+
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
+      rateLimitsDir: local,
+    });
+    const body = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    // The macpro snapshot is freshest across both dirs, so it drives the gauge.
+    expect(body.snapshot.host).toBe("macpro");
+    expect(body.snapshot.sevenDay.usedPercentage).toBe(70);
+    expect(body.snapshot.stale).toBe(false);
+    r.stop();
+    rmSync(local, { recursive: true, force: true });
+    rmSync(remoteRoot, { recursive: true, force: true });
+  });
+});

@@ -6,17 +6,29 @@
 // On startup and every N minutes the server runs an incremental ingest against
 // the same store, so the dashboard stays current without a separate cron.
 
+import { join } from "node:path";
 import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
-import { freshestSnapshot, readSnapshots, type RateWindow } from "./ratelimits";
+import { freshestSnapshot, readSnapshotsFrom, type RateWindow } from "./ratelimits";
 
 /** Where `capture-ratelimits.sh` drops per-host snapshot files, by default. */
 export const DEFAULT_RATELIMITS_DIR = "data/ratelimits";
+/**
+ * Subdir of a synced remote tree where that machine's rate-limit snapshot lands.
+ * Push-only machines (e.g. the MDM-managed Mac Pro) can't be served from, so
+ * they point `capture-ratelimits.sh` at `~/.claude/projects/<this subdir>`; the
+ * existing transcript rsync carries it into `data/remote/<host>/<this subdir>`,
+ * and the dashboard folds it into the freshest-wins pool. See the wiring notes
+ * in `scripts/capture-ratelimits.sh`.
+ */
+export const SYNCED_RATELIMITS_SUBDIR = ".claude-usage-ratelimits";
 /** SQL LIKE pattern matching every Fable model id (dated variants included). */
 const FABLE_MODEL_LIKE = "claude-fable%";
 const SEVEN_DAY_SECONDS = 7 * 24 * 3600;
 const FIVE_HOUR_SECONDS = 5 * 3600;
+/** A snapshot older than this has no active session refreshing it (=> stale). */
+const STALE_SNAPSHOT_SECONDS = 15 * 60;
 
 export interface StartServerOptions {
   /** The (already-open) store to read from and ingest into. */
@@ -112,11 +124,13 @@ function estimateLimit(costUsed: number, tokensUsed: number, usedPct: number) {
  */
 function buildLimits(
   store: SqliteStore,
-  dir: string,
+  dirs: string[],
   now: Date,
   fableWeeklyBudgetUSD?: number,
 ) {
-  const snap = freshestSnapshot(readSnapshots(dir));
+  // Fold every host's snapshots into one freshest-wins pool: the limit is
+  // account-wide, so the most recent capture from ANY machine is authoritative.
+  const snap = freshestSnapshot(readSnapshotsFrom(dirs));
   const nowSec = Math.floor(now.getTime() / 1000);
 
   // Align the weekly window to the real 7-day reset when we have one; otherwise
@@ -153,6 +167,8 @@ function buildLimits(
         host: snap.host,
         capturedAt: new Date(snap.ts * 1000).toISOString(),
         ageSeconds: Math.max(0, nowSec - snap.ts),
+        /** No session has refreshed this in a while — treat the % as lagging. */
+        stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS,
         modelId: snap.modelId,
         modelDisplay: snap.modelDisplay,
         fiveHour: win(snap.fiveHour, fiveHourUsage),
@@ -205,8 +221,19 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const host = opts.host ?? "0.0.0.0";
   const port = opts.port ?? 8787;
   const intervalMinutes = opts.intervalMinutes ?? 5;
-  const rateLimitsDir = opts.rateLimitsDir ?? DEFAULT_RATELIMITS_DIR;
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
+
+  // Snapshot dirs to fold into the freshest-wins pool: this host's own local
+  // capture dir, plus the synced snapshot subdir under every remote transcript
+  // tree (a push-only machine's capture rides its transcript rsync into
+  // `data/remote/<host>/`). Read fresh on each `/api/limits` hit.
+  const localRateLimitsDir = opts.rateLimitsDir ?? DEFAULT_RATELIMITS_DIR;
+  const rateLimitsDirs = [
+    localRateLimitsDir,
+    ...roots
+      .filter((r): r is RootConfig => typeof r !== "string" && !!r.remote)
+      .map((r) => join(r.dir, SYNCED_RATELIMITS_SUBDIR)),
+  ];
 
   // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
   // so they never pay the bundle cost.
@@ -284,7 +311,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     }
     if (path === "/api/limits") {
       return json(
-        buildLimits(store, rateLimitsDir, new Date(), fableWeeklyBudgetUSD),
+        buildLimits(store, rateLimitsDirs, new Date(), fableWeeklyBudgetUSD),
       );
     }
     if (path === "/api/recent") {

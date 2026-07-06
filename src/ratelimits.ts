@@ -88,6 +88,18 @@ export function readSnapshots(dir: string): RateLimitSnapshot[] {
   return out;
 }
 
+/**
+ * Read snapshots across several dirs at once (missing/unreadable dirs skipped).
+ * The rate limit is account-wide, so the freshest snapshot from ANY machine is
+ * authoritative — this is how the dashboard host folds in snapshots that other
+ * machines sync in (e.g. `data/remote/<host>/…`) alongside its own local ones.
+ */
+export function readSnapshotsFrom(dirs: Iterable<string>): RateLimitSnapshot[] {
+  const out: RateLimitSnapshot[] = [];
+  for (const dir of dirs) out.push(...readSnapshots(dir));
+  return out;
+}
+
 /** The most recently captured snapshot, or null if there are none. */
 export function freshestSnapshot(
   snaps: RateLimitSnapshot[],

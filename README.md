@@ -163,7 +163,7 @@ interval takes effect only after `make install` (re-renders the LaunchAgent), no
 | `GET /api/usage?project=&from=&to=` | `{ days[] }` — daily `Totals`, optionally filtered by project and inclusive local-date range |
 | `GET /api/sessions?project=&limit=` | `{ sessions[] }` — recent sessions with folded totals, newest first (default limit 50) |
 | `GET /api/models?project=` | `{ models[] }` — per-model token/cost split for a project (`priced` flags the unknown-model bucket) |
-| `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot (with reset countdowns + `ageSeconds`) and Fable-5 consumption over the weekly window |
+| `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot across all hosts (with reset countdowns, `ageSeconds`, `stale`) and Fable-5 consumption over the weekly window |
 | `GET /api/recent?window=` | `{ window, projects[], models[] }` — recent usage over a rolling window (minutes; default 60, clamped 5–1440), broken down by project and, within each project, by model; backs the "recent usage by project & model" panel |
 
 `GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
@@ -188,16 +188,33 @@ captures them from the status line rather than the ingest pipeline:
    printf '%s' "$input" | /ABS/PATH/claude-usage/scripts/capture-ratelimits.sh &
    ```
 
-2. **Serve.** `GET /api/limits` reads the snapshots dir (default
-   `data/ratelimits`, override via `startServer({ rateLimitsDir })`), picks the
-   **freshest** snapshot, and returns the two gauges plus reset countdowns and
-   the snapshot's age. The overview page renders them above the tabs, flagging a
-   snapshot older than 15 min as stale.
+2. **Serve.** `GET /api/limits` folds together the snapshots from the local dir
+   (default `data/ratelimits`, override via `startServer({ rateLimitsDir })`)
+   **plus** the `.claude-usage-ratelimits/` subdir of every configured remote
+   root, picks the **freshest** across all of them, and returns the two gauges
+   plus reset countdowns, the snapshot's age, and a `stale` flag. The overview
+   page renders them above the tabs, flagging a snapshot older than 15 min as
+   stale.
 
 Because the limit is account-global, one fresh snapshot from **any** machine is
-authoritative for the whole account — so capturing on the always-on dashboard
-host already reflects usage from every machine; syncing snapshots from other
-hosts would only improve freshness when the dashboard host is idle.
+authoritative for the whole account. The catch: the gauge is only as current as
+the *freshest snapshot the dashboard host can see*. A snapshot captured on the
+dashboard host itself is served directly; a snapshot from a **push-only** machine
+(one that rsyncs its transcripts in but can't be served from — e.g. a MDM
+laptop) only arrives if its capture writes into the synced transcript tree. Point
+that machine's capture at a dir inside `~/.claude/projects/` so it rides the
+existing rsync:
+
+   ```bash
+   export CLAUDE_USAGE_RATELIMITS_DIR="$HOME/.claude/projects/.claude-usage-ratelimits"
+   printf '%s' "$input" | /ABS/PATH/claude-usage/scripts/capture-ratelimits.sh &
+   ```
+
+   It lands on the dashboard host at
+   `data/remote/<host>/.claude-usage-ratelimits/` (the transcript scanner ignores
+   it — it only walks `*.jsonl`), where `/api/limits` folds it into the pool. Without
+   this, the gauge only advances when a session runs on the dashboard host, so it
+   lags the machine you're actually working on.
 
 ### Estimated limits ("how much is left")
 
