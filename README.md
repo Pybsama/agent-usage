@@ -25,7 +25,9 @@ existing Grafana/Prometheus stack in the `netgate-monitoring` repo — see PLAN.
   and stays `127.0.0.1`-only. Alloy's `:4318` is reachable over Tailscale.
 - **Producers:** each machine's `~/.claude/settings.json` `env` block enables
   telemetry pointed at `http://100.64.0.10:4318` (the mini's Tailscale IP),
-  with `host.name` set per machine, cumulative temporality (Prometheus needs it),
+  with `host.name` set per machine, **delta** temporality (Alloy converts it to
+  cumulative via `otelcol.processor.deltatocumulative`; delta is additive so concurrent
+  same-label processes sum correctly — raw cumulative streams collide and break `increase()`),
   and session/account-id labels disabled for cardinality.
 - **Dashboard:** "Claude Code — Usage" in Grafana (provisioned from
   `netgate-monitoring/core/grafana/dashboards/claude-code/`), split by `host_name`.

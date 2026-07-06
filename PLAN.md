@@ -43,9 +43,20 @@ network. Prometheus gained only `--web.enable-remote-write-receiver` and stays
 Tailscale IP directly; mini is behind double-NAT so no internet inbound). Metrics
 land as `claude_code_*` series (note OTLP unit suffixes: `claude_code_cost_usage_USD_total`,
 `claude_code_token_usage_tokens_total`) labelled `host_name`, `model`, `type`, etc.
-Gotchas beyond the notes below: default temporality is **delta**, so we set
-`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` (Prometheus needs
-cumulative); and `session.id`/`account_uuid` labels are dropped
+Gotchas beyond the notes below: temporality is set to **delta**
+(`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`) and Alloy converts it to
+cumulative with `otelcol.processor.deltatocumulative` before Prometheus. This reverses
+the original "Prometheus needs cumulative → export cumulative" call: Claude Code has no
+per-process `service.instance.id`, so concurrent processes sharing a label set collapse
+onto one Prometheus series. Raw cumulative streams then overwrite/reset each other and
+`rate()`/`increase()` over-count 10–100×; **delta** deltas are additive, so they sum
+correctly per stream. Even on the resulting cumulative series, dashboards must AVOID
+`increase()` (it still extrapolates the 100+ short-lived streams ~100×). Instead: stat
+tiles use a per-stream windowed delta `sum(clamp_min(max_over_time(m[$__range]) −
+max_over_time(m[$__range] offset $__range), 0))`; time-series aggregate *before*
+differencing `clamp_min(sum by(dim)(m) − sum by(dim)(m offset $__interval), 0)`. Both
+land within ~15% of Track B. (The processor is experimental → Alloy runs with
+`--stability.level=experimental`.) Also `session.id`/`account_uuid` labels are dropped
 (`OTEL_METRICS_INCLUDE_SESSION_ID/ACCOUNT_UUID=false`) to keep cardinality sane —
 Track B owns session-level detail. See `netgate-monitoring` commit for the receiver;
 Mac Pro is enabled by running `deploy/enable-telemetry-macpro.sh` on it (it has no
