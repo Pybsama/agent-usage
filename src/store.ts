@@ -129,6 +129,35 @@ export interface ModelSplit {
   priced: boolean;
 }
 
+/** Token+cost usage for one model (a leaf of the project×model breakdown). */
+export interface ModelUsage {
+  model: string;
+  tokens: number;
+  costUSD: number;
+}
+
+/** One project's recent usage, split by model (PLAN-recent-by-model). */
+export interface ProjectModelUsage {
+  project: string;
+  tokens: number;
+  costUSD: number;
+  /** Per-model split within this project, cost-desc. */
+  byModel: ModelUsage[];
+}
+
+/**
+ * Recent usage over a rolling window, broken down by project and — within each
+ * project — by model. Answers "which project is burning too much, on which
+ * model", the project dimension Grafana/OTel lacks.
+ */
+export interface RecentUsage {
+  window: { sinceIso: string; nowIso: string; windowMinutes: number };
+  /** Projects with activity in the window, cost-desc. */
+  projects: ProjectModelUsage[];
+  /** Window totals per model — backs the shared color legend, cost-desc. */
+  models: ModelUsage[];
+}
+
 export interface SqliteStoreOptions {
   /** Overrides the `host` column default (this machine's short hostname). */
   host?: string;
@@ -369,6 +398,79 @@ export class SqliteStore implements RowStore, CursorStore {
     return modelLike
       ? this.totalsWhere("timestamp >= ? AND model LIKE ?", [iso, modelLike])
       : this.totalsWhere("timestamp >= ?", [iso]);
+  }
+
+  /**
+   * Recent usage over `[sinceIso, nowIso]`, grouped by project and — within each
+   * project — by model (PLAN-recent-by-model). `sinceIso`/`nowIso` are passed in
+   * (never read via `Date.now()` here) so results are deterministic and testable
+   * against fixed row timestamps, mirroring `usageSince`.
+   *
+   * Cost can't be expressed in SQL (per-model rates + cache multipliers), so we
+   * group `(project, model)` token sums in SQL and fold each group's cost in JS
+   * via `costForTokens` — the same pattern as `costByProjectWhere`. The window is
+   * bounded on both ends so a clock-skewed future row can't slip in.
+   */
+  recentByProjectModel(sinceIso: string, nowIso: string): RecentUsage {
+    const rows = this.db
+      .query(
+        `SELECT project, model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages
+         WHERE timestamp >= ? AND timestamp <= ?
+         GROUP BY project, model`,
+      )
+      .all(sinceIso, nowIso) as (GroupRow & { project: string })[];
+
+    const projects = new Map<
+      string,
+      { tokens: number; costUSD: number; byModel: Map<string, ModelUsage> }
+    >();
+    const modelTotals = new Map<string, ModelUsage>();
+
+    for (const r of rows) {
+      const tokens =
+        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      const cost = costForTokens(r.model, r);
+
+      let p = projects.get(r.project);
+      if (!p) projects.set(r.project, (p = { tokens: 0, costUSD: 0, byModel: new Map() }));
+      p.tokens += tokens;
+      p.costUSD += cost;
+      const pm = p.byModel.get(r.model) ?? { model: r.model, tokens: 0, costUSD: 0 };
+      pm.tokens += tokens;
+      pm.costUSD += cost;
+      p.byModel.set(r.model, pm);
+
+      const mt = modelTotals.get(r.model) ?? { model: r.model, tokens: 0, costUSD: 0 };
+      mt.tokens += tokens;
+      mt.costUSD += cost;
+      modelTotals.set(r.model, mt);
+    }
+
+    const byCost = (a: ModelUsage, b: ModelUsage) =>
+      b.costUSD - a.costUSD || b.tokens - a.tokens;
+
+    return {
+      window: {
+        sinceIso,
+        nowIso,
+        windowMinutes: Math.round((Date.parse(nowIso) - Date.parse(sinceIso)) / 60_000),
+      },
+      projects: [...projects.entries()]
+        .map(([project, p]) => ({
+          project,
+          tokens: p.tokens,
+          costUSD: p.costUSD,
+          byModel: [...p.byModel.values()].sort(byCost),
+        }))
+        .sort((a, b) => b.costUSD - a.costUSD || b.tokens - a.tokens),
+      models: [...modelTotals.values()].sort(byCost),
+    };
   }
 
   /**

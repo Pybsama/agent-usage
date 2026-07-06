@@ -175,6 +175,32 @@ describe("GET /api/models", () => {
   });
 });
 
+describe("GET /api/recent", () => {
+  // The fixtures are dated ~2026-07-03 while /api/recent windows from real
+  // wall-clock now, so projects[]/models[] come back empty. Assert shape +
+  // window clamping only; content is covered by store.test.ts (fixed timestamps).
+  test("returns the project×model shape (empty for old fixtures)", async () => {
+    const { status, body } = await get("/api/recent");
+    expect(status).toBe(200);
+    expect(typeof body.window.sinceIso).toBe("string");
+    expect(typeof body.window.nowIso).toBe("string");
+    expect(body.window.windowMinutes).toBe(60); // default: last hour
+    expect(body.projects).toEqual([]);
+    expect(body.models).toEqual([]);
+  });
+
+  test("window param selects the range and clamps out-of-range values", async () => {
+    expect((await get("/api/recent?window=1440")).body.window.windowMinutes).toBe(1440);
+    // Clamp above the max and below the min.
+    expect((await get("/api/recent?window=99999")).body.window.windowMinutes).toBe(1440);
+    expect((await get("/api/recent?window=1")).body.window.windowMinutes).toBe(5);
+    // Garbage falls back to the default.
+    expect((await get("/api/recent?window=abc")).body.window.windowMinutes).toBe(60);
+    // Whitespace-only is not a real number (Number(" ") is 0) → default, not min.
+    expect((await get("/api/recent?window=%20")).body.window.windowMinutes).toBe(60);
+  });
+});
+
 describe("static assets", () => {
   test("/ serves the HTML shell", async () => {
     const r = await fetch(base + "/");

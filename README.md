@@ -137,6 +137,21 @@ the unknown-model (unpriced) bucket is non-empty. Above the tabs, a **realtime
 usage-limits** panel shows the 5-hour and weekly (7-day) limit gauges with reset
 countdowns, plus Fable-5 consumption for the week (see below).
 
+**Recent usage by project & model.** Directly under the usage-limits card, a
+near-realtime panel shows *which project* is burning tokens/cost right now and
+*on which model* — one stacked bar per project (bar length ∝ the project's total,
+segments colored by model), sorted biggest-first, click-through to the project
+detail. This is the project dimension Grafana/OTel lacks, so it complements
+rather than duplicates the Track A time-series. A window toggle (**1h** default /
+**24h**) and a Cost/Tokens toggle sit in the header; a shared color legend maps
+segments to models. Freshness is bounded by ingest cadence: the dashboard's
+`serve` job re-ingests every **1 minute** (`--interval 1` in
+`deploy/com.rune.claude-usage-serve.plist`), so local-host activity lags ~1 min;
+remote-host (Mac Pro) rows arrive only via the ~10-min push/sync job, so remote
+activity can lag up to ~10 min. The panel labels this honestly. Changing the
+interval takes effect only after `make install` (re-renders the LaunchAgent), not
+`make restart`.
+
 **JSON API.**
 
 | Route | Returns |
@@ -147,6 +162,7 @@ countdowns, plus Fable-5 consumption for the week (see below).
 | `GET /api/sessions?project=&limit=` | `{ sessions[] }` — recent sessions with folded totals, newest first (default limit 50) |
 | `GET /api/models?project=` | `{ models[] }` — per-model token/cost split for a project (`priced` flags the unknown-model bucket) |
 | `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot (with reset countdowns + `ageSeconds`) and Fable-5 consumption over the weekly window |
+| `GET /api/recent?window=` | `{ window, projects[], models[] }` — recent usage over a rolling window (minutes; default 60, clamped 5–1440), broken down by project and, within each project, by model; backs the "recent usage by project & model" panel |
 
 `GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
 is an addition beyond PLAN.md B4's three named routes — it backs the detail

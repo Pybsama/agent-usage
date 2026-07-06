@@ -5,8 +5,19 @@ tokens are going right now, split by model**, over a rolling recent window —
 placed directly under the Usage Limits card, above the Projects/Usage/Models
 tabs. Answers "which model have I been burning this last hour, and when."
 
-Status: PLANNED (2026-07-06). Scope is Track B (this repo) only; no changes to
-Track A / Grafana / netgate-monitoring.
+Status: BUILT — but PIVOTED (2026-07-06). The original time-bucketed "by model
+over time" design (below) turned out to duplicate what Grafana/OTel already show.
+The real need was the **project dimension** OTel lacks: *which project* is burning
+too much, and *on which model*, so you can take action. So the shipped panel is
+**"Recent usage · by project & model"** — one stacked bar per project (segments
+colored by model), sorted biggest-first, with a **1h/24h** window toggle and a
+Cost/Tokens toggle. Shipped: `store.recentByProjectModel` → `RecentUsage`,
+`/api/recent?window=` (project×model, no time buckets), the `renderRecent` stacked-
+bar panel + `modelColor` helper, store/server tests, `--interval 1` in the serve
+plist, and README notes. The time-bucket design below is kept for history only.
+
+Scope is Track B (this repo) only; no changes to Track A / Grafana /
+netgate-monitoring.
 
 ## Why this design
 

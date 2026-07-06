@@ -64,6 +64,14 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
+/** Parse a query param to an int, falling back to `def`, clamped to [min, max]. */
+function clampInt(raw: string | null, def: number, min: number, max: number): number {
+  if (raw === null || raw.trim() === "") return def; // Number(null/""/" ") is 0/NaN
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
 /** Serialize a Map<string, number> as [{ model, tokens }] for JSON. */
 function unknownBucket(m: Map<string, number>): { model: string; tokens: number }[] {
   return [...m.entries()]
@@ -279,6 +287,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         buildLimits(store, rateLimitsDir, new Date(), fableWeeklyBudgetUSD),
       );
     }
+    if (path === "/api/recent") {
+      // Recent usage over a rolling window, broken down by project and model.
+      // `window` is minutes (default 60 = last hour; the UI toggles 60/1440).
+      const window = clampInt(q.get("window"), 60, 5, 1440);
+      const now = new Date();
+      const sinceIso = new Date(now.getTime() - window * 60_000).toISOString();
+      return json(store.recentByProjectModel(sinceIso, now.toISOString()));
+    }
 
     return json({ error: "not found" }, 404);
   };
@@ -429,6 +445,24 @@ const INDEX_HTML = `<!doctype html>
   .fable { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
   .fable .fable-val { font-size: 15px; font-weight: 600; }
   .fable .note { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .recent-head { display: flex; justify-content: space-between; align-items: center;
+    gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+  .recent-toggles { display: flex; gap: 10px; flex-wrap: wrap; }
+  .recent-note { color: var(--muted); font-size: 12px; margin: 0 0 12px; }
+  .recent-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 14px; }
+  .recent-legend-row { display: flex; align-items: center; gap: 6px; font-size: 12px;
+    color: var(--muted); }
+  .recent-swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+  .pm-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; cursor: pointer; }
+  .pm-row:hover .pm-label { color: var(--fg); }
+  .pm-label { width: 180px; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; color: var(--muted); font-size: 13px; }
+  .pm-track { flex: 1; height: 16px; background: var(--panel2); border-radius: 4px;
+    overflow: hidden; }
+  .pm-fill { height: 100%; display: flex; border-radius: 4px; overflow: hidden; }
+  .pm-seg { height: 100%; }
+  .pm-val { width: 92px; text-align: right; font-variant-numeric: tabular-nums;
+    font-size: 13px; }
 </style>
 </head>
 <body>

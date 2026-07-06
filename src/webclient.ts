@@ -46,6 +46,24 @@ interface ModelSplit {
   messages: number;
   priced: boolean;
 }
+// Hand-duplicated from store.ts (RecentUsage et al.) — webclient can't import
+// store.ts (pulls in bun:sqlite). Keep in sync with the server types.
+interface ModelUsage {
+  model: string;
+  tokens: number;
+  costUSD: number;
+}
+interface ProjectModelUsage {
+  project: string;
+  tokens: number;
+  costUSD: number;
+  byModel: ModelUsage[];
+}
+interface RecentUsage {
+  window: { sinceIso: string; nowIso: string; windowMinutes: number };
+  projects: ProjectModelUsage[];
+  models: ModelUsage[];
+}
 interface Summary {
   host: string;
   generatedAt: string;
@@ -320,6 +338,167 @@ function renderLimits(l: Limits): HTMLElement {
     ),
   );
   panel.append(fable);
+  return panel;
+}
+
+// --- Recent usage by project & model -----------------------------------------
+
+type RecentMetric = "cost" | "tokens";
+// Its OWN var — deliberately not the tabs' `usageMetric`, so the two panels stay
+// independent. Defaults to cost ("which project is burning too much $").
+let recentMetric: RecentMetric = "cost";
+// Rolling window in minutes: 60 (last hour, default) or 1440 (last 24h). Changing
+// it re-fetches /api/recent (the window is a server-side query param).
+let recentWindowMin = 60;
+
+/**
+ * Stable per-model color: known tiers get a fixed hue; unknown ids get a
+ * deterministic hash → hue so they stay consistent across repaints. Shared by
+ * the chart segments and legend swatches.
+ */
+function modelColor(model: string): string {
+  const m = model.toLowerCase();
+  if (m.includes("opus")) return "#4c9aff";
+  if (m.includes("sonnet")) return "#7ee787";
+  if (m.includes("haiku")) return "#d2a8ff";
+  if (m.includes("fable")) return "#f0a35e";
+  if (m.includes("mythos")) return "#ff7b9c";
+  let h = 0;
+  for (let i = 0; i < model.length; i++) h = (h * 31 + model.charCodeAt(i)) >>> 0;
+  return `hsl(${h % 360} 55% 60%)`;
+}
+
+/** Short model label for the legend (drop the "claude-" prefix). */
+function modelLabel(model: string): string {
+  return model.replace(/^claude-/, "");
+}
+
+/** Human label for the current window ("hour", "24 hours", or "N min"). */
+function windowLabel(min: number): string {
+  if (min === 60) return "hour";
+  if (min === 1440) return "24 hours";
+  return `${min} min`;
+}
+
+function renderRecent(data: RecentUsage): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  const val = (u: ModelUsage | ProjectModelUsage) =>
+    recentMetric === "cost" ? u.costUSD : u.tokens;
+  const fmt = recentMetric === "cost" ? formatUsd : formatTokens;
+  const label = windowLabel(data.window.windowMinutes);
+
+  // Header: title + window (1h/24h) and metric (Cost/Tokens) toggles.
+  const head = el("div", { class: "recent-head" });
+  head.append(el("h2", { style: "margin:0" }, `Recent usage · by project & model`));
+
+  const toggles = el("div", { class: "recent-toggles" });
+  const winToggle = el("div", { class: "toggle" });
+  const mkWin = (text: string, min: number) => {
+    const b = el("button", min === recentWindowMin ? { class: "active" } : {}, text);
+    b.onclick = async () => {
+      if (min === recentWindowMin) return;
+      recentWindowMin = min;
+      // The window is a server-side param, so re-fetch — but only THIS panel, not
+      // the whole overview (nulling `recent` would make renderRoute reload all
+      // five endpoints and flash the page).
+      try {
+        recent = await getJSON<RecentUsage>("/api/recent?window=" + recentWindowMin);
+        void renderRoute();
+      } catch (err) {
+        app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
+      }
+    };
+    return b;
+  };
+  winToggle.append(mkWin("1h", 60), mkWin("24h", 1440));
+
+  const metricToggle = el("div", { class: "toggle" });
+  const mkMetric = (text: string, metric: RecentMetric) => {
+    const b = el("button", metric === recentMetric ? { class: "active" } : {}, text);
+    b.onclick = () => {
+      recentMetric = metric;
+      void renderRoute();
+    };
+    return b;
+  };
+  metricToggle.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
+  toggles.append(winToggle, metricToggle);
+  head.append(toggles);
+  panel.append(head);
+
+  panel.append(
+    el(
+      "div",
+      { class: "recent-note" },
+      `Last ${label} · freshness: local ~1 min · remote host up to ~10 min`,
+    ),
+  );
+
+  // "Activity" = any rows in the window. A project can still be $0 in Cost view
+  // if all its usage is on an unpriced/unknown model (the bucket the header
+  // separately warns about), so distinguish "nothing happened" from "nothing
+  // priced" — otherwise an unpriced-only window misreports as idle.
+  if (!data.projects.length) {
+    panel.append(el("div", { class: "muted" }, `No activity in the last ${label}.`));
+    return panel;
+  }
+  const ranked = [...data.projects]
+    .sort((a, b) => val(b) - val(a))
+    .filter((p) => val(p) > 0);
+  const max = ranked.length ? val(ranked[0]!) : 0;
+  if (max <= 0) {
+    const other = recentMetric === "cost" ? "Tokens" : "Cost";
+    panel.append(
+      el(
+        "div",
+        { class: "muted" },
+        `No ${recentMetric} recorded in the last ${label} (unpriced models?) — try the ${other} view.`,
+      ),
+    );
+    return panel;
+  }
+
+  // Shared color legend — only models with usage in the current metric, so a
+  // swatch never dangles without a matching bar segment.
+  const legend = el("div", { class: "recent-legend" });
+  for (const m of data.models) {
+    if (val(m) <= 0) continue;
+    const swatch = el("div", { class: "recent-swatch" });
+    swatch.style.background = modelColor(m.model);
+    legend.append(
+      el("div", { class: "recent-legend-row" }, swatch, modelLabel(m.model)),
+    );
+  }
+  panel.append(legend);
+
+  // One stacked bar per project: bar length ∝ project total (vs the biggest),
+  // segments within it ∝ each model's share. Click through to project detail.
+  for (const p of ranked) {
+    const total = val(p);
+    const row = el("div", { class: "pm-row" });
+    const track = el("div", { class: "pm-track" });
+    const fill = el("div", { class: "pm-fill" });
+    fill.style.width = `${Math.max(0.5, (total / max) * 100)}%`;
+    for (const m of p.byModel) {
+      const v = val(m);
+      if (v <= 0) continue;
+      const seg = el("div", { class: "pm-seg" });
+      seg.style.width = `${(v / total) * 100}%`;
+      seg.style.background = modelColor(m.model);
+      seg.title = `${modelLabel(m.model)}: ${fmt(v)}`;
+      fill.append(seg);
+    }
+    track.append(fill);
+    row.append(
+      el("div", { class: "pm-label", title: p.project }, projectLabel(p.project)),
+      track,
+      el("div", { class: "pm-val" }, fmt(total)),
+    );
+    row.onclick = () => {
+      location.hash = "#/project/" + encodeURIComponent(p.project);
+    };
+    panel.append(row);
+  }
   return panel;
 }
 
@@ -660,18 +839,21 @@ let summary: Summary | null = null;
 let projects: ProjectSummary[] | null = null;
 let models: ModelSplit[] | null = null;
 let limits: Limits | null = null;
+let recent: RecentUsage | null = null;
 
 async function loadOverview(): Promise<void> {
-  const [s, p, m, l] = await Promise.all([
+  const [s, p, m, l, r] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
     getJSON<{ models: ModelSplit[] }>("/api/models"),
     getJSON<Limits>("/api/limits"),
+    getJSON<RecentUsage>("/api/recent?window=" + recentWindowMin),
   ]);
   summary = s;
   projects = p.projects;
   models = m.models;
   limits = l;
+  recent = r;
 }
 
 async function renderRoute(): Promise<void> {
@@ -682,10 +864,11 @@ async function renderRoute(): Promise<void> {
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
-    if (!summary || !projects || !models || !limits) await loadOverview();
+    if (!summary || !projects || !models || !limits || !recent) await loadOverview();
     app.replaceChildren(
       renderHeader(summary!),
       renderLimits(limits!),
+      renderRecent(recent!),
       renderOverviewBody(projects!, models!),
     );
   } catch (err) {
@@ -729,6 +912,7 @@ setInterval(() => {
     projects = null;
     models = null;
     limits = null;
+    recent = null;
     void renderRoute();
   }
 }, 60_000);

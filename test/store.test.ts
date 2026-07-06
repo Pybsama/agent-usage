@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
+import { costForTokens } from "../src/pricing";
 import type { UsageRow } from "../src/parse";
 
 const ROOTS = new Set([
@@ -224,6 +225,89 @@ describe("aged-out file rows survive re-ingest", () => {
     ).map((r) => r.message_id);
     expect(ids).toEqual(["new1", "old1"]);
     store2.close();
+  });
+});
+
+describe("SqliteStore.recentByProjectModel", () => {
+  const SINCE = "2026-07-03T10:00:00.000Z";
+  const NOW = "2026-07-03T11:00:00.000Z"; // 60-min window
+  const PA = "/Users/rune/source/private/torrent-manager";
+  const PB = "/Users/rune/source/private/aksje-trader";
+
+  test("groups by project then model, sorted cost-desc", () => {
+    const store = new SqliteStore(join(dir, "r.db"), { host: "h" });
+    // Project A: a big Opus spend + a little Sonnet. Project B: only Sonnet.
+    store.upsert(row({ messageId: "a", timestamp: "2026-07-03T10:10:00.000Z", project: PA, model: "claude-opus-4-8", input: 100000, output: 20000 }));
+    store.upsert(row({ messageId: "b", timestamp: "2026-07-03T10:20:00.000Z", project: PA, model: "claude-sonnet-5", input: 1000, output: 100 }));
+    store.upsert(row({ messageId: "c", timestamp: "2026-07-03T10:30:00.000Z", project: PB, model: "claude-sonnet-5", input: 2000, output: 200 }));
+
+    const r = store.recentByProjectModel(SINCE, NOW);
+    expect(r.window).toEqual({ sinceIso: SINCE, nowIso: NOW, windowMinutes: 60 });
+    // Project A (bigger cost) comes first.
+    expect(r.projects.map((p) => p.project)).toEqual([PA, PB]);
+    // Within A, Opus (bigger) before Sonnet.
+    expect(r.projects[0]!.byModel.map((m) => m.model)).toEqual([
+      "claude-opus-4-8",
+      "claude-sonnet-5",
+    ]);
+    // Project totals fold both models.
+    expect(r.projects[0]!.tokens).toBe(100000 + 20000 + 1000 + 100);
+    store.close();
+  });
+
+  test("folds cost per (project, model) via costForTokens; window models total", () => {
+    const store = new SqliteStore(join(dir, "r.db"), { host: "h" });
+    const t = { input: 5000, output: 800, cacheRead: 3000, cacheWrite5m: 200, cacheWrite1h: 10 };
+    store.upsert(row({ messageId: "a", timestamp: "2026-07-03T10:10:00.000Z", project: PA, model: "claude-opus-4-8", ...t }));
+    store.upsert(row({ messageId: "b", timestamp: "2026-07-03T10:20:00.000Z", project: PB, model: "claude-opus-4-8", ...t }));
+
+    const r = store.recentByProjectModel(SINCE, NOW);
+    const per = costForTokens("claude-opus-4-8", t);
+    expect(r.projects[0]!.byModel[0]!.costUSD).toBeCloseTo(per, 10);
+    // The window model totals aggregate across projects.
+    expect(r.models).toHaveLength(1);
+    expect(r.models[0]!.model).toBe("claude-opus-4-8");
+    expect(r.models[0]!.costUSD).toBeCloseTo(per * 2, 10);
+    store.close();
+  });
+
+  test("filter is inclusive on both ends; out-of-window rows are excluded", () => {
+    const store = new SqliteStore(join(dir, "r.db"), { host: "h" });
+    store.upsert(row({ messageId: "before", timestamp: "2026-07-03T09:59:00.000Z", project: PA }));
+    store.upsert(row({ messageId: "atSince", timestamp: SINCE, project: PA }));
+    store.upsert(row({ messageId: "atNow", timestamp: NOW, project: PA }));
+    store.upsert(row({ messageId: "after", timestamp: "2026-07-03T11:01:00.000Z", project: PA }));
+
+    const r = store.recentByProjectModel(SINCE, NOW);
+    // Only the two boundary rows count (110 tokens each = 220).
+    expect(r.projects).toHaveLength(1);
+    expect(r.projects[0]!.tokens).toBe(220);
+    const modelSum = r.models.reduce((n, m) => n + m.tokens, 0);
+    expect(modelSum).toBe(220);
+    store.close();
+  });
+
+  test("an unpriced model contributes tokens but $0 cost (activity != priced)", () => {
+    // The client distinguishes "no activity" from "nothing priced" using this:
+    // a project can have real tokens while its cost is 0 (unknown/unpriced model).
+    const store = new SqliteStore(join(dir, "r.db"), { host: "h" });
+    store.upsert(row({ messageId: "u", timestamp: "2026-07-03T10:10:00.000Z", project: PA, model: "made-up-model-x", input: 1000, output: 100 }));
+    const r = store.recentByProjectModel(SINCE, NOW);
+    expect(r.projects).toHaveLength(1);
+    expect(r.projects[0]!.tokens).toBe(1100);
+    expect(r.projects[0]!.costUSD).toBe(0); // unpriced → $0
+    expect(r.models[0]!.tokens).toBe(1100);
+    expect(r.models[0]!.costUSD).toBe(0);
+    store.close();
+  });
+
+  test("empty window yields no projects or models", () => {
+    const store = new SqliteStore(join(dir, "r.db"), { host: "h" });
+    store.upsert(row({ messageId: "old", timestamp: "2026-07-03T09:00:00.000Z", project: PA }));
+    const r = store.recentByProjectModel(SINCE, NOW);
+    expect(r.projects).toEqual([]);
+    expect(r.models).toEqual([]);
+    store.close();
   });
 });
 
