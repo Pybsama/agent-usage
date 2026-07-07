@@ -47,6 +47,24 @@ export interface AgentLink {
   agentType?: string;
   /** From `toolUseResult.agentId` (result side). */
   agentId?: string;
+  /**
+   * Skill turn the launch happened inside (launch side; the innermost open
+   * span). Lets subagent rows inherit the skill that spawned them — most of a
+   * skill like /code-review's cost is in its subagents, not the main turn.
+   */
+  skill?: string;
+}
+
+/**
+ * A direct tag on one message row: the skill turn it was part of, or the MCP
+ * server it called. Unlike agent types these are OVERLAPPING slices (a row
+ * can carry several tags), so tag totals do not sum to the grand total.
+ */
+export interface MessageTag {
+  messageId: string;
+  requestId: string | null;
+  kind: "skill" | "mcp";
+  name: string;
 }
 
 /** Agent/Task launches with no explicit subagent_type run this agent type. */
@@ -205,4 +223,67 @@ export function agentLinksFromEntry(entry: unknown): AgentLink[] {
     if (result) links.push({ toolUseId: result.tool_use_id, agentId });
   }
   return links;
+}
+
+/** `<command-name>/foo</command-name>` markers in typed slash-command prompts. */
+const COMMAND_NAME_RE = /<command-name>\/?([^<\s]+)<\/command-name>/g;
+
+/**
+ * Skill turns this entry OPENS: a `Skill` tool_use's `input.skill`, or the
+ * `<command-name>` marker a typed slash command leaves in the user prompt.
+ * A span stays open until the next real user turn (see `isUserTurnBoundary`);
+ * the scanner tags every usage row inside it.
+ */
+export function skillInvocationsFromEntry(entry: unknown): string[] {
+  const obj = entry as any;
+  const content = obj?.message?.content;
+  const names: string[] = [];
+
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (
+        block?.type === "tool_use" &&
+        block.name === "Skill" &&
+        typeof block.input?.skill === "string" &&
+        block.input.skill
+      ) {
+        names.push(block.input.skill);
+      }
+    }
+  } else if (typeof content === "string" && content.includes("<command-name>")) {
+    for (const m of content.matchAll(COMMAND_NAME_RE)) names.push(m[1]!);
+  }
+  return names;
+}
+
+/**
+ * MCP servers this entry's own tool_use blocks call (`mcp__<server>__<tool>`).
+ * Tags the calling message only — the request that carried the tool schemas
+ * and produced the call.
+ */
+export function mcpServersFromEntry(entry: unknown): string[] {
+  const content = (entry as any)?.message?.content;
+  if (!Array.isArray(content)) return [];
+  const servers = new Set<string>();
+  for (const block of content) {
+    if (block?.type === "tool_use" && typeof block.name === "string") {
+      const m = /^mcp__(.+?)__/.exec(block.name);
+      if (m) servers.add(m[1]!);
+    }
+  }
+  return [...servers];
+}
+
+/**
+ * Whether this entry is a REAL user turn (typed prompt / queued message), the
+ * boundary that closes open skill spans. Tool-result user lines are the
+ * model's own tool loop, not a new turn, and never close a span.
+ */
+export function isUserTurnBoundary(entry: unknown): boolean {
+  const obj = entry as any;
+  if (obj?.type !== "user" || obj?.message?.role !== "user") return false;
+  const content = obj.message.content;
+  if (typeof content === "string") return true;
+  if (!Array.isArray(content)) return false;
+  return !content.some((b: any) => b?.type === "tool_result");
 }

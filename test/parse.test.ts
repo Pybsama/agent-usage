@@ -1,5 +1,11 @@
 import { expect, test, describe } from "bun:test";
-import { agentLinksFromEntry, parseLine } from "../src/parse";
+import {
+  agentLinksFromEntry,
+  isUserTurnBoundary,
+  mcpServersFromEntry,
+  parseLine,
+  skillInvocationsFromEntry,
+} from "../src/parse";
 
 const ctx = {
   sourceFile: "/fake/file.jsonl",
@@ -173,5 +179,61 @@ describe("agentLinksFromEntry", () => {
         toolUseResult: { stdout: "ok" },
       }),
     ).toEqual([]);
+  });
+});
+
+describe("skill / MCP / turn-boundary extractors", () => {
+  test("Skill tool_use and <command-name> markers open spans", () => {
+    expect(
+      skillInvocationsFromEntry({
+        message: {
+          content: [
+            { type: "tool_use", id: "t1", name: "Skill", input: { skill: "code-review", args: "main" } },
+          ],
+        },
+      }),
+    ).toEqual(["code-review"]);
+    expect(
+      skillInvocationsFromEntry({
+        type: "user",
+        message: { role: "user", content: "<command-name>/commit</command-name>\n<command-message>commit</command-message>" },
+      }),
+    ).toEqual(["commit"]);
+    expect(skillInvocationsFromEntry({ message: { content: "hello" } })).toEqual([]);
+  });
+
+  test("mcpServersFromEntry extracts distinct server names", () => {
+    expect(
+      mcpServersFromEntry({
+        message: {
+          content: [
+            { type: "tool_use", id: "a", name: "mcp__github__search_issues", input: {} },
+            { type: "tool_use", id: "b", name: "mcp__github__get_issue", input: {} },
+            { type: "tool_use", id: "c", name: "mcp__claude_ai_Context7__query-docs", input: {} },
+            { type: "tool_use", id: "d", name: "Bash", input: {} },
+          ],
+        },
+      }).sort(),
+    ).toEqual(["claude_ai_Context7", "github"]);
+  });
+
+  test("isUserTurnBoundary: real prompts yes, tool results no", () => {
+    expect(
+      isUserTurnBoundary({ type: "user", message: { role: "user", content: "do the thing" } }),
+    ).toBe(true);
+    expect(
+      isUserTurnBoundary({
+        type: "user",
+        message: { role: "user", content: [{ type: "text", text: "queued message" }] },
+      }),
+    ).toBe(true);
+    expect(
+      isUserTurnBoundary({
+        type: "user",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] },
+      }),
+    ).toBe(false);
+    expect(isUserTurnBoundary({ type: "assistant", message: { role: "assistant", content: [] } })).toBe(false);
+    expect(isUserTurnBoundary({ type: "queue-operation" })).toBe(false);
   });
 });

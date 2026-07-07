@@ -281,7 +281,7 @@ export function runIngest(
 ): number {
   if (!roots.length) return 0;
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store, links: store });
+  const scanner = new UsageScanner({ cursors: store, rows: store, links: store, tags: store });
   scanner.scan(roots);
   return store.count() - before;
 }
@@ -413,6 +413,20 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           ? new Date(Date.now() - hours * 3_600_000).toISOString()
           : undefined;
       return json({ agents: store.agentTypeTotals(sinceIso) });
+    }
+    if (path === "/api/tags") {
+      // Totals per skill / MCP server — overlapping slices, not a partition
+      // (see SqliteStore.tagTotals). Same ?hours= convention as /api/agents.
+      const kind = q.get("kind");
+      if (kind !== "skill" && kind !== "mcp") {
+        return json({ error: "kind must be 'skill' or 'mcp'" }, 400);
+      }
+      const hours = clampInt(q.get("hours"), 0, 0, 24 * 365);
+      const sinceIso =
+        hours > 0
+          ? new Date(Date.now() - hours * 3_600_000).toISOString()
+          : undefined;
+      return json({ tags: store.tagTotals(kind, sinceIso) });
     }
     if (path === "/api/limits") {
       return json(

@@ -127,7 +127,7 @@ function ingest(argv: string[]): void {
     console.log(`--relink: cleared ${num(cleared)} main-transcript cursors`);
   }
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store, links: store });
+  const scanner = new UsageScanner({ cursors: store, rows: store, links: store, tags: store });
   scanner.scan(roots);
   const after = store.count();
   store.close();
@@ -171,6 +171,25 @@ function report(argv: string[]): void {
       console.log(
         `  ${a.agentType.padEnd(apad)}  ${usd(a.costUSD).padStart(10)}${share}  ` +
           `${num(a.totalTokens).padStart(14)} tok  ${num(a.messages).padStart(6)} msg`,
+      );
+    }
+  }
+
+  // Skill / MCP slices are OVERLAPPING (a message can carry several tags), so
+  // shares can exceed 100% in total and never claim to be a breakdown.
+  for (const [kind, title] of [
+    ["skill", "Per-skill usage (overlapping slices)"],
+    ["mcp", "Per-MCP-server usage (overlapping slices)"],
+  ] as const) {
+    const tags = store.tagTotals(kind);
+    if (!tags.length) continue;
+    console.log(`\n${title}:`);
+    const tpad = Math.min(40, Math.max(...tags.map((t) => t.name.length)));
+    for (const t of tags) {
+      const share = g.costUSD > 0 ? ` ${((t.costUSD / g.costUSD) * 100).toFixed(1).padStart(5)}%` : "";
+      console.log(
+        `  ${t.name.padEnd(tpad)}  ${usd(t.costUSD).padStart(10)}${share}  ` +
+          `${num(t.totalTokens).padStart(14)} tok  ${num(t.messages).padStart(6)} msg`,
       );
     }
   }
@@ -299,7 +318,7 @@ function sync(argv: string[]): void {
   const roots = rootsFromConfig(cfg);
   const store = openStore(db === DEFAULT_DB && cfg.db ? cfg.db : db);
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store, links: store });
+  const scanner = new UsageScanner({ cursors: store, rows: store, links: store, tags: store });
   scanner.scan(roots);
   const after = store.count();
   store.close();

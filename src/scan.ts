@@ -16,9 +16,13 @@ import {
 } from "node:fs";
 import {
   agentLinksFromEntry,
+  isUserTurnBoundary,
+  mcpServersFromEntry,
   parseEntry,
   rowFromEntry,
+  skillInvocationsFromEntry,
   type AgentLink,
+  type MessageTag,
   type UsageRow,
 } from "./parse";
 import {
@@ -53,6 +57,13 @@ export interface FileCursor {
   offset: number;
   size: number;
   mtimeMs: number;
+  /**
+   * Skill spans still open at `offset`. A skill turn routinely spans several
+   * incremental scans (the serve ingest ticks every minute), so the open-span
+   * set must survive with the cursor or every span would silently end at the
+   * first scan boundary. Empty/absent when no span is open.
+   */
+  openSkills?: string[];
 }
 
 /**
@@ -86,6 +97,15 @@ export interface AgentLinkStore {
   upsertLink(link: AgentLink): void;
 }
 
+/**
+ * Pluggable sink for message tags (skill spans / MCP calls). Tags are
+ * immutable facts, so `upsertTag` only needs insert-if-absent semantics.
+ * The default is in-memory; the SQLite store persists.
+ */
+export interface TagStore {
+  upsertTag(tag: MessageTag): void;
+}
+
 export interface ScannerOptions {
   /** Predicate for project-root detection; defaults to a `.git` check. */
   isProjectRoot?: IsProjectRoot;
@@ -95,6 +115,8 @@ export interface ScannerOptions {
   rows?: RowStore;
   /** Agent-link backend; defaults to in-memory. */
   links?: AgentLinkStore;
+  /** Message-tag backend; defaults to in-memory. */
+  tags?: TagStore;
 }
 
 const NEWLINE = 0x0a;
@@ -138,7 +160,17 @@ class MapLinkStore implements AgentLinkStore {
       toolUseId: link.toolUseId,
       agentType: link.agentType ?? existing?.agentType,
       agentId: link.agentId ?? existing?.agentId,
+      skill: link.skill ?? existing?.skill,
     });
+  }
+}
+
+/** In-memory tag backend (default): insert-if-absent per composite key. */
+class MapTagStore implements TagStore {
+  constructor(private readonly map: Map<string, MessageTag>) {}
+  upsertTag(tag: MessageTag) {
+    const key = `${tag.messageId} ${tag.requestId ?? ""} ${tag.kind} ${tag.name}`;
+    if (!this.map.has(key)) this.map.set(key, tag);
   }
 }
 
@@ -150,10 +182,13 @@ export class UsageScanner {
   readonly rows = new Map<string, UsageRow>();
   /** toolUseId -> merged agent link for the default in-memory backend. */
   readonly agentLinks = new Map<string, AgentLink>();
+  /** Composite-keyed message tags for the default in-memory backend. */
+  readonly messageTags = new Map<string, MessageTag>();
   private readonly memCursors = new Map<string, FileCursor>();
   private readonly cursorStore: CursorStore;
   private readonly rowStore: RowStore;
   private readonly linkStore: AgentLinkStore;
+  private readonly tagStore: TagStore;
   private readonly isProjectRoot: IsProjectRoot;
 
   constructor(opts: ScannerOptions = {}) {
@@ -161,6 +196,7 @@ export class UsageScanner {
     this.cursorStore = opts.cursors ?? new MapCursorStore(this.memCursors);
     this.rowStore = opts.rows ?? new MapRowStore(this.rows);
     this.linkStore = opts.links ?? new MapLinkStore(this.agentLinks);
+    this.tagStore = opts.tags ?? new MapTagStore(this.messageTags);
   }
 
   /**
@@ -256,24 +292,58 @@ export class UsageScanner {
     }
     const persistOffset = lastNewline >= start ? lastNewline + 1 : start;
 
+    // Skill spans open at the resume point. A rescan-from-0 starts empty; an
+    // append-resume restores the set saved with the cursor, so a turn that
+    // spans several incremental scans keeps tagging. Insertion order is kept
+    // (a JS Set) so "the innermost open skill" is simply the last one.
+    const openSkills = new Set<string>(start > 0 ? (prev?.openSkills ?? []) : []);
+
     const text = buf.subarray(start).toString("utf8");
     for (const line of text.split("\n")) {
       if (!line) continue;
-      // Parse the JSON once and feed both extractors: the usage row and the
-      // agent-link halves that map subagent transcripts to their type.
+      // Parse the JSON once and feed every extractor: the usage row, the
+      // agent-link halves, skill-span boundaries, and MCP calls.
       const entry = parseEntry(line);
       if (!entry) continue;
+
+      // A real user turn closes all open spans; the same entry may then open
+      // new ones (a typed slash command is both boundary and invocation).
+      if (isUserTurnBoundary(entry)) openSkills.clear();
+      for (const skill of skillInvocationsFromEntry(entry)) openSkills.add(skill);
+
       const row = rowFromEntry(entry, ctx);
       // Dedup policy (latest-occurrence-by-timestamp wins) lives in the row
       // store's upsert so it is applied uniformly by both the in-memory and
       // SQLite backends — see RowStore.
-      if (row) this.rowStore.upsert(row);
+      if (row) {
+        this.rowStore.upsert(row);
+        const tag = (kind: MessageTag["kind"], name: string) =>
+          this.tagStore.upsertTag({
+            messageId: row.messageId,
+            requestId: row.requestId,
+            kind,
+            name,
+          });
+        for (const skill of openSkills) tag("skill", skill);
+        for (const server of mcpServersFromEntry(entry)) tag("mcp", server);
+      }
+
+      const innermostSkill = [...openSkills].at(-1);
       for (const link of agentLinksFromEntry(entry)) {
-        this.linkStore.upsertLink(link);
+        // Launch halves inherit the innermost open skill, so a skill's
+        // subagents count toward it (result halves carry no skill).
+        this.linkStore.upsertLink(
+          link.agentType && innermostSkill ? { ...link, skill: innermostSkill } : link,
+        );
       }
     }
 
-    this.cursorStore.set(file, { offset: persistOffset, size, mtimeMs });
+    this.cursorStore.set(file, {
+      offset: persistOffset,
+      size,
+      mtimeMs,
+      openSkills: openSkills.size ? [...openSkills] : undefined,
+    });
   }
 }
 

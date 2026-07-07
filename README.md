@@ -80,6 +80,17 @@ once both cover a full day.
   runs in between and burns the reset cursors without collecting links,
   recover with `ingest --relink`, which clears the main-transcript cursors
   again and re-reads.
+- **Skill & MCP tagging**: every usage row is tagged with the **skill turns**
+  it was part of (a `Skill` tool_use or a typed `<command-name>` slash command
+  opens a span; the next real user turn closes it — tool-result lines don't)
+  and the **MCP servers** its own `mcp__<server>__<tool>` calls hit. Open
+  spans are persisted with the file cursor, so a turn that stretches across
+  the 1-minute incremental ingests keeps tagging. Subagents launched inside a
+  span inherit its skill via the agent link, so `/code-review`'s reviewer
+  agents count toward `/code-review`. These are **overlapping slices** — a
+  row can carry several tags — so unlike agent types they do not sum to the
+  grand total. Attribution is a turn-shaped heuristic, the same one the
+  built-in `/usage` insights use, not an exact meter.
 
 ## Layout
 
@@ -183,6 +194,7 @@ interval takes effect only after `make install` (re-renders the LaunchAgent), no
 | `GET /api/sessions?project=&limit=` | `{ sessions[] }` — recent sessions with folded totals, newest first (default limit 50) |
 | `GET /api/models?project=` | `{ models[] }` — per-model token/cost split for a project (`priced` flags the unknown-model bucket) |
 | `GET /api/agents?hours=` | `{ agents[] }` — token/cost totals per **subagent type** (plus `(main session)` / `(unknown agent)` buckets; the slices partition the grand total), optionally over a trailing window; backs the overview **Agents** tab |
+| `GET /api/tags?kind=skill\|mcp&hours=` | `{ tags[] }` — token/cost totals per **skill** or **MCP server**. Overlapping slices (a message can carry several tags), so they do NOT sum to the grand total; backs the **Skills** / **MCP** tabs |
 | `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot across all hosts (with reset countdowns, `ageSeconds`, `stale`) and Fable-5 consumption over the weekly window |
 | `GET /api/recent?window=` | `{ window, projects[], models[] }` — recent usage over a rolling window (minutes; default 60, clamped 5–1440), broken down by project and, within each project, by model; backs the "recent usage by project & model" panel |
 

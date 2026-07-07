@@ -49,6 +49,9 @@ interface ModelSplit {
 interface AgentTypeTotals extends Totals {
   agentType: string;
 }
+interface TagTotals extends Totals {
+  name: string;
+}
 // Hand-duplicated from store.ts (RecentUsage et al.) — webclient can't import
 // store.ts (pulls in bun:sqlite). Keep in sync with the server types.
 interface ModelUsage {
@@ -596,7 +599,11 @@ interface UsageBarItem {
   onClick?: () => void;
 }
 
-function renderUsageBars(heading: string, items: UsageBarItem[]): HTMLElement {
+function renderUsageBars(
+  heading: string,
+  items: UsageBarItem[],
+  note?: string,
+): HTMLElement {
   const panel = el("div", { class: "panel" });
   const head = el("div", {
     style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:12px",
@@ -615,6 +622,9 @@ function renderUsageBars(heading: string, items: UsageBarItem[]): HTMLElement {
   toggle.append(mkBtn("Cost", "costUSD"), mkBtn("Tokens", "totalTokens"));
   head.append(toggle);
   panel.append(head);
+  if (note) {
+    panel.append(el("div", { class: "recent-note" }, note));
+  }
 
   if (!items.length) {
     panel.append(el("div", { class: "muted" }, "No data."));
@@ -684,42 +694,52 @@ function renderAgentUsageBars(agents: AgentTypeTotals[]): HTMLElement {
   );
 }
 
+function renderTagUsageBars(heading: string, tags: TagTotals[]): HTMLElement {
+  return renderUsageBars(
+    heading,
+    tags.map((t) => ({
+      label: t.name,
+      title: `${t.name} · ${t.messages} messages`,
+      costUSD: t.costUSD,
+      totalTokens: t.totalTokens,
+    })),
+    "Overlapping slices — a message can carry several tags, so these do not sum to the total.",
+  );
+}
+
 // --- Overview tabs -----------------------------------------------------------
 
-type Tab = "projects" | "usage" | "models" | "agents";
+type Tab = "projects" | "usage" | "models" | "agents" | "skills" | "mcp";
 let activeTab: Tab = "projects";
 
 function renderOverviewBody(
   projects: ProjectSummary[],
   models: ModelSplit[],
   agentTypes: AgentTypeTotals[],
+  skills: TagTotals[],
+  mcp: TagTotals[],
 ): HTMLElement {
+  // Exhaustive per-tab views: adding a Tab without a view is a type error.
+  const views: Record<Tab, { label: string; render: () => HTMLElement }> = {
+    projects: { label: "Projects", render: () => renderProjects(projects) },
+    usage: { label: "Usage", render: () => renderProjectUsageBars(projects) },
+    models: { label: "Models", render: () => renderModelUsageBars(models) },
+    agents: { label: "Agents", render: () => renderAgentUsageBars(agentTypes) },
+    skills: { label: "Skills", render: () => renderTagUsageBars("Usage during skill turns", skills) },
+    mcp: { label: "MCP", render: () => renderTagUsageBars("Usage by MCP server", mcp) },
+  };
+
   const wrap = el("div", {});
   const tabs = el("div", { class: "tabs" });
-  const mkTab = (label: string, id: Tab) => {
-    const t = el("div", { class: id === activeTab ? "tab active" : "tab" }, label);
+  for (const [id, view] of Object.entries(views) as [Tab, { label: string }][]) {
+    const t = el("div", { class: id === activeTab ? "tab active" : "tab" }, view.label);
     t.onclick = () => {
       activeTab = id;
       void renderRoute();
     };
-    return t;
-  };
-  tabs.append(
-    mkTab("Projects", "projects"),
-    mkTab("Usage", "usage"),
-    mkTab("Models", "models"),
-    mkTab("Agents", "agents"),
-  );
-  wrap.append(tabs);
-  wrap.append(
-    activeTab === "agents"
-      ? renderAgentUsageBars(agentTypes)
-      : activeTab === "models"
-        ? renderModelUsageBars(models)
-        : activeTab === "usage"
-          ? renderProjectUsageBars(projects)
-          : renderProjects(projects),
-  );
+    tabs.append(t);
+  }
+  wrap.append(tabs, views[activeTab].render());
   return wrap;
 }
 
@@ -865,15 +885,19 @@ let summary: Summary | null = null;
 let projects: ProjectSummary[] | null = null;
 let models: ModelSplit[] | null = null;
 let agentTypes: AgentTypeTotals[] | null = null;
+let skillTags: TagTotals[] | null = null;
+let mcpTags: TagTotals[] | null = null;
 let limits: Limits | null = null;
 let recent: RecentUsage | null = null;
 
 async function loadOverview(): Promise<void> {
-  const [s, p, m, a, l, r] = await Promise.all([
+  const [s, p, m, a, sk, mc, l, r] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
     getJSON<{ models: ModelSplit[] }>("/api/models"),
     getJSON<{ agents: AgentTypeTotals[] }>("/api/agents"),
+    getJSON<{ tags: TagTotals[] }>("/api/tags?kind=skill"),
+    getJSON<{ tags: TagTotals[] }>("/api/tags?kind=mcp"),
     getJSON<Limits>("/api/limits"),
     getJSON<RecentUsage>("/api/recent?window=" + recentWindowMin),
   ]);
@@ -881,6 +905,8 @@ async function loadOverview(): Promise<void> {
   projects = p.projects;
   models = m.models;
   agentTypes = a.agents;
+  skillTags = sk.tags;
+  mcpTags = mc.tags;
   limits = l;
   recent = r;
 }
@@ -893,13 +919,16 @@ async function renderRoute(): Promise<void> {
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
-    if (!summary || !projects || !models || !agentTypes || !limits || !recent)
+    if (
+      !summary || !projects || !models || !agentTypes ||
+      !skillTags || !mcpTags || !limits || !recent
+    )
       await loadOverview();
     app.replaceChildren(
       renderHeader(summary!),
       renderLimits(limits!),
       renderRecent(recent!),
-      renderOverviewBody(projects!, models!, agentTypes!),
+      renderOverviewBody(projects!, models!, agentTypes!, skillTags!, mcpTags!),
     );
   } catch (err) {
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
@@ -942,6 +971,8 @@ setInterval(() => {
     projects = null;
     models = null;
     agentTypes = null;
+    skillTags = null;
+    mcpTags = null;
     limits = null;
     recent = null;
     void renderRoute();

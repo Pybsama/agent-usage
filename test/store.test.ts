@@ -433,10 +433,11 @@ describe("pre-agent-attribution DB migration", () => {
       { message_id: "m1", agent_id: null },
       { message_id: "m2", agent_id: "a7" },
     ]);
-    // Main-transcript cursor cleared (forces a link-extracting re-read); the
-    // subagent file's cursor survives (its rows were backfilled in place).
+    // Every cursor is cleared: the agent migration resets main transcripts
+    // for link extraction, and the tag migration that follows drops the rest
+    // (subagents call MCP tools too, so their history needs a re-read).
     expect(store.get("/tree/p/main.jsonl")).toBeUndefined();
-    expect(store.get("/tree/p/s1/subagents/agent-a7.jsonl")).toBeDefined();
+    expect(store.get("/tree/p/s1/subagents/agent-a7.jsonl")).toBeUndefined();
     // Idempotent: reopening migrates nothing further.
     store.close();
     const again = new SqliteStore(dbPath, { host: "h" });

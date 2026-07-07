@@ -18,8 +18,19 @@
 
 import { Database } from "bun:sqlite";
 import { hostname } from "node:os";
-import { agentIdFromPath, type AgentLink, type UsageRow } from "./parse";
-import type { AgentLinkStore, CursorStore, FileCursor, RowStore } from "./scan";
+import {
+  agentIdFromPath,
+  type AgentLink,
+  type MessageTag,
+  type UsageRow,
+} from "./parse";
+import type {
+  AgentLinkStore,
+  CursorStore,
+  FileCursor,
+  RowStore,
+  TagStore,
+} from "./scan";
 import {
   emptyTotals,
   localDate,
@@ -55,23 +66,38 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE TABLE IF NOT EXISTS cursors (
-  file     TEXT PRIMARY KEY,
-  offset   INTEGER NOT NULL,
-  size     INTEGER NOT NULL,
-  mtime_ms REAL    NOT NULL
+  file        TEXT PRIMARY KEY,
+  offset      INTEGER NOT NULL,
+  size        INTEGER NOT NULL,
+  mtime_ms    REAL    NOT NULL,
+  open_skills TEXT
 );
 
 -- agentId -> subagent-type links, keyed by the Agent/Task tool_use id. The
--- launch line contributes agent_type, the result line agent_id; upsertLink
+-- launch line contributes agent_type (and the skill span it happened inside,
+-- so subagent rows inherit the skill), the result line agent_id; upsertLink
 -- merges the halves. Joined against messages.agent_id at query time (derive
 -- on read), so a link that arrives after its subagent rows still attributes
 -- them — no row rewrite needed.
 CREATE TABLE IF NOT EXISTS agent_links (
   tool_use_id TEXT PRIMARY KEY,
   agent_id    TEXT,
-  agent_type  TEXT
+  agent_type  TEXT,
+  skill       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_agent_links_agent_id ON agent_links(agent_id);
+
+-- Direct per-message tags: the skill turn(s) a row was part of, the MCP
+-- server(s) it called. Overlapping slices, not a partition — a row can carry
+-- several tags, so tag totals do NOT sum to the grand total.
+CREATE TABLE IF NOT EXISTS message_tags (
+  message_id TEXT NOT NULL,
+  request_id TEXT NOT NULL DEFAULT '',
+  kind       TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  PRIMARY KEY (message_id, request_id, kind, name)
+);
+CREATE INDEX IF NOT EXISTS idx_message_tags_kind_name ON message_tags(kind, name);
 
 -- Token-only day/project/model rollups. Cost is not expressible in plain SQL
 -- (per-model rates + cache multipliers), so the query helpers below fold these
@@ -199,6 +225,15 @@ export interface AgentTypeTotals extends Totals {
   agentType: string;
 }
 
+/**
+ * Token/cost totals for one tag name (a skill or an MCP server). Overlapping
+ * slices — a message can carry several tags — so these do NOT sum to the
+ * grand total, unlike the agent-type partition.
+ */
+export interface TagTotals extends Totals {
+  name: string;
+}
+
 /** One project's recent usage, split by model (PLAN-recent-by-model). */
 export interface ProjectModelUsage {
   project: string;
@@ -226,12 +261,15 @@ export interface SqliteStoreOptions {
   host?: string;
 }
 
-export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
+export class SqliteStore
+  implements RowStore, CursorStore, AgentLinkStore, TagStore
+{
   readonly db: Database;
   readonly host: string;
 
   private readonly upsertStmt;
   private readonly upsertLinkStmt;
+  private readonly upsertTagStmt;
   private readonly getCursorStmt;
   private readonly setCursorStmt;
   private readonly countStmt;
@@ -247,6 +285,7 @@ export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrateAgentAttribution();
     this.db.exec(SCHEMA);
+    this.migrateTagAttribution();
 
     // Upsert with latest-occurrence-by-timestamp-wins dedup: on a key conflict
     // only overwrite when the incoming row is at least as new. Never lets an
@@ -292,32 +331,38 @@ export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
     // re-read from 0 (migration catch-up, rsync temp+rename) re-emits all of a
     // file's launch/result lines, and without it each one dirties the row.
     this.upsertLinkStmt = this.db.query(
-      `INSERT INTO agent_links (tool_use_id, agent_id, agent_type)
-       VALUES ($tool_use_id, $agent_id, $agent_type)
+      `INSERT INTO agent_links (tool_use_id, agent_id, agent_type, skill)
+       VALUES ($tool_use_id, $agent_id, $agent_type, $skill)
        ON CONFLICT(tool_use_id) DO UPDATE SET
          agent_id = COALESCE(excluded.agent_id, agent_links.agent_id),
-         agent_type = COALESCE(excluded.agent_type, agent_links.agent_type)
+         agent_type = COALESCE(excluded.agent_type, agent_links.agent_type),
+         skill = COALESCE(excluded.skill, agent_links.skill)
        WHERE agent_links.agent_id IS NOT COALESCE(excluded.agent_id, agent_links.agent_id)
-          OR agent_links.agent_type IS NOT COALESCE(excluded.agent_type, agent_links.agent_type)`,
+          OR agent_links.agent_type IS NOT COALESCE(excluded.agent_type, agent_links.agent_type)
+          OR agent_links.skill IS NOT COALESCE(excluded.skill, agent_links.skill)`,
+    );
+    this.upsertTagStmt = this.db.query(
+      `INSERT OR IGNORE INTO message_tags (message_id, request_id, kind, name)
+       VALUES ($message_id, $request_id, $kind, $name)`,
     );
     this.getCursorStmt = this.db.query(
-      "SELECT offset, size, mtime_ms FROM cursors WHERE file = ?",
+      "SELECT offset, size, mtime_ms, open_skills FROM cursors WHERE file = ?",
     );
     this.setCursorStmt = this.db.query(
-      `INSERT INTO cursors (file, offset, size, mtime_ms)
-       VALUES ($file, $offset, $size, $mtime_ms)
+      `INSERT INTO cursors (file, offset, size, mtime_ms, open_skills)
+       VALUES ($file, $offset, $size, $mtime_ms, $open_skills)
        ON CONFLICT(file) DO UPDATE SET
          offset = excluded.offset, size = excluded.size,
-         mtime_ms = excluded.mtime_ms`,
+         mtime_ms = excluded.mtime_ms, open_skills = excluded.open_skills`,
     );
     this.countStmt = this.db.query("SELECT COUNT(*) AS n FROM messages");
   }
 
-  /** Whether the messages table already carries the agent_id column. */
-  private hasAgentIdColumn(): boolean {
+  /** Whether `table` exists and carries `column`. */
+  private hasColumn(table: string, column: string): boolean {
     return (
-      this.db.query("PRAGMA table_info(messages)").all() as { name: string }[]
-    ).some((c) => c.name === "agent_id");
+      this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]
+    ).some((c) => c.name === column);
   }
 
   /**
@@ -347,7 +392,7 @@ export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
     const tableExists =
       (this.db.query("PRAGMA table_info(messages)").all() as unknown[]).length > 0;
     // Fresh DB (no table yet) or already migrated — nothing to do.
-    if (!tableExists || this.hasAgentIdColumn()) return;
+    if (!tableExists || this.hasColumn("messages", "agent_id")) return;
 
     // IMMEDIATE takes the write lock up front, so concurrent first opens
     // (serve + the launchd sync job) serialize here; the loser waits out the
@@ -355,7 +400,7 @@ export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
     // ALTER with "duplicate column name".
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      if (this.hasAgentIdColumn()) {
+      if (this.hasColumn("messages", "agent_id")) {
         this.db.exec("COMMIT");
         return;
       }
@@ -378,6 +423,37 @@ export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
       }
       this.db.exec("DROP INDEX idx_migrate_source_file");
       this.resetNonSubagentCursors();
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  /**
+   * Second upgrade (skills/MCP tags; runs AFTER SCHEMA so a pre-agent-
+   * attribution DB gets `agent_links`/`message_tags` created first): add
+   * `cursors.open_skills` and `agent_links.skill`, then drop ALL cursors so
+   * the next ingest re-reads every transcript and collects the historical
+   * skill spans and MCP tags (subagents call MCP tools too, so main-only is
+   * not enough here; the re-read is idempotent). Same BEGIN IMMEDIATE +
+   * re-check locking as `migrateAgentAttribution` so concurrent first opens
+   * serialize. Fresh DBs get both columns from SCHEMA and skip this.
+   */
+  private migrateTagAttribution(): void {
+    if (this.hasColumn("cursors", "open_skills")) return;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.hasColumn("cursors", "open_skills")) {
+        this.db.exec("COMMIT");
+        return;
+      }
+      this.db.exec("ALTER TABLE cursors ADD COLUMN open_skills TEXT");
+      if (!this.hasColumn("agent_links", "skill")) {
+        this.db.exec("ALTER TABLE agent_links ADD COLUMN skill TEXT");
+      }
+      this.db.exec("DELETE FROM cursors");
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
@@ -444,6 +520,18 @@ export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
       $tool_use_id: link.toolUseId,
       $agent_id: link.agentId ?? null,
       $agent_type: link.agentType ?? null,
+      $skill: link.skill ?? null,
+    });
+  }
+
+  // --- TagStore ---------------------------------------------------------------
+
+  upsertTag(tag: MessageTag): void {
+    this.upsertTagStmt.run({
+      $message_id: tag.messageId,
+      $request_id: tag.requestId ?? "",
+      $kind: tag.kind,
+      $name: tag.name,
     });
   }
 
@@ -451,9 +539,20 @@ export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
 
   get(file: string): FileCursor | undefined {
     const r = this.getCursorStmt.get(file) as
-      | { offset: number; size: number; mtime_ms: number }
+      | { offset: number; size: number; mtime_ms: number; open_skills: string | null }
       | null;
-    return r ? { offset: r.offset, size: r.size, mtimeMs: r.mtime_ms } : undefined;
+    if (!r) return undefined;
+    const cursor: FileCursor = { offset: r.offset, size: r.size, mtimeMs: r.mtime_ms };
+    if (r.open_skills) {
+      try {
+        const skills = JSON.parse(r.open_skills);
+        if (Array.isArray(skills) && skills.length) cursor.openSkills = skills;
+      } catch {
+        // Malformed state: treat as no open spans (worst case a turn's tail
+        // goes untagged), never fail the scan.
+      }
+    }
+    return cursor;
   }
 
   set(file: string, cursor: FileCursor): void {
@@ -462,6 +561,9 @@ export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
       $offset: cursor.offset,
       $size: cursor.size,
       $mtime_ms: cursor.mtimeMs,
+      $open_skills: cursor.openSkills?.length
+        ? JSON.stringify(cursor.openSkills)
+        : null,
     });
   }
 
@@ -566,6 +668,58 @@ export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
     }
     return [...map.entries()]
       .map(([agentType, t]) => ({ agentType, ...t }))
+      .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
+  }
+
+  /**
+   * Totals per tag name for one kind ("skill" or "mcp"), optionally from
+   * `sinceIso` onward. OVERLAPPING slices: a message can carry several tags
+   * (nested skill spans, several MCP servers in one turn), so these do not sum
+   * to the grand total — unlike `agentTypeTotals`, there are no remainder
+   * buckets.
+   *
+   * For skills, rows of subagents launched inside a span are folded in via
+   * `agent_links.skill` (the launch half records the innermost open skill).
+   * The UNION dedups, so a row that is both directly tagged and inherited
+   * counts once.
+   */
+  tagTotals(kind: "skill" | "mcp", sinceIso?: string): TagTotals[] {
+    const params: unknown[] = [kind, kind];
+    if (sinceIso) params.push(sinceIso);
+    const rows = this.db
+      .query(
+        `WITH tagged (message_id, request_id, name) AS (
+           SELECT message_id, request_id, name FROM message_tags WHERE kind = ?1
+           UNION
+           SELECT m.message_id, m.request_id, l.skill
+           FROM messages m
+           JOIN (SELECT agent_id, MAX(skill) AS skill FROM agent_links
+                 WHERE agent_id IS NOT NULL AND skill IS NOT NULL
+                 GROUP BY agent_id) l ON l.agent_id = m.agent_id
+           WHERE ?2 = 'skill'
+         )
+         SELECT t.name AS k, m.model,
+                SUM(m.input) AS input, SUM(m.output) AS output,
+                SUM(m.cache_read) AS cacheRead,
+                SUM(m.cache_write_5m) AS cacheWrite5m,
+                SUM(m.cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages m
+         JOIN tagged t
+           ON t.message_id = m.message_id AND t.request_id = m.request_id
+         ${sinceIso ? "WHERE m.timestamp >= ?3" : ""}
+         GROUP BY t.name, m.model`,
+      )
+      .all(...(params as never[])) as GroupRow[];
+
+    const map = new Map<string, Totals>();
+    for (const r of rows) {
+      let t = map.get(r.k);
+      if (!t) map.set(r.k, (t = emptyTotals()));
+      addGroupRow(t, r);
+    }
+    return [...map.entries()]
+      .map(([name, t]) => ({ name, ...t }))
       .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
   }
 

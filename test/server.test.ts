@@ -27,6 +27,7 @@ beforeAll(async () => {
     cursors: store,
     rows: store,
     links: store,
+    tags: store,
   });
   scanner.scan([FIXTURES]);
   expect(store.count()).toBeGreaterThan(0);
@@ -172,6 +173,24 @@ describe("GET /api/agents", () => {
     // All fixture rows are from 2026-07-03 — a 1-hour trailing window is empty.
     const { body } = await get("/api/agents?hours=1");
     expect(body.agents).toEqual([]);
+  });
+});
+
+describe("GET /api/tags", () => {
+  test("requires a valid kind", async () => {
+    const bad = await get("/api/tags");
+    expect(bad.status).toBe(400);
+    const worse = await get("/api/tags?kind=bogus");
+    expect(worse.status).toBe(400);
+  });
+
+  test("returns tag totals per kind (empty for this fixture set)", async () => {
+    const { status, body } = await get("/api/tags?kind=skill");
+    expect(status).toBe(200);
+    expect(Array.isArray(body.tags)).toBe(true);
+    const mcp = await get("/api/tags?kind=mcp&hours=24");
+    expect(mcp.status).toBe(200);
+    expect(Array.isArray(mcp.body.tags)).toBe(true);
   });
 });
 
