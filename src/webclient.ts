@@ -90,6 +90,8 @@ interface Limits {
     host: string;
     capturedAt: string;
     ageSeconds: number;
+    /** Server-side judgment: old capture OR a frozen idle-session blob. */
+    stale: boolean;
     modelId: string;
     modelDisplay: string;
     fiveHour: LimitWindow | null;
@@ -278,7 +280,9 @@ function renderLimits(l: Limits): HTMLElement {
   const s = l.snapshot;
   if (s) {
     const meta = el("div", { class: "sub" });
-    const stale = s.ageSeconds > STALE_SECONDS;
+    // Server flag covers frozen idle-session blobs; the age check re-fires
+    // client-side when the page sits open while the snapshot goes unrefreshed.
+    const stale = s.stale || s.ageSeconds > STALE_SECONDS;
     meta.append(
       el(
         "span",

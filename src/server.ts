@@ -12,6 +12,7 @@ import type { SqliteStore, MetricsRow } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
   freshestSnapshot,
+  isFrozenBlob,
   readSnapshotsFrom,
   type RateWindow,
   type RateLimitSnapshot,
@@ -135,21 +136,37 @@ function estimateLimit(costUsed: number, tokensUsed: number, usedPct: number) {
  * "all models" weekly windows — the separate Fable weekly cap is Desktop-only,
  * so its gauge is *estimated* from a calibrated `fableWeeklyBudgetUSD`.
  */
+/**
+ * The end of the window that contains `nowSec`, given a reported reset and the
+ * window span. Windows are back-to-back, so a reset that has already passed
+ * (snapshot captured just before a rollover) still pins the current window's
+ * boundaries exactly — advance it by whole spans until it's in the future.
+ */
+function currentResetAt(resetsAt: number, spanSeconds: number, nowSec: number): number {
+  if (resetsAt > nowSec) return resetsAt;
+  const missed = Math.floor((nowSec - resetsAt) / spanSeconds) + 1;
+  return resetsAt + missed * spanSeconds;
+}
+
 function buildLimits(
   store: SqliteStore,
   dirs: string[],
   now: Date,
   fableWeeklyBudgetUSD?: number,
 ) {
-  // Fold every host's snapshots into one freshest-wins pool: the limit is
-  // account-wide, so the most recent capture from ANY machine is authoritative.
+  // Fold every host's snapshots into one freshest-LIVE-wins pool: the limit is
+  // account-wide, so the most recent capture from ANY machine is authoritative
+  // — but frozen blobs from idle sessions lose to live ones (see isFrozenBlob).
   const snap = freshestSnapshot(readSnapshotsFrom(dirs));
   const nowSec = Math.floor(now.getTime() / 1000);
 
-  // Align the weekly window to the real 7-day reset when we have one; otherwise
-  // fall back to a trailing 7 days.
-  const weeklyStartSec = snap?.sevenDay
-    ? snap.sevenDay.resetsAt - SEVEN_DAY_SECONDS
+  // Align the weekly window to the real 7-day reset when we have one (rolled
+  // forward if the snapshot predates a rollover); otherwise trailing 7 days.
+  const weeklyResetSec = snap?.sevenDay
+    ? currentResetAt(snap.sevenDay.resetsAt, SEVEN_DAY_SECONDS, nowSec)
+    : null;
+  const weeklyStartSec = weeklyResetSec
+    ? weeklyResetSec - SEVEN_DAY_SECONDS
     : nowSec - SEVEN_DAY_SECONDS;
   const weeklyStartIso = new Date(weeklyStartSec * 1000).toISOString();
 
@@ -159,12 +176,19 @@ function buildLimits(
   // The 5-hour window's own consumption (a different, shorter span than weekly).
   const fiveHourUsage = snap?.fiveHour
     ? store.usageSince(
-        new Date((snap.fiveHour.resetsAt - FIVE_HOUR_SECONDS) * 1000).toISOString(),
+        new Date(
+          (currentResetAt(snap.fiveHour.resetsAt, FIVE_HOUR_SECONDS, nowSec) -
+            FIVE_HOUR_SECONDS) *
+            1000,
+        ).toISOString(),
       )
     : null;
 
+  // A window whose reset has passed describes the PREVIOUS window — its
+  // percentage is meaningless now, so drop it rather than show ghost data
+  // (an active session repopulates it on its next API turn, within seconds).
   const win = (w: RateWindow | null, usage: { costUSD: number; totalTokens: number } | null) =>
-    w
+    w && w.resetsAt > nowSec
       ? {
           usedPercentage: w.usedPercentage,
           resetsAt: w.resetsAt,
@@ -180,8 +204,11 @@ function buildLimits(
         host: snap.host,
         capturedAt: new Date(snap.ts * 1000).toISOString(),
         ageSeconds: Math.max(0, nowSec - snap.ts),
-        /** No session has refreshed this in a while — treat the % as lagging. */
-        stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS,
+        /**
+         * No session has refreshed this in a while — or every capture came
+         * from an idle session's frozen blob — treat the % as lagging.
+         */
+        stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS || isFrozenBlob(snap),
         modelId: snap.modelId,
         modelDisplay: snap.modelDisplay,
         fiveHour: win(snap.fiveHour, fiveHourUsage),
@@ -233,13 +260,17 @@ function limitsGauges(
     ["five_hour", snap.fiveHour],
     ["seven_day", snap.sevenDay],
   ] as const)
-    .filter(([, w]) => w)
+    // An already-reset window describes the previous window — no gauge for it.
+    .filter(([, w]) => w && w.resetsAt > nowSec)
     .map(([window, w]) => ({
       window,
       usedRatio: w!.usedPercentage / 100,
       resetsInSeconds: Math.max(0, w!.resetsAt - nowSec),
     }));
-  return { stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS, windows };
+  return {
+    stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS || isFrozenBlob(snap),
+    windows,
+  };
 }
 
 /** Run one incremental ingest of `roots` into the store; return new-row count. */

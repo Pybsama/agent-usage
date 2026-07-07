@@ -6,6 +6,7 @@ import {
   parseSnapshot,
   readSnapshots,
   freshestSnapshot,
+  isFrozenBlob,
 } from "../src/ratelimits";
 
 const SNAP = {
@@ -76,5 +77,67 @@ describe("readSnapshots / freshestSnapshot", () => {
   test("missing dir -> empty, no throw", () => {
     expect(readSnapshots(join(dir, "does-not-exist"))).toEqual([]);
     expect(freshestSnapshot([])).toBeNull();
+  });
+});
+
+describe("isFrozenBlob / frozen-blob demotion", () => {
+  const ts = 1_783_418_000;
+  const live = (host: string, t: number) =>
+    parseSnapshot(
+      JSON.stringify({
+        ts: t,
+        host,
+        five_hour: { used_percentage: 10, resets_at: t + 3600 },
+        seven_day: { used_percentage: 27, resets_at: t + 86400 },
+      }),
+    )!;
+  // An idle session's status line re-renders with rate_limits from its last
+  // API turn: capture ts is NOW, but the five_hour reset is days in the past.
+  const frozen = (host: string, t: number) =>
+    parseSnapshot(
+      JSON.stringify({
+        ts: t,
+        host,
+        five_hour: { used_percentage: 25, resets_at: t - 2 * 86400 },
+        seven_day: { used_percentage: 53, resets_at: t + 3600 },
+      }),
+    )!;
+
+  test("detects a blob whose anchor window expired long before capture", () => {
+    expect(isFrozenBlob(frozen("mini", ts))).toBe(true);
+    expect(isFrozenBlob(live("mini", ts))).toBe(false);
+  });
+
+  test("a reset just barely in the past stays within grace", () => {
+    const s = parseSnapshot(
+      JSON.stringify({
+        ts,
+        host: "mini",
+        five_hour: { used_percentage: 10, resets_at: ts - 120 },
+      }),
+    )!;
+    expect(isFrozenBlob(s)).toBe(false);
+  });
+
+  test("falls back to seven_day as the anchor when five_hour is absent", () => {
+    const s = parseSnapshot(
+      JSON.stringify({
+        ts,
+        host: "mini",
+        seven_day: { used_percentage: 53, resets_at: ts - 86400 },
+      }),
+    )!;
+    expect(isFrozenBlob(s)).toBe(true);
+  });
+
+  test("freshestSnapshot: any live blob beats a fresher frozen one", () => {
+    const best = freshestSnapshot([live("mini", ts - 600), frozen("mini", ts)])!;
+    expect(best.ts).toBe(ts - 600);
+    expect(best.sevenDay!.usedPercentage).toBe(27);
+  });
+
+  test("freshestSnapshot: all-frozen pool still yields the freshest of them", () => {
+    const best = freshestSnapshot([frozen("a", ts - 600), frozen("b", ts)])!;
+    expect(best.host).toBe("b");
   });
 });

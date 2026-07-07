@@ -42,11 +42,20 @@ HOST="$(hostname -s 2>/dev/null || echo unknown)"
 command -v jq >/dev/null 2>&1 || exit 0
 input="$(cat)"
 
-# Skip quietly when there's no rate-limit data (e.g. API-key sessions).
-has=$(printf '%s' "$input" | jq -r 'has("rate_limits") and (.rate_limits|type=="object") and ((.rate_limits.five_hour // .rate_limits.seven_day) != null)' 2>/dev/null || echo false)
-[ "$has" = "true" ] || exit 0
-
 now=$(date +%s)
+
+# Skip quietly when there's no rate-limit data (e.g. API-key sessions), or
+# when the blob is FROZEN: Claude Code re-renders an idle session's status
+# line with the rate_limits from that session's last API turn, so a days-old
+# blob can arrive right now. The tell is a window whose reset is already well
+# in the past (15min grace) — writing it would clobber a live snapshot from
+# an active session and make the dashboard's limit gauges flap.
+has=$(printf '%s' "$input" | jq -r --argjson now "$now" '
+  has("rate_limits") and (.rate_limits|type=="object")
+  and ((.rate_limits.five_hour // .rate_limits.seven_day) != null)
+  and (((.rate_limits.five_hour // .rate_limits.seven_day).resets_at // 0) >= ($now - 900))
+' 2>/dev/null || echo false)
+[ "$has" = "true" ] || exit 0
 mkdir -p "$DIR"
 
 # Sweep up our own leaked temp files from captures that were killed mid-write
@@ -62,7 +71,8 @@ if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" '
     model_id: (.model.id // ""),
     model_display: (.model.display_name // ""),
     five_hour: (.rate_limits.five_hour // null),
-    seven_day: (.rate_limits.seven_day // null)
+    seven_day: (.rate_limits.seven_day // null),
+    rate_limits: .rate_limits
   }' > "$tmp" 2>/dev/null; then
   mv -f "$tmp" "$DIR/$HOST.json"
 else

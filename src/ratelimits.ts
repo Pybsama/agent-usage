@@ -100,11 +100,39 @@ export function readSnapshotsFrom(dirs: Iterable<string>): RateLimitSnapshot[] {
   return out;
 }
 
-/** The most recently captured snapshot, or null if there are none. */
+/**
+ * Grace before an already-expired window brands its blob as frozen (seconds).
+ * Wide enough that a session that simply hasn't spoken to the API since a
+ * reset a few minutes ago isn't misread as frozen.
+ */
+const FROZEN_BLOB_GRACE_SECONDS = 15 * 60;
+
+/**
+ * True when the snapshot's rate-limit payload is provably older than its
+ * capture time. Claude Code re-renders the status line of an IDLE session
+ * using the rate_limits from that session's last API turn, so a days-old
+ * blob can arrive stamped with a fresh capture ts. The tell: a window whose
+ * reset already lay well in the past at capture — five_hour resets every 5h,
+ * so an expired five_hour means the blob predates the whole current 5h
+ * window. Without this check, one idle session overwriting the host's
+ * snapshot makes the limits gauge flap between live and days-old values.
+ */
+export function isFrozenBlob(s: RateLimitSnapshot): boolean {
+  const w = s.fiveHour ?? s.sevenDay;
+  return !!w && w.resetsAt < s.ts - FROZEN_BLOB_GRACE_SECONDS;
+}
+
+/**
+ * The most recently captured LIVE snapshot — frozen blobs (see
+ * `isFrozenBlob`) lose to any live one regardless of capture time. Falls
+ * back to the freshest frozen blob when nothing live exists (callers should
+ * surface that as stale), or null when there are no snapshots at all.
+ */
 export function freshestSnapshot(
   snaps: RateLimitSnapshot[],
 ): RateLimitSnapshot | null {
+  const live = snaps.filter((s) => !isFrozenBlob(s));
   let best: RateLimitSnapshot | null = null;
-  for (const s of snaps) if (!best || s.ts > best.ts) best = s;
+  for (const s of live.length ? live : snaps) if (!best || s.ts > best.ts) best = s;
   return best;
 }

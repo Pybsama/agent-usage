@@ -163,6 +163,118 @@ describe("GET /api/limits marks a snapshot stale", () => {
   });
 });
 
+describe("GET /api/limits ignores frozen blobs from idle sessions", () => {
+  test("an older live snapshot beats a fresher frozen one", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-frozen-"));
+    // Live: captured 10 min ago, windows reset in the future.
+    writeFileSync(
+      join(d, "live.json"),
+      JSON.stringify({
+        ts: nowSec - 600,
+        host: "mini",
+        model_id: "claude-fable-5",
+        model_display: "Fable 5",
+        five_hour: { used_percentage: 19, resets_at: nowSec + 3 * 3600 },
+        seven_day: { used_percentage: 27, resets_at: nowSec + 86400 },
+      }),
+    );
+    // Frozen: captured just now by an idle session, but its rate_limits date
+    // from an API turn two days ago (five_hour reset far in the past).
+    writeFileSync(
+      join(d, "frozen.json"),
+      JSON.stringify({
+        ts: nowSec - 5,
+        host: "mini-idle",
+        model_id: "claude-opus-4-8",
+        model_display: "Opus 4.8 (1M context)",
+        five_hour: { used_percentage: 25, resets_at: nowSec - 2 * 86400 },
+        seven_day: { used_percentage: 53, resets_at: nowSec + 3600 },
+      }),
+    );
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: d,
+    });
+    const body = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    expect(body.snapshot.host).toBe("mini");
+    expect(body.snapshot.sevenDay.usedPercentage).toBe(27);
+    expect(body.snapshot.stale).toBe(false);
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("an all-frozen pool serves the freshest frozen blob, marked stale", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-allfrozen-"));
+    writeFileSync(
+      join(d, "frozen.json"),
+      JSON.stringify({
+        ts: nowSec - 5,
+        host: "mini-idle",
+        model_id: "claude-opus-4-8",
+        model_display: "Opus 4.8",
+        five_hour: { used_percentage: 25, resets_at: nowSec - 2 * 86400 },
+        seven_day: { used_percentage: 53, resets_at: nowSec + 3600 },
+      }),
+    );
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: d,
+    });
+    const body = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    expect(body.snapshot.host).toBe("mini-idle");
+    expect(body.snapshot.stale).toBe(true);
+    // The expired five_hour window is dropped rather than shown as ghost data.
+    expect(body.snapshot.fiveHour).toBeNull();
+    expect(body.snapshot.sevenDay.usedPercentage).toBe(53);
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+});
+
+describe("GET /api/limits rolls an expired weekly reset forward", () => {
+  test("cost window pins to the new week; the stale % is dropped", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-rollover-"));
+    // Captured 10 min ago, just before a weekly rollover 5 min ago: live blob
+    // (five_hour fine), but the seven_day window it describes has ended.
+    writeFileSync(
+      join(d, "pre-rollover.json"),
+      JSON.stringify({
+        ts: nowSec - 600,
+        host: "mini",
+        model_id: "claude-fable-5",
+        model_display: "Fable 5",
+        five_hour: { used_percentage: 19, resets_at: nowSec + 3600 },
+        seven_day: { used_percentage: 83, resets_at: nowSec - 300 },
+      }),
+    );
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: d,
+      fableWeeklyBudgetUSD: 0.1,
+    });
+    const body = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    // Last week's 83% must not be reported against the new window.
+    expect(body.snapshot.sevenDay).toBeNull();
+    expect(body.snapshot.fiveHour.usedPercentage).toBe(19);
+    // The weekly cost window starts at the rollover, not 7 days back, so the
+    // rows stamped "now" (after the reset) are all that count.
+    const startSec = Math.floor(new Date(body.fable.windowStart).getTime() / 1000);
+    expect(startSec).toBe(nowSec - 300);
+    expect(body.fable.totalTokens).toBe(2000);
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+});
+
 describe("GET /api/limits folds in remote-host snapshots", () => {
   test("a fresher snapshot synced under a remote root wins", async () => {
     // The dashboard host's own dir has an older snapshot; a push-only machine's

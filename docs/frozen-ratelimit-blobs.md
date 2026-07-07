@@ -1,0 +1,90 @@
+# Frozen rate-limit blobs — why the weekly gauge flapped, and the fix
+
+*2026-07-07. Diagnosed and fixed on the mini; the MacBook needs the one-step
+rollout at the bottom.*
+
+## Symptom
+
+The dashboard's **Weekly · all models** gauge jumped between wildly different
+values (27% → 53% → 83% and back) within minutes, for days, surviving several
+earlier fixes. The estimated budgets it back-extrapolated were absurd
+(e.g. a ~$18.7k 5-hour budget), and right around a weekly rollover the Fable
+gauge showed last week's full spend against the new week.
+
+## Root cause
+
+Claude Code re-renders an **idle** session's status line using the
+`rate_limits` from that session's **last API turn**. An agent session that has
+been sitting idle since July 1 therefore pipes a days-old blob into
+`capture-ratelimits.sh` — stamped with a *fresh* capture timestamp. With
+several long-lived sessions per host all overwriting one per-host snapshot
+file, "freshest capture wins" kept resurrecting days-old percentages.
+
+The Prometheus history showed the gauge bouncing between three tracks:
+
+| Track | Source |
+|-------|--------|
+| ~26–27% | a mini session frozen since ~July 1 |
+| ~52–53% | a mini session frozen since July 5 |
+| 73→83% (growing) | the live truth (mostly the MacBook) |
+
+All three are the **same account-wide counter** seen at different ages. It was
+never separate limit buckets: the raw status-line blob contains only
+`five_hour` and `seven_day`, and both hosts agreed on the exact reset instant.
+
+**The tell:** a frozen blob carries a window whose `resets_at` already lies in
+the past at capture time. A live session can never report a 5-hour window that
+reset 44 hours ago.
+
+## Fix (three layers)
+
+1. **Capture side** — `scripts/capture-ratelimits.sh` refuses to write a blob
+   whose anchor window (`five_hour`, else `seven_day`) expired more than
+   15 minutes before capture. Frozen sessions simply stop overwriting the
+   snapshot. It now also stores the full `rate_limits` object for future
+   debugging.
+
+2. **Read side** — `src/ratelimits.ts` gained `isFrozenBlob()`, and
+   `freshestSnapshot()` prefers any live blob over a fresher frozen one,
+   falling back to frozen-but-flagged-stale only when nothing live exists.
+   This protects the dashboard against hosts still running the old capture
+   script and against pre-existing poisoned files.
+
+3. **Window expiry** — `buildLimits()` in `src/server.ts` no longer shows a
+   window whose reset has passed (briefly "n/a" after a rollover instead of
+   last week's number), and rolls the weekly *cost* window forward so
+   "Fable 5 this week" pins to the new week. Frozen-ness feeds the `stale`
+   badge, which the web client now honors.
+
+Deployed on the mini 2026-07-07 (`make restart`), poisoned snapshot deleted,
+verified live: post-rollover the weekly gauge reads "n/a" until the first
+post-reset API turn, then tracks the new week from ~0%.
+
+## Rollout to the MacBook (example-laptop / "macpro" remote)
+
+The mini's read-side filter already discards the MacBook's frozen writes, but
+its capture script keeps producing them until the checkout there is updated.
+Paste this prompt into a Claude Code session on the MacBook:
+
+> In ~/source/private/claude-usage (or wherever the claude-usage repo is
+> checked out — find it if not there): git pull origin main. The pull brings
+> in a fix to scripts/capture-ratelimits.sh that rejects "frozen" rate-limit
+> blobs — idle Claude sessions re-render their status line with rate_limits
+> from their last API turn, so days-old percentages were being written with
+> fresh timestamps and made the dashboard's weekly gauge flap. After pulling,
+> verify the wiring: ~/.claude/statusline.sh must pipe the status-line JSON
+> into that script, and on this machine CLAUDE_USAGE_RATELIMITS_DIR must
+> point inside the rsync-synced transcript tree
+> (~/.claude/projects/.claude-usage-ratelimits) so snapshots reach the mini —
+> check how the script is currently invoked and preserve that setup. Then
+> test: pipe a fake blob with "rate_limits.five_hour.resets_at" two days in
+> the past into the script and confirm it writes nothing; pipe one with a
+> future resets_at and confirm it writes a snapshot JSON containing a
+> rate_limits object. Delete any existing snapshot file in that dir once
+> (the mini re-receives a clean one on the next real status-line refresh).
+> Nothing on this machine needs restarting — only the mini runs the server.
+> Do not run bun test if dependencies aren't installed; the script test above
+> is sufficient. Report what you changed and the test output.
+
+No server runs on the MacBook, so the pull plus the script check is the whole
+rollout.
