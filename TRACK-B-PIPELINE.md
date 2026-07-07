@@ -1,0 +1,201 @@
+# Track B — how Claude Code usage flows to Grafana (as built)
+
+Status: **as-built reference**, current as of 2026-07-07. Describes the whole
+token-usage monitoring pipeline end to end — the machines, the cadences, the
+data model, and *why* the graphs behave the way they do (spikes, bucket size,
+update latency). Companion docs: `PLAN-trackB-grafana.md` (the design decisions
+and the Track A post-mortem) and `TRACK-B-IMPROVEMENTS.md` (open problems to
+hand to a fresh session).
+
+Two repos are involved:
+- **claude-usage** (this repo) — collects transcripts, folds pricing, serves
+  `/metrics`. Runs natively on the mini.
+- **netgate-monitoring** — Prometheus scrape job + Grafana dashboard. Runs in
+  Docker on the mini.
+
+---
+
+## 1. The machines
+
+- **Mac mini `example-mini`** (Tailscale 100.64.0.10) — always-on hub. Runs
+  the `claude-usage serve` process natively (launchd `com.rune.claude-usage-serve`)
+  and the Prometheus + Grafana + Loki + Alloy containers (colima/docker).
+- **MacBook Pro M4 Max** ("Mac Pro" / the laptop, Tailscale 100.64.0.11) —
+  intermittently online. MDM compliance forbids Remote Login (sshd), so the
+  mini **cannot pull** from it. Instead the laptop **pushes** outbound.
+
+Because of the pull ban, collection is **push-based**: the laptop rsyncs its
+transcripts to the mini; the mini is the single point that holds everything.
+
+---
+
+## 2. Data flow (end to end)
+
+```
+  Claude Code (each machine)
+        │  writes JSONL transcripts to ~/.claude/projects/**
+        ▼
+  ┌─────────────── LAPTOP (Mac Pro) ───────────────┐
+  │  com.rune.claude-usage-push                     │
+  │  rsync ~/.claude/projects  ──every 10 min──►    │
+  └─────────────────────────────────────────────────┘
+        │  (over Tailscale SSH, outbound only)
+        ▼
+  ┌─────────────────────── MINI (example-mini) ─────────────────────────┐
+  │  data/remote/macpro/**            ~/.claude/projects/** (mini-local) │
+  │            │                                  │                       │
+  │            └──────────────┬───────────────────┘                       │
+  │                           ▼                                           │
+  │   serve process  ──ingest every 1 min──►  SQLite (data/usage.db)      │
+  │   (com.rune.claude-usage-serve)           one row per de-duped message │
+  │                           │                pricing folded on read      │
+  │                           ▼                                           │
+  │   GET /metrics  ── renders Prometheus text from SQLite ──►            │
+  │   (0.0.0.0:8787, render cached 60s; gauges fresh per scrape)          │
+  │                           │                                           │
+  │        host.docker.internal:8787  (mini host reachable from container)│
+  │                           ▼                                           │
+  │   Prometheus (docker) ── scrape every 60s ──► TSDB                    │
+  │                           │                                           │
+  │                           ▼                                           │
+  │   Grafana (docker) ── dashboard "Claude Code — Usage by project"      │
+  │                        refresh 60s, time-series bucketed at 10 min    │
+  └───────────────────────────────────────────────────────────────────────┘
+```
+
+There is also a **web dashboard** at `http://mini:8787/` (served by the same
+process) that reads the same SQLite directly — it is the exact, authoritative
+view of history. Grafana is the "live shape" view. See §6.
+
+---
+
+## 3. The clocks (why "how fresh" is what it is)
+
+Every cadence in the pipeline, in order. **This table is the answer to "how
+often does it update?"**
+
+| Stage | Cadence | Where set | Effect |
+|---|---|---|---|
+| Laptop → mini push (rsync) | **10 min** | `deploy/com.rune.claude-usage-push.plist` `StartInterval 600` | Laptop usage can lag up to ~10 min |
+| Mini ingest into SQLite | **1 min** | `deploy/com.rune.claude-usage-serve.plist` `--interval 1` | Mini-local usage visible ~1 min; pushed laptop rows ingested at next tick |
+| `/metrics` render cache (token/cost rows) | **60 s** | `src/server.ts` `METRICS_CACHE_MS` | The expensive SQL rollup is recomputed at most once/min |
+| `/metrics` rate-limit gauges | **every scrape** (not cached) | `src/server.ts` `/metrics` route | Reset countdown + stale flag are always point-in-time |
+| Prometheus scrape | **60 s** | `netgate: core/prometheus/scrape.d/claude-usage.yml` `scrape_interval` | New sample per series each minute |
+| Grafana dashboard auto-refresh | **60 s** | dashboard JSON `refresh` | Panels re-query each minute |
+| Grafana time-series bucket (`increase` window) | **10 min** | dashboard JSON panel `interval` (Min interval) | Each bar sums a 10-min bucket (see §5) |
+| Grafana provisioning reload (picks up file edits) | **30 s** | `netgate: provisioning/dashboards/dashboards.yml` | Dashboard JSON edits go live within ~30 s |
+
+**Net freshness:** mini's own usage appears in Grafana within ~1–2 min; the
+laptop's usage is gated by the 10-min push. The 10-min *graph bucket* is a
+separate thing from update latency — see §5.
+
+---
+
+## 4. Data model (what `/metrics` exposes)
+
+Rendered by `src/metrics.ts` from `store.metricsRows()` (`src/store.ts`).
+
+**Cumulative counters** (monotonic in practice — see §7):
+```
+claudeusage_tokens_total{project,model,host,type}   # type ∈ input|output|cacheRead|cacheWrite5m|cacheWrite1h
+claudeusage_cost_usd_total{project,model,host}       # pricing-folded USD
+```
+- `project` = normalized cwd (git-root), a full path. `host` = mini vs macpro.
+- The **invariant**: `sum(claudeusage_tokens_total)` equals the store's
+  `grandTotals().totalTokens` exactly, and cost within float tolerance. Grafana
+  and the `:8787` dashboard cannot disagree on totals.
+
+**Realtime gauges** (point-in-time, account-wide — **never** `increase()`/`rate()`):
+```
+claudeusage_ratelimit_used_ratio{window}      # 0–1, window ∈ five_hour|seven_day
+claudeusage_ratelimit_resets_seconds{window}  # countdown
+claudeusage_ratelimit_stale                    # 1 when the freshest snapshot is stale (>15 min)
+```
+Sourced from the cross-host rate-limit snapshot pool (status-line captures), not
+from SQLite. See `src/ratelimits.ts`.
+
+---
+
+## 5. Why the graphs look the way they do (spikes + 10-min bucket)
+
+This is the most important behavioural section.
+
+**The counters are clean.** Unlike Track A (native OTel), there is a *single
+writer* (the serve process reading SQLite), so the counters are genuinely
+cumulative and monotonic. Plain `increase()`/`rate()` are correct — none of
+Track A's delta/deltatocumulative machinery.
+
+**But Prometheus timestamps by *ingest* time, not *message* time.** A `/metrics`
+scrape reports the *current* cumulative total. Prometheus records growth at the
+moment it scrapes, which is *when the data was ingested*, not when the message
+was actually created. So:
+
+- The laptop pushes in **10-min batches**. When a batch lands and gets ingested,
+  the counter jumps by 10 minutes' worth of work *all at once*. Between batches
+  it is flat.
+- `increase()` over a bucket therefore puts the whole batch in one bar → a
+  **spike**, then flat until the next batch. (The mini's own rows ingest every
+  1 min, so they are smoother.)
+
+This is the accepted "Grafana = live shape, `:8787` = exact history" division
+(`PLAN-trackB-grafana.md` Q1).
+
+**Why the 10-min bucket (`interval: "10m"` on the time-series panels):**
+1. **Required:** `increase()` needs a window ≥ ~2× the scrape interval or it
+   returns *nothing*. The scrape is 60 s, and the Prometheus datasource declares
+   no scrape-interval hint (Grafana assumes 15 s), so the default `$__rate_interval`
+   was too short → the panels showed **"No data"**. A Min interval of 10m widens
+   `$__rate_interval` enough for `increase()` to resolve. (Fixed in netgate
+   commit `f8dba04`.)
+2. **Bonus:** 10m matches the laptop's 10-min push cadence, so each batch lands
+   in roughly one bucket → the bars come out even instead of spiky.
+
+The 10-min bucket is **display resolution only** — it does not slow updates. Stat
+tiles, tables, and gauges are not bucketed and move at the 60 s refresh cadence.
+
+---
+
+## 6. Two views, on purpose
+
+- **Grafana** — live shape, PromQL flexibility, alerting. Ingest-time semantics
+  (steppy, ~10-min laptop lag). Prometheus retention ages data out.
+- **`:8787` web dashboard** — exact, message-time-accurate, project-attributed,
+  forever (SQLite). Authoritative for history and totals. Endpoints:
+  `/api/summary`, `/api/projects`, `/api/usage` (message-time day buckets),
+  `/api/recent` (rolling window by project×model), `/api/limits`.
+
+The plan's **designated escape hatch** for an exact message-time *graph* is a
+Grafana Infinity (JSON API) datasource pointed at `/api/usage` — bypasses
+Prometheus ingest-time semantics entirely. Not yet built.
+
+---
+
+## 7. Known limitations / accepted trade-offs
+
+- **Laptop lag ≈ 10 min** (push cadence). Mini is ~1–2 min.
+- **Ingest-time spikes** on the time-series graphs (mitigated by the 10-min
+  bucket, not eliminated).
+- **Cost counters are "monotonic in practice", not strictly.** Cost is folded
+  from the live pricing table on read, so a downward pricing correction (or a
+  model reclassified to `$0`) can step a cost series *down* → Prometheus reads a
+  counter reset → a one-off phantom spike at deploy time. Rare, tolerated
+  (`src/store.ts` `metricsRows` doc, PLAN Q3). Token counters are immune.
+- **Rate-limit gauges are account-wide** (not per-project); the limit is global.
+- **Prometheus datasource has no `timeInterval`** set, so any future 60s-scrape
+  panel must set its own Min interval or it will show "No data" (the bug above).
+
+---
+
+## 8. Key files & commits
+
+**claude-usage:** `src/metrics.ts` (renderer), `src/store.ts` (`metricsRows`),
+`src/server.ts` (`/metrics` route + `limitsGauges`), `src/ratelimits.ts`,
+`src/pricing.ts`, `deploy/*.plist`, `deploy/ROLLOUT-metrics.md`. Endpoint merged
+as `db1d020`.
+
+**netgate-monitoring:** `core/prometheus/scrape.d/claude-usage.yml` (scrape,
+`a97fec7`), `core/grafana/dashboards/claude-code/claude-code-by-project.json`
+(dashboard `bccd9e4`, 10-min interval fix `f8dba04`).
+
+**Background:** `PLAN-trackB-grafana.md`, `README.md`, memory files
+`machines-and-monitoring.md`, `rate-limits-source.md`, `otel-temporality.md`.
