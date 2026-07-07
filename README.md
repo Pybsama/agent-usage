@@ -431,6 +431,48 @@ The dashboard host still needs the same `cleanupPeriodDays` for its own local
 tree and the `serve` job — that's it. Every 10 minutes the Mac Pro pushes into
 `data/remote/macpro/` and the mini's `serve` ingests it within `--interval`.
 
+### Tailscale auth — stop the recurring "log in with web" prompts
+
+The sync dies silently whenever Tailscale demands a browser re-authentication.
+There are **two independent** timers that cause this, and both must be turned
+off (fixed 2026-07-07):
+
+1. **Node key expiry** — by default every device's node key expires after
+   ~180 days; the machine drops off the tailnet until you re-auth in a browser.
+   Fix: [admin console → Machines](https://login.tailscale.com/admin/machines)
+   → **⋯** on each always-on machine → **Disable key expiry**. Verify with
+   `tailscale status --json`: the `KeyExpiry` field disappears entirely when
+   expiry is disabled.
+
+2. **Tailscale SSH check mode** — the push transport is plain ssh, and if the
+   tailnet ACL's `"ssh"` rule uses `"action": "check"`, every SSH session past
+   the check period (default 12 h) demands a fresh browser auth, independent of
+   node keys. The symptom in `/tmp/claude-usage-push.err.log`:
+   ```
+   # Tailscale SSH requires an additional check.
+   # To authenticate, visit: https://login.tailscale.com/a/...
+   ```
+   Fix: [admin console → Access Controls](https://login.tailscale.com/admin/acls),
+   change the ssh rule to `"action": "accept"`:
+   ```json
+   "ssh": [
+       {
+           "action": "accept",
+           "src":    ["autogroup:member"],
+           "dst":    ["autogroup:self"],
+           "users":  ["autogroup:nonroot", "root"]
+       }
+   ]
+   ```
+   `accept` still requires the device to be authenticated on the tailnet; it
+   only drops the per-session browser check, which is the right trade for
+   unattended machine-to-machine jobs. Takes effect immediately, nothing to
+   restart. Verify: `ssh rune@100.64.0.10 'echo ok'` prints just `ok` with
+   no `# Authentication checked with Tailscale SSH` banner.
+
+Disabling key expiry alone is **not** enough — the SSH check prompt comes back
+on its own 12-hour cycle even with non-expiring keys.
+
 ## Tests
 
 ```bash
