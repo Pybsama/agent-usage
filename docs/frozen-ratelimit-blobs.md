@@ -123,5 +123,5 @@ Rolled out to the MacBook 2026-07-07: pulled, regression-skip verified
 against a scratch dir (write 40/14 → skip 0/6 → write 42/15). Note the
 MacBook runs an INSTALLED copy at `~/.claude/capture-ratelimits.sh`, not the
 repo script directly like the mini does — that drift is what delayed this
-fix reaching it; symlinking the installed path to the repo script makes
-future pulls land automatically.
+fix reaching it. The installed path is now a symlink to the repo script
+(done same day), so future pulls land automatically.
