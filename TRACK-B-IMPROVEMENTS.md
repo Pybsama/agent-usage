@@ -106,6 +106,17 @@ Grouped by which goal they serve. Most are composable.
 - **D2. Revisit the 10-min panel Min interval** once the transport is faster —
   with sub-minute ingest you can drop it toward 1–2 min for finer bars without
   reintroducing spikes.
+- **D3. Collapse per-session worktree directories into their parent project.**
+  Project count is inflated to ~180 by per-session git-worktree / tool dirs that
+  each normalize to a distinct `project` (e.g.
+  `MEADOW-7588-knowledge+serena-<epoch-ms>`, agent `isolation: worktree`
+  checkouts). Each becomes its own counter series and clutters label pickers and
+  legends. As a stopgap the by-project time-series panels filter out series with
+  `$0` over the range (netgate commit `7c6b5a1`), but the series still exist in
+  Prometheus. A real fix normalizes these paths back to the owning repo during
+  ingest (`src/scan.ts` project derivation) — detect a worktree (`.git` file →
+  `gitdir:` pointer) and attribute to its main working tree, or strip a known
+  worktree-suffix pattern. Reduces cardinality at the source.
 
 ## A plausible target end-state (one option, not the answer)
 
