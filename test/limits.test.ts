@@ -23,6 +23,7 @@ function row(model: string, id: string, output: number, timestamp: string): Usag
     cacheRead: 0,
     cacheWrite5m: 0,
     cacheWrite1h: 0,
+    agentId: null,
   };
 }
 

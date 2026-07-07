@@ -61,6 +61,20 @@ describe("UsageScanner over fixtures", () => {
     expect(unknown.get("claude-zeta-9")).toBe(750);
   });
 
+  test("collects merged agent links alongside usage rows", () => {
+    const s = new UsageScanner(opts);
+    s.scan([FIXTURES]);
+    // The fixture's Agent launch (subagent_type Explore) and its tool_result
+    // (agentId a1) merge into one link keyed by the tool_use id.
+    expect(s.agentLinks.get("toolu_a1")).toEqual({
+      toolUseId: "toolu_a1",
+      agentType: "Explore",
+      agentId: "a1",
+    });
+    // The subagent file's rows carry the agent id from their path.
+    expect(s.rows.get("msg_3 req_3")?.agentId).toBe("a1");
+  });
+
   test("re-scan is idempotent (no double counting)", () => {
     const s = new UsageScanner(opts);
     s.scan([FIXTURES]);

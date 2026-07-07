@@ -18,8 +18,8 @@
 
 import { Database } from "bun:sqlite";
 import { hostname } from "node:os";
-import type { UsageRow } from "./parse";
-import type { CursorStore, FileCursor, RowStore } from "./scan";
+import { agentIdFromPath, type AgentLink, type UsageRow } from "./parse";
+import type { AgentLinkStore, CursorStore, FileCursor, RowStore } from "./scan";
 import {
   emptyTotals,
   localDate,
@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS messages (
   cache_read     INTEGER NOT NULL,
   cache_write_5m INTEGER NOT NULL,
   cache_write_1h INTEGER NOT NULL,
+  agent_id       TEXT,
   PRIMARY KEY (message_id, request_id)
 );
 
@@ -59,6 +60,18 @@ CREATE TABLE IF NOT EXISTS cursors (
   size     INTEGER NOT NULL,
   mtime_ms REAL    NOT NULL
 );
+
+-- agentId -> subagent-type links, keyed by the Agent/Task tool_use id. The
+-- launch line contributes agent_type, the result line agent_id; upsertLink
+-- merges the halves. Joined against messages.agent_id at query time (derive
+-- on read), so a link that arrives after its subagent rows still attributes
+-- them — no row rewrite needed.
+CREATE TABLE IF NOT EXISTS agent_links (
+  tool_use_id TEXT PRIMARY KEY,
+  agent_id    TEXT,
+  agent_type  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_links_agent_id ON agent_links(agent_id);
 
 -- Token-only day/project/model rollups. Cost is not expressible in plain SQL
 -- (per-model rates + cache multipliers), so the query helpers below fold these
@@ -96,6 +109,24 @@ interface GroupRow {
   cacheWrite5m: number;
   cacheWrite1h: number;
   messages: number;
+}
+
+/**
+ * Fold one grouped per-model token-sum row into a running Totals, applying the
+ * pricing table. The single definition of the token-total/cost fold — every
+ * grouped aggregate accumulates through here so a pricing or token-field
+ * change reaches them all.
+ */
+function addGroupRow(t: Totals, r: Omit<GroupRow, "k">): void {
+  t.input += r.input;
+  t.output += r.output;
+  t.cacheRead += r.cacheRead;
+  t.cacheWrite5m += r.cacheWrite5m;
+  t.cacheWrite1h += r.cacheWrite1h;
+  t.totalTokens +=
+    r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+  t.costUSD += costForTokens(r.model, r);
+  t.messages += r.messages;
 }
 
 /** Per-project overview row (PLAN.md B4, projects view). */
@@ -154,6 +185,20 @@ export interface MetricsRow {
   costUSD: number;
 }
 
+/** Bucket label for rows not attributed to any subagent (the main loop). */
+export const MAIN_SESSION_AGENT = "(main session)";
+/** Bucket label for subagent rows whose type link was never found. */
+export const UNLINKED_AGENT = "(unknown agent)";
+
+/**
+ * Token/cost totals for one subagent type (or the main-session / unlinked
+ * buckets). Like the built-in /usage insights this is a slice of overall
+ * usage, but with real pricing-folded dollars.
+ */
+export interface AgentTypeTotals extends Totals {
+  agentType: string;
+}
+
 /** One project's recent usage, split by model (PLAN-recent-by-model). */
 export interface ProjectModelUsage {
   project: string;
@@ -181,11 +226,12 @@ export interface SqliteStoreOptions {
   host?: string;
 }
 
-export class SqliteStore implements RowStore, CursorStore {
+export class SqliteStore implements RowStore, CursorStore, AgentLinkStore {
   readonly db: Database;
   readonly host: string;
 
   private readonly upsertStmt;
+  private readonly upsertLinkStmt;
   private readonly getCursorStmt;
   private readonly setCursorStmt;
   private readonly countStmt;
@@ -199,6 +245,7 @@ export class SqliteStore implements RowStore, CursorStore {
     // second writer fails instantly with SQLITE_BUSY instead of queueing.
     this.db.exec("PRAGMA busy_timeout = 60000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
+    this.migrateAgentAttribution();
     this.db.exec(SCHEMA);
 
     // Upsert with latest-occurrence-by-timestamp-wins dedup: on a key conflict
@@ -219,11 +266,12 @@ export class SqliteStore implements RowStore, CursorStore {
       `INSERT INTO messages
          (message_id, request_id, timestamp, local_date, model, host,
           project, session_id, source_file,
-          input, output, cache_read, cache_write_5m, cache_write_1h)
+          input, output, cache_read, cache_write_5m, cache_write_1h, agent_id)
        VALUES
          ($message_id, $request_id, $timestamp, $local_date, $model, $host,
           $project, $session_id, $source_file,
-          $input, $output, $cache_read, $cache_write_5m, $cache_write_1h)
+          $input, $output, $cache_read, $cache_write_5m, $cache_write_1h,
+          $agent_id)
        ON CONFLICT(message_id, request_id) DO UPDATE SET
          timestamp = excluded.timestamp,
          local_date = excluded.local_date,
@@ -236,8 +284,21 @@ export class SqliteStore implements RowStore, CursorStore {
          output = excluded.output,
          cache_read = excluded.cache_read,
          cache_write_5m = excluded.cache_write_5m,
-         cache_write_1h = excluded.cache_write_1h
+         cache_write_1h = excluded.cache_write_1h,
+         agent_id = COALESCE(excluded.agent_id, messages.agent_id)
        WHERE excluded.timestamp >= messages.timestamp`,
+    );
+    // The WHERE guard skips the write when the merge changes nothing — every
+    // re-read from 0 (migration catch-up, rsync temp+rename) re-emits all of a
+    // file's launch/result lines, and without it each one dirties the row.
+    this.upsertLinkStmt = this.db.query(
+      `INSERT INTO agent_links (tool_use_id, agent_id, agent_type)
+       VALUES ($tool_use_id, $agent_id, $agent_type)
+       ON CONFLICT(tool_use_id) DO UPDATE SET
+         agent_id = COALESCE(excluded.agent_id, agent_links.agent_id),
+         agent_type = COALESCE(excluded.agent_type, agent_links.agent_type)
+       WHERE agent_links.agent_id IS NOT COALESCE(excluded.agent_id, agent_links.agent_id)
+          OR agent_links.agent_type IS NOT COALESCE(excluded.agent_type, agent_links.agent_type)`,
     );
     this.getCursorStmt = this.db.query(
       "SELECT offset, size, mtime_ms FROM cursors WHERE file = ?",
@@ -250,6 +311,102 @@ export class SqliteStore implements RowStore, CursorStore {
          mtime_ms = excluded.mtime_ms`,
     );
     this.countStmt = this.db.query("SELECT COUNT(*) AS n FROM messages");
+  }
+
+  /** Whether the messages table already carries the agent_id column. */
+  private hasAgentIdColumn(): boolean {
+    return (
+      this.db.query("PRAGMA table_info(messages)").all() as { name: string }[]
+    ).some((c) => c.name === "agent_id");
+  }
+
+  /**
+   * One-time upgrade of a pre-agent-attribution DB (runs before SCHEMA so the
+   * `IF NOT EXISTS` create leaves the altered table alone; fresh DBs get the
+   * column from SCHEMA and skip this entirely):
+   *
+   * - add `messages.agent_id` and backfill it from the
+   *   `subagents/agent-<id>.jsonl` source paths (the id is in the filename, so
+   *   no re-read is needed for subagent rows);
+   * - drop the cursors of every NON-subagent file: main transcripts were fully
+   *   scanned before link extraction existed, so their Agent-launch links were
+   *   never collected. Clearing the cursors makes the next ingest re-read them
+   *   from 0 — row upserts are idempotent, and the re-read also stamps
+   *   `agent_id` onto rows from old inline-sidechain transcripts.
+   *
+   * `agentIdFromPath` is the single definition of "subagent file" for both
+   * steps (file lists are pulled into JS and decided per path), so the
+   * migration can never disagree with what the parser attributes.
+   *
+   * Deploy ordering still matters: if an OLD-code ingest runs after this
+   * migration, it re-reads the main transcripts without collecting links and
+   * fast-forwards the cursors past them. `ingest --relink` (which calls
+   * `resetNonSubagentCursors`) recovers from that with one more re-read.
+   */
+  private migrateAgentAttribution(): void {
+    const tableExists =
+      (this.db.query("PRAGMA table_info(messages)").all() as unknown[]).length > 0;
+    // Fresh DB (no table yet) or already migrated — nothing to do.
+    if (!tableExists || this.hasAgentIdColumn()) return;
+
+    // IMMEDIATE takes the write lock up front, so concurrent first opens
+    // (serve + the launchd sync job) serialize here; the loser waits out the
+    // busy timeout, re-checks under the lock, and no-ops instead of dying on
+    // ALTER with "duplicate column name".
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.hasAgentIdColumn()) {
+        this.db.exec("COMMIT");
+        return;
+      }
+      this.db.exec("ALTER TABLE messages ADD COLUMN agent_id TEXT");
+      // Transient index: the backfill updates once per distinct subagent file,
+      // and without it each UPDATE is a full table scan — O(files × rows),
+      // ~10^9 row visits on a 4k-file / 240k-row DB.
+      this.db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_migrate_source_file ON messages(source_file)",
+      );
+      const files = this.db
+        .query("SELECT DISTINCT source_file AS f FROM messages")
+        .all() as { f: string }[];
+      const update = this.db.query(
+        "UPDATE messages SET agent_id = ? WHERE source_file = ?",
+      );
+      for (const { f } of files) {
+        const id = agentIdFromPath(f);
+        if (id) update.run(id, f);
+      }
+      this.db.exec("DROP INDEX idx_migrate_source_file");
+      this.resetNonSubagentCursors();
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  /**
+   * Delete the cursor of every file that is NOT a subagent transcript (per
+   * `agentIdFromPath`, the same predicate the parser attributes by), forcing
+   * the next ingest to re-read those files from 0 and re-collect agent links.
+   * Row/link upserts are idempotent, so this is always safe — just a full
+   * re-read. Used by the migration and by `ingest --relink` (the recovery
+   * path when an old-code ingest consumed the migration's cursor reset).
+   * Returns the number of cursors cleared.
+   */
+  resetNonSubagentCursors(): number {
+    const files = this.db.query("SELECT file FROM cursors").all() as {
+      file: string;
+    }[];
+    const del = this.db.query("DELETE FROM cursors WHERE file = ?");
+    let cleared = 0;
+    for (const { file } of files) {
+      if (agentIdFromPath(file) === null) {
+        del.run(file);
+        cleared++;
+      }
+    }
+    return cleared;
   }
 
   // --- RowStore --------------------------------------------------------------
@@ -272,11 +429,22 @@ export class SqliteStore implements RowStore, CursorStore {
       $cache_read: row.cacheRead,
       $cache_write_5m: row.cacheWrite5m,
       $cache_write_1h: row.cacheWrite1h,
+      $agent_id: row.agentId,
     });
   }
 
   count(): number {
     return (this.countStmt.get() as { n: number }).n;
+  }
+
+  // --- AgentLinkStore ---------------------------------------------------------
+
+  upsertLink(link: AgentLink): void {
+    this.upsertLinkStmt.run({
+      $tool_use_id: link.toolUseId,
+      $agent_id: link.agentId ?? null,
+      $agent_type: link.agentType ?? null,
+    });
   }
 
   // --- CursorStore -----------------------------------------------------------
@@ -320,15 +488,7 @@ export class SqliteStore implements RowStore, CursorStore {
     for (const r of rows) {
       let t = map.get(r.k);
       if (!t) map.set(r.k, (t = emptyTotals()));
-      t.input += r.input;
-      t.output += r.output;
-      t.cacheRead += r.cacheRead;
-      t.cacheWrite5m += r.cacheWrite5m;
-      t.cacheWrite1h += r.cacheWrite1h;
-      t.totalTokens +=
-        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
-      t.costUSD += costForTokens(r.model, r);
-      t.messages += r.messages;
+      addGroupRow(t, r);
     }
     return map;
   }
@@ -357,6 +517,55 @@ export class SqliteStore implements RowStore, CursorStore {
   projectTotals(): ProjectTotals[] {
     return [...this.groupedTotals("project").entries()]
       .map(([project, t]) => ({ project, ...t }))
+      .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
+  }
+
+  /**
+   * Totals per resolved subagent type, optionally from `sinceIso` onward.
+   * Main-session rows (no agent_id) and subagent rows whose link never arrived
+   * get explicit buckets, so the slices always sum to the grand total. The SQL
+   * groups on raw columns (is-main, resolved type); the display labels are
+   * attached in JS so they never ride as positional bind params.
+   *
+   * The link join is deduped per agent_id first: continuing an agent (e.g. via
+   * SendMessage) can mint a second tool_use for the same agentId, and a raw
+   * join would then double-count that agent's rows. Types for one agent always
+   * agree, so MAX() just picks the non-null one.
+   */
+  agentTypeTotals(sinceIso?: string): AgentTypeTotals[] {
+    const params: unknown[] = sinceIso ? [sinceIso] : [];
+    const rows = this.db
+      .query(
+        `SELECT (m.agent_id IS NULL) AS isMain, l.agent_type AS linkedType, m.model,
+                SUM(m.input) AS input, SUM(m.output) AS output,
+                SUM(m.cache_read) AS cacheRead,
+                SUM(m.cache_write_5m) AS cacheWrite5m,
+                SUM(m.cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages m
+         LEFT JOIN (SELECT agent_id, MAX(agent_type) AS agent_type
+                    FROM agent_links WHERE agent_id IS NOT NULL
+                    GROUP BY agent_id) l
+           ON l.agent_id = m.agent_id
+         ${sinceIso ? "WHERE m.timestamp >= ?" : ""}
+         GROUP BY isMain, linkedType, m.model`,
+      )
+      .all(...(params as never[])) as (Omit<GroupRow, "k"> & {
+      isMain: number;
+      linkedType: string | null;
+    })[];
+
+    const map = new Map<string, Totals>();
+    for (const r of rows) {
+      const label = r.isMain
+        ? MAIN_SESSION_AGENT
+        : (r.linkedType ?? UNLINKED_AGENT);
+      let t = map.get(label);
+      if (!t) map.set(label, (t = emptyTotals()));
+      addGroupRow(t, r);
+    }
+    return [...map.entries()]
+      .map(([agentType, t]) => ({ agentType, ...t }))
       .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
   }
 
@@ -419,17 +628,7 @@ export class SqliteStore implements RowStore, CursorStore {
       )
       .all(...(params as never[])) as GroupRow[];
     const t = emptyTotals();
-    for (const r of rows) {
-      t.input += r.input;
-      t.output += r.output;
-      t.cacheRead += r.cacheRead;
-      t.cacheWrite5m += r.cacheWrite5m;
-      t.cacheWrite1h += r.cacheWrite1h;
-      t.totalTokens +=
-        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
-      t.costUSD += costForTokens(r.model, r);
-      t.messages += r.messages;
-    }
+    for (const r of rows) addGroupRow(t, r);
     return t;
   }
 

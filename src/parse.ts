@@ -26,7 +26,31 @@ export interface UsageRow {
   cacheRead: number;
   cacheWrite5m: number;
   cacheWrite1h: number;
+  /**
+   * Subagent id this row belongs to (the `agent-<id>.jsonl` file / the line's
+   * own `agentId` field), or null for main-session rows. Joined against
+   * `AgentLink`s at query time to resolve the subagent type — late-arriving
+   * links start resolving without any row rewrite.
+   */
+  agentId: string | null;
 }
+
+/**
+ * One half of an `agentId -> subagent type` mapping, keyed by the Agent/Task
+ * tool_use id. The launch side (the assistant's tool_use) carries the type;
+ * the result side (the tool_result's `toolUseResult.agentId`) carries the
+ * agent id. The two lines are merged on `toolUseId` by the link store.
+ */
+export interface AgentLink {
+  toolUseId: string;
+  /** From the tool_use `input.subagent_type` (launch side). */
+  agentType?: string;
+  /** From `toolUseResult.agentId` (result side). */
+  agentId?: string;
+}
+
+/** Agent/Task launches with no explicit subagent_type run this agent type. */
+export const DEFAULT_AGENT_TYPE = "general-purpose";
 
 // The synthetic model marks entries with no real inference (e.g. injected
 // errors); PLAN.md B1 says skip them.
@@ -48,21 +72,38 @@ export interface ParseContext {
   host?: string;
 }
 
+/** Parse one raw JSONL line to its entry object, or null when unparseable. */
+export function parseEntry(line: string): unknown | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Parse one JSONL line into a UsageRow, or null if it is not a billable usage
  * entry (no `message.usage`, or a `<synthetic>` model, or unparseable).
  */
 export function parseLine(line: string, ctx: ParseContext): UsageRow | null {
-  const trimmed = line.trim();
-  if (!trimmed) return null;
+  const obj = parseEntry(line);
+  return obj ? rowFromEntry(obj, ctx) : null;
+}
 
-  let obj: any;
-  try {
-    obj = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
+/** The subagent id encoded in a `…/subagents/agent-<id>.jsonl` path, if any. */
+export function agentIdFromPath(file: string): string | null {
+  const m = /\/subagents\/agent-([^/]+)\.jsonl$/.exec(file);
+  return m ? m[1]! : null;
+}
 
+/**
+ * `parseLine` on an already-parsed entry — the scanner parses each line's JSON
+ * once and feeds the object to both this and `agentLinksFromEntry`.
+ */
+export function rowFromEntry(entry: unknown, ctx: ParseContext): UsageRow | null {
+  const obj = entry as any;
   const message = obj?.message;
   const usage = message?.usage;
   if (!message || !usage || typeof usage !== "object") return null;
@@ -96,6 +137,13 @@ export function parseLine(line: string, ctx: ParseContext): UsageRow | null {
     ? normalizeProject(cwd, ctx.isProjectRoot)
     : ctx.fallbackProject;
 
+  // Prefer the line's own agentId (also present in older inline-sidechain
+  // transcripts); fall back to the subagents/agent-<id>.jsonl path.
+  const agentId: string | null =
+    typeof obj.agentId === "string" && obj.agentId
+      ? obj.agentId
+      : agentIdFromPath(ctx.sourceFile);
+
   return {
     dedupKey: `${messageId} ${requestId ?? ""}`,
     messageId,
@@ -111,5 +159,50 @@ export function parseLine(line: string, ctx: ParseContext): UsageRow | null {
     cacheRead: num(usage.cache_read_input_tokens),
     cacheWrite5m,
     cacheWrite1h,
+    agentId,
   };
+}
+
+/**
+ * Extract the agent-link halves carried by one transcript entry:
+ *
+ * - An assistant message's Agent/Task `tool_use` blocks yield
+ *   `{ toolUseId, agentType }` (from `input.subagent_type`, defaulting to
+ *   general-purpose like the tool itself).
+ * - A user tool-result line whose `toolUseResult.agentId` names the launched
+ *   agent yields `{ toolUseId, agentId }` — Claude Code writes one tool_result
+ *   per line, so the line's single tool_result block provides the join key.
+ *
+ * Merging the halves on `toolUseId` produces the `agentId -> agentType`
+ * mapping that attributes subagent transcript files to their type.
+ */
+export function agentLinksFromEntry(entry: unknown): AgentLink[] {
+  const obj = entry as any;
+  const content = obj?.message?.content;
+  if (!Array.isArray(content)) return [];
+
+  const links: AgentLink[] = [];
+  for (const block of content) {
+    if (
+      block?.type === "tool_use" &&
+      (block.name === "Agent" || block.name === "Task") &&
+      typeof block.id === "string" &&
+      block.id
+    ) {
+      const st = block.input?.subagent_type;
+      links.push({
+        toolUseId: block.id,
+        agentType: typeof st === "string" && st ? st : DEFAULT_AGENT_TYPE,
+      });
+    }
+  }
+
+  const agentId = obj?.toolUseResult?.agentId;
+  if (typeof agentId === "string" && agentId) {
+    const result = content.find(
+      (b: any) => b?.type === "tool_result" && typeof b.tool_use_id === "string",
+    );
+    if (result) links.push({ toolUseId: result.tool_use_id, agentId });
+  }
+  return links;
 }

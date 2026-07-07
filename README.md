@@ -64,6 +64,22 @@ once both cover a full day.
 - **Incremental** rescans: per-file offset + size + mtime. If a file shrank
   below its stored offset or its mtime regressed (rsync writes via temp+rename),
   it is re-read from 0 — dedup makes that idempotent.
+- **Subagent-type attribution**: every subagent transcript row carries its
+  `agent_id` (from the `subagents/agent-<id>.jsonl` path or the line's own
+  `agentId`), and the scanner separately collects `agentId → subagent_type`
+  links from the parent transcripts (the Agent/Task `tool_use` carries the
+  type, its tool_result's `toolUseResult.agentId` the id; merged on the
+  tool_use id). The join happens at query time, so a link that is ingested
+  after its subagent rows still attributes them. Rows with no resolvable link
+  land in an explicit `(unknown agent)` bucket (mostly Workflow-spawned
+  agents, which are launched by a script rather than an Agent tool call).
+  Upgrading an existing DB auto-migrates: subagent rows are backfilled from
+  their paths, and main-transcript cursors are reset once so the next ingest
+  re-reads them to extract the links (idempotent, but that first ingest takes
+  a minute or two — run it before restarting `serve`). If an old-code ingest
+  runs in between and burns the reset cursors without collecting links,
+  recover with `ingest --relink`, which clears the main-transcript cursors
+  again and re-reads.
 
 ## Layout
 
@@ -137,7 +153,10 @@ per-model split, and recent sessions. A totals header shows all-time / this
 month / this week / today cost and tokens, with a visible warning banner when
 the unknown-model (unpriced) bucket is non-empty. Above the tabs, a **realtime
 usage-limits** panel shows the 5-hour and weekly (7-day) limit gauges with reset
-countdowns, plus Fable-5 consumption for the week (see below).
+countdowns, plus Fable-5 consumption for the week (see below). An **Agents** tab
+ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
+real dollars — like the built-in `/usage` insights' subagent list, but priced,
+all-time, and cross-machine; `(main session)` is the non-subagent remainder.
 
 **Recent usage by project & model.** Directly under the usage-limits card, a
 near-realtime panel shows *which project* is burning tokens/cost right now and
@@ -163,6 +182,7 @@ interval takes effect only after `make install` (re-renders the LaunchAgent), no
 | `GET /api/usage?project=&from=&to=` | `{ days[] }` — daily `Totals`, optionally filtered by project and inclusive local-date range |
 | `GET /api/sessions?project=&limit=` | `{ sessions[] }` — recent sessions with folded totals, newest first (default limit 50) |
 | `GET /api/models?project=` | `{ models[] }` — per-model token/cost split for a project (`priced` flags the unknown-model bucket) |
+| `GET /api/agents?hours=` | `{ agents[] }` — token/cost totals per **subagent type** (plus `(main session)` / `(unknown agent)` buckets; the slices partition the grand total), optionally over a trailing window; backs the overview **Agents** tab |
 | `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot across all hosts (with reset countdowns, `ageSeconds`, `stale`) and Fable-5 consumption over the weekly window |
 | `GET /api/recent?window=` | `{ window, projects[], models[] }` — recent usage over a rolling window (minutes; default 60, clamped 5–1440), broken down by project and, within each project, by model; backs the "recent usage by project & model" panel |
 

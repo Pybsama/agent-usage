@@ -36,6 +36,7 @@ function row(over: Partial<UsageRow> = {}): UsageRow {
     cacheRead: 0,
     cacheWrite5m: 0,
     cacheWrite1h: 0,
+    agentId: null,
     ...over,
   };
 }
@@ -308,6 +309,139 @@ describe("SqliteStore.recentByProjectModel", () => {
     expect(r.projects).toEqual([]);
     expect(r.models).toEqual([]);
     store.close();
+  });
+});
+
+describe("agent-type attribution", () => {
+  test("upsertLink merges launch and result halves in either order", () => {
+    const store = new SqliteStore(join(dir, "l.db"), { host: "h" });
+    // Launch first, result second.
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore" });
+    store.upsertLink({ toolUseId: "t1", agentId: "a1" });
+    // Result first, launch second (split across scan increments).
+    store.upsertLink({ toolUseId: "t2", agentId: "a2" });
+    store.upsertLink({ toolUseId: "t2", agentType: "code-review" });
+    const links = store.db
+      .query("SELECT tool_use_id, agent_id, agent_type FROM agent_links ORDER BY tool_use_id")
+      .all();
+    expect(links).toEqual([
+      { tool_use_id: "t1", agent_id: "a1", agent_type: "Explore" },
+      { tool_use_id: "t2", agent_id: "a2", agent_type: "code-review" },
+    ]);
+    store.close();
+  });
+
+  test("agentTypeTotals buckets main, linked, and unlinked rows; sums to grand total", () => {
+    const store = new SqliteStore(join(dir, "a.db"), { host: "h" });
+    store.upsert(row({ messageId: "main1", input: 100 }));
+    store.upsert(row({ messageId: "sub1", agentId: "a1", input: 1000 }));
+    store.upsert(row({ messageId: "sub2", agentId: "a1", input: 500 }));
+    store.upsert(row({ messageId: "orphan", agentId: "a9", input: 30 }));
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "a1" });
+
+    const totals = store.agentTypeTotals();
+    const byType = new Map(totals.map((t) => [t.agentType, t]));
+    expect(byType.get("Explore")!.input).toBe(1500);
+    expect(byType.get("Explore")!.messages).toBe(2);
+    expect(byType.get("(main session)")!.input).toBe(100);
+    expect(byType.get("(unknown agent)")!.input).toBe(30);
+    // The slices sum to the grand total (a partition, not overlapping slices).
+    const g = store.grandTotals();
+    expect(totals.reduce((n, t) => n + t.totalTokens, 0)).toBe(g.totalTokens);
+    expect(totals.reduce((n, t) => n + t.costUSD, 0)).toBeCloseTo(g.costUSD, 10);
+    store.close();
+  });
+
+  test("an equal-timestamp duplicate without agentId never nulls attribution", () => {
+    // A re-ingested copy of a subagent message may lack the agentId (e.g. a
+    // copied transcript outside subagents/); the newer-or-equal timestamp lets
+    // the update through, but COALESCE must keep the existing attribution.
+    const store = new SqliteStore(join(dir, "c.db"), { host: "h" });
+    store.upsert(row({ messageId: "sub1", agentId: "a1", input: 1000 }));
+    store.upsert(row({ messageId: "sub1", agentId: null, input: 1000 }));
+    const r = store.db
+      .query("SELECT agent_id FROM messages WHERE message_id = 'sub1'")
+      .get() as { agent_id: string | null };
+    expect(r.agent_id).toBe("a1");
+    store.close();
+  });
+
+  test("resetNonSubagentCursors clears exactly the non-subagent cursors", () => {
+    const store = new SqliteStore(join(dir, "rc.db"), { host: "h" });
+    store.set("/tree/p/main.jsonl", { offset: 5, size: 5, mtimeMs: 1 });
+    store.set("/tree/p/s1/subagents/agent-a1.jsonl", { offset: 5, size: 5, mtimeMs: 1 });
+    expect(store.resetNonSubagentCursors()).toBe(1);
+    expect(store.get("/tree/p/main.jsonl")).toBeUndefined();
+    expect(store.get("/tree/p/s1/subagents/agent-a1.jsonl")).toBeDefined();
+    store.close();
+  });
+
+  test("a second tool_use for the same agent (SendMessage) never double-counts", () => {
+    const store = new SqliteStore(join(dir, "a2.db"), { host: "h" });
+    store.upsert(row({ messageId: "sub1", agentId: "a1", input: 1000 }));
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "a1" });
+    store.upsertLink({ toolUseId: "t2", agentType: "Explore", agentId: "a1" });
+    const totals = store.agentTypeTotals();
+    expect(totals).toHaveLength(1);
+    expect(totals[0]!.input).toBe(1000);
+    expect(totals[0]!.messages).toBe(1);
+    store.close();
+  });
+
+  test("sinceIso filters the window", () => {
+    const store = new SqliteStore(join(dir, "a3.db"), { host: "h" });
+    store.upsert(row({ messageId: "old", timestamp: "2026-07-01T00:00:00.000Z", input: 7 }));
+    store.upsert(row({ messageId: "new", timestamp: "2026-07-03T00:00:00.000Z", input: 9 }));
+    const totals = store.agentTypeTotals("2026-07-02T00:00:00.000Z");
+    expect(totals).toHaveLength(1);
+    expect(totals[0]!.input).toBe(9);
+    store.close();
+  });
+});
+
+describe("pre-agent-attribution DB migration", () => {
+  test("adds agent_id, backfills from subagent paths, resets main cursors", () => {
+    const dbPath = join(dir, "old.db");
+    // Hand-build the pre-migration schema (no agent_id column, no agent_links).
+    const { Database } = require("bun:sqlite");
+    const raw = new Database(dbPath, { create: true });
+    raw.exec(`CREATE TABLE messages (
+      message_id TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
+      timestamp TEXT NOT NULL, local_date TEXT NOT NULL, model TEXT NOT NULL,
+      host TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT,
+      source_file TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
+      cache_read INTEGER NOT NULL, cache_write_5m INTEGER NOT NULL,
+      cache_write_1h INTEGER NOT NULL, PRIMARY KEY (message_id, request_id));
+      CREATE TABLE cursors (file TEXT PRIMARY KEY, offset INTEGER NOT NULL,
+        size INTEGER NOT NULL, mtime_ms REAL NOT NULL);`);
+    const ins = raw.query(
+      `INSERT INTO messages VALUES (?, '', '2026-07-03T10:00:00.000Z', '2026-07-03',
+       'claude-opus-4-8', 'h', '/p', 's1', ?, 1, 0, 0, 0, 0)`,
+    );
+    ins.run("m1", "/tree/p/main.jsonl");
+    ins.run("m2", "/tree/p/s1/subagents/agent-a7.jsonl");
+    const cur = raw.query("INSERT INTO cursors VALUES (?, 10, 10, 1)");
+    cur.run("/tree/p/main.jsonl");
+    cur.run("/tree/p/s1/subagents/agent-a7.jsonl");
+    raw.close();
+
+    const store = new SqliteStore(dbPath, { host: "h" });
+    const rows = store.db
+      .query("SELECT message_id, agent_id FROM messages ORDER BY message_id")
+      .all();
+    expect(rows).toEqual([
+      { message_id: "m1", agent_id: null },
+      { message_id: "m2", agent_id: "a7" },
+    ]);
+    // Main-transcript cursor cleared (forces a link-extracting re-read); the
+    // subagent file's cursor survives (its rows were backfilled in place).
+    expect(store.get("/tree/p/main.jsonl")).toBeUndefined();
+    expect(store.get("/tree/p/s1/subagents/agent-a7.jsonl")).toBeDefined();
+    // Idempotent: reopening migrates nothing further.
+    store.close();
+    const again = new SqliteStore(dbPath, { host: "h" });
+    expect(again.count()).toBe(2);
+    again.close();
   });
 });
 

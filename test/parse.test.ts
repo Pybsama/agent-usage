@@ -1,5 +1,5 @@
 import { expect, test, describe } from "bun:test";
-import { parseLine } from "../src/parse";
+import { agentLinksFromEntry, parseLine } from "../src/parse";
 
 const ctx = {
   sourceFile: "/fake/file.jsonl",
@@ -97,6 +97,24 @@ describe("parseLine", () => {
     expect(parseLine("not json", ctx)).toBeNull();
   });
 
+  test("agentId comes from the line's field, else the subagent file path", () => {
+    const usage = { input_tokens: 1 };
+    const mk = (extra: object) =>
+      JSON.stringify({
+        type: "assistant",
+        requestId: "r",
+        message: { id: "m", model: "claude-opus-4-8", usage },
+        ...extra,
+      });
+    // Main-session line in a main transcript: no agent.
+    expect(parseLine(mk({}), ctx)!.agentId).toBeNull();
+    // Explicit agentId field wins (old inline-sidechain format).
+    expect(parseLine(mk({ agentId: "abc123" }), ctx)!.agentId).toBe("abc123");
+    // Subagent file path fallback.
+    const subCtx = { ...ctx, sourceFile: "/x/s1/subagents/agent-a9f.jsonl" };
+    expect(parseLine(mk({}), subCtx)!.agentId).toBe("a9f");
+  });
+
   test("uses fallback project when cwd is absent", () => {
     const row = parseLine(
       JSON.stringify({
@@ -111,5 +129,49 @@ describe("parseLine", () => {
       ctx,
     );
     expect(row!.project).toBe("-fallback-dir");
+  });
+});
+
+describe("agentLinksFromEntry", () => {
+  test("Agent/Task tool_use yields the type half (default general-purpose)", () => {
+    const entry = {
+      type: "assistant",
+      message: {
+        content: [
+          { type: "text", text: "launching" },
+          { type: "tool_use", id: "t1", name: "Agent", input: { subagent_type: "Explore" } },
+          { type: "tool_use", id: "t2", name: "Task", input: { prompt: "x" } },
+          { type: "tool_use", id: "t3", name: "Bash", input: { command: "ls" } },
+        ],
+      },
+    };
+    expect(agentLinksFromEntry(entry)).toEqual([
+      { toolUseId: "t1", agentType: "Explore" },
+      { toolUseId: "t2", agentType: "general-purpose" },
+    ]);
+  });
+
+  test("a tool_result with toolUseResult.agentId yields the id half", () => {
+    const entry = {
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "t1", content: "launched" }],
+      },
+      toolUseResult: { agentId: "a1b2", isAsync: true, status: "running" },
+    };
+    expect(agentLinksFromEntry(entry)).toEqual([{ toolUseId: "t1", agentId: "a1b2" }]);
+  });
+
+  test("plain lines yield nothing", () => {
+    expect(agentLinksFromEntry({ type: "user", message: { content: "hi" } })).toEqual([]);
+    expect(agentLinksFromEntry({ type: "mode" })).toEqual([]);
+    // A tool_result without an agentId in toolUseResult is not a link.
+    expect(
+      agentLinksFromEntry({
+        message: { content: [{ type: "tool_result", tool_use_id: "t9" }] },
+        toolUseResult: { stdout: "ok" },
+      }),
+    ).toEqual([]);
   });
 });

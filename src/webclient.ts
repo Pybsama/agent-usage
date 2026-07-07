@@ -46,6 +46,9 @@ interface ModelSplit {
   messages: number;
   priced: boolean;
 }
+interface AgentTypeTotals extends Totals {
+  agentType: string;
+}
 // Hand-duplicated from store.ts (RecentUsage et al.) — webclient can't import
 // store.ts (pulls in bun:sqlite). Keep in sync with the server types.
 interface ModelUsage {
@@ -669,12 +672,28 @@ function renderModelUsageBars(models: ModelSplit[]): HTMLElement {
   );
 }
 
+function renderAgentUsageBars(agents: AgentTypeTotals[]): HTMLElement {
+  return renderUsageBars(
+    "Usage by agent type",
+    agents.map((a) => ({
+      label: a.agentType,
+      title: `${a.agentType} · ${a.messages} messages`,
+      costUSD: a.costUSD,
+      totalTokens: a.totalTokens,
+    })),
+  );
+}
+
 // --- Overview tabs -----------------------------------------------------------
 
-type Tab = "projects" | "usage" | "models";
+type Tab = "projects" | "usage" | "models" | "agents";
 let activeTab: Tab = "projects";
 
-function renderOverviewBody(projects: ProjectSummary[], models: ModelSplit[]): HTMLElement {
+function renderOverviewBody(
+  projects: ProjectSummary[],
+  models: ModelSplit[],
+  agentTypes: AgentTypeTotals[],
+): HTMLElement {
   const wrap = el("div", {});
   const tabs = el("div", { class: "tabs" });
   const mkTab = (label: string, id: Tab) => {
@@ -689,14 +708,17 @@ function renderOverviewBody(projects: ProjectSummary[], models: ModelSplit[]): H
     mkTab("Projects", "projects"),
     mkTab("Usage", "usage"),
     mkTab("Models", "models"),
+    mkTab("Agents", "agents"),
   );
   wrap.append(tabs);
   wrap.append(
-    activeTab === "models"
-      ? renderModelUsageBars(models)
-      : activeTab === "usage"
-        ? renderProjectUsageBars(projects)
-        : renderProjects(projects),
+    activeTab === "agents"
+      ? renderAgentUsageBars(agentTypes)
+      : activeTab === "models"
+        ? renderModelUsageBars(models)
+        : activeTab === "usage"
+          ? renderProjectUsageBars(projects)
+          : renderProjects(projects),
   );
   return wrap;
 }
@@ -842,20 +864,23 @@ function renderSessions(sessions: SessionSummary[]): HTMLElement {
 let summary: Summary | null = null;
 let projects: ProjectSummary[] | null = null;
 let models: ModelSplit[] | null = null;
+let agentTypes: AgentTypeTotals[] | null = null;
 let limits: Limits | null = null;
 let recent: RecentUsage | null = null;
 
 async function loadOverview(): Promise<void> {
-  const [s, p, m, l, r] = await Promise.all([
+  const [s, p, m, a, l, r] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
     getJSON<{ models: ModelSplit[] }>("/api/models"),
+    getJSON<{ agents: AgentTypeTotals[] }>("/api/agents"),
     getJSON<Limits>("/api/limits"),
     getJSON<RecentUsage>("/api/recent?window=" + recentWindowMin),
   ]);
   summary = s;
   projects = p.projects;
   models = m.models;
+  agentTypes = a.agents;
   limits = l;
   recent = r;
 }
@@ -868,12 +893,13 @@ async function renderRoute(): Promise<void> {
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
-    if (!summary || !projects || !models || !limits || !recent) await loadOverview();
+    if (!summary || !projects || !models || !agentTypes || !limits || !recent)
+      await loadOverview();
     app.replaceChildren(
       renderHeader(summary!),
       renderLimits(limits!),
       renderRecent(recent!),
-      renderOverviewBody(projects!, models!),
+      renderOverviewBody(projects!, models!, agentTypes!),
     );
   } catch (err) {
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
@@ -915,6 +941,7 @@ setInterval(() => {
     summary = null;
     projects = null;
     models = null;
+    agentTypes = null;
     limits = null;
     recent = null;
     void renderRoute();

@@ -146,6 +146,7 @@ describe("cross-host upsert precedence", () => {
       cacheRead: 0,
       cacheWrite5m: 0,
       cacheWrite1h: 0,
+      agentId: null,
       ...over,
     };
   }

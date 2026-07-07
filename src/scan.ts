@@ -14,7 +14,13 @@ import {
   readSync,
   closeSync,
 } from "node:fs";
-import { parseLine, type UsageRow } from "./parse";
+import {
+  agentLinksFromEntry,
+  parseEntry,
+  rowFromEntry,
+  type AgentLink,
+  type UsageRow,
+} from "./parse";
 import {
   gitProjectRoot,
   remoteProjectRoot,
@@ -69,6 +75,17 @@ export interface RowStore {
   count(): number;
 }
 
+/**
+ * Pluggable sink for agent-link halves (see `AgentLink`). `upsertLink` MUST
+ * merge the launch (agentType) and result (agentId) halves per `toolUseId`,
+ * never letting one half erase the other — the two arrive on different lines,
+ * possibly in different scan increments. The default is in-memory; the SQLite
+ * store persists.
+ */
+export interface AgentLinkStore {
+  upsertLink(link: AgentLink): void;
+}
+
 export interface ScannerOptions {
   /** Predicate for project-root detection; defaults to a `.git` check. */
   isProjectRoot?: IsProjectRoot;
@@ -76,6 +93,8 @@ export interface ScannerOptions {
   cursors?: CursorStore;
   /** Row backend; defaults to in-memory. */
   rows?: RowStore;
+  /** Agent-link backend; defaults to in-memory. */
+  links?: AgentLinkStore;
 }
 
 const NEWLINE = 0x0a;
@@ -110,21 +129,38 @@ class MapRowStore implements RowStore {
   }
 }
 
+/** In-memory link backend (default): merge halves per toolUseId. */
+class MapLinkStore implements AgentLinkStore {
+  constructor(private readonly map: Map<string, AgentLink>) {}
+  upsertLink(link: AgentLink) {
+    const existing = this.map.get(link.toolUseId);
+    this.map.set(link.toolUseId, {
+      toolUseId: link.toolUseId,
+      agentType: link.agentType ?? existing?.agentType,
+      agentId: link.agentId ?? existing?.agentId,
+    });
+  }
+}
+
 export class UsageScanner {
   /**
    * dedupKey -> row for the default in-memory backend. When a `rows` store is
    * injected (e.g. SQLite), rows go there and this Map stays empty.
    */
   readonly rows = new Map<string, UsageRow>();
+  /** toolUseId -> merged agent link for the default in-memory backend. */
+  readonly agentLinks = new Map<string, AgentLink>();
   private readonly memCursors = new Map<string, FileCursor>();
   private readonly cursorStore: CursorStore;
   private readonly rowStore: RowStore;
+  private readonly linkStore: AgentLinkStore;
   private readonly isProjectRoot: IsProjectRoot;
 
   constructor(opts: ScannerOptions = {}) {
     this.isProjectRoot = opts.isProjectRoot ?? gitProjectRoot;
     this.cursorStore = opts.cursors ?? new MapCursorStore(this.memCursors);
     this.rowStore = opts.rows ?? new MapRowStore(this.rows);
+    this.linkStore = opts.links ?? new MapLinkStore(this.agentLinks);
   }
 
   /**
@@ -223,12 +259,18 @@ export class UsageScanner {
     const text = buf.subarray(start).toString("utf8");
     for (const line of text.split("\n")) {
       if (!line) continue;
-      const row = parseLine(line, ctx);
-      if (!row) continue;
+      // Parse the JSON once and feed both extractors: the usage row and the
+      // agent-link halves that map subagent transcripts to their type.
+      const entry = parseEntry(line);
+      if (!entry) continue;
+      const row = rowFromEntry(entry, ctx);
       // Dedup policy (latest-occurrence-by-timestamp wins) lives in the row
       // store's upsert so it is applied uniformly by both the in-memory and
       // SQLite backends — see RowStore.
-      this.rowStore.upsert(row);
+      if (row) this.rowStore.upsert(row);
+      for (const link of agentLinksFromEntry(entry)) {
+        this.linkStore.upsertLink(link);
+      }
     }
 
     this.cursorStore.set(file, { offset: persistOffset, size, mtimeMs });

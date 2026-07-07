@@ -26,6 +26,7 @@ beforeAll(async () => {
     isProjectRoot: (p) => ROOTS.has(p),
     cursors: store,
     rows: store,
+    links: store,
   });
   scanner.scan([FIXTURES]);
   expect(store.count()).toBeGreaterThan(0);
@@ -151,6 +152,26 @@ describe("GET /api/sessions", () => {
   test("limit caps the number of sessions", async () => {
     const { body } = await get("/api/sessions?limit=1");
     expect((body.sessions as any[]).length).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("GET /api/agents", () => {
+  test("splits totals by subagent type, summing to the grand total", async () => {
+    const { status, body } = await get("/api/agents");
+    expect(status).toBe(200);
+    const agents = body.agents as any[];
+    const byType = new Map(agents.map((a) => [a.agentType, a]));
+    // The fixture links agent a1 (the subagent transcript) to type Explore.
+    expect(byType.get("Explore").totalTokens).toBe(1200);
+    expect(byType.has("(main session)")).toBe(true);
+    const g = store.grandTotals();
+    expect(agents.reduce((n, a) => n + a.totalTokens, 0)).toBe(g.totalTokens);
+  });
+
+  test("?hours window excludes old rows", async () => {
+    // All fixture rows are from 2026-07-03 — a 1-hour trailing window is empty.
+    const { body } = await get("/api/agents?hours=1");
+    expect(body.agents).toEqual([]);
   });
 });
 

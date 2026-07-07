@@ -281,7 +281,7 @@ export function runIngest(
 ): number {
   if (!roots.length) return 0;
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store });
+  const scanner = new UsageScanner({ cursors: store, rows: store, links: store });
   scanner.scan(roots);
   return store.count() - before;
 }
@@ -403,6 +403,16 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // No project => split across all projects (overview Models tab).
       const project = q.get("project") ?? undefined;
       return json({ models: store.modelSplit(project) });
+    }
+    if (path === "/api/agents") {
+      // Totals per subagent type (plus main-session / unknown buckets).
+      // ?hours=N restricts to a trailing window; absent/0 = all time.
+      const hours = clampInt(q.get("hours"), 0, 0, 24 * 365);
+      const sinceIso =
+        hours > 0
+          ? new Date(Date.now() - hours * 3_600_000).toISOString()
+          : undefined;
+      return json({ agents: store.agentTypeTotals(sinceIso) });
     }
     if (path === "/api/limits") {
       return json(

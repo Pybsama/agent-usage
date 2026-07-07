@@ -1,6 +1,6 @@
 // CLI entrypoint (PLAN.md B2, B4, B3):
 //
-//   bun run src/main.ts ingest [--db <path>] [--config <path>] [roots...]
+//   bun run src/main.ts ingest [--db <path>] [--config <path>] [--relink] [roots...]
 //   bun run src/main.ts report [--db <path>]
 //   bun run src/main.ts serve  [--db <path>] [--config <path>] [--port N]
 //                              [--host H] [--interval M] [roots...]
@@ -20,7 +20,7 @@ import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { UsageScanner, type RootConfig } from "./scan";
-import { SqliteStore } from "./store";
+import { MAIN_SESSION_AGENT, SqliteStore } from "./store";
 import { startServer } from "./server";
 import {
   DEFAULT_CONFIG_PATH,
@@ -113,12 +113,21 @@ function describeRoots(roots: Array<string | RootConfig>): string {
 }
 
 function ingest(argv: string[]): void {
-  const { db, config, rest } = parseArgs(argv);
+  // --relink: clear every main-transcript cursor first, forcing a full re-read
+  // that re-collects agentId -> subagent-type links. The recovery path when an
+  // old-code ingest consumed the migration's one-time cursor reset (see
+  // SqliteStore.resetNonSubagentCursors).
+  const relink = argv.includes("--relink");
+  const { db, config, rest } = parseArgs(argv.filter((a) => a !== "--relink"));
   const roots = resolveRoots(config, rest);
 
   const store = openStore(db);
+  if (relink) {
+    const cleared = store.resetNonSubagentCursors();
+    console.log(`--relink: cleared ${num(cleared)} main-transcript cursors`);
+  }
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store });
+  const scanner = new UsageScanner({ cursors: store, rows: store, links: store });
   scanner.scan(roots);
   const after = store.count();
   store.close();
@@ -149,6 +158,22 @@ function report(argv: string[]): void {
     `\nGrand total: ${usd(g.costUSD)}  ${num(g.totalTokens)} tokens  ` +
       `${num(g.messages)} messages`,
   );
+
+  // Slices per subagent type (plus main-session / unknown buckets) — these sum
+  // to the grand total, unlike the built-in insights' overlapping percentages.
+  // Skipped when there is nothing beyond the main session (or nothing at all).
+  const agents = store.agentTypeTotals();
+  if (agents.some((a) => a.agentType !== MAIN_SESSION_AGENT)) {
+    console.log("\nPer-agent-type totals:");
+    const apad = Math.min(40, Math.max(...agents.map((a) => a.agentType.length)));
+    for (const a of agents) {
+      const share = g.costUSD > 0 ? ` ${((a.costUSD / g.costUSD) * 100).toFixed(1).padStart(5)}%` : "";
+      console.log(
+        `  ${a.agentType.padEnd(apad)}  ${usd(a.costUSD).padStart(10)}${share}  ` +
+          `${num(a.totalTokens).padStart(14)} tok  ${num(a.messages).padStart(6)} msg`,
+      );
+    }
+  }
 
   const unknown = store.unknownModelTokens();
   if (unknown.size > 0) {
@@ -274,7 +299,7 @@ function sync(argv: string[]): void {
   const roots = rootsFromConfig(cfg);
   const store = openStore(db === DEFAULT_DB && cfg.db ? cfg.db : db);
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store });
+  const scanner = new UsageScanner({ cursors: store, rows: store, links: store });
   scanner.scan(roots);
   const after = store.count();
   store.close();
