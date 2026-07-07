@@ -37,7 +37,8 @@ transcripts to the mini; the mini is the single point that holds everything.
         ▼
   ┌─────────────── LAPTOP (Mac Pro) ───────────────┐
   │  com.rune.claude-usage-push                     │
-  │  rsync ~/.claude/projects  ──every 10 min──►    │
+  │  rsync ~/.claude/projects  ──every 60 s──►      │
+  │  (mtime guard: idle ticks skip the SSH)         │
   └─────────────────────────────────────────────────┘
         │  (over Tailscale SSH, outbound only)
         ▼
@@ -76,17 +77,17 @@ often does it update?"**
 
 | Stage | Cadence | Where set | Effect |
 |---|---|---|---|
-| Laptop → mini push (rsync) | **10 min** | `deploy/com.rune.claude-usage-push.plist` `StartInterval 600` | Laptop usage can lag up to ~10 min |
+| Laptop → mini push (rsync) | **60 s** | `deploy/com.rune.claude-usage-push.plist` `StartInterval 60` + mtime guard (idle ticks skip the SSH entirely) | Laptop usage lags ~1 min while active; idle costs nothing |
 | Mini ingest into SQLite | **1 min** | `deploy/com.rune.claude-usage-serve.plist` `--interval 1` | Mini-local usage visible ~1 min; pushed laptop rows ingested at next tick |
 | `/metrics` render cache (token/cost rows) | **60 s** | `src/server.ts` `METRICS_CACHE_MS` | The expensive SQL rollup is recomputed at most once/min |
 | `/metrics` rate-limit gauges | **every scrape** (not cached) | `src/server.ts` `/metrics` route | Reset countdown + stale flag are always point-in-time |
 | Prometheus scrape | **60 s** | `netgate: core/prometheus/scrape.d/claude-usage.yml` `scrape_interval` | New sample per series each minute |
 | Grafana dashboard auto-refresh | **60 s** | dashboard JSON `refresh` | Panels re-query each minute |
-| Grafana time-series bucket (`increase` window) | **10 min** | dashboard JSON panel `interval` (Min interval) | Each bar sums a 10-min bucket (see §5) |
+| Grafana time-series bucket (`increase` window) | **2 min** | dashboard JSON panel `interval` (Min interval) | Each bar sums a 2-min bucket; must stay ≥ ~2× the 60 s scrape (see §5) |
 | Grafana provisioning reload (picks up file edits) | **30 s** | `netgate: provisioning/dashboards/dashboards.yml` | Dashboard JSON edits go live within ~30 s |
 
-**Net freshness:** mini's own usage appears in Grafana within ~1–2 min; the
-laptop's usage is gated by the 10-min push. The 10-min *graph bucket* is a
+**Net freshness:** both machines' usage appears in Grafana within ~2–3 min
+(push ~60 s → ingest ≤ 1 min → scrape ≤ 1 min). The *graph bucket* is a
 separate thing from update latency — see §5.
 
 ---
@@ -130,25 +131,27 @@ scrape reports the *current* cumulative total. Prometheus records growth at the
 moment it scrapes, which is *when the data was ingested*, not when the message
 was actually created. So:
 
-- The laptop pushes in **10-min batches**. When a batch lands and gets ingested,
-  the counter jumps by 10 minutes' worth of work *all at once*. Between batches
-  it is flat.
-- `increase()` over a bucket therefore puts the whole batch in one bar → a
-  **spike**, then flat until the next batch. (The mini's own rows ingest every
-  1 min, so they are smoother.)
+- Data lands in batches at the push cadence. When a batch gets ingested, the
+  counter jumps by the whole batch *at once*; `increase()` puts it all in one
+  bar. At the original **10-min** push cadence this produced pronounced spikes.
+- Since 2026-07-07 the push runs every **60 s** (with an idle guard), so a
+  "batch" is at most ~a minute of work — ingest-time now approximates
+  message-time within ~2–3 min and the bars track the true shape closely.
+  The residual distortion is bounded by push + ingest + scrape (~2–3 min);
+  only the Infinity panel (§6) is *exact*.
 
 This is the accepted "Grafana = live shape, `:8787` = exact history" division
 (`PLAN-trackB-grafana.md` Q1).
 
-**Why the 10-min bucket (`interval: "10m"` on the time-series panels):**
+**Why the 2-min bucket (`interval: "2m"` on the time-series panels):**
 1. **Required:** `increase()` needs a window ≥ ~2× the scrape interval or it
    returns *nothing*. The scrape is 60 s, and the Prometheus datasource declares
    no scrape-interval hint (Grafana assumes 15 s), so the default `$__rate_interval`
-   was too short → the panels showed **"No data"**. A Min interval of 10m widens
-   `$__rate_interval` enough for `increase()` to resolve. (Fixed in netgate
-   commit `f8dba04`.)
-2. **Bonus:** 10m matches the laptop's 10-min push cadence, so each batch lands
-   in roughly one bucket → the bars come out even instead of spiky.
+   was too short → the panels showed **"No data"**. The Min interval widens
+   `$__rate_interval` enough for `increase()` to resolve: with 2m it comes out
+   ≈ 2m15s ≥ 2× 60 s. Do not shrink below 2m. (Originally fixed at 10m in
+   netgate commit `f8dba04`; tightened to 2m once the push cadence dropped to
+   60 s — at a 10-min push cadence, 2-min bars would be spiky.)
 
 The 10-min bucket is **display resolution only** — it does not slow updates. Stat
 tiles, tables, and gauges are not bucketed and move at the 60 s refresh cadence.
@@ -164,17 +167,22 @@ tiles, tables, and gauges are not bucketed and move at the 60 s refresh cadence.
   `/api/summary`, `/api/projects`, `/api/usage` (message-time day buckets),
   `/api/recent` (rolling window by project×model), `/api/limits`.
 
-The plan's **designated escape hatch** for an exact message-time *graph* is a
-Grafana Infinity (JSON API) datasource pointed at `/api/usage` — bypasses
-Prometheus ingest-time semantics entirely. Not yet built.
+The plan's **designated escape hatch** for an exact message-time *graph* is
+**built** (2026-07-07): the dashboard's "Exact history" row renders tokens/hour
+by project from `/api/usage?bucket=hour&from=…&to=…` (message-time hourly
+buckets, `store.hourTotalsByProject`) via the Grafana **Infinity** datasource
+(uid `infinity`, plugin preinstalled via `GF_PLUGINS_PREINSTALL_SYNC` in the
+netgate compose) — bypasses Prometheus ingest-time semantics entirely.
 
 ---
 
 ## 7. Known limitations / accepted trade-offs
 
-- **Laptop lag ≈ 10 min** (push cadence). Mini is ~1–2 min.
-- **Ingest-time spikes** on the time-series graphs (mitigated by the 10-min
-  bucket, not eliminated).
+- **Lag ≈ 2–3 min** for both machines (push 60 s + ingest 1 min + scrape 60 s).
+  ⚠️ The 60 s push plist must be installed ON the Mac Pro (see the plist header
+  for the install commands) — until then the laptop still pushes every 10 min.
+- **Ingest-time placement is approximate** (bounded by the ~2–3 min chain) on
+  the PromQL time-series panels; the "Exact history" Infinity panel is exact.
 - **Cost counters are "monotonic in practice", not strictly.** Cost is folded
   from the live pricing table on read, so a downward pricing correction (or a
   model reclassified to `$0`) can step a cost series *down* → Prometheus reads a
@@ -188,10 +196,11 @@ Prometheus ingest-time semantics entirely. Not yet built.
 
 ## 8. Key files & commits
 
-**claude-usage:** `src/metrics.ts` (renderer), `src/store.ts` (`metricsRows`),
-`src/server.ts` (`/metrics` route + `limitsGauges`), `src/ratelimits.ts`,
-`src/pricing.ts`, `deploy/*.plist`, `deploy/ROLLOUT-metrics.md`. Endpoint merged
-as `db1d020`.
+**claude-usage:** `src/metrics.ts` (renderer), `src/store.ts` (`metricsRows`,
+`hourTotalsByProject`), `src/server.ts` (`/metrics` route + `limitsGauges` +
+`/api/usage?bucket=hour`), `src/ratelimits.ts`, `src/pricing.ts`,
+`deploy/*.plist` (push plist: 60 s + mtime guard), `deploy/ROLLOUT-metrics.md`.
+Endpoint merged as `db1d020`.
 
 **netgate-monitoring:** `core/prometheus/scrape.d/claude-usage.yml` (scrape,
 `a97fec7`), `core/grafana/dashboards/claude-code/claude-code-by-project.json`

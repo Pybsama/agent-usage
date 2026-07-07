@@ -1,6 +1,16 @@
 # Track B — improvement brief (for a fresh session to pick up)
 
-Status: **problem statement / open design questions**, written 2026-07-07.
+Status: **RESOLVED 2026-07-07** — the chosen combination was **A1 (60 s push
+with an mtime idle guard) + A3 (mini ingest 5→1 min; the installed plist had
+drifted from this doc) + D2 (panel Min interval 10m→2m) + B1 (Infinity panel
+on `/api/usage?bucket=hour`, built)**. A2 was rejected (launchd `WatchPaths`
+is not recursive, so it can't see JSONL appends deep in the tree); D1 rejected
+(global shared-datasource change, per-panel Min interval suffices); C1/C2
+rejected per the single-writer principle. See `TRACK-B-PIPELINE.md` for the
+as-built state. ⚠️ One manual step remains: install the updated push plist ON
+the Mac Pro. Original brief below, kept for the reasoning.
+
+Originally: problem statement / open design questions, written 2026-07-07.
 Read `TRACK-B-PIPELINE.md` first (how it works today) and
 `PLAN-trackB-grafana.md` (why it was built this way, and the Track A
 post-mortem). This doc states what we'd like to be *better* and lays out the

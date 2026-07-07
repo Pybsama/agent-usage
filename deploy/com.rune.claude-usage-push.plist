@@ -53,23 +53,33 @@
   <key>Label</key>
   <string>com.rune.claude-usage-push</string>
 
+  <!-- The guard: skip the SSH connection entirely when nothing under
+       ~/.claude/projects changed since the last successful push. The stamp is
+       created BEFORE rsync runs and only moved into place on success, so
+       writes that land mid-push are picked up by the next tick, and a failed
+       push (mini asleep/offline) retries next tick. -->
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/rsync</string>
-    <string>-az</string>
-    <string>--delete</string>
-    <!-- Outbound ssh only: dedicated key, auto-accept the mini's host key the
-         first time, and never hang the launchd job on a sleeping/offline mini. -->
-    <string>-e</string>
-    <string>ssh -i /Users/rune/.ssh/id_ed25519_claude_usage_push -o IdentitiesOnly=yes -o UseKeychain=yes -o AddKeysToAgent=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes</string>
-    <!-- Trailing slashes: copy the *contents* of projects/ into the dest. -->
-    <string>/Users/rune/.claude/projects/</string>
-    <string>rune@100.64.0.10:/Users/rune/source/private/claude-usage/data/remote/macpro/</string>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>
+      S=/Users/rune/.claude/.usage-push-stamp
+      if [ -f "$S" ] &amp;&amp; [ -z "$(find /Users/rune/.claude/projects -newer "$S" -print -quit 2>/dev/null)" ]; then exit 0; fi
+      T=$(mktemp /tmp/claude-usage-push.stamp.XXXXXX) || exit 1
+      if /usr/bin/rsync -az --delete \
+          -e "ssh -i /Users/rune/.ssh/id_ed25519_claude_usage_push -o IdentitiesOnly=yes -o UseKeychain=yes -o AddKeysToAgent=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes" \
+          /Users/rune/.claude/projects/ \
+          rune@100.64.0.10:/Users/rune/source/private/claude-usage/data/remote/macpro/; then
+        mv "$T" "$S"
+      else
+        rm -f "$T"; exit 1
+      fi
+    </string>
   </array>
 
-  <!-- Push every 10 minutes (matches the old pull cadence). -->
+  <!-- Check every 60 s; the mtime guard makes idle ticks free (no SSH). -->
   <key>StartInterval</key>
-  <integer>600</integer>
+  <integer>60</integer>
 
   <!-- Also run once at load / login. -->
   <key>RunAtLoad</key>
