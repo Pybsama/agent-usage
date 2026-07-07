@@ -11,7 +11,7 @@ import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore, MetricsRow } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
-  freshestSnapshot,
+  bestSnapshot,
   isFrozenBlob,
   readSnapshotsFrom,
   type RateWindow,
@@ -26,7 +26,7 @@ export const DEFAULT_RATELIMITS_DIR = "data/ratelimits";
  * Push-only machines (e.g. the MDM-managed Mac Pro) can't be served from, so
  * they point `capture-ratelimits.sh` at `~/.claude/projects/<this subdir>`; the
  * existing transcript rsync carries it into `data/remote/<host>/<this subdir>`,
- * and the dashboard folds it into the freshest-wins pool. See the wiring notes
+ * and the dashboard folds it into the most-advanced-wins pool. See the wiring notes
  * in `scripts/capture-ratelimits.sh`.
  */
 export const SYNCED_RATELIMITS_SUBDIR = ".claude-usage-ratelimits";
@@ -130,7 +130,7 @@ function estimateLimit(costUsed: number, tokensUsed: number, usedPct: number) {
 }
 
 /**
- * Assemble the `/api/limits` payload: the freshest realtime 5h/weekly snapshot
+ * Assemble the `/api/limits` payload: the best realtime 5h/weekly snapshot
  * (with reset countdowns and estimated remaining), plus Fable-5 consumption over
  * the weekly window. Claude Code's status line exposes only the shared 5h and
  * "all models" weekly windows — the separate Fable weekly cap is Desktop-only,
@@ -154,10 +154,11 @@ function buildLimits(
   now: Date,
   fableWeeklyBudgetUSD?: number,
 ) {
-  // Fold every host's snapshots into one freshest-LIVE-wins pool: the limit is
-  // account-wide, so the most recent capture from ANY machine is authoritative
-  // — but frozen blobs from idle sessions lose to live ones (see isFrozenBlob).
-  const snap = freshestSnapshot(readSnapshotsFrom(dirs));
+  // Fold every host's snapshots into one most-advanced-wins pool: the limit is
+  // account-wide, so whichever machine carries the furthest-along payload is
+  // authoritative — idle sessions' lagging blobs lose even when written later
+  // (see bestSnapshot).
+  const snap = bestSnapshot(readSnapshotsFrom(dirs));
   const nowSec = Math.floor(now.getTime() / 1000);
 
   // Align the weekly window to the real 7-day reset when we have one (rolled
@@ -293,7 +294,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const intervalMinutes = opts.intervalMinutes ?? 5;
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
 
-  // Snapshot dirs to fold into the freshest-wins pool: this host's own local
+  // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
   // capture dir, plus the synced snapshot subdir under every remote transcript
   // tree (a push-only machine's capture rides its transcript rsync into
   // `data/remote/<host>/`). Read fresh on each `/api/limits` hit.
@@ -308,7 +309,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // Cached `metricsRows()` result — the expensive full-table GROUP BY (see
   // METRICS_CACHE_MS). Only the SQL rollup is cached; the Prometheus text and
   // the rate-limit gauges are cheap to (re)build, so the gauges are recomputed
-  // from the freshest snapshot on every scrape — that keeps the reset countdown
+  // from the best snapshot on every scrape — that keeps the reset countdown
   // and stale flag point-in-time accurate instead of frozen for the cache TTL.
   // Per-server instance so tests don't share cached rows across servers.
   let rowsCache: { rows: MetricsRow[]; at: number } | null = null;
@@ -414,9 +415,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         rowsCache = { rows: store.metricsRows(), at: now };
       }
       // Gauges are cheap (small snapshot-file reads + arithmetic), so read the
-      // freshest snapshot every scrape rather than freezing it in the row cache.
+      // best snapshot every scrape rather than freezing it in the row cache.
       const gauges = limitsGauges(
-        freshestSnapshot(readSnapshotsFrom(rateLimitsDirs)),
+        bestSnapshot(readSnapshotsFrom(rateLimitsDirs)),
         Math.floor(now / 1000),
       );
       return new Response(renderMetrics(rowsCache.rows, gauges), {

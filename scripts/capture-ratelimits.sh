@@ -6,7 +6,7 @@
 # (`.rate_limits.five_hour` / `.rate_limits.seven_day`) — never in the
 # transcripts the rest of the pipeline parses. This script reads that blob on
 # stdin and writes a compact per-host snapshot into the dashboard's
-# data/ratelimits/ dir, which the server reads back (freshest wins).
+# data/ratelimits/ dir, which the server reads back (most-advanced wins).
 #
 # Wire it into ~/.claude/statusline.sh with a single backgrounded line right
 # after `input=$(cat)` (backgrounded so it never adds latency to the prompt):
@@ -15,7 +15,7 @@
 #
 # The limits are account-wide (shared across all models — Fable 5 just drains
 # them faster), so a snapshot from any one machine is authoritative for the whole
-# account. The dashboard folds together the freshest snapshot from EVERY machine
+# account. The dashboard folds together the most advanced snapshot from EVERY machine
 # it can see, so the gauge tracks whichever host you're actively using — but only
 # machines whose snapshots reach the dashboard host count.
 #
@@ -58,6 +58,27 @@ has=$(printf '%s' "$input" | jq -r --argjson now "$now" '
 [ "$has" = "true" ] || exit 0
 mkdir -p "$DIR"
 
+# Never REGRESS the on-disk snapshot. An idle session's re-render can carry
+# rate_limits from earlier in the CURRENT windows (future resets_at, so the
+# frozen check above can't see it) — writing it would wipe an active session's
+# fresher percentages, since there is only one file per host. Percentages are
+# monotonic within a window, so a payload is older iff its
+# (weekly reset, weekly %, 5h reset, 5h %) tuple sorts below the existing
+# one's. Override after 30 min of skipped writes: if the account's limit was
+# recalculated downward (plan change etc.), every live write would regress
+# forever — a stale-by-ts existing file means nothing fresher is coming.
+out="$DIR/$HOST.json"
+if [ -f "$out" ]; then
+  behind=$(printf '%s' "$input" | jq -r --argjson now "$now" \
+    --slurpfile old "$out" '
+    def key: [(.seven_day.resets_at // -1), (.seven_day.used_percentage // -1),
+              (.five_hour.resets_at // -1), (.five_hour.used_percentage // -1)];
+    ($old[0] // {}) as $o
+    | (($o.ts // 0) >= ($now - 1800)) and ((.rate_limits | key) < ($o | key))
+  ' 2>/dev/null || echo false)
+  [ "$behind" = "true" ] && exit 0
+fi
+
 # Sweep up our own leaked temp files from captures that were killed mid-write
 # (backgrounded, so a status-line refresh can cut one off). Only this host's
 # tmps, and only >5min old, so a concurrent live write is never touched.
@@ -74,7 +95,7 @@ if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" '
     seven_day: (.rate_limits.seven_day // null),
     rate_limits: .rate_limits
   }' > "$tmp" 2>/dev/null; then
-  mv -f "$tmp" "$DIR/$HOST.json"
+  mv -f "$tmp" "$out"
 else
   rm -f "$tmp"
 fi

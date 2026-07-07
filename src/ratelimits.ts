@@ -7,7 +7,7 @@
 // account-wide across models — there is no separate Fable-5 bucket; Fable 5 just
 // drains these windows ~2x faster (see README). `scripts/capture-ratelimits.sh`,
 // wired into the status line, writes one snapshot file per host into a snapshots
-// dir; this module reads them back and picks the freshest. Because the limit is
+// dir; this module reads them back and picks the most advanced (see bestSnapshot). Because the limit is
 // account-global, any one machine's fresh snapshot is authoritative for the
 // whole account.
 //
@@ -90,7 +90,7 @@ export function readSnapshots(dir: string): RateLimitSnapshot[] {
 
 /**
  * Read snapshots across several dirs at once (missing/unreadable dirs skipped).
- * The rate limit is account-wide, so the freshest snapshot from ANY machine is
+ * The rate limit is account-wide, so the most advanced snapshot from ANY machine is
  * authoritative — this is how the dashboard host folds in snapshots that other
  * machines sync in (e.g. `data/remote/<host>/…`) alongside its own local ones.
  */
@@ -123,16 +123,58 @@ export function isFrozenBlob(s: RateLimitSnapshot): boolean {
 }
 
 /**
- * The most recently captured LIVE snapshot — frozen blobs (see
- * `isFrozenBlob`) lose to any live one regardless of capture time. Falls
- * back to the freshest frozen blob when nothing live exists (callers should
- * surface that as stale), or null when there are no snapshots at all.
+ * How far into the account's usage a snapshot's payload reaches, as a
+ * lexicographic sort key. Limit windows are account-wide and back-to-back,
+ * and used_percentage only grows within a window, so a later `resets_at`
+ * (newer window) and then a higher percentage within the same window strictly
+ * order two payloads by WHEN THEY WERE PRODUCED by the API — regardless of
+ * the capture timestamp stamped on the file. Weekly window first: it rolls
+ * least often, and its percentage keeps growing across 5h-window rollovers.
  */
-export function freshestSnapshot(
+function advancementKey(s: RateLimitSnapshot): number[] {
+  return [
+    s.sevenDay?.resetsAt ?? -1,
+    s.sevenDay?.usedPercentage ?? -1,
+    s.fiveHour?.resetsAt ?? -1,
+    s.fiveHour?.usedPercentage ?? -1,
+  ];
+}
+
+function compareAdvancement(a: RateLimitSnapshot, b: RateLimitSnapshot): number {
+  const ka = advancementKey(a);
+  const kb = advancementKey(b);
+  for (let i = 0; i < ka.length; i++) {
+    if (ka[i] !== kb[i]) return ka[i] < kb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * The MOST ADVANCED live snapshot — not the most recently written one.
+ * Claude Code re-renders an idle session's status line with the rate_limits
+ * from that session's last API turn, so a stale payload can carry a
+ * brand-new capture ts; `isFrozenBlob` only catches it once its window has
+ * expired outright, not while it lags WITHIN the current windows (e.g. 0%
+ * five-hour from just after the reset, overwriting a live 41%). Because
+ * percentages are monotonic within a window (see `advancementKey`), the most
+ * advanced payload is the temporally latest information, so an idle blob can
+ * never beat a live one no matter when it lands on disk. Capture ts only
+ * breaks exact ties. Frozen blobs still lose to any live one; an all-frozen
+ * pool falls back to the most advanced of them (callers surface staleness
+ * via the ts-driven `stale` flag). Null when there are no snapshots at all.
+ */
+export function bestSnapshot(
   snaps: RateLimitSnapshot[],
 ): RateLimitSnapshot | null {
   const live = snaps.filter((s) => !isFrozenBlob(s));
   let best: RateLimitSnapshot | null = null;
-  for (const s of live.length ? live : snaps) if (!best || s.ts > best.ts) best = s;
+  for (const s of live.length ? live : snaps) {
+    if (!best) {
+      best = s;
+      continue;
+    }
+    const c = compareAdvancement(s, best);
+    if (c > 0 || (c === 0 && s.ts > best.ts)) best = s;
+  }
   return best;
 }

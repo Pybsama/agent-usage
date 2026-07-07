@@ -5,7 +5,7 @@ import { join } from "node:path";
 import {
   parseSnapshot,
   readSnapshots,
-  freshestSnapshot,
+  bestSnapshot,
   isFrozenBlob,
 } from "../src/ratelimits";
 
@@ -51,7 +51,7 @@ describe("parseSnapshot", () => {
   });
 });
 
-describe("readSnapshots / freshestSnapshot", () => {
+describe("readSnapshots / bestSnapshot", () => {
   let dir: string;
   beforeAll(() => {
     dir = mkdtempSync(join(tmpdir(), "claude-usage-rl-"));
@@ -68,15 +68,15 @@ describe("readSnapshots / freshestSnapshot", () => {
     expect(snaps.map((s) => s.host).sort()).toEqual(["macpro", "mini"]);
   });
 
-  test("freshest wins by capture timestamp", () => {
-    const best = freshestSnapshot(readSnapshots(dir))!;
+  test("equal payloads tie-break by capture timestamp", () => {
+    const best = bestSnapshot(readSnapshots(dir))!;
     expect(best.host).toBe("macpro");
     expect(best.ts).toBe(200);
   });
 
   test("missing dir -> empty, no throw", () => {
     expect(readSnapshots(join(dir, "does-not-exist"))).toEqual([]);
-    expect(freshestSnapshot([])).toBeNull();
+    expect(bestSnapshot([])).toBeNull();
   });
 });
 
@@ -130,14 +130,72 @@ describe("isFrozenBlob / frozen-blob demotion", () => {
     expect(isFrozenBlob(s)).toBe(true);
   });
 
-  test("freshestSnapshot: any live blob beats a fresher frozen one", () => {
-    const best = freshestSnapshot([live("mini", ts - 600), frozen("mini", ts)])!;
+  test("bestSnapshot: any live blob beats a fresher frozen one", () => {
+    const best = bestSnapshot([live("mini", ts - 600), frozen("mini", ts)])!;
     expect(best.ts).toBe(ts - 600);
     expect(best.sevenDay!.usedPercentage).toBe(27);
   });
 
-  test("freshestSnapshot: all-frozen pool still yields the freshest of them", () => {
-    const best = freshestSnapshot([frozen("a", ts - 600), frozen("b", ts)])!;
+  test("bestSnapshot: all-frozen pool still yields the most advanced of them", () => {
+    const best = bestSnapshot([frozen("a", ts - 600), frozen("b", ts)])!;
     expect(best.host).toBe("b");
+  });
+});
+
+describe("bestSnapshot advancement ordering (idle blobs lagging WITHIN the current windows)", () => {
+  const ts = 1_783_418_000;
+  const fiveReset = ts + 3600;
+  const weekReset = ts + 5 * 86400;
+  const snap = (opts: {
+    host: string;
+    t: number;
+    five?: { pct: number; resets?: number };
+    week?: { pct: number; resets?: number };
+  }) =>
+    parseSnapshot(
+      JSON.stringify({
+        ts: opts.t,
+        host: opts.host,
+        five_hour: opts.five
+          ? { used_percentage: opts.five.pct, resets_at: opts.five.resets ?? fiveReset }
+          : undefined,
+        seven_day: opts.week
+          ? { used_percentage: opts.week.pct, resets_at: opts.week.resets ?? weekReset }
+          : undefined,
+      }),
+    )!;
+
+  test("a lagging blob with a FRESHER ts loses to the more advanced one", () => {
+    // The incident shape: an idle session re-renders with 0%/6% from earlier
+    // in the same windows and writes it AFTER the live 41%/14% snapshot.
+    const liveSnap = snap({ host: "mini", t: ts - 300, five: { pct: 41 }, week: { pct: 14 } });
+    const idle = snap({ host: "macpro", t: ts, five: { pct: 0 }, week: { pct: 6 } });
+    expect(bestSnapshot([liveSnap, idle])!.host).toBe("mini");
+    expect(bestSnapshot([idle, liveSnap])!.host).toBe("mini");
+  });
+
+  test("weekly % dominates the 5h window (5h resets don't mask weekly lag)", () => {
+    // After a 5h rollover the live blob's 5h % is LOWER than the idle blob's,
+    // but its later 5h reset + higher weekly % still mark it as newer.
+    const idle = snap({
+      host: "a",
+      t: ts,
+      five: { pct: 80, resets: fiveReset - 5 * 3600 + 60 },
+      week: { pct: 10 },
+    });
+    const liveSnap = snap({ host: "b", t: ts - 60, five: { pct: 2 }, week: { pct: 12 } });
+    expect(bestSnapshot([idle, liveSnap])!.host).toBe("b");
+  });
+
+  test("a new weekly window beats any percentage from the old one", () => {
+    const oldWeek = snap({ host: "a", t: ts, week: { pct: 96, resets: weekReset - 7 * 86400 + 60 } });
+    const newWeek = snap({ host: "b", t: ts - 120, week: { pct: 1 } });
+    expect(bestSnapshot([oldWeek, newWeek])!.host).toBe("b");
+  });
+
+  test("same weekly window, higher 5h percentage wins on the tie", () => {
+    const behind = snap({ host: "a", t: ts, five: { pct: 10 }, week: { pct: 14 } });
+    const ahead = snap({ host: "b", t: ts - 200, five: { pct: 41 }, week: { pct: 14 } });
+    expect(bestSnapshot([behind, ahead])!.host).toBe("b");
   });
 });

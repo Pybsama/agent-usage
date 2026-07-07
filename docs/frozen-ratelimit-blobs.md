@@ -88,3 +88,33 @@ Paste this prompt into a Claude Code session on the MacBook:
 
 No server runs on the MacBook, so the pull plus the script check is the whole
 rollout.
+
+## Follow-up incident (same day): blobs frozen WITHIN the current windows
+
+The expired-window tell only catches blobs older than the current 5-hour
+window. A session idle for *under* five hours re-renders with percentages
+from earlier in the **same** windows — future `resets_at`, fresh capture ts,
+so every layer above waves it through. Observed as the dashboard reading
+5h 0% / weekly 6% while Claude Desktop showed 41% / 14%: an idle blob from
+just after the 15:00 five-hour reset kept overwriting the live snapshot, and
+the gauge flapped with write order.
+
+The durable fix drops "freshest wins" entirely. Limit windows are
+back-to-back and account-wide, and `used_percentage` is monotonic within a
+window, so the tuple *(weekly reset, weekly %, 5h reset, 5h %)* orders any
+two payloads by when the API actually produced them — independent of capture
+timestamps. Two layers again:
+
+1. **Read side** — `freshestSnapshot()` became `bestSnapshot()`: among live
+   blobs the most *advanced* payload wins, capture ts only breaks exact ties.
+   An idle blob can never beat a live one no matter which host wrote last.
+2. **Capture side** — `capture-ratelimits.sh` skips a write whose tuple sorts
+   below the existing on-disk snapshot's (there is only one file per host, so
+   a regressing overwrite would destroy live data the read side can't get
+   back). Override: if the existing file is >30 min old, write anyway — that
+   means no live session is refreshing it, and it keeps a legitimate downward
+   recalculation (plan change) from wedging the file until the weekly reset.
+
+Same MacBook rollout note applies: pull there so its capture script stops
+writing regressions into the synced snapshot; the mini's read side is
+protected either way as long as any machine has a live session.
