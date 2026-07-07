@@ -620,6 +620,76 @@ export class SqliteStore implements RowStore, CursorStore {
   }
 
   /**
+   * Hourly totals split by project, bucketed by MESSAGE time (UTC hour of the
+   * `timestamp` column, not ingest time). Feeds the Grafana Infinity panel,
+   * which needs exact time placement that Prometheus ingest-time scrapes
+   * cannot provide. `from`/`to` are ISO instants (inclusive); when absent the
+   * window defaults to the trailing `hours` (168 = 7 days).
+   */
+  hourTotalsByProject(filter: {
+    from?: string;
+    to?: string;
+    hours?: number;
+  } = {}): Array<
+    { hour: string; project: string } & Pick<
+      Totals,
+      "totalTokens" | "costUSD" | "messages"
+    >
+  > {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter.from) {
+      clauses.push("timestamp >= ?");
+      params.push(filter.from);
+    } else {
+      // Stored timestamps are ISO UTC ("...T...Z"); render the cutoff in the
+      // same shape so the lexical comparison is valid.
+      clauses.push("timestamp >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)");
+      params.push(`-${filter.hours ?? 168} hours`);
+    }
+    if (filter.to) {
+      clauses.push("timestamp <= ?");
+      params.push(filter.to);
+    }
+    const rows = this.db
+      .query(
+        `SELECT strftime('%Y-%m-%dT%H:00:00Z', timestamp) AS hour, project, model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages WHERE ${clauses.join(" AND ")}
+         GROUP BY hour, project, model`,
+      )
+      .all(...(params as never[])) as (GroupRow & {
+        hour: string;
+        project: string;
+      })[];
+    const map = new Map<
+      string,
+      { hour: string; project: string; totalTokens: number; costUSD: number; messages: number }
+    >();
+    for (const r of rows) {
+      const key = `${r.hour} ${r.project}`;
+      let t = map.get(key);
+      if (!t) {
+        map.set(
+          key,
+          (t = { hour: r.hour, project: r.project, totalTokens: 0, costUSD: 0, messages: 0 }),
+        );
+      }
+      t.totalTokens +=
+        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      t.costUSD += costForTokens(r.model, r);
+      t.messages += r.messages;
+    }
+    return [...map.values()].sort(
+      (a, b) => a.hour.localeCompare(b.hour) || a.project.localeCompare(b.project),
+    );
+  }
+
+  /**
    * Per-model token/cost split. Scoped to one project for the detail view, or
    * across all projects (pass no project) for the overview Models tab.
    */

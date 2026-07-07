@@ -365,6 +365,22 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       return json({ projects: store.projectSummaries(weekStartStr()) });
     }
     if (path === "/api/usage") {
+      // bucket=hour: message-time hourly buckets split by project, for the
+      // Grafana Infinity panel (exact placement, unlike Prometheus ingest
+      // time). from/to are ISO instants here, not local dates.
+      if (q.get("bucket") === "hour") {
+        const hours = Number(q.get("hours"));
+        return json({
+          hours: store.hourTotalsByProject({
+            from: q.get("from") ?? undefined,
+            to: q.get("to") ?? undefined,
+            hours:
+              Number.isFinite(hours) && hours > 0
+                ? Math.min(hours, 24 * 90)
+                : undefined,
+          }),
+        });
+      }
       return json({
         days: store.dayTotalsFor({
           project: q.get("project") ?? undefined,
