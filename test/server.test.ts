@@ -30,8 +30,16 @@ beforeAll(async () => {
   scanner.scan([FIXTURES]);
   expect(store.count()).toBeGreaterThan(0);
 
-  // Bind an ephemeral port (0) and disable the ingest loop (roots: []).
-  running = await startServer({ store, port: 0, host: "127.0.0.1", roots: [] });
+  // Bind an ephemeral port (0) and disable the ingest loop (roots: []). Point
+  // rate-limit snapshots at an empty dir so tests don't read the repo's real
+  // `data/ratelimits/` (would make the /metrics gauge assertions nondeterministic).
+  running = await startServer({
+    store,
+    port: 0,
+    host: "127.0.0.1",
+    roots: [],
+    rateLimitsDir: join(dir, "no-ratelimits"),
+  });
   base = `http://127.0.0.1:${running.port}`;
 });
 
@@ -198,6 +206,56 @@ describe("GET /api/recent", () => {
     expect((await get("/api/recent?window=abc")).body.window.windowMinutes).toBe(60);
     // Whitespace-only is not a real number (Number(" ") is 0) → default, not min.
     expect((await get("/api/recent?window=%20")).body.window.windowMinutes).toBe(60);
+  });
+});
+
+describe("GET /metrics", () => {
+  // Sum the numeric samples of a metric, optionally filtered by a label match.
+  const sumMetric = (text: string, name: string, labelMatch?: RegExp) =>
+    text
+      .split("\n")
+      .filter((l) => l.startsWith(name) && !l.startsWith("#"))
+      .filter((l) => (labelMatch ? labelMatch.test(l) : true))
+      .reduce((n, l) => n + Number(l.slice(l.lastIndexOf(" ") + 1)), 0);
+
+  test("serves Prometheus text format", async () => {
+    const r = await fetch(base + "/metrics");
+    expect(r.status).toBe(200);
+    expect(r.headers.get("content-type")).toContain("text/plain");
+    const text = await r.text();
+    expect(text).toContain("# TYPE claudeusage_tokens_total counter");
+    expect(text).toContain("# TYPE claudeusage_cost_usd_total counter");
+  });
+
+  test("summed token series equal grandTotals().totalTokens (exact)", async () => {
+    const text = await (await fetch(base + "/metrics")).text();
+    expect(sumMetric(text, "claudeusage_tokens_total")).toBe(
+      store.grandTotals().totalTokens,
+    );
+  });
+
+  test("summed cost series equals grandTotals().costUSD (float tolerance)", async () => {
+    const text = await (await fetch(base + "/metrics")).text();
+    expect(sumMetric(text, "claudeusage_cost_usd_total")).toBeCloseTo(
+      store.grandTotals().costUSD,
+      6,
+    );
+  });
+
+  test("per-project token sum matches projectTotals()", async () => {
+    const text = await (await fetch(base + "/metrics")).text();
+    for (const p of store.projectTotals()) {
+      // Fixture project paths contain no Prometheus- or regex-special chars, so
+      // a plain substring match on the `project="…"` label is sufficient.
+      const re = new RegExp(`project="${p.project}"`);
+      expect(sumMetric(text, "claudeusage_tokens_total", re)).toBe(p.totalTokens);
+    }
+  });
+
+  test("no rate-limit gauges when no snapshot dir is configured", async () => {
+    const text = await (await fetch(base + "/metrics")).text();
+    // The test server has no snapshots, so buildLimits yields a null snapshot.
+    expect(text).not.toContain("claudeusage_ratelimit_used_ratio");
   });
 });
 

@@ -136,6 +136,24 @@ export interface ModelUsage {
   costUSD: number;
 }
 
+/**
+ * One `(project, model, host)` rollup row for the Prometheus exporter
+ * (PLAN-trackB-grafana): per-type token sums plus the pricing-folded cost for
+ * that model. Cumulative-from-SQLite; the sum of these equals `grandTotals`.
+ */
+export interface MetricsRow {
+  project: string;
+  model: string;
+  host: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+  /** Pricing-folded USD cost for this group (0 for unpriced models). */
+  costUSD: number;
+}
+
 /** One project's recent usage, split by model (PLAN-recent-by-model). */
 export interface ProjectModelUsage {
   project: string;
@@ -340,6 +358,44 @@ export class SqliteStore implements RowStore, CursorStore {
     return [...this.groupedTotals("project").entries()]
       .map(([project, t]) => ({ project, ...t }))
       .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
+  }
+
+  /**
+   * Per-`(project, model, host)` cumulative rollup for the Prometheus exporter
+   * (PLAN-trackB-grafana). Grouping by model is required so cost can be folded
+   * (per-model rates + cache multipliers aren't expressible in SQL); `host` is
+   * carried so a single exporter on the mini covers every synced machine. The
+   * summed token/cost series equal `grandTotals()` — the invariant Grafana and
+   * `:8787` share (tokens exactly; cost within float tolerance).
+   *
+   * Cost is folded from the live pricing table on each call, so — like the row
+   * reattribution in the upsert (see the class header / PLAN Q3) — a cost series
+   * is "monotonic in practice", not strictly: a downward pricing correction can
+   * step it down, which Prometheus reads as a counter reset. Rare and tolerated.
+   */
+  metricsRows(): MetricsRow[] {
+    const rows = this.db
+      .query(
+        `SELECT project, model, host,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages GROUP BY project, model, host`,
+      )
+      .all() as (Omit<GroupRow, "k"> & { project: string; host: string })[];
+    return rows.map((r) => ({
+      project: r.project,
+      model: r.model,
+      host: r.host,
+      input: r.input,
+      output: r.output,
+      cacheRead: r.cacheRead,
+      cacheWrite5m: r.cacheWrite5m,
+      cacheWrite1h: r.cacheWrite1h,
+      costUSD: costForTokens(r.model, r),
+    }));
   }
 
   // --- Web dashboard query helpers (PLAN.md B4) ------------------------------

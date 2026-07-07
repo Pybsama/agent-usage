@@ -8,9 +8,15 @@
 
 import { join } from "node:path";
 import { UsageScanner, type RootConfig } from "./scan";
-import type { SqliteStore } from "./store";
+import type { SqliteStore, MetricsRow } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
-import { freshestSnapshot, readSnapshotsFrom, type RateWindow } from "./ratelimits";
+import {
+  freshestSnapshot,
+  readSnapshotsFrom,
+  type RateWindow,
+  type RateLimitSnapshot,
+} from "./ratelimits";
+import { renderMetrics, type RateLimitGaugeInput } from "./metrics";
 
 /** Where `capture-ratelimits.sh` drops per-host snapshot files, by default. */
 export const DEFAULT_RATELIMITS_DIR = "data/ratelimits";
@@ -29,6 +35,13 @@ const SEVEN_DAY_SECONDS = 7 * 24 * 3600;
 const FIVE_HOUR_SECONDS = 5 * 3600;
 /** A snapshot older than this has no active session refreshing it (=> stale). */
 const STALE_SNAPSHOT_SECONDS = 15 * 60;
+/**
+ * TTL for the cached `/metrics` render. Rendering is a full-table `GROUP BY`
+ * with no time bound, and ingest only ticks every few minutes, so a sub-minute
+ * scrape re-aggregating every hit buys nothing — size the cache to the intended
+ * 60s scrape interval instead (PLAN-trackB-grafana Q2).
+ */
+const METRICS_CACHE_MS = 60_000;
 
 export interface StartServerOptions {
   /** The (already-open) store to read from and ingest into. */
@@ -203,6 +216,32 @@ function buildLimits(
   };
 }
 
+/**
+ * Adapt a raw rate-limit snapshot into the Prometheus gauge shape: percentages
+ * become 0-1 ratios, each present window's reset countdown and the account-wide
+ * `stale` flag are derived against `nowSec`. Returns undefined when there is no
+ * snapshot at all (no gauges to emit). Derived straight from the snapshot — NOT
+ * from `buildLimits`, whose per-model cost folds the gauges don't need — so the
+ * `/metrics` path can recompute it cheaply on every scrape (see the route).
+ */
+function limitsGauges(
+  snap: RateLimitSnapshot | null,
+  nowSec: number,
+): RateLimitGaugeInput | undefined {
+  if (!snap) return undefined;
+  const windows = ([
+    ["five_hour", snap.fiveHour],
+    ["seven_day", snap.sevenDay],
+  ] as const)
+    .filter(([, w]) => w)
+    .map(([window, w]) => ({
+      window,
+      usedRatio: w!.usedPercentage / 100,
+      resetsInSeconds: Math.max(0, w!.resetsAt - nowSec),
+    }));
+  return { stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS, windows };
+}
+
 /** Run one incremental ingest of `roots` into the store; return new-row count. */
 export function runIngest(
   store: SqliteStore,
@@ -234,6 +273,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       .filter((r): r is RootConfig => typeof r !== "string" && !!r.remote)
       .map((r) => join(r.dir, SYNCED_RATELIMITS_SUBDIR)),
   ];
+
+  // Cached `metricsRows()` result — the expensive full-table GROUP BY (see
+  // METRICS_CACHE_MS). Only the SQL rollup is cached; the Prometheus text and
+  // the rate-limit gauges are cheap to (re)build, so the gauges are recomputed
+  // from the freshest snapshot on every scrape — that keeps the reset countdown
+  // and stale flag point-in-time accurate instead of frozen for the cache TTL.
+  // Per-server instance so tests don't share cached rows across servers.
+  let rowsCache: { rows: MetricsRow[]; at: number } | null = null;
 
   // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
   // so they never pay the bundle cost.
@@ -313,6 +360,24 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       return json(
         buildLimits(store, rateLimitsDirs, new Date(), fableWeeklyBudgetUSD),
       );
+    }
+    if (path === "/metrics") {
+      const now = Date.now();
+      if (!rowsCache || now - rowsCache.at >= METRICS_CACHE_MS) {
+        rowsCache = { rows: store.metricsRows(), at: now };
+      }
+      // Gauges are cheap (small snapshot-file reads + arithmetic), so read the
+      // freshest snapshot every scrape rather than freezing it in the row cache.
+      const gauges = limitsGauges(
+        freshestSnapshot(readSnapshotsFrom(rateLimitsDirs)),
+        Math.floor(now / 1000),
+      );
+      return new Response(renderMetrics(rowsCache.rows, gauges), {
+        headers: {
+          "content-type": "text/plain; version=0.0.4; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
     }
     if (path === "/api/recent") {
       // Recent usage over a rolling window, broken down by project and model.
