@@ -118,3 +118,10 @@ timestamps. Two layers again:
 Same MacBook rollout note applies: pull there so its capture script stops
 writing regressions into the synced snapshot; the mini's read side is
 protected either way as long as any machine has a live session.
+
+Rolled out to the MacBook 2026-07-07: pulled, regression-skip verified
+against a scratch dir (write 40/14 → skip 0/6 → write 42/15). Note the
+MacBook runs an INSTALLED copy at `~/.claude/capture-ratelimits.sh`, not the
+repo script directly like the mini does — that drift is what delayed this
+fix reaching it; symlinking the installed path to the repo script makes
+future pulls land automatically.
