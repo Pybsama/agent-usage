@@ -120,6 +120,45 @@ describe("GET /api/limits", () => {
   });
 });
 
+describe("GET /api/limits with a two-point Fable calibration", () => {
+  test("offset shifts the gauge off the origin line", async () => {
+    // Fable in-window spend is $0.05. With offset $0.02 and budget $0.10 the
+    // gauge is (0.05-0.02)/(0.10-0.02) = 0.375 => 37.5%, not the 50% the plain
+    // origin model (0.05/0.10) would give. Remaining stays budget-spent = $0.05.
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "ratelimits"),
+      fableWeeklyBudgetUSD: 0.1,
+      fableWeeklyOffsetUSD: 0.02,
+    });
+    const { fable } = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    expect(fable.estimate.budgetUSD).toBe(0.1);
+    expect(fable.estimate.offsetUSD).toBe(0.02);
+    expect(fable.estimate.estimatedUsedPercentage).toBeCloseTo(37.5, 4);
+    expect(fable.estimate.estimatedRemainingUSD).toBeCloseTo(0.05, 6);
+    r.stop();
+  });
+
+  test("spend below the offset clamps the gauge at 0%, not negative", async () => {
+    // Offset above the $0.05 spend would make (spent-offset) negative.
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "ratelimits"),
+      fableWeeklyBudgetUSD: 0.1,
+      fableWeeklyOffsetUSD: 0.08,
+    });
+    const { fable } = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    expect(fable.estimate.estimatedUsedPercentage).toBe(0);
+    r.stop();
+  });
+});
+
 describe("GET /api/limits without a Fable calibration", () => {
   test("estimate is null when no budget is configured", async () => {
     const r = await startServer({

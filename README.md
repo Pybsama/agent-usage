@@ -269,10 +269,31 @@ Fable 5 **does** have its own weekly cap — but Claude Code's status line does
 Fable bar. So the dashboard estimates it: set `fableWeeklyBudgetUSD` in the
 config, derived from a Desktop reading —
 `fableWeeklyBudgetUSD = <Fable weekly $ spent> ÷ <Fable used %>` (e.g. `$621 /
-0.70 ≈ 887`). The single-model estimate is the *most* reliable one (no model-mix
-drift). When set, an **estimated Fable weekly gauge** appears; recalibrate by
-re-reading Desktop as it drifts. Without it, the panel still shows Fable-5
+0.70 ≈ 887`). When set, an **estimated Fable weekly gauge** appears; recalibrate
+by re-reading Desktop as it drifts. Without it, the panel still shows Fable-5
 consumption (tokens/cost this week and its share of weekly spend).
+
+**Two-point calibration (`fableWeeklyOffsetUSD`).** A single budget forces the
+gauge through the origin (`spent ÷ budget`), but Anthropic's weekly meter and
+our list-price `$` don't share an origin — early-week cache-heavy spend costs
+more in our model than their `%` counts — so the single-point gauge reads low
+and drifts *further* low as the week progresses (each recalibration yields a
+smaller budget). Fix it by fitting a line through **two** Desktop readings
+`(frac₁,$₁)` and `(frac₂,$₂)`:
+
+```
+slope  = ($₂ − $₁) / (frac₂ − frac₁)      # $ per 100%
+offset = $₁ − slope · frac₁               # $ our model shows at their 0%
+budget = offset + slope                    # $ at their 100%
+```
+
+Set both `fableWeeklyBudgetUSD` (= `budget`) and `fableWeeklyOffsetUSD` (=
+`offset`); the gauge then reads `(spent − offset) ÷ (budget − offset)` and tracks
+Desktop without constant recalibration. `offset` must be `≥ 0` and `< budget`;
+omit it (or `0`) for the origin model. Note the relationship is only
+*approximately* linear — the marginal `$/%` still shifts with usage mix — so
+prefer the two most **recent** readings, which pin the line near where you are
+now.
 
 Storage details: per-message rows keyed on `(message_id, request_id)` with
 `timestamp`, `model`, `host` (this machine's short hostname by default),
@@ -305,7 +326,8 @@ cp claude-usage.example.json claude-usage.json
   "db": "data/usage.db",
   "localRoot": "/Users/rune/.claude/projects",
   "localHost": "mac",
-  "fableWeeklyBudgetUSD": 887,
+  "fableWeeklyBudgetUSD": 1434,
+  "fableWeeklyOffsetUSD": 1098,
   "remotes": [
     { "host": "macpro", "sshTarget": "macpro:.claude/projects/", "root": "data/remote/macpro" }
   ]
@@ -315,7 +337,10 @@ cp claude-usage.example.json claude-usage.json
 - `localRoot` / `localHost` — this machine's tree and its host label (default:
   `~/.claude/projects` and this machine's short hostname).
 - `fableWeeklyBudgetUSD` (optional) — calibration for the **estimated Fable
-  weekly gauge** (see below). Omit to hide that gauge.
+  weekly gauge** (see above): `$` at Anthropic's 100%. Omit to hide that gauge.
+- `fableWeeklyOffsetUSD` (optional) — two-point calibration offset: `$` our model
+  shows at Anthropic's 0%. Requires `fableWeeklyBudgetUSD`; must be `< budget`.
+  Omit (or `0`) for the single-point origin model.
 - `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).

@@ -75,6 +75,31 @@ describe("parseConfig", () => {
       );
     }
   });
+
+  test("parses fableWeeklyOffsetUSD and enforces 0 <= offset < budget", () => {
+    const ok = parseConfig(
+      JSON.stringify({ fableWeeklyBudgetUSD: 1434, fableWeeklyOffsetUSD: 1098 }),
+    );
+    expect(ok.fableWeeklyOffsetUSD).toBe(1098);
+    expect(parseConfig("{}").fableWeeklyOffsetUSD).toBeUndefined();
+    // 0 is allowed (explicit origin model).
+    expect(
+      parseConfig(JSON.stringify({ fableWeeklyBudgetUSD: 100, fableWeeklyOffsetUSD: 0 }))
+        .fableWeeklyOffsetUSD,
+    ).toBe(0);
+    for (const bad of [-1, "100", Infinity]) {
+      expect(() =>
+        parseConfig(JSON.stringify({ fableWeeklyBudgetUSD: 100, fableWeeklyOffsetUSD: bad })),
+      ).toThrow(/fableWeeklyOffsetUSD must be a non-negative number/);
+    }
+    // Offset must sit below the budget, and requires a budget to be set.
+    expect(() =>
+      parseConfig(JSON.stringify({ fableWeeklyBudgetUSD: 100, fableWeeklyOffsetUSD: 100 })),
+    ).toThrow(/must be below it/);
+    expect(() => parseConfig(JSON.stringify({ fableWeeklyOffsetUSD: 50 }))).toThrow(
+      /requires fableWeeklyBudgetUSD/,
+    );
+  });
 });
 
 describe("root resolution", () => {

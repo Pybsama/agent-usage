@@ -250,7 +250,9 @@ async function serve(argv: string[]): Promise<void> {
   const roots = resolveRoots(config, rootArgs);
   const store = openStore(db);
   // The estimated Fable weekly gauge is calibrated in the sync config (if any).
-  const fableWeeklyBudgetUSD = config ? loadConfig(config)?.fableWeeklyBudgetUSD : undefined;
+  const cfg = config ? loadConfig(config) : undefined;
+  const fableWeeklyBudgetUSD = cfg?.fableWeeklyBudgetUSD;
+  const fableWeeklyOffsetUSD = cfg?.fableWeeklyOffsetUSD;
 
   const running = await startServer({
     store,
@@ -259,6 +261,7 @@ async function serve(argv: string[]): Promise<void> {
     roots,
     intervalMinutes: interval,
     fableWeeklyBudgetUSD,
+    fableWeeklyOffsetUSD,
     onIngest: (added) =>
       console.log(
         `[${new Date().toISOString()}] ingest: ${num(added)} new rows ` +

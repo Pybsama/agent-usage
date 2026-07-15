@@ -45,11 +45,27 @@ export interface SyncConfig {
    * Calibration for the estimated Fable-5 weekly limit (dashboard only): the
    * dollar consumption (in this dashboard's list-price units) that equals 100%
    * of the Fable weekly cap. Claude Code's status line does not expose the Fable
-   * limit — only Claude Desktop/claude.ai does — so derive this from a Desktop
-   * reading: `fableWeeklyBudgetUSD = <Fable weekly $ spent> / <Fable used %>`.
-   * Omit to hide the estimated Fable gauge (consumption is still shown).
+   * limit — only Claude Desktop/claude.ai does. Omit to hide the estimated Fable
+   * gauge (consumption is still shown).
+   *
+   * With `fableWeeklyOffsetUSD` unset this is the single-point calibration
+   * `budget = <Fable weekly $ spent> / <Fable used fraction>` — the gauge is
+   * `spent / budget`, a line through the origin.
    */
   fableWeeklyBudgetUSD?: number;
+  /**
+   * Optional baseline offset (same USD units) for the Fable gauge. Anthropic's
+   * weekly meter and our list-price $ don't share an origin — early-week
+   * cache-heavy spend costs more in our model than their % counts — so a single
+   * budget forces the line through the origin and the gauge drifts low as the
+   * week progresses. With an offset the gauge reads
+   * `(spent - offset) / (budget - offset)`, matching a two-point calibration:
+   * from two Desktop readings (frac1,$1) and (frac2,$2),
+   * `slope = ($2-$1)/(frac2-frac1)`, `offset = $1 - slope*frac1`,
+   * `budget = offset + slope`. Must be >= 0 and < `fableWeeklyBudgetUSD`.
+   * Omit (or 0) for the origin model.
+   */
+  fableWeeklyOffsetUSD?: number;
 }
 
 /**
@@ -89,6 +105,23 @@ export function parseConfig(text: string): SyncConfig {
   ) {
     throw new Error("config.fableWeeklyBudgetUSD must be a positive number");
   }
+  if (o.fableWeeklyOffsetUSD !== undefined) {
+    if (
+      typeof o.fableWeeklyOffsetUSD !== "number" ||
+      !Number.isFinite(o.fableWeeklyOffsetUSD) ||
+      o.fableWeeklyOffsetUSD < 0
+    ) {
+      throw new Error("config.fableWeeklyOffsetUSD must be a non-negative number");
+    }
+    if (
+      o.fableWeeklyBudgetUSD === undefined ||
+      (o.fableWeeklyOffsetUSD as number) >= (o.fableWeeklyBudgetUSD as number)
+    ) {
+      throw new Error(
+        "config.fableWeeklyOffsetUSD requires fableWeeklyBudgetUSD and must be below it",
+      );
+    }
+  }
 
   const remotes: RemoteConfig[] = ((o.remotes as unknown[]) ?? []).map((r, i) => {
     if (!r || typeof r !== "object") {
@@ -124,6 +157,7 @@ export function parseConfig(text: string): SyncConfig {
     localHost: o.localHost as string | undefined,
     remotes,
     fableWeeklyBudgetUSD: o.fableWeeklyBudgetUSD as number | undefined,
+    fableWeeklyOffsetUSD: o.fableWeeklyOffsetUSD as number | undefined,
   };
 }
 

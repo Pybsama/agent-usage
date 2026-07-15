@@ -114,6 +114,7 @@ interface Limits {
     costShare: number;
     estimate: {
       budgetUSD: number;
+      offsetUSD?: number;
       estimatedUsedPercentage: number;
       estimatedRemainingUSD: number;
     } | null;
@@ -271,8 +272,14 @@ function fableGauge(f: Limits["fable"]): HTMLElement {
     el(
       "div",
       { class: "gauge-est" },
-      `${formatUsd(f.fableCostUSD)} of ~${formatUsd(est.budgetUSD)} used · ` +
-        `≈ ${formatUsd(est.estimatedRemainingUSD)} left (est.)`,
+      // With a calibration offset the bar % is not spent/budget (the line
+      // doesn't pass through the origin), so avoid the "$X of $Y" fraction
+      // framing and state spend, remaining, and the 100% mark plainly.
+      est.offsetUSD && est.offsetUSD > 0
+        ? `${formatUsd(f.fableCostUSD)} spent · ≈ ${formatUsd(est.estimatedRemainingUSD)} left ` +
+            `of ~${formatUsd(est.budgetUSD)} at 100% (est.)`
+        : `${formatUsd(f.fableCostUSD)} of ~${formatUsd(est.budgetUSD)} used · ` +
+            `≈ ${formatUsd(est.estimatedRemainingUSD)} left (est.)`,
     ),
   );
   return row;

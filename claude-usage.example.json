@@ -2,7 +2,8 @@
   "db": "data/usage.db",
   "localRoot": "/Users/rune/.claude/projects",
   "localHost": "mac",
-  "fableWeeklyBudgetUSD": 887,
+  "fableWeeklyBudgetUSD": 1434,
+  "fableWeeklyOffsetUSD": 1098,
   "remotes": [
     {
       "host": "macpro",

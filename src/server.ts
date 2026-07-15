@@ -70,6 +70,11 @@ export interface StartServerOptions {
    * `SyncConfig.fableWeeklyBudgetUSD`). Omit to hide the estimated Fable gauge.
    */
   fableWeeklyBudgetUSD?: number;
+  /**
+   * Optional baseline offset for the Fable gauge (see
+   * `SyncConfig.fableWeeklyOffsetUSD`); 0/omitted keeps the origin model.
+   */
+  fableWeeklyOffsetUSD?: number;
 }
 
 export interface RunningServer {
@@ -153,6 +158,7 @@ function buildLimits(
   dirs: string[],
   now: Date,
   fableWeeklyBudgetUSD?: number,
+  fableWeeklyOffsetUSD?: number,
 ) {
   // Fold every host's snapshots into one most-advanced-wins pool: the limit is
   // account-wide, so whichever machine carries the furthest-along payload is
@@ -218,11 +224,21 @@ function buildLimits(
     : null;
 
   // Estimated Fable weekly limit from the calibrated budget (Desktop-derived).
+  // Two-point model: the gauge maps spend onto Anthropic's % along the line
+  // through (offset, 0%) and (budget, 100%), i.e. (spent-offset)/(budget-offset).
+  // offset=0 collapses to the single-point origin model (spent/budget). Guard on
+  // budget>offset so the denominator is always positive (config validates this).
+  const offset =
+    fableWeeklyOffsetUSD && fableWeeklyOffsetUSD > 0 ? fableWeeklyOffsetUSD : 0;
   const fableEstimate =
-    fableWeeklyBudgetUSD && fableWeeklyBudgetUSD > 0
+    fableWeeklyBudgetUSD && fableWeeklyBudgetUSD > offset
       ? {
           budgetUSD: fableWeeklyBudgetUSD,
-          estimatedUsedPercentage: (fable.costUSD / fableWeeklyBudgetUSD) * 100,
+          offsetUSD: offset,
+          estimatedUsedPercentage: Math.max(
+            0,
+            ((fable.costUSD - offset) / (fableWeeklyBudgetUSD - offset)) * 100,
+          ),
           estimatedRemainingUSD: Math.max(0, fableWeeklyBudgetUSD - fable.costUSD),
         }
       : null;
@@ -293,6 +309,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const port = opts.port ?? 8787;
   const intervalMinutes = opts.intervalMinutes ?? 5;
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
+  const fableWeeklyOffsetUSD = opts.fableWeeklyOffsetUSD;
 
   // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
   // capture dir, plus the synced snapshot subdir under every remote transcript
@@ -446,7 +463,13 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     }
     if (path === "/api/limits") {
       return json(
-        buildLimits(store, rateLimitsDirs, new Date(), fableWeeklyBudgetUSD),
+        buildLimits(
+          store,
+          rateLimitsDirs,
+          new Date(),
+          fableWeeklyBudgetUSD,
+          fableWeeklyOffsetUSD,
+        ),
       );
     }
     if (path === "/metrics") {
