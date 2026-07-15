@@ -132,6 +132,50 @@ describe("GET /api/usage", () => {
     const { body } = await get(`/api/usage?from=${mid}&to=${mid}`);
     for (const d of body.days as any[]) expect(d.date).toBe(mid);
   });
+
+  const hourMsgs = async (model?: string) => {
+    const url =
+      "/api/usage?bucket=hour&hours=8760" +
+      (model === undefined ? "" : `&model=${encodeURIComponent(model)}`);
+    const rows = (await get(url)).body.hours as any[];
+    return rows.reduce((n, r) => n + r.messages, 0);
+  };
+
+  test("bucket=hour returns hour+project rows with cost folded", async () => {
+    const rows = (await get("/api/usage?bucket=hour&hours=8760")).body
+      .hours as any[];
+    expect(rows.length).toBeGreaterThan(0);
+    for (const r of rows) {
+      expect(typeof r.hour).toBe("string");
+      expect(typeof r.project).toBe("string");
+      expect(r.totalTokens).toBeGreaterThanOrEqual(0);
+      expect(r.costUSD).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  test("a model family narrows the hourly totals (bare prefix and regex form)", async () => {
+    const model = (await get("/api/models")).body.models[0].model as string;
+    const prefix = model.split("-").slice(0, 2).join("-"); // e.g. "claude-opus"
+    const all = await hourMsgs();
+    // The $model dropdown sends the PromQL-regex form ("claude-opus.*"); a bare
+    // prefix must keep working too (backward compatibility / direct callers).
+    for (const v of [prefix, `${prefix}.*`]) {
+      const filtered = await hourMsgs(v);
+      expect(filtered).toBeGreaterThan(0);
+      expect(filtered).toBeLessThanOrEqual(all);
+    }
+    expect(await hourMsgs(prefix)).toBe(await hourMsgs(`${prefix}.*`));
+  });
+
+  test("sentinel/malformed model values degrade to all-models", async () => {
+    const all = await hourMsgs();
+    // ".*" is the All sentinel (PromQL regex); "*"/"$__all" are legacy all-model
+    // sentinels; "${model}" (unresolved Grafana variable) and "All :" (Grafana
+    // mis-parsing an empty option value) must not silently zero the panels.
+    for (const v of [".*", "*", "$__all", "${model}", "All :", ""]) {
+      expect(await hourMsgs(v)).toBe(all);
+    }
+  });
 });
 
 describe("GET /api/sessions", () => {

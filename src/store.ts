@@ -983,6 +983,8 @@ export class SqliteStore
     from?: string;
     to?: string;
     hours?: number;
+    /** SQL LIKE pattern on `model` (e.g. "claude-opus%"); omit for all models. */
+    modelLike?: string;
   } = {}): Array<
     { hour: string; project: string } & Pick<
       Totals,
@@ -1003,6 +1005,10 @@ export class SqliteStore
     if (filter.to) {
       clauses.push("timestamp <= ?");
       params.push(filter.to);
+    }
+    if (filter.modelLike) {
+      clauses.push("model LIKE ?");
+      params.push(filter.modelLike);
     }
     const rows = this.db
       .query(

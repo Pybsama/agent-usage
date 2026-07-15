@@ -169,10 +169,26 @@ tiles, tables, and gauges are not bucketed and move at the 60 s refresh cadence.
 
 The plan's **designated escape hatch** for an exact message-time *graph* is
 **built** (2026-07-07): the dashboard's "Exact history" row renders tokens/hour
-by project from `/api/usage?bucket=hour&from=…&to=…` (message-time hourly
-buckets, `store.hourTotalsByProject`) via the Grafana **Infinity** datasource
-(uid `infinity`, plugin preinstalled via `GF_PLUGINS_PREINSTALL_SYNC` in the
-netgate compose) — bypasses Prometheus ingest-time semantics entirely.
+**and $/hour** by project from `/api/usage?bucket=hour&from=…&to=…&model=…`
+(message-time hourly buckets, `store.hourTotalsByProject`) via the Grafana
+**Infinity** datasource (uid `infinity`, plugin preinstalled via
+`GF_PLUGINS_PREINSTALL_SYNC` in the netgate compose) — bypasses Prometheus
+ingest-time semantics entirely. Both panels plot the same response (the endpoint
+already folds `costUSD` per hour×project alongside `totalTokens`); the `$ per
+hour by project` panel just selects `costUSD` with a `currencyUSD` unit. The
+row's `$model` dashboard variable is **shared** by the Prometheus panels and the
+Infinity panels, so its values are **PromQL regex fragments**: All → `.*`, a
+family → e.g. `claude-opus.*`. The Prometheus panels use it directly as
+`model=~"$model"` (the metrics carry a `model` label); the Infinity endpoint
+gets the same value via `&model=` and the serve process normalises it — strip a
+trailing `.*`, then honour only a real model-id shape (`/^claude…%?$/i`) and
+append the `%` wildcard (kept out of the URL because Infinity won't encode it) →
+`model LIKE ?`. Everything else (`.*`, `*`, `$__all`, blank, an unresolved
+`${model}`, or a mis-parsed `All :`) degrades to all-models, so a variable
+glitch can't blank the panels. (The empty-value form of the All option must be
+avoided: Grafana's custom-var parser can't split a `label : ` pair with no value
+and leaks the label into the value — hence the `.*` sentinel, which doubles as a
+valid match-all regex for PromQL.)
 
 ---
 

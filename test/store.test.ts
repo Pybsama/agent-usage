@@ -467,3 +467,65 @@ describe("full ingest via scanner matches in-memory aggregates", () => {
     store.close();
   });
 });
+
+describe("SqliteStore.hourTotalsByProject", () => {
+  test("buckets by hour+project and folds cost", () => {
+    const store = new SqliteStore(join(dir, "h.db"), { host: "h" });
+    store.upsert(
+      row({ messageId: "a", timestamp: "2026-07-03T10:00:00.000Z", input: 100 }),
+    );
+    store.upsert(
+      row({ messageId: "b", timestamp: "2026-07-03T10:59:00.000Z", input: 50 }),
+    );
+    const rows = store.hourTotalsByProject({
+      from: "2026-07-03T00:00:00Z",
+      to: "2026-07-03T23:59:59Z",
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.hour).toBe("2026-07-03T10:00:00Z");
+    expect(rows[0]!.messages).toBe(2);
+    expect(rows[0]!.costUSD).toBeGreaterThan(0);
+    store.close();
+  });
+
+  test("modelLike restricts the aggregate to matching models", () => {
+    const store = new SqliteStore(join(dir, "h2.db"), { host: "h" });
+    store.upsert(
+      row({
+        messageId: "op",
+        timestamp: "2026-07-03T10:00:00.000Z",
+        model: "claude-opus-4-8",
+      }),
+    );
+    store.upsert(
+      row({
+        messageId: "fa",
+        timestamp: "2026-07-03T10:10:00.000Z",
+        model: "claude-fable-5",
+      }),
+    );
+    const window = { from: "2026-07-03T00:00:00Z", to: "2026-07-03T23:59:59Z" };
+    expect(store.hourTotalsByProject(window)).toHaveLength(1);
+    expect(store.hourTotalsByProject(window)[0]!.messages).toBe(2);
+
+    const fableOnly = store.hourTotalsByProject({
+      ...window,
+      modelLike: "claude-fable%",
+    });
+    expect(fableOnly).toHaveLength(1);
+    expect(fableOnly[0]!.messages).toBe(1);
+
+    const opusOnly = store.hourTotalsByProject({
+      ...window,
+      modelLike: "claude-opus%",
+    });
+    expect(opusOnly[0]!.messages).toBe(1);
+    // The two model subsets partition the unfiltered bucket exactly.
+    const all = store.hourTotalsByProject(window)[0]!;
+    expect(fableOnly[0]!.costUSD + opusOnly[0]!.costUSD).toBeCloseTo(all.costUSD);
+    expect(fableOnly[0]!.totalTokens + opusOnly[0]!.totalTokens).toBe(
+      all.totalTokens,
+    );
+    store.close();
+  });
+});

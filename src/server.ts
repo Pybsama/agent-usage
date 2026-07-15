@@ -371,6 +371,21 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // time). from/to are ISO instants here, not local dates.
       if (q.get("bucket") === "hour") {
         const hours = Number(q.get("hours"));
+        // Optional model filter for the $model dashboard dropdown. That
+        // variable is a PromQL regex fragment (All => ".*", a family =>
+        // "claude-opus.*") so it also works as model=~"$model" on the
+        // Prometheus panels; here we normalise it to a SQL LIKE prefix: strip a
+        // trailing ".*", then honour only a real model-id shape and append the
+        // "%" wildcard (kept out of the URL because Grafana's Infinity
+        // datasource doesn't URL-encode it). Everything else (".*", "*",
+        // "$__all", blank, an unresolved "${model}", or a mis-parsed "All :")
+        // degrades to all-models rather than zeroing the panels.
+        const modelParam = (q.get("model") ?? "").replace(/\.\*$/, "");
+        const modelLike = /^claude[a-z0-9.-]+%?$/i.test(modelParam)
+          ? modelParam.includes("%")
+            ? modelParam
+            : `${modelParam}%`
+          : undefined;
         return json({
           hours: store.hourTotalsByProject({
             from: q.get("from") ?? undefined,
@@ -379,6 +394,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
               Number.isFinite(hours) && hours > 0
                 ? Math.min(hours, 24 * 90)
                 : undefined,
+            modelLike,
           }),
         });
       }
