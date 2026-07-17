@@ -75,6 +75,11 @@ export interface StartServerOptions {
    * `SyncConfig.fableWeeklyOffsetUSD`); 0/omitted keeps the origin model.
    */
   fableWeeklyOffsetUSD?: number;
+  /**
+   * Clamp the weekly window start forward after an out-of-band counter reset
+   * (see `SyncConfig.weeklyWindowStartISO`); only narrows, never widens.
+   */
+  weeklyWindowStartISO?: string;
 }
 
 export interface RunningServer {
@@ -159,6 +164,7 @@ function buildLimits(
   now: Date,
   fableWeeklyBudgetUSD?: number,
   fableWeeklyOffsetUSD?: number,
+  weeklyWindowStartISO?: string,
 ) {
   // Fold every host's snapshots into one most-advanced-wins pool: the limit is
   // account-wide, so whichever machine carries the furthest-along payload is
@@ -173,9 +179,21 @@ function buildLimits(
   const weeklyResetSec = snap?.sevenDay
     ? currentResetAt(snap.sevenDay.resetsAt, SEVEN_DAY_SECONDS, nowSec)
     : null;
-  const weeklyStartSec = weeklyResetSec
+  const derivedStartSec = weeklyResetSec
     ? weeklyResetSec - SEVEN_DAY_SECONDS
     : nowSec - SEVEN_DAY_SECONDS;
+  // An out-of-band reset restarts Anthropic's counters mid-window without
+  // moving resets_at, leaving the derived start before the reset — so we'd
+  // count spend they've discarded. The override clamps the start forward to
+  // the reset instant. max(): it may only NARROW the window, so it lapses into
+  // a no-op once a real rollover carries the derived start past it.
+  const overrideStartSec = weeklyWindowStartISO
+    ? Math.floor(Date.parse(weeklyWindowStartISO) / 1000)
+    : null;
+  const weeklyStartSec =
+    overrideStartSec !== null
+      ? Math.max(derivedStartSec, overrideStartSec)
+      : derivedStartSec;
   const weeklyStartIso = new Date(weeklyStartSec * 1000).toISOString();
 
   const total = store.usageSince(weeklyStartIso);
@@ -251,6 +269,13 @@ function buildLimits(
       windowStart: weeklyStartIso,
       /** True when the window is pinned to the real limit reset, not a guess. */
       alignedToLimit: !!snap?.sevenDay,
+      /**
+       * True when `weeklyWindowStartISO` clamped the start forward past the
+       * derived `resets_at - 7d` — i.e. these figures cover an out-of-band
+       * reset's partial window, not the full 7 days.
+       */
+      windowStartOverridden:
+        overrideStartSec !== null && overrideStartSec > derivedStartSec,
       totalTokens: total.totalTokens,
       totalCostUSD: total.costUSD,
       fableTokens: fable.totalTokens,
@@ -312,6 +337,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const intervalMinutes = opts.intervalMinutes ?? 5;
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
   const fableWeeklyOffsetUSD = opts.fableWeeklyOffsetUSD;
+  const weeklyWindowStartISO = opts.weeklyWindowStartISO;
 
   // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
   // capture dir, plus the synced snapshot subdir under every remote transcript
@@ -471,6 +497,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           new Date(),
           fableWeeklyBudgetUSD,
           fableWeeklyOffsetUSD,
+          weeklyWindowStartISO,
         ),
       );
     }

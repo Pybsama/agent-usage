@@ -253,6 +253,7 @@ async function serve(argv: string[]): Promise<void> {
   const cfg = config ? loadConfig(config) : undefined;
   const fableWeeklyBudgetUSD = cfg?.fableWeeklyBudgetUSD;
   const fableWeeklyOffsetUSD = cfg?.fableWeeklyOffsetUSD;
+  const weeklyWindowStartISO = cfg?.weeklyWindowStartISO;
 
   const running = await startServer({
     store,
@@ -262,6 +263,7 @@ async function serve(argv: string[]): Promise<void> {
     intervalMinutes: interval,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
+    weeklyWindowStartISO,
     onIngest: (added) =>
       console.log(
         `[${new Date().toISOString()}] ingest: ${num(added)} new rows ` +

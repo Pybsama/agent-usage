@@ -100,6 +100,19 @@ describe("parseConfig", () => {
       /requires fableWeeklyBudgetUSD/,
     );
   });
+
+  test("parses weeklyWindowStartISO and rejects unparseable dates", () => {
+    expect(
+      parseConfig(JSON.stringify({ weeklyWindowStartISO: "2026-07-15T14:40:00Z" }))
+        .weeklyWindowStartISO,
+    ).toBe("2026-07-15T14:40:00Z");
+    expect(parseConfig("{}").weeklyWindowStartISO).toBeUndefined();
+    for (const bad of ["not a date", 1784212800, ""]) {
+      expect(() =>
+        parseConfig(JSON.stringify({ weeklyWindowStartISO: bad })),
+      ).toThrow(/weeklyWindowStartISO must be an ISO 8601 date string/);
+    }
+  });
 });
 
 describe("root resolution", () => {

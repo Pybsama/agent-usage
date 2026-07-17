@@ -66,6 +66,23 @@ export interface SyncConfig {
    * Omit (or 0) for the origin model.
    */
   fableWeeklyOffsetUSD?: number;
+  /**
+   * Override the start of the weekly window (ISO 8601), for when Anthropic
+   * resets the account's usage counters OUT OF BAND — mid-window, without
+   * moving `seven_day.resets_at`. The window start is normally derived as
+   * `resets_at - 7d`; after such a reset that start predates the reset, so the
+   * dashboard keeps counting spend Anthropic has already discarded and every
+   * weekly figure (including the estimated Fable gauge) reads high.
+   *
+   * Set this to the reset instant to count from there instead. It only ever
+   * moves the start LATER (`max(derived, override)`), never widens the window,
+   * so it self-expires at the next real rollover — once `resets_at - 7d`
+   * overtakes it, it is a no-op and can be deleted. This is a transient
+   * correction, NOT a calibration: do not "fix" a post-reset gauge by bending
+   * `fableWeeklyBudgetUSD`/`fableWeeklyOffsetUSD`, which would bake a
+   * windowing artifact into a constant that outlives the window.
+   */
+  weeklyWindowStartISO?: string;
 }
 
 /**
@@ -122,6 +139,16 @@ export function parseConfig(text: string): SyncConfig {
       );
     }
   }
+  if (o.weeklyWindowStartISO !== undefined) {
+    if (
+      typeof o.weeklyWindowStartISO !== "string" ||
+      Number.isNaN(Date.parse(o.weeklyWindowStartISO))
+    ) {
+      throw new Error(
+        "config.weeklyWindowStartISO must be an ISO 8601 date string",
+      );
+    }
+  }
 
   const remotes: RemoteConfig[] = ((o.remotes as unknown[]) ?? []).map((r, i) => {
     if (!r || typeof r !== "object") {
@@ -158,6 +185,7 @@ export function parseConfig(text: string): SyncConfig {
     remotes,
     fableWeeklyBudgetUSD: o.fableWeeklyBudgetUSD as number | undefined,
     fableWeeklyOffsetUSD: o.fableWeeklyOffsetUSD as number | undefined,
+    weeklyWindowStartISO: o.weeklyWindowStartISO as string | undefined,
   };
 }
 

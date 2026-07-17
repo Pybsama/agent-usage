@@ -363,3 +363,85 @@ describe("GET /api/limits folds in remote-host snapshots", () => {
     rmSync(remoteRoot, { recursive: true, force: true });
   });
 });
+
+// An out-of-band reset restarts Anthropic's counters mid-window without moving
+// seven_day.resets_at, so the derived start (resets_at - 7d) predates the reset
+// and we keep counting spend they discarded. weeklyWindowStartISO clamps the
+// start forward to the reset instant.
+describe("weeklyWindowStartISO (out-of-band reset override)", () => {
+  let d: string;
+  let s: SqliteStore;
+  const snapDir = () => join(d, "rl");
+
+  // seven_day resets at now+1d => derived window start is now-6d.
+  const derivedStartSec = nowSec + 86400 - 7 * 86400;
+
+  beforeAll(() => {
+    d = mkdtempSync(join(tmpdir(), "claude-usage-wstart-"));
+    s = new SqliteStore(join(d, "w.db"), { host: "test" });
+    // $0.05 of Fable 3 days ago: inside the derived window, before the reset.
+    s.upsert(row("claude-fable-5", "pre", 1000, new Date((nowSec - 3 * 86400) * 1000).toISOString()));
+    // $0.05 of Fable now: after the reset.
+    s.upsert(row("claude-fable-5", "post", 1000, nowIso));
+    mkdirSync(snapDir(), { recursive: true });
+    writeFileSync(
+      join(snapDir(), "t.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "mini",
+        five_hour: { used_percentage: 5, resets_at: nowSec + 3600 },
+        seven_day: { used_percentage: 0, resets_at: nowSec + 86400 },
+      }),
+    );
+  });
+  afterAll(() => {
+    s.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  const serve = (weeklyWindowStartISO?: string) =>
+    startServer({
+      store: s,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: snapDir(),
+      fableWeeklyBudgetUSD: 0.1,
+      weeklyWindowStartISO,
+    });
+
+  test("without the override, pre-reset spend inflates the weekly figures", async () => {
+    const r = await serve();
+    const { fable } = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    // Both rows counted: $0.10 of $0.10 budget => 100%.
+    expect(fable.fableCostUSD).toBeCloseTo(0.1, 6);
+    expect(fable.estimate.estimatedUsedPercentage).toBeCloseTo(100, 4);
+    expect(fable.windowStartOverridden).toBe(false);
+    r.stop();
+  });
+
+  test("the override clamps the start forward, dropping pre-reset spend", async () => {
+    // Reset 1 day ago: excludes the 3-days-ago row, keeps the one from now.
+    const resetIso = new Date((nowSec - 86400) * 1000).toISOString();
+    const r = await serve(resetIso);
+    const { fable } = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    expect(fable.windowStart).toBe(resetIso);
+    expect(fable.windowStartOverridden).toBe(true);
+    // Only the post-reset $0.05 counts => 50%, matching what Anthropic reports.
+    expect(fable.fableCostUSD).toBeCloseTo(0.05, 6);
+    expect(fable.estimate.estimatedUsedPercentage).toBeCloseTo(50, 4);
+    r.stop();
+  });
+
+  test("an override older than the derived start is a no-op (self-expires)", async () => {
+    // Once a real rollover carries the derived start past the override, the
+    // knob must stop narrowing the window rather than widen it.
+    const stale = new Date((derivedStartSec - 86400) * 1000).toISOString();
+    const r = await serve(stale);
+    const { fable } = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    expect(fable.windowStartOverridden).toBe(false);
+    expect(fable.windowStart).toBe(new Date(derivedStartSec * 1000).toISOString());
+    expect(fable.fableCostUSD).toBeCloseTo(0.1, 6); // full window again
+    r.stop();
+  });
+});

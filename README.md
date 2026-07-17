@@ -312,6 +312,36 @@ omit it (or `0`) for the origin model. Note the relationship is only
 prefer the two most **recent** readings, which pin the line near where you are
 now.
 
+### Out-of-band resets (`weeklyWindowStartISO`)
+
+Anthropic sometimes resets the account's usage counters **mid-window** — the
+percentages drop back toward 0 while `seven_day.resets_at` stays put. The weekly
+window start is normally derived as `resets_at − 7d`, which now predates the
+reset, so the dashboard keeps counting spend Anthropic has discarded and every
+weekly figure (the all-models total, its estimate, and the Fable gauge) reads
+high — potentially by a lot.
+
+The tell is a percentage that went **down** under an unchanged `resets_at`, which
+is otherwise impossible: within a window the meters only climb. Confirm against
+Desktop, then set the reset instant:
+
+```json
+{ "weeklyWindowStartISO": "2026-07-15T14:40:00Z" }
+```
+
+It only ever moves the start **later** (`max(derived, override)`), so it can
+never widen the window and **self-expires**: once the next real rollover carries
+`resets_at − 7d` past it, it's a no-op and can be deleted. `/api/limits` reports
+`fable.windowStartOverridden` while it's actually clamping.
+
+> **Don't fix a post-reset gauge by bending the calibration.** Recalibrating
+> `fableWeeklyBudgetUSD` off a post-reset Desktop reading absorbs a *windowing*
+> artifact into a *constant* that outlives the window — it looks right today and
+> is badly wrong from the next rollover on. Same for `fableWeeklyOffsetUSD`,
+> which superficially appears to work: it models the origin of the `$`/`%` line,
+> not a counter reset. If the budget was calibrated correctly before the reset,
+> it is still correct after it — only the window moved.
+
 Storage details: per-message rows keyed on `(message_id, request_id)` with
 `timestamp`, `model`, `host` (this machine's short hostname by default),
 `project`, `source_file` and the split token fields. On a key conflict the
