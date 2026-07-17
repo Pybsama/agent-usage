@@ -162,10 +162,11 @@ function buildLimits(
 ) {
   // Fold every host's snapshots into one most-advanced-wins pool: the limit is
   // account-wide, so whichever machine carries the furthest-along payload is
-  // authoritative — idle sessions' lagging blobs lose even when written later
-  // (see bestSnapshot).
-  const snap = bestSnapshot(readSnapshotsFrom(dirs));
+  // authoritative — idle sessions' lagging blobs lose even when written later,
+  // and blobs whose window has expired by now lose to any live one regardless
+  // of how advanced they look (see bestSnapshot).
   const nowSec = Math.floor(now.getTime() / 1000);
+  const snap = bestSnapshot(readSnapshotsFrom(dirs), nowSec);
 
   // Align the weekly window to the real 7-day reset when we have one (rolled
   // forward if the snapshot predates a rollover); otherwise trailing 7 days.
@@ -215,7 +216,8 @@ function buildLimits(
          * No session has refreshed this in a while — or every capture came
          * from an idle session's frozen blob — treat the % as lagging.
          */
-        stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS || isFrozenBlob(snap),
+        stale:
+          nowSec - snap.ts > STALE_SNAPSHOT_SECONDS || isFrozenBlob(snap, nowSec),
         modelId: snap.modelId,
         modelDisplay: snap.modelDisplay,
         fiveHour: win(snap.fiveHour, fiveHourUsage),
@@ -285,7 +287,7 @@ function limitsGauges(
       resetsInSeconds: Math.max(0, w!.resetsAt - nowSec),
     }));
   return {
-    stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS || isFrozenBlob(snap),
+    stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS || isFrozenBlob(snap, nowSec),
     windows,
   };
 }
@@ -479,9 +481,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       }
       // Gauges are cheap (small snapshot-file reads + arithmetic), so read the
       // best snapshot every scrape rather than freezing it in the row cache.
+      const nowSec = Math.floor(now / 1000);
       const gauges = limitsGauges(
-        bestSnapshot(readSnapshotsFrom(rateLimitsDirs)),
-        Math.floor(now / 1000),
+        bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec),
+        nowSec,
       );
       return new Response(renderMetrics(rowsCache.rows, gauges), {
         headers: {

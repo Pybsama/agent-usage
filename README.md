@@ -223,14 +223,31 @@ captures them from the status line rather than the ingest pipeline:
 2. **Serve.** `GET /api/limits` folds together the snapshots from the local dir
    (default `data/ratelimits`, override via `startServer({ rateLimitsDir })`)
    **plus** the `.claude-usage-ratelimits/` subdir of every configured remote
-   root, picks the **freshest** across all of them, and returns the two gauges
-   plus reset countdowns, the snapshot's age, and a `stale` flag. The overview
-   page renders them above the tabs, flagging a snapshot older than 15 min as
-   stale.
+   root, picks the **most advanced** across all of them (see below), and returns
+   the two gauges plus reset countdowns, the snapshot's age, and a `stale` flag.
+   The overview page renders them above the tabs, flagging a snapshot older than
+   15 min as stale.
+
+**Most-advanced-wins, not freshest-wins.** Claude Code re-renders an *idle*
+session's status line using the `rate_limits` from that session's last API turn,
+so a lagging payload can land on disk with a brand-new capture timestamp. Picking
+by capture time would let an idle session's 0% overwrite a live 41%. Since
+percentages only grow within a window and windows are back-to-back, the fold
+instead orders payloads by how far they reach — weekly reset, then weekly %, then
+5-hour reset, then 5-hour % — and capture time only breaks exact ties.
+
+Two guards sit in front of that compare, both judged against **wall-clock now**:
+a snapshot whose anchor window reset more than 15 min ago is a *frozen blob* and
+loses to any live snapshot, and an already-reset window is dropped rather than
+rendered as a ghost gauge. Wall-clock matters — a blob that was live when it was
+written still describes a dead window hours later. That fossil shape is real: a
+host whose only interactive session ended long ago (headless work never renders a
+status line, so nothing refreshes its snapshot) leaves a blob that would
+otherwise look live forever and could out-advance a genuinely live remote one.
 
 Because the limit is account-global, one fresh snapshot from **any** machine is
 authoritative for the whole account. The catch: the gauge is only as current as
-the *freshest snapshot the dashboard host can see*. A snapshot captured on the
+the *most advanced live snapshot the dashboard host can see*. A snapshot captured on the
 dashboard host itself is served directly; a snapshot from a **push-only** machine
 (one that rsyncs its transcripts in but can't be served from — e.g. a MDM
 laptop) only arrives if its capture writes into the synced transcript tree. Point

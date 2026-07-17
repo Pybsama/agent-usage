@@ -101,25 +101,33 @@ export function readSnapshotsFrom(dirs: Iterable<string>): RateLimitSnapshot[] {
 }
 
 /**
- * Grace before an already-expired window brands its blob as frozen (seconds).
+ * Grace after a window's reset before it brands its blob as frozen (seconds).
  * Wide enough that a session that simply hasn't spoken to the API since a
  * reset a few minutes ago isn't misread as frozen.
  */
 const FROZEN_BLOB_GRACE_SECONDS = 15 * 60;
 
 /**
- * True when the snapshot's rate-limit payload is provably older than its
- * capture time. Claude Code re-renders the status line of an IDLE session
- * using the rate_limits from that session's last API turn, so a days-old
- * blob can arrive stamped with a fresh capture ts. The tell: a window whose
- * reset already lay well in the past at capture — five_hour resets every 5h,
- * so an expired five_hour means the blob predates the whole current 5h
- * window. Without this check, one idle session overwriting the host's
- * snapshot makes the limits gauge flap between live and days-old values.
+ * True when the snapshot's rate-limit payload describes a window that has
+ * already expired in WALL-CLOCK time. Claude Code re-renders the status line
+ * of an IDLE session using the rate_limits from that session's last API turn,
+ * so a days-old blob can arrive stamped with a fresh capture ts. The tell: a
+ * window whose reset now lies well in the past — five_hour resets every 5h, so
+ * an expired five_hour means the payload predates the whole current 5h window
+ * and its percentage describes a dead one. Without this check, one idle
+ * session's snapshot makes the limits gauge flap between live and days-old
+ * values — or, once it out-advances the live blobs, suppresses the gauge
+ * entirely.
+ *
+ * Judged against `nowSec`, NOT the capture ts: a window that has expired in
+ * real time is dead regardless of when it was written. A blob whose window was
+ * still barely live at capture but expired hours ago (a snapshot left behind by
+ * the last interactive session on an otherwise-headless host) is exactly the
+ * fossil this must catch.
  */
-export function isFrozenBlob(s: RateLimitSnapshot): boolean {
+export function isFrozenBlob(s: RateLimitSnapshot, nowSec: number): boolean {
   const w = s.fiveHour ?? s.sevenDay;
-  return !!w && w.resetsAt < s.ts - FROZEN_BLOB_GRACE_SECONDS;
+  return !!w && w.resetsAt < nowSec - FROZEN_BLOB_GRACE_SECONDS;
 }
 
 /**
@@ -153,20 +161,22 @@ function compareAdvancement(a: RateLimitSnapshot, b: RateLimitSnapshot): number 
  * The MOST ADVANCED live snapshot — not the most recently written one.
  * Claude Code re-renders an idle session's status line with the rate_limits
  * from that session's last API turn, so a stale payload can carry a
- * brand-new capture ts; `isFrozenBlob` only catches it once its window has
- * expired outright, not while it lags WITHIN the current windows (e.g. 0%
- * five-hour from just after the reset, overwriting a live 41%). Because
- * percentages are monotonic within a window (see `advancementKey`), the most
- * advanced payload is the temporally latest information, so an idle blob can
- * never beat a live one no matter when it lands on disk. Capture ts only
- * breaks exact ties. Frozen blobs still lose to any live one; an all-frozen
- * pool falls back to the most advanced of them (callers surface staleness
- * via the ts-driven `stale` flag). Null when there are no snapshots at all.
+ * brand-new capture ts; `isFrozenBlob` (judged against `nowSec`) only catches
+ * it once its window has expired in real time, not while it lags WITHIN the
+ * current windows (e.g. 0% five-hour from just after the reset, overwriting a
+ * live 41%). Because percentages are monotonic within a window (see
+ * `advancementKey`), the most advanced payload is the temporally latest
+ * information, so an idle blob can never beat a live one no matter when it
+ * lands on disk. Capture ts only breaks exact ties. Frozen blobs still lose to
+ * any live one; an all-frozen pool falls back to the most advanced of them
+ * (callers surface staleness via the `stale` flag). Null when there are no
+ * snapshots at all.
  */
 export function bestSnapshot(
   snaps: RateLimitSnapshot[],
+  nowSec: number,
 ): RateLimitSnapshot | null {
-  const live = snaps.filter((s) => !isFrozenBlob(s));
+  const live = snaps.filter((s) => !isFrozenBlob(s, nowSec));
   let best: RateLimitSnapshot | null = null;
   for (const s of live.length ? live : snaps) {
     if (!best) {
