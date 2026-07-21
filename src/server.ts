@@ -617,9 +617,18 @@ const INDEX_HTML = `<!doctype html>
     font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   a { color: var(--accent); text-decoration: none; }
-  header { padding: 20px 24px 0; }
-  h1 { font-size: 18px; margin: 0 0 4px; font-weight: 600; }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px 24px; flex-wrap: wrap; padding: 12px 24px;
+    border-bottom: 1px solid var(--border); background: var(--panel);
+  }
+  h1 { font-size: 16px; margin: 0; font-weight: 650; }
   .sub { color: var(--muted); font-size: 12px; }
+  .hstats { display: flex; gap: 28px; font-variant-numeric: tabular-nums; }
+  .hstat .label { color: var(--muted); font-size: 10px; text-transform: uppercase;
+    letter-spacing: .06em; }
+  .hstat .val { font-size: 16px; font-weight: 650; }
+  .hstat.dim .val { color: var(--muted); }
   main { padding: 16px 24px 48px; max-width: 1100px; }
   .cards { display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0 8px; }
   .card {
@@ -657,16 +666,19 @@ const INDEX_HTML = `<!doctype html>
   .split-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
   .split-bar { height: 10px; border-radius: 3px; background: var(--accent); }
   .loading { color: var(--muted); padding: 24px 0; }
-  .tabs { display: flex; gap: 4px; margin: 20px 0 0; border-bottom: 1px solid var(--border); }
-  .tab { padding: 8px 14px; cursor: pointer; color: var(--muted);
-    border-bottom: 2px solid transparent; font-size: 13px; }
+  .tabs { display: flex; gap: 2px; margin: 20px 0 0; background: var(--panel);
+    border: 1px solid var(--border); border-radius: 8px; padding: 3px;
+    width: fit-content; }
+  .tab { padding: 5px 14px; cursor: pointer; color: var(--muted);
+    border-radius: 6px; font-size: 13px; }
   .tab:hover { color: var(--fg); }
-  .tab.active { color: var(--fg); border-bottom-color: var(--accent); }
-  .toggle { display: flex; gap: 4px; }
-  .toggle button { background: var(--panel2); border: 1px solid var(--border);
-    color: var(--muted); border-radius: 6px; padding: 4px 10px; cursor: pointer;
-    font: inherit; font-size: 12px; }
-  .toggle button.active { color: var(--fg); border-color: var(--accent); }
+  .tab.active { background: var(--border); color: var(--fg); font-weight: 600; }
+  .seg { display: flex; gap: 2px; background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 7px; padding: 2px; }
+  .seg button { background: none; border: 0; color: var(--muted); border-radius: 5px;
+    padding: 2px 10px; cursor: pointer; font: inherit; font-size: 12px; }
+  .seg button:hover { color: var(--fg); }
+  .seg button.active { background: var(--border); color: var(--fg); }
   .ubar-row { display: flex; align-items: center; gap: 10px; margin: 5px 0; cursor: pointer; }
   .ubar-row:hover .ubar-label { color: var(--fg); }
   .ubar-label { width: 180px; overflow: hidden; text-overflow: ellipsis;
@@ -677,25 +689,31 @@ const INDEX_HTML = `<!doctype html>
   .ubar-val { width: 92px; text-align: right; font-variant-numeric: tabular-nums;
     font-size: 13px; }
   .limits-head { display: flex; justify-content: space-between; align-items: baseline;
-    gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+    gap: 12px; flex-wrap: wrap; margin: 16px 0 8px; }
+  .limits-head h2 { font-size: 13px; margin: 0; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .04em; font-weight: 600; }
   .badge { display: inline-block; border-radius: 999px; padding: 1px 8px;
     font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
   .badge.stale { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }
-  .gauge { margin: 14px 0; }
-  .gauge-top { display: flex; justify-content: space-between; align-items: baseline;
-    gap: 10px; margin-bottom: 5px; }
-  .gauge-name { font-size: 13px; font-weight: 600; }
-  .gauge-name .reset { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 6px; }
-  .gauge-pct { font-variant-numeric: tabular-nums; font-size: 13px; }
-  .gauge-pct .left { color: var(--muted); font-size: 12px; margin-left: 6px; }
-  .gauge-track { height: 12px; background: var(--panel2); border: 1px solid var(--border);
-    border-radius: 999px; overflow: hidden; }
-  .gauge-fill { height: 100%; border-radius: 999px; transition: width .3s ease; }
-  .gauge-est { color: var(--muted); font-size: 12px; margin-top: 5px;
+  .badge.est { border-style: dashed; }
+  .limit-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px; margin: 0 0 8px; }
+  .limit-card { background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; }
+  .limit-top { display: flex; justify-content: space-between; align-items: baseline;
+    gap: 8px; }
+  .limit-label { font-size: 12px; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .05em; }
+  .limit-reset { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  .limit-pct { font-size: 26px; font-weight: 700; margin: 6px 0 8px;
     font-variant-numeric: tabular-nums; }
-  .fable { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
-  .fable .fable-val { font-size: 15px; font-weight: 600; }
-  .fable .note { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .limit-pct .unit { font-size: 14px; color: var(--muted); font-weight: 400; }
+  .limit-pct.small { font-size: 22px; }
+  .limit-track { height: 6px; background: var(--panel2); border-radius: 3px;
+    overflow: hidden; }
+  .limit-fill { height: 100%; border-radius: 3px; transition: width .3s ease; }
+  .limit-note { color: var(--muted); font-size: 11px; margin-top: 8px;
+    font-variant-numeric: tabular-nums; }
   .recent-head { display: flex; justify-content: space-between; align-items: center;
     gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
   .recent-toggles { display: flex; gap: 10px; flex-wrap: wrap; }
@@ -714,12 +732,19 @@ const INDEX_HTML = `<!doctype html>
   .pm-seg { height: 100%; }
   .pm-val { width: 92px; text-align: right; font-variant-numeric: tabular-nums;
     font-size: 13px; }
+  .live { color: var(--accent2); }
+  .share-track { height: 8px; background: var(--panel2); border-radius: 4px;
+    overflow: hidden; min-width: 110px; }
+  .share-fill { height: 100%; background: var(--accent); border-radius: 4px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Claude Usage</h1>
-  <div class="sub" id="sub">loading…</div>
+  <div>
+    <h1>Claude Usage</h1>
+    <div class="sub" id="sub">loading…</div>
+  </div>
+  <div class="hstats" id="hstats"></div>
 </header>
 <main id="app"><div class="loading">Loading…</div></main>
 <script type="module" src="/app.js"></script>

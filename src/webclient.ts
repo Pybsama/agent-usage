@@ -146,6 +146,7 @@ interface Limits {
 
 const app = document.getElementById("app")!;
 const sub = document.getElementById("sub")!;
+const hstats = document.getElementById("hstats")!;
 
 async function getJSON<T>(url: string): Promise<T> {
   const r = await fetch(url);
@@ -182,26 +183,25 @@ function svgEl(tag: string, attrs: Record<string, string> = {}): SVGElement {
 // --- Header (totals + unknown-model warning) ---------------------------------
 
 function renderHeader(s: Summary): HTMLElement {
-  sub.textContent = `host: ${s.host} · updated ${formatRelative(s.generatedAt)}`;
+  sub.textContent = `${s.host} · updated ${formatRelative(s.generatedAt)}`;
 
-  const cards = el("div", { class: "cards" });
-  const card = (label: string, t: Totals) =>
+  // Compact inline totals in the header bar (Today → All time), tokens in the
+  // tooltip. "All time" is dimmed — it's context, not something you act on.
+  const stat = (label: string, t: Totals, dim = false) =>
     el(
       "div",
-      { class: "card" },
+      { class: dim ? "hstat dim" : "hstat", title: `${formatTokens(t.totalTokens)} tokens` },
       el("div", { class: "label" }, label),
-      el("div", { class: "big" }, formatUsd(t.costUSD)),
-      el("div", { class: "small" }, `${formatTokens(t.totalTokens)} tokens`),
+      el("div", { class: "val" }, formatUsd(t.costUSD)),
     );
-  cards.append(
-    card("All time", s.allTime),
-    card("This month", s.thisMonth),
-    card("This week", s.thisWeek),
-    card("Today", s.today),
+  hstats.replaceChildren(
+    stat("Today", s.today),
+    stat("Week", s.thisWeek),
+    stat("Month", s.thisMonth),
+    stat("All time", s.allTime, true),
   );
 
   const wrap = el("div", {});
-  wrap.append(cards);
   if (s.unknownModel.length) {
     const total = s.unknownModel.reduce((n, u) => n + u.tokens, 0);
     const names = s.unknownModel.map((u) => u.model).join(", ");
@@ -222,96 +222,137 @@ function renderHeader(s: Summary): HTMLElement {
 /** Snapshots older than this read as stale (no active session refreshing them). */
 const STALE_SECONDS = 15 * 60;
 
+/**
+ * Gauge ramp thresholds (%): shared by the bar fill color AND the big card
+ * number, so the two can never disagree about where amber/red begins.
+ */
+const GAUGE_WARN_PCT = 50;
+const GAUGE_DANGER_PCT = 80;
+
 /** Gauge fill color ramps green -> orange -> red as the window fills. */
 function gaugeColor(usedPct: number): string {
-  if (usedPct >= 80) return "var(--danger)";
-  if (usedPct >= 50) return "var(--warn)";
+  if (usedPct >= GAUGE_DANGER_PCT) return "var(--danger)";
+  if (usedPct >= GAUGE_WARN_PCT) return "var(--warn)";
   return "var(--accent2)";
 }
 
-function gauge(name: string, w: LimitWindow | null): HTMLElement {
-  const row = el("div", { class: "gauge" });
-  const top = el("div", { class: "gauge-top" });
-  if (!w) {
-    top.append(
-      el("div", { class: "gauge-name" }, name),
-      el("div", { class: "gauge-pct muted" }, "n/a"),
-    );
-    row.append(top, el("div", { class: "gauge-track" }));
-    return row;
-  }
-  const used = Math.round(w.usedPercentage);
-  const nameEl = el("div", { class: "gauge-name" }, name);
-  nameEl.append(el("span", { class: "reset" }, `resets in ${formatCountdown(w.resetsInSeconds)}`));
-  const pctEl = el("div", { class: "gauge-pct" }, `${used}% used`);
-  pctEl.append(el("span", { class: "left" }, `${Math.max(0, 100 - used)}% left`));
-  top.append(nameEl, pctEl);
+/**
+ * One limit card: label + reset/badge on top, a big value, and muted note
+ * lines underneath. The body is a percentage + thin bar (`usedPct`), a plain
+ * value with no bar (`value` — e.g. a dollar amount), or a "n/a" placeholder
+ * (`usedPct: null`, window missing from the snapshot) so the card keeps its
+ * grid slot. Every card in the limits row goes through this one builder.
+ */
+function limitCard(opts: {
+  label: string;
+  corner?: Node | string;
+  usedPct?: number | null;
+  approx?: boolean; // "~48%" — estimated, not measured
+  value?: string; // plain value body instead of percentage + bar
+  notes?: string[];
+  title?: string; // hover detail for the whole card
+}): HTMLElement {
+  const card = el("div", { class: "limit-card" });
+  const top = el("div", { class: "limit-top" });
+  top.append(el("div", { class: "limit-label" }, opts.label));
+  if (opts.corner !== undefined) top.append(el("div", { class: "limit-reset" }, opts.corner));
+  card.append(top);
 
-  const track = el("div", { class: "gauge-track" });
-  const fill = el("div", { class: "gauge-fill" });
-  fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
-  fill.style.background = gaugeColor(used);
-  track.append(fill);
-  row.append(top, track);
-
-  if (w.estimate) {
-    row.append(
-      el(
-        "div",
-        { class: "gauge-est" },
-        `≈ ${formatUsd(w.estimate.costRemainingUSD)} · ` +
-          `${formatTokens(w.estimate.tokenRemaining)} tok left (est.) ` +
-          `of ~${formatUsd(w.estimate.costBudgetUSD)}`,
-      ),
+  if (opts.value !== undefined) {
+    card.append(el("div", { class: "limit-pct small" }, opts.value));
+  } else if (opts.usedPct === null || opts.usedPct === undefined) {
+    card.append(
+      el("div", { class: "limit-pct muted" }, "n/a"),
+      el("div", { class: "limit-track" }),
     );
+  } else {
+    const used = Math.round(opts.usedPct);
+    const pct = el(
+      "div",
+      { class: "limit-pct" },
+      `${opts.approx ? "~" : ""}${used}`,
+      el("span", { class: "unit" }, "% used"),
+    );
+    // The number itself turns amber/red past the shared thresholds (the bar
+    // always carries the ramp color); below the warn mark it stays default.
+    if (used >= GAUGE_WARN_PCT) pct.style.color = gaugeColor(used);
+    const track = el("div", { class: "limit-track" });
+    const fill = el("div", { class: "limit-fill" });
+    fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
+    fill.style.background = gaugeColor(used);
+    track.append(fill);
+    card.append(pct, track);
   }
-  return row;
+  for (const text of opts.notes ?? []) {
+    card.append(el("div", { class: "limit-note" }, text));
+  }
+  if (opts.title) card.title = opts.title;
+  return card;
+}
+
+/** Card for a measured status-line window (5h session / weekly all-models). */
+function windowCard(label: string, w: LimitWindow | null): HTMLElement {
+  return limitCard({
+    label,
+    corner: w ? `resets ${formatCountdown(w.resetsInSeconds)}` : undefined,
+    usedPct: w ? w.usedPercentage : null,
+    notes: w?.estimate
+      ? [
+          `≈ ${formatUsd(w.estimate.costRemainingUSD)} · ` +
+            `${formatTokens(w.estimate.tokenRemaining)} tok left of ` +
+            `~${formatUsd(w.estimate.costBudgetUSD)} (est.)`,
+        ]
+      : undefined,
+  });
 }
 
 /**
- * The estimated Fable gauge: Fable has no status-line %, so this is derived from
- * the calibrated weekly budget (config `fableWeeklyBudgetUSD`). Visually marked
- * "est." to distinguish it from the two measured gauges above.
+ * The Fable card: Fable has a separate weekly cap the status line does NOT
+ * expose (only Claude Desktop does). With a calibrated budget it renders as an
+ * estimated gauge (dashed "estimated" badge); without one it shows consumption.
+ * The operational guidance (recalibrate / set fableWeeklyBudgetUSD) stays a
+ * visible note line — tooltips never fire on touch devices.
  */
-function fableGauge(f: Limits["fable"]): HTMLElement {
-  const est = f.estimate!;
-  const used = Math.round(est.estimatedUsedPercentage);
-  const row = el("div", { class: "gauge" });
-  const top = el("div", { class: "gauge-top" });
-  const nameEl = el("div", { class: "gauge-name" }, "Fable 5 weekly");
-  nameEl.append(el("span", { class: "reset" }, "estimated"));
-  const pctEl = el("div", { class: "gauge-pct" }, `~${used}% used`);
-  pctEl.append(el("span", { class: "left" }, `~${Math.max(0, 100 - used)}% left`));
-  top.append(nameEl, pctEl);
-
-  const track = el("div", { class: "gauge-track" });
-  const fill = el("div", { class: "gauge-fill" });
-  fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
-  fill.style.background = gaugeColor(used);
-  track.append(fill);
-  row.append(
-    top,
-    track,
-    el(
-      "div",
-      { class: "gauge-est" },
+function fableCard(f: Limits["fable"]): HTMLElement {
+  const share = Math.round(f.costShare * 100);
+  const est = f.estimate;
+  if (est) {
+    return limitCard({
+      label: "Fable 5 weekly",
+      corner: el("span", { class: "badge est" }, "estimated"),
+      usedPct: est.estimatedUsedPercentage,
+      approx: true,
       // With a calibration offset the bar % is not spent/budget (the line
       // doesn't pass through the origin), so avoid the "$X of $Y" fraction
       // framing and state spend, remaining, and the 100% mark plainly.
-      est.offsetUSD && est.offsetUSD > 0
-        ? `${formatUsd(f.fableCostUSD)} spent · ≈ ${formatUsd(est.estimatedRemainingUSD)} left ` +
-            `of ~${formatUsd(est.budgetUSD)} at 100% (est.)`
-        : `${formatUsd(f.fableCostUSD)} of ~${formatUsd(est.budgetUSD)} used · ` +
-            `≈ ${formatUsd(est.estimatedRemainingUSD)} left (est.)`,
-    ),
-  );
-  return row;
+      notes: [
+        est.offsetUSD && est.offsetUSD > 0
+          ? `${formatUsd(f.fableCostUSD)} spent · ≈ ${formatUsd(est.estimatedRemainingUSD)} ` +
+            `left of ~${formatUsd(est.budgetUSD)} at 100%`
+          : `${formatUsd(f.fableCostUSD)} of ~${formatUsd(est.budgetUSD)} · ` +
+            `≈ ${formatUsd(est.estimatedRemainingUSD)} left`,
+        `Recalibrate from Claude Desktop's Fable % as usage drifts.`,
+      ],
+      title: `${formatTokens(f.fableTokens)} tokens · ${share}% of your weekly spend`,
+    });
+  }
+  return limitCard({
+    label: "Fable 5 this week",
+    value: formatUsd(f.fableCostUSD),
+    notes:
+      f.fableCostUSD > 0
+        ? [
+            `${formatTokens(f.fableTokens)} tok · ${share}% of weekly spend`,
+            `Set fableWeeklyBudgetUSD in the config for an estimated gauge.`,
+          ]
+        : ["No Fable 5 usage this window."],
+  });
 }
 
 function renderLimits(l: Limits): HTMLElement {
-  const panel = el("div", { class: "panel" });
+  const wrap = el("div", {});
   const head = el("div", { class: "limits-head" });
-  head.append(el("h2", { style: "margin:0" }, "Usage limits"));
+  head.append(el("h2", {}, "Usage limits"));
 
   const s = l.snapshot;
   if (s) {
@@ -331,54 +372,31 @@ function renderLimits(l: Limits): HTMLElement {
     );
     head.append(meta);
   }
-  panel.append(head);
+  wrap.append(head);
 
   if (!s) {
+    const panel = el("div", { class: "panel", style: "margin-top:0" });
     panel.append(
       el(
         "div",
-        { class: "muted", style: "margin-top:8px" },
+        { class: "muted" },
         "No rate-limit snapshot yet. Open a Claude Code session on the dashboard " +
           "host with the status-line capture wired in. (Limits appear only for " +
           "Pro/Max plans, not API-key auth.)",
       ),
     );
-    return panel;
+    wrap.append(panel);
+    return wrap;
   }
 
-  panel.append(gauge("5-hour session", s.fiveHour), gauge("Weekly · all models", s.sevenDay));
-
-  // Fable 5: a separate weekly cap that the status line does NOT expose (only
-  // Claude Desktop does), so when calibrated we show an *estimated* gauge; the
-  // consumption line is always shown.
-  const f = l.fable;
-  const fable = el("div", { class: "fable" });
-  if (f.estimate) fable.append(fableGauge(f));
-
-  const share = Math.round(f.costShare * 100);
-  fable.append(
-    el("div", { class: "gauge-name" }, "Fable 5 this week"),
-    el(
-      "div",
-      { class: "fable-val" },
-      `${formatUsd(f.fableCostUSD)} · ${formatTokens(f.fableTokens)} tokens`,
-    ),
-    el(
-      "div",
-      { class: "note" },
-      f.estimate
-        ? `${share}% of your weekly spend. The estimated gauge above back-` +
-            `extrapolates the calibrated budget; recalibrate from Claude ` +
-            `Desktop's Fable % as usage drifts.`
-        : f.fableCostUSD > 0
-          ? `${share}% of your weekly spend. Fable has a separate weekly cap the ` +
-              `status line doesn't expose — set fableWeeklyBudgetUSD in the ` +
-              `config to show an estimated Fable gauge.`
-          : `No Fable 5 usage this window.`,
-    ),
+  const cards = el("div", { class: "limit-cards" });
+  cards.append(
+    windowCard("5-hour session", s.fiveHour),
+    windowCard("Weekly · all models", s.sevenDay),
+    fableCard(l.fable),
   );
-  panel.append(fable);
-  return panel;
+  wrap.append(cards);
+  return wrap;
 }
 
 // --- Recent usage by project & model -----------------------------------------
@@ -437,7 +455,7 @@ function renderRecent(data: RecentUsage): HTMLElement {
   head.append(el("h2", { style: "margin:0" }, `Recent usage · by project & model`));
 
   const toggles = el("div", { class: "recent-toggles" });
-  const winToggle = el("div", { class: "toggle" });
+  const winToggle = el("div", { class: "seg" });
   const mkWin = (text: string, min: number) => {
     const b = el("button", min === recentWindowMin ? { class: "active" } : {}, text);
     b.onclick = async () => {
@@ -457,7 +475,7 @@ function renderRecent(data: RecentUsage): HTMLElement {
   };
   winToggle.append(mkWin("1h", 60), mkWin("24h", 1440));
 
-  const metricToggle = el("div", { class: "toggle" });
+  const metricToggle = el("div", { class: "seg" });
   const mkMetric = (text: string, metric: RecentMetric) => {
     const b = el("button", metric === recentMetric ? { class: "active" } : {}, text);
     b.onclick = () => {
@@ -562,7 +580,7 @@ function renderDetailRecent(project: string): HTMLElement {
 
   const head = el("div", { class: "recent-head" });
   head.append(el("h2", { style: "margin:0" }, "Recent activity"));
-  const winToggle = el("div", { class: "toggle" });
+  const winToggle = el("div", { class: "seg" });
   const buttons: { min: number; b: HTMLButtonElement }[] = [];
   const body = el("div", {});
 
@@ -658,24 +676,45 @@ function renderDetailRecentBody(data: RecentUsage): HTMLElement {
 
 // --- Projects overview (sortable table) --------------------------------------
 
-type SortKey =
-  | "project"
-  | "lastActivity"
-  | "totalTokens"
-  | "costUSD"
-  | "costThisWeek"
-  | "sessionCount";
+type SortKey = "project" | "lastActivity" | "costThisWeek" | "costUSD";
 
 const sortState: { key: SortKey; dir: 1 | -1 } = { key: "lastActivity", dir: -1 };
 
+/** Activity within this window renders the green "live" dot in the table. */
+const LIVE_SECONDS = 10 * 60;
+
 function renderProjects(projects: ProjectSummary[]): HTMLElement {
-  const cols: { key: SortKey; label: string; num: boolean; cell: (p: ProjectSummary) => string }[] = [
-    { key: "project", label: "Project", num: false, cell: (p) => projectLabel(p.project) },
-    { key: "lastActivity", label: "Last activity", num: false, cell: (p) => formatRelative(p.lastActivity) },
-    { key: "totalTokens", label: "Tokens", num: true, cell: (p) => formatTokens(p.totalTokens) },
-    { key: "costUSD", label: "Total cost", num: true, cell: (p) => formatUsd(p.costUSD) },
-    { key: "costThisWeek", label: "This week", num: true, cell: (p) => formatUsd(p.costThisWeek) },
-    { key: "sessionCount", label: "Sessions", num: true, cell: (p) => String(p.sessionCount) },
+  // One reference instant for the whole render, so every row's liveness is
+  // judged against the same clock.
+  const now = Date.now();
+  // Slimmer 1b columns: host rides as a pill in the project cell; tokens and
+  // session count move to the row tooltip (still on the detail page in full).
+  const cols: { key: SortKey; label: string; num: boolean; cell: (p: ProjectSummary) => Node }[] = [
+    {
+      key: "project",
+      label: "Project",
+      num: false,
+      cell: (p) => {
+        const c = el("span", {}, projectLabel(p.project));
+        for (const h of p.hosts) c.append(" ", el("span", { class: "pill" }, h));
+        return c;
+      },
+    },
+    {
+      key: "lastActivity",
+      label: "Last activity",
+      num: false,
+      cell: (p) => {
+        // Negative ages (future timestamps from a clock-skewed synced host, or
+        // a corrupt row) must NOT read as live — they'd pin the dot green.
+        const ageSec = (now - Date.parse(p.lastActivity)) / 1000;
+        return ageSec >= 0 && ageSec < LIVE_SECONDS
+          ? el("span", { class: "live" }, `● ${formatRelative(p.lastActivity)}`)
+          : el("span", { class: "muted" }, formatRelative(p.lastActivity));
+      },
+    },
+    { key: "costThisWeek", label: "This week", num: true, cell: (p) => el("span", {}, formatUsd(p.costThisWeek)) },
+    { key: "costUSD", label: "Total cost", num: true, cell: (p) => el("span", {}, formatUsd(p.costUSD)) },
   ];
 
   const sorted = [...projects].sort((a, b) => {
@@ -688,6 +727,7 @@ function renderProjects(projects: ProjectSummary[]): HTMLElement {
         : String(av).localeCompare(String(bv));
     return cmp * sortState.dir;
   });
+  const maxCost = Math.max(...projects.map((p) => p.costUSD), 0.0001);
 
   const thead = el("thead");
   const htr = el("tr");
@@ -705,17 +745,26 @@ function renderProjects(projects: ProjectSummary[]): HTMLElement {
     };
     htr.append(th);
   }
-  // Host column (not sortable — usually a single value).
-  htr.append(el("th", {}, "Host"));
+  // Share-of-spend bar (relative to the biggest project) — visual, not sortable.
+  htr.append(el("th", { style: "cursor:default" }, "Share of spend"));
   thead.append(htr);
 
   const tbody = el("tbody");
   for (const p of sorted) {
-    const tr = el("tr");
+    const tr = el("tr", {
+      title: `${formatTokens(p.totalTokens)} tokens · ${p.sessionCount} sessions`,
+    });
     for (const c of cols) {
       tr.append(el("td", c.num ? { class: "num" } : {}, c.cell(p)));
     }
-    tr.append(el("td", {}, el("span", { class: "pill" }, p.hosts.join(", ") || "—")));
+    const track = el("div", { class: "share-track" });
+    const fill = el("div", { class: "share-fill" });
+    // A $0 project (all-unpriced usage) gets NO bar — a floored 1% fill would
+    // imply spend that doesn't exist. The floor only applies to real spend.
+    fill.style.width =
+      p.costUSD > 0 ? `${Math.max(1, (p.costUSD / maxCost) * 100)}%` : "0";
+    track.append(fill);
+    tr.append(el("td", {}, track));
     tr.onclick = () => {
       location.hash = "#/project/" + encodeURIComponent(p.project);
     };
@@ -754,7 +803,7 @@ function renderUsageBars(
   });
   head.append(el("h2", { style: "margin:0" }, heading));
 
-  const toggle = el("div", { class: "toggle" });
+  const toggle = el("div", { class: "seg" });
   const mkBtn = (label: string, metric: UsageMetric) => {
     const b = el("button", metric === usageMetric ? { class: "active" } : {}, label);
     b.onclick = () => {
@@ -1076,6 +1125,10 @@ async function renderRoute(): Promise<void> {
   const hash = location.hash;
   const detail = hash.match(/^#\/project\/(.+)$/);
   const session = hash.match(/^#\/session\/(.+)$/);
+  // Header stats belong to the overview only. Clear them here, once, before
+  // dispatching — renderHeader repopulates on the overview path — so no route
+  // (or error path, or future page) can leak the previous page's totals.
+  hstats.replaceChildren();
   try {
     if (session) {
       await renderSessionDetail(decodeURIComponent(session[1]!));

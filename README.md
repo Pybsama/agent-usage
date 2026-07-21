@@ -158,13 +158,15 @@ Defaults: `--port 8787`, `--host 0.0.0.0` (reachable over Tailscale from the
 other machine), `--interval 5` minutes (`0` = ingest once, no loop).
 
 **Views.** Projects overview (default): a sortable table of every project — last
-activity, total tokens/cost, cost this week, session count, host. Click a row
-for the project detail: hand-rolled SVG daily cost/token bar charts, the
-per-model split, and recent sessions. A totals header shows all-time / this
-month / this week / today cost and tokens, with a visible warning banner when
-the unknown-model (unpriced) bucket is non-empty. Above the tabs, a **realtime
-usage-limits** panel shows the 5-hour and weekly (7-day) limit gauges with reset
-countdowns, plus Fable-5 consumption for the week (see below). An **Agents** tab
+activity (with a green live dot for activity in the last 10 min), cost this
+week, total cost, a share-of-spend bar, and the host as a pill on the project
+name (tokens and session count sit in the row tooltip). Click a row for the
+project detail: hand-rolled SVG daily cost/token bar charts, the per-model
+split, and recent sessions. The header bar carries compact today / week /
+month / all-time cost stats (tokens in the tooltip), with a visible warning
+banner when the unknown-model (unpriced) bucket is non-empty. Above the tabs, a
+**realtime usage-limits** card row shows the 5-hour and weekly (7-day) limit
+gauges with reset countdowns, plus a Fable-5 weekly card (see below). An **Agents** tab
 ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
 real dollars — like the built-in `/usage` insights' subagent list, but priced,
 all-time, and cross-machine; `(main session)` is the non-subagent remainder.
