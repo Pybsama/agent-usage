@@ -484,6 +484,165 @@ describe("pre-agent-attribution DB migration", () => {
   });
 });
 
+describe("SqliteStore session titles and drill-down", () => {
+  test("sessions() carries the harvested title via LEFT JOIN", () => {
+    const store = new SqliteStore(join(dir, "st.db"), { host: "h" });
+    store.upsert(row({ messageId: "m1", sessionId: "s1" }));
+    store.upsert(row({ messageId: "m2", sessionId: "s2" }));
+    store.upsertSessionMeta({
+      sessionId: "s1",
+      title: "Titled session",
+      createdAt: "2026-07-03T09:00:00.000Z",
+    });
+    const byId = new Map(store.sessions().map((s) => [s.sessionId, s]));
+    expect(byId.get("s1")!.title).toBe("Titled session");
+    // s2 has no meta row → title is absent, not empty-string.
+    expect(byId.get("s2")!.title).toBeUndefined();
+    store.close();
+  });
+
+  test("upsertSessionMeta is first-write-wins (INSERT OR IGNORE)", () => {
+    const store = new SqliteStore(join(dir, "sm.db"), { host: "h" });
+    store.upsertSessionMeta({ sessionId: "s1", title: "first", createdAt: "t1" });
+    store.upsertSessionMeta({ sessionId: "s1", title: "second", createdAt: "t2" });
+    const r = store.db
+      .query("SELECT title, created_at FROM session_meta WHERE session_id = 's1'")
+      .get() as { title: string; created_at: string };
+    expect(r).toEqual({ title: "first", created_at: "t1" });
+    store.close();
+  });
+
+  test("sessionDetail folds models, hours, totals, tags and agents", () => {
+    const store = new SqliteStore(join(dir, "sd.db"), { host: "h" });
+    // Two models across two hours, plus a subagent row + a skill/mcp tag.
+    store.upsert(row({ messageId: "a", sessionId: "s1", model: "claude-opus-4-8", timestamp: "2026-07-03T10:10:00.000Z", input: 1000, output: 100 }));
+    store.upsert(row({ messageId: "b", sessionId: "s1", model: "claude-sonnet-5", timestamp: "2026-07-03T11:20:00.000Z", input: 500, output: 50 }));
+    store.upsert(row({ messageId: "sub", sessionId: "s1", agentId: "a1", timestamp: "2026-07-03T10:30:00.000Z", input: 200, output: 20 }));
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "a1" });
+    store.upsertTag({ messageId: "a", requestId: "req_1", kind: "skill", name: "commit" });
+    store.upsertTag({ messageId: "b", requestId: "req_1", kind: "mcp", name: "Gmail" });
+    store.upsertSessionMeta({ sessionId: "s1", title: "Drill", createdAt: "2026-07-03T10:00:00.000Z" });
+
+    const d = store.sessionDetail("s1")!;
+    expect(d).not.toBeNull();
+    expect(d.meta).toEqual({ title: "Drill", createdAt: "2026-07-03T10:00:00.000Z" });
+    expect(d.project).toBe("/Users/rune/source/private/torrent-manager");
+    expect(d.hosts).toEqual(["h"]);
+    expect(d.firstActivity).toBe("2026-07-03T10:10:00.000Z");
+    expect(d.lastActivity).toBe("2026-07-03T11:20:00.000Z");
+    // Totals fold every row of the session.
+    expect(d.totals.messages).toBe(3);
+    expect(d.totals.totalTokens).toBe(1100 + 550 + 220);
+    // Models: three rows across two model ids (opus appears in main + subagent).
+    expect(new Set(d.models.map((m) => m.model))).toEqual(
+      new Set(["claude-opus-4-8", "claude-sonnet-5"]),
+    );
+    // Hours: two distinct UTC hours (10:00 and 11:00), ascending.
+    expect(d.hours.map((h) => h.hour)).toEqual([
+      "2026-07-03T10:00:00Z",
+      "2026-07-03T11:00:00Z",
+    ]);
+    expect(d.hours[0]!.messages).toBe(2); // the two 10:xx rows
+    // Agent split includes the Explore subagent and the main session.
+    const agentTypes = new Set(d.agents.map((a) => a.agentType));
+    expect(agentTypes.has("Explore")).toBe(true);
+    expect(agentTypes.has("(main session)")).toBe(true);
+    // Tags scoped to the session.
+    expect(d.skills.map((s) => s.name)).toContain("commit");
+    expect(d.mcp.map((m) => m.name)).toContain("Gmail");
+    store.close();
+  });
+
+  test("sessionDetail returns null for an unknown session", () => {
+    const store = new SqliteStore(join(dir, "sd2.db"), { host: "h" });
+    store.upsert(row({ sessionId: "s1" }));
+    expect(store.sessionDetail("nope")).toBeNull();
+    store.close();
+  });
+
+  test("sessionDetail scopes agents/tags to one session (no cross-session bleed)", () => {
+    const store = new SqliteStore(join(dir, "sd3.db"), { host: "h" });
+    store.upsert(row({ messageId: "x", sessionId: "s1", input: 100 }));
+    store.upsert(row({ messageId: "y", sessionId: "s2", agentId: "a2", input: 999 }));
+    store.upsertLink({ toolUseId: "t2", agentType: "code-review", agentId: "a2" });
+    const d = store.sessionDetail("s1")!;
+    // s2's code-review subagent must not appear in s1's agent split.
+    expect(d.agents.map((a) => a.agentType)).not.toContain("code-review");
+    store.close();
+  });
+});
+
+describe("session_meta migration (cursor reset only on existing DBs)", () => {
+  test("existing populated DB without session_meta drops cursors and gains the table", () => {
+    const dbPath = join(dir, "up.db");
+    const { Database } = require("bun:sqlite");
+    const raw = new Database(dbPath, { create: true });
+    // A "current" DB (has agent_id + cursors.open_skills so the other two
+    // migrations no-op) but missing session_meta.
+    raw.exec(`CREATE TABLE messages (
+      message_id TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
+      timestamp TEXT NOT NULL, local_date TEXT NOT NULL, model TEXT NOT NULL,
+      host TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT,
+      source_file TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
+      cache_read INTEGER NOT NULL, cache_write_5m INTEGER NOT NULL,
+      cache_write_1h INTEGER NOT NULL, agent_id TEXT,
+      PRIMARY KEY (message_id, request_id));
+      CREATE TABLE cursors (file TEXT PRIMARY KEY, offset INTEGER NOT NULL,
+        size INTEGER NOT NULL, mtime_ms REAL NOT NULL, open_skills TEXT);`);
+    raw.query(
+      `INSERT INTO messages VALUES ('m1', '', '2026-07-03T10:00:00.000Z',
+       '2026-07-03', 'claude-opus-4-8', 'h', '/p', 's1', '/tree/p/main.jsonl',
+       1, 0, 0, 0, 0, NULL)`,
+    ).run();
+    raw.query("INSERT INTO cursors VALUES ('/tree/p/main.jsonl', 10, 10, 1, NULL)").run();
+    raw.close();
+
+    const store = new SqliteStore(dbPath, { host: "h" });
+    // The cursor was dropped so the next scan re-harvests titles.
+    expect(store.get("/tree/p/main.jsonl")).toBeUndefined();
+    // session_meta now exists (empty until the re-scan runs).
+    const n = (store.db
+      .query("SELECT COUNT(*) AS n FROM session_meta")
+      .get() as { n: number }).n;
+    expect(n).toBe(0);
+    // Messages untouched.
+    expect(store.count()).toBe(1);
+    store.close();
+  });
+
+  test("fresh/current DB reopen does NOT drop cursors", () => {
+    const dbPath = join(dir, "fresh.db");
+    const proj = join(dir, "projects");
+    const sub = join(proj, "p");
+    require("node:fs").mkdirSync(sub, { recursive: true });
+    writeFileSync(
+      join(sub, "a.jsonl"),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-07-03T10:00:00.000Z",
+        cwd: "/Users/rune/source/private/torrent-manager",
+        sessionId: "s1",
+        requestId: "req_1",
+        message: { id: "m1", model: "claude-opus-4-8", usage: { input_tokens: 10, output_tokens: 0 } },
+      }) + "\n",
+    );
+
+    const store1 = new SqliteStore(dbPath, { host: "h" });
+    const s1 = new UsageScanner({ ...scanOpts, cursors: store1, rows: store1, sessionMeta: store1 });
+    s1.scan([proj]);
+    const cursorCount = () =>
+      (store1.db.query("SELECT COUNT(*) AS n FROM cursors").get() as { n: number }).n;
+    expect(cursorCount()).toBeGreaterThan(0);
+    store1.close();
+
+    // Reopen the SAME db (session_meta already present → migration no-ops).
+    const store2 = new SqliteStore(dbPath, { host: "h" });
+    const c2 = (store2.db.query("SELECT COUNT(*) AS n FROM cursors").get() as { n: number }).n;
+    expect(c2).toBeGreaterThan(0); // cursors survived the reopen
+    store2.close();
+  });
+});
+
 describe("full ingest via scanner matches in-memory aggregates", () => {
   const FIXTURES = join(import.meta.dir, "fixtures", "projects");
 

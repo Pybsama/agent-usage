@@ -10,6 +10,7 @@ import {
   formatRelative,
   formatTokens,
   formatUsd,
+  prepSessionHours,
 } from "./format";
 
 interface Totals {
@@ -38,6 +39,28 @@ interface SessionSummary extends Totals {
   lastActivity: string;
   firstActivity: string;
   hosts: string[];
+  title?: string;
+}
+interface SessionHour {
+  hour: string;
+  totalTokens: number;
+  costUSD: number;
+  messages: number;
+}
+// Hand-duplicated from store.ts (SessionDetail) — webclient can't import
+// store.ts (pulls in bun:sqlite). Keep in sync with the server type.
+interface SessionDetail {
+  meta: { title: string; createdAt: string } | null;
+  project: string;
+  hosts: string[];
+  firstActivity: string;
+  lastActivity: string;
+  totals: Totals;
+  models: ModelSplit[];
+  hours: SessionHour[];
+  skills: TagTotals[];
+  mcp: TagTotals[];
+  agents: AgentTypeTotals[];
 }
 interface ModelSplit {
   model: string;
@@ -866,9 +889,19 @@ function renderOverviewBody(
 
 // --- Daily bar chart (hand-rolled SVG) ---------------------------------------
 
-function renderChart(days: DayTotals[], metric: "costUSD" | "totalTokens"): HTMLElement {
+function renderChart(
+  days: DayTotals[],
+  metric: "costUSD" | "totalTokens",
+  opts: { heading?: string; xLabel?: (d: DayTotals) => string } = {},
+): HTMLElement {
   const panel = el("div", { class: "panel" });
-  panel.append(el("h2", {}, metric === "costUSD" ? "Daily cost" : "Daily tokens"));
+  panel.append(
+    el(
+      "h2",
+      {},
+      opts.heading ?? (metric === "costUSD" ? "Daily cost" : "Daily tokens"),
+    ),
+  );
   if (!days.length) {
     panel.append(el("div", { class: "muted" }, "No data."));
     return panel;
@@ -928,7 +961,7 @@ function renderChart(days: DayTotals[], metric: "costUSD" | "totalTokens"): HTML
         y: String(H - padB + 14),
         "text-anchor": "middle",
       });
-      lbl.textContent = d.date.slice(5); // MM-DD
+      lbl.textContent = opts.xLabel ? opts.xLabel(d) : d.date.slice(5); // MM-DD
       svg.append(lbl);
     }
   });
@@ -986,13 +1019,20 @@ function renderSessions(sessions: SessionSummary[]): HTMLElement {
   const tbody = el("tbody");
   for (const s of sessions) {
     const tr = el("tr");
+    // Title when we harvested one, else the short session id as a fallback.
+    const label = s.title
+      ? el("span", { title: s.sessionId }, s.title)
+      : el("span", { class: "muted" }, s.sessionId.slice(0, 8));
     tr.append(
-      el("td", {}, el("span", { class: "muted" }, s.sessionId.slice(0, 8))),
+      el("td", {}, label),
       el("td", {}, formatRelative(s.lastActivity)),
       el("td", { class: "num" }, formatUsd(s.costUSD)),
       el("td", { class: "num" }, formatTokens(s.totalTokens)),
       el("td", { class: "num" }, String(s.messages)),
     );
+    tr.onclick = () => {
+      location.hash = "#/session/" + encodeURIComponent(s.sessionId);
+    };
     tbody.append(tr);
   }
   table.append(thead, tbody);
@@ -1035,7 +1075,12 @@ async function loadOverview(): Promise<void> {
 async function renderRoute(): Promise<void> {
   const hash = location.hash;
   const detail = hash.match(/^#\/project\/(.+)$/);
+  const session = hash.match(/^#\/session\/(.+)$/);
   try {
+    if (session) {
+      await renderSessionDetail(decodeURIComponent(session[1]!));
+      return;
+    }
     if (detail) {
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
@@ -1079,6 +1124,79 @@ async function renderDetail(project: string): Promise<void> {
     renderModelSplit(models.models),
     renderSessions(sess.sessions),
   );
+}
+
+async function renderSessionDetail(sessionId: string): Promise<void> {
+  app.replaceChildren(el("div", { class: "loading" }, "Loading session…"));
+  let d: SessionDetail;
+  try {
+    d = await getJSON<SessionDetail>(
+      "/api/session?id=" + encodeURIComponent(sessionId),
+    );
+  } catch (err) {
+    app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
+    return;
+  }
+
+  const title = d.meta?.title ?? sessionId.slice(0, 8);
+  sub.textContent = title;
+
+  // Back to the session's project page (falls back to all-projects if absent).
+  const back = el("a", { class: "back" }, "← " + (d.project ? projectLabel(d.project) : "All projects"));
+  back.onclick = () => {
+    location.hash = d.project ? "#/project/" + encodeURIComponent(d.project) : "";
+  };
+
+  const metaBits: string[] = [];
+  if (d.project) metaBits.push(projectLabel(d.project));
+  if (d.hosts.length) metaBits.push(d.hosts.join(", "));
+  metaBits.push(`first ${formatRelative(d.firstActivity)}`);
+  metaBits.push(`last ${formatRelative(d.lastActivity)}`);
+  metaBits.push(`${d.totals.messages} messages`);
+
+  const children: (Node | string)[] = [
+    back,
+    el("h1", { style: "font-size:20px;margin:4px 0 0" }, title),
+    el("div", { class: "sub", style: "margin-bottom:8px" }, metaBits.join(" · ")),
+    renderModelSplit(d.models),
+  ];
+
+  // Hourly usage (message-time). The store buckets in UTC (correct for the API);
+  // here we relabel to LOCAL time like every other surface, zero-fill idle hours
+  // so gaps are visible, and carry the local date into the label for multi-day
+  // sessions (prepSessionHours). Adapt to the DayTotals shape renderChart reads:
+  // `date` holds the full local timestamp (which becomes the tooltip), and a
+  // per-bar Map supplies the shorter x-axis label.
+  if (d.hours.length) {
+    const prepared = prepSessionHours(d.hours);
+    const labelByDay = new Map<DayTotals, string>();
+    const asDays: DayTotals[] = prepared.map((b) => {
+      const day: DayTotals = {
+        date: b.tooltip,
+        totalTokens: b.totalTokens,
+        costUSD: b.costUSD,
+        messages: b.messages,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+      };
+      labelByDay.set(day, b.label);
+      return day;
+    });
+    const hourLabel = (dd: DayTotals) => labelByDay.get(dd) ?? dd.date;
+    children.push(
+      renderChart(asDays, "costUSD", { heading: "Hourly cost", xLabel: hourLabel }),
+    );
+  }
+
+  // Skip empty slices quietly — most sessions carry no tags/subagents.
+  if (d.agents.length) children.push(renderAgentUsageBars(d.agents));
+  if (d.skills.length) children.push(renderTagUsageBars("Usage during skill turns", d.skills));
+  if (d.mcp.length) children.push(renderTagUsageBars("Usage by MCP server", d.mcp));
+
+  app.replaceChildren(...children);
 }
 
 window.addEventListener("hashchange", () => {

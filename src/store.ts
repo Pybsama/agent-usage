@@ -22,6 +22,7 @@ import {
   agentIdFromPath,
   type AgentLink,
   type MessageTag,
+  type SessionMeta,
   type UsageRow,
 } from "./parse";
 import type {
@@ -29,6 +30,7 @@ import type {
   CursorStore,
   FileCursor,
   RowStore,
+  SessionMetaStore,
   TagStore,
 } from "./scan";
 import {
@@ -98,6 +100,16 @@ CREATE TABLE IF NOT EXISTS message_tags (
   PRIMARY KEY (message_id, request_id, kind, name)
 );
 CREATE INDEX IF NOT EXISTS idx_message_tags_kind_name ON message_tags(kind, name);
+
+-- Human-readable session titles harvested from transcript prose (the first
+-- typed user line of a session), for the session drill-down page. First write
+-- per session wins (INSERT OR IGNORE) — an incremental scan only sees a
+-- session's opening line once.
+CREATE TABLE IF NOT EXISTS session_meta (
+  session_id TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 
 -- Token-only day/project/model rollups. Cost is not expressible in plain SQL
 -- (per-model rates + cache multipliers), so the query helpers below fold these
@@ -174,6 +186,36 @@ export interface SessionSummary extends Totals {
   lastActivity: string;
   firstActivity: string;
   hosts: string[];
+  /** Harvested session title (first prose user line), if one was found. */
+  title?: string;
+}
+
+/** One hour bucket of a session's usage (message-time UTC hour). */
+export interface SessionHour {
+  hour: string;
+  totalTokens: number;
+  costUSD: number;
+  messages: number;
+}
+
+/**
+ * Everything the session drill-down page needs: the harvested title/creation
+ * time, scope (project/hosts/activity span), folded totals, and the per-model,
+ * per-hour, per-tag and per-agent-type slices — all scoped to one session.
+ * `null` (server → 404) when the session has no messages.
+ */
+export interface SessionDetail {
+  meta: { title: string; createdAt: string } | null;
+  project: string;
+  hosts: string[];
+  firstActivity: string;
+  lastActivity: string;
+  totals: Totals;
+  models: ModelSplit[];
+  hours: SessionHour[];
+  skills: TagTotals[];
+  mcp: TagTotals[];
+  agents: AgentTypeTotals[];
 }
 
 /** Per-model token/cost split for the project detail view. */
@@ -262,7 +304,7 @@ export interface SqliteStoreOptions {
 }
 
 export class SqliteStore
-  implements RowStore, CursorStore, AgentLinkStore, TagStore
+  implements RowStore, CursorStore, AgentLinkStore, TagStore, SessionMetaStore
 {
   readonly db: Database;
   readonly host: string;
@@ -270,6 +312,7 @@ export class SqliteStore
   private readonly upsertStmt;
   private readonly upsertLinkStmt;
   private readonly upsertTagStmt;
+  private readonly upsertSessionMetaStmt;
   private readonly getCursorStmt;
   private readonly setCursorStmt;
   private readonly countStmt;
@@ -284,6 +327,7 @@ export class SqliteStore
     this.db.exec("PRAGMA busy_timeout = 60000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrateAgentAttribution();
+    this.migrateSessionMeta();
     this.db.exec(SCHEMA);
     this.migrateTagAttribution();
 
@@ -344,6 +388,13 @@ export class SqliteStore
     this.upsertTagStmt = this.db.query(
       `INSERT OR IGNORE INTO message_tags (message_id, request_id, kind, name)
        VALUES ($message_id, $request_id, $kind, $name)`,
+    );
+    // First prose line per session wins: INSERT OR IGNORE never overwrites an
+    // earlier title, so an incremental scan (which only sees a session's
+    // opening line once) is safe to re-run.
+    this.upsertSessionMetaStmt = this.db.query(
+      `INSERT OR IGNORE INTO session_meta (session_id, title, created_at)
+       VALUES ($session_id, $title, $created_at)`,
     );
     this.getCursorStmt = this.db.query(
       "SELECT offset, size, mtime_ms, open_skills FROM cursors WHERE file = ?",
@@ -461,6 +512,73 @@ export class SqliteStore
     }
   }
 
+  /** Whether `table` exists at all. */
+  private tableExists(table: string): boolean {
+    return (
+      (
+        this.db
+          .query(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+          )
+          .all(table) as unknown[]
+      ).length > 0
+    );
+  }
+
+  /**
+   * One-time upgrade for the session drill-down page (runs BEFORE SCHEMA so the
+   * table's absence is observable — `CREATE TABLE IF NOT EXISTS session_meta`
+   * would otherwise materialize it on every open and hide the "old DB" signal):
+   * if an EXISTING populated DB has no `session_meta`, drop ALL cursors so the
+   * next ingest re-reads every transcript and harvests the historical titles.
+   * Row/tag re-ingest is idempotent (the (message_id, request_id) PK dedups), so
+   * the re-read only adds the titles. A FRESH DB (no `messages` table yet) skips
+   * this entirely and never touches cursors. Same BEGIN IMMEDIATE + re-check
+   * locking as the other migrations so concurrent first opens serialize.
+   *
+   * DANGER — cursor reset rewrites messages.host on historical rows. The full
+   * re-read this triggers re-runs the message upsert (`host = excluded.host`)
+   * over every historical row, so any host label that shifts between ingests is
+   * silently rewritten. That is the exact mechanism behind the 2026-07-07
+   * incident where a cursor-reset migration relabelled hosts and corrupted the
+   * Prometheus (Track B) counters. Before shipping ANY cursor-reset migration,
+   * run `SELECT host, COUNT(*) FROM messages GROUP BY host` against the live DB
+   * and confirm there are no stale/non-canonical labels waiting to be rewritten.
+   */
+  private migrateSessionMeta(): void {
+    // Fresh DB (no messages table) or already upgraded — nothing to do.
+    if (!this.tableExists("messages") || this.tableExists("session_meta")) return;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.tableExists("session_meta")) {
+        this.db.exec("COMMIT");
+        return;
+      }
+      // Create it inside the txn so a concurrent loser re-checks and no-ops
+      // instead of dropping cursors a second time. SCHEMA's IF NOT EXISTS then
+      // finds it already present.
+      this.db.exec(
+        `CREATE TABLE session_meta (
+           session_id TEXT PRIMARY KEY,
+           title      TEXT NOT NULL,
+           created_at TEXT NOT NULL
+         )`,
+      );
+      // Only re-read when there's history to harvest from; an empty messages
+      // table has no titles and no cursors worth clearing. (countStmt isn't
+      // prepared yet at migration time, so query directly.)
+      const n = (this.db.query("SELECT COUNT(*) AS n FROM messages").get() as {
+        n: number;
+      }).n;
+      if (n > 0) this.db.exec("DELETE FROM cursors");
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
   /**
    * Delete the cursor of every file that is NOT a subagent transcript (per
    * `agentIdFromPath`, the same predicate the parser attributes by), forcing
@@ -532,6 +650,16 @@ export class SqliteStore
       $request_id: tag.requestId ?? "",
       $kind: tag.kind,
       $name: tag.name,
+    });
+  }
+
+  // --- SessionMetaStore -------------------------------------------------------
+
+  upsertSessionMeta(meta: SessionMeta): void {
+    this.upsertSessionMetaStmt.run({
+      $session_id: meta.sessionId,
+      $title: meta.title,
+      $created_at: meta.createdAt,
     });
   }
 
@@ -634,8 +762,18 @@ export class SqliteStore
    * join would then double-count that agent's rows. Types for one agent always
    * agree, so MAX() just picks the non-null one.
    */
-  agentTypeTotals(sinceIso?: string): AgentTypeTotals[] {
-    const params: unknown[] = sinceIso ? [sinceIso] : [];
+  agentTypeTotals(sinceIso?: string, sessionId?: string): AgentTypeTotals[] {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (sinceIso) {
+      clauses.push("m.timestamp >= ?");
+      params.push(sinceIso);
+    }
+    if (sessionId !== undefined) {
+      clauses.push("m.session_id = ?");
+      params.push(sessionId);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
       .query(
         `SELECT (m.agent_id IS NULL) AS isMain, l.agent_type AS linkedType, m.model,
@@ -649,7 +787,7 @@ export class SqliteStore
                     FROM agent_links WHERE agent_id IS NOT NULL
                     GROUP BY agent_id) l
            ON l.agent_id = m.agent_id
-         ${sinceIso ? "WHERE m.timestamp >= ?" : ""}
+         ${where}
          GROUP BY isMain, linkedType, m.model`,
       )
       .all(...(params as never[])) as (Omit<GroupRow, "k"> & {
@@ -683,9 +821,22 @@ export class SqliteStore
    * The UNION dedups, so a row that is both directly tagged and inherited
    * counts once.
    */
-  tagTotals(kind: "skill" | "mcp", sinceIso?: string): TagTotals[] {
-    const params: unknown[] = [kind, kind];
-    if (sinceIso) params.push(sinceIso);
+  tagTotals(
+    kind: "skill" | "mcp",
+    sinceIso?: string,
+    sessionId?: string,
+  ): TagTotals[] {
+    const params: unknown[] = [kind, kind]; // ?1, ?2
+    const clauses: string[] = [];
+    if (sinceIso) {
+      params.push(sinceIso);
+      clauses.push(`m.timestamp >= ?${params.length}`);
+    }
+    if (sessionId !== undefined) {
+      params.push(sessionId);
+      clauses.push(`m.session_id = ?${params.length}`);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
       .query(
         `WITH tagged (message_id, request_id, name) AS (
@@ -707,7 +858,7 @@ export class SqliteStore
          FROM messages m
          JOIN tagged t
            ON t.message_id = m.message_id AND t.request_id = m.request_id
-         ${sinceIso ? "WHERE m.timestamp >= ?3" : ""}
+         ${where}
          GROUP BY t.name, m.model`,
       )
       .all(...(params as never[])) as GroupRow[];
@@ -1083,30 +1234,144 @@ export class SqliteStore
   }
 
   /**
-   * Recent sessions, optionally scoped to a project, newest activity first.
-   * Each carries full pricing-folded totals plus first/last activity and host.
+   * Full drill-down for one session: harvested title, scope (project / hosts /
+   * activity span), folded totals, and the per-model / per-hour / per-tag /
+   * per-agent-type slices — all scoped to `sessionId`. Returns null (server →
+   * 404) when the session has no messages. The model fold doubles as the
+   * empty-session probe and the totals accumulator, so a session with rows
+   * always yields a non-null detail.
    */
-  sessions(filter: { project?: string; limit?: number } = {}): SessionSummary[] {
-    const where = filter.project ? "project = ? AND session_id IS NOT NULL" : "session_id IS NOT NULL";
-    const params: unknown[] = filter.project ? [filter.project] : [];
-    const rows = this.db
+  sessionDetail(sessionId: string): SessionDetail | null {
+    const modelRows = this.db
       .query(
-        `SELECT session_id AS k, model, project,
-                MAX(timestamp) AS lastActivity,
-                MIN(timestamp) AS firstActivity,
-                GROUP_CONCAT(DISTINCT host) AS hosts,
+        `SELECT model,
                 SUM(input) AS input, SUM(output) AS output,
                 SUM(cache_read) AS cacheRead,
                 SUM(cache_write_5m) AS cacheWrite5m,
                 SUM(cache_write_1h) AS cacheWrite1h,
                 COUNT(*) AS messages
-         FROM messages WHERE ${where} GROUP BY session_id, model`,
+         FROM messages WHERE session_id = ? GROUP BY model`,
+      )
+      .all(sessionId) as GroupRow[];
+    if (!modelRows.length) return null;
+
+    const totals = emptyTotals();
+    const models: ModelSplit[] = modelRows.map((r) => {
+      addGroupRow(totals, r);
+      return {
+        model: r.model,
+        totalTokens:
+          r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h,
+        costUSD: costForTokens(r.model, r),
+        messages: r.messages,
+        priced: priceForModel(r.model) !== null,
+      };
+    });
+    models.sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
+
+    // Scope meta. MAX(project) is a deterministic pick — a session is normally
+    // one project, and the aggregate keeps SQLite from returning an arbitrary
+    // row's value.
+    const scope = this.db
+      .query(
+        `SELECT MAX(project) AS project,
+                MIN(timestamp) AS firstActivity,
+                MAX(timestamp) AS lastActivity,
+                GROUP_CONCAT(DISTINCT host) AS hosts
+         FROM messages WHERE session_id = ?`,
+      )
+      .get(sessionId) as {
+      project: string | null;
+      firstActivity: string;
+      lastActivity: string;
+      hosts: string | null;
+    };
+
+    const metaRow = this.db
+      .query(
+        "SELECT title, created_at AS createdAt FROM session_meta WHERE session_id = ?",
+      )
+      .get(sessionId) as { title: string; createdAt: string } | null;
+
+    // Message-time hourly buckets (folded across models), like
+    // hourTotalsByProject but grouped by hour alone within the session.
+    const hourRows = this.db
+      .query(
+        `SELECT strftime('%Y-%m-%dT%H:00:00Z', timestamp) AS hour, model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages WHERE session_id = ? GROUP BY hour, model`,
+      )
+      .all(sessionId) as (GroupRow & { hour: string })[];
+    const hourMap = new Map<string, SessionHour>();
+    for (const r of hourRows) {
+      let h = hourMap.get(r.hour);
+      if (!h)
+        hourMap.set(
+          r.hour,
+          (h = { hour: r.hour, totalTokens: 0, costUSD: 0, messages: 0 }),
+        );
+      h.totalTokens +=
+        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      h.costUSD += costForTokens(r.model, r);
+      h.messages += r.messages;
+    }
+    const hours = [...hourMap.values()].sort((a, b) =>
+      a.hour.localeCompare(b.hour),
+    );
+
+    return {
+      meta: metaRow
+        ? { title: metaRow.title, createdAt: metaRow.createdAt }
+        : null,
+      project: scope.project ?? "",
+      hosts: scope.hosts ? scope.hosts.split(",").filter(Boolean).sort() : [],
+      firstActivity: scope.firstActivity,
+      lastActivity: scope.lastActivity,
+      totals,
+      models,
+      hours,
+      skills: this.tagTotals("skill", undefined, sessionId),
+      mcp: this.tagTotals("mcp", undefined, sessionId),
+      agents: this.agentTypeTotals(undefined, sessionId),
+    };
+  }
+
+  /**
+   * Recent sessions, optionally scoped to a project, newest activity first.
+   * Each carries full pricing-folded totals plus first/last activity and host.
+   */
+  sessions(filter: { project?: string; limit?: number } = {}): SessionSummary[] {
+    const where = filter.project
+      ? "m.project = ? AND m.session_id IS NOT NULL"
+      : "m.session_id IS NOT NULL";
+    const params: unknown[] = filter.project ? [filter.project] : [];
+    const rows = this.db
+      .query(
+        `SELECT m.session_id AS k, m.model, m.project,
+                MAX(m.timestamp) AS lastActivity,
+                MIN(m.timestamp) AS firstActivity,
+                GROUP_CONCAT(DISTINCT m.host) AS hosts,
+                sm.title AS title,
+                SUM(m.input) AS input, SUM(m.output) AS output,
+                SUM(m.cache_read) AS cacheRead,
+                SUM(m.cache_write_5m) AS cacheWrite5m,
+                SUM(m.cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages m
+         LEFT JOIN session_meta sm ON sm.session_id = m.session_id
+         WHERE ${where}
+         GROUP BY m.session_id, m.model`,
       )
       .all(...(params as never[])) as (GroupRow & {
       project: string;
       lastActivity: string;
       firstActivity: string;
       hosts: string | null;
+      title: string | null;
     })[];
 
     const map = new Map<string, SessionSummary>();
@@ -1119,6 +1384,7 @@ export class SqliteStore
           lastActivity: r.lastActivity,
           firstActivity: r.firstActivity,
           hosts: r.hosts ? r.hosts.split(",").filter(Boolean).sort() : [],
+          ...(r.title ? { title: r.title } : {}),
           ...emptyTotals(),
         };
         map.set(r.k, s);

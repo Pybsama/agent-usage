@@ -67,8 +67,22 @@ export interface MessageTag {
   name: string;
 }
 
+/**
+ * A human-readable session title harvested from a transcript's first prose
+ * user line. `createdAt` is that line's timestamp. First-non-empty-prose wins,
+ * enforced by the INSERT OR IGNORE in the session_meta store.
+ */
+export interface SessionMeta {
+  sessionId: string;
+  title: string;
+  createdAt: string;
+}
+
 /** Agent/Task launches with no explicit subagent_type run this agent type. */
 export const DEFAULT_AGENT_TYPE = "general-purpose";
+
+/** Longest session title we keep (chars); longer prose is truncated. */
+export const SESSION_TITLE_MAX = 120;
 
 // The synthetic model marks entries with no real inference (e.g. injected
 // errors); PLAN.md B1 says skip them.
@@ -272,6 +286,46 @@ export function mcpServersFromEntry(entry: unknown): string[] {
     }
   }
   return [...servers];
+}
+
+/**
+ * The prose text of a REAL typed user line, whitespace-collapsed and length-
+ * capped for use as a session title — or null when the entry is not such a
+ * line. Skips: non-user entries, sidechain/meta lines (subagent + injected
+ * system turns), tool-result turns (the model's own loop, not a typed prompt),
+ * empty text, and XML-ish tool noise (`<command-name>…`, `<local-command-
+ * stdout>…`, caveats). The scanner keeps the FIRST such line per session (the
+ * session_meta store's INSERT OR IGNORE), so a later prose line never wins.
+ */
+export function firstUserTextFromEntry(entry: unknown): string | null {
+  const obj = entry as any;
+  if (obj?.type !== "user" || obj?.message?.role !== "user") return null;
+  if (obj.isSidechain || obj.isMeta) return null;
+
+  const content = obj.message.content;
+  let text: string | null = null;
+  if (typeof content === "string") {
+    text = content;
+  } else if (Array.isArray(content)) {
+    // A tool-result turn is the model's tool loop, not a typed prompt.
+    if (content.some((b: any) => b?.type === "tool_result")) return null;
+    const block = content.find(
+      (b: any) => b?.type === "text" && typeof b.text === "string",
+    );
+    text = block ? (block.text as string) : null;
+  }
+  if (text === null) return null;
+
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  // XML-ish tool noise: slash-command markers, local-command stdout/caveats.
+  if (!collapsed || collapsed.startsWith("<")) return null;
+  // System pseudo-user lines injected when a turn is cancelled — "[Request
+  // interrupted by user]" / "[... for tool use]". Bracket-wrapped, not a typed
+  // prompt, so skip them and let the scan fall through to the next prose line.
+  if (/^\[Request interrupted/.test(collapsed)) return null;
+  return collapsed.length > SESSION_TITLE_MAX
+    ? collapsed.slice(0, SESSION_TITLE_MAX - 1) + "…"
+    : collapsed;
 }
 
 /**

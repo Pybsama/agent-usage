@@ -11,6 +11,9 @@ import {
   niceMax,
   chartScale,
   barHeights,
+  prepSessionHours,
+  SESSION_HOUR_FILL_CAP,
+  ymd as ymdLocal,
 } from "../src/format";
 
 describe("formatCountdown", () => {
@@ -137,5 +140,89 @@ describe("barHeights", () => {
   test("clamps out-of-range values and guards max<=0", () => {
     expect(barHeights([-10, 150], 100, 200)).toEqual([0, 200]);
     expect(barHeights([5, 10], 0, 200)).toEqual([0, 0]);
+  });
+});
+
+describe("prepSessionHours", () => {
+  // TZ-robust: derive expected labels from the same local Date getters the
+  // helper uses, so these hold regardless of the machine's timezone.
+  const hm = (iso: string) => {
+    const d = new Date(iso);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
+  const bucket = (iso: string, cost: number) => ({
+    hour: iso,
+    totalTokens: cost * 1000,
+    costUSD: cost,
+    messages: 1,
+  });
+
+  test("empty input yields no buckets", () => {
+    expect(prepSessionHours([])).toEqual([]);
+  });
+
+  test("zero-fills the gap between active hours (single local day)", () => {
+    // Two active hours 5 apart within one local day. Pick 10:00Z/15:00Z which
+    // stay on the same local day for any whole-hour offset near UTC; but assert
+    // TZ-robustly by comparing local-day count rather than hardcoding.
+    const a = "2026-07-03T10:00:00Z";
+    const b = "2026-07-03T15:00:00Z";
+    const out = prepSessionHours([bucket(a, 1), bucket(b, 2)]);
+    // 10..15 inclusive = 6 buckets, gap zero-filled.
+    expect(out.length).toBe(6);
+    expect(out[0]!.costUSD).toBe(1);
+    expect(out[5]!.costUSD).toBe(2);
+    // The 4 interior buckets are zero-filled.
+    for (let i = 1; i <= 4; i++) {
+      expect(out[i]!.costUSD).toBe(0);
+      expect(out[i]!.messages).toBe(0);
+    }
+  });
+
+  test("labels use local time; single day omits the date", () => {
+    const a = "2026-07-03T10:00:00Z";
+    const b = "2026-07-03T12:00:00Z";
+    const out = prepSessionHours([bucket(a, 1), bucket(b, 2)]);
+    const sameLocalDay = ymdLocal(new Date(a)) === ymdLocal(new Date(b));
+    if (sameLocalDay) {
+      expect(out[0]!.label).toBe(hm(a));
+      // No date prefix on single-day labels.
+      expect(out[0]!.label).not.toContain("-");
+    }
+    // Tooltip is always the full local timestamp.
+    expect(out[0]!.tooltip).toBe(`${ymdLocal(new Date(a))} ${hm(a)}`);
+  });
+
+  test("multi-day sessions carry the local date into the label", () => {
+    const a = "2026-07-03T10:00:00Z";
+    const b = "2026-07-04T10:00:00Z";
+    const out = prepSessionHours([bucket(a, 1), bucket(b, 2)]);
+    // 25 hourly buckets across two days.
+    expect(out.length).toBe(25);
+    const expectedFirst = `${ymdLocal(new Date(a)).slice(5)} ${hm(a)}`;
+    expect(out[0]!.label).toBe(expectedFirst);
+  });
+
+  test("beyond the fill cap, renders sparse buckets instead of filling", () => {
+    // Two buckets ~20 days apart — span exceeds SESSION_HOUR_FILL_CAP (336h).
+    const a = "2026-07-01T00:00:00Z";
+    const b = "2026-07-21T00:00:00Z";
+    const span = (new Date(b).getTime() - new Date(a).getTime()) / 3_600_000 + 1;
+    expect(span).toBeGreaterThan(SESSION_HOUR_FILL_CAP);
+    const out = prepSessionHours([bucket(a, 1), bucket(b, 2)]);
+    expect(out.length).toBe(2);
+    expect(out[0]!.costUSD).toBe(1);
+    expect(out[1]!.costUSD).toBe(2);
+  });
+
+  test("sorts and dedups out-of-order buckets by instant", () => {
+    const out = prepSessionHours([
+      bucket("2026-07-03T12:00:00Z", 2),
+      bucket("2026-07-03T10:00:00Z", 1),
+    ]);
+    // 10,11,12 = 3 buckets, ascending.
+    expect(out.length).toBe(3);
+    expect(out[0]!.costUSD).toBe(1);
+    expect(out[2]!.costUSD).toBe(2);
   });
 });

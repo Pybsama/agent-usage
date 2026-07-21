@@ -324,7 +324,13 @@ export function runIngest(
 ): number {
   if (!roots.length) return 0;
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store, links: store, tags: store });
+  const scanner = new UsageScanner({
+    cursors: store,
+    rows: store,
+    links: store,
+    tags: store,
+    sessionMeta: store,
+  });
   scanner.scan(roots);
   return store.count() - before;
 }
@@ -459,6 +465,15 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           limit: Number.isFinite(limit) && limit > 0 ? limit : 50,
         }),
       });
+    }
+    if (path === "/api/session") {
+      // Full drill-down for one session (model/hour/tag/agent slices). 400 on a
+      // missing id, 404 when the session has no messages.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const detail = store.sessionDetail(id);
+      if (!detail) return json({ error: "session not found" }, 404);
+      return json(detail);
     }
     if (path === "/api/models") {
       // No project => split across all projects (overview Models tab).

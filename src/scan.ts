@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import {
   agentLinksFromEntry,
+  firstUserTextFromEntry,
   isUserTurnBoundary,
   mcpServersFromEntry,
   parseEntry,
@@ -23,6 +24,7 @@ import {
   skillInvocationsFromEntry,
   type AgentLink,
   type MessageTag,
+  type SessionMeta,
   type UsageRow,
 } from "./parse";
 import {
@@ -106,6 +108,16 @@ export interface TagStore {
   upsertTag(tag: MessageTag): void;
 }
 
+/**
+ * Pluggable sink for per-session titles harvested from transcript prose. Like
+ * tags these are immutable facts, so `upsertSessionMeta` only needs insert-if-
+ * absent semantics (first prose line per session wins). The default is
+ * in-memory; the SQLite store persists.
+ */
+export interface SessionMetaStore {
+  upsertSessionMeta(meta: SessionMeta): void;
+}
+
 export interface ScannerOptions {
   /** Predicate for project-root detection; defaults to a `.git` check. */
   isProjectRoot?: IsProjectRoot;
@@ -117,6 +129,8 @@ export interface ScannerOptions {
   links?: AgentLinkStore;
   /** Message-tag backend; defaults to in-memory. */
   tags?: TagStore;
+  /** Session-title backend; defaults to in-memory. */
+  sessionMeta?: SessionMetaStore;
 }
 
 const NEWLINE = 0x0a;
@@ -174,6 +188,14 @@ class MapTagStore implements TagStore {
   }
 }
 
+/** In-memory session-title backend (default): first write per session wins. */
+class MapSessionMetaStore implements SessionMetaStore {
+  constructor(private readonly map: Map<string, SessionMeta>) {}
+  upsertSessionMeta(meta: SessionMeta) {
+    if (!this.map.has(meta.sessionId)) this.map.set(meta.sessionId, meta);
+  }
+}
+
 export class UsageScanner {
   /**
    * dedupKey -> row for the default in-memory backend. When a `rows` store is
@@ -184,11 +206,14 @@ export class UsageScanner {
   readonly agentLinks = new Map<string, AgentLink>();
   /** Composite-keyed message tags for the default in-memory backend. */
   readonly messageTags = new Map<string, MessageTag>();
+  /** sessionId -> harvested title for the default in-memory backend. */
+  readonly sessionMeta = new Map<string, SessionMeta>();
   private readonly memCursors = new Map<string, FileCursor>();
   private readonly cursorStore: CursorStore;
   private readonly rowStore: RowStore;
   private readonly linkStore: AgentLinkStore;
   private readonly tagStore: TagStore;
+  private readonly sessionMetaStore: SessionMetaStore;
   private readonly isProjectRoot: IsProjectRoot;
 
   constructor(opts: ScannerOptions = {}) {
@@ -197,6 +222,8 @@ export class UsageScanner {
     this.rowStore = opts.rows ?? new MapRowStore(this.rows);
     this.linkStore = opts.links ?? new MapLinkStore(this.agentLinks);
     this.tagStore = opts.tags ?? new MapTagStore(this.messageTags);
+    this.sessionMetaStore =
+      opts.sessionMeta ?? new MapSessionMetaStore(this.sessionMeta);
   }
 
   /**
@@ -298,6 +325,10 @@ export class UsageScanner {
     // (a JS Set) so "the innermost open skill" is simply the last one.
     const openSkills = new Set<string>(start > 0 ? (prev?.openSkills ?? []) : []);
 
+    // Sessions whose title we've already harvested this file — first prose line
+    // per session wins, so once seen we stop probing every subsequent line.
+    const seenSessions = new Set<string>();
+
     const text = buf.subarray(start).toString("utf8");
     for (const line of text.split("\n")) {
       if (!line) continue;
@@ -310,6 +341,23 @@ export class UsageScanner {
       // new ones (a typed slash command is both boundary and invocation).
       if (isUserTurnBoundary(entry)) openSkills.clear();
       for (const skill of skillInvocationsFromEntry(entry)) openSkills.add(skill);
+
+      // Harvest the session title from the first prose user line we see for a
+      // session in this file. The store's INSERT OR IGNORE keeps the earliest
+      // across scans, so an append-resume that never re-reads the head is fine.
+      const title = firstUserTextFromEntry(entry);
+      if (title) {
+        const e = entry as { sessionId?: unknown; timestamp?: unknown };
+        const sid = typeof e.sessionId === "string" ? e.sessionId : null;
+        if (sid && !seenSessions.has(sid)) {
+          this.sessionMetaStore.upsertSessionMeta({
+            sessionId: sid,
+            title,
+            createdAt: typeof e.timestamp === "string" ? e.timestamp : "",
+          });
+          seenSessions.add(sid);
+        }
+      }
 
       const row = rowFromEntry(entry, ctx);
       // Dedup policy (latest-occurrence-by-timestamp wins) lives in the row

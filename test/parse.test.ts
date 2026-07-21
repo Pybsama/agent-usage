@@ -1,6 +1,7 @@
 import { expect, test, describe } from "bun:test";
 import {
   agentLinksFromEntry,
+  firstUserTextFromEntry,
   isUserTurnBoundary,
   mcpServersFromEntry,
   parseLine,
@@ -235,5 +236,75 @@ describe("skill / MCP / turn-boundary extractors", () => {
     ).toBe(false);
     expect(isUserTurnBoundary({ type: "assistant", message: { role: "assistant", content: [] } })).toBe(false);
     expect(isUserTurnBoundary({ type: "queue-operation" })).toBe(false);
+  });
+});
+
+describe("firstUserTextFromEntry", () => {
+  const user = (content: unknown, extra: Record<string, unknown> = {}) => ({
+    type: "user",
+    message: { role: "user", content },
+    ...extra,
+  });
+
+  test("string content: collapsed prose", () => {
+    expect(firstUserTextFromEntry(user("  Fix   the\n  bug  "))).toBe(
+      "Fix the bug",
+    );
+  });
+
+  test("block content: first text block wins", () => {
+    expect(
+      firstUserTextFromEntry(
+        user([
+          { type: "text", text: "Refactor the parser" },
+          { type: "text", text: "second block ignored" },
+        ]),
+      ),
+    ).toBe("Refactor the parser");
+  });
+
+  test("sidechain and meta lines are skipped", () => {
+    expect(firstUserTextFromEntry(user("hi", { isSidechain: true }))).toBeNull();
+    expect(firstUserTextFromEntry(user("hi", { isMeta: true }))).toBeNull();
+  });
+
+  test("command-noise and XML-ish content is skipped", () => {
+    expect(
+      firstUserTextFromEntry(
+        user("<command-name>/model</command-name>\n<command-args></command-args>"),
+      ),
+    ).toBeNull();
+    expect(
+      firstUserTextFromEntry(user("<local-command-stdout>Set model</local-command-stdout>")),
+    ).toBeNull();
+  });
+
+  test("interrupt pseudo-user lines are skipped", () => {
+    expect(
+      firstUserTextFromEntry(user("[Request interrupted by user]")),
+    ).toBeNull();
+    expect(
+      firstUserTextFromEntry(user("[Request interrupted by user for tool use]")),
+    ).toBeNull();
+  });
+
+  test("tool-result turns and empty/non-user entries yield null", () => {
+    expect(
+      firstUserTextFromEntry(
+        user([{ type: "tool_result", tool_use_id: "t", content: "ok" }]),
+      ),
+    ).toBeNull();
+    expect(firstUserTextFromEntry(user("   "))).toBeNull();
+    expect(firstUserTextFromEntry(user([]))).toBeNull();
+    expect(
+      firstUserTextFromEntry({ type: "assistant", message: { role: "assistant", content: "x" } }),
+    ).toBeNull();
+  });
+
+  test("long prose is truncated to a bounded length", () => {
+    const long = "word ".repeat(100).trim();
+    const title = firstUserTextFromEntry(user(long))!;
+    expect(title.length).toBeLessThanOrEqual(120);
+    expect(title.endsWith("…")).toBe(true);
   });
 });

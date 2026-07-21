@@ -200,6 +200,39 @@ describe("GET /api/sessions", () => {
   });
 });
 
+describe("GET /api/session", () => {
+  test("returns a full drill-down for a real session id", async () => {
+    const sessionId = (await get("/api/sessions")).body.sessions[0].sessionId;
+    const { status, body } = await get(
+      "/api/session?id=" + encodeURIComponent(sessionId),
+    );
+    expect(status).toBe(200);
+    expect(body.totals.totalTokens).toBeGreaterThan(0);
+    expect(Array.isArray(body.models)).toBe(true);
+    expect(body.models.length).toBeGreaterThan(0);
+    expect(Array.isArray(body.hours)).toBe(true);
+    expect(Array.isArray(body.skills)).toBe(true);
+    expect(Array.isArray(body.mcp)).toBe(true);
+    expect(Array.isArray(body.agents)).toBe(true);
+    expect(typeof body.project).toBe("string");
+    expect(Array.isArray(body.hosts)).toBe(true);
+    // meta is null-or-object (fixtures carry no prose user line to harvest).
+    expect(body.meta === null || typeof body.meta.title === "string").toBe(true);
+  });
+
+  test("400 on a missing id", async () => {
+    const { status, body } = await get("/api/session");
+    expect(status).toBe(400);
+    expect(typeof body.error).toBe("string");
+  });
+
+  test("404 on an unknown session id", async () => {
+    const { status, body } = await get("/api/session?id=does-not-exist");
+    expect(status).toBe(404);
+    expect(typeof body.error).toBe("string");
+  });
+});
+
 describe("GET /api/agents", () => {
   test("splits totals by subagent type, summing to the grand total", async () => {
     const { status, body } = await get("/api/agents");

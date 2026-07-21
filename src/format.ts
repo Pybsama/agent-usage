@@ -154,3 +154,92 @@ export function barHeights(values: number[], max: number, height: number): numbe
     return (clamped / max) * height;
   });
 }
+
+// --- Session hourly-bucket prep (drives the session drill-down chart) ---------
+
+const HOUR_MS = 3_600_000;
+/** ~14 days. Beyond this we skip zero-filling to avoid absurd bar counts. */
+export const SESSION_HOUR_FILL_CAP = 336;
+
+/** One UTC hour bucket as the store emits it (hour = "…T10:00:00Z"). */
+export interface SessionHourInput {
+  hour: string;
+  totalTokens: number;
+  costUSD: number;
+  messages: number;
+}
+
+/** A chart-ready hour bucket: values plus local-time labels. */
+export interface PreparedSessionHour {
+  /** Unambiguous full local timestamp for the per-bar tooltip, "YYYY-MM-DD HH:MM". */
+  tooltip: string;
+  /** X-axis label: "HH:MM" for a single local day, "MM-DD HH:MM" across days. */
+  label: string;
+  totalTokens: number;
+  costUSD: number;
+  messages: number;
+}
+
+/** Local "HH:MM" for a Date. */
+function localHm(d: Date): string {
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/**
+ * Turn the store's UTC hour buckets into chart-ready buckets labelled in LOCAL
+ * time (every other surface in the app is local), zero-filling idle hours so a
+ * gap between two active hours is visible rather than collapsed into adjacent
+ * bars. The store's UTC bucketing stays untouched — this is a display-only
+ * transform.
+ *
+ * - Each bucket's UTC instant is converted to local time for its label. When
+ *   the buckets span more than one local day the label carries the date too
+ *   ("07-03 10:00") so repeated "HH:MM" across days aren't ambiguous.
+ * - Missing hours between the first and last bucket are filled with zeros — but
+ *   only up to `SESSION_HOUR_FILL_CAP` (~14 days). A longer span renders its
+ *   sparse buckets as-is instead of thousands of empty bars.
+ *
+ * Pure and deterministic given the machine's timezone; labels are derived via
+ * the standard local Date getters so tests can reproduce them TZ-robustly.
+ */
+export function prepSessionHours(hours: SessionHourInput[]): PreparedSessionHour[] {
+  if (hours.length === 0) return [];
+
+  const parsed = hours
+    .map((h) => ({ t: new Date(h.hour).getTime(), h }))
+    .filter((p) => Number.isFinite(p.t))
+    .sort((a, b) => a.t - b.t);
+  if (parsed.length === 0) return [];
+
+  const byHour = new Map<number, SessionHourInput>();
+  for (const p of parsed) byHour.set(p.t, p.h);
+
+  const first = parsed[0]!.t;
+  const last = parsed[parsed.length - 1]!.t;
+  const spanBuckets = Math.floor((last - first) / HOUR_MS) + 1;
+
+  // Instants to render: a dense hour-by-hour fill within the cap, else the
+  // sparse set of active buckets we actually have.
+  const instants: number[] =
+    spanBuckets <= SESSION_HOUR_FILL_CAP
+      ? Array.from({ length: spanBuckets }, (_, i) => first + i * HOUR_MS)
+      : parsed.map((p) => p.t);
+
+  // Multi-day iff the rendered buckets touch more than one local calendar day.
+  const days = new Set(instants.map((t) => ymd(new Date(t))));
+  const multiDay = days.size > 1;
+
+  return instants.map((t) => {
+    const d = new Date(t);
+    const hm = localHm(d);
+    const dateStr = ymd(d);
+    const bucket = byHour.get(t);
+    return {
+      tooltip: `${dateStr} ${hm}`,
+      label: multiDay ? `${dateStr.slice(5)} ${hm}` : hm,
+      totalTokens: bucket?.totalTokens ?? 0,
+      costUSD: bucket?.costUSD ?? 0,
+      messages: bucket?.messages ?? 0,
+    };
+  });
+}
