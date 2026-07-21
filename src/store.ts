@@ -815,12 +815,16 @@ export class SqliteStore
    * (never read via `Date.now()` here) so results are deterministic and testable
    * against fixed row timestamps, mirroring `usageSince`.
    *
+   * An optional `project` restricts the fold to a single project (used by the
+   * project detail page's windowed view); the response shape is unchanged, it
+   * simply contains at most one project's entry.
+   *
    * Cost can't be expressed in SQL (per-model rates + cache multipliers), so we
    * group `(project, model)` token sums in SQL and fold each group's cost in JS
    * via `costForTokens` — the same pattern as `costByProjectWhere`. The window is
    * bounded on both ends so a clock-skewed future row can't slip in.
    */
-  recentByProjectModel(sinceIso: string, nowIso: string): RecentUsage {
+  recentByProjectModel(sinceIso: string, nowIso: string, project?: string): RecentUsage {
     const rows = this.db
       .query(
         `SELECT project, model,
@@ -830,10 +834,10 @@ export class SqliteStore
                 SUM(cache_write_1h) AS cacheWrite1h,
                 COUNT(*) AS messages
          FROM messages
-         WHERE timestamp >= ? AND timestamp <= ?
+         WHERE timestamp >= ? AND timestamp <= ?${project !== undefined ? " AND project = ?" : ""}
          GROUP BY project, model`,
       )
-      .all(sinceIso, nowIso) as (GroupRow & { project: string })[];
+      .all(...(project !== undefined ? [sinceIso, nowIso, project] : [sinceIso, nowIso])) as (GroupRow & { project: string })[];
 
     const projects = new Map<
       string,

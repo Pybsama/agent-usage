@@ -522,11 +522,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     }
     if (path === "/api/recent") {
       // Recent usage over a rolling window, broken down by project and model.
-      // `window` is minutes (default 60 = last hour; the UI toggles 60/1440).
-      const window = clampInt(q.get("window"), 60, 5, 1440);
+      // `window` is minutes (default 60 = last hour; the overview UI toggles
+      // 60/1440, the project detail page toggles 60/1440/10080). An optional
+      // `project` restricts the fold to a single project.
+      const window = clampInt(q.get("window"), 60, 5, 10080);
+      const project = q.get("project") ?? undefined;
       const now = new Date();
       const sinceIso = new Date(now.getTime() - window * 60_000).toISOString();
-      return json(store.recentByProjectModel(sinceIso, now.toISOString()));
+      return json(store.recentByProjectModel(sinceIso, now.toISOString(), project));
     }
 
     return json({ error: "not found" }, 404);

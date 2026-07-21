@@ -367,6 +367,10 @@ let recentMetric: RecentMetric = "cost";
 // Rolling window in minutes: 60 (last hour, default) or 1440 (last 24h). Changing
 // it re-fetches /api/recent (the window is a server-side query param).
 let recentWindowMin = 60;
+// Same idea, but its OWN var for the project detail page's "Recent activity"
+// section (toggles 1h/24h/7d, defaults to 24h) so it stays independent of the
+// overview panel above.
+let detailWindowMin = 1440;
 
 /**
  * Stable per-model color: known tiers get a fixed hue; unknown ids get a
@@ -390,10 +394,11 @@ function modelLabel(model: string): string {
   return model.replace(/^claude-/, "");
 }
 
-/** Human label for the current window ("hour", "24 hours", or "N min"). */
+/** Human label for the current window ("hour", "24 hours", "7 days", or "N min"). */
 function windowLabel(min: number): string {
   if (min === 60) return "hour";
   if (min === 1440) return "24 hours";
+  if (min === 10080) return "7 days";
   return `${min} min`;
 }
 
@@ -517,6 +522,115 @@ function renderRecent(data: RecentUsage): HTMLElement {
     panel.append(row);
   }
   return panel;
+}
+
+// --- Recent activity for a single project (detail page) ----------------------
+
+/**
+ * "Recent activity" panel on the project detail page: a 1h/24h/7d window toggle
+ * plus, for the selected window, this project's totals and a per-model split.
+ * Self-contained — the toggle re-fetches `/api/recent?project=…&window=…` and
+ * re-renders only this panel's body (never the whole detail page), mirroring the
+ * overview's `renderRecent` window toggle. The response carries tokens + cost
+ * (RecentUsage has no per-project message count), so those are what we show.
+ */
+function renderDetailRecent(project: string): HTMLElement {
+  const panel = el("div", { class: "panel" });
+
+  const head = el("div", { class: "recent-head" });
+  head.append(el("h2", { style: "margin:0" }, "Recent activity"));
+  const winToggle = el("div", { class: "toggle" });
+  const buttons: { min: number; b: HTMLButtonElement }[] = [];
+  const body = el("div", {});
+
+  const load = async () => {
+    const win = detailWindowMin;
+    body.replaceChildren(el("div", { class: "loading" }, "Loading…"));
+    let data: RecentUsage;
+    try {
+      data = await getJSON<RecentUsage>(
+        "/api/recent?window=" + win +
+          "&project=" + encodeURIComponent(project),
+      );
+    } catch (err) {
+      if (win !== detailWindowMin) return;
+      body.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
+      return;
+    }
+    // A slower fetch for a since-abandoned window must not clobber the newer one.
+    if (win !== detailWindowMin) return;
+    body.replaceChildren(renderDetailRecentBody(data));
+  };
+
+  const mkWin = (text: string, min: number) => {
+    const b = el("button", min === detailWindowMin ? { class: "active" } : {}, text);
+    b.onclick = () => {
+      if (min === detailWindowMin) return;
+      detailWindowMin = min;
+      for (const { min: m, b: btn } of buttons) btn.className = m === min ? "active" : "";
+      void load();
+    };
+    buttons.push({ min, b });
+    return b;
+  };
+  winToggle.append(mkWin("1h", 60), mkWin("24h", 1440), mkWin("7d", 10080));
+  head.append(winToggle);
+  panel.append(head, body);
+  void load();
+  return panel;
+}
+
+/** Body of the detail "Recent activity" panel for one already-fetched window. */
+function renderDetailRecentBody(data: RecentUsage): HTMLElement {
+  const wrap = el("div", {});
+  const label = windowLabel(data.window.windowMinutes);
+  const p = data.projects[0];
+
+  if (!p || p.tokens <= 0) {
+    wrap.append(el("div", { class: "muted" }, `No activity in the last ${label}.`));
+    return wrap;
+  }
+
+  // Window totals.
+  const cards = el("div", { class: "cards" });
+  const card = (lbl: string, big: string) =>
+    el("div", { class: "card" },
+      el("div", { class: "label" }, lbl),
+      el("div", { class: "big" }, big));
+  cards.append(
+    card(`Cost · last ${label}`, formatUsd(p.costUSD)),
+    card(`Tokens · last ${label}`, formatTokens(p.tokens)),
+  );
+  wrap.append(cards);
+
+  // Legend: one row per model with usage in this window.
+  const legend = el("div", { class: "recent-legend" });
+  for (const m of p.byModel) {
+    if (m.tokens <= 0) continue;
+    const swatch = el("div", { class: "recent-swatch" });
+    swatch.style.background = modelColor(m.model);
+    legend.append(
+      el("div", { class: "recent-legend-row" }, swatch,
+        `${modelLabel(m.model)} · ${formatUsd(m.costUSD)} · ${formatTokens(m.tokens)}`),
+    );
+  }
+  wrap.append(legend);
+
+  // Stacked per-model bar (segments ∝ each model's token share of the window).
+  const track = el("div", { class: "pm-track" });
+  const fill = el("div", { class: "pm-fill" });
+  fill.style.width = "100%";
+  for (const m of p.byModel) {
+    if (m.tokens <= 0) continue;
+    const seg = el("div", { class: "pm-seg" });
+    seg.style.width = `${(m.tokens / p.tokens) * 100}%`;
+    seg.style.background = modelColor(m.model);
+    seg.title = `${modelLabel(m.model)}: ${formatTokens(m.tokens)} · ${formatUsd(m.costUSD)}`;
+    fill.append(seg);
+  }
+  track.append(fill);
+  wrap.append(el("div", { class: "pm-row", style: "cursor:default" }, track));
+  return wrap;
 }
 
 // --- Projects overview (sortable table) --------------------------------------
@@ -959,6 +1073,7 @@ async function renderDetail(project: string): Promise<void> {
   app.replaceChildren(
     back,
     el("h1", { style: "font-size:20px;margin:4px 0 0" }, projectLabel(project)),
+    renderDetailRecent(project),
     renderChart(usage.days, "costUSD"),
     renderChart(usage.days, "totalTokens"),
     renderModelSplit(models.models),

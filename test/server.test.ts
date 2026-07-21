@@ -283,13 +283,27 @@ describe("GET /api/recent", () => {
 
   test("window param selects the range and clamps out-of-range values", async () => {
     expect((await get("/api/recent?window=1440")).body.window.windowMinutes).toBe(1440);
-    // Clamp above the max and below the min.
-    expect((await get("/api/recent?window=99999")).body.window.windowMinutes).toBe(1440);
+    // The detail page's 7-day window is accepted (max is 10080).
+    expect((await get("/api/recent?window=10080")).body.window.windowMinutes).toBe(10080);
+    // Clamp above the max (now 10080 = 7d) and below the min.
+    expect((await get("/api/recent?window=99999")).body.window.windowMinutes).toBe(10080);
     expect((await get("/api/recent?window=1")).body.window.windowMinutes).toBe(5);
     // Garbage falls back to the default.
     expect((await get("/api/recent?window=abc")).body.window.windowMinutes).toBe(60);
     // Whitespace-only is not a real number (Number(" ") is 0) → default, not min.
     expect((await get("/api/recent?window=%20")).body.window.windowMinutes).toBe(60);
+  });
+
+  test("project param passes the filter through with a 7-day window", async () => {
+    const project = "/Users/rune/source/private/torrent-manager";
+    const { status, body } = await get(
+      "/api/recent?window=10080&project=" + encodeURIComponent(project),
+    );
+    expect(status).toBe(200);
+    expect(body.window.windowMinutes).toBe(10080);
+    // Same shape; content is empty here because the fixtures predate the window.
+    // Every returned project row (if any) is the requested one — never another.
+    for (const p of body.projects) expect(p.project).toBe(project);
   });
 });
 

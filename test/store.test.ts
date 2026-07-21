@@ -310,6 +310,44 @@ describe("SqliteStore.recentByProjectModel", () => {
     expect(r.models).toEqual([]);
     store.close();
   });
+
+  test("project filter restricts the fold to one project", () => {
+    const store = new SqliteStore(join(dir, "r.db"), { host: "h" });
+    // Two projects, mixed models; plus an out-of-window PA row that must not count.
+    store.upsert(row({ messageId: "a1", timestamp: "2026-07-03T10:10:00.000Z", project: PA, model: "claude-opus-4-8", input: 100000, output: 20000 }));
+    store.upsert(row({ messageId: "a2", timestamp: "2026-07-03T10:20:00.000Z", project: PA, model: "claude-sonnet-5", input: 1000, output: 100 }));
+    store.upsert(row({ messageId: "b1", timestamp: "2026-07-03T10:30:00.000Z", project: PB, model: "claude-sonnet-5", input: 2000, output: 200 }));
+    store.upsert(row({ messageId: "aOld", timestamp: "2026-07-03T09:00:00.000Z", project: PA, model: "claude-opus-4-8", input: 500, output: 50 }));
+
+    const r = store.recentByProjectModel(SINCE, NOW, PA);
+    // Only PA appears — PB is filtered out even though it has in-window activity.
+    expect(r.projects.map((p) => p.project)).toEqual([PA]);
+    // Both PA models are grouped; the out-of-window PA row is excluded.
+    expect(r.projects[0]!.byModel.map((m) => m.model)).toEqual([
+      "claude-opus-4-8",
+      "claude-sonnet-5",
+    ]);
+    expect(r.projects[0]!.tokens).toBe(100000 + 20000 + 1000 + 100);
+    // Cost fold matches costForTokens over each PA (project, model) group.
+    const opusCost = costForTokens("claude-opus-4-8", { input: 100000, output: 20000, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 });
+    const sonnetCost = costForTokens("claude-sonnet-5", { input: 1000, output: 100, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 });
+    expect(r.projects[0]!.costUSD).toBeCloseTo(opusCost + sonnetCost, 10);
+    // Window model totals only reflect the filtered project.
+    expect(r.models.map((m) => m.model).sort()).toEqual([
+      "claude-opus-4-8",
+      "claude-sonnet-5",
+    ]);
+    store.close();
+  });
+
+  test("project filter with no matching rows yields empty result", () => {
+    const store = new SqliteStore(join(dir, "r.db"), { host: "h" });
+    store.upsert(row({ messageId: "b1", timestamp: "2026-07-03T10:30:00.000Z", project: PB }));
+    const r = store.recentByProjectModel(SINCE, NOW, PA);
+    expect(r.projects).toEqual([]);
+    expect(r.models).toEqual([]);
+    store.close();
+  });
 });
 
 describe("agent-type attribution", () => {
