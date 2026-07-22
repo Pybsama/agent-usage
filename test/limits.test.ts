@@ -315,6 +315,139 @@ describe("GET /api/limits rolls an expired weekly reset forward", () => {
   });
 });
 
+describe("POST /api/limits/calibrate (GUI calibration)", () => {
+  test("records a point, refits, persists, and overrides the config seed", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-cal-"));
+    const calPath = join(d, "fable-calibration.json");
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "ratelimits"),
+      fableWeeklyBudgetUSD: 0.1, // config seed: $0.05 spend => 50%
+      calibrationPath: calPath,
+    });
+    const b = `http://127.0.0.1:${r.port}`;
+
+    // Before any point the gauge runs on the config seed.
+    let { fable } = await (await fetch(b + "/api/limits")).json();
+    expect(fable.estimate.source).toBe("config");
+    expect(fable.calibration).toBeNull();
+
+    // Desktop says 25%: with $0.05 measured spend the fit is a $0.20 budget.
+    const post = await fetch(b + "/api/limits/calibrate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pct: 25 }),
+    });
+    expect(post.status).toBe(200);
+    ({ fable } = await post.json());
+    expect(fable.estimate.source).toBe("calibrated");
+    expect(fable.estimate.budgetUSD).toBeCloseTo(0.2, 6);
+    expect(fable.estimate.estimatedUsedPercentage).toBeCloseTo(25, 4);
+    expect(fable.calibration.points).toBe(1);
+    expect(fable.calibration.lastPct).toBe(25);
+
+    // The fit survives a fresh GET (persisted to the calibration file).
+    ({ fable } = await (await fetch(b + "/api/limits")).json());
+    expect(fable.estimate.source).toBe("calibrated");
+    expect(fable.estimate.budgetUSD).toBeCloseTo(0.2, 6);
+
+    // The history endpoint reports the current week with its window spend.
+    const { weeks } = await (await fetch(b + "/api/limits/calibration")).json();
+    expect(weeks.length).toBe(1);
+    expect(weeks[0].current).toBe(true);
+    expect(weeks[0].points.length).toBe(1);
+    expect(weeks[0].fit.budgetUSD).toBeCloseTo(0.2, 6);
+    expect(weeks[0].fableCostUSD).toBeCloseTo(0.05, 6);
+    expect(weeks[0].totalCostUSD).toBeCloseTo(0.075, 6);
+
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a corrupt calibration file degrades to the config seed and self-repairs", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-calcorrupt-"));
+    const calPath = join(d, "cal.json");
+    writeFileSync(calPath, '{"weeks": [truncated'); // mid-write / bad edit
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "ratelimits"),
+      fableWeeklyBudgetUSD: 0.1,
+      calibrationPath: calPath,
+    });
+    const b = `http://127.0.0.1:${r.port}`;
+
+    // The whole limits payload must survive (not 500) on the config seed.
+    const res = await fetch(b + "/api/limits");
+    expect(res.status).toBe(200);
+    let { fable } = await res.json();
+    expect(fable.estimate.source).toBe("config");
+
+    // The GUI repair path works: a calibrate POST overwrites the bad file.
+    const post = await fetch(b + "/api/limits/calibrate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pct: 25 }),
+    });
+    expect(post.status).toBe(200);
+    ({ fable } = await (await fetch(b + "/api/limits")).json());
+    expect(fable.estimate.source).toBe("calibrated");
+
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("rejects bad input and unconfigured persistence", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-calbad-"));
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "ratelimits"),
+      calibrationPath: join(d, "cal.json"),
+    });
+    const b = `http://127.0.0.1:${r.port}`;
+    const post = (body: string) =>
+      fetch(b + "/api/limits/calibrate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      });
+    expect((await post("not json")).status).toBe(400);
+    expect((await post(JSON.stringify({ pct: 0 }))).status).toBe(400);
+    expect((await post(JSON.stringify({ pct: 101 }))).status).toBe(400);
+    r.stop();
+
+    // No calibrationPath (tests/legacy setups): the endpoint is disabled.
+    const r2 = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "ratelimits"),
+    });
+    const p2 = await fetch(`http://127.0.0.1:${r2.port}/api/limits/calibrate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pct: 50 }),
+    });
+    expect(p2.status).toBe(400);
+    // ...and the history endpoint degrades to an empty list.
+    const hist = await (
+      await fetch(`http://127.0.0.1:${r2.port}/api/limits/calibration`)
+    ).json();
+    expect(hist.weeks).toEqual([]);
+    r2.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+});
+
 describe("GET /api/limits folds in remote-host snapshots", () => {
   test("a fresher snapshot synced under a remote root wins", async () => {
     // The dashboard host's own dir has an older snapshot; a push-only machine's

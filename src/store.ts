@@ -961,6 +961,21 @@ export class SqliteStore
   }
 
   /**
+   * Like `usageSince`, but bounded on both ends: `[fromIso, toIso)`. Used for
+   * PAST weekly windows (calibration history), where an open-ended query would
+   * fold later weeks' spend in.
+   */
+  usageBetween(fromIso: string, toIso: string, modelLike?: string): Totals {
+    return modelLike
+      ? this.totalsWhere("timestamp >= ? AND timestamp < ? AND model LIKE ?", [
+          fromIso,
+          toIso,
+          modelLike,
+        ])
+      : this.totalsWhere("timestamp >= ? AND timestamp < ?", [fromIso, toIso]);
+  }
+
+  /**
    * Recent usage over `[sinceIso, nowIso]`, grouped by project and — within each
    * project — by model (PLAN-recent-by-model). `sinceIso`/`nowIso` are passed in
    * (never read via `Date.now()` here) so results are deterministic and testable

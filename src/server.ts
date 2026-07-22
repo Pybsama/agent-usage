@@ -18,9 +18,18 @@ import {
   type RateLimitSnapshot,
 } from "./ratelimits";
 import { renderMetrics, type RateLimitGaugeInput } from "./metrics";
+import {
+  findWeek,
+  loadCalibrationHistory,
+  recordCalibrationPoint,
+  saveCalibrationHistory,
+  type CalibrationHistory,
+} from "./calibrate";
 
 /** Where `capture-ratelimits.sh` drops per-host snapshot files, by default. */
 export const DEFAULT_RATELIMITS_DIR = "data/ratelimits";
+/** Where GUI Fable calibrations persist, by default (see `calibrate.ts`). */
+export const DEFAULT_CALIBRATION_PATH = "data/fable-calibration.json";
 /**
  * Subdir of a synced remote tree where that machine's rate-limit snapshot lands.
  * Push-only machines (e.g. the MDM-managed Mac Pro) can't be served from, so
@@ -80,6 +89,13 @@ export interface StartServerOptions {
    * (see `SyncConfig.weeklyWindowStartISO`); only narrows, never widens.
    */
   weeklyWindowStartISO?: string;
+  /**
+   * File where GUI-driven Fable calibrations persist (see `calibrate.ts`).
+   * When set, a fitted calibration for the current weekly window OVERRIDES the
+   * static `fableWeeklyBudgetUSD`/`fableWeeklyOffsetUSD`, and the calibrate
+   * endpoints are enabled. Omit (tests) to disable calibration entirely.
+   */
+  calibrationPath?: string;
 }
 
 export interface RunningServer {
@@ -158,24 +174,26 @@ function currentResetAt(resetsAt: number, spanSeconds: number, nowSec: number): 
   return resetsAt + missed * spanSeconds;
 }
 
-function buildLimits(
-  store: SqliteStore,
-  dirs: string[],
-  now: Date,
-  fableWeeklyBudgetUSD?: number,
-  fableWeeklyOffsetUSD?: number,
-  weeklyWindowStartISO?: string,
-) {
-  // Fold every host's snapshots into one most-advanced-wins pool: the limit is
-  // account-wide, so whichever machine carries the furthest-along payload is
-  // authoritative — idle sessions' lagging blobs lose even when written later,
-  // and blobs whose window has expired by now lose to any live one regardless
-  // of how advanced they look (see bestSnapshot).
-  const nowSec = Math.floor(now.getTime() / 1000);
-  const snap = bestSnapshot(readSnapshotsFrom(dirs), nowSec);
+interface WeeklyWindow {
+  weeklyResetSec: number | null;
+  derivedStartSec: number;
+  overrideStartSec: number | null;
+  weeklyStartSec: number;
+  weeklyStartIso: string;
+}
 
-  // Align the weekly window to the real 7-day reset when we have one (rolled
-  // forward if the snapshot predates a rollover); otherwise trailing 7 days.
+/**
+ * The weekly cost window: aligned to the real 7-day reset when the snapshot
+ * carries one (rolled forward if the snapshot predates a rollover), else
+ * trailing 7 days; optionally clamped forward by `weeklyWindowStartISO`.
+ * Shared by `buildLimits` and the calibrate endpoint so a recorded calibration
+ * point lands in exactly the window the gauge reads.
+ */
+function weeklyWindowFor(
+  snap: RateLimitSnapshot | null,
+  nowSec: number,
+  weeklyWindowStartISO?: string,
+): WeeklyWindow {
   const weeklyResetSec = snap?.sevenDay
     ? currentResetAt(snap.sevenDay.resetsAt, SEVEN_DAY_SECONDS, nowSec)
     : null;
@@ -194,7 +212,34 @@ function buildLimits(
     overrideStartSec !== null
       ? Math.max(derivedStartSec, overrideStartSec)
       : derivedStartSec;
-  const weeklyStartIso = new Date(weeklyStartSec * 1000).toISOString();
+  return {
+    weeklyResetSec,
+    derivedStartSec,
+    overrideStartSec,
+    weeklyStartSec,
+    weeklyStartIso: new Date(weeklyStartSec * 1000).toISOString(),
+  };
+}
+
+function buildLimits(
+  store: SqliteStore,
+  dirs: string[],
+  now: Date,
+  fableWeeklyBudgetUSD?: number,
+  fableWeeklyOffsetUSD?: number,
+  weeklyWindowStartISO?: string,
+  calibration?: CalibrationHistory | null,
+) {
+  // Fold every host's snapshots into one most-advanced-wins pool: the limit is
+  // account-wide, so whichever machine carries the furthest-along payload is
+  // authoritative — idle sessions' lagging blobs lose even when written later,
+  // and blobs whose window has expired by now lose to any live one regardless
+  // of how advanced they look (see bestSnapshot).
+  const nowSec = Math.floor(now.getTime() / 1000);
+  const snap = bestSnapshot(readSnapshotsFrom(dirs), nowSec);
+
+  const { weeklyResetSec, derivedStartSec, overrideStartSec, weeklyStartIso } =
+    weeklyWindowFor(snap, nowSec, weeklyWindowStartISO);
 
   const total = store.usageSince(weeklyStartIso);
   const fable = store.usageSince(weeklyStartIso, FABLE_MODEL_LIKE);
@@ -244,22 +289,32 @@ function buildLimits(
     : null;
 
   // Estimated Fable weekly limit from the calibrated budget (Desktop-derived).
+  // A GUI calibration fitted for THIS window (see calibrate.ts) beats the
+  // static config values; the config keys remain the pre-calibration seed.
+  const week = calibration ? findWeek(calibration, weeklyStartIso) : null;
+  const fit = week?.fit ?? null;
+  const budget = fit?.budgetUSD ?? fableWeeklyBudgetUSD;
   // Two-point model: the gauge maps spend onto Anthropic's % along the line
   // through (offset, 0%) and (budget, 100%), i.e. (spent-offset)/(budget-offset).
   // offset=0 collapses to the single-point origin model (spent/budget). Guard on
   // budget>offset so the denominator is always positive (config validates this).
-  const offset =
-    fableWeeklyOffsetUSD && fableWeeklyOffsetUSD > 0 ? fableWeeklyOffsetUSD : 0;
+  const rawOffset = fit ? fit.offsetUSD : fableWeeklyOffsetUSD;
+  const offset = rawOffset && rawOffset > 0 ? rawOffset : 0;
+  const lastPoint = week?.points.length
+    ? week.points[week.points.length - 1]!
+    : null;
   const fableEstimate =
-    fableWeeklyBudgetUSD && fableWeeklyBudgetUSD > offset
+    budget && budget > offset
       ? {
-          budgetUSD: fableWeeklyBudgetUSD,
+          budgetUSD: budget,
           offsetUSD: offset,
+          /** Whether the line comes from GUI calibration points or the config. */
+          source: fit ? ("calibrated" as const) : ("config" as const),
           estimatedUsedPercentage: Math.max(
             0,
-            ((fable.costUSD - offset) / (fableWeeklyBudgetUSD - offset)) * 100,
+            ((fable.costUSD - offset) / (budget - offset)) * 100,
           ),
-          estimatedRemainingUSD: Math.max(0, fableWeeklyBudgetUSD - fable.costUSD),
+          estimatedRemainingUSD: Math.max(0, budget - fable.costUSD),
         }
       : null;
 
@@ -283,6 +338,14 @@ function buildLimits(
       tokenShare: total.totalTokens > 0 ? fable.totalTokens / total.totalTokens : 0,
       costShare: total.costUSD > 0 ? fable.costUSD / total.costUSD : 0,
       estimate: fableEstimate,
+      /** GUI calibration state for this window (null before the first point). */
+      calibration: week
+        ? {
+            points: week.points.length,
+            lastAt: lastPoint?.at ?? null,
+            lastPct: lastPoint?.pct ?? null,
+          }
+        : null,
     },
   };
 }
@@ -344,6 +407,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
   const fableWeeklyOffsetUSD = opts.fableWeeklyOffsetUSD;
   const weeklyWindowStartISO = opts.weeklyWindowStartISO;
+  const calibrationPath = opts.calibrationPath;
+  // Tiny file, read fresh per hit (like the snapshots) so an edit or an rsynced
+  // copy from another host is picked up without a restart.
+  const calibration = (): CalibrationHistory | null =>
+    calibrationPath ? loadCalibrationHistory(calibrationPath) : null;
 
   // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
   // capture dir, plus the synced snapshot subdir under every remote transcript
@@ -513,8 +581,83 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           fableWeeklyBudgetUSD,
           fableWeeklyOffsetUSD,
           weeklyWindowStartISO,
+          calibration(),
         ),
       );
+    }
+    if (path === "/api/limits/calibrate" && req.method === "POST") {
+      // Record one Claude Desktop reading of the Fable weekly % against our
+      // measured spend, refit the window's line, persist, and return the fresh
+      // limits payload so the client can re-render in place.
+      if (!calibrationPath) {
+        return json({ error: "calibration persistence is not configured" }, 400);
+      }
+      let body: unknown;
+      try {
+        body = await req.json();
+      } catch {
+        return json({ error: "body must be JSON" }, 400);
+      }
+      const pct = Number((body as Record<string, unknown>)?.pct);
+      if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+        return json({ error: "pct must be a number in (0, 100]" }, 400);
+      }
+      const now = new Date();
+      const nowSec = Math.floor(now.getTime() / 1000);
+      const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
+      const w = weeklyWindowFor(snap, nowSec, weeklyWindowStartISO);
+      const spentUSD = store.usageSince(w.weeklyStartIso, FABLE_MODEL_LIKE).costUSD;
+      if (!(spentUSD > 0)) {
+        return json(
+          { error: "no measured Fable spend in this window to calibrate against" },
+          409,
+        );
+      }
+      const history = loadCalibrationHistory(calibrationPath);
+      recordCalibrationPoint(
+        history,
+        w.weeklyStartIso,
+        w.weeklyResetSec ? new Date(w.weeklyResetSec * 1000).toISOString() : null,
+        { at: now.toISOString(), spentUSD, pct },
+        fableWeeklyOffsetUSD ?? 0,
+      );
+      saveCalibrationHistory(calibrationPath, history);
+      return json(
+        buildLimits(
+          store,
+          rateLimitsDirs,
+          now,
+          fableWeeklyBudgetUSD,
+          fableWeeklyOffsetUSD,
+          weeklyWindowStartISO,
+          history,
+        ),
+      );
+    }
+    if (path === "/api/limits/calibration") {
+      // Per-week calibration history, newest first, each window annotated with
+      // the spend measured inside it — the record that shows whether Anthropic
+      // changed the weekly cap (fitted budget moving week over week) or our
+      // usage pattern changed.
+      const history = calibration();
+      const nowIso = new Date().toISOString();
+      const weeks = (history?.weeks ?? [])
+        .map((wk) => {
+          const endIso =
+            wk.resetsAt ??
+            new Date(Date.parse(wk.windowStart) + SEVEN_DAY_SECONDS * 1000).toISOString();
+          const fable = store.usageBetween(wk.windowStart, endIso, FABLE_MODEL_LIKE);
+          const total = store.usageBetween(wk.windowStart, endIso);
+          return {
+            ...wk,
+            fableCostUSD: fable.costUSD,
+            fableTokens: fable.totalTokens,
+            totalCostUSD: total.costUSD,
+            current: endIso > nowIso,
+          };
+        })
+        .reverse();
+      return json({ weeks });
     }
     if (path === "/metrics") {
       const now = Date.now();
@@ -715,6 +858,14 @@ const INDEX_HTML = `<!doctype html>
   .limit-fill { height: 100%; border-radius: 3px; transition: width .3s ease; }
   .limit-note { color: var(--muted); font-size: 11px; margin-top: 8px;
     font-variant-numeric: tabular-nums; }
+  .limit-note a { cursor: pointer; }
+  .cal-input { width: 56px; background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 5px; padding: 2px 6px;
+    font: inherit; }
+  .cal-btn { background: var(--panel2); color: var(--fg); border: 1px solid var(--border);
+    border-radius: 5px; padding: 2px 8px; cursor: pointer; font: inherit; }
+  .cal-btn:hover { background: var(--border); }
+  .cal-btn[disabled] { opacity: .5; cursor: default; }
   .recent-head { display: flex; justify-content: space-between; align-items: center;
     gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
   .recent-toggles { display: flex; gap: 10px; flex-wrap: wrap; }

@@ -138,10 +138,25 @@ interface Limits {
     estimate: {
       budgetUSD: number;
       offsetUSD?: number;
+      /** "calibrated" = fitted from GUI points; "config" = static seed values. */
+      source?: "calibrated" | "config";
       estimatedUsedPercentage: number;
       estimatedRemainingUSD: number;
     } | null;
+    /** GUI calibration state for the current window (null before any point). */
+    calibration: { points: number; lastAt: string | null; lastPct: number | null } | null;
   };
+}
+/** One weekly window from /api/limits/calibration (newest first). */
+interface CalWeek {
+  windowStart: string;
+  resetsAt: string | null;
+  points: { at: string; spentUSD: number; pct: number }[];
+  fit: { budgetUSD: number; offsetUSD: number } | null;
+  fableCostUSD: number;
+  fableTokens: number;
+  totalCostUSD: number;
+  current: boolean;
 }
 
 const app = document.getElementById("app")!;
@@ -316,10 +331,15 @@ function windowCard(label: string, w: LimitWindow | null): HTMLElement {
 function fableCard(f: Limits["fable"]): HTMLElement {
   const share = Math.round(f.costShare * 100);
   const est = f.estimate;
+  let card: HTMLElement;
   if (est) {
-    return limitCard({
+    card = limitCard({
       label: "Fable 5 weekly",
-      corner: el("span", { class: "badge est" }, "estimated"),
+      corner: el(
+        "span",
+        { class: "badge est" },
+        est.source === "calibrated" ? "calibrated" : "estimated",
+      ),
       usedPct: est.estimatedUsedPercentage,
       approx: true,
       // With a calibration offset the bar % is not spent/budget (the line
@@ -331,22 +351,159 @@ function fableCard(f: Limits["fable"]): HTMLElement {
             `left of ~${formatUsd(est.budgetUSD)} at 100%`
           : `${formatUsd(f.fableCostUSD)} of ~${formatUsd(est.budgetUSD)} · ` +
             `≈ ${formatUsd(est.estimatedRemainingUSD)} left`,
-        `Recalibrate from Claude Desktop's Fable % as usage drifts.`,
       ],
       title: `${formatTokens(f.fableTokens)} tokens · ${share}% of your weekly spend`,
     });
+  } else {
+    card = limitCard({
+      label: "Fable 5 this week",
+      value: formatUsd(f.fableCostUSD),
+      notes:
+        f.fableCostUSD > 0
+          ? [`${formatTokens(f.fableTokens)} tok · ${share}% of weekly spend`]
+          : ["No Fable 5 usage this window."],
+    });
   }
-  return limitCard({
-    label: "Fable 5 this week",
-    value: formatUsd(f.fableCostUSD),
-    notes:
-      f.fableCostUSD > 0
-        ? [
-            `${formatTokens(f.fableTokens)} tok · ${share}% of weekly spend`,
-            `Set fableWeeklyBudgetUSD in the config for an estimated gauge.`,
-          ]
-        : ["No Fable 5 usage this window."],
+  card.append(calibrateControl(f));
+  return card;
+}
+
+/**
+ * POST one Desktop reading; the server refits the window's line, persists it,
+ * and returns the fresh limits payload. Re-render in place from that payload —
+ * only the history panel needs one extra fetch; the rest of the overview
+ * caches are untouched (no reason to refetch summary/projects/etc.).
+ */
+async function submitCalibration(pct: number): Promise<void> {
+  const r = await fetch("/api/limits/calibrate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ pct }),
   });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((body as any)?.error ?? `HTTP ${r.status}`);
+  limits = body as Limits;
+  calHistory = (await getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration")).weeks;
+  void renderRoute();
+}
+
+/**
+ * The Fable card's calibration line: shows how the current line was learned
+ * (point count + last reading) and an "enter Desktop %" link that expands into
+ * a tiny inline form. Fable drifts against Desktop constantly, so this stays
+ * one click away instead of buried in the config file.
+ */
+function calibrateControl(f: Limits["fable"]): HTMLElement {
+  const wrap = el("div", { class: "limit-note" });
+  const cal = f.calibration;
+  const meta =
+    cal && cal.points > 0
+      ? `calibrated ×${cal.points}` +
+        (cal.lastAt ? ` · last ${formatRelative(cal.lastAt)} (${cal.lastPct}%)` : "") +
+        " · "
+      : "";
+  const link = el("a", {}, "enter Desktop %");
+  const idle = () => wrap.replaceChildren(meta, link);
+  link.onclick = () => {
+    const input = el("input", {
+      type: "number",
+      min: "0.5",
+      max: "100",
+      step: "0.5",
+      placeholder: "97",
+      class: "cal-input",
+    }) as HTMLInputElement;
+    const save = el("button", { class: "cal-btn" }, "Save");
+    const cancel = el("button", { class: "cal-btn" }, "Cancel");
+    const err = el("span", {});
+    const submit = async () => {
+      const pct = Number(input.value);
+      if (!(pct > 0 && pct <= 100)) {
+        err.textContent = " % must be 0–100";
+        return;
+      }
+      save.setAttribute("disabled", "");
+      try {
+        await submitCalibration(pct);
+      } catch (e) {
+        save.removeAttribute("disabled");
+        err.textContent = ` ${String((e as Error).message ?? e)}`;
+      }
+    };
+    save.onclick = () => void submit();
+    cancel.onclick = idle;
+    input.onkeydown = (e) => {
+      if (e.key === "Enter") void submit();
+      if (e.key === "Escape") idle();
+    };
+    wrap.replaceChildren("Desktop shows ", input, " % ", save, " ", cancel, err);
+    input.focus();
+  };
+  idle();
+  return wrap;
+}
+
+/**
+ * Per-week calibration record: what our list-price $ mapped to 100% of the
+ * Fable cap each window, alongside that window's spend. A fitted budget moving
+ * week over week = Anthropic changed the cap (or our pricing drifted); the
+ * spend columns show whether our own usage changed too.
+ */
+function renderFableHistory(weeks: CalWeek[]): HTMLElement | null {
+  if (!weeks.length) return null;
+  const panel = el("div", { class: "panel" });
+  panel.append(el("h2", {}, "Fable weekly calibration history"));
+  const table = el("table");
+  table.append(
+    el(
+      "thead",
+      {},
+      el(
+        "tr",
+        {},
+        el("th", {}, "Week"),
+        el("th", { class: "num" }, "~$ at 100%"),
+        el("th", { class: "num" }, "Offset"),
+        el("th", { class: "num" }, "Readings"),
+        el("th", { class: "num" }, "Fable spend"),
+        el("th", { class: "num" }, "All models"),
+      ),
+    ),
+  );
+  const tbody = el("tbody");
+  for (const w of weeks) {
+    const start = new Date(w.windowStart);
+    const label = start.toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+    const tr = el(
+      "tr",
+      { style: "cursor: default" },
+      el(
+        "td",
+        {},
+        label + " ",
+        ...(w.current ? [el("span", { class: "pill" }, "current")] : []),
+      ),
+      el("td", { class: "num" }, w.fit ? `~${formatUsd(w.fit.budgetUSD)}` : "—"),
+      el(
+        "td",
+        { class: "num" },
+        w.fit && w.fit.offsetUSD > 0 ? formatUsd(w.fit.offsetUSD) : "—",
+      ),
+      el("td", { class: "num" }, String(w.points.length)),
+      el("td", { class: "num" }, formatUsd(w.fableCostUSD)),
+      el("td", { class: "num" }, formatUsd(w.totalCostUSD)),
+    );
+    tr.title = w.points
+      .map((p) => `${formatRelative(p.at)}: ${formatUsd(p.spentUSD)} @ ${p.pct}%`)
+      .join("\n");
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  panel.append(table);
+  return panel;
 }
 
 function renderLimits(l: Limits): HTMLElement {
@@ -396,6 +553,8 @@ function renderLimits(l: Limits): HTMLElement {
     fableCard(l.fable),
   );
   wrap.append(cards);
+  const hist = renderFableHistory(calHistory ?? []);
+  if (hist) wrap.append(hist);
   return wrap;
 }
 
@@ -1098,10 +1257,11 @@ let agentTypes: AgentTypeTotals[] | null = null;
 let skillTags: TagTotals[] | null = null;
 let mcpTags: TagTotals[] | null = null;
 let limits: Limits | null = null;
+let calHistory: CalWeek[] | null = null;
 let recent: RecentUsage | null = null;
 
 async function loadOverview(): Promise<void> {
-  const [s, p, m, a, sk, mc, l, r] = await Promise.all([
+  const [s, p, m, a, sk, mc, l, c, r] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
     getJSON<{ models: ModelSplit[] }>("/api/models"),
@@ -1109,6 +1269,7 @@ async function loadOverview(): Promise<void> {
     getJSON<{ tags: TagTotals[] }>("/api/tags?kind=skill"),
     getJSON<{ tags: TagTotals[] }>("/api/tags?kind=mcp"),
     getJSON<Limits>("/api/limits"),
+    getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration"),
     getJSON<RecentUsage>("/api/recent?window=" + recentWindowMin),
   ]);
   summary = s;
@@ -1118,6 +1279,7 @@ async function loadOverview(): Promise<void> {
   skillTags = sk.tags;
   mcpTags = mc.tags;
   limits = l;
+  calHistory = c.weeks;
   recent = r;
 }
 
@@ -1140,7 +1302,7 @@ async function renderRoute(): Promise<void> {
     }
     if (
       !summary || !projects || !models || !agentTypes ||
-      !skillTags || !mcpTags || !limits || !recent
+      !skillTags || !mcpTags || !limits || !calHistory || !recent
     )
       await loadOverview();
     app.replaceChildren(
@@ -1267,6 +1429,7 @@ setInterval(() => {
     skillTags = null;
     mcpTags = null;
     limits = null;
+    calHistory = null;
     recent = null;
     void renderRoute();
   }

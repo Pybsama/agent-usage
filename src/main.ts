@@ -21,7 +21,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { UsageScanner, type RootConfig } from "./scan";
 import { MAIN_SESSION_AGENT, SqliteStore } from "./store";
-import { startServer } from "./server";
+import { DEFAULT_CALIBRATION_PATH, startServer } from "./server";
 import {
   DEFAULT_CONFIG_PATH,
   loadConfig,
@@ -264,6 +264,7 @@ async function serve(argv: string[]): Promise<void> {
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,
+    calibrationPath: DEFAULT_CALIBRATION_PATH,
     onIngest: (added) =>
       console.log(
         `[${new Date().toISOString()}] ingest: ${num(added)} new rows ` +
