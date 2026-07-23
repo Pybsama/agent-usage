@@ -18,6 +18,7 @@ import {
   type RateLimitSnapshot,
 } from "./ratelimits";
 import { renderMetrics, type RateLimitGaugeInput } from "./metrics";
+import { computePace, MIN_RECENT_SECONDS, type RecentUsageSlice } from "./pace";
 import {
   findWeek,
   loadCalibrationHistory,
@@ -45,6 +46,15 @@ const SEVEN_DAY_SECONDS = 7 * 24 * 3600;
 const FIVE_HOUR_SECONDS = 5 * 3600;
 /** A snapshot older than this has no active session refreshing it (=> stale). */
 const STALE_SNAPSHOT_SECONDS = 15 * 60;
+/**
+ * How far back the pacing burn rate is measured, per window (see `pace.ts`).
+ * The 5-hour gauge answers "am I about to run out of THIS session", so it reads
+ * the last hour; a week-long window projected from one hour of work would swing
+ * absurdly, so the weekly gauges read a full day — which correctly averages in
+ * the hours you weren't working.
+ */
+const RECENT_BURN_FIVE_HOUR_SECONDS = 3600;
+const RECENT_BURN_WEEKLY_SECONDS = 24 * 3600;
 /**
  * TTL for the cached `/metrics` render. Rendering is a full-table `GROUP BY`
  * with no time bound, and ingest only ticks every few minutes, so a sub-minute
@@ -221,6 +231,27 @@ function weeklyWindowFor(
   };
 }
 
+/**
+ * Measured consumption over the tail of a window, for the pacing burn rate.
+ * The slice is capped by how much of the window has actually elapsed (a window
+ * that reset 20 min ago can't report an hour of burn) and dropped entirely when
+ * that leaves too little to measure — see `MIN_RECENT_SECONDS`.
+ */
+function recentBurn(
+  store: SqliteStore,
+  nowSec: number,
+  nowIso: string,
+  elapsedSeconds: number,
+  lookbackSeconds: number,
+  modelLike?: string,
+): RecentUsageSlice | null {
+  const seconds = Math.min(lookbackSeconds, Math.max(0, elapsedSeconds));
+  if (seconds < MIN_RECENT_SECONDS) return null;
+  const fromIso = new Date((nowSec - seconds) * 1000).toISOString();
+  const u = store.usageBetween(fromIso, nowIso, modelLike);
+  return { costUSD: u.costUSD, totalTokens: u.totalTokens, seconds };
+}
+
 function buildLimits(
   store: SqliteStore,
   dirs: string[],
@@ -238,8 +269,13 @@ function buildLimits(
   const nowSec = Math.floor(now.getTime() / 1000);
   const snap = bestSnapshot(readSnapshotsFrom(dirs), nowSec);
 
-  const { weeklyResetSec, derivedStartSec, overrideStartSec, weeklyStartIso } =
-    weeklyWindowFor(snap, nowSec, weeklyWindowStartISO);
+  const {
+    weeklyResetSec,
+    derivedStartSec,
+    overrideStartSec,
+    weeklyStartSec,
+    weeklyStartIso,
+  } = weeklyWindowFor(snap, nowSec, weeklyWindowStartISO);
 
   const total = store.usageSince(weeklyStartIso);
   const fable = store.usageSince(weeklyStartIso, FABLE_MODEL_LIKE);
@@ -258,17 +294,48 @@ function buildLimits(
   // A window whose reset has passed describes the PREVIOUS window — its
   // percentage is meaningless now, so drop it rather than show ghost data
   // (an active session repopulates it on its next API turn, within seconds).
-  const win = (w: RateWindow | null, usage: { costUSD: number; totalTokens: number } | null) =>
-    w && w.resetsAt > nowSec
-      ? {
-          usedPercentage: w.usedPercentage,
-          resetsAt: w.resetsAt,
-          resetsInSeconds: Math.max(0, w.resetsAt - nowSec),
-          estimate: usage
-            ? estimateLimit(usage.costUSD, usage.totalTokens, w.usedPercentage)
-            : null,
-        }
+  //
+  // `pace` rides along on each live window: the burn rate measured over the tail
+  // of that window vs the allowance left until its reset (see `pace.ts`). It
+  // needs the back-extrapolated budget to express spend as a percentage, so a
+  // window with no estimate gets pacing off the whole-window average only.
+  const nowIso = now.toISOString();
+  const win = (
+    w: RateWindow | null,
+    usage: { costUSD: number; totalTokens: number } | null,
+    windowSeconds: number,
+    burnLookbackSeconds: number,
+    // Narrowed accounting-window start (weekly `weeklyWindowStartISO` override).
+    // When set, the burn slice can't reach before it: after an out-of-band
+    // reset, `usage`/`used_percentage` count only post-reset spend, so a slice
+    // that reached back into the discarded pre-reset spend would read hotter
+    // than the gauge it's pacing. The Fable path caps the same way.
+    accountingStartSec?: number,
+  ) => {
+    if (!w || w.resetsAt <= nowSec) return null;
+    const estimate = usage
+      ? estimateLimit(usage.costUSD, usage.totalTokens, w.usedPercentage)
       : null;
+    const resetsInSeconds = Math.max(0, w.resetsAt - nowSec);
+    const elapsedForBurn =
+      accountingStartSec !== undefined
+        ? Math.min(windowSeconds - resetsInSeconds, nowSec - accountingStartSec)
+        : windowSeconds - resetsInSeconds;
+    return {
+      usedPercentage: w.usedPercentage,
+      resetsAt: w.resetsAt,
+      resetsInSeconds,
+      estimate,
+      pace: computePace({
+        usedPercentage: w.usedPercentage,
+        windowSeconds,
+        remainingSeconds: resetsInSeconds,
+        budgetUSD: estimate?.costBudgetUSD ?? null,
+        tokenBudget: estimate?.tokenBudget ?? null,
+        recent: recentBurn(store, nowSec, nowIso, elapsedForBurn, burnLookbackSeconds),
+      }),
+    };
+  };
 
   const snapshot = snap
     ? {
@@ -283,8 +350,19 @@ function buildLimits(
           nowSec - snap.ts > STALE_SNAPSHOT_SECONDS || isFrozenBlob(snap, nowSec),
         modelId: snap.modelId,
         modelDisplay: snap.modelDisplay,
-        fiveHour: win(snap.fiveHour, fiveHourUsage),
-        sevenDay: win(snap.sevenDay, total),
+        fiveHour: win(
+          snap.fiveHour,
+          fiveHourUsage,
+          FIVE_HOUR_SECONDS,
+          RECENT_BURN_FIVE_HOUR_SECONDS,
+        ),
+        sevenDay: win(
+          snap.sevenDay,
+          total,
+          SEVEN_DAY_SECONDS,
+          RECENT_BURN_WEEKLY_SECONDS,
+          weeklyStartSec,
+        ),
       }
     : null;
 
@@ -303,18 +381,44 @@ function buildLimits(
   const lastPoint = week?.points.length
     ? week.points[week.points.length - 1]!
     : null;
-  const fableEstimate =
+  const fableUsedPct =
     budget && budget > offset
+      ? Math.max(0, ((fable.costUSD - offset) / (budget - offset)) * 100)
+      : null;
+  const fableEstimate =
+    budget && budget > offset && fableUsedPct !== null
       ? {
           budgetUSD: budget,
           offsetUSD: offset,
           /** Whether the line comes from GUI calibration points or the config. */
           source: fit ? ("calibrated" as const) : ("config" as const),
-          estimatedUsedPercentage: Math.max(
-            0,
-            ((fable.costUSD - offset) / (budget - offset)) * 100,
-          ),
+          estimatedUsedPercentage: fableUsedPct,
           estimatedRemainingUSD: Math.max(0, budget - fable.costUSD),
+          /**
+           * Fable resets on the SAME weekly boundary as the all-models window,
+           * so it paces against `weeklyResetSec` too. Two differences from the
+           * measured windows: the span is the accounting window (narrowed by an
+           * out-of-band `weeklyWindowStartISO`, hence reset−start rather than a
+           * flat 7 days), and `budget − offset` — not `budget` — is the $ that
+           * maps 0→100% on the calibrated line. Null without a snapshot: no
+           * reset instant means nothing to pace against.
+           */
+          pace: weeklyResetSec
+            ? computePace({
+                usedPercentage: fableUsedPct,
+                windowSeconds: weeklyResetSec - weeklyStartSec,
+                remainingSeconds: Math.max(0, weeklyResetSec - nowSec),
+                budgetUSD: budget - offset,
+                recent: recentBurn(
+                  store,
+                  nowSec,
+                  nowIso,
+                  nowSec - weeklyStartSec,
+                  RECENT_BURN_WEEKLY_SECONDS,
+                  FABLE_MODEL_LIKE,
+                ),
+              })
+            : null,
         }
       : null;
 
@@ -853,9 +957,28 @@ const INDEX_HTML = `<!doctype html>
     font-variant-numeric: tabular-nums; }
   .limit-pct .unit { font-size: 14px; color: var(--muted); font-weight: 400; }
   .limit-pct.small { font-size: 22px; }
-  .limit-track { height: 6px; background: var(--panel2); border-radius: 3px;
-    overflow: hidden; }
+  .limit-track { height: 8px; background: var(--panel2); border-radius: 4px;
+    overflow: hidden; position: relative; }
   .limit-fill { height: 100%; border-radius: 3px; transition: width .3s ease; }
+  /* Where the current burn rate lands at the reset: a ghost segment growing out
+     of the fill, so the bar shows heading-for, not just used-so-far. */
+  .limit-proj { position: absolute; top: 0; bottom: 0; opacity: .3;
+    transition: width .3s ease; }
+  /* The cap the projection runs into when it reaches 100%. */
+  .limit-wall { position: absolute; top: -2px; bottom: -2px; right: 0; width: 3px;
+    background: var(--danger); border-radius: 1px; }
+  /* The ON-TRACK mark: how far into the window we are, i.e. where the fill
+     would sit under a perfectly even burn. Outlined so it stays legible over
+     the fill and the projection alike. */
+  .limit-tick { position: absolute; top: -2px; bottom: -2px; width: 2px;
+    margin-left: -1px; background: var(--fg); opacity: .85; border-radius: 1px;
+    box-shadow: 0 0 0 1px var(--panel); }
+  .pace-pill { display: inline-block; border-radius: 999px; padding: 0 7px;
+    border: 1px solid var(--border); font-size: 10px; letter-spacing: .02em; }
+  .pace-pill.ok { color: var(--accent2); border-color: var(--accent2); }
+  .pace-pill.tight { color: var(--warn-fg); border-color: var(--warn);
+    background: var(--warn-bg); }
+  .pace-pill.over { color: var(--danger); border-color: var(--danger); }
   .limit-note { color: var(--muted); font-size: 11px; margin-top: 8px;
     font-variant-numeric: tabular-nums; }
   .limit-note a { cursor: pointer; }

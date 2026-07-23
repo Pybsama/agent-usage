@@ -120,6 +120,82 @@ describe("GET /api/limits", () => {
   });
 });
 
+describe("GET /api/limits pacing", () => {
+  test("the 5-hour window paces against its own reset", async () => {
+    const { snapshot } = await (await fetch(base + "/api/limits")).json();
+    const p = snapshot.fiveHour.pace;
+    // resets_at is now+3h in a 5h window => 2h elapsed, 3h to go.
+    expect(p.elapsedFraction).toBeCloseTo(0.4, 2);
+    expect(p.remainingSeconds).toBeCloseTo(3 * 3600, -2);
+    // 21% used over 2h = 10.5%/h; the 79% left has 3h to fit into = 26.3%/h.
+    expect(p.avgPctPerHour).toBeCloseTo(10.5, 1);
+    expect(p.allowancePctPerHour).toBeCloseTo(79 / 3, 1);
+    // Both rows are timestamped now, so the whole $0.075 lands in the last
+    // hour: $0.075/h against a ~$0.357 budget => ~21%/h measured.
+    expect(p.basis).toBe("recent");
+    expect(p.recentUSDPerHour).toBeCloseTo(0.075, 3);
+    expect(p.recentPctPerHour).toBeCloseTo(21, 0);
+    expect(p.projectedEndPercentage).toBeGreaterThan(snapshot.fiveHour.usedPercentage);
+    expect(p.exhaustsInSeconds).toBeGreaterThan(0);
+  });
+
+  test("a weekly burn rate that outruns the reset reads as over", async () => {
+    const { snapshot } = await (await fetch(base + "/api/limits")).json();
+    const p = snapshot.sevenDay.pace;
+    // resets_at is now+1d in a 7d window => 6 days elapsed.
+    expect(p.elapsedFraction).toBeCloseTo(6 / 7, 2);
+    // The full $0.075 fell inside the 24h burn slice: ~2.2%/h against a 52%
+    // gauge with 24h left => it lands past 100%, and empties before the reset.
+    expect(p.basis).toBe("recent");
+    expect(p.recentPctPerHour).toBeCloseTo(2.17, 1);
+    expect(p.projectedEndPercentage).toBeGreaterThan(100);
+    expect(p.status).toBe("over");
+    expect(p.exhaustsInSeconds).toBeLessThan(p.remainingSeconds);
+  });
+
+  test("the estimated Fable gauge paces on the same weekly reset", async () => {
+    const { fable } = await (await fetch(base + "/api/limits")).json();
+    const p = fable.estimate.pace;
+    expect(p.elapsedFraction).toBeCloseTo(6 / 7, 2);
+    expect(p.remainingSeconds).toBeCloseTo(86400, -2);
+    // Fable-only spend ($0.05 in the last 24h) against the $0.10 budget span.
+    expect(p.recentUSDPerHour).toBeCloseTo(0.05 / 24, 4);
+    expect(p.recentPctPerHour).toBeCloseTo(2.08, 1);
+    expect(["ok", "tight", "over"]).toContain(p.status);
+  });
+
+  test("pacing is absent for a window that has no live reset to pace against", async () => {
+    // A snapshot carrying only a weekly window: no five_hour => no 5h pacing,
+    // and no snapshot-derived reset for Fable either way.
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-pace-"));
+    writeFileSync(
+      join(d, "wk.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "mini",
+        model_id: "claude-opus-4-8",
+        model_display: "Opus 4.8",
+        seven_day: { used_percentage: 30, resets_at: nowSec + 86400 },
+      }),
+    );
+    const r = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: d,
+      fableWeeklyBudgetUSD: 0.1,
+    });
+    const body = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    expect(body.snapshot.fiveHour).toBeNull();
+    expect(body.snapshot.sevenDay.pace).not.toBeNull();
+    // The weekly reset still anchors Fable's pacing.
+    expect(body.fable.estimate.pace).not.toBeNull();
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+});
+
 describe("GET /api/limits with a two-point Fable calibration", () => {
   test("offset shifts the gauge off the origin line", async () => {
     // Fable in-window spend is $0.05. With offset $0.02 and budget $0.10 the
@@ -576,5 +652,48 @@ describe("weeklyWindowStartISO (out-of-band reset override)", () => {
     expect(fable.windowStart).toBe(new Date(derivedStartSec * 1000).toISOString());
     expect(fable.fableCostUSD).toBeCloseTo(0.1, 6); // full window again
     r.stop();
+  });
+
+  test("the weekly burn slice is capped at the override start, not 7d elapsed", async () => {
+    // The bug: after an out-of-band reset, the 24h burn slice reached back into
+    // discarded pre-reset spend, so the weekly gauge paced hotter than the
+    // percentage it sits under. With the override putting the reset 1h ago, the
+    // slice must see only that 1h — the 12h-ago row is pre-reset and gone.
+    const dir2 = mkdtempSync(join(tmpdir(), "claude-usage-wcap-"));
+    const store2 = new SqliteStore(join(dir2, "w.db"), { host: "test" });
+    // $0.10 of Opus now (post-reset), $10 of Opus 12h ago (pre-reset).
+    store2.upsert(row("claude-opus-4-8", "post", 4000, nowIso));
+    store2.upsert(
+      row("claude-opus-4-8", "pre", 400_000, new Date((nowSec - 12 * 3600) * 1000).toISOString()),
+    );
+    const sd = join(dir2, "rl");
+    mkdirSync(sd, { recursive: true });
+    writeFileSync(
+      join(sd, "t.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "mini",
+        seven_day: { used_percentage: 50, resets_at: nowSec + 86400 },
+      }),
+    );
+    const resetIso = new Date((nowSec - 3600) * 1000).toISOString(); // reset 1h ago
+    const r = await startServer({
+      store: store2,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: sd,
+      weeklyWindowStartISO: resetIso,
+    });
+    const { snapshot } = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+    const p = snapshot.sevenDay.pace;
+    // Only the post-reset $0.10 over the 1h slice => ~$0.10/h. Uncapped it would
+    // fold in the $10 pre-reset row over 24h and read ~$0.42/h.
+    expect(p.basis).toBe("recent");
+    expect(p.recentUSDPerHour).toBeCloseTo(0.1, 2);
+    expect(p.recentUSDPerHour).toBeLessThan(0.2);
+    r.stop();
+    store2.close();
+    rmSync(dir2, { recursive: true, force: true });
   });
 });

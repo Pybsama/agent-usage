@@ -105,6 +105,7 @@ once both cover a full day.
 | `src/store.ts` | SQLite per-message store + cursor persistence + query helpers |
 | `src/format.ts` | Token/cost formatting, date buckets, chart scaling (shared, tested) |
 | `src/ratelimits.ts` | Parse/read realtime 5h/weekly usage-limit snapshots |
+| `src/pace.ts` | Burn rate vs. allowance for a limit window ("will it last?") |
 | `src/server.ts` | `Bun.serve` dashboard: JSON API + inline HTML shell |
 | `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts |
 | `src/config.ts` | Sync config parse + root resolution + rsync argv (B3) |
@@ -308,6 +309,56 @@ dashboard's units, not Anthropic's internal quota unit** — a self-consistent
 projection of headroom, not a real dollar quota. It's roughest for the blended
 all-models window (models are weighted differently) and cleanest for a single
 model.
+
+### Pacing ("will it last until the reset?")
+
+A percentage and a countdown don't answer the question you actually have
+mid-session: *at the rate I'm going, do I run dry before the reset?* So every
+gauge (5-hour, weekly all-models, and the estimated Fable weekly) also carries a
+`pace` block, computed in `src/pace.ts` and rendered under the bar:
+
+* **A projection on the bar** — a ghost segment from the current fill to where
+  the burn rate lands at the reset, colored by *that* number (so a bar heading
+  past the cap goes red before the fill does) and capped with a wall marker
+  when it reaches 100%.
+* **A tick** at the fraction of the window that has *elapsed* — the on-track
+  mark: where the fill would sit under a perfectly even burn (halfway through
+  the week, it's at 50%). Fill behind it = you've banked a cushion; past it =
+  you're ahead of the clock's budget.
+
+  The tick is a **position**, the ghost is a **projection**, and they can point
+  different ways: Fable can sit behind the tick (cushion banked) and still show
+  a red ghost (the current rate spends that cushion and more before the reset).
+  That's not a contradiction — it's "comfortable so far, too fast right now",
+  which is the whole point of showing both. Being behind the tick means exactly
+  one thing: continuing at your *average* pace lands under 100%. Hover the rate
+  line for that average projection as a number.
+* **`10%/h now · 36%/h to spare`** — your measured burn rate against the
+  *allowance*: the remaining `%` spread over the remaining time, i.e. the
+  fastest you can go from here and still land at exactly 100%. Both are in % of
+  that window per hour, so they're directly comparable to the gauge; hover for
+  the `$/h` and `tok/h` equivalents (measured and allowed).
+* **A verdict** — `on pace` / `tight` / `running out`, then either where the
+  current rate lands you at the reset (`lands ~45% at reset`) or how far you
+  fall short (`empty in 2d 18h — ~1d 23h short of the reset`). "Tight" starts at
+  a projected 85%: under the cap on a straight line, but one busy afternoon
+  from being over it.
+
+The burn rate is measured from the dashboard's own ingested spend over the tail
+of the window — **the last hour** for the 5-hour gauge (the question there is
+"am I about to lose *this* session"), **the last 24 h** for the weekly ones (a
+week-long projection off one hour of work swings absurdly; a full day correctly
+averages in the hours you weren't working). That spend becomes a percentage via
+the same back-extrapolated budget as above, so it inherits the same caveat: the
+units are self-consistent projections, not Anthropic's quota unit. When too
+little of the window has elapsed to measure a slice (under 15 min), the pacing
+falls back to the whole-window average and the line says `avg` instead of `now`.
+
+Fable paces the same way, on the **same weekly reset** as the all-models window
+(the two windows roll over together) — but against its own estimated line, so
+`budget − offset` is the `$` that maps 0→100%. It needs a snapshot for the reset
+instant: with no snapshot at all there's nothing to pace against and the block
+is omitted.
 
 ### The separate Fable weekly limit
 
@@ -628,8 +679,12 @@ starts the dashboard on an ephemeral port against a fixture-populated temp DB an
 exercises every JSON route plus the HTML/`app.js` static assets.
 `test/ratelimits.test.ts` covers snapshot parsing (malformed, window-less,
 freshest-wins) and `test/limits.test.ts` starts a server over a seeded store +
-temp snapshots dir to check `/api/limits` gauges, reset countdowns, and
-window-scoped Fable-5 consumption. For B3, `test/config.test.ts` covers
+temp snapshots dir to check `/api/limits` gauges, reset countdowns,
+window-scoped Fable-5 consumption, and the per-window pacing block.
+`test/pace.test.ts` covers the pacing math directly: allowance vs. measured
+rate, the recent-vs-average basis switch (including the too-short-slice and
+no-budget fallbacks), the ok/tight/over verdict boundaries, and the degenerate
+windows (idle, already full, freshly reset, skewed reset). For B3, `test/config.test.ts` covers
 sync-config parsing (valid/invalid, duplicate hosts, root resolution, rsync argv),
 `test/project.test.ts` covers the remote data-derived project-root heuristic,
 and `test/sync.test.ts` covers multi-root ingest with distinct host labels

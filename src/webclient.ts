@@ -116,11 +116,32 @@ interface LimitEstimate {
   tokenBudget: number;
   tokenRemaining: number;
 }
+/** Burn-rate pacing for one window (see `pace.ts`); null when it can't be projected. */
+interface Pace {
+  elapsedSeconds: number;
+  elapsedFraction: number;
+  remainingSeconds: number;
+  avgPctPerHour: number;
+  allowancePctPerHour: number;
+  recentPctPerHour: number | null;
+  /** "recent" = measured over the window's tail; "average" = whole-window mean. */
+  basis: "recent" | "average";
+  projectedEndPercentage: number;
+  /** Same projection off the whole-window average (what the bar's tick implies). */
+  averageProjectedEndPercentage: number;
+  exhaustsInSeconds: number | null;
+  status: "ok" | "tight" | "over";
+  allowanceUSDPerHour: number | null;
+  recentUSDPerHour: number | null;
+  allowanceTokensPerHour: number | null;
+  recentTokensPerHour: number | null;
+}
 interface LimitWindow {
   usedPercentage: number;
   resetsAt: number;
   resetsInSeconds: number;
   estimate: LimitEstimate | null;
+  pace: Pace | null;
 }
 interface Limits {
   snapshot: {
@@ -150,6 +171,7 @@ interface Limits {
       source?: "calibrated" | "config";
       estimatedUsedPercentage: number;
       estimatedRemainingUSD: number;
+      pace: Pace | null;
     } | null;
     /** GUI calibration state for the current window (null before any point). */
     calibration: { points: number; lastAt: string | null; lastPct: number | null } | null;
@@ -272,7 +294,11 @@ function limitCard(opts: {
   usedPct?: number | null;
   approx?: boolean; // "~48%" — estimated, not measured
   value?: string; // plain value body instead of percentage + bar
-  notes?: string[];
+  /** Where the current burn rate lands at the reset, drawn as a ghost segment. */
+  projectedPct?: number | null;
+  /** 0–1 of the window elapsed: the on-track mark (even burn to the reset). */
+  tickFraction?: number | null;
+  notes?: (string | Node)[];
   title?: string; // hover detail for the whole card
 }): HTMLElement {
   const card = el("div", { class: "limit-card" });
@@ -304,28 +330,162 @@ function limitCard(opts: {
     fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
     fill.style.background = gaugeColor(used);
     track.append(fill);
+    // Where the current rate lands at the reset, as a ghost segment growing out
+    // of the fill. Without it the bar tells the AVERAGE story ("28% used, 32%
+    // of the week gone — comfortable") while the verdict underneath tells the
+    // recent-rate one ("empty 8h early"), and the two read as contradicting
+    // each other. Colored by the projection, so a bar heading past the cap goes
+    // red before the fill does; a projection at or past 100% also caps the far
+    // end of the track — that's the wall it hits.
+    const proj = opts.projectedPct;
+    if (proj !== null && proj !== undefined && proj > used) {
+      const ghost = el("div", { class: "limit-proj" });
+      ghost.style.left = `${Math.max(0, Math.min(100, used))}%`;
+      ghost.style.width = `${Math.max(0, Math.min(100, proj) - Math.max(0, used))}%`;
+      ghost.style.background = gaugeColor(proj);
+      track.append(ghost);
+      if (proj >= 100) track.append(el("div", { class: "limit-wall" }));
+    }
+    // The ON-TRACK mark: how much of the window has elapsed, i.e. where the
+    // fill would be if you burned the cap evenly from reset to reset. It's a
+    // position, not a projection — fill behind it means you have banked a
+    // cushion, and the ghost above says whether the current rate spends it.
+    // (An earlier build made this a second landing point instead, which put it
+    // at ~95% two days into the week and read as nonsense — a marker at this
+    // spot has to mean "where should I be right now".)
+    const tick = opts.tickFraction;
+    if (tick !== null && tick !== undefined) {
+      const mark = el("div", { class: "limit-tick" });
+      const tickPct = Math.max(0, Math.min(100, tick * 100));
+      mark.style.left = `${tickPct}%`;
+      mark.title =
+        `on track: ${Math.round(tickPct)}% of the window has elapsed, ` +
+        `${used}% of the limit is used`;
+      track.append(mark);
+    }
     card.append(pct, track);
   }
-  for (const text of opts.notes ?? []) {
-    card.append(el("div", { class: "limit-note" }, text));
+  for (const note of opts.notes ?? []) {
+    card.append(typeof note === "string" ? el("div", { class: "limit-note" }, note) : note);
   }
   if (opts.title) card.title = opts.title;
   return card;
 }
 
+/** A rate in %/h: one decimal while small, whole numbers once it's coarse. */
+function formatPctRate(pct: number): string {
+  if (!Number.isFinite(pct) || pct <= 0) return "0%";
+  return pct < 10 ? `${pct.toFixed(1)}%` : `${Math.round(pct)}%`;
+}
+
+const PACE_PILL_TEXT: Record<Pace["status"], string> = {
+  ok: "on pace",
+  tight: "tight",
+  over: "running out",
+};
+
+/**
+ * The pacing lines under a gauge — the "will this last?" half of the card.
+ * Line one compares the two rates that matter (what you're burning vs what you
+ * may burn to reach the reset at exactly 100%); line two turns that into the
+ * verdict: where you land at the reset, or how long before you hit the wall.
+ * Rates are in % of the window per hour so they're directly comparable to the
+ * gauge above; the $ and token equivalents ride in the hover title.
+ */
+function paceNotes(p: Pace): HTMLElement[] {
+  const rate = p.recentPctPerHour ?? p.avgPctPerHour;
+  // The $/h sits inline rather than in the title: "0.7%/h" is the number that
+  // compares to the gauge, but "≈$8/h" is the one that means something on its
+  // own, and a hover-only figure is invisible on a phone. Two guards on showing
+  // it: only when the pct is `recent`-based (so the $ and the % describe the
+  // SAME measurement — otherwise a 0%-used window with live spend would print
+  // "0%/h avg (≈ $20/h)", two numbers that contradict each other), and only
+  // when it rounds to at least a cent (a 24h-averaged weekly rate on a light
+  // week is sub-cent, and "≈ $0.00/h" says nothing).
+  const inlineUSD =
+    p.basis === "recent" && p.recentUSDPerHour !== null && p.recentUSDPerHour >= 0.005
+      ? ` (≈ ${formatUsd(p.recentUSDPerHour)}/h)`
+      : "";
+  const rates = el(
+    "div",
+    { class: "limit-note" },
+    `${formatPctRate(rate)}/h ${p.basis === "recent" ? "now" : "avg"}` +
+      inlineUSD +
+      ` · ${formatPctRate(p.allowancePctPerHour)}/h to spare`,
+  );
+  const detail: string[] = [];
+  if (p.recentUSDPerHour !== null) {
+    // Lead with tok/h when the $ rate is sub-cent, so the hover never reduces
+    // to a bare "≈ $0.00/h".
+    const usd = p.recentUSDPerHour >= 0.005 ? `≈ ${formatUsd(p.recentUSDPerHour)}/h` : null;
+    const tok =
+      p.recentTokensPerHour !== null
+        ? `${formatTokens(Math.round(p.recentTokensPerHour))} tok/h`
+        : null;
+    if (usd || tok) {
+      detail.push(`burning ${usd ? usd + (tok ? ` (${tok})` : "") : tok}`);
+    }
+  }
+  if (p.allowanceUSDPerHour !== null) {
+    detail.push(
+      `budget ≈ ${formatUsd(p.allowanceUSDPerHour)}/h` +
+        (p.allowanceTokensPerHour !== null
+          ? ` (${formatTokens(Math.round(p.allowanceTokensPerHour))} tok/h)`
+          : ""),
+    );
+  }
+  detail.push(
+    p.basis === "recent"
+      ? "rate measured over this window's most recent activity"
+      : "rate averaged over the whole window so far (too little elapsed to measure a recent one)",
+  );
+  // The tick on the bar is the even-burn reference, so when the recent rate
+  // disagrees with the window average, say what the average alone would mean —
+  // otherwise a fill sitting comfortably left of the tick and a "running out"
+  // verdict look like a bug rather than two different horizons.
+  if (p.basis === "recent") {
+    detail.push(
+      `at the whole-window average instead: ~${Math.round(p.averageProjectedEndPercentage)}% at reset`,
+    );
+  }
+  rates.title = detail.join("\n");
+
+  const verdict = el("div", { class: "limit-note" });
+  verdict.append(el("span", { class: `pace-pill ${p.status}` }, PACE_PILL_TEXT[p.status]));
+  verdict.append(
+    document.createTextNode(
+      " " +
+        // How far you fall short is the number you can act on — "empty in 4d
+        // 11h" against a 4d 18h countdown is a nudge; the same line against 2d
+        // is an emergency, and the raw countdown alone doesn't distinguish them.
+        (p.status === "over" && p.exhaustsInSeconds !== null
+          ? `empty in ${formatCountdown(p.exhaustsInSeconds)} — ` +
+            `~${formatCountdown(Math.max(0, p.remainingSeconds - p.exhaustsInSeconds))} ` +
+            `short of the reset`
+          : `lands ~${Math.round(p.projectedEndPercentage)}% at reset`),
+    ),
+  );
+  return [rates, verdict];
+}
+
 /** Card for a measured status-line window (5h session / weekly all-models). */
 function windowCard(label: string, w: LimitWindow | null): HTMLElement {
+  const notes: (string | Node)[] = [];
+  if (w?.estimate) {
+    notes.push(
+      `≈ ${formatUsd(w.estimate.costRemainingUSD)} · ` +
+        `${formatTokens(w.estimate.tokenRemaining)} tok left of ` +
+        `~${formatUsd(w.estimate.costBudgetUSD)} (est.)`,
+    );
+  }
+  if (w?.pace) notes.push(...paceNotes(w.pace));
   return limitCard({
     label,
     corner: w ? `resets ${formatCountdown(w.resetsInSeconds)}` : undefined,
     usedPct: w ? w.usedPercentage : null,
-    notes: w?.estimate
-      ? [
-          `≈ ${formatUsd(w.estimate.costRemainingUSD)} · ` +
-            `${formatTokens(w.estimate.tokenRemaining)} tok left of ` +
-            `~${formatUsd(w.estimate.costBudgetUSD)} (est.)`,
-        ]
-      : undefined,
+    projectedPct: w?.pace?.projectedEndPercentage ?? null,
+    tickFraction: w?.pace?.elapsedFraction ?? null,
+    notes: notes.length ? notes : undefined,
   });
 }
 
@@ -350,6 +510,8 @@ function fableCard(f: Limits["fable"]): HTMLElement {
       ),
       usedPct: est.estimatedUsedPercentage,
       approx: true,
+      projectedPct: est.pace?.projectedEndPercentage ?? null,
+      tickFraction: est.pace?.elapsedFraction ?? null,
       // With a calibration offset the bar % is not spent/budget (the line
       // doesn't pass through the origin), so avoid the "$X of $Y" fraction
       // framing and state spend, remaining, and the 100% mark plainly.
@@ -359,6 +521,9 @@ function fableCard(f: Limits["fable"]): HTMLElement {
             `left of ~${formatUsd(est.budgetUSD)} at 100%`
           : `${formatUsd(f.fableCostUSD)} of ~${formatUsd(est.budgetUSD)} · ` +
             `≈ ${formatUsd(est.estimatedRemainingUSD)} left`,
+        // Fable shares the all-models weekly reset, so it paces the same way —
+        // against the same countdown, on its own (estimated) budget line.
+        ...(est.pace ? paceNotes(est.pace) : []),
       ],
       title: `${formatTokens(f.fableTokens)} tokens · ${share}% of your weekly spend`,
     });
