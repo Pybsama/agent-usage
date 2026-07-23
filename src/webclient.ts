@@ -12,6 +12,14 @@ import {
   formatUsd,
   prepSessionHours,
 } from "./format";
+import {
+  buildProjectTree,
+  expandableKeys,
+  sortTree,
+  topLevelKeys,
+  type NodeSortKey,
+  type ProjectNode,
+} from "./group";
 
 interface Totals {
   input: number;
@@ -833,29 +841,51 @@ function renderDetailRecentBody(data: RecentUsage): HTMLElement {
   return wrap;
 }
 
-// --- Projects overview (sortable table) --------------------------------------
+// --- Projects overview (sortable, grouped tree) -------------------------------
 
-type SortKey = "project" | "lastActivity" | "costThisWeek" | "costUSD";
+type SortKey = NodeSortKey;
 
 const sortState: { key: SortKey; dir: 1 | -1 } = { key: "lastActivity", dir: -1 };
 
 /** Activity within this window renders the green "live" dot in the table. */
 const LIVE_SECONDS = 10 * 60;
 
+/**
+ * Expanded node keys. Top-level groups are opened on the first render (see
+ * `expandedInit`) so the table opens on something useful rather than five
+ * closed folders; everything below stays shut until asked for.
+ */
+const expanded = new Set<string>();
+let expandedInit = false;
+
 function renderProjects(projects: ProjectSummary[]): HTMLElement {
   // One reference instant for the whole render, so every row's liveness is
   // judged against the same clock.
   const now = Date.now();
+
+  const tree = sortTree(buildProjectTree(projects), sortState.key, sortState.dir);
+  if (!expandedInit) {
+    for (const k of topLevelKeys(tree)) expanded.add(k);
+    expandedInit = true;
+  }
+
   // Slimmer 1b columns: host rides as a pill in the project cell; tokens and
   // session count move to the row tooltip (still on the detail page in full).
-  const cols: { key: SortKey; label: string; num: boolean; cell: (p: ProjectSummary) => Node }[] = [
+  const cols: { key: SortKey; label: string; num: boolean; cell: (n: ProjectNode) => Node }[] = [
     {
-      key: "project",
+      key: "label",
       label: "Project",
       num: false,
-      cell: (p) => {
-        const c = el("span", {}, projectLabel(p.project));
-        for (const h of p.hosts) c.append(" ", el("span", { class: "pill" }, h));
+      cell: (n) => {
+        const c = el("span", {}, n.label);
+        // Host pills only below the top level: a group spans every host, so
+        // listing them all there is noise rather than information.
+        if (!n.key.startsWith("g:")) {
+          for (const h of n.hosts) c.append(" ", el("span", { class: "pill" }, h));
+        }
+        // Only interior nodes advertise a count — on a leaf it would always
+        // read "1" and add nothing.
+        if (n.children.length) c.append(" ", el("span", { class: "pill count" }, String(n.count)));
         return c;
       },
     },
@@ -863,30 +893,23 @@ function renderProjects(projects: ProjectSummary[]): HTMLElement {
       key: "lastActivity",
       label: "Last activity",
       num: false,
-      cell: (p) => {
+      cell: (n) => {
         // Negative ages (future timestamps from a clock-skewed synced host, or
         // a corrupt row) must NOT read as live — they'd pin the dot green.
-        const ageSec = (now - Date.parse(p.lastActivity)) / 1000;
+        const ageSec = (now - Date.parse(n.lastActivity)) / 1000;
         return ageSec >= 0 && ageSec < LIVE_SECONDS
-          ? el("span", { class: "live" }, `● ${formatRelative(p.lastActivity)}`)
-          : el("span", { class: "muted" }, formatRelative(p.lastActivity));
+          ? el("span", { class: "live" }, `● ${formatRelative(n.lastActivity)}`)
+          : el("span", { class: "muted" }, formatRelative(n.lastActivity));
       },
     },
-    { key: "costThisWeek", label: "This week", num: true, cell: (p) => el("span", {}, formatUsd(p.costThisWeek)) },
-    { key: "costUSD", label: "Total cost", num: true, cell: (p) => el("span", {}, formatUsd(p.costUSD)) },
+    { key: "costThisWeek", label: "This week", num: true, cell: (n) => el("span", {}, formatUsd(n.costThisWeek)) },
+    { key: "costUSD", label: "Total cost", num: true, cell: (n) => el("span", {}, formatUsd(n.costUSD)) },
   ];
 
-  const sorted = [...projects].sort((a, b) => {
-    const k = sortState.key;
-    const av = a[k];
-    const bv = b[k];
-    const cmp =
-      typeof av === "number" && typeof bv === "number"
-        ? av - bv
-        : String(av).localeCompare(String(bv));
-    return cmp * sortState.dir;
-  });
-  const maxCost = Math.max(...projects.map((p) => p.costUSD), 0.0001);
+  // Bars are scaled against the biggest top-level group, so a child's bar is
+  // directly comparable to its parent's rather than being renormalized per
+  // level (which would make a small group's top project look like a big one).
+  const maxCost = Math.max(...tree.map((n) => n.costUSD), 0.0001);
 
   const thead = el("thead");
   const htr = el("tr");
@@ -904,36 +927,99 @@ function renderProjects(projects: ProjectSummary[]): HTMLElement {
     };
     htr.append(th);
   }
-  // Share-of-spend bar (relative to the biggest project) — visual, not sortable.
+  // Share-of-spend bar (relative to the biggest group) — visual, not sortable.
   htr.append(el("th", { style: "cursor:default" }, "Share of spend"));
   thead.append(htr);
 
   const tbody = el("tbody");
-  for (const p of sorted) {
-    const tr = el("tr", {
-      title: `${formatTokens(p.totalTokens)} tokens · ${p.sessionCount} sessions`,
-    });
+
+  const toggle = (n: ProjectNode, open: boolean): void => {
+    if (open) expanded.delete(n.key);
+    else expanded.add(n.key);
+    void renderRoute();
+  };
+
+  const addRow = (n: ProjectNode, depth: number): void => {
+    const open = expanded.has(n.key);
+    // Labels are relative to their parent (`bots/jarvis`, `(root)`), so leaves
+    // carry the full path in the tooltip — otherwise a row like "tmp" under
+    // "other" is unidentifiable.
+    const stats = `${formatTokens(n.totalTokens)} tokens · ${n.sessionCount} sessions`;
+    const tr = el("tr", { title: n.project ? `${n.project}\n${stats}` : stats });
+    if (depth === 0) tr.className = "group-row";
+
     for (const c of cols) {
-      tr.append(el("td", c.num ? { class: "num" } : {}, c.cell(p)));
+      const td = el("td", c.num ? { class: "num" } : {}, c.cell(n));
+      if (c.key === "label") {
+        td.style.paddingLeft = `${10 + depth * 18}px`;
+        // The twisty occupies a fixed slot on every row so labels line up
+        // whether or not a row can expand.
+        const twisty = el(
+          "span",
+          { class: n.children.length ? "twisty" : "twisty empty" },
+          n.children.length ? (open ? "▾" : "▸") : "",
+        );
+        // The twisty is its own click target: a row can both link to a project
+        // and expand (a repo that is itself a cwd and has subdirectories), so
+        // expanding must not be reachable only through the row handler.
+        if (n.children.length) {
+          twisty.onclick = (ev) => {
+            ev.stopPropagation();
+            toggle(n, open);
+          };
+        }
+        td.prepend(twisty);
+      }
+      tr.append(td);
     }
+
     const track = el("div", { class: "share-track" });
     const fill = el("div", { class: "share-fill" });
     // A $0 project (all-unpriced usage) gets NO bar — a floored 1% fill would
     // imply spend that doesn't exist. The floor only applies to real spend.
     fill.style.width =
-      p.costUSD > 0 ? `${Math.max(1, (p.costUSD / maxCost) * 100)}%` : "0";
+      n.costUSD > 0 ? `${Math.max(1, (n.costUSD / maxCost) * 100)}%` : "0";
     track.append(fill);
     tr.append(el("td", {}, track));
+
+    // Linking wins on the row body (a repo row opens its own detail page, as
+    // it did before grouping); expanding lives on the twisty above. A pure
+    // container has nothing to link to, so its whole row toggles.
     tr.onclick = () => {
-      location.hash = "#/project/" + encodeURIComponent(p.project);
+      if (n.project) {
+        location.hash = "#/project/" + encodeURIComponent(n.project);
+        return;
+      }
+      if (n.children.length) toggle(n, open);
     };
+
     tbody.append(tr);
-  }
+    if (open) for (const c of n.children) addRow(c, depth + 1);
+  };
+
+  for (const n of tree) addRow(n, 0);
 
   const table = el("table");
   table.append(thead, tbody);
   const panel = el("div", { class: "panel" });
-  panel.append(el("h2", {}, `Projects (${projects.length})`), table);
+
+  const head = el("div", { class: "panel-head" });
+  head.append(el("h2", {}, `Projects (${projects.length} in ${tree.length} groups)`));
+  // "All open" means every expandable node is open — not merely that something
+  // below the top level is visible, which would be true the moment one group
+  // is expanded and would hide "Expand all" for the rest of the session.
+  const expandable = expandableKeys(tree);
+  if (expandable.length) {
+    const allOpen = expandable.every((k) => expanded.has(k));
+    const toggleAll = el("button", { class: "linkbtn" }, allOpen ? "Collapse all" : "Expand all");
+    toggleAll.onclick = () => {
+      expanded.clear();
+      if (!allOpen) for (const k of expandable) expanded.add(k);
+      void renderRoute();
+    };
+    head.append(toggleAll);
+  }
+  panel.append(head, table);
   return panel;
 }
 

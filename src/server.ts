@@ -888,6 +888,21 @@ const INDEX_HTML = `<!doctype html>
   .share-track { height: 8px; background: var(--panel2); border-radius: 4px;
     overflow: hidden; min-width: 110px; }
   .share-fill { height: 100%; background: var(--accent); border-radius: 4px; }
+  /* Grouped Projects tree */
+  .panel-head { display: flex; justify-content: space-between; align-items: baseline; }
+  .panel-head h2 { margin: 0; }
+  .linkbtn { background: none; border: 0; color: var(--muted); cursor: pointer;
+    font: inherit; font-size: 12px; padding: 0; }
+  .linkbtn:hover { color: var(--accent); }
+  .twisty { display: inline-block; width: 16px; margin-left: -4px;
+    color: var(--muted); font-size: 13px; line-height: 1; cursor: pointer; }
+  .twisty.empty { visibility: hidden; cursor: default; }
+  tbody tr.group-row { font-weight: 600; }
+  tbody tr.group-row .twisty { color: var(--fg); }
+  /* Hover last, and at least as specific as the group-row rule above —
+     otherwise an equal-specificity tie leaves group twisties with no hover. */
+  .twisty:hover, tbody tr.group-row .twisty:hover { color: var(--accent); }
+  .pill.count { font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>

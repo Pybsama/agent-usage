@@ -98,6 +98,7 @@ once both cover a full day.
 |---|---|
 | `src/pricing.ts` | Model pricing table + cost math (**edit prices here**) |
 | `src/project.ts` | `cwd` → canonical project-root normalization |
+| `src/group.ts` | Folder/repo/name grouping for the dashboard Projects tree |
 | `src/parse.ts` | One JSONL line → a `UsageRow` (or null) |
 | `src/scan.ts` | Recursive incremental scanner + dedup |
 | `src/aggregate.ts` | Day / project / grand-total / unknown-model views |
@@ -157,12 +158,41 @@ bun run src/main.ts serve --db /path/to/usage.db --port 9000 \
 Defaults: `--port 8787`, `--host 0.0.0.0` (reachable over Tailscale from the
 other machine), `--interval 5` minutes (`0` = ingest once, no loop).
 
-**Views.** Projects overview (default): a sortable table of every project — last
-activity (with a green live dot for activity in the last 10 min), cost this
-week, total cost, a share-of-spend bar, and the host as a pill on the project
-name (tokens and session count sit in the row tooltip). Click a row for the
-project detail: hand-rolled SVG daily cost/token bar charts, the per-model
-split, and recent sessions. The header bar carries compact today / week /
+**Views.** Projects overview (default): a sortable, grouped tree of every
+project — last activity (with a green live dot for activity in the last 10
+min), cost this week, total cost, a share-of-spend bar, and the host as a pill
+on the project name (full path, tokens and session count sit in the row
+tooltip). Click any row that is a project for its detail: hand-rolled SVG daily
+cost/token bar charts, the per-model split, and recent sessions.
+
+*Grouping* (`src/group.ts`) is presentation-only — attribution in the DB is
+untouched, and every concrete project keeps its own row, path and detail page.
+Precise attribution produces ~195 rows, most of them subdirectories of a handful
+of repos (and several labelled just `jarvis`), so the table folds them:
+
+1. **Repo root** — a path is charged to the first directory below its containing
+   folder, and that folder becomes the top-level group. So
+   `~/source/private/muninn/benchmarks/scratch/…` sits under `muninn`, which
+   sits under `source/private`. Sub-rows are labelled relative to their repo
+   (`bots/jarvis`, `(root)`) so same-named leaves stay distinguishable.
+2. **Name buckets** — repos in the same group whose names match a bucket pattern
+   (`NAME_BUCKETS`, currently just `jarvis`/`javrvis`) merge into one node, so
+   `javrvis`, `javrvis-users-table`, `jarvis-search-dashboard` and
+   `presentation-jarvis` read as one `jarvis` line. A bucket that catches only
+   one repo is dropped rather than left as a pointless level.
+
+Paths outside a home dir (`/private/tmp/…` scratchpads), dot-directories and the
+bare home dir land in an `other` group. Top-level groups open on first render;
+`Expand all` / `Collapse all` toggles the rest (it reads `Collapse all` only when
+*every* expandable node is open, not merely when one group is).
+
+A repo row is usually a project in its own right *and* a parent of its
+subdirectory projects — `~/source/private/muninn` is both the $8.7k project and
+the parent of ~77 benchmark scratch dirs. Such rows do both: the **twisty**
+expands, the **rest of the row** opens that project's detail page. Rows with
+nothing of their own to link to (groups, name buckets, repos whose root was
+never a cwd) toggle wherever you click. Totals on every group row are the
+sum of the subtree, and the whole tree reconciles to the flat total. The header bar carries compact today / week /
 month / all-time cost stats (tokens in the tooltip), with a visible warning
 banner when the unknown-model (unpriced) bucket is non-empty. Above the tabs, a
 **realtime usage-limits** card row shows the 5-hour and weekly (7-day) limit
@@ -604,7 +634,12 @@ sync-config parsing (valid/invalid, duplicate hosts, root resolution, rsync argv
 `test/project.test.ts` covers the remote data-derived project-root heuristic,
 and `test/sync.test.ts` covers multi-root ingest with distinct host labels
 (same project from two hosts → both hosts, no double count), remote project-root
-derivation end to end, and cross-host upsert precedence.
+derivation end to end, and cross-host upsert precedence. `test/group.test.ts`
+covers the dashboard grouping: folder/repo classification (including
+`~/private` vs `~/source/private`, group dirs used as a cwd, and the `other`
+fallback), the jarvis name bucket and its single-repo unwrap, recursive sorting,
+and the invariant that every project lands in exactly one leaf with group totals
+summing to the flat total.
 
 ## Validation against ccusage (B2b)
 
