@@ -259,6 +259,17 @@ export const MAIN_SESSION_AGENT = "(main session)";
 export const UNLINKED_AGENT = "(unknown agent)";
 
 /**
+ * Separator for in-memory composite map keys (e.g. `hour + SEP + project`).
+ * NUL is the one byte that cannot occur in a project path, so the key stays
+ * unambiguous for paths containing any other character.
+ *
+ * MUST stay a `\u0000` escape: a literal NUL byte in the source makes git
+ * classify this file as binary, which silently breaks `git diff` on it and
+ * makes `grep`/`rg` return nothing for the whole file.
+ */
+const KEY_SEP = "\u0000";
+
+/**
  * Token/cost totals for one subagent type (or the main-session / unlinked
  * buckets). Like the built-in /usage insights this is a slice of overall
  * usage, but with real pricing-folded dollars.
@@ -1148,6 +1159,9 @@ export class SqliteStore
    * which needs exact time placement that Prometheus ingest-time scrapes
    * cannot provide. `from`/`to` are ISO instants (inclusive); when absent the
    * window defaults to the trailing `hours` (168 = 7 days).
+   *
+   * Rows arrive grouped by (hour, project, model) and are re-folded to
+   * (hour, project) in memory, keyed by `hour + KEY_SEP + project`.
    */
   hourTotalsByProject(filter: {
     from?: string;
@@ -1200,7 +1214,7 @@ export class SqliteStore
       { hour: string; project: string; totalTokens: number; costUSD: number; messages: number }
     >();
     for (const r of rows) {
-      const key = `${r.hour} ${r.project}`;
+      const key = `${r.hour}${KEY_SEP}${r.project}`;
       let t = map.get(key);
       if (!t) {
         map.set(
