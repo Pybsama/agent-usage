@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS messages (
   agent_id       TEXT,
   PRIMARY KEY (message_id, request_id)
 );
+-- Range index for the rolling-window queries (usageSince / usageBetween /
+-- recentByProjectModel and the limit-pacing burn slices), which all filter on
+-- a timestamp lower bound (some also an upper bound). Without it every such
+-- call is a full table scan; the dashboard /api/limits hot path issues several
+-- per request. IF NOT EXISTS + running on each open backfills existing DBs.
+CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
 
 CREATE TABLE IF NOT EXISTS cursors (
   file        TEXT PRIMARY KEY,
