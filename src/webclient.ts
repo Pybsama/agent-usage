@@ -298,6 +298,7 @@ interface CalWeek {
 const app = document.getElementById("app")!;
 const sub = document.getElementById("sub")!;
 const hstats = document.getElementById("hstats")!;
+const hwindow = document.getElementById("hwindow")!;
 
 async function getJSON<T>(url: string): Promise<T> {
   const r = await fetch(url);
@@ -872,12 +873,20 @@ type RecentMetric = "cost" | "tokens";
 // Its OWN var — deliberately not the tabs' `usageMetric`, so the two panels stay
 // independent. Defaults to cost ("which project is burning too much $").
 let recentMetric: RecentMetric = "cost";
-// Overview panel window: either a rolling window in minutes (60/1440/10080) or
-// "weekly" — usage since the last weekly limit reset, aligned to the "Weekly ·
-// all models" gauge (the server resolves the reset instant). Defaults to weekly.
-// The value serializes straight into the query (`?window=60`/`?window=weekly`).
-// Changing it re-fetches /api/recent (the window is a server-side query param).
-let recentWindow: number | "weekly" = "weekly";
+// The shared "activity window" driving all three windowed overview panels (the
+// by-model series, Recent usage, and Delegation): a rolling window in minutes
+// (60/1440/10080) or "weekly" (usage since the last weekly limit reset, aligned
+// to the "Weekly · all models" gauge). One control at the top of the overview
+// sets it for all three; the value serializes straight into each query
+// (`?window=60`/`?window=weekly`), persists in localStorage, and defaults to 7d.
+const OVERVIEW_WINDOW_KEY = "overviewWindow";
+function loadOverviewWindow(): number | "weekly" {
+  const v = localStorage.getItem(OVERVIEW_WINDOW_KEY);
+  if (v === "weekly") return "weekly";
+  const n = Number(v);
+  return n === 60 || n === 1440 || n === 10080 ? n : 10080;
+}
+let overviewWindow: number | "weekly" = loadOverviewWindow();
 // Same idea, but its OWN var for the project detail page's "Recent activity"
 // section (toggles 1h/24h/7d, defaults to 24h) so it stays independent of the
 // overview panel above.
@@ -982,7 +991,7 @@ function renderRecent(data: RecentUsage): HTMLElement {
   // Window phrasing for the freshness note and empty states. "Since reset" is
   // an open-ended span (server-anchored to the weekly reset), so it reads
   // differently from the fixed rolling windows.
-  const weekly = recentWindow === "weekly";
+  const weekly = overviewWindow === "weekly";
   const spanNote = weekly
     ? "Since the weekly reset"
     : `Last ${windowLabel(data.window.windowMinutes)}`;
@@ -994,32 +1003,9 @@ function renderRecent(data: RecentUsage): HTMLElement {
   const head = el("div", { class: "recent-head" });
   head.append(el("h2", { style: "margin:0" }, `Recent usage · by project & model`));
 
+  // Window is the shared "Activity window" bar at the top of the overview; this
+  // panel keeps only its Cost/Tokens metric toggle.
   const toggles = el("div", { class: "recent-toggles" });
-  const winToggle = el("div", { class: "seg" });
-  const mkWin = (text: string, mode: number | "weekly") => {
-    const b = el("button", mode === recentWindow ? { class: "active" } : {}, text);
-    b.onclick = async () => {
-      if (mode === recentWindow) return;
-      recentWindow = mode;
-      // The window is a server-side param, so re-fetch — but only THIS panel, not
-      // the whole overview (nulling `recent` would make renderRoute reload all
-      // five endpoints and flash the page).
-      try {
-        recent = await getJSON<RecentUsage>("/api/recent?window=" + recentWindow);
-        void renderRoute();
-      } catch (err) {
-        app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
-      }
-    };
-    return b;
-  };
-  winToggle.append(
-    mkWin("Since reset", "weekly"),
-    mkWin("1h", 60),
-    mkWin("24h", 1440),
-    mkWin("7d", 10080),
-  );
-
   const metricToggle = el("div", { class: "seg" });
   const mkMetric = (text: string, metric: RecentMetric) => {
     const b = el("button", metric === recentMetric ? { class: "active" } : {}, text);
@@ -1030,7 +1016,7 @@ function renderRecent(data: RecentUsage): HTMLElement {
     return b;
   };
   metricToggle.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
-  toggles.append(winToggle, metricToggle);
+  toggles.append(metricToggle);
   head.append(toggles);
   panel.append(head);
 
@@ -1230,16 +1216,12 @@ function renderDetailRecentBody(data: RecentUsage): HTMLElement {
 // --- By-model time series (stacked columns) ----------------------------------
 
 type SeriesMetric = "cost" | "tokens";
-// The series panel keeps its OWN toggle state — deliberately not shared with the
-// by-project `recentWindow`/`recentMetric` (see the note near those), so the two
-// panels stay independent. Same vocabulary as the other panels (minutes or
-// "weekly" = since the weekly reset); 1h default keeps this the burn-now view.
-let seriesWindow: number | "weekly" = 60;
+// The window is the shared `overviewWindow`; the metric stays panel-local.
 let seriesMetric: SeriesMetric = "cost";
-// Monotonic token for the rail's window refetch: rapid 1h/24h toggles can resolve
-// out of order, and only the latest-issued request may commit `series` — otherwise
-// the chart could show one window's data under the other window's label.
-let seriesReq = 0;
+// Monotonic token for the shared window refetch (see `setOverviewWindow`): rapid
+// toggles can resolve out of order, and only the latest-issued batch may commit —
+// otherwise a panel could show one window's data under the current window's label.
+let overviewReq = 0;
 // Set when a window refetch fails; rendered inside the series panel instead of
 // replacing the whole dashboard with an error.
 let seriesError: string | null = null;
@@ -1258,9 +1240,9 @@ let seriesError: string | null = null;
 // Human label for the current series window, shared by the empty-state text
 // and the caption under the chart.
 function seriesWindowLabel(): string {
-  if (seriesWindow === "weekly") return "Since weekly reset";
-  if (seriesWindow === 60) return "Last hour";
-  if (seriesWindow === 1440) return "Last 24h";
+  if (overviewWindow === "weekly") return "Since weekly reset";
+  if (overviewWindow === 60) return "Last hour";
+  if (overviewWindow === 1440) return "Last 24h";
   return "Last 7d";
 }
 
@@ -1271,44 +1253,9 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   // Header: title + window (1h/24h) and metric (Cost/Tokens) toggles.
   const head = el("div", { class: "series-head" });
   head.append(el("h2", { style: "margin:0" }, "By model over time"));
+  // Window is the shared "Activity window" bar at the top of the overview; this
+  // panel keeps only its Cost/Tokens metric toggle.
   const toggles = el("div", { class: "series-toggles" });
-
-  const winToggle = el("div", { class: "seg" });
-  const mkWin = (text: string, win: number | "weekly") => {
-    const b = el("button", win === seriesWindow ? { class: "active" } : {}, text);
-    b.onclick = async () => {
-      if (win === seriesWindow) return;
-      seriesWindow = win;
-      seriesError = null;
-      const token = ++seriesReq;
-      // The window is a server-side param, so re-fetch — but only THIS panel
-      // (nulling `series` would make renderRoute reload the whole overview).
-      try {
-        const next = await getJSON<RecentModelSeries>(
-          "/api/recent-series?window=" + win,
-        );
-        // Only the latest-issued request for the still-current window may commit:
-        // two fast toggles resolving out of order can't leave `series` holding
-        // 24h data while `seriesWindow` reads "1h".
-        if (token !== seriesReq || win !== seriesWindow) return;
-        series = next;
-      } catch (err) {
-        if (token !== seriesReq || win !== seriesWindow) return;
-        // A failed refetch must not wipe the dashboard — show the error in this
-        // panel only (renderSeriesPanel short-circuits on `seriesError`).
-        seriesError = String(err);
-      }
-      void renderRoute();
-    };
-    return b;
-  };
-  winToggle.append(
-    mkWin("Since reset", "weekly"),
-    mkWin("1h", 60),
-    mkWin("24h", 1440),
-    mkWin("7d", 10080),
-  );
-
   const metricToggle = el("div", { class: "seg" });
   const mkMetric = (text: string, metric: SeriesMetric) => {
     const b = el("button", metric === seriesMetric ? { class: "active" } : {}, text);
@@ -1319,7 +1266,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
     return b;
   };
   metricToggle.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
-  toggles.append(winToggle, metricToggle);
+  toggles.append(metricToggle);
   head.append(toggles);
   panel.append(head);
 
@@ -1668,15 +1615,8 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
 // --- Delegation breakdown (parent model → child model) -----------------------
 
 type DelegationMetric = "cost" | "tokens";
-// Its OWN toggle state — like the series/recent panels, deliberately independent
-// so answering "where does Fable's spend go" doesn't perturb the other panels.
-// Same window vocabulary as Recent Usage (weekly = "Since reset"), default weekly
-// (the fable-orchestrate campaigns this measures span a whole weekly window).
-let delegationWindow: number | "weekly" = "weekly";
+// The window is the shared `overviewWindow`; the metric stays panel-local.
 let delegationMetric: DelegationMetric = "cost";
-// Fetch-race token: rapid window toggles can resolve out of order, and only the
-// latest-issued request may commit `delegation` (same guard as `seriesReq`).
-let delegationReq = 0;
 // Set when a window refetch fails; rendered inside this panel only, never
 // replacing the whole dashboard.
 let delegationError: string | null = null;
@@ -1704,38 +1644,9 @@ function renderDelegationPanel(data: Delegation): HTMLElement {
   // Header: title + window (Since reset/1h/24h/7d) and metric (Cost/Tokens) toggles.
   const head = el("div", { class: "recent-head" });
   head.append(el("h2", { style: "margin:0" }, "Delegation · parent → child model"));
+  // Window is the shared "Activity window" bar at the top of the overview; this
+  // panel keeps only its Cost/Tokens metric toggle.
   const toggles = el("div", { class: "recent-toggles" });
-
-  const winToggle = el("div", { class: "seg" });
-  const mkWin = (text: string, mode: number | "weekly") => {
-    const b = el("button", mode === delegationWindow ? { class: "active" } : {}, text);
-    b.onclick = async () => {
-      if (mode === delegationWindow) return;
-      delegationWindow = mode;
-      delegationError = null;
-      const token = ++delegationReq;
-      // The window is a server-side param, so re-fetch — but only THIS panel
-      // (nulling `delegation` would make renderRoute reload the whole overview).
-      try {
-        const next = await getJSON<Delegation>("/api/delegation?window=" + delegationWindow);
-        // Only the latest-issued request for the still-current window may commit.
-        if (token !== delegationReq || mode !== delegationWindow) return;
-        delegation = next;
-      } catch (err) {
-        if (token !== delegationReq || mode !== delegationWindow) return;
-        delegationError = String(err);
-      }
-      void renderRoute();
-    };
-    return b;
-  };
-  winToggle.append(
-    mkWin("Since reset", "weekly"),
-    mkWin("1h", 60),
-    mkWin("24h", 1440),
-    mkWin("7d", 10080),
-  );
-
   const metricToggle = el("div", { class: "seg" });
   const mkMetric = (text: string, metric: DelegationMetric) => {
     const b = el("button", metric === delegationMetric ? { class: "active" } : {}, text);
@@ -1746,7 +1657,7 @@ function renderDelegationPanel(data: Delegation): HTMLElement {
     return b;
   };
   metricToggle.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
-  toggles.append(winToggle, metricToggle);
+  toggles.append(metricToggle);
   head.append(toggles);
   panel.append(head);
 
@@ -1755,10 +1666,10 @@ function renderDelegationPanel(data: Delegation): HTMLElement {
     return panel;
   }
 
-  const weekly = delegationWindow === "weekly";
+  const weekly = overviewWindow === "weekly";
   const spanTail = weekly
     ? "since the weekly reset"
-    : `in the last ${windowLabel(typeof delegationWindow === "number" ? delegationWindow : 10080)}`;
+    : `in the last ${windowLabel(typeof overviewWindow === "number" ? overviewWindow : 10080)}`;
 
   // Rank parents by the active metric, dropping any with no measurable value in
   // it (a parent can be $0 in Cost view if all its rows are on unpriced models).
@@ -2401,9 +2312,9 @@ async function loadOverview(): Promise<void> {
     getJSON<{ tags: TagTotals[] }>("/api/tags?kind=mcp"),
     getJSON<Limits>("/api/limits"),
     getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration"),
-    getJSON<RecentUsage>("/api/recent?window=" + recentWindow),
-    getJSON<RecentModelSeries>("/api/recent-series?window=" + seriesWindow),
-    getJSON<Delegation>("/api/delegation?window=" + delegationWindow),
+    getJSON<RecentUsage>("/api/recent?window=" + overviewWindow),
+    getJSON<RecentModelSeries>("/api/recent-series?window=" + overviewWindow),
+    getJSON<Delegation>("/api/delegation?window=" + overviewWindow),
   ]);
   delegation = dg;
   summary = s;
@@ -2420,6 +2331,58 @@ async function loadOverview(): Promise<void> {
   delegationError = null;
 }
 
+/**
+ * Switch the shared activity window: persist it, re-fetch the three windowed
+ * panels (by-model series, Recent usage, Delegation) together, then re-render.
+ * A monotonic token drops out-of-order responses from rapid toggles. A failed
+ * batch surfaces in the series/delegation error slots rather than wiping the
+ * dashboard.
+ */
+async function setOverviewWindow(win: number | "weekly"): Promise<void> {
+  if (win === overviewWindow) return;
+  overviewWindow = win;
+  localStorage.setItem(OVERVIEW_WINDOW_KEY, win === "weekly" ? "weekly" : String(win));
+  const token = ++overviewReq;
+  seriesError = null;
+  delegationError = null;
+  try {
+    const [r, sr, dg] = await Promise.all([
+      getJSON<RecentUsage>("/api/recent?window=" + win),
+      getJSON<RecentModelSeries>("/api/recent-series?window=" + win),
+      getJSON<Delegation>("/api/delegation?window=" + win),
+    ]);
+    if (token !== overviewReq) return; // a later toggle superseded this batch
+    recent = r;
+    series = sr;
+    delegation = dg;
+  } catch (err) {
+    if (token !== overviewReq) return;
+    seriesError = String(err);
+    delegationError = String(err);
+  }
+  void renderRoute();
+}
+
+/**
+ * The single "Activity window" control: one segmented toggle that drives the
+ * by-model chart, Recent usage, and Delegation together, replacing their old
+ * per-panel window toggles. Rendered into the header bar (#hwindow) so it costs
+ * no vertical space and the four panels stay above the fold.
+ */
+function renderWindowBar(): HTMLElement {
+  const bar = el("div", { class: "window-bar" });
+  bar.append(el("span", { class: "window-bar-label" }, "Activity window"));
+  const seg = el("div", { class: "seg" });
+  const mk = (text: string, win: number | "weekly") => {
+    const b = el("button", win === overviewWindow ? { class: "active" } : {}, text);
+    b.onclick = () => void setOverviewWindow(win);
+    return b;
+  };
+  seg.append(mk("Since reset", "weekly"), mk("1h", 60), mk("24h", 1440), mk("7d", 10080));
+  bar.append(seg);
+  return bar;
+}
+
 async function renderRoute(): Promise<void> {
   const hash = location.hash;
   const detail = hash.match(/^#\/project\/(.+)$/);
@@ -2428,6 +2391,7 @@ async function renderRoute(): Promise<void> {
   // dispatching — renderHeader repopulates on the overview path — so no route
   // (or error path, or future page) can leak the previous page's totals.
   hstats.replaceChildren();
+  hwindow.replaceChildren(); // only the overview uses the shared window control
   try {
     if (session) {
       await renderSessionDetail(decodeURIComponent(session[1]!));
@@ -2443,26 +2407,27 @@ async function renderRoute(): Promise<void> {
       !delegation
     )
       await loadOverview();
-    // Two-column layout: the main column holds the model-centric panels (the
-    // by-model series chart, which benefits most from width, then delegation)
-    // followed by the tabs; the sticky right rail holds the by-project Recent
-    // Usage bars, which read fine narrow. On narrow screens the grid collapses
-    // to one column and everything stacks in DOM order — Limits, By model,
-    // Delegation, Recent, tabs — so unlike the previous arrangement no JS
-    // placement is needed. The collapsed calibration history sits last: it's
-    // reference material, deliberately below the fold.
+    // Layout 1C (side-by-side variant) — two equal-height 50/50 rows over a
+    // full-width tabs section: Usage limits beside By-model-over-time up top,
+    // then Recent usage beside Delegation. Each row uses grid
+    // align-items:stretch so the shorter card grows to the taller (the chart and
+    // Recent usage are the height-drivers). This keeps the whole overview
+    // compact enough to read on half a screen; below ~1100px both rows collapse
+    // to a stack. The collapsed calibration history sits last: reference
+    // material, below the fold.
     const layout = el("div", { class: "layout" });
-    const rail = el("div", { class: "rail" });
-    rail.append(renderRecent(recent!));
+    const topRow = el("div", { class: "row-top" });
+    topRow.append(renderLimits(limits!), renderSeriesPanel(series!, limits));
+    const row2 = el("div", { class: "row2" });
+    row2.append(renderRecent(recent!), renderDelegationPanel(delegation!));
     layout.append(
-      renderLimits(limits!),
-      renderSeriesPanel(series!, limits),
-      renderDelegationPanel(delegation!),
-      rail,
+      topRow,
+      row2,
       renderOverviewBody(projects!, models!, agentTypes!, skillTags!, mcpTags!),
     );
     const hist = renderFableHistory(calHistory ?? []);
     if (hist) layout.append(hist);
+    hwindow.replaceChildren(renderWindowBar()); // the shared window toggle sits in the header
     app.replaceChildren(renderHeader(summary!), layout);
   } catch (err) {
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));

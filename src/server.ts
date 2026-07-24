@@ -1075,7 +1075,7 @@ const INDEX_HTML = `<!doctype html>
     letter-spacing: .06em; }
   .hstat .val { font-size: 16px; font-weight: 650; }
   .hstat.dim .val { color: var(--muted); }
-  main { padding: 16px 24px 48px; max-width: 1100px; }
+  main { padding: 16px 24px 48px; }
   .cards { display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0 8px; }
   .card {
     background: var(--panel); border: 1px solid var(--border);
@@ -1236,20 +1236,40 @@ const INDEX_HTML = `<!doctype html>
   .twisty { display: inline-block; width: 16px; margin-left: -4px;
     color: var(--muted); font-size: 13px; line-height: 1; cursor: pointer; }
   .twisty.empty { visibility: hidden; cursor: default; }
-  /* Two-column overview: a sticky right rail (Recent usage by project) beside
-     the main column (limits, by-model series, delegation, tabs) on wide screens
-     (≥1500px). The rail sits in normal DOM flow after the delegation panel, so
-     below the breakpoint it simply stacks there — no reflow. On wide screens the
-     rail moves to column 2 and spans every main-column row (span 100 > any real
-     row count), staying pinned while scrolling. */
-  .layout { display: grid; grid-template-columns: 1fr; gap: 0 24px; }
-  @media (min-width: 1500px) {
-    main { max-width: 1540px; }
-    .layout { grid-template-columns: minmax(0, 1fr) 400px; }
-    .layout > :not(.rail) { grid-column: 1; min-width: 0; }
-    .layout > .rail { grid-column: 2; grid-row: 1 / span 100;
-      position: sticky; top: 16px; align-self: start; }
-  }
+  /* Layout 1C — one full-width column: the usage-limit cards in full, the
+     by-model series chart as a full-width hero, a Recent/Delegation 50/50 row,
+     then the tabs. Panels stack in DOM flow (their own 16px margins make the
+     gaps). The main element is uncapped, so this fills the whole page width. */
+  .layout { display: block; }
+  /* The shared "Activity window" control lives in the header bar (see #hwindow),
+     one toggle driving the by-model chart, Recent usage, and Delegation together
+     — no dedicated row, so the four panels fit above the fold. */
+  .hwindow { display: flex; align-items: center; gap: 10px; }
+  .window-bar { display: flex; align-items: center; gap: 10px; }
+  .window-bar-label { font-size: 12px; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .04em; font-weight: 600; }
+  /* Recent usage + Delegation share one row and match heights: align-items
+     stretch grows the shorter card to the taller. Collapses to a stack when the
+     two would get too narrow side by side. */
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px;
+    align-items: stretch; }
+  @media (max-width: 1100px) { .row2 { grid-template-columns: 1fr; } }
+  /* Top row (side-by-side variant): Usage limits beside the by-model chart,
+     equal height. The limits wrap becomes a flex column and its card grid fills
+     the leftover height, so the cards grow taller to match the chart instead of
+     sitting short with a gap beneath. Within the block the two measured limits
+     (5-hour, weekly) share the top row and Fable spans the full width beneath —
+     Fable is the extra, estimated gauge, set apart so it's easy to drop once
+     it's a first-class limit like the others. grid-auto-rows:1fr keeps both
+     rows equal so the block fills its half. */
+  .row-top { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px;
+    align-items: stretch; }
+  .row-top > div:first-child { display: flex; flex-direction: column; }
+  .row-top .limit-cards { flex: 1; grid-template-columns: 1fr 1fr;
+    grid-auto-rows: minmax(0, 1fr); }
+  .row-top .limit-cards > :last-child { grid-column: 1 / -1; }
+  @media (max-width: 1100px) { .row-top { grid-template-columns: 1fr; } }
+  @media (max-width: 560px) { .row-top .limit-cards { grid-template-columns: 1fr; } }
   .series-head { display: flex; justify-content: space-between; align-items: center;
     gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
   .series-toggles { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -1290,6 +1310,7 @@ const INDEX_HTML = `<!doctype html>
     <h1>Claude Usage</h1>
     <div class="sub" id="sub">loading…</div>
   </div>
+  <div class="hwindow" id="hwindow"></div>
   <div class="hstats" id="hstats"></div>
 </header>
 <main id="app"><div class="loading">Loading…</div></main>
