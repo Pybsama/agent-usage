@@ -327,6 +327,17 @@ describe("GET /api/recent", () => {
     expect((await get("/api/recent?window=%20")).body.window.windowMinutes).toBe(60);
   });
 
+  test("window=weekly anchors to the reset (trailing 7 days without a snapshot)", async () => {
+    // No rate-limit snapshot is configured (empty dir), so the weekly window
+    // falls back to a trailing 7 days — 10080 minutes — matching the weekly
+    // gauge's own no-snapshot behaviour.
+    const { status, body } = await get("/api/recent?window=weekly");
+    expect(status).toBe(200);
+    expect(body.window.windowMinutes).toBe(10080);
+    expect(body.projects).toEqual([]);
+    expect(body.models).toEqual([]);
+  });
+
   test("project param passes the filter through with a 7-day window", async () => {
     const project = "/Users/rune/source/private/torrent-manager";
     const { status, body } = await get(

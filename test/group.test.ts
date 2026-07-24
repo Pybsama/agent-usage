@@ -87,13 +87,32 @@ describe("classifyProject", () => {
     });
   });
 
-  test("paths outside a home dir fall to other, as their own leaf", () => {
+  test("a /private/tmp session scratchpad lands in the scratchpad group", () => {
     const c = classifyProject(
       "/private/tmp/claude-501/mdx-blog-treatment-wt/bots/jarvis",
     );
-    expect(c.group).toBe("other");
+    expect(c.group).toBe("scratchpad");
     expect(c.repoPath).toBe("/private/tmp/claude-501/mdx-blog-treatment-wt/bots/jarvis");
-    expect(c.repoLabel).toBe("jarvis");
+    // No encoded owner here, so the tail stands alone.
+    expect(c.repoLabel).toBe("mdx-blog-treatment-wt/bots/jarvis");
+  });
+
+  test("a scratchpad path decodes its owning repo and drops the scaffolding", () => {
+    const c = classifyProject(
+      "/private/tmp/claude-501/-Users-rune-source-private-mimir/61fc9844-de7d-4d48-83f0-a477dcb9d995/scratchpad/main-wt/bots/jarvis",
+    );
+    expect(c.group).toBe("scratchpad");
+    // owner (mimir) + the meaningful tail; the session UUID and the literal
+    // "scratchpad" holder are dropped.
+    expect(c.repoLabel).toBe("mimir/main-wt/bots/jarvis");
+  });
+
+  test("a scratchpad path with no bot suffix still decodes an owner", () => {
+    const c = classifyProject(
+      "/private/tmp/claude-501/-Users-rune-source-private-muninn/0d971f2b-1402-4ced-999e-18e75431dffd/scratchpad/pr258-review",
+    );
+    expect(c.group).toBe("scratchpad");
+    expect(c.repoLabel).toBe("muninn/pr258-review");
   });
 
   test("dot-directories and the bare home dir fall to other", () => {
@@ -298,6 +317,34 @@ describe("buildProjectTree", () => {
     };
     walk(tree);
     expect(leaves.sort()).toEqual([...paths].sort());
+  });
+
+  test("scratchpads collect under one flat 'scratchpad' group, not a jarvis bucket", () => {
+    const tree = buildProjectTree([
+      p("/private/tmp/claude-501/-Users-rune-source-private-mimir/61fc9844-de7d-4d48-83f0-a477dcb9d995/scratchpad/main-wt/bots/jarvis", { costUSD: 3 }),
+      p("/private/tmp/claude-501/-Users-rune-source-private-muninn/47d9cbf9-1531-4d7f-ae9b-16767a93212d/scratchpad/pr354-wt/bots/jarvis", { costUSD: 2 }),
+      p("/private/tmp/claude-501/mdx-blog-treatment-wt/bots/jarvis", { costUSD: 1 }),
+      // A real repo also has bots/jarvis — it must NOT be pulled into scratchpad.
+      p("/Users/rune/source/private/muninn/bots/jarvis", { costUSD: 5 }),
+    ]);
+    const scratch = at(tree, ["scratchpad"]);
+    expect(scratch.count).toBe(3);
+    expect(scratch.costUSD).toBe(6);
+    // Flat leaves — the jarvis-matching labels do not create a nested bucket.
+    expect(scratch.children.every((c) => !c.key.startsWith("b:"))).toBe(true);
+    expect(scratch.children.map((c) => c.label).sort()).toEqual([
+      "mdx-blog-treatment-wt/bots/jarvis",
+      "mimir/main-wt/bots/jarvis",
+      "muninn/pr354-wt/bots/jarvis",
+    ]);
+    // Each leaf links straight to its own concrete project path.
+    const mimir = at(tree, ["scratchpad", "mimir/main-wt/bots/jarvis"]);
+    expect(mimir.project).toBe(
+      "/private/tmp/claude-501/-Users-rune-source-private-mimir/61fc9844-de7d-4d48-83f0-a477dcb9d995/scratchpad/main-wt/bots/jarvis",
+    );
+    // The real repo's bots/jarvis stays under source/private, untouched.
+    const realJarvis = at(tree, ["source/private", "muninn/bots/jarvis"]);
+    expect(realJarvis.project).toBe("/Users/rune/source/private/muninn/bots/jarvis");
   });
 
   test("handles an empty project list", () => {

@@ -14,7 +14,9 @@ import {
 } from "./format";
 import {
   buildProjectTree,
+  classifyProject,
   expandableKeys,
+  SCRATCHPAD_GROUP,
   sortTree,
   topLevelKeys,
   type NodeSortKey,
@@ -203,6 +205,11 @@ async function getJSON<T>(url: string): Promise<T> {
 function projectLabel(p: string): string {
   const parts = p.split("/").filter(Boolean);
   return parts.length ? parts[parts.length - 1]! : p;
+}
+
+/** True when a project path is an ephemeral session scratchpad. */
+function isScratchpad(p: string): boolean {
+  return classifyProject(p).group === SCRATCHPAD_GROUP;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -737,9 +744,12 @@ type RecentMetric = "cost" | "tokens";
 // Its OWN var — deliberately not the tabs' `usageMetric`, so the two panels stay
 // independent. Defaults to cost ("which project is burning too much $").
 let recentMetric: RecentMetric = "cost";
-// Rolling window in minutes: 60 (last hour, default) or 1440 (last 24h). Changing
-// it re-fetches /api/recent (the window is a server-side query param).
-let recentWindowMin = 60;
+// Overview panel window: either a rolling window in minutes (60/1440/10080) or
+// "weekly" — usage since the last weekly limit reset, aligned to the "Weekly ·
+// all models" gauge (the server resolves the reset instant). Defaults to weekly.
+// The value serializes straight into the query (`?window=60`/`?window=weekly`).
+// Changing it re-fetches /api/recent (the window is a server-side query param).
+let recentWindow: number | "weekly" = "weekly";
 // Same idea, but its OWN var for the project detail page's "Recent activity"
 // section (toggles 1h/24h/7d, defaults to 24h) so it stays independent of the
 // overview panel above.
@@ -775,29 +785,78 @@ function windowLabel(min: number): string {
   return `${min} min`;
 }
 
+/** A recent-usage row: a real project, or the folded scratchpad aggregate. */
+type RecentRow = ProjectModelUsage & { ephemeral?: boolean; count?: number };
+
+/**
+ * Collapse every ephemeral scratchpad project into a single aggregate row (its
+ * tokens/cost summed, its per-model split merged so the stacked bar still shows
+ * model shares), leaving real projects untouched. A no-op when there are none.
+ * Grouping here keeps the panel from filling with a stack of near-identical
+ * `…/bots/jarvis` scratchpad rows.
+ */
+function foldScratchpads(projects: ProjectModelUsage[]): RecentRow[] {
+  const normal: RecentRow[] = [];
+  const scratch: ProjectModelUsage[] = [];
+  for (const p of projects) (isScratchpad(p.project) ? scratch : normal).push(p);
+  if (!scratch.length) return normal;
+
+  const byModel = new Map<string, ModelUsage>();
+  let tokens = 0;
+  let costUSD = 0;
+  for (const p of scratch) {
+    tokens += p.tokens;
+    costUSD += p.costUSD;
+    for (const m of p.byModel) {
+      const e = byModel.get(m.model) ?? { model: m.model, tokens: 0, costUSD: 0 };
+      e.tokens += m.tokens;
+      e.costUSD += m.costUSD;
+      byModel.set(m.model, e);
+    }
+  }
+  normal.push({
+    project: "",
+    tokens,
+    costUSD,
+    byModel: [...byModel.values()],
+    ephemeral: true,
+    count: scratch.length,
+  });
+  return normal;
+}
+
 function renderRecent(data: RecentUsage): HTMLElement {
   const panel = el("div", { class: "panel" });
   const val = (u: ModelUsage | ProjectModelUsage) =>
     recentMetric === "cost" ? u.costUSD : u.tokens;
   const fmt = recentMetric === "cost" ? formatUsd : formatTokens;
-  const label = windowLabel(data.window.windowMinutes);
+  // Window phrasing for the freshness note and empty states. "Since reset" is
+  // an open-ended span (server-anchored to the weekly reset), so it reads
+  // differently from the fixed rolling windows.
+  const weekly = recentWindow === "weekly";
+  const spanNote = weekly
+    ? "Since the weekly reset"
+    : `Last ${windowLabel(data.window.windowMinutes)}`;
+  const spanTail = weekly
+    ? "since the weekly reset"
+    : `in the last ${windowLabel(data.window.windowMinutes)}`;
 
-  // Header: title + window (1h/24h) and metric (Cost/Tokens) toggles.
+  // Header: title + window (Since reset/1h/24h/7d) and metric (Cost/Tokens) toggles.
   const head = el("div", { class: "recent-head" });
   head.append(el("h2", { style: "margin:0" }, `Recent usage · by project & model`));
 
   const toggles = el("div", { class: "recent-toggles" });
   const winToggle = el("div", { class: "seg" });
-  const mkWin = (text: string, min: number) => {
-    const b = el("button", min === recentWindowMin ? { class: "active" } : {}, text);
+  const mkWin = (text: string, mode: number | "weekly") => {
+    const b = el("button", mode === recentWindow ? { class: "active" } : {}, text);
     b.onclick = async () => {
-      if (min === recentWindowMin) return;
-      recentWindowMin = min;
+      if (mode === recentWindow) return;
+      recentWindow = mode;
       // The window is a server-side param, so re-fetch — but only THIS panel, not
       // the whole overview (nulling `recent` would make renderRoute reload all
       // five endpoints and flash the page).
       try {
-        recent = await getJSON<RecentUsage>("/api/recent?window=" + recentWindowMin);
+        recent = await getJSON<RecentUsage>("/api/recent?window=" + recentWindow);
         void renderRoute();
       } catch (err) {
         app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
@@ -805,7 +864,12 @@ function renderRecent(data: RecentUsage): HTMLElement {
     };
     return b;
   };
-  winToggle.append(mkWin("1h", 60), mkWin("24h", 1440));
+  winToggle.append(
+    mkWin("Since reset", "weekly"),
+    mkWin("1h", 60),
+    mkWin("24h", 1440),
+    mkWin("7d", 10080),
+  );
 
   const metricToggle = el("div", { class: "seg" });
   const mkMetric = (text: string, metric: RecentMetric) => {
@@ -825,7 +889,7 @@ function renderRecent(data: RecentUsage): HTMLElement {
     el(
       "div",
       { class: "recent-note" },
-      `Last ${label} · freshness: local ~1 min · remote host up to ~10 min`,
+      `${spanNote} · freshness: local ~1 min · remote host up to ~10 min`,
     ),
   );
 
@@ -834,10 +898,10 @@ function renderRecent(data: RecentUsage): HTMLElement {
   // separately warns about), so distinguish "nothing happened" from "nothing
   // priced" — otherwise an unpriced-only window misreports as idle.
   if (!data.projects.length) {
-    panel.append(el("div", { class: "muted" }, `No activity in the last ${label}.`));
+    panel.append(el("div", { class: "muted" }, `No activity ${spanTail}.`));
     return panel;
   }
-  const ranked = [...data.projects]
+  const ranked = foldScratchpads(data.projects)
     .sort((a, b) => val(b) - val(a))
     .filter((p) => val(p) > 0);
   const max = ranked.length ? val(ranked[0]!) : 0;
@@ -847,7 +911,7 @@ function renderRecent(data: RecentUsage): HTMLElement {
       el(
         "div",
         { class: "muted" },
-        `No ${recentMetric} recorded in the last ${label} (unpriced models?) — try the ${other} view.`,
+        `No ${recentMetric} recorded ${spanTail} (unpriced models?) — try the ${other} view.`,
       ),
     );
     return panel;
@@ -884,14 +948,24 @@ function renderRecent(data: RecentUsage): HTMLElement {
       fill.append(seg);
     }
     track.append(fill);
-    row.append(
-      el("div", { class: "pm-label", title: p.project }, projectLabel(p.project)),
-      track,
-      el("div", { class: "pm-val" }, fmt(total)),
+    // The folded scratchpad aggregate has no single project to link to — label
+    // it "scratchpad" with an ephemeral/count pill and leave it unclickable.
+    const labelCell = el(
+      "div",
+      { class: "pm-label", title: p.ephemeral ? `${p.count} ephemeral scratchpads` : p.project },
+      p.ephemeral ? "scratchpad" : projectLabel(p.project),
     );
-    row.onclick = () => {
-      location.hash = "#/project/" + encodeURIComponent(p.project);
-    };
+    if (p.ephemeral) {
+      labelCell.append(" ", el("span", { class: "pill" }, `${p.count} ephemeral`));
+    }
+    row.append(labelCell, track, el("div", { class: "pm-val" }, fmt(total)));
+    if (p.ephemeral) {
+      row.style.cursor = "default";
+    } else {
+      row.onclick = () => {
+        location.hash = "#/project/" + encodeURIComponent(p.project);
+      };
+    }
     panel.append(row);
   }
   return panel;
@@ -1043,6 +1117,11 @@ function renderProjects(projects: ProjectSummary[]): HTMLElement {
       num: false,
       cell: (n) => {
         const c = el("span", {}, n.label);
+        // Mark the ephemeral-scratchpad group so its rows read as throwaway
+        // session temp dirs, not real projects.
+        if (n.key === "g:scratchpad") {
+          c.append(" ", el("span", { class: "pill" }, "ephemeral"));
+        }
         // Host pills only below the top level: a group spans every host, so
         // listing them all there is noise rather than information.
         if (!n.key.startsWith("g:")) {
@@ -1521,7 +1600,7 @@ async function loadOverview(): Promise<void> {
     getJSON<{ tags: TagTotals[] }>("/api/tags?kind=mcp"),
     getJSON<Limits>("/api/limits"),
     getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration"),
-    getJSON<RecentUsage>("/api/recent?window=" + recentWindowMin),
+    getJSON<RecentUsage>("/api/recent?window=" + recentWindow),
   ]);
   summary = s;
   projects = p.projects;

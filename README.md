@@ -182,8 +182,13 @@ of repos (and several labelled just `jarvis`), so the table folds them:
    `presentation-jarvis` read as one `jarvis` line. A bucket that catches only
    one repo is dropped rather than left as a pointless level.
 
-Paths outside a home dir (`/private/tmp/…` scratchpads), dot-directories and the
-bare home dir land in an `other` group. Top-level groups open on first render;
+Ephemeral session scratchpads (`/private/tmp/claude-<uid>/…`, the throwaway
+worktree/bot dirs a session spins up) are pulled into their own top-level
+`scratchpad` group (marked *ephemeral*) ahead of both rules, each row labelled by
+its owning repo plus the meaningful tail (`mimir/main-wt/bots/jarvis`) so they
+stop scattering as bare `jarvis` leaves. Other paths outside a home dir,
+dot-directories and the bare home dir land in an `other` group. Top-level groups
+open on first render;
 `Expand all` / `Collapse all` toggles the rest (it reads `Collapse all` only when
 *every* expandable node is open, not merely when one group is).
 
@@ -207,9 +212,15 @@ near-realtime panel shows *which project* is burning tokens/cost right now and
 *on which model* — one stacked bar per project (bar length ∝ the project's total,
 segments colored by model), sorted biggest-first, click-through to the project
 detail. This is the project dimension Grafana/OTel lacks, so it complements
-rather than duplicates the Track A time-series. A window toggle (**1h** default /
-**24h**) and a Cost/Tokens toggle sit in the header; a shared color legend maps
-segments to models. Freshness is bounded by ingest cadence: the dashboard's
+rather than duplicates the Track A time-series. A window toggle (**Since reset**
+default / **1h** / **24h** / **7d**) and a Cost/Tokens toggle sit in the header; a
+shared color legend maps segments to models. **Since reset** spans usage since the
+last weekly limit reset — the same window as the *Weekly · all models* gauge (the
+server resolves the reset instant from the rate-limit snapshot, falling back to a
+trailing 7 days when none is available), so the panel lines up with what the gauge
+is measuring. The ephemeral session scratchpads (see the Projects tree) fold into a
+single **scratchpad** bar here rather than scattering as many near-identical rows.
+Freshness is bounded by ingest cadence: the dashboard's
 `serve` job re-ingests every **1 minute** (`--interval 1` in
 `deploy/com.rune.claude-usage-serve.plist`), so local-host activity lags ~1 min;
 remote-host (Mac Pro) rows arrive only via the ~10-min push/sync job, so remote

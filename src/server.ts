@@ -784,13 +784,23 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     }
     if (path === "/api/recent") {
       // Recent usage over a rolling window, broken down by project and model.
-      // `window` is minutes (default 60 = last hour; the overview UI toggles
-      // 60/1440, the project detail page toggles 60/1440/10080). An optional
-      // `project` restricts the fold to a single project.
-      const window = clampInt(q.get("window"), 60, 5, 10080);
+      // `window` is minutes (default 60 = last hour; the overview UI and the
+      // project detail page both toggle 60/1440/10080), OR the literal string
+      // `weekly` — usage since the last weekly limit reset, resolved from the
+      // same snapshot the "Weekly · all models" gauge uses (falls back to a
+      // trailing 7 days when no snapshot is available). An optional `project`
+      // restricts the fold to a single project.
       const project = q.get("project") ?? undefined;
       const now = new Date();
-      const sinceIso = new Date(now.getTime() - window * 60_000).toISOString();
+      let sinceIso: string;
+      if (q.get("window") === "weekly") {
+        const nowSec = Math.floor(now.getTime() / 1000);
+        const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
+        sinceIso = weeklyWindowFor(snap, nowSec, weeklyWindowStartISO).weeklyStartIso;
+      } else {
+        const window = clampInt(q.get("window"), 60, 5, 10080);
+        sinceIso = new Date(now.getTime() - window * 60_000).toISOString();
+      }
       return json(store.recentByProjectModel(sinceIso, now.toISOString(), project));
     }
 

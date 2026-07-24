@@ -22,6 +22,10 @@
 //      pattern merge into one node, so `javrvis`, `javrvis-users-table`,
 //      `jarvis-search-dashboard` and `presentation-jarvis` read as one
 //      "jarvis" line instead of four scattered ones.
+//
+// Ephemeral session scratchpads (`/private/tmp/claude-<uid>/…`) are pulled out
+// into their own top-level "scratchpad" group ahead of both rules, so throwaway
+// worktree/bot runs stop scattering as bare leaves in "other".
 
 /** The fields of a project summary that grouping needs (see webclient.ts). */
 export interface GroupableProject {
@@ -65,6 +69,25 @@ export const NAME_BUCKETS: { name: string; match: RegExp }[] = [
 /** Leading `/Users/<name>` or `/home/<name>`, if the path has one. */
 const HOME_RE = /^(\/(?:Users|home)\/[^/]+)(?=\/|$)/;
 
+/**
+ * A Claude Code session scratchpad: `/private/tmp/claude-<uid>/…`. These are
+ * ephemeral per-session temp dirs holding throwaway git worktrees (`…-wt`) and
+ * bot checkouts (`bots/<name>`); a subagent run with its cwd inside one gets
+ * attributed as a standalone project, so without special-casing they scatter as
+ * bare `jarvis`/`pr258-review` leaves in "other". `$1` is the path below the
+ * temp root.
+ */
+const SCRATCHPAD_RE = /^\/private\/tmp\/claude-[^/]+\/(.+)$/;
+
+/** A dash-encoded owning-project segment, e.g. `-Users-rune-source-private-mimir`. */
+const ENCODED_OWNER_RE = /^-(?:Users|home)-/;
+
+/** A session-id segment (the UUID directory under the encoded owner). */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Group holding the ephemeral session scratchpads (see `SCRATCHPAD_RE`). */
+export const SCRATCHPAD_GROUP = "scratchpad";
+
 /** Group holding everything that doesn't sit in a recognizable workspace. */
 const OTHER = "other";
 
@@ -97,6 +120,15 @@ export function classifyProject(path: string): Classification {
     repoLabel: lastSegment(path),
   });
 
+  // Ephemeral session scratchpads get their own group, each keeping its own
+  // path/attribution but labelled with the owning repo (when the temp path
+  // encodes one) plus the meaningful tail, so `mimir/main-wt/bots/jarvis` reads
+  // as one recognizable row instead of a bare `jarvis` in "other".
+  const scratch = path.match(SCRATCHPAD_RE)?.[1];
+  if (scratch) {
+    return { group: SCRATCHPAD_GROUP, repoPath: path, repoLabel: scratchpadLabel(scratch) };
+  }
+
   const home = path.match(HOME_RE)?.[1];
   if (!home || !path.startsWith(home + "/")) return other();
 
@@ -127,6 +159,29 @@ export function classifyProject(path: string): Classification {
 function lastSegment(p: string): string {
   const parts = p.split("/").filter(Boolean);
   return parts.length ? parts[parts.length - 1]! : p;
+}
+
+/**
+ * Readable label for a scratchpad path (the part below `/private/tmp/claude-*`).
+ * When the first segment dash-encodes an owning project, decode its repo name
+ * and drop the session-id + `scratchpad` scaffolding, so
+ * `-Users-rune-source-private-mimir/<uuid>/scratchpad/main-wt/bots/jarvis`
+ * becomes `mimir/main-wt/bots/jarvis`; otherwise the tail stands on its own
+ * (`mdx-mermaid-wt/bots/jarvis`). The repo decode is last-token-only, so a repo
+ * name containing dashes shows just its final token — acceptable for a label,
+ * since the row's tooltip/detail page always carry the full path.
+ */
+function scratchpadLabel(rest: string): string {
+  let segs = rest.split("/").filter(Boolean);
+  let owner = "";
+  if (segs[0] && ENCODED_OWNER_RE.test(segs[0])) {
+    owner = segs[0].replace(/^-/, "").split("-").pop() ?? "";
+    segs = segs.slice(1);
+    if (segs[0] && UUID_RE.test(segs[0])) segs = segs.slice(1);
+    if (segs[0] === "scratchpad") segs = segs.slice(1);
+  }
+  const tail = segs.join("/");
+  return owner ? (tail ? `${owner}/${tail}` : owner) : tail || rest;
 }
 
 /** The bucket a repo name belongs to, or null when it stands alone. */
@@ -214,7 +269,10 @@ export function buildProjectTree(projects: GroupableProject[]): ProjectNode[] {
       r = {
         node: emptyNode(`r:${repoPath}`, repoLabel),
         group,
-        bucket: bucketFor(repoLabel),
+        // Scratchpad leaves stay flat under their group — a repoLabel like
+        // `mimir/main-wt/bots/jarvis` would otherwise trip the jarvis bucket and
+        // nest owner-mixed rows under a bogus "jarvis" node.
+        bucket: group === SCRATCHPAD_GROUP ? null : bucketFor(repoLabel),
         repoPath,
         items: [],
       };
