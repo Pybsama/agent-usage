@@ -961,19 +961,35 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       });
     }
     if (path === "/api/recent-series") {
-      // Rolling by-model time series for the right-rail stacked chart
-      // (PLAN-right-rail-charts PR 1). `window` is minutes (60 = last hour,
-      // 1440 = last 24h). The bucket size is server-chosen so each toggle lands
-      // on a readable column count: 1h → 2-min buckets (30 cols), 24h → 30-min
-      // buckets (48 cols). `window` is clamped like /api/recent. `generatedAt`
-      // and the window/bucket size ride along so the client can shade the
-      // trailing "still filling in" region.
-      const window = clampInt(q.get("window"), 60, 60, 1440);
-      const bucketMinutes = window <= 60 ? 2 : 30;
+      // By-model time series for the stacked chart (PLAN-right-rail-charts
+      // PR 1). `window` speaks the same vocabulary as /api/recent and
+      // /api/delegation: minutes (60 | 1440 | 10080) or the literal `weekly` —
+      // usage since the last weekly limit reset. The bucket size is
+      // server-chosen from the RESOLVED span so each toggle lands on a readable
+      // column count: ≤1h → 2-min buckets (30 cols), ≤24h → 30-min (48),
+      // otherwise 3h (56 for a full week; a young weekly window simply has
+      // fewer columns). `generatedAt`, `sinceIso`, and the window/bucket sizes
+      // ride along so the client can shade the trailing "still filling in"
+      // region and detect a partial first bucket.
       const now = new Date();
-      const sinceIso = new Date(now.getTime() - window * 60_000).toISOString();
+      const sinceIso = resolveWindowSince(
+        q.get("window"),
+        now,
+        rateLimitsDirs,
+        weeklyWindowStartISO,
+      );
+      const windowMinutes = Math.round(
+        (now.getTime() - Date.parse(sinceIso)) / 60_000,
+      );
+      const bucketMinutes = windowMinutes <= 60 ? 2 : windowMinutes <= 1440 ? 30 : 180;
       const series = store.recentByModelBuckets(sinceIso, now.toISOString(), bucketMinutes);
-      return json({ ...series, window, generatedAt: now.toISOString() });
+      return json({
+        ...series,
+        window: resolveWindowLabel(q.get("window")),
+        windowMinutes,
+        sinceIso,
+        generatedAt: now.toISOString(),
+      });
     }
 
     return json({ error: "not found" }, 404);
@@ -1089,6 +1105,18 @@ const INDEX_HTML = `<!doctype html>
     border-radius: 10px; padding: 16px; margin: 16px 0; }
   .panel h2 { font-size: 13px; margin: 0 0 12px; color: var(--muted);
     text-transform: uppercase; letter-spacing: .04em; }
+  /* Collapsible panels (calibration history): a <details> reusing .panel, with
+     a hand-drawn twisty (the native marker can't be styled consistently). */
+  details.panel > summary { cursor: pointer; display: flex; align-items: baseline;
+    gap: 10px; list-style: none; }
+  details.panel > summary::-webkit-details-marker { display: none; }
+  details.panel > summary::before { content: "▸"; color: var(--muted);
+    font-size: 13px; line-height: 1; }
+  details.panel[open] > summary::before { content: "▾"; }
+  details.panel > summary h2 { margin: 0; }
+  details.panel > summary .muted { font-size: 12px; }
+  details.panel[open] > summary { margin-bottom: 12px; }
+  details.panel > summary:hover h2 { color: var(--fg); }
   svg text { fill: var(--muted); font-size: 10px; }
   .bar { fill: var(--accent); }
   .bar:hover { fill: var(--accent2); }
@@ -1208,11 +1236,12 @@ const INDEX_HTML = `<!doctype html>
   .twisty { display: inline-block; width: 16px; margin-left: -4px;
     color: var(--muted); font-size: 13px; line-height: 1; cursor: pointer; }
   .twisty.empty { visibility: hidden; cursor: default; }
-  /* Two-column overview: a sticky right rail beside the main column on wide
-     screens (≥1500px). The rail's panels sit in normal DOM flow right after the
-     Usage Limits block, so below the breakpoint they simply stack there — no
-     reflow. On wide screens the rail moves to column 2 and spans every main-
-     column row (span 100 > any real row count), staying pinned while scrolling. */
+  /* Two-column overview: a sticky right rail (Recent usage by project) beside
+     the main column (limits, by-model series, delegation, tabs) on wide screens
+     (≥1500px). The rail sits in normal DOM flow after the delegation panel, so
+     below the breakpoint it simply stacks there — no reflow. On wide screens the
+     rail moves to column 2 and spans every main-column row (span 100 > any real
+     row count), staying pinned while scrolling. */
   .layout { display: grid; grid-template-columns: 1fr; gap: 0 24px; }
   @media (min-width: 1500px) {
     main { max-width: 1540px; }
@@ -1237,8 +1266,10 @@ const INDEX_HTML = `<!doctype html>
   .series-pace { stroke: var(--fg); stroke-width: 1; stroke-dasharray: 3 3; opacity: .55; }
   .series-axis-r { fill: var(--muted); font-size: 9px; }
   .series-pace-lbl { fill: var(--muted); font-size: 9px; }
-  /* The stat tiles under the chart reuse the .card system but sit tighter. */
-  .stat-row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 10px; }
+  /* The stat tiles under the chart reuse the .card system but sit tighter.
+     auto-fit: one 4-across row in the wide main column, 2×2 on small screens. */
+  .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 8px; margin-top: 10px; }
   .stat-row .card { min-width: 0; padding: 8px 10px; }
   .stat-row .card .big { font-size: 16px; }
   /* Per-parent one-line takeaway under each delegation bar (own vs delegated). */

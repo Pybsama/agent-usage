@@ -358,8 +358,10 @@ describe("GET /api/recent-series", () => {
   test("returns a dense by-model bucket series with window/bucket metadata", async () => {
     const { status, body } = await get("/api/recent-series");
     expect(status).toBe(200);
-    expect(body.window).toBe(60); // default: last hour
+    expect(body.window).toBe("60"); // default: last hour (label echo, like /api/recent)
+    expect(body.windowMinutes).toBe(60);
     expect(body.bucketMinutes).toBe(2); // 1h → 2-min buckets
+    expect(typeof body.sinceIso).toBe("string");
     expect(typeof body.generatedAt).toBe("string");
     expect(Array.isArray(body.buckets)).toBe(true);
     // Top-level model totals ride along (cost-desc), same convention as
@@ -380,15 +382,25 @@ describe("GET /api/recent-series", () => {
     }
   });
 
-  test("window=1440 selects 30-min buckets; window clamps like /api/recent", async () => {
+  test("window selects bucket size; vocabulary matches /api/recent", async () => {
     const day = (await get("/api/recent-series?window=1440")).body;
-    expect(day.window).toBe(1440);
+    expect(day.window).toBe("1440");
     expect(day.bucketMinutes).toBe(30); // 24h → 30-min buckets
     expect(day.buckets.length).toBeGreaterThanOrEqual(48);
-    // Out-of-range and garbage clamp/fall back to the 60-min default.
-    expect((await get("/api/recent-series?window=99999")).body.window).toBe(1440);
-    expect((await get("/api/recent-series?window=1")).body.window).toBe(60);
-    expect((await get("/api/recent-series?window=abc")).body.window).toBe(60);
+    const week = (await get("/api/recent-series?window=10080")).body;
+    expect(week.window).toBe("10080");
+    expect(week.bucketMinutes).toBe(180); // 7d → 3h buckets
+    expect(week.buckets.length).toBeGreaterThanOrEqual(56);
+    // `weekly` resolves like /api/recent: with no snapshot fixture it falls
+    // back to a trailing 7 days, so it buckets like the 7d view.
+    const weekly = (await get("/api/recent-series?window=weekly")).body;
+    expect(weekly.window).toBe("weekly");
+    expect(weekly.bucketMinutes).toBe(180);
+    expect(weekly.windowMinutes).toBeGreaterThan(1440);
+    // Out-of-range and garbage clamp/fall back exactly like /api/recent.
+    expect((await get("/api/recent-series?window=99999")).body.window).toBe("10080");
+    expect((await get("/api/recent-series?window=1")).body.window).toBe("5");
+    expect((await get("/api/recent-series?window=abc")).body.window).toBe("60");
   });
 });
 

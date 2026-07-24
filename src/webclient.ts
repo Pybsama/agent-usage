@@ -143,8 +143,12 @@ interface RecentModelSeries {
   buckets: ModelSeriesBucket[];
   /** Window totals per model, cost-desc — the server owns model ordering. */
   models: ModelUsage[];
-  /** Requested window in minutes (60 or 1440). */
-  window: number;
+  /** Resolved window label: minutes as a string (e.g. "60") or "weekly". */
+  window: string;
+  /** Resolved window span in minutes (weekly resolves to the elapsed span). */
+  windowMinutes: number;
+  /** Window start — the partial-first-bucket boundary. */
+  sinceIso: string;
   /** Server clock at query time — the right edge / freshness-shading anchor. */
   generatedAt: string;
 }
@@ -723,16 +727,42 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
   return wrap;
 }
 
+// Persisted open/closed state for the calibration-history <details> — the
+// overview re-renders every refresh tick, which would otherwise snap it shut.
+const CAL_HIST_OPEN_KEY = "calHistOpen";
+
 /**
  * Per-week calibration record: what our list-price $ mapped to 100% of the
  * Fable cap each window, alongside that window's spend. A fitted budget moving
  * week over week = Anthropic changed the cap (or our pricing drifted); the
- * spend columns show whether our own usage changed too.
+ * spend columns show whether our own usage changed too. Reference material, so
+ * it renders as a <details> collapsed by default, with the current week's
+ * headline number in the summary line.
  */
 function renderFableHistory(weeks: CalWeek[]): HTMLElement | null {
   if (!weeks.length) return null;
-  const panel = el("div", { class: "panel" });
-  panel.append(el("h2", {}, "Fable weekly calibration history"));
+  const panel = el("details", { class: "panel" });
+  if (localStorage.getItem(CAL_HIST_OPEN_KEY) === "1") panel.open = true;
+  panel.addEventListener("toggle", () => {
+    localStorage.setItem(CAL_HIST_OPEN_KEY, panel.open ? "1" : "0");
+  });
+  const cur = weeks.find((w) => w.current) ?? weeks[0]!;
+  const curLabel = new Date(cur.windowStart).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  });
+  const hint =
+    `${curLabel}: ` +
+    (cur.fit ? `~${formatUsd(cur.fit.budgetUSD)} at 100%` : "no fit yet") +
+    ` · ${cur.points.length} reading${cur.points.length === 1 ? "" : "s"}`;
+  panel.append(
+    el(
+      "summary",
+      {},
+      el("h2", {}, "Fable weekly calibration history"),
+      el("span", { class: "muted" }, hint),
+    ),
+  );
   const table = el("table");
   table.append(
     el(
@@ -833,8 +863,6 @@ function renderLimits(l: Limits): HTMLElement {
     fableCard(l.fable),
   );
   wrap.append(cards);
-  const hist = renderFableHistory(calHistory ?? []);
-  if (hist) wrap.append(hist);
   return wrap;
 }
 
@@ -1199,32 +1227,43 @@ function renderDetailRecentBody(data: RecentUsage): HTMLElement {
   return wrap;
 }
 
-// --- Right-rail model time series (stacked columns) --------------------------
+// --- By-model time series (stacked columns) ----------------------------------
 
 type SeriesMetric = "cost" | "tokens";
-// The rail panel keeps its OWN toggle state — deliberately not shared with the
+// The series panel keeps its OWN toggle state — deliberately not shared with the
 // by-project `recentWindow`/`recentMetric` (see the note near those), so the two
-// panels stay independent. 1h default (24h-as-default is a PR 1 gate question).
-let seriesWindow: 60 | 1440 = 60;
+// panels stay independent. Same vocabulary as the other panels (minutes or
+// "weekly" = since the weekly reset); 1h default keeps this the burn-now view.
+let seriesWindow: number | "weekly" = 60;
 let seriesMetric: SeriesMetric = "cost";
 // Monotonic token for the rail's window refetch: rapid 1h/24h toggles can resolve
 // out of order, and only the latest-issued request may commit `series` — otherwise
 // the chart could show one window's data under the other window's label.
 let seriesReq = 0;
-// Set when a window refetch fails; rendered inside the rail panel instead of
+// Set when a window refetch fails; rendered inside the series panel instead of
 // replacing the whole dashboard with an error.
 let seriesError: string | null = null;
 
 /**
- * The right-rail panel: a hand-rolled SVG stacked-column time series (X = time
+ * The by-model panel: a hand-rolled SVG stacked-column time series (X = time
  * buckets, Y = cost or tokens, one colored segment per model), sharing the daily
  * chart's idioms (`svgEl`, `chartScale`) and the `modelColor`/`modelLabel` +
- * legend from `renderRecent`. Its window (1h/24h) is a server param — the toggle
+ * legend from `renderRecent`. Its window (Since reset / 1h / 24h / 7d) is a
+ * server param — the toggle
  * re-fetches only this panel; the metric (Cost/Tokens) is client-side (the
  * series carries both). The trailing ~10 min is shaded and drawn at reduced
  * opacity: remote-host rows arrive up to ~10 min late, so that edge is "still
  * filling in", not a real usage drop.
  */
+// Human label for the current series window, shared by the empty-state text
+// and the caption under the chart.
+function seriesWindowLabel(): string {
+  if (seriesWindow === "weekly") return "Since weekly reset";
+  if (seriesWindow === 60) return "Last hour";
+  if (seriesWindow === 1440) return "Last 24h";
+  return "Last 7d";
+}
+
 function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLElement {
   const panel = el("div", { class: "panel" });
   const metricVal = (u: BucketModelUsage) => (seriesMetric === "cost" ? u.costUSD : u.tokens);
@@ -1235,7 +1274,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   const toggles = el("div", { class: "series-toggles" });
 
   const winToggle = el("div", { class: "seg" });
-  const mkWin = (text: string, win: 60 | 1440) => {
+  const mkWin = (text: string, win: number | "weekly") => {
     const b = el("button", win === seriesWindow ? { class: "active" } : {}, text);
     b.onclick = async () => {
       if (win === seriesWindow) return;
@@ -1263,7 +1302,12 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
     };
     return b;
   };
-  winToggle.append(mkWin("1h", 60), mkWin("24h", 1440));
+  winToggle.append(
+    mkWin("Since reset", "weekly"),
+    mkWin("1h", 60),
+    mkWin("24h", 1440),
+    mkWin("7d", 10080),
+  );
 
   const metricToggle = el("div", { class: "seg" });
   const mkMetric = (text: string, metric: SeriesMetric) => {
@@ -1304,7 +1348,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
         { class: "muted" },
         order.length
           ? `No ${seriesMetric} recorded in this window (unpriced models?) — try the ${other} view.`
-          : `No activity in the last ${seriesWindow === 60 ? "hour" : "24 hours"}.`,
+          : `No activity in this window (${seriesWindowLabel().toLowerCase()}).`,
       ),
     );
     return panel;
@@ -1316,8 +1360,11 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   );
 
   const cols = buckets.length;
-  const W = 360;
-  const H = 170;
+  // Sized for the main column (was 360×170 in the old 400px rail): the SVG
+  // scales to 100% width, so a wider viewBox keeps fonts and strokes from
+  // blowing up when the container is ~1000px.
+  const W = 720;
+  const H = 220;
   const padL = 44;
   // Wider than PR 1's 6px: the PR 2 burn-rate overlay hangs its own $/h (or
   // tokens/h) tick labels off the right edge, so reserve room for them.
@@ -1387,7 +1434,12 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
     // One tooltip per column: bucket time + per-model breakdown, matching the
     // daily chart's `<title>` style.
     const title = svgEl("title");
-    const lines = [`${localHm(new Date(b.start))}${filling[i] ? " · still filling in" : ""}`];
+    const bStart = new Date(b.start);
+    const bLabel =
+      data.windowMinutes > 1440
+        ? `${bStart.toLocaleDateString(undefined, { weekday: "short" })} ${localHm(bStart)}`
+        : localHm(bStart);
+    const lines = [`${bLabel}${filling[i] ? " · still filling in" : ""}`];
     for (const m of order) {
       const u = b.models[m.model];
       if (!u || metricVal(u) <= 0) continue;
@@ -1444,7 +1496,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   // covers less than a full span — a partial edge that would understate the
   // smoothed rate and mis-weight the stat denominators. Detect it once and
   // exclude it consistently from BOTH the smoothing input and the settled set.
-  const sinceMs = Date.parse(data.generatedAt) - data.window * 60_000;
+  const sinceMs = Date.parse(data.sinceIso);
   const dropFirst = firstBucketPartial(bucketStarts[0]!, sinceMs);
   // Rolling per-hour rate, smoothed over ≥1 bucket spanning ~15 min. In the 24h
   // view (30-min buckets) this is a single bucket — no cross-bucket smoothing —
@@ -1542,8 +1594,9 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
       }),
     );
 
-  // Sparse x labels (first / middle / last) to avoid clutter in the narrow rail.
-  const xIdx = new Set([0, Math.floor((cols - 1) / 2), cols - 1]);
+  // Sparse x labels at the quartiles — five fit the main-column width without
+  // clutter (the old 400px rail only had room for first/middle/last).
+  const xIdx = new Set([0, 1, 2, 3, 4].map((q) => Math.round((q * (cols - 1)) / 4)));
   buckets.forEach((b, i) => {
     if (!xIdx.has(i)) return;
     const anchor = i === 0 ? "start" : i === cols - 1 ? "end" : "middle";
@@ -1552,7 +1605,12 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
       y: String(H - padB + 12),
       "text-anchor": anchor,
     });
-    lbl.textContent = localHm(new Date(b.start));
+    // Multi-day windows need the day, not just HH:MM (which would repeat).
+    const d = new Date(b.start);
+    lbl.textContent =
+      data.windowMinutes > 1440
+        ? `${d.toLocaleDateString(undefined, { weekday: "short" })} ${localHm(d)}`
+        : localHm(d);
     svg.append(lbl);
   });
   panel.append(svg);
@@ -1561,7 +1619,9 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
     el(
       "div",
       { class: "series-note" },
-      `${seriesWindow === 60 ? "Last hour" : "Last 24h"} · ${data.bucketMinutes}-min buckets · ` +
+      `${seriesWindowLabel()} · ${
+        data.bucketMinutes % 60 === 0 ? `${data.bucketMinutes / 60}h` : `${data.bucketMinutes}-min`
+      } buckets · ` +
         `line = ${seriesMetric === "cost" ? "$/h" : "tok/h"} burn (${
           winBuckets > 1 ? `${smoothingSpanMinutes(data.bucketMinutes)}-min smoothed` : "per-bucket rate"
         }) · ` +
@@ -2383,26 +2443,26 @@ async function renderRoute(): Promise<void> {
       !delegation
     )
       await loadOverview();
-    // Two-column layout: the right rail holds the by-model series panel and, on
-    // wide screens, the delegation panel directly under it. On narrow screens the
-    // grid collapses to one column: the series rail (DOM order right after Usage
-    // Limits) stacks under Usage Limits, while the delegation panel drops to after
-    // Recent Usage (lower-priority content). CSS alone can't move an element
-    // between the sticky rail and an after-Recent slot, so placement follows the
-    // breakpoint here (a matchMedia listener re-renders on crossing it). The
-    // header warning banner stays full width.
+    // Two-column layout: the main column holds the model-centric panels (the
+    // by-model series chart, which benefits most from width, then delegation)
+    // followed by the tabs; the sticky right rail holds the by-project Recent
+    // Usage bars, which read fine narrow. On narrow screens the grid collapses
+    // to one column and everything stacks in DOM order — Limits, By model,
+    // Delegation, Recent, tabs — so unlike the previous arrangement no JS
+    // placement is needed. The collapsed calibration history sits last: it's
+    // reference material, deliberately below the fold.
     const layout = el("div", { class: "layout" });
     const rail = el("div", { class: "rail" });
-    rail.append(renderSeriesPanel(series!, limits));
-    const wide = wideRail.matches;
-    if (wide) rail.append(renderDelegationPanel(delegation!));
+    rail.append(renderRecent(recent!));
     layout.append(
       renderLimits(limits!),
+      renderSeriesPanel(series!, limits),
+      renderDelegationPanel(delegation!),
       rail,
-      renderRecent(recent!),
-      ...(wide ? [] : [renderDelegationPanel(delegation!)]),
       renderOverviewBody(projects!, models!, agentTypes!, skillTags!, mcpTags!),
     );
+    const hist = renderFableHistory(calHistory ?? []);
+    if (hist) layout.append(hist);
     app.replaceChildren(renderHeader(summary!), layout);
   } catch (err) {
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
@@ -2711,15 +2771,6 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
 
   app.replaceChildren(...children);
 }
-
-// The rail breakpoint mirrors the CSS `@media (min-width: 1500px)`. It decides
-// whether the delegation panel joins the sticky rail (wide) or drops to after
-// Recent Usage (narrow) — a placement CSS can't do on its own (see renderRoute).
-// Re-render on crossing it so a resize past the breakpoint relocates the panel.
-const wideRail = window.matchMedia("(min-width: 1500px)");
-wideRail.addEventListener("change", () => {
-  if (!location.hash) void renderRoute();
-});
 
 window.addEventListener("hashchange", () => {
   void renderRoute();
