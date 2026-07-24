@@ -391,6 +391,21 @@ describe("SqliteStore.recentByModelBuckets", () => {
     ]);
     expect(r.models[0]!.tokens).toBe(440);
     expect(r.models[1]!.tokens).toBe(220);
+    // Bucket-level component sums for the PR 2 stat row: message count and the
+    // input/output/cacheRead totals across all models in the bucket.
+    expect(r.buckets[0]!.messages).toBe(1); // just row a
+    expect(r.buckets[0]!.input).toBe(100);
+    expect(r.buckets[0]!.output).toBe(10);
+    expect(r.buckets[0]!.cacheRead).toBe(0);
+    expect(r.buckets[1]!.messages).toBe(2); // rows b + c
+    expect(r.buckets[1]!.input).toBe(500); // 200 + 300
+    expect(r.buckets[1]!.output).toBe(50); // 20 + 30
+    // Idle buckets carry explicit zeroes (never undefined) so the stat-row
+    // reducer can sum them unconditionally.
+    expect(r.buckets[2]!.messages).toBe(0);
+    expect(r.buckets[2]!.input).toBe(0);
+    expect(r.buckets[2]!.output).toBe(0);
+    expect(r.buckets[2]!.cacheRead).toBe(0);
     store.close();
   });
 
@@ -402,6 +417,12 @@ describe("SqliteStore.recentByModelBuckets", () => {
     const m = r.buckets[0]!.models["claude-opus-4-8"]!;
     expect(m.costUSD).toBeCloseTo(costForTokens("claude-opus-4-8", t), 10);
     expect(m.tokens).toBe(t.input + t.output + t.cacheRead + t.cacheWrite5m + t.cacheWrite1h);
+    // The bucket carries the raw components the cache-hit / output-share stats
+    // need, matching TokenCounts field names (cacheRead, not cache_read).
+    expect(r.buckets[0]!.messages).toBe(1);
+    expect(r.buckets[0]!.input).toBe(5000);
+    expect(r.buckets[0]!.output).toBe(800);
+    expect(r.buckets[0]!.cacheRead).toBe(3000);
     store.close();
   });
 
@@ -428,6 +449,9 @@ describe("SqliteStore.recentByModelBuckets", () => {
     const r = store.recentByModelBuckets(SINCE, UNTIL, 30);
     expect(r.buckets).toHaveLength(3);
     expect(r.buckets.every((b) => Object.keys(b.models).length === 0)).toBe(true);
+    // An all-idle window: every bucket's stat components are zero, so the stat
+    // row's reducers divide-guard to "—" rather than NaN.
+    expect(r.buckets.every((b) => b.messages === 0 && b.input === 0 && b.output === 0 && b.cacheRead === 0)).toBe(true);
     // No in-window rows → no model totals either.
     expect(r.models).toEqual([]);
     store.close();

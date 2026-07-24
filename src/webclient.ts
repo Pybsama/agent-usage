@@ -23,6 +23,22 @@ import {
   type NodeSortKey,
   type ProjectNode,
 } from "./group";
+import {
+  cacheHitRatio,
+  fillingFlags,
+  firstBucketPartial,
+  fmtMsgsPerMin,
+  fmtPct,
+  msgsPerMin,
+  outputShare,
+  rateNow,
+  settledIndices,
+  smoothedPerHour,
+  smoothingSpanMinutes,
+  smoothingWindowBuckets,
+  sumSettled,
+  type BucketComponents,
+} from "./series";
 
 interface Totals {
   input: number;
@@ -114,6 +130,11 @@ interface BucketModelUsage {
 interface ModelSeriesBucket {
   start: string;
   models: Record<string, BucketModelUsage>;
+  /** Bucket-level aggregates for the stat row (see store.ts ModelSeriesBucket). */
+  messages: number;
+  input: number;
+  output: number;
+  cacheRead: number;
 }
 interface RecentModelSeries {
   bucketMinutes: number;
@@ -1062,6 +1083,20 @@ function renderDetailRecent(project: string): HTMLElement {
   return panel;
 }
 
+/**
+ * A stat tile: uppercase label over a big value, optional muted sub-line. The
+ * shared `.card` styling used by both the project-detail recent panel
+ * (`renderDetailRecentBody`) and the PR 2 series stat row — one definition so
+ * the two stay visually identical.
+ */
+function statCard(label: string, big: string, small?: string): HTMLElement {
+  const c = el("div", { class: "card" },
+    el("div", { class: "label" }, label),
+    el("div", { class: "big" }, big));
+  if (small !== undefined) c.append(el("div", { class: "small" }, small));
+  return c;
+}
+
 /** Body of the detail "Recent activity" panel for one already-fetched window. */
 function renderDetailRecentBody(data: RecentUsage): HTMLElement {
   const wrap = el("div", {});
@@ -1075,13 +1110,9 @@ function renderDetailRecentBody(data: RecentUsage): HTMLElement {
 
   // Window totals.
   const cards = el("div", { class: "cards" });
-  const card = (lbl: string, big: string) =>
-    el("div", { class: "card" },
-      el("div", { class: "label" }, lbl),
-      el("div", { class: "big" }, big));
   cards.append(
-    card(`Cost · last ${label}`, formatUsd(p.costUSD)),
-    card(`Tokens · last ${label}`, formatTokens(p.tokens)),
+    statCard(`Cost · last ${label}`, formatUsd(p.costUSD)),
+    statCard(`Tokens · last ${label}`, formatTokens(p.tokens)),
   );
   wrap.append(cards);
 
@@ -1137,7 +1168,7 @@ let seriesError: string | null = null;
  * opacity: remote-host rows arrive up to ~10 min late, so that edge is "still
  * filling in", not a real usage drop.
  */
-function renderSeriesPanel(data: RecentModelSeries): HTMLElement {
+function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLElement {
   const panel = el("div", { class: "panel" });
   const metricVal = (u: BucketModelUsage) => (seriesMetric === "cost" ? u.costUSD : u.tokens);
 
@@ -1231,7 +1262,9 @@ function renderSeriesPanel(data: RecentModelSeries): HTMLElement {
   const W = 360;
   const H = 170;
   const padL = 44;
-  const padR = 6;
+  // Wider than PR 1's 6px: the PR 2 burn-rate overlay hangs its own $/h (or
+  // tokens/h) tick labels off the right edge, so reserve room for them.
+  const padR = 34;
   const padT = 8;
   const padB = 18;
   const plotW = W - padL - padR;
@@ -1266,9 +1299,14 @@ function renderSeriesPanel(data: RecentModelSeries): HTMLElement {
   // Trailing ~10 min "still filling in": a bucket qualifies when its end reaches
   // past (generatedAt − 10 min). Shade the region and dim its columns so the
   // right edge doesn't read as a usage drop while remote rows are still landing.
-  const bucketMs = data.bucketMinutes * 60_000;
-  const cutoff = Date.parse(data.generatedAt) - 10 * 60_000;
-  const filling = buckets.map((b) => Date.parse(b.start) + bucketMs > cutoff);
+  // `fillingFlags` is the single source of the settled boundary — the burn line
+  // and the stat row derive their settled set from this same predicate.
+  const bucketStarts = buckets.map((b) => Date.parse(b.start));
+  const filling = fillingFlags(
+    bucketStarts,
+    Date.parse(data.generatedAt),
+    data.bucketMinutes,
+  );
   const firstFill = filling.indexOf(true);
   if (firstFill >= 0) {
     const fx = padL + firstFill * step;
@@ -1336,6 +1374,117 @@ function renderSeriesPanel(data: RecentModelSeries): HTMLElement {
     svg.append(g);
   });
 
+  // --- PR 2 burn-rate overlay --------------------------------------------
+  // Convert each bucket's metric total to a per-hour rate, smooth it over the
+  // trailing ~15 min of buckets, and draw it as a line on its OWN right-hand
+  // axis (independent of the columns' left axis). In Cost mode the units are
+  // $/h and the dotted reference is the 5h session's sustainable spend
+  // (pace.allowanceUSDPerHour); in Tokens mode they're tokens/h against
+  // allowanceTokensPerHour — so the overlay stays meaningful under both
+  // toggles. The line uses a neutral foreground stroke (never a model color)
+  // to read as "a different kind of thing" from the stacked columns.
+  // The dense grid floors the oldest slot below `sinceIso`, so its first bucket
+  // covers less than a full span — a partial edge that would understate the
+  // smoothed rate and mis-weight the stat denominators. Detect it once and
+  // exclude it consistently from BOTH the smoothing input and the settled set.
+  const sinceMs = Date.parse(data.generatedAt) - data.window * 60_000;
+  const dropFirst = firstBucketPartial(bucketStarts[0]!, sinceMs);
+  // Rolling per-hour rate, smoothed over ≥1 bucket spanning ~15 min. In the 24h
+  // view (30-min buckets) this is a single bucket — no cross-bucket smoothing —
+  // so the caption reflects the true span, not a hardcoded 15 (item 1).
+  const winBuckets = smoothingWindowBuckets(data.bucketMinutes);
+  const smoothed = smoothedPerHour(
+    colTotals,
+    data.bucketMinutes,
+    winBuckets,
+    dropFirst,
+  );
+  // The settled columns (not still-filling, not the partial edge) drive both the
+  // line's solid/dim split below and the stat row — one boundary, one story.
+  const settled = settledIndices(filling, dropFirst);
+  const lastSettledIdx = settled.length ? settled[settled.length - 1]! : -1;
+
+  // Reference line = the already-fetched 5h pace allowance (never re-derived).
+  // Server staleness rules already null out `pace`, so absent = no line.
+  const pace = lim?.snapshot?.fiveHour?.pace ?? null;
+  const refValue = pace
+    ? seriesMetric === "cost"
+      ? pace.allowanceUSDPerHour
+      : pace.allowanceTokensPerHour
+    : null;
+
+  // Right axis spans both the smoothed line's peak and the reference line, so
+  // neither ever clips off the top. Null points (an excluded partial first
+  // bucket) don't contribute to the peak.
+  const smoothPeak = smoothed.reduce<number>((m, v) => (v !== null && v > m ? v : m), 0);
+  const rScale = chartScale([Math.max(smoothPeak, refValue ?? 0)], 3);
+  const rMax = rScale.max || 1;
+  const yFor = (v: number) => padT + plotH - Math.min(1, v / rMax) * plotH;
+  // Rate label: "$1.20/h" in Cost mode, "1.2M tok/h" in Tokens mode — the same
+  // `tok/h` unit convention paceNotes uses (item 4), never a bare "1.2M/h".
+  const fmtRate = (v: number) =>
+    seriesMetric === "cost" ? `${formatUsd(v)}/h` : `${formatTokens(v)} tok/h`;
+
+  // Right-axis ticks (value only; the "/h" unit rides on the pace label).
+  for (const t of rScale.ticks) {
+    if (t <= 0) continue;
+    const lbl = svgEl("text", {
+      class: "series-axis-r",
+      x: String(W - padR + 3),
+      y: String(yFor(t) + 3),
+      "text-anchor": "start",
+    });
+    lbl.textContent = seriesMetric === "cost" ? formatUsd(t) : formatTokens(t);
+    svg.append(lbl);
+  }
+
+  if (refValue !== null && refValue > 0) {
+    const y = yFor(refValue);
+    svg.append(
+      svgEl("line", {
+        class: "series-pace",
+        x1: String(padL),
+        y1: String(y),
+        x2: String(W - padR),
+        y2: String(y),
+      }),
+    );
+    const lbl = svgEl("text", {
+      class: "series-pace-lbl",
+      x: String(W - padR - 2),
+      y: String(Math.max(padT + 8, y - 3)),
+      "text-anchor": "end",
+    });
+    lbl.textContent = `pace ${fmtRate(refValue)}`;
+    svg.append(lbl);
+  }
+
+  // "x,y" for every non-null smoothed point (the excluded partial first bucket,
+  // if any, is null and simply absent).
+  const pts = smoothed
+    .map((v, i) =>
+      v === null
+        ? null
+        : { i, s: `${(padL + i * step + step / 2).toFixed(1)},${yFor(v).toFixed(1)}` },
+    )
+    .filter((p): p is { i: number; s: string } => p !== null);
+  // Solid up to the last settled bucket; the still-filling tail is drawn dimmed
+  // and dashed (matching the freshness shading's language), because its trailing
+  // value is artificially depressed while remote rows are still landing. This
+  // keeps the line's live end from disagreeing with the "$/h now" tile, which
+  // deliberately stops at the last settled bucket (item 5).
+  const solidPts = pts.filter((p) => p.i <= lastSettledIdx).map((p) => p.s);
+  const fillingPts = pts.filter((p) => p.i >= lastSettledIdx).map((p) => p.s);
+  if (solidPts.length > 1)
+    svg.append(svgEl("polyline", { class: "series-burn", points: solidPts.join(" ") }));
+  if (fillingPts.length > 1)
+    svg.append(
+      svgEl("polyline", {
+        class: "series-burn series-burn-filling",
+        points: fillingPts.join(" "),
+      }),
+    );
+
   // Sparse x labels (first / middle / last) to avoid clutter in the narrow rail.
   const xIdx = new Set([0, Math.floor((cols - 1) / 2), cols - 1]);
   buckets.forEach((b, i) => {
@@ -1356,9 +1505,46 @@ function renderSeriesPanel(data: RecentModelSeries): HTMLElement {
       "div",
       { class: "series-note" },
       `${seriesWindow === 60 ? "Last hour" : "Last 24h"} · ${data.bucketMinutes}-min buckets · ` +
+        `line = ${seriesMetric === "cost" ? "$/h" : "tok/h"} burn (${
+          winBuckets > 1 ? `${smoothingSpanMinutes(data.bucketMinutes)}-min smoothed` : "per-bucket rate"
+        }) · ` +
         "shaded edge = last ~10 min still filling in (remote host up to ~10 min behind)",
     ),
   );
+
+  // --- PR 2 stat row -----------------------------------------------------
+  // Rates over the SETTLED set (computed above): the trailing still-filling
+  // buckets — and the partial oldest bucket, if any — are excluded before
+  // averaging, so neither can drag messages/min or $/h now. Ratios (cache-hit,
+  // output-share) are scale-free so the exclusion barely moves them, but all
+  // four share the one settled set to keep a single consistent story.
+  const totals = sumSettled(
+    buckets.map<BucketComponents>((b) => ({
+      input: b.input,
+      output: b.output,
+      cacheRead: b.cacheRead,
+      messages: b.messages,
+      tokens: Object.values(b.models).reduce((n, u) => n + u.tokens, 0),
+    })),
+    settled,
+    data.bucketMinutes,
+  );
+  // "$/h now" = the smoothed line's value at the newest SETTLED bucket — the
+  // same figure the line's solid end shows. When there's no settled bucket it's
+  // null → "—", like the other three tiles (never a still-filling fallback).
+  const nowRate = rateNow(smoothed, settled);
+  const statRow = el("div", { class: "stat-row" });
+  statRow.append(
+    statCard("Cache hit", fmtPct(cacheHitRatio(totals)), "cache-read share of reads"),
+    statCard("Output share", fmtPct(outputShare(totals)), "of total tokens"),
+    statCard("Msgs/min", fmtMsgsPerMin(msgsPerMin(totals)), "settled window"),
+    statCard(
+      seriesMetric === "cost" ? "$/h now" : "tok/h now",
+      nowRate === null ? "—" : fmtRate(nowRate),
+      "smoothed, last settled",
+    ),
+  );
+  panel.append(statRow);
   return panel;
 }
 
@@ -1927,7 +2113,7 @@ async function renderRoute(): Promise<void> {
     // into a sticky column-2 rail. The header warning banner stays full width.
     const layout = el("div", { class: "layout" });
     const rail = el("div", { class: "rail" });
-    rail.append(renderSeriesPanel(series!));
+    rail.append(renderSeriesPanel(series!, limits));
     layout.append(
       renderLimits(limits!),
       rail,

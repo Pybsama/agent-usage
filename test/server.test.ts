@@ -367,10 +367,16 @@ describe("GET /api/recent-series", () => {
     expect(body.models).toEqual([]);
     // 60 min / 2-min buckets ≈ 30–31 columns (the grid spans the current slot).
     expect(body.buckets.length).toBeGreaterThanOrEqual(30);
-    // Every bucket is a dense slot: an ISO start + a models map (empty here).
+    // Every bucket is a dense slot: an ISO start + a models map (empty here)
+    // plus the PR 2 stat-row components (message count + token parts), all zero
+    // in this out-of-window fixture but always present and numeric.
     for (const b of body.buckets) {
       expect(typeof b.start).toBe("string");
       expect(b.models).toEqual({});
+      expect(b.messages).toBe(0);
+      expect(b.input).toBe(0);
+      expect(b.output).toBe(0);
+      expect(b.cacheRead).toBe(0);
     }
   });
 

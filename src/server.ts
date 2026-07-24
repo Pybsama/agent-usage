@@ -1064,6 +1064,20 @@ const INDEX_HTML = `<!doctype html>
   .series-note { color: var(--muted); font-size: 11px; margin: 8px 0 0; }
   /* Trailing region where remote-host rows are still arriving (see PR 1). */
   .series-fresh { fill: var(--muted); opacity: .1; }
+  /* PR 2 burn-rate overlay: a smoothed $/h (or tokens/h) line drawn over the
+     stacked columns on its own right-hand axis, plus a dotted pace reference. */
+  .series-burn { fill: none; stroke: var(--fg); stroke-width: 1.6;
+    stroke-linejoin: round; stroke-linecap: round; opacity: .85; }
+  /* The still-filling tail of the burn line: dimmed + dashed, matching the
+     freshness shading, since its trailing value is depressed while rows land. */
+  .series-burn-filling { opacity: .3; stroke-dasharray: 3 3; }
+  .series-pace { stroke: var(--fg); stroke-width: 1; stroke-dasharray: 3 3; opacity: .55; }
+  .series-axis-r { fill: var(--muted); font-size: 9px; }
+  .series-pace-lbl { fill: var(--muted); font-size: 9px; }
+  /* The stat tiles under the chart reuse the .card system but sit tighter. */
+  .stat-row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 10px; }
+  .stat-row .card { min-width: 0; padding: 8px 10px; }
+  .stat-row .card .big { font-size: 16px; }
   tbody tr.group-row { font-weight: 600; }
   tbody tr.group-row .twisty { color: var(--fg); }
   /* Hover last, and at least as specific as the group-row rule above —

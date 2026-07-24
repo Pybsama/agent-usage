@@ -327,6 +327,19 @@ export interface ModelSeriesBucket {
   start: string;
   /** Per-model token/cost sums for rows in `[start, start + bucketMinutes)`. */
   models: Record<string, BucketModelUsage>;
+  /**
+   * Bucket-level aggregates across all models, for the PR 2 stat row
+   * (PLAN-right-rail-charts): message count and the three token components the
+   * cache-hit / output-share stats need. Per-bucket (not window-level) so the
+   * client can drop the trailing still-filling buckets before rate-averaging.
+   * `input`/`output`/`cacheRead` use the same names as `TokenCounts`; the full
+   * token total and cost are still derivable by summing `models`. Idle buckets
+   * carry zeroes.
+   */
+  messages: number;
+  input: number;
+  output: number;
+  cacheRead: number;
 }
 
 /**
@@ -1140,18 +1153,31 @@ export class SqliteStore
       )
       .all(bucketSeconds, sinceIso, untilIso) as (GroupRow & { k: number })[];
 
-    const byBucket = new Map<number, Record<string, BucketModelUsage>>();
+    // Each bucket accumulates its per-model split PLUS bucket-level component
+    // sums (messages + input/output/cacheRead) for the stat row — one pass.
+    type BucketAcc = {
+      models: Record<string, BucketModelUsage>;
+      messages: number;
+      input: number;
+      output: number;
+      cacheRead: number;
+    };
+    const byBucket = new Map<number, BucketAcc>();
     const modelTotals = new Map<string, ModelUsage>();
     for (const r of rows) {
       const tokens =
         r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
       const cost = costForTokens(r.model, r);
       let m = byBucket.get(r.k);
-      if (!m) byBucket.set(r.k, (m = {}));
-      const e = m[r.model] ?? { tokens: 0, costUSD: 0 };
+      if (!m) byBucket.set(r.k, (m = { models: {}, messages: 0, input: 0, output: 0, cacheRead: 0 }));
+      const e = m.models[r.model] ?? { tokens: 0, costUSD: 0 };
       e.tokens += tokens;
       e.costUSD += cost;
-      m[r.model] = e;
+      m.models[r.model] = e;
+      m.messages += r.messages;
+      m.input += r.input;
+      m.output += r.output;
+      m.cacheRead += r.cacheRead;
 
       const mt = modelTotals.get(r.model) ?? { model: r.model, tokens: 0, costUSD: 0 };
       mt.tokens += tokens;
@@ -1165,9 +1191,14 @@ export class SqliteStore
     const lastIdx = Math.floor(Math.floor(Date.parse(untilIso) / 1000) / bucketSeconds);
     const buckets: ModelSeriesBucket[] = [];
     for (let i = startIdx; i <= lastIdx; i++) {
+      const acc = byBucket.get(i);
       buckets.push({
         start: new Date(i * bucketSeconds * 1000).toISOString(),
-        models: byBucket.get(i) ?? {},
+        models: acc?.models ?? {},
+        messages: acc?.messages ?? 0,
+        input: acc?.input ?? 0,
+        output: acc?.output ?? 0,
+        cacheRead: acc?.cacheRead ?? 0,
       });
     }
     const models = [...modelTotals.values()].sort(
