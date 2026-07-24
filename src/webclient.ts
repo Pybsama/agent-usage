@@ -299,6 +299,16 @@ const app = document.getElementById("app")!;
 const sub = document.getElementById("sub")!;
 const hstats = document.getElementById("hstats")!;
 const hwindow = document.getElementById("hwindow")!;
+const refreshDot = document.getElementById("refreshDot")!;
+
+/** Reference count of in-flight background refetches, so the dot stays lit as
+ *  long as ANY of them is still running — e.g. the poll and a window toggle
+ *  overlapping shouldn't let the faster one turn the dot off early. */
+let refreshCount = 0;
+function setRefreshing(active: boolean): void {
+  refreshCount = Math.max(0, refreshCount + (active ? 1 : -1));
+  refreshDot.classList.toggle("active", refreshCount > 0);
+}
 
 async function getJSON<T>(url: string): Promise<T> {
   const r = await fetch(url);
@@ -1460,9 +1470,11 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   const settled = settledIndices(filling, dropFirst);
   const lastSettledIdx = settled.length ? settled[settled.length - 1]! : -1;
 
-  // Reference line = the already-fetched 5h pace allowance (never re-derived).
+  // Reference line = the already-fetched weekly pace allowance (never re-derived).
+  // The 5h session pace churns too fast to be a useful reference for an hourly
+  // burn-rate chart; the weekly allowance is the steadier, more relevant target.
   // Server staleness rules already null out `pace`, so absent = no line.
-  const pace = lim?.snapshot?.fiveHour?.pace ?? null;
+  const pace = lim?.snapshot?.sevenDay?.pace ?? null;
   const refValue = pace
     ? seriesMetric === "cost"
       ? pace.allowanceUSDPerHour
@@ -1511,7 +1523,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
       y: String(Math.max(padT + 8, y - 3)),
       "text-anchor": "end",
     });
-    lbl.textContent = `pace ${fmtRate(refValue)}`;
+    lbl.textContent = `weekly pace ${fmtRate(refValue)}`;
     svg.append(lbl);
   }
 
@@ -2302,7 +2314,15 @@ let recent: RecentUsage | null = null;
 let series: RecentModelSeries | null = null;
 let delegation: Delegation | null = null;
 
-async function loadOverview(): Promise<void> {
+/**
+ * Fetches everything the overview needs, including the three windowed panels
+ * (recent/series/delegation) for whichever window is current when the fetch
+ * *starts*. `token` must be a value just claimed from `++overviewReq`: if a
+ * window toggle bumps `overviewReq` again while this fetch is in flight, the
+ * toggle's own (window-scoped) fetch is the newer truth, so this batch is
+ * discarded on arrival instead of clobbering it with stale-window data.
+ */
+async function loadOverview(token: number): Promise<void> {
   const [s, p, m, a, sk, mc, l, c, r, sr, dg] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
@@ -2316,6 +2336,7 @@ async function loadOverview(): Promise<void> {
     getJSON<RecentModelSeries>("/api/recent-series?window=" + overviewWindow),
     getJSON<Delegation>("/api/delegation?window=" + overviewWindow),
   ]);
+  if (token !== overviewReq) return; // a window toggle superseded this batch
   delegation = dg;
   summary = s;
   projects = p.projects;
@@ -2345,6 +2366,7 @@ async function setOverviewWindow(win: number | "weekly"): Promise<void> {
   const token = ++overviewReq;
   seriesError = null;
   delegationError = null;
+  setRefreshing(true);
   try {
     const [r, sr, dg] = await Promise.all([
       getJSON<RecentUsage>("/api/recent?window=" + win),
@@ -2359,6 +2381,8 @@ async function setOverviewWindow(win: number | "weekly"): Promise<void> {
     if (token !== overviewReq) return;
     seriesError = String(err);
     delegationError = String(err);
+  } finally {
+    setRefreshing(false); // must pair unconditionally with the setRefreshing(true) above
   }
   void renderRoute();
 }
@@ -2387,17 +2411,18 @@ async function renderRoute(): Promise<void> {
   const hash = location.hash;
   const detail = hash.match(/^#\/project\/(.+)$/);
   const session = hash.match(/^#\/session\/(.+)$/);
-  // Header stats belong to the overview only. Clear them here, once, before
-  // dispatching — renderHeader repopulates on the overview path — so no route
-  // (or error path, or future page) can leak the previous page's totals.
-  hstats.replaceChildren();
-  hwindow.replaceChildren(); // only the overview uses the shared window control
   try {
     if (session) {
+      // Header stats belong to the overview only — clear them so a detail/session
+      // page never shows the previous page's totals.
+      hstats.replaceChildren();
+      hwindow.replaceChildren();
       await renderSessionDetail(decodeURIComponent(session[1]!));
       return;
     }
     if (detail) {
+      hstats.replaceChildren();
+      hwindow.replaceChildren();
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
@@ -2406,7 +2431,7 @@ async function renderRoute(): Promise<void> {
       !skillTags || !mcpTags || !limits || !calHistory || !recent || !series ||
       !delegation
     )
-      await loadOverview();
+      await loadOverview(++overviewReq);
     // Layout 1C (side-by-side variant) — two equal-height 50/50 rows over a
     // full-width tabs section: Usage limits beside By-model-over-time up top,
     // then Recent usage beside Delegation. Each row uses grid
@@ -2742,20 +2767,27 @@ window.addEventListener("hashchange", () => {
 });
 void renderRoute();
 
-// Light auto-refresh of the overview so the recurring ingest shows up.
+// Light auto-refresh of the overview so the recurring ingest shows up. Old
+// state stays in place until loadOverview's fetches resolve and overwrite it
+// in one go — unlike nulling the state up front, nothing on screen (header
+// stats, window bar, panels) ever goes blank while the request is in flight.
+// The refresh dot is the only visible sign a fetch is happening.
 setInterval(() => {
-  if (!location.hash) {
-    summary = null;
-    projects = null;
-    models = null;
-    agentTypes = null;
-    skillTags = null;
-    mcpTags = null;
-    limits = null;
-    calHistory = null;
-    recent = null;
-    series = null;
-    delegation = null;
-    void renderRoute();
-  }
+  if (!location.hash) void refreshOverview();
 }, 60_000);
+
+async function refreshOverview(): Promise<void> {
+  const token = ++overviewReq;
+  setRefreshing(true);
+  try {
+    await loadOverview(token); // no-ops if a window toggle supersedes it first
+  } catch (err) {
+    // Keep showing the last good data; a transient poll failure shouldn't
+    // blank the dashboard. It'll retry on the next tick.
+    console.error("overview refresh failed", err);
+    return;
+  } finally {
+    setRefreshing(false);
+  }
+  void renderRoute();
+}

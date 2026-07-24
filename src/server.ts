@@ -1245,6 +1245,21 @@ const INDEX_HTML = `<!doctype html>
      one toggle driving the by-model chart, Recent usage, and Delegation together
      — no dedicated row, so the four panels fit above the fold. */
   .hwindow { display: flex; align-items: center; gap: 10px; }
+  /* Small dot in the header that pulses while a background refetch is in
+     flight; invisible (but layout-reserving) otherwise so nothing shifts. */
+  .refresh-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
+  .refresh-dot.active { opacity: 1; animation: refresh-pulse 1s ease-in-out infinite; }
+  @keyframes refresh-pulse {
+    0%, 100% { opacity: 0.35; transform: scale(0.85); }
+    50% { opacity: 1; transform: scale(1); }
+  }
   .window-bar { display: flex; align-items: center; gap: 10px; }
   .window-bar-label { font-size: 12px; color: var(--muted); text-transform: uppercase;
     letter-spacing: .04em; font-weight: 600; }
@@ -1312,6 +1327,7 @@ const INDEX_HTML = `<!doctype html>
   </div>
   <div class="hwindow" id="hwindow"></div>
   <div class="hstats" id="hstats"></div>
+  <div class="refresh-dot" id="refreshDot" title="Refreshing…"></div>
 </header>
 <main id="app"><div class="loading">Loading…</div></main>
 <script type="module" src="/app.js"></script>
