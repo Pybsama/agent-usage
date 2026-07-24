@@ -425,6 +425,39 @@ describe("GET /api/delegation", () => {
   });
 });
 
+describe("GET /api/session-timeline", () => {
+  test("returns the { sessionId, generatedAt, main, agents } envelope", async () => {
+    const sessionId = (await get("/api/sessions")).body.sessions[0].sessionId;
+    const { status, body } = await get(
+      "/api/session-timeline?id=" + encodeURIComponent(sessionId),
+    );
+    expect(status).toBe(200);
+    expect(body.sessionId).toBe(sessionId);
+    expect(typeof body.generatedAt).toBe("string");
+    // main is null (100%-subagent) or a span carrying a model + activity span.
+    expect(body.main === null || typeof body.main.model === "string").toBe(true);
+    expect(Array.isArray(body.agents)).toBe(true);
+    // agents come back start-sorted.
+    for (let i = 1; i < body.agents.length; i++) {
+      expect(
+        body.agents[i - 1].startIso <= body.agents[i].startIso,
+      ).toBe(true);
+    }
+  });
+
+  test("400 on a missing id", async () => {
+    const { status, body } = await get("/api/session-timeline");
+    expect(status).toBe(400);
+    expect(typeof body.error).toBe("string");
+  });
+
+  test("404 on an unknown session id", async () => {
+    const { status, body } = await get("/api/session-timeline?id=does-not-exist");
+    expect(status).toBe(404);
+    expect(typeof body.error).toBe("string");
+  });
+});
+
 describe("GET /metrics", () => {
   // Sum the numeric samples of a metric, optionally filtered by a label match.
   const sumMetric = (text: string, name: string, labelMatch?: RegExp) =>

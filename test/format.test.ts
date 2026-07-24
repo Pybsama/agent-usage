@@ -13,6 +13,8 @@ import {
   barHeights,
   prepSessionHours,
   SESSION_HOUR_FILL_CAP,
+  timelineSpansDays,
+  timelineTimeLabel,
   ymd as ymdLocal,
 } from "../src/format";
 
@@ -224,5 +226,47 @@ describe("prepSessionHours", () => {
     expect(out.length).toBe(3);
     expect(out[0]!.costUSD).toBe(1);
     expect(out[2]!.costUSD).toBe(2);
+  });
+});
+
+describe("timelineSpansDays", () => {
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+
+  test("a short single-day span needs no date", () => {
+    const t0 = new Date("2026-07-03T10:00:00Z").getTime();
+    const t1 = new Date("2026-07-03T12:00:00Z").getTime();
+    // Only meaningful when both endpoints land on the same local day.
+    if (ymdLocal(new Date(t0)) === ymdLocal(new Date(t1))) {
+      expect(timelineSpansDays(t0, t1, 15 * 60_000)).toBe(false);
+    }
+  });
+
+  test("endpoints on different local days need the date", () => {
+    const t0 = new Date("2026-07-03T10:00:00Z").getTime();
+    const t1 = new Date("2026-07-04T10:00:00Z").getTime();
+    expect(timelineSpansDays(t0, t1, HOUR)).toBe(true);
+  });
+
+  test("a day-or-more tick step forces the date even within one local day", () => {
+    const t0 = new Date("2026-07-03T00:00:00Z").getTime();
+    // Same instant for both endpoints — only the step drives the decision.
+    expect(timelineSpansDays(t0, t0, DAY)).toBe(true);
+  });
+});
+
+describe("timelineTimeLabel", () => {
+  const hm = (d: Date) =>
+    `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+
+  test("bare HH:MM when dates are not needed", () => {
+    const d = new Date("2026-07-03T10:30:00Z");
+    expect(timelineTimeLabel(d, false)).toBe(hm(d));
+    expect(timelineTimeLabel(d, false)).not.toContain("-");
+  });
+
+  test("MM-DD HH:MM when dates are needed", () => {
+    const d = new Date("2026-07-03T10:30:00Z");
+    expect(timelineTimeLabel(d, true)).toBe(`${ymdLocal(d).slice(5)} ${hm(d)}`);
   });
 });

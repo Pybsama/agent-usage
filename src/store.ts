@@ -387,6 +387,41 @@ export interface DelegationRow extends Totals {
   isSelf: boolean;
 }
 
+/**
+ * One horizontal bar of the per-session waterfall (PLAN-right-rail-charts PR 4):
+ * the main loop, or one subagent, folded across every model it used within the
+ * session. `model` is the span's DOMINANT model (max cost, same convention as
+ * `delegationByModel`) — enough color for v1 without a per-model sub-split.
+ */
+export interface TimelineSpan {
+  /** null for the main-loop span; the subagent's `agent_id` otherwise. */
+  agentId: string | null;
+  /** Resolved subagent type via agent_links; null when unlinked (render as unknown). */
+  agentType: string | null;
+  /** Innermost open skill at launch (agent_links.skill); null when none. */
+  skill: string | null;
+  /** Dominant (max-cost) model across the span's rows. */
+  model: string;
+  /** First message time of the span (ISO8601 UTC). */
+  startIso: string;
+  /** Last message time of the span; equals startIso for a single-message span. */
+  endIso: string;
+  costUSD: number;
+  totalTokens: number;
+  messages: number;
+}
+
+/**
+ * The waterfall for one session: the main-loop span plus one span per subagent.
+ * `main` is null for a 100%-subagent session (orphaned agent transcripts); the
+ * whole thing is null for an empty/missing session (server → 404).
+ */
+export interface SessionTimeline {
+  main: TimelineSpan | null;
+  /** One span per distinct subagent agent_id, sorted by startIso. */
+  agents: TimelineSpan[];
+}
+
 export interface SqliteStoreOptions {
   /** Overrides the `host` column default (this machine's short hostname). */
   host?: string;
@@ -1656,6 +1691,123 @@ export class SqliteStore
       mcp: this.tagTotals("mcp", undefined, sessionId),
       agents: this.agentTypeTotals(undefined, sessionId),
     };
+  }
+
+  /**
+   * Per-session waterfall (PLAN-right-rail-charts PR 4): one span for the main
+   * loop (`agent_id IS NULL`) plus one per distinct subagent `agent_id`, each
+   * folded across every model it used. Returns null for an empty/missing session
+   * (server → 404); `main` is null when the session is 100% subagent rows.
+   *
+   * A single grouped query feeds it — per `(agent_id, model)` token/time sums,
+   * with the agent type/skill joined from a per-`agent_id`-deduped `agent_links`
+   * subquery (same idiom as agentTypeTotals) so a re-linked agent can't
+   * double-count its rows. Folding to spans and picking each span's dominant
+   * model (max cost, like delegationByModel) happens in JS: per-model rates and
+   * cache multipliers can't be expressed in the GROUP BY.
+   */
+  sessionTimeline(sessionId: string): SessionTimeline | null {
+    const rows = this.db
+      .query(
+        `SELECT m.agent_id AS agentId, m.model AS model,
+                MIN(m.timestamp) AS startIso, MAX(m.timestamp) AS endIso,
+                SUM(m.input) AS input, SUM(m.output) AS output,
+                SUM(m.cache_read) AS cacheRead,
+                SUM(m.cache_write_5m) AS cacheWrite5m,
+                SUM(m.cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages,
+                l.agent_type AS agentType, l.skill AS skill
+         FROM messages m
+         LEFT JOIN (SELECT agent_id, MAX(agent_type) AS agent_type, MAX(skill) AS skill
+                    FROM agent_links WHERE agent_id IS NOT NULL
+                    GROUP BY agent_id) l
+           ON l.agent_id = m.agent_id
+         WHERE m.session_id = ?
+         GROUP BY m.agent_id, m.model`,
+      )
+      .all(sessionId) as (Omit<GroupRow, "k"> & {
+      agentId: string | null;
+      startIso: string;
+      endIso: string;
+      agentType: string | null;
+      skill: string | null;
+    })[];
+    if (!rows.length) return null;
+
+    interface Acc {
+      agentId: string | null;
+      agentType: string | null;
+      skill: string | null;
+      startIso: string;
+      endIso: string;
+      costUSD: number;
+      totalTokens: number;
+      messages: number;
+      model: string; // running dominant (max-cost) model
+      bestCost: number;
+    }
+    // agent_id NULL is the main loop; this sentinel key can't collide with a real
+    // agent id (it isn't a valid UUID and carries the NUL escape, never a byte).
+    const MAIN_KEY = " main";
+    const accs = new Map<string, Acc>();
+    for (const r of rows) {
+      const key = r.agentId ?? MAIN_KEY;
+      const cost = costForTokens(r.model, r);
+      const tokens =
+        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      let a = accs.get(key);
+      if (!a) {
+        accs.set(
+          key,
+          (a = {
+            agentId: r.agentId,
+            agentType: r.agentType,
+            skill: r.skill,
+            startIso: r.startIso,
+            endIso: r.endIso,
+            costUSD: 0,
+            totalTokens: 0,
+            messages: 0,
+            model: r.model,
+            bestCost: -Infinity,
+          }),
+        );
+      }
+      a.costUSD += cost;
+      a.totalTokens += tokens;
+      a.messages += r.messages;
+      if (r.startIso < a.startIso) a.startIso = r.startIso;
+      if (r.endIso > a.endIso) a.endIso = r.endIso;
+      // Dominant model = max cost; tie-break by model id so equal-cost (e.g. all
+      // unpriced) spans resolve deterministically.
+      if (cost > a.bestCost || (cost === a.bestCost && r.model < a.model)) {
+        a.model = r.model;
+        a.bestCost = cost;
+      }
+    }
+
+    const toSpan = (a: Acc): TimelineSpan => ({
+      agentId: a.agentId,
+      agentType: a.agentType,
+      skill: a.skill,
+      model: a.model,
+      startIso: a.startIso,
+      endIso: a.endIso,
+      costUSD: a.costUSD,
+      totalTokens: a.totalTokens,
+      messages: a.messages,
+    });
+
+    const mainAcc = accs.get(MAIN_KEY);
+    const agents = [...accs.values()]
+      .filter((a) => a.agentId !== null)
+      .map(toSpan)
+      .sort(
+        (x, y) =>
+          x.startIso.localeCompare(y.startIso) ||
+          (x.agentId! < y.agentId! ? -1 : 1),
+      );
+    return { main: mainAcc ? toSpan(mainAcc) : null, agents };
   }
 
   /**

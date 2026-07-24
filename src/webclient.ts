@@ -12,6 +12,8 @@ import {
   formatUsd,
   localHm,
   prepSessionHours,
+  timelineSpansDays,
+  timelineTimeLabel,
 } from "./format";
 import {
   buildProjectTree,
@@ -180,6 +182,26 @@ interface Delegation {
   generatedAt: string;
   /** Real parents cost-desc; the unattributed bucket always sinks last. */
   parents: DelegationParent[];
+}
+// Hand-duplicated from store.ts TimelineSpan/SessionTimeline plus the server's
+// `sessionId`/`generatedAt` envelope — webclient can't import store.ts (pulls in
+// bun:sqlite). Keep in sync with the server types.
+interface TimelineSpan {
+  agentId: string | null;
+  agentType: string | null;
+  skill: string | null;
+  model: string;
+  startIso: string;
+  endIso: string;
+  costUSD: number;
+  totalTokens: number;
+  messages: number;
+}
+interface SessionTimeline {
+  sessionId: string;
+  generatedAt: string;
+  main: TimelineSpan | null;
+  agents: TimelineSpan[];
 }
 interface Summary {
   host: string;
@@ -2412,17 +2434,206 @@ async function renderDetail(project: string): Promise<void> {
   );
 }
 
+// Pick a "nice" tick interval (minutes) so the timeline axis lands ~4–6 labels
+// across its span, from a fixed ladder of readable steps (1 min … 1 day).
+function timelineTickStep(spanMinutes: number): number {
+  const steps = [1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440];
+  for (const s of steps) if (spanMinutes / s <= 6) return s;
+  return steps[steps.length - 1]!;
+}
+
+// Trim a gutter label to `max` chars with an ellipsis — SVG <text> has no
+// overflow, so long agent types must be cut in JS to stay inside the gutter.
+function truncLabel(s: string, max: number): string {
+  return s.length <= max ? s : s.slice(0, max - 1) + "…";
+}
+
+/**
+ * Per-session waterfall (PLAN-right-rail-charts PR 4): the main loop as one bar
+ * spanning first→last message, with one bar per subagent beneath at its real
+ * times. Color = dominant model, width = duration, hover = full detail. A time
+ * axis runs along the top. Long sessions cap at MAX_ROWS agents (costliest kept)
+ * with a muted "+N more" note so nothing is silently dropped.
+ */
+function renderSessionTimeline(t: SessionTimeline): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  panel.append(el("h2", {}, "Session timeline"));
+
+  const agents = t.agents; // already start-sorted by the server
+  if (!t.main && agents.length === 0) {
+    panel.append(el("div", { class: "muted" }, "No timeline data."));
+    return panel;
+  }
+
+  // Cap agent rows so a fan-out of hundreds stays legible: keep the costliest,
+  // draw them in start order, and note the remainder rather than hiding it.
+  const MAX_ROWS = 40;
+  let visibleAgents = agents;
+  let hiddenNote: string | null = null;
+  if (agents.length > MAX_ROWS) {
+    const byCost = [...agents].sort((a, b) => b.costUSD - a.costUSD);
+    const keep = new Set(byCost.slice(0, MAX_ROWS));
+    const hidden = byCost.slice(MAX_ROWS);
+    const hiddenCost = hidden.reduce((n, a) => n + a.costUSD, 0);
+    hiddenNote = `+${hidden.length} more agents · ${formatUsd(hiddenCost)}`;
+    visibleAgents = agents.filter((a) => keep.has(a));
+  }
+
+  const rows: TimelineSpan[] = [];
+  if (t.main) rows.push(t.main);
+  rows.push(...visibleAgents);
+
+  // Time domain across every rendered span.
+  let t0 = Infinity;
+  let t1 = -Infinity;
+  for (const s of rows) {
+    const a = Date.parse(s.startIso);
+    const b = Date.parse(s.endIso);
+    if (a < t0) t0 = a;
+    if (b > t1) t1 = b;
+  }
+  // A whole session at a single instant (or one message) would divide by zero;
+  // give it a 1-minute nominal span so bars still map onto the axis.
+  const denom = Math.max(60_000, t1 - t0);
+
+  const W = 700;
+  const padL = 150; // gutter for the agent-type label
+  const padR = 56; // room for the trailing cost label
+  const padT = 24; // top time axis
+  const rowH = 24;
+  const barH = 14;
+  const plotW = W - padL - padR;
+  const H = padT + rows.length * rowH + 8;
+
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    width: "100%",
+    style: "max-width:100%;height:auto;overflow:visible",
+  });
+
+  const xOf = (ms: number) => padL + ((ms - t0) / denom) * plotW;
+
+  // Time axis: vertical gridlines at nice intervals, labelled with local time.
+  const stepMs = timelineTickStep((t1 - t0) / 60_000) * 60_000;
+  // A multi-day or day-stepped span needs the date on tick labels and tooltips
+  // so two ticks a day apart don't both read "09:00" (mirrors prepSessionHours).
+  const withDate = timelineSpansDays(t0, t1, stepMs);
+  const firstTick = Math.ceil(t0 / stepMs) * stepMs;
+  for (let tk = firstTick; tk <= t1 + 1; tk += stepMs) {
+    const x = xOf(tk);
+    svg.append(
+      svgEl("line", {
+        class: "gridline",
+        x1: String(x),
+        y1: String(padT),
+        x2: String(x),
+        y2: String(H - 8),
+      }),
+    );
+    const lbl = svgEl("text", {
+      x: String(x),
+      y: String(padT - 8),
+      "text-anchor": "middle",
+    });
+    lbl.textContent = timelineTimeLabel(new Date(tk), withDate);
+    svg.append(lbl);
+  }
+
+  const MIN_BAR = 3;
+  rows.forEach((s, i) => {
+    const y = padT + i * rowH;
+    const cy = y + (rowH - barH) / 2;
+    const a = Date.parse(s.startIso);
+    const b = Date.parse(s.endIso);
+    const x = xOf(a);
+    const w = Math.max(MIN_BAR, xOf(b) - x);
+
+    const isMain = s.agentId === null;
+    const typeLabel = isMain ? "main loop" : (s.agentType ?? "unknown agent");
+
+    // Faint full-width track so an idle row still reads as a lane.
+    svg.append(
+      svgEl("line", {
+        class: "tl-track",
+        x1: String(padL),
+        y1: String(cy + barH / 2),
+        x2: String(W - padR),
+        y2: String(cy + barH / 2),
+      }),
+    );
+
+    const glabel = svgEl("text", {
+      x: String(padL - 6),
+      y: String(cy + barH - 3),
+      "text-anchor": "end",
+      class: isMain ? "tl-label tl-main" : "tl-label",
+    });
+    glabel.textContent = truncLabel(typeLabel, 22);
+    svg.append(glabel);
+
+    const rect = svgEl("rect", {
+      x: String(x),
+      y: String(cy),
+      width: String(w),
+      height: String(barH),
+      rx: "3",
+      fill: modelColor(s.model),
+    });
+    if (isMain) rect.setAttribute("opacity", "0.92");
+
+    const durMin = Math.round((b - a) / 60_000);
+    const dur =
+      b <= a ? "instant" : durMin < 60 ? `${durMin} min` : `${(durMin / 60).toFixed(1)} h`;
+    const title = svgEl("title");
+    title.textContent = [
+      typeLabel,
+      ...(s.skill ? [`skill: ${s.skill}`] : []),
+      `model: ${modelLabel(s.model)}`,
+      `${timelineTimeLabel(new Date(a), withDate)}–${timelineTimeLabel(new Date(b), withDate)} (${dur})`,
+      `cost: ${formatUsd(s.costUSD)}`,
+      `tokens: ${formatTokens(s.totalTokens)}`,
+      `${s.messages} messages`,
+    ].join("\n");
+    rect.append(title);
+    svg.append(rect);
+
+    // Cost label trailing the bar, flipped inside-left when it would overflow.
+    // Budget the full right gutter (padR); the SVG is overflow:visible, so a
+    // wide label on a near-max bar would otherwise spill past the panel edge.
+    const overflow = x + w + padR > W;
+    const clbl = svgEl("text", {
+      x: String(overflow ? x + w - 4 : x + w + 4),
+      y: String(cy + barH - 3),
+      "text-anchor": overflow ? "end" : "start",
+      class: "tl-cost",
+    });
+    clbl.textContent = formatUsd(s.costUSD);
+    svg.append(clbl);
+  });
+
+  panel.append(svg);
+  if (hiddenNote)
+    panel.append(el("div", { class: "muted", style: "margin-top:6px" }, hiddenNote));
+  return panel;
+}
+
 async function renderSessionDetail(sessionId: string): Promise<void> {
   app.replaceChildren(el("div", { class: "loading" }, "Loading session…"));
-  let d: SessionDetail;
-  try {
-    d = await getJSON<SessionDetail>(
-      "/api/session?id=" + encodeURIComponent(sessionId),
+  // Fetch the detail (required — its failure is the whole page) and the timeline
+  // (optional — a panel-scoped warning) together so the page paints in one pass.
+  const [detailRes, timelineRes] = await Promise.allSettled([
+    getJSON<SessionDetail>("/api/session?id=" + encodeURIComponent(sessionId)),
+    getJSON<SessionTimeline>(
+      "/api/session-timeline?id=" + encodeURIComponent(sessionId),
+    ),
+  ]);
+  if (detailRes.status === "rejected") {
+    app.replaceChildren(
+      el("div", { class: "warn" }, `Error: ${String(detailRes.reason)}`),
     );
-  } catch (err) {
-    app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
     return;
   }
+  const d: SessionDetail = detailRes.value;
 
   const title = d.meta?.title ?? sessionId.slice(0, 8);
   sub.textContent = title;
@@ -2440,10 +2651,26 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
   metaBits.push(`last ${formatRelative(d.lastActivity)}`);
   metaBits.push(`${d.totals.messages} messages`);
 
+  // The waterfall leads the page (the star of the drill-down); its fetch is
+  // panel-scoped, so a timeline failure shows a warning here without taking down
+  // the rest of the detail view.
+  const timelinePanel =
+    timelineRes.status === "fulfilled"
+      ? renderSessionTimeline(timelineRes.value)
+      : (() => {
+          const p = el("div", { class: "panel" });
+          p.append(el("h2", {}, "Session timeline"));
+          p.append(
+            el("div", { class: "warn" }, `Error: ${String(timelineRes.reason)}`),
+          );
+          return p;
+        })();
+
   const children: (Node | string)[] = [
     back,
     el("h1", { style: "font-size:20px;margin:4px 0 0" }, title),
     el("div", { class: "sub", style: "margin-bottom:8px" }, metaBits.join(" · ")),
+    timelinePanel,
     renderModelSplit(d.models),
   ];
 

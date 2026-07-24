@@ -186,6 +186,24 @@ export function localHm(d: Date): string {
 }
 
 /**
+ * Whether a session-timeline axis/tooltip must carry the local date (MM-DD)
+ * rather than a bare "HH:MM". True when the span touches more than one local
+ * calendar day, or when the tick step is a whole day or more — a resumed
+ * session can put two ticks a day apart, and both reading "09:00" (or a
+ * tooltip reading "09:00–14:00" across 28 h) is ambiguous. Mirrors the
+ * multi-day label switch in prepSessionHours. `t0`/`t1` are epoch ms.
+ */
+export function timelineSpansDays(t0: number, t1: number, stepMs: number): boolean {
+  if (stepMs >= HOUR_MS * 24) return true;
+  return ymd(new Date(t0)) !== ymd(new Date(t1));
+}
+
+/** A timeline instant as "HH:MM", or "MM-DD HH:MM" when dates are needed. */
+export function timelineTimeLabel(d: Date, withDate: boolean): string {
+  return withDate ? `${ymd(d).slice(5)} ${localHm(d)}` : localHm(d);
+}
+
+/**
  * Turn the store's UTC hour buckets into chart-ready buckets labelled in LOCAL
  * time (every other surface in the app is local), zero-filling idle hours so a
  * gap between two active hours is visible rather than collapsed into adjacent

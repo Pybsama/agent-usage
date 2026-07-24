@@ -683,6 +683,23 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       if (!detail) return json({ error: "session not found" }, 404);
       return json(detail);
     }
+    if (path === "/api/session-timeline") {
+      // Per-session waterfall for the session-detail timeline panel
+      // (PLAN-right-rail-charts PR 4): the main-loop span + one span per subagent.
+      // 400 on a missing id, 404 when the session has no messages. `agents` are
+      // already start-sorted by the store, so the client lays them out top-down
+      // without re-sorting.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const timeline = store.sessionTimeline(id);
+      if (!timeline) return json({ error: "session not found" }, 404);
+      return json({
+        sessionId: id,
+        generatedAt: new Date().toISOString(),
+        main: timeline.main,
+        agents: timeline.agents,
+      });
+    }
     if (path === "/api/models") {
       // No project => split across all projects (overview Models tab).
       const project = q.get("project") ?? undefined;
@@ -1076,6 +1093,12 @@ const INDEX_HTML = `<!doctype html>
   .bar { fill: var(--accent); }
   .bar:hover { fill: var(--accent2); }
   .gridline { stroke: var(--border); stroke-width: 1; }
+  /* Session-waterfall (PR 4): gutter labels in the foreground color for
+     readability, cost labels muted, the main-loop row bolder than subagents. */
+  .tl-label { fill: var(--fg); }
+  .tl-main { font-weight: 650; }
+  .tl-cost { fill: var(--muted); }
+  .tl-track { stroke: var(--border); stroke-width: 1; opacity: .4; }
   .split-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
   .split-bar { height: 10px; border-radius: 3px; background: var(--accent); }
   .loading { color: var(--muted); padding: 24px 0; }

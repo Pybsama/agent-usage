@@ -700,6 +700,101 @@ describe("SqliteStore session titles and drill-down", () => {
   });
 });
 
+describe("SqliteStore.sessionTimeline", () => {
+  test("null for an empty/missing session", () => {
+    const store = new SqliteStore(join(dir, "tl0.db"), { host: "h" });
+    store.upsert(row({ sessionId: "s1" }));
+    expect(store.sessionTimeline("nope")).toBeNull();
+    store.close();
+  });
+
+  test("main-only session: one main span, no agents", () => {
+    const store = new SqliteStore(join(dir, "tl1.db"), { host: "h" });
+    store.upsert(row({ messageId: "a", sessionId: "s1", timestamp: "2026-07-03T10:00:00.000Z" }));
+    store.upsert(row({ messageId: "b", sessionId: "s1", timestamp: "2026-07-03T10:30:00.000Z" }));
+    const t = store.sessionTimeline("s1")!;
+    expect(t.main).not.toBeNull();
+    expect(t.main!.agentId).toBeNull();
+    expect(t.main!.agentType).toBeNull();
+    expect(t.main!.startIso).toBe("2026-07-03T10:00:00.000Z");
+    expect(t.main!.endIso).toBe("2026-07-03T10:30:00.000Z");
+    expect(t.main!.messages).toBe(2);
+    expect(t.agents).toEqual([]);
+    store.close();
+  });
+
+  test("100%-subagent session: main is null, agents present", () => {
+    const store = new SqliteStore(join(dir, "tl2.db"), { host: "h" });
+    store.upsert(row({ messageId: "a", sessionId: "s1", agentId: "a1", timestamp: "2026-07-03T10:00:00.000Z" }));
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "a1" });
+    const t = store.sessionTimeline("s1")!;
+    expect(t.main).toBeNull();
+    expect(t.agents.length).toBe(1);
+    expect(t.agents[0]!.agentType).toBe("Explore");
+    store.close();
+  });
+
+  test("unlinked agent id resolves agentType to null (render as unknown)", () => {
+    const store = new SqliteStore(join(dir, "tl3.db"), { host: "h" });
+    store.upsert(row({ messageId: "m", sessionId: "s1" }));
+    store.upsert(row({ messageId: "sub", sessionId: "s1", agentId: "orphan" }));
+    // No upsertLink for "orphan".
+    const t = store.sessionTimeline("s1")!;
+    const a = t.agents.find((x) => x.agentId === "orphan")!;
+    expect(a).toBeDefined();
+    expect(a.agentType).toBeNull();
+    store.close();
+  });
+
+  test("zero-duration span: single-message agent has startIso === endIso", () => {
+    const store = new SqliteStore(join(dir, "tl4.db"), { host: "h" });
+    store.upsert(row({ messageId: "m", sessionId: "s1", timestamp: "2026-07-03T10:00:00.000Z" }));
+    store.upsert(row({ messageId: "sub", sessionId: "s1", agentId: "a1", timestamp: "2026-07-03T10:05:00.000Z" }));
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "a1" });
+    const t = store.sessionTimeline("s1")!;
+    const a = t.agents[0]!;
+    expect(a.startIso).toBe("2026-07-03T10:05:00.000Z");
+    expect(a.endIso).toBe(a.startIso); // one message → no visible width (client adds a minimum)
+    store.close();
+  });
+
+  test("multi-model span keeps the DOMINANT (max-cost) model", () => {
+    const store = new SqliteStore(join(dir, "tl5.db"), { host: "h" });
+    // One agent, two models: opus (few tokens) vs sonnet-with-a-huge-input.
+    // Cost, not row count, decides the span's model.
+    store.upsert(row({ messageId: "x", sessionId: "s1", agentId: "a1", model: "claude-opus-4-8", input: 10, output: 1, timestamp: "2026-07-03T10:00:00.000Z" }));
+    store.upsert(row({ messageId: "y", sessionId: "s1", agentId: "a1", model: "claude-sonnet-5", input: 5_000_000, output: 0, timestamp: "2026-07-03T10:10:00.000Z" }));
+    store.upsertLink({ toolUseId: "t1", agentType: "general-purpose", agentId: "a1" });
+    const a = store.sessionTimeline("s1")!.agents[0]!;
+    const opusCost = costForTokens("claude-opus-4-8", { input: 10, output: 1, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 });
+    const sonnetCost = costForTokens("claude-sonnet-5", { input: 5_000_000, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 });
+    expect(sonnetCost).toBeGreaterThan(opusCost); // sanity for the fixture
+    expect(a.model).toBe("claude-sonnet-5");
+    // The span folds BOTH models: cost and tokens sum across them.
+    expect(a.costUSD).toBeCloseTo(opusCost + sonnetCost, 6);
+    expect(a.totalTokens).toBe(11 + 5_000_000);
+    expect(a.startIso).toBe("2026-07-03T10:00:00.000Z");
+    expect(a.endIso).toBe("2026-07-03T10:10:00.000Z");
+    store.close();
+  });
+
+  test("agents are sorted by startIso, and a re-linked agent isn't double-counted", () => {
+    const store = new SqliteStore(join(dir, "tl6.db"), { host: "h" });
+    store.upsert(row({ messageId: "m", sessionId: "s1", timestamp: "2026-07-03T10:00:00.000Z" }));
+    store.upsert(row({ messageId: "late", sessionId: "s1", agentId: "late", timestamp: "2026-07-03T10:40:00.000Z" }));
+    store.upsert(row({ messageId: "early", sessionId: "s1", agentId: "early", timestamp: "2026-07-03T10:10:00.000Z" }));
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "early" });
+    // Two links for the same agent (continued via SendMessage) must not double
+    // its folded token/message totals.
+    store.upsertLink({ toolUseId: "t2", agentType: "code-review", agentId: "late" });
+    store.upsertLink({ toolUseId: "t3", agentType: "code-review", agentId: "late" });
+    const t = store.sessionTimeline("s1")!;
+    expect(t.agents.map((a) => a.agentId)).toEqual(["early", "late"]);
+    expect(t.agents.find((a) => a.agentId === "late")!.messages).toBe(1);
+    store.close();
+  });
+});
+
 describe("session_meta migration (cursor reset only on existing DBs)", () => {
   test("existing populated DB without session_meta drops cursors and gains the table", () => {
     const dbPath = join(dir, "up.db");
