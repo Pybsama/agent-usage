@@ -263,6 +263,14 @@ export interface MetricsRow {
 export const MAIN_SESSION_AGENT = "(main session)";
 /** Bucket label for subagent rows whose type link was never found. */
 export const UNLINKED_AGENT = "(unknown agent)";
+/**
+ * Sentinel "parent model" for delegation rows that cannot be attributed to a
+ * real parent (PLAN-right-rail-charts PR 3): rows whose session has no main-loop
+ * row to derive a parent model from (orphaned agent transcripts, older data),
+ * and rows with a NULL `session_id`. Kept as an explicit bucket so unattributed
+ * spend is always visible, never silently folded into a real parent.
+ */
+export const UNATTRIBUTED_PARENT = "(unattributed)";
 
 /**
  * Separator for in-memory composite map keys (e.g. `hour + SEP + project`).
@@ -357,6 +365,26 @@ export interface RecentModelSeries {
    * order stay identical without re-folding the buckets.
    */
   models: ModelUsage[];
+}
+
+/**
+ * One `parentModel → childModel` attribution of usage (PLAN-right-rail-charts
+ * PR 3). Extends `Totals` so it carries the full per-type token sums, the folded
+ * cost, and the message count. `isSelf` (not `childModel === parentModel`) marks
+ * the "kept for itself" slice — the parent's own main-loop spend. Everything
+ * else is a delegation to `childModel`, INCLUDING a same-model subagent
+ * (`childModel === parentModel` with `isSelf === false`): a session whose main
+ * loop and its subagents all run the same model still delegated, and the two
+ * `parent → parent` rows (`isSelf` true vs false) are kept distinct so that
+ * spend is not silently folded into "own". `parentModel === UNATTRIBUTED_PARENT`
+ * is the unattributable bucket (see that constant; always `isSelf === false`).
+ * Not pre-sorted — the server groups these into per-parent stacks.
+ */
+export interface DelegationRow extends Totals {
+  parentModel: string;
+  childModel: string;
+  /** True only for the main-loop "kept for itself" slice, never a subagent row. */
+  isSelf: boolean;
 }
 
 export interface SqliteStoreOptions {
@@ -1205,6 +1233,123 @@ export class SqliteStore
       (a, b) => b.costUSD - a.costUSD || b.tokens - a.tokens,
     );
     return { bucketMinutes: mins, buckets, models };
+  }
+
+  /**
+   * Parent-model → child-model delegation attribution over `[sinceIso, untilIso]`
+   * (PLAN-right-rail-charts PR 3). Answers "when model X runs a session's main
+   * loop, where does that session's spend actually go?".
+   *
+   * Semantics (implemented exactly as the plan specifies):
+   * - A session's PARENT model is the max-cost model among its main-loop rows
+   *   (`agent_id IS NULL`) inside the window. A mid-session model switch resolves
+   *   to whichever model cost the most — cost, not row count, so this can't be
+   *   done in SQL (per-model rates + cache multipliers), so the parent is picked
+   *   in JS from a compact per-(session, model) main-row aggregate.
+   * - Every subagent row (`agent_id NOT NULL`) attributes `parent → row.model`
+   *   with `isSelf = false` — this IS delegation even when `row.model` equals the
+   *   parent (the common case: subagents inherit the session model, so an opus
+   *   main loop spawning opus subagents is opus→opus delegation, not "own"). Such
+   *   a same-model subagent stays a SEPARATE row from the parent's own main-loop
+   *   `parent → parent` slice; without the `isSelf` split they would collide on
+   *   `(parentModel, childModel)` and the subagent spend would vanish into "own".
+   * - Every main-loop row attributes `parent → parent` ("kept for itself",
+   *   `isSelf = true`), regardless of that row's own model (the switched-away
+   *   model still counts toward the max-cost parent).
+   * - Rows whose session has NO main-loop row in the window (orphaned agent
+   *   transcripts, older data) and rows with a NULL `session_id` go to the
+   *   explicit `UNATTRIBUTED_PARENT` bucket, keyed `parent → row.model`
+   *   (`isSelf = false`) — never silently misassigned to a real parent.
+   *
+   * One GROUP BY feeds it: per `(session_id, isMain, model)` token sums, folded
+   * to cost in JS. `isMain` is `agent_id IS NULL`. The window is bounded on BOTH
+   * ends so a clock-skewed future row can't slip in, matching the other windowed
+   * helpers. `sinceIso`/`untilIso` are passed in (no `Date.now()` here) so the
+   * result is deterministic against fixed row timestamps.
+   */
+  delegationByModel(sinceIso: string, untilIso: string): DelegationRow[] {
+    const rows = this.db
+      .query(
+        `SELECT session_id AS session, (agent_id IS NULL) AS isMain, model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages
+         WHERE timestamp >= ? AND timestamp <= ?
+         GROUP BY session_id, isMain, model`,
+      )
+      .all(sinceIso, untilIso) as (Omit<GroupRow, "k"> & {
+      session: string | null;
+      isMain: number;
+    })[];
+
+    // Pass 1 — pick each session's parent model = its max-cost main-loop model.
+    // NULL-session rows never contribute a parent (they are unattributable), so
+    // they are skipped here; SQLite folds all NULL session_ids into one group,
+    // which we treat as "no session".
+    const mainCostBySession = new Map<string, Map<string, number>>();
+    for (const r of rows) {
+      if (!r.isMain || r.session === null) continue;
+      const cost = costForTokens(r.model, r);
+      let byModel = mainCostBySession.get(r.session);
+      if (!byModel) mainCostBySession.set(r.session, (byModel = new Map()));
+      byModel.set(r.model, (byModel.get(r.model) ?? 0) + cost);
+    }
+    const parentOf = new Map<string, string>();
+    for (const [session, byModel] of mainCostBySession) {
+      let best: string | undefined;
+      let bestCost = -Infinity;
+      for (const [model, cost] of byModel) {
+        // Deterministic tie-break by model id so equal-cost switches are stable.
+        if (cost > bestCost || (cost === bestCost && (best === undefined || model < best))) {
+          best = model;
+          bestCost = cost;
+        }
+      }
+      if (best !== undefined) parentOf.set(session, best);
+    }
+
+    // Pass 2 — attribute every row to a (parentModel, childModel) pair.
+    const out = new Map<string, DelegationRow>();
+    for (const r of rows) {
+      const parent =
+        r.session !== null ? parentOf.get(r.session) : undefined;
+      let parentModel: string;
+      let childModel: string;
+      let isSelf: boolean;
+      if (parent === undefined) {
+        // NULL session, or a session with no main-loop row in the window.
+        parentModel = UNATTRIBUTED_PARENT;
+        childModel = r.model;
+        isSelf = false;
+      } else if (r.isMain) {
+        parentModel = parent;
+        childModel = parent; // "kept for itself" — max-cost parent, not r.model
+        isSelf = true;
+      } else {
+        parentModel = parent;
+        childModel = r.model; // subagent = delegation, even if r.model === parent
+        isSelf = false;
+      }
+      // `isSelf` is part of the key so a same-model subagent (parent → parent,
+      // isSelf=false) stays distinct from the main-loop self slice (parent →
+      // parent, isSelf=true) instead of merging into it.
+      const key = `${parentModel}${KEY_SEP}${childModel}${KEY_SEP}${isSelf ? 1 : 0}`;
+      let t = out.get(key);
+      if (!t) {
+        out.set(key, {
+          parentModel,
+          childModel,
+          isSelf,
+          ...emptyTotals(),
+        } as DelegationRow);
+        t = out.get(key)!;
+      }
+      addGroupRow(t, r);
+    }
+    return [...out.values()];
   }
 
   /**

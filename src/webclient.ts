@@ -146,6 +146,41 @@ interface RecentModelSeries {
   /** Server clock at query time — the right edge / freshness-shading anchor. */
   generatedAt: string;
 }
+// Hand-duplicated from the server's /api/delegation shaping (which groups
+// store.ts DelegationRow into per-parent stacks) — webclient can't import
+// store.ts (pulls in bun:sqlite). Keep in sync with the server types.
+interface DelegationChild {
+  childModel: string;
+  costUSD: number;
+  totalTokens: number;
+  messages: number;
+  /**
+   * True ONLY for the parent's own main-loop "kept for itself" slice. A same-model
+   * subagent is a child with `isSelf=false` even though `childModel === parentModel`,
+   * so `childModel === parentModel` is not a reliable self test — use this flag.
+   */
+  isSelf: boolean;
+}
+interface DelegationParent {
+  parentModel: string;
+  /** True for the sentinel unattributable bucket (UNATTRIBUTED_PARENT). */
+  unattributed: boolean;
+  totalCostUSD: number;
+  totalTokens: number;
+  ownCostUSD: number;
+  ownTokens: number;
+  delegatedCostUSD: number;
+  delegatedTokens: number;
+  /** Self slice first, then child models cost-desc. */
+  children: DelegationChild[];
+}
+interface Delegation {
+  /** Echoed window param ("60" | "1440" | "10080" | "weekly"). */
+  window: string;
+  generatedAt: string;
+  /** Real parents cost-desc; the unattributed bucket always sinks last. */
+  parents: DelegationParent[];
+}
 interface Summary {
   host: string;
   generatedAt: string;
@@ -1548,6 +1583,220 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   return panel;
 }
 
+// --- Delegation breakdown (parent model → child model) -----------------------
+
+type DelegationMetric = "cost" | "tokens";
+// Its OWN toggle state — like the series/recent panels, deliberately independent
+// so answering "where does Fable's spend go" doesn't perturb the other panels.
+// Same window vocabulary as Recent Usage (weekly = "Since reset"), default weekly
+// (the fable-orchestrate campaigns this measures span a whole weekly window).
+let delegationWindow: number | "weekly" = "weekly";
+let delegationMetric: DelegationMetric = "cost";
+// Fetch-race token: rapid window toggles can resolve out of order, and only the
+// latest-issued request may commit `delegation` (same guard as `seriesReq`).
+let delegationReq = 0;
+// Set when a window refetch fails; rendered inside this panel only, never
+// replacing the whole dashboard.
+let delegationError: string | null = null;
+
+/**
+ * The delegation panel: one stacked horizontal bar per parent model showing
+ * where that model's sessions spent — the "kept for itself" slice first (the
+ * parent's own color), then each delegated child model by `modelColor`, and the
+ * unattributable bucket in gray as its own labeled row. Reuses the `.pm-*`
+ * stacked-bar idiom from `renderRecent`. Its window (Since reset / 1h / 24h / 7d)
+ * is a server param (re-fetches only this panel); the metric (Cost / Tokens) is
+ * client-side, since each row carries both. Answers "when a model runs the main
+ * loop, where does the money actually go?" — the measurable check on the
+ * fable-orchestrate delegate-to-subagents pattern.
+ */
+function renderDelegationPanel(data: Delegation): HTMLElement {
+  const panel = el("div", { class: "panel deleg-panel" });
+  const cost = delegationMetric === "cost";
+  const fmt = cost ? formatUsd : formatTokens;
+  const pv = (p: DelegationParent) => (cost ? p.totalCostUSD : p.totalTokens);
+  const cv = (c: DelegationChild) => (cost ? c.costUSD : c.totalTokens);
+  const ownV = (p: DelegationParent) => (cost ? p.ownCostUSD : p.ownTokens);
+  const delV = (p: DelegationParent) => (cost ? p.delegatedCostUSD : p.delegatedTokens);
+
+  // Header: title + window (Since reset/1h/24h/7d) and metric (Cost/Tokens) toggles.
+  const head = el("div", { class: "recent-head" });
+  head.append(el("h2", { style: "margin:0" }, "Delegation · parent → child model"));
+  const toggles = el("div", { class: "recent-toggles" });
+
+  const winToggle = el("div", { class: "seg" });
+  const mkWin = (text: string, mode: number | "weekly") => {
+    const b = el("button", mode === delegationWindow ? { class: "active" } : {}, text);
+    b.onclick = async () => {
+      if (mode === delegationWindow) return;
+      delegationWindow = mode;
+      delegationError = null;
+      const token = ++delegationReq;
+      // The window is a server-side param, so re-fetch — but only THIS panel
+      // (nulling `delegation` would make renderRoute reload the whole overview).
+      try {
+        const next = await getJSON<Delegation>("/api/delegation?window=" + delegationWindow);
+        // Only the latest-issued request for the still-current window may commit.
+        if (token !== delegationReq || mode !== delegationWindow) return;
+        delegation = next;
+      } catch (err) {
+        if (token !== delegationReq || mode !== delegationWindow) return;
+        delegationError = String(err);
+      }
+      void renderRoute();
+    };
+    return b;
+  };
+  winToggle.append(
+    mkWin("Since reset", "weekly"),
+    mkWin("1h", 60),
+    mkWin("24h", 1440),
+    mkWin("7d", 10080),
+  );
+
+  const metricToggle = el("div", { class: "seg" });
+  const mkMetric = (text: string, metric: DelegationMetric) => {
+    const b = el("button", metric === delegationMetric ? { class: "active" } : {}, text);
+    b.onclick = () => {
+      delegationMetric = metric; // Client-side: each row carries both.
+      void renderRoute();
+    };
+    return b;
+  };
+  metricToggle.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
+  toggles.append(winToggle, metricToggle);
+  head.append(toggles);
+  panel.append(head);
+
+  if (delegationError) {
+    panel.append(el("div", { class: "warn" }, `Error: ${delegationError}`));
+    return panel;
+  }
+
+  const weekly = delegationWindow === "weekly";
+  const spanTail = weekly
+    ? "since the weekly reset"
+    : `in the last ${windowLabel(typeof delegationWindow === "number" ? delegationWindow : 10080)}`;
+
+  // Rank parents by the active metric, dropping any with no measurable value in
+  // it (a parent can be $0 in Cost view if all its rows are on unpriced models).
+  const ranked = data.parents.filter((p) => pv(p) > 0).sort((a, b) =>
+    // Keep the unattributed bucket last regardless of size (server already does,
+    // but re-sorting by the active metric could otherwise float it up).
+    Number(a.unattributed) - Number(b.unattributed) || pv(b) - pv(a),
+  );
+  if (!ranked.length) {
+    if (!data.parents.length) {
+      panel.append(el("div", { class: "muted" }, `No delegation activity ${spanTail}.`));
+    } else {
+      const other = cost ? "Tokens" : "Cost";
+      panel.append(
+        el("div", { class: "muted" },
+          `No ${delegationMetric} recorded ${spanTail} (unpriced models?) — try the ${other} view.`),
+      );
+    }
+    return panel;
+  }
+  const max = pv(ranked[0]!);
+
+  // Shared color legend built from the child models actually shown (excluding the
+  // gray unattributed bucket, which gets its own note below). Cost-desc so the
+  // busiest models lead.
+  const legendTotals = new Map<string, ModelUsage>();
+  for (const p of ranked) {
+    if (p.unattributed) continue;
+    for (const c of p.children) {
+      const v = cv(c);
+      if (v <= 0) continue;
+      const e = legendTotals.get(c.childModel) ?? { model: c.childModel, tokens: 0, costUSD: 0 };
+      e.tokens += c.totalTokens;
+      e.costUSD += c.costUSD;
+      legendTotals.set(c.childModel, e);
+    }
+  }
+  const legendOrder = [...legendTotals.values()].sort(
+    (a, b) => (cost ? b.costUSD - a.costUSD : b.tokens - a.tokens),
+  );
+  if (legendOrder.length) {
+    panel.append(modelLegend(legendOrder, (m) => modelLabel(m.model), () => true));
+  }
+
+  for (const p of ranked) {
+    const total = pv(p);
+    const row = el("div", { class: "pm-row", style: "cursor:default" });
+    const track = el("div", { class: "pm-track" });
+    const fill = el("div", { class: "pm-fill" });
+    fill.style.width = `${Math.max(0.5, (total / max) * 100)}%`;
+    // Order segments by the ACTIVE metric client-side (self slice always first):
+    // the server sorts children cost-desc, so in Tokens view we must re-sort here
+    // rather than render the cost order under a tokens axis.
+    const orderedChildren = [...p.children].sort(
+      (a, b) =>
+        Number(b.isSelf) - Number(a.isSelf) || cv(b) - cv(a) || b.totalTokens - a.totalTokens,
+    );
+    for (const c of orderedChildren) {
+      const v = cv(c);
+      if (v <= 0) continue;
+      // A same-model subagent delegates to the parent's own model, so it shares
+      // the parent color — hatch it so it stays visually distinct from the solid
+      // self slice while still reading as that model.
+      const sameModelDeleg = !p.unattributed && !c.isSelf && c.childModel === p.parentModel;
+      const seg = el("div", { class: "pm-seg" });
+      seg.style.width = `${(v / total) * 100}%`;
+      // Unattributed bucket is gray throughout; a real parent's self-slice takes
+      // the parent color, its delegated slices the child model's color.
+      const baseColor = p.unattributed
+        ? "var(--muted)"
+        : c.isSelf
+          ? modelColor(p.parentModel)
+          : modelColor(c.childModel);
+      seg.style.background = sameModelDeleg
+        ? `repeating-linear-gradient(45deg, rgba(0,0,0,0.32) 0 3px, rgba(0,0,0,0) 3px 6px), ${baseColor}`
+        : baseColor;
+      const share = total > 0 ? Math.round((v / total) * 100) : 0;
+      seg.title = p.unattributed
+        ? `unattributed · ${modelLabel(c.childModel)}: ${fmt(v)} · ${share}%`
+        : c.isSelf
+          ? `${modelLabel(p.parentModel)} · kept for itself: ${fmt(v)} · ${share}%`
+          : sameModelDeleg
+            ? `→ ${modelLabel(c.childModel)} (subagent, same model): ${fmt(v)} · ${share}%`
+            : `→ ${modelLabel(c.childModel)}: ${fmt(v)} · ${share}%`;
+      fill.append(seg);
+    }
+    track.append(fill);
+    const labelText = p.unattributed ? "unattributed" : modelLabel(p.parentModel);
+    const labelCell = el("div", { class: "pm-label", title: labelText }, labelText);
+    if (p.unattributed) labelCell.append(" ", el("span", { class: "pill" }, "?"));
+    row.append(labelCell, track, el("div", { class: "pm-val" }, fmt(total)));
+    panel.append(row);
+
+    // One-line takeaway under the bar.
+    if (p.unattributed) {
+      panel.append(
+        el("div", { class: "deleg-take muted" },
+          `${fmt(total)} not attributable to a parent model — subagent rows whose ` +
+            `session has no main-loop row in this window, or rows with no session id.`),
+      );
+    } else {
+      const own = ownV(p);
+      const del = delV(p);
+      // Biggest delegated child by the ACTIVE metric drives the "(N% to X)" tail.
+      // `orderedChildren` is already self-first then active-metric-desc, so the
+      // first non-self entry is the top delegate in both Cost and Tokens views.
+      const topChild = orderedChildren.find((c) => !c.isSelf && cv(c) > 0);
+      const delNote =
+        del > 0 && topChild
+          ? `${fmt(del)} delegated (${Math.round((cv(topChild) / del) * 100)}% to ${modelLabel(topChild.childModel)})`
+          : "nothing delegated";
+      panel.append(
+        el("div", { class: "deleg-take muted" },
+          `${modelLabel(p.parentModel)}: ${fmt(own)} own · ${delNote}`),
+      );
+    }
+  }
+  return panel;
+}
+
 // --- Projects overview (sortable, grouped tree) -------------------------------
 
 type SortKey = NodeSortKey;
@@ -2058,9 +2307,10 @@ let limits: Limits | null = null;
 let calHistory: CalWeek[] | null = null;
 let recent: RecentUsage | null = null;
 let series: RecentModelSeries | null = null;
+let delegation: Delegation | null = null;
 
 async function loadOverview(): Promise<void> {
-  const [s, p, m, a, sk, mc, l, c, r, sr] = await Promise.all([
+  const [s, p, m, a, sk, mc, l, c, r, sr, dg] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
     getJSON<{ models: ModelSplit[] }>("/api/models"),
@@ -2071,7 +2321,9 @@ async function loadOverview(): Promise<void> {
     getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration"),
     getJSON<RecentUsage>("/api/recent?window=" + recentWindow),
     getJSON<RecentModelSeries>("/api/recent-series?window=" + seriesWindow),
+    getJSON<Delegation>("/api/delegation?window=" + delegationWindow),
   ]);
+  delegation = dg;
   summary = s;
   projects = p.projects;
   models = m.models;
@@ -2083,6 +2335,7 @@ async function loadOverview(): Promise<void> {
   recent = r;
   series = sr;
   seriesError = null;
+  delegationError = null;
 }
 
 async function renderRoute(): Promise<void> {
@@ -2104,20 +2357,28 @@ async function renderRoute(): Promise<void> {
     }
     if (
       !summary || !projects || !models || !agentTypes ||
-      !skillTags || !mcpTags || !limits || !calHistory || !recent || !series
+      !skillTags || !mcpTags || !limits || !calHistory || !recent || !series ||
+      !delegation
     )
       await loadOverview();
-    // Two-column layout: the right rail holds the by-model series panel. On
-    // narrow screens the grid collapses to one column, so the rail (in DOM order
-    // right after Usage Limits) stacks under it; on wide screens CSS lifts it
-    // into a sticky column-2 rail. The header warning banner stays full width.
+    // Two-column layout: the right rail holds the by-model series panel and, on
+    // wide screens, the delegation panel directly under it. On narrow screens the
+    // grid collapses to one column: the series rail (DOM order right after Usage
+    // Limits) stacks under Usage Limits, while the delegation panel drops to after
+    // Recent Usage (lower-priority content). CSS alone can't move an element
+    // between the sticky rail and an after-Recent slot, so placement follows the
+    // breakpoint here (a matchMedia listener re-renders on crossing it). The
+    // header warning banner stays full width.
     const layout = el("div", { class: "layout" });
     const rail = el("div", { class: "rail" });
     rail.append(renderSeriesPanel(series!, limits));
+    const wide = wideRail.matches;
+    if (wide) rail.append(renderDelegationPanel(delegation!));
     layout.append(
       renderLimits(limits!),
       rail,
       renderRecent(recent!),
+      ...(wide ? [] : [renderDelegationPanel(delegation!)]),
       renderOverviewBody(projects!, models!, agentTypes!, skillTags!, mcpTags!),
     );
     app.replaceChildren(renderHeader(summary!), layout);
@@ -2224,6 +2485,15 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
   app.replaceChildren(...children);
 }
 
+// The rail breakpoint mirrors the CSS `@media (min-width: 1500px)`. It decides
+// whether the delegation panel joins the sticky rail (wide) or drops to after
+// Recent Usage (narrow) — a placement CSS can't do on its own (see renderRoute).
+// Re-render on crossing it so a resize past the breakpoint relocates the panel.
+const wideRail = window.matchMedia("(min-width: 1500px)");
+wideRail.addEventListener("change", () => {
+  if (!location.hash) void renderRoute();
+});
+
 window.addEventListener("hashchange", () => {
   void renderRoute();
 });
@@ -2242,6 +2512,7 @@ setInterval(() => {
     calHistory = null;
     recent = null;
     series = null;
+    delegation = null;
     void renderRoute();
   }
 }, 60_000);

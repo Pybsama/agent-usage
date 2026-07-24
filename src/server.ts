@@ -9,6 +9,7 @@
 import { join } from "node:path";
 import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore, MetricsRow } from "./store";
+import { UNATTRIBUTED_PARENT } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
   bestSnapshot,
@@ -132,6 +133,41 @@ function clampInt(raw: string | null, def: number, min: number, max: number): nu
   const n = Number(raw);
   if (!Number.isFinite(n)) return def;
   return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+/**
+ * Resolve a `window` query param to a rolling-window start ISO, shared by
+ * `/api/recent` and `/api/delegation` so they speak the exact same vocabulary:
+ * a minutes count (default 60, clamped to [5, 10080]) OR the literal `weekly` —
+ * usage since the last weekly limit reset, resolved from the same snapshot the
+ * "Weekly · all models" gauge uses (falls back to a trailing 7 days when no
+ * snapshot is available). `now` is passed in so both endpoints share one clock.
+ */
+function resolveWindowSince(
+  windowParam: string | null,
+  now: Date,
+  rateLimitsDirs: string[],
+  weeklyWindowStartISO?: string,
+): string {
+  if (windowParam === "weekly") {
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
+    return weeklyWindowFor(snap, nowSec, weeklyWindowStartISO).weeklyStartIso;
+  }
+  const window = clampInt(windowParam, 60, 5, 10080);
+  return new Date(now.getTime() - window * 60_000).toISOString();
+}
+
+/**
+ * The RESOLVED window label to echo back — the counterpart to
+ * `resolveWindowSince` for the response envelope. `weekly` stays `weekly`; any
+ * minutes value is clamped exactly as the since-resolver clamps it, so a bogus
+ * `?window=abc` echoes the default `"60"` rather than the raw junk.
+ */
+function resolveWindowLabel(windowParam: string | null): string {
+  return windowParam === "weekly"
+    ? "weekly"
+    : String(clampInt(windowParam, 60, 5, 10080));
 }
 
 /** Serialize a Map<string, number> as [{ model, tokens }] for JSON. */
@@ -792,16 +828,120 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // restricts the fold to a single project.
       const project = q.get("project") ?? undefined;
       const now = new Date();
-      let sinceIso: string;
-      if (q.get("window") === "weekly") {
-        const nowSec = Math.floor(now.getTime() / 1000);
-        const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
-        sinceIso = weeklyWindowFor(snap, nowSec, weeklyWindowStartISO).weeklyStartIso;
-      } else {
-        const window = clampInt(q.get("window"), 60, 5, 10080);
-        sinceIso = new Date(now.getTime() - window * 60_000).toISOString();
-      }
+      const sinceIso = resolveWindowSince(
+        q.get("window"),
+        now,
+        rateLimitsDirs,
+        weeklyWindowStartISO,
+      );
       return json(store.recentByProjectModel(sinceIso, now.toISOString(), project));
+    }
+    if (path === "/api/delegation") {
+      // Parent-model → child-model delegation breakdown over a rolling window
+      // (PLAN-right-rail-charts PR 3). `window` uses the same vocabulary as
+      // /api/recent (60 | 1440 | 10080 minutes, or the literal `weekly`). The
+      // flat store rows are grouped into per-parent stacks here: each parent
+      // carries its child slices (cost-desc, the "kept for itself" slice marked
+      // `isSelf`), its own vs delegated split, and window totals. Parents are
+      // sorted total-cost-desc; the UNATTRIBUTED_PARENT bucket rides along as a
+      // parent so unattributable spend stays visible. The sum over every
+      // parent's totals equals /api/recent's window total (same rows, different
+      // grouping) — the reconciliation invariant.
+      const now = new Date();
+      const sinceIso = resolveWindowSince(
+        q.get("window"),
+        now,
+        rateLimitsDirs,
+        weeklyWindowStartISO,
+      );
+      const rows = store.delegationByModel(sinceIso, now.toISOString());
+
+      interface Child {
+        childModel: string;
+        costUSD: number;
+        totalTokens: number;
+        messages: number;
+        isSelf: boolean;
+      }
+      interface Parent {
+        parentModel: string;
+        unattributed: boolean;
+        totalCostUSD: number;
+        totalTokens: number;
+        ownCostUSD: number;
+        ownTokens: number;
+        delegatedCostUSD: number;
+        delegatedTokens: number;
+        children: Child[];
+      }
+      const byParent = new Map<string, Parent>();
+      for (const r of rows) {
+        let p = byParent.get(r.parentModel);
+        if (!p) {
+          byParent.set(
+            r.parentModel,
+            (p = {
+              parentModel: r.parentModel,
+              unattributed: r.parentModel === UNATTRIBUTED_PARENT,
+              totalCostUSD: 0,
+              totalTokens: 0,
+              ownCostUSD: 0,
+              ownTokens: 0,
+              delegatedCostUSD: 0,
+              delegatedTokens: 0,
+              children: [],
+            }),
+          );
+        }
+        // "Kept for itself" is only the parent's own main-loop spend, which the
+        // store flags with `r.isSelf` — NOT `childModel === parentModel`, since a
+        // same-model subagent (opus main → opus subagent) also has that equality
+        // yet is real delegation and must land under `children`. The unattributed
+        // bucket has no "own" concept (each child is a raw model), so it never
+        // counts toward ownCostUSD.
+        const isSelf = !p.unattributed && r.isSelf;
+        p.children.push({
+          childModel: r.childModel,
+          costUSD: r.costUSD,
+          totalTokens: r.totalTokens,
+          messages: r.messages,
+          isSelf,
+        });
+        p.totalCostUSD += r.costUSD;
+        p.totalTokens += r.totalTokens;
+        if (isSelf) {
+          p.ownCostUSD += r.costUSD;
+          p.ownTokens += r.totalTokens;
+        } else {
+          p.delegatedCostUSD += r.costUSD;
+          p.delegatedTokens += r.totalTokens;
+        }
+      }
+      const parents = [...byParent.values()]
+        .map((p) => ({
+          ...p,
+          // Self slice first (so the stacked bar leads with "kept for itself"),
+          // then children cost-desc.
+          children: p.children.sort(
+            (a, b) =>
+              Number(b.isSelf) - Number(a.isSelf) ||
+              b.costUSD - a.costUSD ||
+              b.totalTokens - a.totalTokens,
+          ),
+        }))
+        // Real parents cost-desc; the unattributed bucket always sinks last so
+        // it reads as a footnote, not a peer.
+        .sort(
+          (a, b) =>
+            Number(a.unattributed) - Number(b.unattributed) ||
+            b.totalCostUSD - a.totalCostUSD ||
+            b.totalTokens - a.totalTokens,
+        );
+      return json({
+        window: resolveWindowLabel(q.get("window")),
+        generatedAt: now.toISOString(),
+        parents,
+      });
     }
     if (path === "/api/recent-series") {
       // Rolling by-model time series for the right-rail stacked chart
@@ -1078,6 +1218,10 @@ const INDEX_HTML = `<!doctype html>
   .stat-row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 10px; }
   .stat-row .card { min-width: 0; padding: 8px 10px; }
   .stat-row .card .big { font-size: 16px; }
+  /* Per-parent one-line takeaway under each delegation bar (own vs delegated). */
+  .deleg-take { font-size: 11px; margin: 2px 0 12px 0; }
+  /* The delegation bars carry no click-through, so drop renderRecent's hover cue. */
+  .deleg-panel .pm-row:hover .pm-label { color: var(--muted); }
   tbody tr.group-row { font-weight: 600; }
   tbody tr.group-row .twisty { color: var(--fg); }
   /* Hover last, and at least as specific as the group-row rule above —

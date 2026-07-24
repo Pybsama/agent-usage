@@ -392,6 +392,39 @@ describe("GET /api/recent-series", () => {
   });
 });
 
+describe("GET /api/delegation", () => {
+  // The fixtures are dated ~2026-07-03 while /api/delegation windows from real
+  // wall-clock now, so `parents` comes back empty. Assert the envelope shape +
+  // window vocabulary here; the attribution content is covered by
+  // store.test.ts (fixed timestamps) and the reconciliation invariant there.
+  test("returns the { window, generatedAt, parents } envelope", async () => {
+    const { status, body } = await get("/api/delegation");
+    expect(status).toBe(200);
+    expect(body.window).toBe("60"); // default window echoed
+    expect(typeof body.generatedAt).toBe("string");
+    expect(body.parents).toEqual([]);
+  });
+
+  test("speaks the /api/recent window vocabulary (minutes or weekly)", async () => {
+    // Same values /api/recent accepts; the endpoint echoes the RESOLVED param.
+    expect((await get("/api/delegation?window=1440")).body.window).toBe("1440");
+    expect((await get("/api/delegation?window=10080")).body.window).toBe("10080");
+    // weekly with no snapshot falls back to trailing 7 days (same as /api/recent).
+    const weekly = await get("/api/delegation?window=weekly");
+    expect(weekly.status).toBe(200);
+    expect(weekly.body.window).toBe("weekly");
+    expect(weekly.body.parents).toEqual([]);
+  });
+
+  test("echoes the resolved/clamped window, not the raw junk param", async () => {
+    // A bogus value resolves to the default; an out-of-range value clamps —
+    // matching resolveWindowSince so the echo can never disagree with the data.
+    expect((await get("/api/delegation?window=abc")).body.window).toBe("60");
+    expect((await get("/api/delegation?window=999999")).body.window).toBe("10080");
+    expect((await get("/api/delegation?window=1")).body.window).toBe("5"); // clamps up to min
+  });
+});
+
 describe("GET /metrics", () => {
   // Sum the numeric samples of a metric, optionally filtered by a label match.
   const sumMetric = (text: string, name: string, labelMatch?: RegExp) =>

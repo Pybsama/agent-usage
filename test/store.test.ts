@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner } from "../src/scan";
-import { SqliteStore } from "../src/store";
+import { SqliteStore, UNATTRIBUTED_PARENT, type DelegationRow } from "../src/store";
 import { costForTokens } from "../src/pricing";
 import type { UsageRow } from "../src/parse";
 
@@ -851,6 +851,178 @@ describe("SqliteStore.hourTotalsByProject", () => {
     expect(fableOnly[0]!.totalTokens + opusOnly[0]!.totalTokens).toBe(
       all.totalTokens,
     );
+    store.close();
+  });
+});
+
+describe("SqliteStore.delegationByModel", () => {
+  const SINCE = "2026-07-03T10:00:00.000Z";
+  const NOW = "2026-07-03T11:00:00.000Z"; // 60-min window
+  const at = (m: number) =>
+    `2026-07-03T10:${String(m).padStart(2, "0")}:00.000Z`;
+
+  // Index rows by "parent→child" so assertions read declaratively.
+  const index = (rows: DelegationRow[]) => {
+    const m = new Map<string, DelegationRow>();
+    for (const r of rows) m.set(`${r.parentModel}=>${r.childModel}`, r);
+    return m;
+  };
+
+  test("main loop → itself, subagents → their model, under the parent model", () => {
+    const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
+    // Session s1: Fable main loop, delegating to an Opus subagent and a Sonnet
+    // subagent. Parent has only one main model, so it is trivially the parent.
+    store.upsert(row({ messageId: "m1", timestamp: at(5), sessionId: "s1", agentId: null, model: "claude-fable-5", input: 2000, output: 400 }));
+    store.upsert(row({ messageId: "s1a", timestamp: at(6), sessionId: "s1", agentId: "a1", model: "claude-opus-4-8", input: 5000, output: 900 }));
+    store.upsert(row({ messageId: "s1b", timestamp: at(7), sessionId: "s1", agentId: "a2", model: "claude-sonnet-5", input: 1000, output: 100 }));
+
+    const rows = store.delegationByModel(SINCE, NOW);
+    // Every row is under the Fable parent (no unattributed here).
+    expect(rows.every((r) => r.parentModel === "claude-fable-5")).toBe(true);
+    const ix = index(rows);
+    // Kept-for-itself slice = the main-loop row.
+    const own = ix.get("claude-fable-5=>claude-fable-5")!;
+    expect(own.messages).toBe(1);
+    expect(own.totalTokens).toBe(2400);
+    expect(own.costUSD).toBeCloseTo(
+      costForTokens("claude-fable-5", { input: 2000, output: 400, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }),
+      10,
+    );
+    // Delegated slices carry the child's own model.
+    expect(ix.get("claude-fable-5=>claude-opus-4-8")!.totalTokens).toBe(5900);
+    expect(ix.get("claude-fable-5=>claude-sonnet-5")!.totalTokens).toBe(1100);
+    store.close();
+  });
+
+  test("same-model subagent is delegation, NOT folded into the parent's own slice", () => {
+    const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
+    // The default fable-orchestrate shape: an opus main loop spawning opus
+    // subagents (subagents inherit the session model). Both share the opus model,
+    // so the naive (parentModel, childModel) key would merge them and report
+    // "nothing delegated". They must stay two distinct opus→opus rows.
+    store.upsert(row({ messageId: "m1", timestamp: at(5), sessionId: "s1", agentId: null, model: "claude-opus-4-8", input: 2000, output: 400 }));
+    store.upsert(row({ messageId: "s1a", timestamp: at(6), sessionId: "s1", agentId: "a1", model: "claude-opus-4-8", input: 5000, output: 900 }));
+    store.upsert(row({ messageId: "s1b", timestamp: at(7), sessionId: "s1", agentId: "a2", model: "claude-opus-4-8", input: 1000, output: 100 }));
+
+    const rows = store.delegationByModel(SINCE, NOW);
+    // Two opus→opus rows: one self (the main loop), one delegated (the subagents).
+    const opusRows = rows.filter(
+      (r) => r.parentModel === "claude-opus-4-8" && r.childModel === "claude-opus-4-8",
+    );
+    expect(opusRows).toHaveLength(2);
+    const self = opusRows.find((r) => r.isSelf)!;
+    const deleg = opusRows.find((r) => !r.isSelf)!;
+    // Own = the main-loop cost only.
+    expect(self.messages).toBe(1);
+    expect(self.totalTokens).toBe(2400);
+    expect(self.costUSD).toBeCloseTo(
+      costForTokens("claude-opus-4-8", { input: 2000, output: 400, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }),
+      10,
+    );
+    // Delegated = the two same-model subagents, summed, flagged NOT self.
+    expect(deleg.messages).toBe(2);
+    expect(deleg.totalTokens).toBe(7000);
+    // Reconciliation still holds despite the split key.
+    const recent = store.recentByProjectModel(SINCE, NOW);
+    expect(rows.reduce((n, r) => n + r.totalTokens, 0)).toBe(
+      recent.models.reduce((n, m) => n + m.tokens, 0),
+    );
+    expect(rows.reduce((n, r) => n + r.costUSD, 0)).toBeCloseTo(
+      recent.models.reduce((n, m) => n + m.costUSD, 0),
+      10,
+    );
+    store.close();
+  });
+
+  test("model switch mid-session: parent = the max-COST main model, not row count", () => {
+    const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
+    // s1 main loop switches Sonnet → Opus. Sonnet has MORE main rows/tokens, but
+    // Opus costs more per token, so Opus must win the parent — the exact edge the
+    // plan calls out (cost, not count / not last-model-wins).
+    store.upsert(row({ messageId: "sonA", timestamp: at(1), sessionId: "s1", agentId: null, model: "claude-sonnet-5", input: 10000, output: 0 }));
+    store.upsert(row({ messageId: "sonB", timestamp: at(2), sessionId: "s1", agentId: null, model: "claude-sonnet-5", input: 4000, output: 0 }));
+    store.upsert(row({ messageId: "opA", timestamp: at(3), sessionId: "s1", agentId: null, model: "claude-opus-4-8", input: 10000, output: 0 }));
+    // A subagent so the parent has something to delegate to.
+    store.upsert(row({ messageId: "sub", timestamp: at(4), sessionId: "s1", agentId: "a1", model: "claude-haiku-4-5", input: 1000, output: 0 }));
+
+    // Sonnet main cost = 14000/1e6*3 = 0.042; Opus main cost = 10000/1e6*5 = 0.05.
+    const rows = store.delegationByModel(SINCE, NOW);
+    // Parent resolves to Opus for the whole session.
+    expect(new Set(rows.map((r) => r.parentModel))).toEqual(new Set(["claude-opus-4-8"]));
+    const ix = index(rows);
+    // BOTH main models fold into the "kept for itself" (opus→opus) slice — the
+    // switched-away Sonnet spend still counts toward the max-cost parent.
+    const own = ix.get("claude-opus-4-8=>claude-opus-4-8")!;
+    expect(own.messages).toBe(3);
+    expect(own.totalTokens).toBe(24000);
+    // The haiku subagent is delegated under the opus parent.
+    expect(ix.get("claude-opus-4-8=>claude-haiku-4-5")!.totalTokens).toBe(1000);
+    store.close();
+  });
+
+  test("a session that is 100% subagent rows is unattributed (no parent to derive)", () => {
+    const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
+    // No main-loop (agent_id IS NULL) row in the window → no parent model.
+    store.upsert(row({ messageId: "o1", timestamp: at(5), sessionId: "orphan", agentId: "a1", model: "claude-opus-4-8", input: 3000, output: 0 }));
+    store.upsert(row({ messageId: "o2", timestamp: at(6), sessionId: "orphan", agentId: "a1", model: "claude-opus-4-8", input: 2000, output: 0 }));
+
+    const rows = store.delegationByModel(SINCE, NOW);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.parentModel).toBe(UNATTRIBUTED_PARENT);
+    expect(rows[0]!.childModel).toBe("claude-opus-4-8");
+    expect(rows[0]!.totalTokens).toBe(5000);
+    store.close();
+  });
+
+  test("NULL session_id rows are unattributed, never misassigned to a real parent", () => {
+    const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
+    // A real attributed session…
+    store.upsert(row({ messageId: "m1", timestamp: at(5), sessionId: "s1", agentId: null, model: "claude-fable-5", input: 2000, output: 0 }));
+    // …plus a NULL-session main-loop row (older data / no session id).
+    store.upsert(row({ messageId: "n1", timestamp: at(6), sessionId: null, agentId: null, model: "claude-opus-4-8", input: 1000, output: 0 }));
+    // …and a NULL-session subagent row.
+    store.upsert(row({ messageId: "n2", timestamp: at(7), sessionId: null, agentId: "a9", model: "claude-sonnet-5", input: 500, output: 0 }));
+
+    const ix = index(store.delegationByModel(SINCE, NOW));
+    // The Fable session stays attributed.
+    expect(ix.get("claude-fable-5=>claude-fable-5")!.totalTokens).toBe(2000);
+    // Both NULL-session rows land in the unattributed bucket, keyed by their own
+    // model — none of them became a Fable child.
+    expect(ix.get(`${UNATTRIBUTED_PARENT}=>claude-opus-4-8`)!.totalTokens).toBe(1000);
+    expect(ix.get(`${UNATTRIBUTED_PARENT}=>claude-sonnet-5`)!.totalTokens).toBe(500);
+    store.close();
+  });
+
+  test("empty window yields no rows", () => {
+    const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
+    store.upsert(row({ messageId: "old", timestamp: "2026-07-03T09:00:00.000Z", sessionId: "s1", agentId: null }));
+    expect(store.delegationByModel(SINCE, NOW)).toEqual([]);
+    store.close();
+  });
+
+  test("reconciliation: delegation rows sum to the same window total as recentByProjectModel", () => {
+    const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
+    // A mix: an attributed session with a subagent, an orphaned subagent session,
+    // and a NULL-session row — every attribution path present at once.
+    store.upsert(row({ messageId: "m1", timestamp: at(5), sessionId: "s1", agentId: null, model: "claude-fable-5", input: 2000, output: 400, cacheRead: 8000 }));
+    store.upsert(row({ messageId: "s1a", timestamp: at(6), sessionId: "s1", agentId: "a1", model: "claude-opus-4-8", input: 5000, output: 900 }));
+    store.upsert(row({ messageId: "o1", timestamp: at(7), sessionId: "orphan", agentId: "a2", model: "claude-sonnet-5", input: 1000, output: 100 }));
+    store.upsert(row({ messageId: "n1", timestamp: at(8), sessionId: null, agentId: null, model: "claude-haiku-4-5", input: 700, output: 50 }));
+
+    const del = store.delegationByModel(SINCE, NOW);
+    const delCost = del.reduce((n, r) => n + r.costUSD, 0);
+    const delTokens = del.reduce((n, r) => n + r.totalTokens, 0);
+    const delMsgs = del.reduce((n, r) => n + r.messages, 0);
+
+    const recent = store.recentByProjectModel(SINCE, NOW);
+    const recentCost = recent.models.reduce((n, m) => n + m.costUSD, 0);
+    const recentTokens = recent.models.reduce((n, m) => n + m.tokens, 0);
+
+    // Same rows, different grouping — the totals must match exactly (within float
+    // tolerance for cost). This is the API gate-3 invariant at the store level.
+    expect(delCost).toBeCloseTo(recentCost, 10);
+    expect(delTokens).toBe(recentTokens);
+    expect(delMsgs).toBe(4);
     store.close();
   });
 });
