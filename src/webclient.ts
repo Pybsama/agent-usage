@@ -10,6 +10,7 @@ import {
   formatRelative,
   formatTokens,
   formatUsd,
+  localHm,
   prepSessionHours,
 } from "./format";
 import {
@@ -102,6 +103,27 @@ interface RecentUsage {
   window: { sinceIso: string; nowIso: string; windowMinutes: number };
   projects: ProjectModelUsage[];
   models: ModelUsage[];
+}
+// Hand-duplicated from store.ts (RecentModelSeries et al.) plus the server's
+// `window`/`generatedAt` envelope — webclient can't import store.ts (pulls in
+// bun:sqlite). Keep in sync with the server types.
+interface BucketModelUsage {
+  tokens: number;
+  costUSD: number;
+}
+interface ModelSeriesBucket {
+  start: string;
+  models: Record<string, BucketModelUsage>;
+}
+interface RecentModelSeries {
+  bucketMinutes: number;
+  buckets: ModelSeriesBucket[];
+  /** Window totals per model, cost-desc — the server owns model ordering. */
+  models: ModelUsage[];
+  /** Requested window in minutes (60 or 1440). */
+  window: number;
+  /** Server clock at query time — the right edge / freshness-shading anchor. */
+  generatedAt: string;
 }
 interface Summary {
   host: string;
@@ -777,6 +799,27 @@ function modelLabel(model: string): string {
   return model.replace(/^claude-/, "");
 }
 
+/**
+ * The shared color legend (a swatch + label row per model). Callers pass the
+ * models in the order to show them, a per-model `label` (the detail panel adds
+ * `· cost · tokens`), and `include` to drop models with no usage in the active
+ * metric so a swatch never dangles without a matching bar segment.
+ */
+function modelLegend(
+  models: ModelUsage[],
+  label: (m: ModelUsage) => string,
+  include: (m: ModelUsage) => boolean,
+): HTMLElement {
+  const legend = el("div", { class: "recent-legend" });
+  for (const m of models) {
+    if (!include(m)) continue;
+    const swatch = el("div", { class: "recent-swatch" });
+    swatch.style.background = modelColor(m.model);
+    legend.append(el("div", { class: "recent-legend-row" }, swatch, label(m)));
+  }
+  return legend;
+}
+
 /** Human label for the current window ("hour", "24 hours", "7 days", or "N min"). */
 function windowLabel(min: number): string {
   if (min === 60) return "hour";
@@ -917,18 +960,10 @@ function renderRecent(data: RecentUsage): HTMLElement {
     return panel;
   }
 
-  // Shared color legend — only models with usage in the current metric, so a
-  // swatch never dangles without a matching bar segment.
-  const legend = el("div", { class: "recent-legend" });
-  for (const m of data.models) {
-    if (val(m) <= 0) continue;
-    const swatch = el("div", { class: "recent-swatch" });
-    swatch.style.background = modelColor(m.model);
-    legend.append(
-      el("div", { class: "recent-legend-row" }, swatch, modelLabel(m.model)),
-    );
-  }
-  panel.append(legend);
+  // Shared color legend — only models with usage in the current metric.
+  panel.append(
+    modelLegend(data.models, (m) => modelLabel(m.model), (m) => val(m) > 0),
+  );
 
   // One stacked bar per project: bar length ∝ project total (vs the biggest),
   // segments within it ∝ each model's share. Click through to project detail.
@@ -1050,18 +1085,14 @@ function renderDetailRecentBody(data: RecentUsage): HTMLElement {
   );
   wrap.append(cards);
 
-  // Legend: one row per model with usage in this window.
-  const legend = el("div", { class: "recent-legend" });
-  for (const m of p.byModel) {
-    if (m.tokens <= 0) continue;
-    const swatch = el("div", { class: "recent-swatch" });
-    swatch.style.background = modelColor(m.model);
-    legend.append(
-      el("div", { class: "recent-legend-row" }, swatch,
-        `${modelLabel(m.model)} · ${formatUsd(m.costUSD)} · ${formatTokens(m.tokens)}`),
-    );
-  }
-  wrap.append(legend);
+  // Legend: one row per model with usage in this window (cost + tokens inline).
+  wrap.append(
+    modelLegend(
+      p.byModel,
+      (m) => `${modelLabel(m.model)} · ${formatUsd(m.costUSD)} · ${formatTokens(m.tokens)}`,
+      (m) => m.tokens > 0,
+    ),
+  );
 
   // Stacked per-model bar (segments ∝ each model's token share of the window).
   const track = el("div", { class: "pm-track" });
@@ -1078,6 +1109,257 @@ function renderDetailRecentBody(data: RecentUsage): HTMLElement {
   track.append(fill);
   wrap.append(el("div", { class: "pm-row", style: "cursor:default" }, track));
   return wrap;
+}
+
+// --- Right-rail model time series (stacked columns) --------------------------
+
+type SeriesMetric = "cost" | "tokens";
+// The rail panel keeps its OWN toggle state — deliberately not shared with the
+// by-project `recentWindow`/`recentMetric` (see the note near those), so the two
+// panels stay independent. 1h default (24h-as-default is a PR 1 gate question).
+let seriesWindow: 60 | 1440 = 60;
+let seriesMetric: SeriesMetric = "cost";
+// Monotonic token for the rail's window refetch: rapid 1h/24h toggles can resolve
+// out of order, and only the latest-issued request may commit `series` — otherwise
+// the chart could show one window's data under the other window's label.
+let seriesReq = 0;
+// Set when a window refetch fails; rendered inside the rail panel instead of
+// replacing the whole dashboard with an error.
+let seriesError: string | null = null;
+
+/**
+ * The right-rail panel: a hand-rolled SVG stacked-column time series (X = time
+ * buckets, Y = cost or tokens, one colored segment per model), sharing the daily
+ * chart's idioms (`svgEl`, `chartScale`) and the `modelColor`/`modelLabel` +
+ * legend from `renderRecent`. Its window (1h/24h) is a server param — the toggle
+ * re-fetches only this panel; the metric (Cost/Tokens) is client-side (the
+ * series carries both). The trailing ~10 min is shaded and drawn at reduced
+ * opacity: remote-host rows arrive up to ~10 min late, so that edge is "still
+ * filling in", not a real usage drop.
+ */
+function renderSeriesPanel(data: RecentModelSeries): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  const metricVal = (u: BucketModelUsage) => (seriesMetric === "cost" ? u.costUSD : u.tokens);
+
+  // Header: title + window (1h/24h) and metric (Cost/Tokens) toggles.
+  const head = el("div", { class: "series-head" });
+  head.append(el("h2", { style: "margin:0" }, "By model over time"));
+  const toggles = el("div", { class: "series-toggles" });
+
+  const winToggle = el("div", { class: "seg" });
+  const mkWin = (text: string, win: 60 | 1440) => {
+    const b = el("button", win === seriesWindow ? { class: "active" } : {}, text);
+    b.onclick = async () => {
+      if (win === seriesWindow) return;
+      seriesWindow = win;
+      seriesError = null;
+      const token = ++seriesReq;
+      // The window is a server-side param, so re-fetch — but only THIS panel
+      // (nulling `series` would make renderRoute reload the whole overview).
+      try {
+        const next = await getJSON<RecentModelSeries>(
+          "/api/recent-series?window=" + win,
+        );
+        // Only the latest-issued request for the still-current window may commit:
+        // two fast toggles resolving out of order can't leave `series` holding
+        // 24h data while `seriesWindow` reads "1h".
+        if (token !== seriesReq || win !== seriesWindow) return;
+        series = next;
+      } catch (err) {
+        if (token !== seriesReq || win !== seriesWindow) return;
+        // A failed refetch must not wipe the dashboard — show the error in this
+        // panel only (renderSeriesPanel short-circuits on `seriesError`).
+        seriesError = String(err);
+      }
+      void renderRoute();
+    };
+    return b;
+  };
+  winToggle.append(mkWin("1h", 60), mkWin("24h", 1440));
+
+  const metricToggle = el("div", { class: "seg" });
+  const mkMetric = (text: string, metric: SeriesMetric) => {
+    const b = el("button", metric === seriesMetric ? { class: "active" } : {}, text);
+    b.onclick = () => {
+      seriesMetric = metric; // Client-side: the series already carries both.
+      void renderRoute();
+    };
+    return b;
+  };
+  metricToggle.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
+  toggles.append(winToggle, metricToggle);
+  head.append(toggles);
+  panel.append(head);
+
+  if (seriesError) {
+    panel.append(el("div", { class: "warn" }, `Error: ${seriesError}`));
+    return panel;
+  }
+
+  const buckets = data.buckets;
+  // Server-provided window model totals (cost-desc) drive both the legend and the
+  // bottom-up stacking order, so a model keeps the same color and vertical
+  // position in every column.
+  const order = data.models;
+
+  const colTotals = buckets.map((b) =>
+    Object.values(b.models).reduce((n, u) => n + metricVal(u), 0),
+  );
+  const peak = colTotals.reduce((m, v) => (v > m ? v : m), 0);
+  if (peak <= 0) {
+    // Distinguish "nothing happened" from "nothing priced" (an unpriced-only
+    // window is $0 in Cost but has tokens), like renderRecent does.
+    const other = seriesMetric === "cost" ? "Tokens" : "Cost";
+    panel.append(
+      el(
+        "div",
+        { class: "muted" },
+        order.length
+          ? `No ${seriesMetric} recorded in this window (unpriced models?) — try the ${other} view.`
+          : `No activity in the last ${seriesWindow === 60 ? "hour" : "24 hours"}.`,
+      ),
+    );
+    return panel;
+  }
+
+  // Shared color legend — only models with usage in the current metric.
+  panel.append(
+    modelLegend(order, (m) => modelLabel(m.model), (m) => metricVal(m) > 0),
+  );
+
+  const cols = buckets.length;
+  const W = 360;
+  const H = 170;
+  const padL = 44;
+  const padR = 6;
+  const padT = 8;
+  const padB = 18;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const { max, ticks } = chartScale(colTotals, 4);
+  const step = plotW / cols;
+  const bw = Math.max(1, step - (cols > 40 ? 0.5 : 1.5));
+
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    width: "100%",
+    style: "max-width:100%;height:auto;overflow:visible",
+  });
+
+  const fmtTick = (v: number) => (seriesMetric === "cost" ? formatUsd(v) : formatTokens(v));
+  for (const t of ticks) {
+    const y = padT + plotH - (t / max) * plotH;
+    svg.append(
+      svgEl("line", {
+        class: "gridline",
+        x1: String(padL),
+        y1: String(y),
+        x2: String(W - padR),
+        y2: String(y),
+      }),
+    );
+    const label = svgEl("text", { x: String(padL - 5), y: String(y + 3), "text-anchor": "end" });
+    label.textContent = fmtTick(t);
+    svg.append(label);
+  }
+
+  // Trailing ~10 min "still filling in": a bucket qualifies when its end reaches
+  // past (generatedAt − 10 min). Shade the region and dim its columns so the
+  // right edge doesn't read as a usage drop while remote rows are still landing.
+  const bucketMs = data.bucketMinutes * 60_000;
+  const cutoff = Date.parse(data.generatedAt) - 10 * 60_000;
+  const filling = buckets.map((b) => Date.parse(b.start) + bucketMs > cutoff);
+  const firstFill = filling.indexOf(true);
+  if (firstFill >= 0) {
+    const fx = padL + firstFill * step;
+    svg.append(
+      svgEl("rect", {
+        class: "series-fresh",
+        x: String(fx),
+        y: String(padT),
+        width: String(W - padR - fx),
+        height: String(plotH),
+      }),
+    );
+  }
+
+  buckets.forEach((b, i) => {
+    const total = colTotals[i]!;
+    const x = padL + i * step + (step - bw) / 2;
+    const g = svgEl("g");
+    if (filling[i]) g.setAttribute("opacity", "0.45");
+
+    // One tooltip per column: bucket time + per-model breakdown, matching the
+    // daily chart's `<title>` style.
+    const title = svgEl("title");
+    const lines = [`${localHm(new Date(b.start))}${filling[i] ? " · still filling in" : ""}`];
+    for (const m of order) {
+      const u = b.models[m.model];
+      if (!u || metricVal(u) <= 0) continue;
+      lines.push(
+        `${modelLabel(m.model)}: ` +
+          (seriesMetric === "cost" ? formatUsd(u.costUSD) : formatTokens(u.tokens)),
+      );
+    }
+    if (total <= 0) lines.push("idle");
+    title.textContent = lines.join("\n");
+    g.append(title);
+
+    let yCursor = padT + plotH;
+    for (const m of order) {
+      const u = b.models[m.model];
+      const v = u ? metricVal(u) : 0;
+      if (v <= 0) continue;
+      const h = (v / max) * plotH;
+      yCursor -= h;
+      const rect = svgEl("rect", {
+        x: String(x),
+        y: String(yCursor),
+        width: String(bw),
+        height: String(Math.max(0, h)),
+      });
+      rect.setAttribute("fill", modelColor(m.model));
+      g.append(rect);
+    }
+    // Idle columns still need a hover target so their "idle" tooltip fires.
+    if (total <= 0) {
+      g.append(
+        svgEl("rect", {
+          x: String(x),
+          y: String(padT),
+          width: String(bw),
+          height: String(plotH),
+          fill: "transparent",
+        }),
+      );
+    }
+    svg.append(g);
+  });
+
+  // Sparse x labels (first / middle / last) to avoid clutter in the narrow rail.
+  const xIdx = new Set([0, Math.floor((cols - 1) / 2), cols - 1]);
+  buckets.forEach((b, i) => {
+    if (!xIdx.has(i)) return;
+    const anchor = i === 0 ? "start" : i === cols - 1 ? "end" : "middle";
+    const lbl = svgEl("text", {
+      x: String(padL + i * step + step / 2),
+      y: String(H - padB + 12),
+      "text-anchor": anchor,
+    });
+    lbl.textContent = localHm(new Date(b.start));
+    svg.append(lbl);
+  });
+  panel.append(svg);
+
+  panel.append(
+    el(
+      "div",
+      { class: "series-note" },
+      `${seriesWindow === 60 ? "Last hour" : "Last 24h"} · ${data.bucketMinutes}-min buckets · ` +
+        "shaded edge = last ~10 min still filling in (remote host up to ~10 min behind)",
+    ),
+  );
+  return panel;
 }
 
 // --- Projects overview (sortable, grouped tree) -------------------------------
@@ -1589,9 +1871,10 @@ let mcpTags: TagTotals[] | null = null;
 let limits: Limits | null = null;
 let calHistory: CalWeek[] | null = null;
 let recent: RecentUsage | null = null;
+let series: RecentModelSeries | null = null;
 
 async function loadOverview(): Promise<void> {
-  const [s, p, m, a, sk, mc, l, c, r] = await Promise.all([
+  const [s, p, m, a, sk, mc, l, c, r, sr] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
     getJSON<{ models: ModelSplit[] }>("/api/models"),
@@ -1601,6 +1884,7 @@ async function loadOverview(): Promise<void> {
     getJSON<Limits>("/api/limits"),
     getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration"),
     getJSON<RecentUsage>("/api/recent?window=" + recentWindow),
+    getJSON<RecentModelSeries>("/api/recent-series?window=" + seriesWindow),
   ]);
   summary = s;
   projects = p.projects;
@@ -1611,6 +1895,8 @@ async function loadOverview(): Promise<void> {
   limits = l;
   calHistory = c.weeks;
   recent = r;
+  series = sr;
+  seriesError = null;
 }
 
 async function renderRoute(): Promise<void> {
@@ -1632,15 +1918,23 @@ async function renderRoute(): Promise<void> {
     }
     if (
       !summary || !projects || !models || !agentTypes ||
-      !skillTags || !mcpTags || !limits || !calHistory || !recent
+      !skillTags || !mcpTags || !limits || !calHistory || !recent || !series
     )
       await loadOverview();
-    app.replaceChildren(
-      renderHeader(summary!),
+    // Two-column layout: the right rail holds the by-model series panel. On
+    // narrow screens the grid collapses to one column, so the rail (in DOM order
+    // right after Usage Limits) stacks under it; on wide screens CSS lifts it
+    // into a sticky column-2 rail. The header warning banner stays full width.
+    const layout = el("div", { class: "layout" });
+    const rail = el("div", { class: "rail" });
+    rail.append(renderSeriesPanel(series!));
+    layout.append(
       renderLimits(limits!),
+      rail,
       renderRecent(recent!),
       renderOverviewBody(projects!, models!, agentTypes!, skillTags!, mcpTags!),
     );
+    app.replaceChildren(renderHeader(summary!), layout);
   } catch (err) {
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
   }
@@ -1761,6 +2055,7 @@ setInterval(() => {
     limits = null;
     calHistory = null;
     recent = null;
+    series = null;
     void renderRoute();
   }
 }, 60_000);

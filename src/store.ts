@@ -315,6 +315,37 @@ export interface RecentUsage {
   models: ModelUsage[];
 }
 
+/** Per-model token/cost usage within one time bucket (keyed by model id). */
+export interface BucketModelUsage {
+  tokens: number;
+  costUSD: number;
+}
+
+/** One dense time bucket of the by-model series (idle buckets carry `{}`). */
+export interface ModelSeriesBucket {
+  /** ISO of the bucket start (its floor origin). */
+  start: string;
+  /** Per-model token/cost sums for rows in `[start, start + bucketMinutes)`. */
+  models: Record<string, BucketModelUsage>;
+}
+
+/**
+ * A dense, oldest→newest by-model time series over `[sinceIso, untilIso]`,
+ * bucketed by `bucketMinutes` (PLAN-right-rail-charts PR 1). Empty buckets are
+ * emitted (`models = {}`) so the stacked-column chart draws uniform columns with
+ * visible idle gaps, not a compressed axis.
+ */
+export interface RecentModelSeries {
+  bucketMinutes: number;
+  buckets: ModelSeriesBucket[];
+  /**
+   * Window totals per model, cost-desc — same convention as `RecentUsage.models`.
+   * The server owns model ordering so the client's legend and column stacking
+   * order stay identical without re-folding the buckets.
+   */
+  models: ModelUsage[];
+}
+
 export interface SqliteStoreOptions {
   /** Overrides the `host` column default (this machine's short hostname). */
   host?: string;
@@ -1067,6 +1098,82 @@ export class SqliteStore
         .sort((a, b) => b.costUSD - a.costUSD || b.tokens - a.tokens),
       models: [...modelTotals.values()].sort(byCost),
     };
+  }
+
+  /**
+   * By-model usage over `[sinceIso, untilIso]` bucketed into `bucketMinutes`
+   * slots, for the right-rail stacked time-series chart (PLAN-right-rail-charts
+   * PR 1). Like `recentByProjectModel`, `sinceIso`/`untilIso` are passed in (no
+   * `Date.now()` here) so buckets are deterministic against fixed row timestamps.
+   *
+   * One GROUP BY does the folding: the bucket key is
+   * `floor(unixepoch(timestamp) / bucketSeconds)` — an integer slot index the
+   * `idx_messages_timestamp` range scan feeds — grouped with `model`. Cost isn't
+   * expressible in SQL (per-model rates + cache multipliers), so each group's
+   * cost is folded in JS via `costForTokens`, the same pattern as the other
+   * windowed helpers. The window is bounded on BOTH ends so a clock-skewed
+   * future row can't land in a slot past the dense grid.
+   *
+   * The grid floors BOTH ends to the SAME origin the SQL uses (epoch-seconds
+   * floored to `bucketSeconds`), then steps slot by slot through `lastIdx`
+   * inclusive — the slot containing `untilIso` — so a live current bucket's rows
+   * are never dropped and every returned column is uniform.
+   */
+  recentByModelBuckets(
+    sinceIso: string,
+    untilIso: string,
+    bucketMinutes: number,
+  ): RecentModelSeries {
+    const mins = Math.max(1, Math.round(bucketMinutes));
+    const bucketSeconds = mins * 60;
+    const rows = this.db
+      .query(
+        `SELECT CAST(unixepoch(timestamp) / ? AS INTEGER) AS k, model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead,
+                SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages
+         FROM messages
+         WHERE timestamp >= ? AND timestamp <= ?
+         GROUP BY k, model`,
+      )
+      .all(bucketSeconds, sinceIso, untilIso) as (GroupRow & { k: number })[];
+
+    const byBucket = new Map<number, Record<string, BucketModelUsage>>();
+    const modelTotals = new Map<string, ModelUsage>();
+    for (const r of rows) {
+      const tokens =
+        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      const cost = costForTokens(r.model, r);
+      let m = byBucket.get(r.k);
+      if (!m) byBucket.set(r.k, (m = {}));
+      const e = m[r.model] ?? { tokens: 0, costUSD: 0 };
+      e.tokens += tokens;
+      e.costUSD += cost;
+      m[r.model] = e;
+
+      const mt = modelTotals.get(r.model) ?? { model: r.model, tokens: 0, costUSD: 0 };
+      mt.tokens += tokens;
+      mt.costUSD += cost;
+      modelTotals.set(r.model, mt);
+    }
+
+    // Floor to whole seconds first (matching unixepoch's truncation), then to
+    // the slot — so a JS grid index always agrees with a SQL bucket key.
+    const startIdx = Math.floor(Math.floor(Date.parse(sinceIso) / 1000) / bucketSeconds);
+    const lastIdx = Math.floor(Math.floor(Date.parse(untilIso) / 1000) / bucketSeconds);
+    const buckets: ModelSeriesBucket[] = [];
+    for (let i = startIdx; i <= lastIdx; i++) {
+      buckets.push({
+        start: new Date(i * bucketSeconds * 1000).toISOString(),
+        models: byBucket.get(i) ?? {},
+      });
+    }
+    const models = [...modelTotals.values()].sort(
+      (a, b) => b.costUSD - a.costUSD || b.tokens - a.tokens,
+    );
+    return { bucketMinutes: mins, buckets, models };
   }
 
   /**

@@ -350,6 +350,110 @@ describe("SqliteStore.recentByProjectModel", () => {
   });
 });
 
+describe("SqliteStore.recentByModelBuckets", () => {
+  // A 30-min-bucketed hour: epoch is aligned to 30-min boundaries, so [10:00,
+  // 11:00] yields exactly 3 dense buckets — 10:00, 10:30, and the 11:00 slot
+  // that contains the inclusive upper bound.
+  const SINCE = "2026-07-03T10:00:00.000Z";
+  const UNTIL = "2026-07-03T11:00:00.000Z";
+  const PA = "/Users/rune/source/private/torrent-manager";
+
+  test("dense series: bucket boundaries, model split, empty buckets emitted", () => {
+    const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
+    store.upsert(row({ messageId: "a", timestamp: "2026-07-03T10:05:00.000Z", project: PA, model: "claude-opus-4-8", input: 100, output: 10 }));
+    store.upsert(row({ messageId: "b", timestamp: "2026-07-03T10:35:00.000Z", project: PA, model: "claude-sonnet-5", input: 200, output: 20 }));
+    store.upsert(row({ messageId: "c", timestamp: "2026-07-03T10:37:00.000Z", project: PA, model: "claude-opus-4-8", input: 300, output: 30 }));
+
+    const r = store.recentByModelBuckets(SINCE, UNTIL, 30);
+    expect(r.bucketMinutes).toBe(30);
+    // Dense: 3 uniform columns on 30-min boundaries, oldest → newest.
+    expect(r.buckets.map((b) => b.start)).toEqual([
+      "2026-07-03T10:00:00.000Z",
+      "2026-07-03T10:30:00.000Z",
+      "2026-07-03T11:00:00.000Z",
+    ]);
+    // Bucket 0: only Opus. Bucket 1: Opus + Sonnet. Bucket 2: idle (still emitted).
+    expect(Object.keys(r.buckets[0]!.models)).toEqual(["claude-opus-4-8"]);
+    expect(Object.keys(r.buckets[1]!.models).sort()).toEqual([
+      "claude-opus-4-8",
+      "claude-sonnet-5",
+    ]);
+    expect(r.buckets[2]!.models).toEqual({});
+    // Tokens fold within a (bucket, model): 300+30 for Opus in bucket 1.
+    expect(r.buckets[1]!.models["claude-opus-4-8"]!.tokens).toBe(330);
+    expect(r.buckets[0]!.models["claude-opus-4-8"]!.tokens).toBe(110);
+    // Window model totals, cost-desc — the server owns model ordering so the
+    // client legend/stacking never re-folds the buckets. Opus (440 tok, pricier)
+    // outranks Sonnet (220 tok).
+    expect(r.models.map((m) => m.model)).toEqual([
+      "claude-opus-4-8",
+      "claude-sonnet-5",
+    ]);
+    expect(r.models[0]!.tokens).toBe(440);
+    expect(r.models[1]!.tokens).toBe(220);
+    store.close();
+  });
+
+  test("cost per (bucket, model) folds via costForTokens", () => {
+    const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
+    const t = { input: 5000, output: 800, cacheRead: 3000, cacheWrite5m: 200, cacheWrite1h: 10 };
+    store.upsert(row({ messageId: "a", timestamp: "2026-07-03T10:05:00.000Z", project: PA, model: "claude-opus-4-8", ...t }));
+    const r = store.recentByModelBuckets(SINCE, UNTIL, 30);
+    const m = r.buckets[0]!.models["claude-opus-4-8"]!;
+    expect(m.costUSD).toBeCloseTo(costForTokens("claude-opus-4-8", t), 10);
+    expect(m.tokens).toBe(t.input + t.output + t.cacheRead + t.cacheWrite5m + t.cacheWrite1h);
+    store.close();
+  });
+
+  test("boundary rows land in the right slot; the inclusive UNTIL row is kept", () => {
+    const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
+    store.upsert(row({ messageId: "onBoundary", timestamp: "2026-07-03T10:30:00.000Z", project: PA, model: "claude-opus-4-8", input: 10, output: 1 }));
+    store.upsert(row({ messageId: "atUntil", timestamp: UNTIL, project: PA, model: "claude-sonnet-5", input: 20, output: 2 }));
+    store.upsert(row({ messageId: "before", timestamp: "2026-07-03T09:59:00.000Z", project: PA }));
+    store.upsert(row({ messageId: "after", timestamp: "2026-07-03T11:01:00.000Z", project: PA }));
+
+    const r = store.recentByModelBuckets(SINCE, UNTIL, 30);
+    // A row exactly on the 10:30 boundary belongs to the 10:30 bucket.
+    expect(r.buckets[1]!.models["claude-opus-4-8"]!.tokens).toBe(11);
+    // The row at exactly UNTIL is kept, in the 11:00 slot (upper bound inclusive).
+    expect(r.buckets[2]!.models["claude-sonnet-5"]!.tokens).toBe(22);
+    // Out-of-window rows on either side are excluded — bucket 0 is idle.
+    expect(r.buckets[0]!.models).toEqual({});
+    store.close();
+  });
+
+  test("empty window still emits the full dense grid of idle buckets", () => {
+    const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
+    store.upsert(row({ messageId: "old", timestamp: "2026-07-03T09:00:00.000Z", project: PA }));
+    const r = store.recentByModelBuckets(SINCE, UNTIL, 30);
+    expect(r.buckets).toHaveLength(3);
+    expect(r.buckets.every((b) => Object.keys(b.models).length === 0)).toBe(true);
+    // No in-window rows → no model totals either.
+    expect(r.models).toEqual([]);
+    store.close();
+  });
+
+  test("2-min buckets partition a short window into fine slots", () => {
+    const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
+    // [10:00, 10:06] with 2-min buckets → 10:00, 10:02, 10:04, 10:06 = 4 slots.
+    store.upsert(row({ messageId: "a", timestamp: "2026-07-03T10:01:00.000Z", project: PA, model: "claude-opus-4-8", input: 10, output: 1 }));
+    store.upsert(row({ messageId: "b", timestamp: "2026-07-03T10:05:30.000Z", project: PA, model: "claude-opus-4-8", input: 20, output: 2 }));
+    const r = store.recentByModelBuckets(SINCE, "2026-07-03T10:06:00.000Z", 2);
+    expect(r.bucketMinutes).toBe(2);
+    expect(r.buckets.map((b) => b.start)).toEqual([
+      "2026-07-03T10:00:00.000Z",
+      "2026-07-03T10:02:00.000Z",
+      "2026-07-03T10:04:00.000Z",
+      "2026-07-03T10:06:00.000Z",
+    ]);
+    expect(r.buckets[0]!.models["claude-opus-4-8"]!.tokens).toBe(11); // 10:01
+    expect(r.buckets[2]!.models["claude-opus-4-8"]!.tokens).toBe(22); // 10:05:30
+    expect(r.buckets[1]!.models).toEqual({});
+    expect(r.buckets[3]!.models).toEqual({});
+    store.close();
+  });
+});
+
 describe("agent-type attribution", () => {
   test("upsertLink merges launch and result halves in either order", () => {
     const store = new SqliteStore(join(dir, "l.db"), { host: "h" });

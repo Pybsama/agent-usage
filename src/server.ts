@@ -803,6 +803,21 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       }
       return json(store.recentByProjectModel(sinceIso, now.toISOString(), project));
     }
+    if (path === "/api/recent-series") {
+      // Rolling by-model time series for the right-rail stacked chart
+      // (PLAN-right-rail-charts PR 1). `window` is minutes (60 = last hour,
+      // 1440 = last 24h). The bucket size is server-chosen so each toggle lands
+      // on a readable column count: 1h → 2-min buckets (30 cols), 24h → 30-min
+      // buckets (48 cols). `window` is clamped like /api/recent. `generatedAt`
+      // and the window/bucket size ride along so the client can shade the
+      // trailing "still filling in" region.
+      const window = clampInt(q.get("window"), 60, 60, 1440);
+      const bucketMinutes = window <= 60 ? 2 : 30;
+      const now = new Date();
+      const sinceIso = new Date(now.getTime() - window * 60_000).toISOString();
+      const series = store.recentByModelBuckets(sinceIso, now.toISOString(), bucketMinutes);
+      return json({ ...series, window, generatedAt: now.toISOString() });
+    }
 
     return json({ error: "not found" }, 404);
   };
@@ -1030,6 +1045,25 @@ const INDEX_HTML = `<!doctype html>
   .twisty { display: inline-block; width: 16px; margin-left: -4px;
     color: var(--muted); font-size: 13px; line-height: 1; cursor: pointer; }
   .twisty.empty { visibility: hidden; cursor: default; }
+  /* Two-column overview: a sticky right rail beside the main column on wide
+     screens (≥1500px). The rail's panels sit in normal DOM flow right after the
+     Usage Limits block, so below the breakpoint they simply stack there — no
+     reflow. On wide screens the rail moves to column 2 and spans every main-
+     column row (span 100 > any real row count), staying pinned while scrolling. */
+  .layout { display: grid; grid-template-columns: 1fr; gap: 0 24px; }
+  @media (min-width: 1500px) {
+    main { max-width: 1540px; }
+    .layout { grid-template-columns: minmax(0, 1fr) 400px; }
+    .layout > :not(.rail) { grid-column: 1; min-width: 0; }
+    .layout > .rail { grid-column: 2; grid-row: 1 / span 100;
+      position: sticky; top: 16px; align-self: start; }
+  }
+  .series-head { display: flex; justify-content: space-between; align-items: center;
+    gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .series-toggles { display: flex; gap: 6px; flex-wrap: wrap; }
+  .series-note { color: var(--muted); font-size: 11px; margin: 8px 0 0; }
+  /* Trailing region where remote-host rows are still arriving (see PR 1). */
+  .series-fresh { fill: var(--muted); opacity: .1; }
   tbody tr.group-row { font-weight: 600; }
   tbody tr.group-row .twisty { color: var(--fg); }
   /* Hover last, and at least as specific as the group-row rule above —

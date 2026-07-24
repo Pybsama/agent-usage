@@ -351,6 +351,41 @@ describe("GET /api/recent", () => {
   });
 });
 
+describe("GET /api/recent-series", () => {
+  // The fixtures are dated ~2026-07-03 while /api/recent-series windows from real
+  // wall-clock now, so every bucket is idle — but the DENSE grid is still emitted
+  // (a uniform column count), which is exactly the invariant the chart relies on.
+  test("returns a dense by-model bucket series with window/bucket metadata", async () => {
+    const { status, body } = await get("/api/recent-series");
+    expect(status).toBe(200);
+    expect(body.window).toBe(60); // default: last hour
+    expect(body.bucketMinutes).toBe(2); // 1h → 2-min buckets
+    expect(typeof body.generatedAt).toBe("string");
+    expect(Array.isArray(body.buckets)).toBe(true);
+    // Top-level model totals ride along (cost-desc), same convention as
+    // /api/recent — empty here since every fixture bucket is out-of-window.
+    expect(body.models).toEqual([]);
+    // 60 min / 2-min buckets ≈ 30–31 columns (the grid spans the current slot).
+    expect(body.buckets.length).toBeGreaterThanOrEqual(30);
+    // Every bucket is a dense slot: an ISO start + a models map (empty here).
+    for (const b of body.buckets) {
+      expect(typeof b.start).toBe("string");
+      expect(b.models).toEqual({});
+    }
+  });
+
+  test("window=1440 selects 30-min buckets; window clamps like /api/recent", async () => {
+    const day = (await get("/api/recent-series?window=1440")).body;
+    expect(day.window).toBe(1440);
+    expect(day.bucketMinutes).toBe(30); // 24h → 30-min buckets
+    expect(day.buckets.length).toBeGreaterThanOrEqual(48);
+    // Out-of-range and garbage clamp/fall back to the 60-min default.
+    expect((await get("/api/recent-series?window=99999")).body.window).toBe(1440);
+    expect((await get("/api/recent-series?window=1")).body.window).toBe(60);
+    expect((await get("/api/recent-series?window=abc")).body.window).toBe(60);
+  });
+});
+
 describe("GET /metrics", () => {
   // Sum the numeric samples of a metric, optionally filtered by a label match.
   const sumMetric = (text: string, name: string, labelMatch?: RegExp) =>
