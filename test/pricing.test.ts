@@ -13,6 +13,14 @@ describe("priceForModel", () => {
     });
   });
 
+  test("opus 5 priced same as opus 4.8", () => {
+    expect(priceForModel("claude-opus-5")).toEqual({ input: 5, output: 25 });
+  });
+
+  test("context-variant suffix resolves via prefix", () => {
+    expect(priceForModel("claude-opus-5[1m]")).toEqual({ input: 5, output: 25 });
+  });
+
   test("fable priced above opus", () => {
     expect(priceForModel("claude-fable-5")).toEqual({ input: 10, output: 50 });
   });

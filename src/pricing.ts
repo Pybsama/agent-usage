@@ -17,9 +17,11 @@ export interface ModelPrice {
 }
 
 // Keyed by the model id prefix as it appears in real transcripts. Date-suffixed
-// ids (e.g. `claude-haiku-4-5-20251001`) resolve via prefix matching below.
+// ids (e.g. `claude-haiku-4-5-20251001`) and context-variant ids (e.g.
+// `claude-opus-5[1m]`) resolve via prefix matching below.
 export const PRICING: Record<string, ModelPrice> = {
   // Opus tier — $5 / $25 per 1M
+  "claude-opus-5": { input: 5, output: 25 },
   "claude-opus-4-8": { input: 5, output: 25 },
   "claude-opus-4-7": { input: 5, output: 25 },
   "claude-opus-4-6": { input: 5, output: 25 },
