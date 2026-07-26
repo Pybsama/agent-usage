@@ -135,13 +135,19 @@ function clampInt(raw: string | null, def: number, min: number, max: number): nu
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 
+// Upper bound for the `window` query param (minutes): 365 days. Shared by
+// `resolveWindowSince`/`resolveWindowLabel` so a bogus/huge value clamps to
+// the same ceiling the overview's "1y" toggle actually requests.
+const WINDOW_MAX_MINUTES = 525_600;
+
 /**
  * Resolve a `window` query param to a rolling-window start ISO, shared by
  * `/api/recent` and `/api/delegation` so they speak the exact same vocabulary:
- * a minutes count (default 60, clamped to [5, 10080]) OR the literal `weekly` —
- * usage since the last weekly limit reset, resolved from the same snapshot the
- * "Weekly · all models" gauge uses (falls back to a trailing 7 days when no
- * snapshot is available). `now` is passed in so both endpoints share one clock.
+ * a minutes count (default 60, clamped to [5, 525600]) OR the literal `weekly`
+ * — usage since the last weekly limit reset, resolved from the same snapshot
+ * the "Weekly · all models" gauge uses (falls back to a trailing 7 days when
+ * no snapshot is available). `now` is passed in so both endpoints share one
+ * clock.
  */
 function resolveWindowSince(
   windowParam: string | null,
@@ -154,7 +160,7 @@ function resolveWindowSince(
     const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
     return weeklyWindowFor(snap, nowSec, weeklyWindowStartISO).weeklyStartIso;
   }
-  const window = clampInt(windowParam, 60, 5, 10080);
+  const window = clampInt(windowParam, 60, 5, WINDOW_MAX_MINUTES);
   return new Date(now.getTime() - window * 60_000).toISOString();
 }
 
@@ -167,7 +173,7 @@ function resolveWindowSince(
 function resolveWindowLabel(windowParam: string | null): string {
   return windowParam === "weekly"
     ? "weekly"
-    : String(clampInt(windowParam, 60, 5, 10080));
+    : String(clampInt(windowParam, 60, 5, WINDOW_MAX_MINUTES));
 }
 
 /** Serialize a Map<string, number> as [{ model, tokens }] for JSON. */
@@ -963,14 +969,19 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     if (path === "/api/recent-series") {
       // By-model time series for the stacked chart (PLAN-right-rail-charts
       // PR 1). `window` speaks the same vocabulary as /api/recent and
-      // /api/delegation: minutes (60 | 1440 | 10080) or the literal `weekly` —
-      // usage since the last weekly limit reset. The bucket size is
-      // server-chosen from the RESOLVED span so each toggle lands on a readable
-      // column count: ≤1h → 2-min buckets (30 cols), ≤24h → 30-min (48),
-      // otherwise 3h (56 for a full week; a young weekly window simply has
-      // fewer columns). `generatedAt`, `sinceIso`, and the window/bucket sizes
-      // ride along so the client can shade the trailing "still filling in"
-      // region and detect a partial first bucket.
+      // /api/delegation: minutes (60 | 180 | 360 | 720 | 1440 | 10080 | 43200
+      // | 129600 | 259200 | 525600) or the literal `weekly` — usage since the
+      // last weekly limit reset. The bucket size is server-chosen from the
+      // RESOLVED span so each toggle lands on a readable column count: ≤1h →
+      // 2-min buckets (30 cols), ≤3h → 5-min (36), ≤6h → 10-min (36), ≤12h →
+      // 15-min (48), ≤24h → 30-min (48), ≤7d → 3h (56 for a full week; a young
+      // weekly window simply has fewer columns), ≤6m (30d/3m/6m) → 1-day (up
+      // to 180 cols), otherwise (1y) → 1-week (≈52 cols). Full-screen (see
+      // `addExpandToggle` in webclient.ts) reuses this SAME bucket size — it
+      // just gives the existing columns more room, not more of them.
+      // `generatedAt`, `sinceIso`, and the window/bucket sizes ride along so
+      // the client can shade the trailing "still filling in" region and
+      // detect a partial first bucket.
       const now = new Date();
       const sinceIso = resolveWindowSince(
         q.get("window"),
@@ -981,7 +992,21 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       const windowMinutes = Math.round(
         (now.getTime() - Date.parse(sinceIso)) / 60_000,
       );
-      const bucketMinutes = windowMinutes <= 60 ? 2 : windowMinutes <= 1440 ? 30 : 180;
+      const bucketMinutes = windowMinutes <= 60
+        ? 2
+        : windowMinutes <= 180
+        ? 5
+        : windowMinutes <= 360
+        ? 10
+        : windowMinutes <= 720
+        ? 15
+        : windowMinutes <= 1440
+        ? 30
+        : windowMinutes <= 10080
+        ? 180
+        : windowMinutes <= 259_200
+        ? 1440
+        : 10080;
       const series = store.recentByModelBuckets(sinceIso, now.toISOString(), bucketMinutes);
       return json({
         ...series,
@@ -1070,6 +1095,11 @@ const INDEX_HTML = `<!doctype html>
   }
   h1 { font-size: 16px; margin: 0; font-weight: 650; }
   .sub { color: var(--muted); font-size: 12px; }
+  /* Groups the totals and refresh dot as one unit against the header's right
+     edge, with the window toggle as its own child in between title and totals
+     — header's space-between then puts the toggle at the midpoint and this
+     group flush against the true right edge. */
+  .header-right { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
   .hstats { display: flex; gap: 28px; font-variant-numeric: tabular-nums; }
   .hstat .label { color: var(--muted); font-size: 10px; text-transform: uppercase;
     letter-spacing: .06em; }
@@ -1105,6 +1135,18 @@ const INDEX_HTML = `<!doctype html>
     border-radius: 10px; padding: 16px; margin: 16px 0; }
   .panel h2 { font-size: 13px; margin: 0 0 12px; color: var(--muted);
     text-transform: uppercase; letter-spacing: .04em; }
+  /* Full-screen toggle for the three window-driven panels (by-model chart,
+     Recent usage, Delegation) — see addExpandToggle() in webclient.ts. The
+     button lives in each panel's flex head (space-between already pushes it
+     to the right); expanding just repositions the panel itself over a
+     backdrop, no separate modal markup. */
+  .expand-btn { background: var(--panel2); border: 1px solid var(--border);
+    color: var(--muted); border-radius: 6px; padding: 3px 8px; font-size: 11px;
+    cursor: pointer; white-space: nowrap; }
+  .expand-btn:hover { color: var(--fg); border-color: var(--accent); }
+  .panel-expanded { position: fixed; inset: 16px; z-index: 100; overflow: auto;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
+  .panel-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 99; }
   /* Collapsible panels (calibration history): a <details> reusing .panel, with
      a hand-drawn twisty (the native marker can't be styled consistently). */
   details.panel > summary { cursor: pointer; display: flex; align-items: baseline;
@@ -1153,7 +1195,7 @@ const INDEX_HTML = `<!doctype html>
   .ubar-val { width: 92px; text-align: right; font-variant-numeric: tabular-nums;
     font-size: 13px; }
   .limits-head { display: flex; justify-content: space-between; align-items: baseline;
-    gap: 12px; flex-wrap: wrap; margin: 16px 0 8px; }
+    gap: 12px; flex-wrap: wrap; margin: 0 0 8px; }
   .limits-head h2 { font-size: 13px; margin: 0; color: var(--muted);
     text-transform: uppercase; letter-spacing: .04em; font-weight: 600; }
   .badge { display: inline-block; border-radius: 999px; padding: 1px 8px;
@@ -1161,7 +1203,7 @@ const INDEX_HTML = `<!doctype html>
   .badge.stale { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }
   .badge.est { border-style: dashed; }
   .limit-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-    gap: 12px; margin: 0 0 8px; }
+    gap: 16px; margin: 0 0 8px; }
   .limit-card { background: var(--panel); border: 1px solid var(--border);
     border-radius: 10px; padding: 14px 16px; }
   .limit-top { display: flex; justify-content: space-between; align-items: baseline;
@@ -1207,7 +1249,6 @@ const INDEX_HTML = `<!doctype html>
   .cal-btn[disabled] { opacity: .5; cursor: default; }
   .recent-head { display: flex; justify-content: space-between; align-items: center;
     gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
-  .recent-toggles { display: flex; gap: 10px; flex-wrap: wrap; }
   .recent-note { color: var(--muted); font-size: 12px; margin: 0 0 12px; }
   .recent-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 14px; }
   .recent-legend-row { display: flex; align-items: center; gap: 6px; font-size: 12px;
@@ -1263,11 +1304,16 @@ const INDEX_HTML = `<!doctype html>
   .window-bar { display: flex; align-items: center; gap: 10px; }
   .window-bar-label { font-size: 12px; color: var(--muted); text-transform: uppercase;
     letter-spacing: .04em; font-weight: 600; }
+  .window-bar-total { font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }
   /* Recent usage + Delegation share one row and match heights: align-items
      stretch grows the shorter card to the taller. Collapses to a stack when the
-     two would get too narrow side by side. */
-  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px;
-    align-items: stretch; }
+     two would get too narrow side by side. gap:16px (not "0 16px") so the
+     stacked mobile fallback keeps the same 16px rhythm vertically too, instead
+     of the panels touching. Its own margin-bottom is the ONLY vertical space
+     down to the tabs section below — the .panel children have their margin
+     zeroed (see below) so nothing stacks on top of it. */
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px;
+    align-items: stretch; margin-bottom: 16px; }
   @media (max-width: 1100px) { .row2 { grid-template-columns: 1fr; } }
   /* Top row (side-by-side variant): Usage limits beside the by-model chart,
      equal height. The limits wrap becomes a flex column and its card grid fills
@@ -1276,18 +1322,25 @@ const INDEX_HTML = `<!doctype html>
      (5-hour, weekly) share the top row and Fable spans the full width beneath —
      Fable is the extra, estimated gauge, set apart so it's easy to drop once
      it's a first-class limit like the others. grid-auto-rows:1fr keeps both
-     rows equal so the block fills its half. */
-  .row-top { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px;
-    align-items: stretch; }
+     rows equal so the block fills its half. Same gap/margin-bottom rationale as
+     .row2 above — one 16px rhythm for every gap in the overview, horizontal or
+     vertical, top-of-page or between rows. */
+  .row-top { display: grid; grid-template-columns: 1fr 1fr; gap: 16px;
+    align-items: stretch; margin-bottom: 16px; }
   .row-top > div:first-child { display: flex; flex-direction: column; }
   .row-top .limit-cards { flex: 1; grid-template-columns: 1fr 1fr;
     grid-auto-rows: minmax(0, 1fr); }
   .row-top .limit-cards > :last-child { grid-column: 1 / -1; }
   @media (max-width: 1100px) { .row-top { grid-template-columns: 1fr; } }
   @media (max-width: 560px) { .row-top .limit-cards { grid-template-columns: 1fr; } }
+  /* Grid items' own margins don't collapse with the row or with each other, so
+     the .panel default margin (16px 0, meant for standalone block-flow
+     stacking elsewhere on the page) would double up with the gap/margin-bottom
+     above. Zero it here — row-top's and row2's own 16px handle all spacing for
+     these two rows, matching main's 16px top padding above them. */
+  .row-top > .panel, .row2 > .panel { margin: 0; }
   .series-head { display: flex; justify-content: space-between; align-items: center;
     gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
-  .series-toggles { display: flex; gap: 6px; flex-wrap: wrap; }
   .series-note { color: var(--muted); font-size: 11px; margin: 8px 0 0; }
   /* Trailing region where remote-host rows are still arriving (see PR 1). */
   .series-fresh { fill: var(--muted); opacity: .1; }
@@ -1326,8 +1379,10 @@ const INDEX_HTML = `<!doctype html>
     <div class="sub" id="sub">loading…</div>
   </div>
   <div class="hwindow" id="hwindow"></div>
-  <div class="hstats" id="hstats"></div>
-  <div class="refresh-dot" id="refreshDot" title="Refreshing…"></div>
+  <div class="header-right">
+    <div class="hstats" id="hstats"></div>
+    <div class="refresh-dot" id="refreshDot" title="Refreshing…"></div>
+  </div>
 </header>
 <main id="app"><div class="loading">Loading…</div></main>
 <script type="module" src="/app.js"></script>

@@ -316,10 +316,14 @@ describe("GET /api/recent", () => {
 
   test("window param selects the range and clamps out-of-range values", async () => {
     expect((await get("/api/recent?window=1440")).body.window.windowMinutes).toBe(1440);
-    // The detail page's 7-day window is accepted (max is 10080).
+    // The overview's 7d/30d/3m/6m/1y windows are all accepted (max is 525600).
     expect((await get("/api/recent?window=10080")).body.window.windowMinutes).toBe(10080);
-    // Clamp above the max (now 10080 = 7d) and below the min.
-    expect((await get("/api/recent?window=99999")).body.window.windowMinutes).toBe(10080);
+    expect((await get("/api/recent?window=43200")).body.window.windowMinutes).toBe(43200);
+    expect((await get("/api/recent?window=129600")).body.window.windowMinutes).toBe(129600);
+    expect((await get("/api/recent?window=259200")).body.window.windowMinutes).toBe(259200);
+    expect((await get("/api/recent?window=525600")).body.window.windowMinutes).toBe(525600);
+    // Clamp above the max (now 525600 = 1y) and below the min.
+    expect((await get("/api/recent?window=999999999")).body.window.windowMinutes).toBe(525600);
     expect((await get("/api/recent?window=1")).body.window.windowMinutes).toBe(5);
     // Garbage falls back to the default.
     expect((await get("/api/recent?window=abc")).body.window.windowMinutes).toBe(60);
@@ -391,6 +395,22 @@ describe("GET /api/recent-series", () => {
     expect(week.window).toBe("10080");
     expect(week.bucketMinutes).toBe(180); // 7d → 3h buckets
     expect(week.buckets.length).toBeGreaterThanOrEqual(56);
+    const month = (await get("/api/recent-series?window=43200")).body;
+    expect(month.window).toBe("43200");
+    expect(month.bucketMinutes).toBe(1440); // 30d → 1-day buckets
+    expect(month.buckets.length).toBeGreaterThanOrEqual(30);
+    const quarter = (await get("/api/recent-series?window=129600")).body;
+    expect(quarter.window).toBe("129600");
+    expect(quarter.bucketMinutes).toBe(1440); // 3m → still 1-day buckets (90 cols)
+    expect(quarter.buckets.length).toBeGreaterThanOrEqual(90);
+    const halfYear = (await get("/api/recent-series?window=259200")).body;
+    expect(halfYear.window).toBe("259200");
+    expect(halfYear.bucketMinutes).toBe(1440); // 6m → still 1-day buckets (180 cols)
+    expect(halfYear.buckets.length).toBeGreaterThanOrEqual(180);
+    const year = (await get("/api/recent-series?window=525600")).body;
+    expect(year.window).toBe("525600");
+    expect(year.bucketMinutes).toBe(10080); // 1y → 1-week buckets
+    expect(year.buckets.length).toBeGreaterThanOrEqual(52);
     // `weekly` resolves like /api/recent: with no snapshot fixture it falls
     // back to a trailing 7 days, so it buckets like the 7d view.
     const weekly = (await get("/api/recent-series?window=weekly")).body;
@@ -398,7 +418,7 @@ describe("GET /api/recent-series", () => {
     expect(weekly.bucketMinutes).toBe(180);
     expect(weekly.windowMinutes).toBeGreaterThan(1440);
     // Out-of-range and garbage clamp/fall back exactly like /api/recent.
-    expect((await get("/api/recent-series?window=99999")).body.window).toBe("10080");
+    expect((await get("/api/recent-series?window=99999999")).body.window).toBe("525600");
     expect((await get("/api/recent-series?window=1")).body.window).toBe("5");
     expect((await get("/api/recent-series?window=abc")).body.window).toBe("60");
   });
@@ -432,7 +452,7 @@ describe("GET /api/delegation", () => {
     // A bogus value resolves to the default; an out-of-range value clamps —
     // matching resolveWindowSince so the echo can never disagree with the data.
     expect((await get("/api/delegation?window=abc")).body.window).toBe("60");
-    expect((await get("/api/delegation?window=999999")).body.window).toBe("10080");
+    expect((await get("/api/delegation?window=99999999")).body.window).toBe("525600");
     expect((await get("/api/delegation?window=1")).body.window).toBe("5"); // clamps up to min
   });
 });

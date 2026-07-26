@@ -181,7 +181,7 @@ interface DelegationParent {
   children: DelegationChild[];
 }
 interface Delegation {
-  /** Echoed window param ("60" | "1440" | "10080" | "weekly"). */
+  /** Echoed window param (minutes, e.g. "60" | "1440" | "10080" | "43200" | "129600", or "weekly"). */
   window: string;
   generatedAt: string;
   /** Real parents cost-desc; the unattributed bucket always sinks last. */
@@ -354,18 +354,21 @@ function renderHeader(s: Summary): HTMLElement {
 
   // Compact inline totals in the header bar (Today → All time), tokens in the
   // tooltip. "All time" is dimmed — it's context, not something you act on.
-  const stat = (label: string, t: Totals, dim = false) =>
+  // Week/Month are calendar-anchored (Monday-to-date / 1st-to-date), NOT
+  // rolling 7d/30d windows — easy to misread against the Activity window
+  // toggle's rolling "7d", so the span is spelled out in the tooltip.
+  const stat = (label: string, t: Totals, span: string, dim = false) =>
     el(
       "div",
-      { class: dim ? "hstat dim" : "hstat", title: `${formatTokens(t.totalTokens)} tokens` },
+      { class: dim ? "hstat dim" : "hstat", title: `${span} · ${formatTokens(t.totalTokens)} tokens` },
       el("div", { class: "label" }, label),
       el("div", { class: "val" }, formatUsd(t.costUSD)),
     );
   hstats.replaceChildren(
-    stat("Today", s.today),
-    stat("Week", s.thisWeek),
-    stat("Month", s.thisMonth),
-    stat("All time", s.allTime, true),
+    stat("Today", s.today, "Since midnight"),
+    stat("Week", s.thisWeek, "Calendar week: Monday to today"),
+    stat("Month", s.thisMonth, "Calendar month: 1st to today"),
+    stat("All time", s.allTime, "All recorded usage", true),
   );
 
   const wrap = el("div", {});
@@ -879,24 +882,46 @@ function renderLimits(l: Limits): HTMLElement {
 
 // --- Recent usage by project & model -----------------------------------------
 
-type RecentMetric = "cost" | "tokens";
-// Its OWN var — deliberately not the tabs' `usageMetric`, so the two panels stay
-// independent. Defaults to cost ("which project is burning too much $").
-let recentMetric: RecentMetric = "cost";
 // The shared "activity window" driving all three windowed overview panels (the
 // by-model series, Recent usage, and Delegation): a rolling window in minutes
-// (60/1440/10080) or "weekly" (usage since the last weekly limit reset, aligned
-// to the "Weekly · all models" gauge). One control at the top of the overview
-// sets it for all three; the value serializes straight into each query
-// (`?window=60`/`?window=weekly`), persists in localStorage, and defaults to 7d.
+// or "weekly" (usage since the last weekly limit reset, aligned to the
+// "Weekly · all models" gauge). One control at the top of the overview sets it
+// for all three; the value serializes straight into each query
+// (`?window=60`/`?window=weekly`), persists in localStorage, and defaults to
+// 7d. The valid minute values (also the toggle's button set, see
+// `renderWindowBar`) and their human labels live in one table so validation,
+// the toggle, and the panel captions can't drift out of sync.
+const OVERVIEW_WINDOWS: { text: string; min: number; label: string }[] = [
+  { text: "1h", min: 60, label: "hour" },
+  { text: "3h", min: 180, label: "3 hours" },
+  { text: "6h", min: 360, label: "6 hours" },
+  { text: "12h", min: 720, label: "12 hours" },
+  { text: "24h", min: 1440, label: "24 hours" },
+  { text: "7d", min: 10080, label: "7 days" },
+  { text: "30d", min: 43200, label: "30 days" },
+  { text: "3m", min: 129600, label: "90 days" },
+  { text: "6m", min: 259200, label: "180 days" },
+  { text: "1y", min: 525600, label: "365 days" },
+];
 const OVERVIEW_WINDOW_KEY = "overviewWindow";
 function loadOverviewWindow(): number | "weekly" {
   const v = localStorage.getItem(OVERVIEW_WINDOW_KEY);
   if (v === "weekly") return "weekly";
   const n = Number(v);
-  return n === 60 || n === 1440 || n === 10080 ? n : 10080;
+  return OVERVIEW_WINDOWS.some((w) => w.min === n) ? n : 10080;
 }
 let overviewWindow: number | "weekly" = loadOverviewWindow();
+
+// The shared "metric" (Cost vs Tokens) driving the same three panels — one
+// control next to the Activity window in the header, instead of a separate
+// Cost/Tokens toggle repeated on each panel. Client-side only: every panel's
+// data already carries both fields, so flipping this never refetches.
+type OverviewMetric = "cost" | "tokens";
+const OVERVIEW_METRIC_KEY = "overviewMetric";
+function loadOverviewMetric(): OverviewMetric {
+  return localStorage.getItem(OVERVIEW_METRIC_KEY) === "tokens" ? "tokens" : "cost";
+}
+let overviewMetric: OverviewMetric = loadOverviewMetric();
 // Same idea, but its OWN var for the project detail page's "Recent activity"
 // section (toggles 1h/24h/7d, defaults to 24h) so it stays independent of the
 // overview panel above.
@@ -945,12 +970,9 @@ function modelLegend(
   return legend;
 }
 
-/** Human label for the current window ("hour", "24 hours", "7 days", or "N min"). */
+/** Human label for the current window ("hour", "24 hours", "7 days", …, or "N min"). */
 function windowLabel(min: number): string {
-  if (min === 60) return "hour";
-  if (min === 1440) return "24 hours";
-  if (min === 10080) return "7 days";
-  return `${min} min`;
+  return OVERVIEW_WINDOWS.find((w) => w.min === min)?.label ?? `${min} min`;
 }
 
 /** A recent-usage row: a real project, or the folded scratchpad aggregate. */
@@ -996,8 +1018,8 @@ function foldScratchpads(projects: ProjectModelUsage[]): RecentRow[] {
 function renderRecent(data: RecentUsage): HTMLElement {
   const panel = el("div", { class: "panel" });
   const val = (u: ModelUsage | ProjectModelUsage) =>
-    recentMetric === "cost" ? u.costUSD : u.tokens;
-  const fmt = recentMetric === "cost" ? formatUsd : formatTokens;
+    overviewMetric === "cost" ? u.costUSD : u.tokens;
+  const fmt = overviewMetric === "cost" ? formatUsd : formatTokens;
   // Window phrasing for the freshness note and empty states. "Since reset" is
   // an open-ended span (server-anchored to the weekly reset), so it reads
   // differently from the fixed rolling windows.
@@ -1009,25 +1031,10 @@ function renderRecent(data: RecentUsage): HTMLElement {
     ? "since the weekly reset"
     : `in the last ${windowLabel(data.window.windowMinutes)}`;
 
-  // Header: title + window (Since reset/1h/24h/7d) and metric (Cost/Tokens) toggles.
+  // Window and metric (Cost/Tokens) both live in the shared header bar now.
   const head = el("div", { class: "recent-head" });
   head.append(el("h2", { style: "margin:0" }, `Recent usage · by project & model`));
-
-  // Window is the shared "Activity window" bar at the top of the overview; this
-  // panel keeps only its Cost/Tokens metric toggle.
-  const toggles = el("div", { class: "recent-toggles" });
-  const metricToggle = el("div", { class: "seg" });
-  const mkMetric = (text: string, metric: RecentMetric) => {
-    const b = el("button", metric === recentMetric ? { class: "active" } : {}, text);
-    b.onclick = () => {
-      recentMetric = metric;
-      void renderRoute();
-    };
-    return b;
-  };
-  metricToggle.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
-  toggles.append(metricToggle);
-  head.append(toggles);
+  addExpandToggle(head, panel, "recent", "Recent usage");
   panel.append(head);
 
   panel.append(
@@ -1051,12 +1058,12 @@ function renderRecent(data: RecentUsage): HTMLElement {
     .filter((p) => val(p) > 0);
   const max = ranked.length ? val(ranked[0]!) : 0;
   if (max <= 0) {
-    const other = recentMetric === "cost" ? "Tokens" : "Cost";
+    const other = overviewMetric === "cost" ? "Tokens" : "Cost";
     panel.append(
       el(
         "div",
         { class: "muted" },
-        `No ${recentMetric} recorded ${spanTail} (unpriced models?) — try the ${other} view.`,
+        `No ${overviewMetric} recorded ${spanTail} (unpriced models?) — try the ${other} view.`,
       ),
     );
     return panel;
@@ -1225,9 +1232,6 @@ function renderDetailRecentBody(data: RecentUsage): HTMLElement {
 
 // --- By-model time series (stacked columns) ----------------------------------
 
-type SeriesMetric = "cost" | "tokens";
-// The window is the shared `overviewWindow`; the metric stays panel-local.
-let seriesMetric: SeriesMetric = "cost";
 // Monotonic token for the shared window refetch (see `setOverviewWindow`): rapid
 // toggles can resolve out of order, and only the latest-issued batch may commit —
 // otherwise a panel could show one window's data under the current window's label.
@@ -1240,7 +1244,7 @@ let seriesError: string | null = null;
  * The by-model panel: a hand-rolled SVG stacked-column time series (X = time
  * buckets, Y = cost or tokens, one colored segment per model), sharing the daily
  * chart's idioms (`svgEl`, `chartScale`) and the `modelColor`/`modelLabel` +
- * legend from `renderRecent`. Its window (Since reset / 1h / 24h / 7d) is a
+ * legend from `renderRecent`. Its window (Since reset / 1h / 24h / 7d / 30d / 3m / 6m / 1y) is a
  * server param — the toggle
  * re-fetches only this panel; the metric (Cost/Tokens) is client-side (the
  * series carries both). The trailing ~10 min is shaded and drawn at reduced
@@ -1251,33 +1255,37 @@ let seriesError: string | null = null;
 // and the caption under the chart.
 function seriesWindowLabel(): string {
   if (overviewWindow === "weekly") return "Since weekly reset";
-  if (overviewWindow === 60) return "Last hour";
-  if (overviewWindow === 1440) return "Last 24h";
-  return "Last 7d";
+  const w = OVERVIEW_WINDOWS.find((w) => w.min === overviewWindow);
+  return w ? `Last ${w.text}` : "Last 7d";
+}
+
+/**
+ * Human label for a bucket's start time, keyed off the bucket's OWN
+ * granularity (`bucketMinutes`), not the window span — a day/week bucket
+ * still spans a multi-month window, but "Mon 02:00" is wrong for it either
+ * way: the 02:00 is a UTC-floor artifact (buckets floor to UTC midnight, not
+ * local midnight) and repeating the weekday for every column across months
+ * is just noise. Only sub-day buckets (hour/2h/3h/etc.) actually vary by
+ * time-of-day and benefit from a weekday to disambiguate which day.
+ */
+function bucketTimeLabel(d: Date, data: RecentModelSeries): string {
+  if (data.bucketMinutes >= 1440) {
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+  if (data.windowMinutes > 1440) {
+    return `${d.toLocaleDateString(undefined, { weekday: "short" })} ${localHm(d)}`;
+  }
+  return localHm(d);
 }
 
 function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLElement {
   const panel = el("div", { class: "panel" });
-  const metricVal = (u: BucketModelUsage) => (seriesMetric === "cost" ? u.costUSD : u.tokens);
+  const metricVal = (u: BucketModelUsage) => (overviewMetric === "cost" ? u.costUSD : u.tokens);
 
-  // Header: title + window (1h/24h) and metric (Cost/Tokens) toggles.
+  // Window and metric (Cost/Tokens) both live in the shared header bar now.
   const head = el("div", { class: "series-head" });
   head.append(el("h2", { style: "margin:0" }, "By model over time"));
-  // Window is the shared "Activity window" bar at the top of the overview; this
-  // panel keeps only its Cost/Tokens metric toggle.
-  const toggles = el("div", { class: "series-toggles" });
-  const metricToggle = el("div", { class: "seg" });
-  const mkMetric = (text: string, metric: SeriesMetric) => {
-    const b = el("button", metric === seriesMetric ? { class: "active" } : {}, text);
-    b.onclick = () => {
-      seriesMetric = metric; // Client-side: the series already carries both.
-      void renderRoute();
-    };
-    return b;
-  };
-  metricToggle.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
-  toggles.append(metricToggle);
-  head.append(toggles);
+  addExpandToggle(head, panel, "series", "By model over time");
   panel.append(head);
 
   if (seriesError) {
@@ -1298,13 +1306,13 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   if (peak <= 0) {
     // Distinguish "nothing happened" from "nothing priced" (an unpriced-only
     // window is $0 in Cost but has tokens), like renderRecent does.
-    const other = seriesMetric === "cost" ? "Tokens" : "Cost";
+    const other = overviewMetric === "cost" ? "Tokens" : "Cost";
     panel.append(
       el(
         "div",
         { class: "muted" },
         order.length
-          ? `No ${seriesMetric} recorded in this window (unpriced models?) — try the ${other} view.`
+          ? `No ${overviewMetric} recorded in this window (unpriced models?) — try the ${other} view.`
           : `No activity in this window (${seriesWindowLabel().toLowerCase()}).`,
       ),
     );
@@ -1312,9 +1320,13 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   }
 
   // Shared color legend — only models with usage in the current metric.
-  panel.append(
-    modelLegend(order, (m) => modelLabel(m.model), (m) => metricVal(m) > 0),
-  );
+  // Full-screen has the room to show both cost and tokens per model (not just
+  // the active metric), instead of blowing up the axis text to fill the space.
+  const legendLabel = (m: ModelUsage) =>
+    expandedPanel === "series"
+      ? `${modelLabel(m.model)} · ${formatUsd(m.costUSD)} · ${formatTokens(m.tokens)}`
+      : modelLabel(m.model);
+  panel.append(modelLegend(order, legendLabel, (m) => metricVal(m) > 0));
 
   const cols = buckets.length;
   // Sized for the main column (was 360×170 in the old 400px rail): the SVG
@@ -1340,7 +1352,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
     style: "max-width:100%;height:auto;overflow:visible",
   });
 
-  const fmtTick = (v: number) => (seriesMetric === "cost" ? formatUsd(v) : formatTokens(v));
+  const fmtTick = (v: number) => (overviewMetric === "cost" ? formatUsd(v) : formatTokens(v));
   for (const t of ticks) {
     const y = padT + plotH - (t / max) * plotH;
     svg.append(
@@ -1392,17 +1404,14 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
     // daily chart's `<title>` style.
     const title = svgEl("title");
     const bStart = new Date(b.start);
-    const bLabel =
-      data.windowMinutes > 1440
-        ? `${bStart.toLocaleDateString(undefined, { weekday: "short" })} ${localHm(bStart)}`
-        : localHm(bStart);
+    const bLabel = bucketTimeLabel(bStart, data);
     const lines = [`${bLabel}${filling[i] ? " · still filling in" : ""}`];
     for (const m of order) {
       const u = b.models[m.model];
       if (!u || metricVal(u) <= 0) continue;
       lines.push(
         `${modelLabel(m.model)}: ` +
-          (seriesMetric === "cost" ? formatUsd(u.costUSD) : formatTokens(u.tokens)),
+          (overviewMetric === "cost" ? formatUsd(u.costUSD) : formatTokens(u.tokens)),
       );
     }
     if (total <= 0) lines.push("idle");
@@ -1476,7 +1485,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   // Server staleness rules already null out `pace`, so absent = no line.
   const pace = lim?.snapshot?.sevenDay?.pace ?? null;
   const refValue = pace
-    ? seriesMetric === "cost"
+    ? overviewMetric === "cost"
       ? pace.allowanceUSDPerHour
       : pace.allowanceTokensPerHour
     : null;
@@ -1491,7 +1500,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   // Rate label: "$1.20/h" in Cost mode, "1.2M tok/h" in Tokens mode — the same
   // `tok/h` unit convention paceNotes uses (item 4), never a bare "1.2M/h".
   const fmtRate = (v: number) =>
-    seriesMetric === "cost" ? `${formatUsd(v)}/h` : `${formatTokens(v)} tok/h`;
+    overviewMetric === "cost" ? `${formatUsd(v)}/h` : `${formatTokens(v)} tok/h`;
 
   // Right-axis ticks (value only; the "/h" unit rides on the pace label).
   for (const t of rScale.ticks) {
@@ -1502,7 +1511,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
       y: String(yFor(t) + 3),
       "text-anchor": "start",
     });
-    lbl.textContent = seriesMetric === "cost" ? formatUsd(t) : formatTokens(t);
+    lbl.textContent = overviewMetric === "cost" ? formatUsd(t) : formatTokens(t);
     svg.append(lbl);
   }
 
@@ -1564,12 +1573,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
       y: String(H - padB + 12),
       "text-anchor": anchor,
     });
-    // Multi-day windows need the day, not just HH:MM (which would repeat).
-    const d = new Date(b.start);
-    lbl.textContent =
-      data.windowMinutes > 1440
-        ? `${d.toLocaleDateString(undefined, { weekday: "short" })} ${localHm(d)}`
-        : localHm(d);
+    lbl.textContent = bucketTimeLabel(new Date(b.start), data);
     svg.append(lbl);
   });
   panel.append(svg);
@@ -1581,7 +1585,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
       `${seriesWindowLabel()} · ${
         data.bucketMinutes % 60 === 0 ? `${data.bucketMinutes / 60}h` : `${data.bucketMinutes}-min`
       } buckets · ` +
-        `line = ${seriesMetric === "cost" ? "$/h" : "tok/h"} burn (${
+        `line = ${overviewMetric === "cost" ? "$/h" : "tok/h"} burn (${
           winBuckets > 1 ? `${smoothingSpanMinutes(data.bucketMinutes)}-min smoothed` : "per-bucket rate"
         }) · ` +
         "shaded edge = last ~10 min still filling in (remote host up to ~10 min behind)",
@@ -1615,7 +1619,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
     statCard("Output share", fmtPct(outputShare(totals)), "of total tokens"),
     statCard("Msgs/min", fmtMsgsPerMin(msgsPerMin(totals)), "settled window"),
     statCard(
-      seriesMetric === "cost" ? "$/h now" : "tok/h now",
+      overviewMetric === "cost" ? "$/h now" : "tok/h now",
       nowRate === null ? "—" : fmtRate(nowRate),
       "smoothed, last settled",
     ),
@@ -1626,9 +1630,6 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
 
 // --- Delegation breakdown (parent model → child model) -----------------------
 
-type DelegationMetric = "cost" | "tokens";
-// The window is the shared `overviewWindow`; the metric stays panel-local.
-let delegationMetric: DelegationMetric = "cost";
 // Set when a window refetch fails; rendered inside this panel only, never
 // replacing the whole dashboard.
 let delegationError: string | null = null;
@@ -1638,7 +1639,7 @@ let delegationError: string | null = null;
  * where that model's sessions spent — the "kept for itself" slice first (the
  * parent's own color), then each delegated child model by `modelColor`, and the
  * unattributable bucket in gray as its own labeled row. Reuses the `.pm-*`
- * stacked-bar idiom from `renderRecent`. Its window (Since reset / 1h / 24h / 7d)
+ * stacked-bar idiom from `renderRecent`. Its window (Since reset / 1h / 24h / 7d / 30d / 3m / 6m / 1y)
  * is a server param (re-fetches only this panel); the metric (Cost / Tokens) is
  * client-side, since each row carries both. Answers "when a model runs the main
  * loop, where does the money actually go?" — the measurable check on the
@@ -1646,31 +1647,17 @@ let delegationError: string | null = null;
  */
 function renderDelegationPanel(data: Delegation): HTMLElement {
   const panel = el("div", { class: "panel deleg-panel" });
-  const cost = delegationMetric === "cost";
+  const cost = overviewMetric === "cost";
   const fmt = cost ? formatUsd : formatTokens;
   const pv = (p: DelegationParent) => (cost ? p.totalCostUSD : p.totalTokens);
   const cv = (c: DelegationChild) => (cost ? c.costUSD : c.totalTokens);
   const ownV = (p: DelegationParent) => (cost ? p.ownCostUSD : p.ownTokens);
   const delV = (p: DelegationParent) => (cost ? p.delegatedCostUSD : p.delegatedTokens);
 
-  // Header: title + window (Since reset/1h/24h/7d) and metric (Cost/Tokens) toggles.
+  // Window and metric (Cost/Tokens) both live in the shared header bar now.
   const head = el("div", { class: "recent-head" });
   head.append(el("h2", { style: "margin:0" }, "Delegation · parent → child model"));
-  // Window is the shared "Activity window" bar at the top of the overview; this
-  // panel keeps only its Cost/Tokens metric toggle.
-  const toggles = el("div", { class: "recent-toggles" });
-  const metricToggle = el("div", { class: "seg" });
-  const mkMetric = (text: string, metric: DelegationMetric) => {
-    const b = el("button", metric === delegationMetric ? { class: "active" } : {}, text);
-    b.onclick = () => {
-      delegationMetric = metric; // Client-side: each row carries both.
-      void renderRoute();
-    };
-    return b;
-  };
-  metricToggle.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
-  toggles.append(metricToggle);
-  head.append(toggles);
+  addExpandToggle(head, panel, "delegation", "Delegation");
   panel.append(head);
 
   if (delegationError) {
@@ -1697,7 +1684,7 @@ function renderDelegationPanel(data: Delegation): HTMLElement {
       const other = cost ? "Tokens" : "Cost";
       panel.append(
         el("div", { class: "muted" },
-          `No ${delegationMetric} recorded ${spanTail} (unpriced models?) — try the ${other} view.`),
+          `No ${overviewMetric} recorded ${spanTail} (unpriced models?) — try the ${other} view.`),
       );
     }
     return panel;
@@ -2314,6 +2301,49 @@ let recent: RecentUsage | null = null;
 let series: RecentModelSeries | null = null;
 let delegation: Delegation | null = null;
 
+// Which of the three window-driven panels (by-model chart / Recent usage /
+// Delegation) is currently blown up full-screen, if any — only one at a time.
+// Module state (not per-panel-element state) so it survives the full
+// replaceChildren() rerender every toggle click causes, the same way
+// overviewWindow/overviewMetric do.
+type ExpandKey = "series" | "recent" | "delegation";
+let expandedPanel: ExpandKey | null = null;
+
+/** Collapses whichever panel is expanded, if any. */
+function collapseExpandedPanel(): void {
+  expandedPanel = null;
+  void renderRoute();
+}
+
+/**
+ * Adds an Expand/Collapse button to a panel's head, and — if this panel is
+ * the one currently expanded — the `.panel-expanded` class that blows it up
+ * to fill the viewport (see the `.panel-expanded`/`.panel-backdrop` CSS).
+ * Toggling always goes through a full `renderRoute()` rather than local DOM
+ * mutation, matching how every other overview toggle in this file works.
+ * Full-screen reuses the SAME underlying data (same bucket size, same rows)
+ * — it's the same panel with more room, not a request for more data.
+ */
+function addExpandToggle(
+  head: HTMLElement,
+  panel: HTMLElement,
+  key: ExpandKey,
+  label: string,
+): void {
+  const isExpanded = expandedPanel === key;
+  if (isExpanded) panel.classList.add("panel-expanded");
+  const btn = el(
+    "button",
+    { class: "expand-btn", type: "button", title: isExpanded ? `Collapse ${label}` : `Expand ${label}` },
+    isExpanded ? "✕ Collapse" : "⤢ Expand",
+  );
+  btn.onclick = () => {
+    expandedPanel = expandedPanel === key ? null : key;
+    void renderRoute();
+  };
+  head.append(btn);
+}
+
 /**
  * Fetches everything the overview needs, including the three windowed panels
  * (recent/series/delegation) for whichever window is current when the fetch
@@ -2387,11 +2417,39 @@ async function setOverviewWindow(win: number | "weekly"): Promise<void> {
   void renderRoute();
 }
 
+/** Switch the shared Cost/Tokens metric: client-side only, so just persist + rerender. */
+function setOverviewMetric(metric: OverviewMetric): void {
+  if (metric === overviewMetric) return;
+  overviewMetric = metric;
+  localStorage.setItem(OVERVIEW_METRIC_KEY, metric);
+  void renderRoute();
+}
+
+/**
+ * Sum of `recent`'s per-model window totals — the same window/metric driving
+ * the by-model chart, Recent usage, and Delegation, so this is exactly "what
+ * those three panels currently add up to" for the selected window.
+ */
+function windowTotal(): { costUSD: number; tokens: number } {
+  let costUSD = 0;
+  let tokens = 0;
+  for (const m of recent?.models ?? []) {
+    costUSD += m.costUSD;
+    tokens += m.tokens;
+  }
+  return { costUSD, tokens };
+}
+
 /**
  * The single "Activity window" control: one segmented toggle that drives the
  * by-model chart, Recent usage, and Delegation together, replacing their old
  * per-panel window toggles. Rendered into the header bar (#hwindow) so it costs
- * no vertical space and the four panels stay above the fold.
+ * no vertical space and the four panels stay above the fold. The Cost/Tokens
+ * metric toggle — also shared by those same three panels — sits right next to
+ * it, replacing what used to be a separate toggle repeated on each panel.
+ * Trailing sum is that metric totaled over the selected window, so switching
+ * window or metric always shows what's currently selected, not just Today/
+ * Week/Month/All-time from the header totals.
  */
 function renderWindowBar(): HTMLElement {
   const bar = el("div", { class: "window-bar" });
@@ -2402,8 +2460,21 @@ function renderWindowBar(): HTMLElement {
     b.onclick = () => void setOverviewWindow(win);
     return b;
   };
-  seg.append(mk("Since reset", "weekly"), mk("1h", 60), mk("24h", 1440), mk("7d", 10080));
+  seg.append(mk("Since reset", "weekly"), ...OVERVIEW_WINDOWS.map((w) => mk(w.text, w.min)));
   bar.append(seg);
+
+  const metricSeg = el("div", { class: "seg" });
+  const mkMetric = (text: string, metric: OverviewMetric) => {
+    const b = el("button", metric === overviewMetric ? { class: "active" } : {}, text);
+    b.onclick = () => setOverviewMetric(metric);
+    return b;
+  };
+  metricSeg.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
+  bar.append(metricSeg);
+
+  const total = windowTotal();
+  const fmt = overviewMetric === "cost" ? formatUsd(total.costUSD) : formatTokens(total.tokens);
+  bar.append(el("span", { class: "window-bar-total" }, fmt));
   return bar;
 }
 
@@ -2453,6 +2524,13 @@ async function renderRoute(): Promise<void> {
     const hist = renderFableHistory(calHistory ?? []);
     if (hist) layout.append(hist);
     hwindow.replaceChildren(renderWindowBar()); // the shared window toggle sits in the header
+    // A dimmed backdrop behind whichever panel is full-screen (see
+    // `addExpandToggle`); clicking it collapses back to the normal layout.
+    if (expandedPanel) {
+      const backdrop = el("div", { class: "panel-backdrop" });
+      backdrop.onclick = () => collapseExpandedPanel();
+      layout.prepend(backdrop);
+    }
     app.replaceChildren(renderHeader(summary!), layout);
   } catch (err) {
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
@@ -2764,6 +2842,12 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
 
 window.addEventListener("hashchange", () => {
   void renderRoute();
+});
+// Escape collapses whichever panel is full-screen (see `addExpandToggle`).
+// Installed once at module init — never re-added on rerender — so it can't
+// accumulate stale listeners the way one added per-panel-render would.
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && expandedPanel) collapseExpandedPanel();
 });
 void renderRoute();
 
