@@ -1781,9 +1781,10 @@ export class SqliteStore
   }
 
   /**
-   * The main-loop transcript files one session was parsed from, for the
-   * on-demand prompt reader (`/api/session-prompts`). Pure SQL — the endpoint
-   * layer does all the filesystem work.
+   * The main-loop transcript files one session was parsed from, for the two
+   * on-demand readers over them (`/api/session-prompts` and
+   * `/api/session-tools`, which stream the same files in separate passes).
+   * Pure SQL — the endpoint layer does all the filesystem work.
    *
    * Two cheap queries instead of the six-query `sessionDetail`: a LIMIT 1
    * existence probe (so "unknown session" stays a 404, distinct from "known

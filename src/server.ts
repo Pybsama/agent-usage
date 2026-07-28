@@ -555,6 +555,104 @@ function capPromptText(text: string): string {
   return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
 
+/** What a `streamTranscriptFiles` pass could and could not read. */
+interface StreamedFiles {
+  /**
+   * Part of the history was never seen: a file did not fit the byte budget and
+   * was skipped whole, or a file failed PART-WAY through (decode error, rotated
+   * under us) and only what was parsed before the failure is in the accumulator.
+   */
+  byBytes: boolean;
+  /** Files that could not be opened/read (aged out, unmounted remote, …). */
+  filesMissing: number;
+  /** Files at least partially read — 0 with files present means total loss. */
+  filesRead: number;
+}
+
+/**
+ * Stream a session's transcript files line by line, newest file first, under a
+ * shared byte budget — the read half of both on-demand collectors
+ * (`collectSessionPrompts`, `collectSessionTools`), which differ only in what
+ * they do with a line.
+ *
+ * `files` must be newest-activity first: the budget is spent in that order, so
+ * exhausting it drops the OLDEST history and never the newest lines.
+ *
+ * The budget has WHOLE-FILE granularity: a file either fits and is read in
+ * full, or is skipped entirely and flagged `byBytes`. Nothing is ever cut
+ * mid-stream, so what a budget costs is always whole older files.
+ *
+ * `onFileEnd` (optional) runs after every file, including the ones skipped or
+ * failed, so a collector holding per-file state can flush it exactly once per
+ * file whatever happened to that file.
+ */
+async function streamTranscriptFiles(
+  files: string[],
+  byteBudget: number,
+  onLine: (line: string) => void,
+  onFileEnd?: () => void,
+): Promise<StreamedFiles> {
+  const out: StreamedFiles = { byBytes: false, filesMissing: 0, filesRead: 0 };
+  let budget = byteBudget;
+
+  for (const file of files) {
+    // Remote roots default to a RELATIVE dir (`data/remote/<host>`), so a
+    // relative source_file resolves against the process cwd, as at scan time.
+    const path = isAbsolute(file) ? file : join(process.cwd(), file);
+    let opened = false;
+    try {
+      const handle = Bun.file(path);
+      if (!(await handle.exists())) {
+        out.filesMissing++;
+        continue;
+      }
+      if (handle.size > budget) {
+        // Doesn't fit: skip it whole and keep going — an older, smaller file
+        // may still fit inside what is left.
+        out.byBytes = true;
+        continue;
+      }
+      budget -= handle.size;
+      opened = true;
+      const reader = handle.stream().getReader();
+      const decoder = new TextDecoder();
+      let rest = "";
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          rest += decoder.decode(value, { stream: true });
+          let nl: number;
+          while ((nl = rest.indexOf("\n")) >= 0) {
+            onLine(rest.slice(0, nl));
+            rest = rest.slice(nl + 1);
+          }
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+      // Trailing line of a file with no final newline.
+      if (rest) onLine(rest);
+      out.filesRead++;
+    } catch {
+      if (opened) {
+        // Failed PART-WAY through a file we had already started parsing (decode
+        // error, file rotated under us). Everything parsed so far is good and is
+        // kept by the caller; flag it as a partial read instead of discarding it
+        // and reporting the file as missing.
+        out.byBytes = true;
+        out.filesRead++;
+      } else {
+        // Never got to read a byte (permissions, stat failure, …).
+        out.filesMissing++;
+      }
+    } finally {
+      onFileEnd?.();
+    }
+  }
+  return out;
+}
+
 /** One typed prompt as the endpoint returns it. */
 interface SessionPrompt {
   timestamp: string;
@@ -603,17 +701,16 @@ export async function collectSessionPrompts(
     filesMissing: 0,
     filesRead: 0,
   };
-  let budget = opts.byteBudget ?? PROMPT_BYTE_BUDGET;
   const collected: (SessionPrompt & { uuid: string | null })[] = [];
 
-  for (const file of files) {
-    // Remote roots default to a RELATIVE dir (`data/remote/<host>`), so a
-    // relative source_file resolves against the process cwd, as at scan time.
-    const path = isAbsolute(file) ? file : join(process.cwd(), file);
-
-    // Per-file buffer, capped so one huge transcript can't blow up the heap.
-    const buffer: (SessionPrompt & { uuid: string | null })[] = [];
-    const handleLine = (line: string) => {
+  // Per-file buffer, capped so one huge transcript can't blow up the heap. It is
+  // flushed and emptied at every file boundary (`onFileEnd` below), so the cap
+  // stays per-file exactly as the read order requires.
+  let buffer: (SessionPrompt & { uuid: string | null })[] = [];
+  const read = await streamTranscriptFiles(
+    files,
+    opts.byteBudget ?? PROMPT_BYTE_BUDGET,
+    (line) => {
       // Cheap pre-filter: only user entries can carry a typed prompt. Both
       // spacings occur in the wild depending on the writer.
       if (!line.includes('"type":"user"') && !line.includes('"type": "user"')) return;
@@ -636,62 +733,17 @@ export async function collectSessionPrompts(
         buffer.shift(); // oldest goes first — the newest prompts are the point
         out.byCount = true;
       }
-    };
-
-    // Whole-file granularity for the budget (see below): a file is either read
-    // in full or not opened at all, so what the budget costs is always whole
-    // OLDER files — never the newest prompts of the newest file.
-    let opened = false;
-    try {
-      const handle = Bun.file(path);
-      if (!(await handle.exists())) {
-        out.filesMissing++;
-        continue;
-      }
-      if (handle.size > budget) {
-        // Doesn't fit: skip it whole and keep going — an older, smaller file
-        // may still fit inside what is left.
-        out.byBytes = true;
-        continue;
-      }
-      budget -= handle.size;
-      opened = true;
-      const reader = handle.stream().getReader();
-      const decoder = new TextDecoder();
-      let rest = "";
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done || !value) break;
-          rest += decoder.decode(value, { stream: true });
-          let nl: number;
-          while ((nl = rest.indexOf("\n")) >= 0) {
-            handleLine(rest.slice(0, nl));
-            rest = rest.slice(nl + 1);
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => {});
-      }
-      // Trailing line of a file with no final newline.
-      if (rest) handleLine(rest);
-      out.filesRead++;
-    } catch {
-      if (opened) {
-        // Failed PART-WAY through a file we had already started parsing (decode
-        // error, file rotated under us). Everything parsed so far is good and
-        // is kept below; flag it as a partial read instead of discarding
-        // hundreds of prompts and reporting the file as missing.
-        out.byBytes = true;
-        out.filesRead++;
-      } else {
-        // Never got to read a byte (permissions, stat failure, …).
-        out.filesMissing++;
-      }
-    } finally {
+    },
+    () => {
+      // Whatever a file yielded before it ended/failed is kept: a partial read
+      // is flagged, never discarded.
       collected.push(...buffer);
-    }
-  }
+      buffer = [];
+    },
+  );
+  out.byBytes = read.byBytes;
+  out.filesMissing = read.filesMissing;
+  out.filesRead = read.filesRead;
 
   // Merge the files: oldest-first for reading, deduped by entry uuid (a fork
   // replays its parent's lines verbatim, uuids included). Plain string compare
@@ -709,6 +761,95 @@ export async function collectSessionPrompts(
   out.prompts = deduped
     .slice(-PROMPT_LIST_MAX)
     .map(({ uuid: _uuid, ...p }) => p);
+  return out;
+}
+
+interface CollectedTools {
+  /** Histogram of main-loop `tool_use` names, `{}` when the loop called none. */
+  mainToolCounts: Record<string, number>;
+  /** The byte budget ran out — whole files were never opened. */
+  byBytes: boolean;
+  /** Files that could not be opened/read (aged out, unmounted remote, …). */
+  filesMissing: number;
+  /** Files at least partially read — 0 with files present means total loss. */
+  filesRead: number;
+}
+
+/**
+ * Count the MAIN LOOP's tool calls across one session's transcript files.
+ *
+ * Deliberately its own streaming pass rather than a flag on
+ * `collectSessionPrompts`: the page would always ask for both, and widening the
+ * prompt pass's pre-filter to assistant lines would slow down the fetch that
+ * paints the drill-down. This one is fetched lazily, off the critical path, so
+ * it can afford its own read of the same files.
+ *
+ * Two guards decide what counts as "the main loop":
+ * - `entry.sessionId === sessionId` — a fork replays its parent's lines verbatim.
+ * - `!entry.agentId` — a line carrying an `agentId` is a delegated agent's turn
+ *   (a handful of sessions have those inline in the MAIN transcript); its tools
+ *   belong to the per-agent panel (`/api/session-agent`), not to the main loop.
+ *   `isSidechain` alone is deliberately NOT excluded: the parser attributes such
+ *   a line's usage row to the main loop too (`parse.ts` falls back to
+ *   `agentIdFromPath`, null for a main transcript), so excluding its tools would
+ *   put the cost and the tool calls of one line in two different panels.
+ *
+ * Dedup is by entry uuid and only when there is more than one file: replays
+ * happen at whole-file granularity, so within a single file no line repeats.
+ * Worst case that costs one uuid string (~36 B) per tool-calling assistant line
+ * of the session — a few MB for the largest multi-file sessions on record.
+ */
+export async function collectSessionTools(
+  files: string[],
+  sessionId: string,
+  // Overridable only so tests can exercise the budget without writing 256 MB
+  // of fixtures; the endpoint always uses the constant.
+  opts: { byteBudget?: number } = {},
+): Promise<CollectedTools> {
+  const out: CollectedTools = {
+    // Prototype-less: tool names are third-party strings (MCP servers name their
+    // own tools), so a tool literally called `__proto__` or `constructor` must
+    // land as a plain own key instead of mutating/shadowing Object.prototype.
+    mainToolCounts: Object.create(null),
+    byBytes: false,
+    filesMissing: 0,
+    filesRead: 0,
+  };
+  const seen: Set<string> | null = files.length > 1 ? new Set() : null;
+
+  const read = await streamTranscriptFiles(files, opts.byteBudget ?? PROMPT_BYTE_BUDGET, (line) => {
+    // Cheap pre-filter: only a line carrying a tool_use block can contribute.
+    // `"tool_use"` is a quoted VALUE, so unlike `"type": "user"` there is no
+    // whitespace variant to match.
+    if (!line.includes('"tool_use"')) return;
+    const entry = parseEntry(line) as any;
+    if (!entry) return;
+    // Replayed parent-session lines (and sessionId-less meta lines) belong elsewhere.
+    if (entry.sessionId !== sessionId) return;
+    if (entry.type !== "assistant") return;
+    // A turn carrying an agentId is a delegated agent's work, not the main
+    // loop's — the per-agent panel counts it (see the doc comment above).
+    if (entry.agentId) return;
+    if (seen) {
+      const uuid = typeof entry.uuid === "string" ? entry.uuid : null;
+      if (uuid) {
+        if (seen.has(uuid)) return;
+        seen.add(uuid);
+      }
+    }
+    const content = entry.message?.content;
+    if (!Array.isArray(content)) return;
+    for (const b of content as any[])
+      if (b?.type === "tool_use" && typeof b.name === "string" && b.name)
+        out.mainToolCounts[b.name] = (out.mainToolCounts[b.name] ?? 0) + 1;
+  });
+
+  // A partial read (skipped file, mid-read failure) leaves REAL but incomplete
+  // counts — which is exactly what `byBytes` means to the caller, and why the
+  // endpoint withholds the histogram on it.
+  out.byBytes = read.byBytes;
+  out.filesMissing = read.filesMissing;
+  out.filesRead = read.filesRead;
   return out;
 }
 
@@ -1335,6 +1476,55 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           ...p,
           cost: buckets ? buckets.perPrompt[i] : null,
         })),
+      });
+    }
+    if (path === "/api/session-tools") {
+      // The MAIN LOOP's tool histogram for one session, read on demand from the
+      // same transcript files as `/api/session-prompts` but in its own pass (see
+      // `collectSessionTools`). The client fetches this AFTER first paint, so it
+      // never delays the drill-down. Same status contract as the prompts route:
+      // 400 without an id, 404 for an unknown session, everything else a 200
+      // with `available` + a `reason`.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const { exists, files, anySourceFile } = store.sessionTranscriptFiles(id);
+      if (!exists) return json({ error: "session not found" }, 404);
+
+      const base = { sessionId: id, generatedAt: new Date().toISOString() };
+      let toRead = files;
+      if (!toRead.length) {
+        // No main-loop rows — the transcript is usually still on disk anyway.
+        const found = await findSessionTranscript(anySourceFile, id);
+        if (!found) {
+          return json({
+            ...base,
+            available: false,
+            reason: "no-transcript",
+            // `mainToolCounts` is OMITTED, as in every other unavailable
+            // branch: `{}` is the positive statement "the main loop called no
+            // tools", which is not what "there is no transcript" means.
+            truncation: { byBytes: false },
+            filesMissing: 0,
+          });
+        }
+        toRead = [found];
+      }
+
+      const read = await collectSessionTools(toRead, id);
+      // A histogram read from PART of a transcript silently undercounts every
+      // tool, and nothing in the numbers says so — so it is withheld entirely
+      // rather than shown as if it were the session's real total. (There is no
+      // `byCount` here: a histogram has no list to shed.)
+      const incomplete = read.byBytes || read.filesMissing > 0;
+      return json({
+        ...base,
+        available: read.filesRead > 0,
+        ...(read.filesRead === 0 ? { reason: "file-missing" } : {}),
+        ...(incomplete
+          ? { toolCountsUnavailable: "incomplete-transcript-read" }
+          : { mainToolCounts: read.mainToolCounts }),
+        truncation: { byBytes: read.byBytes },
+        filesMissing: read.filesMissing,
       });
     }
     if (path === "/api/session-agent") {

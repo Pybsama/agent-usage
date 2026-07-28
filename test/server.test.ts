@@ -8,6 +8,7 @@ import {
   bucketPromptCosts,
   collectAgentDetail,
   collectSessionPrompts,
+  collectSessionTools,
   startServer,
   type RunningServer,
 } from "../src/server";
@@ -1064,6 +1065,238 @@ describe("GET /api/session-prompts", () => {
       "replayed prompt",
       "after the fork",
     ]);
+  });
+});
+
+describe("GET /api/session-tools", () => {
+  // Own store + server, same reason as the two suites around it: these rows
+  // point at hand-written transcripts under a temp dir.
+  let tdir: string;
+  let tstore: SqliteStore;
+  let trunning: RunningServer;
+  let tbase: string;
+
+  const trow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+    dedupKey: `${over.messageId} req`,
+    requestId: "req",
+    timestamp: "2026-07-20T10:00:00.000Z",
+    model: "claude-opus-4-8",
+    project: "/Users/rune/source/private/torrent-manager",
+    sessionId: "t-main",
+    sourceFile: "/nowhere.jsonl",
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId: null,
+    ...over,
+  });
+
+  const tget = async (path: string) => {
+    const r = await fetch(tbase + path);
+    return { status: r.status, body: await r.json() };
+  };
+
+  const jline = (o: Record<string, unknown>) => JSON.stringify(o) + "\n";
+  const tuse = (name: string) => ({ type: "tool_use", id: "tu_" + name, name, input: {} });
+  /** A main-loop assistant line: no sidechain flag, no agentId. */
+  const asst = (
+    sessionId: string,
+    uuid: string,
+    blocks: unknown[],
+    extra: Record<string, unknown> = {},
+  ) =>
+    jline({
+      type: "assistant",
+      sessionId,
+      uuid,
+      timestamp: "2026-07-20T10:00:00.000Z",
+      ...extra,
+      message: { role: "assistant", content: blocks },
+    });
+
+  beforeAll(async () => {
+    tdir = mkdtempSync(join(tmpdir(), "claude-usage-tools-"));
+    tstore = new SqliteStore(join(tdir, "t.db"), { host: "test-host" });
+
+    // Main session: multi-block lines, a repeated tool, a prototype-poisoning
+    // tool name, an inline SIDECHAIN turn, an inline agentId turn, and a line
+    // replayed from a DIFFERENT session — only the first three may be counted.
+    const mainFile = join(tdir, "t-main.jsonl");
+    writeFileSync(
+      mainFile,
+      asst("t-main", "m1", [tuse("Bash"), tuse("Read"), tuse("Bash")]) +
+        asst("t-main", "m2", [tuse("Edit")]) +
+        asst("t-main", "m3", [tuse("__proto__"), tuse("constructor")]) +
+        // Text-only turn: no tool_use at all, must contribute nothing.
+        asst("t-main", "m4", [{ type: "text", text: "done" }]) +
+        // Inline sidechain agent turns living in the MAIN transcript.
+        asst("t-main", "s1", [tuse("Grep")], { isSidechain: true }) +
+        asst("t-main", "s2", [tuse("Glob")], { agentId: "ag1" }) +
+        // A line replayed from another session (fork parent).
+        asst("t-other", "o1", [tuse("WebFetch")]),
+    );
+    tstore.upsert(trow({ messageId: "t1", sessionId: "t-main", sourceFile: mainFile }));
+
+    // Fork replay: the child file repeats the parent's lines verbatim, uuids
+    // included, then adds one of its own. Both files are indexed for the same
+    // session, so the counts must dedup across the file boundary.
+    const parentFile = join(tdir, "t-fork-parent.jsonl");
+    const forkFile = join(tdir, "t-fork-child.jsonl");
+    const shared =
+      asst("t-fork", "f1", [tuse("Read")]) + asst("t-fork", "f2", [tuse("Bash"), tuse("Bash")]);
+    writeFileSync(parentFile, shared);
+    writeFileSync(forkFile, shared + asst("t-fork", "f3", [tuse("Edit")]));
+    tstore.upsert(
+      trow({ messageId: "tf1", sessionId: "t-fork", sourceFile: parentFile, timestamp: "2026-07-20T10:00:00.000Z" }),
+    );
+    tstore.upsert(
+      trow({ messageId: "tf2", sessionId: "t-fork", sourceFile: forkFile, timestamp: "2026-07-20T11:00:00.000Z" }),
+    );
+
+    // One readable file plus one that is gone: an incomplete read.
+    tstore.upsert(
+      trow({ messageId: "tp1", sessionId: "t-partial", sourceFile: mainFile, timestamp: "2026-07-20T09:00:00.000Z" }),
+    );
+    tstore.upsert(
+      trow({ messageId: "tp2", sessionId: "t-partial", sourceFile: join(tdir, "vanished.jsonl"), timestamp: "2026-07-20T11:00:00.000Z" }),
+    );
+
+    // Every indexed file gone.
+    tstore.upsert(trow({ messageId: "tg", sessionId: "t-gone", sourceFile: join(tdir, "also-gone.jsonl") }));
+
+    // Subagent rows only, and no main transcript anywhere to walk up to.
+    tstore.upsert(
+      trow({ messageId: "ts", sessionId: "t-subagent-only", sourceFile: join(tdir, "agent-x1.jsonl"), agentId: "x1" }),
+    );
+
+    trunning = await startServer({
+      store: tstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(tdir, "no-ratelimits"),
+    });
+    tbase = `http://127.0.0.1:${trunning.port}`;
+  });
+
+  afterAll(() => {
+    trunning.stop();
+    tstore.close();
+    rmSync(tdir, { recursive: true, force: true });
+  });
+
+  test("counts main-loop tool_use blocks, several per line", async () => {
+    const { status, body } = await tget("/api/session-tools?id=t-main");
+    expect(status).toBe(200);
+    expect(body.sessionId).toBe("t-main");
+    expect(typeof body.generatedAt).toBe("string");
+    expect(body.available).toBe(true);
+    expect(body.reason).toBeUndefined();
+    expect(body.toolCountsUnavailable).toBeUndefined();
+    expect(body.truncation).toEqual({ byBytes: false });
+    expect(body.filesMissing).toBe(0);
+    // Built key by key: a `__proto__:` key in an object LITERAL is a prototype
+    // assignment, not an own property, so the literal could never express this.
+    // Grep is on an `isSidechain` line with NO agentId — main-loop work as far
+    // as cost attribution is concerned, so it is counted here too (see below).
+    const expected: Record<string, number> = {
+      Bash: 2,
+      Read: 1,
+      Edit: 1,
+      Grep: 1,
+      constructor: 1,
+    };
+    Object.defineProperty(expected, "__proto__", {
+      value: 1,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    expect(body.mainToolCounts).toEqual(expected);
+  });
+
+  test("a tool named __proto__ is an own key, not a prototype write", async () => {
+    const read = await collectSessionTools([join(tdir, "t-main.jsonl")], "t-main");
+    expect(Object.keys(read.mainToolCounts).sort()).toEqual([
+      "Bash",
+      "Edit",
+      "Grep",
+      "Read",
+      "__proto__",
+      "constructor",
+    ]);
+    expect(read.mainToolCounts["__proto__"]).toBe(1);
+    expect(read.mainToolCounts["constructor"]).toBe(1);
+    expect(JSON.parse(JSON.stringify(read.mainToolCounts)).__proto__).toBe(1);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  test("agentId turns and other sessions' lines are excluded", async () => {
+    const { body } = await tget("/api/session-tools?id=t-main");
+    // Glob is on a line carrying an agentId — it belongs to the per-agent panel.
+    expect(body.mainToolCounts.Glob).toBeUndefined();
+    // WebFetch came from a replayed `t-other` line in the same file.
+    expect(body.mainToolCounts.WebFetch).toBeUndefined();
+  });
+
+  test("an isSidechain line WITHOUT an agentId counts as main loop", async () => {
+    // The parser attributes such a line's usage row to the main loop (it falls
+    // back to agentIdFromPath, null for a main transcript), so its tools must
+    // land in the main count too — otherwise one line's cost and its tool calls
+    // would be reported in two different panels.
+    const { body } = await tget("/api/session-tools?id=t-main");
+    expect(body.mainToolCounts.Grep).toBe(1);
+  });
+
+  test("a fork replaying its parent's lines is not double-counted", async () => {
+    const { body } = await tget("/api/session-tools?id=t-fork");
+    expect(body.available).toBe(true);
+    expect(body.mainToolCounts).toEqual({ Read: 1, Bash: 2, Edit: 1 });
+  });
+
+  test("an incomplete read withholds the counts entirely", async () => {
+    // A missing file: part of the history was never read.
+    const missing = await tget("/api/session-tools?id=t-partial");
+    expect(missing.body.available).toBe(true);
+    expect(missing.body.filesMissing).toBe(1);
+    expect(missing.body.mainToolCounts).toBeUndefined();
+    expect(missing.body.toolCountsUnavailable).toBe("incomplete-transcript-read");
+
+    // Same verdict from the byte budget: the file does not fit, so it is skipped
+    // whole and `byBytes` is set.
+    const budgeted = await collectSessionTools([join(tdir, "t-main.jsonl")], "t-main", {
+      byteBudget: 10,
+    });
+    expect(budgeted.byBytes).toBe(true);
+    expect(budgeted.filesRead).toBe(0);
+    expect(budgeted.mainToolCounts).toEqual({});
+  });
+
+  test("unreadable / absent transcripts are fail-soft 200s with a reason", async () => {
+    const gone = await tget("/api/session-tools?id=t-gone");
+    expect(gone.status).toBe(200);
+    expect(gone.body.available).toBe(false);
+    expect(gone.body.reason).toBe("file-missing");
+    expect(gone.body.filesMissing).toBe(1);
+    expect(gone.body.mainToolCounts).toBeUndefined();
+    expect(gone.body.toolCountsUnavailable).toBe("incomplete-transcript-read");
+
+    const none = await tget("/api/session-tools?id=t-subagent-only");
+    expect(none.status).toBe(200);
+    expect(none.body.available).toBe(false);
+    expect(none.body.reason).toBe("no-transcript");
+    // Omitted, not `{}`: `{}` would claim the main loop called no tools.
+    expect(none.body.mainToolCounts).toBeUndefined();
+    expect(none.body.truncation).toEqual({ byBytes: false });
+  });
+
+  test("400 without an id, 404 for an unknown session", async () => {
+    expect((await tget("/api/session-tools")).status).toBe(400);
+    const unknown = await tget("/api/session-tools?id=nope");
+    expect(unknown.status).toBe(404);
+    expect(unknown.body.error).toBe("session not found");
   });
 });
 

@@ -259,6 +259,20 @@ interface SessionPrompts {
   costUnavailable?: string;
   prompts: SessionPrompt[];
 }
+// Mirrors the /api/session-tools envelope (server.ts). `mainToolCounts` is
+// ABSENT (not empty) in every branch that could not read the transcript in full
+// — `{}` means the main loop genuinely called no tools, a different statement.
+interface SessionTools {
+  sessionId: string;
+  generatedAt: string;
+  available: boolean;
+  reason?: string;
+  mainToolCounts?: Record<string, number>;
+  /** Set instead of the counts when the read was too incomplete to trust them. */
+  toolCountsUnavailable?: string;
+  truncation: { byBytes: boolean };
+  filesMissing: number;
+}
 interface Summary {
   host: string;
   generatedAt: string;
@@ -3609,6 +3623,107 @@ function promptTitle(p: SessionPrompts | null): string | null {
   return null;
 }
 
+/** Why the main-loop tool histogram is missing, in the user's words. */
+const TOOL_REASONS: Record<string, string> = {
+  "file-missing": "transcript no longer on disk",
+  "no-transcript": "no main transcript recorded",
+};
+
+/**
+ * Why there are no tool counts, in the user's words.
+ *
+ * `reason` wins over `toolCountsUnavailable` when both are set — and they often
+ * are, because a session whose transcripts are all gone is BOTH `file-missing`
+ * and an incomplete read. The specific cause is the useful one; saying "too
+ * large to read fully" about a transcript that no longer exists is simply false.
+ *
+ * With only `toolCountsUnavailable`, the sentence is composed from the envelope's
+ * own parts (as `promptGapNote` does) so it names the actual shortfall instead of
+ * assuming one. Own-property lookup: `reason` is server-supplied, and a plain
+ * object lookup would answer `"toString"` with a stringified function.
+ */
+function toolReasonText(t: SessionTools): string {
+  const reason = t?.reason;
+  if (reason && Object.hasOwn(TOOL_REASONS, reason)) return TOOL_REASONS[reason]!;
+  if (t?.toolCountsUnavailable) {
+    const parts: string[] = [];
+    if (t.truncation?.byBytes) parts.push("a transcript file was too large to read fully");
+    const missing = t.filesMissing ?? 0;
+    if (missing > 0) parts.push(`${missing} transcript file${missing === 1 ? "" : "s"} missing`);
+    const why = parts.length ? parts.join("; ") : "the transcript was only read in part";
+    return `${why} — counts would undercount`;
+  }
+  return "no tool counts available";
+}
+
+/**
+ * The main loop's tool histogram as ranked bars, in the `renderUsageBars`
+ * vocabulary (`ubar-*`) but counting tool calls, so it carries none of that
+ * helper's cost/tokens metric toggle.
+ *
+ * A subagent's tools are NOT here — they belong to that agent and are shown on
+ * its timeline bar (`/api/session-agent`). The note says so, because "Bash ×3"
+ * on a session that fanned out 40 agents otherwise reads as a bug.
+ *
+ * The envelope's shape is untrusted (a 200 whose JSON drifted must degrade to a
+ * note, never throw): every field is optional-chained and the counts are checked
+ * for being a real object before they are entered.
+ */
+function renderSessionToolsPanel(t: SessionTools): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  panel.append(el("h2", {}, "Tools"));
+
+  // Withheld counts and an unreadable transcript are the same sentence to the
+  // user ("we can't tell you"), so they share one branch — the reason differs.
+  const counts = t?.mainToolCounts;
+  if (!t?.available || t?.toolCountsUnavailable || !counts || typeof counts !== "object") {
+    panel.append(el("div", { class: "muted" }, `Tool counts unavailable — ${toolReasonText(t)}.`));
+    return panel;
+  }
+
+  // Above the empty state as well as the bars (`renderUsageBars` places its note
+  // the same way): "the main loop called no tools" on a session that fanned out
+  // 40 agents needs the scoping caveat most of all.
+  panel.append(
+    el("div", { class: "recent-note" }, "Main loop only — a subagent's tools are on its timeline bar."),
+  );
+
+  const rows = Object.entries(counts)
+    .filter(([, n]) => typeof n === "number" && n > 0)
+    .sort((a, b) => b[1] - a[1]);
+  if (!rows.length) {
+    panel.append(el("div", { class: "muted" }, "The main loop called no tools."));
+    return panel;
+  }
+
+  const max = Math.max(...rows.map(([, n]) => n), 1);
+  const total = rows.reduce((n, [, c]) => n + c, 0);
+  for (const [name, n] of rows) {
+    const row = el("div", { class: "ubar-row" });
+    const track = el("div", { class: "ubar-track" });
+    const fill = el("div", { class: "ubar-fill" });
+    fill.style.width = `${Math.max(0.5, (n / max) * 100)}%`;
+    track.append(fill);
+    row.style.cursor = "default";
+    row.append(
+      el("div", { class: "ubar-label", title: name }, name),
+      track,
+      // Separators, like every other value in these tabular-nums cells: a
+      // 1240-call Bash reads as "1240" next to a "1,204" everywhere else.
+      el("div", { class: "ubar-val" }, n.toLocaleString()),
+    );
+    panel.append(row);
+  }
+  panel.append(
+    el(
+      "div",
+      { class: "sub" },
+      `${total.toLocaleString()} tool calls across ${rows.length} tools`,
+    ),
+  );
+  return panel;
+}
+
 /**
  * A rejection's text without the doubled prefix `String(err)` puts on an Error
  * ("Error: Error: fetch failed"). Shared by every panel-scoped error box.
@@ -3871,12 +3986,34 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
     );
   }
 
+  // Main-loop tool histogram. DELIBERATELY not part of the fan-out above: it is
+  // its own streaming pass over the same ~100 MB transcripts, and the page has
+  // nothing to gain from waiting for it. A placeholder goes in now and the real
+  // panel replaces it whenever the fetch lands (see below).
+  const toolsPanel = el("div", { class: "panel" });
+  toolsPanel.append(el("h2", {}, "Tools"), el("div", { class: "muted" }, "Loading tool counts…"));
+  children.push(toolsPanel);
+
   // Skip empty slices quietly — most sessions carry no tags/subagents.
   if (d.agents.length) children.push(renderAgentUsageBars(d.agents));
   if (d.skills.length) children.push(renderTagUsageBars("Usage during skill turns", d.skills));
   if (d.mcp.length) children.push(renderTagUsageBars("Usage by MCP server", d.mcp));
 
   app.replaceChildren(...children);
+
+  // After first paint: same staleness contract as the lazy agent-detail fetch —
+  // the response is only ever written into a panel that is still the current
+  // route's AND still in the document, so a slow response for session A can
+  // never paint into the freshly-rendered page of session B.
+  void getJSON<SessionTools>("/api/session-tools?id=" + encodeURIComponent(sessionId))
+    .then((t) => {
+      if (token !== routeReq || !toolsPanel.isConnected) return;
+      toolsPanel.replaceWith(renderSessionToolsPanel(t));
+    })
+    .catch((err) => {
+      if (token !== routeReq || !toolsPanel.isConnected) return;
+      toolsPanel.replaceWith(panelError("Tools", err));
+    });
 }
 
 window.addEventListener("hashchange", () => {
