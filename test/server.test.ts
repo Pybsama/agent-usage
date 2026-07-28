@@ -2069,6 +2069,141 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect((await live2.json()).hosts.map((h: any) => h.host)).toContain("toString");
   });
 
+  // --- POST /api/attention (live-agents PR 4) --------------------------------
+  //
+  // The second live ingress. Its own endpoint rather than a `kind` on
+  // /api/heartbeat because an attention body has no COUNTERS, and the counter
+  // fold reads a vanished counter as movement — a stamp routed through the beat
+  // path would answer a permission prompt with a fabricated `working`.
+
+  const attend = (body: unknown, init: RequestInit = {}) =>
+    fetch(lbase + "/api/attention", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+      ...init,
+    });
+
+  const attnBody = (over: Record<string, unknown> = {}) => ({
+    host: "example-laptop",
+    sessionId: "attn-1",
+    message: "Claude needs your permission to use Bash",
+    capturedAt: new Date().toISOString(),
+    ...over,
+  });
+
+  const liveSession = async (sessionId: string) => {
+    const body = await (await fetch(lbase + "/api/live")).json();
+    return body.hosts.flatMap((h: any) => h.sessions).find((x: any) => x.sessionId === sessionId);
+  };
+
+  test("a stamp turns a live session red and carries the hook's message", async () => {
+    expect((await beat(hbBody({ sessionId: "attn-1" }))).status).toBe(200);
+    const res = await attend(attnBody());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, host: "macpro", outcome: "accepted" });
+
+    const s = await liveSession("attn-1");
+    expect(s.state).toBe("needs-attention");
+    expect(s.attentionMessage).toBe("Claude needs your permission to use Bash");
+    expect(s.finishedHint).toBe(false);
+    // The red row outranks the state it interrupted and, unlike an idle one, is
+    // never folded away — the panel's own fold test reads this same `state`.
+    expect(s.lastHeartbeatAgeSeconds).toBeLessThan(30);
+  });
+
+  test("main-transcript growth stamped after the prompt clears it", async () => {
+    expect((await beat(hbBody({ sessionId: "attn-clear" }))).status).toBe(200);
+    expect((await attend(attnBody({ sessionId: "attn-clear" }))).status).toBe(200);
+    expect((await liveSession("attn-clear")).state).toBe("needs-attention");
+
+    // The clear compares two INSTANTS — the row's own timestamp against the
+    // stamp — which is what makes a remote's answer land whenever it eventually
+    // arrives. Writing a row stamped after the prompt is therefore how a test
+    // that cannot sleep says "the session moved again"; the boundary itself
+    // (and the counter half of the clear) is pinned in test/livestate.test.ts.
+    const later = Date.now() + 60_000;
+    store.upsert({
+      dedupKey: "attn-clear-row req",
+      requestId: "req",
+      messageId: "attn-clear-row",
+      timestamp: new Date(later).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "attn-clear",
+      sourceFile: "/nowhere.jsonl",
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+    });
+    const s = await liveSession("attn-clear");
+    expect(s.state).not.toBe("needs-attention");
+    expect(s.attentionMessage).toBeNull();
+  });
+
+  test("a stamp for a session that is not beating answers 200, not an error", async () => {
+    // The live layer only shows what beats, so there is no row to mark — and a
+    // 4xx on an unauthenticated ingress would only teach senders to retry.
+    const res = await attend(attnBody({ sessionId: "never-heard-of-it" }));
+    expect(res.status).toBe(200);
+    // `host` is on every answer, explicitly null when there is no accepted
+    // stamp to hang a label on — the documented shape, and the same discipline
+    // as the heartbeat's early-outcome reply.
+    expect(await res.json()).toEqual({ ok: true, host: null, outcome: "unknown-session" });
+  });
+
+  test("a repeat stamp inside the floor is throttled, with a 200", async () => {
+    expect((await beat(hbBody({ sessionId: "attn-throttle" }))).status).toBe(200);
+    const first = await (await attend(attnBody({ sessionId: "attn-throttle" }))).json();
+    expect(first.outcome).toBe("accepted");
+    const second = await (await attend(attnBody({ sessionId: "attn-throttle" }))).json();
+    expect(second.outcome).toBe("throttled");
+    // Throttled or not, the row stays red — a duplicate stamp is not a clear.
+    expect((await liveSession("attn-throttle")).state).toBe("needs-attention");
+  });
+
+  test("rejects a malformed stamp with 400, never a 500", async () => {
+    expect((await attend("not json at all")).status).toBe(400);
+    expect((await attend({ sessionId: "attn-1" })).status).toBe(400); // no host
+    expect((await attend({ host: "example-mini" })).status).toBe(400); // no session
+    expect((await attend(attnBody({ sessionId: "../../etc/passwd" }))).status).toBe(400);
+    expect((await attend([attnBody()])).status).toBe(400);
+  });
+
+  test("rejects an oversized stamp on Content-Length, before reading it", async () => {
+    const fat = await attend(attnBody({ message: "x".repeat(5_000) }));
+    expect(fat.status).toBe(413);
+    // ...and the connection survives it, like the heartbeat's rejection does:
+    // the next stamp behind a rejected one must not inherit its unread bytes.
+    expect((await attend(attnBody({ sessionId: "never-heard-of-it" }))).status).toBe(200);
+  });
+
+  test("rejects a stamp with no Content-Length at all", async () => {
+    // Chunked is the hole a post-read size check leaves open. Its own test
+    // because a streaming request poisons connection reuse for what follows.
+    const chunked = await fetch(lbase + "/api/attention", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(JSON.stringify(attnBody())));
+          c.close();
+        },
+      }),
+      // @ts-expect-error — Bun/undici requires this for a streaming body.
+      duplex: "half",
+    });
+    expect(chunked.status).toBe(411);
+    expect((await attend(attnBody({ sessionId: "never-heard-of-it" }))).status).toBe(200);
+  });
+
+  test("a GET is not the attention route (the method guard is in the condition)", async () => {
+    expect((await fetch(lbase + "/api/attention")).status).toBe(404);
+  });
+
   test("a throttled beat answers 200 without resolving a host", async () => {
     // Resolution can cost a DB lookup; a beat that is about to be dropped has no
     // use for the answer, so `host`/`via` are null by construction.

@@ -12,12 +12,17 @@
 # WHAT IT DOES:
 #   1. Merges the telemetry env block into ~/.claude/settings.json (preserving every
 #      existing key), pointing at the mini's Alloy OTLP/HTTP receiver over Tailscale.
-#   2. Runs deploy/install-capture-scripts.sh, which wires BOTH status-line
-#      captures for this host: the rate-limit snapshot (whose file rides the
-#      existing transcript rsync into the mini's data/remote/macpro/, where
-#      /api/limits folds it in — the Mac Pro can't be served from) and the live
-#      session heartbeat (which POSTs outbound over Tailscale to /api/heartbeat).
+#   2. Runs deploy/install-capture-scripts.sh, which handles all THREE captures
+#      for this host: the two status-line ones are wired — the rate-limit
+#      snapshot (whose file rides the existing transcript rsync into the mini's
+#      data/remote/macpro/, where /api/limits folds it in — the Mac Pro can't be
+#      served from) and the live session heartbeat (which POSTs outbound over
+#      Tailscale to /api/heartbeat) — while the third, the `Notification` hook's
+#      capture-needs-attention.sh, is symlinked and its settings.json snippet is
+#      PRINTED for you to paste (hooks config is yours; nothing here edits it).
 #      That script is host-agnostic and the mini runs it too.
+#      Because that snippet is the one thing here that needs a human, this
+#      script re-prints where to find it as its LAST line — see the epilogue.
 # Idempotent — safe to re-run. Backs up settings.json and statusline.sh first. Env
 # values mirror the mini exactly except host.name (see PLAN.md Track A / TRACK-A-PROMPT.md).
 #
@@ -85,10 +90,24 @@ jq '.env' "$SETTINGS"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo
-bash "${REPO}/deploy/install-capture-scripts.sh"
+# Teed, not just printed: the installer's one manual step — the Notification
+# hook snippet you have to paste into settings.json — used to be swallowed by
+# this script's own epilogue scrolling past it. Keeping the output lets us
+# re-print that block LAST, where it is the thing still on screen.
+INSTALL_LOG="$(mktemp -t claude-usage-install)"
+trap 'rm -f "$INSTALL_LOG"' EXIT
+bash "${REPO}/deploy/install-capture-scripts.sh" 2>&1 | tee "$INSTALL_LOG"
 
 echo
 echo "Next: start a NEW claude session, e.g.  claude -p 'say hi'"
 echo "Then on the mini, confirm this host appears:"
 echo "  curl -s --data-urlencode 'query=claude_code_cost_usage_USD_total{host_name=\"${HOST_NAME}\"}' http://127.0.0.1:9090/api/v1/query | jq '.data.result'"
 echo "Or open Grafana → 'Claude Code — Usage' → the Host dropdown should list ${HOST_NAME}."
+
+# ...and then, last of all, the only step that is not automatic.
+if grep -q "NEEDS-ATTENTION HOOK" "$INSTALL_LOG"; then
+  echo
+  echo "=== STILL TO DO BY HAND (repeated from above) ==============================="
+  awk '/NEEDS-ATTENTION HOOK/,0' "$INSTALL_LOG"
+  echo "============================================================================"
+fi

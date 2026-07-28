@@ -1963,7 +1963,7 @@ export class SqliteStore
     // cache multipliers can't be expressed in the GROUP BY.
     const accs = new Map<string, LiveAgent & { bestCost: number }>();
     for (const r of rows) {
-      const key = `${r.sessionId} ${r.agentId}`;
+      const key = `${r.sessionId}\u0000${r.agentId}`;
       const cost = costForTokens(r.model, r);
       const tokens =
         r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
@@ -2267,7 +2267,7 @@ export class SqliteStore
     }
     // agent_id NULL is the main loop; this sentinel key can't collide with a real
     // agent id (it isn't a valid UUID and carries the NUL escape, never a byte).
-    const MAIN_KEY = " main";
+    const MAIN_KEY = "\u0000main";
     const accs = new Map<string, Acc>();
     for (const r of rows) {
       const key = r.agentId ?? MAIN_KEY;

@@ -64,6 +64,12 @@ export function liveFolds(
   quietMs: number | null,
   sessionDurationMs: number | null,
 ): boolean {
+  // `state !== "idle"` is what keeps a needs-attention row out of the fold, and
+  // it has to: that row is quiet BECAUSE it is blocked on a human, so folding
+  // it on quiet time would collapse the most important row on the panel exactly
+  // when it starts to matter. The server decays a forgotten stamp back to
+  // `idle` after 30 minutes (`ATTENTION_STALE_MS`), which is where the fold
+  // gets it back.
   if (state !== "idle") return false;
   if (quietMs === null) return (sessionDurationMs ?? 0) > IDLE_FOLD_MS;
   return quietMs > IDLE_FOLD_MS;
@@ -85,6 +91,18 @@ export function liveStateLabel(
   everActive: boolean,
   nowMs: number,
 ): string {
+  // `needs-attention` is judged FIRST, before the never-observed guard: its
+  // instant is the stamp the hook delivered, which is a known server-clock
+  // moment whether or not this process ever saw the session's counters move. A
+  // session that has been waiting eight minutes must say so — dropping it to
+  // "quiet" would hide the one row on the panel that has a person waiting.
+  // "waiting", not the state word: the row is waiting for the HUMAN, and
+  // "needs-attention 8m" reads like a status code.
+  if (state === "needs-attention") {
+    return Number.isFinite(stateSinceMs)
+      ? `waiting ${liveDuration(nowMs - stateSinceMs)}`
+      : "waiting";
+  }
   if (!everActive) return "quiet";
   if (!Number.isFinite(stateSinceMs)) return state;
   return `${state} ${liveDuration(nowMs - stateSinceMs)}`;

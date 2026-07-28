@@ -4,6 +4,12 @@ import {
   AGENT_LINGER_MS,
   agentLiveState,
   agentWindowMs,
+  ATTENTION_CLEAR_GRACE_MS,
+  ATTENTION_STALE_MS,
+  FINISHED_HINT_MIN_WORK_MS,
+  FINISHED_HINT_WINDOW_MS,
+  hasFinishedHint,
+  IDLE_FOLD_MS,
   isFoldedIdle,
   lastActiveAtMs,
   liveState,
@@ -37,6 +43,17 @@ function hb(over: Partial<Heartbeat> = {}): Heartbeat {
     ...over,
   };
 }
+
+/**
+ * The three PR 4 fields, at their "nothing is going on" values. Spread into the
+ * hand-built `prev` states below so those tests keep saying what they are about
+ * (counters, signals, skew) rather than restating the attention machinery.
+ */
+const NO_ATTENTION = {
+  needsAttentionAtMs: null,
+  attentionMessage: null,
+  finishedHintUntilMs: null,
+} satisfies Partial<LiveSessionState>;
 
 /** No DB signals, local host — counters alone decide. */
 const QUIET: LiveSignals = { transcriptMaxTsMs: null, runningAgentCount: 0, signalLagMs: 0 };
@@ -100,6 +117,7 @@ describe("liveState", () => {
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: T0 - 600_000,
       lastSignalAtMs: null,
+      ...NO_ATTENTION,
     };
     const next = liveState(
       prev,
@@ -122,6 +140,7 @@ describe("liveState", () => {
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: null,
       lastSignalAtMs: null,
+      ...NO_ATTENTION,
     };
     const remote = liveState(
       prev,
@@ -176,6 +195,7 @@ describe("liveState", () => {
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: null,
       lastSignalAtMs: null,
+      ...NO_ATTENTION,
     };
     expect(
       liveState(prev, hb(), { transcriptMaxTsMs: null, runningAgentCount: 2, signalLagMs: 0 }, T0)
@@ -324,6 +344,7 @@ describe("folding at ingest time, not poll time", () => {
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: T0 - 600_000,
       lastSignalAtMs: null,
+      ...NO_ATTENTION,
     };
     const polled = liveState(prev, null, { ...QUIET, transcriptMaxTsMs: T0 - 5_000 }, T0);
     expect(polled.state).toBe("working");
@@ -378,6 +399,7 @@ describe("transcript timestamps from a skewed clock", () => {
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: null,
       lastSignalAtMs: null,
+      ...NO_ATTENTION,
     };
     // A host running 10 minutes ahead: without a lower bound this pinned every
     // one of its sessions `working` (ghosts included) for the whole skew.
@@ -403,6 +425,249 @@ describe("transcript timestamps from a skewed clock", () => {
       liveState(prev, null, { ...QUIET, transcriptMaxTsMs: T0 + aheadMs }, T0).state;
     expect(edge(MAX_SIGNAL_SKEW_MS)).toBe("working");
     expect(edge(MAX_SIGNAL_SKEW_MS + 1)).toBe("idle");
+  });
+});
+
+describe("liveState: needs-attention", () => {
+  /** A session in the middle of a working spell — where a prompt actually lands. */
+  const working = () =>
+    liveState(liveState(null, hb(), QUIET, T0), hb({ sessionCostUSD: 1.6 }), QUIET, T0 + 10_000);
+
+  const stamp = (atMs: number, message: string | null = "Claude needs your permission to use Bash") =>
+    ({ atMs, message });
+
+  test("a stamp outranks working, and carries the hook's message", () => {
+    const w = working();
+    expect(w.state).toBe("working");
+    const red = liveState(w, null, null, T0 + 20_000, stamp(T0 + 20_000));
+    // Precedence: a session blocked on a human beats a session that is busy —
+    // and the two genuinely coincide (a subagent keeps writing while the main
+    // loop waits at a prompt).
+    expect(red.state).toBe("needs-attention");
+    expect(red.needsAttentionAtMs).toBe(T0 + 20_000);
+    expect(red.attentionMessage).toBe("Claude needs your permission to use Bash");
+    // The row's age is the PROMPT's age — that is the number a human reacts to.
+    expect(red.sinceMs).toBe(T0 + 20_000);
+  });
+
+  test("it outranks idle too, and survives quiet folds indefinitely", () => {
+    const red = liveState(null, hb(), QUIET, T0, stamp(T0));
+    expect(red.state).toBe("needs-attention");
+    // Ten minutes of flat beats: exactly the silence a blocked session produces,
+    // and none of it is evidence the prompt was answered.
+    let s = red;
+    for (let t = 60_000; t <= 600_000; t += 60_000) {
+      s = liveState(s, hb(), QUIET, T0 + t);
+      expect(s.state).toBe("needs-attention");
+    }
+    // ...and the age keeps counting from the stamp, not from the last fold.
+    expect(s.sinceMs).toBe(T0);
+  });
+
+  test("a needs-attention session is NEVER folded away, however quiet", () => {
+    // It is the most important row on the panel; the fold exists to hide ghosts.
+    const red = liveState(null, hb(), QUIET, T0, stamp(T0));
+    expect(isFoldedIdle(red, 30 * 86_400_000, T0 + IDLE_FOLD_MS + 60_000)).toBe(false);
+  });
+
+  test("a counter advance clears it — but not the beat that straddles the prompt", () => {
+    // The tool call that RAISED the prompt cost tokens, so the first beat after
+    // the stamp routinely carries an advance from work done BEFORE it.
+    const red = liveState(working(), null, null, T0 + 20_000, stamp(T0 + 20_000));
+    const straddle = liveState(red, hb({ sessionCostUSD: 1.7 }), QUIET, T0 + 25_000);
+    expect(straddle.state).toBe("needs-attention");
+    expect(straddle.needsAttentionAtMs).toBe(T0 + 20_000);
+
+    // Past the grace, an advance is the session genuinely moving again.
+    const cleared = liveState(
+      straddle,
+      hb({ sessionCostUSD: 1.8 }),
+      QUIET,
+      T0 + 20_000 + ATTENTION_CLEAR_GRACE_MS,
+    );
+    expect(cleared.state).toBe("working");
+    expect(cleared.needsAttentionAtMs).toBeNull();
+    expect(cleared.attentionMessage).toBeNull();
+  });
+
+  test("an advance INSIDE the grace is latched, not discarded — a fast approve clears", () => {
+    // The regression this pins: the clear used to ask "did a counter move on
+    // THIS fold, and is this fold a grace after the stamp", so an advance at
+    // stamp+8s failed the test and was then never looked at again. Approve a
+    // prompt quickly, let the session go quiet, and the row stayed red —
+    // sort-first and unfoldable — until the 30-minute backstop.
+    const red = liveState(working(), null, null, T0 + 20_000, stamp(T0 + 20_000));
+    const approved = liveState(red, hb({ sessionCostUSD: 1.7 }), QUIET, T0 + 28_000);
+    // Still inside the grace: the row is visible for at least one beat interval.
+    expect(approved.state).toBe("needs-attention");
+    expect(approved.lastAdvancedAtMs).toBe(T0 + 28_000);
+    // ...and then NOTHING more moves. The next fold past the grace acts on the
+    // advance it already has.
+    const next = liveState(approved, hb({ sessionCostUSD: 1.7 }), QUIET, T0 + 36_000);
+    expect(next.needsAttentionAtMs).toBeNull();
+    expect(next.attentionMessage).toBeNull();
+    expect(next.state).toBe("working");
+  });
+
+  test("an advance BEFORE the stamp is not a clear, however long the row waits", () => {
+    // Only movement AFTER the prompt is evidence it was answered; the work that
+    // led up to the prompt is not, however many folds go by.
+    const w = working();
+    expect(w.lastAdvancedAtMs).toBe(T0 + 10_000);
+    const red = liveState(w, null, null, T0 + 20_000, stamp(T0 + 20_000));
+    let s = red;
+    for (let t = 40_000; t <= 600_000; t += 60_000) {
+      s = liveState(s, hb({ sessionCostUSD: 1.6 }), QUIET, T0 + t);
+      expect(s.state).toBe("needs-attention");
+    }
+  });
+
+  test("main-transcript growth stamped after the prompt clears it", () => {
+    const red = liveState(null, hb(), QUIET, T0, stamp(T0));
+    // A row written a minute after the prompt: the session answered and moved.
+    const cleared = liveState(
+      red,
+      null,
+      { ...QUIET, transcriptMaxTsMs: T0 + 60_000 },
+      T0 + 90_000,
+    );
+    expect(cleared.needsAttentionAtMs).toBeNull();
+    expect(cleared.state).toBe("working");
+  });
+
+  test("the row that RAISED the prompt does not clear it, even off a fast clock", () => {
+    // The transcript instant is the WRITING machine's clock and the stamp is the
+    // server's, so a host running seconds ahead makes the prompt's own tool_use
+    // row look like it landed after the prompt. `MAX_SIGNAL_SKEW_MS` of margin
+    // is what stops that from answering the prompt on the user's behalf.
+    const red = liveState(null, hb(), QUIET, T0, stamp(T0));
+    const skewed = liveState(
+      red,
+      null,
+      { ...QUIET, transcriptMaxTsMs: T0 + MAX_SIGNAL_SKEW_MS },
+      T0 + 10_000,
+    );
+    expect(skewed.state).toBe("needs-attention");
+    const genuine = liveState(
+      red,
+      null,
+      { ...QUIET, transcriptMaxTsMs: T0 + MAX_SIGNAL_SKEW_MS + 1 },
+      T0 + 10_000,
+    );
+    expect(genuine.needsAttentionAtMs).toBeNull();
+  });
+
+  test("a remote clear arrives minutes late and still lands", () => {
+    // The Mac Pro's answer row reaches this DB after an rsync push plus an
+    // ingest pass. The comparison is instant-vs-instant, so lateness only
+    // delays the clear; it never loses it.
+    const red = liveState(null, hb(), QUIET, T0, stamp(T0));
+    const late = liveState(
+      red,
+      null,
+      { transcriptMaxTsMs: T0 + 60_000, runningAgentCount: 0, signalLagMs: REMOTE_SIGNAL_LAG_MS },
+      T0 + 60_000 + REMOTE_SIGNAL_LAG_MS,
+    );
+    expect(late.needsAttentionAtMs).toBeNull();
+  });
+
+  test("remote SILENCE never clears it — only the stale bound does", () => {
+    const red = liveState(null, hb(), QUIET, T0, stamp(T0));
+    // Nothing at all from the host for 29 minutes: still waiting.
+    const quiet = liveState(red, null, { ...QUIET, signalLagMs: REMOTE_SIGNAL_LAG_MS }, T0 + ATTENTION_STALE_MS);
+    expect(quiet.state).toBe("needs-attention");
+    // Past the bound it decays to idle rather than staying red forever — a
+    // prompt answered on a machine that then went away must not own the panel.
+    const decayed = liveState(quiet, null, { ...QUIET, signalLagMs: REMOTE_SIGNAL_LAG_MS }, T0 + ATTENTION_STALE_MS + 1);
+    expect(decayed.state).toBe("idle");
+    expect(decayed.attentionMessage).toBeNull();
+    // ...and it folds away immediately, because its activity clock is already
+    // older than the fold. That pairing is why the two bounds are equal.
+    expect(isFoldedIdle(decayed, 86_400_000, T0 + ATTENTION_STALE_MS + 1)).toBe(true);
+  });
+
+  test("a SECOND prompt re-dates the row even though the state is unchanged", () => {
+    const first = liveState(null, hb(), QUIET, T0, stamp(T0, "permission to use Bash"));
+    const second = liveState(first, null, null, T0 + 300_000, stamp(T0 + 300_000, "permission to use Write"));
+    expect(second.sinceMs).toBe(T0 + 300_000);
+    expect(second.attentionMessage).toBe("permission to use Write");
+  });
+
+  test("passing no stamp never clears the one already held", () => {
+    // Every caller but the attention endpoint passes null, which means "no new
+    // stamp" — not "forget the stamp you have".
+    const red = liveState(null, hb(), QUIET, T0, stamp(T0));
+    expect(liveState(red, hb(), QUIET, T0 + 5_000).needsAttentionAtMs).toBe(T0);
+    expect(liveState(red, null, null, T0 + 5_000).needsAttentionAtMs).toBe(T0);
+  });
+});
+
+describe("liveState: the probably-finished hint", () => {
+  /** Work from T0 until `T0 + workedMs`, then go quiet and fold at `foldAtMs`. */
+  const finish = (workedMs: number, foldAtMs = T0 + workedMs + WORKING_WINDOW_MS + 1) => {
+    let s = liveState(null, hb(), QUIET, T0);
+    s = liveState(s, hb({ sessionCostUSD: 2 }), QUIET, T0 + 1_000);
+    expect(s.state).toBe("working");
+    // One advancing beat at the end of the spell, then nothing.
+    s = liveState(s, hb({ sessionCostUSD: 3 }), QUIET, T0 + workedMs);
+    return liveState(s, hb({ sessionCostUSD: 3 }), QUIET, foldAtMs);
+  };
+
+  test("a long working spell going quiet earns the hint", () => {
+    const s = finish(8 * 60_000);
+    expect(s.state).toBe("idle");
+    expect(s.finishedHintUntilMs).not.toBeNull();
+    expect(hasFinishedHint(s, s.sinceMs)).toBe(true);
+    // Measured from the BACKDATED instant the session went quiet, so it expires
+    // on the clock rather than when something next looks.
+    expect(s.finishedHintUntilMs).toBe(s.sinceMs + FINISHED_HINT_WINDOW_MS);
+    expect(hasFinishedHint(s, s.sinceMs + FINISHED_HINT_WINDOW_MS - 1)).toBe(true);
+    expect(hasFinishedHint(s, s.sinceMs + FINISHED_HINT_WINDOW_MS)).toBe(false);
+  });
+
+  test("an ordinary turn boundary does not", () => {
+    // A session flips working/idle several times a minute in conversation;
+    // hinting on each would make the marker mean nothing.
+    // A one-minute spell — well under the five-minute floor, even counting the
+    // 90s working window the spell is credited with on its way out.
+    const s = finish(60_000);
+    expect(s.state).toBe("idle");
+    expect(s.sinceMs - (T0 + 1_000)).toBeLessThan(FINISHED_HINT_MIN_WORK_MS);
+    expect(s.finishedHintUntilMs).toBeNull();
+    expect(hasFinishedHint(s, s.sinceMs)).toBe(false);
+  });
+
+  test("the hint is never re-armed by later folds inside the same idle spell", () => {
+    const s = finish(8 * 60_000);
+    const later = liveState(s, hb({ sessionCostUSD: 3 }), QUIET, s.sinceMs + 4 * 60_000);
+    expect(later.finishedHintUntilMs).toBe(s.finishedHintUntilMs);
+    // ...and it is gone once the window passes, without anything firing.
+    expect(hasFinishedHint(later, s.sinceMs + FINISHED_HINT_WINDOW_MS + 1)).toBe(false);
+  });
+
+  test("a session that finished while nothing was watching gets an already-expired hint", () => {
+    // The fold happens twenty minutes late (no browser open, no beats folded).
+    // Backdating means the hint window is measured from when it actually
+    // stopped — so it does not announce itself as freshly finished.
+    const s = finish(8 * 60_000, T0 + 8 * 60_000 + 20 * 60_000);
+    expect(s.state).toBe("idle");
+    expect(hasFinishedHint(s, T0 + 8 * 60_000 + 20 * 60_000)).toBe(false);
+  });
+
+  test("working again, or waiting for a human, clears the hint", () => {
+    const s = finish(8 * 60_000);
+    const back = liveState(s, hb({ sessionCostUSD: 4 }), QUIET, s.sinceMs + 30_000);
+    expect(back.state).toBe("working");
+    expect(back.finishedHintUntilMs).toBeNull();
+
+    const red = liveState(s, null, null, s.sinceMs + 30_000, { atMs: s.sinceMs + 30_000, message: null });
+    expect(red.state).toBe("needs-attention");
+    expect(red.finishedHintUntilMs).toBeNull();
+    // A session that was blocked on a human and then decayed is not one that
+    // "probably finished" either.
+    const decayed = liveState(red, null, QUIET, red.sinceMs + ATTENTION_STALE_MS + 1);
+    expect(decayed.state).toBe("idle");
+    expect(decayed.finishedHintUntilMs).toBeNull();
   });
 });
 

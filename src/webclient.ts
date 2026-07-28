@@ -378,9 +378,20 @@ interface LiveSession {
   sessionDurationMs: number | null;
   lastHeartbeatIso: string;
   lastHeartbeatAgeSeconds: number;
-  state: "working" | "idle";
+  state: "needs-attention" | "working" | "idle";
   /** When the CURRENT state began — what "working 4m" counts from. */
   stateSinceIso: string;
+  /**
+   * The CLI hook's own message, sanitized and capped, while the session is
+   * waiting for a human ("Claude needs your permission to use Bash"). Null in
+   * every other state, and absent from a payload that predates PR 4.
+   */
+  attentionMessage?: string | null;
+  /**
+   * This session was working for a while and then stopped — a hint shown for
+   * the first few minutes of the idle spell, never a claim that it finished.
+   */
+  finishedHint?: boolean;
   /** Server-clock ms of the last counter movement; null if never observed. */
   lastAdvancedAtMs: number | null;
   /**
@@ -1016,6 +1027,11 @@ function projectedPct(s: LiveSession, lim: Limits | null): number | null {
 /** How many agent chips one row shows before collapsing the rest into "+N". */
 const LIVE_AGENT_CHIP_MAX = 4;
 
+/** Row order within a host: waiting for a human, then working, then idle. */
+function liveStateRank(state: LiveSession["state"]): number {
+  return state === "needs-attention" ? 0 : state === "working" ? 1 : 2;
+}
+
 /**
  * One delegated subagent as a chip: `code-reviewer · opus-5 · $0.84`.
  *
@@ -1089,13 +1105,37 @@ function liveRow(s: LiveSession, nowMs: number, lim: Limits | null): HTMLElement
     { class: `live-age ${s.state}` },
     liveStateLabel(s.state, Date.parse(s.stateSinceIso), s.lastActiveAtMs !== null, nowMs),
   );
-  if (s.lastActiveAtMs === null) {
+  if (s.lastActiveAtMs === null && s.state !== "needs-attention") {
     // Not "idle 3s": this server has never seen this session move, so it has no
     // idea how long it has been quiet — most often a tab left open for days
-    // that only outlived the last restart.
+    // that only outlived the last restart. Excluded for a waiting session,
+    // whose age is the prompt's, and is known exactly.
     age.title = "no activity observed since the dashboard started";
   }
+  if (s.state === "needs-attention") {
+    age.title =
+      "this session is waiting for you — it clears when the session moves " +
+      "again (or after 30 minutes)";
+  }
   row.append(age);
+  if (s.state === "needs-attention" && s.attentionMessage) {
+    // The hook's own words. Appended as a TEXT node by `el`, never as HTML: it
+    // is CLI-authored but quotes whatever the prompt asked to run.
+    row.append(el("span", { class: "live-attn-msg" }, s.attentionMessage));
+  } else if (s.finishedHint) {
+    row.append(
+      el(
+        "span",
+        {
+          class: "live-finished",
+          title:
+            "was working for a while and then went quiet — a guess from the " +
+            "shape of the activity, not something the transcript states",
+        },
+        "· probably finished",
+      ),
+    );
+  }
 
   const chips = el("span", { class: "live-chips" });
   // Delegated work first: it explains the row's state (a session can read
@@ -1188,6 +1228,10 @@ function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null
     0,
   );
   const total = l.hosts.reduce((n, h) => n + h.sessions.length, 0);
+  const waiting = l.hosts.reduce(
+    (n, h) => n + h.sessions.filter((s) => s.state === "needs-attention").length,
+    0,
+  );
   head.append(
     el("h2", {}, "Live sessions"),
     el(
@@ -1200,9 +1244,12 @@ function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null
         // no counters of its own, and used to read idle for that reason alone.
         title:
           "working = its counters or its main transcript moved in the last 90s, " +
-          "or one of its subagents is still running",
+          "or one of its subagents is still running; waiting = the CLI asked " +
+          "for a human and nothing has moved since",
       },
-      `${working} working · ${total} open`,
+      // The waiting count leads when there is one: it is the only number here
+      // that is a request rather than a report.
+      `${waiting ? `${waiting} waiting · ` : ""}${working} working · ${total} open`,
     ),
   );
   panel.append(head);
@@ -1233,14 +1280,17 @@ function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null
     for (const s of h.sessions) {
       (liveFolds(s.state, quietMs(s, nowMs), s.sessionDurationMs) ? folded : live).push(s);
     }
-    // Working first, then the freshly-idle, newest activity first within each —
-    // and `sessionId` last, always. Every key above it changes on its own
-    // schedule while the whole panel is swapped every 10s, so without a total
-    // order two rows can trade places between renders; a click that straddles
-    // the swap then lands on a DIFFERENT session's drill-down.
+    // Waiting-for-a-human first, then working, then the freshly-idle, newest
+    // activity first within each — and `sessionId` last, always. Every key
+    // above it changes on its own schedule while the whole panel is swapped
+    // every 10s, so without a total order two rows can trade places between
+    // renders; a click that straddles the swap then lands on a DIFFERENT
+    // session's drill-down. (A rank function, not the two-way ternary this
+    // used to be: with three states that comparator ordered `idle` ahead of
+    // `working` whenever it met a red row.)
     live.sort(
       (a, b) =>
-        (a.state === b.state ? 0 : a.state === "working" ? -1 : 1) ||
+        liveStateRank(a.state) - liveStateRank(b.state) ||
         Date.parse(b.stateSinceIso) - Date.parse(a.stateSinceIso) ||
         a.sessionId.localeCompare(b.sessionId),
     );

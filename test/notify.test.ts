@@ -1,0 +1,194 @@
+import { expect, test, describe } from "bun:test";
+import {
+  NOTIFY_MIN_INTERVAL_MS,
+  Notifier,
+  startedEvents,
+  type NotifyPayload,
+} from "../src/notify";
+import {
+  FINISHED_HINT_WINDOW_MS,
+  hasFinishedHint,
+  type LiveSessionState,
+} from "../src/livestate";
+
+const T0 = 1_700_000_000_000;
+
+/** A spawner that records instead of spawning — nothing here starts a process. */
+function recorder() {
+  const calls: { cmd: string[]; stdin: string }[] = [];
+  return {
+    calls,
+    spawn: (cmd: string[], stdin: Uint8Array) =>
+      calls.push({ cmd, stdin: new TextDecoder().decode(stdin) }),
+  };
+}
+
+function payload(over: Partial<NotifyPayload> = {}): NotifyPayload {
+  return {
+    event: "needs-attention",
+    host: "macpro",
+    sessionId: "s1",
+    project: "/Users/rune/source/private/claude-usage",
+    title: "live agents pr4",
+    message: "Claude needs your permission to use Bash",
+    at: new Date(T0).toISOString(),
+    ...over,
+  };
+}
+
+describe("Notifier", () => {
+  test("forwarding is off unless a command is configured", () => {
+    // The default for every existing deployment. A monitoring tool that starts
+    // making noise the moment you upgrade it is a bad neighbour.
+    const r = recorder();
+    const n = new Notifier({ spawn: r.spawn });
+    expect(n.enabled).toBe(false);
+    expect(n.forward(payload(), T0)).toBe(false);
+    expect(r.calls).toEqual([]);
+    // An empty array is "not configured" too, not "run the empty command".
+    expect(new Notifier({ command: [], spawn: r.spawn }).enabled).toBe(false);
+  });
+
+  test("runs the argv verbatim with the payload as JSON on stdin", () => {
+    // No shell anywhere: the command is an array, the data goes in on stdin, so
+    // there is no string for a session title to be interpolated into.
+    const r = recorder();
+    const n = new Notifier({ command: ["/usr/bin/curl", "-d@-", "https://ntfy.sh/x"], spawn: r.spawn });
+    expect(n.forward(payload({ title: "; rm -rf ~" }), T0)).toBe(true);
+    expect(r.calls.length).toBe(1);
+    expect(r.calls[0]!.cmd).toEqual(["/usr/bin/curl", "-d@-", "https://ntfy.sh/x"]);
+    const sent = JSON.parse(r.calls[0]!.stdin);
+    expect(sent.event).toBe("needs-attention");
+    expect(sent.sessionId).toBe("s1");
+    expect(sent.host).toBe("macpro");
+    // The title travels as DATA, never as a token in a command line.
+    expect(sent.title).toBe("; rm -rf ~");
+    // Newline-terminated, so `while read line` and a `jq` stream both work.
+    expect(r.calls[0]!.stdin.endsWith("\n")).toBe(true);
+  });
+
+  test("rate-limits per session PER EVENT", () => {
+    const r = recorder();
+    const n = new Notifier({ command: ["notify"], spawn: r.spawn });
+    expect(n.forward(payload(), T0)).toBe(true);
+    // A second prompt on the same session, seconds later: suppressed. This is
+    // the difference between a useful notification and one you turn off.
+    expect(n.forward(payload(), T0 + 1_000)).toBe(false);
+    expect(n.forward(payload(), T0 + NOTIFY_MIN_INTERVAL_MS - 1)).toBe(false);
+    expect(n.forward(payload(), T0 + NOTIFY_MIN_INTERVAL_MS)).toBe(true);
+
+    // The OTHER event is on its own budget — a session that needed permission
+    // and then finished is two different things worth hearing about.
+    expect(n.forward(payload({ event: "done-hint" }), T0 + NOTIFY_MIN_INTERVAL_MS)).toBe(true);
+    // ...and so is another session.
+    expect(n.forward(payload({ sessionId: "s2" }), T0 + NOTIFY_MIN_INTERVAL_MS)).toBe(true);
+    expect(r.calls.map((c) => JSON.parse(c.stdin).sessionId)).toEqual(["s1", "s1", "s1", "s2"]);
+  });
+
+  test("a spawn that throws is logged and swallowed, never raised", () => {
+    // A missing binary must not be able to fail the request that triggered the
+    // event — the live layer would go down to deliver a push about itself.
+    const logged: string[] = [];
+    const n = new Notifier({
+      command: ["/nope/missing-binary"],
+      spawn: () => {
+        throw new Error("ENOENT");
+      },
+      onError: (m) => logged.push(m),
+    });
+    expect(n.forward(payload(), T0)).toBe(false);
+    expect(logged.length).toBe(1);
+    expect(logged[0]).toContain("/nope/missing-binary");
+    // ...and it costs no rate-limit slot: a child that was never spawned must
+    // not suppress the next three minutes of that event for that session. A
+    // notifier binary being replaced mid-upgrade would otherwise swallow the
+    // failed event AND the one after it.
+    expect(logged.length).toBe(1);
+    n.forward(payload(), T0 + 1_000);
+    expect(logged.length).toBe(2);
+    // Not disabled by the failure: the command may come back (a notifier daemon
+    // restarting), and silently giving up is worse than a repeated log line.
+    expect(n.enabled).toBe(true);
+  });
+
+  test("the configured argv is copied, so a later mutation cannot change it", () => {
+    const r = recorder();
+    const cmd = ["notify", "--to", "phone"];
+    const n = new Notifier({ command: cmd, spawn: r.spawn });
+    cmd[2] = "everyone";
+    n.forward(payload(), T0);
+    expect(r.calls[0]!.cmd).toEqual(["notify", "--to", "phone"]);
+  });
+});
+
+describe("startedEvents", () => {
+  const state = (over: Partial<LiveSessionState> = {}): LiveSessionState => ({
+    state: "idle",
+    sinceMs: T0,
+    lastCounters: {},
+    lastAdvancedAtMs: null,
+    lastSignalAtMs: null,
+    needsAttentionAtMs: null,
+    attentionMessage: null,
+    finishedHintUntilMs: null,
+    ...over,
+  });
+
+  test("a stamp fires once, and a SECOND prompt fires again", () => {
+    const red = state({ state: "needs-attention", needsAttentionAtMs: T0 });
+    expect(startedEvents(null, red, T0)).toEqual(["needs-attention"]);
+    // The poll path re-folds every 10s per open browser; an unchanged stamp is
+    // not a new event.
+    expect(startedEvents(red, red, T0 + 10_000)).toEqual([]);
+    const second = state({ state: "needs-attention", needsAttentionAtMs: T0 + 300_000 });
+    expect(startedEvents(red, second, T0 + 300_000)).toEqual(["needs-attention"]);
+  });
+
+  test("a done-hint fires only while the hint is actually SHOWING", () => {
+    const armed = state({ finishedHintUntilMs: T0 + FINISHED_HINT_WINDOW_MS });
+    expect(startedEvents(null, armed, T0)).toEqual(["done-hint"]);
+    expect(startedEvents(armed, armed, T0 + 1_000)).toEqual([]);
+  });
+
+  test("an ALREADY EXPIRED hint never fires — the restart case", () => {
+    // `finishedHintUntilMs` comes off a BACKDATED sinceMs, so the first fold
+    // after a restart (or after a gap with no browser open) arms a hint for a
+    // session that went quiet fifteen minutes ago. The row correctly renders
+    // nothing; without the window test the push said "probably finished" about
+    // it anyway — firing on the schedule of the DASHBOARD's downtime rather
+    // than the session's.
+    const quietLongAgo = T0 - 15 * 60_000;
+    const stale = state({
+      sinceMs: quietLongAgo,
+      finishedHintUntilMs: quietLongAgo + FINISHED_HINT_WINDOW_MS,
+    });
+    expect(hasFinishedHint(stale, T0)).toBe(false);
+    expect(startedEvents(null, stale, T0)).toEqual([]);
+    // The boundary: still showing one ms before the window closes.
+    expect(startedEvents(null, stale, quietLongAgo + FINISHED_HINT_WINDOW_MS - 1)).toEqual([
+      "done-hint",
+    ]);
+    expect(startedEvents(null, stale, quietLongAgo + FINISHED_HINT_WINDOW_MS)).toEqual([]);
+  });
+
+  test("a hint on a session that is no longer idle does not fire", () => {
+    // `hasFinishedHint` requires the idle state too: a session that started
+    // working again, or is now waiting on a human, did not just finish.
+    const working = state({
+      state: "working",
+      finishedHintUntilMs: T0 + FINISHED_HINT_WINDOW_MS,
+    });
+    expect(startedEvents(null, working, T0)).toEqual([]);
+  });
+
+  test("both events can start on one fold", () => {
+    const both = state({
+      state: "needs-attention",
+      needsAttentionAtMs: T0,
+      finishedHintUntilMs: T0 + FINISHED_HINT_WINDOW_MS,
+    });
+    // ...but the hint half still has to be showing, and `hasFinishedHint` is
+    // false for a red row, so this is the stamp alone.
+    expect(startedEvents(null, both, T0)).toEqual(["needs-attention"]);
+  });
+});

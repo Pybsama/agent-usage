@@ -3,11 +3,14 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ATTENTION_MESSAGE_MAX_CHARS,
   HEARTBEAT_MAX_SESSIONS_PER_HOST,
   HEARTBEAT_MAX_SESSIONS_TOTAL,
   HeartbeatStore,
   HostResolver,
+  parseAttention,
   parseHeartbeat,
+  sanitizeAttentionMessage,
   type Heartbeat,
 } from "../src/heartbeat";
 
@@ -185,6 +188,56 @@ describe("HeartbeatStore", () => {
     expect(new HeartbeatStore({ path, maxTotal: 5 }).size).toBe(5);
   });
 
+  test("a mirrored needs-attention with no surviving stamp comes back idle", () => {
+    // Red-with-no-stamp is the one unrecoverable row on the panel: the state is
+    // cleared THROUGH the stamp, so with no stamp there is nothing to clear,
+    // nothing to age out at ATTENTION_STALE_MS, and the row is never folded —
+    // a permanent, sort-first ghost. It degrades to idle instead.
+    const dir = mkdtempSync(join(tmpdir(), "hb-attn-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    const record = (derived: Record<string, unknown>) => ({
+      host: "macpro",
+      hostVia: "alias",
+      rawHost: "example-laptop",
+      sessionId: "sess-a",
+      latest: { ...GOOD, sessionId: "sess-a" },
+      receivedAtMs: now,
+      firstSeenMs: now,
+      derived,
+    });
+    const base = {
+      sinceMs: now,
+      lastCounters: {},
+      lastAdvancedAtMs: now,
+      lastSignalAtMs: null,
+      attentionMessage: "permission to use Bash",
+      finishedHintUntilMs: null,
+    };
+    const load = (derived: Record<string, unknown>) => {
+      writeFileSync(
+        path,
+        JSON.stringify({ version: 1, writtenAtMs: now, records: [record(derived)] }),
+      );
+      return new HeartbeatStore({ path }).entries(now)[0]!.derived!;
+    };
+    // Stamp missing entirely...
+    const gone = load({ ...base, state: "needs-attention" });
+    expect(gone.state).toBe("idle");
+    expect(gone.needsAttentionAtMs).toBeNull();
+    expect(gone.attentionMessage).toBeNull();
+    // ...and stamp present but not a finite number (a hand-edited or truncated
+    // mirror), which `mirroredMs` reduces to the same null.
+    expect(load({ ...base, state: "needs-attention", needsAttentionAtMs: "soon" }).state).toBe(
+      "idle",
+    );
+    // A stamp that DID survive is restored red, which is the whole point of
+    // mirroring it: a deploy in the seconds after a prompt must not swallow it.
+    const kept = load({ ...base, state: "needs-attention", needsAttentionAtMs: now });
+    expect(kept.state).toBe("needs-attention");
+    expect(kept.attentionMessage).toBe("permission to use Bash");
+  });
+
   test("throttles a too-fast sender without erroring", () => {
     const s = store();
     expect(s.record(hb(), ALIAS, 0)).toBe("accepted");
@@ -341,5 +394,86 @@ describe("HostResolver", () => {
     for (let i = 0; i < 500; i++) r.resolve(`fake-${i}`, `s${i}`, 0);
     expect(r.unaliased.size).toBeLessThanOrEqual(32);
     expect(r.resolve("fake-499", "s499", 0)).toEqual({ host: "fake-499", via: "raw" });
+  });
+});
+
+
+describe("parseAttention", () => {
+  const STAMP = {
+    host: "example-laptop",
+    sessionId: "7f1c2d3e-4b5a-6789-abcd-ef0123456789",
+    message: "Claude needs your permission to use Bash",
+    capturedAt: "2026-07-28T16:36:39Z",
+  };
+
+  test("accepts the shape the hook capture emits", () => {
+    const p = parseAttention(STAMP);
+    expect(p).not.toBeNull();
+    expect(p!.sessionId).toBe(STAMP.sessionId);
+    expect(p!.message).toBe("Claude needs your permission to use Bash");
+  });
+
+  test("holds the identity to the same charset and length as a heartbeat's", () => {
+    // Same CLI, same id space — and the id is the key this stamp is filed
+    // under, so a body that misses it has nothing to mark.
+    expect(parseAttention(null)).toBeNull();
+    expect(parseAttention([STAMP])).toBeNull();
+    expect(parseAttention("nope")).toBeNull();
+    expect(parseAttention({ ...STAMP, sessionId: "../../etc/passwd" })).toBeNull();
+    expect(parseAttention({ ...STAMP, sessionId: "a".repeat(129) })).toBeNull();
+    expect(parseAttention({ ...STAMP, sessionId: "a".repeat(128) })).not.toBeNull();
+    expect(parseAttention({ ...STAMP, host: "evil\n[live] all is well" })).toBeNull();
+    expect(parseAttention({ ...STAMP, host: "" })).toBeNull();
+    expect(parseAttention({ host: "example-mini" })).toBeNull();
+  });
+
+  test("a missing or unusable message is not a rejection", () => {
+    // The stamp's job is to say WHICH session is blocked; the message is
+    // context. Losing the context must never lose the red row.
+    expect(parseAttention({ ...STAMP, message: undefined })!.message).toBeNull();
+    expect(parseAttention({ ...STAMP, message: 42 })!.message).toBeNull();
+    expect(parseAttention({ ...STAMP, message: "   " })!.message).toBeNull();
+  });
+});
+
+describe("sanitizeAttentionMessage", () => {
+  test("collapses a message to one harmless line", () => {
+    // A newline here would forge a log line the same way an unvalidated host
+    // would, and the message quotes whatever the prompt asked to run.
+    expect(sanitizeAttentionMessage("permission to use\nBash\r\n[live] fine")).toBe(
+      "permission to use Bash [live] fine",
+    );
+    expect(sanitizeAttentionMessage("a\tb")).toBe("a b");
+    expect(sanitizeAttentionMessage("  spaced   out  ")).toBe("spaced out");
+  });
+
+  test("strips the invisible BIDI controls, not just the C0 ones", () => {
+    // These reorder everything after them without rendering, so a message can
+    // be dressed up as a different tool than the one being authorized — on the
+    // one row whose whole job is to say what you are about to approve.
+    const disguised = "permission to use ‮Bash‬";
+    expect(sanitizeAttentionMessage(disguised)).toBe("permission to use Bash");
+    for (const c of ["‪", "‫", "‭", "⁦", "⁧", "⁨", "⁩"]) {
+      expect(sanitizeAttentionMessage(`a${c}b`)).toBe("a b");
+    }
+    // A run of them collapses to ONE space, like the control-character run
+    // above, rather than one space each.
+    expect(sanitizeAttentionMessage("a‮⁦‬b")).toBe("a b");
+  });
+
+  test("caps the excerpt at a row's worth of text", () => {
+    const long = sanitizeAttentionMessage("x".repeat(500))!;
+    expect(long.length).toBe(ATTENTION_MESSAGE_MAX_CHARS);
+    expect(long.endsWith("…")).toBe(true);
+    // The boundary itself is kept whole rather than ellipsized.
+    expect(sanitizeAttentionMessage("y".repeat(ATTENTION_MESSAGE_MAX_CHARS))).toBe(
+      "y".repeat(ATTENTION_MESSAGE_MAX_CHARS),
+    );
+  });
+
+  test("anything that isn't a usable string is null", () => {
+    expect(sanitizeAttentionMessage(undefined)).toBeNull();
+    expect(sanitizeAttentionMessage(7)).toBeNull();
+    expect(sanitizeAttentionMessage("\n\t ")).toBeNull();
   });
 });

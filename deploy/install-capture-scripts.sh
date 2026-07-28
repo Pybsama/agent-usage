@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Wire claude-usage's two status-line capture scripts into ~/.claude/statusline.sh.
+# Wire claude-usage's status-line capture scripts into ~/.claude/statusline.sh.
 # HOST-AGNOSTIC — run this on EVERY machine that should feed the dashboard,
 # including the dashboard host itself.
 #
@@ -12,6 +12,15 @@
 #      transcripts. Feeds the dashboard's Usage-limits gauges.
 #   2. capture-session-heartbeat.sh -> a ~300 byte live heartbeat per open
 #      session, every ~10s. Feeds the LIVE panel (`/api/live`).
+#
+# WHAT IT ONLY PRINTS
+#   3. capture-needs-attention.sh -> a stamp saying this session is blocked
+#      waiting for a human. It is driven by the `Notification` HOOK, not by the
+#      status line, and hooks live in ~/.claude/settings.json — a file the user
+#      owns, that other tools also write, and that is not ours to rewrite behind
+#      their back. So the script is INSTALLED (symlinked) like the others and the
+#      registration snippet is PRINTED, with this machine's paths and URL already
+#      filled in, for you to paste. Nothing here edits settings.json.
 #
 # WHY THIS IS ITS OWN SCRIPT: this wiring used to live inside
 # enable-telemetry-macpro.sh, which is Mac-Pro-specific by construction (it also
@@ -54,17 +63,20 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v jq >/dev/null || { echo "ERROR: jq not found. brew install jq" >&2; exit 1; }
 
 if [ "$HOST" = "$DASHBOARD_HOSTNAME" ]; then
-  HEARTBEAT_URL="http://localhost:${DASHBOARD_PORT}/api/heartbeat"
+  DASHBOARD_BASE="http://localhost:${DASHBOARD_PORT}"
   # Empty => capture-ratelimits.sh uses its repo default (data/ratelimits/),
   # which this machine's own server reads directly.
   RL_DIR=""
 else
-  HEARTBEAT_URL="http://${MINI_TS_IP}:${DASHBOARD_PORT}/api/heartbeat"
+  DASHBOARD_BASE="http://${MINI_TS_IP}:${DASHBOARD_PORT}"
   RL_DIR="${HOME}/.claude/projects/.claude-usage-ratelimits"
 fi
+HEARTBEAT_URL="${DASHBOARD_BASE}/api/heartbeat"
+ATTENTION_URL="${DASHBOARD_BASE}/api/attention"
 
 echo "Host: ${HOST}"
 echo "  heartbeat  -> ${HEARTBEAT_URL}"
+echo "  attention  -> ${ATTENTION_URL}  (hook — printed, not installed)"
 echo "  ratelimits -> ${RL_DIR:-<repo default: data/ratelimits/>}"
 echo
 
@@ -89,11 +101,18 @@ install_script() {
 
 RL_SRC="${REPO}/scripts/capture-ratelimits.sh"
 HB_SRC="${REPO}/scripts/capture-session-heartbeat.sh"
+AT_SRC="${REPO}/scripts/capture-needs-attention.sh"
 RL_DST="${CLAUDE_DIR}/capture-ratelimits.sh"
 HB_DST="${CLAUDE_DIR}/capture-session-heartbeat.sh"
+AT_DST="${CLAUDE_DIR}/capture-needs-attention.sh"
 
 install_script "$RL_SRC" "$RL_DST" || true
 install_script "$HB_SRC" "$HB_DST" || true
+# Installed even though nothing here wires it: the hook snippet below points at
+# the CHECKOUT path, so the link is for symmetry and for anyone who registers
+# the hook by hand against ~/.claude/. Its own `ln -sfn` is the idempotence
+# guard — re-running just re-points the link.
+install_script "$AT_SRC" "$AT_DST" || true
 echo "NOTE: those are SYMLINKS into ${REPO} — that checkout must stay where it is."
 
 # ---------------------------------------------------------------------------
@@ -184,6 +203,60 @@ wire "capture-session-heartbeat.sh" \
   "$HB_LINE"
 
 [ "$backed_up" = 1 ] && echo "(backup of the previous status line saved alongside it)"
+
+# ---------------------------------------------------------------------------
+# The needs-attention HOOK: printed, never applied.
+#
+# ~/.claude/settings.json is user-owned and shared with every other tool that
+# writes it; a merge done by this script would eventually clobber someone's
+# hooks block. Printing the exact snippet, with this machine's absolute path and
+# URL already substituted, is the whole job — the paste is a decision the person
+# running it gets to make.
+#
+# Idempotence, such as it is: if a `capture-needs-attention.sh` command is
+# already in settings.json we say so and print nothing to paste.
+# ---------------------------------------------------------------------------
+SETTINGS="${CLAUDE_DIR}/settings.json"
+# The script path is SINGLE-quoted inside the command string. Claude Code runs a
+# hook command through a shell, so a double-quoted path containing `$` or a
+# backtick — legal in a checkout directory name — would expand there and invoke
+# something else entirely (usually nothing, silently). Single quotes suppress
+# every expansion; the `'\''` dance below is how a literal single quote survives
+# inside them, and the JSON escaping still runs on top.
+AT_SRC_SQ="'$(printf '%s' "$AT_SRC" | sed "s/'/'\\\\''/g")'"
+AT_COMMAND="CLAUDE_USAGE_ATTENTION_URL=\"${ATTENTION_URL}\" ${AT_SRC_SQ}"
+# The `Notification` event is not only requests — it also fires `agent_completed`
+# and `auth_success`, and a stamp for one of those turns a WORKING session red,
+# sort-first and unfoldable for half an hour. The matcher therefore names the
+# request-shaped types explicitly (exact alternation, which is the CLI's fast
+# path), and capture-needs-attention.sh re-checks the type itself so a loosened
+# matcher can't restore the failure.
+AT_MATCHER="permission_prompt|idle_prompt|agent_needs_input|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog"
+
+echo
+if [ -f "$SETTINGS" ] && grep -q "capture-needs-attention.sh" "$SETTINGS"; then
+  echo "~/.claude/settings.json already registers capture-needs-attention.sh — nothing to paste."
+else
+  echo "NEEDS-ATTENTION HOOK — paste this into ${SETTINGS} yourself."
+  echo "(Not applied automatically: hooks config is yours, and this script does not"
+  echo " rewrite a file other tools also write. Merge it into an existing \"hooks\""
+  echo " block rather than replacing one.)"
+  echo
+  cat <<EOF
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "${AT_MATCHER}",
+        "hooks": [
+          { "type": "command", "command": "$(printf '%s' "$AT_COMMAND" | sed 's/\\/\\\\/g; s/"/\\"/g')" }
+        ]
+      }
+    ]
+  }
+EOF
+  echo
+  echo "Claude Code re-reads settings.json per session — open a NEW session to arm it."
+fi
 
 echo
 echo "Done. The status line re-reads on every render — no restart needed."

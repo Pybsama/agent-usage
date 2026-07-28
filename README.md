@@ -110,10 +110,13 @@ once both cover a full day.
 | `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts |
 | `src/config.ts` | Sync config parse + root resolution + rsync argv (B3) |
 | `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI |
-| `src/heartbeat.ts` | LIVE layer: heartbeat validation, the bounded in-memory session store, host-alias resolution |
+| `src/heartbeat.ts` | LIVE layer: heartbeat + attention-stamp validation, the bounded in-memory session store, host-alias resolution |
+| `src/livestate.ts` | LIVE layer: the pure working / idle / needs-attention state machine |
+| `src/notify.ts` | LIVE layer: optional fire-and-forget forwarding of the two attention-worthy events (`notifyCommand`) |
 | `scripts/capture-ratelimits.sh` | Status-line hook: write a rate-limit snapshot per refresh |
 | `scripts/capture-session-heartbeat.sh` | Status-line hook: POST this session's live heartbeat to `/api/heartbeat` |
-| `deploy/install-capture-scripts.sh` | Host-agnostic installer for both status-line captures (run it on every machine) |
+| `scripts/capture-needs-attention.sh` | **Notification** hook: POST a stamp saying this session is waiting for a human, to `/api/attention` |
+| `deploy/install-capture-scripts.sh` | Host-agnostic installer for the status-line captures; **prints** the Notification hook snippet (run it on every machine) |
 | `deploy/*.plist` | launchd templates for the sync + serve jobs (B3) |
 
 ## Run
@@ -268,7 +271,8 @@ privacy note below.
 | `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot across all hosts (with reset countdowns, `ageSeconds`, `stale`) and Fable-5 consumption over the weekly window |
 | `GET /api/recent?window=` | `{ window, projects[], models[] }` — recent usage over a rolling window (minutes; default 60, clamped 5–1440), broken down by project and, within each project, by model; backs the "recent usage by project & model" panel |
 | `POST /api/heartbeat` | Live-session ingress for `scripts/capture-session-heartbeat.sh` (see **Live sessions** below). Body is one condensed status-line blob, `{ host, sessionId, cwd, model, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, sessionName, capturedAt }` (~300 bytes). Answers `{ ok, host, via, outcome }`, where `host` is the resolved dashboard host label, `via` is `alias`\|`db`\|`raw` and `outcome` is `accepted`\|`throttled`\|`over-capacity`. `host`/`via` are **null** on a throttled or over-capacity beat: those are decided before host resolution runs, precisely so a rejected beat never costs a DB lookup. **411** when `Content-Length` is absent, **413** above 4 KB (both checked on the headers, before the body is read; the bounded body drain that follows is time-bounded too, so a client that declares a length and then stalls still gets its answer — it just forfeits the connection), **400** for a body that isn't JSON or carries no usable `host`+`sessionId` (both must match `[A-Za-z0-9._-]`, ≤64 and ≤128 chars, validated at full length rather than truncated). Throttling (min 4 s per session) and the session ceilings (per host, and a global one — `host` is sender-chosen, so a per-host cap alone bounds nothing) answer **200** — they are normal steady state for an unauthenticated ingress, and a 4xx would only make senders retry |
-| `GET /api/live` | `{ generatedAt, staleAfterSeconds, unaliasedHosts[], hosts[] }` — every session currently heartbeating, grouped by resolved host. Each host is `{ host, sessions[], signalLagSeconds, synced }`: `signalLagSeconds` is how late that host's DB-derived figures are (never 0 — even the dashboard's own ingest loop runs once a minute), and `synced` is true only for an rsync'd remote, which is the case the panel captions. Each session is `{ sessionId, project, projectPending, title, model, cwd, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, lastHeartbeatIso, lastHeartbeatAgeSeconds, state, stateSinceIso, lastAdvancedAtMs, lastActiveAtMs, burnPerHour }`. `project` is the **stored, already-normalized** project of that session's rows — a session with none yet (brand new, or ingest hasn't caught up) gets a display-only cwd basename with `projectPending: true`. `title` prefers the blob's live `session_name`, then the harvested `session_meta.title`, then the cwd basename. `state` is `working`\|`idle` from the state machine below, `stateSinceIso` when that state began (**backdated** to the expiry instant when a session falls out of `working`, never set to the moment something noticed), `lastAdvancedAtMs` the last observed counter move and `lastActiveAtMs` the last moment ANY signal vouched for the session — **null on both means this server process has never seen it move**, which is a ghost, not a fresh idle. `burnPerHour` is measured $/h and is null for a session younger than 15 minutes, one with no ingested rows at all, and one folded away as long-idle (the server does not run the query for those). `agents[]` is the session's recently-active **subagents**, each `{ agentId, agentType, skill, model, state, tokens, costUSD, startedAt }` — see **Live subagents** below |
+| `POST /api/attention` | Needs-attention ingress for `scripts/capture-needs-attention.sh`, driven by Claude Code's **Notification** hook (see **Needs attention** below). Body is `{ host, sessionId, message, capturedAt }`. Answers `{ ok, host, outcome }` with `outcome` one of `accepted`\|`throttled`\|`unknown-session`, and `host` the resolved dashboard label on `accepted` and explicitly **null** otherwise (same shape discipline as the heartbeat's early-outcome reply). A **separate endpoint** rather than a `kind` field on `/api/heartbeat`, for one load-bearing reason: `parseHeartbeat`'s counters are the input to the working/idle fold, and an attention body has none — routed through the beat path its *vanished* counters would read as movement (deliberately: a torn blob must not mask a real advance) and answer a permission prompt with a fabricated `working`. Same discipline as its neighbour otherwise: **411** without `Content-Length`, **413** above 4 KB (both on the headers, with the same time-bounded drain), **400** for a body that isn't JSON or carries no usable `host`+`sessionId` (same charset and lengths — the hook's `session_id` is the same id space as the heartbeat's, one CLI). `message` is optional and never fatal: a stamp with no usable message still turns the row red. Throttling (min 4 s per session) and a stamp for a session that isn't beating (`unknown-session` — the live layer only shows what beats, so there is no row to mark) both answer **200**. **No host resolution runs here**, so this endpoint can never cost a DB lookup: the label was already resolved by the heartbeat that put the session in the store |
+| `GET /api/live` | `{ generatedAt, staleAfterSeconds, unaliasedHosts[], hosts[] }` — every session currently heartbeating, grouped by resolved host. Each host is `{ host, sessions[], signalLagSeconds, synced }`: `signalLagSeconds` is how late that host's DB-derived figures are (never 0 — even the dashboard's own ingest loop runs once a minute), and `synced` is true only for an rsync'd remote, which is the case the panel captions. Each session is `{ sessionId, project, projectPending, title, model, cwd, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, lastHeartbeatIso, lastHeartbeatAgeSeconds, state, stateSinceIso, attentionMessage, finishedHint, lastAdvancedAtMs, lastActiveAtMs, burnPerHour }`. `project` is the **stored, already-normalized** project of that session's rows — a session with none yet (brand new, or ingest hasn't caught up) gets a display-only cwd basename with `projectPending: true`. `title` prefers the blob's live `session_name`, then the harvested `session_meta.title`, then the cwd basename. `state` is `needs-attention`\|`working`\|`idle` from the state machine below, in that display precedence, `stateSinceIso` when that state began (**backdated** to the expiry instant when a session falls out of `working`, never set to the moment something noticed; for `needs-attention` it is the **stamp**, so the panel counts the age of the unanswered prompt). `attentionMessage` is the CLI hook's own sanitized, ≤120-char message while the session is waiting, and null in every other state; `finishedHint` is true for the first few minutes of an idle spell that ended a working spell of 5 minutes or more — a hint, never a claim that the session finished. `lastAdvancedAtMs` the last observed counter move and `lastActiveAtMs` the last moment ANY signal vouched for the session — **null on both means this server process has never seen it move**, which is a ghost, not a fresh idle. `burnPerHour` is measured $/h and is null for a session younger than 15 minutes, one with no ingested rows at all, and one folded away as long-idle (the server does not run the query for those). `agents[]` is the session's recently-active **subagents**, each `{ agentId, agentType, skill, model, state, tokens, costUSD, startedAt }` — see **Live subagents** below |
 
 `GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
 is an addition beyond PLAN.md B4's three named routes — it backs the detail
@@ -317,7 +321,10 @@ open session, idle or not.
    ```
 
    It wires *both* status-line captures (rate limits + heartbeat), each behind
-   its own idempotence guard, and picks the transport for the host it's run on:
+   its own idempotence guard, symlinks the third capture — the Notification hook's
+   `capture-needs-attention.sh`, which it deliberately does **not** register for
+   you (see [Rollout](#rollout-registering-the-notification-hook)) — and picks the
+   transport for the host it's run on:
    `localhost` on the dashboard host, the mini's Tailscale IP from a push-only
    machine. The wire lines invoke the scripts **in the checkout** and redirect
    their output (`>/dev/null 2>&1 &`) — an inherited stdout would stall the
@@ -423,6 +430,173 @@ range is a post-filter on `idx_messages_session`, not a bound inside it). The
 `$/h` chip is measured over a 15-minute slice shifted back by the host's signal
 lag, so a pushed remote's structurally un-ingested tail doesn't drag the rate
 ~17 % low and then multiply that error into the "% by reset" projection.
+
+### Needs attention: the red dot
+
+The state machine above can tell a *busy* session from a *quiet* one. It cannot
+tell a quiet session that finished from a quiet session that is **blocked on
+you** — both have frozen counters and a frozen transcript, which is exactly the
+case where looking at the panel is least useful and most tempting.
+
+Claude Code has a hook for precisely that moment. The **`Notification`** hook
+fires when the CLI needs the human: a permission prompt (*"Claude needs your
+permission to use Bash"*, raised once the prompt has gone **6 seconds**
+unanswered — answer faster than that and no hook fires at all) and a turn left
+waiting for input past the idle timeout (60 seconds by default, and
+configurable). `scripts/capture-needs-attention.sh` reads the hook's JSON on
+stdin and POSTs `{ host, sessionId, message, capturedAt }` to `/api/attention`;
+the session's row goes **red**, sorts to the top of its host group, and shows
+`waiting 3m` plus a short excerpt of the hook's own message.
+
+**Not every `Notification` is a request.** The same event carries informational
+notifications — `agent_completed` (*"code-reviewer finished"*), `auth_success` —
+and a stamp for one of those would paint a *working* session red, top of the
+panel, unfoldable for half an hour: the exact inversion of the distinction this
+feature draws. So the subscription is filtered twice. The hook's `matcher` tests
+`notification_type` and names only the request-shaped ones
+(`permission_prompt|idle_prompt|agent_needs_input|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog`
+— an exact alternation, which is the CLI's fast path), and the capture script
+re-checks the type itself and exits 0 silently on anything else, so a matcher
+loosened back to `"*"` by a merge or an older snippet cannot restore the bug.
+
+**Clearing it is the hard half, because nothing fires when you answer.** There is
+no counterpart hook, so the stamp is cleared by *evidence that the session moved
+again*:
+
+- a **counter advance** on a heartbeat, *latched* and acted on at the first fold
+  15 s or more after the stamp (`ATTENTION_CLEAR_GRACE_MS`) — the tool call that
+  *raised* the prompt cost tokens, so the beat that straddles the prompt
+  routinely carries an advance from the work that led to it, and clearing on that
+  beat made the red dot live for less than one heartbeat period. The grace delays
+  when the advance is *acted on*; it never discards it, or a prompt approved in
+  the first few seconds (advance, then quiet) would leave the row red until the
+  30-minute backstop;
+- **main-transcript growth** stamped more than 30 s after the prompt. This is an
+  instant-vs-instant comparison, so it is naturally lag-tolerant: a Mac Pro's
+  answer row carries the moment it was *written* and clears the dot whenever it
+  eventually lands, ~2.5 min later. The 30 s is `MAX_SIGNAL_SKEW_MS` of margin,
+  because the row's timestamp is the *remote's* clock and the stamp is the
+  server's — a host running a few seconds ahead would otherwise have the prompt's
+  own `tool_use` row answer the prompt;
+- **30 minutes** (`ATTENTION_STALE_MS`), the backstop for a prompt answered on a
+  machine whose heartbeats then stopped (terminal closed, laptop shut). Remote
+  *silence* never clears a stamp — only this bound does.
+
+Two consequences worth stating outright. A needs-attention session is **never
+folded away**, however long it has been quiet: quiet is the point, and the fold
+exists to hide ghosts. And because a forgotten stamp would then own the top of
+the panel forever, the stale bound is deliberately the **same 30 minutes** as
+`IDLE_FOLD_MS` — a decayed stamp lands in the collapsed idle line in one step,
+rather than sitting amber for another half hour first.
+
+### Probably finished
+
+A session that was `working` for more than **5 minutes**
+(`FINISHED_HINT_MIN_WORK_MS`) and then goes quiet gets a transient
+`finishedHint`, rendered as a muted `· probably finished` next to `idle 2m`. It
+is a **hint**: nothing in the transcripts says a session finished, so this is the
+*shape* of a finish (a long working spell that ended), shown for the first 5
+minutes of the idle spell (`FINISHED_HINT_WINDOW_MS`) and then dropped.
+
+The window is counted from the **backdated** instant the session went quiet, not
+from when anything noticed, so a session that finished twenty minutes ago while
+no browser was open does not announce itself as freshly finished at the next
+poll. Anything below the 5-minute floor is an ordinary turn boundary — a session
+flips working/idle several times a minute in conversation, and hinting on each
+would make the marker mean nothing. No sound, no push: the marker is on the page.
+
+### Forwarding the two events (`notifyCommand`)
+
+The panel is a page you have to be looking at. The two states above are worth
+knowing about when you are *not*, so an optional config field forwards them:
+
+```json
+"notifyCommand": ["/opt/homebrew/bin/terminal-notifier", "-title", "Claude", "-message", "check the dashboard"]
+```
+
+```json
+"notifyCommand": ["/usr/bin/curl", "-sS", "-X", "POST", "-d@-", "https://ntfy.sh/my-private-topic"]
+```
+
+**Absent by default — nothing is forwarded unless you set it.** When set, the
+server runs the command on two transitions (a stamp being set, and a done-hint
+being armed) with a one-line JSON payload on **stdin**:
+
+```json
+{"event":"needs-attention","host":"macpro","sessionId":"7f1c…","project":"/Users/rune/source/private/claude-usage","title":"live agents pr4","message":"Claude needs your permission to use Bash","at":"2026-07-28T18:22:04.881Z"}
+```
+
+Four properties, each a way this could otherwise hurt the thing it observes:
+
+- **An argv array, run with no shell.** The payload goes in on stdin, so there is
+  no string for a session title to be interpolated into — a session named
+  `; rm -rf ~` is a seven-character title and nothing else. A string field would
+  need `sh -c` to be useful, and `sh -c` would make every session name on the
+  machine a command injection. This is why the config validates the field
+  eagerly at load rather than at the first prompt at 2 am.
+- **Never on the request path.** The child is spawned and forgotten; nothing
+  awaits it, and a missing binary or a non-zero exit is logged and swallowed
+  (and a spawn that never happened costs no rate-limit slot, so a transient
+  failure doesn't also suppress the next event). A wedged child gets SIGTERM at
+  10 s and SIGKILL a second later — a kill the child can decline is not a bound.
+- **Rate-limited per session per event** (one every 3 minutes,
+  `NOTIFY_MIN_INTERVAL_MS`), on top of the state machine only firing on
+  transitions. The failure mode it prevents is a phone that buzzes twelve times
+  in a minute, which is how a useful notification becomes one you turn off.
+- **Fired from every fold path**, not just the poll — a notification you only get
+  while looking at the page is not a notification.
+
+The `ntfy` example above is the whole integration: `-d@-` posts stdin as the
+message body. For a friendlier phone notification, pipe it through `jq` in a
+two-line wrapper script and point `notifyCommand` at that.
+
+### Rollout: registering the Notification hook
+
+The hook is **not** installed automatically. `~/.claude/settings.json` is
+user-owned and shared with every other tool that writes it, so
+`deploy/install-capture-scripts.sh` symlinks the capture script and then
+**prints** the snippet — with this machine's absolute path and URL already
+filled in — for you to paste:
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "permission_prompt|idle_prompt|agent_needs_input|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "CLAUDE_USAGE_ATTENTION_URL=\"http://100.64.0.10:8787/api/attention\" \"/Users/rune/source/private/claude-usage/scripts/capture-needs-attention.sh\""
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Merge it into an existing `"hooks"` block rather than replacing one — and keep
+the matcher as printed (see above; `"*"` also subscribes to `agent_completed`).
+The script path is single-quoted inside the command string, because Claude Code
+runs a hook command through a shell and a checkout path containing `$` or a
+backtick would otherwise expand there. On the dashboard host the URL is
+`http://localhost:8787/api/attention`.
+
+Claude Code re-reads `settings.json` per session, so **open a new session** to
+arm it. Then trigger a permission prompt **and leave it unanswered for at least
+6 seconds** — the CLI does not raise the notification until then, so a tester
+who approves immediately sees nothing and concludes the wiring is broken.
+Confirm with:
+
+```bash
+curl -s localhost:8787/api/live | jq '.hosts[].sessions[] | select(.state=="needs-attention") | {sessionId, attentionMessage}'
+```
+
+Unlike the status-line captures, this one is *not* backgrounded and does not need
+to be: a hook does not run in the prompt's render path, and by definition it
+fires at a moment when the CLI is already waiting for a human. `--max-time 1` is
+the entire latency budget.
 
 ### Live subagents (`agents[]`)
 
@@ -720,6 +894,19 @@ cp claude-usage.example.json claude-usage.json
   sessions appear as an *extra* host in the live panel instead of merging into
   the one they belong to. Set it **on the dashboard host** and list every machine
   that heartbeats, including the dashboard host itself.
+- `notifyCommand` (optional) — argv array, run with **no shell**, that the two
+  attention-worthy live events are forwarded to (see
+  [Forwarding the two events](#forwarding-the-two-events-notifycommand)). Absent
+  means no forwarding at all, which is the default, and
+  `claude-usage.example.json` deliberately does **not** ship the key: copying the
+  example must never turn a monitoring tool into one that starts posting your
+  project paths, session titles and permission-prompt text somewhere. If you add
+  it, note that an `ntfy.sh` topic name *is* the credential — anyone who knows it
+  is subscribed — so pick your own private one:
+
+  ```json
+  "notifyCommand": ["/usr/bin/curl", "-sS", "-X", "POST", "-d@-", "https://ntfy.sh/my-private-topic"]
+  ```
 - `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).
@@ -957,13 +1144,27 @@ the first poll after that adds no freshness), cold "never observed moving" state
 and the fold it drives, future-dated transcript rows rejected as clock skew, the
 `signalLagByHost` mapping (bare string roots are local, duplicate host
 declarations warn) and a mirror reload resuming the machine rather than
-restarting every clock; `test/live-format.test.ts` pins the panel's own
+restarting every clock, plus the **needs-attention** half — precedence over
+working and idle, the clearing rules (a counter advance after its grace, a
+transcript row stamped past the skew margin, a remote clear landing minutes
+late, and *neither* time alone nor remote silence until the 30-minute stale
+bound), the guarantee that a waiting session is never folded, and the
+probably-finished hint's arming floor, backdated window and expiry;
+`test/notify.test.ts` covers the optional forwarder against a mocked spawn
+(disabled unless configured, argv verbatim with JSON on stdin, the per-session
+per-event rate limit, and a spawn that throws being logged rather than raised);
+`test/live-format.test.ts` pins the panel's own
 arithmetic (duration formatting, the quiet/never-observed distinction, the fold
 predicate, the reset projection and the context-chip rounding boundary), which
 is otherwise untested because `webclient.ts` is DOM-bound end to end; and
 `test/server.test.ts` adds the routes end to end — `example-laptop` → `macpro`,
 the 411/413 size caps checked before the body is read, `/api/live`'s grouping and
-DB attribution, and the burn chip's three null cases plus its lag-shifted slice.
+DB attribution, the burn chip's three null cases plus its lag-shifted slice, and
+`POST /api/attention` end to end (a stamp turning a live row red with its message
+excerpt, transcript growth clearing it, and the `unknown-session` / throttled /
+411 / 413 / 400 outcomes). The installer is not unit-tested — there is no harness
+for a script that rewrites `~/.claude/statusline.sh`, and its idempotence is per
+wire-line `grep` guards exercised by re-running it on a real machine.
 
 ## Validation against ccusage (B2b)
 

@@ -1,5 +1,11 @@
 // LIVE layer (live-agents PR 1): the in-memory store behind `POST /api/heartbeat`
-// and `GET /api/live`.
+// and `GET /api/live`, plus (PR 4) the validation for `POST /api/attention` —
+// the second ingress, which marks a session as blocked waiting for a human.
+// Its body is validated SEPARATELY (`parseAttention`) rather than as a variant
+// of a heartbeat, because a heartbeat's counters are the input to the
+// working/idle fold and a stamp has none: routed through `record()`, its
+// vanished counters would read as movement and fabricate a `working` verdict
+// for a session that is stopped at a prompt.
 //
 // Everything else in this dashboard is RETROSPECTIVE — transcripts land on disk,
 // the scanner ingests them into `messages`, rollups read that. That pipeline can
@@ -142,11 +148,16 @@ export interface HeartbeatRecord {
   derived: LiveSessionState | null;
 }
 
+/** A finite number off a mirrored record, or null. */
+function mirroredMs(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
 /** Accept a mirrored derived record, or null when it isn't one. */
 function parseDerived(raw: unknown): LiveSessionState | null {
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
-  if (o.state !== "working" && o.state !== "idle") return null;
+  if (o.state !== "working" && o.state !== "idle" && o.state !== "needs-attention") return null;
   if (typeof o.sinceMs !== "number" || !Number.isFinite(o.sinceMs)) return null;
   const counters: Record<string, number> = {};
   if (o.lastCounters && typeof o.lastCounters === "object") {
@@ -154,21 +165,128 @@ function parseDerived(raw: unknown): LiveSessionState | null {
       if (typeof v === "number" && Number.isFinite(v)) counters[k] = v;
     }
   }
+  const needsAttentionAtMs = mirroredMs(o.needsAttentionAtMs);
   return {
-    state: o.state,
+    // A `needs-attention` state whose STAMP didn't survive the mirror (absent,
+    // or not a finite number) degrades to `idle` rather than coming back red.
+    // Red-with-no-stamp is the one unrecoverable row on the panel: `liveState`
+    // clears the state via the stamp, so with no stamp there is nothing to
+    // clear, nothing to age out at ATTENTION_STALE_MS, and no fold — a
+    // permanent sort-first ghost. Same guard as `attentionMessage` below, which
+    // has never been trusted without its stamp either.
+    state: o.state === "needs-attention" && needsAttentionAtMs === null ? "idle" : o.state,
     sinceMs: o.sinceMs,
     lastCounters: counters,
-    lastAdvancedAtMs:
-      typeof o.lastAdvancedAtMs === "number" && Number.isFinite(o.lastAdvancedAtMs)
-        ? o.lastAdvancedAtMs
-        : null,
+    lastAdvancedAtMs: mirroredMs(o.lastAdvancedAtMs),
     // Absent in a mirror written before this field existed — null is the
     // correct reading of that ("no DB signal has vouched for it"), and the
     // next poll refills it.
-    lastSignalAtMs:
-      typeof o.lastSignalAtMs === "number" && Number.isFinite(o.lastSignalAtMs)
-        ? o.lastSignalAtMs
-        : null,
+    lastSignalAtMs: mirroredMs(o.lastSignalAtMs),
+    // Restored across a restart on purpose: a deploy in the seconds after a
+    // permission prompt must not swallow the one row on the panel that is
+    // waiting for a human. `state` above is restored with it, so a mirror
+    // written mid-prompt comes back red rather than as a bare `idle`.
+    needsAttentionAtMs,
+    // Never trusted from the mirror without its stamp — a message with no
+    // stamp would be an excerpt with nothing to attach it to. Re-capped here
+    // as well as on ingress: this file is on disk, where a deploy can touch it.
+    attentionMessage:
+      needsAttentionAtMs === null ? null : str(o.attentionMessage, ATTENTION_MESSAGE_MAX_CHARS),
+    finishedHintUntilMs: mirroredMs(o.finishedHintUntilMs),
+  };
+}
+
+/**
+ * Hard body cap for `POST /api/attention` — the same 4 KB ceiling, enforced the
+ * same way (on `Content-Length`, before the body is read). The real payload is
+ * smaller than a heartbeat's; the cap is about what the server is willing to
+ * buffer, not about what the sender should need.
+ */
+export const ATTENTION_MAX_BYTES = 4096;
+
+/**
+ * Minimum spacing between accepted attention stamps for one session.
+ *
+ * The hook fires once per prompt, so this never bites in normal operation; it
+ * is the backstop for a hook wired into a loop, on an ingress with no auth. It
+ * matches the heartbeat's floor for the same reason it exists there.
+ */
+export const ATTENTION_MIN_INTERVAL_MS = 4_000;
+
+/**
+ * Cap on the hook message excerpt kept with a stamp.
+ *
+ * The message is the useful context on a red row ("Claude needs your permission
+ * to use Bash"), and it is also attacker-supplied text that ends up in a JSON
+ * payload and on a page. Short enough to fit a row, long enough to name the
+ * tool.
+ */
+export const ATTENTION_MESSAGE_MAX_CHARS = 120;
+
+/** One needs-attention stamp, exactly as `scripts/capture-needs-attention.sh` sends it. */
+export interface AttentionSignal {
+  /** RAW `hostname -s` of the sender. Diagnostic only — see `parseAttention`. */
+  host: string;
+  /** The hook's `session_id`; the same id space as the heartbeat's (same CLI). */
+  sessionId: string;
+  /** Sanitized excerpt of the hook's `message`, or null when it carried none. */
+  message: string | null;
+  /** Sender's clock at capture. DIAGNOSTIC ONLY — see the file header. */
+  capturedAt: string | null;
+}
+
+/**
+ * Strip a hook message down to one harmless line, or null.
+ *
+ * The message is written by the CLI but its content is not: it names a tool and
+ * can quote a command, so it carries whatever a prompt put there. Control
+ * characters go first — a newline in this field would forge a log line the same
+ * way an unvalidated host would (see `HOST_RE`) — then it is collapsed to
+ * single spaces and cut to `ATTENTION_MESSAGE_MAX_CHARS`. Escaping for HTML is
+ * NOT done here: the panel appends it as a text node, and pre-escaping would
+ * put `&amp;` on the row.
+ *
+ * "One harmless line" also means one line that READS as what it is, so the BIDI
+ * overrides and isolates go with the C0 controls. They are invisible characters
+ * that reorder everything after them, which on a row whose entire job is to
+ * tell you which tool you are about to authorize is the difference between a
+ * message and a disguise.
+ */
+export function sanitizeAttentionMessage(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  // Control characters as ESCAPES, never literally: a literal NUL in a source
+  // file makes git treat it as binary and makes grep stop finding this line.
+  const oneLine = raw.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!oneLine) return null;
+  return oneLine.length > ATTENTION_MESSAGE_MAX_CHARS
+    ? `${oneLine.slice(0, ATTENTION_MESSAGE_MAX_CHARS - 1)}…`
+    : oneLine;
+}
+
+/**
+ * Strictly validate a decoded attention body, returning null when it is not one.
+ *
+ * Same identity discipline as `parseHeartbeat`, and for the same reasons: the
+ * session id is the key this stamp is filed under and is validated at FULL
+ * length against the same charset (it comes from the same CLI, so it is the
+ * same id space), and the host is charset-checked because it reaches
+ * `console.warn`. The host is NOT used to resolve a dashboard label here — the
+ * stamp attaches to a session that is already in the store under a label the
+ * heartbeat path resolved — so this endpoint never triggers a DB lookup at all,
+ * which is one fewer thing an unauthenticated sender can spend.
+ */
+export function parseAttention(raw: unknown): AttentionSignal | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const host = typeof o.host === "string" ? o.host.trim() : "";
+  if (!HOST_RE.test(host)) return null;
+  const sessionId = typeof o.sessionId === "string" ? o.sessionId.trim() : "";
+  if (!SESSION_ID_RE.test(sessionId)) return null;
+  return {
+    host,
+    sessionId,
+    message: sanitizeAttentionMessage(o.message),
+    capturedAt: str(o.capturedAt, 40),
   };
 }
 

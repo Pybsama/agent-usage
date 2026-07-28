@@ -21,22 +21,29 @@ import {
 } from "./ratelimits";
 import { renderMetrics, type RateLimitGaugeInput } from "./metrics";
 import {
+  ATTENTION_MAX_BYTES,
+  ATTENTION_MIN_INTERVAL_MS,
   DEFAULT_HEARTBEAT_PATH,
   HEARTBEAT_MAX_BYTES,
   HeartbeatStore,
   HostResolver,
+  parseAttention,
   parseHeartbeat,
+  type HeartbeatRecord,
 } from "./heartbeat";
 import {
   agentLiveState,
   agentWindowMs,
+  hasFinishedHint,
   isFoldedIdle,
   lastActiveAtMs,
   liveState,
   REMOTE_SIGNAL_LAG_MS,
   signalLagByHost,
   type HostSignalLag,
+  type LiveSessionState,
 } from "./livestate";
+import { Notifier, startedEvents } from "./notify";
 import { costForTokens } from "./pricing";
 import { computePace, MIN_RECENT_SECONDS, type RecentUsageSlice } from "./pace";
 import {
@@ -144,6 +151,12 @@ export interface StartServerOptions {
    * considered abandoned, and for the same reason: nothing is refreshing it.
    */
   heartbeatStaleSeconds?: number;
+  /**
+   * Argv for forwarding the two attention-worthy live events (see
+   * `SyncConfig.notifyCommand` and `notify.ts`). Omitted — the default —
+   * disables forwarding entirely.
+   */
+  notifyCommand?: string[] | null;
 }
 
 export interface RunningServer {
@@ -1446,6 +1459,67 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   /** Lag allowance for a host the roots don't name — see the `/api/live` note. */
   const lagFor = (host: string): HostSignalLag =>
     signalLag[host] ?? { lagMs: REMOTE_SIGNAL_LAG_MS, remote: true };
+  // Optional, off by default: forwards "this session needs you" and "this
+  // session looks finished" to a user command. Every path that files a verdict
+  // goes through `applyDerived` below, so the two events fire whether or not a
+  // browser is polling — a notification you only get while looking at the page
+  // is not a notification.
+  const notifier = new Notifier({ command: opts.notifyCommand ?? null });
+  /**
+   * Persist a freshly folded state AND forward whatever it just started.
+   *
+   * The transition test compares the two stamps rather than the two `state`
+   * words, which is what makes a SECOND prompt (a new `needsAttentionAtMs`
+   * while the row is already red) its own event, and what keeps a run of
+   * identical folds — the poll path re-folds every 10s per open browser — from
+   * re-firing the first one. `Notifier` rate-limits per session per event on
+   * top of that, so even a flapping session cannot turn into a buzzing phone.
+   */
+  const applyDerived = (
+    rec: HeartbeatRecord,
+    next: LiveSessionState,
+    nowMs: number,
+    /**
+     * The session's already-fetched attribution, when the caller has one. The
+     * `/api/live` path looks the origin up per session anyway, so passing it in
+     * keeps the notify side off the DB entirely there; the two ingress paths
+     * pass nothing and pay one point lookup on the rare fold that fires.
+     */
+    origin?: { project: string | null },
+  ): LiveSessionState => {
+    const prev = rec.derived;
+    heartbeats.setDerived(rec, next, nowMs);
+    if (!notifier.enabled) return next;
+    const fired = startedEvents(prev, next, nowMs);
+    if (!fired.length) return next;
+    // Rule 1 of notify.ts: never let the notifier hurt what it observes. This
+    // runs inside the heartbeat/attention request path, and the attribution
+    // lookup below touches the DB, so the whole notify side is wrapped — a
+    // throw here would 500 an ingress in order to deliver a push about it.
+    try {
+      // Attribution costs at most one indexed point lookup, and only on the
+      // rare fold that actually fires — never on the ~10s-per-session steady
+      // state, and never at all when the caller already has it.
+      const project = (origin ?? store.sessionOrigin(rec.sessionId)).project;
+      for (const event of fired) {
+        notifier.forward(
+          {
+            event,
+            host: rec.host,
+            sessionId: rec.sessionId,
+            project,
+            title: rec.latest.sessionName,
+            message: event === "needs-attention" ? next.attentionMessage : null,
+            at: new Date(nowMs).toISOString(),
+          },
+          nowMs,
+        );
+      }
+    } catch (e) {
+      console.warn(`[live] notify forward failed: ${(e as Error).message}`);
+    }
+    return next;
+  };
   const hostResolver = new HostResolver({
     aliases: opts.hostAliases ?? {},
     // The DB fallback for a sender with no configured alias: one indexed point
@@ -1923,9 +1997,71 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         // The DB/agent signals still fold at poll time (see `/api/live`); this
         // fold carries their last verdict forward untouched.
         const rec = heartbeats.find(hb.sessionId);
-        if (rec) heartbeats.setDerived(rec, liveState(rec.derived, rec.latest, null, nowMs), nowMs);
+        if (rec) applyDerived(rec, liveState(rec.derived, rec.latest, null, nowMs), nowMs);
       }
       return json({ ok: true, host: resolved.host, via: resolved.via, outcome });
+    }
+    if (path === "/api/attention" && req.method === "POST") {
+      // The OTHER live ingress: one stamp from `scripts/capture-needs-attention.sh`,
+      // wired to Claude Code's `Notification` hook, which fires when the CLI
+      // needs the human — a permission prompt (raised only once it has gone ~6s
+      // unanswered), or a turn left idle-waiting past the CLI's configurable
+      // idle timeout. NOT every `Notification`: the informational ones
+      // (`agent_completed`, `auth_success`) are filtered out by the hook matcher
+      // AND by the capture script, or a session whose subagent just returned
+      // would go red while it was working.
+      //
+      // It is a separate endpoint rather than a `kind` on `/api/heartbeat`
+      // because the two bodies are validated against different shapes for a
+      // load-bearing reason: `parseHeartbeat`'s COUNTERS are the input to the
+      // working/idle fold, and a stamp has none. Routed through `record()`, an
+      // attention body would land as a beat whose counters had all VANISHED —
+      // which `advanced()` reads as movement (deliberately; a torn blob must
+      // not mask a real advance) and would answer a permission prompt with a
+      // fabricated `working`. Same size cap, same charset validation, same
+      // drain-on-reject, same 200-for-throttled discipline as its neighbour.
+      const len = Number(req.headers.get("content-length"));
+      if (!Number.isFinite(len) || len <= 0 || len > ATTENTION_MAX_BYTES) {
+        const { drained } = await drainAtMost(req, ATTENTION_MAX_BYTES);
+        const res =
+          !Number.isFinite(len) || len <= 0
+            ? json({ error: "content-length is required" }, 411)
+            : json({ error: `body must be <= ${ATTENTION_MAX_BYTES} bytes` }, 413);
+        if (!drained) res.headers.set("connection", "close");
+        return res;
+      }
+      let raw: unknown;
+      try {
+        raw = JSON.parse(await req.text());
+      } catch {
+        return json({ error: "body must be JSON" }, 400);
+      }
+      const stamp = parseAttention(raw);
+      if (!stamp) return json({ error: "malformed attention stamp" }, 400);
+      const nowMs = Date.now();
+      // A stamp marks a session the store already knows, and does no host
+      // resolution of its own: the label was resolved by the heartbeat that put
+      // the session there, and re-resolving here would hand an unauthenticated
+      // sender a DB lookup per POST. A session that isn't beating therefore has
+      // no row to mark — the live layer only shows what beats — so that answers
+      // 200 with `unknown-session`, like every other non-error outcome here.
+      //
+      // `host` is on EVERY answer, explicitly null when there is no accepted
+      // stamp to attach a label to — the same shape discipline as the
+      // heartbeat's early-outcome reply above, so a client can read one field
+      // rather than test for its presence.
+      const rec = heartbeats.find(stamp.sessionId);
+      if (!rec) return json({ ok: true, host: null, outcome: "unknown-session" });
+      const prevStampMs = rec.derived?.needsAttentionAtMs ?? null;
+      if (prevStampMs !== null && nowMs - prevStampMs < ATTENTION_MIN_INTERVAL_MS) {
+        return json({ ok: true, host: null, outcome: "throttled" });
+      }
+      applyDerived(
+        rec,
+        liveState(rec.derived, null, null, nowMs, { atMs: nowMs, message: stamp.message }),
+        nowMs,
+      );
+      return json({ ok: true, host: rec.host, outcome: "accepted" });
     }
     if (path === "/api/live" && req.method === "GET") {
       // Every session currently heartbeating, grouped by host. Read-only over
@@ -2019,7 +2155,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           },
           nowMs,
         );
-        heartbeats.setDerived(rec, derived, nowMs);
+        applyDerived(rec, derived, nowMs, origin);
         // Ghosts skip the burn query entirely: it walks every row the session
         // ever wrote, and in the real corpus 4 of 6 beating sessions are
         // days-idle tabs that the panel folds away unread.
@@ -2043,6 +2179,16 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           lastHeartbeatAgeSeconds: Math.round((nowMs - rec.receivedAtMs) / 1000),
           state: derived.state,
           stateSinceIso: new Date(derived.sinceMs).toISOString(),
+          // The hook's own words, sanitized and capped ("Claude needs your
+          // permission to use Bash"). Present only while the row is red — it is
+          // the context that makes a red dot actionable without opening the
+          // terminal, and it is meaningless attached to any other state.
+          attentionMessage: derived.state === "needs-attention" ? derived.attentionMessage : null,
+          // "Was working for a while, then stopped" — a HINT, never a claim.
+          // Nothing in the transcripts says a session finished, so this is the
+          // shape of a finish (a long working spell that ended) shown for a few
+          // minutes and then dropped, rather than a state of its own.
+          finishedHint: hasFinishedHint(derived, nowMs),
           // Server-clock ms of the last observed counter move, and of the last
           // moment ANY signal vouched for this session. The panel folds
           // long-idle ghosts on the latter (PR 0: 4 of 6 real sessions were
@@ -2548,7 +2694,7 @@ const INDEX_HTML = `<!doctype html>
     /* The live panel's breathing dot is the page's only other animation. The
        colour alone still separates working from idle, so dropping the pulse
        costs nothing but the motion. */
-    .live-dot.working, .agent-dot { animation: none; }
+    .live-dot.working, .live-dot.needs-attention, .agent-dot { animation: none; }
   }
   /* Clicked-subagent detail panel, directly under the waterfall inside the same
      panel — a divider row, not nested panel chrome (same call as .prompt-row). */
@@ -2802,6 +2948,11 @@ const INDEX_HTML = `<!doctype html>
     flex: 0 0 auto; align-self: center; }
   .live-dot.working { background: var(--accent2); animation: live-pulse 1.6s ease-in-out infinite; }
   .live-dot.idle { background: var(--warn); opacity: .65; }
+  /* Red, at full opacity, and pulsing SLOWER than a working session's dot: this
+     row is not busy, it is stopped and waiting for you, and a faster pulse
+     would read as more of the same activity rather than as a demand. */
+  .live-dot.needs-attention { background: var(--danger);
+    animation: live-pulse 2.4s ease-in-out infinite; }
   @keyframes live-pulse {
     0%, 100% { opacity: .45; transform: scale(.8); }
     50% { opacity: 1; transform: scale(1); }
@@ -2816,6 +2967,19 @@ const INDEX_HTML = `<!doctype html>
     white-space: nowrap; color: var(--muted); font-size: 12px; }
   .live-age { font-size: 11px; white-space: nowrap; color: var(--muted); }
   .live-age.working { color: var(--accent2); }
+  /* The one label on the page allowed to shout. It carries the age of a prompt
+     nobody has answered, which is the only number here with a person waiting
+     behind it. */
+  .live-age.needs-attention { color: var(--danger); font-weight: 600; }
+  /* The hook's own words, next to the age: enough to know WHICH permission
+     without switching terminals, and the first thing clipped when the row runs
+     out of width — the age and the dot must survive on their own. */
+  .live-attn-msg { font-size: 11px; color: var(--muted); flex: 0 1 auto;
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* "probably finished" is a HINT and is styled like one: no colour of its own,
+     no weight, and gone from the row after a few minutes. */
+  .live-finished { font-size: 11px; color: var(--muted); white-space: nowrap;
+    opacity: .8; }
   .live-chips { display: flex; align-items: baseline; gap: 6px; flex: 0 1 auto;
     min-width: 0; }
   /* The AGENT chips are the part that grows without bound (four nowrap pills of

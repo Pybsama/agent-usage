@@ -274,6 +274,9 @@ async function serve(argv: string[]): Promise<void> {
     // dashboard's host labels; without it every machine shows up under its own
     // real hostname in the live panel (see `SyncConfig.hostAliases`).
     hostAliases: cfg?.hostAliases,
+    // Off unless the config asks for it: forwards "needs a human" and "probably
+    // finished" to a user command (see `SyncConfig.notifyCommand`).
+    notifyCommand: cfg?.notifyCommand,
     calibrationPath: DEFAULT_CALIBRATION_PATH,
     onIngest: (added) =>
       console.log(

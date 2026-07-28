@@ -122,3 +122,36 @@ describe("liveContextLeftPct", () => {
     expect(liveContextLeftPct(103)).toBe(0);
   });
 });
+
+describe("liveStateLabel: waiting for a human", () => {
+  const T0 = 1_700_000_000_000;
+
+  test("a red row says how long the PROMPT has waited", () => {
+    // "needs-attention 8m" reads like a status code; the row is waiting for the
+    // human, so it says so.
+    expect(liveStateLabel("needs-attention", T0, true, T0 + 8 * 60_000)).toBe("waiting 8m");
+  });
+
+  test("...even when nothing has ever seen the session move", () => {
+    // The never-observed guard drops other states to a bare "quiet", which for
+    // this one would hide the only row on the panel with a person waiting
+    // behind it. Its instant is the stamp, which is known exactly.
+    expect(liveStateLabel("needs-attention", T0, false, T0 + 180_000)).toBe("waiting 3m");
+    expect(liveStateLabel("idle", T0, false, T0 + 180_000)).toBe("quiet");
+  });
+
+  test("an unparseable instant still names the state", () => {
+    expect(liveStateLabel("needs-attention", NaN, true, T0)).toBe("waiting");
+  });
+});
+
+describe("liveFolds: a waiting session is never folded", () => {
+  test("however long it has been quiet", () => {
+    // Quiet is the POINT — it is blocked on a human. The server decays a
+    // forgotten stamp back to `idle` after 30 minutes, which is where the fold
+    // gets it back.
+    expect(liveFolds("needs-attention", 6 * 3600_000, 6 * 3600_000)).toBe(false);
+    expect(liveFolds("needs-attention", null, 30 * 86_400_000)).toBe(false);
+    expect(liveFolds("idle", 6 * 3600_000, 6 * 3600_000)).toBe(true);
+  });
+});

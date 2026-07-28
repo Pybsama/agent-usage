@@ -200,3 +200,35 @@ describe("rsyncArgs", () => {
     expect(args[3]).toBe("data/remote/macpro/");
   });
 });
+
+describe("parseConfig: notifyCommand", () => {
+  test("accepts an argv array and copies it", () => {
+    const cfg = parseConfig(
+      JSON.stringify({ notifyCommand: ["/usr/bin/curl", "-sS", "-d@-", "https://ntfy.sh/x"] }),
+    );
+    expect(cfg.notifyCommand).toEqual(["/usr/bin/curl", "-sS", "-d@-", "https://ntfy.sh/x"]);
+  });
+
+  test("absent means no forwarding at all, which is the default", () => {
+    expect(parseConfig("{}").notifyCommand).toBeUndefined();
+  });
+
+  test("a half-usable value fails at LOAD, not at the first prompt at 2am", () => {
+    // This is the one field that makes the dashboard execute something, so it
+    // is validated eagerly. A bare string is the tempting shape and is refused:
+    // making it useful would need `sh -c`, and `sh -c` would make every session
+    // name on the machine a command injection.
+    expect(() => parseConfig(JSON.stringify({ notifyCommand: "terminal-notifier" }))).toThrow(
+      /notifyCommand must be a non-empty array/,
+    );
+    expect(() => parseConfig(JSON.stringify({ notifyCommand: [] }))).toThrow(
+      /notifyCommand must be a non-empty array/,
+    );
+    expect(() => parseConfig(JSON.stringify({ notifyCommand: ["notify", 7] }))).toThrow(
+      /notifyCommand\[1\] must be a non-empty string/,
+    );
+    expect(() => parseConfig(JSON.stringify({ notifyCommand: ["notify", ""] }))).toThrow(
+      /notifyCommand\[1\]/,
+    );
+  });
+});

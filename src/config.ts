@@ -101,6 +101,28 @@ export interface SyncConfig {
    * transcript ingest attributes hosts from the config labels as before.
    */
   hostAliases?: Record<string, string>;
+  /**
+   * Command to forward the two attention-worthy live events to (a session that
+   * needs a human, and a long-running session that just went quiet). Absent —
+   * the default — means no forwarding at all, which is what every deployment
+   * that doesn't ask for it gets.
+   *
+   * An ARGV ARRAY, not a string, and run with no shell (see `notify.ts`): the
+   * JSON payload goes in on the command's STDIN, so there is nothing for a
+   * session title to be interpolated into. A string field would need `sh -c` to
+   * be useful, and `sh -c` would make every session name on the machine a
+   * command injection.
+   *
+   *   "notifyCommand": ["/opt/homebrew/bin/terminal-notifier", "-title", "Claude", "-message", "check the dashboard"]
+   *   "notifyCommand": ["/usr/bin/curl", "-sS", "-d@-", "https://ntfy.sh/my-private-topic"]
+   *
+   * (`terminal-notifier` exits non-zero without `-message`, so the flag is part
+   * of the example rather than an embellishment. The ntfy topic is a SECRET —
+   * anyone who knows the name is subscribed — so it must be one you chose, and
+   * `claude-usage.example.json` deliberately ships no `notifyCommand` at all
+   * rather than a copy-pasteable public topic.)
+   */
+  notifyCommand?: string[];
 }
 
 /**
@@ -166,6 +188,25 @@ export function parseConfig(text: string): SyncConfig {
         "config.weeklyWindowStartISO must be an ISO 8601 date string",
       );
     }
+  }
+
+  // `notifyCommand` is validated eagerly and strictly. It is the one config
+  // field that makes the dashboard EXECUTE something, so a half-usable value —
+  // a bare string, an array with a number in it — must fail at load rather than
+  // at the first permission prompt at 2am, when nobody is reading the log.
+  let notifyCommand: string[] | undefined;
+  if (o.notifyCommand !== undefined) {
+    if (!Array.isArray(o.notifyCommand) || o.notifyCommand.length === 0) {
+      throw new Error(
+        "config.notifyCommand must be a non-empty array of strings (argv, run with no shell)",
+      );
+    }
+    for (const [i, part] of (o.notifyCommand as unknown[]).entries()) {
+      if (typeof part !== "string" || !part) {
+        throw new Error(`config.notifyCommand[${i}] must be a non-empty string`);
+      }
+    }
+    notifyCommand = [...(o.notifyCommand as string[])];
   }
 
   // `hostAliases` is a flat string→string map. Validated eagerly (rather than
@@ -256,6 +297,7 @@ export function parseConfig(text: string): SyncConfig {
     fableWeeklyOffsetUSD: o.fableWeeklyOffsetUSD as number | undefined,
     weeklyWindowStartISO: o.weeklyWindowStartISO as string | undefined,
     hostAliases,
+    notifyCommand,
   };
 }
 
