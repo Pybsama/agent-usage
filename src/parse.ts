@@ -124,7 +124,24 @@ export function parseLine(line: string, ctx: ParseContext): UsageRow | null {
   return obj ? rowFromEntry(obj, ctx) : null;
 }
 
-/** The subagent id encoded in a `…/subagents/agent-<id>.jsonl` path, if any. */
+/**
+ * The subagent id encoded in a `…/subagents/agent-<id>.jsonl` path, if any.
+ *
+ * One of THREE deliberately different rules for "this file is a subagent's" —
+ * each is stricter or looser for its own reason, so they must not be unified:
+ *
+ * 1. this one (`/subagents/` + basename) — scan-time ATTRIBUTION, the strictest.
+ *    Deriving an agent id from a path is a claim about ownership, so it demands
+ *    the directory too. That is why the flat project-level layout (`…/<project>/
+ *    agent-<id>.jsonl`, ~8% of agents) gets no id from here and survives only
+ *    when its lines carry an inline `agentId` — which they do.
+ * 2. `AGENT_FILE_RE` (store.ts) — read-time CLASSIFICATION by basename only, so
+ *    it covers the flat layout as well; it answers "is every line in this file
+ *    the same agent's", never "whose".
+ * 3. `agentFileCase()` (store.ts) — the SQL form, `LIKE '%/agent-%.jsonl'`. SQL
+ *    has no regex, so it is the loosest of the three; the leading `/` is what
+ *    keeps it from matching main transcripts under agent-named project dirs.
+ */
 export function agentIdFromPath(file: string): string | null {
   const m = /\/subagents\/agent-([^/]+)\.jsonl$/.exec(file);
   return m ? m[1]! : null;

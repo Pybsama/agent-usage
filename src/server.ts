@@ -10,7 +10,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { parseEntry, userPromptFromEntry } from "./parse";
 import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore, MetricsRow } from "./store";
-import { UNATTRIBUTED_PARENT } from "./store";
+import { AGENT_FILE_RE, UNATTRIBUTED_PARENT } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
   bestSnapshot,
@@ -711,6 +711,226 @@ export async function collectSessionPrompts(
   return out;
 }
 
+/** One subagent's delegation prompt + final report, as `/api/session-agent` returns it. */
+interface AgentDetail {
+  /** The delegation prompt in full (capped at `PROMPT_TEXT_MAX`), or null. */
+  prompt: string | null;
+  /** The agent's final report — its last assistant text — or null. */
+  result: string | null;
+  /** Histogram of the tool names the agent called, `{}` when it called none. */
+  toolCounts: Record<string, number>;
+  /** False when the transcript file is missing, unreadable or too large to read. */
+  available: boolean;
+  /** Why there is nothing (or no prompt) to show. */
+  reason?: string;
+  promptTruncated: boolean;
+  resultTruncated: boolean;
+}
+
+/**
+ * The prose of a message's `content`, or null when there is none.
+ *
+ * `skipToolResult` is the user-line rule: a turn carrying a `tool_result` block
+ * is the model's own tool loop, never a delegation prompt. Both shapes occur —
+ * a subagent's opening prompt line is very often a plain STRING content, which
+ * is why `userPromptFromEntry` (block-array oriented AND sidechain-rejecting)
+ * cannot be reused here: every line of an agent transcript is `isSidechain`.
+ */
+function messageText(content: unknown, skipToolResult: boolean): string | null {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  if (skipToolResult && content.some((b: any) => b?.type === "tool_result")) return null;
+  const parts = content
+    .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+    .map((b: any) => b.text as string);
+  return parts.length ? parts.join("\n") : null;
+}
+
+/**
+ * The delegation prompt carried by a user line, or null when the line is not a
+ * SUBSTANTIVE one. Roughly 5% of agent files (43% of the flat legacy layout)
+ * open with a literal `Warmup` line from a pre-warmed agent that was never
+ * given a task, and never contain a real prompt at all — those must read as
+ * "pre-warmed", not as a blank panel.
+ *
+ * The XML-noise rule is copied from `userPromptFromEntry`: a collapsed text
+ * starting with `<` is injected tool noise, EXCEPT `<!` (real prompts open with
+ * HTML comments and pasted `<!DOCTYPE …>` markup). The rest DELIBERATELY differs
+ * from that function:
+ *
+ * - `isSidechain` is allowed — every line of an agent transcript sets it, so the
+ *   sidechain skip would reject the entire input.
+ * - `isMeta` is allowed, and must stay allowed: a real delegation prompt was
+ *   found on an isMeta line. Do NOT add an isMeta skip.
+ * - A literal `Warmup` is dropped here (pre-warmed agents), which the shared
+ *   extractor has no reason to do.
+ * - Slash-command envelopes (`<command-name>` …) are NOT unwrapped here; they
+ *   fall out as XML noise, since a subagent is never launched by one.
+ */
+function agentPromptText(entry: any): string | null {
+  if (entry?.type !== "user" || entry?.message?.role !== "user") return null;
+  const text = messageText(entry.message.content, true);
+  if (text === null) return null;
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (!collapsed) return null;
+  if (collapsed === "Warmup") return null;
+  if (/^\[Request interrupted/.test(collapsed)) return null;
+  if (collapsed.startsWith("<") && !collapsed.startsWith("<!")) return null;
+  return text.trim();
+}
+
+/**
+ * Read ONE subagent's delegation prompt, final report and tool histogram out of
+ * the transcript the store resolved for it. Streamed line by line like
+ * `collectSessionPrompts` (agent files are small, but a main-transcript
+ * fallback file is not) and fail-soft: an unreadable file is `available: false`,
+ * never an error status.
+ *
+ * Two modes, decided by the file's BASENAME (the three on-disk layouts —
+ * session-nested, workflow-nested and flat project-level — share nothing else):
+ *
+ * - **Agent file** — every line belongs to this agent. First substantive user
+ *   line is the prompt; last assistant text is the report (~98% have one, async
+ *   agents sometimes don't).
+ * - **Main transcript** (one known real case: an agent whose own file exists
+ *   only under a different session) — lines are filtered by `agentId`, and if
+ *   none of them yielded a prompt the launching `toolUseResult.prompt` stands in.
+ *   When NO line matched the agent at all the agent's history is simply not in
+ *   this file any more, which is `no-agent-lines-in-transcript` and NOT the
+ *   "pre-warmed" story. This path is also the only one that can face a ~100 MB
+ *   file, so it is size-guarded by `PROMPT_BYTE_BUDGET`.
+ *
+ * The `entry.sessionId !== sessionId` guard is the same one `collectSessionPrompts`
+ * uses and is safe in both modes: every line of an agent file carries the PARENT
+ * session's id.
+ */
+export async function collectAgentDetail(
+  file: string,
+  sessionId: string,
+  agentId: string,
+  // Overridable only so tests can exercise the fallback size guard without
+  // writing 256 MB of fixtures; the endpoint always uses the constant.
+  opts: { byteBudget?: number } = {},
+): Promise<AgentDetail> {
+  const out: AgentDetail = {
+    prompt: null,
+    result: null,
+    // Prototype-less: tool names are third-party strings (MCP servers name their
+    // own tools), so a tool literally called `__proto__` or `constructor` must
+    // land as a plain own key instead of mutating/shadowing Object.prototype.
+    toolCounts: Object.create(null),
+    available: false,
+    promptTruncated: false,
+    resultTruncated: false,
+  };
+  // Remote roots default to a RELATIVE dir, so resolve against cwd as at scan time.
+  const path = isAbsolute(file) ? file : join(process.cwd(), file);
+  const isAgentFile = AGENT_FILE_RE.test(file);
+
+  let launchPrompt: string | null = null;
+  let lastAssistant: string | null = null;
+  // Fallback path only: did ANY line of this file belong to the agent? "No lines"
+  // and "lines but no prompt" are different stories to tell the user.
+  let sawAgentLine = false;
+
+  const handleLine = (line: string) => {
+    const entry = parseEntry(line) as any;
+    if (!entry) return;
+    // Replayed parent-session lines (and sessionId-less meta lines) belong elsewhere.
+    if (entry.sessionId !== sessionId) return;
+    if (!isAgentFile && entry.agentId !== agentId) {
+      // Not this agent's line — but the parent's tool_result for the launching
+      // Task call carries the delegation prompt verbatim, the only prompt source
+      // left when the agent's own lines are no longer in the file.
+      const r = entry.toolUseResult;
+      if (
+        launchPrompt === null &&
+        r && typeof r === "object" &&
+        r.agentId === agentId &&
+        typeof r.prompt === "string" && r.prompt.trim()
+      )
+        launchPrompt = r.prompt.trim();
+      return;
+    }
+    sawAgentLine = true;
+    if (entry.type === "user") {
+      if (out.prompt === null) out.prompt = agentPromptText(entry);
+      return;
+    }
+    if (entry.type !== "assistant") return;
+    const content = entry.message?.content;
+    if (Array.isArray(content))
+      for (const b of content as any[])
+        if (b?.type === "tool_use" && typeof b.name === "string" && b.name)
+          out.toolCounts[b.name] = (out.toolCounts[b.name] ?? 0) + 1;
+    const text = messageText(content, false);
+    // Last assistant message WITH text wins — a trailing tool-only turn must not
+    // blank out the report the turn before it.
+    if (text && text.trim()) lastAssistant = text.trim();
+  };
+
+  let opened = false;
+  try {
+    const handle = Bun.file(path);
+    if (!(await handle.exists())) return { ...out, reason: "file-missing" };
+    // Only the fallback path can point at a main transcript, which reaches
+    // ~100 MB — streaming that per click, for one agent's prompt, is not worth
+    // it. Agent files are small and always read.
+    if (!isAgentFile && handle.size > (opts.byteBudget ?? PROMPT_BYTE_BUDGET))
+      return { ...out, reason: "file-too-large" };
+    opened = true;
+    const reader = handle.stream().getReader();
+    const decoder = new TextDecoder();
+    let rest = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        rest += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = rest.indexOf("\n")) >= 0) {
+          handleLine(rest.slice(0, nl));
+          rest = rest.slice(nl + 1);
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    if (rest) handleLine(rest); // trailing line of a file with no final newline
+  } catch {
+    // Failed part-way through: keep what was parsed (same call as
+    // collectSessionPrompts makes). Never got a byte => the file is unreadable.
+    if (!opened) return { ...out, reason: "file-missing" };
+  }
+
+  out.available = true;
+  // Prompt and result are capped INDEPENDENTLY (either can be the long one), and
+  // through a function boundary — the accumulators above are written only from
+  // inside `handleLine`, which control-flow analysis cannot see, so reading them
+  // directly here would narrow them to their `null` initializers.
+  const prompt = capField(out.prompt ?? launchPrompt);
+  const result = capField(lastAssistant);
+  out.prompt = prompt.text;
+  out.promptTruncated = prompt.truncated;
+  out.result = result.text;
+  out.resultTruncated = result.truncated;
+  if (out.prompt === null)
+    out.reason =
+      !isAgentFile && !sawAgentLine
+        ? // The rows say the agent ran here, but the file no longer holds a
+          // single line of it — nothing to show, and nothing to blame on the
+          // agent (it may well have been a long, expensive one).
+          "no-agent-lines-in-transcript"
+        : "no-prompt-in-agent-file";
+  return out;
+}
+
+/** `capPromptText` lifted to the nullable case, with the flag it implies. */
+function capField(text: string | null): { text: string | null; truncated: boolean } {
+  if (text === null || text.length <= PROMPT_TEXT_MAX) return { text, truncated: false };
+  return { text: capPromptText(text), truncated: true };
+}
+
 /** How many ancestor directories `findSessionTranscript` probes. */
 const TRANSCRIPT_PROBE_DEPTH = 3;
 
@@ -981,6 +1201,22 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         filesMissing: read.filesMissing,
         prompts: read.prompts,
       });
+    }
+    if (path === "/api/session-agent") {
+      // ONE subagent's delegation prompt + final report + tool histogram, read
+      // on demand from that agent's own transcript (the timeline fetches this
+      // lazily per clicked bar — never in bulk). 400 on a missing param, 404
+      // when the session has no rows for the agent (which is also the
+      // session-membership check: a few agent ids recur across sessions).
+      // Everything else is a fail-soft 200 with `available` + `reason`.
+      const id = q.get("id");
+      const agentId = q.get("agent");
+      if (!id) return json({ error: "id is required" }, 400);
+      if (!agentId) return json({ error: "agent is required" }, 400);
+      const file = store.sessionAgentSourceFile(id, agentId);
+      if (!file) return json({ error: "agent not found in session" }, 404);
+      const detail = await collectAgentDetail(file, id, agentId);
+      return json({ agentId, ...detail });
     }
     if (path === "/api/models") {
       // No project => split across all projects (overview Models tab).
@@ -1419,7 +1655,8 @@ const INDEX_HTML = `<!doctype html>
   .expand-btn { background: var(--panel2); border: 1px solid var(--border);
     color: var(--muted); border-radius: 6px; padding: 3px 8px; font-size: 11px;
     cursor: pointer; white-space: nowrap; }
-  .expand-btn:hover { color: var(--fg); border-color: var(--accent); }
+  /* :hover lives in the shared small-button rule further down (with .show-more
+     and .copy-btn) — all three lit the same two properties. */
   .panel-expanded { position: fixed; inset: 16px; z-index: 100; overflow: auto;
     box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
   .panel-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 99; }
@@ -1485,6 +1722,43 @@ const INDEX_HTML = `<!doctype html>
   .tl-main { font-weight: 650; }
   .tl-cost { fill: var(--muted); }
   .tl-track { stroke: var(--border); stroke-width: 1; opacity: .4; }
+  /* A subagent bar/label is a control: it opens that agent's prompt + report. */
+  .tl-click { cursor: pointer; }
+  rect.tl-click:hover { stroke: var(--fg); stroke-width: 1; }
+  text.tl-click:hover { fill: var(--accent); }
+  .tl-click:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  /* The selected bar keeps a visible ring while its panel is open. */
+  rect.tl-selected { stroke: var(--accent); stroke-width: 2; }
+  text.tl-selected { fill: var(--accent); font-weight: 650; }
+  /* Clicked-subagent detail panel, directly under the waterfall inside the same
+     panel — a divider row, not nested panel chrome (same call as .prompt-row). */
+  .agent-detail { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+  .agent-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .agent-type { color: var(--fg); font-weight: 650; }
+  .agent-tools { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .agent-block { margin-top: 8px; }
+  .agent-block-label { color: var(--muted); font-size: 11px; text-transform: uppercase;
+    letter-spacing: .04em; margin-bottom: 3px; }
+  /* The .prompt-body inside a detail block already has its own left margin for
+     the prompt-row twisty; there is no twisty here, so drop it. */
+  .agent-block .prompt-body { margin-left: 0; }
+  /* Same story for the "N more chars" note: its 18px indent is the prompt-row
+     twisty's, and there is no twisty in this panel. */
+  .agent-detail .prompt-cut { margin-left: 0; }
+  .show-more { background: none; border: 1px solid var(--border); color: var(--muted);
+    border-radius: 6px; padding: 2px 9px; font: inherit; font-size: 11px; cursor: pointer;
+    margin-top: 6px; }
+  /* Session id + resume-command copy button in the drill-down meta line. */
+  .session-id { font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .copy-btn { background: none; border: 1px solid var(--border); color: var(--muted);
+    border-radius: 6px; padding: 1px 6px; margin-left: 6px; font: inherit; font-size: 11px;
+    cursor: pointer; vertical-align: baseline; }
+  /* One hover treatment for every small outline button. Must stay ABOVE
+     .copy-btn.copied: equal specificity, so source order decides whether
+     hovering a just-copied button drops it back out of the accent colour. */
+  .expand-btn:hover, .show-more:hover, .copy-btn:hover {
+    color: var(--fg); border-color: var(--accent); }
+  .copy-btn.copied { color: var(--accent); border-color: var(--accent); }
   .split-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
   .split-bar { height: 10px; border-radius: 3px; background: var(--accent); }
   .loading { color: var(--muted); padding: 24px 0; }

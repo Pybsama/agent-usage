@@ -5,6 +5,7 @@ import { join, relative } from "node:path";
 import { UsageScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
 import {
+  collectAgentDetail,
   collectSessionPrompts,
   startServer,
   type RunningServer,
@@ -901,5 +902,282 @@ describe("GET /api/session-prompts", () => {
       "replayed prompt",
       "after the fork",
     ]);
+  });
+});
+
+describe("GET /api/session-agent", () => {
+  // Own store + server, same reason as the session-prompts suite: these rows
+  // point at hand-written transcripts under a temp dir.
+  let adir: string;
+  let astore: SqliteStore;
+  let arunning: RunningServer;
+  let abase: string;
+
+  const arow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+    dedupKey: `${over.messageId} req`,
+    requestId: "req",
+    timestamp: "2026-07-20T10:00:00.000Z",
+    model: "claude-opus-4-8",
+    project: "/Users/rune/source/private/torrent-manager",
+    sessionId: "s1",
+    sourceFile: "/nowhere.jsonl",
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId: null,
+    ...over,
+  });
+
+  const aget = async (path: string) => {
+    const r = await fetch(abase + path);
+    return { status: r.status, body: await r.json() };
+  };
+
+  const jline = (o: Record<string, unknown>) => JSON.stringify(o) + "\n";
+  /** An agent-transcript user line: sidechain, plain STRING content by default. */
+  const aUser = (sessionId: string, content: unknown) =>
+    jline({ type: "user", isSidechain: true, sessionId, message: { role: "user", content } });
+  const aAsst = (sessionId: string, blocks: unknown[]) =>
+    jline({ type: "assistant", isSidechain: true, sessionId, message: { role: "assistant", content: blocks } });
+  const txt = (text: string) => ({ type: "text", text });
+  const tool = (name: string) => ({ type: "tool_use", id: "tu", name, input: {} });
+
+  beforeAll(async () => {
+    adir = mkdtempSync(join(tmpdir(), "claude-usage-agent-"));
+    astore = new SqliteStore(join(adir, "a.db"), { host: "test-host" });
+
+    // 1. Session-nested layout: …/<sessionId>/subagents/agent-<id>.jsonl.
+    const nested = join(adir, "s1", "subagents");
+    mkdirSync(nested, { recursive: true });
+    const nestedFile = join(nested, "agent-a1.jsonl");
+    writeFileSync(
+      nestedFile,
+      aUser("s1", "Review the plan and report blockers.") +
+        aAsst("s1", [tool("Read"), tool("Bash")]) +
+        aAsst("s1", [tool("Read")]) +
+        aAsst("s1", [txt("## Verdict\nNEEDS_WORK")]) +
+        // A trailing tool-only turn must NOT blank out the report above it.
+        aAsst("s1", [tool("Bash")]),
+    );
+    astore.upsert(arow({ messageId: "n1", sessionId: "s1", agentId: "a1", sourceFile: nestedFile }));
+    // The session's own main-transcript row: the agent-file-preferring
+    // resolution must not pick it over the agent's own file.
+    astore.upsert(arow({ messageId: "n0", sessionId: "s1", sourceFile: join(adir, "s1.jsonl") }));
+
+    // 2. Workflow-nested layout: …/subagents/workflows/wf_<id>/agent-<id>.jsonl.
+    const wfDir = join(adir, "s2", "subagents", "workflows", "wf_abc123");
+    mkdirSync(wfDir, { recursive: true });
+    const wfFile = join(wfDir, "agent-a2.jsonl");
+    writeFileSync(wfFile, aUser("s2", "Workflow step two.") + aAsst("s2", [txt("step two done")]));
+    astore.upsert(arow({ messageId: "w1", sessionId: "s2", agentId: "a2", sourceFile: wfFile }));
+
+    // 3. Flat project-level layout: …/<project>/agent-<id>.jsonl (~8% of agents),
+    //    with a BLOCK-ARRAY prompt rather than a plain string.
+    const flatFile = join(adir, "agent-a3.jsonl");
+    writeFileSync(
+      flatFile,
+      aUser("s3", [txt("Search the repo"), txt("for the parser.")]) +
+        aAsst("s3", [txt("Found it at src/parse.ts")]),
+    );
+    astore.upsert(arow({ messageId: "f1", sessionId: "s3", agentId: "a3", sourceFile: flatFile }));
+
+    // 4. Pre-warmed agent: a literal `Warmup` line and nothing else typed.
+    const warmFile = join(adir, "agent-a4.jsonl");
+    writeFileSync(
+      warmFile,
+      aUser("s4", "Warmup") +
+        aUser("s4", [{ type: "tool_result", tool_use_id: "t", content: "ok" }]) +
+        aUser("s4", "<system-reminder>noise</system-reminder>") +
+        aAsst("s4", [txt("I'm ready to help.")]),
+    );
+    astore.upsert(arow({ messageId: "wm", sessionId: "s4", agentId: "a4", sourceFile: warmFile }));
+
+    // 5. Async agent that never wrote a final report.
+    const asyncFile = join(adir, "agent-a5.jsonl");
+    writeFileSync(asyncFile, aUser("s5", "Go do the thing.") + aAsst("s5", [tool("Bash")]));
+    astore.upsert(arow({ messageId: "as", sessionId: "s5", agentId: "a5", sourceFile: asyncFile }));
+
+    // 6. Main-transcript fallback: the agent's own file lives under ANOTHER
+    //    session, so its rows here resolve to the parent's main transcript.
+    //    Lines are filtered by `agentId`, and the launching `toolUseResult`
+    //    supplies the prompt when the agent's own user line is gone.
+    const mainFile = join(adir, "s6.jsonl");
+    writeFileSync(
+      mainFile,
+      jline({ type: "user", sessionId: "s6", message: { role: "user", content: "parent typed this" } }) +
+        jline({
+          type: "user",
+          sessionId: "s6",
+          toolUseResult: { agentId: "a6", agentType: "Explore", prompt: "delegated via toolUseResult" },
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "done" }] },
+        }) +
+        jline({ type: "assistant", sessionId: "s6", agentId: "a6", message: { role: "assistant", content: [txt("agent report in main file")] } }) +
+        // Another session's line replayed into this file: the sessionId guard drops it.
+        jline({ type: "assistant", sessionId: "other", agentId: "a6", message: { role: "assistant", content: [txt("NOT this session")] } }),
+    );
+    astore.upsert(arow({ messageId: "m6", sessionId: "s6", agentId: "a6", sourceFile: mainFile }));
+
+    // 7. Indexed agent file that is gone from disk.
+    astore.upsert(
+      arow({ messageId: "g1", sessionId: "s7", agentId: "a7", sourceFile: join(adir, "agent-gone.jsonl") }),
+    );
+
+    // 8. Prompt AND result both past the 100k cap — the flags are independent.
+    const hugeFile = join(adir, "agent-a8.jsonl");
+    writeFileSync(
+      hugeFile,
+      aUser("s8", "p".repeat(100_050)) + aAsst("s8", [txt("r".repeat(100_020))]),
+    );
+    astore.upsert(arow({ messageId: "h8", sessionId: "s8", agentId: "a8", sourceFile: hugeFile }));
+
+    // 9. Fallback file that no longer contains a single line of the agent (its
+    //    history was rewritten/aged out). "Nothing of this agent is here" is a
+    //    different story from "pre-warmed, never given a task".
+    const goneFile = join(adir, "s9.jsonl");
+    writeFileSync(
+      goneFile,
+      jline({ type: "user", sessionId: "s9", message: { role: "user", content: "parent typed this" } }) +
+        jline({ type: "assistant", sessionId: "s9", message: { role: "assistant", content: [txt("parent reply")] } }),
+    );
+    astore.upsert(arow({ messageId: "z9", sessionId: "s9", agentId: "a9", sourceFile: goneFile }));
+
+    arunning = await startServer({
+      store: astore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(adir, "no-ratelimits"),
+    });
+    abase = `http://127.0.0.1:${arunning.port}`;
+  });
+
+  afterAll(() => {
+    arunning.stop();
+    astore.close();
+    rmSync(adir, { recursive: true, force: true });
+  });
+
+  test("session-nested agent file: prompt, final report and tool histogram", async () => {
+    const { status, body } = await aget("/api/session-agent?id=s1&agent=a1");
+    expect(status).toBe(200);
+    expect(body.agentId).toBe("a1");
+    expect(body.available).toBe(true);
+    expect(body.reason).toBeUndefined();
+    expect(body.prompt).toBe("Review the plan and report blockers.");
+    expect(body.result).toBe("## Verdict\nNEEDS_WORK");
+    expect(body.toolCounts).toEqual({ Read: 2, Bash: 2 });
+    expect(body.promptTruncated).toBe(false);
+    expect(body.resultTruncated).toBe(false);
+  });
+
+  test("workflow-nested agent file is read the same way", async () => {
+    const { status, body } = await aget("/api/session-agent?id=s2&agent=a2");
+    expect(status).toBe(200);
+    expect(body.prompt).toBe("Workflow step two.");
+    expect(body.result).toBe("step two done");
+  });
+
+  test("flat project-level agent file, block-array prompt", async () => {
+    const { body } = await aget("/api/session-agent?id=s3&agent=a3");
+    expect(body.available).toBe(true);
+    expect(body.prompt).toBe("Search the repo\nfor the parser.");
+    expect(body.result).toBe("Found it at src/parse.ts");
+  });
+
+  test("a pre-warmed agent is available with no prompt, not an error", async () => {
+    const { status, body } = await aget("/api/session-agent?id=s4&agent=a4");
+    expect(status).toBe(200);
+    expect(body.available).toBe(true);
+    expect(body.prompt).toBeNull();
+    expect(body.reason).toBe("no-prompt-in-agent-file");
+    // The warmup reply is still the last assistant text — it just isn't a task.
+    expect(body.result).toBe("I'm ready to help.");
+  });
+
+  test("async agent with no final assistant text: result null, still available", async () => {
+    const { body } = await aget("/api/session-agent?id=s5&agent=a5");
+    expect(body.available).toBe(true);
+    expect(body.prompt).toBe("Go do the thing.");
+    expect(body.result).toBeNull();
+    expect(body.toolCounts).toEqual({ Bash: 1 });
+  });
+
+  test("main-transcript fallback: agentId filter + toolUseResult prompt", async () => {
+    const { body } = await aget("/api/session-agent?id=s6&agent=a6");
+    expect(body.available).toBe(true);
+    expect(body.prompt).toBe("delegated via toolUseResult");
+    expect(body.result).toBe("agent report in main file");
+  });
+
+  test("missing transcript is available:false / file-missing", async () => {
+    const { status, body } = await aget("/api/session-agent?id=s7&agent=a7");
+    expect(status).toBe(200);
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("file-missing");
+    expect(body.prompt).toBeNull();
+    expect(body.result).toBeNull();
+  });
+
+  test("prompt and result are capped independently", async () => {
+    const { body } = await aget("/api/session-agent?id=s8&agent=a8");
+    expect(body.prompt.length).toBe(100_000);
+    expect(body.result.length).toBe(100_000);
+    expect(body.promptTruncated).toBe(true);
+    expect(body.resultTruncated).toBe(true);
+  });
+
+  test("fallback file with no lines of the agent gets its OWN reason", async () => {
+    const { status, body } = await aget("/api/session-agent?id=s9&agent=a9");
+    expect(status).toBe(200);
+    expect(body.available).toBe(true);
+    expect(body.prompt).toBeNull();
+    // NOT "no-prompt-in-agent-file": that one means pre-warmed, which this
+    // agent (potentially a long, expensive one) has no evidence of being.
+    expect(body.reason).toBe("no-agent-lines-in-transcript");
+    // The parent's own prose must not leak in as this agent's report.
+    expect(body.result).toBeNull();
+  });
+
+  test("an oversized FALLBACK file is refused rather than streamed", async () => {
+    const goneFile = join(adir, "s9.jsonl");
+    const d = await collectAgentDetail(goneFile, "s9", "a9", { byteBudget: 10 });
+    expect(d.available).toBe(false);
+    expect(d.reason).toBe("file-too-large");
+    expect(d.prompt).toBeNull();
+    // An agent's OWN file is small by construction and always read, budget or not.
+    const agentFile = join(adir, "s1", "subagents", "agent-a1.jsonl");
+    const own = await collectAgentDetail(agentFile, "s1", "a1", { byteBudget: 10 });
+    expect(own.available).toBe(true);
+    expect(own.prompt).toBe("Review the plan and report blockers.");
+  });
+
+  test("a tool literally named __proto__ does not corrupt the histogram", async () => {
+    const protoFile = join(adir, "agent-a10.jsonl");
+    writeFileSync(
+      protoFile,
+      aUser("s10", "Call the odd tool.") +
+        aAsst("s10", [tool("__proto__"), tool("constructor"), tool("Read")]) +
+        aAsst("s10", [txt("done")]),
+    );
+    const d = await collectAgentDetail(protoFile, "s10", "a10");
+    expect(d.toolCounts["__proto__"]).toBe(1);
+    expect(d.toolCounts["constructor"]).toBe(1);
+    expect(d.toolCounts["Read"]).toBe(1);
+    // All three are OWN keys, so the client's Object.entries() lists every tool
+    // (on a plain {} literal, `__proto__` would have been swallowed as a
+    // prototype assignment and `constructor` would have started at a function).
+    expect(Object.keys(d.toolCounts).sort()).toEqual(["Read", "__proto__", "constructor"]);
+    expect(JSON.parse(JSON.stringify(d.toolCounts)).__proto__).toBe(1);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  test("400 without params, 404 for an agent that isn't in the session", async () => {
+    expect((await aget("/api/session-agent?agent=a1")).status).toBe(400);
+    expect((await aget("/api/session-agent?id=s1")).status).toBe(400);
+    // Real agent id, wrong session — the store query IS the membership check.
+    expect((await aget("/api/session-agent?id=s2&agent=a1")).status).toBe(404);
+    expect((await aget("/api/session-agent?id=s1&agent=nope")).status).toBe(404);
   });
 });

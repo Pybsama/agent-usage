@@ -72,6 +72,11 @@ CREATE TABLE IF NOT EXISTS messages (
 -- call is a full table scan; the dashboard /api/limits hot path issues several
 -- per request. IF NOT EXISTS + running on each open backfills existing DBs.
 CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
+-- Session index for the drill-down queries (sessionDetail / sessionTimeline /
+-- sessionTranscriptFiles / sessionAgentSourceFile), all of which filter on a
+-- single session_id. Same IF NOT EXISTS + run-on-every-open backfill as above,
+-- so an existing DB gains it without a cursor reset.
+CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
 
 CREATE TABLE IF NOT EXISTS cursors (
   file        TEXT PRIMARY KEY,
@@ -431,6 +436,52 @@ export interface TimelineSpan {
   costUSD: number;
   totalTokens: number;
   messages: number;
+  /**
+   * The `wf_…` workflow this subagent was spawned inside, derived from its
+   * transcript path (`…/subagents/workflows/wf_x/agent-y.jsonl`); null for a
+   * plain subagent and for the main-loop span.
+   *
+   * Deliberately the ONLY thing published from the resolved source file — the
+   * path itself stays store-internal (the API binds to 0.0.0.0 unauthenticated,
+   * and filesystem layout is not the client's business).
+   */
+  workflowId: string | null;
+}
+
+/** `…/subagents/workflows/wf_<id>/agent-<x>.jsonl` → the `wf_<id>` segment. */
+const WORKFLOW_DIR_RE = /\/workflows\/(wf_[^/]+)\//;
+
+/** The `wf_…` id a transcript path sits under, or null. Exported for tests. */
+export function workflowIdFromPath(file: string | null): string | null {
+  return (file && WORKFLOW_DIR_RE.exec(file)?.[1]) || null;
+}
+
+/**
+ * A subagent's own transcript is `agent-<id>.jsonl` in THREE observed layouts:
+ * session-nested (`…/<sessionId>/subagents/`), workflow-nested
+ * (`…/subagents/workflows/wf_<id>/`) and flat project-level (`…/<project>/`,
+ * ~8% of agents). Only the BASENAME is common to all three, so detection is by
+ * basename — a `/subagents/` path test misses the flat layout entirely.
+ *
+ * Looser than `agentIdFromPath` (parse.ts) on purpose — see the rundown of the
+ * three rules there. This one only classifies a file; it never names an owner,
+ * so it does not need the directory the way scan-time attribution does.
+ */
+export const AGENT_FILE_RE = /(^|\/)agent-[^/]+\.jsonl$/;
+
+/**
+ * The SQL form of `AGENT_FILE_RE`: an aggregate that prefers a subagent's OWN
+ * transcript over any other file its rows were seen in. SQLite's LIKE has no
+ * regex, so this is the loosest of the three rules (see `agentIdFromPath` in
+ * parse.ts) — but the leading `/` is load-bearing: the unanchored
+ * `'%agent-%.jsonl'` also matches 37 real MAIN transcripts whose project
+ * directory is named after an agent worktree.
+ *
+ * Takes the column so a joined query can qualify it (`m.source_file`) without
+ * string-surgery on the fragment.
+ */
+function agentFileCase(col = "source_file"): string {
+  return `MAX(CASE WHEN ${col} LIKE '%/agent-%.jsonl' THEN ${col} END)`;
 }
 
 /**
@@ -1788,6 +1839,8 @@ export class SqliteStore
                 SUM(m.cache_write_5m) AS cacheWrite5m,
                 SUM(m.cache_write_1h) AS cacheWrite1h,
                 COUNT(*) AS messages,
+                ${agentFileCase("m.source_file")} AS agentFile,
+                MAX(m.source_file) AS anyFile,
                 l.agent_type AS agentType, l.skill AS skill
          FROM messages m
          LEFT JOIN (SELECT agent_id, MAX(agent_type) AS agent_type, MAX(skill) AS skill
@@ -1803,6 +1856,8 @@ export class SqliteStore
       endIso: string;
       agentType: string | null;
       skill: string | null;
+      agentFile: string | null;
+      anyFile: string | null;
     })[];
     if (!rows.length) return null;
 
@@ -1817,6 +1872,12 @@ export class SqliteStore
       messages: number;
       model: string; // running dominant (max-cost) model
       bestCost: number;
+      // Source-file resolution, folded across the span's per-model rows: the
+      // greatest agent-<id>.jsonl path seen (the subagent's own transcript) and,
+      // as a fallback, the greatest path of any kind. Only `workflowId` is
+      // published from them — the paths never leave the store.
+      agentFile: string | null;
+      anyFile: string | null;
     }
     // agent_id NULL is the main loop; this sentinel key can't collide with a real
     // agent id (it isn't a valid UUID and carries the NUL escape, never a byte).
@@ -1842,9 +1903,14 @@ export class SqliteStore
             messages: 0,
             model: r.model,
             bestCost: -Infinity,
+            agentFile: null,
+            anyFile: null,
           }),
         );
       }
+      if (r.agentFile && (!a.agentFile || r.agentFile > a.agentFile))
+        a.agentFile = r.agentFile;
+      if (r.anyFile && (!a.anyFile || r.anyFile > a.anyFile)) a.anyFile = r.anyFile;
       a.costUSD += cost;
       a.totalTokens += tokens;
       a.messages += r.messages;
@@ -1868,6 +1934,7 @@ export class SqliteStore
       costUSD: a.costUSD,
       totalTokens: a.totalTokens,
       messages: a.messages,
+      workflowId: workflowIdFromPath(a.agentFile ?? a.anyFile),
     });
 
     const mainAcc = accs.get(MAIN_KEY);
@@ -1880,6 +1947,31 @@ export class SqliteStore
           (x.agentId! < y.agentId! ? -1 : 1),
       );
     return { main: mainAcc ? toSpan(mainAcc) : null, agents };
+  }
+
+  /**
+   * The transcript file to read ONE subagent's prompt/result out of, or null
+   * when the session has no rows for that agent id (the server turns that into
+   * a 404 — the query doubles as the session-membership check, since 4 agent
+   * ids recur across sessions).
+   *
+   * Same agent-file-preferring resolution as `sessionTimeline`: the subagent's
+   * own `agent-<id>.jsonl` if any of its rows were read from one, otherwise any
+   * file its rows came from — for a handful of agents that is the parent's main
+   * transcript, which the server can still filter by `agentId`.
+   */
+  sessionAgentSourceFile(sessionId: string, agentId: string): string | null {
+    const r = this.db
+      .query(
+        `SELECT ${agentFileCase()} AS agentFile, MAX(source_file) AS anyFile,
+                COUNT(*) AS n
+         FROM messages WHERE session_id = ? AND agent_id = ?`,
+      )
+      .get(sessionId, agentId) as
+      | { agentFile: string | null; anyFile: string | null; n: number }
+      | null;
+    if (!r || !r.n) return null;
+    return r.agentFile ?? r.anyFile;
   }
 
   /**

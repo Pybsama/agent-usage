@@ -865,6 +865,113 @@ describe("SqliteStore.sessionTimeline", () => {
     expect(t.agents.find((a) => a.agentId === "late")!.messages).toBe(1);
     store.close();
   });
+
+  test("workflowId is derived from a workflow-nested transcript path only", () => {
+    const store = new SqliteStore(join(dir, "tl7.db"), { host: "h" });
+    store.upsert(row({ messageId: "m", sessionId: "s1", sourceFile: "/p/s1.jsonl" }));
+    store.upsert(row({
+      messageId: "nested", sessionId: "s1", agentId: "nested",
+      sourceFile: "/p/s1/subagents/agent-nested.jsonl",
+    }));
+    store.upsert(row({
+      messageId: "wf", sessionId: "s1", agentId: "wf",
+      sourceFile: "/p/s1/subagents/workflows/wf_2d86fa35-9ac/agent-wf.jsonl",
+    }));
+    store.upsert(row({
+      messageId: "flat", sessionId: "s1", agentId: "flat",
+      sourceFile: "/p/agent-flat.jsonl",
+    }));
+    const t = store.sessionTimeline("s1")!;
+    const by = new Map(t.agents.map((a) => [a.agentId, a.workflowId]));
+    expect(t.main!.workflowId).toBeNull();
+    expect(by.get("nested")).toBeNull();
+    expect(by.get("wf")).toBe("wf_2d86fa35-9ac");
+    expect(by.get("flat")).toBeNull();
+    // No filesystem path is published over the wire — workflowId is the only
+    // thing derived from the resolved source file.
+    expect(JSON.stringify(t)).not.toContain(".jsonl");
+    store.close();
+  });
+
+  test("workflowId survives an agent whose rows also came from the main transcript", () => {
+    const store = new SqliteStore(join(dir, "tl8.db"), { host: "h" });
+    // Same agent, two models, two files: the agent-file path must win the fold
+    // regardless of which row sorts higher as a plain string.
+    store.upsert(row({
+      messageId: "x", sessionId: "s1", agentId: "a1", model: "claude-opus-4-8",
+      sourceFile: "/p/zzz-main.jsonl",
+    }));
+    store.upsert(row({
+      messageId: "y", sessionId: "s1", agentId: "a1", model: "claude-sonnet-5",
+      sourceFile: "/p/s1/subagents/workflows/wf_x1/agent-a1.jsonl",
+    }));
+    expect(store.sessionTimeline("s1")!.agents[0]!.workflowId).toBe("wf_x1");
+    store.close();
+  });
+});
+
+describe("SqliteStore.sessionAgentSourceFile", () => {
+  test("prefers the agent's OWN transcript over any other file its rows came from", () => {
+    const store = new SqliteStore(join(dir, "asf1.db"), { host: "h" });
+    store.upsert(row({
+      messageId: "x", sessionId: "s1", agentId: "a1",
+      sourceFile: "/p/zzz-main.jsonl",
+    }));
+    store.upsert(row({
+      messageId: "y", sessionId: "s1", agentId: "a1", model: "claude-sonnet-5",
+      sourceFile: "/p/s1/subagents/agent-a1.jsonl",
+    }));
+    expect(store.sessionAgentSourceFile("s1", "a1")).toBe("/p/s1/subagents/agent-a1.jsonl");
+    store.close();
+  });
+
+  test("resolves all three agent-file layouts", () => {
+    const store = new SqliteStore(join(dir, "asf2.db"), { host: "h" });
+    const files: Record<string, string> = {
+      nested: "/p/s1/subagents/agent-nested.jsonl",
+      wf: "/p/s1/subagents/workflows/wf_a/agent-wf.jsonl",
+      flat: "/p/agent-flat.jsonl",
+    };
+    for (const [id, f] of Object.entries(files))
+      store.upsert(row({ messageId: id, sessionId: "s1", agentId: id, sourceFile: f }));
+    for (const [id, f] of Object.entries(files))
+      expect(store.sessionAgentSourceFile("s1", id)).toBe(f);
+    store.close();
+  });
+
+  test("falls back to the main transcript when the agent has no file of its own", () => {
+    const store = new SqliteStore(join(dir, "asf3.db"), { host: "h" });
+    store.upsert(row({
+      messageId: "m", sessionId: "s1", agentId: "a1", sourceFile: "/p/s1.jsonl",
+    }));
+    expect(store.sessionAgentSourceFile("s1", "a1")).toBe("/p/s1.jsonl");
+    store.close();
+  });
+
+  test("a project dir named after an agent worktree is NOT mistaken for an agent file", () => {
+    // The `/` anchor in the LIKE: unanchored, `%agent-%.jsonl` also matches 37
+    // real MAIN transcripts sitting in a project dir named `…-agent-worktree`.
+    const store = new SqliteStore(join(dir, "asf4.db"), { host: "h" });
+    const main = "/p/-Users-rune-source-agent-worktree/s1.jsonl";
+    const own = "/p/-Users-rune-source-agent-worktree/s1/subagents/agent-a1.jsonl";
+    store.upsert(row({ messageId: "m", sessionId: "s1", agentId: "a1", sourceFile: main }));
+    store.upsert(row({
+      messageId: "o", sessionId: "s1", agentId: "a1", model: "claude-sonnet-5", sourceFile: own,
+    }));
+    expect(store.sessionAgentSourceFile("s1", "a1")).toBe(own);
+    store.close();
+  });
+
+  test("null for an agent that isn't in the session (the membership check)", () => {
+    const store = new SqliteStore(join(dir, "asf5.db"), { host: "h" });
+    store.upsert(row({
+      messageId: "a", sessionId: "s1", agentId: "a1",
+      sourceFile: "/p/s1/subagents/agent-a1.jsonl",
+    }));
+    expect(store.sessionAgentSourceFile("s2", "a1")).toBeNull();
+    expect(store.sessionAgentSourceFile("s1", "nope")).toBeNull();
+    store.close();
+  });
 });
 
 describe("session_meta migration (cursor reset only on existing DBs)", () => {

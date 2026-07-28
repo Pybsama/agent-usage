@@ -201,12 +201,27 @@ interface TimelineSpan {
   costUSD: number;
   totalTokens: number;
   messages: number;
+  /** `wf_…` when the agent ran inside a workflow; null otherwise. */
+  workflowId: string | null;
 }
 interface SessionTimeline {
   sessionId: string;
   generatedAt: string;
   main: TimelineSpan | null;
   agents: TimelineSpan[];
+}
+// Mirrors the /api/session-agent envelope (server.ts). `available: false` means
+// only one thing: the agent's transcript is gone. A readable file with no real
+// delegation prompt is `available: true` + `prompt: null` + a `reason`.
+interface AgentDetail {
+  agentId: string;
+  prompt: string | null;
+  result: string | null;
+  toolCounts: Record<string, number>;
+  available: boolean;
+  reason?: string;
+  promptTruncated: boolean;
+  resultTruncated: boolean;
 }
 // Mirrors the /api/session-prompts envelope (server.ts). `available: true`
 // implies a non-empty `prompts`; every other outcome is a 200 with
@@ -2498,7 +2513,18 @@ function renderWindowBar(): HTMLElement {
   return bar;
 }
 
+/**
+ * Bumped on every `renderRoute` entry. The per-route renderers below await
+ * several fetches before their single `app.replaceChildren`, so a slow route
+ * that has since been navigated away from would otherwise paint its page over
+ * whatever the newer route already rendered (pressing Back out of a heavy
+ * session was the visible case). Each captures the token at entry and bails
+ * right before it writes.
+ */
+let routeReq = 0;
+
 async function renderRoute(): Promise<void> {
+  const token = ++routeReq;
   const hash = location.hash;
   const detail = hash.match(/^#\/project\/(.+)$/);
   const session = hash.match(/^#\/session\/(.+)$/);
@@ -2561,13 +2587,16 @@ async function renderRoute(): Promise<void> {
       backdrop.onclick = () => collapseExpandedPanel();
       layout.prepend(backdrop);
     }
+    if (token !== routeReq) return; // navigated away while the overview loaded
     app.replaceChildren(renderHeader(summary!), layout);
   } catch (err) {
+    if (token !== routeReq) return;
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
   }
 }
 
 async function renderDetail(project: string): Promise<void> {
+  const token = routeReq;
   app.replaceChildren(el("div", { class: "loading" }, "Loading project…"));
   const [usage, models, sess] = await Promise.all([
     getJSON<{ days: DayTotals[] }>("/api/usage?project=" + encodeURIComponent(project)),
@@ -2576,6 +2605,7 @@ async function renderDetail(project: string): Promise<void> {
       "/api/sessions?project=" + encodeURIComponent(project),
     ),
   ]);
+  if (token !== routeReq) return; // a newer route owns the page now
   sub.textContent = project;
   const back = el("a", { class: "back" }, "← All projects");
   back.onclick = () => {
@@ -2607,11 +2637,187 @@ function truncLabel(s: string, max: number): string {
 }
 
 /**
+ * `/api/session-agent` responses, keyed `<sessionId>:<agentId>` — an agent id is
+ * NOT unique on its own (4 real ids recur across sessions). Module-scope so
+ * re-opening a bar (or coming back to the page) is instant; it is a pure
+ * response cache, and the transcript it mirrors is immutable history.
+ *
+ * The SELECTION state below is the opposite: renderSessionDetail rebuilds the
+ * whole DOM on every call, so a remembered selection would point at nodes that
+ * no longer exist. It is reset there unconditionally.
+ */
+const agentDetailCache = new Map<string, AgentDetail>();
+/**
+ * Most agent details kept. A long browsing session across many drill-downs
+ * would otherwise grow the map without bound, and each entry holds up to 200k
+ * chars of prose. FIFO on Map insertion order — recency of USE is not tracked,
+ * because a re-read costs one small file read.
+ */
+const AGENT_CACHE_MAX = 100;
+
+/**
+ * Requests already out for a `<sessionId>:<agentId>` key. Clicking a bar, closing
+ * it and clicking it again (or two bars racing) must not fire the same fetch
+ * twice — the cache only fills once a response lands, so it cannot dedup the
+ * window in between.
+ */
+const agentDetailInFlight = new Map<string, Promise<AgentDetail>>();
+
+/**
+ * Cache a response only if it is FINAL. `available: false` is a transient
+ * file-level failure as often as not, and `result === null` usually just means
+ * the agent is still running — caching either would make a "no report" answer
+ * permanent for the rest of the page's life.
+ */
+function cacheAgentDetail(key: string, d: AgentDetail): void {
+  if (!d.available || d.result === null) return;
+  agentDetailCache.set(key, d);
+  while (agentDetailCache.size > AGENT_CACHE_MAX) {
+    const oldest = agentDetailCache.keys().next();
+    if (oldest.done) break;
+    agentDetailCache.delete(oldest.value);
+  }
+}
+
+/** The subagent whose detail panel is open, or null for none. */
+let selectedAgentId: string | null = null;
+/** Whether that panel's result block is showing past the clamp. */
+let agentResultExpanded = false;
+
+/** Reset the timeline's per-page selection state (see the cache note above). */
+function resetAgentSelection(): void {
+  selectedAgentId = null;
+  agentResultExpanded = false;
+}
+
+/** How much of an agent's report shows before "show more". */
+const AGENT_RESULT_CLAMP = 500;
+
+/** Why a `/api/session-agent` response has no prompt, in the user's words. */
+const AGENT_REASONS: Record<string, string> = {
+  "file-missing": "This agent's transcript is no longer on disk.",
+  // ONLY this one means "pre-warmed": it is the agent's own file, read in full,
+  // with no task in it. The two below are the file failing us, not the agent
+  // having done nothing — several of them are long, expensive agents.
+  "no-prompt-in-agent-file":
+    "This agent was pre-warmed and never given a task — no prompt was recorded.",
+  "no-agent-lines-in-transcript":
+    "This agent's lines are no longer present in the session transcript — prompt unavailable.",
+  "file-too-large":
+    "The transcript this agent's messages came from is too large to read on demand.",
+};
+
+/** Own-property lookup (server-supplied key), with a generic fallback. */
+function agentReasonText(reason: string | undefined): string {
+  return reason && Object.hasOwn(AGENT_REASONS, reason)
+    ? AGENT_REASONS[reason]!
+    : "No prompt recorded for this agent.";
+}
+
+/** A `pre-wrap` block of untrusted transcript prose under a small caption. */
+function agentTextBlock(label: string, text: string): HTMLElement {
+  const box = el("div", { class: "agent-block" });
+  box.append(el("div", { class: "agent-block-label" }, label));
+  // Text node only (el() appends strings as text) — transcript prose is
+  // untrusted and never touches innerHTML.
+  box.append(el("div", { class: "prompt-body" }, text));
+  return box;
+}
+
+/**
+ * The detail panel for one clicked subagent bar: what the timeline already
+ * knows (type, skill, model, times, cost) painted immediately, plus the lazily
+ * fetched prompt and report. `d === null` is the in-flight skeleton — the span
+ * data alone, so the panel never flashes empty.
+ */
+function renderAgentDetail(
+  s: TimelineSpan,
+  d: AgentDetail | null,
+  error: unknown,
+  onToggleResult: () => void,
+): HTMLElement {
+  const box = el("div", { class: "agent-detail" });
+
+  const head = el("div", { class: "agent-head" });
+  head.append(el("span", { class: "agent-type" }, s.agentType ?? "unknown agent"));
+  if (s.skill) head.append(el("span", { class: "pill" }, "skill: " + s.skill));
+  if (s.workflowId) head.append(el("span", { class: "pill" }, s.workflowId));
+  head.append(el("span", { class: "pill" }, modelLabel(s.model)));
+  box.append(head);
+
+  const a = Date.parse(s.startIso);
+  const b = Date.parse(s.endIso);
+  const durMin = Math.round((b - a) / 60_000);
+  const dur = b <= a ? "instant" : durMin < 60 ? `${durMin} min` : `${(durMin / 60).toFixed(1)} h`;
+  box.append(
+    el(
+      "div",
+      { class: "sub" },
+      [
+        `${timelineTimeLabel(new Date(a), true)}–${timelineTimeLabel(new Date(b), true)} (${dur})`,
+        formatUsd(s.costUSD),
+        `${formatTokens(s.totalTokens)} tokens`,
+        `${s.messages} messages`,
+      ].join(" · "),
+    ),
+  );
+
+  if (error !== null) {
+    box.append(el("div", { class: "warn" }, `Error: ${errorText(error)}`));
+    return box;
+  }
+  if (!d) {
+    box.append(el("div", { class: "muted" }, "Loading prompt…"));
+    return box;
+  }
+
+  const tools = Object.entries(d.toolCounts ?? {}).sort((x, y) => y[1] - x[1]);
+  if (tools.length) {
+    const row = el("div", { class: "agent-tools" });
+    for (const [name, n] of tools) row.append(el("span", { class: "pill" }, `${name} ×${n}`));
+    box.append(row);
+  }
+
+  if (d.prompt) {
+    box.append(agentTextBlock("Prompt", d.prompt));
+    if (d.promptTruncated) box.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
+  } else {
+    box.append(el("div", { class: "muted" }, agentReasonText(d.reason)));
+  }
+
+  if (d.result) {
+    const long = d.result.length > AGENT_RESULT_CLAMP;
+    const shown =
+      long && !agentResultExpanded
+        ? d.result.slice(0, AGENT_RESULT_CLAMP).replace(LONE_HIGH_SURROGATE_END, "") + "…"
+        : d.result;
+    box.append(agentTextBlock("Result", shown));
+    if (d.resultTruncated && agentResultExpanded)
+      box.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
+    if (long) {
+      const btn = el("button", { class: "show-more" }, agentResultExpanded ? "show less" : "show more");
+      btn.onclick = onToggleResult;
+      box.append(btn);
+    }
+  } else if (d.available) {
+    box.append(
+      el("div", { class: "muted" }, "No final report recorded (async agents sometimes have none)."),
+    );
+  }
+  return box;
+}
+
+/**
  * Per-session waterfall (PLAN-right-rail-charts PR 4): the main loop as one bar
  * spanning first→last message, with one bar per subagent beneath at its real
  * times. Color = dominant model, width = duration, hover = full detail. A time
  * axis runs along the top. Long sessions cap at MAX_ROWS agents (costliest kept)
  * with a muted "+N more" note so nothing is silently dropped.
+ *
+ * Clicking a subagent bar (or its gutter label) opens that agent's delegation
+ * prompt and final report in a panel below the chart, fetched lazily one agent
+ * per click — the whole reason the SVG tooltip stays a summary and never
+ * carries prompt text.
  */
 function renderSessionTimeline(t: SessionTimeline): HTMLElement {
   const panel = el("div", { class: "panel" });
@@ -2696,6 +2902,91 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     svg.append(lbl);
   }
 
+  // The lazily-filled detail panel below the chart, plus the per-agent handles
+  // the selection highlight is toggled on.
+  const detail = el("div", { class: "agent-detail-slot" });
+  // Keyed by ROW INDEX, not agent id: nothing guarantees a session's rows carry
+  // distinct agent ids, and a duplicate would leave one row's highlight orphaned
+  // (or lit forever) since a Map can hold only one entry per key.
+  const clickable = new Map<number, { agentId: string; nodes: SVGElement[] }>();
+  const applySelection = () => {
+    for (const { agentId, nodes } of clickable.values()) {
+      const on = agentId === selectedAgentId;
+      for (const n of nodes) {
+        n.classList.toggle("tl-selected", on);
+        // The bar is the row's focusable control (it is the one seeded with
+        // aria-expanded below), so it is the one that reports the panel state.
+        if (n.hasAttribute("aria-expanded")) n.setAttribute("aria-expanded", on ? "true" : "false");
+      }
+    }
+  };
+
+  // Responses this panel has seen but the cache policy declined to keep (a still
+  // running agent, an unreadable file). Panel-local and short-lived, so re-opening
+  // the bar still re-fetches — this only stops the panel from blanking between a
+  // render and its own "show more" toggle.
+  const uncached = new Map<string, AgentDetail>();
+
+  const show = (s: TimelineSpan, error: unknown = null, refocusShowMore = false) => {
+    const key = t.sessionId + ":" + s.agentId;
+    const cached = agentDetailCache.get(key) ?? uncached.get(key) ?? null;
+    detail.replaceChildren(
+      renderAgentDetail(s, cached, error, () => {
+        agentResultExpanded = !agentResultExpanded;
+        // The toggle rebuilds the panel, destroying the button that was pressed:
+        // without this, keyboard focus falls to <body> and the user cannot
+        // collapse what they just expanded.
+        show(s, null, true);
+      }),
+    );
+    if (refocusShowMore) detail.querySelector<HTMLElement>(".show-more")?.focus();
+  };
+
+  const open = (s: TimelineSpan) => {
+    if (s.agentId === null) return;
+    if (selectedAgentId === s.agentId) {
+      // Clicking the open bar closes it.
+      resetAgentSelection();
+      detail.replaceChildren();
+      applySelection();
+      return;
+    }
+    selectedAgentId = s.agentId;
+    agentResultExpanded = false;
+    applySelection();
+    show(s);
+    const key = t.sessionId + ":" + s.agentId;
+    if (agentDetailCache.has(key)) return;
+    // A response is only ever rendered into THIS panel while it is still the
+    // selected agent AND still in the document: agent ids recur across sessions,
+    // so id equality alone would let a slow response for session A paint into
+    // the freshly-rendered timeline of session B.
+    const stillOurs = () => selectedAgentId === s.agentId && detail.isConnected;
+    let req = agentDetailInFlight.get(key);
+    if (!req) {
+      req = getJSON<AgentDetail>(
+        "/api/session-agent?id=" + encodeURIComponent(t.sessionId) +
+          "&agent=" + encodeURIComponent(s.agentId),
+      );
+      agentDetailInFlight.set(key, req);
+      // Clear the slot on settle whoever else is awaiting it, so a failed fetch
+      // can be retried by clicking again.
+      void req.then(
+        () => agentDetailInFlight.delete(key),
+        () => agentDetailInFlight.delete(key),
+      );
+    }
+    req
+      .then((d) => {
+        cacheAgentDetail(key, d);
+        if (!agentDetailCache.has(key)) uncached.set(key, d);
+        if (stillOurs()) show(s);
+      })
+      .catch((err) => {
+        if (stillOurs()) show(s, err);
+      });
+  };
+
   const MIN_BAR = 3;
   rows.forEach((s, i) => {
     const y = padT + i * rowH;
@@ -2766,11 +3057,38 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     });
     clbl.textContent = formatUsd(s.costUSD);
     svg.append(clbl);
+
+    // A subagent row is a control: its bar AND its gutter label open the detail
+    // panel, by click or by Enter/Space (same keyboard contract as the session
+    // H1 below — a mouse-only control is not reachable at all by keyboard).
+    if (!isMain && s.agentId !== null) {
+      const nodes = [rect, glabel];
+      for (const n of nodes) {
+        n.classList.add("tl-click");
+        // ONE tab stop per row: the bar is the control, the gutter label is the
+        // same control's second hit area. -1 keeps the label clickable and
+        // focusable by script without doubling the keyboard path through the row.
+        n.setAttribute("tabindex", n === rect ? "0" : "-1");
+        n.setAttribute("role", "button");
+        if (n === rect) n.setAttribute("aria-expanded", "false");
+        n.addEventListener("click", () => open(s));
+        n.addEventListener("keydown", (e) => {
+          const ev = e as KeyboardEvent;
+          // A held key would otherwise fire open/close dozens of times a second.
+          if (ev.repeat) return;
+          if (ev.key !== "Enter" && ev.key !== " ") return;
+          e.preventDefault(); // Space would scroll the page
+          open(s);
+        });
+      }
+      clickable.set(i, { agentId: s.agentId, nodes });
+    }
   });
 
   panel.append(svg);
   if (hiddenNote)
     panel.append(el("div", { class: "muted", style: "margin-top:6px" }, hiddenNote));
+  panel.append(detail);
   return panel;
 }
 
@@ -2934,6 +3252,93 @@ function errorText(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
 }
 
+/**
+ * Copy `text` to the clipboard, resolving to whether it worked.
+ *
+ * The dashboard is normally browsed over plain http on a Tailscale IP, which is
+ * NOT a secure context — there `navigator.clipboard` is either absent or its
+ * promise rejects. So fall back to a hidden textarea + `execCommand("copy")`,
+ * deprecated but the only thing that works off https.
+ */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through — insecure context, or the user denied permission.
+  }
+  // readOnly keeps the mobile keyboard from popping up for the split second the
+  // textarea is focused; the selection (and so the copy) still works.
+  const ta = el("textarea", { style: "position:fixed;top:-1000px;opacity:0" });
+  ta.value = text;
+  ta.readOnly = true;
+  // Where focus has to go back to: the button the user pressed. `.select()`
+  // steals it, and without this the next Tab restarts from the top of the page.
+  const previous = document.activeElement;
+  document.body.append(ta);
+  ta.select();
+  // iOS Safari ignores select() on a readOnly field; setSelectionRange is what
+  // it honours, and it is a no-op-shaped duplicate everywhere else.
+  ta.setSelectionRange(0, text.length);
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    ta.remove();
+    if (previous instanceof HTMLElement) previous.focus();
+  }
+}
+
+/**
+ * The "copy `claude --resume <id>`" button beside the session id.
+ *
+ * The tooltip carries the full command plus the host(s) and project dir it must
+ * be run in — `project` is the worktree-STRIPPED root, so for a worktree session
+ * the directory is approximate (accepted: the command itself is exact).
+ */
+function resumeButton(sessionId: string, hosts: string[], project: string): HTMLElement {
+  const cmd = `claude --resume ${sessionId}`;
+  const where = [hosts.join("/"), project].filter(Boolean).join(" · ");
+  // The idle label and aria-label are captured HERE, not read back off the
+  // button after the await: a second click during the feedback window would
+  // otherwise "restore" it to the literal text "copied ✓" forever.
+  const IDLE = "⧉";
+  const IDLE_ARIA = "Copy resume command";
+  const btn = el(
+    "button",
+    {
+      class: "copy-btn",
+      type: "button",
+      title: where ? `${cmd}\nrun in: ${where}` : cmd,
+      "aria-label": IDLE_ARIA,
+    },
+    IDLE,
+  );
+  // Pending restore timer, so rapid clicks re-arm one timer instead of racing
+  // several (the first to fire would otherwise reset a still-fresh message).
+  let restore: ReturnType<typeof setTimeout> | null = null;
+  btn.onclick = async () => {
+    const ok = await copyText(cmd);
+    const msg = ok ? "copied ✓" : "copy failed";
+    btn.textContent = msg;
+    // The visible text IS the feedback, so the aria-label has to move with it —
+    // a screen reader reading the static label would announce nothing changed.
+    btn.setAttribute("aria-label", msg);
+    btn.classList.add("copied");
+    if (restore !== null) clearTimeout(restore);
+    restore = setTimeout(() => {
+      restore = null;
+      btn.textContent = IDLE;
+      btn.setAttribute("aria-label", IDLE_ARIA);
+      btn.classList.remove("copied");
+    }, 1200);
+  };
+  return btn;
+}
+
 /** The failure box an OPTIONAL session panel renders in place of its content. */
 function panelError(heading: string, reason: unknown): HTMLElement {
   const p = el("div", { class: "panel" });
@@ -2943,6 +3348,12 @@ function panelError(heading: string, reason: unknown): HTMLElement {
 }
 
 async function renderSessionDetail(sessionId: string): Promise<void> {
+  // This rebuilds the whole page DOM, so any remembered timeline selection
+  // refers to nodes that are about to be thrown away — clear it unconditionally
+  // (same reason renderRoute clears `expandedPanel`). The response cache is
+  // deliberately NOT cleared: it is keyed by session+agent and never stale.
+  resetAgentSelection();
+  const token = routeReq;
   app.replaceChildren(el("div", { class: "loading" }, "Loading session…"));
   // Fetch the detail (required — its failure is the whole page) plus the
   // timeline and the prompts (both optional — panel-scoped warnings) together
@@ -2956,6 +3367,9 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
       "/api/session-prompts?id=" + encodeURIComponent(sessionId),
     ),
   ]);
+  // A session load is the slowest route there is, so this is the one that
+  // actually overwrote the page after a Back — bail before either write below.
+  if (token !== routeReq) return;
   if (detailRes.status === "rejected") {
     app.replaceChildren(
       el("div", { class: "warn" }, `Error: ${errorText(detailRes.reason)}`),
@@ -2985,6 +3399,16 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
   metaBits.push(`first ${formatRelative(d.firstActivity)}`);
   metaBits.push(`last ${formatRelative(d.lastActivity)}`);
   metaBits.push(`${d.totals.messages} messages`);
+
+  // Session id + a one-click `claude --resume <id>`: the drill-down is where you
+  // decide to go back into a session, so the command belongs right here.
+  const metaLine = el(
+    "div",
+    { class: "sub", style: "margin-bottom:8px" },
+    metaBits.join(" · ") + " · ",
+    el("span", { class: "session-id" }, sessionId),
+    resumeButton(sessionId, d.hosts, d.project ?? ""),
+  );
 
   // The waterfall leads the page (the star of the drill-down); its fetch is
   // panel-scoped, so a timeline failure shows a warning here without taking down
@@ -3040,7 +3464,7 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
   const children: (Node | string)[] = [
     back,
     h1,
-    el("div", { class: "sub", style: "margin-bottom:8px" }, metaBits.join(" · ")),
+    metaLine,
     timelinePanel,
     promptsPanel,
     renderModelSplit(d.models),
