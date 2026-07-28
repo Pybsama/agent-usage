@@ -1889,6 +1889,35 @@ const INDEX_HTML = `<!doctype html>
   /* The selected bar keeps a visible ring while its panel is open. */
   rect.tl-selected { stroke: var(--accent); stroke-width: 2; }
   text.tl-selected { fill: var(--accent); font-weight: 650; }
+  /* Timeline ↔ prompts linking: the band is the clicked prompt's cost window,
+     drawn under the bars (document order in the SVG), and the agent bars
+     launched inside that window get a dimmer ring than the .tl-selected one —
+     "in this prompt's window" must not be mistaken for "this is the open bar".
+     Everything here tints the theme's own --accent (opacity on the SVG,
+     color-mix on the HTML rows), so both themes work off one declaration. */
+  .tl-band { fill: var(--accent); opacity: .1; pointer-events: none; }
+  rect.tl-in-prompt { stroke: var(--accent); stroke-width: 1.5; stroke-opacity: .65; }
+  text.tl-in-prompt { fill: var(--accent); }
+  /* …and the ring of the OPEN bar still wins where a bar is both. */
+  rect.tl-selected.tl-in-prompt { stroke-width: 2; stroke-opacity: 1; }
+  /* The prompt row's "band this window" toggle: a quiet glyph in the summary,
+     lit while it owns the band. */
+  .prompt-locate { background: none; border: none; color: var(--muted); padding: 0 2px;
+    font: inherit; font-size: 11px; line-height: 1; cursor: pointer; flex-shrink: 0; }
+  .prompt-locate:hover { color: var(--accent); }
+  .prompt-locate[aria-pressed="true"] { color: var(--accent); }
+  .prompt-row.prompt-located { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  /* Bar → prompt: a one-shot flash on the owning row, so the eye can find it
+     after the scroll. Motion-free fallback: the row still gets the tint below. */
+  .prompt-row.prompt-flash { animation: prompt-flash 1.2s ease-out 1; }
+  @keyframes prompt-flash {
+    from { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+    to { background: transparent; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .prompt-row.prompt-flash { animation: none;
+      background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  }
   /* Clicked-subagent detail panel, directly under the waterfall inside the same
      panel — a divider row, not nested panel chrome (same call as .prompt-row). */
   .agent-detail { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }

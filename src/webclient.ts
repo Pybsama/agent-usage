@@ -42,6 +42,7 @@ import {
   sumSettled,
   type BucketComponents,
 } from "./series";
+import { promptBucketBounds, promptBucketForSpan, spanOverlapsBucket } from "./timeline-util";
 
 interface Totals {
   input: number;
@@ -2546,6 +2547,13 @@ async function renderRoute(): Promise<void> {
   // The clamped subtitle belongs to the session page alone (`sub` is a header
   // element that outlives every route); renderSessionDetail re-adds it.
   sub.classList.remove("sub-clamp");
+  // Session-page-only state, cleared on EVERY route rather than only on the way
+  // into a session: the link hooks are closures over that page's DOM, so leaving
+  // for the overview would otherwise pin the whole detached page in memory until
+  // the next session visit. renderSessionDetail resets them again on entry —
+  // cheap, and it keeps that function correct on its own.
+  resetAgentSelection();
+  resetPromptLink();
   try {
     if (session) {
       // Header stats belong to the overview only — clear them so a detail/session
@@ -2703,6 +2711,83 @@ let agentResultExpanded = false;
 function resetAgentSelection(): void {
   selectedAgentId = null;
   agentResultExpanded = false;
+}
+
+/**
+ * TIMELINE ↔ PROMPTS LINKING.
+ *
+ * The two panels are drawn by separate functions from separate payloads, so the
+ * link between them lives here: the prompt list's timestamps (the bucket
+ * boundaries — see timeline-util.ts), which prompt window is banded, and the
+ * repaint hooks each panel registers as it renders.
+ *
+ * Hooks rather than a re-render, deliberately: re-rendering the timeline panel
+ * on every selection change would throw away the open subagent detail panel
+ * below it (its content is fetched, and its slot is rebuilt empty), which is
+ * exactly what the bar → prompt path must NOT do. Both panels already paint
+ * selection imperatively (`applySelection`); this is the same contract.
+ *
+ * All of it is per-page state pointing at live nodes, so renderSessionDetail
+ * clears it unconditionally, like the agent selection above.
+ */
+let selectedPromptIdx = -1;
+/** The rendered prompt rows' timestamps, in row order ("" = undated prompt). */
+let promptTimestamps: string[] = [];
+/** Move/hide the timeline band and the in-bucket bar strokes. */
+let paintTimelineBand: ((idx: number) => void) | null = null;
+/** Mark which prompt row owns the band. */
+let paintPromptRows: ((idx: number) => void) | null = null;
+/**
+ * Briefly light up (and open, and scroll to) one prompt row. `-1` is the
+ * synthetic "before first prompt" row. `viaKeyboard` suppresses the scroll.
+ */
+let flashPromptRow: ((idx: number, viaKeyboard?: boolean) => void) | null = null;
+
+/**
+ * Pending `prompt-flash` removal timers, per row. Keyed on the node so a second
+ * flash of the SAME row cancels the first one's timer — otherwise the older
+ * timer would fire mid-way through the newer flash and cut it short.
+ */
+const flashTimers = new WeakMap<Element, number>();
+
+function clearFlashTimer(row: Element): void {
+  const t = flashTimers.get(row);
+  if (t !== undefined) {
+    clearTimeout(t);
+    flashTimers.delete(row);
+  }
+}
+
+function resetPromptLink(): void {
+  selectedPromptIdx = -1;
+  promptTimestamps = [];
+  paintTimelineBand = null;
+  paintPromptRows = null;
+  flashPromptRow = null;
+}
+
+/** Band the clicked prompt's window (clicking the banded prompt again clears it). */
+function selectPrompt(idx: number): void {
+  // No timeline panel on the page (no spans, or its fetch failed) means there is
+  // no band to move — half-committing here would leave the ◎ pressed and the row
+  // tinted while pointing at nothing. Do nothing at all instead.
+  if (!paintTimelineBand) return;
+  selectedPromptIdx = selectedPromptIdx === idx ? -1 : idx;
+  paintTimelineBand?.(selectedPromptIdx);
+  paintPromptRows?.(selectedPromptIdx);
+}
+
+/**
+ * The bucket boundaries of a prompts payload, positionally aligned with the rows
+ * the panel renders. Undated prompts keep their slot as "" — timeline-util skips
+ * them exactly the way the server's bucket walk does. A payload the panel would
+ * refuse (unavailable, malformed) yields an empty list, which links nothing.
+ */
+function promptBoundaryList(p: SessionPrompts | null): string[] {
+  if (!p || !p.available || !Array.isArray(p.prompts)) return [];
+  return p.prompts.map((prompt) =>
+    typeof prompt?.timestamp === "string" ? prompt.timestamp : "",
+  );
 }
 
 /** How much of an agent's report shows before "show more". */
@@ -2917,13 +3002,30 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     svg.append(lbl);
   }
 
+  // The translucent band over the selected prompt's cost window. Appended here,
+  // BEFORE the bars: SVG paints in document order, so a later node would sit on
+  // top of every bar it covers. One node, moved and shown/hidden by
+  // `paintTimelineBand` — the chart is never re-rendered for a link change.
+  const band = svgEl("rect", {
+    class: "tl-band",
+    y: String(padT),
+    height: String(Math.max(0, H - 8 - padT)),
+    x: String(padL),
+    width: "0",
+    visibility: "hidden",
+  });
+  svg.append(band);
+
   // The lazily-filled detail panel below the chart, plus the per-agent handles
   // the selection highlight is toggled on.
   const detail = el("div", { class: "agent-detail-slot" });
   // Keyed by ROW INDEX, not agent id: nothing guarantees a session's rows carry
   // distinct agent ids, and a duplicate would leave one row's highlight orphaned
   // (or lit forever) since a Map can hold only one entry per key.
-  const clickable = new Map<number, { agentId: string; nodes: SVGElement[] }>();
+  const clickable = new Map<
+    number,
+    { agentId: string; span: TimelineSpan; nodes: SVGElement[] }
+  >();
   const applySelection = () => {
     for (const { agentId, nodes } of clickable.values()) {
       const on = agentId === selectedAgentId;
@@ -2957,7 +3059,7 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     if (refocusShowMore) detail.querySelector<HTMLElement>(".show-more")?.focus();
   };
 
-  const open = (s: TimelineSpan) => {
+  const open = (s: TimelineSpan, viaKeyboard = false) => {
     if (s.agentId === null) return;
     if (selectedAgentId === s.agentId) {
       // Clicking the open bar closes it.
@@ -2970,8 +3072,24 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     agentResultExpanded = false;
     applySelection();
     show(s);
+    // Bar → prompt: open and light up the prompt row this agent was LAUNCHED
+    // from (start-of-span ownership — not the overlap rule the band's ring uses;
+    // see paintTimelineBand). A flash, not a selection — the band stays wherever
+    // the user last put it, and the row is scrolled to but never focused (the
+    // bar keeps focus). -1 is the synthetic "before first prompt" row, which the
+    // prompts panel registers under that index precisely so it can flash too.
+    const owner = promptBucketForSpan(promptTimestamps, s.startIso);
+    const flashOwner = () => flashPromptRow?.(owner, viaKeyboard);
     const key = t.sessionId + ":" + s.agentId;
-    if (agentDetailCache.has(key)) return;
+    // Uncached: the detail panel below is about to grow by hundreds of px once
+    // the fetch lands, which would leave a scroll issued NOW pointing at the
+    // wrong place. Defer the flash to the settle path (both branches, behind the
+    // same staleness guard as the render). Cached renders synchronously, so it
+    // can flash right away.
+    if (agentDetailCache.has(key)) {
+      flashOwner();
+      return;
+    }
     // A response is only ever rendered into THIS panel while it is still the
     // selected agent AND still in the document: agent ids recur across sessions,
     // so id equality alone would let a slow response for session A paint into
@@ -2995,10 +3113,14 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
       .then((d) => {
         cacheAgentDetail(key, d);
         if (!agentDetailCache.has(key)) uncached.set(key, d);
-        if (stillOurs()) show(s);
+        if (!stillOurs()) return;
+        show(s);
+        flashOwner();
       })
       .catch((err) => {
-        if (stillOurs()) show(s, err);
+        if (!stillOurs()) return;
+        show(s, err);
+        flashOwner();
       });
   };
 
@@ -3093,12 +3215,55 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
           if (ev.repeat) return;
           if (ev.key !== "Enter" && ev.key !== " ") return;
           e.preventDefault(); // Space would scroll the page
-          open(s);
+          // viaKeyboard: the bar keeps focus, so scrolling the prompt row into
+          // view would strand the keyboard user looking at a bar they can no
+          // longer see. They still get the flash when they come back to it.
+          open(s, true);
         });
       }
-      clickable.set(i, { agentId: s.agentId, nodes });
+      clickable.set(i, { agentId: s.agentId, span: s, nodes });
     }
   });
+
+  // Prompt → timeline: band that prompt's `[start, next)` window and ring every
+  // agent bar that BILLED into it. `idx < 0` (or a prompt with no timestamp, or
+  // an unparseable one) means "nothing to point at" and clears both.
+  //
+  // The ring is overlap, not ownership, and the two are deliberately different:
+  // the ring must match the chip, whose `agentRuns` counts an agent in every
+  // bucket it straddles (a long agent launched two prompts ago still bills
+  // here), while the bar → prompt flash keys on `startIso` alone because there
+  // the question is the other one — "which prompt LAUNCHED this agent".
+  paintTimelineBand = (idx) => {
+    const bounds = idx < 0 ? null : promptBucketBounds(promptTimestamps, idx);
+    const a = bounds ? Date.parse(bounds.startIso) : NaN;
+    // The last prompt's window has no right edge: it runs to the end of the
+    // chart's own domain, which is where its cost bucket ends too.
+    const b = bounds ? (bounds.endIso === null ? t1 : Date.parse(bounds.endIso)) : NaN;
+    // A window that doesn't intersect the chart's own [t0, t1] domain at all
+    // would clamp to a 1px sliver pinned at a plot edge — a marker pointing at
+    // time that isn't drawn here, which reads as "the work is over there". Draw
+    // nothing and ring nothing instead.
+    const visible =
+      bounds !== null && Number.isFinite(a) && Number.isFinite(b) && b >= t0 && a <= t1;
+    if (!visible) {
+      band.setAttribute("visibility", "hidden");
+      for (const { nodes } of clickable.values())
+        for (const n of nodes) n.classList.remove("tl-in-prompt");
+      return;
+    }
+    const clamp = (ms: number) => Math.min(W - padR, Math.max(padL, xOf(ms)));
+    const x0 = clamp(a);
+    const x1 = clamp(Math.max(a, b));
+    band.setAttribute("x", String(x0));
+    // A window narrower than a pixel still has to be visible as a marker.
+    band.setAttribute("width", String(Math.max(1, x1 - x0)));
+    band.setAttribute("visibility", "visible");
+    for (const { span, nodes } of clickable.values()) {
+      const on = spanOverlapsBucket(span.startIso, span.endIso, bounds.startIso, bounds.endIso);
+      for (const n of nodes) n.classList.toggle("tl-in-prompt", on);
+    }
+  };
 
   panel.append(svg);
   if (hiddenNote)
@@ -3270,10 +3435,17 @@ function renderPromptsPanel(p: SessionPrompts): HTMLElement {
     return panel;
   }
 
+  const costUnavailable = Boolean(p.costUnavailable);
+
+  // Row nodes by prompt index, for the two link repaints registered below.
+  // Index -1 is the synthetic pre-first-prompt row, when there is one: bars that
+  // started before the first prompt bucket to -1, and flashing that row is the
+  // honest answer to "which prompt launched this" for them.
+  const rowByIdx = new Map<number, HTMLElement>();
+
   // Work that predates the first prompt shown (history shed by the 500-prompt
   // cap, or a resumed session): a plain, non-collapsible row so the cost is
   // accounted for visibly instead of quietly vanishing from the column.
-  const costUnavailable = Boolean(p.costUnavailable);
   const pre = p.preFirstPrompt;
   if (pre && (pre.totalUSD > 0 || pre.messages > 0)) {
     const row = el("div", { class: "prompt-row prompt-pre" });
@@ -3282,11 +3454,13 @@ function renderPromptsPanel(p: SessionPrompts): HTMLElement {
       el("span", { class: "prompt-preview muted" }, `before first prompt · ${promptCostSplit(pre)}`),
       promptCostChip(pre, costUnavailable),
     );
+    rowByIdx.set(-1, row);
     panel.append(row);
   }
 
   list.forEach((prompt, i) => {
     const row = el("details", { class: "prompt-row" });
+    rowByIdx.set(i, row);
     if (i === 0) row.setAttribute("open", "");
     const when = prompt?.timestamp ? new Date(prompt.timestamp) : null;
     const stamp =
@@ -3294,11 +3468,44 @@ function renderPromptsPanel(p: SessionPrompts): HTMLElement {
 
     const text = prompt?.text ?? "";
     const preview = promptPreview(text);
+    const cost = prompt?.cost ?? null;
     const summary = el("summary", {}, el("span", { class: "prompt-time" }, stamp));
+    // A small, subtle control — NOT the whole summary, whose click is the row's
+    // open/close. Only a dated prompt gets one: an undated prompt owns no
+    // window at all (the server can't bucket it either), so there is nothing to
+    // band. A dated prompt whose cost still came back null inside an otherwise
+    // complete envelope is a POISONED bucket (the server refuses to report a
+    // window that swallowed an undated prompt's work) — its chip already says
+    // "cost unavailable", so it gets no locate button either. `costUnavailable`
+    // is the other thing entirely: every cost is null there by design, and
+    // banding the window still tells the truth.
+    // Known limitation: a button inside <summary> is not tab-reachable in
+    // Firefox. Left as is — the ◎ is a shortcut, not the only path to the info.
+    // Both handlers preventDefault: a click on a button inside <summary> still
+    // toggles the <details> otherwise, and Enter/Space on the focused button
+    // arrives as a click too.
+    if (prompt?.timestamp && (cost != null || costUnavailable)) {
+      const locate = el(
+        "button",
+        {
+          class: "prompt-locate",
+          type: "button",
+          "aria-pressed": "false",
+          "aria-label": "Show this prompt's window on the timeline",
+          title: "Show this prompt's window on the timeline",
+        },
+        "◎",
+      );
+      locate.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        selectPrompt(i);
+      };
+      summary.append(locate);
+    }
     if (prompt?.kind === "command")
       summary.append(el("span", { class: "pill" }, "/command"));
     summary.append(el("span", { class: "prompt-preview" }, preview));
-    const cost = prompt?.cost ?? null;
     summary.append(promptCostChip(cost, costUnavailable));
     row.append(summary);
 
@@ -3321,6 +3528,54 @@ function renderPromptsPanel(p: SessionPrompts): HTMLElement {
       row.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
     panel.append(row);
   });
+
+  // Which row owns the band (the pressed state of its locate button included —
+  // it is a toggle, and a screen reader has no other way to hear that).
+  paintPromptRows = (idx) => {
+    for (const [i, row] of rowByIdx) {
+      // The pre row (-1) is never the SELECTED bucket: it has no locate button,
+      // and idx === -1 is how "nothing is banded" is spelled.
+      const on = idx >= 0 && i === idx;
+      row.classList.toggle("prompt-located", on);
+      // A flash left over from a bar click would outrank this tint while it
+      // runs (and, under prefers-reduced-motion, forever). A deliberate
+      // selection is the stronger signal, so clear them all.
+      row.classList.remove("prompt-flash");
+      clearFlashTimer(row);
+      row.querySelector(".prompt-locate")?.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+  };
+
+  // Bar → prompt: open the owning row, flash it, bring it on screen. Focus is
+  // deliberately left alone — the user clicked a bar in the chart above, and
+  // moving focus down here would strand the keyboard.
+  flashPromptRow = (idx, viaKeyboard) => {
+    const row = rowByIdx.get(idx);
+    if (!row || !row.isConnected) return;
+    // The pre row is a plain <div>, not a <details> — nothing to open.
+    if (row instanceof HTMLDetailsElement) row.open = true;
+    // Restart the animation when the SAME row is pointed at twice: a class that
+    // is already on does nothing, so drop it and force a reflow in between.
+    clearFlashTimer(row);
+    row.classList.remove("prompt-flash");
+    void row.offsetWidth;
+    row.classList.add("prompt-flash");
+    // The class has to come back off: under prefers-reduced-motion the CSS
+    // fallback is a STATIC tint with no animation to end, so every flashed row
+    // would keep it and the panel would slowly light up entirely. animationend
+    // covers the animated path promptly; the timer is the fallback for the
+    // motion-free one (and for a row animating while hidden).
+    const clear = () => {
+      row.classList.remove("prompt-flash");
+      clearFlashTimer(row);
+    };
+    row.addEventListener("animationend", clear, { once: true });
+    flashTimers.set(row, window.setTimeout(clear, 1300));
+    // "auto", not "smooth": the panel above may have just grown by the height of
+    // an agent detail, and a smooth scroll animates toward a target that moved.
+    if (!viaKeyboard) row.scrollIntoView({ block: "nearest", behavior: "auto" });
+  };
+
   return panel;
 }
 
@@ -3463,6 +3718,9 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
   // (same reason renderRoute clears `expandedPanel`). The response cache is
   // deliberately NOT cleared: it is keyed by session+agent and never stale.
   resetAgentSelection();
+  // Same story for the timeline ↔ prompts link: its hooks close over nodes of
+  // the page being replaced, and a stale hook would paint into a detached SVG.
+  resetPromptLink();
   const token = routeReq;
   app.replaceChildren(el("div", { class: "loading" }, "Loading session…"));
   // Fetch the detail (required — its failure is the whole page) plus the
@@ -3489,6 +3747,9 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
   const d: SessionDetail = detailRes.value;
 
   const prompts = promptsRes.status === "fulfilled" ? promptsRes.value : null;
+  // The bucket boundaries both panels link through, in place before either is
+  // built (the timeline renders first and its band reads this list).
+  promptTimestamps = promptBoundaryList(prompts);
   const fullTitle = promptTitle(prompts);
   const title = fullTitle ?? d.meta?.title ?? sessionId.slice(0, 8);
   sub.textContent = title;
