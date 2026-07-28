@@ -1765,8 +1765,10 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(s.sessionCostUSD).toBeCloseTo(1.23, 6);
     expect(typeof s.lastHeartbeatIso).toBe("string");
     expect(s.lastHeartbeatAgeSeconds).toBeLessThan(30);
-    // Reserved for PR 2's working/idle dot.
-    expect(s.state).toBeNull();
+    // One beat, no counter movement to observe yet, and the fixture rows behind
+    // this session are months old: nothing says "working", so it reads idle.
+    expect(s.state).toBe("idle");
+    expect(typeof s.stateSinceIso).toBe("string");
     expect(s.lastAdvancedAtMs).toBeNull();
 
     const mini = body.hosts.find((h: any) => h.host === "mini");
@@ -1779,6 +1781,131 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(fresh.project).toBe("never-ingested");
     expect(fresh.projectPending).toBe(true);
     expect(fresh.title).toBe("never-ingested");
+  });
+
+  test("/api/live carries state, stateSinceIso and burnPerHour", async () => {
+    // A session whose transcript grew a moment ago: the DB signal alone is
+    // enough to read `working` even though the store has only ever seen one
+    // beat from it (no counter movement to observe yet) — this is the long-Bash
+    // case, where the status line's counters are frozen and the rows are not.
+    const nowMs = Date.now();
+    const lrow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+      dedupKey: `${over.messageId} req`,
+      requestId: "req",
+      timestamp: new Date(nowMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "live-busy",
+      sourceFile: "/nowhere.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...over,
+    });
+    // Old enough for a full 15-minute burn slice, plus spend inside it. The
+    // slice is SHIFTED BACK by the host's signal lag (these servers run with no
+    // ingest roots, so every host gets the conservative remote allowance), so
+    // the spend has to sit further back than the lag to be counted.
+    store.upsert(lrow({ messageId: "lb-old", timestamp: new Date(nowMs - 30 * 60_000).toISOString() }));
+    store.upsert(lrow({ messageId: "lb-mid", timestamp: new Date(nowMs - 5 * 60_000).toISOString() }));
+    store.upsert(lrow({ messageId: "lb-new", timestamp: new Date(nowMs - 30_000).toISOString() }));
+    expect((await beat(hbBody({ sessionId: "live-busy" }))).status).toBe(200);
+
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const s = body.hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-busy");
+    expect(s.state).toBe("working");
+    // The state's start instant is what the panel's "working 4m" counts from.
+    expect(Date.parse(s.stateSinceIso)).toBeGreaterThan(nowMs - 5_000);
+    // $/h over the clamped 15-minute slice: real spend, real rate.
+    expect(s.burnPerHour).toBeGreaterThan(0);
+
+    // A session too young for a full slice renders no rate at all rather than
+    // a spend diluted over a window it did not live through.
+    expect(
+      (
+        await beat(
+          hbBody({ sessionId: "live-newborn", sessionDurationMs: 60_000, host: "example-mini" }),
+        )
+      ).status,
+    ).toBe(200);
+    const body2 = await (await fetch(lbase + "/api/live")).json();
+    const fresh = body2.hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-newborn");
+    expect(fresh.burnPerHour).toBeNull();
+
+    // Every host group states how late its DB-derived figures are. These test
+    // servers run with no ingest roots, so no host is known to be local and
+    // they all get the (conservative) remote allowance — and are labelled as
+    // synced, which is what drives the panel's freshness caveat.
+    for (const h of body2.hosts) {
+      expect(h.signalLagSeconds).toBeGreaterThan(0);
+      expect(h.synced).toBe(true);
+    }
+  });
+
+  test("a session with NO ingested rows reports no burn rate, not $0.00/h", async () => {
+    // The blob's own `total_duration_ms` clears the 15-minute floor on its own,
+    // so an hour-old session whose transcript hasn't been ingested yet used to
+    // divide zero spend by a full window and render a confident "$0.00/h" —
+    // which the panel then multiplied into "0.0% by reset".
+    expect(
+      (
+        await beat(
+          hbBody({
+            sessionId: "live-uningested",
+            sessionDurationMs: 60 * 60_000,
+            host: "example-mini",
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const s = body.hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-uningested");
+    expect(s.burnPerHour).toBeNull();
+  });
+
+  test("the burn slice is shifted back by the host's signal lag", async () => {
+    // A synced host's last ~2.5 minutes are structurally absent from this DB
+    // (rsync + ingest), so measuring [now-15min, now) divides 12.5 minutes of
+    // ingested spend by a 15-minute denominator. Here ALL of this session's
+    // spend sits inside that un-ingestable tail, so the (complete) shifted
+    // window is genuinely empty and the rate is a measured 0 — not a number
+    // inflated by pretending the tail was observed.
+    const nowMs = Date.now();
+    const row = (messageId: string, ago: number): UsageRow => ({
+      dedupKey: `${messageId} req`,
+      requestId: "req",
+      messageId,
+      timestamp: new Date(nowMs - ago).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "live-lagged",
+      sourceFile: "/nowhere.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+    });
+    store.upsert(row("lag-anchor", 40 * 60_000));
+    store.upsert(row("lag-tail", 20_000));
+    expect((await beat(hbBody({ sessionId: "live-lagged" }))).status).toBe(200);
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const s = body.hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-lagged");
+    // The anchor is far outside the slice and the tail is inside the lag, so
+    // the measured window holds nothing.
+    expect(s.burnPerHour).toBe(0);
   });
 
   test("an unaliased host is grouped on its own and reported, not silently merged", async () => {

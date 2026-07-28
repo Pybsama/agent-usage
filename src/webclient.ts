@@ -42,6 +42,16 @@ import {
   sumSettled,
   type BucketComponents,
 } from "./series";
+import {
+  LIVE_CONTEXT_WARN_PCT,
+  liveContextLeftPct,
+  liveDuration,
+  liveFolds,
+  liveProjectedPct,
+  liveQuietMs,
+  liveStateLabel,
+} from "./live-format";
+import { IDLE_FOLD_MS as LIVE_IDLE_FOLD_MS } from "./livestate";
 import { promptBucketBounds, promptBucketForSpan, spanOverlapsBucket } from "./timeline-util";
 
 interface Totals {
@@ -348,6 +358,56 @@ interface Limits {
     /** GUI calibration state for the current window (null before any point). */
     calibration: { points: number; lastAt: string | null; lastPct: number | null } | null;
   };
+}
+// Mirrors the /api/live envelope (server.ts + livestate.ts). The LIVE layer is
+// the only panel that isn't retrospective: it is fed by status-line heartbeats
+// from every machine, ~10s apart, and says what is running RIGHT NOW.
+interface LiveSession {
+  sessionId: string;
+  /** Normalized project path from the session's own rows, or a cwd basename. */
+  project: string | null;
+  /** The project is the provisional cwd fallback (no ingested rows yet). */
+  projectPending: boolean;
+  title: string | null;
+  model: string | null;
+  cwd: string | null;
+  /** Percent of the context window CONSUMED (so remaining is 100 - this). */
+  contextPct: number | null;
+  contextTokens: number | null;
+  sessionCostUSD: number | null;
+  sessionDurationMs: number | null;
+  lastHeartbeatIso: string;
+  lastHeartbeatAgeSeconds: number;
+  state: "working" | "idle";
+  /** When the CURRENT state began — what "working 4m" counts from. */
+  stateSinceIso: string;
+  /** Server-clock ms of the last counter movement; null if never observed. */
+  lastAdvancedAtMs: number | null;
+  /**
+   * Server-clock ms when ANY signal last vouched for this session; null when
+   * this server process has never observed it move. Null is the ghost profile,
+   * not a fresh age — see `liveQuietMs`.
+   */
+  lastActiveAtMs: number | null;
+  /**
+   * Measured $/h over the last 15 min; null when the session is younger, has no
+   * ingested rows at all, or is a folded-away ghost the server didn't measure.
+   */
+  burnPerHour: number | null;
+}
+interface LiveHost {
+  host: string;
+  sessions: LiveSession[];
+  /** How late this host's DB-derived figures are (never 0 — local ingest lags too). */
+  signalLagSeconds: number;
+  /** True only for an rsync'd remote: the case worth a caveat in the panel. */
+  synced: boolean;
+}
+interface Live {
+  generatedAt: string;
+  staleAfterSeconds: number;
+  unaliasedHosts: string[];
+  hosts: LiveHost[];
 }
 /** One weekly window from /api/limits/calibration (newest first). */
 interface CalWeek {
@@ -893,6 +953,256 @@ function renderFableHistory(weeks: CalWeek[]): HTMLElement | null {
   }
   table.append(tbody);
   panel.append(table);
+  return panel;
+}
+
+// --- LIVE panel (live-agents PR 2) -------------------------------------------
+//
+// Every other panel on this page is retrospective: transcripts land on disk,
+// the scanner ingests them, the rollups read that — minutes behind, always.
+// This one is fed by status-line heartbeats (~10s per open session per machine)
+// and answers a different question: what is running right now, and is it doing
+// anything? The server owns the working/idle verdict (see livestate.ts); the
+// client's job is to make six sessions across two machines readable at a glance.
+
+/** Poll spacing for /api/live, matching the capture script's own cadence. */
+const LIVE_POLL_MS = 10_000;
+
+/** Which host groups have their idle fold open (per host, survives re-renders). */
+const liveFoldOpen = new Set<string>();
+
+/**
+ * How long this session has been quiet, or null when nothing has ever seen it
+ * move. Sorting, folding and the fold header all read this ONE clock, so the
+ * "quiet up to 3h" summary and the rows underneath it cannot contradict each
+ * other the way they did when the header counted from `lastAdvancedAtMs` and
+ * the rows from `stateSinceIso`.
+ */
+function quietMs(s: LiveSession, nowMs: number): number | null {
+  return liveQuietMs(s.lastActiveAtMs, nowMs);
+}
+
+/** Projection wrapper: pulls the four numbers `liveProjectedPct` needs off the limits payload. */
+function projectedPct(s: LiveSession, lim: Limits | null): number | null {
+  const w = lim?.snapshot?.fiveHour;
+  return liveProjectedPct(
+    s.burnPerHour,
+    w?.pace?.basis ?? null,
+    w?.resetsInSeconds ?? null,
+    w?.estimate?.costBudgetUSD ?? null,
+  );
+}
+
+/** One session line: dot, identity, state age, money, context. */
+function liveRow(s: LiveSession, nowMs: number, lim: Limits | null): HTMLElement {
+  // Keyed by session id, and the click target is a closure over THIS session —
+  // never a lookup by position. `swapLivePanel` reuses the element for the same
+  // key across the 10s re-render, so a click that straddles a swap either lands
+  // on the same session it started on or is dropped; it can never land on
+  // another one.
+  const row = el("div", { class: "live-row" });
+  row.dataset.session = s.sessionId;
+  row.onclick = () => {
+    location.hash = "#/session/" + encodeURIComponent(s.sessionId);
+  };
+  row.append(el("span", { class: `live-dot ${s.state}` }));
+
+  const proj = s.project ? projectLabel(s.project) : "—";
+  const projEl = el("span", { class: "live-proj" }, proj);
+  if (s.projectPending) {
+    // Provisional: derived from the heartbeat's cwd because the session has no
+    // ingested rows yet. Marked, never silently presented as the real thing.
+    projEl.classList.add("muted");
+    projEl.title = "project not ingested yet — showing the session's working dir";
+  }
+  row.append(projEl);
+  row.append(el("span", { class: "live-title" }, s.title ?? s.sessionId.slice(0, 8)));
+  if (s.model) row.append(el("span", { class: "pill" }, s.model));
+
+  const age = el(
+    "span",
+    { class: `live-age ${s.state}` },
+    liveStateLabel(s.state, Date.parse(s.stateSinceIso), s.lastActiveAtMs !== null, nowMs),
+  );
+  if (s.lastActiveAtMs === null) {
+    // Not "idle 3s": this server has never seen this session move, so it has no
+    // idea how long it has been quiet — most often a tab left open for days
+    // that only outlived the last restart.
+    age.title = "no activity observed since the dashboard started";
+  }
+  row.append(age);
+
+  const chips = el("span", { class: "live-chips" });
+  if (s.sessionCostUSD !== null) {
+    chips.append(
+      el("span", { class: "live-cost", title: "session cost (subagents included)" }, formatUsd(s.sessionCostUSD)),
+    );
+  }
+  if (s.burnPerHour !== null) {
+    chips.append(
+      el(
+        "span",
+        { class: "pill", title: "measured over the last 15 minutes of this session" },
+        `${formatUsd(s.burnPerHour)}/h`,
+      ),
+    );
+    const pct = projectedPct(s, lim);
+    if (pct !== null) {
+      chips.append(
+        el(
+          "span",
+          { class: "pill", title: "share of the 5-hour limit this burn eats by the reset" },
+          `${pct < 1 ? pct.toFixed(1) : Math.round(pct)}% by reset`,
+        ),
+      );
+    }
+  }
+  if (s.contextPct !== null) {
+    // Threshold and label read the SAME rounded number: comparing the raw value
+    // while printing the rounded one made "15% ctx" render warn or not warn
+    // depending on which side of 15.5 it happened to be.
+    const left = liveContextLeftPct(s.contextPct);
+    const ctx = el(
+      "span",
+      { class: left <= LIVE_CONTEXT_WARN_PCT ? "pill warn-pill" : "pill", title: "context window remaining" },
+      `${left}% ctx`,
+    );
+    if (left <= LIVE_CONTEXT_WARN_PCT) ctx.title = "context nearly full — compaction imminent";
+    chips.append(ctx);
+  }
+  row.append(chips);
+  return row;
+}
+
+/**
+ * The LIVE panel: one row per beating session, grouped by host, hidden when
+ * nothing is beating.
+ *
+ * The idle fold is the load-bearing bit. In the real corpus most beating
+ * sessions are ghosts — terminal tabs left open for days, whose status line
+ * still renders every 10s forever. Listing them flat buries the two sessions
+ * that are actually doing something, so anything idle longer than 30 minutes
+ * collapses into one expandable line per host.
+ */
+function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null {
+  if (!l || !l.hosts.length || !l.hosts.some((h) => h.sessions.length)) return null;
+  // One reference instant for the render, taken from the SERVER's clock: every
+  // age in this panel is server-relative, and the browser's clock may not agree.
+  const nowMs = Date.parse(l.generatedAt) || Date.now();
+
+  const panel = el("div", { class: "panel live-panel" });
+  const head = el("div", { class: "panel-head" });
+  const working = l.hosts.reduce(
+    (n, h) => n + h.sessions.filter((s) => s.state === "working").length,
+    0,
+  );
+  const total = l.hosts.reduce((n, h) => n + h.sessions.length, 0);
+  head.append(
+    el("h2", {}, "Live sessions"),
+    el(
+      "span",
+      {
+        class: "muted",
+        style: "font-size:12px",
+        // The known gap, said out loud rather than left to be discovered: work
+        // done entirely by subagents doesn't move the parent's status line at
+        // the moment the subagent is running, so a purely delegating session
+        // can read idle until the running-agent signal lands.
+        title:
+          "working = its counters or transcript moved in the last 90s; a session " +
+          "whose work is entirely delegated to subagents may read idle",
+      },
+      `${working} working · ${total} open`,
+    ),
+  );
+  panel.append(head);
+
+  for (const h of l.hosts.sort((a, b) => a.host.localeCompare(b.host))) {
+    if (!h.sessions.length) continue;
+    const hostHead = el("div", { class: "live-host" });
+    hostHead.append(el("span", { class: "pill" }, h.host));
+    if (h.synced) {
+      // Same note pattern as the retrospective panels' freshness caveats: this
+      // machine pushes its transcripts, so anything DB-derived for it (the $/h
+      // chip, and the transcript signal behind the dot) lags by about this much.
+      // Gated on `synced`, not on a non-zero lag — the local host has one too
+      // (its own ingest runs once a minute), and calling this machine a "synced
+      // host" was exactly the mislabel a missing lag map used to produce.
+      hostHead.append(
+        el(
+          "span",
+          { class: "muted", style: "font-size:11px" },
+          `synced host — costs up to ~${Math.round(h.signalLagSeconds / 60)} min behind`,
+        ),
+      );
+    }
+    panel.append(hostHead);
+
+    const live: LiveSession[] = [];
+    const folded: LiveSession[] = [];
+    for (const s of h.sessions) {
+      (liveFolds(s.state, quietMs(s, nowMs), s.sessionDurationMs) ? folded : live).push(s);
+    }
+    // Working first, then the freshly-idle, newest activity first within each —
+    // and `sessionId` last, always. Every key above it changes on its own
+    // schedule while the whole panel is swapped every 10s, so without a total
+    // order two rows can trade places between renders; a click that straddles
+    // the swap then lands on a DIFFERENT session's drill-down.
+    live.sort(
+      (a, b) =>
+        (a.state === b.state ? 0 : a.state === "working" ? -1 : 1) ||
+        Date.parse(b.stateSinceIso) - Date.parse(a.stateSinceIso) ||
+        a.sessionId.localeCompare(b.sessionId),
+    );
+    for (const s of live) panel.append(liveRow(s, nowMs, lim));
+
+    if (folded.length) {
+      const fold = el("details", { class: "live-fold" });
+      if (liveFoldOpen.has(h.host)) fold.open = true;
+      fold.addEventListener("toggle", () => {
+        if (fold.open) liveFoldOpen.add(h.host);
+        else liveFoldOpen.delete(h.host);
+      });
+      // The header counts from the SAME clock as the rows it hides, so the two
+      // can't disagree. A session nothing has ever seen move has no age at all,
+      // so the summary drops to a floor ("30m+") rather than inventing one.
+      const ages = folded.map((s) => quietMs(s, nowMs));
+      const known = ages.filter((v): v is number => v !== null);
+      const oldest =
+        known.length === ages.length
+          ? `quiet up to ${liveDuration(Math.max(...known))}`
+          : `quiet ${liveDuration(LIVE_IDLE_FOLD_MS)}+`;
+      fold.append(
+        el(
+          "summary",
+          {},
+          `${folded.length} idle session${folded.length > 1 ? "s" : ""} · ${oldest}`,
+        ),
+      );
+      // Freshest first; never-observed (null) sorts last, then session id to
+      // keep the order total.
+      folded.sort((a, b) => {
+        const qa = quietMs(a, nowMs);
+        const qb = quietMs(b, nowMs);
+        if (qa === null || qb === null) {
+          if (qa !== qb) return qa === null ? 1 : -1;
+        } else if (qa !== qb) return qa - qb;
+        return a.sessionId.localeCompare(b.sessionId);
+      });
+      for (const s of folded) fold.append(liveRow(s, nowMs, lim));
+      panel.append(fold);
+    }
+  }
+
+  if (l.unaliasedHosts.length) {
+    panel.append(
+      el(
+        "div",
+        { class: "muted", style: "font-size:11px;margin-top:8px" },
+        `unmapped sender${l.unaliasedHosts.length > 1 ? "s" : ""}: ${l.unaliasedHosts.join(", ")} — add config.hostAliases`,
+      ),
+    );
+  }
   return panel;
 }
 
@@ -2365,6 +2675,37 @@ let calHistory: CalWeek[] | null = null;
 let recent: RecentUsage | null = null;
 let series: RecentModelSeries | null = null;
 let delegation: Delegation | null = null;
+/**
+ * Latest /api/live payload, and the node currently rendering it.
+ *
+ * The live panel refreshes on its OWN 10s cadence, six times faster than the
+ * rest of the overview, so it swaps its own node in place rather than going
+ * through renderRoute — a full re-render every 10s would collapse open prompt
+ * rows, drop scroll position, and rebuild four charts to move one dot.
+ */
+let liveData: Live | null = null;
+let liveNode: HTMLElement | null = null;
+
+/**
+ * Accept a /api/live payload only if it is not OLDER than the one on screen.
+ *
+ * Three writers feed `liveData` — the 60s overview batch, the 10s live tick and
+ * the visibilitychange refetch — and they are not ordered. The overview batch
+ * in particular issues its `/api/live` request at t=0 and then awaits eleven
+ * other endpoints before assigning, so without this it routinely overwrites
+ * several ticks of fresher data and the panel visibly reverts (a working dot
+ * flicking back to idle, ages jumping backwards). `generatedAt` is the server's
+ * own clock on both sides, so it orders them correctly regardless of arrival.
+ */
+function acceptLive(next: Live | null): boolean {
+  if (!next) return false;
+  const at = Date.parse(next.generatedAt);
+  if (!Number.isFinite(at)) return false;
+  const cur = liveData ? Date.parse(liveData.generatedAt) : NaN;
+  if (Number.isFinite(cur) && at < cur) return false;
+  liveData = next;
+  return true;
+}
 
 // Which of the three window-driven panels (by-model chart / Recent usage /
 // Delegation) is currently blown up full-screen, if any — only one at a time.
@@ -2418,6 +2759,11 @@ function addExpandToggle(
  * discarded on arrival instead of clobbering it with stale-window data.
  */
 async function loadOverview(token: number): Promise<void> {
+  // The live payload rides along so the first paint already has it, but its
+  // failure is swallowed: the LIVE layer is an in-memory extra, and a dashboard
+  // that refuses to render its historical panels because one heartbeat endpoint
+  // hiccuped would be a strictly worse dashboard than the one before PR 1.
+  const livePromise = getJSON<Live>("/api/live").catch(() => null);
   const [s, p, m, a, sk, mc, l, c, r, sr, dg] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
@@ -2431,7 +2777,11 @@ async function loadOverview(token: number): Promise<void> {
     getJSON<RecentModelSeries>("/api/recent-series?window=" + overviewWindow),
     getJSON<Delegation>("/api/delegation?window=" + overviewWindow),
   ]);
+  const lv = await livePromise;
   if (token !== overviewReq) return; // a window toggle superseded this batch
+  // This request was issued before eleven others were awaited, so it is very
+  // often the STALEST live payload in flight — see `acceptLive`.
+  acceptLive(lv);
   delegation = dg;
   summary = s;
   projects = p.projects;
@@ -2580,6 +2930,10 @@ async function renderRoute(): Promise<void> {
       // row). Nothing else to undo — the `.panel-expanded` class and the
       // backdrop live on nodes renderRoute rebuilds from scratch.
       expandedPanel = null;
+      // Same reasoning for the live panel's node: the overview layout it lived
+      // in is about to be replaced wholesale, so holding the reference would
+      // leave refreshLive with a detached node to "replace".
+      liveNode = null;
       await renderSessionDetail(decodeURIComponent(session[1]!));
       return;
     }
@@ -2587,6 +2941,7 @@ async function renderRoute(): Promise<void> {
       hstats.replaceChildren();
       hwindow.replaceChildren();
       expandedPanel = null;
+      liveNode = null;
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
@@ -2609,7 +2964,15 @@ async function renderRoute(): Promise<void> {
     topRow.append(renderLimits(limits!), renderSeriesPanel(series!, limits));
     const row2 = el("div", { class: "row2" });
     row2.append(renderRecent(recent!), renderDelegationPanel(delegation!));
+    // The live panel sits above everything: it is the only thing on the page
+    // that is about NOW, and it is absent (not empty) when nothing is beating.
+    // NOT assigned to `liveNode` yet — this render may still be superseded by a
+    // newer route below, and publishing the node before that check left
+    // `liveNode` pointing at a detached panel, so the next refreshLive found
+    // nothing connected and prepended a SECOND live panel.
+    const livePanel = renderLivePanel(liveData, limits);
     layout.append(
+      ...(livePanel ? [livePanel] : []),
       topRow,
       row2,
       renderOverviewBody(projects!, models!, agentTypes!, skillTags!, mcpTags!),
@@ -2626,6 +2989,7 @@ async function renderRoute(): Promise<void> {
     }
     if (token !== routeReq) return; // navigated away while the overview loaded
     app.replaceChildren(renderHeader(summary!), layout);
+    liveNode = livePanel; // only now is it the node actually on screen
   } catch (err) {
     if (token !== routeReq) return;
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
@@ -4033,8 +4397,95 @@ void renderRoute();
 // stats, window bar, panels) ever goes blank while the request is in flight.
 // The refresh dot is the only visible sign a fetch is happening.
 setInterval(() => {
-  if (!location.hash) void refreshOverview();
+  if (!location.hash && !document.hidden) void refreshOverview();
 }, 60_000);
+
+// The live panel polls six times faster than that, so it gets its own timer —
+// and, unlike the 60s refresh, it is worth nothing at all to a tab nobody is
+// looking at: a backgrounded dashboard would otherwise keep asking "what is
+// running right now" 360 times an hour to paint a page in another workspace.
+// Both timers therefore take the same `document.hidden` guard (the overview's
+// is new here too: its data ages in minutes, and the visibilitychange handler
+// below re-fetches everything the moment the tab comes back, so a hidden tab
+// gains nothing from polling on either cadence).
+setInterval(() => {
+  if (!location.hash && !document.hidden) void refreshLive();
+}, LIVE_POLL_MS);
+
+// Coming back to the tab must not show a frozen panel for up to a full poll
+// period — a live dot that is 10s stale reads as fact, and after a long
+// background stretch the whole overview is stale too. Refresh both at once.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || location.hash) return;
+  void refreshLive();
+  void refreshOverview();
+});
+
+/**
+ * Re-fetch /api/live and swap the panel in place.
+ *
+ * Deliberately NOT a renderRoute() call: this runs every 10s, and a full
+ * re-render would rebuild every chart, collapse open rows and lose scroll
+ * position to move one dot. The new node only ever replaces one that is still
+ * in the document, so a poll that lands after a navigation paints nothing.
+ */
+async function refreshLive(): Promise<void> {
+  let next: Live;
+  try {
+    next = await getJSON<Live>("/api/live");
+  } catch {
+    // Keep the last good panel; the next tick retries in 10s.
+    return;
+  }
+  if (!acceptLive(next)) return; // an even fresher payload is already on screen
+  if (location.hash) return; // navigated away while the poll was in flight
+  const panel = renderLivePanel(liveData, limits);
+  if (liveNode?.isConnected) {
+    // Replacing with nothing (every session went stale) removes the panel.
+    if (panel) swapLivePanel(liveNode, panel);
+    else liveNode.remove();
+    liveNode = panel;
+    return;
+  }
+  // Nothing to replace: either the panel was absent last render (first session
+  // to start beating) or the overview isn't on screen. Only the first case is
+  // actionable, and only when the overview layout is actually mounted. The
+  // querySelector guard is belt to `isConnected`'s braces — a stale `liveNode`
+  // must never turn into a SECOND panel prepended above the first.
+  const layout = document.querySelector(".layout");
+  if (panel && layout && !layout.querySelector(".live-panel")) {
+    layout.prepend(panel);
+    liveNode = panel;
+  }
+}
+
+/**
+ * Put a freshly rendered live panel on screen, KEEPING the element identity of
+ * every row whose session is still there.
+ *
+ * The whole panel is re-rendered every 10s, and a plain `replaceWith` destroys
+ * every row node in it. A pointer press that straddles that swap then releases
+ * over a brand-new element: the click either resolves to whatever row now
+ * occupies that spot — a different session's drill-down — or is dropped on the
+ * common ancestor. Transplanting the original row nodes into the new tree and
+ * refreshing their contents in place means the element under the pointer is the
+ * same object before and after, and its handler is a closure over its OWN
+ * session id, so the worst case is a dropped click rather than a wrong one.
+ */
+function swapLivePanel(oldPanel: HTMLElement, next: HTMLElement): void {
+  const keep = new Map<string, HTMLElement>();
+  for (const r of oldPanel.querySelectorAll<HTMLElement>(".live-row[data-session]")) {
+    if (r.dataset.session) keep.set(r.dataset.session, r);
+  }
+  for (const fresh of [...next.querySelectorAll<HTMLElement>(".live-row[data-session]")]) {
+    const existing = keep.get(fresh.dataset.session!);
+    if (!existing) continue;
+    existing.replaceChildren(...fresh.childNodes);
+    existing.className = fresh.className;
+    fresh.replaceWith(existing);
+  }
+  oldPanel.replaceWith(next);
+}
 
 async function refreshOverview(): Promise<void> {
   const token = ++overviewReq;

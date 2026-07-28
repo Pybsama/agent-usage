@@ -268,7 +268,7 @@ privacy note below.
 | `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot across all hosts (with reset countdowns, `ageSeconds`, `stale`) and Fable-5 consumption over the weekly window |
 | `GET /api/recent?window=` | `{ window, projects[], models[] }` — recent usage over a rolling window (minutes; default 60, clamped 5–1440), broken down by project and, within each project, by model; backs the "recent usage by project & model" panel |
 | `POST /api/heartbeat` | Live-session ingress for `scripts/capture-session-heartbeat.sh` (see **Live sessions** below). Body is one condensed status-line blob, `{ host, sessionId, cwd, model, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, sessionName, capturedAt }` (~300 bytes). Answers `{ ok, host, via, outcome }`, where `host` is the resolved dashboard host label, `via` is `alias`\|`db`\|`raw` and `outcome` is `accepted`\|`throttled`\|`over-capacity`. `host`/`via` are **null** on a throttled or over-capacity beat: those are decided before host resolution runs, precisely so a rejected beat never costs a DB lookup. **411** when `Content-Length` is absent, **413** above 4 KB (both checked on the headers, before the body is read; the bounded body drain that follows is time-bounded too, so a client that declares a length and then stalls still gets its answer — it just forfeits the connection), **400** for a body that isn't JSON or carries no usable `host`+`sessionId` (both must match `[A-Za-z0-9._-]`, ≤64 and ≤128 chars, validated at full length rather than truncated). Throttling (min 4 s per session) and the session ceilings (per host, and a global one — `host` is sender-chosen, so a per-host cap alone bounds nothing) answer **200** — they are normal steady state for an unauthenticated ingress, and a 4xx would only make senders retry |
-| `GET /api/live` | `{ generatedAt, staleAfterSeconds, unaliasedHosts[], hosts[] }` — every session currently heartbeating, grouped by resolved host. Each session is `{ sessionId, project, projectPending, title, model, cwd, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, lastHeartbeatIso, lastHeartbeatAgeSeconds, state, lastAdvancedAtMs }`. `project` is the **stored, already-normalized** project of that session's rows — a session with none yet (brand new, or ingest hasn't caught up) gets a display-only cwd basename with `projectPending: true`. `title` prefers the blob's live `session_name`, then the harvested `session_meta.title`, then the cwd basename. `state`/`lastAdvancedAtMs` are reserved for the working/idle indicator and are null today |
+| `GET /api/live` | `{ generatedAt, staleAfterSeconds, unaliasedHosts[], hosts[] }` — every session currently heartbeating, grouped by resolved host. Each host is `{ host, sessions[], signalLagSeconds, synced }`: `signalLagSeconds` is how late that host's DB-derived figures are (never 0 — even the dashboard's own ingest loop runs once a minute), and `synced` is true only for an rsync'd remote, which is the case the panel captions. Each session is `{ sessionId, project, projectPending, title, model, cwd, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, lastHeartbeatIso, lastHeartbeatAgeSeconds, state, stateSinceIso, lastAdvancedAtMs, lastActiveAtMs, burnPerHour }`. `project` is the **stored, already-normalized** project of that session's rows — a session with none yet (brand new, or ingest hasn't caught up) gets a display-only cwd basename with `projectPending: true`. `title` prefers the blob's live `session_name`, then the harvested `session_meta.title`, then the cwd basename. `state` is `working`\|`idle` from the state machine below, `stateSinceIso` when that state began (**backdated** to the expiry instant when a session falls out of `working`, never set to the moment something noticed), `lastAdvancedAtMs` the last observed counter move and `lastActiveAtMs` the last moment ANY signal vouched for the session — **null on both means this server process has never seen it move**, which is a ghost, not a fresh idle. `burnPerHour` is measured $/h and is null for a session younger than 15 minutes, one with no ingested rows at all, and one folded away as long-idle (the server does not run the query for those) |
 
 `GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
 is an addition beyond PLAN.md B4's three named routes — it backs the detail
@@ -360,6 +360,60 @@ per host, with excess **dropped** rather than errored (see `POST /api/heartbeat`
 in the API table). `total_duration_ms` from the blob is wall clock — it advances
 on every render whether or not the session is doing anything — so it is reported
 as the session's age and is never a work signal.
+
+### Working or idle: the state machine
+
+A heartbeat only proves a session EXISTS. The status line re-renders every ~10 s
+for every open session forever, so on the real corpus PR 0 measured **4 of 6**
+beating sessions as days-idle ghosts — terminal tabs nobody had closed. What
+separates them from live work is which of the blob's numbers MOVED between two
+beats, so `src/livestate.ts` folds three signals per `(host, sessionId)`:
+
+1. **Counter advance** (`sessionCostUSD`, `contextTokens`) — the primary signal,
+   and the only one the heartbeat carries by itself. PR 0 measured these moving
+   every ~7-10 s during streaming work, p95 gap ~62 s, hence a **90 s working
+   window** (`WORKING_WINDOW_MS`). Deliberately **not** `total_duration_ms`,
+   which is liveness for the status line rather than for the session.
+2. **Transcript growth**, from the DB (newest `messages` row for the session).
+   This covers turn boundaries and sessions whose heartbeats went missing — it
+   does **not** rescue a single long tool call, because a 30-minute `Bash` writes
+   one `tool_use` row when it starts and one `tool_result` row when it ends and
+   nothing in between. Long-tool false-idle is a known, accepted gap.
+3. **Running delegated agents** — fed as 0 until PR 3, so a session whose work is
+   entirely delegated can read idle until then. The panel's tooltip says so.
+
+Signals 2 and 3 may only ever **extend** `working`; their silence is never
+evidence of idleness, because DB-derived signals are late by construction. Each
+host therefore carries a **signal lag** allowance added to the window for those
+two signals only: ~150 s for an rsync'd remote (push + ingest + margin) and
+~75 s for the dashboard's own machine, whose ingest loop still only runs once a
+minute. The map is derived from the ingest roots (`signalLagByHost`), with bare
+string roots — positional arguments and the no-config default — treated as this
+machine; a host the roots don't name gets the conservative remote allowance.
+Transcript timestamps more than 30 s in the **future** are discarded as clock
+skew rather than read as evidence, or a host whose clock ran ahead would pin
+every one of its sessions `working`, ghosts included.
+
+**Where the fold happens is as load-bearing as what it decides.** The counter
+signal folds on the **ingest path**, once per accepted heartbeat, because it
+needs nothing but the beat; the DB/agent signals fold at **poll time**, because
+that is the only place they exist, and re-age the counter window against the
+current instant on the way through. Doing all of it at poll time froze every
+session's clock whenever no browser was open — the first poll after a gap dated
+a long-dead session `working` from *now*, which the client's `document.hidden`
+guard turned into a fresh "working 0 s" on every tab refocus. Two rules follow
+from the same concern: a flip to `idle` is **backdated** to the instant the
+window expired, and a session nothing has ever observed moving reports
+`lastActiveAtMs: null` rather than a fabricated age — the panel renders those as
+indefinitely *quiet* and folds them away on the session's own wall-clock age.
+
+The panel itself collapses anything idle for more than **30 minutes** into one
+expandable line per host, and the server skips the per-session burn query for
+exactly those sessions (it walks the session's whole row history — the timestamp
+range is a post-filter on `idx_messages_session`, not a bound inside it). The
+`$/h` chip is measured over a 15-minute slice shifted back by the host's signal
+lag, so a pushed remote's structurally un-ingested tail doesn't drag the rate
+~17 % low and then multiply that error into the "% by reset" projection.
 
 ## Realtime usage limits (5-hour / weekly / Fable 5)
 
@@ -838,9 +892,21 @@ rejecting one that doesn't), the bounded store (latest-wins, per-session
 throttle, per-host ceiling, 15-minute eviction judged on the server clock so a
 skewed sender can't pin a dead session alive) and host-alias resolution
 (alias → DB fallback → raw passthrough, with the negative-lookup TTL that lets a
-brand-new session resolve once its rows are ingested); `test/server.test.ts`
-adds the routes end to end — `example-laptop` → `macpro`, the 411/413 size caps
-checked before the body is read, and `/api/live`'s grouping and DB attribution.
+brand-new session resolve once its rows are ingested); `test/livestate.test.ts`
+covers the working/idle state machine — counter advance and its 90 s window, the
+extend-only DB signals with their per-host lag, the ingest-time fold (110 s of
+beats with no poll leaves the session idle with a **backdated** `sinceMs`, and
+the first poll after that adds no freshness), cold "never observed moving" state
+and the fold it drives, future-dated transcript rows rejected as clock skew, the
+`signalLagByHost` mapping (bare string roots are local, duplicate host
+declarations warn) and a mirror reload resuming the machine rather than
+restarting every clock; `test/live-format.test.ts` pins the panel's own
+arithmetic (duration formatting, the quiet/never-observed distinction, the fold
+predicate, the reset projection and the context-chip rounding boundary), which
+is otherwise untested because `webclient.ts` is DOM-bound end to end; and
+`test/server.test.ts` adds the routes end to end — `example-laptop` → `macpro`,
+the 411/413 size caps checked before the body is read, `/api/live`'s grouping and
+DB attribution, and the burn chip's three null cases plus its lag-shifted slice.
 
 ## Validation against ccusage (B2b)
 

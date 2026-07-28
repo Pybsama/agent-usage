@@ -1697,6 +1697,63 @@ export class SqliteStore
     return { host: row?.host ?? null, project: row?.project ?? null };
   }
 
+  /**
+   * First and last message timestamp for each of `sessionIds`, in ONE query.
+   *
+   * The LIVE panel needs two things per beating session: how recently its
+   * transcript grew (the signal that survives a 30-minute Bash call, which
+   * freezes the status line's counters — see livestate.ts) and when the session
+   * started (the anchor for its burn slice). Both are `MIN`/`MAX(timestamp)`
+   * over the same session-scoped rows, so they are one grouped scan on
+   * `idx_messages_session` rather than two queries per session per 10s poll.
+   *
+   * Sessions with no rows yet are simply absent from the map — the caller must
+   * treat "no entry" as "no DB signal", never as "no activity" (a brand-new or
+   * not-yet-ingested session is the common case, and remote hosts are minutes
+   * behind by construction).
+   */
+  sessionActivitySpans(sessionIds: string[]): Map<string, { firstIso: string; lastIso: string }> {
+    const out = new Map<string, { firstIso: string; lastIso: string }>();
+    if (!sessionIds.length) return out;
+    // The id list is bounded by the heartbeat store's own global session cap,
+    // well under SQLite's parameter limit; placeholders (not interpolation)
+    // because these ids arrive from an unauthenticated ingress.
+    const holes = sessionIds.map(() => "?").join(",");
+    const rows = this.db
+      .query(
+        `SELECT session_id AS sessionId, MIN(timestamp) AS firstIso, MAX(timestamp) AS lastIso
+         FROM messages WHERE session_id IN (${holes}) GROUP BY session_id`,
+      )
+      .all(...(sessionIds as never[])) as {
+      sessionId: string;
+      firstIso: string;
+      lastIso: string;
+    }[];
+    for (const r of rows) out.set(r.sessionId, { firstIso: r.firstIso, lastIso: r.lastIso });
+    return out;
+  }
+
+  /**
+   * Totals for ONE session over `[fromIso, toIso)` — `usageBetween` narrowed to
+   * a session, for the live panel's per-session $/h chip.
+   *
+   * A separate method rather than an optional filter on `usageBetween` because
+   * the two ride different indexes: the window queries are a `timestamp` range
+   * scan, this seeks `idx_messages_session` to one session. The timestamp range
+   * is then a POST-FILTER over that session's rows, not a bound inside the
+   * index (EXPLAIN: `SEARCH messages USING INDEX idx_messages_session
+   * (session_id=?)`), so the cost is the session's whole history however short
+   * the window — cheap for a normal session, and the reason `/api/live` skips
+   * this call entirely for the long-idle sessions it folds away.
+   */
+  sessionUsageBetween(sessionId: string, fromIso: string, toIso: string): Totals {
+    return this.totalsWhere("session_id = ? AND timestamp >= ? AND timestamp < ?", [
+      sessionId,
+      fromIso,
+      toIso,
+    ]);
+  }
+
   /** The harvested title for one session, or null if none was recorded. */
   sessionTitle(sessionId: string): string | null {
     const row = this.db

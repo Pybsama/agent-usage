@@ -27,6 +27,14 @@ import {
   HostResolver,
   parseHeartbeat,
 } from "./heartbeat";
+import {
+  isFoldedIdle,
+  lastActiveAtMs,
+  liveState,
+  REMOTE_SIGNAL_LAG_MS,
+  signalLagByHost,
+  type HostSignalLag,
+} from "./livestate";
 import { costForTokens } from "./pricing";
 import { computePace, MIN_RECENT_SECONDS, type RecentUsageSlice } from "./pace";
 import {
@@ -375,6 +383,70 @@ function recentBurn(
   const fromIso = new Date((nowSec - seconds) * 1000).toISOString();
   const u = store.usageBetween(fromIso, nowIso, modelLike);
   return { costUSD: u.costUSD, totalTokens: u.totalTokens, seconds };
+}
+
+/** Lookback for a live session's $/h chip — one `MIN_RECENT_SECONDS` slice. */
+const LIVE_BURN_LOOKBACK_MS = MIN_RECENT_SECONDS * 1000;
+
+/**
+ * Measured $/h for ONE live session over the last 15 minutes, or null.
+ *
+ * Deliberately not a `computePace` call: that function is about a RESET WINDOW
+ * (it bails without one), its per-hour helper is module-private, and its recent
+ * slice has no session filter. What carries over is the arithmetic and, more
+ * importantly, the `MIN_RECENT_SECONDS` floor — a slice shorter than that is
+ * dominated by a single cache-heavy turn and swings wildly.
+ *
+ * What the floor actually does here is gate on AGE, not shorten the slice. The
+ * `min(LOOKBACK, age)` below reads like a clamp, but anything it clamps is
+ * below the floor and returns null, so a measured slice is always exactly
+ * `LOOKBACK` long. The effect is the one that matters: a two-minute-old session
+ * would divide two minutes of spend over a fifteen-minute denominator and
+ * render a $/h several times too low, so it renders no $/h at all until it is
+ * old enough for the full window. Blank is the right answer — a wrong rate on a
+ * live panel is read as fact.
+ *
+ * The session's start is the EARLIEST of what the two sources claim: its first
+ * ingested row, and `now - total_duration_ms` from the blob (wall clock since
+ * the session opened — that counter is useless as a work signal but is exactly
+ * the session's age). A resumed session's rows can predate the current process,
+ * and a not-yet-ingested session has no rows at all, so neither source alone is
+ * complete.
+ *
+ * A session with NO ingested rows at all returns null outright rather than a
+ * measured zero. The blob's own age is enough to clear the 15-minute floor, so
+ * without this an hour-old session whose transcript ingest hasn't landed yet
+ * rendered a confident "$0.00/h" — and, through `liveProjectedPct`, a
+ * "0.0% by reset" — as fact. Blank says "not measurable"; $0.00 says "free".
+ *
+ * The slice is also SHIFTED BACK by the host's signal lag. A pushed remote's
+ * last ~2.5 minutes are structurally absent from this DB (rsync + ingest), so
+ * measuring `[now-15min, now)` divides 12.5 minutes of ingested spend by a
+ * 15-minute denominator — ~17% low, every time, and multiplied again into the
+ * projection. `[now-lag-15min, now-lag)` measures a window that is actually
+ * complete, at the cost of being that far behind, which the panel says out loud.
+ */
+function sessionBurnPerHour(
+  store: SqliteStore,
+  rec: { sessionId: string; latest: { sessionDurationMs: number | null } },
+  firstRowIso: string | null,
+  lagMs: number,
+  nowMs: number,
+): number | null {
+  if (!firstRowIso) return null;
+  const starts: number[] = [];
+  const rowStart = Date.parse(firstRowIso);
+  if (Number.isFinite(rowStart)) starts.push(rowStart);
+  const dur = rec.latest.sessionDurationMs;
+  if (typeof dur === "number" && dur > 0) starts.push(nowMs - dur);
+  if (!starts.length) return null;
+  const toMs = nowMs - Math.max(0, lagMs);
+  const sliceMs = Math.min(LIVE_BURN_LOOKBACK_MS, toMs - Math.min(...starts));
+  if (sliceMs < LIVE_BURN_LOOKBACK_MS) return null;
+  const seconds = sliceMs / 1000;
+  const fromIso = new Date(toMs - sliceMs).toISOString();
+  const usage = store.sessionUsageBetween(rec.sessionId, fromIso, new Date(toMs).toISOString());
+  return usage.costUSD / (seconds / 3600);
 }
 
 function buildLimits(
@@ -1356,6 +1428,21 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     path: opts.heartbeatPath === undefined ? DEFAULT_HEARTBEAT_PATH : opts.heartbeatPath,
     staleMs: (opts.heartbeatStaleSeconds ?? STALE_SNAPSHOT_SECONDS) * 1000,
   });
+  // Per-host allowance for how late this DB's view of a host is (see
+  // livestate.ts): 0 for the machine the dashboard runs on, push+ingest for
+  // every synced remote. Derived from the ingest roots, which is the only place
+  // that already knows which hosts are remote.
+  const signalLag = signalLagByHost(roots, store.host, {
+    onDuplicate: (host) =>
+      console.warn(
+        `[live] host "${host}" is declared by more than one ingest root with ` +
+          `conflicting local/remote settings — the LAST declaration wins, so ` +
+          `its signal-lag allowance may be wrong. Check config.roots.`,
+      ),
+  });
+  /** Lag allowance for a host the roots don't name — see the `/api/live` note. */
+  const lagFor = (host: string): HostSignalLag =>
+    signalLag[host] ?? { lagMs: REMOTE_SIGNAL_LAG_MS, remote: true };
   const hostResolver = new HostResolver({
     aliases: opts.hostAliases ?? {},
     // The DB fallback for a sender with no configured alias: one indexed point
@@ -1823,11 +1910,28 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       if (early) return json({ ok: true, host: null, via: null, outcome: early });
       const resolved = hostResolver.resolve(hb.host, hb.sessionId, nowMs);
       const outcome = heartbeats.record(hb, resolved, nowMs);
+      if (outcome === "accepted") {
+        // Fold the COUNTER signal here, not at poll time. It needs nothing but
+        // the beat, so folding it on the sender's ~10s cadence keeps every
+        // session's working/idle clock honest whether or not a browser is
+        // open — the alternative dated a session that stopped two minutes ago
+        // as freshly `working` at the first poll after a gap, which the client's
+        // own `document.hidden` guard turned into a routine event on refocus.
+        // The DB/agent signals still fold at poll time (see `/api/live`); this
+        // fold carries their last verdict forward untouched.
+        const rec = heartbeats.find(hb.sessionId);
+        if (rec) heartbeats.setDerived(rec, liveState(rec.derived, rec.latest, null, nowMs), nowMs);
+      }
       return json({ ok: true, host: resolved.host, via: resolved.via, outcome });
     }
     if (path === "/api/live" && req.method === "GET") {
       // Every session currently heartbeating, grouped by host. Read-only over
-      // the in-memory store plus two indexed point lookups per session.
+      // the in-memory store plus, per session, one indexed point lookup for
+      // attribution and — for the ones that aren't folded-away ghosts — one
+      // session-scoped scan for burn. The burn query is NOT a point lookup: it
+      // seeks `idx_messages_session` to the session and walks all of its rows,
+      // applying the timestamp range as a filter (confirmed by EXPLAIN), which
+      // is why it is skipped for the long-idle majority.
       //
       // Attribution is deliberately DB-first: `project` is the same normalized
       // string every other panel groups by, taken from the session's own rows
@@ -1839,10 +1943,52 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // `projectPending` so the client can render it as provisional. That label
       // is display-only and is never written anywhere.
       const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const live = heartbeats.entries(nowMs);
+      // ONE grouped query for every beating session's activity span, not one
+      // per session: it feeds both the transcript-growth signal below and each
+      // session's burn anchor, and this handler runs every 10s per open browser.
+      const spans = store.sessionActivitySpans(live.map((r) => r.sessionId));
       const byHost = new Map<string, Record<string, unknown>[]>();
-      for (const rec of heartbeats.entries(nowMs)) {
+      for (const rec of live) {
         const origin = store.sessionOrigin(rec.sessionId);
         const cwdName = rec.latest.cwd.replace(/\/+$/, "").split("/").pop() || null;
+        const span = spans.get(rec.sessionId);
+
+        // The DB/agent half of the fold. The counter half already ran on the
+        // ingest path (see `POST /api/heartbeat`), so this call passes no
+        // heartbeat: it re-ages the counter window against the current instant
+        // and ORs in the two signals that only exist here. Idempotent — a
+        // second poll a second later returns the same verdict with the same
+        // `sinceMs` — which is what makes persisting the merged record safe.
+        //
+        // The DB-derived signals are lag-compensated per host — a pushed
+        // remote's rows are minutes old even mid-burst, so on a 90s recency
+        // test they would never fire and the busiest machine in the house would
+        // read idle. Hosts the config doesn't know (an unaliased sender,
+        // grouped under its raw name) get the REMOTE allowance: they are more
+        // likely to be a machine we sync from than this one, and the failure
+        // modes are not symmetric — these signals can only ever extend
+        // `working`, so an over-generous lag costs a late idle, while a
+        // too-tight one calls live work dead.
+        const hostLag = lagFor(rec.host);
+        const derived = liveState(
+          rec.derived,
+          null,
+          {
+            transcriptMaxTsMs: span ? Date.parse(span.lastIso) || null : null,
+            // PR 3 feeds the real count; until then a session whose work is
+            // entirely delegated can read idle. Known, and stated in the UI.
+            runningAgentCount: 0,
+            signalLagMs: hostLag.lagMs,
+          },
+          nowMs,
+        );
+        heartbeats.setDerived(rec, derived, nowMs);
+        // Ghosts skip the burn query entirely: it walks every row the session
+        // ever wrote, and in the real corpus 4 of 6 beating sessions are
+        // days-idle tabs that the panel folds away unread.
+        const folded = isFoldedIdle(derived, rec.latest.sessionDurationMs, nowMs);
         byHost.set(rec.host, byHost.get(rec.host) ?? []);
         byHost.get(rec.host)!.push({
           sessionId: rec.sessionId,
@@ -1860,13 +2006,23 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           sessionDurationMs: rec.latest.sessionDurationMs,
           lastHeartbeatIso: new Date(rec.receivedAtMs).toISOString(),
           lastHeartbeatAgeSeconds: Math.round((nowMs - rec.receivedAtMs) / 1000),
-          // Reserved for PR 2; null here (see `DerivedState` in heartbeat.ts).
-          state: rec.derived.state,
-          lastAdvancedAtMs: rec.derived.lastAdvancedAtMs,
+          state: derived.state,
+          stateSinceIso: new Date(derived.sinceMs).toISOString(),
+          // Server-clock ms of the last observed counter move, and of the last
+          // moment ANY signal vouched for this session. The panel folds
+          // long-idle ghosts on the latter (PR 0: 4 of 6 real sessions were
+          // days-idle re-renders) and renders `null` — never observed moving —
+          // as indefinitely quiet rather than as an age. Payload, not
+          // diagnostics.
+          lastAdvancedAtMs: derived.lastAdvancedAtMs,
+          lastActiveAtMs: lastActiveAtMs(derived),
+          burnPerHour: folded
+            ? null
+            : sessionBurnPerHour(store, rec, span?.firstIso ?? null, hostLag.lagMs, nowMs),
         });
       }
       return json({
-        generatedAt: new Date(nowMs).toISOString(),
+        generatedAt: nowIso,
         staleAfterSeconds: Math.round(heartbeats.staleMs / 1000),
         // Loud, structured surfacing of hosts whose raw name no `hostAliases`
         // entry covered — they are grouped separately above, so a phantom host
@@ -1874,7 +2030,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         unaliasedHosts: [...hostResolver.unaliased].sort(),
         hosts: [...byHost.entries()]
           .sort((a, b) => a[0].localeCompare(b[0]))
-          .map(([hostLabel, sessions]) => ({ host: hostLabel, sessions })),
+          .map(([hostLabel, sessions]) => ({
+            host: hostLabel,
+            sessions,
+            // How far behind reality this host's DB-derived figures are (burn,
+            // and the transcript signal behind the dot). Non-zero even for the
+            // local machine — its own ingest loop runs once a minute — so
+            // `synced` is what marks a PUSHED remote, which is the only case
+            // worth a caveat in the panel.
+            signalLagSeconds: Math.round(lagFor(hostLabel).lagMs / 1000),
+            synced: lagFor(hostLabel).remote,
+          })),
       });
     }
     if (path === "/metrics") {
@@ -2329,6 +2495,10 @@ const INDEX_HTML = `<!doctype html>
   @media (prefers-reduced-motion: reduce) {
     .prompt-row.prompt-flash { animation: none;
       background: color-mix(in srgb, var(--accent) 12%, transparent); }
+    /* The live panel's breathing dot is the page's only other animation. The
+       colour alone still separates working from idle, so dropping the pulse
+       costs nothing but the motion. */
+    .live-dot.working { animation: none; }
   }
   /* Clicked-subagent detail panel, directly under the waterfall inside the same
      panel — a divider row, not nested panel chrome (same call as .prompt-row). */
@@ -2560,6 +2730,52 @@ const INDEX_HTML = `<!doctype html>
      otherwise an equal-specificity tie leaves group twisties with no hover. */
   .twisty:hover, tbody tr.group-row .twisty:hover { color: var(--accent); }
   .pill.count { font-variant-numeric: tabular-nums; }
+  /* LIVE panel (live-agents PR 2): one row per beating session, grouped by
+     host, above everything else on the overview. Rows are dense on purpose —
+     six open sessions across two machines have to fit without pushing the
+     usage limits below the fold. */
+  .live-panel { margin-top: 0; }
+  .live-host { display: flex; align-items: baseline; gap: 8px; margin: 10px 0 4px; }
+  /* The first host header sits right under the panel heading, so it needs no
+     top gap. NOT :first-of-type — the panel head is the first div in here, so
+     that never matched a .live-host at all. */
+  .live-panel .panel-head + .live-host { margin-top: 0; }
+  .live-row { display: flex; align-items: baseline; gap: 8px; padding: 5px 6px;
+    border-radius: 6px; cursor: pointer; }
+  .live-row:hover { background: var(--panel2); }
+  .live-row:hover .live-title { color: var(--accent); }
+  /* The state dot: green and breathing while the session is working, a flat
+     amber while it is idle. The pulse is the one animation on the page that
+     means something — it is the only signal that this panel is live rather
+     than another snapshot. */
+  .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted);
+    flex: 0 0 auto; align-self: center; }
+  .live-dot.working { background: var(--accent2); animation: live-pulse 1.6s ease-in-out infinite; }
+  .live-dot.idle { background: var(--warn); opacity: .65; }
+  @keyframes live-pulse {
+    0%, 100% { opacity: .45; transform: scale(.8); }
+    50% { opacity: 1; transform: scale(1); }
+  }
+  .live-proj { font-weight: 600; white-space: nowrap; }
+  /* min-width:0 + ellipsis: a long session title must be cut, not push the
+     cost and context chips off the panel (see the .prompt-preview note above). */
+  .live-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; color: var(--muted); font-size: 12px; }
+  .live-age { font-size: 11px; white-space: nowrap; color: var(--muted); }
+  .live-age.working { color: var(--accent2); }
+  .live-chips { display: flex; align-items: baseline; gap: 6px; flex: 0 0 auto; }
+  .live-cost { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+  /* Context nearly full — compaction is imminent, which changes what the
+     session will cost and how it behaves. Same palette as the warn banner. */
+  .warn-pill { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }
+  /* The idle fold: most beating sessions are days-old ghosts (their status line
+     re-renders forever), so they collapse into one line per host. */
+  details.live-fold > summary { cursor: pointer; list-style: none; color: var(--muted);
+    font-size: 12px; padding: 4px 6px; }
+  details.live-fold > summary::-webkit-details-marker { display: none; }
+  details.live-fold > summary::before { content: "▸ "; }
+  details.live-fold[open] > summary::before { content: "▾ "; }
+  details.live-fold > summary:hover { color: var(--fg); }
 </style>
 </head>
 <body>

@@ -223,16 +223,14 @@ describe("HeartbeatStore", () => {
     expect(s.entries(120_000).length).toBe(0);
   });
 
-  test("reserves a per-key derived-state record for PR 2", () => {
+  test("a new key starts with no derived state — the store never derives one", () => {
+    // The verdict is computed by the /api/live handler (it needs DB signals the
+    // store has no business knowing) and handed back via `setDerived`; the
+    // store's job is only to carry it.
     const s = store();
     s.record(hb(), ALIAS, 0);
     const rec = s.entries(0)[0]!;
-    expect(rec.derived).toEqual({
-      state: null,
-      sinceMs: null,
-      lastCounters: null,
-      lastAdvancedAtMs: null,
-    });
+    expect(rec.derived).toBeNull();
     expect(rec.receivedAtMs).toBe(0);
     expect(rec.rawHost).toBe("example-laptop");
     expect(rec.hostVia).toBe("alias");

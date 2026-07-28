@@ -21,17 +21,21 @@
 //      and the write rate (per-key throttle) are capped, and excess is DROPPED,
 //      not errored — a misbehaving sender must not be able to grow the process
 //      or turn into a log flood.
-//   3. EACH KEY CARRIES A DERIVED-STATE RECORD ALONGSIDE THE RAW PAYLOAD. PR 1
-//      only ever writes the raw payload and leaves the derived fields null, but
-//      PR 2 computes working/idle from counter advance across heartbeats, which
-//      needs somewhere per-key to remember the last counters and when they last
-//      moved. Reserving the shape now means PR 2 is a fill-in, not a reshape.
+//   3. EACH KEY CARRIES A DERIVED-STATE RECORD ALONGSIDE THE RAW PAYLOAD. The
+//      working/idle verdict is computed from counter advance ACROSS
+//      heartbeats (see livestate.ts), so it needs somewhere per-key to
+//      remember the last counters and when they last moved. The counter half
+//      of that fold runs on the INGEST path, once per accepted beat, so the
+//      clock advances on the senders' cadence rather than on whether anyone is
+//      watching. The record is mirrored with the rest, so a restart resumes the
+//      state machine instead of resetting every session's "working 4m" clock.
 //
 // A small JSON mirror under `data/` is written back so a server restart (which
 // happens on every deploy) doesn't blank the panel for a full heartbeat period.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { LiveSessionState } from "./livestate";
 
 /** Default mirror file for the in-memory store (see `HeartbeatStore`). */
 export const DEFAULT_HEARTBEAT_PATH = "data/heartbeats.json";
@@ -112,23 +116,6 @@ export interface Heartbeat {
   capturedAt: string | null;
 }
 
-/**
- * Per-key activity state derived across successive heartbeats. PR 1 reserves the
- * shape and leaves it empty; PR 2 fills it in by watching which counters advance
- * (and folds in DB-side signals, which may only ever EXTEND `working` — never
- * establish idle, since a remote host's rows arrive late by construction).
- */
-export interface DerivedState {
-  /** `"working"` / `"idle"`, or null until PR 2 computes it. */
-  state: "working" | "idle" | null;
-  /** When the current `state` began (server clock, ms). */
-  sinceMs: number | null;
-  /** The counters the last decision was made against. */
-  lastCounters: Record<string, number> | null;
-  /** Server-clock ms when any counter last moved. */
-  lastAdvancedAtMs: number | null;
-}
-
 /** One live session as held in the store. */
 export interface HeartbeatRecord {
   /** Host in the CONFIG vocabulary (`mini` / `macpro`), post-alias-resolution. */
@@ -144,12 +131,45 @@ export interface HeartbeatRecord {
   receivedAtMs: number;
   /** Server receive time of the FIRST heartbeat seen for this key. */
   firstSeenMs: number;
-  /** Reserved for PR 2 (see `DerivedState`). */
-  derived: DerivedState;
+  /**
+   * Working/idle verdict for this key, or null until something has computed
+   * one. The store never derives it itself: it is written via `setDerived` by
+   * BOTH the ingest path (counter fold, once per accepted beat) and the
+   * `/api/live` handler (DB- and config-derived signals — transcript growth,
+   * per-host lag — the store has no business knowing). The store's job is to
+   * CARRY it, across heartbeats and across a restart via the mirror.
+   */
+  derived: LiveSessionState | null;
 }
 
-function emptyDerived(): DerivedState {
-  return { state: null, sinceMs: null, lastCounters: null, lastAdvancedAtMs: null };
+/** Accept a mirrored derived record, or null when it isn't one. */
+function parseDerived(raw: unknown): LiveSessionState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const o = raw as Record<string, unknown>;
+  if (o.state !== "working" && o.state !== "idle") return null;
+  if (typeof o.sinceMs !== "number" || !Number.isFinite(o.sinceMs)) return null;
+  const counters: Record<string, number> = {};
+  if (o.lastCounters && typeof o.lastCounters === "object") {
+    for (const [k, v] of Object.entries(o.lastCounters as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v)) counters[k] = v;
+    }
+  }
+  return {
+    state: o.state,
+    sinceMs: o.sinceMs,
+    lastCounters: counters,
+    lastAdvancedAtMs:
+      typeof o.lastAdvancedAtMs === "number" && Number.isFinite(o.lastAdvancedAtMs)
+        ? o.lastAdvancedAtMs
+        : null,
+    // Absent in a mirror written before this field existed — null is the
+    // correct reading of that ("no DB signal has vouched for it"), and the
+    // next poll refills it.
+    lastSignalAtMs:
+      typeof o.lastSignalAtMs === "number" && Number.isFinite(o.lastSignalAtMs)
+        ? o.lastSignalAtMs
+        : null,
+  };
 }
 
 /** Cap a string field, or return null when it isn't a usable string. */
@@ -347,11 +367,34 @@ export class HeartbeatStore {
       latest: hb,
       receivedAtMs: nowMs,
       firstSeenMs: nowMs,
-      derived: emptyDerived(),
+      derived: null,
     });
     this.dirty = true;
     this.mirror(nowMs);
     return "accepted";
+  }
+
+  /**
+   * Attach a freshly computed derived state to a record this store owns.
+   *
+   * Takes the record (as handed out by `entries`) rather than a key, so the
+   * caller can't file a verdict under a key that has since moved hosts — the
+   * sticky host upgrade in `record` MOVES a session between keys, and a
+   * key-addressed setter would silently write into a hole after that.
+   */
+  setDerived(rec: HeartbeatRecord, derived: LiveSessionState, nowMs: number): void {
+    rec.derived = derived;
+    this.dirty = true;
+    this.mirror(nowMs);
+  }
+
+  /**
+   * The record for a session id, or null. Exists so the ingest path can fold
+   * the counter signal into the record it just wrote (see `setDerived`) without
+   * walking `entries`, which evicts and sorts the whole map per beat.
+   */
+  find(sessionId: string): HeartbeatRecord | null {
+    return this.findBySession(sessionId)?.[1] ?? null;
   }
 
   /** Drop every key whose last SERVER-SIDE receive is older than `staleMs`. */
@@ -448,7 +491,11 @@ export class HeartbeatStore {
             typeof rec.firstSeenMs === "number" && Number.isFinite(rec.firstSeenMs)
               ? rec.firstSeenMs
               : receivedAtMs,
-          derived: emptyDerived(),
+          // Restored, not reset: without this a deploy would put every live
+          // session back to square one — no last counters to compare the next
+          // beat against (so a working session reads idle for one beat) and a
+          // "working 4m" clock restarted at 0.
+          derived: parseDerived(rec.derived),
         });
       }
     } catch {
