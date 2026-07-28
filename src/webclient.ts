@@ -2190,8 +2190,7 @@ function renderChart(
 
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
-    width: "100%",
-    style: "max-width:100%;height:auto;overflow:visible",
+    style: `width:${W}px;max-width:100%;height:auto;overflow:visible`,
   });
 
   const fmtTick = (v: number) =>
@@ -2666,8 +2665,7 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
 
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
-    width: "100%",
-    style: "max-width:100%;height:auto;overflow:visible",
+    style: `width:${W}px;max-width:100%;height:auto;overflow:visible`,
   });
 
   const xOf = (ms: number) => padL + ((ms - t0) / denom) * plotW;
