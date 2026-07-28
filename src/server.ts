@@ -20,6 +20,13 @@ import {
   type RateLimitSnapshot,
 } from "./ratelimits";
 import { renderMetrics, type RateLimitGaugeInput } from "./metrics";
+import {
+  DEFAULT_HEARTBEAT_PATH,
+  HEARTBEAT_MAX_BYTES,
+  HeartbeatStore,
+  HostResolver,
+  parseHeartbeat,
+} from "./heartbeat";
 import { costForTokens } from "./pricing";
 import { computePace, MIN_RECENT_SECONDS, type RecentUsageSlice } from "./pace";
 import {
@@ -109,6 +116,24 @@ export interface StartServerOptions {
    * endpoints are enabled. Omit (tests) to disable calibration entirely.
    */
   calibrationPath?: string;
+  /**
+   * Raw `hostname -s` → dashboard host label, for the live heartbeat layer (see
+   * `SyncConfig.hostAliases`). Omitted/empty makes every sender fall back to the
+   * DB probe and then to its raw hostname.
+   */
+  hostAliases?: Record<string, string>;
+  /**
+   * Mirror file for the live heartbeat store, so a restart doesn't blank the
+   * panel. Defaults to `DEFAULT_HEARTBEAT_PATH`; `null` disables persistence
+   * (the tests, which must not read or write the repo's real `data/`).
+   */
+  heartbeatPath?: string | null;
+  /**
+   * Age at which a live session with no fresh heartbeat is evicted. Defaults to
+   * `STALE_SNAPSHOT_SECONDS` — the same 15 minutes a rate-limit snapshot is
+   * considered abandoned, and for the same reason: nothing is refreshing it.
+   */
+  heartbeatStaleSeconds?: number;
 }
 
 export interface RunningServer {
@@ -117,6 +142,62 @@ export interface RunningServer {
   port: number;
   url: string;
   stop(): void;
+}
+
+/**
+ * Read and throw away at most `max` bytes of a request body, then give up.
+ *
+ * Used when rejecting a request on its headers alone: HTTP keep-alive requires
+ * the body be consumed before the connection can carry another request, and an
+ * un-drained rejection makes the FOLLOWING request on that connection fail in a
+ * way that looks like the following request's fault. The bound is what keeps
+ * this from being a way to make the server read arbitrary data on demand.
+ * Best-effort: any error just means the connection is unusable, which is fine.
+ *
+ * The bound is on BYTES AND TIME. A byte budget alone is no protection against a
+ * client that declares a length and then sends nothing: `reader.read()` parks
+ * forever, the handler never answers, and the rejection the client had already
+ * earned never arrives. So the drain is raced against a short deadline, and
+ * `drained: false` tells the caller the connection still has unread bytes on it
+ * and must be closed rather than kept alive.
+ */
+const DRAIN_TIMEOUT_MS = 250;
+
+/** Exported for the bound test — a stalled sender is not reproducible over a
+ * real `fetch`, whose client holds the response back until it has finished
+ * sending its own body. */
+export async function drainAtMost(
+  req: Request,
+  max: number,
+): Promise<{ drained: boolean }> {
+  const body = req.body;
+  if (!body) return { drained: true };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const reader = body.getReader();
+  const pump = (async () => {
+    let seen = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return true;
+      seen += value?.byteLength ?? 0;
+      if (seen > max) return false;
+    }
+  })();
+  try {
+    const deadline = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), DRAIN_TIMEOUT_MS);
+    });
+    return { drained: await Promise.race([pump, deadline]) };
+  } catch {
+    // Already consumed, aborted, or closed — nothing left to drain.
+    return { drained: false };
+  } finally {
+    clearTimeout(timer);
+    // Unblocks a parked `read()` and releases the body either way; harmless when
+    // the pump already finished.
+    void reader.cancel().catch(() => {});
+    void pump.catch(() => {});
+  }
 }
 
 function json(body: unknown, status = 200): Response {
@@ -1266,6 +1347,29 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       .map((r) => join(r.dir, SYNCED_RATELIMITS_SUBDIR)),
   ];
 
+  // LIVE layer: what is running right now, fed by `POST /api/heartbeat` from
+  // every machine's status line and read back by `GET /api/live`. Entirely
+  // in-memory (plus a small JSON mirror so a restart doesn't blank the panel) —
+  // heartbeats are worthless the moment they are stale, so nothing about them
+  // belongs in the DB the retrospective pipeline owns.
+  const heartbeats = new HeartbeatStore({
+    path: opts.heartbeatPath === undefined ? DEFAULT_HEARTBEAT_PATH : opts.heartbeatPath,
+    staleMs: (opts.heartbeatStaleSeconds ?? STALE_SNAPSHOT_SECONDS) * 1000,
+  });
+  const hostResolver = new HostResolver({
+    aliases: opts.hostAliases ?? {},
+    // The DB fallback for a sender with no configured alias: one indexed point
+    // lookup, memoized with a TTL by the resolver (including the "no rows yet"
+    // answer every brand-new session gives).
+    lookup: (sessionId) => store.sessionOrigin(sessionId).host,
+    onUnaliased: (rawHost) =>
+      console.warn(
+        `[live] heartbeat from unaliased host "${rawHost}" — its sessions will ` +
+          `group under that raw name unless config.hostAliases maps it to a ` +
+          `dashboard host label (e.g. {"${rawHost}": "mini"}).`,
+      ),
+  });
+
   // Cached `metricsRows()` result — the expensive full-table GROUP BY (see
   // METRICS_CACHE_MS). Only the SQL rollup is cached; the Prometheus text and
   // the rate-limit gauges are cheap to (re)build, so the gauges are recomputed
@@ -1659,6 +1763,120 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         .reverse();
       return json({ weeks });
     }
+    if (path === "/api/heartbeat" && req.method === "POST") {
+      // Live-session ingress: one condensed status-line blob from
+      // `scripts/capture-session-heartbeat.sh`, ~10s per open session per
+      // machine. This is the only WRITE path on the dashboard reachable from
+      // another host, so it is defensive on every axis and never throws:
+      //
+      //   * SIZE is capped on `Content-Length` BEFORE the body is read. Reading
+      //     first and checking after (which `await req.json()` forces) means
+      //     buffering whatever was sent in order to discover it was too big.
+      //     An absent length is refused too — it's the chunked-encoding hole
+      //     that would slip past the cap.
+      //   * MALFORMED bodies are a 400 and nothing else. The PR 0 probe found
+      //     torn writes in the wild (a status-line render killed mid-`jq`), so
+      //     this is a routine event, not an attack; it must cost one rejected
+      //     beat, never a 500 or a stack trace.
+      //   * THROTTLING and the per-host session ceiling answer 200. They are
+      //     normal steady state for an unauthenticated ingress, and a 4xx would
+      //     only teach senders to retry — see `HeartbeatStore.record`.
+      const len = Number(req.headers.get("content-length"));
+      if (!Number.isFinite(len) || len <= 0 || len > HEARTBEAT_MAX_BYTES) {
+        // Discard the unread body before answering, but never more of it than
+        // the cap we are enforcing. Refusing a request without touching its body
+        // leaves bytes queued on a keep-alive connection, and the NEXT request
+        // on it gets parsed starting from those bytes — a rejected beat turning
+        // into a bogus error for the perfectly good beat behind it. Draining a
+        // BOUNDED prefix fixes that for anything near-legitimate while still
+        // refusing to read an unbounded stream; a genuinely huge body just
+        // costs its sender the connection, which is the right trade.
+        //     The drain is time-bounded too — a client that declares a length
+        //     and then stalls must still get its 411/413 promptly; it just
+        //     forfeits the connection, since bytes it never sent would corrupt
+        //     the next request on it.
+        const { drained } = await drainAtMost(req, HEARTBEAT_MAX_BYTES);
+        const res =
+          !Number.isFinite(len) || len <= 0
+            ? json({ error: "content-length is required" }, 411)
+            : json({ error: `body must be <= ${HEARTBEAT_MAX_BYTES} bytes` }, 413);
+        if (!drained) res.headers.set("connection", "close");
+        return res;
+      }
+      let raw: unknown;
+      try {
+        raw = JSON.parse(await req.text());
+      } catch {
+        return json({ error: "body must be JSON" }, 400);
+      }
+      const hb = parseHeartbeat(raw);
+      if (!hb) return json({ error: "malformed heartbeat" }, 400);
+      // Server clock, deliberately: `hb.capturedAt` comes from a different
+      // machine whose clock drifts independently (see heartbeat.ts).
+      const nowMs = Date.now();
+      // Cheap gates BEFORE host resolution, which can cost a DB query: a beat
+      // that is throttled or over the global ceiling never needed the answer,
+      // and resolving first would let a sender invent session ids to buy an
+      // unthrottled query per beat. `via` is unknown at this point by
+      // construction — the outcome is what the sender is told either way.
+      const early = heartbeats.precheck(hb.sessionId, nowMs);
+      if (early) return json({ ok: true, host: null, via: null, outcome: early });
+      const resolved = hostResolver.resolve(hb.host, hb.sessionId, nowMs);
+      const outcome = heartbeats.record(hb, resolved, nowMs);
+      return json({ ok: true, host: resolved.host, via: resolved.via, outcome });
+    }
+    if (path === "/api/live" && req.method === "GET") {
+      // Every session currently heartbeating, grouped by host. Read-only over
+      // the in-memory store plus two indexed point lookups per session.
+      //
+      // Attribution is deliberately DB-first: `project` is the same normalized
+      // string every other panel groups by, taken from the session's own rows
+      // rather than re-derived from the heartbeat's cwd — re-running the
+      // scanner's root resolution here would mean walking a REMOTE machine's
+      // synced tree on every poll, and would drift from the stored value the
+      // moment the two disagreed. A session with no rows yet (brand new, or
+      // ingest hasn't caught up) falls back to a bare cwd basename, marked
+      // `projectPending` so the client can render it as provisional. That label
+      // is display-only and is never written anywhere.
+      const nowMs = Date.now();
+      const byHost = new Map<string, Record<string, unknown>[]>();
+      for (const rec of heartbeats.entries(nowMs)) {
+        const origin = store.sessionOrigin(rec.sessionId);
+        const cwdName = rec.latest.cwd.replace(/\/+$/, "").split("/").pop() || null;
+        byHost.set(rec.host, byHost.get(rec.host) ?? []);
+        byHost.get(rec.host)!.push({
+          sessionId: rec.sessionId,
+          project: origin.project ?? cwdName,
+          projectPending: origin.project === null,
+          // Title precedence: the blob's own `session_name` is the live,
+          // user-visible title and beats the DB's harvested first-prompt line,
+          // which is a fixed opening snippet from whenever the session started.
+          title: rec.latest.sessionName ?? store.sessionTitle(rec.sessionId) ?? cwdName,
+          model: rec.latest.model,
+          cwd: rec.latest.cwd || null,
+          contextPct: rec.latest.contextPct,
+          contextTokens: rec.latest.contextTokens,
+          sessionCostUSD: rec.latest.sessionCostUSD,
+          sessionDurationMs: rec.latest.sessionDurationMs,
+          lastHeartbeatIso: new Date(rec.receivedAtMs).toISOString(),
+          lastHeartbeatAgeSeconds: Math.round((nowMs - rec.receivedAtMs) / 1000),
+          // Reserved for PR 2; null here (see `DerivedState` in heartbeat.ts).
+          state: rec.derived.state,
+          lastAdvancedAtMs: rec.derived.lastAdvancedAtMs,
+        });
+      }
+      return json({
+        generatedAt: new Date(nowMs).toISOString(),
+        staleAfterSeconds: Math.round(heartbeats.staleMs / 1000),
+        // Loud, structured surfacing of hosts whose raw name no `hostAliases`
+        // entry covered — they are grouped separately above, so a phantom host
+        // group in the panel always has a matching line here explaining it.
+        unaliasedHosts: [...hostResolver.unaliased].sort(),
+        hosts: [...byHost.entries()]
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .map(([hostLabel, sessions]) => ({ host: hostLabel, sessions })),
+      });
+    }
     if (path === "/metrics") {
       const now = Date.now();
       if (!rowsCache || now - rowsCache.at >= METRICS_CACHE_MS) {
@@ -1889,6 +2107,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     url: `http://${host}:${server.port ?? port}`,
     stop() {
       if (timer) clearInterval(timer);
+      // Force the mirror out on the way down: an orderly restart is exactly the
+      // case the mirror exists for, and the normal write throttle would
+      // otherwise drop the last ~15s of heartbeats on the floor.
+      heartbeats.mirror(Date.now(), true);
       server.stop(true);
     },
   };

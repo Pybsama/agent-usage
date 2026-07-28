@@ -9,6 +9,7 @@ import {
   collectAgentDetail,
   collectSessionPrompts,
   collectSessionTools,
+  drainAtMost,
   startServer,
   type RunningServer,
 } from "../src/server";
@@ -44,6 +45,7 @@ beforeAll(async () => {
   // rate-limit snapshots at an empty dir so tests don't read the repo's real
   // `data/ratelimits/` (would make the /metrics gauge assertions nondeterministic).
   running = await startServer({
+    heartbeatPath: null,
     store,
     port: 0,
     host: "127.0.0.1",
@@ -753,6 +755,7 @@ describe("GET /api/session-prompts", () => {
     pstore.upsert(prow({ messageId: "cu1", sessionId: "sess-cost-undated", sourceFile: costUndatedFile, timestamp: "2026-07-20T10:05:00.000Z" }));
 
     prunning = await startServer({
+      heartbeatPath: null,
       store: pstore,
       port: 0,
       host: "127.0.0.1",
@@ -1172,6 +1175,7 @@ describe("GET /api/session-tools", () => {
     );
 
     trunning = await startServer({
+      heartbeatPath: null,
       store: tstore,
       port: 0,
       host: "127.0.0.1",
@@ -1439,6 +1443,7 @@ describe("GET /api/session-agent", () => {
     astore.upsert(arow({ messageId: "z9", sessionId: "s9", agentId: "a9", sourceFile: goneFile }));
 
     arunning = await startServer({
+      heartbeatPath: null,
       store: astore,
       port: 0,
       host: "127.0.0.1",
@@ -1575,4 +1580,251 @@ describe("GET /api/session-agent", () => {
     expect((await aget("/api/session-agent?id=s2&agent=a1")).status).toBe(404);
     expect((await aget("/api/session-agent?id=s1&agent=nope")).status).toBe(404);
   });
+});
+
+describe("drainAtMost", () => {
+  // The drain runs before a 411/413 is returned, so that the bytes a rejected
+  // request already put on a keep-alive connection don't get parsed as the next
+  // request. Both of its bounds matter, and only one of them is about size.
+  const reqWith = (body: BodyInit) =>
+    new Request("http://x/", {
+      method: "POST",
+      body,
+      // @ts-expect-error — Bun/undici requires this for a streaming body.
+      duplex: "half",
+    });
+
+  test("a body that arrives is drained in full", async () => {
+    expect(await drainAtMost(reqWith("x".repeat(100)), 4096)).toEqual({ drained: true });
+  });
+
+  test("an oversized body stops at the byte bound", async () => {
+    expect(await drainAtMost(reqWith("x".repeat(9000)), 1024)).toEqual({ drained: false });
+  });
+
+  test("a body that never arrives gives up on a deadline instead of parking", async () => {
+    // The client declares a length and sends nothing. Without a time bound the
+    // handler waits in read() forever and the rejection the sender already
+    // earned is never delivered — a free way to hold a handler open.
+    let cancel: (() => void) | undefined;
+    const stalled = reqWith(
+      new ReadableStream({
+        start(c) {
+          const t = setTimeout(() => c.close(), 30_000);
+          cancel = () => clearTimeout(t);
+        },
+      }),
+    );
+    const started = Date.now();
+    const res = await drainAtMost(stalled, 4096);
+    const took = Date.now() - started;
+    cancel?.();
+    // Not drained => the caller answers and closes rather than keeping the
+    // connection (which still owes bytes) alive for the next request.
+    expect(res).toEqual({ drained: false });
+    expect(took).toBeLessThan(2_000);
+  });
+});
+
+describe("POST /api/heartbeat + GET /api/live", () => {
+  // The LIVE layer runs on its own server instance so the heartbeat store is
+  // isolated from every other suite (and `heartbeatPath: null` keeps it off the
+  // repo's real data/ dir), with hostAliases wired the way the mini's config is.
+  let live: RunningServer;
+  let lbase: string;
+
+  beforeAll(async () => {
+    live = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "no-ratelimits"),
+      heartbeatPath: null,
+      hostAliases: { "example-laptop": "macpro", "example-mini": "mini" },
+    });
+    lbase = `http://127.0.0.1:${live.port}`;
+  });
+
+  afterAll(() => live.stop());
+
+  const beat = (body: unknown, init: RequestInit = {}) =>
+    fetch(lbase + "/api/heartbeat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+      ...init,
+    });
+
+  const hbBody = (over: Record<string, unknown> = {}) => ({
+    host: "example-laptop",
+    sessionId: "s1",
+    cwd: "/Users/rune/source/private/torrent-manager",
+    model: "Fable 5",
+    contextPct: 26.5,
+    contextTokens: 52_000,
+    sessionCostUSD: 1.23,
+    sessionDurationMs: 98_765,
+    sessionName: "seed the torrent manager",
+    capturedAt: new Date().toISOString(),
+    ...over,
+  });
+
+  test("accepts a well-formed beat and resolves the raw hostname to a host label", async () => {
+    const res = await beat(hbBody());
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.host).toBe("macpro"); // example-laptop -> macpro, via hostAliases
+    expect(body.via).toBe("alias");
+    expect(body.outcome).toBe("accepted");
+  });
+
+  test("rejects a malformed body with 400, never a 500", async () => {
+    expect((await beat("not json at all")).status).toBe(400);
+    expect((await beat({ sessionId: "s1" })).status).toBe(400); // no host
+    expect((await beat({ host: "example-mini" })).status).toBe(400); // no session
+    expect((await beat({ ...hbBody(), sessionId: "../../etc/passwd" })).status).toBe(400);
+    expect((await beat([hbBody()])).status).toBe(400);
+  });
+
+  test("rejects an oversized body on Content-Length, before reading it", async () => {
+    // >4 KB is refused outright even though it is valid JSON with a valid shape.
+    const fat = await beat(hbBody({ cwd: "/x".repeat(4096) }));
+    expect(fat.status).toBe(413);
+    // ...and the connection survives it: the next beat behind a rejected one
+    // must not inherit its unread bytes.
+    expect((await beat(hbBody())).status).toBe(200);
+  });
+
+  test("rejects a body with no Content-Length at all", async () => {
+    // Chunked (no Content-Length) is the hole a post-read size check leaves
+    // open: without this branch an unbounded streamed body would be buffered in
+    // full just to discover how big it was. Its own test because a streaming
+    // request poisons connection reuse for whatever follows it in the same test.
+    const chunked = await fetch(lbase + "/api/heartbeat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(JSON.stringify(hbBody())));
+          c.close();
+        },
+      }),
+      // @ts-expect-error — Bun/undici requires this for a streaming body.
+      duplex: "half",
+    });
+    expect(chunked.status).toBe(411);
+    expect((await beat(hbBody())).status).toBe(200);
+  });
+
+  test("a GET is not the heartbeat route (the method guard is in the condition)", async () => {
+    expect((await fetch(lbase + "/api/heartbeat")).status).toBe(404);
+  });
+
+  test("a POST is not the /api/live route", async () => {
+    expect((await fetch(lbase + "/api/live", { method: "POST" })).status).toBe(404);
+  });
+
+  test("/api/live groups by resolved host and attributes project/title from the DB", async () => {
+    // Second host, and a session with NO rows in the DB (brand new).
+    expect((await beat(hbBody({ host: "example-mini", sessionId: "s2" }))).status).toBe(200);
+    expect(
+      (
+        await beat(
+          hbBody({
+            host: "example-mini",
+            sessionId: "brand-new-session",
+            sessionName: null,
+            cwd: "/Users/rune/source/private/never-ingested/",
+          }),
+        )
+      ).status,
+    ).toBe(200);
+
+    const res = await fetch(lbase + "/api/live");
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(typeof body.generatedAt).toBe("string");
+    expect(body.staleAfterSeconds).toBe(15 * 60);
+    expect(body.unaliasedHosts).toEqual([]);
+    expect(body.hosts.map((h: any) => h.host)).toEqual(["macpro", "mini"]);
+
+    const macpro = body.hosts.find((h: any) => h.host === "macpro");
+    expect(macpro.sessions.length).toBe(1);
+    const s = macpro.sessions[0];
+    expect(s.sessionId).toBe("s1");
+    // Project comes from the session's OWN rows (already normalized), not from
+    // re-resolving the heartbeat's cwd.
+    expect(s.project).toBe("/Users/rune/source/private/torrent-manager");
+    expect(s.projectPending).toBe(false);
+    // Title precedence: the blob's live session_name beats anything in the DB.
+    expect(s.title).toBe("seed the torrent manager");
+    expect(s.model).toBe("Fable 5");
+    expect(s.contextPct).toBeCloseTo(26.5, 6);
+    expect(s.sessionCostUSD).toBeCloseTo(1.23, 6);
+    expect(typeof s.lastHeartbeatIso).toBe("string");
+    expect(s.lastHeartbeatAgeSeconds).toBeLessThan(30);
+    // Reserved for PR 2's working/idle dot.
+    expect(s.state).toBeNull();
+    expect(s.lastAdvancedAtMs).toBeNull();
+
+    const mini = body.hosts.find((h: any) => h.host === "mini");
+    expect(mini.sessions.map((x: any) => x.sessionId).sort()).toEqual([
+      "brand-new-session",
+      "s2",
+    ]);
+    // A session with no rows yet falls back to a display-only cwd basename.
+    const fresh = mini.sessions.find((x: any) => x.sessionId === "brand-new-session");
+    expect(fresh.project).toBe("never-ingested");
+    expect(fresh.projectPending).toBe(true);
+    expect(fresh.title).toBe("never-ingested");
+  });
+
+  test("an unaliased host is grouped on its own and reported, not silently merged", async () => {
+    // No alias and no rows for the session => the raw name passes through as a
+    // separate group, and /api/live says so.
+    expect(
+      (await beat(hbBody({ host: "mystery-box", sessionId: "no-such-session" }))).status,
+    ).toBe(200);
+    const body = await (await fetch(lbase + "/api/live")).json();
+    expect(body.unaliasedHosts).toEqual(["mystery-box"]);
+    expect(body.hosts.map((h: any) => h.host)).toContain("mystery-box");
+
+    // ...but a session that HAS rows resolves through the DB instead, landing on
+    // the same host label the retrospective panels use.
+    expect((await beat(hbBody({ host: "mystery-box", sessionId: "s3" }))).status).toBe(200);
+    const after = await (await fetch(lbase + "/api/live")).json();
+    const testHost = after.hosts.find((h: any) => h.host === "test-host");
+    expect(testHost.sessions.map((x: any) => x.sessionId)).toEqual(["s3"]);
+  });
+
+  test("a hostname that is an Object.prototype key resolves to itself, not a function", async () => {
+    // A bare `aliases[rawHost]` hands back Object.prototype.toString here — the
+    // host label becomes a function, and /api/live's localeCompare sort throws.
+    const res = await beat(hbBody({ host: "toString", sessionId: "proto-session" }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(typeof body.host).toBe("string");
+    expect(body.host).toBe("toString");
+    expect(body.via).toBe("raw");
+    // The panel must still render.
+    const live2 = await fetch(lbase + "/api/live");
+    expect(live2.status).toBe(200);
+    expect((await live2.json()).hosts.map((h: any) => h.host)).toContain("toString");
+  });
+
+  test("a throttled beat answers 200 without resolving a host", async () => {
+    // Resolution can cost a DB lookup; a beat that is about to be dropped has no
+    // use for the answer, so `host`/`via` are null by construction.
+    const first = await beat(hbBody({ sessionId: "throttle-me" }));
+    expect((await first.json()).outcome).toBe("accepted");
+    const again = await beat(hbBody({ sessionId: "throttle-me" }));
+    expect(again.status).toBe(200);
+    const body = await again.json();
+    expect(body.outcome).toBe("throttled");
+    expect(body.host).toBeNull();
+    expect(body.via).toBeNull();
+  });
+
 });

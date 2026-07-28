@@ -12,11 +12,12 @@
 # WHAT IT DOES:
 #   1. Merges the telemetry env block into ~/.claude/settings.json (preserving every
 #      existing key), pointing at the mini's Alloy OTLP/HTTP receiver over Tailscale.
-#   2. Wires the rate-limit snapshot capture into the status line so this machine's
-#      5h/weekly % feeds the dashboard's Usage-limits gauge. The Mac Pro can't be
-#      served from, so its snapshot rides the existing transcript rsync: capture
-#      writes into ~/.claude/projects/.claude-usage-ratelimits/, which the push job
-#      already syncs to the mini's data/remote/macpro/ where /api/limits folds it in.
+#   2. Runs deploy/install-capture-scripts.sh, which wires BOTH status-line
+#      captures for this host: the rate-limit snapshot (whose file rides the
+#      existing transcript rsync into the mini's data/remote/macpro/, where
+#      /api/limits folds it in — the Mac Pro can't be served from) and the live
+#      session heartbeat (which POSTs outbound over Tailscale to /api/heartbeat).
+#      That script is host-agnostic and the mini runs it too.
 # Idempotent — safe to re-run. Backs up settings.json and statusline.sh first. Env
 # values mirror the mini exactly except host.name (see PLAN.md Track A / TRACK-A-PROMPT.md).
 #
@@ -69,59 +70,22 @@ echo "Done. ~/.claude/settings.json now has:"
 jq '.env' "$SETTINGS"
 
 # ---------------------------------------------------------------------------
-# Rate-limit snapshot capture -> dashboard Usage-limits gauge.
+# Status-line capture wiring (rate-limit snapshot + live session heartbeat).
 #
-# Install the capture script to a stable path (this machine has no long-lived
-# repo checkout — the push job runs bare rsync), then wire it into the status
-# line. We point it at a dir INSIDE ~/.claude/projects/ so the snapshot rides
-# the transcript rsync to the mini; the dashboard reads it from
-# data/remote/<host>/.claude-usage-ratelimits/ (SYNCED_RATELIMITS_SUBDIR).
+# This part is NOT Mac-Pro-specific — the mini needs the same two captures — so
+# it lives in deploy/install-capture-scripts.sh, which detects the host and picks
+# the right transport for it. From here it's a delegation.
+#
+# (This used to install a COPY of capture-ratelimits.sh, on the since-falsified
+# assumption that this machine has no long-lived checkout. It does; you are
+# running this script out of it. install-capture-scripts.sh ALWAYS symlinks into
+# the checkout — there is no copy fallback — so a `git pull` actually updates the
+# captures. The price is that this checkout has to stay where it is.)
 # ---------------------------------------------------------------------------
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CAPTURE_SRC="${REPO}/scripts/capture-ratelimits.sh"
-CAPTURE_DST="${HOME}/.claude/capture-ratelimits.sh"
-STATUSLINE="${HOME}/.claude/statusline.sh"
-RL_DIR="${HOME}/.claude/projects/.claude-usage-ratelimits"
-# The one line that feeds the capture: set the dir inline (so it works with no
-# repo default) and background it (so it never adds status-line latency).
-WIRE_LINE="printf '%s' \"\$input\" | CLAUDE_USAGE_RATELIMITS_DIR=\"${RL_DIR}\" \"${CAPTURE_DST}\" &"
 
 echo
-if [ -f "$CAPTURE_SRC" ]; then
-  install -m 0755 "$CAPTURE_SRC" "$CAPTURE_DST"
-  echo "Installed rate-limit capture -> ${CAPTURE_DST}"
-else
-  echo "WARNING: ${CAPTURE_SRC} not found — run this from a claude-usage checkout to wire capture." >&2
-fi
-
-if [ -f "$STATUSLINE" ]; then
-  if grep -q "capture-ratelimits.sh" "$STATUSLINE"; then
-    echo "Status line already calls capture-ratelimits.sh — leaving it as-is."
-  elif grep -q 'input=$(cat)' "$STATUSLINE"; then
-    cp "$STATUSLINE" "${STATUSLINE}.bak.$(date +%Y%m%d%H%M%S)"
-    # Insert right after the first `input=$(cat)` so $input is already set.
-    awk -v line="$WIRE_LINE" '
-      { print }
-      !inserted && /input=\$\(cat\)/ {
-        print ""
-        print "# claude-usage: capture the rate-limit snapshot for the dashboard (backgrounded)."
-        print line
-        inserted = 1
-      }
-    ' "$STATUSLINE" > "${STATUSLINE}.tmp" && mv "${STATUSLINE}.tmp" "$STATUSLINE"
-    # The awk>tmp>mv above yields a plain 0644 file; Claude Code silently renders
-    # nothing if the status line isn't executable, so restore the bit.
-    chmod +x "$STATUSLINE"
-    echo "Wired capture into ${STATUSLINE} (backup saved alongside it)."
-  else
-    echo "NOTE: ${STATUSLINE} doesn't use \`input=\$(cat)\` — add this after you read stdin:" >&2
-    echo "  ${WIRE_LINE}" >&2
-  fi
-else
-  echo "NOTE: no ${STATUSLINE} found. Create one that reads the status-line JSON, e.g.:" >&2
-  echo "  input=\$(cat)" >&2
-  echo "  ${WIRE_LINE}" >&2
-fi
+bash "${REPO}/deploy/install-capture-scripts.sh"
 
 echo
 echo "Next: start a NEW claude session, e.g.  claude -p 'say hi'"

@@ -4,6 +4,10 @@
   "localHost": "mac",
   "fableWeeklyBudgetUSD": 1434,
   "fableWeeklyOffsetUSD": 1098,
+  "hostAliases": {
+    "example-mini": "mac",
+    "example-laptop": "macpro"
+  },
   "remotes": [
     {
       "host": "macpro",

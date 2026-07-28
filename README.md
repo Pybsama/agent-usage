@@ -110,7 +110,10 @@ once both cover a full day.
 | `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts |
 | `src/config.ts` | Sync config parse + root resolution + rsync argv (B3) |
 | `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI |
+| `src/heartbeat.ts` | LIVE layer: heartbeat validation, the bounded in-memory session store, host-alias resolution |
 | `scripts/capture-ratelimits.sh` | Status-line hook: write a rate-limit snapshot per refresh |
+| `scripts/capture-session-heartbeat.sh` | Status-line hook: POST this session's live heartbeat to `/api/heartbeat` |
+| `deploy/install-capture-scripts.sh` | Host-agnostic installer for both status-line captures (run it on every machine) |
 | `deploy/*.plist` | launchd templates for the sync + serve jobs (B3) |
 
 ## Run
@@ -264,6 +267,8 @@ privacy note below.
 | `GET /api/tags?kind=skill\|mcp&hours=` | `{ tags[] }` — token/cost totals per **skill** or **MCP server**. Overlapping slices (a message can carry several tags), so they do NOT sum to the grand total; backs the **Skills** / **MCP** tabs |
 | `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot across all hosts (with reset countdowns, `ageSeconds`, `stale`) and Fable-5 consumption over the weekly window |
 | `GET /api/recent?window=` | `{ window, projects[], models[] }` — recent usage over a rolling window (minutes; default 60, clamped 5–1440), broken down by project and, within each project, by model; backs the "recent usage by project & model" panel |
+| `POST /api/heartbeat` | Live-session ingress for `scripts/capture-session-heartbeat.sh` (see **Live sessions** below). Body is one condensed status-line blob, `{ host, sessionId, cwd, model, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, sessionName, capturedAt }` (~300 bytes). Answers `{ ok, host, via, outcome }`, where `host` is the resolved dashboard host label, `via` is `alias`\|`db`\|`raw` and `outcome` is `accepted`\|`throttled`\|`over-capacity`. `host`/`via` are **null** on a throttled or over-capacity beat: those are decided before host resolution runs, precisely so a rejected beat never costs a DB lookup. **411** when `Content-Length` is absent, **413** above 4 KB (both checked on the headers, before the body is read; the bounded body drain that follows is time-bounded too, so a client that declares a length and then stalls still gets its answer — it just forfeits the connection), **400** for a body that isn't JSON or carries no usable `host`+`sessionId` (both must match `[A-Za-z0-9._-]`, ≤64 and ≤128 chars, validated at full length rather than truncated). Throttling (min 4 s per session) and the session ceilings (per host, and a global one — `host` is sender-chosen, so a per-host cap alone bounds nothing) answer **200** — they are normal steady state for an unauthenticated ingress, and a 4xx would only make senders retry |
+| `GET /api/live` | `{ generatedAt, staleAfterSeconds, unaliasedHosts[], hosts[] }` — every session currently heartbeating, grouped by resolved host. Each session is `{ sessionId, project, projectPending, title, model, cwd, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, lastHeartbeatIso, lastHeartbeatAgeSeconds, state, lastAdvancedAtMs }`. `project` is the **stored, already-normalized** project of that session's rows — a session with none yet (brand new, or ingest hasn't caught up) gets a display-only cwd basename with `projectPending: true`. `title` prefers the blob's live `session_name`, then the harvested `session_meta.title`, then the cwd basename. `state`/`lastAdvancedAtMs` are reserved for the working/idle indicator and are null today |
 
 `GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
 is an addition beyond PLAN.md B4's three named routes — it backs the detail
@@ -281,6 +286,81 @@ server binds `0.0.0.0` with no authentication. That is an accepted trade-off for
 this single-user tailnet deployment (the tailnet is the access control) — do not
 expose the port to a wider network without putting real auth in front of it.
 
+## Live sessions
+
+Everything above is **retrospective**: transcripts land on disk, the scanner
+ingests them, rollups read the DB. That pipeline can only ever show you what a
+session already finished, minutes late. The live layer is the other half —
+*which sessions are open right now, on which machine, in which project, costing
+what* — and it comes from the same status-line blob the rate-limit capture uses,
+because that is the only thing on the machine that emits while a session is
+merely open. Claude Code renders the status line roughly every 10 seconds per
+open session, idle or not.
+
+1. **Capture.** `scripts/capture-session-heartbeat.sh` reads the blob on stdin,
+   condenses it to ~300 bytes (`session_id`, cwd, model, context %, session cost,
+   and `session_name` — the real session title, straight from the blob) and POSTs
+   it to the dashboard's `/api/heartbeat`. It self-throttles with a per-session
+   stamp file under `${TMPDIR:-/tmp}/claude-usage-hb-$(id -u)` (uid-suffixed, so
+   a foreign owner in a shared `/tmp` can't silently disable the throttle) —
+   **not** under `~/.claude/projects/`, where a file
+   rewritten every 10 s would keep the rsync push job's idle guard from ever
+   firing. Delivery is best-effort: a failed POST is dropped, with no retry and
+   no spool file. A heartbeat is only meaningful until the next one arrives, so a
+   queued one has nothing left to say; dashboard down ⇒ live panel empty ⇒ true.
+
+2. **Install.** Run the host-agnostic installer on **every** machine, including
+   the dashboard host:
+
+   ```bash
+   bash deploy/install-capture-scripts.sh
+   ```
+
+   It wires *both* status-line captures (rate limits + heartbeat), each behind
+   its own idempotence guard, and picks the transport for the host it's run on:
+   `localhost` on the dashboard host, the mini's Tailscale IP from a push-only
+   machine. The wire lines invoke the scripts **in the checkout** and redirect
+   their output (`>/dev/null 2>&1 &`) — an inherited stdout would stall the
+   prompt for the curl timeout whenever the dashboard is unreachable. It also
+   follows a symlinked `~/.claude/statusline.sh` to the real file before
+   rewriting it (dotfiles-managed status lines stay linked), and restores its
+   executable bit (Claude Code silently renders *nothing* if the status line
+   isn't executable). `deploy/enable-telemetry-macpro.sh` calls it.
+
+   The `~/.claude/*.sh` captures it installs are **always symlinks** into the
+   checkout, so `git pull` updates them — which means the checkout has to
+   outlive the install. There is no copy fallback: installing from a throwaway
+   clone leaves dangling links and an error per status-line render.
+
+3. **Alias the hosts.** Add every machine to `hostAliases` in the dashboard
+   host's `claude-usage.json` and restart the server:
+
+   ```json
+   "hostAliases": { "example-mini": "mini", "example-laptop": "macpro" }
+   ```
+
+   Without this the server falls back to the host that session's rows were
+   ingested under (one indexed lookup, memoized with a TTL — including the "no
+   rows yet" answer every brand-new session gives), and finally to the raw
+   hostname, grouped on its own and reported in `/api/live`'s `unaliasedHosts`
+   plus a startup-style warning in the log. A visible extra host group is a bug
+   report; silently merging one machine into another's numbers is not.
+
+4. **Serve.** `GET /api/live` returns the sessions grouped by host. The store is
+   in-memory (mirrored to a small JSON file under `data/` so a restart doesn't
+   blank the panel), latest-write-wins per `(host, sessionId)`, and evicts a
+   session after 15 minutes with no heartbeat. **Staleness is measured against
+   the server's receive clock, never the heartbeat's own `capturedAt`** — the
+   senders are different machines with independently drifting clocks, and
+   trusting their timestamps would let a skewed host pin a dead session alive.
+
+The store is fed by an unauthenticated endpoint on a tailnet address, so it is
+bounded on both axes: a minimum interval per session and a ceiling on sessions
+per host, with excess **dropped** rather than errored (see `POST /api/heartbeat`
+in the API table). `total_duration_ms` from the blob is wall clock — it advances
+on every render whether or not the session is doing anything — so it is reported
+as the session's age and is never a work signal.
+
 ## Realtime usage limits (5-hour / weekly / Fable 5)
 
 The 5-hour and weekly (7-day) usage-limit percentages are **not** in the
@@ -296,8 +376,12 @@ captures them from the status line rather than the ingest pipeline:
    (so it never adds prompt latency):
 
    ```bash
-   printf '%s' "$input" | /ABS/PATH/claude-usage/scripts/capture-ratelimits.sh &
+   printf '%s' "$input" | /ABS/PATH/claude-usage/scripts/capture-ratelimits.sh >/dev/null 2>&1 &
    ```
+
+   `deploy/install-capture-scripts.sh` does this wiring for you (and the live
+   heartbeat's) with the right per-host transport — see
+   [Live sessions](#live-sessions).
 
 2. **Serve.** `GET /api/limits` folds together the snapshots from the local dir
    (default `data/ratelimits`, override via `startServer({ rateLimitsDir })`)
@@ -335,7 +419,7 @@ existing rsync:
 
    ```bash
    export CLAUDE_USAGE_RATELIMITS_DIR="$HOME/.claude/projects/.claude-usage-ratelimits"
-   printf '%s' "$input" | /ABS/PATH/claude-usage/scripts/capture-ratelimits.sh &
+   printf '%s' "$input" | /ABS/PATH/claude-usage/scripts/capture-ratelimits.sh >/dev/null 2>&1 &
    ```
 
    It lands on the dashboard host at
@@ -504,6 +588,7 @@ cp claude-usage.example.json claude-usage.json
   "localHost": "mac",
   "fableWeeklyBudgetUSD": 1434,
   "fableWeeklyOffsetUSD": 1098,
+  "hostAliases": { "example-mini": "mini", "example-laptop": "macpro" },
   "remotes": [
     { "host": "macpro", "sshTarget": "macpro:.claude/projects/", "root": "data/remote/macpro" }
   ]
@@ -517,6 +602,13 @@ cp claude-usage.example.json claude-usage.json
 - `fableWeeklyOffsetUSD` (optional) — two-point calibration offset: `$` our model
   shows at Anthropic's 0%. Requires `fableWeeklyBudgetUSD`; must be `< budget`.
   Omit (or `0`) for the single-point origin model.
+- `hostAliases` (optional) — `hostname -s` → host label, for the **live**
+  heartbeat layer only (see [Live sessions](#live-sessions)). Each machine's
+  capture script can only report its real hostname (`example-mini`), while every
+  panel groups by the labels above (`mini`), so without an entry a machine's live
+  sessions appear as an *extra* host in the live panel instead of merging into
+  the one they belong to. Set it **on the dashboard host** and list every machine
+  that heartbeats, including the dashboard host itself.
 - `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).
@@ -740,7 +832,15 @@ covers the dashboard grouping: folder/repo classification (including
 `~/private` vs `~/source/private`, group dirs used as a cwd, and the `other`
 fallback), the jarvis name bucket and its single-repo unwrap, recursive sorting,
 and the invariant that every project lands in exactly one leaf with group totals
-summing to the flat total.
+summing to the flat total. For the live layer, `test/heartbeat.test.ts` covers
+heartbeat shape validation (accepting a torn write that still has an identity,
+rejecting one that doesn't), the bounded store (latest-wins, per-session
+throttle, per-host ceiling, 15-minute eviction judged on the server clock so a
+skewed sender can't pin a dead session alive) and host-alias resolution
+(alias → DB fallback → raw passthrough, with the negative-lookup TTL that lets a
+brand-new session resolve once its rows are ingested); `test/server.test.ts`
+adds the routes end to end — `example-laptop` → `macpro`, the 411/413 size caps
+checked before the body is read, and `/api/live`'s grouping and DB attribution.
 
 ## Validation against ccusage (B2b)
 

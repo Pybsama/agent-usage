@@ -113,6 +113,37 @@ describe("parseConfig", () => {
       ).toThrow(/weeklyWindowStartISO must be an ISO 8601 date string/);
     }
   });
+
+  test("parses hostAliases (raw hostname -> dashboard host label)", () => {
+    const cfg = parseConfig(
+      JSON.stringify({
+        hostAliases: { "example-laptop": "macpro", "example-mini": "mini" },
+      }),
+    );
+    expect(cfg.hostAliases).toEqual({
+      "example-laptop": "macpro",
+      "example-mini": "mini",
+    });
+    expect(parseConfig("{}").hostAliases).toBeUndefined();
+  });
+
+  test("rejects a malformed hostAliases instead of dropping it", () => {
+    // This is the whole reason the parser has to know about the field: it drops
+    // unknown keys silently, so a config-only rollout would "work" and quietly
+    // pass raw hostnames straight through to the live panel.
+    expect(() => parseConfig(JSON.stringify({ hostAliases: "mini" }))).toThrow(
+      /hostAliases must be an object/,
+    );
+    expect(() => parseConfig(JSON.stringify({ hostAliases: ["mini"] }))).toThrow(
+      /hostAliases must be an object/,
+    );
+    expect(() =>
+      parseConfig(JSON.stringify({ hostAliases: { "example-mini": "" } })),
+    ).toThrow(/must be a non-empty string/);
+    expect(() =>
+      parseConfig(JSON.stringify({ hostAliases: { "example-mini": 3 } })),
+    ).toThrow(/must be a non-empty string/);
+  });
 });
 
 describe("root resolution", () => {

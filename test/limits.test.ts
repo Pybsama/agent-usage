@@ -59,6 +59,7 @@ beforeAll(async () => {
   );
 
   running = await startServer({
+    heartbeatPath: null,
     store,
     port: 0,
     host: "127.0.0.1",
@@ -179,6 +180,7 @@ describe("GET /api/limits pacing", () => {
       }),
     );
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -202,6 +204,7 @@ describe("GET /api/limits with a two-point Fable calibration", () => {
     // gauge is (0.05-0.02)/(0.10-0.02) = 0.375 => 37.5%, not the 50% the plain
     // origin model (0.05/0.10) would give. Remaining stays budget-spent = $0.05.
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -221,6 +224,7 @@ describe("GET /api/limits with a two-point Fable calibration", () => {
   test("spend below the offset clamps the gauge at 0%, not negative", async () => {
     // Offset above the $0.05 spend would make (spent-offset) negative.
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -238,6 +242,7 @@ describe("GET /api/limits with a two-point Fable calibration", () => {
 describe("GET /api/limits without a Fable calibration", () => {
   test("estimate is null when no budget is configured", async () => {
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -266,6 +271,7 @@ describe("GET /api/limits marks a snapshot stale", () => {
       }),
     );
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -308,6 +314,7 @@ describe("GET /api/limits ignores frozen blobs from idle sessions", () => {
       }),
     );
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -336,6 +343,7 @@ describe("GET /api/limits ignores frozen blobs from idle sessions", () => {
       }),
     );
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -370,6 +378,7 @@ describe("GET /api/limits rolls an expired weekly reset forward", () => {
       }),
     );
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -396,6 +405,7 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
     const d = mkdtempSync(join(tmpdir(), "claude-usage-cal-"));
     const calPath = join(d, "fable-calibration.json");
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -448,6 +458,7 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
     const calPath = join(d, "cal.json");
     writeFileSync(calPath, '{"weeks": [truncated'); // mid-write / bad edit
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -481,6 +492,7 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
   test("rejects bad input and unconfigured persistence", async () => {
     const d = mkdtempSync(join(tmpdir(), "claude-usage-calbad-"));
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -502,6 +514,7 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
 
     // No calibrationPath (tests/legacy setups): the endpoint is disabled.
     const r2 = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -556,6 +569,7 @@ describe("GET /api/limits folds in remote-host snapshots", () => {
     );
 
     const r = await startServer({
+      heartbeatPath: null,
       store,
       port: 0,
       host: "127.0.0.1",
@@ -610,6 +624,7 @@ describe("weeklyWindowStartISO (out-of-band reset override)", () => {
 
   const serve = (weeklyWindowStartISO?: string) =>
     startServer({
+      heartbeatPath: null,
       store: s,
       port: 0,
       host: "127.0.0.1",
@@ -678,6 +693,7 @@ describe("weeklyWindowStartISO (out-of-band reset override)", () => {
     );
     const resetIso = new Date((nowSec - 3600) * 1000).toISOString(); // reset 1h ago
     const r = await startServer({
+      heartbeatPath: null,
       store: store2,
       port: 0,
       host: "127.0.0.1",

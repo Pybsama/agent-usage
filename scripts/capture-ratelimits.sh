@@ -11,7 +11,10 @@
 # Wire it into ~/.claude/statusline.sh with a single backgrounded line right
 # after `input=$(cat)` (backgrounded so it never adds latency to the prompt):
 #
-#   printf '%s' "$input" | /ABS/PATH/scripts/capture-ratelimits.sh &
+#   printf '%s' "$input" | /ABS/PATH/scripts/capture-ratelimits.sh >/dev/null 2>&1 &
+#
+# The `>/dev/null 2>&1` matters: backgrounding alone leaves the child holding the
+# status line's stdout open until it exits, which shows up as prompt latency.
 #
 # The limits are account-wide (shared across all models — Fable 5 just drains
 # them faster), so a snapshot from any one machine is authoritative for the whole
@@ -35,7 +38,21 @@
 # Safe to run for API-key auth (no rate_limits): it writes nothing.
 set -euo pipefail
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# Resolve $0 through any symlinks BEFORE deriving the repo root. The installer
+# links this script into ~/.claude/, and on the dashboard host the status line
+# invokes it through that link — an unresolved $0 would make REPO="$HOME" and
+# drop every snapshot into ~/data/ratelimits/, which the server (whose working
+# dir is the checkout) never reads. The gauge then goes stale forever, quietly.
+# Loop rather than `readlink -f`: macOS's readlink has no -f.
+self="$0"
+while [ -L "$self" ]; do
+  target="$(readlink "$self")"
+  case "$target" in
+    /*) self="$target" ;;
+    *) self="$(dirname "$self")/$target" ;;
+  esac
+done
+REPO="$(cd "$(dirname "$self")/.." && pwd)"
 DIR="${CLAUDE_USAGE_RATELIMITS_DIR:-$REPO/data/ratelimits}"
 HOST="$(hostname -s 2>/dev/null || echo unknown)"
 

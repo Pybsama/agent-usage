@@ -83,6 +83,24 @@ export interface SyncConfig {
    * windowing artifact into a constant that outlives the window.
    */
   weeklyWindowStartISO?: string;
+  /**
+   * Map a machine's real short hostname onto the host label this dashboard uses
+   * (`localHost` / `remotes[].host`), for the LIVE heartbeat layer.
+   *
+   * `scripts/capture-session-heartbeat.sh` runs on each machine and can only
+   * report `hostname -s` — `example-mini`, `example-laptop` — while every other
+   * panel groups by the short labels `mini` / `macpro`. Without an entry here a
+   * machine's live sessions appear as an EXTRA host group rather than merging
+   * into the one they belong to, so on the dashboard host this wants:
+   *
+   *   "hostAliases": { "example-mini": "mini", "example-laptop": "macpro" }
+   *
+   * Unmapped senders are not fatal: the server falls back to the host their
+   * session's rows were ingested under, and finally to the raw name (grouped on
+   * its own and logged loudly). Only affects `/api/heartbeat` and `/api/live` —
+   * transcript ingest attributes hosts from the config labels as before.
+   */
+  hostAliases?: Record<string, string>;
 }
 
 /**
@@ -150,6 +168,34 @@ export function parseConfig(text: string): SyncConfig {
     }
   }
 
+  // `hostAliases` is a flat string→string map. Validated eagerly (rather than
+  // coerced) because a typo here is invisible at runtime: the value simply
+  // becomes a host label nothing else in the DB uses, and the live panel grows a
+  // phantom machine instead of failing.
+  let hostAliases: Record<string, string> | undefined;
+  if (o.hostAliases !== undefined) {
+    if (
+      !o.hostAliases ||
+      typeof o.hostAliases !== "object" ||
+      Array.isArray(o.hostAliases)
+    ) {
+      throw new Error("config.hostAliases must be an object");
+    }
+    // Null-prototype: this map is indexed by a hostname that arrives over the
+    // wire (`POST /api/heartbeat`), and on a plain object `"toString"` would
+    // resolve through Object.prototype to a function that then becomes a host
+    // label. The resolver guards too; this removes the footgun at the source.
+    hostAliases = Object.create(null) as Record<string, string>;
+    for (const [k, v] of Object.entries(o.hostAliases as Record<string, unknown>)) {
+      if (typeof v !== "string" || !v) {
+        throw new Error(
+          `config.hostAliases["${k}"] must be a non-empty string (the host label)`,
+        );
+      }
+      hostAliases[k] = v;
+    }
+  }
+
   const remotes: RemoteConfig[] = ((o.remotes as unknown[]) ?? []).map((r, i) => {
     if (!r || typeof r !== "object") {
       throw new Error(`config.remotes[${i}] must be an object`);
@@ -178,6 +224,29 @@ export function parseConfig(text: string): SyncConfig {
     seen.add(r.host);
   }
 
+  // An alias may only usefully point at a host label the rest of the dashboard
+  // uses — `localHost` or a remote's `host`. Pointing it anywhere else (the
+  // example file's `"mini"` copied onto a machine whose localHost is `"mac"`)
+  // silently SPLITS that machine: its live sessions group under one label and
+  // its ingested rows under another. A warning, not an error, because the labels
+  // are free-form and a config can legitimately name a host that has not synced
+  // anything yet — failing startup over it would be worse than saying so.
+  // Skipped when `localHost` is defaulted, since the label it will take (this
+  // machine's short hostname) isn't known here and every alias would look wrong.
+  if (hostAliases && typeof o.localHost === "string" && o.localHost) {
+    const known = new Set<string>([o.localHost, ...remotes.map((r) => r.host)]);
+    for (const [raw, label] of Object.entries(hostAliases)) {
+      if (!known.has(label)) {
+        console.warn(
+          `[config] hostAliases["${raw}"] = "${label}", which is neither ` +
+            `localHost nor any remotes[].host — that machine's live sessions ` +
+            `will group under "${label}" while its stored rows use a different ` +
+            `label.`,
+        );
+      }
+    }
+  }
+
   return {
     db: o.db as string | undefined,
     localRoot: o.localRoot as string | undefined,
@@ -186,6 +255,7 @@ export function parseConfig(text: string): SyncConfig {
     fableWeeklyBudgetUSD: o.fableWeeklyBudgetUSD as number | undefined,
     fableWeeklyOffsetUSD: o.fableWeeklyOffsetUSD as number | undefined,
     weeklyWindowStartISO: o.weeklyWindowStartISO as string | undefined,
+    hostAliases,
   };
 }
 

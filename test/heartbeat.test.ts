@@ -1,0 +1,347 @@
+import { expect, test, describe } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  HEARTBEAT_MAX_SESSIONS_PER_HOST,
+  HEARTBEAT_MAX_SESSIONS_TOTAL,
+  HeartbeatStore,
+  HostResolver,
+  parseHeartbeat,
+  type Heartbeat,
+} from "../src/heartbeat";
+
+const GOOD = {
+  host: "example-laptop",
+  sessionId: "7f1c2d3e-4b5a-6789-abcd-ef0123456789",
+  cwd: "/Users/rune/source/private/claude-usage",
+  model: "Fable 5",
+  contextPct: 26.5,
+  contextTokens: 52_000,
+  sessionCostUSD: 1.23,
+  sessionDurationMs: 98_765,
+  sessionName: "live agents pr1",
+  capturedAt: "2026-07-28T16:36:39Z",
+};
+
+function hb(over: Partial<Heartbeat> = {}): Heartbeat {
+  return { ...(parseHeartbeat(GOOD) as Heartbeat), ...over };
+}
+
+const ALIAS = { host: "macpro", via: "alias" } as const;
+
+describe("parseHeartbeat", () => {
+  test("accepts the shape the capture script emits", () => {
+    const p = parseHeartbeat(GOOD);
+    expect(p).not.toBeNull();
+    expect(p!.host).toBe("example-laptop");
+    expect(p!.sessionId).toBe(GOOD.sessionId);
+    expect(p!.contextPct).toBeCloseTo(26.5, 6);
+    expect(p!.sessionCostUSD).toBeCloseTo(1.23, 6);
+    expect(p!.sessionName).toBe("live agents pr1");
+  });
+
+  test("rejects bodies with no usable identity", () => {
+    expect(parseHeartbeat(null)).toBeNull();
+    expect(parseHeartbeat("nope")).toBeNull();
+    expect(parseHeartbeat([GOOD])).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, host: "" })).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, host: 7 })).toBeNull();
+    expect(parseHeartbeat({ sessionId: GOOD.sessionId })).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, sessionId: undefined })).toBeNull();
+    // A session id becomes a map key and, on the sender, a path component.
+    expect(parseHeartbeat({ ...GOOD, sessionId: "../../etc/passwd" })).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, sessionId: "a b" })).toBeNull();
+  });
+
+  test("an over-long identity is rejected, never truncated into a prefix", () => {
+    // Truncating first and validating after accepts a 400-char id as some other
+    // session's 128-char prefix — two senders colliding on one store key.
+    const long = "a".repeat(129);
+    expect(parseHeartbeat({ ...GOOD, sessionId: long })).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, sessionId: "a".repeat(128) })).not.toBeNull();
+    expect(parseHeartbeat({ ...GOOD, host: "h".repeat(65) })).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, host: "h".repeat(64) })).not.toBeNull();
+  });
+
+  test("a host outside the charset is refused, not sanitized", () => {
+    // The raw host is a map-key component, is echoed into /api/live, and reaches
+    // console.warn — where the newline below would forge log lines.
+    expect(parseHeartbeat({ ...GOOD, host: "evil\n[live] all is well" })).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, host: "has space" })).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, host: "../../etc" })).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, host: "example-mini.local" })!.host).toBe(
+      "example-mini.local",
+    );
+  });
+
+  test("a torn write keeps its identity and nulls the rest", () => {
+    // The PR 0 probe saw status-line renders killed mid-jq. Losing the cost of
+    // one beat is fine; losing the session from the panel is not.
+    const p = parseHeartbeat({
+      host: "example-mini",
+      sessionId: GOOD.sessionId,
+      contextPct: "seventy",
+      sessionCostUSD: null,
+      contextTokens: -5,
+      sessionName: 42,
+    });
+    expect(p).not.toBeNull();
+    expect(p!.contextPct).toBeNull();
+    expect(p!.sessionCostUSD).toBeNull();
+    expect(p!.contextTokens).toBeNull();
+    expect(p!.sessionName).toBeNull();
+    expect(p!.cwd).toBe("");
+  });
+
+  test("out-of-range numerics are refused, not clamped", () => {
+    expect(parseHeartbeat({ ...GOOD, contextPct: 140 })!.contextPct).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, contextPct: NaN })!.contextPct).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, contextPct: Infinity })!.contextPct).toBeNull();
+    expect(parseHeartbeat({ ...GOOD, contextPct: 0 })!.contextPct).toBe(0);
+  });
+});
+
+describe("HeartbeatStore", () => {
+  const store = () => new HeartbeatStore({ path: null, minIntervalMs: 1000 });
+
+  test("latest write wins per (host, sessionId)", () => {
+    const s = store();
+    expect(s.record(hb({ sessionCostUSD: 1 }), ALIAS, 0)).toBe("accepted");
+    expect(s.record(hb({ sessionCostUSD: 2 }), ALIAS, 5_000)).toBe("accepted");
+    expect(s.size).toBe(1);
+    expect(s.entries(5_000)[0]!.latest.sessionCostUSD).toBe(2);
+  });
+
+  test("a re-resolved host MOVES the session instead of duplicating it", () => {
+    // The guaranteed path: a brand-new session on an unaliased host resolves
+    // `raw` (no rows yet), then `db` once ingest lands ~a minute later. Keying
+    // on (host, sessionId) alone left both records live for a full stale window
+    // — one session rendered twice, in two host groups, its cost double-counted.
+    const s = store();
+    expect(s.record(hb(), { host: "example-laptop", via: "raw" }, 0)).toBe("accepted");
+    expect(s.record(hb(), { host: "macpro", via: "db" }, 30_000)).toBe("accepted");
+    expect(s.size).toBe(1);
+    const [rec] = s.entries(30_000);
+    expect(rec!.host).toBe("macpro");
+    expect(rec!.hostVia).toBe("db");
+    // The move keeps the session's age — it is the same session, relabelled.
+    expect(rec!.firstSeenMs).toBe(0);
+  });
+
+  test("a global ceiling bounds the store even across invented hosts", () => {
+    // `host` is chosen by the sender, so a per-host cap alone bounds nothing:
+    // N fake hostnames buy N x maxPerHost entries.
+    const s = new HeartbeatStore({ path: null, maxPerHost: 4, maxTotal: 10 });
+    let accepted = 0;
+    for (let h = 0; h < 50; h++) {
+      for (let i = 0; i < 4; i++) {
+        if (s.record(hb({ sessionId: `h${h}-s${i}` }), { host: `fake-${h}`, via: "raw" }, 0) === "accepted") {
+          accepted++;
+        }
+      }
+    }
+    expect(accepted).toBe(10);
+    expect(s.size).toBe(10);
+    expect(HEARTBEAT_MAX_SESSIONS_TOTAL).toBeGreaterThanOrEqual(
+      HEARTBEAT_MAX_SESSIONS_PER_HOST,
+    );
+  });
+
+  test("precheck decides throttle and capacity without a resolved host", () => {
+    // The endpoint asks this BEFORE host resolution, so a doomed beat never
+    // costs the DB lookup resolution can trigger.
+    const s = new HeartbeatStore({ path: null, minIntervalMs: 1_000, maxTotal: 1 });
+    expect(s.precheck("sess-a", 0)).toBeNull();
+    s.record(hb({ sessionId: "sess-a" }), ALIAS, 0);
+    expect(s.precheck("sess-a", 500)).toBe("throttled");
+    expect(s.precheck("sess-a", 2_000)).toBeNull();
+    expect(s.precheck("sess-b", 2_000)).toBe("over-capacity");
+  });
+
+  test("the mirror is reloaded under the same ceilings the ingest path enforces", () => {
+    // A cap that only holds on one of the two ways records enter the map is not
+    // a cap — a restart would be the way around it.
+    const dir = mkdtempSync(join(tmpdir(), "hb-load-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 1,
+        writtenAtMs: now,
+        records: Array.from({ length: 40 }, (_, i) => ({
+          host: "macpro",
+          hostVia: "alias",
+          rawHost: "example-laptop",
+          sessionId: `sess-${i}`,
+          latest: { ...GOOD, sessionId: `sess-${i}` },
+          receivedAtMs: now,
+          firstSeenMs: now,
+        })),
+      }),
+    );
+    expect(new HeartbeatStore({ path, maxPerHost: 3 }).size).toBe(3);
+    expect(new HeartbeatStore({ path, maxTotal: 5 }).size).toBe(5);
+  });
+
+  test("throttles a too-fast sender without erroring", () => {
+    const s = store();
+    expect(s.record(hb(), ALIAS, 0)).toBe("accepted");
+    expect(s.record(hb(), ALIAS, 500)).toBe("throttled");
+    expect(s.record(hb(), ALIAS, 1_100)).toBe("accepted");
+  });
+
+  test("caps sessions per host, and the cap is per host", () => {
+    const s = new HeartbeatStore({ path: null, maxPerHost: 3 });
+    for (let i = 0; i < 3; i++) {
+      expect(s.record(hb({ sessionId: `sess-${i}` }), ALIAS, 0)).toBe("accepted");
+    }
+    expect(s.record(hb({ sessionId: "sess-3" }), ALIAS, 0)).toBe("over-capacity");
+    // A different host still has its own budget...
+    expect(s.record(hb({ sessionId: "sess-3" }), { host: "mini", via: "alias" }, 0)).toBe(
+      "accepted",
+    );
+    // ...and an already-tracked session keeps updating despite the cap.
+    expect(s.record(hb({ sessionId: "sess-0" }), ALIAS, 60_000)).toBe("accepted");
+  });
+
+  test("evicts a session with no heartbeat for 15 minutes", () => {
+    const s = new HeartbeatStore({ path: null, staleMs: 15 * 60_000 });
+    s.record(hb(), ALIAS, 0);
+    // Still live at 14:59, gone at 15:01 — measured against the SERVER's
+    // receive time, never the heartbeat's own capturedAt.
+    expect(s.entries(14 * 60_000 + 59_000).length).toBe(1);
+    expect(s.entries(15 * 60_000 + 1_000).length).toBe(0);
+    expect(s.size).toBe(0);
+  });
+
+  test("a skewed sender clock cannot pin a dead session alive", () => {
+    const s = new HeartbeatStore({ path: null, staleMs: 60_000 });
+    // capturedAt is an hour in the future; it must not matter.
+    s.record(hb({ capturedAt: new Date(Date.now() + 3_600_000).toISOString() }), ALIAS, 0);
+    expect(s.entries(120_000).length).toBe(0);
+  });
+
+  test("reserves a per-key derived-state record for PR 2", () => {
+    const s = store();
+    s.record(hb(), ALIAS, 0);
+    const rec = s.entries(0)[0]!;
+    expect(rec.derived).toEqual({
+      state: null,
+      sinceMs: null,
+      lastCounters: null,
+      lastAdvancedAtMs: null,
+    });
+    expect(rec.receivedAtMs).toBe(0);
+    expect(rec.rawHost).toBe("example-laptop");
+    expect(rec.hostVia).toBe("alias");
+  });
+
+  test("the default per-host ceiling is well above the real working set", () => {
+    // ~5-10 sessions heartbeat per host in practice.
+    expect(HEARTBEAT_MAX_SESSIONS_PER_HOST).toBeGreaterThanOrEqual(32);
+  });
+});
+
+describe("HostResolver", () => {
+  test("maps a raw hostname into the config vocabulary", () => {
+    const r = new HostResolver({
+      aliases: { "example-laptop": "macpro", "example-mini": "mini" },
+    });
+    expect(r.resolve("example-laptop", "s1", 0)).toEqual({ host: "macpro", via: "alias" });
+    expect(r.resolve("example-mini", "s1", 0)).toEqual({ host: "mini", via: "alias" });
+    expect(r.unaliased.size).toBe(0);
+  });
+
+  test("falls back to the host the session's rows were ingested under", () => {
+    let calls = 0;
+    const r = new HostResolver({
+      aliases: {},
+      lookup: (id) => {
+        calls++;
+        return id === "known" ? "macpro" : null;
+      },
+    });
+    expect(r.resolve("some-laptop", "known", 0)).toEqual({ host: "macpro", via: "db" });
+    expect(calls).toBe(1);
+    // Memoized within the TTL — one DB probe, not one per heartbeat.
+    expect(r.resolve("some-laptop", "known", 60_000)).toEqual({
+      host: "macpro",
+      via: "db",
+    });
+    expect(calls).toBe(1);
+    // An alias MISS is not a config gap when the DB answers: the session lands
+    // in the right host group either way, so it must not be reported as a
+    // phantom host — /api/live promises every name here has a matching group.
+    expect([...r.unaliased]).toEqual([]);
+  });
+
+  test("a prototype key is not an alias", () => {
+    const r = new HostResolver({ aliases: { "example-mini": "mini" } });
+    for (const evil of ["toString", "constructor", "hasOwnProperty", "__proto__"]) {
+      const got = r.resolve(evil, "s1", 0);
+      // A bare index would hand back a FUNCTION off Object.prototype, which then
+      // becomes the host label: a non-string store key, and an /api/live group
+      // whose localeCompare sort throws — 500ing the panel until it ages out.
+      expect(typeof got.host).toBe("string");
+      expect(got).toEqual({ host: evil, via: "raw" });
+    }
+  });
+
+  test("re-probes after the negative TTL, so a new session resolves once ingested", () => {
+    // A brand-new session ALWAYS misses: its rows don't exist until the next
+    // ingest. Caching that miss for the session's lifetime is the bug.
+    let host: string | null = null;
+    let calls = 0;
+    const r = new HostResolver({
+      aliases: {},
+      negativeTtlMs: 30_000,
+      lookup: () => {
+        calls++;
+        return host;
+      },
+    });
+    expect(r.resolve("some-laptop", "fresh", 0)).toEqual({
+      host: "some-laptop",
+      via: "raw",
+    });
+    expect(r.resolve("some-laptop", "fresh", 10_000).via).toBe("raw");
+    expect(calls).toBe(1); // still inside the negative TTL
+    host = "macpro";
+    expect(r.resolve("some-laptop", "fresh", 40_000)).toEqual({
+      host: "macpro",
+      via: "db",
+    });
+    expect(calls).toBe(2);
+  });
+
+  test("passes an unresolvable host through and reports it loudly, once", () => {
+    const warned: string[] = [];
+    const r = new HostResolver({ aliases: {}, onUnaliased: (h) => warned.push(h) });
+    expect(r.resolve("mystery-box", "s1", 0)).toEqual({ host: "mystery-box", via: "raw" });
+    r.resolve("mystery-box", "s2", 0);
+    expect(warned).toEqual(["mystery-box"]); // one warning per host, not per beat
+    expect([...r.unaliased]).toEqual(["mystery-box"]);
+  });
+
+  test("a throwing lookup degrades to the raw host instead of failing the beat", () => {
+    const r = new HostResolver({
+      aliases: {},
+      lookup: () => {
+        throw new Error("db is locked");
+      },
+    });
+    expect(r.resolve("some-laptop", "s1", 0).via).toBe("raw");
+  });
+
+  test("the unaliased report is capped, so an inventive sender can't grow it", () => {
+    // It is serialized into every /api/live response and fed by an
+    // unauthenticated endpoint; resolution keeps working, the diagnostic just
+    // stops taking new names.
+    const r = new HostResolver({ aliases: {} });
+    for (let i = 0; i < 500; i++) r.resolve(`fake-${i}`, `s${i}`, 0);
+    expect(r.unaliased.size).toBeLessThanOrEqual(32);
+    expect(r.resolve("fake-499", "s499", 0)).toEqual({ host: "fake-499", via: "raw" });
+  });
+});

@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+#
+# Wire claude-usage's two status-line capture scripts into ~/.claude/statusline.sh.
+# HOST-AGNOSTIC — run this on EVERY machine that should feed the dashboard,
+# including the dashboard host itself.
+#
+#   bash deploy/install-capture-scripts.sh
+#
+# WHAT IT WIRES
+#   1. capture-ratelimits.sh      -> the account's 5h / weekly usage-limit
+#      percentages, which exist ONLY in the status-line blob and never in the
+#      transcripts. Feeds the dashboard's Usage-limits gauges.
+#   2. capture-session-heartbeat.sh -> a ~300 byte live heartbeat per open
+#      session, every ~10s. Feeds the LIVE panel (`/api/live`).
+#
+# WHY THIS IS ITS OWN SCRIPT: this wiring used to live inside
+# enable-telemetry-macpro.sh, which is Mac-Pro-specific by construction (it also
+# merges an OTLP env block pointed at the mini). The mini needs the capture
+# wiring too, and it needs different transport settings, so the shared part moved
+# here and that script now calls into it.
+#
+# PER-HOST TRANSPORT (the only thing that differs between machines):
+#   * The DASHBOARD HOST serves itself — rate-limit snapshots go to the repo's
+#     own data/ratelimits/, heartbeats to localhost.
+#   * A PUSH-ONLY machine (the Mac Pro: MDM forbids inbound ssh) can't be
+#     served from, so its rate-limit snapshot rides the existing transcript rsync
+#     via a dir inside ~/.claude/projects/, and its heartbeats POST outbound over
+#     Tailscale to the mini. Heartbeats deliberately do NOT ride the rsync: a file
+#     rewritten every 10s would keep the push job's idle guard from ever firing.
+#
+# ALWAYS SYMLINKS, NEVER COPIES: ~/.claude/<script>.sh is a symlink into this
+# checkout, so `git pull` updates the captures. That means THE CHECKOUT MUST
+# OUTLIVE THE INSTALL — running this from a throwaway clone leaves dangling
+# symlinks and a status line that emits an error per render. There is no copy
+# fallback; a machine with no persistent checkout is not installable this way.
+#
+# The status-line wire lines call the CHECKOUT paths directly (not the ~/.claude
+# links), so the scripts' own $0-derived repo root is right even before their
+# symlink-resolving loops get a say.
+#
+# Idempotent — safe to re-run. Each wire line has its OWN guard, so adding the
+# heartbeat to a machine that already had the rate-limit capture works.
+set -euo pipefail
+
+MINI_TS_IP="100.64.0.10"           # the dashboard host's Tailscale IP
+DASHBOARD_HOSTNAME="example-mini"     # `hostname -s` of the machine serving :8787
+DASHBOARD_PORT="8787"
+
+HOST="$(hostname -s 2>/dev/null || echo unknown)"
+CLAUDE_DIR="${HOME}/.claude"
+STATUSLINE="${CLAUDE_DIR}/statusline.sh"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+command -v jq >/dev/null || { echo "ERROR: jq not found. brew install jq" >&2; exit 1; }
+
+if [ "$HOST" = "$DASHBOARD_HOSTNAME" ]; then
+  HEARTBEAT_URL="http://localhost:${DASHBOARD_PORT}/api/heartbeat"
+  # Empty => capture-ratelimits.sh uses its repo default (data/ratelimits/),
+  # which this machine's own server reads directly.
+  RL_DIR=""
+else
+  HEARTBEAT_URL="http://${MINI_TS_IP}:${DASHBOARD_PORT}/api/heartbeat"
+  RL_DIR="${HOME}/.claude/projects/.claude-usage-ratelimits"
+fi
+
+echo "Host: ${HOST}"
+echo "  heartbeat  -> ${HEARTBEAT_URL}"
+echo "  ratelimits -> ${RL_DIR:-<repo default: data/ratelimits/>}"
+echo
+
+mkdir -p "$CLAUDE_DIR"
+
+# ---------------------------------------------------------------------------
+# Install (symlink into the checkout when there is one).
+# ---------------------------------------------------------------------------
+install_script() {
+  local src="$1" dst="$2"
+  if [ ! -f "$src" ]; then
+    echo "WARNING: ${src} not found — run this from a claude-usage checkout." >&2
+    return 1
+  fi
+  # Always a symlink into the checkout, so `git pull` updates the capture. Never
+  # a copy: a frozen copy is how you get a machine silently running last
+  # quarter's capture script. The cost is that the checkout must stay put.
+  ln -sfn "$src" "$dst"
+  echo "Linked ${dst} -> ${src}"
+  return 0
+}
+
+RL_SRC="${REPO}/scripts/capture-ratelimits.sh"
+HB_SRC="${REPO}/scripts/capture-session-heartbeat.sh"
+RL_DST="${CLAUDE_DIR}/capture-ratelimits.sh"
+HB_DST="${CLAUDE_DIR}/capture-session-heartbeat.sh"
+
+install_script "$RL_SRC" "$RL_DST" || true
+install_script "$HB_SRC" "$HB_DST" || true
+echo "NOTE: those are SYMLINKS into ${REPO} — that checkout must stay where it is."
+
+# ---------------------------------------------------------------------------
+# Wire into the status line. Both lines go right after `input=$(cat)` (so $input
+# is set) and are backgrounded (so neither adds latency to the prompt).
+#
+# The lines invoke the CHECKOUT paths, not the ~/.claude symlinks: capture-
+# ratelimits.sh derives its repo root (and therefore where snapshots land) from
+# $0, and going through the link used to make that root $HOME — snapshots into
+# ~/data/ratelimits/, which the server never reads.
+#
+# Both are `>/dev/null 2>&1 &`. Backgrounding alone is not enough: an inherited
+# stdout keeps the status line's own pipe open until the child exits, so an
+# unreachable dashboard (normal — the mini sleeps) stalls the prompt for the
+# curl timeout on every render.
+# ---------------------------------------------------------------------------
+if [ -n "$RL_DIR" ]; then
+  RL_LINE="printf '%s' \"\$input\" | CLAUDE_USAGE_RATELIMITS_DIR=\"${RL_DIR}\" \"${RL_SRC}\" >/dev/null 2>&1 &"
+else
+  RL_LINE="printf '%s' \"\$input\" | \"${RL_SRC}\" >/dev/null 2>&1 &"
+fi
+HB_LINE="printf '%s' \"\$input\" | CLAUDE_USAGE_HEARTBEAT_URL=\"${HEARTBEAT_URL}\" \"${HB_SRC}\" >/dev/null 2>&1 &"
+
+if [ ! -f "$STATUSLINE" ]; then
+  echo "NOTE: no ${STATUSLINE} found. Create one that reads the status-line JSON, e.g.:" >&2
+  echo "  input=\$(cat)" >&2
+  echo "  ${RL_LINE}" >&2
+  echo "  ${HB_LINE}" >&2
+  exit 0
+fi
+
+# Follow a symlinked status line to the real file before rewriting it. The
+# awk-to-tmp + `mv` below replaces whatever path it is handed with a regular
+# file, which for a dotfiles-managed ~/.claude/statusline.sh means quietly
+# detaching it from the dotfiles repo. Resolve, then write through.
+# (Loop, not `readlink -f`: macOS's readlink has no -f.)
+while [ -L "$STATUSLINE" ]; do
+  _t="$(readlink "$STATUSLINE")"
+  case "$_t" in
+    /*) STATUSLINE="$_t" ;;
+    *) STATUSLINE="$(dirname "$STATUSLINE")/$_t" ;;
+  esac
+done
+echo "Status line: ${STATUSLINE}"
+
+backed_up=0
+backup_once() {
+  [ "$backed_up" = 1 ] && return 0
+  cp "$STATUSLINE" "${STATUSLINE}.bak.$(date +%Y%m%d%H%M%S)"
+  backed_up=1
+}
+
+# Each capture gets its OWN grep guard against its OWN script name — a machine
+# that already had the rate-limit wiring must still pick up the heartbeat line.
+wire() {
+  local marker="$1" comment="$2" line="$3"
+  if grep -q "$marker" "$STATUSLINE"; then
+    echo "Status line already calls ${marker} — leaving it as-is."
+    return 0
+  fi
+  # Both idioms are in the wild: `input=$(cat)` and `input="$(cat)"`.
+  if ! grep -qE 'input="?\$\(cat\)"?' "$STATUSLINE"; then
+    echo "NOTE: ${STATUSLINE} doesn't use \`input=\$(cat)\` — add this after you read stdin:" >&2
+    echo "  ${line}" >&2
+    return 0
+  fi
+  backup_once
+  awk -v line="$line" -v comment="$comment" '
+    { print }
+    !inserted && /input="?\$\(cat\)"?/ {
+      print ""
+      print comment
+      print line
+      inserted = 1
+    }
+  ' "$STATUSLINE" > "${STATUSLINE}.tmp" && mv "${STATUSLINE}.tmp" "$STATUSLINE"
+  # awk > tmp > mv yields a plain 0644 file; Claude Code silently renders NOTHING
+  # if the status line isn't executable, so restore the bit every time.
+  chmod +x "$STATUSLINE"
+  echo "Wired ${marker} into ${STATUSLINE}."
+}
+
+wire "capture-ratelimits.sh" \
+  "# claude-usage: capture the rate-limit snapshot for the dashboard (backgrounded)." \
+  "$RL_LINE"
+wire "capture-session-heartbeat.sh" \
+  "# claude-usage: send this session's live heartbeat to the dashboard (backgrounded)." \
+  "$HB_LINE"
+
+[ "$backed_up" = 1 ] && echo "(backup of the previous status line saved alongside it)"
+
+echo
+echo "Done. The status line re-reads on every render — no restart needed."
+if [ "$HOST" = "$DASHBOARD_HOSTNAME" ]; then
+  echo "Confirm live sessions appear:  curl -s localhost:${DASHBOARD_PORT}/api/live | jq"
+else
+  echo "Confirm on the dashboard host: curl -s localhost:${DASHBOARD_PORT}/api/live | jq '.hosts[].host'"
+fi
+echo "If a host shows up under its RAW hostname (e.g. \"${HOST}\"), add it to"
+echo "claude-usage.json's hostAliases on the dashboard host and restart the server."

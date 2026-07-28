@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS messages (
 -- per request. IF NOT EXISTS + running on each open backfills existing DBs.
 CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
 -- Session index for the drill-down queries (sessionDetail / sessionTimeline /
--- sessionTranscriptFiles / sessionAgentSourceFile), all of which filter on a
+-- sessionTranscriptFiles / sessionAgentSourceFile) and for the LIVE panel's
+-- per-heartbeat host/project lookups (sessionOrigin), all of which filter on a
 -- single session_id. Same IF NOT EXISTS + run-on-every-open backfill as above,
 -- so an existing DB gains it without a cursor reset.
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
@@ -1671,6 +1672,37 @@ export class SqliteStore
         priced: priceForModel(r.model) !== null,
       }))
       .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
+  }
+
+  /**
+   * The host and project one session's rows were ingested under, or nulls when
+   * the session has no rows yet.
+   *
+   * Both are single-row point lookups riding `idx_messages_session`, for the
+   * LIVE panel (`/api/live`): a heartbeat arrives with a raw hostname and a cwd
+   * and nothing else, so the DB is what turns those into the same host label and
+   * the same NORMALIZED project string every other panel groups by. `LIMIT 1`
+   * without an ORDER BY is deliberate — a session is one project on one machine,
+   * so any row answers, and asking for a deterministic one would cost a sort on
+   * a request that runs per live session per poll.
+   *
+   * A brand-new session legitimately has no rows (its transcript hasn't been
+   * ingested yet), which is why this returns nulls rather than throwing; callers
+   * fall back to display-only values derived from the heartbeat itself.
+   */
+  sessionOrigin(sessionId: string): { host: string | null; project: string | null } {
+    const row = this.db
+      .query("SELECT host, project FROM messages WHERE session_id = ? LIMIT 1")
+      .get(sessionId) as { host: string; project: string } | null;
+    return { host: row?.host ?? null, project: row?.project ?? null };
+  }
+
+  /** The harvested title for one session, or null if none was recorded. */
+  sessionTitle(sessionId: string): string | null {
+    const row = this.db
+      .query("SELECT title FROM session_meta WHERE session_id = ?")
+      .get(sessionId) as { title: string } | null;
+    return row?.title ?? null;
   }
 
   /**
