@@ -565,6 +565,17 @@ describe("static assets", () => {
     expect(js).not.toContain("import {");
   });
 
+  test("the shell styles prompt rows without reusing the panel class", async () => {
+    // The Prompts panel renders one <details class="prompt-row"> per prompt.
+    // details.panel carries full panel chrome (background/border/padding), so
+    // reusing it would nest a panel box per prompt — keep the classes distinct.
+    const html = await (await fetch(base + "/")).text();
+    expect(html).toContain("details.prompt-row");
+    expect(html).toContain(".prompt-body");
+    // The raw prompt must keep its newlines where it is shown in full.
+    expect(html).toMatch(/\.prompt-body\s*\{[^}]*white-space:\s*pre-wrap/);
+  });
+
   test("unknown routes 404 as JSON", async () => {
     const { status, body } = await get("/api/nope");
     expect(status).toBe(404);

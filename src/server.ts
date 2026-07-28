@@ -1435,6 +1435,46 @@ const INDEX_HTML = `<!doctype html>
   details.panel > summary .muted { font-size: 12px; }
   details.panel[open] > summary { margin-bottom: 12px; }
   details.panel > summary:hover h2 { color: var(--fg); }
+  /* Session Prompts panel: one collapsible row per typed prompt. Deliberately
+     NOT details.panel — that class paints full panel chrome (background,
+     border, padding, margin), which would nest a panel box per prompt inside
+     the Prompts panel. This is a bare divider row inside the existing panel. */
+  details.prompt-row { border-top: 1px solid var(--border); padding: 7px 0; }
+  details.prompt-row:first-of-type { border-top: none; padding-top: 0; }
+  details.prompt-row > summary { cursor: pointer; display: flex; align-items: baseline;
+    gap: 8px; list-style: none; }
+  details.prompt-row > summary::-webkit-details-marker { display: none; }
+  details.prompt-row > summary::before { content: "▸"; color: var(--muted);
+    font-size: 11px; line-height: 1.4; }
+  details.prompt-row[open] > summary::before { content: "▾"; }
+  details.prompt-row > summary:hover .prompt-preview { color: var(--accent); }
+  .prompt-time { color: var(--muted); font-size: 11px; white-space: nowrap;
+    font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  /* min-width:0 is what makes the ellipsis work at all: a flex item's default
+     min-width:auto refuses to shrink below its content, so a nowrap preview
+     would overflow the panel and give the whole page a horizontal scrollbar
+     instead of being cut with "…". */
+  .prompt-preview { color: var(--fg); flex: 1; min-width: 0; overflow: hidden;
+    white-space: nowrap; text-overflow: ellipsis; }
+  /* The one place the raw prompt shows in full: newlines preserved, mono, and
+     scrollable so a 100k-char paste can't own the page. */
+  .prompt-body { white-space: pre-wrap; overflow-wrap: anywhere;
+    font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; margin: 6px 0 0 18px; max-height: 60vh; overflow: auto; }
+  .prompt-cut { font-size: 11px; margin: 4px 0 0 18px; }
+  /* Prompt-derived session H1 (the full first prompt): clamped to three lines,
+     click toggles .expanded — the handler lives on the element itself, no new
+     global listener. */
+  h1.session-title { cursor: pointer; display: -webkit-box; -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
+  h1.session-title.expanded { display: block; overflow: visible; }
+  /* The header subtitle mirrors that title, so clamp it too — a full first
+     prompt must not grow the header bar to the height of a paragraph. A class,
+     not #sub: the subtitle element is shared by every route, and only the
+     session page puts a whole prompt in it (webclient adds/removes this). */
+  .sub-clamp { max-width: 70ch; display: -webkit-box; -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
   svg text { fill: var(--muted); font-size: 10px; }
   .bar { fill: var(--accent); }
   .bar:hover { fill: var(--accent2); }

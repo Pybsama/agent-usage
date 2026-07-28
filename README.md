@@ -228,6 +228,24 @@ activity can lag up to ~10 min. The panel labels this honestly. Changing the
 interval takes effect only after `make install` (re-renders the LaunchAgent), not
 `make restart`.
 
+**Session drill-down.** Clicking a session opens its detail page: the per-session
+waterfall, then a **Prompts** panel with every typed prompt of that session — one
+collapsible row each (first one open), summary line = timestamp + the first ~100
+characters, expanded body = the full text with its newlines intact (slash-command
+turns read as typed, `/commit and push`). The page title is the *full* first
+prompt rather than the 120-char stored title, clamped to three lines and
+click-to-expand — but only when that first prompt is whole and the list is known
+complete: a first prompt cut at 100k chars, or any incomplete list (`byBytes`,
+`byCount`, `filesMissing`), keeps the stored title instead. Nothing is ever cut
+silently: a prompt cut at 100k chars says so under its body, and a list that is
+incomplete (transcript over the byte budget, more than 500 prompts, missing
+transcript files) carries a banner at the top of the panel saying which. When the
+transcript has aged out or the session only ever had machine-injected turns, the
+panel says exactly that and the page falls back to the stored title. The prompt
+fetch is panel-scoped — its failure never takes the detail page down. Note that
+this puts raw prompt prose on screen, not only in the API response — see the
+privacy note below.
+
 **JSON API.**
 
 | Route | Returns |
@@ -249,7 +267,9 @@ interval takes effect only after `make install` (re-renders the LaunchAgent), no
 is an addition beyond PLAN.md B4's three named routes — it backs the detail
 view's model split without overloading `/api/usage`.
 
-**Privacy note.** `/api/session-prompts` returns prompt prose verbatim, and the
+**Privacy note.** `/api/session-prompts` returns prompt prose verbatim, the
+session drill-down now renders that prose on screen (title, previews and full
+bodies), and the
 server binds `0.0.0.0` with no authentication. That is an accepted trade-off for
 this single-user tailnet deployment (the tailnet is the access control) — do not
 expose the port to a wider network without putting real auth in front of it.

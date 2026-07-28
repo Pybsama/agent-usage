@@ -198,6 +198,16 @@ export function timelineSpansDays(t0: number, t1: number, stepMs: number): boole
   return ymd(new Date(t0)) !== ymd(new Date(t1));
 }
 
+/**
+ * Whitespace-collapsed one-liner — the shape session titles are harvested in
+ * (`firstUserTextFromEntry` in parse.ts). Newlines, tabs and runs of spaces all
+ * become a single space, and the result is trimmed, so a multi-line prompt can
+ * sit on one line of chrome.
+ */
+export function collapseWs(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
 /** A timeline instant as "HH:MM", or "MM-DD HH:MM" when dates are needed. */
 export function timelineTimeLabel(d: Date, withDate: boolean): string {
   return withDate ? `${ymd(d).slice(5)} ${localHm(d)}` : localHm(d);

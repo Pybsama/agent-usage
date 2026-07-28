@@ -15,6 +15,7 @@ import {
   SESSION_HOUR_FILL_CAP,
   timelineSpansDays,
   timelineTimeLabel,
+  collapseWs,
   ymd as ymdLocal,
 } from "../src/format";
 
@@ -268,5 +269,30 @@ describe("timelineTimeLabel", () => {
   test("MM-DD HH:MM when dates are needed", () => {
     const d = new Date("2026-07-03T10:30:00Z");
     expect(timelineTimeLabel(d, true)).toBe(`${ymdLocal(d).slice(5)} ${hm(d)}`);
+  });
+});
+
+describe("collapseWs", () => {
+  test("newlines and runs of whitespace become single spaces", () => {
+    expect(collapseWs("fix the\n\nbug   now")).toBe("fix the bug now");
+    expect(collapseWs("a\tb\r\nc")).toBe("a b c");
+  });
+
+  test("leading and trailing whitespace is trimmed", () => {
+    expect(collapseWs("\n  hello  \n")).toBe("hello");
+  });
+
+  test("whitespace-only collapses to the empty string", () => {
+    expect(collapseWs("")).toBe("");
+    expect(collapseWs("   \n\t ")).toBe("");
+  });
+
+  test("already-collapsed text is unchanged", () => {
+    expect(collapseWs("/commit and push")).toBe("/commit and push");
+  });
+
+  test("non-whitespace content is preserved verbatim", () => {
+    // Prompt prose: punctuation, emoji and markup must survive untouched.
+    expect(collapseWs("  <cmd>  🎉  a—b  ")).toBe("<cmd> 🎉 a—b");
   });
 });

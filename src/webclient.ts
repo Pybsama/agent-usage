@@ -6,6 +6,7 @@
 import {
   barHeights,
   chartScale,
+  collapseWs,
   formatCountdown,
   formatRelative,
   formatTokens,
@@ -206,6 +207,26 @@ interface SessionTimeline {
   generatedAt: string;
   main: TimelineSpan | null;
   agents: TimelineSpan[];
+}
+// Mirrors the /api/session-prompts envelope (server.ts). `available: true`
+// implies a non-empty `prompts`; every other outcome is a 200 with
+// `available: false` and a `reason` explaining WHY there is nothing to show.
+interface SessionPrompt {
+  timestamp: string;
+  text: string;
+  kind: "prompt" | "command";
+  /** The text itself was cut at 100k chars. */
+  truncated: boolean;
+}
+interface SessionPrompts {
+  sessionId: string;
+  generatedAt: string;
+  available: boolean;
+  reason?: string;
+  /** The LIST is incomplete: byte budget exhausted / >500 prompts. */
+  truncation: { byBytes: boolean; byCount: boolean };
+  filesMissing: number;
+  prompts: SessionPrompt[];
 }
 interface Summary {
   host: string;
@@ -2482,18 +2503,28 @@ async function renderRoute(): Promise<void> {
   const hash = location.hash;
   const detail = hash.match(/^#\/project\/(.+)$/);
   const session = hash.match(/^#\/session\/(.+)$/);
+  // The clamped subtitle belongs to the session page alone (`sub` is a header
+  // element that outlives every route); renderSessionDetail re-adds it.
+  sub.classList.remove("sub-clamp");
   try {
     if (session) {
       // Header stats belong to the overview only — clear them so a detail/session
       // page never shows the previous page's totals.
       hstats.replaceChildren();
       hwindow.replaceChildren();
+      // Full-screen expansion is an overview-only mode, and its state is
+      // module-level: leaving the overview must clear it, or Escape on this
+      // page would trigger a pointless re-render (collapsing every open prompt
+      // row). Nothing else to undo — the `.panel-expanded` class and the
+      // backdrop live on nodes renderRoute rebuilds from scratch.
+      expandedPanel = null;
       await renderSessionDetail(decodeURIComponent(session[1]!));
       return;
     }
     if (detail) {
       hstats.replaceChildren();
       hwindow.replaceChildren();
+      expandedPanel = null;
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
@@ -2745,26 +2776,204 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
   return panel;
 }
 
+/** Why `available: false`, in the user's words. Unknown reasons stay generic. */
+const PROMPT_REASONS: Record<string, string> = {
+  "file-missing": "transcript no longer on disk",
+  "no-transcript": "no main transcript recorded",
+  "no-prompts": "only machine-injected turns in this transcript",
+  truncated: "transcript too large to read fully — no prompts recovered",
+};
+
+/**
+ * The prose for a `reason`, or null when there is none to show. Own-property
+ * only: `reason` is server-supplied, and a plain-object lookup would answer
+ * `"toString"` with a stringified function. An empty/unknown reason falls back
+ * to the generic line rather than rendering an empty note.
+ */
+function promptReasonText(reason: string | undefined): string {
+  return reason && Object.hasOwn(PROMPT_REASONS, reason)
+    ? PROMPT_REASONS[reason]!
+    : "no prompts to show";
+}
+
+/**
+ * What the prompt list is MISSING, or null when it is known complete. Rendered
+ * as a banner in both branches (a truncated read can also come back empty), so
+ * no cut is ever invisible: "nothing here" and "we couldn't read it all" must
+ * never look the same.
+ *
+ * Every field is optional-chained: this is a 200 whose JSON shape we do not
+ * control, and a missing `truncation` must not throw out of the render.
+ */
+function promptGapNote(p: SessionPrompts): string | null {
+  const parts: string[] = [];
+  if (p.truncation?.byBytes) parts.push("transcript too large to read fully");
+  if (p.truncation?.byCount) parts.push("more than 500 prompts — only the most recent are kept");
+  const missing = p.filesMissing ?? 0;
+  if (missing > 0)
+    parts.push(`${missing} transcript file${missing === 1 ? "" : "s"} missing`);
+  return parts.length ? `Incomplete list: ${parts.join("; ")}.` : null;
+}
+
+/** A lone high surrogate at the very end — the half of an emoji a slice can leave. */
+const LONE_HIGH_SURROGATE_END = /[\uD800-\uDBFF]$/;
+
+/**
+ * The ~100-char one-line summary of a prompt.
+ *
+ * Slices the RAW text first: a prompt can be 100k chars, and collapsing all of
+ * it (a whole-string regex) just to keep the first 100 is wasted work. 400 raw
+ * chars is more than enough to survive the worst realistic whitespace collapse.
+ * Both cuts are by UTF-16 code unit, so either can leave the high half of a
+ * surrogate pair behind (a split emoji renders as U+FFFD) — trim it.
+ */
+function promptPreview(text: string): string {
+  const head = text.slice(0, 400).replace(LONE_HIGH_SURROGATE_END, "");
+  const cut = truncLabel(collapseWs(head), 100);
+  return cut.replace(/[\uD800-\uDBFF](?=…$)/, "");
+}
+
+/**
+ * Every typed prompt of the session, one collapsible row each (first open).
+ *
+ * The rows are `details.prompt-row`, NOT `details.panel`: that class carries
+ * full panel chrome (own background, border, padding, margin — server.ts) and
+ * would render a panel box inside this panel per prompt.
+ *
+ * Prompt text is untrusted transcript content and only ever reaches the DOM as
+ * a text node (el() appends its children, so strings become text nodes; nothing
+ * here touches innerHTML).
+ *
+ * The envelope is treated as untrusted SHAPE too — a 200 whose JSON drifted
+ * (no `truncation`, no `prompts` array) must degrade to the panel-scoped error
+ * box, never throw out of renderSessionDetail and blank the page.
+ */
+function renderPromptsPanel(p: SessionPrompts): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  panel.append(el("h2", {}, "Prompts"));
+
+  const gap = promptGapNote(p);
+  if (gap) panel.append(el("div", { class: "warn" }, gap));
+
+  // `available: true` promises a prompts array. If it isn't one, the envelope
+  // is not what this panel was written against — say so in the panel's own
+  // error box (the caller catches) rather than passing it off as "no prompts".
+  if (p.available && !Array.isArray(p.prompts))
+    throw new Error("malformed /api/session-prompts response (no prompts array)");
+
+  const list = Array.isArray(p.prompts) ? p.prompts : [];
+  if (!p.available || !list.length) {
+    // `reason: "truncated"` fires under exactly the condition that produced the
+    // gap banner above, so stating it again would say the same thing twice.
+    if (gap && p.reason === "truncated") panel.append(el("div", { class: "muted" }, "No prompts."));
+    else
+      panel.append(
+        el("div", { class: "muted" }, `No prompts — ${promptReasonText(p.reason)}.`),
+      );
+    return panel;
+  }
+
+  list.forEach((prompt, i) => {
+    const row = el("details", { class: "prompt-row" });
+    if (i === 0) row.setAttribute("open", "");
+    const when = prompt?.timestamp ? new Date(prompt.timestamp) : null;
+    const stamp =
+      when && !Number.isNaN(when.getTime()) ? timelineTimeLabel(when, true) : "—";
+
+    const text = prompt?.text ?? "";
+    const preview = promptPreview(text);
+    const summary = el("summary", {}, el("span", { class: "prompt-time" }, stamp));
+    if (prompt?.kind === "command")
+      summary.append(el("span", { class: "pill" }, "/command"));
+    summary.append(el("span", { class: "prompt-preview" }, preview));
+    row.append(summary);
+
+    // pre-wrap + mono in the stylesheet: the raw text keeps its newlines here,
+    // and only here (the summary is the collapsed one-liner).
+    row.append(el("div", { class: "prompt-body" }, text));
+    if (prompt?.truncated)
+      row.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
+    panel.append(row);
+  });
+  return panel;
+}
+
+/**
+ * The session H1: the FULL first typed prompt, collapsed to one line — but only
+ * when the list is known complete from the start. Any truncation and the first
+ * prompt we can see may not be the first prompt there was, so the stored
+ * (120-char) title wins instead. Near-identical predicate to the title harvest
+ * (`firstUserTextFromEntry` in parse.ts): first `kind: "prompt"` whose collapsed
+ * form doesn't start with `<`, so this H1 and the sessions-list title USUALLY
+ * agree — measured ~0.7% disagree, because the prompt path drops machine turns
+ * the harvester kept (multi-block turns, and the injected turns of a
+ * compaction/continuation).
+ *
+ * The envelope's shape is not trusted (see renderPromptsPanel): a 200 missing
+ * `truncation` or `prompts` must yield null, not throw.
+ */
+function promptTitle(p: SessionPrompts | null): string | null {
+  if (!p || !p.available || !Array.isArray(p.prompts)) return null;
+  if (p.truncation?.byBytes || p.truncation?.byCount || (p.filesMissing ?? 0) > 0) return null;
+  for (const prompt of p.prompts) {
+    if (prompt?.kind !== "prompt") continue;
+    const collapsed = collapseWs(prompt.text ?? "");
+    if (!collapsed || collapsed.startsWith("<")) continue;
+    // The first prompt is the title candidate — but a prompt cut at 100k chars
+    // would put a silently-severed sentence in the H1. Fall back to the stored
+    // title rather than titling the page with a later prompt.
+    if (prompt.truncated) return null;
+    return collapsed;
+  }
+  return null;
+}
+
+/**
+ * A rejection's text without the doubled prefix `String(err)` puts on an Error
+ * ("Error: Error: fetch failed"). Shared by every panel-scoped error box.
+ */
+function errorText(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason);
+}
+
+/** The failure box an OPTIONAL session panel renders in place of its content. */
+function panelError(heading: string, reason: unknown): HTMLElement {
+  const p = el("div", { class: "panel" });
+  p.append(el("h2", {}, heading));
+  p.append(el("div", { class: "warn" }, `Error: ${errorText(reason)}`));
+  return p;
+}
+
 async function renderSessionDetail(sessionId: string): Promise<void> {
   app.replaceChildren(el("div", { class: "loading" }, "Loading session…"));
-  // Fetch the detail (required — its failure is the whole page) and the timeline
-  // (optional — a panel-scoped warning) together so the page paints in one pass.
-  const [detailRes, timelineRes] = await Promise.allSettled([
+  // Fetch the detail (required — its failure is the whole page) plus the
+  // timeline and the prompts (both optional — panel-scoped warnings) together
+  // so the page paints in one pass.
+  const [detailRes, timelineRes, promptsRes] = await Promise.allSettled([
     getJSON<SessionDetail>("/api/session?id=" + encodeURIComponent(sessionId)),
     getJSON<SessionTimeline>(
       "/api/session-timeline?id=" + encodeURIComponent(sessionId),
     ),
+    getJSON<SessionPrompts>(
+      "/api/session-prompts?id=" + encodeURIComponent(sessionId),
+    ),
   ]);
   if (detailRes.status === "rejected") {
     app.replaceChildren(
-      el("div", { class: "warn" }, `Error: ${String(detailRes.reason)}`),
+      el("div", { class: "warn" }, `Error: ${errorText(detailRes.reason)}`),
     );
     return;
   }
   const d: SessionDetail = detailRes.value;
 
-  const title = d.meta?.title ?? sessionId.slice(0, 8);
+  const prompts = promptsRes.status === "fulfilled" ? promptsRes.value : null;
+  const fullTitle = promptTitle(prompts);
+  const title = fullTitle ?? d.meta?.title ?? sessionId.slice(0, 8);
   sub.textContent = title;
+  // A prompt-derived subtitle is a whole first prompt: clamp it here (and only
+  // here — renderRoute drops the class on every other route) so the header bar
+  // can't grow to the height of a paragraph.
+  sub.classList.add("sub-clamp");
 
   // Back to the session's project page (falls back to all-projects if absent).
   const back = el("a", { class: "back" }, "← " + (d.project ? projectLabel(d.project) : "All projects"));
@@ -2785,20 +2994,57 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
   const timelinePanel =
     timelineRes.status === "fulfilled"
       ? renderSessionTimeline(timelineRes.value)
-      : (() => {
-          const p = el("div", { class: "panel" });
-          p.append(el("h2", {}, "Session timeline"));
-          p.append(
-            el("div", { class: "warn" }, `Error: ${String(timelineRes.reason)}`),
-          );
-          return p;
-        })();
+      : panelError("Session timeline", timelineRes.reason);
+
+  // Prompts: same panel-scoped failure contract as the timeline, extended to
+  // cover a fulfilled-but-malformed 200 — the panel fails, the page does not.
+  let promptsPanel: HTMLElement;
+  if (promptsRes.status === "rejected") {
+    promptsPanel = panelError("Prompts", promptsRes.reason);
+  } else {
+    try {
+      promptsPanel = renderPromptsPanel(promptsRes.value);
+    } catch (err) {
+      promptsPanel = panelError("Prompts", err);
+    }
+  }
+
+  // A prompt-derived H1 can be arbitrarily long: clamp it in CSS and let a
+  // click (or Enter/Space — it is a real control, so it must be reachable by
+  // keyboard) toggle the clamp. Both handlers live on the element itself, no
+  // global listener. The stored title is already capped at 120 chars and needs
+  // none of this.
+  const h1 = el(
+    "h1",
+    {
+      style: "font-size:20px;margin:4px 0 0",
+      ...(fullTitle
+        ? {
+            class: "session-title",
+            title: "Click to expand / collapse",
+            tabindex: "0",
+            role: "button",
+          }
+        : {}),
+    },
+    title,
+  );
+  if (fullTitle) {
+    const toggle = () => h1.classList.toggle("expanded");
+    h1.onclick = toggle;
+    h1.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault(); // Space would scroll the page
+      toggle();
+    };
+  }
 
   const children: (Node | string)[] = [
     back,
-    el("h1", { style: "font-size:20px;margin:4px 0 0" }, title),
+    h1,
     el("div", { class: "sub", style: "margin-bottom:8px" }, metaBits.join(" · ")),
     timelinePanel,
+    promptsPanel,
     renderModelSplit(d.models),
   ];
 
