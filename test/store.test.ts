@@ -910,6 +910,57 @@ describe("SqliteStore.sessionTimeline", () => {
   });
 });
 
+describe("SqliteStore.sessionMessageRows", () => {
+  test("ascending by timestamp regardless of insert order", () => {
+    const store = new SqliteStore(join(dir, "smr1.db"), { host: "h" });
+    store.upsert(row({ messageId: "c", sessionId: "s1", timestamp: "2026-07-03T12:00:00.000Z" }));
+    store.upsert(row({ messageId: "a", sessionId: "s1", timestamp: "2026-07-03T10:00:00.000Z" }));
+    store.upsert(row({ messageId: "b", sessionId: "s1", timestamp: "2026-07-03T11:00:00.000Z" }));
+    const rows = store.sessionMessageRows("s1");
+    expect(rows.map((r) => r.timestamp)).toEqual([
+      "2026-07-03T10:00:00.000Z",
+      "2026-07-03T11:00:00.000Z",
+      "2026-07-03T12:00:00.000Z",
+    ]);
+    store.close();
+  });
+
+  test("scoped to the session — other sessions' rows never leak in", () => {
+    const store = new SqliteStore(join(dir, "smr2.db"), { host: "h" });
+    store.upsert(row({ messageId: "a", sessionId: "s1" }));
+    store.upsert(row({ messageId: "b", sessionId: "s2" }));
+    store.upsert(row({ messageId: "c", sessionId: null }));
+    expect(store.sessionMessageRows("s1").length).toBe(1);
+    expect(store.sessionMessageRows("s2").length).toBe(1);
+    expect(store.sessionMessageRows("nope")).toEqual([]);
+    store.close();
+  });
+
+  test("carries model, agentId and every token counter", () => {
+    const store = new SqliteStore(join(dir, "smr3.db"), { host: "h" });
+    store.upsert(row({
+      messageId: "a", sessionId: "s1", model: "claude-sonnet-5", agentId: "ag1",
+      input: 1, output: 2, cacheRead: 3, cacheWrite5m: 4, cacheWrite1h: 5,
+    }));
+    const r = store.sessionMessageRows("s1")[0]!;
+    expect(r.model).toBe("claude-sonnet-5");
+    expect(r.agentId).toBe("ag1");
+    expect(r.input).toBe(1);
+    expect(r.output).toBe(2);
+    expect(r.cacheRead).toBe(3);
+    expect(r.cacheWrite5m).toBe(4);
+    expect(r.cacheWrite1h).toBe(5);
+    store.close();
+  });
+
+  test("main-loop rows keep agentId null", () => {
+    const store = new SqliteStore(join(dir, "smr4.db"), { host: "h" });
+    store.upsert(row({ messageId: "a", sessionId: "s1" }));
+    expect(store.sessionMessageRows("s1")[0]!.agentId).toBeNull();
+    store.close();
+  });
+});
+
 describe("SqliteStore.sessionAgentSourceFile", () => {
   test("prefers the agent's OWN transcript over any other file its rows came from", () => {
     const store = new SqliteStore(join(dir, "asf1.db"), { host: "h" });

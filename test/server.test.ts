@@ -5,6 +5,7 @@ import { join, relative } from "node:path";
 import { UsageScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
 import {
+  bucketPromptCosts,
   collectAgentDetail,
   collectSessionPrompts,
   startServer,
@@ -710,6 +711,46 @@ describe("GET /api/session-prompts", () => {
     );
     pstore.upsert(prow({ messageId: "huge", sessionId: "sess-huge", sourceFile: hugeFile }));
 
+    // Per-prompt cost fixture: two prompts (10:00, 10:10) with usage rows
+    // deliberately placed BEFORE the first, BETWEEN the two, and AFTER the last
+    // — the three cases the bucket walk has to get right — plus two distinct
+    // subagents inside the first window only.
+    const costFile = join(pdir, "cost.jsonl");
+    writeFileSync(
+      costFile,
+      userLine({ sessionId: "sess-cost", uuid: "c1", timestamp: "2026-07-20T10:00:00.000Z", content: "first prompt" }) +
+        userLine({ sessionId: "sess-cost", uuid: "c2", timestamp: "2026-07-20T10:10:00.000Z", content: "second prompt" }),
+    );
+    const crow = (messageId: string, timestamp: string, agentId: string | null) =>
+      prow({ messageId, sessionId: "sess-cost", sourceFile: costFile, timestamp, agentId, input: 1000, output: 100 });
+    pstore.upsert(crow("cpre", "2026-07-20T09:30:00.000Z", null)); // before prompt 1
+    pstore.upsert(crow("cm1", "2026-07-20T10:01:00.000Z", null)); // window 1, main
+    pstore.upsert(crow("cm2", "2026-07-20T10:02:00.000Z", "ag1")); // window 1, agent A
+    pstore.upsert(crow("cm3", "2026-07-20T10:03:00.000Z", "ag1")); // same agent again
+    pstore.upsert(crow("cm4", "2026-07-20T10:05:00.000Z", "ag2")); // window 1, agent B
+    pstore.upsert(crow("cm5", "2026-07-20T10:10:00.000Z", null)); // exactly ON prompt 2
+    pstore.upsert(crow("cm6", "2026-07-20T11:00:00.000Z", null)); // after the last prompt
+
+    // Same shape, but one of the session's transcript files is gone: the list
+    // may be missing prompts anywhere, so every cost must be withheld.
+    const costMissingFile = join(pdir, "cost-missing.jsonl");
+    writeFileSync(
+      costMissingFile,
+      userLine({ sessionId: "sess-cost-missing", uuid: "cm", timestamp: "2026-07-20T10:00:00.000Z", content: "only surviving prompt" }),
+    );
+    pstore.upsert(prow({ messageId: "cx1", sessionId: "sess-cost-missing", sourceFile: costMissingFile, timestamp: "2026-07-20T10:01:00.000Z" }));
+    pstore.upsert(prow({ messageId: "cx2", sessionId: "sess-cost-missing", sourceFile: join(pdir, "cost-vanished.jsonl"), timestamp: "2026-07-20T11:00:00.000Z" }));
+
+    // A user line with no `timestamp` at all — the collector emits "" for it,
+    // and an undatable prompt cannot open a cost window.
+    const costUndatedFile = join(pdir, "cost-undated.jsonl");
+    writeFileSync(
+      costUndatedFile,
+      line({ type: "user", sessionId: "sess-cost-undated", uuid: "u1", message: { role: "user", content: "undated prompt" } }) +
+        userLine({ sessionId: "sess-cost-undated", uuid: "u2", timestamp: "2026-07-20T10:00:00.000Z", content: "dated prompt" }),
+    );
+    pstore.upsert(prow({ messageId: "cu1", sessionId: "sess-cost-undated", sourceFile: costUndatedFile, timestamp: "2026-07-20T10:05:00.000Z" }));
+
     prunning = await startServer({
       store: pstore,
       port: 0,
@@ -810,6 +851,9 @@ describe("GET /api/session-prompts", () => {
     expect(body.reason).toBe("no-prompts");
     expect(body.truncation).toEqual({ byBytes: false, byCount: false });
     expect(body.filesMissing).toBe(0);
+    // Nothing to attribute work to, so the row scan is skipped entirely.
+    expect(body.preFirstPrompt).toBeUndefined();
+    expect(body.costUnavailable).toBeUndefined();
   });
 
   test("partial read ending empty => truncated, not no-prompts", async () => {
@@ -835,6 +879,124 @@ describe("GET /api/session-prompts", () => {
     expect(body.prompts.length).toBe(1);
     expect(body.prompts[0].text.length).toBe(100_000);
     expect(body.prompts[0].truncated).toBe(true);
+  });
+
+  test("per-prompt cost buckets the work that followed each prompt", async () => {
+    const { body } = await pget("/api/session-prompts?id=sess-cost");
+    expect(body.costUnavailable).toBeUndefined();
+    expect(body.prompts.map((p: any) => p.text)).toEqual(["first prompt", "second prompt"]);
+
+    // Rows older than the first prompt are their own visible bucket.
+    expect(body.preFirstPrompt.messages).toBe(1);
+    expect(body.preFirstPrompt.agentRuns).toBe(0);
+    expect(body.preFirstPrompt.totalUSD).toBeGreaterThan(0);
+    expect(body.preFirstPrompt.agentsUSD).toBe(0);
+
+    // Window 1 = [10:00, 10:10): one main row + three agent rows from two agents.
+    const w1 = body.prompts[0].cost;
+    expect(w1.messages).toBe(4);
+    expect(w1.agentRuns).toBe(2);
+    expect(w1.totalTokens).toBe(4 * 1100);
+    expect(w1.mainUSD).toBeGreaterThan(0);
+    expect(w1.agentsUSD).toBeCloseTo(3 * w1.mainUSD, 10);
+    expect(w1.totalUSD).toBeCloseTo(w1.mainUSD + w1.agentsUSD, 10);
+
+    // Window 2 = [10:10, ∞): the row exactly ON the boundary belongs here (the
+    // bucket is half-open on the LEFT), plus everything after the last prompt.
+    const w2 = body.prompts[1].cost;
+    expect(w2.messages).toBe(2);
+    expect(w2.agentRuns).toBe(0);
+    expect(w2.agentsUSD).toBe(0);
+  });
+
+  test("prompt costs + preFirstPrompt conserve the session's total cost", async () => {
+    const { body } = await pget("/api/session-prompts?id=sess-cost");
+    const detail = pstore.sessionDetail("sess-cost")!;
+    const sumUSD =
+      body.preFirstPrompt.totalUSD +
+      body.prompts.reduce((n: number, p: any) => n + p.cost.totalUSD, 0);
+    const sumMsgs =
+      body.preFirstPrompt.messages +
+      body.prompts.reduce((n: number, p: any) => n + p.cost.messages, 0);
+    const sumTokens =
+      body.preFirstPrompt.totalTokens +
+      body.prompts.reduce((n: number, p: any) => n + p.cost.totalTokens, 0);
+    // Every row lands in exactly one bucket — an off-by-one at any boundary
+    // either double-counts or drops a row, and this catches both.
+    expect(sumUSD).toBeCloseTo(detail.totals.costUSD, 10);
+    expect(sumMsgs).toBe(detail.totals.messages);
+    expect(sumTokens).toBe(detail.totals.totalTokens);
+  });
+
+  test("a missing transcript file withholds every cost", async () => {
+    const { body } = await pget("/api/session-prompts?id=sess-cost-missing");
+    expect(body.available).toBe(true);
+    expect(body.filesMissing).toBe(1);
+    expect(body.costUnavailable).toBe("incomplete-prompt-list");
+    expect(body.preFirstPrompt).toBeUndefined();
+    expect(body.prompts.every((p: any) => p.cost === null)).toBe(true);
+  });
+
+  test("byCount alone does NOT withhold costs — the shed history is preFirstPrompt", async () => {
+    const { body } = await pget("/api/session-prompts?id=sess-many");
+    expect(body.truncation.byCount).toBe(true);
+    expect(body.costUnavailable).toBeUndefined();
+    expect(body.preFirstPrompt).toBeDefined();
+    expect(body.prompts.every((p: any) => p.cost !== null)).toBe(true);
+  });
+
+  test("a prompt with no timestamp gets cost: null and opens no window", async () => {
+    const { body } = await pget("/api/session-prompts?id=sess-cost-undated");
+    // Stable sort puts the "" timestamp first.
+    expect(body.prompts.map((p: any) => p.text)).toEqual(["undated prompt", "dated prompt"]);
+    expect(body.prompts[0].cost).toBeNull();
+    // The 10:05 row is after the DATED prompt, so it belongs to that window and
+    // not to preFirstPrompt.
+    expect(body.prompts[1].cost.messages).toBe(1);
+    expect(body.preFirstPrompt.messages).toBe(0);
+  });
+
+  test("an undated prompt also nulls the PRECEDING prompt's bucket", () => {
+    // Unit-level, because the collector's stable sort always puts the "" stamp
+    // first — the "dated, then undated" order can't be produced over HTTP.
+    const mrow = (timestamp: string, agentId: string | null = null) => ({
+      timestamp,
+      model: "claude-opus-4-8",
+      agentId,
+      input: 1000,
+      output: 100,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+    });
+    const { perPrompt, preFirstPrompt } = bucketPromptCosts(
+      [
+        { timestamp: "2026-07-20T10:00:00.000Z" }, // swallows the undated one's work
+        { timestamp: "" }, // undated
+        { timestamp: "2026-07-20T10:30:00.000Z" }, // unaffected
+      ],
+      [
+        mrow("2026-07-20T09:00:00.000Z"), // preFirstPrompt
+        mrow("2026-07-20T10:05:00.000Z"), // would have been bucket 0
+        mrow("2026-07-20T10:15:00.000Z"), // ditto — actually the undated prompt's
+        mrow("2026-07-20T10:45:00.000Z"), // bucket 2
+      ],
+    );
+    // Bucket 0's window silently absorbed whatever followed the undated prompt,
+    // so reporting a number would overstate it: null, not an inflated chip.
+    expect(perPrompt[0]).toBeNull();
+    expect(perPrompt[1]).toBeNull();
+    expect(perPrompt[2]!.messages).toBe(1);
+    expect(preFirstPrompt.messages).toBe(1);
+  });
+
+  test("a leading undated prompt poisons nothing — preFirstPrompt already owns it", () => {
+    const { perPrompt } = bucketPromptCosts(
+      [{ timestamp: "" }, { timestamp: "2026-07-20T10:00:00.000Z" }],
+      [],
+    );
+    expect(perPrompt[0]).toBeNull();
+    expect(perPrompt[1]).not.toBeNull();
   });
 
   test("the byte budget skips the OLDEST files and sets byBytes", async () => {

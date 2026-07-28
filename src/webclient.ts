@@ -226,12 +226,23 @@ interface AgentDetail {
 // Mirrors the /api/session-prompts envelope (server.ts). `available: true`
 // implies a non-empty `prompts`; every other outcome is a 200 with
 // `available: false` and a `reason` explaining WHY there is nothing to show.
+interface PromptCost {
+  mainUSD: number;
+  agentsUSD: number;
+  totalUSD: number;
+  totalTokens: number;
+  messages: number;
+  /** Distinct subagents that ran in this prompt's window. */
+  agentRuns: number;
+}
 interface SessionPrompt {
   timestamp: string;
   text: string;
   kind: "prompt" | "command";
   /** The text itself was cut at 100k chars. */
   truncated: boolean;
+  /** Cost of the work that FOLLOWED this prompt; null when unattributable. */
+  cost?: PromptCost | null;
 }
 interface SessionPrompts {
   sessionId: string;
@@ -241,6 +252,10 @@ interface SessionPrompts {
   /** The LIST is incomplete: byte budget exhausted / >500 prompts. */
   truncation: { byBytes: boolean; byCount: boolean };
   filesMissing: number;
+  /** Usage older than the first prompt shown (shed history, resumed work). */
+  preFirstPrompt?: PromptCost;
+  /** Set instead of the costs when the prompt list is too incomplete to bucket. */
+  costUnavailable?: string;
   prompts: SessionPrompt[];
 }
 interface Summary {
@@ -3150,6 +3165,72 @@ function promptPreview(text: string): string {
 }
 
 /**
+ * Why the cost chips read "—" when the WHOLE envelope was gated off: the
+ * transcript read was incomplete, so no window can be trusted.
+ */
+const COST_UNAVAILABLE_TITLE =
+  "Per-prompt cost needs the complete prompt list: a transcript file was " +
+  "missing or too large to read, so work cannot be attributed to the right prompt.";
+
+/**
+ * Why ONE chip reads "—" inside an otherwise complete envelope: that prompt (or
+ * the one right after it) carried no timestamp, so its window has no edge.
+ */
+const COST_UNDATED_TITLE =
+  "This prompt's transcript line carried no timestamp, so its work cannot be attributed.";
+
+/** A prompt window that saw no usage rows at all — queued prompts. */
+const COST_EMPTY_TITLE =
+  "No work in this prompt's window — queued prompts fold into the last one.";
+
+/**
+ * The right-aligned total-cost chip of one prompt row, or the "—" placeholder
+ * when the bucket walk produced nothing for it. The tooltip distinguishes the
+ * two reasons a cost can be missing: the envelope-wide gate (`costUnavailable`
+ * on the response) versus a single undated prompt in a complete envelope.
+ *
+ * Own function because the pre-first-prompt row uses the exact same chip.
+ */
+function promptCostChip(
+  cost: PromptCost | null | undefined,
+  costUnavailable: boolean,
+): HTMLElement {
+  if (!cost)
+    return el(
+      "span",
+      { class: "prompt-cost muted", title: nullCostTitle(costUnavailable) },
+      "—",
+    );
+  return el(
+    "span",
+    {
+      class: "prompt-cost",
+      title: cost.messages
+        ? `${formatTokens(cost.totalTokens)} tokens · ${cost.messages} messages`
+        : COST_EMPTY_TITLE,
+    },
+    formatUsd(cost.totalUSD),
+  );
+}
+
+/** The tooltip for a missing cost — see the two constants above. */
+function nullCostTitle(costUnavailable: boolean): string {
+  return costUnavailable ? COST_UNAVAILABLE_TITLE : COST_UNDATED_TITLE;
+}
+
+/**
+ * "main $2.10 · agents $19.80 across 5 runs" — the split shown in the expanded
+ * body. The agents half is dropped entirely when nothing was delegated, so an
+ * undelegated prompt doesn't carry a permanent "agents $0.00".
+ */
+function promptCostSplit(cost: PromptCost): string {
+  const main = `main ${formatUsd(cost.mainUSD)}`;
+  if (!cost.agentRuns) return main;
+  const runs = `${cost.agentRuns} run${cost.agentRuns === 1 ? "" : "s"}`;
+  return `${main} · agents ${formatUsd(cost.agentsUSD)} across ${runs}`;
+}
+
+/**
  * Every typed prompt of the session, one collapsible row each (first open).
  *
  * The rows are `details.prompt-row`, NOT `details.panel`: that class carries
@@ -3189,6 +3270,21 @@ function renderPromptsPanel(p: SessionPrompts): HTMLElement {
     return panel;
   }
 
+  // Work that predates the first prompt shown (history shed by the 500-prompt
+  // cap, or a resumed session): a plain, non-collapsible row so the cost is
+  // accounted for visibly instead of quietly vanishing from the column.
+  const costUnavailable = Boolean(p.costUnavailable);
+  const pre = p.preFirstPrompt;
+  if (pre && (pre.totalUSD > 0 || pre.messages > 0)) {
+    const row = el("div", { class: "prompt-row prompt-pre" });
+    row.append(
+      el("span", { class: "prompt-time" }, "earlier"),
+      el("span", { class: "prompt-preview muted" }, `before first prompt · ${promptCostSplit(pre)}`),
+      promptCostChip(pre, costUnavailable),
+    );
+    panel.append(row);
+  }
+
   list.forEach((prompt, i) => {
     const row = el("details", { class: "prompt-row" });
     if (i === 0) row.setAttribute("open", "");
@@ -3202,7 +3298,21 @@ function renderPromptsPanel(p: SessionPrompts): HTMLElement {
     if (prompt?.kind === "command")
       summary.append(el("span", { class: "pill" }, "/command"));
     summary.append(el("span", { class: "prompt-preview" }, preview));
+    const cost = prompt?.cost ?? null;
+    summary.append(promptCostChip(cost, costUnavailable));
     row.append(summary);
+
+    // The main-vs-agents split, only in the expanded body — the summary line is
+    // already at its width budget with the preview.
+    row.append(
+      el(
+        "div",
+        cost
+          ? { class: "muted prompt-cost-split" }
+          : { class: "muted prompt-cost-split", title: nullCostTitle(costUnavailable) },
+        cost ? promptCostSplit(cost) : "cost unavailable",
+      ),
+    );
 
     // pre-wrap + mono in the stylesheet: the raw text keeps its newlines here,
     // and only here (the summary is the collapsed one-liner).

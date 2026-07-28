@@ -40,7 +40,7 @@ import {
   type ProjectTotals,
   type Totals,
 } from "./aggregate";
-import { costForTokens, priceForModel } from "./pricing";
+import { costForTokens, priceForModel, type TokenCounts } from "./pricing";
 
 /** This machine's short hostname (domain stripped) — the default `host`. */
 export function shortHostname(): string {
@@ -493,6 +493,20 @@ export interface SessionTimeline {
   main: TimelineSpan | null;
   /** One span per distinct subagent agent_id, sorted by startIso. */
   agents: TimelineSpan[];
+}
+
+/**
+ * One raw usage row of a session, narrowed to what per-prompt cost bucketing
+ * needs (`sessionMessageRows`). Deliberately NOT a general row shape: no ids,
+ * no paths, no project/host — just a timestamp to bucket by, the model to price
+ * with, the main-vs-agent discriminator and the five token counters.
+ */
+export interface SessionMessageRow extends TokenCounts {
+  /** ISO8601 UTC, the bucket key. */
+  timestamp: string;
+  model: string;
+  /** null = main loop; a subagent's `agent_id` otherwise. */
+  agentId: string | null;
 }
 
 export interface SqliteStoreOptions {
@@ -1947,6 +1961,32 @@ export class SqliteStore
           (x.agentId! < y.agentId! ? -1 : 1),
       );
     return { main: mainAcc ? toSpan(mainAcc) : null, agents };
+  }
+
+  /**
+   * Every usage row of one session, raw and ascending by timestamp, for the
+   * per-prompt cost buckets `/api/session-prompts` attaches.
+   *
+   * This is DELIBERATELY the one raw-rows method on the store: every other
+   * drill-down aggregates in SQL. Bucketing rows into `[prompt[i], prompt[i+1])`
+   * windows cannot be a GROUP BY — the boundaries are prompt timestamps read out
+   * of transcript files, not anything the DB knows — so the rows have to cross
+   * into JS. It stays affordable because it is session-scoped (`idx_messages_session`;
+   * the largest real session is 3,277 rows, ~7ms) and narrow (no ids/paths/prose).
+   *
+   * `ORDER BY timestamp` uses SQLite's byte compare on the normalized ISO
+   * strings — the same ordering the server's merge walk assumes.
+   */
+  sessionMessageRows(sessionId: string): SessionMessageRow[] {
+    return this.db
+      .query(
+        `SELECT timestamp, model, agent_id AS agentId,
+                input, output, cache_read AS cacheRead,
+                cache_write_5m AS cacheWrite5m, cache_write_1h AS cacheWrite1h
+         FROM messages WHERE session_id = ?
+         ORDER BY timestamp ASC`,
+      )
+      .all(sessionId) as SessionMessageRow[];
   }
 
   /**

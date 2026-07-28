@@ -9,7 +9,7 @@
 import { dirname, isAbsolute, join } from "node:path";
 import { parseEntry, userPromptFromEntry } from "./parse";
 import { UsageScanner, type RootConfig } from "./scan";
-import type { SqliteStore, MetricsRow } from "./store";
+import type { SqliteStore, MetricsRow, SessionMessageRow } from "./store";
 import { AGENT_FILE_RE, UNATTRIBUTED_PARENT } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
@@ -20,6 +20,7 @@ import {
   type RateLimitSnapshot,
 } from "./ratelimits";
 import { renderMetrics, type RateLimitGaugeInput } from "./metrics";
+import { costForTokens } from "./pricing";
 import { computePace, MIN_RECENT_SECONDS, type RecentUsageSlice } from "./pace";
 import {
   findWeek,
@@ -711,6 +712,120 @@ export async function collectSessionPrompts(
   return out;
 }
 
+/**
+ * The cost of the work that followed one prompt, split main-loop vs delegated
+ * agents. `mainUSD + agentsUSD === totalUSD` by construction.
+ */
+export interface PromptCost {
+  /** Spend on rows with no `agent_id` — the main loop's own turns. */
+  mainUSD: number;
+  /** Spend on subagent rows (`agent_id NOT NULL`). */
+  agentsUSD: number;
+  totalUSD: number;
+  totalTokens: number;
+  /** Usage rows in the bucket (main + agents). */
+  messages: number;
+  /** Distinct subagent `agent_id`s that produced rows in the bucket. */
+  agentRuns: number;
+}
+
+function emptyPromptCost(): PromptCost {
+  return {
+    mainUSD: 0,
+    agentsUSD: 0,
+    totalUSD: 0,
+    totalTokens: 0,
+    messages: 0,
+    agentRuns: 0,
+  };
+}
+
+export interface PromptCostBuckets {
+  /**
+   * One entry per prompt, positionally aligned with the prompt list. null for a
+   * prompt with no usable timestamp (excluded from the walk — see below).
+   */
+  perPrompt: (PromptCost | null)[];
+  /** Rows strictly older than the FIRST prompt — shed history, resumed work, … */
+  preFirstPrompt: PromptCost;
+}
+
+/**
+ * Attribute every usage row of a session to the prompt it followed.
+ *
+ * Bucket i is `[prompts[i].timestamp, prompts[i+1].timestamp)`; rows at or after
+ * the last prompt belong to the last bucket, rows before the first prompt to
+ * `preFirstPrompt` (which the UI renders, so no cut is invisible). Both lists
+ * are ascending, so this is a single merge pass, not a search per row.
+ *
+ * Plain `<` string compare on the ISO timestamps, matching how the prompt list
+ * itself was sorted and how SQLite ordered the rows — they are normalized UTC.
+ *
+ * Prompts with a falsy timestamp (the collector writes "" when the line carries
+ * none — 0 occurrences in the real corpus, robustness only) are dropped from the
+ * boundary list and reported as `null`: a prompt of unknown time cannot open a
+ * window, and guessing one would silently mis-bucket its neighbours. The
+ * PRECEDING dated prompt is reported as `null` too, because its window silently
+ * swallowed the undated prompt's work — an inflated chip is worse than no chip.
+ * (When the undated prompt is the very first, the swallowing bucket is
+ * `preFirstPrompt`, which the UI already labels as unattributed history.)
+ *
+ * An agent still running when the next prompt arrives has its rows SPLIT across
+ * both buckets by wall clock, and counts in the `agentRuns` of each bucket it
+ * touches (measured: 3.4% of agent spend, 36 of 1878 agents). That is
+ * deliberate — attributing the whole run to its launching prompt would double
+ * some rows or drop others, and this way the buckets still sum to the session
+ * total exactly.
+ */
+export function bucketPromptCosts(
+  prompts: { timestamp: string }[],
+  rows: SessionMessageRow[],
+): PromptCostBuckets {
+  // Boundary list = the datable prompts, with the index they came from so the
+  // result can be written back positionally.
+  const bounds: { at: number; timestamp: string }[] = [];
+  // Boundary indices whose bucket is unattributable because the NEXT prompt had
+  // no timestamp and its work therefore landed here.
+  const poisoned = new Set<number>();
+  prompts.forEach((p, at) => {
+    if (p.timestamp) bounds.push({ at, timestamp: p.timestamp });
+    else if (bounds.length) poisoned.add(bounds.length - 1);
+  });
+
+  const perPrompt: (PromptCost | null)[] = prompts.map(() => null);
+  const preFirstPrompt = emptyPromptCost();
+  // Buckets parallel to `bounds`, plus their agent-id sets (distinct runs).
+  const buckets = bounds.map(() => emptyPromptCost());
+  const agentIds = bounds.map(() => new Set<string>());
+  const preAgentIds = new Set<string>();
+
+  let i = -1; // index into `bounds` of the bucket the walk is currently in
+  for (const row of rows) {
+    // Advance while the NEXT boundary has already started at this row's time.
+    while (i + 1 < bounds.length && bounds[i + 1].timestamp <= row.timestamp) i++;
+    const target = i < 0 ? preFirstPrompt : buckets[i];
+    const ids = i < 0 ? preAgentIds : agentIds[i];
+    const cost = costForTokens(row.model, row);
+    if (row.agentId === null) target.mainUSD += cost;
+    else {
+      target.agentsUSD += cost;
+      ids.add(row.agentId);
+    }
+    target.totalUSD += cost;
+    target.totalTokens +=
+      row.input + row.output + row.cacheRead + row.cacheWrite5m + row.cacheWrite1h;
+    target.messages++;
+  }
+
+  preFirstPrompt.agentRuns = preAgentIds.size;
+  bounds.forEach((b, k) => {
+    if (poisoned.has(k)) return; // stays null — see the undated-prompt note above
+    buckets[k].agentRuns = agentIds[k].size;
+    perPrompt[b.at] = buckets[k];
+  });
+  return { perPrompt, preFirstPrompt };
+}
+
 /** One subagent's delegation prompt + final report, as `/api/session-agent` returns it. */
 interface AgentDetail {
   /** The delegation prompt in full (capped at `PROMPT_TEXT_MAX`), or null. */
@@ -1193,13 +1308,33 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           reason = "no-prompts";
         }
       }
+      // Per-prompt cost of the work that FOLLOWED each prompt, bucketed from the
+      // session's usage rows. Gated on the prompt list being complete: a skipped
+      // oversized file or an unreadable one can drop prompts ANYWHERE in the
+      // timeline, which silently folds their work into a neighbour's bucket.
+      // `byCount` is deliberately not gated — it only sheds the OLDEST prompts,
+      // leaving the surviving windows intact; the shed history's rows land in
+      // `preFirstPrompt`, which the client renders visibly.
+      // With no prompts there is nothing to attribute work TO, and the client
+      // renders the "no prompts" message instead of any cost column — so skip
+      // the whole row scan (~20% of sessions are bot-driven `no-prompts`).
+      const incomplete = truncation.byBytes || read.filesMissing > 0;
+      const buckets =
+        incomplete || read.prompts.length === 0
+          ? null
+          : bucketPromptCosts(read.prompts, store.sessionMessageRows(id));
       return json({
         ...base,
         available: read.prompts.length > 0,
         ...(reason ? { reason } : {}),
         truncation,
         filesMissing: read.filesMissing,
-        prompts: read.prompts,
+        ...(buckets ? { preFirstPrompt: buckets.preFirstPrompt } : {}),
+        ...(incomplete ? { costUnavailable: "incomplete-prompt-list" } : {}),
+        prompts: read.prompts.map((p, i) => ({
+          ...p,
+          cost: buckets ? buckets.perPrompt[i] : null,
+        })),
       });
     }
     if (path === "/api/session-agent") {
@@ -1700,6 +1835,30 @@ const INDEX_HTML = `<!doctype html>
     background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
     padding: 10px 12px; margin: 6px 0 0 18px; max-height: 60vh; overflow: auto; }
   .prompt-cut { font-size: 11px; margin: 4px 0 0 18px; }
+  /* Right-aligned per-prompt cost chip. flex-shrink:0 keeps it whole — the
+     .prompt-preview next to it is the flex item that gives way (min-width:0). */
+  .prompt-cost { color: var(--fg); font-size: 11px; white-space: nowrap;
+    font-variant-numeric: tabular-nums; flex-shrink: 0; margin-left: auto; }
+  /* The main/agents breakdown, shown only when the row is expanded. Indented to
+     the .prompt-body column so it reads as part of the opened row. */
+  .prompt-cost-split { font-size: 11px; margin: 4px 0 0 18px; }
+  /* The pre-first-prompt row has no twisty and no <summary>, so it lays its own
+     children out with the same flex rules the summary line uses. The rules
+     above are all qualified by a details. prefix, so it inherits no row chrome
+     and restates its own padding. */
+  .prompt-row.prompt-pre { display: flex; align-items: baseline; gap: 8px;
+    padding: 0 0 7px 0; }
+  /* The :first-of-type rule above drops the divider on the first details
+     sibling, and :first-of-type counts types separately — so it still fires
+     when this row precedes it. Put the divider back, or the rows run together. */
+  .prompt-pre + details.prompt-row { border-top: 1px solid var(--border);
+    padding-top: 7px; }
+  /* .muted is declared far above, so a bare class="prompt-cost muted" loses the
+     specificity tie to .prompt-cost's own color. Restate both secondary cases
+     AFTER the base rules: the "—" placeholder chip, and the synthetic
+     before-first-prompt row's preview text. */
+  .prompt-cost.muted { color: var(--muted); }
+  .prompt-pre .prompt-preview { color: var(--muted); }
   /* Prompt-derived session H1 (the full first prompt): clamped to three lines,
      click toggles .expanded — the handler lives on the element itself, no new
      global listener. */
