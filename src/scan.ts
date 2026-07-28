@@ -15,7 +15,9 @@ import {
   closeSync,
 } from "node:fs";
 import {
+  agentCompletionFromEntry,
   agentLinksFromEntry,
+  agentTypeFromEntry,
   firstUserTextFromEntry,
   isUserTurnBoundary,
   mcpServersFromEntry,
@@ -23,6 +25,7 @@ import {
   rowFromEntry,
   skillInvocationsFromEntry,
   type AgentLink,
+  type AgentTypeRecord,
   type MessageTag,
   type SessionMeta,
   type UsageRow,
@@ -100,6 +103,19 @@ export interface AgentLinkStore {
 }
 
 /**
+ * Pluggable sink for what an agent says about ITSELF (`AgentTypeRecord`): its
+ * type, from its own transcript, and the instant it returned, from its parent's.
+ *
+ * First observation of each FIELD wins and never erases the other — the two
+ * arrive from different files, in either order — so `upsertAgentType` is a
+ * per-field insert-if-absent merge, like `upsertLink` is for the link halves.
+ * The default is in-memory; the SQLite store persists.
+ */
+export interface AgentTypeStore {
+  upsertAgentType(rec: AgentTypeRecord): void;
+}
+
+/**
  * Pluggable sink for message tags (skill spans / MCP calls). Tags are
  * immutable facts, so `upsertTag` only needs insert-if-absent semantics.
  * The default is in-memory; the SQLite store persists.
@@ -127,6 +143,8 @@ export interface ScannerOptions {
   rows?: RowStore;
   /** Agent-link backend; defaults to in-memory. */
   links?: AgentLinkStore;
+  /** Self-declared agent-type backend; defaults to in-memory. */
+  agentTypes?: AgentTypeStore;
   /** Message-tag backend; defaults to in-memory. */
   tags?: TagStore;
   /** Session-title backend; defaults to in-memory. */
@@ -179,6 +197,32 @@ class MapLinkStore implements AgentLinkStore {
   }
 }
 
+/**
+ * In-memory agent-type backend (default), matching the SQLite upsert field for
+ * field: the TYPE is first-write-wins (an agent is one type for its whole
+ * life), the FINISH is greatest-wins (a notified agent can be resumed, so the
+ * latest terminal instant is the one worth comparing against its last row —
+ * see `upsertAgentTypeStmt` in store.ts).
+ */
+class MapAgentTypeStore implements AgentTypeStore {
+  constructor(private readonly map: Map<string, AgentTypeRecord>) {}
+  upsertAgentType(rec: AgentTypeRecord) {
+    const existing = this.map.get(rec.agentId);
+    const prevFinish = existing?.finishedAt;
+    const nextFinish =
+      prevFinish && rec.finishedAt
+        ? prevFinish > rec.finishedAt
+          ? prevFinish
+          : rec.finishedAt
+        : (rec.finishedAt ?? prevFinish);
+    this.map.set(rec.agentId, {
+      agentId: rec.agentId,
+      agentType: existing?.agentType ?? rec.agentType,
+      finishedAt: nextFinish,
+    });
+  }
+}
+
 /** In-memory tag backend (default): insert-if-absent per composite key. */
 class MapTagStore implements TagStore {
   constructor(private readonly map: Map<string, MessageTag>) {}
@@ -204,6 +248,8 @@ export class UsageScanner {
   readonly rows = new Map<string, UsageRow>();
   /** toolUseId -> merged agent link for the default in-memory backend. */
   readonly agentLinks = new Map<string, AgentLink>();
+  /** agentId -> self-declared type + finish instant, for the in-memory backend. */
+  readonly agentTypes = new Map<string, AgentTypeRecord>();
   /** Composite-keyed message tags for the default in-memory backend. */
   readonly messageTags = new Map<string, MessageTag>();
   /** sessionId -> harvested title for the default in-memory backend. */
@@ -212,6 +258,7 @@ export class UsageScanner {
   private readonly cursorStore: CursorStore;
   private readonly rowStore: RowStore;
   private readonly linkStore: AgentLinkStore;
+  private readonly agentTypeStore: AgentTypeStore;
   private readonly tagStore: TagStore;
   private readonly sessionMetaStore: SessionMetaStore;
   private readonly isProjectRoot: IsProjectRoot;
@@ -221,6 +268,8 @@ export class UsageScanner {
     this.cursorStore = opts.cursors ?? new MapCursorStore(this.memCursors);
     this.rowStore = opts.rows ?? new MapRowStore(this.rows);
     this.linkStore = opts.links ?? new MapLinkStore(this.agentLinks);
+    this.agentTypeStore =
+      opts.agentTypes ?? new MapAgentTypeStore(this.agentTypes);
     this.tagStore = opts.tags ?? new MapTagStore(this.messageTags);
     this.sessionMetaStore =
       opts.sessionMeta ?? new MapSessionMetaStore(this.sessionMeta);
@@ -329,6 +378,13 @@ export class UsageScanner {
     // per session wins, so once seen we stop probing every subsequent line.
     const seenSessions = new Set<string>();
 
+    // Agents whose self-declared type we've already forwarded from this read.
+    // `attributionAgent` repeats on EVERY assistant line, so without this a
+    // 200-line agent transcript means 200 identical writes to the sink; one per
+    // agent per read is the whole cost. (Across reads the sink's own
+    // insert-if-absent is what keeps it idempotent.)
+    const seenAgentTypes = new Set<string>();
+
     const text = buf.subarray(start).toString("utf8");
     for (const line of text.split("\n")) {
       if (!line) continue;
@@ -358,6 +414,21 @@ export class UsageScanner {
           seenSessions.add(sid);
         }
       }
+
+      // The subagent's own claim about its type — available from its FIRST
+      // assistant line, long before the parent writes the result half that
+      // `agentLinksFromEntry` needs. Extracted independently of `row` because
+      // the two answer different questions and a type is worth having even for
+      // a line the usage parser rejects.
+      const declared = agentTypeFromEntry(entry, file);
+      if (declared && !seenAgentTypes.has(declared.agentId)) {
+        this.agentTypeStore.upsertAgentType(declared);
+        seenAgentTypes.add(declared.agentId);
+      }
+      // ...and, from the PARENT side, the instant an agent returned. Not
+      // deduped: at most a handful per file, each a no-op write after the first.
+      const done = agentCompletionFromEntry(entry);
+      if (done) this.agentTypeStore.upsertAgentType(done);
 
       const row = rowFromEntry(entry, ctx);
       // Dedup policy (latest-occurrence-by-timestamp wins) lives in the row

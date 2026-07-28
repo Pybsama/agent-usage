@@ -127,7 +127,13 @@ function ingest(argv: string[]): void {
     console.log(`--relink: cleared ${num(cleared)} main-transcript cursors`);
   }
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store, links: store, tags: store });
+  const scanner = new UsageScanner({
+    cursors: store,
+    rows: store,
+    links: store,
+    agentTypes: store,
+    tags: store,
+  });
   scanner.scan(roots);
   const after = store.count();
   store.close();
@@ -328,7 +334,13 @@ function sync(argv: string[]): void {
   const roots = rootsFromConfig(cfg);
   const store = openStore(db === DEFAULT_DB && cfg.db ? cfg.db : db);
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store, links: store, tags: store });
+  const scanner = new UsageScanner({
+    cursors: store,
+    rows: store,
+    links: store,
+    agentTypes: store,
+    tags: store,
+  });
   scanner.scan(roots);
   const after = store.count();
   store.close();

@@ -256,6 +256,201 @@ export function agentLinksFromEntry(entry: unknown): AgentLink[] {
   return links;
 }
 
+/**
+ * A subagent's type as its OWN transcript states it — the live-panel half of
+ * agent attribution.
+ *
+ * `AgentLink` can only resolve a type once the subagent FINISHES: the launch
+ * half (`subagent_type`) and the result half (`toolUseResult.agentId`) live on
+ * two different lines of the PARENT transcript, and the second one is written
+ * when the agent returns. That is fine for the retrospective panels, which only
+ * ever look at finished work, and useless for a panel about what is running now
+ * — every in-flight agent would render as "(unknown agent)".
+ *
+ * Current Claude Code transcripts carry the answer directly: every assistant
+ * line of a subagent's transcript has `attributionAgent` set to the agent type
+ * verbatim (verified 2026-07-28 over the local corpus — `general-purpose`,
+ * `Explore`, …), and the first such line lands seconds after the agent starts.
+ * So this is a strictly EARLIER, independent source for the same fact, not a
+ * replacement: queries COALESCE it over the link join, which stays the fallback
+ * for finished and legacy agents.
+ */
+export interface AgentTypeRecord {
+  agentId: string;
+  /** Null when the observation only proves the agent FINISHED, not its type. */
+  agentType: string | null;
+  /**
+   * When the agent RETURNED, from the parent transcript. Absent while it runs —
+   * which is exactly what makes it the running/finished discriminator; see
+   * `agentCompletionFromEntry` for why the agent_links half is not.
+   */
+  finishedAt?: string;
+}
+
+/**
+ * The `agentId -> agentType` fact this entry states about ITSELF, or null.
+ *
+ * Both halves must be present and non-empty:
+ *
+ * - `attributionAgent` — a NON-EMPTY STRING. Main-session transcripts do carry
+ *   the key, explicitly `null`, on some lines (and prose quoting the name is a
+ *   string that never reaches here, since it isn't the field). The type check is
+ *   what keeps a main transcript from ever contributing a record.
+ * - an agent id, resolved exactly like `rowFromEntry` does it — the line's own
+ *   `agentId` first, then the `subagents/agent-<id>.jsonl` path — so the two can
+ *   never disagree about whose row this is.
+ *
+ * The field repeats on EVERY assistant line of the file, so callers are expected
+ * to dedupe per agent id before hitting a persistent sink.
+ */
+export function agentTypeFromEntry(
+  entry: unknown,
+  sourceFile: string,
+): AgentTypeRecord | null {
+  const obj = entry as any;
+  const agentType = obj?.attributionAgent;
+  if (typeof agentType !== "string" || !agentType) return null;
+  const agentId =
+    typeof obj.agentId === "string" && obj.agentId
+      ? obj.agentId
+      : agentIdFromPath(sourceFile);
+  return agentId ? { agentId, agentType } : null;
+}
+
+/** `<task-id>…</task-id>` / `<status>…</status>` inside a task-notification. */
+const TASK_ID_RE = /<task-id>([^<\s]+)<\/task-id>/;
+const TASK_STATUS_RE = /<status>([^<\s]+)<\/status>/;
+
+/**
+ * Task ids the notification stream carries that are NOT subagents.
+ *
+ * A backgrounded `Bash` is also a "task" to the CLI and gets its own
+ * `<task-notification>` with a short base-36-ish id (`b3fpu18dh`). Those must
+ * not enter `agent_types`: they would create rows for agent ids no transcript
+ * will ever type, and a `finished_at` for something that was never an agent.
+ * A real subagent id is `a` + 16 hex — 662 of 662 in the local corpus, and the
+ * same shape `agentIdFromPath` pulls out of `subagents/agent-<id>.jsonl` (its
+ * own pattern stays looser on purpose; see the three-rules note above). 409 of
+ * 409 agent-shaped notification ids matched, and every non-matching one was a
+ * `b…` background shell.
+ */
+const AGENT_ID_RE = /^a[0-9a-f]{16}$/;
+
+/**
+ * Entry types that ever CARRY a task-notification, from the corpus: the queue
+ * enqueue/remove op, the `attachment` that mirrors it, and the injected user
+ * turn. Anything else mentioning the marker is prose ABOUT a notification —
+ * an assistant message quoting one, which is a real occurrence in the corpus
+ * and a false completion if believed.
+ */
+const NOTIFICATION_ENTRY_TYPES = new Set(["queue-operation", "attachment", "user"]);
+
+/**
+ * Above this, a string is not a notification and is not worth scanning.
+ * Notifications are small (corpus max ~23 KB, and that is the injected user
+ * turn with the agent's whole result quoted in it); a `message.content` string
+ * on the ingest hot path can be megabytes of pasted file. 64 KB clears the
+ * observed maximum by ~3x and keeps `.includes` off the big ones.
+ */
+const MAX_NOTIFICATION_LEN = 64 * 1024;
+
+/**
+ * Whatever prose this entry carries, for the task-notification scan below. The
+ * SAME notification is written three ways by the CLI — as a `queue-operation`'s
+ * `content`, as an `attachment.prompt`, and as the injected user turn's message
+ * content — and any one of them is a complete statement of the fact.
+ *
+ * Gated on the entry TYPE before any string is touched: this runs for every
+ * line of every transcript, and the substring scan is otherwise paid on
+ * multi-megabyte assistant content that can never be a notification anyway.
+ */
+function notificationText(obj: any): string | null {
+  if (!NOTIFICATION_ENTRY_TYPES.has(obj?.type)) return null;
+  const candidates = [obj?.content, obj?.attachment?.prompt, obj?.message?.content];
+  for (const c of candidates) {
+    if (typeof c !== "string" || c.length > MAX_NOTIFICATION_LEN) continue;
+    if (c.includes("<task-notification>")) return c;
+  }
+  return null;
+}
+
+/**
+ * The task statuses that mean the agent is DONE.
+ *
+ * Not just `completed`, which is what this was. Over the local corpus the
+ * notification stream also carries `failed` (80), `killed` (6) and `stopped`
+ * (2), and some samples only ever emit `failed` — 8-22% of them. Reading only
+ * `completed` as terminal leaves a dead agent `running`: a pulsing chip, an
+ * inflated `runningAgentCount`, and its session held `working` for a full
+ * window after it died, never once rendering as just-finished.
+ */
+const TERMINAL_TASK_STATUSES = new Set(["completed", "failed", "killed", "stopped"]);
+
+/**
+ * The `this agent has RETURNED` fact carried by one PARENT-transcript line, or
+ * null.
+ *
+ * This exists because the obvious discriminator is wrong. It is tempting to
+ * read the presence of an `agent_links` result half (`toolUseResult.agentId`) as
+ * "the agent finished", since for a synchronous Agent call that line IS the
+ * return. But an ASYNC launch writes that same line at LAUNCH time with
+ * `status: "async_launched"`, minutes before the agent stops, and never writes
+ * another one — so for those, treating it as a finish marks the subagent
+ * finished the instant it starts, no agent ever reads `running`, and the
+ * running-agent signal this whole layer exists for is silently dead.
+ *
+ * Both shapes are current, and neither is rare: measured over the local corpus
+ * (2026-07-28) async launches are roughly half of all result lines, and the two
+ * appear in the same day's transcripts. So the status is what is read, never the
+ * mere presence of the line. Two real finish shapes, both handled here:
+ *
+ * 1. SYNCHRONOUS — a terminal `toolUseResult.status`, on the tool_result line.
+ *    It also carries `agentType`, so it types the agent for free.
+ * 2. ASYNC — a `<task-notification>` blob naming the agent as `<task-id>` with
+ *    a terminal `<status>`. The CLI writes it up to three times (queue enqueue,
+ *    queue remove, the injected user turn); they agree, and the sink keeps the
+ *    latest instant.
+ *
+ * "Terminal" is the whole set (`TERMINAL_TASK_STATUSES`), not just `completed`:
+ * an agent that failed or was killed has stopped just as thoroughly as one that
+ * returned a result, and treating only success as a finish is what left dead
+ * agents pulsing on the panel.
+ *
+ * `finishedAt` is the LINE's timestamp — the writing machine's clock, like every
+ * other timestamp in this pipeline. An entry without one yields nothing rather
+ * than a completion with no instant.
+ */
+export function agentCompletionFromEntry(entry: unknown): AgentTypeRecord | null {
+  const obj = entry as any;
+  const finishedAt = typeof obj?.timestamp === "string" ? obj.timestamp : "";
+  if (!finishedAt) return null;
+
+  const result = obj?.toolUseResult;
+  if (
+    result &&
+    typeof result === "object" &&
+    typeof result.status === "string" &&
+    TERMINAL_TASK_STATUSES.has(result.status) &&
+    typeof result.agentId === "string" &&
+    result.agentId
+  ) {
+    const t = result.agentType;
+    return {
+      agentId: result.agentId,
+      agentType: typeof t === "string" && t ? t : null,
+      finishedAt,
+    };
+  }
+
+  const text = notificationText(obj);
+  if (!text) return null;
+  const id = TASK_ID_RE.exec(text)?.[1];
+  const status = TASK_STATUS_RE.exec(text)?.[1];
+  if (!id || !AGENT_ID_RE.test(id)) return null;
+  if (!status || !TERMINAL_TASK_STATUSES.has(status)) return null;
+  return { agentId: id, agentType: null, finishedAt };
+}
+
 /** `<command-name>/foo</command-name>` markers in typed slash-command prompts. */
 const COMMAND_NAME_RE = /<command-name>\/?([^<\s]+)<\/command-name>/g;
 

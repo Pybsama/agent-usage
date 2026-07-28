@@ -268,7 +268,7 @@ privacy note below.
 | `GET /api/limits` | `{ snapshot, fable }` — freshest realtime 5h/weekly limit snapshot across all hosts (with reset countdowns, `ageSeconds`, `stale`) and Fable-5 consumption over the weekly window |
 | `GET /api/recent?window=` | `{ window, projects[], models[] }` — recent usage over a rolling window (minutes; default 60, clamped 5–1440), broken down by project and, within each project, by model; backs the "recent usage by project & model" panel |
 | `POST /api/heartbeat` | Live-session ingress for `scripts/capture-session-heartbeat.sh` (see **Live sessions** below). Body is one condensed status-line blob, `{ host, sessionId, cwd, model, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, sessionName, capturedAt }` (~300 bytes). Answers `{ ok, host, via, outcome }`, where `host` is the resolved dashboard host label, `via` is `alias`\|`db`\|`raw` and `outcome` is `accepted`\|`throttled`\|`over-capacity`. `host`/`via` are **null** on a throttled or over-capacity beat: those are decided before host resolution runs, precisely so a rejected beat never costs a DB lookup. **411** when `Content-Length` is absent, **413** above 4 KB (both checked on the headers, before the body is read; the bounded body drain that follows is time-bounded too, so a client that declares a length and then stalls still gets its answer — it just forfeits the connection), **400** for a body that isn't JSON or carries no usable `host`+`sessionId` (both must match `[A-Za-z0-9._-]`, ≤64 and ≤128 chars, validated at full length rather than truncated). Throttling (min 4 s per session) and the session ceilings (per host, and a global one — `host` is sender-chosen, so a per-host cap alone bounds nothing) answer **200** — they are normal steady state for an unauthenticated ingress, and a 4xx would only make senders retry |
-| `GET /api/live` | `{ generatedAt, staleAfterSeconds, unaliasedHosts[], hosts[] }` — every session currently heartbeating, grouped by resolved host. Each host is `{ host, sessions[], signalLagSeconds, synced }`: `signalLagSeconds` is how late that host's DB-derived figures are (never 0 — even the dashboard's own ingest loop runs once a minute), and `synced` is true only for an rsync'd remote, which is the case the panel captions. Each session is `{ sessionId, project, projectPending, title, model, cwd, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, lastHeartbeatIso, lastHeartbeatAgeSeconds, state, stateSinceIso, lastAdvancedAtMs, lastActiveAtMs, burnPerHour }`. `project` is the **stored, already-normalized** project of that session's rows — a session with none yet (brand new, or ingest hasn't caught up) gets a display-only cwd basename with `projectPending: true`. `title` prefers the blob's live `session_name`, then the harvested `session_meta.title`, then the cwd basename. `state` is `working`\|`idle` from the state machine below, `stateSinceIso` when that state began (**backdated** to the expiry instant when a session falls out of `working`, never set to the moment something noticed), `lastAdvancedAtMs` the last observed counter move and `lastActiveAtMs` the last moment ANY signal vouched for the session — **null on both means this server process has never seen it move**, which is a ghost, not a fresh idle. `burnPerHour` is measured $/h and is null for a session younger than 15 minutes, one with no ingested rows at all, and one folded away as long-idle (the server does not run the query for those) |
+| `GET /api/live` | `{ generatedAt, staleAfterSeconds, unaliasedHosts[], hosts[] }` — every session currently heartbeating, grouped by resolved host. Each host is `{ host, sessions[], signalLagSeconds, synced }`: `signalLagSeconds` is how late that host's DB-derived figures are (never 0 — even the dashboard's own ingest loop runs once a minute), and `synced` is true only for an rsync'd remote, which is the case the panel captions. Each session is `{ sessionId, project, projectPending, title, model, cwd, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, lastHeartbeatIso, lastHeartbeatAgeSeconds, state, stateSinceIso, lastAdvancedAtMs, lastActiveAtMs, burnPerHour }`. `project` is the **stored, already-normalized** project of that session's rows — a session with none yet (brand new, or ingest hasn't caught up) gets a display-only cwd basename with `projectPending: true`. `title` prefers the blob's live `session_name`, then the harvested `session_meta.title`, then the cwd basename. `state` is `working`\|`idle` from the state machine below, `stateSinceIso` when that state began (**backdated** to the expiry instant when a session falls out of `working`, never set to the moment something noticed), `lastAdvancedAtMs` the last observed counter move and `lastActiveAtMs` the last moment ANY signal vouched for the session — **null on both means this server process has never seen it move**, which is a ghost, not a fresh idle. `burnPerHour` is measured $/h and is null for a session younger than 15 minutes, one with no ingested rows at all, and one folded away as long-idle (the server does not run the query for those). `agents[]` is the session's recently-active **subagents**, each `{ agentId, agentType, skill, model, state, tokens, costUSD, startedAt }` — see **Live subagents** below |
 
 `GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
 is an addition beyond PLAN.md B4's three named routes — it backs the detail
@@ -374,13 +374,22 @@ beats, so `src/livestate.ts` folds three signals per `(host, sessionId)`:
    every ~7-10 s during streaming work, p95 gap ~62 s, hence a **90 s working
    window** (`WORKING_WINDOW_MS`). Deliberately **not** `total_duration_ms`,
    which is liveness for the status line rather than for the session.
-2. **Transcript growth**, from the DB (newest `messages` row for the session).
-   This covers turn boundaries and sessions whose heartbeats went missing — it
-   does **not** rescue a single long tool call, because a 30-minute `Bash` writes
-   one `tool_use` row when it starts and one `tool_result` row when it ends and
-   nothing in between. Long-tool false-idle is a known, accepted gap.
-3. **Running delegated agents** — fed as 0 until PR 3, so a session whose work is
-   entirely delegated can read idle until then. The panel's tooltip says so.
+2. **Transcript growth**, from the DB — the newest **main-loop** `messages` row
+   for the session (`agent_id IS NULL`). This covers turn boundaries and
+   sessions whose heartbeats went missing — it does **not** rescue a single long
+   tool call, because a 30-minute `Bash` writes one `tool_use` row when it starts
+   and one `tool_result` row when it ends and nothing in between. Long-tool
+   false-idle is a known, accepted gap for a tool the main loop runs.
+   The main-loop scoping is load-bearing: a subagent writes its rows under its
+   **parent's** `session_id`, so an unscoped `MAX(timestamp)` fires this signal
+   on exactly the rows that fire signal 3, at the same lag — the two were one
+   signal wearing two hats, and the delegation case below was covered by
+   accident rather than by design.
+3. **Running delegated agents** (`runningAgentCount`) — how many of the session's
+   subagents `agentLiveState` currently calls `running`. A session whose work is
+   entirely delegated moves no counters and grows no main transcript while its
+   subagent runs, so with signal 2 scoped to the main loop this is the **only**
+   thing that keeps it out of a false `idle`.
 
 Signals 2 and 3 may only ever **extend** `working`; their silence is never
 evidence of idleness, because DB-derived signals are late by construction. Each
@@ -414,6 +423,54 @@ range is a post-filter on `idx_messages_session`, not a bound inside it). The
 `$/h` chip is measured over a 15-minute slice shifted back by the host's signal
 lag, so a pushed remote's structurally un-ingested tail doesn't drag the rate
 ~17 % low and then multiply that error into the "% by reset" projection.
+
+### Live subagents (`agents[]`)
+
+Each live session carries the subagents it has recently been running, rendered
+as row chips (`code-reviewer · opus-5 · $0.84`) and feeding signal 3. Per agent:
+
+| field | meaning |
+| --- | --- |
+| `agentId` | the subagent's own id (`a` + 16 hex), the same one `subagents/agent-<id>.jsonl` is named for |
+| `agentType` | its type, `COALESCE`d from `agent_types` (the agent's **own** transcript, available from its first assistant line) over the `agent_links` join (which needs both halves and so only resolves once the agent is finished). **null** only in the seconds-wide window before that first line is ingested, and for legacy transcripts that predate `attributionAgent` — rendered as a provisional untyped chip, never as an error |
+| `skill` | the skill the launch happened inside, when the link half recorded one |
+| `model` | the agent's dominant (max-cost) model across its rows |
+| `state` | `running` \| `just-finished` (see below) |
+| `tokens`, `costUSD` | the agent's **full** totals, over its whole history — never over the selection window, or a running agent's cost would fall as its early rows aged out |
+| `startedAt` | its genuine first row, likewise unbounded, and the chip sort key |
+
+`state` comes from `agentLiveState`: **`running`** = still writing rows inside
+the (lag-compensated) 90 s working window with no recorded finish after its last
+row; **`just-finished`** = its parent recorded it returning, kept for
+`AGENT_LINGER_MS` (3 min) and then dropped; **dropped entirely** = too old to be
+either, which includes an agent that stopped writing without ever returning
+(crashed or cancelled) and every agent of a long-idle session — a stale agent
+must never vouch for a session, or a folded ghost would unfold itself.
+
+**How a finish is detected**, which is not what it looks like. The obvious
+discriminator — the presence of an `agent_links` result half
+(`toolUseResult.agentId`) — is wrong for async launches: the CLI writes that
+line at **launch** time with `status: "async_launched"`, so reading it as a
+finish marks the agent done the instant it starts. Synchronous launches are
+**not** a legacy shape, though: they are roughly half of the result lines in the
+local corpus and coexist with async ones in the same day's transcripts, and for
+those the same line genuinely *is* the return. So a finish is either a
+**terminal `toolUseResult.status`** or a
+`<task-notification>` naming the agent under `<task-id>`. Terminal means the
+whole set — `completed`, `failed`, `killed`, `stopped` — because a failed agent
+has stopped just as thoroughly as a successful one, and some samples only ever
+emit `failed`. Notification task ids are required to have the agent shape
+(`a` + 16 hex): a backgrounded `Bash` is also a "task" and gets its own
+notification with a short id, which is not an agent and must not enter
+`agent_types`.
+
+`finished_at` is **greatest-wins**, not first-wins: an agent can be notified and
+then resumed (~2 % of real task ids carry two terminal notifications more than a
+minute apart), so the latest terminal instant is the one worth comparing against
+the agent's last row. That comparison carries a ~1.5 s tolerance, because the two
+instants are written by different processes into different files and a 1 ms
+inversion would otherwise flip a finished agent back to `running` for a full
+window.
 
 ## Realtime usage limits (5-hour / weekly / Fable 5)
 

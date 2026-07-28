@@ -1,5 +1,5 @@
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner } from "../src/scan";
@@ -81,6 +81,211 @@ describe("UsageScanner over fixtures", () => {
     const first = s.rowCount;
     s.scan([FIXTURES]);
     expect(s.rowCount).toBe(first);
+  });
+});
+
+describe("self-declared agent types (attributionAgent)", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const assistant = (id: string, extra: Record<string, unknown>) =>
+    JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-07-03T10:00:00.000Z",
+      cwd: "/Users/rune/source/private/torrent-manager",
+      sessionId: "s1",
+      requestId: `req_${id}`,
+      message: {
+        id,
+        model: "claude-opus-4-8",
+        usage: { input_tokens: 10, output_tokens: 1 },
+      },
+      ...extra,
+    }) + "\n";
+
+  test("collects one type per agent, from a transcript that never finished", () => {
+    const agentDir = join(dir, "s1", "subagents");
+    mkdirSync(agentDir, { recursive: true });
+    // No parent transcript at all: nothing has written the result half, so
+    // agent_links could not possibly type this agent — the point of the field.
+    writeFileSync(
+      join(agentDir, "agent-a9.jsonl"),
+      assistant("m1", { agentId: "a9", attributionAgent: "code-reviewer" }) +
+        assistant("m2", { agentId: "a9", attributionAgent: "code-reviewer" }),
+    );
+    const s = new UsageScanner(opts);
+    s.scan([dir]);
+    expect(s.agentTypes.get("a9")?.agentType).toBe("code-reviewer");
+    expect(s.agentTypes.get("a9")?.finishedAt).toBeUndefined();
+    expect(s.agentLinks.size).toBe(0);
+  });
+
+  test("a parent's task-notification records when an ASYNC agent returned", () => {
+    // The async launch line is NOT a finish: the CLI writes it (status
+    // async_launched) the moment the agent starts. What ends the agent is the
+    // task-notification, minutes later — so the two must not be confused.
+    mkdirSync(join(dir, "p"), { recursive: true });
+    // A real subagent id (`a` + 16 hex): the notification branch requires that
+    // shape, so a backgrounded shell's short task id can't enter agent_types.
+    const aid = "a0123456789abcdef";
+    const launch =
+      JSON.stringify({
+        type: "user",
+        timestamp: "2026-07-03T10:00:00.000Z",
+        cwd: "/Users/rune/source/private/torrent-manager",
+        sessionId: "s1",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1" }] },
+        toolUseResult: { agentId: aid, isAsync: true, status: "async_launched" },
+      }) + "\n";
+    const notification = (id: string, at: string) =>
+      JSON.stringify({
+        type: "queue-operation",
+        operation: "enqueue",
+        timestamp: at,
+        sessionId: "s1",
+        content:
+          `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n` +
+          "<summary>Agent \"probe\" finished</summary>\n</task-notification>",
+      }) + "\n";
+
+    const launched = new UsageScanner(opts);
+    writeFileSync(join(dir, "p", "main.jsonl"), launch);
+    launched.scan([dir]);
+    // The launch alone leaves the agent unfinished — the whole point.
+    expect(launched.agentTypes.get(aid)).toBeUndefined();
+    expect(launched.agentLinks.get("t1")).toEqual({
+      toolUseId: "t1",
+      agentType: undefined,
+      agentId: aid,
+      skill: undefined,
+    });
+
+    const done = new UsageScanner(opts);
+    writeFileSync(
+      join(dir, "p", "main.jsonl"),
+      // ...plus a backgrounded Bash finishing in the same transcript, which is
+      // a task notification but not an AGENT one and must not land anywhere.
+      launch + notification(aid, "2026-07-03T10:05:00.000Z") + notification("b3fpu18dh", "2026-07-03T10:06:00.000Z"),
+    );
+    done.scan([dir]);
+    expect(done.agentTypes.get(aid)?.finishedAt).toBe("2026-07-03T10:05:00.000Z");
+    expect(done.agentTypes.get(aid)?.agentType).toBeNull();
+    expect([...done.agentTypes.keys()]).toEqual([aid]);
+  });
+
+  test("a RESUMED agent's finish moves forward, it does not stick at the first", () => {
+    // 23 of 1043 real task ids carry two terminal notifications more than a
+    // minute apart — genuine resumes. Sticking at the first one leaves the
+    // recorded finish before the agent's own last row, so `agentLiveState`
+    // reads a stopped agent as running for another window.
+    mkdirSync(join(dir, "p"), { recursive: true });
+    const aid = "a0123456789abcdef";
+    const notification = (at: string) =>
+      JSON.stringify({
+        type: "queue-operation",
+        timestamp: at,
+        sessionId: "s1",
+        content: `<task-notification>\n<task-id>${aid}</task-id>\n<status>completed</status>\n</task-notification>`,
+      }) + "\n";
+    writeFileSync(
+      join(dir, "p", "main.jsonl"),
+      notification("2026-07-03T10:05:00.000Z") + notification("2026-07-03T12:05:00.000Z"),
+    );
+    const s = new UsageScanner(opts);
+    s.scan([dir]);
+    expect(s.agentTypes.get(aid)?.finishedAt).toBe("2026-07-03T12:05:00.000Z");
+
+    // ...and an OUT-OF-ORDER re-observation of the earlier one never rewinds it.
+    writeFileSync(
+      join(dir, "p", "main2.jsonl"),
+      notification("2026-07-03T10:05:00.000Z"),
+    );
+    s.scan([dir]);
+    expect(s.agentTypes.get(aid)?.finishedAt).toBe("2026-07-03T12:05:00.000Z");
+  });
+
+  test("the type and the finish merge without erasing each other", () => {
+    const agentDir = join(dir, "s1", "subagents");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(join(dir, "p"), { recursive: true });
+    writeFileSync(
+      join(agentDir, "agent-a9.jsonl"),
+      assistant("m1", { agentId: "a9", attributionAgent: "Explore" }),
+    );
+    writeFileSync(
+      join(dir, "p", "main.jsonl"),
+      JSON.stringify({
+        type: "user",
+        timestamp: "2026-07-03T10:05:00.000Z",
+        sessionId: "s1",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1" }] },
+        toolUseResult: { agentId: "a9", status: "completed", agentType: "Explore" },
+      }) + "\n",
+    );
+    const s = new UsageScanner(opts);
+    s.scan([dir]);
+    expect(s.agentTypes.get("a9")).toEqual({
+      agentId: "a9",
+      agentType: "Explore",
+      finishedAt: "2026-07-03T10:05:00.000Z",
+    });
+  });
+
+  test("a legacy transcript without the field contributes nothing", () => {
+    const agentDir = join(dir, "s1", "subagents");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(agentDir, "agent-old.jsonl"), assistant("m1", { agentId: "old" }));
+    const s = new UsageScanner(opts);
+    s.scan([dir]);
+    expect(s.agentTypes.size).toBe(0);
+  });
+
+  test("first observation per agent wins, and re-scans stay idempotent", () => {
+    const agentDir = join(dir, "s1", "subagents");
+    mkdirSync(agentDir, { recursive: true });
+    const file = join(agentDir, "agent-a9.jsonl");
+    writeFileSync(file, assistant("m1", { agentId: "a9", attributionAgent: "Explore" }));
+    const s = new UsageScanner(opts);
+    s.scan([dir]);
+    // A later line claiming something else never overwrites the first answer
+    // (they never disagree in practice; this pins which way it resolves).
+    writeFileSync(
+      file,
+      assistant("m1", { agentId: "a9", attributionAgent: "Explore" }) +
+        assistant("m2", { agentId: "a9", attributionAgent: "something-else" }),
+    );
+    const later = Date.now() / 1000 + 5;
+    require("node:fs").utimesSync(file, later, later);
+    s.scan([dir]);
+    expect(s.agentTypes.get("a9")?.agentType).toBe("Explore");
+    expect(s.agentTypes.size).toBe(1);
+  });
+
+  test("the sink is hit once per agent per read, not once per line", () => {
+    const agentDir = join(dir, "s1", "subagents");
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(
+      join(agentDir, "agent-a9.jsonl"),
+      Array.from({ length: 20 }, (_, i) =>
+        assistant(`m${i}`, { agentId: "a9", attributionAgent: "Explore" }),
+      ).join(""),
+    );
+    let calls = 0;
+    const s = new UsageScanner({
+      ...opts,
+      agentTypes: {
+        upsertAgentType: () => {
+          calls++;
+        },
+      },
+    });
+    s.scan([dir]);
+    expect(calls).toBe(1);
   });
 });
 

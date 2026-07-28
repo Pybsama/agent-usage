@@ -28,6 +28,8 @@ import {
   parseHeartbeat,
 } from "./heartbeat";
 import {
+  agentLiveState,
+  agentWindowMs,
   isFoldedIdle,
   lastActiveAtMs,
   liveState,
@@ -1385,6 +1387,7 @@ export function runIngest(
     cursors: store,
     rows: store,
     links: store,
+    agentTypes: store,
     tags: store,
     sessionMeta: store,
   });
@@ -1926,9 +1929,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     }
     if (path === "/api/live" && req.method === "GET") {
       // Every session currently heartbeating, grouped by host. Read-only over
-      // the in-memory store plus, per session, one indexed point lookup for
-      // attribution and — for the ones that aren't folded-away ghosts — one
-      // session-scoped scan for burn. The burn query is NOT a point lookup: it
+      // the in-memory store plus TWO batched queries for the whole payload
+      // (activity spans, live subagents) and, per session, one indexed point
+      // lookup for attribution and — for the ones that aren't folded-away
+      // ghosts — one session-scoped scan for burn. Anything per-session that
+      // could be batched has been: this runs every 10s per open browser.
+      // The burn query is NOT a point lookup: it
       // seeks `idx_messages_session` to the session and walks all of its rows,
       // applying the timestamp range as a filter (confirmed by EXPLAIN), which
       // is why it is skipped for the long-idle majority.
@@ -1949,6 +1955,18 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // per session: it feeds both the transcript-growth signal below and each
       // session's burn anchor, and this handler runs every 10s per open browser.
       const spans = store.sessionActivitySpans(live.map((r) => r.sessionId));
+      // ...and ONE more for every beating session's recently-active subagents,
+      // on the same budget rule. Its lower bound is the widest window any agent
+      // could still read `running` or `just finished` in, taken over the LAGGIEST
+      // host present — per-host precision comes back below, where each agent is
+      // judged against its OWN session's host allowance. Bounding the query at
+      // all is what keeps it off a session's full history and, just as
+      // importantly, keeps a days-old agent from ever reaching the fold.
+      const maxLagMs = live.reduce((m, r) => Math.max(m, lagFor(r.host).lagMs), 0);
+      const agentsBySession = store.liveSessionAgents(
+        live.map((r) => r.sessionId),
+        new Date(nowMs - agentWindowMs(maxLagMs)).toISOString(),
+      );
       const byHost = new Map<string, Record<string, unknown>[]>();
       for (const rec of live) {
         const origin = store.sessionOrigin(rec.sessionId);
@@ -1972,14 +1990,31 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         // `working`, so an over-generous lag costs a late idle, while a
         // too-tight one calls live work dead.
         const hostLag = lagFor(rec.host);
+        // This session's agents, each given a verdict against ITS host's lag
+        // allowance: running, briefly-visible just-finished, or dropped. The
+        // running ones are the third signal — the one that keeps a session whose
+        // main loop is blocked delegating from reading idle on flat counters.
+        const agents = (agentsBySession.get(rec.sessionId) ?? []).flatMap((a) => {
+          const agentState = agentLiveState(
+            Date.parse(a.lastActivityIso),
+            a.finishedAt === null ? null : Date.parse(a.finishedAt),
+            hostLag.lagMs,
+            nowMs,
+          );
+          return agentState === null ? [] : [{ ...a, agentState }];
+        });
+        const runningAgentCount = agents.filter(
+          (a) => a.agentState === "running",
+        ).length;
         const derived = liveState(
           rec.derived,
           null,
           {
-            transcriptMaxTsMs: span ? Date.parse(span.lastIso) || null : null,
-            // PR 3 feeds the real count; until then a session whose work is
-            // entirely delegated can read idle. Known, and stated in the UI.
-            runningAgentCount: 0,
+            // Main-loop rows only (see `sessionActivitySpans`): a session whose
+            // only fresh rows are a subagent's has no transcript signal, and
+            // reads `working` through the running-agent signal instead.
+            transcriptMaxTsMs: span?.lastIso ? Date.parse(span.lastIso) || null : null,
+            runningAgentCount,
             signalLagMs: hostLag.lagMs,
           },
           nowMs,
@@ -2019,6 +2054,21 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           burnPerHour: folded
             ? null
             : sessionBurnPerHour(store, rec, span?.firstIso ?? null, hostLag.lagMs, nowMs),
+          // Delegated work, from the transcripts rather than the heartbeat: the
+          // status line has no idea its session spawned anything. `agentType` is
+          // null only inside the seconds-wide window before the agent's first
+          // assistant line is ingested, and for legacy transcripts that predate
+          // `attributionAgent` and whose link half hasn't arrived either.
+          agents: agents.map((a) => ({
+            agentId: a.agentId,
+            agentType: a.agentType,
+            skill: a.skill,
+            model: a.model,
+            state: a.agentState,
+            tokens: a.totalTokens,
+            costUSD: a.costUSD,
+            startedAt: a.startedAt,
+          })),
         });
       }
       return json({
@@ -2498,7 +2548,7 @@ const INDEX_HTML = `<!doctype html>
     /* The live panel's breathing dot is the page's only other animation. The
        colour alone still separates working from idle, so dropping the pulse
        costs nothing but the motion. */
-    .live-dot.working { animation: none; }
+    .live-dot.working, .agent-dot { animation: none; }
   }
   /* Clicked-subagent detail panel, directly under the waterfall inside the same
      panel — a divider row, not nested panel chrome (same call as .prompt-row). */
@@ -2757,14 +2807,42 @@ const INDEX_HTML = `<!doctype html>
     50% { opacity: 1; transform: scale(1); }
   }
   .live-proj { font-weight: 600; white-space: nowrap; }
-  /* min-width:0 + ellipsis: a long session title must be cut, not push the
-     cost and context chips off the panel (see the .prompt-preview note above). */
-  .live-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  /* Ellipsis, not overflow: a long session title must be cut, not push the cost
+     and context chips off the panel (see the .prompt-preview note above). The
+     floor is a readable MINIMUM rather than 0 — the agent chips are wide enough
+     that a zero-width title was a real outcome, and a row with no title at all
+     is not identifiable. */
+  .live-title { flex: 1 1 auto; min-width: 8ch; overflow: hidden; text-overflow: ellipsis;
     white-space: nowrap; color: var(--muted); font-size: 12px; }
   .live-age { font-size: 11px; white-space: nowrap; color: var(--muted); }
   .live-age.working { color: var(--accent2); }
-  .live-chips { display: flex; align-items: baseline; gap: 6px; flex: 0 0 auto; }
+  .live-chips { display: flex; align-items: baseline; gap: 6px; flex: 0 1 auto;
+    min-width: 0; }
+  /* The AGENT chips are the part that grows without bound (four nowrap pills of
+     type, model and cost), and they are the part that may be cut: with the
+     whole group at flex 0 0 auto they pushed the row past the panel and
+     crushed the title to zero width. Capping and clipping HERE — rather than on
+     .live-chips — keeps the cut on the least important chips, so the cost, burn
+     and context pills at the end of the row are never the ones clipped. */
+  .live-agents { display: flex; align-items: baseline; gap: 6px;
+    flex: 0 1 auto; min-width: 0; max-width: 46ch; overflow: hidden; }
   .live-cost { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+  /* Delegated subagents (live-agents PR 3). A running agent carries the same
+     accent as a working session — it is often the reason the row reads working
+     at all — with its own small dot; one that just returned dims to the muted
+     palette and drops the dot. Two weights of the same chip, never two
+     competing traffic lights. */
+  .agent-pill { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    border-color: var(--accent2); color: var(--accent2); }
+  .agent-pill.done { border-color: var(--border); color: var(--muted); opacity: .75; }
+  /* A chip whose agent has no type YET (its transcript isn't ingested). It must
+     read as provisional, and the .muted class cannot do it: that rule sits earlier in
+     this sheet and loses to .agent-pill's own colour on specificity alone, so
+     the placeholder rendered identically to a fully resolved chip. */
+  .agent-pill.untyped { color: var(--muted); border-color: var(--border);
+    font-style: italic; }
+  .agent-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent2);
+    flex: 0 0 auto; animation: live-pulse 1.6s ease-in-out infinite; }
   /* Context nearly full — compaction is imminent, which changes what the
      session will cost and how it behaves. Same palette as the warn banner. */
   .warn-pill { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }

@@ -21,12 +21,14 @@ import { hostname } from "node:os";
 import {
   agentIdFromPath,
   type AgentLink,
+  type AgentTypeRecord,
   type MessageTag,
   type SessionMeta,
   type UsageRow,
 } from "./parse";
 import type {
   AgentLinkStore,
+  AgentTypeStore,
   CursorStore,
   FileCursor,
   RowStore,
@@ -100,6 +102,30 @@ CREATE TABLE IF NOT EXISTS agent_links (
   skill       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_agent_links_agent_id ON agent_links(agent_id);
+
+-- What an agent says about ITSELF, keyed by agent id: the type its own
+-- transcript declares (attributionAgent, on every assistant line) and the
+-- instant its parent recorded it returning. Strictly ADDITIVE to agent_links,
+-- never a replacement — the two answer the same question at different times.
+--
+-- agent_links can only type an agent once BOTH halves exist, and it cannot say
+-- whether one is still running at all: an ASYNC launch — about half of all
+-- launches in the corpus, coexisting with synchronous ones day to day — writes
+-- its toolUseResult.agentId half at LAUNCH, with status "async_launched". So a
+-- live panel built on links alone would call every in-flight agent "(unknown
+-- agent)" AND declare every async one finished the moment it started. Both
+-- facts here land in real time instead.
+--
+-- Populated GOING FORWARD only, on purpose: no ALTER TABLE, no cursor reset,
+-- no touching an existing table. Only agents that are running (or just ran)
+-- matter to the live panel, and every historical agent is already resolvable
+-- through agent_links. A fresh DB and an existing one therefore take exactly
+-- the same path — the CREATE ... IF NOT EXISTS below, re-run on every open.
+CREATE TABLE IF NOT EXISTS agent_types (
+  agent_id    TEXT PRIMARY KEY,
+  agent_type  TEXT,
+  finished_at TEXT
+);
 
 -- Direct per-message tags: the skill turn(s) a row was part of, the MCP
 -- server(s) it called. Overlapping slices, not a partition — a row can carry
@@ -510,19 +536,58 @@ export interface SessionMessageRow extends TokenCounts {
   agentId: string | null;
 }
 
+/**
+ * One recently-active subagent of a live session (`liveSessionAgents`), as the
+ * LIVE panel's chips render it.
+ *
+ * Deliberately raw: it carries the two TIMESTAMPS and the `finished` fact, and
+ * makes no running/just-finished/dropped verdict. That verdict needs the
+ * server's clock and the per-host signal-lag allowance (livestate.ts), neither
+ * of which the store has any business knowing.
+ */
+export interface LiveAgent {
+  sessionId: string;
+  agentId: string;
+  /** Resolved type, or null in the seconds before the agent's first row lands. */
+  agentType: string | null;
+  /** Skill span the launch happened inside (from the link half), if any. */
+  skill: string | null;
+  /** Dominant (max-cost) model across the agent's rows. */
+  model: string;
+  startedAt: string;
+  /** MAX(timestamp) — how recently this agent wrote anything. */
+  lastActivityIso: string;
+  totalTokens: number;
+  costUSD: number;
+  /**
+   * When the parent transcript recorded this agent RETURNING, or null while it
+   * is (as far as anything here knows) still going. Compared against
+   * `lastActivityIso` rather than trusted outright — an agent resumed after a
+   * notification writes rows AFTER its recorded finish.
+   */
+  finishedAt: string | null;
+}
+
 export interface SqliteStoreOptions {
   /** Overrides the `host` column default (this machine's short hostname). */
   host?: string;
 }
 
 export class SqliteStore
-  implements RowStore, CursorStore, AgentLinkStore, TagStore, SessionMetaStore
+  implements
+    RowStore,
+    CursorStore,
+    AgentLinkStore,
+    AgentTypeStore,
+    TagStore,
+    SessionMetaStore
 {
   readonly db: Database;
   readonly host: string;
 
   private readonly upsertStmt;
   private readonly upsertLinkStmt;
+  private readonly upsertAgentTypeStmt;
   private readonly upsertTagStmt;
   private readonly upsertSessionMetaStmt;
   private readonly getCursorStmt;
@@ -596,6 +661,38 @@ export class SqliteStore
        WHERE agent_links.agent_id IS NOT COALESCE(excluded.agent_id, agent_links.agent_id)
           OR agent_links.agent_type IS NOT COALESCE(excluded.agent_type, agent_links.agent_type)
           OR agent_links.skill IS NOT COALESCE(excluded.skill, agent_links.skill)`,
+    );
+    // Per-FIELD merge, but the two fields have DIFFERENT rules on purpose.
+    //
+    // `agent_type` is first-write-wins, like upsertLink: an agent is one type
+    // for its whole life, and the first observation of it is as good as the
+    // last.
+    //
+    // `finished_at` is GREATEST-wins. It is not a constant: an agent can be
+    // notified as done and then RESUMED, and 23 of 1043 real task ids carry two
+    // terminal notifications more than 60s apart (max gap 2h). Keeping the
+    // first one means that after a resume the recorded finish sits BEFORE the
+    // agent's own last row, `agentLiveState` reads it as still running, and the
+    // session stays `working` for a full window after the agent truly stopped.
+    // Taking the greatest also makes the resume comment in livestate.ts true:
+    // the flag can only be compared against the last row if it is the LATEST
+    // finish, not the first one ever seen.
+    //
+    // The WHERE guard makes a repeat observation (every rescan from 0 re-emits
+    // them all) a no-op instead of a dirtied row.
+    this.upsertAgentTypeStmt = this.db.query(
+      `INSERT INTO agent_types (agent_id, agent_type, finished_at)
+       VALUES ($agent_id, $agent_type, $finished_at)
+       ON CONFLICT(agent_id) DO UPDATE SET
+         agent_type = COALESCE(agent_types.agent_type, excluded.agent_type),
+         finished_at = MAX(
+           COALESCE(agent_types.finished_at, excluded.finished_at),
+           COALESCE(excluded.finished_at, agent_types.finished_at)
+         )
+       WHERE (agent_types.agent_type IS NULL AND excluded.agent_type IS NOT NULL)
+          OR (excluded.finished_at IS NOT NULL
+              AND (agent_types.finished_at IS NULL
+                   OR excluded.finished_at > agent_types.finished_at))`,
     );
     this.upsertTagStmt = this.db.query(
       `INSERT OR IGNORE INTO message_tags (message_id, request_id, kind, name)
@@ -854,6 +951,16 @@ export class SqliteStore
     });
   }
 
+  // --- AgentTypeStore ---------------------------------------------------------
+
+  upsertAgentType(rec: AgentTypeRecord): void {
+    this.upsertAgentTypeStmt.run({
+      $agent_id: rec.agentId,
+      $agent_type: rec.agentType ?? null,
+      $finished_at: rec.finishedAt ?? null,
+    });
+  }
+
   // --- TagStore ---------------------------------------------------------------
 
   upsertTag(tag: MessageTag): void {
@@ -973,6 +1080,11 @@ export class SqliteStore
    * SendMessage) can mint a second tool_use for the same agentId, and a raw
    * join would then double-count that agent's rows. Types for one agent always
    * agree, so MAX() just picks the non-null one.
+   *
+   * Type resolution is `agent_types` (the subagent's own `attributionAgent`,
+   * present from its first assistant line) COALESCEd over that link join. The
+   * link stays the fallback for finished and legacy agents; the two never
+   * disagree, so which one answers only changes how EARLY an answer exists.
    */
   agentTypeTotals(sinceIso?: string, sessionId?: string): AgentTypeTotals[] {
     const clauses: string[] = [];
@@ -988,13 +1100,15 @@ export class SqliteStore
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
       .query(
-        `SELECT (m.agent_id IS NULL) AS isMain, l.agent_type AS linkedType, m.model,
+        `SELECT (m.agent_id IS NULL) AS isMain,
+                COALESCE(t.agent_type, l.agent_type) AS linkedType, m.model,
                 SUM(m.input) AS input, SUM(m.output) AS output,
                 SUM(m.cache_read) AS cacheRead,
                 SUM(m.cache_write_5m) AS cacheWrite5m,
                 SUM(m.cache_write_1h) AS cacheWrite1h,
                 COUNT(*) AS messages
          FROM messages m
+         LEFT JOIN agent_types t ON t.agent_id = m.agent_id
          LEFT JOIN (SELECT agent_id, MAX(agent_type) AS agent_type
                     FROM agent_links WHERE agent_id IS NOT NULL
                     GROUP BY agent_id) l
@@ -1700,20 +1814,40 @@ export class SqliteStore
   /**
    * First and last message timestamp for each of `sessionIds`, in ONE query.
    *
-   * The LIVE panel needs two things per beating session: how recently its
-   * transcript grew (the signal that survives a 30-minute Bash call, which
-   * freezes the status line's counters — see livestate.ts) and when the session
-   * started (the anchor for its burn slice). Both are `MIN`/`MAX(timestamp)`
-   * over the same session-scoped rows, so they are one grouped scan on
-   * `idx_messages_session` rather than two queries per session per 10s poll.
+   * The LIVE panel needs two things per beating session: how recently its MAIN
+   * loop's transcript grew (the signal that survives a turn boundary — see
+   * livestate.ts) and when the session started (the anchor for its burn slice).
+   * Both are `MIN`/`MAX(timestamp)` over the same session-scoped rows, so they
+   * are one grouped scan on `idx_messages_session` rather than two queries per
+   * session per 10s poll.
+   *
+   * The two are scoped DIFFERENTLY on purpose:
+   *
+   * - `lastIso` counts MAIN-LOOP rows only (`agent_id IS NULL`). A subagent
+   *   writes its rows under its PARENT's `session_id`, so an unrestricted
+   *   `MAX(timestamp)` made the "transcript grew" signal fire on subagent
+   *   activity — which is signal 3's job, and measurably the same rows at the
+   *   same lag. The two signals were therefore one signal wearing two hats, and
+   *   the delegation case the running-agent signal exists for was already
+   *   covered by accident. Restricted, each signal means what its name says:
+   *   signal 2 is "the main transcript grew", signal 3 is "a subagent is
+   *   running". `lastIso` is null for a session whose only rows are its
+   *   subagents' — exactly the delegating session, which now reads `working`
+   *   via signal 3 and nothing else.
+   * - `firstIso` stays over ALL rows. It anchors the burn slice, and a session's
+   *   spend starts when its FIRST row was written whoever wrote it; excluding
+   *   delegated rows there would date a heavily-delegating session from the
+   *   wrong instant.
    *
    * Sessions with no rows yet are simply absent from the map — the caller must
    * treat "no entry" as "no DB signal", never as "no activity" (a brand-new or
    * not-yet-ingested session is the common case, and remote hosts are minutes
    * behind by construction).
    */
-  sessionActivitySpans(sessionIds: string[]): Map<string, { firstIso: string; lastIso: string }> {
-    const out = new Map<string, { firstIso: string; lastIso: string }>();
+  sessionActivitySpans(
+    sessionIds: string[],
+  ): Map<string, { firstIso: string; lastIso: string | null }> {
+    const out = new Map<string, { firstIso: string; lastIso: string | null }>();
     if (!sessionIds.length) return out;
     // The id list is bounded by the heartbeat store's own global session cap,
     // well under SQLite's parameter limit; placeholders (not interpolation)
@@ -1721,15 +1855,161 @@ export class SqliteStore
     const holes = sessionIds.map(() => "?").join(",");
     const rows = this.db
       .query(
-        `SELECT session_id AS sessionId, MIN(timestamp) AS firstIso, MAX(timestamp) AS lastIso
+        `SELECT session_id AS sessionId, MIN(timestamp) AS firstIso,
+                MAX(CASE WHEN agent_id IS NULL THEN timestamp END) AS lastIso
          FROM messages WHERE session_id IN (${holes}) GROUP BY session_id`,
       )
       .all(...(sessionIds as never[])) as {
       sessionId: string;
       firstIso: string;
-      lastIso: string;
+      lastIso: string | null;
     }[];
     for (const r of rows) out.set(r.sessionId, { firstIso: r.firstIso, lastIso: r.lastIso });
+    return out;
+  }
+
+  /**
+   * Every RECENTLY ACTIVE subagent of each of `sessionIds`, in ONE query.
+   *
+   * The transcript-derived half of the live panel's agent chips (live-agents
+   * PR 3). A subagent writes its rows under its PARENT's `session_id` (verified:
+   * an `agent-<id>.jsonl` under `…/<sessionId>/subagents/` carries that same
+   * `sessionId` on every line), so "this session's agents" is just its rows with
+   * a non-null `agent_id` — no path joins, no re-resolution.
+   *
+   * `sinceIso` selects WHICH agents are live and nothing else. That distinction
+   * is the whole reason this is two queries instead of one. Folding the bound
+   * into the aggregate — which is what it did first — measures each agent over
+   * a WINDOW that slides forward with the clock, so a running agent's chip cost
+   * goes DOWN between two polls as its early rows fall out the back
+   * ($0.84 -> $1.01 -> $0.87 against a monotonically rising truth), and its
+   * `startedAt` — the chip sort key — walks forward every 10s while the agent's
+   * real first row never moves. So: query 1 picks the live `(session, agent)`
+   * pairs inside the window; query 2 aggregates those pairs over their FULL
+   * history. Both are batched; neither is per session.
+   *
+   * The bound still keeps ghosts out and keeps this cheap: the caller passes the
+   * widest window any agent could still count as running or just-finished in, so
+   * an agent that last wrote a row days ago is not in query 1's result and never
+   * reaches query 2. Nothing downstream can resurrect a folded session on the
+   * strength of a stale agent.
+   *
+   * `finishedAt` comes from `agent_types`, NOT from the presence of an
+   * `agent_links` result half: an async launch writes that half at LAUNCH time
+   * (`status: "async_launched"`), so it would mark every async agent finished
+   * the instant it started. See `agentCompletionFromEntry`.
+   */
+  liveSessionAgents(sessionIds: string[], sinceIso: string): Map<string, LiveAgent[]> {
+    const out = new Map<string, LiveAgent[]>();
+    if (!sessionIds.length) return out;
+    const holes = sessionIds.map(() => "?").join(",");
+
+    // Query 1 — membership only. Which (session, agent) pairs wrote a row
+    // inside the window, i.e. which ones a verdict can still fire for.
+    const live = this.db
+      .query(
+        `SELECT DISTINCT session_id AS sessionId, agent_id AS agentId
+         FROM messages
+         WHERE session_id IN (${holes})
+           AND agent_id IS NOT NULL
+           AND timestamp >= ?`,
+      )
+      .all(...([...sessionIds, sinceIso] as never[])) as {
+      sessionId: string;
+      agentId: string;
+    }[];
+    if (!live.length) return out;
+
+    // Query 2 — the numbers, UNBOUNDED over each live pair's whole history, so
+    // totals only ever grow and `startedAt` is the agent's real first row.
+    // A row-value `IN (VALUES …)` keeps the pair intact (an agent id is unique
+    // in practice, but joining on it alone would silently merge a repeat), and
+    // keeps this one statement rather than one per agent.
+    const pairHoles = live.map(() => "(?,?)").join(",");
+    const pairParams = live.flatMap((p) => [p.sessionId, p.agentId]);
+    const rows = this.db
+      .query(
+        `SELECT m.session_id AS sessionId, m.agent_id AS agentId, m.model AS model,
+                MIN(m.timestamp) AS startIso, MAX(m.timestamp) AS lastIso,
+                SUM(m.input) AS input, SUM(m.output) AS output,
+                SUM(m.cache_read) AS cacheRead,
+                SUM(m.cache_write_5m) AS cacheWrite5m,
+                SUM(m.cache_write_1h) AS cacheWrite1h,
+                COUNT(*) AS messages,
+                COALESCE(t.agent_type, l.agent_type) AS agentType,
+                l.skill AS skill,
+                t.finished_at AS finishedAt
+         FROM messages m
+         LEFT JOIN agent_types t ON t.agent_id = m.agent_id
+         LEFT JOIN (SELECT agent_id, MAX(agent_type) AS agent_type, MAX(skill) AS skill
+                    FROM agent_links WHERE agent_id IS NOT NULL
+                    GROUP BY agent_id) l
+           ON l.agent_id = m.agent_id
+         WHERE (m.session_id, m.agent_id) IN (VALUES ${pairHoles})
+         GROUP BY m.session_id, m.agent_id, m.model`,
+      )
+      .all(...(pairParams as never[])) as (Omit<GroupRow, "k"> & {
+      sessionId: string;
+      agentId: string;
+      startIso: string;
+      lastIso: string;
+      agentType: string | null;
+      skill: string | null;
+      finishedAt: string | null;
+    })[];
+
+    // Fold the per-model rows of one agent together, picking the dominant
+    // (max-cost) model exactly like `sessionTimeline` does — per-model rates and
+    // cache multipliers can't be expressed in the GROUP BY.
+    const accs = new Map<string, LiveAgent & { bestCost: number }>();
+    for (const r of rows) {
+      const key = `${r.sessionId} ${r.agentId}`;
+      const cost = costForTokens(r.model, r);
+      const tokens =
+        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      let a = accs.get(key);
+      if (!a) {
+        accs.set(
+          key,
+          (a = {
+            sessionId: r.sessionId,
+            agentId: r.agentId,
+            agentType: r.agentType,
+            skill: r.skill,
+            model: r.model,
+            startedAt: r.startIso,
+            lastActivityIso: r.lastIso,
+            totalTokens: 0,
+            costUSD: 0,
+            finishedAt: r.finishedAt,
+            bestCost: -Infinity,
+          }),
+        );
+      }
+      a.costUSD += cost;
+      a.totalTokens += tokens;
+      if (r.startIso < a.startedAt) a.startedAt = r.startIso;
+      if (r.lastIso > a.lastActivityIso) a.lastActivityIso = r.lastIso;
+      if (cost > a.bestCost || (cost === a.bestCost && r.model < a.model)) {
+        a.model = r.model;
+        a.bestCost = cost;
+      }
+    }
+
+    for (const a of accs.values()) {
+      const { bestCost: _drop, ...agent } = a;
+      const list = out.get(agent.sessionId);
+      if (list) list.push(agent);
+      else out.set(agent.sessionId, [agent]);
+    }
+    // Oldest first, then by id: a stable total order, so the chips of a session
+    // don't reshuffle between two 10s polls.
+    for (const list of out.values()) {
+      list.sort(
+        (x, y) =>
+          x.startedAt.localeCompare(y.startedAt) || x.agentId.localeCompare(y.agentId),
+      );
+    }
     return out;
   }
 
@@ -1927,11 +2207,12 @@ export class SqliteStore
    * (server → 404); `main` is null when the session is 100% subagent rows.
    *
    * A single grouped query feeds it — per `(agent_id, model)` token/time sums,
-   * with the agent type/skill joined from a per-`agent_id`-deduped `agent_links`
-   * subquery (same idiom as agentTypeTotals) so a re-linked agent can't
-   * double-count its rows. Folding to spans and picking each span's dominant
-   * model (max cost, like delegationByModel) happens in JS: per-model rates and
-   * cache multipliers can't be expressed in the GROUP BY.
+   * with the agent type resolved the same way `agentTypeTotals` does it
+   * (`agent_types` over a per-`agent_id`-deduped `agent_links` subquery, which
+   * also carries the skill) so a re-linked agent can't double-count its rows.
+   * Folding to spans and picking each span's dominant model (max cost, like
+   * delegationByModel) happens in JS: per-model rates and cache multipliers
+   * can't be expressed in the GROUP BY.
    */
   sessionTimeline(sessionId: string): SessionTimeline | null {
     const rows = this.db
@@ -1945,8 +2226,9 @@ export class SqliteStore
                 COUNT(*) AS messages,
                 ${agentFileCase("m.source_file")} AS agentFile,
                 MAX(m.source_file) AS anyFile,
-                l.agent_type AS agentType, l.skill AS skill
+                COALESCE(t.agent_type, l.agent_type) AS agentType, l.skill AS skill
          FROM messages m
+         LEFT JOIN agent_types t ON t.agent_id = m.agent_id
          LEFT JOIN (SELECT agent_id, MAX(agent_type) AS agent_type, MAX(skill) AS skill
                     FROM agent_links WHERE agent_id IS NOT NULL
                     GROUP BY agent_id) l

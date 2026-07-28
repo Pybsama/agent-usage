@@ -565,6 +565,271 @@ describe("agent-type attribution", () => {
   });
 });
 
+describe("self-declared agent types (agent_types)", () => {
+  test("a RUNNING agent resolves its type before any link half exists", () => {
+    // The case agent_links structurally cannot serve: the result half is only
+    // written when the agent RETURNS, so an in-flight agent has no link at all.
+    const store = new SqliteStore(join(dir, "at.db"), { host: "h" });
+    store.upsert(row({ messageId: "sub1", agentId: "a1", input: 1000 }));
+    store.upsertAgentType({ agentId: "a1", agentType: "code-reviewer" });
+    expect(
+      store.db.query("SELECT COUNT(*) AS n FROM agent_links").get(),
+    ).toEqual({ n: 0 });
+
+    const byType = new Map(store.agentTypeTotals().map((t) => [t.agentType, t]));
+    expect(byType.get("code-reviewer")!.input).toBe(1000);
+    expect(byType.has("(unknown agent)")).toBe(false);
+    // ...and the same resolution reaches the waterfall.
+    const tl = store.sessionTimeline("s1")!;
+    expect(tl.agents.map((a) => a.agentType)).toEqual(["code-reviewer"]);
+    store.close();
+  });
+
+  test("a legacy agent with no declared type still falls back to the link", () => {
+    const store = new SqliteStore(join(dir, "at2.db"), { host: "h" });
+    store.upsert(row({ messageId: "sub1", agentId: "old", input: 1000 }));
+    store.upsert(row({ messageId: "sub2", agentId: "never", input: 20 }));
+    // No upsertAgentType at all — a transcript that predates the field.
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "old" });
+
+    const byType = new Map(store.agentTypeTotals().map((t) => [t.agentType, t]));
+    expect(byType.get("Explore")!.input).toBe(1000);
+    // ...and one with neither source is still the honest unknown bucket.
+    expect(byType.get("(unknown agent)")!.input).toBe(20);
+    store.close();
+  });
+
+  test("a finished agent resolves the same either way", () => {
+    // Both sources present (the normal steady state once an agent returns) and
+    // they agree, so the COALESCE changes nothing about the answer.
+    const store = new SqliteStore(join(dir, "at3.db"), { host: "h" });
+    store.upsert(row({ messageId: "sub1", agentId: "a1", input: 1000 }));
+    store.upsertAgentType({ agentId: "a1", agentType: "Explore" });
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "a1", skill: "review" });
+    const byType = new Map(store.agentTypeTotals().map((t) => [t.agentType, t]));
+    expect(byType.get("Explore")!.input).toBe(1000);
+    // The skill still comes from the link half — the new table carries types only.
+    expect(store.sessionTimeline("s1")!.agents[0]!.skill).toBe("review");
+    store.close();
+  });
+
+  test("the type is first-write-wins, the finish is greatest-wins", () => {
+    const store = new SqliteStore(join(dir, "at4.db"), { host: "h" });
+    // The type arrives from the agent's own transcript, and an agent is one
+    // type for its whole life: the first answer stands.
+    store.upsertAgentType({ agentId: "a1", agentType: "Explore" });
+    store.upsertAgentType({ agentId: "a1", agentType: "something-else" });
+    // ...and the finish, later, from the parent's — which carries no type. It
+    // is NOT a constant: an agent can be notified and then RESUMED, so the
+    // LATEST terminal instant is the one worth comparing against its last row.
+    store.upsertAgentType({ agentId: "a1", agentType: null, finishedAt: "2026-07-03T10:05:00.000Z" });
+    store.upsertAgentType({ agentId: "a1", agentType: null, finishedAt: "2026-07-03T11:00:00.000Z" });
+    expect(store.db.query("SELECT * FROM agent_types WHERE agent_id='a1'").get()).toEqual({
+      agent_id: "a1",
+      agent_type: "Explore",
+      finished_at: "2026-07-03T11:00:00.000Z",
+    });
+    // An out-of-order re-observation of an EARLIER finish never rewinds it —
+    // every rescan from 0 re-emits all of them, in file order.
+    store.upsertAgentType({ agentId: "a1", agentType: null, finishedAt: "2026-07-03T10:05:00.000Z" });
+    expect(
+      (store.db.query("SELECT finished_at AS f FROM agent_types WHERE agent_id='a1'").get() as any).f,
+    ).toBe("2026-07-03T11:00:00.000Z");
+    // ...and a type-only observation never clears the finish.
+    store.upsertAgentType({ agentId: "a1", agentType: "Explore" });
+    expect(
+      (store.db.query("SELECT finished_at AS f FROM agent_types WHERE agent_id='a1'").get() as any).f,
+    ).toBe("2026-07-03T11:00:00.000Z");
+
+    // ...and in the other order (the parent read first), the type still lands.
+    store.upsertAgentType({ agentId: "a2", agentType: null, finishedAt: "2026-07-03T10:05:00.000Z" });
+    store.upsertAgentType({ agentId: "a2", agentType: "Explore" });
+    expect(store.db.query("SELECT * FROM agent_types WHERE agent_id='a2'").get()).toEqual({
+      agent_id: "a2",
+      agent_type: "Explore",
+      finished_at: "2026-07-03T10:05:00.000Z",
+    });
+    store.close();
+  });
+
+  test("the table is created on a fresh DB and added to an existing one without a migration", () => {
+    const dbPath = join(dir, "existing.db");
+    // A DB from before this PR: full current schema minus agent_types, plus a
+    // cursor and rows that must survive untouched (the 2026-07-07 incident —
+    // a cursor reset here rewrites host labels and corrupts Track B counters).
+    const store = new SqliteStore(dbPath, { host: "h" });
+    store.upsert(row({ messageId: "m1" }));
+    store.set("/tree/p/main.jsonl", { offset: 10, size: 10, mtimeMs: 1 });
+    store.db.exec("DROP TABLE agent_types");
+    store.close();
+
+    const reopened = new SqliteStore(dbPath, { host: "h" });
+    // SCHEMA re-runs on every open; IF NOT EXISTS is the entire mechanism.
+    expect(
+      reopened.db
+        .query("SELECT name FROM sqlite_master WHERE type='table' AND name='agent_types'")
+        .all(),
+    ).toEqual([{ name: "agent_types" }]);
+    // Nothing else moved: same rows, same cursor, no re-read triggered.
+    expect(reopened.count()).toBe(1);
+    expect(reopened.get("/tree/p/main.jsonl")).toEqual({ offset: 10, size: 10, mtimeMs: 1 });
+    reopened.close();
+
+    // ...and a fresh DB gets it from the same statement.
+    const fresh = new SqliteStore(join(dir, "fresh.db"), { host: "h" });
+    expect(
+      fresh.db.query("SELECT COUNT(*) AS n FROM agent_types").get(),
+    ).toEqual({ n: 0 });
+    fresh.close();
+  });
+
+  test("the scanner feeds the store's table end to end", () => {
+    const tree = join(dir, "tree");
+    const agentDir = join(tree, "p", "s1", "subagents");
+    require("node:fs").mkdirSync(agentDir, { recursive: true });
+    writeFileSync(
+      join(agentDir, "agent-a1.jsonl"),
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-07-03T10:00:00.000Z",
+        cwd: "/Users/rune/source/private/torrent-manager",
+        sessionId: "s1",
+        agentId: "a1",
+        attributionAgent: "code-reviewer",
+        requestId: "r1",
+        message: {
+          id: "m1",
+          model: "claude-opus-4-8",
+          usage: { input_tokens: 100, output_tokens: 10 },
+        },
+      }) + "\n",
+    );
+    const store = new SqliteStore(join(dir, "e2e.db"), { host: "h" });
+    new UsageScanner({ ...scanOpts, cursors: store, rows: store, agentTypes: store }).scan([tree]);
+    expect(store.agentTypeTotals().map((t) => t.agentType)).toEqual(["code-reviewer"]);
+    store.close();
+  });
+});
+
+describe("liveSessionAgents", () => {
+  const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
+
+  test("one query returns every live session's recent agents, typed and flagged", () => {
+    const store = new SqliteStore(join(dir, "la.db"), { host: "h" });
+    // s1: one running agent (typed by its own transcript) and one that returned
+    // (its parent recorded a finish). BOTH have an agent_links result half —
+    // that half is the async LAUNCH, which is why it cannot be the
+    // running/finished discriminator.
+    store.upsert(row({ messageId: "r1", sessionId: "s1", agentId: "run", input: 1000, timestamp: iso(20_000) }));
+    store.upsert(row({ messageId: "r2", sessionId: "s1", agentId: "run", input: 500, timestamp: iso(5_000) }));
+    store.upsertAgentType({ agentId: "run", agentType: "code-reviewer" });
+    store.upsertLink({ toolUseId: "t0", agentType: "code-reviewer", agentId: "run" });
+    store.upsert(row({ messageId: "f1", sessionId: "s1", agentId: "done", input: 200, timestamp: iso(60_000) }));
+    store.upsertAgentType({ agentId: "done", agentType: "Explore", finishedAt: iso(55_000) });
+    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "done", skill: "review" });
+    // s2: its own agent, and a main-loop row that must never show up as one.
+    store.upsert(row({ messageId: "o1", sessionId: "s2", agentId: "other", input: 10, timestamp: iso(5_000) }));
+    store.upsert(row({ messageId: "mn", sessionId: "s2", agentId: null, input: 10, timestamp: iso(5_000) }));
+
+    const map = store.liveSessionAgents(["s1", "s2"], iso(10 * 60_000));
+    const s1 = map.get("s1")!;
+    expect(s1.map((a) => a.agentId)).toEqual(["done", "run"]); // oldest first
+    const run = s1.find((a) => a.agentId === "run")!;
+    expect(run.agentType).toBe("code-reviewer");
+    expect(run.finishedAt).toBeNull();
+    expect(run.totalTokens).toBe(1000 + 500 + 20); // both rows folded together
+    expect(run.costUSD).toBeGreaterThan(0);
+    expect(run.model).toBe("claude-opus-4-8");
+    expect(Date.parse(run.startedAt)).toBeLessThan(Date.parse(run.lastActivityIso));
+    const done = s1.find((a) => a.agentId === "done")!;
+    expect(done.finishedAt).not.toBeNull();
+    expect(done.skill).toBe("review");
+    // Sessions are kept apart, and the main loop is not an agent.
+    expect(map.get("s2")!.map((a) => a.agentId)).toEqual(["other"]);
+    store.close();
+  });
+
+  test("the since bound excludes stale agents entirely", () => {
+    // The ghost guard: an agent of a long-idle session never reaches the caller,
+    // so it can neither render a chip nor vouch for the session's state.
+    const store = new SqliteStore(join(dir, "la2.db"), { host: "h" });
+    store.upsert(row({ messageId: "g1", sessionId: "s1", agentId: "ghost", timestamp: iso(3 * 86_400_000) }));
+    expect(store.liveSessionAgents(["s1"], iso(10 * 60_000)).size).toBe(0);
+    expect(store.liveSessionAgents(["s1"], iso(4 * 86_400_000)).get("s1")!).toHaveLength(1);
+    store.close();
+  });
+
+  test("an untyped agent comes back typeless rather than not at all", () => {
+    const store = new SqliteStore(join(dir, "la3.db"), { host: "h" });
+    store.upsert(row({ messageId: "n1", sessionId: "s1", agentId: "new", timestamp: iso(2_000) }));
+    const a = store.liveSessionAgents(["s1"], iso(60_000)).get("s1")![0]!;
+    expect(a.agentType).toBeNull();
+    expect(a.finishedAt).toBeNull();
+    store.close();
+  });
+
+  test("no sessions means no query and an empty map", () => {
+    const store = new SqliteStore(join(dir, "la4.db"), { host: "h" });
+    expect(store.liveSessionAgents([], iso(60_000)).size).toBe(0);
+    store.close();
+  });
+
+  test("totals and startedAt cover the agent's FULL history, not the window", () => {
+    // The window selects WHICH agents are live; it must not measure them. With
+    // the bound folded into the aggregate, a long-running agent's chip cost went
+    // DOWN between polls as its early rows fell out the back, and its startedAt
+    // (the chip sort key) walked forward every 10s while its real first row
+    // never moved.
+    const store = new SqliteStore(join(dir, "la5.db"), { host: "h" });
+    const oldIso = iso(60 * 60_000);
+    store.upsert(row({ messageId: "h1", sessionId: "s1", agentId: "long", input: 4000, timestamp: oldIso }));
+    store.upsert(row({ messageId: "h2", sessionId: "s1", agentId: "long", input: 3000, timestamp: iso(30 * 60_000) }));
+    store.upsert(row({ messageId: "h3", sessionId: "s1", agentId: "long", input: 1000, timestamp: iso(5_000) }));
+
+    const wide = store.liveSessionAgents(["s1"], iso(2 * 60 * 60_000)).get("s1")![0]!;
+    const narrow = store.liveSessionAgents(["s1"], iso(60_000)).get("s1")![0]!;
+    // Same agent, same numbers, whatever the window: it is still live either way.
+    expect(narrow.totalTokens).toBe(wide.totalTokens);
+    expect(narrow.costUSD).toBeCloseTo(wide.costUSD, 10);
+    expect(narrow.startedAt).toBe(oldIso);
+    expect(wide.startedAt).toBe(oldIso);
+    // ...and the window still decides membership: no row inside it, no agent.
+    expect(store.liveSessionAgents(["s1"], iso(1_000)).size).toBe(0);
+    store.close();
+  });
+});
+
+describe("sessionActivitySpans", () => {
+  const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
+
+  test("lastIso is the MAIN loop's newest row; firstIso spans all of them", () => {
+    // A subagent writes under its PARENT's session_id, so an unrestricted MAX
+    // made the "transcript grew" signal fire on subagent rows — which is signal
+    // 3's job, on the same rows at the same lag. Restricted, each signal means
+    // what its name says.
+    const store = new SqliteStore(join(dir, "spans.db"), { host: "h" });
+    const firstIso = iso(60 * 60_000);
+    const mainIso = iso(30 * 60_000);
+    const freshIso = iso(5_000);
+    store.upsert(row({ messageId: "s0", sessionId: "s1", agentId: "ag", timestamp: firstIso }));
+    store.upsert(row({ messageId: "s1m", sessionId: "s1", agentId: null, timestamp: mainIso }));
+    store.upsert(row({ messageId: "s2a", sessionId: "s1", agentId: "ag", timestamp: freshIso }));
+
+    const span = store.sessionActivitySpans(["s1"]).get("s1")!;
+    expect(span.lastIso).toBe(mainIso);
+    // The burn anchor is still the session's genuine first row, agent or not.
+    expect(span.firstIso).toBe(firstIso);
+
+    // A session whose ONLY rows are its subagents' has no transcript signal at
+    // all — it reaches `working` through the running-agent signal or not at all.
+    store.upsert(row({ messageId: "d1", sessionId: "s2", agentId: "ag2", timestamp: freshIso }));
+    const del = store.sessionActivitySpans(["s2"]).get("s2")!;
+    expect(del.lastIso).toBeNull();
+    expect(del.firstIso).toBe(freshIso);
+    store.close();
+  });
+});
+
 describe("pre-agent-attribution DB migration", () => {
   test("adds agent_id, backfills from subagent paths, resets main cursors", () => {
     const dbPath = join(dir, "old.db");

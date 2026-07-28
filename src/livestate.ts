@@ -30,16 +30,28 @@
 //      without turning a finished turn into minutes of phantom "working".
 //      Deliberately NOT `total_duration_ms`, which advances on every render and
 //      is therefore a liveness signal for the STATUS LINE, not for the session.
-//   2. TRANSCRIPT GROWTH, from the DB (`transcriptMaxTsMs`). This covers TURN
-//      BOUNDARIES and sessions whose heartbeats went missing — NOT, despite an
-//      earlier claim here, a single long tool call. A 30-minute Bash writes one
-//      `tool_use` row when it starts and one `tool_result` row when it ends and
-//      NOTHING in between, so the transcript is exactly as frozen as the
-//      counters for the whole call. Long-tool false-idle is a known, accepted
-//      gap until PR 3's `runningAgentCount` covers the delegated case.
-//   3. RUNNING AGENTS (`runningAgentCount`). Fed as 0 until PR 3, which is why
-//      a session whose work is entirely delegated can still read idle for one
-//      PR — known, and resolved there.
+//   2. TRANSCRIPT GROWTH, from the DB (`transcriptMaxTsMs`) — the MAIN LOOP's
+//      rows only. This covers TURN BOUNDARIES and sessions whose heartbeats
+//      went missing — NOT, despite an earlier claim here, a single long tool
+//      call. A 30-minute Bash writes one `tool_use` row when it starts and one
+//      `tool_result` row when it ends and NOTHING in between, so the transcript
+//      is exactly as frozen as the counters for the whole call. Long-tool
+//      false-idle remains a known, accepted gap for a tool the MAIN loop runs;
+//      signal 3 covers the delegated case.
+//   3. RUNNING AGENTS (`runningAgentCount`, PR 3). A session whose work is
+//      entirely delegated moves no counters and grows no MAIN transcript while
+//      its subagent runs. The subagent's OWN transcript is growing the whole
+//      time, and that is what this counts (see `agentLiveState`) — same
+//      lag-compensated window, same extend-only rule.
+//
+// Why signal 2 is scoped to the main loop: a subagent's rows carry its PARENT's
+// `session_id`, so an unscoped `MAX(timestamp)` fires signal 2 on exactly the
+// rows that make signal 3 fire, at the same lag. Measured on the real corpus,
+// the two were the same signal (all-rows max 18:37:13 vs main-only 18:32:58 for
+// a delegating session), which made this a THREE-signal machine with two of them
+// welded together — and made the delegation case read `working` for a reason the
+// code did not claim. Scoped, each says what its name says, and a session doing
+// all its work in subagents reaches `working` through signal 3 alone.
 //
 // Signals 2 and 3 may only ever EXTEND `working`. That is not a stylistic
 // choice: DB-derived signals are late by construction (a mac pro's rows reach
@@ -98,6 +110,92 @@ export const LOCAL_SIGNAL_LAG_MS = 75_000;
 export const MAX_SIGNAL_SKEW_MS = 30_000;
 
 /**
+ * How long a RETURNED subagent stays on its session's row as "just finished"
+ * before it drops out of the payload.
+ *
+ * Long enough to answer "what did that session just do" after looking away for
+ * a moment, short enough that a row's chips describe the present. It is also an
+ * upper bound on how far back the agent query has to look, which is what keeps
+ * that query off a session's full history.
+ */
+export const AGENT_LINGER_MS = 3 * 60_000;
+
+/**
+ * Slack allowed when comparing an agent's last ROW against its recorded FINISH.
+ *
+ * The two instants come from different FILES written by different processes —
+ * the agent's own transcript and its parent's — so the ordering between them is
+ * only approximate. Without any tolerance a 1 ms inversion (a last row stamped
+ * a millisecond after the notification the parent had already written) reads as
+ * "resumed", and the finished agent goes back to `running` for a full window:
+ * a pulsing chip and a session held `working` for ~4 minutes after it stopped.
+ *
+ * 1.5 s is wide enough for that cross-file write ordering and far too narrow to
+ * mask a real resume, which is measured in tens of seconds at minimum (the
+ * smallest genuine resume gap in the corpus is over a minute).
+ */
+export const AGENT_FINISH_TOLERANCE_MS = 1_500;
+
+/**
+ * How one recently-active subagent reads right now, or null when it should not
+ * be shown at all.
+ *
+ * Same shape of rule as the DB-derived session signals above, and for the same
+ * reason: an agent's rows reach this DB late (local ingest ~1 min, a pushed
+ * remote minutes), so recency is measured with the host's `signalLagMs`
+ * allowance and future-dated rows past the skew bound are no evidence at all.
+ *
+ * - `running` — still writing rows inside the (lag-compensated) working window,
+ *   with no recorded finish AFTER its last row. This is what feeds
+ *   `runningAgentCount`.
+ * - `just-finished` — its parent recorded it returning; kept briefly, then gone.
+ * - `null` — dropped: too old to be either. That includes an agent that stopped
+ *   writing without ever returning (a crashed or cancelled one), and every
+ *   agent of a long-idle session. The bound is deliberate — a stale agent must
+ *   never vouch for a session, or a ghost row would unfold itself.
+ *
+ * `finishedAtMs` is compared against the agent's last row rather than simply
+ * believed: a notified agent can be RESUMED (the CLI says so in the
+ * notification itself), and rows written WELL after the recorded finish are the
+ * agent plainly still working. Trusting the flag outright would render a
+ * resumed agent as finished until it dropped off the row entirely; trusting the
+ * comparison to the millisecond would do the opposite, since the two instants
+ * are written by different processes into different files — hence
+ * `AGENT_FINISH_TOLERANCE_MS`.
+ */
+export function agentLiveState(
+  lastActivityMs: number,
+  finishedAtMs: number | null,
+  signalLagMs: number,
+  nowMs: number,
+): "running" | "just-finished" | null {
+  if (!Number.isFinite(lastActivityMs)) return null;
+  const lag = Math.max(0, signalLagMs);
+  const age = nowMs - lastActivityMs;
+  if (age < -MAX_SIGNAL_SKEW_MS) return null;
+  const stopped =
+    finishedAtMs !== null &&
+    Number.isFinite(finishedAtMs) &&
+    lastActivityMs <= finishedAtMs + AGENT_FINISH_TOLERANCE_MS;
+  if (!stopped) return age <= WORKING_WINDOW_MS + lag ? "running" : null;
+  return age <= AGENT_LINGER_MS + lag ? "just-finished" : null;
+}
+
+/**
+ * How far back the live-agent query has to look for ONE host, given its signal
+ * lag: the widest window either verdict above can still fire in. Anything older
+ * can only ever be dropped, so it never has to leave the DB.
+ *
+ * The `Math.max` is redundant at today's constants (`AGENT_LINGER_MS` is 3 min,
+ * `WORKING_WINDOW_MS` 90 s) and is kept deliberately: it states that the bound
+ * is "whichever verdict reaches furthest back", so tuning either constant
+ * independently cannot silently truncate the query behind the other one.
+ */
+export function agentWindowMs(signalLagMs: number): number {
+  return Math.max(WORKING_WINDOW_MS, AGENT_LINGER_MS) + Math.max(0, signalLagMs);
+}
+
+/**
  * Idle age past which a session is a GHOST — a terminal tab left open for days,
  * whose status line still renders every 10s (PR 0: 4 of 6 beating sessions).
  * The panel folds these away, and the server skips their burn query.
@@ -143,7 +241,14 @@ export interface LiveSignals {
    * the session has no rows yet (brand new, or ingest hasn't caught up).
    */
   transcriptMaxTsMs: number | null;
-  /** Delegated agents currently running. Always 0 until PR 3 lands. */
+  /**
+   * Delegated agents currently running (`agentLiveState` === "running" for this
+   * session). A session whose main loop is blocked waiting on a subagent moves
+   * no counters and grows no main transcript, so this is the signal that keeps
+   * it out of a false `idle`. Bounded by the same lag-compensated window as the
+   * transcript signal, so it can only ever EXTEND `working` — a finished or
+   * stale agent contributes nothing.
+   */
   runningAgentCount: number;
   /** Per-host allowance for the lateness of the two DB-derived signals. */
   signalLagMs: number;

@@ -394,6 +394,26 @@ interface LiveSession {
    * ingested rows at all, or is a folded-away ghost the server didn't measure.
    */
   burnPerHour: number | null;
+  /**
+   * Subagents this session is running right now, plus the ones that returned in
+   * the last few minutes (live-agents PR 3). Transcript-derived, so it lags the
+   * host's ingest like every other DB-derived figure on this panel — the host
+   * group's "synced host" note already covers that for the whole group.
+   * Optional: a payload from a server that predates PR 3 has no field at all.
+   */
+  agents?: LiveAgentChip[];
+}
+/** One delegated subagent of a live session, as a row chip. */
+interface LiveAgentChip {
+  agentId: string;
+  /** Null only pre-ingest, or for a legacy transcript with no link yet. */
+  agentType: string | null;
+  skill: string | null;
+  model: string | null;
+  state: "running" | "just-finished";
+  tokens: number;
+  costUSD: number;
+  startedAt: string;
 }
 interface LiveHost {
   host: string;
@@ -993,6 +1013,51 @@ function projectedPct(s: LiveSession, lim: Limits | null): number | null {
   );
 }
 
+/** How many agent chips one row shows before collapsing the rest into "+N". */
+const LIVE_AGENT_CHIP_MAX = 4;
+
+/**
+ * One delegated subagent as a chip: `code-reviewer · opus-5 · $0.84`.
+ *
+ * The two states are deliberately close in weight — a running agent and one
+ * that returned ten seconds ago are the same kind of fact about the row, and the
+ * difference is legible without being a second traffic light next to the state
+ * dot. Running chips get the accent border and a live dot; just-finished ones
+ * dim to the muted palette and lose the dot.
+ *
+ * A typeless chip is not an error state: for a few seconds after an agent starts
+ * its transcript hasn't been ingested, so nothing on this machine knows its type
+ * yet. It says so in the tooltip rather than rendering an alarming label.
+ */
+function liveAgentChip(a: LiveAgentChip): HTMLElement {
+  const running = a.state === "running";
+  const parts = [
+    a.agentType ?? "agent",
+    a.model ? modelLabel(a.model) : null,
+    formatUsd(a.costUSD),
+  ].filter((p): p is string => !!p);
+  const chip = el(
+    "span",
+    { class: running ? "pill agent-pill" : "pill agent-pill done" },
+    parts.join(" · "),
+  );
+  if (running) chip.prepend(el("span", { class: "agent-dot" }));
+  if (!a.agentType) {
+    // `.untyped`, not `.muted`: the latter is defined earlier in the sheet and
+    // loses to `.agent-pill` on specificity, so it changed nothing at all.
+    chip.classList.add("untyped");
+    chip.title =
+      "subagent type not known yet — its transcript hasn't been ingested " +
+      "(or it predates the type field)";
+  } else {
+    chip.title =
+      `${running ? "running" : "just finished"} subagent` +
+      (a.skill ? ` · launched inside /${a.skill}` : "") +
+      ` · started ${a.startedAt}`;
+  }
+  return chip;
+}
+
 /** One session line: dot, identity, state age, money, context. */
 function liveRow(s: LiveSession, nowMs: number, lim: Limits | null): HTMLElement {
   // Keyed by session id, and the click target is a closure over THIS session —
@@ -1033,6 +1098,32 @@ function liveRow(s: LiveSession, nowMs: number, lim: Limits | null): HTMLElement
   row.append(age);
 
   const chips = el("span", { class: "live-chips" });
+  // Delegated work first: it explains the row's state (a session can read
+  // `working` purely because one of these is running) and it is the part that
+  // changes fastest. Running agents lead, so a long list never buries them.
+  const agents = [...(s.agents ?? [])].sort(
+    (a, b) =>
+      (a.state === b.state ? 0 : a.state === "running" ? -1 : 1) ||
+      a.startedAt.localeCompare(b.startedAt) ||
+      a.agentId.localeCompare(b.agentId),
+  );
+  if (agents.length) {
+    // Their own group, so the row's width cap and clipping land on THESE chips
+    // (see `.live-agents`) rather than on the cost/burn/context pills after
+    // them, which must stay visible on every row.
+    const agentChips = el("span", { class: "live-agents" });
+    for (const a of agents.slice(0, LIVE_AGENT_CHIP_MAX)) agentChips.append(liveAgentChip(a));
+    if (agents.length > LIVE_AGENT_CHIP_MAX) {
+      agentChips.append(
+        el(
+          "span",
+          { class: "pill agent-pill done", title: "more subagents than fit on the row" },
+          `+${agents.length - LIVE_AGENT_CHIP_MAX}`,
+        ),
+      );
+    }
+    chips.append(agentChips);
+  }
   if (s.sessionCostUSD !== null) {
     chips.append(
       el("span", { class: "live-cost", title: "session cost (subagents included)" }, formatUsd(s.sessionCostUSD)),
@@ -1104,13 +1195,12 @@ function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null
       {
         class: "muted",
         style: "font-size:12px",
-        // The known gap, said out loud rather than left to be discovered: work
-        // done entirely by subagents doesn't move the parent's status line at
-        // the moment the subagent is running, so a purely delegating session
-        // can read idle until the running-agent signal lands.
+        // Says what the dot actually means, including the third signal that
+        // covers delegation: a session whose work is entirely in subagents moves
+        // no counters of its own, and used to read idle for that reason alone.
         title:
-          "working = its counters or transcript moved in the last 90s; a session " +
-          "whose work is entirely delegated to subagents may read idle",
+          "working = its counters or its main transcript moved in the last 90s, " +
+          "or one of its subagents is still running",
       },
       `${working} working · ${total} open`,
     ),

@@ -1908,6 +1908,134 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(s.burnPerHour).toBe(0);
   });
 
+  test("/api/live carries running + just-finished agents, and a running one reads working", async () => {
+    const nowMs = Date.now();
+    const arow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+      dedupKey: `${over.messageId} req`,
+      requestId: "req",
+      timestamp: new Date(nowMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "live-delegating",
+      sourceFile: "/nowhere/agent.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...over,
+    });
+    // A session whose MAIN loop wrote nothing recent — its only fresh rows are a
+    // subagent's. Its counters never move (one beat, nothing to compare), and
+    // without the running-agent signal it would read idle while working.
+    store.upsert(
+      arow({
+        messageId: "del-main",
+        agentId: null,
+        timestamp: new Date(nowMs - 6 * 60 * 60_000).toISOString(),
+      }),
+    );
+    store.upsert(arow({ messageId: "del-run", agentId: "ag-run" }));
+    store.upsertAgentType({ agentId: "ag-run", agentType: "code-reviewer" });
+    // The async LAUNCH half — present for a running agent, which is exactly why
+    // it cannot be the finished signal.
+    store.upsertLink({ toolUseId: "tu-run", agentType: "code-reviewer", agentId: "ag-run" });
+    // ...plus one that returned a moment ago: still shown, briefly.
+    store.upsert(
+      arow({
+        messageId: "del-done",
+        agentId: "ag-done",
+        timestamp: new Date(nowMs - 30_000).toISOString(),
+      }),
+    );
+    store.upsertAgentType({
+      agentId: "ag-done",
+      agentType: "Explore",
+      finishedAt: new Date(nowMs - 29_000).toISOString(),
+    });
+    store.upsertLink({ toolUseId: "tu-done", agentType: "Explore", agentId: "ag-done" });
+    // ...and one that last wrote days ago: never in the payload at all, so it
+    // can neither render nor keep a ghost session out of the idle fold.
+    store.upsert(
+      arow({
+        messageId: "del-ghost",
+        agentId: "ag-ghost",
+        timestamp: new Date(nowMs - 3 * 86_400_000).toISOString(),
+      }),
+    );
+    store.upsertAgentType({
+      agentId: "ag-ghost",
+      agentType: "stale-agent",
+      finishedAt: new Date(nowMs - 3 * 86_400_000 + 1_000).toISOString(),
+    });
+
+    expect((await beat(hbBody({ sessionId: "live-delegating" }))).status).toBe(200);
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const s = body.hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-delegating");
+
+    const byId = new Map(s.agents.map((a: any) => [a.agentId, a]));
+    expect([...byId.keys()].sort()).toEqual(["ag-done", "ag-run"]);
+    const run: any = byId.get("ag-run");
+    expect(run.agentType).toBe("code-reviewer");
+    expect(run.state).toBe("running");
+    expect(run.model).toBe("claude-opus-4-8");
+    expect(run.tokens).toBe(1500);
+    expect(run.costUSD).toBeGreaterThan(0);
+    expect(typeof run.startedAt).toBe("string");
+    expect((byId.get("ag-done") as any).state).toBe("just-finished");
+    // The point of the whole signal: flat counters, a stale main transcript, and
+    // the session still reads working because a subagent is running.
+    expect(s.state).toBe("working");
+    expect(s.lastAdvancedAtMs).toBeNull();
+  });
+
+  test("a delegation-only session reaches working through signal 3 alone", async () => {
+    // The acceptance case, with signal 2 provably out of the way: this session
+    // has NO main-loop rows in the window at all (its only recent rows are its
+    // subagent's, which carry the parent's session_id), so the transcript
+    // signal is null and the running-agent signal is the only thing left. It
+    // used to pass for the wrong reason — an unscoped MAX(timestamp) fired
+    // signal 2 on those same subagent rows.
+    const nowMs = Date.now();
+    const drow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+      dedupKey: `${over.messageId} req`,
+      requestId: "req",
+      timestamp: new Date(nowMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "live-signal3",
+      sourceFile: "/nowhere/agent.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...over,
+    });
+    // Main loop: silent for six hours. Subagent: writing right now.
+    store.upsert(
+      drow({ messageId: "s3-main", agentId: null, timestamp: new Date(nowMs - 6 * 60 * 60_000).toISOString() }),
+    );
+    store.upsert(drow({ messageId: "s3-agent", agentId: "ag-s3" }));
+    store.upsertAgentType({ agentId: "ag-s3", agentType: "general-purpose" });
+
+    expect((await beat(hbBody({ sessionId: "live-signal3" }))).status).toBe(200);
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const s = body.hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-signal3");
+    // Signal 2 is genuinely absent: the newest MAIN-loop row is six hours old,
+    // which is what the handler reads (the payload doesn't carry the signal).
+    const span = store.sessionActivitySpans(["live-signal3"]).get("live-signal3")!;
+    expect(nowMs - Date.parse(span.lastIso!)).toBeGreaterThan(60 * 60_000);
+    expect(s.agents.map((a: any) => a.state)).toEqual(["running"]);
+    expect(s.state).toBe("working");
+  });
+
   test("an unaliased host is grouped on its own and reported, not silently merged", async () => {
     // No alias and no rows for the session => the raw name passes through as a
     // separate group, and /api/live says so.

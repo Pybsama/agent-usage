@@ -1,5 +1,9 @@
 import { expect, test, describe } from "bun:test";
 import {
+  AGENT_FINISH_TOLERANCE_MS,
+  AGENT_LINGER_MS,
+  agentLiveState,
+  agentWindowMs,
   isFoldedIdle,
   lastActiveAtMs,
   liveState,
@@ -177,7 +181,8 @@ describe("liveState", () => {
       liveState(prev, hb(), { transcriptMaxTsMs: null, runningAgentCount: 2, signalLagMs: 0 }, T0)
         .state,
     ).toBe("working");
-    // The PR 3 gap, stated: fed 0, the same session reads idle.
+    // ...and with no running agent the same flat session is honestly idle: the
+    // signal only ever turns `working` ON.
     expect(liveState(prev, hb(), QUIET, T0).state).toBe("idle");
   });
 
@@ -398,6 +403,90 @@ describe("transcript timestamps from a skewed clock", () => {
       liveState(prev, null, { ...QUIET, transcriptMaxTsMs: T0 + aheadMs }, T0).state;
     expect(edge(MAX_SIGNAL_SKEW_MS)).toBe("working");
     expect(edge(MAX_SIGNAL_SKEW_MS + 1)).toBe("idle");
+  });
+});
+
+describe("agentLiveState", () => {
+  test("an unfinished agent writing rows inside the window is running", () => {
+    expect(agentLiveState(T0 - 10_000, null, 0, T0)).toBe("running");
+    expect(agentLiveState(T0 - WORKING_WINDOW_MS, null, 0, T0)).toBe("running");
+  });
+
+  test("a returned agent lingers briefly, then drops", () => {
+    expect(agentLiveState(T0 - 10_000, T0 - 9_000, 0, T0)).toBe("just-finished");
+    expect(agentLiveState(T0 - AGENT_LINGER_MS, T0 - AGENT_LINGER_MS, 0, T0)).toBe(
+      "just-finished",
+    );
+    expect(
+      agentLiveState(T0 - AGENT_LINGER_MS - 1_000, T0 - AGENT_LINGER_MS - 1_000, 0, T0),
+    ).toBeNull();
+  });
+
+  test("a RESUMED agent reads running again, not finished forever", () => {
+    // A task-notification fires every time an agent stops, and the same agent
+    // can be sent another message. Rows written AFTER the recorded finish are
+    // the agent plainly still working, so the flag alone never decides.
+    expect(agentLiveState(T0 - 5_000, T0 - 60_000, 0, T0)).toBe("running");
+  });
+
+  test("the row-vs-finish comparison tolerates cross-file write ordering", () => {
+    // The two instants come from different FILES written by different processes
+    // (the agent's transcript and its parent's), so their ordering is only
+    // approximate. Without tolerance a 1 ms inversion flipped a finished agent
+    // back to `running` for a full window — a pulsing chip on a dead agent.
+    const finish = T0 - 10_000;
+    expect(agentLiveState(finish + 1, finish, 0, T0)).toBe("just-finished");
+    expect(agentLiveState(finish + AGENT_FINISH_TOLERANCE_MS, finish, 0, T0)).toBe(
+      "just-finished",
+    );
+    // ...and just past it is a real resume again, which must still read running.
+    expect(agentLiveState(finish + AGENT_FINISH_TOLERANCE_MS + 1, finish, 0, T0)).toBe(
+      "running",
+    );
+    // The tolerance is far too narrow to mask a genuine resume (measured in
+    // tens of seconds at minimum).
+    expect(agentLiveState(T0 - 5_000, T0 - 60_000, 0, T0)).toBe("running");
+  });
+
+  test("an agent that stopped writing without returning drops out too", () => {
+    // Crashed, cancelled, or simply beyond the allowance: not evidence of
+    // anything, so it neither renders nor vouches for the session.
+    expect(agentLiveState(T0 - WORKING_WINDOW_MS - 1_000, null, 0, T0)).toBeNull();
+    expect(agentLiveState(T0 - 3 * 86_400_000, null, 0, T0)).toBeNull();
+    // ...which is what keeps a days-idle ghost session from being unfolded by a
+    // stale agent: no verdict, so `runningAgentCount` stays 0.
+    const old = T0 - 3 * 86_400_000;
+    expect(agentLiveState(old, old, REMOTE_SIGNAL_LAG_MS, T0)).toBeNull();
+  });
+
+  test("recency is lag-compensated per host, like every other DB signal", () => {
+    // A pushed remote's rows are minutes old even mid-burst. Without the
+    // allowance its busiest session would show no running agents at all.
+    const age = WORKING_WINDOW_MS + 60_000;
+    expect(agentLiveState(T0 - age, null, 0, T0)).toBeNull();
+    expect(agentLiveState(T0 - age, null, REMOTE_SIGNAL_LAG_MS, T0)).toBe("running");
+    expect(agentLiveState(T0 - age, null, LOCAL_SIGNAL_LAG_MS, T0)).toBe("running");
+  });
+
+  test("a future-dated row past the skew bound is no evidence at all", () => {
+    // Small negative ages are honest clock drift between machines; a host
+    // running minutes ahead would otherwise pin every one of its agents running.
+    expect(agentLiveState(T0 + 5_000, null, 0, T0)).toBe("running");
+    expect(agentLiveState(T0 + MAX_SIGNAL_SKEW_MS + 1_000, null, 0, T0)).toBeNull();
+    expect(agentLiveState(NaN, null, 0, T0)).toBeNull();
+    // An unparseable finish instant is ignored, never read as "finished at NaN".
+    expect(agentLiveState(T0 - 5_000, NaN, 0, T0)).toBe("running");
+  });
+
+  test("the query window covers the widest verdict either state can reach", () => {
+    expect(agentWindowMs(0)).toBe(Math.max(WORKING_WINDOW_MS, AGENT_LINGER_MS));
+    expect(agentWindowMs(REMOTE_SIGNAL_LAG_MS)).toBe(
+      Math.max(WORKING_WINDOW_MS, AGENT_LINGER_MS) + REMOTE_SIGNAL_LAG_MS,
+    );
+    // Anything the window excludes could only ever have been dropped anyway.
+    const oldest = T0 - agentWindowMs(REMOTE_SIGNAL_LAG_MS) - 1;
+    expect(agentLiveState(oldest, null, REMOTE_SIGNAL_LAG_MS, T0)).toBeNull();
+    expect(agentLiveState(oldest, oldest, REMOTE_SIGNAL_LAG_MS, T0)).toBeNull();
   });
 });
 

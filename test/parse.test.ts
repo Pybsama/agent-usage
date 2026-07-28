@@ -1,6 +1,8 @@
 import { expect, test, describe } from "bun:test";
 import {
+  agentCompletionFromEntry,
   agentLinksFromEntry,
+  agentTypeFromEntry,
   firstUserTextFromEntry,
   isUserTurnBoundary,
   mcpServersFromEntry,
@@ -181,6 +183,160 @@ describe("agentLinksFromEntry", () => {
         toolUseResult: { stdout: "ok" },
       }),
     ).toEqual([]);
+  });
+});
+
+describe("agentTypeFromEntry", () => {
+  const agentFile = "/p/s1/subagents/agent-a1.jsonl";
+
+  test("an assistant line's attributionAgent types its own agent, from the line's id", () => {
+    expect(
+      agentTypeFromEntry(
+        { type: "assistant", agentId: "a1", attributionAgent: "code-reviewer" },
+        agentFile,
+      ),
+    ).toEqual({ agentId: "a1", agentType: "code-reviewer" });
+  });
+
+  test("falls back to the agent id in the path, like rowFromEntry does", () => {
+    expect(agentTypeFromEntry({ attributionAgent: "Explore" }, agentFile)).toEqual({
+      agentId: "a1",
+      agentType: "Explore",
+    });
+  });
+
+  test("main-session lines never yield a type", () => {
+    // Real main transcripts DO carry the key — set to null — on some lines, and
+    // they have no agent id at all. Both guards have to hold.
+    expect(agentTypeFromEntry({ type: "user", attributionAgent: null }, "/p/s1.jsonl")).toBeNull();
+    expect(agentTypeFromEntry({ type: "assistant" }, "/p/s1.jsonl")).toBeNull();
+    expect(agentTypeFromEntry({ attributionAgent: "Explore" }, "/p/s1.jsonl")).toBeNull();
+    expect(agentTypeFromEntry({ attributionAgent: "", agentId: "a1" }, agentFile)).toBeNull();
+    expect(agentTypeFromEntry(null, agentFile)).toBeNull();
+  });
+});
+
+describe("agentCompletionFromEntry", () => {
+  const ts = "2026-07-03T10:05:00.000Z";
+
+  test("an async launch is NOT a completion", () => {
+    // The measured trap: every modern Agent launch is async, and its
+    // toolUseResult.agentId half is written at LAUNCH time. Reading that as a
+    // finish would mark every subagent finished the moment it started.
+    expect(
+      agentCompletionFromEntry({
+        type: "user",
+        timestamp: ts,
+        toolUseResult: { agentId: "a1", isAsync: true, status: "async_launched" },
+      }),
+    ).toBeNull();
+  });
+
+  test("a synchronous completed tool result finishes AND types the agent", () => {
+    expect(
+      agentCompletionFromEntry({
+        type: "user",
+        timestamp: ts,
+        toolUseResult: { agentId: "a1", status: "completed", agentType: "Explore" },
+      }),
+    ).toEqual({ agentId: "a1", agentType: "Explore", finishedAt: ts });
+  });
+
+  // A real subagent id: `a` + 16 hex, the shape 662 of 662 in the corpus have.
+  const AID = "a0123456789abcdef";
+  const notif = (id: string, status: string) =>
+    `<task-notification>\n<task-id>${id}</task-id>\n<status>${status}</status>\n` +
+    "<result>done</result>\n</task-notification>";
+
+  test("a task-notification finishes an async agent, in all three shapes", () => {
+    const blob = notif(AID, "completed");
+    const expected = { agentId: AID, agentType: null, finishedAt: ts };
+    // queue-operation content, the injected user turn, and the attachment copy.
+    expect(agentCompletionFromEntry({ type: "queue-operation", timestamp: ts, content: blob })).toEqual(expected);
+    expect(
+      agentCompletionFromEntry({
+        type: "user",
+        timestamp: ts,
+        message: { role: "user", content: blob },
+      }),
+    ).toEqual(expected);
+    expect(
+      agentCompletionFromEntry({ type: "attachment", timestamp: ts, attachment: { prompt: blob } }),
+    ).toEqual(expected);
+  });
+
+  test("every TERMINAL status is a finish, not just completed", () => {
+    // The corpus carries failed (80), killed (6) and stopped (2) as well, and
+    // some samples only ever emit `failed`. Reading only `completed` left a dead
+    // agent pulsing as `running` and its session `working` for a full window.
+    for (const status of ["completed", "failed", "killed", "stopped"]) {
+      expect(
+        agentCompletionFromEntry({ type: "queue-operation", timestamp: ts, content: notif(AID, status) }),
+      ).toEqual({ agentId: AID, agentType: null, finishedAt: ts });
+      expect(
+        agentCompletionFromEntry({
+          type: "user",
+          timestamp: ts,
+          toolUseResult: { agentId: AID, status, agentType: "Explore" },
+        }),
+      ).toEqual({ agentId: AID, agentType: "Explore", finishedAt: ts });
+    }
+    // ...but a status that means the agent is still going is still not a finish.
+    for (const status of ["async_launched", "in_progress", "queued"]) {
+      expect(
+        agentCompletionFromEntry({ type: "queue-operation", timestamp: ts, content: notif(AID, status) }),
+      ).toBeNull();
+      expect(
+        agentCompletionFromEntry({
+          type: "user",
+          timestamp: ts,
+          toolUseResult: { agentId: AID, status },
+        }),
+      ).toBeNull();
+    }
+  });
+
+  test("a background-Bash task id is not an agent and never enters the store", () => {
+    // Backgrounded shells are "tasks" too and get their own notifications with a
+    // short base-36 id. Believing them would create agent_types rows for things
+    // that are not agents, with a finish for an agent that never existed.
+    for (const id of ["b3fpu18dh", "b9skq2", "task-1", ""]) {
+      expect(
+        agentCompletionFromEntry({ type: "queue-operation", timestamp: ts, content: notif(id, "completed") }),
+      ).toBeNull();
+    }
+  });
+
+  test("only notification-carrying entry types are scanned, and only small strings", () => {
+    const blob = notif(AID, "completed");
+    // Prose QUOTING a notification — a real occurrence in the corpus, on an
+    // assistant line — is not a finish.
+    expect(
+      agentCompletionFromEntry({ type: "assistant", timestamp: ts, message: { content: blob } }),
+    ).toBeNull();
+    expect(agentCompletionFromEntry({ timestamp: ts, content: blob })).toBeNull();
+    // ...and a megabyte of pasted content is skipped without being scanned.
+    const fat = blob + "x".repeat(80 * 1024);
+    expect(
+      agentCompletionFromEntry({ type: "user", timestamp: ts, message: { content: fat } }),
+    ).toBeNull();
+  });
+
+  test("a still-running notification and a timestampless line yield nothing", () => {
+    expect(
+      agentCompletionFromEntry({
+        type: "queue-operation",
+        timestamp: ts,
+        content: notif(AID, "async_launched"),
+      }),
+    ).toBeNull();
+    // No instant, no completion — never a finish dated from nothing.
+    expect(
+      agentCompletionFromEntry({
+        toolUseResult: { agentId: AID, status: "completed" },
+      }),
+    ).toBeNull();
+    expect(agentCompletionFromEntry({ type: "user", timestamp: ts, message: { content: "hi" } })).toBeNull();
   });
 });
 
