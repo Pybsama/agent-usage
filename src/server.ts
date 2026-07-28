@@ -6,7 +6,8 @@
 // On startup and every N minutes the server runs an incremental ingest against
 // the same store, so the dashboard stays current without a separate cron.
 
-import { join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { parseEntry, userPromptFromEntry } from "./parse";
 import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore, MetricsRow } from "./store";
 import { UNATTRIBUTED_PARENT } from "./store";
@@ -526,6 +527,224 @@ function limitsGauges(
   };
 }
 
+/**
+ * Longest single prompt `/api/session-prompts` returns; longer text is cut and
+ * flagged `truncated`. ~8% of real prompts run past 20k chars and a few past
+ * 100k (pasted logs, stack traces), so the flag is a first-class state, not an
+ * edge case.
+ */
+const PROMPT_TEXT_MAX = 100_000;
+/** Most prompts one response carries — the most RECENT ones win. */
+const PROMPT_LIST_MAX = 500;
+/**
+ * Hard input budget per request, spent newest-transcript-first. Transcripts
+ * reach ~100 MB each and a forked session can have several; the budget bounds
+ * a single request's IO while guaranteeing what is lost is the oldest history.
+ */
+const PROMPT_BYTE_BUDGET = 256 * 1024 * 1024;
+
+/**
+ * Cut a prompt at `PROMPT_TEXT_MAX`, never in the middle of a surrogate pair:
+ * a cut landing between the high and low half would leave a lone high surrogate
+ * that JSON-encodes to an unpaired \uD800-\uDBFF, which some clients reject.
+ */
+function capPromptText(text: string): string {
+  const cut = text.slice(0, PROMPT_TEXT_MAX);
+  const last = cut.charCodeAt(cut.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+/** One typed prompt as the endpoint returns it. */
+interface SessionPrompt {
+  timestamp: string;
+  text: string;
+  kind: "prompt" | "command";
+  /** True when the text was cut at `PROMPT_TEXT_MAX`. */
+  truncated: boolean;
+}
+
+interface CollectedPrompts {
+  prompts: SessionPrompt[];
+  /** The byte budget ran out — older files/lines were never read. */
+  byBytes: boolean;
+  /** Prompts were dropped to stay under `PROMPT_LIST_MAX`. */
+  byCount: boolean;
+  /** Files that could not be opened/read (aged out, unmounted remote, …). */
+  filesMissing: number;
+  /** Files at least partially read — 0 with files present means total loss. */
+  filesRead: number;
+}
+
+/**
+ * Read every typed user prompt of one session out of its transcript files.
+ *
+ * Streamed, not `readFileSync` like the scanner: transcripts reach 103 MB and
+ * this runs per request (measured ~143 ms for a 99 MiB file on this host, so no
+ * cache — the drill-down has no auto-refresh; the 60s poll is overview-only).
+ *
+ * `files` must be newest-activity first: the byte budget is spent in that
+ * order, so exhausting it drops the oldest history and never the newest
+ * prompts. Memory is bounded as prompts are collected — the per-prompt cap is
+ * applied on the spot and each file keeps only its most recent
+ * `PROMPT_LIST_MAX` entries.
+ */
+export async function collectSessionPrompts(
+  files: string[],
+  sessionId: string,
+  // Overridable only so tests can exercise the budget without writing 256 MB
+  // of fixtures; the endpoint always uses the constant.
+  opts: { byteBudget?: number } = {},
+): Promise<CollectedPrompts> {
+  const out: CollectedPrompts = {
+    prompts: [],
+    byBytes: false,
+    byCount: false,
+    filesMissing: 0,
+    filesRead: 0,
+  };
+  let budget = opts.byteBudget ?? PROMPT_BYTE_BUDGET;
+  const collected: (SessionPrompt & { uuid: string | null })[] = [];
+
+  for (const file of files) {
+    // Remote roots default to a RELATIVE dir (`data/remote/<host>`), so a
+    // relative source_file resolves against the process cwd, as at scan time.
+    const path = isAbsolute(file) ? file : join(process.cwd(), file);
+
+    // Per-file buffer, capped so one huge transcript can't blow up the heap.
+    const buffer: (SessionPrompt & { uuid: string | null })[] = [];
+    const handleLine = (line: string) => {
+      // Cheap pre-filter: only user entries can carry a typed prompt. Both
+      // spacings occur in the wild depending on the writer.
+      if (!line.includes('"type":"user"') && !line.includes('"type": "user"')) return;
+      const entry = parseEntry(line) as any;
+      if (!entry) return;
+      // Replayed parent-session lines (and sessionId-less lines like
+      // file-history-snapshot / summary, never user turns) belong elsewhere.
+      if (entry.sessionId !== sessionId) return;
+      const prompt = userPromptFromEntry(entry);
+      if (!prompt) return;
+      const truncated = prompt.text.length > PROMPT_TEXT_MAX;
+      buffer.push({
+        timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "",
+        text: truncated ? capPromptText(prompt.text) : prompt.text,
+        kind: prompt.kind,
+        truncated,
+        uuid: typeof entry.uuid === "string" ? entry.uuid : null,
+      });
+      if (buffer.length > PROMPT_LIST_MAX) {
+        buffer.shift(); // oldest goes first — the newest prompts are the point
+        out.byCount = true;
+      }
+    };
+
+    // Whole-file granularity for the budget (see below): a file is either read
+    // in full or not opened at all, so what the budget costs is always whole
+    // OLDER files — never the newest prompts of the newest file.
+    let opened = false;
+    try {
+      const handle = Bun.file(path);
+      if (!(await handle.exists())) {
+        out.filesMissing++;
+        continue;
+      }
+      if (handle.size > budget) {
+        // Doesn't fit: skip it whole and keep going — an older, smaller file
+        // may still fit inside what is left.
+        out.byBytes = true;
+        continue;
+      }
+      budget -= handle.size;
+      opened = true;
+      const reader = handle.stream().getReader();
+      const decoder = new TextDecoder();
+      let rest = "";
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          rest += decoder.decode(value, { stream: true });
+          let nl: number;
+          while ((nl = rest.indexOf("\n")) >= 0) {
+            handleLine(rest.slice(0, nl));
+            rest = rest.slice(nl + 1);
+          }
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+      // Trailing line of a file with no final newline.
+      if (rest) handleLine(rest);
+      out.filesRead++;
+    } catch {
+      if (opened) {
+        // Failed PART-WAY through a file we had already started parsing (decode
+        // error, file rotated under us). Everything parsed so far is good and
+        // is kept below; flag it as a partial read instead of discarding
+        // hundreds of prompts and reporting the file as missing.
+        out.byBytes = true;
+        out.filesRead++;
+      } else {
+        // Never got to read a byte (permissions, stat failure, …).
+        out.filesMissing++;
+      }
+    } finally {
+      collected.push(...buffer);
+    }
+  }
+
+  // Merge the files: oldest-first for reading, deduped by entry uuid (a fork
+  // replays its parent's lines verbatim, uuids included). Plain string compare
+  // on ISO timestamps (locale collation would reorder them); Array#sort is
+  // stable, so equal/missing ("") timestamps keep their read order.
+  collected.sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
+  const seen = new Set<string>();
+  const deduped = collected.filter((p) => {
+    if (!p.uuid) return true;
+    if (seen.has(p.uuid)) return false;
+    seen.add(p.uuid);
+    return true;
+  });
+  if (deduped.length > PROMPT_LIST_MAX) out.byCount = true;
+  out.prompts = deduped
+    .slice(-PROMPT_LIST_MAX)
+    .map(({ uuid: _uuid, ...p }) => p);
+  return out;
+}
+
+/** How many ancestor directories `findSessionTranscript` probes. */
+const TRANSCRIPT_PROBE_DEPTH = 3;
+
+/**
+ * The main transcript of a session the store found no main-loop rows for.
+ *
+ * 123 real sessions have zero `agent_id IS NULL` rows (the scanner read the
+ * file but every usage row in it belonged to a subagent) while `<id>.jsonl` is
+ * sitting right there on disk — one of them even has a harvested title. So
+ * before answering `no-transcript`, walk up from any known file of the session
+ * (typically `…/<project>/subagents/…/agent-x.jsonl`) looking for
+ * `<sessionId>.jsonl`. Reading it is safe regardless of which project dir we
+ * land in: `collectSessionPrompts` filters every line on `sessionId`.
+ */
+async function findSessionTranscript(
+  anySourceFile: string | null,
+  sessionId: string,
+): Promise<string | null> {
+  if (!anySourceFile) return null;
+  let dir = dirname(isAbsolute(anySourceFile) ? anySourceFile : join(process.cwd(), anySourceFile));
+  for (let i = 0; i <= TRANSCRIPT_PROBE_DEPTH; i++) {
+    const candidate = join(dir, `${sessionId}.jsonl`);
+    try {
+      if (await Bun.file(candidate).exists()) return candidate;
+    } catch {
+      // Unreadable dir — keep walking up.
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
 /** Run one incremental ingest of `roots` into the store; return new-row count. */
 export function runIngest(
   store: SqliteStore,
@@ -704,6 +923,63 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         generatedAt: new Date().toISOString(),
         main: timeline.main,
         agents: timeline.agents,
+      });
+    }
+    if (path === "/api/session-prompts") {
+      // Every typed user prompt of one session, in full, read on demand from
+      // the transcript files the scanner indexed (the DB stores only the
+      // truncated title). 400 on a missing id, 404 when the session has no
+      // messages at all; every other failure is a 200 with `available: false`
+      // and a `reason`, so the client can say WHY there is nothing to show.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const { exists, files, anySourceFile } = store.sessionTranscriptFiles(id);
+      if (!exists) return json({ error: "session not found" }, 404);
+
+      const base = { sessionId: id, generatedAt: new Date().toISOString() };
+      let toRead = files;
+      if (!toRead.length) {
+        // No main-loop rows — but the transcript is usually still on disk (a
+        // session whose every usage row belongs to a subagent). Probe for it
+        // before declaring there is nothing to read.
+        const found = await findSessionTranscript(anySourceFile, id);
+        if (!found) {
+          return json({
+            ...base,
+            available: false,
+            reason: "no-transcript",
+            truncation: { byBytes: false, byCount: false },
+            filesMissing: 0,
+            prompts: [],
+          });
+        }
+        toRead = [found];
+      }
+
+      const read = await collectSessionPrompts(toRead, id);
+      const truncation = { byBytes: read.byBytes, byCount: read.byCount };
+      let reason: string | undefined;
+      if (!read.prompts.length) {
+        if (read.filesRead === 0) {
+          // Every file is gone/unreadable — the transcripts aged out.
+          reason = "file-missing";
+        } else if (read.byBytes || read.byCount || read.filesMissing > 0) {
+          // Read only part of the history and found nothing in it: "couldn't
+          // read far enough", NOT "no prompts were typed".
+          reason = "truncated";
+        } else {
+          // Fully read, genuinely no typed prompts — common (~6% of sessions
+          // are bot-driven, every user turn an injected block we drop).
+          reason = "no-prompts";
+        }
+      }
+      return json({
+        ...base,
+        available: read.prompts.length > 0,
+        ...(reason ? { reason } : {}),
+        truncation,
+        filesMissing: read.filesMissing,
+        prompts: read.prompts,
       });
     }
     if (path === "/api/models") {

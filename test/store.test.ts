@@ -700,6 +700,78 @@ describe("SqliteStore session titles and drill-down", () => {
   });
 });
 
+describe("SqliteStore.sessionTranscriptFiles", () => {
+  test("unknown session: exists false, no files", () => {
+    const store = new SqliteStore(join(dir, "stf0.db"), { host: "h" });
+    store.upsert(row({ sessionId: "s1" }));
+    expect(store.sessionTranscriptFiles("nope")).toEqual({
+      exists: false,
+      files: [],
+      anySourceFile: null,
+    });
+    store.close();
+  });
+
+  test("distinct main-loop files, newest activity first", () => {
+    const store = new SqliteStore(join(dir, "stf1.db"), { host: "h" });
+    // Two files, each with two rows: the ORDER must follow MAX(timestamp), not
+    // MIN — /b.jsonl starts earlier but its activity extends latest.
+    store.upsert(row({ messageId: "a1", sessionId: "s1", sourceFile: "/a.jsonl", timestamp: "2026-07-03T10:00:00.000Z" }));
+    store.upsert(row({ messageId: "a2", sessionId: "s1", sourceFile: "/a.jsonl", timestamp: "2026-07-03T11:00:00.000Z" }));
+    store.upsert(row({ messageId: "b1", sessionId: "s1", sourceFile: "/b.jsonl", timestamp: "2026-07-03T09:00:00.000Z" }));
+    store.upsert(row({ messageId: "b2", sessionId: "s1", sourceFile: "/b.jsonl", timestamp: "2026-07-03T12:00:00.000Z" }));
+    expect(store.sessionTranscriptFiles("s1")).toEqual({
+      exists: true,
+      files: ["/b.jsonl", "/a.jsonl"],
+      anySourceFile: expect.any(String),
+    });
+    store.close();
+  });
+
+  test("equal last-activity ties break on source_file DESC", () => {
+    const store = new SqliteStore(join(dir, "stf2.db"), { host: "h" });
+    const ts = "2026-07-03T10:00:00.000Z";
+    store.upsert(row({ messageId: "a", sessionId: "s1", sourceFile: "/a.jsonl", timestamp: ts }));
+    store.upsert(row({ messageId: "b", sessionId: "s1", sourceFile: "/b.jsonl", timestamp: ts }));
+    expect(store.sessionTranscriptFiles("s1").files).toEqual([
+      "/b.jsonl",
+      "/a.jsonl",
+    ]);
+    store.close();
+  });
+
+  test("subagent files are excluded (agent_id IS NULL is the discriminator)", () => {
+    const store = new SqliteStore(join(dir, "stf3.db"), { host: "h" });
+    store.upsert(row({ messageId: "m", sessionId: "s1", sourceFile: "/main.jsonl", agentId: null }));
+    // A legacy flat agent file sits NEXT to the main transcript — path shape
+    // could not tell these apart, agent_id can.
+    store.upsert(row({ messageId: "s", sessionId: "s1", sourceFile: "/agent-a1.jsonl", agentId: "a1" }));
+    expect(store.sessionTranscriptFiles("s1").files).toEqual(["/main.jsonl"]);
+    store.close();
+  });
+
+  test("subagent-only session exists but has no main-loop files", () => {
+    const store = new SqliteStore(join(dir, "stf4.db"), { host: "h" });
+    store.upsert(row({ messageId: "s", sessionId: "s1", sourceFile: "/sub.jsonl", agentId: "a1" }));
+    expect(store.sessionTranscriptFiles("s1")).toEqual({
+      exists: true,
+      files: [],
+      // Anchor for the server's on-disk probe: the subagent file is all we have.
+      anySourceFile: "/sub.jsonl",
+    });
+    store.close();
+  });
+
+  test("files of other sessions in the same DB are not returned", () => {
+    const store = new SqliteStore(join(dir, "stf5.db"), { host: "h" });
+    store.upsert(row({ messageId: "a", sessionId: "s1", sourceFile: "/one.jsonl" }));
+    store.upsert(row({ messageId: "b", sessionId: "s2", sourceFile: "/two.jsonl" }));
+    expect(store.sessionTranscriptFiles("s1").files).toEqual(["/one.jsonl"]);
+    expect(store.sessionTranscriptFiles("s2").files).toEqual(["/two.jsonl"]);
+    store.close();
+  });
+});
+
 describe("SqliteStore.sessionTimeline", () => {
   test("null for an empty/missing session", () => {
     const store = new SqliteStore(join(dir, "tl0.db"), { host: "h" });

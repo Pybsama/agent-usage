@@ -6,6 +6,7 @@ import {
   mcpServersFromEntry,
   parseLine,
   skillInvocationsFromEntry,
+  userPromptFromEntry,
 } from "../src/parse";
 
 const ctx = {
@@ -306,5 +307,172 @@ describe("firstUserTextFromEntry", () => {
     const title = firstUserTextFromEntry(user(long))!;
     expect(title.length).toBeLessThanOrEqual(120);
     expect(title.endsWith("…")).toBe(true);
+  });
+});
+
+describe("userPromptFromEntry", () => {
+  const user = (content: unknown, extra: Record<string, unknown> = {}) => ({
+    type: "user",
+    message: { role: "user", content },
+    ...extra,
+  });
+
+  test("prose keeps newlines and internal spacing, ends trimmed", () => {
+    expect(userPromptFromEntry(user("\n  line one\n\n  line two  \n"))).toEqual({
+      kind: "prompt",
+      text: "line one\n\n  line two",
+    });
+  });
+
+  test("prose is never length-capped by the parser", () => {
+    const long = "x".repeat(5_000);
+    expect(userPromptFromEntry(user(long))?.text.length).toBe(5_000);
+  });
+
+  test("block content: EVERY text block is kept, joined by newline", () => {
+    // The title path keeps only the first block (differential-tested); the
+    // prompt path must not silently lose the rest of a multi-part turn.
+    expect(
+      userPromptFromEntry(
+        user([
+          { type: "text", text: "Refactor the parser" },
+          { type: "text", text: "and add a test" },
+        ]),
+      ),
+    ).toEqual({ kind: "prompt", text: "Refactor the parser\nand add a test" });
+  });
+
+  test("prose that merely QUOTES command tags stays prose", () => {
+    // Real regression: a 7.2k-char prompt discussing the tags came back as a
+    // fabricated `/review 811`, and one quoting only <command-message> vanished.
+    const prose =
+      "The command branch triggers on <command-name> anywhere, so a prompt " +
+      "quoting <command-args>811</command-args> is rewritten. See <command-name>/review</command-name>.";
+    expect(userPromptFromEntry(user(prose))).toEqual({ kind: "prompt", text: prose });
+    const noName = "Discussing <command-message>foo</command-message> in prose.";
+    expect(userPromptFromEntry(user(noName))).toEqual({ kind: "prompt", text: noName });
+  });
+
+  test("pasted markup prompts survive: <! is the exception, not just <!--", () => {
+    const doctype = '<!DOCTYPE html>\n<html><body>look at this</body></html>';
+    expect(userPromptFromEntry(user(doctype))).toEqual({
+      kind: "prompt",
+      text: doctype,
+    });
+  });
+
+  test("<bash-input> turns are typed !-mode commands", () => {
+    expect(userPromptFromEntry(user("<bash-input>git status</bash-input>"))).toEqual({
+      kind: "command",
+      text: "! git status",
+    });
+    // Empty envelope is noise, not a turn.
+    expect(userPromptFromEntry(user("<bash-input></bash-input>"))).toBeNull();
+  });
+
+  test("other injected tags stay dropped", () => {
+    for (const t of [
+      "<task-notification>done</task-notification>",
+      "<local-command-stdout>ok</local-command-stdout>",
+      "<conversation_history>…</conversation_history>",
+      "<some-future-tag>x</some-future-tag>",
+    ]) {
+      expect(userPromptFromEntry(user(t))).toBeNull();
+    }
+  });
+
+  test("slash command renders as the user typed it, in either tag order", () => {
+    const expected = { kind: "command", text: "/commit and push" } as const;
+    expect(
+      userPromptFromEntry(
+        user(
+          "<command-message>commit is running…</command-message>\n" +
+            "<command-name>/commit</command-name>\n" +
+            "<command-args>and push</command-args>",
+        ),
+      ),
+    ).toEqual(expected);
+    // Tag order varies across CLI versions; args before name must work too.
+    expect(
+      userPromptFromEntry(
+        user(
+          "<command-args>and push</command-args>\n" +
+            "<command-name>/commit</command-name>",
+        ),
+      ),
+    ).toEqual(expected);
+  });
+
+  test("slash command with empty args is just the command", () => {
+    expect(
+      userPromptFromEntry(
+        user("<command-name>/model</command-name>\n<command-args></command-args>"),
+      ),
+    ).toEqual({ kind: "command", text: "/model" });
+    expect(
+      userPromptFromEntry(user("<command-name>model</command-name>")),
+    ).toEqual({ kind: "command", text: "/model" });
+  });
+
+  test("multi-line command args are preserved", () => {
+    expect(
+      userPromptFromEntry(
+        user("<command-name>/pr</command-name><command-args>a\nb</command-args>"),
+      ),
+    ).toEqual({ kind: "command", text: "/pr a\nb" });
+  });
+
+  test("a command envelope with no name is dropped", () => {
+    expect(userPromptFromEntry(user("<command-args>x</command-args>"))).toBeNull();
+  });
+
+  test("an HTML-comment-leading prompt is a real prompt", () => {
+    expect(
+      userPromptFromEntry(user("<!-- research:jira -->\nWhat blocks release?")),
+    ).toEqual({
+      kind: "prompt",
+      text: "<!-- research:jira -->\nWhat blocks release?",
+    });
+  });
+
+  test("other XML-ish injected noise is dropped without enumerating tags", () => {
+    for (const noise of [
+      "<local-command-stdout>Set model</local-command-stdout>",
+      "<conversation_history>…</conversation_history>",
+      "<task-notification>agent done</task-notification>",
+      "<some-future-tag>whatever</some-future-tag>",
+    ]) {
+      expect(userPromptFromEntry(user(noise))).toBeNull();
+    }
+  });
+
+  test("interrupts, tool results, sidechain/meta and empties are dropped", () => {
+    expect(userPromptFromEntry(user("[Request interrupted by user]"))).toBeNull();
+    expect(
+      userPromptFromEntry(user("[Request interrupted by user for tool use]")),
+    ).toBeNull();
+    expect(
+      userPromptFromEntry(
+        user([{ type: "tool_result", tool_use_id: "t", content: "ok" }]),
+      ),
+    ).toBeNull();
+    expect(userPromptFromEntry(user("hi", { isSidechain: true }))).toBeNull();
+    expect(userPromptFromEntry(user("hi", { isMeta: true }))).toBeNull();
+    expect(userPromptFromEntry(user("   "))).toBeNull();
+    expect(userPromptFromEntry(user([]))).toBeNull();
+    expect(
+      userPromptFromEntry({
+        type: "assistant",
+        message: { role: "assistant", content: "x" },
+      }),
+    ).toBeNull();
+  });
+
+  test("the title path stays conservative about the same entries", () => {
+    // `<!--` is a prompt but never a title, and commands are neither.
+    expect(firstUserTextFromEntry(user("<!-- research:jira --> hi"))).toBeNull();
+    expect(
+      firstUserTextFromEntry(user("<command-name>/commit</command-name>")),
+    ).toBeNull();
   });
 });

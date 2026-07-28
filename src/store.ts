@@ -224,6 +224,28 @@ export interface SessionDetail {
   agents: AgentTypeTotals[];
 }
 
+/**
+ * Where one session's MAIN-LOOP transcript lives on disk, for the on-demand
+ * prompt reader (`/api/session-prompts`). `exists` answers "does this session
+ * have any messages at all" (server → 404 when false) separately from `files`
+ * being empty (a session made of subagent rows only, or one whose rows predate
+ * `source_file`), which is a 200 with `reason: "no-transcript"`.
+ */
+export interface SessionTranscriptFiles {
+  exists: boolean;
+  /** Distinct `source_file` paths, newest-activity first. May be relative. */
+  files: string[];
+  /**
+   * ANY `source_file` of the session, main-loop or subagent, as a location
+   * anchor: 123 real sessions have zero main-loop rows yet still have their
+   * `<sessionId>.jsonl` on disk (the scanner read it but produced no
+   * `agent_id IS NULL` usage rows). The server walks up from this path looking
+   * for that file before it concludes `no-transcript`. Null only when the
+   * session's rows predate `source_file`.
+   */
+  anySourceFile: string | null;
+}
+
 /** Per-model token/cost split for the project detail view. */
 export interface ModelSplit {
   model: string;
@@ -1690,6 +1712,56 @@ export class SqliteStore
       skills: this.tagTotals("skill", undefined, sessionId),
       mcp: this.tagTotals("mcp", undefined, sessionId),
       agents: this.agentTypeTotals(undefined, sessionId),
+    };
+  }
+
+  /**
+   * The main-loop transcript files one session was parsed from, for the
+   * on-demand prompt reader (`/api/session-prompts`). Pure SQL — the endpoint
+   * layer does all the filesystem work.
+   *
+   * Two cheap queries instead of the six-query `sessionDetail`: a LIMIT 1
+   * existence probe (so "unknown session" stays a 404, distinct from "known
+   * session, no readable transcript"), then the distinct `source_file`s.
+   *
+   * `agent_id IS NULL` is the main-loop discriminator — path shape is not:
+   * legacy flat `agent-<id>.jsonl` files sit next to main transcripts, and
+   * workflow agents nest as `subagents/workflows/wf_<id>/agent-<id>.jsonl`.
+   *
+   * Ordering is newest-activity first (`MAX(timestamp)`, not MIN: the file
+   * whose activity extends latest holds the newest prompts), so a byte budget
+   * spent in this order loses the OLDEST history, never the newest prompts.
+   * `source_file DESC` is the deterministic tiebreak — forked/replayed files
+   * can share timestamps. Several files per session is normal (fork/resume).
+   */
+  sessionTranscriptFiles(sessionId: string): SessionTranscriptFiles {
+    const probe = this.db
+      .query("SELECT 1 AS ok FROM messages WHERE session_id = ? LIMIT 1")
+      .get(sessionId) as { ok: number } | null;
+    if (!probe) return { exists: false, files: [], anySourceFile: null };
+
+    const rows = this.db
+      .query(
+        `SELECT source_file, MAX(timestamp) AS lastTs
+         FROM messages
+         WHERE session_id = ? AND agent_id IS NULL
+         GROUP BY source_file
+         ORDER BY lastTs DESC, source_file DESC`,
+      )
+      .all(sessionId) as { source_file: string }[];
+
+    // Any file at all — including a subagent one — as an anchor the server can
+    // walk up from to find the main transcript on disk (see `anySourceFile`).
+    const any = this.db
+      .query(
+        "SELECT source_file FROM messages WHERE session_id = ? AND source_file IS NOT NULL LIMIT 1",
+      )
+      .get(sessionId) as { source_file: string } | null;
+
+    return {
+      exists: true,
+      files: rows.map((r) => r.source_file),
+      anySourceFile: any?.source_file ?? null,
     };
   }
 

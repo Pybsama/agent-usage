@@ -1,0 +1,14 @@
+{"type":"summary","summary":"a session with no sessionId field","leafUuid":"x0"}
+{"type":"user","sessionId":"sess-a","uuid":"u1","timestamp":"2026-07-20T10:00:00.000Z","message":{"role":"user","content":"Fix the parser\n\n  keep this indent"}}
+{"type":"assistant","sessionId":"sess-a","uuid":"u2","timestamp":"2026-07-20T10:00:05.000Z","message":{"role":"assistant","id":"msg_a","model":"claude-opus-4-8","content":[{"type":"text","text":"On it"}],"usage":{"input_tokens":10,"output_tokens":5}}}
+{"type":"user","sessionId":"sess-a","uuid":"u3","timestamp":"2026-07-20T10:00:06.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}
+{"type":"user","sessionId":"sess-a","uuid":"u4","isSidechain":true,"timestamp":"2026-07-20T10:00:07.000Z","message":{"role":"user","content":"subagent instructions, not a typed prompt"}}
+{"type":"user","sessionId":"sess-b","uuid":"b1","timestamp":"2026-07-20T10:00:08.000Z","message":{"role":"user","content":"other session, first prompt"}}
+{"type":"user","sessionId":"sess-a","uuid":"u5","timestamp":"2026-07-20T10:01:00.000Z","message":{"role":"user","content":"<command-message>commit is running…</command-message>\n<command-name>/commit</command-name>\n<command-args>and push</command-args>"}}
+{"type":"user","sessionId":"sess-a","uuid":"u6","timestamp":"2026-07-20T10:02:00.000Z","message":{"role":"user","content":"<command-args>the endpoint</command-args>\n<command-name>/review</command-name>"}}
+{"type":"user","sessionId":"sess-a","uuid":"u7","timestamp":"2026-07-20T10:03:00.000Z","message":{"role":"user","content":"<!-- research:jira -->\nWhat blocks the release?"}}
+{"type":"user","sessionId":"sess-a","uuid":"u8","timestamp":"2026-07-20T10:04:00.000Z","message":{"role":"user","content":"[Request interrupted by user]"}}
+{"type":"user","sessionId":"sess-a","uuid":"u9","timestamp":"2026-07-20T10:05:00.000Z","message":{"role":"user","content":"<local-command-stdout>Set model to opus</local-command-stdout>"}}
+{"type":"user","sessionId":"sess-a","uuid":"u10","timestamp":"2026-07-20T10:06:00.000Z","message":{"role":"user","content":"<conversation_history>injected bot context</conversation_history>"}}
+{"type":"user","sessionId":"sess-b","uuid":"b2","timestamp":"2026-07-20T10:07:00.000Z","message":{"role":"user","content":"other session, second prompt"}}
+{"type":"user","sessionId":"sess-a","uuid":"u11","timestamp":"2026-07-20T10:08:00.000Z","message":{"role":"user","content":[{"type":"text","text":"Ship it"}]}}

@@ -289,15 +289,25 @@ export function mcpServersFromEntry(entry: unknown): string[] {
 }
 
 /**
- * The prose text of a REAL typed user line, whitespace-collapsed and length-
- * capped for use as a session title — or null when the entry is not such a
- * line. Skips: non-user entries, sidechain/meta lines (subagent + injected
+ * The text of a REAL typed user turn, in both forms: `raw` keeps the author's
+ * newlines (trimmed at the ends only), `collapsed` is the whitespace-collapsed
+ * form every predicate below is evaluated against. Null when the entry is not
+ * such a turn — non-user entries, sidechain/meta lines (subagent + injected
  * system turns), tool-result turns (the model's own loop, not a typed prompt),
- * empty text, and XML-ish tool noise (`<command-name>…`, `<local-command-
- * stdout>…`, caveats). The scanner keeps the FIRST such line per session (the
- * session_meta store's INSERT OR IGNORE), so a later prose line never wins.
+ * empty text, and the "[Request interrupted…]" pseudo-user lines the CLI
+ * injects when a turn is cancelled.
+ *
+ * The single real-turn predicate shared by the title path
+ * (`firstUserTextFromEntry`) and the prompt path (`userPromptFromEntry`); the
+ * two differ only in how they treat XML-ish content afterwards, and in whether
+ * they keep every `text` block (`allTextBlocks`) or only the first. The title
+ * path deliberately keeps first-block semantics — it is differential-tested
+ * against the scanner's historical output and must stay byte-identical.
  */
-export function firstUserTextFromEntry(entry: unknown): string | null {
+function userTurnText(
+  entry: unknown,
+  opts: { allTextBlocks?: boolean } = {},
+): { raw: string; collapsed: string } | null {
   const obj = entry as any;
   if (obj?.type !== "user" || obj?.message?.role !== "user") return null;
   if (obj.isSidechain || obj.isMeta) return null;
@@ -309,23 +319,112 @@ export function firstUserTextFromEntry(entry: unknown): string | null {
   } else if (Array.isArray(content)) {
     // A tool-result turn is the model's tool loop, not a typed prompt.
     if (content.some((b: any) => b?.type === "tool_result")) return null;
-    const block = content.find(
+    const blocks = content.filter(
       (b: any) => b?.type === "text" && typeof b.text === "string",
     );
-    text = block ? (block.text as string) : null;
+    if (opts.allTextBlocks) {
+      // A pasted-image / multi-part turn splits one typed message across
+      // several text blocks; the prompt path keeps them all, in order.
+      text = blocks.length ? blocks.map((b: any) => b.text as string).join("\n") : null;
+    } else {
+      text = blocks.length ? (blocks[0]!.text as string) : null;
+    }
   }
   if (text === null) return null;
 
   const collapsed = text.replace(/\s+/g, " ").trim();
-  // XML-ish tool noise: slash-command markers, local-command stdout/caveats.
-  if (!collapsed || collapsed.startsWith("<")) return null;
+  if (!collapsed) return null;
   // System pseudo-user lines injected when a turn is cancelled — "[Request
   // interrupted by user]" / "[... for tool use]". Bracket-wrapped, not a typed
   // prompt, so skip them and let the scan fall through to the next prose line.
   if (/^\[Request interrupted/.test(collapsed)) return null;
+  return { raw: text.trim(), collapsed };
+}
+
+/**
+ * The prose text of a REAL typed user line, whitespace-collapsed and length-
+ * capped for use as a session title — or null when the entry is not such a
+ * line. On top of the shared real-turn predicate it drops ALL XML-ish tool
+ * noise (`<command-name>…`, `<local-command-stdout>…`, caveats): a title should
+ * be conservative, so anything starting with `<` is out. The scanner keeps the
+ * FIRST such line per session (the session_meta store's INSERT OR IGNORE), so
+ * a later prose line never wins.
+ */
+export function firstUserTextFromEntry(entry: unknown): string | null {
+  const turn = userTurnText(entry);
+  if (!turn || turn.collapsed.startsWith("<")) return null;
+  const collapsed = turn.collapsed;
   return collapsed.length > SESSION_TITLE_MAX
     ? collapsed.slice(0, SESSION_TITLE_MAX - 1) + "…"
     : collapsed;
+}
+
+/** One typed user turn as `/api/session-prompts` renders it. */
+export interface UserPrompt {
+  /** Raw text — newlines preserved, ends trimmed. Never length-capped here. */
+  text: string;
+  /** `"command"` for typed slash commands, `"prompt"` for prose. */
+  kind: "prompt" | "command";
+}
+
+// Non-global twins of COMMAND_NAME_RE for the prompt path: that constant is a
+// /g regex (stateful `lastIndex`), only safe via `matchAll`. `<command-args>`
+// content can span lines, hence the [\s\S] class and the lazy match.
+const COMMAND_NAME_ONE = /<command-name>([^<\s]*)<\/command-name>/;
+const COMMAND_ARGS_ONE = /<command-args>([\s\S]*?)<\/command-args>/;
+/**
+ * A command ENVELOPE is recognised by its opening tag only. Matching these tags
+ * anywhere (the first cut) misfired on prose that merely quotes them: a real
+ * 7.2k-char prompt discussing `<command-name>` came back as `/review 811`, and
+ * one quoting only `<command-message>` was dropped entirely.
+ */
+const COMMAND_OPEN_RE = /^<command-(message|name|args)>/;
+/** `!`-mode shell turns the CLI records as `<bash-input>ls -la</bash-input>`. */
+const BASH_INPUT_ONE = /<bash-input>([\s\S]*?)<\/bash-input>/;
+
+/**
+ * One typed user turn in FULL (unlike `firstUserTextFromEntry`, which collapses
+ * and truncates for a title), or null when the entry is not a real typed turn.
+ * Shares the real-turn predicate above; the differences are deliberate:
+ *
+ * - **Slash commands** — recognised only when the turn STARTS with one of
+ *   `<command-message>` / `<command-name>` / `<command-args>` (tag order varies
+ *   across CLI versions, so any of the three opens an envelope; matching them
+ *   mid-text fabricated commands out of prose that merely quoted the tags).
+ *   They come back as `kind: "command"` with the text the user actually typed:
+ *   `/` + the `<command-name>` (leading slash stripped) + the `<command-args>`
+ *   content when non-empty. `<command-message>` merely repeats the command word
+ *   and is ignored, so `/commit and push` — never `/commit commit`.
+ * - **`!`-mode shell turns** (`<bash-input>…</bash-input>`) are typed input too,
+ *   returned as `kind: "command"` with the `! `-prefixed command line.
+ * - **XML-ish noise** (a collapsed text starting with `<`) is dropped like on
+ *   the title path, EXCEPT for the two cases above and `<!`-leading text: real
+ *   prompts start with HTML comments (`<!-- research:jira -->…`) and with pasted
+ *   markup (`<!DOCTYPE html>…`). Not enumerating tags keeps
+ *   `<task-notification>`, `<local-command-stdout>`, `<conversation_history>`
+ *   and future injected tags excluded for free.
+ */
+export function userPromptFromEntry(entry: unknown): UserPrompt | null {
+  const turn = userTurnText(entry, { allTextBlocks: true });
+  if (!turn) return null;
+  const { raw, collapsed } = turn;
+
+  if (COMMAND_OPEN_RE.test(collapsed)) {
+    const name = (COMMAND_NAME_ONE.exec(raw)?.[1] ?? "").trim().replace(/^\//, "");
+    // A command envelope with no name is malformed noise, not a typed turn.
+    if (!name) return null;
+    const args = (COMMAND_ARGS_ONE.exec(raw)?.[1] ?? "").trim();
+    return { kind: "command", text: args ? `/${name} ${args}` : `/${name}` };
+  }
+
+  if (collapsed.startsWith("<bash-input>")) {
+    const cmd = (BASH_INPUT_ONE.exec(raw)?.[1] ?? "").trim();
+    if (!cmd) return null;
+    return { kind: "command", text: `! ${cmd}` };
+  }
+
+  if (collapsed.startsWith("<") && !collapsed.startsWith("<!")) return null;
+  return { kind: "prompt", text: raw };
 }
 
 /**

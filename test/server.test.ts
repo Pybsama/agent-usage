@@ -1,10 +1,15 @@
 import { expect, test, describe, beforeAll, afterAll } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { UsageScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
-import { startServer, type RunningServer } from "../src/server";
+import {
+  collectSessionPrompts,
+  startServer,
+  type RunningServer,
+} from "../src/server";
+import type { UsageRow } from "../src/parse";
 
 // Attribute the fixture transcripts to real project roots, matching the other
 // tests. The fixture data lives under test/fixtures/projects.
@@ -564,5 +569,326 @@ describe("static assets", () => {
     const { status, body } = await get("/api/nope");
     expect(status).toBe(404);
     expect(body.error).toBe("not found");
+  });
+});
+
+describe("GET /api/session-prompts", () => {
+  // Its own store + server: this suite points message rows at hand-written
+  // transcripts (test/fixtures/prompts + temp files), which must never land in
+  // fixtures/projects — that tree is scanned with exact-count assertions here
+  // and in scan.test.ts.
+  const PROMPT_FIXTURES = join(import.meta.dir, "fixtures", "prompts");
+  let pdir: string;
+  let pstore: SqliteStore;
+  let prunning: RunningServer;
+  let pbase: string;
+
+  /** A minimal message row — only session/source/agent are load-bearing here. */
+  const prow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+    dedupKey: `${over.messageId} req`,
+    requestId: "req",
+    timestamp: "2026-07-20T10:00:00.000Z",
+    model: "claude-opus-4-8",
+    project: "/Users/rune/source/private/torrent-manager",
+    sessionId: "sess-a",
+    sourceFile: "/nowhere.jsonl",
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId: null,
+    ...over,
+  });
+
+  const pget = async (path: string) => {
+    const r = await fetch(pbase + path);
+    return { status: r.status, body: await r.json() };
+  };
+
+  const line = (o: Record<string, unknown>) => JSON.stringify(o) + "\n";
+  const userLine = (o: {
+    sessionId: string;
+    uuid: string;
+    timestamp: string;
+    content: unknown;
+    extra?: Record<string, unknown>;
+  }) =>
+    line({
+      type: "user",
+      sessionId: o.sessionId,
+      uuid: o.uuid,
+      timestamp: o.timestamp,
+      ...(o.extra ?? {}),
+      message: { role: "user", content: o.content },
+    });
+
+  beforeAll(async () => {
+    pdir = mkdtempSync(join(tmpdir(), "claude-usage-prompts-"));
+    pstore = new SqliteStore(join(pdir, "p.db"), { host: "test-host" });
+
+    // The shared multi-turn fixture, referenced by a RELATIVE path so the
+    // endpoint's cwd resolution (remote roots default to `data/remote/<host>`)
+    // is exercised too. Both sessions live in the same file.
+    const relFixture = relative(
+      process.cwd(),
+      join(PROMPT_FIXTURES, "multi-turn.jsonl"),
+    );
+    pstore.upsert(prow({ messageId: "a", sessionId: "sess-a", sourceFile: relFixture }));
+    pstore.upsert(prow({ messageId: "b", sessionId: "sess-b", sourceFile: relFixture }));
+
+    // Subagent rows only => no main-loop transcript at all.
+    pstore.upsert(
+      prow({ messageId: "sub", sessionId: "sess-subagent-only", sourceFile: join(pdir, "agent-a1.jsonl"), agentId: "a1" }),
+    );
+
+    // Subagent rows only, but the MAIN transcript is on disk one dir up: the
+    // scanner read it and produced no `agent_id IS NULL` usage rows (123 such
+    // sessions in the real corpus). The endpoint must find and read it.
+    const fbDir = join(pdir, "fallback");
+    mkdirSync(join(fbDir, "subagents"), { recursive: true });
+    writeFileSync(
+      join(fbDir, "sess-fallback.jsonl"),
+      userLine({ sessionId: "sess-fallback", uuid: "fb1", timestamp: "2026-07-20T10:00:00.000Z", content: "found by walking up" }),
+    );
+    pstore.upsert(
+      prow({ messageId: "fb", sessionId: "sess-fallback", sourceFile: join(fbDir, "subagents", "agent-a9.jsonl"), agentId: "a9" }),
+    );
+
+    // Indexed file that no longer exists on disk (aged out).
+    pstore.upsert(
+      prow({ messageId: "gone", sessionId: "sess-gone", sourceFile: join(pdir, "vanished.jsonl") }),
+    );
+
+    // A real file whose every user turn is injected noise.
+    const noiseFile = join(pdir, "noise.jsonl");
+    writeFileSync(
+      noiseFile,
+      userLine({ sessionId: "sess-noise", uuid: "n1", timestamp: "2026-07-20T10:00:00.000Z", content: "<conversation_history>bot context</conversation_history>" }) +
+        userLine({ sessionId: "sess-noise", uuid: "n2", timestamp: "2026-07-20T10:01:00.000Z", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] }),
+    );
+    pstore.upsert(prow({ messageId: "noise", sessionId: "sess-noise", sourceFile: noiseFile }));
+
+    // Partial read: one file readable but promptless, one file gone.
+    pstore.upsert(prow({ messageId: "p1", sessionId: "sess-partial", sourceFile: noiseFile, timestamp: "2026-07-20T09:00:00.000Z" }));
+    pstore.upsert(
+      prow({ messageId: "p2", sessionId: "sess-partial", sourceFile: join(pdir, "also-vanished.jsonl"), timestamp: "2026-07-20T11:00:00.000Z" }),
+    );
+
+    // 600 prompts: only the newest 500 survive.
+    const manyFile = join(pdir, "many.jsonl");
+    let many = "";
+    for (let i = 0; i < 600; i++) {
+      many += userLine({
+        sessionId: "sess-many",
+        uuid: `m${i}`,
+        // Minute-resolution timestamps, zero-padded so string order == time order.
+        timestamp: `2026-07-20T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00.000Z`,
+        content: `prompt ${i}`,
+      });
+    }
+    writeFileSync(manyFile, many);
+    pstore.upsert(prow({ messageId: "many", sessionId: "sess-many", sourceFile: manyFile }));
+
+    // One prompt past the 100k per-prompt cap.
+    const hugeFile = join(pdir, "huge.jsonl");
+    writeFileSync(
+      hugeFile,
+      userLine({ sessionId: "sess-huge", uuid: "h1", timestamp: "2026-07-20T10:00:00.000Z", content: "y".repeat(100_050) }),
+    );
+    pstore.upsert(prow({ messageId: "huge", sessionId: "sess-huge", sourceFile: hugeFile }));
+
+    prunning = await startServer({
+      store: pstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(pdir, "no-ratelimits"),
+    });
+    pbase = `http://127.0.0.1:${prunning.port}`;
+  });
+
+  afterAll(() => {
+    prunning.stop();
+    pstore.close();
+    rmSync(pdir, { recursive: true, force: true });
+  });
+
+  test("returns every typed prompt, in full, oldest first", async () => {
+    const { status, body } = await pget("/api/session-prompts?id=sess-a");
+    expect(status).toBe(200);
+    expect(body.sessionId).toBe("sess-a");
+    expect(typeof body.generatedAt).toBe("string");
+    expect(body.available).toBe(true);
+    expect(body.reason).toBeUndefined();
+    expect(body.truncation).toEqual({ byBytes: false, byCount: false });
+    expect(body.filesMissing).toBe(0);
+    expect(body.prompts.map((p: any) => [p.kind, p.text])).toEqual([
+      ["prompt", "Fix the parser\n\n  keep this indent"],
+      ["command", "/commit and push"],
+      ["command", "/review the endpoint"],
+      ["prompt", "<!-- research:jira -->\nWhat blocks the release?"],
+      ["prompt", "Ship it"],
+    ]);
+    // Newlines and internal indentation survive the round trip.
+    expect(body.prompts[0].text).toContain("\n\n  keep");
+    expect(body.prompts.every((p: any) => p.truncated === false)).toBe(true);
+    expect(body.prompts.map((p: any) => p.timestamp)).toEqual([
+      "2026-07-20T10:00:00.000Z",
+      "2026-07-20T10:01:00.000Z",
+      "2026-07-20T10:02:00.000Z",
+      "2026-07-20T10:03:00.000Z",
+      "2026-07-20T10:08:00.000Z",
+    ]);
+  });
+
+  test("two sessions sharing one transcript file stay disjoint back-to-back", async () => {
+    const a = await pget("/api/session-prompts?id=sess-a");
+    const b = await pget("/api/session-prompts?id=sess-b");
+    expect(b.body.available).toBe(true);
+    expect(b.body.prompts.map((p: any) => p.text)).toEqual([
+      "other session, first prompt",
+      "other session, second prompt",
+    ]);
+    // Re-requesting the first session gives the same answer (no cache bleed).
+    const a2 = await pget("/api/session-prompts?id=sess-a");
+    expect(a2.body.prompts).toEqual(a.body.prompts);
+    for (const p of a2.body.prompts) {
+      expect(p.text).not.toContain("other session");
+    }
+  });
+
+  test("missing id => 400, unknown session => 404", async () => {
+    expect((await pget("/api/session-prompts")).status).toBe(400);
+    const unknown = await pget("/api/session-prompts?id=nope");
+    expect(unknown.status).toBe(404);
+    expect(unknown.body.error).toBe("session not found");
+  });
+
+  test("subagent-only session => no-transcript", async () => {
+    const { status, body } = await pget("/api/session-prompts?id=sess-subagent-only");
+    expect(status).toBe(200);
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("no-transcript");
+    expect(body.prompts).toEqual([]);
+    expect(body.filesMissing).toBe(0);
+  });
+
+  test("no main-loop rows but the transcript IS on disk => read it anyway", async () => {
+    const { status, body } = await pget("/api/session-prompts?id=sess-fallback");
+    expect(status).toBe(200);
+    expect(body.available).toBe(true);
+    expect(body.reason).toBeUndefined();
+    expect(body.prompts.map((p: any) => p.text)).toEqual(["found by walking up"]);
+    expect(body.filesMissing).toBe(0);
+  });
+
+  test("aged-out transcript => file-missing, never a 500", async () => {
+    const { status, body } = await pget("/api/session-prompts?id=sess-gone");
+    expect(status).toBe(200);
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("file-missing");
+    expect(body.filesMissing).toBe(1);
+    expect(body.prompts).toEqual([]);
+  });
+
+  test("file read but no typed prompts => no-prompts", async () => {
+    const { body } = await pget("/api/session-prompts?id=sess-noise");
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("no-prompts");
+    expect(body.truncation).toEqual({ byBytes: false, byCount: false });
+    expect(body.filesMissing).toBe(0);
+  });
+
+  test("partial read ending empty => truncated, not no-prompts", async () => {
+    const { body } = await pget("/api/session-prompts?id=sess-partial");
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("truncated");
+    expect(body.filesMissing).toBe(1);
+    expect(body.prompts).toEqual([]);
+  });
+
+  test("over 500 prompts: newest kept, oldest dropped, byCount set", async () => {
+    const { body } = await pget("/api/session-prompts?id=sess-many");
+    expect(body.available).toBe(true);
+    expect(body.prompts.length).toBe(500);
+    expect(body.truncation.byCount).toBe(true);
+    expect(body.prompts[0].text).toBe("prompt 100");
+    expect(body.prompts[499].text).toBe("prompt 599");
+  });
+
+  test("a prompt past the per-prompt cap is cut and flagged", async () => {
+    const { body } = await pget("/api/session-prompts?id=sess-huge");
+    expect(body.available).toBe(true);
+    expect(body.prompts.length).toBe(1);
+    expect(body.prompts[0].text.length).toBe(100_000);
+    expect(body.prompts[0].truncated).toBe(true);
+  });
+
+  test("the byte budget skips the OLDEST files and sets byBytes", async () => {
+    const newest = join(pdir, "budget-new.jsonl");
+    const oldest = join(pdir, "budget-old.jsonl");
+    writeFileSync(newest, userLine({ sessionId: "sess-budget", uuid: "n", timestamp: "2026-07-20T12:00:00.000Z", content: "newest prompt" }));
+    writeFileSync(oldest, userLine({ sessionId: "sess-budget", uuid: "o", timestamp: "2026-07-20T09:00:00.000Z", content: "oldest prompt" }));
+
+    const newSize = statSync(newest).size;
+    const oldSize = statSync(oldest).size;
+
+    // Newest-first order, budget big enough for the first file only. Files are
+    // read WHOLE or not at all — the second one is skipped entirely, so what is
+    // lost is the oldest history, never the oldest prompts of a newer file.
+    const read = await collectSessionPrompts([newest, oldest], "sess-budget", {
+      byteBudget: newSize,
+    });
+    expect(read.byBytes).toBe(true);
+    expect(read.filesRead).toBe(1);
+    expect(read.filesMissing).toBe(0);
+    expect(read.prompts.map((p) => p.text)).toEqual(["newest prompt"]);
+
+    // Budget EXACTLY consumed with nothing skipped is not truncation.
+    const exact = await collectSessionPrompts([newest, oldest], "sess-budget", {
+      byteBudget: newSize + oldSize,
+    });
+    expect(exact.byBytes).toBe(false);
+    expect(exact.filesRead).toBe(2);
+    expect(exact.prompts.length).toBe(2);
+
+    // A file too big to fit does not stop the walk: an older, smaller one still
+    // gets read out of what is left.
+    const big = join(pdir, "budget-big.jsonl");
+    writeFileSync(
+      big,
+      userLine({ sessionId: "sess-budget", uuid: "b", timestamp: "2026-07-20T13:00:00.000Z", content: "x".repeat(4_000) }),
+    );
+    const skipped = await collectSessionPrompts([big, newest], "sess-budget", {
+      byteBudget: newSize,
+    });
+    expect(skipped.byBytes).toBe(true);
+    expect(skipped.filesRead).toBe(1);
+    expect(skipped.prompts.map((p) => p.text)).toEqual(["newest prompt"]);
+
+    // With budget to spare both files are read and merged oldest-first.
+    const full = await collectSessionPrompts([newest, oldest], "sess-budget");
+    expect(full.byBytes).toBe(false);
+    expect(full.prompts.map((p) => p.text)).toEqual([
+      "oldest prompt",
+      "newest prompt",
+    ]);
+  });
+
+  test("duplicate uuids across forked files are deduped", async () => {
+    const forked = join(pdir, "forked.jsonl");
+    const parent = join(pdir, "parent.jsonl");
+    const shared = userLine({ sessionId: "sess-fork", uuid: "same", timestamp: "2026-07-20T10:00:00.000Z", content: "replayed prompt" });
+    writeFileSync(parent, shared);
+    writeFileSync(
+      forked,
+      shared + userLine({ sessionId: "sess-fork", uuid: "new", timestamp: "2026-07-20T10:05:00.000Z", content: "after the fork" }),
+    );
+    const read = await collectSessionPrompts([forked, parent], "sess-fork");
+    expect(read.prompts.map((p) => p.text)).toEqual([
+      "replayed prompt",
+      "after the fork",
+    ]);
   });
 });

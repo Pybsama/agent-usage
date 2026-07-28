@@ -236,6 +236,9 @@ interval takes effect only after `make install` (re-renders the LaunchAgent), no
 | `GET /api/projects` | `{ projects[] }` — per-project totals + `lastActivity`, `sessionCount`, `hosts[]`, `costThisWeek`, newest-active first |
 | `GET /api/usage?project=&from=&to=` | `{ days[] }` — daily `Totals`, optionally filtered by project and inclusive local-date range |
 | `GET /api/sessions?project=&limit=` | `{ sessions[] }` — recent sessions with folded totals, newest first (default limit 50) |
+| `GET /api/session?id=` | `SessionDetail` — full drill-down for one session: harvested title, scope (project/hosts/activity span), folded totals and the per-model / per-hour / per-skill / per-MCP / per-agent-type slices. 400 without an `id`, 404 when the session has no messages |
+| `GET /api/session-timeline?id=` | `{ sessionId, generatedAt, main, agents[] }` — per-session waterfall: the main-loop span plus one start-sorted span per subagent. Same 400/404 rules as `/api/session` |
+| `GET /api/session-prompts?id=` | `{ sessionId, generatedAt, available, reason?, truncation: { byBytes, byCount }, filesMissing, prompts[] }` — every typed user prompt of one session (`{ timestamp, text, kind: "prompt"\|"command", truncated }`), streamed on demand from the transcript files rather than the DB (which stores only the truncated title). **Returns raw prompt text verbatim** — see the privacy note below. Slash-command turns render as typed (`/commit and push`), `!`-mode shell turns as `! git status`. Caps: 100k chars per prompt (`truncated`), the most recent 500 prompts (`truncation.byCount`), 256 MB of input per request spent newest-file-first at WHOLE-file granularity — a file that does not fit is skipped entirely rather than cut mid-stream (`truncation.byBytes`, also set when a file fails part-way through and only what was parsed is returned). 400 without an `id`, 404 for an unknown session; every other shortfall is a 200 with `available: false` and a `reason` of `no-transcript` (no main-loop file indexed AND no `<sessionId>.jsonl` found next to the session's other files), `file-missing` (all files gone), `no-prompts` (read in full, nothing typed — common for bot-driven sessions) or `truncated` (empty list after a partial read) |
 | `GET /api/models?project=` | `{ models[] }` — per-model token/cost split for a project (`priced` flags the unknown-model bucket) |
 | `GET /api/agents?hours=` | `{ agents[] }` — token/cost totals per **subagent type** (plus `(main session)` / `(unknown agent)` buckets; the slices partition the grand total), optionally over a trailing window; backs the overview **Agents** tab |
 | `GET /api/tags?kind=skill\|mcp&hours=` | `{ tags[] }` — token/cost totals per **skill** or **MCP server**. Overlapping slices (a message can carry several tags), so they do NOT sum to the grand total; backs the **Skills** / **MCP** tabs |
@@ -245,6 +248,11 @@ interval takes effect only after `make install` (re-renders the LaunchAgent), no
 `GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
 is an addition beyond PLAN.md B4's three named routes — it backs the detail
 view's model split without overloading `/api/usage`.
+
+**Privacy note.** `/api/session-prompts` returns prompt prose verbatim, and the
+server binds `0.0.0.0` with no authentication. That is an accepted trade-off for
+this single-user tailnet deployment (the tailnet is the access control) — do not
+expose the port to a wider network without putting real auth in front of it.
 
 ## Realtime usage limits (5-hour / weekly / Fable 5)
 
