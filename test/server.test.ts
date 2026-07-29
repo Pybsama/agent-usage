@@ -14,7 +14,9 @@ import {
   type RunningServer,
 } from "../src/server";
 import type { UsageRow } from "../src/parse";
-import { TOLD_WORKING_TRUST_MS } from "../src/livestate";
+import { applyHookEvent, TOLD_WORKING_TRUST_MS } from "../src/livestate";
+import { HeartbeatStore } from "../src/heartbeat";
+import { parseHookEvent } from "../src/events";
 
 // Attribute the fixture transcripts to real project roots, matching the other
 // tests. The fixture data lives under test/fixtures/projects.
@@ -2887,7 +2889,9 @@ describe("POST /api/event", () => {
     // rate-limit snapshot staleness at two unrelated sites — widening it there
     // would have quietly stopped the limits panel flagging a stale snapshot.
     expect(body.staleAfterSeconds).toBe(15 * 60);
-    expect(body.toldIdleAfterSeconds).toBe(90 * 60);
+    // 24 h since PR 7 — raised from the interim 90 minutes now that the reaper
+    // is what removes a crashed session, within one 60 s sweep.
+    expect(body.toldIdleAfterSeconds).toBe(24 * 60 * 60);
   });
 
   // LAST in this block ON PURPOSE: it empties the host's token bucket, and a
@@ -3051,5 +3055,359 @@ describe("POST /api/attention against a stale told-working", () => {
     await start();
     expect((await timer().then((r) => r.json())).outcome).toBe("told-working");
     expect((await state()).state).toBe("working");
+  });
+});
+
+// --- the pid reaper: `gone` on the wire, and `lastReaperIso` (PR 7) ---------
+//
+// The reaper's whole output is "remove this row", so these cases are about the
+// ways that could be wrong rather than the way it is right: a `gone` for a
+// session nobody knows about, a `gone` that a resumed session must be able to
+// undo, a straggler that must NOT undo it, and the distinction between a sweep
+// that ran and saw nothing and a sweep that has not run at all.
+
+describe("the reaper surface", () => {
+  let live: RunningServer;
+  let lbase: string;
+
+  beforeAll(async () => {
+    live = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "no-ratelimits"),
+      heartbeatPath: null,
+      hostAliases: { "example-laptop": "macpro" },
+      // The in-process sweep is off here: it shells out to ps/sysctl/pgrep and
+      // reads a directory under $HOME, which no unit test should do because it
+      // constructed a server. Its own coverage is test/reaper.test.ts, and the
+      // end-to-end path is the smoke in the PR description.
+      //
+      // And the startup grace is off, so these tests read the bound a host has
+      // actually EARNED rather than the one every host is lent for the first
+      // ten minutes of a process. The grace has its own test below.
+      reaperFreshGraceMs: 0,
+    });
+    lbase = `http://127.0.0.1:${live.port}`;
+  });
+
+  afterAll(() => live.stop());
+
+  let wm = Date.now();
+  const post = (path: string, body: unknown) =>
+    fetch(lbase + path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const ev = (over: Record<string, unknown> = {}) =>
+    post("/api/event", {
+      host: "example-laptop",
+      sessionId: "reap-1",
+      event: "UserPromptSubmit",
+      cwd: "/Users/rune/source/private/torrent-manager",
+      entrypoint: "cli",
+      capturedAt: (wm += 1000),
+      ...over,
+    });
+  const live_ = async () => (await (await fetch(lbase + "/api/live")).json()) as any;
+  const one = async (id: string) =>
+    (await live_()).hosts.flatMap((h: any) => h.sessions).find((s: any) => s.sessionId === id);
+
+  test("a dead session is GONE — tombstoned out of the payload, not a state value", async () => {
+    await ev({ sessionId: "reap-dead" });
+    expect(await one("reap-dead")).toBeDefined();
+    const res = await ev({ sessionId: "reap-dead", event: "Reaped" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, outcome: "accepted", transition: "applied" });
+    // `gone` is a REMOVAL. `state` keeps its three values.
+    expect(await one("reap-dead")).toBeUndefined();
+  });
+
+  test("a `gone` for an UNKNOWN session is a 200 no-op, and mints nothing", async () => {
+    // The ordinary case after a dashboard restart: the host's registry still
+    // lists sessions whose records died with the old process. Minting a record
+    // in order to immediately tombstone it would fill the store with rows whose
+    // only content is that they are dead.
+    const res = await ev({ sessionId: "reap-never-seen", event: "Reaped" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, host: null, outcome: "unknown" });
+    expect(await one("reap-never-seen")).toBeUndefined();
+    // ...and a later real event still creates the row normally, which proves
+    // the no-op left no tombstone behind to block it.
+    await ev({ sessionId: "reap-never-seen" });
+    expect(await one("reap-never-seen")).toBeDefined();
+  });
+
+  test("a reaped session RESURRECTS on a newer UserPromptSubmit", async () => {
+    // The reaper can be wrong (a transient probe failure), and Claude Code
+    // reuses the session id on `--resume`. A tombstone that could not be undone
+    // would brick that session for the whole TTL.
+    await ev({ sessionId: "reap-resume" });
+    await ev({ sessionId: "reap-resume", event: "Reaped" });
+    expect(await one("reap-resume")).toBeUndefined();
+    const res = await ev({ sessionId: "reap-resume", event: "UserPromptSubmit" });
+    expect(await res.json()).toMatchObject({ transition: "applied" });
+    const row = await one("reap-resume");
+    expect(row).toBeDefined();
+    expect(row.state).toBe("working");
+  });
+
+  test("a straggler PULSE does NOT undo a reap — the tombstone outranks it", async () => {
+    // The other half of the ordering rule: `gone` yields to a newer turn-opener
+    // and to nothing else. A `PostToolUse` from the finished turn arriving after
+    // the sweep must be discarded, not treated as proof of life.
+    await ev({ sessionId: "reap-straggler" });
+    await ev({ sessionId: "reap-straggler", event: "Reaped" });
+    const res = await ev({
+      sessionId: "reap-straggler",
+      event: "PostToolUse",
+      toolName: "Bash",
+      toolUseId: "toolu_reap",
+    });
+    expect(await res.json()).toMatchObject({ transition: "stale" });
+    expect(await one("reap-straggler")).toBeUndefined();
+  });
+
+  test("a reap does NOT arm the record — armedness means the HOOKS told us", async () => {
+    // `hooksFirstSeenIso` is what the panel labels a row's provenance with. A
+    // sweep is this machine talking about a session, not the CLI, so a `Reaped`
+    // must not relabel an inference-driven row as told on its way out.
+    await post("/api/heartbeat", {
+      host: "example-laptop",
+      sessionId: "reap-unarmed",
+      cwd: "/Users/rune/source/private/torrent-manager",
+      capturedAt: new Date().toISOString(),
+    });
+    const before = await one("reap-unarmed");
+    expect(before?.hooksFirstSeenIso ?? null).toBeNull();
+    const res = await ev({ sessionId: "reap-unarmed", event: "Reaped" });
+    expect(await res.json()).toMatchObject({ outcome: "accepted" });
+    expect(await one("reap-unarmed")).toBeUndefined();
+  });
+
+  test("`lastReaperIso` tells `ran, saw zero` apart from `has not run`", async () => {
+    // The field exists for exactly this: a healthy pass reaps nothing and
+    // therefore sends no `Reaped` at all, so without its own report the two
+    // would be the same observation.
+    const beforeHost = (await live_()).hosts.find((h: any) => h.host === "macpro");
+    expect(beforeHost.lastReaperIso).toBeNull();
+    expect(beforeHost.reaperExamined).toBeNull();
+
+    const res = await post("/api/reaper", {
+      host: "example-laptop",
+      examined: 7,
+      reaped: 0,
+      refused: false,
+      exemption: null,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, host: "macpro" });
+
+    const after = (await live_()).hosts.find((h: any) => h.host === "macpro");
+    expect(typeof after.lastReaperIso).toBe("string");
+    expect(after.reaperExamined).toBe(7);
+    expect(after.reaperReaped).toBe(0);
+    expect(after.reaperRefused).toBe(false);
+    expect(after.reaperExemption).toBeNull();
+  });
+
+  test("a REFUSED pass is surfaced, not swallowed", async () => {
+    // A refused pass means the panel is knowingly showing rows the sweep
+    // believes are dead — the one reaper outcome a human needs to see.
+    await post("/api/reaper", {
+      host: "example-laptop",
+      examined: 4,
+      reaped: 0,
+      refused: true,
+    });
+    const after = (await live_()).hosts.find((h: any) => h.host === "macpro");
+    expect(after.reaperRefused).toBe(true);
+    expect(after.reaperReaped).toBe(0);
+  });
+
+  test("a `Reaped` from ANOTHER HOST cannot tombstone this host's session", async () => {
+    // Records are found by session id alone — they have to be, the id IS the
+    // identity — so nothing about the lookup checks the claim's origin. Without
+    // this, one machine's sweep (or anything at all that can reach the
+    // unauthenticated ingress on the tailnet) could tombstone every session on
+    // every other machine.
+    await ev({ sessionId: "reap-hostcheck" });
+    expect(await one("reap-hostcheck")).toBeDefined();
+    const res = await ev({ sessionId: "reap-hostcheck", event: "Reaped", host: "some-other-box" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ outcome: "host-mismatch" });
+    // Still on the panel, and still reapable by its OWN host.
+    expect(await one("reap-hostcheck")).toBeDefined();
+    await ev({ sessionId: "reap-hostcheck", event: "Reaped" });
+    expect(await one("reap-hostcheck")).toBeUndefined();
+  });
+
+  test("a REPEAT `Reaped` is a no-op that does not re-stamp the tombstone", async () => {
+    // Re-stamping `toldGoneAtMs` on every repeat pinned the tombstone's clock
+    // forward: its 10-minute TTL never elapsed, and — worse — the 15 s
+    // heartbeat-revival grace is measured from that stamp, so a LIVE session
+    // that had been wrongly reaped could never accumulate the 15 seconds it
+    // needs to revive itself. A sweep that keeps re-reporting the same session
+    // (which is exactly what a sweep that misreads its POST outcome does) could
+    // hold a live session dead indefinitely.
+    await ev({ sessionId: "reap-repeat" });
+    const first = await (await ev({ sessionId: "reap-repeat", event: "Reaped" })).json();
+    expect(first).toMatchObject({ outcome: "accepted", transition: "applied" });
+    for (let i = 0; i < 3; i++) {
+      const again = await (await ev({ sessionId: "reap-repeat", event: "Reaped" })).json();
+      // A distinct transition, so the sender can tell "I killed it" from "it was
+      // already dead" — and both mean the registry entry can go.
+      expect(again).toMatchObject({ outcome: "accepted", transition: "tombstoned" });
+    }
+  });
+
+  test("THE SERVER'S OWN CAP: a wipe is refused row by row, and the sender keeps its entries", async () => {
+    // The sweep's >50% valve runs on the SENDER, so it is advice: an older copy
+    // of reap-sessions.sh, or anything else that can reach this ingress, gets
+    // to skip it entirely. This is the bound that actually holds.
+    const host = "wipe-box";
+    const ids = Array.from({ length: 8 }, (_, i) => `wipe-${i}`);
+    for (const sessionId of ids) await ev({ host, sessionId });
+    const before = (await live_()).hosts.find((h: any) => h.host === host);
+    expect(before.sessions.length).toBe(8);
+
+    const outcomes: string[] = [];
+    for (const sessionId of ids) {
+      const r = await (await ev({ host, sessionId, event: "Reaped" })).json();
+      outcomes.push(r.outcome === "accepted" ? r.transition : r.outcome);
+    }
+    // Some got through — a real dead session must still be reapable...
+    expect(outcomes.filter((o) => o === "applied").length).toBeGreaterThan(0);
+    // ...and the wipe was stopped with rows still standing.
+    expect(outcomes.filter((o) => o === "refused").length).toBeGreaterThan(0);
+    const after = (await live_()).hosts.find((h: any) => h.host === host);
+    expect(after.sessions.length).toBeGreaterThan(0);
+  });
+
+  test("/api/reaper does not pollute the unaliased-host diagnostic", async () => {
+    // `unaliasedHosts` is the panel's config-gap report and is capped at 32
+    // names. Resolving a REPORT through the session tier fed it (and the DB
+    // lookup) with a hostname that has no sessions at all — a diagnostic line
+    // about a host that appears nowhere, and one fewer slot for the real
+    // misconfiguration it exists to surface.
+    const res = await post("/api/reaper", {
+      host: "phantom-reaper",
+      examined: 0,
+      reaped: 0,
+      refused: false,
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ host: "phantom-reaper" });
+    const payload = await live_();
+    expect(payload.unaliasedHosts).not.toContain("phantom-reaper");
+  });
+
+  test("a host with a reaper but NO live sessions is still a host", async () => {
+    // The groups are built from live records, so such a host vanished from the
+    // payload entirely — taking `lastReaperIso` with it, which is the only field
+    // that could have said its sweep is alive. "Quiet host" and "host whose
+    // reaper died and whose rows were evicted" must not be the same picture.
+    await post("/api/reaper", { host: "empty-box", examined: 0, reaped: 0, refused: false });
+    const group = (await live_()).hosts.find((h: any) => h.host === "empty-box");
+    expect(group).toBeDefined();
+    expect(group.sessions).toEqual([]);
+    expect(typeof group.lastReaperIso).toBe("string");
+    // ...and it reports the told-idle bound its fresh report just earned.
+    expect(group.toldIdleAfterSeconds).toBe(24 * 60 * 60);
+  });
+
+  test("the told-idle bound is reported PER HOST, and only a reaper earns 24 h", async () => {
+    await ev({ sessionId: "bound-check", host: "no-reaper-box" });
+    const payload = await live_();
+    expect(payload.toldIdleAfterSeconds).toBe(24 * 60 * 60);
+    expect(payload.toldIdleNoReaperSeconds).toBe(90 * 60);
+    const group = payload.hosts.find((h: any) => h.host === "no-reaper-box");
+    // No sweep has ever reported for this host, so its rows live under the
+    // 90-minute interim bound rather than the reaper-backed one.
+    expect(group.toldIdleAfterSeconds).toBe(90 * 60);
+  });
+
+  test("a malformed reaper report is a 400, and garbage counts are clamped", async () => {
+    expect((await post("/api/reaper", { host: "bad host" })).status).toBe(400);
+    expect((await post("/api/reaper", {})).status).toBe(400);
+    await post("/api/reaper", {
+      host: "example-laptop",
+      examined: -5,
+      reaped: "lots",
+      exemption: "made-up",
+    });
+    const after = (await live_()).hosts.find((h: any) => h.host === "macpro");
+    expect(after.reaperExamined).toBe(0);
+    expect(after.reaperReaped).toBe(0);
+    expect(after.reaperExemption).toBeNull();
+  });
+});
+
+describe("a restart does not wipe the rows it just reloaded", () => {
+  /**
+   * The blocking bug of PR 45's review round, at the level it bit: a whole
+   * server process. Reaper reports are in memory and not mirrored, and the
+   * in-process sweep skips its first pass — so for the first interval after
+   * `make restart` no host has reported anything. The first `/api/live` poll
+   * lands milliseconds later and runs `evict`, and without the startup grace
+   * every armed idle row the mirror had just restored on the 24 h bound was
+   * older than the 90-minute one and deleted on the spot.
+   */
+  const mirrorWithOldIdleRow = async () => {
+    const mdir = mkdtempSync(join(tmpdir(), "srv-restart-"));
+    const path = join(mdir, "heartbeats.json");
+    // Written through the store directly rather than the ingress, because the
+    // row has to be old on the SERVER's receive clock — which is what `evict`
+    // measures — and no POST can be three hours late.
+    const threeHoursAgo = Date.now() - 3 * 60 * 60_000;
+    const seed = new HeartbeatStore({ path });
+    const stop = parseHookEvent({
+      host: "example-laptop",
+      sessionId: "restart-survivor",
+      event: "Stop",
+      cwd: "/Users/rune/source/private/torrent-manager",
+      entrypoint: "cli",
+      capturedAt: threeHoursAgo,
+    })!;
+    // One armed session that went idle three hours ago and has said nothing
+    // since — the exact row the 24 h bound exists for.
+    const { rec } = seed.upsertFromEvent(stop, { host: "macpro", via: "alias" }, threeHoursAgo);
+    seed.setDerived(rec!, applyHookEvent(null, stop, threeHoursAgo).next, threeHoursAgo);
+    seed.mirror(threeHoursAgo, true); // as an orderly restart forces it out
+    return path;
+  };
+
+  const rowsAfterRestart = async (reaperFreshGraceMs: number) => {
+    const path = await mirrorWithOldIdleRow();
+    const back = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "no-ratelimits"),
+      heartbeatPath: path,
+      hostAliases: { "example-laptop": "macpro" },
+      reaperFreshGraceMs,
+    });
+    try {
+      const payload = (await (await fetch(`http://127.0.0.1:${back.port}/api/live`)).json()) as any;
+      const group = payload.hosts.find((h: any) => h.host === "macpro");
+      return (group?.sessions ?? []).map((s: any) => s.sessionId);
+    } finally {
+      back.stop();
+    }
+  };
+
+  test("the three-hour-old idle row is still there on the first poll", async () => {
+    expect(await rowsAfterRestart(10 * 60_000)).toContain("restart-survivor");
+  });
+
+  test("...and the grace is the only thing holding it — once lapsed, it goes", async () => {
+    // Same mirror, same first poll, grace disabled: this is what the panel did
+    // on every restart before the fix, and what it will still do for a host
+    // whose reaper really never reports.
+    expect(await rowsAfterRestart(0)).not.toContain("restart-survivor");
   });
 });

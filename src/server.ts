@@ -10,7 +10,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { type AgentTypeRecord, parseEntry, userPromptFromEntry } from "./parse";
 import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore, MetricsRow, SessionMessageRow } from "./store";
-import { AGENT_FILE_RE, UNATTRIBUTED_PARENT } from "./store";
+import { AGENT_FILE_RE, shortHostname, UNATTRIBUTED_PARENT } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
   bestSnapshot,
@@ -27,7 +27,10 @@ import {
   DEFAULT_HEARTBEAT_PATH,
   HEARTBEAT_MAX_BYTES,
   HeartbeatStore,
+  HOST_RE,
   HostResolver,
+  REAPER_FRESH_MS,
+  reaperFreshWithStartupGrace,
   parseAttention,
   parseHeartbeat,
   type HeartbeatRecord,
@@ -37,9 +40,18 @@ import {
   EVENT_SHED_EXEMPT,
   HEADLESS_ENTRYPOINT,
   isInternalSubagentStop,
+  makeReaperEvent,
   parseHookEvent,
+  type HookEvent,
+  REAPER_EVENT,
   TokenBucket,
 } from "./events";
+import {
+  REAPER_INTERVAL_MS,
+  ReaperReports,
+  ReapWindow,
+  runReaperPass,
+} from "./reaper";
 import {
   agentLiveState,
   agentWindowMs,
@@ -176,6 +188,37 @@ export interface StartServerOptions {
    * disables forwarding entirely.
    */
   notifyCommand?: string[] | null;
+  /**
+   * Host-local session registry to sweep IN-PROCESS every
+   * `reaperIntervalMs` — the dashboard host's half of the PR 7 reaper (see
+   * `reaper.ts`). A push-only host runs `scripts/reap-sessions.sh` under launchd
+   * instead and POSTs its results; there is no point making the machine that
+   * serves `/api/live` talk to itself over HTTP to say the same thing.
+   *
+   * DEFAULTS TO OFF (undefined), and that is a test decision as much as a
+   * deployment one: the sweep shells out to `ps`/`sysctl`/`pgrep` and reads a
+   * real directory under `$HOME`, none of which a unit test should do because it
+   * constructed a server. `main.ts serve` passes
+   * `DEFAULT_SESSION_REGISTRY_DIR`, so production gets it and nothing else does.
+   */
+  sessionRegistryDir?: string | null;
+  /**
+   * Sweep cadence for the in-process reaper. Defaults to `REAPER_INTERVAL_MS`
+   * (60 s — the interval the acceptance test's "gone within one reaper interval"
+   * is written against). 0 disables the timer while leaving the endpoint that
+   * receives a remote host's reports alive.
+   */
+  reaperIntervalMs?: number;
+  /**
+   * How long after startup every host counts as reaper-covered, no matter what
+   * has reported. Defaults to `REAPER_FRESH_MS`; see
+   * `reaperFreshWithStartupGrace` for why it exists at all.
+   *
+   * Settable so a test can watch BOTH sides of it — the grace holding a
+   * just-reloaded idle row, and the bound tightening again once it lapses —
+   * without a test that has to wait ten minutes to find out.
+   */
+  reaperFreshGraceMs?: number;
 }
 
 export interface RunningServer {
@@ -1547,10 +1590,47 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // in-memory (plus a small JSON mirror so a restart doesn't blank the panel) —
   // heartbeats are worthless the moment they are stale, so nothing about them
   // belongs in the DB the retrospective pipeline owns.
+  // Last sweep per host — the `lastReaperIso` source, and (since PR 45's review
+  // round) the thing that decides which told-idle bound each host's records
+  // live under. Fed by the in-process sweep below on this machine, and by
+  // `POST /api/reaper` from a push-only host. In memory only and deliberately
+  // not mirrored: "when did the reaper last run" is a question about THIS server
+  // process, and a value restored from disk after a restart would answer it with
+  // the previous process's word.
+  //
+  // DECLARED BEFORE THE STORE because the store now asks it a question. See
+  // `reaperFresh` below.
+  const reaperReports = new ReaperReports();
+  // When THIS process started, for the reaper-freshness startup grace below.
+  // Read once here rather than per call so the grace is measured from a fixed
+  // instant and cannot be slid forward.
+  const serverStartedMs = Date.now();
   const heartbeats = new HeartbeatStore({
     path: opts.heartbeatPath === undefined ? DEFAULT_HEARTBEAT_PATH : opts.heartbeatPath,
     staleMs: (opts.heartbeatStaleSeconds ?? STALE_SNAPSHOT_SECONDS) * 1000,
+    // THE 24 H TOLD-IDLE BOUND IS EARNED PER HOST. Reaper coverage is per
+    // machine — the mini sweeps in-process, the mac pro needs a launchd job a
+    // human installs — so a host whose sweep is not reporting keeps PR 6's
+    // 90-minute bound and its crashed sessions stop ghosting for a day. See
+    // `TOLD_IDLE_NO_REAPER_MS`.
+    //
+    // WITH A STARTUP GRACE, which is not a nicety: no report is mirrored and
+    // the in-process sweep skips its first pass, so for the first interval
+    // after a restart every host would read as uncovered — and the first
+    // `/api/live` poll, milliseconds in, would evict on the 90-minute bound
+    // exactly the long-idle rows the mirror had just restored on the 24 h one.
+    // See `reaperFreshWithStartupGrace`.
+    reaperFresh: reaperFreshWithStartupGrace(
+      serverStartedMs,
+      (host, nowMs) => reaperReports.isFresh(host, nowMs, REAPER_FRESH_MS),
+      opts.reaperFreshGraceMs ?? REAPER_FRESH_MS,
+    ),
   });
+  // The server's own ceiling on how much one host may tombstone per minute. The
+  // sender-side valve in `planReap` runs on a machine this process does not
+  // control, so it is advisory; this is the bound that actually holds. See
+  // `ReapWindow`.
+  const reapWindow = new ReapWindow();
   // Per-host allowance for how late this DB's view of a host is (see
   // livestate.ts): 0 for the machine the dashboard runs on, push+ingest for
   // every synced remote. Derived from the ingest roots, which is the only place
@@ -1576,6 +1656,23 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // 0h's measurement (peak 6 events/s on both machines) with more than 3x
   // headroom, so a tool-heavy turn never notices it — see events.ts.
   const eventBucket = new TokenBucket();
+  /** The reaper fields for one host group, all null until a pass reports in. */
+  const reaperFields = (hostLabel: string, nowMs: number) => {
+    const r = reaperReports.get(hostLabel);
+    return {
+      lastReaperIso: r === null ? null : new Date(r.atMs).toISOString(),
+      reaperExamined: r?.examined ?? null,
+      reaperReaped: r?.reaped ?? null,
+      reaperRefused: r?.refused ?? null,
+      reaperExemption: r?.exemption ?? null,
+      // THE BOUND THIS HOST IS ACTUALLY LIVING UNDER — 24 h where the sweep is
+      // reporting, 90 min where it is not. Per host rather than per payload
+      // because that is where reaper coverage is decided; the top-level
+      // `toldIdleAfterSeconds` is the reaper-backed number and says what a
+      // covered host gets.
+      toldIdleAfterSeconds: Math.round(heartbeats.toldIdleFor(hostLabel, nowMs) / 1000),
+    };
+  };
   /**
    * Exact agent finishes waiting for the ingest tick — the ONE place PR 8's
    * `SubagentStop` marker touches SQLite, deliberately not on the request path.
@@ -1599,6 +1696,24 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   /** Bound on `finishQueue` — see `queueAgentFinish`. */
   const FINISH_QUEUE_MAX = 256;
   /**
+   * How often the queue is drained when the INGEST loop is off (`--interval 0`).
+   *
+   * The drain is otherwise the ingest tick's passenger; with no tick it needs a
+   * heartbeat of its own or a buffered finish waits for shutdown. A minute is
+   * the same order as the ingest loop's own cadence and costs nothing when the
+   * queue is empty (`flushAgentFinishes` returns immediately).
+   */
+  const FINISH_DRAIN_INTERVAL_MS = 60_000;
+  /**
+   * Drops since the last time the log said so — see `queueAgentFinish`.
+   *
+   * One WARN per drop turns a flood into a second flood, in the log, from
+   * inside the handler that is already the hot path. A full queue is ONE
+   * condition, so it gets one line when it starts and one when it clears.
+   */
+  let finishDropsSuppressed = 0;
+  let finishDropWarned = false;
+  /**
    * Enqueue one finish, DROPPING THE OLDEST past the bound.
    *
    * Unbounded is not an option on an unauthenticated ingress, and oldest-first
@@ -1606,16 +1721,23 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
    * finishes are the ones that can still change a row, and every dropped one is
    * still covered by the shipped notification path minutes later. Reaching the
    * bound at all means either the flush stopped running or something is
-   * flooding, and both deserve a line in the log.
+   * flooding, and both deserve a line in the log — ONE line, at the start of
+   * the fill, with the rest counted and reported when it drains.
    */
   const queueAgentFinish = (rec: AgentTypeRecord) => {
     finishQueue.push(rec);
     if (finishQueue.length > FINISH_QUEUE_MAX) {
       const dropped = finishQueue.splice(0, finishQueue.length - FINISH_QUEUE_MAX);
-      console.warn(
-        `[live] agent finish queue full (${FINISH_QUEUE_MAX}) — dropped ${dropped.length} ` +
-          `oldest; the transcript notification path still covers them.`,
-      );
+      if (finishDropWarned) {
+        finishDropsSuppressed += dropped.length;
+      } else {
+        finishDropWarned = true;
+        console.warn(
+          `[live] agent finish queue full (${FINISH_QUEUE_MAX}) — dropping the ` +
+            `oldest; the transcript notification path still covers them. ` +
+            `Further drops are counted, not logged, until the queue drains.`,
+        );
+      }
     }
   };
   /**
@@ -1631,6 +1753,16 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const flushAgentFinishes = () => {
     if (!finishQueue.length) return;
     const batch = finishQueue.splice(0, finishQueue.length);
+    // The fill is over: close the one WARN it opened with the total it cost.
+    if (finishDropWarned) {
+      const suppressed = finishDropsSuppressed;
+      finishDropWarned = false;
+      finishDropsSuppressed = 0;
+      console.warn(
+        `[live] agent finish queue drained (${batch.length} written)` +
+          (suppressed ? `; ${suppressed} further finishes were dropped while it was full.` : "."),
+      );
+    }
     try {
       for (const rec of batch) store.upsertAgentType(rec);
     } catch (e) {
@@ -1708,6 +1840,70 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           `dashboard host label (e.g. {"${rawHost}": "mini"}).`,
       ),
   });
+
+  /**
+   * Apply ONE `Reaped` to a record this server owns — the server's half of the
+   * safety valve, and the only place a reap is allowed to tombstone anything.
+   *
+   * The sweep's own valve (`planReap`) runs on the sender, so from here it is
+   * ADVICE: the mac pro's copy of `reap-sessions.sh` is whatever was last
+   * installed there, `/api/event` is unauthenticated on the tailnet, and the
+   * failure this whole feature must not have is one broken host wiping its own
+   * panel. Three rules, each a way that was reachable:
+   *
+   *   1. HOST MUST MATCH. Nothing checked it: a `Reaped` naming any session id
+   *      tombstoned that session, whichever machine it was actually running on.
+   *      Records are found by session id alone (they have to be — the id is the
+   *      identity), so the check has to be here.
+   *   2. AN ALREADY-TOMBSTONED RECORD IS A NO-OP. Re-stamping `toldGoneAtMs` on
+   *      every repeat pinned the tombstone's clock forward: the 10-minute TTL
+   *      never elapsed, and — worse — the 15 s revival grace is measured from
+   *      that stamp, so a live session that had been wrongly reaped could never
+   *      accumulate the 15 seconds it needs for its own heartbeat to revive it.
+   *      A sweep that keeps re-reporting the same session (which is exactly what
+   *      a sweep whose POST outcome it misreads does) could therefore hold a
+   *      live session dead indefinitely.
+   *   3. A PER-HOST RATE CEILING on applied reaps — see `ReapWindow`. Refused
+   *      ones answer 200 with `outcome: "refused"`, so the sender keeps its
+   *      registry entry and tries again next pass.
+   *
+   * The `transition` half of the answer is the sender's delete-or-retry signal,
+   * and every value of it is load-bearing: only `applied` and `tombstoned` mean
+   * the record is actually dead.
+   */
+  const applyReap = (
+    rec: HeartbeatRecord,
+    ev: HookEvent,
+    nowMs: number,
+  ): { outcome: string; transition?: string } => {
+    // Raw hostnames first (the normal case: the same machine both wrote the
+    // registry entry and heartbeats), then the resolved labels, which is what
+    // makes a host whose sessions resolve through the DB tier still able to reap
+    // its own. Never the DB itself — this is on the ingress path.
+    if (rec.rawHost !== ev.host && rec.host !== hostResolver.aliasOrRaw(ev.host).host) {
+      return { outcome: "host-mismatch" };
+    }
+    // Already dead. Answered as a success so the sender stops retrying, but
+    // NOTHING is written — see rule 2.
+    if (isGone(rec.derived)) return { outcome: "accepted", transition: "tombstoned" };
+    if (!reapWindow.allow(rec.host, heartbeats.liveCount(rec.host), nowMs)) {
+      console.warn(
+        `[live] refused a reap of ${rec.sessionId} on host "${rec.host}": more ` +
+          `than half of that host's live rows have been reaped in the last ` +
+          `minute. The sender keeps the registry entry and will retry.`,
+      );
+      return { outcome: "refused" };
+    }
+    const reaped = applyHookEvent(rec.derived, ev, nowMs);
+    applyDerived(rec, reaped.next, nowMs);
+    // ONLY A REAP THAT LANDED SPENDS THE BUDGET. `allow` has to be asked before
+    // the transition, but a `Reaped` that loses to a newer watermark tombstones
+    // nothing — and the sender keeps its entry and re-sends it every pass, so
+    // an unrefunded slot would be re-burned once a minute forever. See
+    // `ReapWindow.refund`.
+    if (reaped.outcome !== "applied") reapWindow.refund(rec.host, nowMs);
+    return { outcome: "accepted", transition: reaped.outcome };
+  };
 
   // Cached `metricsRows()` result — the expensive full-table GROUP BY (see
   // METRICS_CACHE_MS). Only the SQL rollup is cached; the Prometheus text and
@@ -2263,6 +2459,31 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // entries, with no side effects and no DB access, which is exactly why it
       // can come first.
       const known = heartbeats.find(ev.sessionId);
+      // THE REAPER'S `gone` (PR 7), which is not a hook event and does not go
+      // through `upsertFromEvent` at all. Two rules the store must not be asked
+      // to encode:
+      //
+      //   * it NEVER CREATES a record. A `Reaped` for a session this server has
+      //     never heard of answers 200 and does nothing — the ordinary case
+      //     after a restart, where the host's registry still lists sessions
+      //     whose records died with the old process. Minting a record in order
+      //     to immediately tombstone it would fill the store with rows whose
+      //     only content is that they are dead.
+      //   * it NEVER ARMS one. `hooksFirstSeenMs` means "the hooks told us about
+      //     this session", and the panel labels an unarmed row as running on
+      //     inference. A reap is this machine's own sweep talking, not the CLI,
+      //     and letting it set that stamp would relabel a row's whole provenance
+      //     on the way out. `lastEventAtMs` is left alone for the same reason —
+      //     a tombstone ages on `goneAtMs`, not on its last event.
+      if (ev.event === REAPER_EVENT) {
+        if (!known) return json({ ok: true, host: null, outcome: "unknown" });
+        // Exempt from shedding (see `EVENT_SHED_EXEMPT`): a shed `Reaped` still
+        // answers 200, so the sweep would delete the registry entry believing it
+        // landed and no later pass would have anything to retry with.
+        eventBucket.take(ev.host, nowMs, true);
+        const verdict = applyReap(known, ev, nowMs);
+        return json({ ok: true, host: known.host, ...verdict });
+      }
       // HEADLESS SUPPRESSION AHEAD OF EVERYTHING IT WOULD OTHERWISE PAY FOR. A
       // `claude -p` invocation that would CREATE a record is dropped outright
       // (95 of 127 sessions on a sampled mac pro day were headless), and a
@@ -2333,6 +2554,49 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       applyDerived(rec, applied.next, nowMs);
       return json({ ok: true, host: resolved.host, outcome, transition: applied.outcome });
     }
+    if (path === "/api/reaper" && req.method === "POST") {
+      // THE SWEEP'S PASS REPORT (PR 7) — "the reaper ran", with counts.
+      //
+      // A separate ingress from the `gone` events on purpose, and the reason is
+      // the whole point of the field: a healthy pass reaps NOTHING and therefore
+      // sends no `Reaped` at all, so without a report of its own, "twelve live
+      // sessions, all fine" and "the launchd job has been dead for a week" are
+      // the same observation on `/api/live`. `lastReaperIso` exists to tell them
+      // apart, which it can only do if a zero-reap pass still says something.
+      //
+      // It touches no session record, so it skips the token bucket and the
+      // capacity precheck that guard the state path. It is NOT free, though, and
+      // saying so is the point of this paragraph: a report now decides which
+      // told-idle bound this host's records are evicted under (see
+      // `reaperFresh`), so a forged one buys a day of retention for someone
+      // else's machine. Both its bounds are per-host maps — `ReaperReports`' 64
+      // hosts, and `HOST_RE` on the name — which is why an unaliased sender
+      // cannot grow either without limit.
+      const read = await readBoundedJson(req, EVENT_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const body = read.value as Record<string, unknown> | null;
+      const rawHost = typeof body?.host === "string" ? body.host.trim() : "";
+      if (!HOST_RE.test(rawHost)) return json({ error: "malformed report" }, 400);
+      const nowMs = Date.now();
+      // ALIAS-OR-RAW, never the DB tier: there is no session to look up, so the
+      // query could only ever miss, and the resolver's per-name diagnostics
+      // (`unaliased`, the one-shot warning) are about sessions that appear in a
+      // host group — not about a report from a name nothing else mentions. See
+      // `aliasOrRaw`, which is that reasoning at the resolver.
+      const resolved = hostResolver.aliasOrRaw(rawHost);
+      const count = (v: unknown): number =>
+        typeof v === "number" && Number.isFinite(v) ? Math.min(Math.max(0, Math.trunc(v)), 1e6) : 0;
+      const exemption = body?.exemption;
+      reaperReports.record(resolved.host, {
+        atMs: nowMs,
+        examined: count(body?.examined),
+        reaped: count(body?.reaped),
+        refused: body?.refused === true,
+        exemption:
+          exemption === "reboot" || exemption === "no-claude" ? exemption : null,
+      });
+      return json({ ok: true, host: resolved.host });
+    }
     if (path === "/api/live" && req.method === "GET") {
       // Every session currently heartbeating, grouped by host. Read-only over
       // the in-memory store plus TWO batched queries for the whole payload
@@ -2374,6 +2638,18 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         new Date(nowMs - agentWindowMs(maxLagMs)).toISOString(),
       );
       const byHost = new Map<string, Record<string, unknown>[]>();
+      // A HOST WITH A REAPER BUT NO LIVE SESSIONS IS STILL A HOST. The groups
+      // below are built from live records, so a machine whose sessions have all
+      // ended disappears from the payload entirely — and takes `lastReaperIso`
+      // with it, which is the one field that could have said its sweep is still
+      // running. That makes "this host is quiet" and "this host's reaper died
+      // and its sessions were evicted" the same picture, which is the exact
+      // ambiguity the report exists to remove. Seeded as EMPTY GROUPS (rather
+      // than a second top-level map) so the client's host type is unchanged and
+      // rendering one stays a panel decision.
+      for (const hostLabel of reaperReports.hosts()) {
+        if (!byHost.has(hostLabel)) byHost.set(hostLabel, []);
+      }
       for (const rec of live) {
         const origin = store.sessionOrigin(rec.sessionId);
         // An EVENT-ONLY row has no blob at all, so its cwd comes from the hook
@@ -2548,8 +2824,13 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         staleAfterSeconds: Math.round(heartbeats.staleMs / 1000),
         // The sibling: how long a row the HOOKS told us about survives with no
         // events. An interim ~90 min in PR 6; PR 7's reaper raises it to 24 h,
-        // because only then is there something that can detect a gone session.
+        // because only then is there something that can detect a gone session —
+        // and only ON A HOST WHERE THE REAPER IS ACTUALLY REPORTING, which is
+        // why this is the covered-host number and each host group carries the
+        // bound it is really living under.
         toldIdleAfterSeconds: Math.round(heartbeats.toldIdleMs / 1000),
+        // The bound a host with no fresh reaper report falls back to.
+        toldIdleNoReaperSeconds: Math.round(heartbeats.toldIdleNoReaperMs / 1000),
         // Loud, structured surfacing of hosts whose raw name no `hostAliases`
         // entry covered — they are grouped separately above, so a phantom host
         // group in the panel always has a matching line here explaining it.
@@ -2559,6 +2840,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           .map(([hostLabel, sessions]) => ({
             host: hostLabel,
             sessions,
+            // The PR 7 sweep's last pass on this host, with its counts. Held
+            // apart from the sessions for the reason the field exists: a pass
+            // that reaps nothing produces no other trace anywhere, so "ran, saw
+            // zero" and "has not run since Tuesday" would otherwise look
+            // identical. `reaperRefused` is the >50% safety valve having fired —
+            // visible rather than silent, because a refused pass means the panel
+            // is knowingly showing rows the sweep believes are dead.
+            ...reaperFields(hostLabel, nowMs),
             // How far behind reality this host's DB-derived figures are (burn,
             // and the transcript signal behind the dot). Non-zero even for the
             // local machine — its own ingest loop runs once a minute — so
@@ -2868,6 +3157,82 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   tick();
   if (intervalMinutes > 0) {
     timer = setInterval(tick, intervalMinutes * 60_000);
+  } else {
+    // `--interval 0` is documented as "ingest once, no loop" — and it means the
+    // INGEST loop, which is the expensive thing a human turns off. It cannot
+    // also mean "and never write a buffered agent finish again": the ingress
+    // keeps taking `SubagentStop`s, the queue keeps filling, and every one of
+    // them would sit there until shutdown (and past `FINISH_QUEUE_MAX`, be
+    // dropped un-drained). So the drain keeps its own minimal timer here — no
+    // scan, no roots, just the flush the request path is not allowed to do.
+    timer = setInterval(flushAgentFinishes, FINISH_DRAIN_INTERVAL_MS);
+    timer.unref?.();
+  }
+
+  // THE IN-PROCESS REAPER SWEEP (PR 7), on the dashboard host only.
+  //
+  // Same algorithm as `scripts/reap-sessions.sh`, minus the HTTP hop: it reads
+  // the local registry directly and applies each `gone` to the record in memory,
+  // through the SAME `applyHookEvent` transition the wire path uses, so an
+  // in-process reap and a remote one cannot diverge in what `gone` means.
+  //
+  // `unref()` so this timer alone never holds the process open — the reaper is a
+  // background sweep, not a reason for `serve` to keep running.
+  const reaperDir = opts.sessionRegistryDir ?? null;
+  const reaperIntervalMs = opts.reaperIntervalMs ?? REAPER_INTERVAL_MS;
+  let reaperTimer: ReturnType<typeof setInterval> | undefined;
+  if (reaperDir && reaperIntervalMs > 0) {
+    const localRawHost = shortHostname();
+    const sweep = async () => {
+      const nowMs = Date.now();
+      const report = await runReaperPass({
+        dir: reaperDir,
+        nowMs,
+        reap: (sessionId) => {
+          const rec = heartbeats.find(sessionId);
+          // An unknown session is a SUCCESSFUL reap from the sweep's point of
+          // view — exactly as the wire path's 200/no-op is — so its registry
+          // entry is deleted rather than retried forever. The record may have
+          // aged out, or died with a previous server process; either way there
+          // is nothing left to tell.
+          if (!rec) return true;
+          // THE SAME GUARD THE WIRE PATH GETS, deliberately: host match,
+          // repeat-reap no-op, per-host cap. An in-process sweep is not more
+          // trustworthy than a remote one — it reads the same registry with the
+          // same probes — and a bound that only one of the two doors enforces is
+          // not a bound. It also returns the same delete-or-retry answer, so a
+          // refused reap keeps its registry entry here too.
+          const verdict = applyReap(
+            rec,
+            makeReaperEvent(rec.rawHost || localRawHost, sessionId, nowMs),
+            nowMs,
+          );
+          return verdict.transition === "applied" || verdict.transition === "tombstoned";
+        },
+      });
+      reaperReports.record(hostResolver.aliasOrRaw(localRawHost).host, report);
+    };
+    // NOT ON STARTUP, and the push-only host's launchd job (RunAtLoad in
+    // deploy/com.rune.claude-usage-reap.plist) deliberately IS — the two
+    // policies differ because the two hosts start from different states, which
+    // is worth stating in both places:
+    //
+    //   * this process has just LOADED THE MIRROR. Its store is a snapshot of
+    //     what was live before the restart and the registry is at its most stale
+    //     (every entry predates it), so the first pass is the one most likely to
+    //     be judging fresh rows on old facts. One interval of patience costs a
+    //     dead row 60 s and removes that whole class.
+    //   * the launchd job holds no state at all between passes, so it has
+    //     nothing to be wrong about — and RunAtLoad is what makes the first
+    //     post-reboot sweep prompt, which is the pass with the most to do (the
+    //     entire stale-boot cohort).
+    //
+    // Both machines therefore reap a genuinely dead session within one interval;
+    // only the very first pass after a start differs.
+    reaperTimer = setInterval(() => {
+      sweep().catch((err) => console.error("reaper sweep failed:", err));
+    }, reaperIntervalMs);
+    reaperTimer.unref?.();
   }
 
   return {
@@ -2877,6 +3242,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     flushAgentFinishes,
     stop() {
       if (timer) clearInterval(timer);
+      if (reaperTimer) clearInterval(reaperTimer);
       // The same argument as the forced mirror below: an orderly restart is
       // exactly when a buffered write should be paid, not dropped.
       flushAgentFinishes();

@@ -92,18 +92,95 @@ export const HEARTBEAT_MAX_SESSIONS_PER_HOST = 64;
 export const HEARTBEAT_MAX_SESSIONS_TOTAL = 512;
 
 /**
- * Interim upper bound on how long a TOLD-IDLE session is retained (PR 6).
+ * Upper bound on how long a TOLD-IDLE session is retained.
  *
  * Told-idle rows are the headline feature — an idle session emits nothing at
  * all, so the 15-minute heartbeat-silence eviction would delete exactly the rows
- * this rewrite exists to keep. The design's real bound is 24 hours, but that
- * arrives WITH PR 7's reaper: shipping 24 h before anything can detect a gone
- * session means every crashed session ghosts for a day. 90 minutes is the
- * interim — long enough that "leave it untouched for 20 minutes" (the acceptance
- * test) is nowhere near it, short enough that a ghost clears itself within the
- * hour.
+ * this rewrite exists to keep. A session left open overnight is still open in
+ * the morning, and the panel saying so is the whole point.
+ *
+ * 24 HOURS IS PR 7'S NUMBER, AND IT IS THE REAPER THAT PAID FOR IT. PR 6 shipped
+ * an interim 90 minutes for one reason: nothing could yet detect a session that
+ * died without saying so (`kill -9` emits no `SessionEnd` on either host), so a
+ * 24 h bound would have meant every crashed session ghosting for a day, and the
+ * 90-minute bound was the only thing sweeping them. With `reaper.ts` a crashed
+ * session leaves within one 60 s sweep, so this bound goes back to being what it
+ * was designed to be: not a ghost-cleaner, but the ANSWER TO A BROKEN REAPER.
+ * If the sweep dies, rows age out in a day instead of accumulating until the
+ * per-host ceiling locks new sessions out — a degraded panel rather than a
+ * silent one.
+ *
+ * Capacity, re-checked at the new number: the mac pro mints 106-186 session ids
+ * a day, but the great majority are headless and never enter the store at all
+ * (see `upsertFromEvent`) — the sampled day had 32 non-headless. Against a
+ * 64/host ceiling that fits, and `makeRoom`'s invariant covers the rest: a new
+ * key is never refused while a tombstone or a folded-idle ghost is holding a
+ * slot.
  */
-export const TOLD_IDLE_MAX_MS = 90 * 60_000;
+export const TOLD_IDLE_MAX_MS = 24 * 60 * 60_000;
+
+/**
+ * The told-idle bound for a host with NO working reaper — PR 6's interim 90
+ * minutes, kept alive on purpose.
+ *
+ * THE 24 H BOUND IS PAID FOR PER HOST, NOT GLOBALLY, and that is the whole
+ * reason this constant still exists. The reaper is installed per machine: the
+ * mini runs it in-process inside `serve`, and the mac pro's copy is a launchd
+ * job a human has to install — which, as this is written, has not happened. A
+ * single global 24 h bound therefore hands the reaperless machine the exact
+ * regression PR 6 refused to ship: every crashed session ghosting on the panel
+ * for a day, with nothing on that host able to notice it.
+ *
+ * So the bound is chosen per RECORD, from the reaper freshness of the host that
+ * record belongs to (see `HeartbeatStoreOptions.reaperFresh`). A host whose
+ * sweep is reporting gets 24 h, because something is watching. A host whose
+ * sweep has never reported, or stopped reporting, gets this — the bound that is
+ * itself the ghost-cleaner. The tightening is automatic in both directions: the
+ * mac pro moves to 24 h the moment its launchd job lands, and back if it dies.
+ */
+export const TOLD_IDLE_NO_REAPER_MS = 90 * 60_000;
+
+/**
+ * How recently a host must have reported a sweep to count as reaper-covered.
+ *
+ * Ten minutes is ten sweep intervals: long enough that a missed pass, a slow
+ * boot or a machine that was briefly asleep does not flap the bound, short
+ * enough that a launchd job that has genuinely died tightens the bound the same
+ * hour rather than the next day.
+ */
+export const REAPER_FRESH_MS = 10 * 60_000;
+
+/**
+ * `reaperFresh` with a STARTUP GRACE — the composition the server actually
+ * wires, and the thing that stops `make restart` from wiping the panel.
+ *
+ * The bug it fixes, measured on the scratch server: reaper reports live in
+ * memory and are deliberately not mirrored, so a freshly started process knows
+ * of no sweep on any host. The in-process sweep skips its first pass (see the
+ * reaper timer in server.ts), so nothing reports for a full interval. Meanwhile
+ * `evict` runs on the very first `/api/live` poll, milliseconds in. Without a
+ * grace every host reads UNCOVERED for that first minute, and every armed idle
+ * row the mirror just restored on the generous 24 h bound — the rows the mirror
+ * exists for — is older than 90 minutes and therefore permanently deleted. A
+ * restart is exactly when the panel must not blank.
+ *
+ * So the process's own age counts as coverage: for the first `graceMs` after
+ * start every host is treated as reaper-fresh, and after that only a real
+ * report is. The window is the same `REAPER_FRESH_MS` a report buys, which is
+ * the right size for the same reason — long enough to cover a slow first sweep,
+ * short enough that a host with no reaper at all tightens within the hour.
+ *
+ * It can only ever RETAIN a row past its bound for the first few minutes of a
+ * process's life; it can never keep one alive indefinitely, because the grace
+ * is measured from a fixed instant and expires on its own.
+ */
+export function reaperFreshWithStartupGrace(
+  startedAtMs: number,
+  isFresh: (host: string, nowMs: number) => boolean,
+  graceMs: number = REAPER_FRESH_MS,
+): (host: string, nowMs: number) => boolean {
+  return (host, nowMs) => nowMs - startedAtMs < graceMs || isFresh(host, nowMs);
+}
 
 /**
  * How long a TOMBSTONE is retained before eviction.
@@ -578,11 +655,39 @@ export interface HeartbeatStoreOptions {
    */
   staleMs?: number;
   /**
-   * Age (ms) at which a TOLD-IDLE key is evicted — the interim ~90 min bound
-   * (see `TOLD_IDLE_MAX_MS`); PR 7 raises it to 24 h once the reaper can detect
-   * a gone session.
+   * Age (ms) at which a TOLD-IDLE key is evicted — 24 h (see
+   * `TOLD_IDLE_MAX_MS`), raised from PR 6's interim 90 minutes now that the
+   * reaper detects a gone session within one 60 s sweep.
+   *
+   * ITS OWN OPTION, deliberately, and never a redefinition of `staleMs` above:
+   * that one is fed from `STALE_SNAPSHOT_SECONDS`, which also governs rate-limit
+   * snapshot staleness at two unrelated sites, and widening it to a day there
+   * would have quietly stopped the limits panel ever flagging a stale snapshot.
    */
   toldIdleMs?: number;
+  /**
+   * The told-idle bound for a record on a host with no fresh reaper report —
+   * `TOLD_IDLE_NO_REAPER_MS` (90 min). See that constant: reaper coverage is per
+   * machine, so the bound has to be too.
+   */
+  toldIdleNoReaperMs?: number;
+  /**
+   * Whether `host` (in the CONFIG vocabulary — the label records carry) has
+   * reported a reaper pass recently enough to be trusted to notice a dead
+   * session.
+   *
+   * A HOOK RATHER THAN A DEPENDENCY, deliberately: the store must not know what
+   * a reaper report is, where they arrive (`POST /api/reaper`, or the
+   * in-process sweep), or how fresh is fresh. The server owns `ReaperReports`
+   * and passes this closure in; the store's only question is which of its two
+   * told-idle bounds applies to the record in front of it.
+   *
+   * Absent, every host reads as UNCOVERED and gets the 90-minute bound. That is
+   * the conservative default in the direction that matters — a store with no
+   * knowledge of any reaper must not promise a day of retention that nothing is
+   * cleaning up behind.
+   */
+  reaperFresh?: (host: string, nowMs: number) => boolean;
   /** How long a tombstone is kept for straggler matching (`TOMBSTONE_TTL_MS`). */
   tombstoneTtlMs?: number;
   minIntervalMs?: number;
@@ -632,6 +737,8 @@ export class HeartbeatStore {
   private readonly path: string | null;
   readonly staleMs: number;
   readonly toldIdleMs: number;
+  readonly toldIdleNoReaperMs: number;
+  private readonly reaperFresh: (host: string, nowMs: number) => boolean;
   private readonly tombstoneTtlMs: number;
   private readonly minIntervalMs: number;
   private readonly maxPerHost: number;
@@ -644,6 +751,8 @@ export class HeartbeatStore {
     this.path = opts.path === undefined ? DEFAULT_HEARTBEAT_PATH : opts.path;
     this.staleMs = opts.staleMs ?? 15 * 60_000;
     this.toldIdleMs = opts.toldIdleMs ?? TOLD_IDLE_MAX_MS;
+    this.toldIdleNoReaperMs = opts.toldIdleNoReaperMs ?? TOLD_IDLE_NO_REAPER_MS;
+    this.reaperFresh = opts.reaperFresh ?? (() => false);
     this.tombstoneTtlMs = opts.tombstoneTtlMs ?? TOMBSTONE_TTL_MS;
     this.minIntervalMs = opts.minIntervalMs ?? HEARTBEAT_MIN_INTERVAL_MS;
     this.maxPerHost = opts.maxPerHost ?? HEARTBEAT_MAX_SESSIONS_PER_HOST;
@@ -786,6 +895,20 @@ export class HeartbeatStore {
       // session really ended from undoing a correct tombstone: the status line
       // renders about every 10 s, so anything later than that is a new render
       // by a process that is still alive.
+      //
+      // AND THAT LAST SENTENCE IS WHY THIS IS SAFE AGAINST THE REAPER (PR 7),
+      // which is the case worth spelling out rather than assuming. A `Reaped`
+      // tombstone says a pid was not running when the sweep looked. A heartbeat
+      // is not a replayed or synced artefact — `capture-session-heartbeat.sh`
+      // POSTs directly with `--max-time 1`, so it is at most ~1 s old on
+      // arrival, never the minutes-scale lag of the transcript rsync. So a beat
+      // received MORE than 15 s after a reap cannot be a straggler from the
+      // session's last render: it is a status line that rendered after the
+      // reaper declared its process dead, which means the reap was WRONG (a
+      // `comm` misread, a pid probe that failed transiently) and reviving is the
+      // repair. Believing the tombstone instead would hide a live session for
+      // the full TTL and then re-mint it as a new record with no history.
+      // A genuinely dead session has no renderer left to produce that beat.
       const goneMs = goneAtMs(prev.derived);
       if (goneMs !== null && nowMs - goneMs > TOMBSTONE_REVIVAL_GRACE_MS && prev.derived) {
         prev.derived = { ...prev.derived, toldGoneAtMs: null };
@@ -923,9 +1046,9 @@ export class HeartbeatStore {
    * (rather than evicting old ones), which is the right default — a flood of
    * invented ids must not be able to push the real sessions out — but it makes
    * "full" a silent lockout: new sessions simply stop appearing, and nothing
-   * says so. With told-idle rows retained for 90 minutes instead of 15, that
-   * ceiling is much closer than it was, so reaching it has to degrade to
-   * shedding the least valuable rows instead.
+   * says so. With told-idle rows retained for 24 hours instead of 15 minutes
+   * (PR 7 — see `TOLD_IDLE_MAX_MS`), that ceiling is much closer than it was, so
+   * reaching it has to degrade to shedding the least valuable rows instead.
    *
    * The order is the value order: dead tombstones first (they exist only to
    * match stragglers), then the least-recently-active folded-idle rows (a ghost
@@ -933,10 +1056,11 @@ export class HeartbeatStore {
    *
    * Sizing, measured: the mac pro mints 106-186 distinct session ids/day, but
    * the great majority are headless and never enter the store at all (see
-   * `upsertFromEvent`). At the top of that range an interactive session every
-   * ~8 minutes puts ~11 told-idle rows in a 90-minute window against a 64/host
-   * ceiling — so this path is the backstop for a pathological day, not the
-   * steady state.
+   * `upsertFromEvent`) — 32 of 127 on the sampled day were not. Against the
+   * 24 h told-idle bound that is ~32 rows on a 64/host ceiling in the worst
+   * case, and the reaper removes the crashed ones long before then. So this path
+   * is the backstop for a pathological day plus a broken sweep, not the steady
+   * state.
    */
   private makeRoom(host: string, nowMs: number): boolean {
     this.evict(nowMs);
@@ -1017,6 +1141,17 @@ export class HeartbeatStore {
   }
 
   /**
+   * The told-idle bound that applies to a record on `host` right now.
+   *
+   * Public because the payload has to be able to SAY which bound a host group is
+   * living under — a panel that reports 24 h uniformly while half the hosts are
+   * evicting at 90 minutes is a panel that lies about why a row vanished.
+   */
+  toldIdleFor(host: string, nowMs: number): number {
+    return this.reaperFresh(host, nowMs) ? this.toldIdleMs : this.toldIdleNoReaperMs;
+  }
+
+  /**
    * Drop every key that has aged out, on whichever bound applies to it.
    *
    * THREE bounds, not one, because the records are no longer one kind of thing:
@@ -1024,13 +1159,17 @@ export class HeartbeatStore {
    *   * a TOMBSTONE goes at `tombstoneTtlMs` (~10 min). It exists only to be
    *     there when a straggler from the finished turn arrives; it is also the
    *     first thing shed when a host nears its ceiling (see `reclaim`).
-   *   * an ARMED record goes at `toldIdleMs` (~90 min interim). This is the
-   *     rewrite's headline: an idle session emits NOTHING, so the heartbeat
-   *     bound below would delete exactly the rows this exists to keep.
+   *   * an ARMED record goes at the told-idle bound FOR ITS HOST: `toldIdleMs`
+   *     (24 h) where a reaper is reporting, `toldIdleNoReaperMs` (90 min) where
+   *     none is. This is the rewrite's headline — an idle session emits NOTHING,
+   *     so the heartbeat bound below would delete exactly the rows this exists
+   *     to keep — and the per-host split is what stops the 24 h half of it from
+   *     regressing a machine whose reaper is not installed yet. See
+   *     `TOLD_IDLE_NO_REAPER_MS`.
    *   * an UNARMED record keeps the shipped 15-minute heartbeat-silence bound.
    *     Nothing has ever told us about it, so its silence is all we have.
    *
-   * All three measure against `recordActivityMs` — the freshest of the two
+   * All of them measure against `recordActivityMs` — the freshest of the two
    * receive clocks — never against `receivedAtMs` directly, which is null on an
    * event-only record and would make `NaN > staleMs` (false) mean "immortal".
    */
@@ -1042,7 +1181,7 @@ export class HeartbeatStore {
         gone !== null
           ? this.tombstoneTtlMs
           : r.hooksFirstSeenMs !== null
-            ? this.toldIdleMs
+            ? this.toldIdleFor(r.host, nowMs)
             : this.staleMs;
       const age = gone !== null ? nowMs - gone : nowMs - recordActivityMs(r);
       if (age > bound) {
@@ -1079,6 +1218,21 @@ export class HeartbeatStore {
 
   get size(): number {
     return this.map.size;
+  }
+
+  /**
+   * How many rows this host currently has that are NOT tombstoned.
+   *
+   * The denominator of the server's per-host reap cap (`ReapWindow`), which is
+   * why it counts what it counts: a tombstoned record cannot be reaped again, so
+   * including it would inflate the budget with rows the sweep has already
+   * spent. `renderable` is deliberately NOT required — an unarmed record is
+   * still a session that a wipe would take.
+   */
+  liveCount(host: string): number {
+    let n = 0;
+    for (const r of this.map.values()) if (r.host === host && !isGone(r.derived)) n++;
+    return n;
   }
 
   /**
@@ -1165,9 +1319,25 @@ export class HeartbeatStore {
         const hooksFirstSeenMs = mirroredMs(rec.hooksFirstSeenMs);
         const firstSeenMs = mirroredMs(rec.firstSeenMs) ?? receivedAtMs ?? lastEventAtMs ?? 0;
         const derived = parseDerived(rec.derived);
-        // The SAME three bounds `evict` applies, so a restart cannot resurrect
-        // what the running process would already have dropped — including a
+        // The SAME bounds `evict` applies, so a restart cannot resurrect what
+        // the running process would already have dropped — including a
         // tombstone, whose whole value is being younger than its short TTL.
+        //
+        // ...with one deliberate exception: the told-idle bound used here is the
+        // REAPER-BACKED one, unconditionally. Reaper reports live in memory and
+        // are not mirrored, so at load time no host has reported yet and asking
+        // `toldIdleFor` would apply the 90-minute bound to every machine — a
+        // restart would blank exactly the long-lived idle rows the mirror exists
+        // to preserve, on the mini, whose reaper is running inside the very
+        // process doing the loading.
+        //
+        // That generous reading costs one interval and no correctness ONLY
+        // because `reaperFreshWithStartupGrace` holds the same line on the way
+        // out: without it the first `evict` — which runs on the first
+        // `/api/live` poll, milliseconds after this load, long before any sweep
+        // has reported — would immediately delete on the 90-minute bound every
+        // row this loop just admitted on the 24 h one. The grace expires on its
+        // own, and any host that really has no reaper tightens then.
         const activity = Math.max(receivedAtMs ?? -Infinity, lastEventAtMs ?? -Infinity, firstSeenMs);
         const goneMs = goneAtMs(derived);
         if (goneMs !== null) {
@@ -1282,6 +1452,32 @@ export class HostResolver {
 
   /** Hostnames that resolved to nothing but themselves — surfaced on `/api/live`. */
   readonly unaliased = new Set<string>();
+
+  /**
+   * The host label for a sender that has NO session to resolve by — alias tier
+   * or the raw name, and nothing else.
+   *
+   * `POST /api/reaper` is about a HOST, not a session, and used to call
+   * `resolve(rawHost, "", nowMs)` for it. Three things were wrong with that, all
+   * on an unauthenticated ingress: it memoized and then reached the DB tier with
+   * an empty session id (a query that cannot match anything, once per novel
+   * hostname per negative TTL); it fed `unaliased` and `warned`, so an invented
+   * hostname could BOTH pollute the panel's config-gap diagnostic and consume
+   * one of its 32 slots, crowding out the real misconfiguration it exists to
+   * report; and it did all that while the endpoint's own comment claimed to
+   * touch nothing.
+   *
+   * The diagnostic is not lost, only left to the path that can produce it
+   * honestly: this host's SESSIONS resolve through `resolve` and report an
+   * unaliased name there, where there is a row in the panel to explain.
+   */
+  aliasOrRaw(rawHost: string): HostResolution {
+    if (Object.hasOwn(this.aliases, rawHost)) {
+      const alias = this.aliases[rawHost];
+      if (typeof alias === "string" && alias) return { host: alias, via: "alias" };
+    }
+    return { host: rawHost, via: "raw" };
+  }
 
   resolve(rawHost: string, sessionId: string, nowMs: number): HostResolution {
     // `Object.hasOwn`, not a bare index: `rawHost` comes off the wire, so

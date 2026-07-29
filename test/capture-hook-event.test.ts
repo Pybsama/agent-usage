@@ -15,7 +15,16 @@
 // halves of the contract each time.
 
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, symlinkSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -49,6 +58,53 @@ async function run(
   ]);
   return { code: await proc.exited, stdout, stderr };
 }
+
+
+// ---------------------------------------------------------------------------
+// A fake `ps`/`sysctl` on PATH, so the pid resolution and the registry can be
+// driven deterministically. Without one these tests would depend on what the
+// machine running them happens to have in its process tree — and since the
+// suite is usually run BY a Claude Code session, the ancestor walk really does
+// find a live `claude`, which is correct behaviour and a useless assertion.
+// ---------------------------------------------------------------------------
+const BOOT_SEC = 1783110258;
+const LSTART = "Fri Jul  3 22:26:02 2026";
+/** ...as it is recorded: whitespace-collapsed, so the two `ps` readings match. */
+const LSTART_COLLAPSED = "Fri Jul 3 22:26:02 2026";
+
+/** A bin dir whose `ps` calls `pid` a claude and knows nothing about any other. */
+function fakeBin(claudePid: string | null): string {
+  const bin = mkdtempSync(join(tmpdir(), "cu-fakebin-"));
+  const ps = join(bin, "ps");
+  writeFileSync(
+    ps,
+    `#!/bin/bash
+# -o lstart=,comm= -p PID  ->  the facts, when this is the claude we know about.
+# -o ppid= -p PID          ->  nothing: the ancestor walk stops immediately.
+pid="\${@: -1}"
+case "$*" in
+  *lstart*)
+    if [ -n "${claudePid ?? ""}" ] && [ "$pid" = "${claudePid ?? "-"}" ]; then
+      echo "${LSTART}     claude"
+      exit 0
+    fi
+    exit 1 ;;
+esac
+exit 1
+`,
+  );
+  chmodSync(ps, 0o755);
+  const sysctl = join(bin, "sysctl");
+  writeFileSync(
+    sysctl,
+    `#!/bin/bash\necho "{ sec = ${BOOT_SEC}, usec = 673437 } Fri Jul  3 22:24:18 2026"\n`,
+  );
+  chmodSync(sysctl, 0o755);
+  return bin;
+}
+
+/** PATH with the fake bin in front of the real one. */
+const withFake = (bin: string) => `${bin}:${process.env.PATH ?? ""}`;
 
 describe("capture-hook-event.sh always exits 0 and says nothing", () => {
   test("a well-formed payload against an UNREACHABLE server", async () => {
@@ -107,41 +163,51 @@ describe("capture-hook-event.sh always exits 0 and says nothing", () => {
   });
 });
 
-describe("the payload it builds", () => {
-  /** Run the script against a one-shot server and return the body it POSTed. */
-  async function capture(stdin: string, env: Record<string, string> = {}) {
-    let received: unknown = null;
-    let resolveGot: () => void;
-    const got = new Promise<void>((r) => {
-      resolveGot = r;
+/**
+ * Run the script against a one-shot server and return the body it POSTed.
+ *
+ * Module-scoped since PR 45's review round: the registry tests need it too. A
+ * test that asserts something is "not on the wire" has to look at the wire.
+ */
+async function capture(stdin: string, env: Record<string, string> = {}) {
+  let received: unknown = null;
+  let resolveGot: () => void;
+  const got = new Promise<void>((r) => {
+    resolveGot = r;
+  });
+  const srv = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      received = await req.json();
+      resolveGot();
+      return new Response("{}", { headers: { "content-type": "application/json" } });
+    },
+  });
+  try {
+    const r = await run(stdin, {
+      CLAUDE_USAGE_EVENT_URL: `http://127.0.0.1:${srv.port}/api/event`,
+      ...env,
     });
-    const srv = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      async fetch(req) {
-        received = await req.json();
-        resolveGot();
-        return new Response("{}", { headers: { "content-type": "application/json" } });
-      },
-    });
-    try {
-      const r = await run(stdin, {
-        CLAUDE_USAGE_EVENT_URL: `http://127.0.0.1:${srv.port}/api/event`,
-        ...env,
-      });
-      expect(r.code).toBe(0);
-      // The curl is BACKGROUNDED (hooks are synchronous on the tool path), so
-      // the POST can land after the script has already exited.
-      await Promise.race([got, Bun.sleep(3000)]);
-      return received as Record<string, unknown> | null;
-    } finally {
-      srv.stop(true);
-    }
+    expect(r.code).toBe(0);
+    // The curl is BACKGROUNDED (hooks are synchronous on the tool path), so
+    // the POST can land after the script has already exited.
+    await Promise.race([got, Bun.sleep(3000)]);
+    return received as Record<string, unknown> | null;
+  } finally {
+    srv.stop(true);
   }
+}
 
+describe("the payload it builds", () => {
   test("carries identity, the tool ids, the entrypoint and a millisecond watermark", async () => {
     const before = Date.now();
-    const body = await capture(GOOD, { CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_PID: "4242" });
+    const body = await capture(GOOD, {
+      CLAUDE_CODE_ENTRYPOINT: "cli",
+      CLAUDE_PID: "4242",
+      PATH: withFake(fakeBin("4242")),
+      CLAUDE_USAGE_REGISTRY_DIR: mkdtempSync(join(tmpdir(), "cu-reg-")),
+    });
     expect(body).not.toBeNull();
     expect(body!.sessionId).toBe("7f1c2d3e-4b5a-6789-abcd-ef0123456789");
     expect(body!.event).toBe("PreToolUse");
@@ -153,6 +219,9 @@ describe("the payload it builds", () => {
     // The honest headless discriminator: nothing in any hook PAYLOAD
     // distinguishes `claude -p` from a TUI.
     expect(body!.entrypoint).toBe("cli");
+    // COMM-VERIFIED (PR 7): `$CLAUDE_PID` is forwarded only once `ps` agrees the
+    // process is actually `claude`. See the registry describe below for the
+    // case where it is not.
     expect(body!.pid).toBe(4242);
     // MILLISECONDS, from perl — BSD `date` has no %N, and a whole-second
     // watermark cannot order two PreToolUse measured at the same millisecond.
@@ -315,6 +384,39 @@ describe("the payload it builds", () => {
     }
   });
 
+  test("...and with THREE-byte characters, where the caps alone are not enough", async () => {
+    // The gap PR 45's review round measured: the caps are codepoints and
+    // `EVENT_MAX_BYTES` is bytes, so an all-CJK payload that respects every cap
+    // assembled to 4,976 bytes — a 413, which is not a truncated label but the
+    // whole event lost, and on a `PreToolUse` that is a tool arm with no clear.
+    // The byte guard in the script is what closes it.
+    for (const event of ["PreToolUse", "SubagentStop", "SessionStart"]) {
+      const body = await capture(JSON.stringify(stuffed(event, "漢")), {
+        CLAUDE_CODE_ENTRYPOINT: "cli",
+      });
+      expect(body).not.toBeNull();
+      const bytes = new TextEncoder().encode(JSON.stringify(body)).length;
+      expect(bytes).toBeLessThan(4096);
+      // Shortened, never sacrificed: the event still says who and what, which
+      // is what the state machine reads it for.
+      expect(body!.sessionId).toBe("abc-123");
+      expect(body!.event).toBe(event);
+    }
+  });
+
+  test("...and a four-byte payload still converges, having spent the free text", async () => {
+    // The worst case UTF-8 has. Round two of the guard drops the free text
+    // outright, and what is left — host, session, event, ids, model — cannot
+    // reach the limit at any bytes-per-character, so the guard always
+    // terminates rather than posting something the ingress will refuse.
+    const body = await capture(JSON.stringify(stuffed("SessionStart", "𝄞")), {
+      CLAUDE_CODE_ENTRYPOINT: "cli",
+    });
+    expect(body).not.toBeNull();
+    expect(new TextEncoder().encode(JSON.stringify(body)).length).toBeLessThan(4096);
+    expect(body!.event).toBe("SessionStart");
+  });
+
   test("a non-object tool_input costs the TAIL and never the event", async () => {
     // `.tool_input.command` is a hard jq ERROR on a string, an array or a
     // number: jq exits 5, the program yields nothing, the body comes back empty
@@ -378,5 +480,239 @@ describe("the payload it builds", () => {
       }),
     );
     expect(pre!.agentTranscriptPath).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// THE HOST-LOCAL SESSION REGISTRY (PR 7) — the reaper's only input.
+//
+// One file per session naming the claude pid that owns it. If the write is
+// wrong the reaper is wrong in the worst direction available to it: an entry
+// with a pid that was never claude's would reap a live session off the panel,
+// and a missing entry means a crashed session is invisible forever.
+// ---------------------------------------------------------------------------
+describe("the session registry it writes", () => {
+  const SID = "7f1c2d3e-4b5a-6789-abcd-ef0123456789";
+
+  /** Run the script against a dead URL with a fresh registry dir, and return it. */
+  async function withRegistry(
+    payload: unknown,
+    claudePid: string | null = "4242",
+    env: Record<string, string> = {},
+  ): Promise<string> {
+    const reg = mkdtempSync(join(tmpdir(), "cu-reg-"));
+    const r = await run(JSON.stringify(payload), {
+      CLAUDE_PID: "4242",
+      CLAUDE_CODE_ENTRYPOINT: "cli",
+      PATH: withFake(fakeBin(claudePid)),
+      CLAUDE_USAGE_REGISTRY_DIR: reg,
+      ...env,
+    });
+    // The exit-code invariant holds through all of this, always.
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toBe("");
+    return reg;
+  }
+
+  const entry = (reg: string, sid = SID) =>
+    existsSync(join(reg, sid)) ? readFileSync(join(reg, sid), "utf8") : null;
+
+  test("EVERY event writes the entry — pid, start time and boot generation", async () => {
+    // Every event, not just SessionStart: a session already open when the hooks
+    // were pasted has to register on its NEXT event, and Claude Code hot-reloads
+    // settings.json into running sessions (measured in PR 0h).
+    const reg = await withRegistry({
+      session_id: SID,
+      hook_event_name: "PreToolUse",
+      tool_use_id: "toolu_1",
+      cwd: "/tmp",
+    });
+    const text = entry(reg);
+    expect(text).not.toBeNull();
+    expect(text).toContain("pid=4242");
+    // The pid-reuse guard: a live pid alone is not proof, so the start time
+    // rides along and the sweep compares it.
+    expect(text).toContain(`start=${LSTART_COLLAPSED}`);
+    // The reboot guard, from kern.boottime's `sec` — `usec` is deliberately not
+    // recorded, because it jitters across sleep/wake.
+    // The `sec` field, NOT `usec` — a pattern loose enough to match inside
+    // `usec` would record the microseconds as the boot generation, which changes
+    // on every boot and on nothing else: every entry would look pre-reboot and
+    // every pass would be exempt from the >50% safety valve.
+    expect(text).toContain(`boot=${BOOT_SEC}`);
+    expect(text).not.toContain("673437");
+  });
+
+  test("it is keyed by SESSION ID, never by pid", async () => {
+    // `/clear` mints a new session id on the SAME claude process (both ids
+    // measured on pid 43437), so pid is many-to-one over sessions and could not
+    // name an entry.
+    const reg = mkdtempSync(join(tmpdir(), "cu-reg-"));
+    const bin = withFake(fakeBin("4242"));
+    for (const sid of ["session-one", "session-two"]) {
+      await run(JSON.stringify({ session_id: sid, hook_event_name: "Stop" }), {
+        CLAUDE_PID: "4242",
+        PATH: bin,
+        CLAUDE_USAGE_REGISTRY_DIR: reg,
+      });
+    }
+    expect(readdirSync(reg).sort()).toEqual(["session-one", "session-two"]);
+  });
+
+  test("a NON-GONE SessionEnd reason KEEPS the entry", async () => {
+    // `SessionEnd` is not one event. PR 6 tombstones the record for `clear`,
+    // `logout`, `prompt_input_exit` and `other` — and deliberately not for
+    // `resume` or `bypass_permissions_disabled`, where the session is still
+    // running and its process is still there. Deleting on those un-registered a
+    // LIVE session from the reaper's only input, which is the one way to make a
+    // later crash permanently invisible.
+    const reg = mkdtempSync(join(tmpdir(), "cu-reg-"));
+    const bin = withFake(fakeBin("4242"));
+    const common = { CLAUDE_PID: "4242", PATH: bin, CLAUDE_USAGE_REGISTRY_DIR: reg };
+    await run(JSON.stringify({ session_id: SID, hook_event_name: "Stop" }), common);
+    expect(entry(reg)).not.toBeNull();
+    for (const reason of ["resume", "bypass_permissions_disabled"]) {
+      await run(
+        JSON.stringify({ session_id: SID, hook_event_name: "SessionEnd", reason }),
+        common,
+      );
+      expect(entry(reg)).not.toBeNull();
+    }
+    // ...and a gone reason still does delete it.
+    await run(
+      JSON.stringify({ session_id: SID, hook_event_name: "SessionEnd", reason: "clear" }),
+      common,
+    );
+    expect(entry(reg)).toBeNull();
+  });
+
+  test("SessionEnd DELETES the entry — the session said goodbye", async () => {
+    const reg = mkdtempSync(join(tmpdir(), "cu-reg-"));
+    const bin = withFake(fakeBin("4242"));
+    const common = { CLAUDE_PID: "4242", PATH: bin, CLAUDE_USAGE_REGISTRY_DIR: reg };
+    await run(JSON.stringify({ session_id: SID, hook_event_name: "Stop" }), common);
+    expect(entry(reg)).not.toBeNull();
+    await run(
+      JSON.stringify({ session_id: SID, hook_event_name: "SessionEnd", reason: "prompt_input_exit" }),
+      common,
+    );
+    // Nothing left for the reaper to notice. The other deleter is a successful
+    // reap; the age sweep backstops both.
+    expect(entry(reg)).toBeNull();
+    expect(readdirSync(reg)).toEqual([]);
+  });
+
+  test("an UNVERIFIED pid is recorded nowhere — not in the entry, not on the wire", async () => {
+    // `$CLAUDE_PID` set to something that is not a claude process (a stale
+    // export, a future CLI that reuses the name). Recording it anyway would give
+    // the reaper a pid whose liveness says nothing about this session — and a
+    // pid that HAPPENS to be alive would make the session immortal, while a dead
+    // one would reap a live session off the panel.
+    const reg = await withRegistry(
+      { session_id: SID, hook_event_name: "Stop" },
+      // The fake `ps` knows about no pid at all, and its `-o ppid=` returns
+      // nothing, so the ancestor walk terminates immediately too.
+      null,
+    );
+    expect(entry(reg)).toBeNull();
+    // ...and the second half of the title, actually asserted against the POSTed
+    // body rather than assumed: the wire field is null, not the unverified
+    // `$CLAUDE_PID`.
+    const body = await capture(JSON.stringify({ session_id: SID, hook_event_name: "Stop" }), {
+      CLAUDE_PID: "4242",
+      PATH: withFake(fakeBin(null)),
+      CLAUDE_USAGE_REGISTRY_DIR: mkdtempSync(join(tmpdir(), "cu-reg-")),
+    });
+    expect(body).not.toBeNull();
+    expect(body!.pid).toBeNull();
+  });
+
+  test("THE STEADY-STATE FAST PATH: a second event re-verifies nothing", async () => {
+    // Hooks are synchronous on the tool path, so every fork here is latency on
+    // every tool call. Once the entry names this pid there is nothing left to
+    // discover: no `ps`, no `sysctl`, no temp-file dance — just the age sweep's
+    // clock.
+    const reg = mkdtempSync(join(tmpdir(), "cu-reg-"));
+    const payload = JSON.stringify({ session_id: SID, hook_event_name: "PreToolUse" });
+    const first = await run(payload, {
+      CLAUDE_PID: "4242",
+      PATH: withFake(fakeBin("4242")),
+      CLAUDE_USAGE_REGISTRY_DIR: reg,
+    });
+    expect(first.code).toBe(0);
+    const written = entry(reg);
+    expect(written).toContain("pid=4242");
+    const mtimeBefore = statSync(join(reg, SID)).mtimeMs;
+    await Bun.sleep(1100);
+
+    // A PATH whose `ps` and `sysctl` REFUSE to answer. On the slow path that
+    // means no pid at all (the entry would be left alone and the wire pid would
+    // be null); on the fast path neither is consulted, so both still work.
+    const hostile = mkdtempSync(join(tmpdir(), "cu-hostile-"));
+    for (const name of ["ps", "sysctl"]) {
+      writeFileSync(join(hostile, name), `#!/bin/bash
+echo "$*" >>"${hostile}/CALLED"
+exit 1
+`);
+      chmodSync(join(hostile, name), 0o755);
+    }
+    const body = await capture(payload, {
+      CLAUDE_PID: "4242",
+      PATH: withFake(hostile),
+      CLAUDE_USAGE_REGISTRY_DIR: reg,
+    });
+
+    // The cached facts carried the wire field...
+    expect(body!.pid).toBe(4242);
+    // ...the entry is byte-identical, and only its mtime moved.
+    expect(entry(reg)).toBe(written);
+    expect(statSync(join(reg, SID)).mtimeMs).toBeGreaterThan(mtimeBefore);
+    // ...and neither `ps` nor `sysctl` was forked at all.
+    expect(existsSync(join(hostile, "CALLED"))).toBe(false);
+  });
+
+  test("a pid CHANGE falls back to full verification", async () => {
+    // `/clear` keeps the session id on the same process, but a `--resume` in a
+    // new terminal is the same id on a NEW pid. The cache is keyed on the pid
+    // matching, so that case re-verifies and rewrites rather than pinning the
+    // registry to a process that is gone.
+    const reg = mkdtempSync(join(tmpdir(), "cu-reg-"));
+    const payload = JSON.stringify({ session_id: SID, hook_event_name: "Stop" });
+    await run(payload, {
+      CLAUDE_PID: "4242",
+      PATH: withFake(fakeBin("4242")),
+      CLAUDE_USAGE_REGISTRY_DIR: reg,
+    });
+    expect(entry(reg)).toContain("pid=4242");
+    await run(payload, {
+      CLAUDE_PID: "5353",
+      PATH: withFake(fakeBin("5353")),
+      CLAUDE_USAGE_REGISTRY_DIR: reg,
+    });
+    expect(entry(reg)).toContain("pid=5353");
+  });
+
+  test("a registry dir it cannot create costs the POST nothing", async () => {
+    // The exit-code invariant again, on the newest failure path: a read-only
+    // HOME must not turn a hook into a blocked tool call.
+    const r = await run(JSON.stringify({ session_id: SID, hook_event_name: "Stop" }), {
+      CLAUDE_PID: "4242",
+      PATH: withFake(fakeBin("4242")),
+      CLAUDE_USAGE_REGISTRY_DIR: "/dev/null/not-a-dir",
+    });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toBe("");
+  });
+
+  test("the entry is moved into place, so a concurrent sweep never reads half of one", async () => {
+    // The sweep reads this directory on its own 60 s timer. A half-written entry
+    // is one whose `pid` line may be missing, which the reader treats as
+    // malformed and skips — silently un-registering a live session until its
+    // next event.
+    const reg = await withRegistry({ session_id: SID, hook_event_name: "Stop" });
+    // No temp files left behind, and the only thing in the dir is the entry.
+    expect(readdirSync(reg)).toEqual([SID]);
   });
 });

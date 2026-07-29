@@ -307,6 +307,26 @@ else
 fi
 
 echo
+# ---------------------------------------------------------------------------
+# The PID REAPER (PR 7): a launchd job on a push-only host, in-process on the
+# dashboard host. Printed rather than installed, for the same reason the hooks
+# block is — a LaunchAgent is the user's to load.
+# ---------------------------------------------------------------------------
+if [ "$HOST" = "$DASHBOARD_HOSTNAME" ]; then
+  echo "REAPER: this is the dashboard host — \`serve\` sweeps the session registry"
+  echo "in-process every 60 s. Nothing to install; restart the server to pick it up."
+else
+  echo "REAPER — install the launchd job that notices sessions that died without"
+  echo "saying so (kill -9 and Ctrl-C emit no SessionEnd on either machine):"
+  echo "  cp ${REPO}/deploy/com.rune.claude-usage-reap.plist ~/Library/LaunchAgents/"
+  echo "  launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-reap.plist"
+  echo "  launchctl kickstart -k gui/\$(id -u)/com.rune.claude-usage-reap"
+  echo "(Edit the checkout path inside the plist if it is not ${REPO}.)"
+  echo "It reads ~/.local/state/claude-usage/sessions/, which the hooks block above"
+  echo "is what fills — so paste that first or the reaper sweeps an empty dir."
+fi
+
+echo
 echo "Done. The status line re-reads on every render — no restart needed."
 if [ "$HOST" = "$DASHBOARD_HOSTNAME" ]; then
   echo "Confirm live sessions appear:  curl -s localhost:${DASHBOARD_PORT}/api/live | jq"

@@ -22,6 +22,7 @@ import { dirname } from "node:path";
 import { UsageScanner, type RootConfig } from "./scan";
 import { MAIN_SESSION_AGENT, SqliteStore } from "./store";
 import { DEFAULT_CALIBRATION_PATH, startServer } from "./server";
+import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
 import {
   DEFAULT_CONFIG_PATH,
   loadConfig,
@@ -278,6 +279,14 @@ async function serve(argv: string[]): Promise<void> {
     // finished" to a user command (see `SyncConfig.notifyCommand`).
     notifyCommand: cfg?.notifyCommand,
     calibrationPath: DEFAULT_CALIBRATION_PATH,
+    // The PR 7 pid reaper, swept in-process every 60 s: sessions whose claude
+    // process is gone (kill -9 and Ctrl-C emit no `SessionEnd` on either host)
+    // are tombstoned off the LIVE panel. Passed HERE rather than defaulted
+    // inside `startServer`, because the sweep shells out to ps/sysctl/pgrep and
+    // reads a directory under $HOME — production behaviour that no unit test
+    // constructing a server should inherit. A push-only host runs
+    // `scripts/reap-sessions.sh` under launchd instead.
+    sessionRegistryDir: DEFAULT_SESSION_REGISTRY_DIR,
     onIngest: (added) =>
       console.log(
         `[${new Date().toISOString()}] ingest: ${num(added)} new rows ` +

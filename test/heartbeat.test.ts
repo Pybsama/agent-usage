@@ -11,8 +11,11 @@ import {
   HostResolver,
   parseAttention,
   parseHeartbeat,
+  REAPER_FRESH_MS,
+  reaperFreshWithStartupGrace,
   sanitizeAttentionMessage,
   TOLD_IDLE_MAX_MS,
+  TOLD_IDLE_NO_REAPER_MS,
   TOMBSTONE_REVIVAL_GRACE_MS,
   TOMBSTONE_TTL_MS,
   type Heartbeat,
@@ -604,8 +607,112 @@ describe("HeartbeatStore eviction bounds", () => {
     s.setDerived(rec!, applyHookEvent(null, evt({ event: "Stop" }), 0).next, 0);
     expect(s.entries(20 * 60_000).length).toBe(1);
     expect(s.entries(60 * 60_000).length).toBe(1);
-    // ...up to the interim 90-minute bound, which PR 7's reaper raises to 24 h.
+  });
+
+  test("THE 24 H BOUND IS EARNED PER HOST: a fresh reaper report buys it", () => {
+    // Reaper coverage is per machine — the dashboard host sweeps in-process, a
+    // push-only host needs a launchd job someone installs — so a global 24 h
+    // bound would hand the uncovered machine the exact regression PR 6 refused
+    // to ship: every crashed session ghosting for a day with nothing able to
+    // notice it.
+    const s = new HeartbeatStore({
+      path: null,
+      staleMs: 15 * 60_000,
+      reaperFresh: (host) => host === "macpro",
+    });
+    const { rec } = s.upsertFromEvent(evt({ event: "Stop" }), ALIAS, 0);
+    s.setDerived(rec!, applyHookEvent(null, evt({ event: "Stop" }), 0).next, 0);
+    expect(rec!.host).toBe("macpro");
+    // Past the 90-minute interim, because something on this host is sweeping the
+    // crashed sessions that bound was standing in for. A session left open
+    // overnight is still open in the morning.
+    expect(s.entries(12 * 60 * 60_000).length).toBe(1);
+    // The bound is now the answer to a BROKEN reaper, not a ghost-cleaner: rows
+    // age out in a day rather than accumulating until the per-host ceiling
+    // locks new sessions out.
+    expect(TOLD_IDLE_MAX_MS).toBe(24 * 60 * 60_000);
     expect(s.entries(TOLD_IDLE_MAX_MS + 60_000).length).toBe(0);
+  });
+
+  test("...and a host with NO reaper keeps the 90-minute interim bound", () => {
+    const s = new HeartbeatStore({ path: null, staleMs: 15 * 60_000 });
+    const { rec } = s.upsertFromEvent(evt({ event: "Stop" }), ALIAS, 0);
+    s.setDerived(rec!, applyHookEvent(null, evt({ event: "Stop" }), 0).next, 0);
+    expect(s.entries(60 * 60_000).length).toBe(1);
+    expect(TOLD_IDLE_NO_REAPER_MS).toBe(90 * 60_000);
+    expect(s.entries(TOLD_IDLE_NO_REAPER_MS + 60_000).length).toBe(0);
+  });
+
+  test("a reaper that STOPS reporting tightens the bound again", () => {
+    // The freshness window is what makes the grant revocable: a launchd job that
+    // dies must not leave its host promising a day of retention forever.
+    let fresh = true;
+    const s = new HeartbeatStore({
+      path: null,
+      staleMs: 15 * 60_000,
+      reaperFresh: () => fresh,
+    });
+    const { rec } = s.upsertFromEvent(evt({ event: "Stop" }), ALIAS, 0);
+    s.setDerived(rec!, applyHookEvent(null, evt({ event: "Stop" }), 0).next, 0);
+    expect(s.entries(2 * 60 * 60_000).length).toBe(1);
+    fresh = false;
+    expect(s.entries(2 * 60 * 60_000).length).toBe(0);
+  });
+
+  test("A RESTART DOES NOT WIPE THE IDLE ROWS IT JUST RELOADED", () => {
+    // The blocking bug of PR 45's review round. Reaper reports are in memory
+    // and deliberately not mirrored, and the in-process sweep skips its first
+    // pass — so for a full interval after a restart NO host has reported.
+    // `evict` meanwhile runs on the first `/api/live` poll, milliseconds in.
+    // Without the startup grace every armed idle row older than 90 minutes
+    // that the mirror had just restored on the generous 24 h bound was deleted
+    // on the spot, on every `make restart`.
+    const dir = mkdtempSync(join(tmpdir(), "hb-restart-wipe-"));
+    const path = join(dir, "heartbeats.json");
+    const restartMs = Date.now();
+    const threeHoursAgo = restartMs - 3 * 60 * 60_000;
+
+    // A mirror holding one armed, idle, three-hour-old row.
+    const before = new HeartbeatStore({ path });
+    const stop = evt({ event: "Stop", capturedAtMs: threeHoursAgo });
+    const { rec } = before.upsertFromEvent(stop, ALIAS, threeHoursAgo);
+    before.setDerived(rec!, applyHookEvent(null, stop, threeHoursAgo).next, threeHoursAgo);
+    before.mirror(threeHoursAgo, true);
+
+    // The restart, wired exactly as the server wires it: no report has arrived
+    // and none will in this test.
+    const after = new HeartbeatStore({
+      path,
+      reaperFresh: reaperFreshWithStartupGrace(restartMs, () => false),
+    });
+    expect(after.size).toBe(1);
+    // The first poll, milliseconds in. The row survives.
+    expect(after.entries(restartMs + 5).length).toBe(1);
+
+    // ...and the grace is a grace, not a promotion: with still no report, the
+    // host tightens back to the 90-minute bound the moment it expires, and the
+    // same row goes.
+    expect(after.entries(restartMs + REAPER_FRESH_MS + 1).length).toBe(0);
+  });
+
+  test("the bound is chosen PER RECORD HOST, not per store", () => {
+    const s = new HeartbeatStore({
+      path: null,
+      staleMs: 15 * 60_000,
+      reaperFresh: (host) => host === "mini",
+    });
+    for (const [host, sessionId] of [
+      ["mini", "aaaaaaaa-1111-2222-3333-444444444444"],
+      ["macpro", "bbbbbbbb-1111-2222-3333-444444444444"],
+    ] as const) {
+      const ev = evt({ event: "Stop", sessionId });
+      const { rec } = s.upsertFromEvent(ev, { host, via: "alias" }, 0);
+      s.setDerived(rec!, applyHookEvent(null, ev, 0).next, 0);
+    }
+    // Three hours later: the covered host's row is still there and the
+    // uncovered one has aged out on the 90-minute bound.
+    const left = s.entries(3 * 60 * 60_000);
+    expect(left.map((r) => r.host)).toEqual(["mini"]);
   });
 
   test("a TOMBSTONE is evicted on the short TTL, not the told-idle bound", () => {
@@ -667,7 +774,7 @@ describe("the capacity invariant", () => {
 
   test("a new key is NEVER refused while a tombstone or a ghost holds a slot", () => {
     // The invariant, and the reason it needs one: told-idle rows are retained
-    // for 90 minutes instead of 15, so the per-host ceiling is far closer than
+    // for 24 hours instead of 15 minutes, so the per-host ceiling is far closer than
     // it was — and the store drops NEW keys when full, which makes "full" a
     // silent lockout where new sessions simply stop appearing.
     const s = new HeartbeatStore({ path: null, maxPerHost: 3, maxTotal: 3 });

@@ -607,6 +607,10 @@ export function emptyLiveState(nowMs: number): LiveSessionState {
  *     `Stop` by ~2 s with a fresh `agent_id`; without the filter every told-idle
  *     session would flip back to working two seconds after each turn.
  *   * `SessionEnd` — tombstone on a gone-reason, existence upsert otherwise.
+ *   * `Reaped` — the PR 7 reaper's `gone`: a tombstone on the same terms as a
+ *     gone-reason `SessionEnd`, which is why it is the same branch shape. It is
+ *     the only transition here that no hook produces; the handler additionally
+ *     refuses to CREATE or ARM a record for it (see `/api/event`).
  *   * `PreCompact` / `PostCompact` — the chip only; neither is a state claim.
  *
  * "NOT A STATE CLAIM" IS LITERAL for the last three. They used to bootstrap a
@@ -878,6 +882,26 @@ export function applyHookEvent(
         // A NON-gone reason (`resume`, `bypass_permissions_disabled`, an
         // unknown one) is an existence upsert and nothing else — see the doc
         // comment on why it must not bootstrap a told `idle`.
+      }
+      break;
+    case "Reaped":
+      // THE REAPER'S `gone` (PR 7). Deliberately the same three lines as a
+      // gone-reason `SessionEnd`, because it is the same claim from a different
+      // witness: this session's process no longer exists. Sharing the branch's
+      // shape is what makes it inherit the ordering rule (a straggler pulse is
+      // refused against the tombstone above), the terminal watermark (a
+      // `PostToolUse` stamped before the reap cannot undo it) and the
+      // resurrection rule (a `SessionStart`/`UserPromptSubmit` stamped AFTER it
+      // revives the record) rather than re-deriving all three.
+      //
+      // The reaper is not a witness to what the session was DOING, only that it
+      // has stopped, so `told("idle")` here is about the row being tombstoned
+      // out of the payload — the same thing `SessionEnd` means by it.
+      if (!outOfOrder) {
+        next.inTool = {};
+        next.toldGoneAtMs = nowMs;
+        next.toldTerminalWmMs = wm;
+        told("idle");
       }
       break;
     case "PreCompact":

@@ -69,9 +69,29 @@ export const HOOK_EVENTS = [
   "PostCompact",
 ] as const;
 
-export type HookEventName = (typeof HOOK_EVENTS)[number];
+/**
+ * The REAPER's pseudo-event (live-agents v2, PR 7): "this session's process is
+ * gone".
+ *
+ * Not a hook — no Claude Code registration produces it, and it is deliberately
+ * absent from `HOOK_EVENTS` for that reason. It arrives on this same ingress
+ * because `gone` has to obey exactly the rules `SessionEnd`'s gone-reasons obey:
+ * it is a TOMBSTONE, it carries a terminal watermark that outranks straggler
+ * pulses, and it YIELDS to a newer `SessionStart`/`UserPromptSubmit` so a reaped
+ * session that turns out to be resumable comes straight back. Giving the reaper
+ * its own endpoint would have meant a second, drifting definition of all three.
+ *
+ * It differs from a hook event in two ways the handler enforces rather than the
+ * parser: it may never CREATE a record (a `Reaped` for a session this server has
+ * never heard of is a 200 no-op — the sending host may simply have been talking
+ * to a dashboard that has since restarted), and it does not ARM one (armedness
+ * means "the hooks told us about this session"; the reaper is not the hooks).
+ */
+export const REAPER_EVENT = "Reaped";
 
-const HOOK_EVENT_SET = new Set<string>(HOOK_EVENTS);
+export type HookEventName = (typeof HOOK_EVENTS)[number] | typeof REAPER_EVENT;
+
+const HOOK_EVENT_SET = new Set<string>([...HOOK_EVENTS, REAPER_EVENT]);
 
 /**
  * Events that may NEVER be shed by the rate ceiling.
@@ -109,6 +129,14 @@ export const EVENT_SHED_EXEMPT: ReadonlySet<string> = new Set<string>([
   "PostToolUse",
   "PostToolUseFailure",
   "SubagentStop",
+  // The reaper's `gone` (PR 7). Terminal by definition, and normally at most one
+  // per session per 60 s sweep — but a host that has just rebooted sends its
+  // whole registry at once, which is exactly the burst shape a token bucket
+  // sheds. Shedding one is unrecoverable rather than merely late: a shed event
+  // still answers 200, the sweep deletes the entry it believes it delivered, and
+  // no later pass has anything left to retry with. The dead row then sits on the
+  // panel for the full 24 h told-idle bound.
+  REAPER_EVENT,
 ]);
 
 /**
@@ -303,6 +331,45 @@ export function parseHookEvent(raw: unknown): HookEvent | null {
     // watermark far in the future would silently discard the rest of that
     // session's events for as long as the record lived.
     capturedAtMs: num(o.capturedAt, 0, 4e12),
+  };
+}
+
+/**
+ * A `Reaped` event built in-process, for the dashboard host's own sweep.
+ *
+ * The mini runs the reaper inside `serve` (there is no point making a process
+ * POST to itself), so its sweep needs the same event shape the wire produces —
+ * built here rather than in `server.ts` so there is exactly one definition of
+ * what a `gone` looks like, whichever door it came through.
+ *
+ * `capturedAtMs` is the sweep's own clock, which is the right comparison: the
+ * watermark it will be judged against was set by hook events from the SAME host,
+ * and a reap decided at time T should lose to a `UserPromptSubmit` the user
+ * submitted after T.
+ */
+export function makeReaperEvent(
+  host: string,
+  sessionId: string,
+  capturedAtMs: number,
+): HookEvent {
+  return {
+    host,
+    sessionId,
+    event: REAPER_EVENT,
+    source: null,
+    reason: null,
+    toolName: null,
+    toolSummary: null,
+    toolUseId: null,
+    agentId: null,
+    agentType: null,
+    agentTranscriptPath: null,
+    sessionTitle: null,
+    model: null,
+    cwd: null,
+    entrypoint: null,
+    pid: null,
+    capturedAtMs,
   };
 }
 
