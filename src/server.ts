@@ -43,6 +43,12 @@ import {
   type HostSignalLag,
   type LiveSessionState,
 } from "./livestate";
+import {
+  ACTIVITY_GAP_MS,
+  activitySpans,
+  concurrencyBuckets,
+  type ActivityRow,
+} from "./concurrency";
 import { Notifier, startedEvents } from "./notify";
 import { costForTokens } from "./pricing";
 import { computePace, MIN_RECENT_SECONDS, type RecentUsageSlice } from "./pace";
@@ -280,6 +286,37 @@ function resolveWindowLabel(windowParam: string | null): string {
   return windowParam === "weekly"
     ? "weekly"
     : String(clampInt(windowParam, 60, 5, WINDOW_MAX_MINUTES));
+}
+
+/**
+ * Server-chosen bucket size (minutes) for a RESOLVED window span, so each
+ * window toggle lands on a readable column count: ≤1h → 2-min buckets (30
+ * cols), ≤3h → 5-min (36), ≤6h → 10-min (36), ≤12h → 15-min (48), ≤24h → 30-min
+ * (48), ≤7d → 3h (56 for a full week; a young weekly window simply has fewer
+ * columns), ≤6m (30d/3m/6m) → 1-day (up to 180 cols), otherwise (1y) → 1-week
+ * (≈52 cols).
+ *
+ * Shared by `/api/recent-series` and `/api/concurrency` so the two charts under
+ * the same window toggle have columns that line up instant for instant — their
+ * grids also share one floor origin (`floor(t / bucket)`), so column i of one is
+ * column i of the other.
+ */
+function seriesBucketMinutes(windowMinutes: number): number {
+  return windowMinutes <= 60
+    ? 2
+    : windowMinutes <= 180
+    ? 5
+    : windowMinutes <= 360
+    ? 10
+    : windowMinutes <= 720
+    ? 15
+    : windowMinutes <= 1440
+    ? 30
+    : windowMinutes <= 10080
+    ? 180
+    : windowMinutes <= 259_200
+    ? 1440
+    : 10080;
 }
 
 /** Serialize a Map<string, number> as [{ model, tokens }] for JSON. */
@@ -2389,11 +2426,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // /api/delegation: minutes (60 | 180 | 360 | 720 | 1440 | 10080 | 43200
       // | 129600 | 259200 | 525600) or the literal `weekly` — usage since the
       // last weekly limit reset. The bucket size is server-chosen from the
-      // RESOLVED span so each toggle lands on a readable column count: ≤1h →
-      // 2-min buckets (30 cols), ≤3h → 5-min (36), ≤6h → 10-min (36), ≤12h →
-      // 15-min (48), ≤24h → 30-min (48), ≤7d → 3h (56 for a full week; a young
-      // weekly window simply has fewer columns), ≤6m (30d/3m/6m) → 1-day (up
-      // to 180 cols), otherwise (1y) → 1-week (≈52 cols). Full-screen (see
+      // RESOLVED span by `seriesBucketMinutes` (shared with /api/concurrency)
+      // so each toggle lands on a readable column count. Full-screen (see
       // `addExpandToggle` in webclient.ts) reuses this SAME bucket size — it
       // just gives the existing columns more room, not more of them.
       // `generatedAt`, `sinceIso`, and the window/bucket sizes ride along so
@@ -2409,21 +2443,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       const windowMinutes = Math.round(
         (now.getTime() - Date.parse(sinceIso)) / 60_000,
       );
-      const bucketMinutes = windowMinutes <= 60
-        ? 2
-        : windowMinutes <= 180
-        ? 5
-        : windowMinutes <= 360
-        ? 10
-        : windowMinutes <= 720
-        ? 15
-        : windowMinutes <= 1440
-        ? 30
-        : windowMinutes <= 10080
-        ? 180
-        : windowMinutes <= 259_200
-        ? 1440
-        : 10080;
+      const bucketMinutes = seriesBucketMinutes(windowMinutes);
       const series = store.recentByModelBuckets(sinceIso, now.toISOString(), bucketMinutes);
       return json({
         ...series,
@@ -2431,6 +2451,90 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         windowMinutes,
         sinceIso,
         generatedAt: now.toISOString(),
+      });
+    }
+    if (path === "/api/concurrency") {
+      // How many agents were working AT ONCE over time (PLAN-right-rail-charts
+      // PR 5), derived entirely from `messages` timestamps — no new collection,
+      // so it backfills over the whole corpus. `window` speaks the same
+      // vocabulary as /api/recent, /api/delegation and /api/recent-series, and
+      // the bucket ladder is literally the same function, so this chart's
+      // columns line up with the by-model chart's.
+      //
+      // Two steps, both in the pure `concurrency.ts` module: rows → per-actor
+      // working SPANS (closing a span on a quiet gap over ACTIVITY_GAP_MS —
+      // see that constant for why 5 minutes), then a sweep of those spans into
+      // the bucket grid. An actor is a session's main loop or one subagent, and
+      // both are reported: the stack's total is the honest "agents at once", and
+      // the split says how much of it was delegated work.
+      //
+      // Rows are read from `sinceIso − ACTIVITY_GAP_MS`, not `sinceIso`: a span
+      // straddling the left edge must be JOINED across it, or the first row
+      // inside the window would always open a fresh span and the leftmost
+      // columns would tell a slightly different story than the same window
+      // fetched a minute earlier. The extra rows only affect span boundaries —
+      // the grid still starts at `sinceIso`, and the sweep clips to it.
+      const now = new Date();
+      const sinceIso = resolveWindowSince(
+        q.get("window"),
+        now,
+        rateLimitsDirs,
+        weeklyWindowStartISO,
+      );
+      const sinceMs = Date.parse(sinceIso);
+      const nowIso = now.toISOString();
+      const windowMinutes = Math.round((now.getTime() - sinceMs) / 60_000);
+      const bucketMinutes = seriesBucketMinutes(windowMinutes);
+      const rows: ActivityRow[] = store
+        .activityRows(new Date(sinceMs - ACTIVITY_GAP_MS).toISOString(), nowIso)
+        .map((r) => ({
+          actor: r.actor,
+          isAgent: r.isAgent === 1,
+          tsMs: Date.parse(r.timestamp),
+        }));
+      const spans = activitySpans(rows);
+      const buckets = concurrencyBuckets(
+        spans,
+        sinceMs,
+        now.getTime(),
+        bucketMinutes * 60_000,
+      );
+      // Window headline: the highest concurrency any single bucket saw, and
+      // where. Taken from the buckets (not a second sweep) so the number on the
+      // stat tile is always a bar the chart actually draws.
+      let spanCount = 0;
+      for (const s of spans) if (s.endMs >= sinceMs) spanCount++;
+      let peak = 0;
+      let peakAtIso: string | null = null;
+      for (const b of buckets) {
+        if (b.peak > peak) {
+          peak = b.peak;
+          peakAtIso = new Date(b.startMs).toISOString();
+        }
+      }
+      return json({
+        window: resolveWindowLabel(q.get("window")),
+        windowMinutes,
+        sinceIso,
+        generatedAt: nowIso,
+        bucketMinutes,
+        gapMinutes: ACTIVITY_GAP_MS / 60_000,
+        peak,
+        peakAtIso,
+        // Spans that INTERSECT the window, so the count matches what the chart
+        // can show (a span joined across the left edge counts once). Counted in
+        // place rather than via `.filter().length`, which would allocate a
+        // 30k-element array on every request just to read its size.
+        spans: spanCount,
+        buckets: buckets.map((b) => ({
+          start: new Date(b.startMs).toISOString(),
+          peak: b.peak,
+          peakMain: b.peakMain,
+          peakAgents: b.peakAgents,
+          active: b.active,
+          activeMain: b.activeMain,
+          activeAgents: b.activeAgents,
+        })),
       });
     }
 
@@ -2556,8 +2660,9 @@ const INDEX_HTML = `<!doctype html>
     border-radius: 10px; padding: 16px; margin: 16px 0; }
   .panel h2 { font-size: 13px; margin: 0 0 12px; color: var(--muted);
     text-transform: uppercase; letter-spacing: .04em; }
-  /* Full-screen toggle for the three window-driven panels (by-model chart,
-     Recent usage, Delegation) — see addExpandToggle() in webclient.ts. The
+  /* Full-screen toggle for the four window-driven panels (by-model chart,
+     Recent usage, Delegation, Agents working at once) — see addExpandToggle()
+     in webclient.ts. The
      button lives in each panel's flex head (space-between already pushes it
      to the right); expanding just repositions the panel itself over a
      backdrop, no separate modal markup. */

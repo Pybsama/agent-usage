@@ -434,6 +434,173 @@ describe("GET /api/recent-series", () => {
   });
 });
 
+describe("GET /api/concurrency", () => {
+  // Own store + server: this endpoint windows from real wall-clock now, so its
+  // rows are seeded RELATIVE to now (unlike the fixed-date fixtures) and must
+  // not leak into the shared store's assertions.
+  let cdir: string;
+  let cstore: SqliteStore;
+  let crunning: RunningServer;
+  let cbase: string;
+  const NOW = Date.now();
+  const MIN = 60_000;
+
+  /** A row `minutes` ago, for `session` (+ optional subagent). */
+  const arow = (
+    messageId: string,
+    minutesAgo: number,
+    session: string,
+    agentId: string | null = null,
+  ): UsageRow => ({
+    dedupKey: `${messageId} req`,
+    messageId,
+    requestId: "req",
+    timestamp: new Date(NOW - minutesAgo * MIN).toISOString(),
+    model: "claude-opus-4-8",
+    project: "/Users/rune/source/private/torrent-manager",
+    sessionId: session,
+    sourceFile: "/nowhere.jsonl",
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId,
+  });
+
+  const cget = async (path: string) => {
+    const r = await fetch(cbase + path);
+    return { status: r.status, body: await r.json() };
+  };
+
+  beforeAll(async () => {
+    cdir = mkdtempSync(join(tmpdir(), "claude-usage-conc-"));
+    cstore = new SqliteStore(join(cdir, "c.db"), { host: "test-host" });
+    // Session A's main loop runs continuously from 50 to 20 minutes ago (rows
+    // every 2 min, inside the 5-min gap), with two subagents overlapping it
+    // around the 40-minute mark. Session B's main loop runs 10 to 8 minutes ago,
+    // alone. So the peak is 3 (one main + two subagents), never 4.
+    let n = 0;
+    for (let m = 50; m >= 20; m -= 2) cstore.upsert(arow(`a${n++}`, m, "sessA"));
+    for (const m of [41, 40, 39]) cstore.upsert(arow(`g1_${m}`, m, "sessA", "ag1"));
+    for (const m of [40, 39, 38]) cstore.upsert(arow(`g2_${m}`, m, "sessA", "ag2"));
+    for (const m of [10, 9, 8]) cstore.upsert(arow(`b${m}`, m, "sessB"));
+    // A long-idle session: two rows six hours apart. A MIN/MAX fold would call
+    // that one six-hour span and pad every bucket in between with a worker.
+    cstore.upsert(arow("idle1", 400, "sessIdle"));
+    cstore.upsert(arow("idle2", 40, "sessIdle"));
+
+    crunning = await startServer({
+      heartbeatPath: null,
+      store: cstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(cdir, "no-ratelimits"),
+    });
+    cbase = `http://127.0.0.1:${crunning.port}`;
+  });
+
+  afterAll(() => {
+    crunning.stop();
+    cstore.close();
+    rmSync(cdir, { recursive: true, force: true });
+  });
+
+  test("returns a dense grid with the window/bucket/gap envelope", async () => {
+    const { status, body } = await cget("/api/concurrency?window=60");
+    expect(status).toBe(200);
+    expect(body.window).toBe("60");
+    expect(body.windowMinutes).toBe(60);
+    expect(body.bucketMinutes).toBe(2); // same ladder as /api/recent-series
+    expect(body.gapMinutes).toBe(5); // ACTIVITY_GAP_MS
+    expect(typeof body.sinceIso).toBe("string");
+    expect(typeof body.generatedAt).toBe("string");
+    expect(body.buckets.length).toBeGreaterThanOrEqual(30);
+    for (const b of body.buckets) {
+      expect(typeof b.start).toBe("string");
+      expect(b.peakMain + b.peakAgents).toBe(b.peak); // the split is one snapshot
+      expect(b.active).toBeGreaterThanOrEqual(b.peak);
+      expect(b.activeMain + b.activeAgents).toBe(b.active);
+    }
+  });
+
+  test("peak counts simultaneous workers, main loop and subagents split", async () => {
+    const { body } = await cget("/api/concurrency?window=60");
+    // One main loop + its two subagents around the 40-minute mark. The idle
+    // session's lone row at minute 40 is a separate actor, so the true peak
+    // there is 4 — but never 5, and never the 6 actors the window contains.
+    expect(body.peak).toBe(4);
+    expect(typeof body.peakAtIso).toBe("string");
+    const top = body.buckets.find((b: any) => b.peak === body.peak);
+    expect(top.peakAgents).toBe(2);
+    expect(top.peakMain).toBe(2);
+    // Only session B is working near the right edge, so those buckets are 1.
+    const bBuckets = body.buckets.filter(
+      (b: any) =>
+        Date.parse(b.start) >= NOW - 10 * MIN && Date.parse(b.start) < NOW - 8 * MIN,
+    );
+    expect(bBuckets.length).toBeGreaterThan(0);
+    expect(bBuckets.every((b: any) => b.peak === 1 && b.peakAgents === 0)).toBe(true);
+  });
+
+  test("a quiet gap closes a span: the idle session's dead hours count nobody", async () => {
+    const { body } = await cget("/api/concurrency?window=1440");
+    expect(body.bucketMinutes).toBe(30);
+    // Between the idle session's two rows (400 and 40 minutes ago) there is a
+    // stretch where NOTHING else is running either — 6h ago through ~1h ago is
+    // covered by session A only from minute 50. Assert a bucket around 3h ago
+    // (comfortably inside the idle session's MIN/MAX span, outside every real
+    // working stretch) is empty.
+    const threeHoursAgo = NOW - 180 * MIN;
+    const b = body.buckets.find(
+      (x: any) =>
+        Date.parse(x.start) <= threeHoursAgo &&
+        Date.parse(x.start) + 30 * MIN > threeHoursAgo,
+    );
+    expect(b).toBeDefined();
+    expect(b.peak).toBe(0);
+  });
+
+  test("`spans` counts working stretches, not sessions or rows", async () => {
+    const { body } = await cget("/api/concurrency?window=1440");
+    // sessA main (one 30-min stretch), ag1, ag2, sessB, and the idle session's
+    // TWO one-row stretches = 6.
+    expect(body.spans).toBe(6);
+  });
+
+  test("window vocabulary and bucket ladder match /api/recent-series", async () => {
+    for (const [win, bucket] of [
+      ["60", 2],
+      ["1440", 30],
+      ["10080", 180],
+      ["43200", 1440],
+      ["525600", 10080],
+    ] as const) {
+      const { body } = await cget(`/api/concurrency?window=${win}`);
+      expect(body.window).toBe(win);
+      expect(body.bucketMinutes).toBe(bucket);
+    }
+    // `weekly` with no snapshot falls back to a trailing 7 days, like everywhere.
+    const weekly = (await cget("/api/concurrency?window=weekly")).body;
+    expect(weekly.window).toBe("weekly");
+    expect(weekly.bucketMinutes).toBe(180);
+    // Same clamping as its sibling endpoints.
+    expect((await cget("/api/concurrency?window=99999999")).body.window).toBe("525600");
+    expect((await cget("/api/concurrency?window=1")).body.window).toBe("5");
+    expect((await cget("/api/concurrency?window=abc")).body.window).toBe("60");
+  });
+
+  test("an empty window is a dense zero grid, not an error", async () => {
+    const { status, body } = await cget("/api/concurrency?window=5");
+    expect(status).toBe(200);
+    expect(body.peak).toBe(0);
+    expect(body.peakAtIso).toBeNull();
+    expect(body.buckets.length).toBeGreaterThan(0);
+    expect(body.buckets.every((b: any) => b.peak === 0)).toBe(true);
+  });
+});
+
 describe("GET /api/delegation", () => {
   // The fixtures are dated ~2026-07-03 while /api/delegation windows from real
   // wall-clock now, so `parents` comes back empty. Assert the envelope shape +

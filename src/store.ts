@@ -422,6 +422,18 @@ export interface RecentModelSeries {
 }
 
 /**
+ * One usage row as the concurrency span rule sees it (`activityRows`): who was
+ * working (`actor`), whether that actor is a subagent (`isAgent`, 0/1 as SQLite
+ * returns it — there is no BOOLEAN), and when. Nothing else — no tokens, no
+ * cost, no ids beyond the composite actor key.
+ */
+export interface ActivityRowRecord {
+  actor: string;
+  isAgent: number;
+  timestamp: string;
+}
+
+/**
  * One `parentModel → childModel` attribution of usage (PLAN-right-rail-charts
  * PR 3). Extends `Totals` so it carries the full per-type token sums, the folded
  * cost, and the message count. `isSelf` (not `childModel === parentModel`) marks
@@ -1470,6 +1482,48 @@ export class SqliteStore
       (a, b) => b.costUSD - a.costUSD || b.tokens - a.tokens,
     );
     return { bucketMinutes: mins, buckets, models };
+  }
+
+  /**
+   * Every usage row in `[sinceIso, untilIso]` reduced to (actor, isAgent,
+   * timestamp) — the raw input to the concurrency span rule (see
+   * `activitySpans` in concurrency.ts), which needs the individual timestamps
+   * and NOT a MIN/MAX fold: the whole point of that rule is to close a span
+   * across a quiet gap that a MIN/MAX would swallow.
+   *
+   * The actor — the unit that can be "working at the same time as" another one —
+   * is a session's main loop or ONE subagent. It is keyed `session_id|agent_id`
+   * (`|` cannot occur in either id: both are validated `[A-Za-z0-9._-]`), NOT by
+   * `agent_id` alone: 4 agent ids in the corpus recur across sessions, and
+   * keying on the id alone would fuse two unrelated agents into one actor whose
+   * spans overlap themselves. `session_id` is NOT NULL in every row of the
+   * corpus, but is coalesced anyway so a null could never collapse several
+   * agent-less rows into one shared actor.
+   *
+   * Deliberately the second raw-rows method on the store (`sessionMessageRows`
+   * is the other), for the same kind of reason: the span rule is a stateful walk
+   * over consecutive rows, which is not a GROUP BY. It stays affordable because
+   * it is window-scoped and narrow — the `idx_messages_timestamp` range scan
+   * returns three small columns and no ids, prose or paths beyond the actor key.
+   * `ORDER BY timestamp` is that index's own order, so SQLite streams the rows
+   * and never builds a temp B-tree; grouping per actor is the span rule's job
+   * (`activitySpans` keeps one open span per actor while walking time order),
+   * which is why this does NOT order by actor first.
+   * Measured on the local 294k-row corpus: ~8 ms for a day, ~28 ms for a week,
+   * ~355 ms for the whole table (the 1y toggle's worst case).
+   */
+  activityRows(sinceIso: string, untilIso: string): ActivityRowRecord[] {
+    return this.db
+      .query(
+        `SELECT COALESCE(session_id, '') || '|' || COALESCE(agent_id, '') AS actor,
+                CASE WHEN agent_id IS NULL THEN 0 ELSE 1 END AS isAgent,
+                timestamp
+         FROM messages
+         WHERE timestamp >= ? AND timestamp <= ?
+           AND (session_id IS NOT NULL OR agent_id IS NOT NULL)
+         ORDER BY timestamp`,
+      )
+      .all(sinceIso, untilIso) as ActivityRowRecord[];
   }
 
   /**

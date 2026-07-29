@@ -42,6 +42,7 @@ import {
   sumSettled,
   type BucketComponents,
 } from "./series";
+import { countAxis } from "./concurrency";
 import {
   LIVE_CONTEXT_WARN_PCT,
   liveContextLeftPct,
@@ -163,6 +164,35 @@ interface RecentModelSeries {
   sinceIso: string;
   /** Server clock at query time — the right edge / freshness-shading anchor. */
   generatedAt: string;
+}
+// Hand-duplicated from the server's /api/concurrency shaping (which sweeps
+// store.ts `activityRows` through concurrency.ts) — webclient can't import
+// store.ts (pulls in bun:sqlite). Keep in sync with the server types.
+interface ConcurrencyBucketDTO {
+  start: string;
+  /** Peak SIMULTANEOUS actors inside the bucket; the split sums to it exactly. */
+  peak: number;
+  peakMain: number;
+  peakAgents: number;
+  /** Distinct actors that touched the bucket at all — always ≥ `peak`. */
+  active: number;
+  activeMain: number;
+  activeAgents: number;
+}
+interface Concurrency {
+  /** Resolved window label: minutes as a string (e.g. "60") or "weekly". */
+  window: string;
+  windowMinutes: number;
+  sinceIso: string;
+  generatedAt: string;
+  bucketMinutes: number;
+  /** The quiet gap that closes a working span (ACTIVITY_GAP_MS, in minutes). */
+  gapMinutes: number;
+  peak: number;
+  peakAtIso: string | null;
+  /** Working spans intersecting the window. */
+  spans: number;
+  buckets: ConcurrencyBucketDTO[];
 }
 // Hand-duplicated from the server's /api/delegation shaping (which groups
 // store.ts DelegationRow into per-parent stacks) — webclient can't import
@@ -1398,11 +1428,11 @@ function renderLimits(l: Limits): HTMLElement {
 
 // --- Recent usage by project & model -----------------------------------------
 
-// The shared "activity window" driving all three windowed overview panels (the
-// by-model series, Recent usage, and Delegation): a rolling window in minutes
-// or "weekly" (usage since the last weekly limit reset, aligned to the
-// "Weekly · all models" gauge). One control at the top of the overview sets it
-// for all three; the value serializes straight into each query
+// The shared "activity window" driving all four windowed overview panels (the
+// by-model series, Recent usage, Delegation, and Agents working at once): a
+// rolling window in minutes or "weekly" (usage since the last weekly limit
+// reset, aligned to the "Weekly · all models" gauge). One control at the top of
+// the overview sets it for all four; the value serializes straight into each query
 // (`?window=60`/`?window=weekly`), persists in localStorage, and defaults to
 // 7d. The valid minute values (also the toggle's button set, see
 // `renderWindowBar`) and their human labels live in one table so validation,
@@ -1784,11 +1814,11 @@ function seriesWindowLabel(): string {
  * is just noise. Only sub-day buckets (hour/2h/3h/etc.) actually vary by
  * time-of-day and benefit from a weekday to disambiguate which day.
  */
-function bucketTimeLabel(d: Date, data: RecentModelSeries): string {
-  if (data.bucketMinutes >= 1440) {
+function bucketTimeLabel(d: Date, bucketMinutes: number, windowMinutes: number): string {
+  if (bucketMinutes >= 1440) {
     return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
   }
-  if (data.windowMinutes > 1440) {
+  if (windowMinutes > 1440) {
     return `${d.toLocaleDateString(undefined, { weekday: "short" })} ${localHm(d)}`;
   }
   return localHm(d);
@@ -1920,7 +1950,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
     // daily chart's `<title>` style.
     const title = svgEl("title");
     const bStart = new Date(b.start);
-    const bLabel = bucketTimeLabel(bStart, data);
+    const bLabel = bucketTimeLabel(bStart, data.bucketMinutes, data.windowMinutes);
     const lines = [`${bLabel}${filling[i] ? " · still filling in" : ""}`];
     for (const m of order) {
       const u = b.models[m.model];
@@ -2089,7 +2119,7 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
       y: String(H - padB + 12),
       "text-anchor": anchor,
     });
-    lbl.textContent = bucketTimeLabel(new Date(b.start), data);
+    lbl.textContent = bucketTimeLabel(new Date(b.start), data.bucketMinutes, data.windowMinutes);
     svg.append(lbl);
   });
   panel.append(svg);
@@ -2302,6 +2332,235 @@ function renderDelegationPanel(data: Delegation): HTMLElement {
       );
     }
   }
+  return panel;
+}
+
+// --- Concurrency history (how many agents were working at once) --------------
+
+// Set when a window refetch fails; rendered inside this panel only, never
+// replacing the whole dashboard (same discipline as seriesError/delegationError).
+let concurrencyError: string | null = null;
+
+// Two fixed colors, deliberately NOT `modelColor` values: this chart's stack is
+// split by WHO was working (main loop vs delegated subagent), not by model, and
+// reusing a model hue here would imply a model.
+const CONC_MAIN_COLOR = "#58a6ff";
+const CONC_AGENT_COLOR = "#e3b341";
+
+/**
+ * The concurrency panel: one column per bucket showing the PEAK number of
+ * agents working simultaneously inside it, stacked as main loops + subagents.
+ *
+ * The stack is honest because the server records the split at the peak INSTANT,
+ * so `peakMain + peakAgents === peak` always — it is one snapshot, not two
+ * independent maxima added together. The tooltip additionally reports how many
+ * distinct actors merely touched the bucket, which at wide bucket sizes is much
+ * larger than the peak and is the number people intuitively (and wrongly)
+ * expect a bar this tall to mean.
+ *
+ * Shares the overview's window toggle, and its bucket grid is the by-model
+ * chart's grid, so a spike here lines up with the spend it caused up there.
+ */
+function renderConcurrencyPanel(data: Concurrency): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  const head = el("div", { class: "series-head" });
+  head.append(el("h2", { style: "margin:0" }, "Agents working at once"));
+  addExpandToggle(head, panel, "concurrency", "Agents working at once");
+  panel.append(head);
+
+  if (concurrencyError) {
+    panel.append(el("div", { class: "warn" }, `Error: ${concurrencyError}`));
+    return panel;
+  }
+
+  const buckets = data.buckets;
+  if (!buckets.length || data.peak <= 0) {
+    panel.append(
+      el(
+        "div",
+        { class: "muted" },
+        `No activity in this window (${seriesWindowLabel().toLowerCase()}).`,
+      ),
+    );
+    return panel;
+  }
+
+  // Legend (same swatch idiom as the model legend, different meaning).
+  const legend = el("div", { class: "recent-legend" });
+  for (const [color, label] of [
+    [CONC_MAIN_COLOR, "main sessions"],
+    [CONC_AGENT_COLOR, "subagents"],
+  ] as const) {
+    const swatch = el("div", { class: "recent-swatch" });
+    swatch.style.background = color;
+    legend.append(el("div", { class: "recent-legend-row" }, swatch, label));
+  }
+  panel.append(legend);
+
+  // Same geometry as the by-model chart so the two read as one pair.
+  const cols = buckets.length;
+  const W = 720;
+  const H = 180;
+  const padL = 44;
+  const padR = 34;
+  const padT = 8;
+  const padB = 18;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const { max, ticks } = countAxis(data.peak, 4);
+  const step = plotW / cols;
+  const bw = Math.max(1, step - (cols > 40 ? 0.5 : 1.5));
+
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    width: "100%",
+    style: "max-width:100%;height:auto;overflow:visible",
+  });
+
+  for (const t of ticks) {
+    const y = padT + plotH - (t / max) * plotH;
+    svg.append(
+      svgEl("line", {
+        class: "gridline",
+        x1: String(padL),
+        y1: String(y),
+        x2: String(W - padR),
+        y2: String(y),
+      }),
+    );
+    const label = svgEl("text", { x: String(padL - 5), y: String(y + 3), "text-anchor": "end" });
+    label.textContent = String(t);
+    svg.append(label);
+  }
+
+  // The trailing "still filling in" region, exactly as the by-model chart marks
+  // it: remote rows land up to ~10 min late, so the newest columns can only
+  // ever undercount concurrency.
+  const bucketStarts = buckets.map((b) => Date.parse(b.start));
+  const filling = fillingFlags(bucketStarts, Date.parse(data.generatedAt), data.bucketMinutes);
+  const firstFill = filling.indexOf(true);
+  if (firstFill >= 0) {
+    const fx = padL + firstFill * step;
+    svg.append(
+      svgEl("rect", {
+        class: "series-fresh",
+        x: String(fx),
+        y: String(padT),
+        width: String(W - padR - fx),
+        height: String(plotH),
+      }),
+    );
+  }
+
+  buckets.forEach((b, i) => {
+    const x = padL + i * step + (step - bw) / 2;
+    const g = svgEl("g");
+    if (filling[i]) g.setAttribute("opacity", "0.45");
+
+    const title = svgEl("title");
+    const bLabel = bucketTimeLabel(new Date(b.start), data.bucketMinutes, data.windowMinutes);
+    const lines = [`${bLabel}${filling[i] ? " · still filling in" : ""}`];
+    if (b.peak > 0) {
+      lines.push(`peak ${b.peak} at once (${b.peakMain} main + ${b.peakAgents} subagent)`);
+      // Only worth saying when it differs — otherwise it just repeats the peak.
+      if (b.active > b.peak) lines.push(`${b.active} active during the bucket`);
+    } else {
+      lines.push("nobody working");
+    }
+    title.textContent = lines.join("\n");
+    g.append(title);
+
+    let yCursor = padT + plotH;
+    for (const [v, color] of [
+      [b.peakMain, CONC_MAIN_COLOR],
+      [b.peakAgents, CONC_AGENT_COLOR],
+    ] as const) {
+      if (v <= 0) continue;
+      const h = (v / max) * plotH;
+      yCursor -= h;
+      const rect = svgEl("rect", {
+        x: String(x),
+        y: String(yCursor),
+        width: String(bw),
+        height: String(Math.max(0, h)),
+      });
+      rect.setAttribute("fill", color);
+      g.append(rect);
+    }
+    // Idle columns still need a hover target for their tooltip.
+    if (b.peak <= 0) {
+      g.append(
+        svgEl("rect", {
+          x: String(x),
+          y: String(padT),
+          width: String(bw),
+          height: String(plotH),
+          fill: "transparent",
+        }),
+      );
+    }
+    svg.append(g);
+  });
+
+  const xIdx = new Set([0, 1, 2, 3, 4].map((q) => Math.round((q * (cols - 1)) / 4)));
+  buckets.forEach((b, i) => {
+    if (!xIdx.has(i)) return;
+    const anchor = i === 0 ? "start" : i === cols - 1 ? "end" : "middle";
+    const lbl = svgEl("text", {
+      x: String(padL + i * step + step / 2),
+      y: String(H - padB + 12),
+      "text-anchor": anchor,
+    });
+    lbl.textContent = bucketTimeLabel(new Date(b.start), data.bucketMinutes, data.windowMinutes);
+    svg.append(lbl);
+  });
+  panel.append(svg);
+
+  panel.append(
+    el(
+      "div",
+      { class: "series-note" },
+      `${seriesWindowLabel()} · ${
+        data.bucketMinutes % 60 === 0 ? `${data.bucketMinutes / 60}h` : `${data.bucketMinutes}-min`
+      } buckets · bar = peak simultaneous workers in the bucket · ` +
+        `a worker's activity ends after ${data.gapMinutes} min of silence`,
+    ),
+  );
+
+  // Window-level tiles. "Busiest" is the peak bucket's local time, so the
+  // headline number can be located on the chart; "spans" counts working
+  // stretches, which is what the gap rule actually produces.
+  const peakAt = data.peakAtIso ? new Date(data.peakAtIso) : null;
+  // "Busy buckets" counts over the SETTLED columns only — the same discipline
+  // the by-model panel's stat row uses (see the note above its `sumSettled`
+  // call): the trailing still-filling buckets can only ever undercount, and the
+  // grid's oldest bucket is a partial span whenever `sinceIso` doesn't land on a
+  // slot boundary. Counting either one in the DENOMINATOR while it can't fairly
+  // reach the numerator would quietly depress the percentage; both ends are
+  // therefore dropped from numerator AND denominator, and the "N of M" copy
+  // names the same settled set.
+  const settled = settledIndices(
+    filling,
+    firstBucketPartial(bucketStarts[0]!, Date.parse(data.sinceIso)),
+  );
+  const settledCols = settled.length;
+  const busy = settled.reduce((n, i) => n + (buckets[i]!.peak > 0 ? 1 : 0), 0);
+  const statRow = el("div", { class: "stat-row" });
+  statRow.append(
+    statCard("Peak at once", String(data.peak), "highest simultaneous"),
+    statCard(
+      "Busiest",
+      peakAt ? bucketTimeLabel(peakAt, data.bucketMinutes, data.windowMinutes) : "—",
+      "bucket of the peak",
+    ),
+    statCard("Working spans", String(data.spans), "activity stretches"),
+    statCard(
+      "Busy buckets",
+      settledCols ? `${Math.round((busy / settledCols) * 100)}%` : "—",
+      settledCols ? `${busy} of ${settledCols} settled had someone working` : "no settled buckets",
+    ),
+  );
+  panel.append(statRow);
   return panel;
 }
 
@@ -2815,6 +3074,7 @@ let calHistory: CalWeek[] | null = null;
 let recent: RecentUsage | null = null;
 let series: RecentModelSeries | null = null;
 let delegation: Delegation | null = null;
+let concurrency: Concurrency | null = null;
 /**
  * Latest /api/live payload, and the node currently rendering it.
  *
@@ -2847,12 +3107,12 @@ function acceptLive(next: Live | null): boolean {
   return true;
 }
 
-// Which of the three window-driven panels (by-model chart / Recent usage /
-// Delegation) is currently blown up full-screen, if any — only one at a time.
-// Module state (not per-panel-element state) so it survives the full
-// replaceChildren() rerender every toggle click causes, the same way
+// Which of the four window-driven panels (by-model chart / Recent usage /
+// Delegation / Concurrency) is currently blown up full-screen, if any — only
+// one at a time. Module state (not per-panel-element state) so it survives the
+// full replaceChildren() rerender every toggle click causes, the same way
 // overviewWindow/overviewMetric do.
-type ExpandKey = "series" | "recent" | "delegation";
+type ExpandKey = "series" | "recent" | "delegation" | "concurrency";
 let expandedPanel: ExpandKey | null = null;
 
 /** Collapses whichever panel is expanded, if any. */
@@ -2891,10 +3151,10 @@ function addExpandToggle(
 }
 
 /**
- * Fetches everything the overview needs, including the three windowed panels
- * (recent/series/delegation) for whichever window is current when the fetch
- * *starts*. `token` must be a value just claimed from `++overviewReq`: if a
- * window toggle bumps `overviewReq` again while this fetch is in flight, the
+ * Fetches everything the overview needs, including the four windowed panels
+ * (recent/series/delegation/concurrency) for whichever window is current when
+ * the fetch *starts*. `token` must be a value just claimed from `++overviewReq`:
+ * if a window toggle bumps `overviewReq` again while this fetch is in flight, the
  * toggle's own (window-scoped) fetch is the newer truth, so this batch is
  * discarded on arrival instead of clobbering it with stale-window data.
  */
@@ -2904,7 +3164,7 @@ async function loadOverview(token: number): Promise<void> {
   // that refuses to render its historical panels because one heartbeat endpoint
   // hiccuped would be a strictly worse dashboard than the one before PR 1.
   const livePromise = getJSON<Live>("/api/live").catch(() => null);
-  const [s, p, m, a, sk, mc, l, c, r, sr, dg] = await Promise.all([
+  const [s, p, m, a, sk, mc, l, c, r, sr, dg, cc] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
     getJSON<{ models: ModelSplit[] }>("/api/models"),
@@ -2916,10 +3176,11 @@ async function loadOverview(token: number): Promise<void> {
     getJSON<RecentUsage>("/api/recent?window=" + overviewWindow),
     getJSON<RecentModelSeries>("/api/recent-series?window=" + overviewWindow),
     getJSON<Delegation>("/api/delegation?window=" + overviewWindow),
+    getJSON<Concurrency>("/api/concurrency?window=" + overviewWindow),
   ]);
   const lv = await livePromise;
   if (token !== overviewReq) return; // a window toggle superseded this batch
-  // This request was issued before eleven others were awaited, so it is very
+  // This request was issued before twelve others were awaited, so it is very
   // often the STALEST live payload in flight — see `acceptLive`.
   acceptLive(lv);
   delegation = dg;
@@ -2933,16 +3194,18 @@ async function loadOverview(token: number): Promise<void> {
   calHistory = c.weeks;
   recent = r;
   series = sr;
+  concurrency = cc;
   seriesError = null;
   delegationError = null;
+  concurrencyError = null;
 }
 
 /**
- * Switch the shared activity window: persist it, re-fetch the three windowed
- * panels (by-model series, Recent usage, Delegation) together, then re-render.
- * A monotonic token drops out-of-order responses from rapid toggles. A failed
- * batch surfaces in the series/delegation error slots rather than wiping the
- * dashboard.
+ * Switch the shared activity window: persist it, re-fetch the four windowed
+ * panels (by-model series, Recent usage, Delegation, Concurrency) together, then
+ * re-render. A monotonic token drops out-of-order responses from rapid toggles.
+ * A failed batch surfaces in the series/delegation/concurrency error slots
+ * rather than wiping the dashboard.
  */
 async function setOverviewWindow(win: number | "weekly"): Promise<void> {
   if (win === overviewWindow) return;
@@ -2951,21 +3214,25 @@ async function setOverviewWindow(win: number | "weekly"): Promise<void> {
   const token = ++overviewReq;
   seriesError = null;
   delegationError = null;
+  concurrencyError = null;
   setRefreshing(true);
   try {
-    const [r, sr, dg] = await Promise.all([
+    const [r, sr, dg, cc] = await Promise.all([
       getJSON<RecentUsage>("/api/recent?window=" + win),
       getJSON<RecentModelSeries>("/api/recent-series?window=" + win),
       getJSON<Delegation>("/api/delegation?window=" + win),
+      getJSON<Concurrency>("/api/concurrency?window=" + win),
     ]);
     if (token !== overviewReq) return; // a later toggle superseded this batch
     recent = r;
     series = sr;
     delegation = dg;
+    concurrency = cc;
   } catch (err) {
     if (token !== overviewReq) return;
     seriesError = String(err);
     delegationError = String(err);
+    concurrencyError = String(err);
   } finally {
     setRefreshing(false); // must pair unconditionally with the setRefreshing(true) above
   }
@@ -2997,10 +3264,11 @@ function windowTotal(): { costUSD: number; tokens: number } {
 
 /**
  * The single "Activity window" control: one segmented toggle that drives the
- * by-model chart, Recent usage, and Delegation together, replacing their old
- * per-panel window toggles. Rendered into the header bar (#hwindow) so it costs
- * no vertical space and the four panels stay above the fold. The Cost/Tokens
- * metric toggle — also shared by those same three panels — sits right next to
+ * by-model chart, Recent usage, Delegation, and Agents working at once
+ * together, replacing their old per-panel window toggles. Rendered into the
+ * header bar (#hwindow) so it costs no vertical space and the panels stay above
+ * the fold. The Cost/Tokens metric toggle — shared by the first three of those
+ * (the concurrency panel counts workers, so cost/tokens means nothing to it) — sits right next to
  * it, replacing what used to be a separate toggle repeated on each panel.
  * Trailing sum is that metric totaled over the selected window, so switching
  * window or metric always shows what's currently selected, not just Today/
@@ -3088,7 +3356,7 @@ async function renderRoute(): Promise<void> {
     if (
       !summary || !projects || !models || !agentTypes ||
       !skillTags || !mcpTags || !limits || !calHistory || !recent || !series ||
-      !delegation
+      !delegation || !concurrency
     )
       await loadOverview(++overviewReq);
     // Layout 1C (side-by-side variant) — two equal-height 50/50 rows over a
@@ -3115,6 +3383,10 @@ async function renderRoute(): Promise<void> {
       ...(livePanel ? [livePanel] : []),
       topRow,
       row2,
+      // Full width on its own row: the concurrency chart is a time axis like the
+      // by-model chart, and squeezing it into half a row would halve the number
+      // of readable columns for no gain.
+      renderConcurrencyPanel(concurrency!),
       renderOverviewBody(projects!, models!, agentTypes!, skillTags!, mcpTags!),
     );
     const hist = renderFableHistory(calHistory ?? []);

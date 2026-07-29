@@ -478,6 +478,66 @@ describe("SqliteStore.recentByModelBuckets", () => {
   });
 });
 
+describe("SqliteStore.activityRows", () => {
+  const PA = "/Users/rune/source/private/torrent-manager";
+
+  test("one row per message, keyed by session|agent, oldest first per actor", () => {
+    const store = new SqliteStore(join(dir, "ar.db"), { host: "h" });
+    store.upsert(row({ messageId: "m1", sessionId: "s1", agentId: null, timestamp: "2026-07-03T10:00:00.000Z", project: PA }));
+    store.upsert(row({ messageId: "m2", sessionId: "s1", agentId: "ag1", timestamp: "2026-07-03T10:01:00.000Z", project: PA }));
+    store.upsert(row({ messageId: "m3", sessionId: "s1", agentId: null, timestamp: "2026-07-03T10:02:00.000Z", project: PA }));
+
+    const rows = store.activityRows("2026-07-03T00:00:00.000Z", "2026-07-04T00:00:00.000Z");
+    expect(rows.length).toBe(3);
+    // Main loop and subagent are DIFFERENT actors of the same session — that
+    // separation is what makes them countable as concurrent workers.
+    const main = rows.filter((r) => r.actor === "s1|");
+    const agent = rows.filter((r) => r.actor === "s1|ag1");
+    expect(main.map((r) => r.timestamp)).toEqual([
+      "2026-07-03T10:00:00.000Z",
+      "2026-07-03T10:02:00.000Z",
+    ]);
+    expect(main.every((r) => r.isAgent === 0)).toBe(true);
+    expect(agent.map((r) => r.timestamp)).toEqual(["2026-07-03T10:01:00.000Z"]);
+    expect(agent[0]!.isAgent).toBe(1);
+    store.close();
+  });
+
+  test("the same agent id in two sessions stays two actors", () => {
+    // 4 agent ids in the real corpus recur across sessions; keyed on the agent
+    // id alone they would fuse into one actor with self-overlapping spans.
+    const store = new SqliteStore(join(dir, "ar.db"), { host: "h" });
+    store.upsert(row({ messageId: "m1", sessionId: "s1", agentId: "shared", timestamp: "2026-07-03T10:00:00.000Z", project: PA }));
+    store.upsert(row({ messageId: "m2", sessionId: "s2", agentId: "shared", timestamp: "2026-07-03T10:00:30.000Z", project: PA }));
+    const actors = new Set(
+      store.activityRows("2026-07-03T00:00:00.000Z", "2026-07-04T00:00:00.000Z").map((r) => r.actor),
+    );
+    expect([...actors].sort()).toEqual(["s1|shared", "s2|shared"]);
+    store.close();
+  });
+
+  test("the window is inclusive on both ends and excludes everything else", () => {
+    const store = new SqliteStore(join(dir, "ar.db"), { host: "h" });
+    store.upsert(row({ messageId: "before", sessionId: "s1", timestamp: "2026-07-03T09:59:59.999Z", project: PA }));
+    store.upsert(row({ messageId: "lo", sessionId: "s1", timestamp: "2026-07-03T10:00:00.000Z", project: PA }));
+    store.upsert(row({ messageId: "hi", sessionId: "s1", timestamp: "2026-07-03T11:00:00.000Z", project: PA }));
+    store.upsert(row({ messageId: "after", sessionId: "s1", timestamp: "2026-07-03T11:00:00.001Z", project: PA }));
+    const rows = store.activityRows("2026-07-03T10:00:00.000Z", "2026-07-03T11:00:00.000Z");
+    expect(rows.map((r) => r.timestamp)).toEqual([
+      "2026-07-03T10:00:00.000Z",
+      "2026-07-03T11:00:00.000Z",
+    ]);
+    store.close();
+  });
+
+  test("an empty window returns no rows", () => {
+    const store = new SqliteStore(join(dir, "ar.db"), { host: "h" });
+    store.upsert(row({ messageId: "m1", sessionId: "s1", timestamp: "2026-07-03T10:00:00.000Z", project: PA }));
+    expect(store.activityRows("2026-07-04T00:00:00.000Z", "2026-07-05T00:00:00.000Z")).toEqual([]);
+    store.close();
+  });
+});
+
 describe("agent-type attribution", () => {
   test("upsertLink merges launch and result halves in either order", () => {
     const store = new SqliteStore(join(dir, "l.db"), { host: "h" });
