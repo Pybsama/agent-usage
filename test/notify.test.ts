@@ -144,6 +144,9 @@ describe("startedEvents", () => {
     toldGoneAtMs: null,
     inferred: false,
     compactionPending: false,
+    lastToolName: null,
+    lastToolSummary: null,
+    agentSeen: {},
     ...over,
   });
 
@@ -215,8 +218,8 @@ describe("the done-hint against TOLD state (live-agents v2, PR 6)", () => {
     host: "example-laptop",
     sessionId: "hint-1",
     event: event as HookEvent["event"],
-    source: null, reason: null, toolName: null, toolUseId: null,
-    agentId: null, agentType: null, sessionTitle: null, model: null,
+    source: null, reason: null, toolName: null, toolSummary: null, toolUseId: null,
+    agentId: null, agentType: null, agentTranscriptPath: null, sessionTitle: null, model: null,
     cwd: "/tmp", entrypoint: "cli", pid: 1, capturedAtMs,
   });
 

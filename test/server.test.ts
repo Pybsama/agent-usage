@@ -2435,6 +2435,11 @@ describe("POST /api/event", () => {
       (h) => h.sessions,
     );
   const one = async (id: string) => (await sessions()).find((s: any) => s.sessionId === id);
+  /** The `agent_types` row PR 8's finish-marking writes, straight from SQLite. */
+  const agentTypeRow = (agentId: string) =>
+    store.db
+      .query("SELECT agent_type, finished_at FROM agent_types WHERE agent_id = ?")
+      .get(agentId) as { agent_type: string | null; finished_at: string | null } | null;
 
   test("accepts a well-formed event and resolves the raw hostname", async () => {
     const res = await post("/api/event", evBody({ sessionId: "ev-accept" }));
@@ -2688,6 +2693,194 @@ describe("POST /api/event", () => {
     expect(await one(sid)).toBeUndefined();
   });
 
+  // --- PR 8: the free riders -----------------------------------------------
+
+  test("the tool tail reaches /api/live, and the turn's end clears it", async () => {
+    const sid = "ev-tail";
+    const h = "example-mini";
+    await post("/api/event", evBody({ sessionId: sid, host: h, event: "UserPromptSubmit" }));
+    expect((await one(sid)).toolName).toBeNull();
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "PreToolUse",
+      toolName: "Bash", toolSummary: "bun test", toolUseId: "tu-tail",
+    }));
+    const working = await one(sid);
+    expect(working.toolName).toBe("Bash");
+    expect(working.toolSummary).toBe("bun test");
+    await post("/api/event", evBody({ sessionId: sid, host: h, event: "Stop" }));
+    const done = await one(sid);
+    expect(done.toolName).toBeNull();
+    expect(done.toolSummary).toBeNull();
+  });
+
+  test("a `<script>` in a command survives as TEXT, and the client has no HTML sink to run it in", async () => {
+    // The XSS story, end to end. The payload deliberately does NOT escape: the
+    // panel appends the summary as a TEXT NODE, so pre-escaping would print
+    // `&lt;script&gt;` on the row instead of the command. What makes it inert
+    // is that nothing in the client ever parses a string as HTML — asserted
+    // against the real bundle below, because that is the property, not a habit.
+    const sid = "ev-xss";
+    const h = "example-mini";
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "PreToolUse", toolName: "Bash",
+      toolSummary: "echo '<script>alert(1)</script>' > /tmp/x",
+      toolUseId: "tu-xss",
+    }));
+    expect((await one(sid)).toolSummary).toBe("echo '<script>alert(1)</script>' > /tmp/x");
+    const js = await (await fetch(lbase + "/app.js")).text();
+    expect(js).not.toContain("innerHTML");
+    expect(js).not.toContain("insertAdjacentHTML");
+    expect(js).not.toContain("outerHTML");
+  });
+
+  test("a BIDI override in the tool NAME is stripped before it reaches the panel", async () => {
+    // Tool names are user-configurable — an MCP server names its own tools —
+    // and the panel prints the name in bold immediately left of the summary. An
+    // unsanitized U+202E here reverses the DISPLAY of the summary beside it, so
+    // sanitizing only the summary sanitized nothing.
+    const sid = "ev-bidi";
+    const h = "example-mini";
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "PreToolUse", toolUseId: "tu-bidi",
+      toolName: "mcp__x__‮gnihtemos",
+      toolSummary: "rm -rf /",
+    }));
+    const row = await one(sid);
+    expect(row.toolName).not.toContain("‮");
+    expect(row.toolName).toBe("mcp__x__ gnihtemos");
+    expect(row.toolSummary).toBe("rm -rf /");
+  });
+
+  test("PreCompact raises the compaction flag the chip renders, and three things lower it", async () => {
+    const h = "example-mini";
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ["ev-compact-post", { event: "PostCompact" }],
+      ["ev-compact-start", { event: "SessionStart", source: "compact" }],
+      ["ev-compact-stop", { event: "Stop" }],
+    ];
+    for (const [sid, closer] of cases) {
+      await post("/api/event", evBody({ sessionId: sid, host: h, event: "UserPromptSubmit" }));
+      expect((await one(sid)).compactionPending).toBe(false);
+      await post("/api/event", evBody({ sessionId: sid, host: h, event: "PreCompact" }));
+      expect((await one(sid)).compactionPending).toBe(true);
+      await post("/api/event", evBody({ sessionId: sid, host: h, ...closer }));
+      expect((await one(sid)).compactionPending).toBe(false);
+    }
+  });
+
+  test("SubagentStop files an EXACT finish into agent_types", async () => {
+    const sid = "ev-finish";
+    const h = "example-mini";
+    const agentId = "abf234d98bcd6336b";
+    // A REAL instant, not a watermark: `finished_at` is clamped to
+    // `now + MAX_SIGNAL_SKEW_MS` so a skewed sender cannot pin a greatest-wins
+    // column, and the test's synthetic watermark runs minutes ahead of the
+    // server clock by this point in the file.
+    const finishedAt = Date.now() - 5_000;
+    await post("/api/event", evBody({ sessionId: sid, host: h, event: "UserPromptSubmit" }));
+    // The agent proves it exists by doing work under this session.
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "PreToolUse", toolName: "Read",
+      toolUseId: "tu-agent", agentId, agentType: "Explore",
+    }));
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "SubagentStop",
+      agentId, agentType: "Explore", capturedAt: finishedAt,
+      agentTranscriptPath: `/p/${sid}/subagents/agent-${agentId}.jsonl`,
+    }));
+    // NOT YET. `upsertAgentType` is the only DB write any handler ever wanted,
+    // and this process opens the database behind `busy_timeout = 60000` — a
+    // write landing while the sync job holds the lock would stall every route
+    // for up to a minute over one agent chip. The ingest tick pays it instead.
+    expect(agentTypeRow(agentId)).toBeNull();
+    live.flushAgentFinishes();
+    const row = agentTypeRow(agentId);
+    expect(row!.agent_type).toBe("Explore");
+    expect(row!.finished_at).toBe(new Date(finishedAt).toISOString());
+  });
+
+  test("the exact finish is GREATEST-wins against the shipped notification path", async () => {
+    // Two writers, one column. An agent can be notified done and then RESUMED
+    // (23 of 1043 real task ids carry two terminal notifications), so the
+    // LATEST finish is the only one that can be compared against its last row.
+    const sid = "ev-finish-greatest";
+    const h = "example-mini";
+    // `a` + 16 hex: the only shape `AGENT_ID_RE` admits, and the gate that
+    // stops this unauthenticated ingress inventing `agent_types` vocabulary.
+    const agentId = "acf234d98bcd6336b";
+    // All three instants are in the PAST, because the finish clock is clamped
+    // to `now + MAX_SIGNAL_SKEW_MS` — a future-dated capturedAt would be
+    // testing the clamp rather than the greatest-wins column.
+    const later = new Date(Date.now() - 60_000).toISOString();
+    // The transcript path got there first, with a LATER finish.
+    store.upsertAgentType({ agentId, agentType: "Explore", finishedAt: later });
+    await post("/api/event", evBody({ sessionId: sid, host: h, event: "UserPromptSubmit" }));
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "PreToolUse", toolName: "Read",
+      toolUseId: "tu-g", agentId, agentType: "Explore",
+    }));
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "SubagentStop",
+      agentId, agentType: "Explore", capturedAt: Date.now() - 600_000,
+    }));
+    live.flushAgentFinishes();
+    expect(agentTypeRow(agentId)!.finished_at).toBe(later);
+
+    // ...and the other way round: a hook finish NEWER than the recorded one wins.
+    const newer = Date.now() - 5_000;
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "PreToolUse", toolName: "Read",
+      toolUseId: "tu-g2", agentId, agentType: "Explore",
+    }));
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "SubagentStop",
+      agentId, agentType: "Explore", capturedAt: newer,
+    }));
+    live.flushAgentFinishes();
+    expect(agentTypeRow(agentId)!.finished_at).toBe(new Date(newer).toISOString());
+  });
+
+  test("the three filters: an empty agent_type, an unknown id and a non-agent id write NOTHING", async () => {
+    const sid = "ev-finish-filtered";
+    const h = "example-mini";
+    await post("/api/event", evBody({ sessionId: sid, host: h, event: "UserPromptSubmit" }));
+    // The internal title/summary agent that trails almost every `Stop`.
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "SubagentStop",
+      agentId: "ae000000000000001", agentType: "",
+    }));
+    // A typed agent this session was never seen running a tool for: an
+    // `agent_types` row keyed on it would name an id no transcript will type.
+    await post("/api/event", evBody({
+      sessionId: sid, host: h, event: "SubagentStop",
+      agentId: "ae000000000000002", agentType: "Explore",
+    }));
+    // ...and the shapes that are not agent ids at all. `constructor` and
+    // `toString` pass the id CHARSET, which is how a prototype key reached a
+    // membership test meant as a gate; `AGENT_ID_RE` is what actually bounds
+    // the vocabulary this unauthenticated ingress can write into the table.
+    for (const bad of ["constructor", "toString", "unseen000000000001", "b0000000000000001"]) {
+      await post("/api/event", evBody({
+        sessionId: sid, host: h, event: "PreToolUse", toolName: "Task",
+        toolUseId: `tu-${bad}`, agentId: bad, agentType: "Explore",
+      }));
+      await post("/api/event", evBody({
+        sessionId: sid, host: h, event: "SubagentStop", agentId: bad, agentType: "Explore",
+      }));
+    }
+    live.flushAgentFinishes();
+    for (const id of [
+      "ae000000000000001", "ae000000000000002",
+      "constructor", "toString", "unseen000000000001", "b0000000000000001",
+    ]) {
+      expect(agentTypeRow(id)).toBeNull();
+    }
+    // The prototype keys left no trace in the seen-set either — the panel's own
+    // view of the session is the other place a phantom agent would show up.
+    const row = await one(sid);
+    expect(row.state).toBe("working");
+  });
+
   test("the told-idle bound is its own field, not a redefinition of staleAfterSeconds", async () => {
     const body = await (await fetch(lbase + "/api/live")).json();
     // `staleAfterSeconds` is fed from STALE_SNAPSHOT_SECONDS, which also governs
@@ -2695,6 +2888,38 @@ describe("POST /api/event", () => {
     // would have quietly stopped the limits panel flagging a stale snapshot.
     expect(body.staleAfterSeconds).toBe(15 * 60);
     expect(body.toldIdleAfterSeconds).toBe(90 * 60);
+  });
+
+  // LAST in this block ON PURPOSE: it empties the host's token bucket, and a
+  // test that ran after it would silently have its shed-able events dropped.
+  test("the finish queue is BOUNDED, and drops the OLDEST past the bound", async () => {
+    // Unbounded is not an option on an unauthenticated ingress, so the buffer
+    // in front of the ingest tick has a ceiling. Oldest-first is the right end
+    // to shed: `finished_at` is greatest-wins, so the newest finishes are the
+    // ones that can still change a row, and every dropped one is still covered
+    // by the transcript-notification path minutes later.
+    const sid = "ev-finish-flood";
+    const h = "example-mini";
+    const ids = Array.from({ length: 300 }, (_, i) => "ad" + i.toString(16).padStart(15, "0"));
+    await post("/api/event", evBody({ sessionId: sid, host: h, event: "UserPromptSubmit" }));
+    for (const agentId of ids) {
+      // `PostToolUse`, not `PreToolUse`: it notes the agent on exactly the same
+      // footing AND is exempt from shedding, so this loop measures the QUEUE
+      // bound rather than the rate ceiling in front of it.
+      await post("/api/event", evBody({
+        sessionId: sid, host: h, event: "PostToolUse", toolName: "Read",
+        toolUseId: `tu-${agentId}`, agentId, agentType: "Explore",
+      }));
+      await post("/api/event", evBody({
+        sessionId: sid, host: h, event: "SubagentStop", agentId, agentType: "Explore",
+      }));
+    }
+    live.flushAgentFinishes();
+    // The last 256 survived; the oldest 44 were dropped with a warning.
+    expect(agentTypeRow(ids[299]!)!.agent_type).toBe("Explore");
+    expect(agentTypeRow(ids[300 - 256]!)!.agent_type).toBe("Explore");
+    expect(agentTypeRow(ids[300 - 257]!)).toBeNull();
+    expect(agentTypeRow(ids[0]!)).toBeNull();
   });
 });
 

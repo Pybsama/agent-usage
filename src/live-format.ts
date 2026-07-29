@@ -13,9 +13,6 @@
 
 import { IDLE_FOLD_MS } from "./livestate";
 
-/** Context remaining at or below this gets a compaction-imminent chip. */
-export const LIVE_CONTEXT_WARN_PCT = 15;
-
 /**
  * Compact duration for a state age: seconds under a minute, then minutes, then
  * hours, then days.
@@ -132,10 +129,14 @@ export function liveProjectedPct(
 /**
  * Context remaining, ROUNDED — the same number the chip prints.
  *
- * Comparing the unrounded value against the warn threshold while printing the
- * rounded one is how "15% ctx" rendered both with and without the warn styling
- * depending on which side of 15.5 it was: two rows claiming the same percentage
- * and disagreeing about whether it was urgent.
+ * Rounding lives here rather than at the call site so every consumer of the
+ * figure sees the value the panel shows. It used to matter more: a warn
+ * threshold was compared against the UNROUNDED number while the ROUNDED one was
+ * printed, so "15% ctx" rendered with or without the urgent styling depending
+ * on which side of 15.5 it fell — two rows claiming the same percentage and
+ * disagreeing about whether it was urgent. That threshold is gone (PR 8: the
+ * panel is TOLD about compaction by `PreCompact` instead of guessing from a
+ * percentage), and this stays a plain rounded percentage.
  */
 export function liveContextLeftPct(contextPct: number): number {
   return Math.round(Math.max(0, 100 - contextPct));

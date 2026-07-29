@@ -17,7 +17,7 @@ import {
   TOMBSTONE_TTL_MS,
   type Heartbeat,
 } from "../src/heartbeat";
-import { applyHookEvent } from "../src/livestate";
+import { applyHookEvent, MAX_AGENTS_SEEN } from "../src/livestate";
 
 const GOOD = {
   host: "example-laptop",
@@ -496,9 +496,11 @@ describe("HeartbeatStore.upsertFromEvent", () => {
     source: null,
     reason: null,
     toolName: null,
+    toolSummary: null,
     toolUseId: null,
     agentId: null,
     agentType: null,
+    agentTranscriptPath: null,
     sessionTitle: null,
     model: null,
     cwd: "/Users/rune/src/thing",
@@ -588,8 +590,8 @@ describe("HeartbeatStore eviction bounds", () => {
   const evt = (over: Partial<HookEvent> & { event: HookEvent["event"] }): HookEvent => ({
     host: "example-laptop",
     sessionId: GOOD.sessionId,
-    source: null, reason: null, toolName: null, toolUseId: null,
-    agentId: null, agentType: null, sessionTitle: null, model: null,
+    source: null, reason: null, toolName: null, toolSummary: null, toolUseId: null,
+    agentId: null, agentType: null, agentTranscriptPath: null, sessionTitle: null, model: null,
     cwd: "/tmp", entrypoint: "cli", pid: 1, capturedAtMs: 0,
     ...over,
   });
@@ -657,8 +659,9 @@ describe("HeartbeatStore eviction bounds", () => {
 describe("the capacity invariant", () => {
   const evt = (sessionId: string): HookEvent => ({
     host: "example-laptop", sessionId, event: "UserPromptSubmit",
-    source: null, reason: null, toolName: null, toolUseId: null,
-    agentId: null, agentType: null, sessionTitle: null, model: null,
+    source: null, reason: null, toolName: null, toolSummary: null, toolUseId: null,
+    agentId: null, agentType: null, agentTranscriptPath: null,
+    sessionTitle: null, model: null,
     cwd: "/tmp", entrypoint: "cli", pid: 1, capturedAtMs: 0,
   });
 
@@ -712,8 +715,8 @@ describe("the capacity invariant", () => {
 describe("the mirror, in both directions", () => {
   const evt = (over: Partial<HookEvent> = {}): HookEvent => ({
     host: "example-laptop", sessionId: GOOD.sessionId, event: "Stop",
-    source: null, reason: null, toolName: null, toolUseId: null,
-    agentId: null, agentType: null, sessionTitle: "named session", model: null,
+    source: null, reason: null, toolName: null, toolSummary: null, toolUseId: null,
+    agentId: null, agentType: null, agentTranscriptPath: null, sessionTitle: "named session", model: null,
     cwd: "/Users/rune/src/thing", entrypoint: "cli", pid: 1, capturedAtMs: 0,
     ...over,
   });
@@ -741,6 +744,100 @@ describe("the mirror, in both directions", () => {
     expect(back!.eventTitle).toBe("named session");
     // Told state comes back too, or a deploy would blank every idle row.
     expect(back!.derived!.toldState).toBe("idle");
+  });
+
+  test("the tool tail and the seen-agent set survive it too (PR 8)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hb-tail-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    const s = new HeartbeatStore({ path });
+    const arm = evt({
+      event: "PreToolUse",
+      toolName: "Bash",
+      toolSummary: "bun test",
+      toolUseId: "tu-a",
+      capturedAtMs: now,
+    });
+    const { rec } = s.upsertFromEvent(arm, ALIAS, now);
+    let d = applyHookEvent(null, arm, now).next;
+    d = applyHookEvent(
+      d,
+      evt({ event: "PreToolUse", toolUseId: "tu-b", agentId: "abf234d98bcd6336b", agentType: "Explore", capturedAtMs: now + 1 }),
+      now + 1,
+    ).next;
+    s.setDerived(rec!, d, now);
+    s.mirror(now, true);
+
+    const back = new HeartbeatStore({ path }).find(GOOD.sessionId)!;
+    expect(back.derived!.lastToolName).toBe("Bash");
+    expect(back.derived!.lastToolSummary).toBe("bun test");
+    // Without this, a restart mid-delegation would cost the EXACT finish marker
+    // for every agent already running (the notification path still catches
+    // them, minutes later).
+    expect(back.derived!.agentSeen["abf234d98bcd6336b"]).toBe(now + 1);
+  });
+
+  test("a mirrored tool tail is RE-SANITIZED — the file is on disk, where a deploy can touch it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hb-tail-evil-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 2,
+        writtenAtMs: now,
+        records: [
+          {
+            host: "macpro", hostVia: "alias", rawHost: "example-laptop",
+            sessionId: "tail-evil", latest: null, receivedAtMs: null,
+            lastEventAtMs: now, hooksFirstSeenMs: now, renderable: true,
+            firstSeenMs: now,
+            derived: {
+              state: "working", sinceMs: now, toldState: "working",
+              lastToolName: "Bash",
+              lastToolSummary: "one\nline\u202Etwo",
+              agentSeen: { "not a valid id": now, "abf234d98bcd6336b": now },
+            },
+          },
+        ],
+      }),
+    );
+    const back = new HeartbeatStore({ path }).find("tail-evil")!;
+    expect(back.derived!.lastToolSummary).toBe("one line two");
+    expect(Object.keys(back.derived!.agentSeen)).toEqual(["abf234d98bcd6336b"]);
+    // The NAME is sanitized on the way in too, not merely capped: MCP servers
+    // name their own tools and the panel prints it beside the summary.
+    const evil = new HeartbeatStore({ path });
+    expect(evil.find("tail-evil")!.derived!.lastToolName).toBe("Bash");
+  });
+
+  test("a mirrored seen-agent set is capped at the LIVE bound, not the in-tool set's", () => {
+    // `parseInTool` is shared with the in-tool set, whose cap is 64. Restoring
+    // 64 agents would hand a hand-edited file a map twice the size the
+    // transition table would ever build, which then only ever shrinks.
+    const dir = mkdtempSync(join(tmpdir(), "hb-seen-cap-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    const agentSeen: Record<string, number> = {};
+    for (let i = 0; i < 64; i++) agentSeen["a" + i.toString(16).padStart(16, "0")] = now;
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 2,
+        writtenAtMs: now,
+        records: [
+          {
+            host: "macpro", hostVia: "alias", rawHost: "example-laptop",
+            sessionId: "seen-cap", latest: null, receivedAtMs: null,
+            lastEventAtMs: now, hooksFirstSeenMs: now, renderable: true,
+            firstSeenMs: now,
+            derived: { state: "working", sinceMs: now, toldState: "working", agentSeen },
+          },
+        ],
+      }),
+    );
+    const back = new HeartbeatStore({ path }).find("seen-cap")!;
+    expect(Object.keys(back.derived!.agentSeen).length).toBe(MAX_AGENTS_SEEN);
   });
 
   test("ROLLBACK: the pre-PR-6 loader SKIPS an event-only record rather than crashing", () => {
@@ -774,6 +871,49 @@ describe("the mirror, in both directions", () => {
       (r) => parseHeartbeat((r as { latest?: unknown }).latest) !== null,
     );
     expect(oldReaderKept.length).toBe(1);
+  });
+
+  test("ROLLBACK: MAIN's real mirror parser SKIPS the PR 8 keys rather than crashing", async () => {
+    // The other rollback test states the old reader's RULE; this one runs the
+    // old reader. `lastToolName`, `lastToolSummary` and `agentSeen` are new
+    // keys inside `derived`, and the property that matters on a rollback is
+    // that a parser which has never heard of them ignores them and keeps the
+    // record — not that it throws on a file the newer process wrote.
+    //
+    // Compared against `main` deliberately: after this lands, `main` IS this
+    // code and the test degrades to a tautology — which is the correct
+    // lifetime for a rollback check written at the moment of the change.
+    const repo = join(import.meta.dir, "..");
+    const probe = Bun.spawnSync(["git", "-C", repo, "rev-parse", "--verify", "main:src/heartbeat.ts"]);
+    // Not a git checkout (a tarball, a vendored copy): there is nothing to roll
+    // back TO, so there is nothing to assert.
+    if (probe.exitCode !== 0) return;
+    const old = mkdtempSync(join(tmpdir(), "hb-main-src-"));
+    const extract = Bun.spawnSync([
+      "sh", "-c", `git -C '${repo}' archive main src | tar -x -C '${old}'`,
+    ]);
+    expect(extract.exitCode).toBe(0);
+
+    // A mirror written by THIS code, carrying all three new keys.
+    const dir = mkdtempSync(join(tmpdir(), "hb-fwd-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    const s = new HeartbeatStore({ path });
+    const arm = evt({
+      event: "PreToolUse", toolName: "Bash", toolSummary: "bun test",
+      toolUseId: "tu-a", capturedAtMs: now,
+    });
+    const { rec } = s.upsertFromEvent(arm, ALIAS, now);
+    s.setDerived(rec!, applyHookEvent(null, arm, now).next, now);
+    s.mirror(now, true);
+    expect(readFileSync(path, "utf8")).toContain("lastToolName");
+
+    const mainSrc = (await import(join(old, "src", "heartbeat.ts"))) as {
+      HeartbeatStore: typeof HeartbeatStore;
+    };
+    const back = new mainSrc.HeartbeatStore({ path });
+    expect(back.size).toBe(1);
+    expect(back.find(GOOD.sessionId)).not.toBeNull();
   });
 
   test("a tombstone past its TTL is not resurrected by a restart", () => {

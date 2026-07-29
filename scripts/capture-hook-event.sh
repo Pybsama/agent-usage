@@ -38,6 +38,12 @@
 # the wire: this builds its OWN object from a dozen scalar fields. The dashboard
 # has no use for the content and every reason not to hold it.
 #
+# The ONE thing taken out of `tool_input` (PR 8) is a single scalar — the
+# command, the file path, the pattern — capped at 120 characters, so the panel
+# can say `Bash: bun test` instead of `Bash`. The object itself still never
+# leaves the machine: not the file contents of a `Write`, not the patch of an
+# `Edit`, not the prompt of a `Task`.
+#
 # NO CONTENT THROTTLING, EVER. Every event is sent. The server's in-tool set is
 # keyed by `tool_use_id`, so it is only correct if arms and clears arrive in
 # pairs; any client-side dropping scheme (name floors, count heuristics) corrupts
@@ -142,9 +148,53 @@ body="$(printf '%s' "$input" | jq -c \
     source: (.source | cap(32)),
     reason: (.reason | cap(32)),
     toolName: (.tool_name | cap(64)),
+    # ONE SCALAR OUT OF tool_input, NEVER tool_input ITSELF. The object holds a
+    # whole file on a Write, a multi-KB patch on an Edit and the prompt text on
+    # a Task; what the panel needs is the one field that says WHICH call this
+    # is — the command, the path, the pattern. First alternative that is a
+    # string wins, and it is cut to 120 chars HERE as well as on the server, so
+    # an oversize one costs a few characters of a label rather than the whole
+    # event (see the cap note above).
+    #
+    # NOTE, and it cost four red tests: this jq program is inside a SINGLE
+    # QUOTED shell string, so an apostrophe anywhere in these comments ends the
+    # program mid-word and the script silently posts nothing at all.
+    #
+    # AND NEVER INDEXED WITHOUT AN OBJECT CHECK. `.tool_input.command` is a hard
+    # jq ERROR when tool_input is a string, an array or a number — jq exits 5,
+    # the whole program produces nothing, `body` comes back empty and the script
+    # exits WITHOUT POSTING AT ALL. A lost PreToolUse or PostToolUse is not a
+    # missing label, it is a corrupted in-tool set: an arm with no clear pins a
+    # finished session working for the full age bound, and a clear with no arm
+    # is how the set stops converging. `objects` makes a non-object tool_input
+    # cost exactly the tail and nothing else.
+    toolSummary: (if $event == "PreToolUse" or $event == "PostToolUse"
+                     or $event == "PostToolUseFailure"
+                  then (((.tool_input | objects) // {}) as $ti
+                        | [$ti.command, $ti.file_path,
+                           $ti.pattern, $ti.url,
+                           $ti.query, $ti.description]
+                          | map(select(type == "string")) | first | cap(120))
+                  # Gated on the event, not merely on the field being present:
+                  # only the three tool hooks are documented to carry
+                  # tool_input, and reading it off anything else would be this
+                  # script guessing at a payload shape it has not measured.
+                  else null end),
     toolUseId: (.tool_use_id | cap(128)),
     agentId: (.agent_id | cap(128)),
     agentType: (.agent_type | cap(64)),
+    # `SubagentStop` only — GATED, not merely described as such — and
+    # CORROBORATION ONLY: the agent id PR 8 files a finish under is `agent_id`
+    # above. ~8% of agents write to a flat project-level path this yields
+    # nothing from, which is exactly why it is not the source. Its whole job is
+    # a console.warn cross-check, so it is capped at 256 rather than 512: the
+    # body has a hard 4 KB ingress limit, every cap here is a CHARACTER count,
+    # and a payload of two-byte characters doubles the lot. Paying 512 of that
+    # budget for a diagnostic would be the field most likely to push a
+    # legitimate SessionStart over the edge.
+    agentTranscriptPath: (if $event == "SubagentStop"
+                          then (.agent_transcript_path | cap(256))
+                          else null end),
     sessionTitle: (.session_title | cap(200)),
     model: (.model | cap(128)),
     cwd: (.cwd | cap(512)),

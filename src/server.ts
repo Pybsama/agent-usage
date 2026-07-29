@@ -7,7 +7,7 @@
 // the same store, so the dashboard stays current without a separate cron.
 
 import { dirname, isAbsolute, join } from "node:path";
-import { parseEntry, userPromptFromEntry } from "./parse";
+import { type AgentTypeRecord, parseEntry, userPromptFromEntry } from "./parse";
 import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore, MetricsRow, SessionMessageRow } from "./store";
 import { AGENT_FILE_RE, UNATTRIBUTED_PARENT } from "./store";
@@ -49,6 +49,7 @@ import {
   isGone,
   lastActiveAtMs,
   liveState,
+  subagentFinish,
   toldWorkingCorroborated,
   REMOTE_SIGNAL_LAG_MS,
   signalLagByHost,
@@ -182,6 +183,14 @@ export interface RunningServer {
   /** The actual bound port (resolves `port: 0` to the OS-assigned one). */
   port: number;
   url: string;
+  /**
+   * Drain the buffered exact-agent-finishes into SQLite.
+   *
+   * The recurring ingest tick and `stop()` both call it; it is on the interface
+   * because "the write happens on the tick, not on the request" is a property
+   * worth asserting directly rather than by sleeping past a timer.
+   */
+  flushAgentFinishes(): void;
   stop(): void;
 }
 
@@ -1568,6 +1577,67 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // headroom, so a tool-heavy turn never notices it — see events.ts.
   const eventBucket = new TokenBucket();
   /**
+   * Exact agent finishes waiting for the ingest tick — the ONE place PR 8's
+   * `SubagentStop` marker touches SQLite, deliberately not on the request path.
+   *
+   * `upsertAgentType` was the only DB WRITE in any handler, and this process
+   * opens the database with `busy_timeout = 60000`. A write that arrives while
+   * the sync job holds the lock therefore blocks the event loop for up to a
+   * minute — which is not one late chip, it is every route on the dashboard
+   * (`/api/live`, the page itself, the other two ingresses) stalled behind a
+   * console-log-grade improvement to one agent row. Buffering makes the ingress
+   * pure in-memory again and hands the write to the loop that already owns the
+   * lock contention.
+   *
+   * The freshness cost is one tick, and it is the right thing to spend: the
+   * agent chips are DB-derived and lag-bound by `signalLagMs` anyway (the panel
+   * polls every ~10 s over data up to 2.5 min old), so a finish landing at the
+   * next ingest is still minutes ahead of the transcript-notification path this
+   * writer exists to beat.
+   */
+  const finishQueue: AgentTypeRecord[] = [];
+  /** Bound on `finishQueue` — see `queueAgentFinish`. */
+  const FINISH_QUEUE_MAX = 256;
+  /**
+   * Enqueue one finish, DROPPING THE OLDEST past the bound.
+   *
+   * Unbounded is not an option on an unauthenticated ingress, and oldest-first
+   * is the right end to drop: `finished_at` is greatest-wins, so the newest
+   * finishes are the ones that can still change a row, and every dropped one is
+   * still covered by the shipped notification path minutes later. Reaching the
+   * bound at all means either the flush stopped running or something is
+   * flooding, and both deserve a line in the log.
+   */
+  const queueAgentFinish = (rec: AgentTypeRecord) => {
+    finishQueue.push(rec);
+    if (finishQueue.length > FINISH_QUEUE_MAX) {
+      const dropped = finishQueue.splice(0, finishQueue.length - FINISH_QUEUE_MAX);
+      console.warn(
+        `[live] agent finish queue full (${FINISH_QUEUE_MAX}) — dropped ${dropped.length} ` +
+          `oldest; the transcript notification path still covers them.`,
+      );
+    }
+  };
+  /**
+   * Drain the queue into the DB. Called from the ingest tick, never a handler.
+   *
+   * Wrapped whole rather than per row for the same reason the old inline write
+   * was wrapped at all: a DB error here must cost finish markers and nothing
+   * else. The rows left in the array on a throw are deliberately dropped — a
+   * locked or broken database is not a thing to retry into forever from a
+   * timer, and greatest-wins means the next `SubagentStop` or the notification
+   * path files the same instant again.
+   */
+  const flushAgentFinishes = () => {
+    if (!finishQueue.length) return;
+    const batch = finishQueue.splice(0, finishQueue.length);
+    try {
+      for (const rec of batch) store.upsertAgentType(rec);
+    } catch (e) {
+      console.warn(`[live] agent finish write failed: ${(e as Error).message}`);
+    }
+  };
+  /**
    * Persist a freshly folded state AND forward whatever it just started.
    *
    * The transition test compares the two stamps rather than the two `state`
@@ -2215,6 +2285,46 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       const resolved = hostResolver.resolve(ev.host, ev.sessionId, nowMs);
       const { outcome, rec } = heartbeats.upsertFromEvent(ev, resolved, nowMs, known);
       if (!rec) return json({ ok: true, host: null, outcome });
+      // THE EXACT AGENT FINISH (PR 8), read off the state BEFORE the fold — the
+      // `SubagentStop` transition removes the agent from `agentSeen`, which is
+      // the very thing this is gated on. It joins the shipped
+      // notification-derived path as a SECOND writer to a greatest-wins column
+      // (see `upsertAgentType`), so the two can only ever agree on the later
+      // finish; nothing here replaces the transcript path, which is what an
+      // unarmed host still runs on.
+      //
+      // AND THE ONE PATH HERE THAT DOES NOT CONSULT THE WATERMARK — deliberate,
+      // and bounded on three sides. Every told-STATE transition is ordered by
+      // `capturedAt` because a straggler pulse would otherwise un-say a `Stop`;
+      // a finish is not a state, it is a fact about an agent that has already
+      // returned, so a late-arriving one is still a TRUE one and dropping it
+      // would only cost the exactness this writer exists for. What could be
+      // abused is bounded elsewhere: the column is greatest-wins (a stale
+      // finish loses to the later real one), `AGENT_ID_RE` bounds which ids can
+      // be written at all, `agentSeen` bounds them to agents THIS session was
+      // seen running, and the clock is clamped to `now + MAX_SIGNAL_SKEW_MS` so
+      // no sender can pin the column with a future timestamp.
+      const finish = subagentFinish(rec.derived, ev, nowMs);
+      if (finish) {
+        // BUFFERED, NOT WRITTEN. `upsertAgentType` behind a 60 s busy timeout on
+        // the request path would let a sync-job lock stall every route — see
+        // `queueAgentFinish`; the ingest tick drains this.
+        queueAgentFinish({
+          agentId: finish.agentId,
+          agentType: finish.agentType,
+          finishedAt: finish.finishedAtIso,
+        });
+        // CORROBORATION ONLY, and the reason the payload carries the path at
+        // all: if the two ever disagree, the id we filed under is still the
+        // payload's, and this line is how that becomes visible instead of
+        // silently splitting one agent across two rows.
+        if (finish.pathAgentId !== null && finish.pathAgentId !== finish.agentId) {
+          console.warn(
+            `[live] SubagentStop agent id mismatch: payload "${finish.agentId}" vs ` +
+              `transcript path "${finish.pathAgentId}" — filed under the payload id.`,
+          );
+        }
+      }
       const applied = applyHookEvent(rec.derived, ev, nowMs);
       // `stale` and `ignored` still return the record's CURRENT state unchanged,
       // so filing it is a no-op rather than a special case — but it must not
@@ -2368,10 +2478,18 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           // ended the turn was lost. The panel says so rather than presenting a
           // guess as the CLI's word.
           inferred: derived.inferred,
-          // `PreCompact` fired and nothing has closed it out. PR 8 turns this
-          // into the row's compaction chip (replacing the 15%-context
-          // heuristic); PR 6 only tracks and reports it.
+          // `PreCompact` fired and nothing has closed it out — the row's
+          // compaction chip, and since PR 8 the ONLY thing that raises it. The
+          // 15%-context-remaining heuristic it replaced was a guess about a
+          // threshold nothing here knows, on a number a session that never
+          // renders a status line does not report at all.
           compactionPending: derived.compactionPending,
+          // The tool tail (PR 8): what this session's main loop is on right
+          // now, or was when its turn ended. Null between turns by design —
+          // `UserPromptSubmit`, `Stop` and `SessionEnd` all clear it, because a
+          // stale tool name reads exactly like a live one.
+          toolName: derived.lastToolName,
+          toolSummary: derived.lastToolSummary,
           state: derived.state,
           stateSinceIso: new Date(derived.sinceMs).toISOString(),
           // The hook's own words, sanitized and capped ("Claude needs your
@@ -2726,28 +2844,42 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   });
 
   // Startup + recurring incremental ingest.
+  //
+  // It also drains the exact-agent-finish queue, which is why the timer is no
+  // longer conditional on there being roots to scan: `POST /api/event` buffers
+  // its only DB write for this loop (see `queueAgentFinish`), and a dashboard
+  // configured with no local roots — a pure remote receiver — still takes hook
+  // events and still owes those finishes a writer.
   let timer: ReturnType<typeof setInterval> | undefined;
-  if (roots.length) {
-    const tick = () => {
+  const tick = () => {
+    if (roots.length) {
       try {
         const added = runIngest(store, roots);
         opts.onIngest?.(added);
       } catch (err) {
         console.error("ingest failed:", err);
       }
-    };
-    tick();
-    if (intervalMinutes > 0) {
-      timer = setInterval(tick, intervalMinutes * 60_000);
     }
+    // After the ingest, not before: the scan is the other writer to
+    // `agent_types`, and letting it go first means the greatest-wins column
+    // resolves against rows that are already current.
+    flushAgentFinishes();
+  };
+  tick();
+  if (intervalMinutes > 0) {
+    timer = setInterval(tick, intervalMinutes * 60_000);
   }
 
   return {
     server,
     port: server.port ?? port,
     url: `http://${host}:${server.port ?? port}`,
+    flushAgentFinishes,
     stop() {
       if (timer) clearInterval(timer);
+      // The same argument as the forced mirror below: an orderly restart is
+      // exactly when a buffered write should be paid, not dropped.
+      flushAgentFinishes();
       // Force the mirror out on the way down: an orderly restart is exactly the
       // case the mirror exists for, and the normal write throttle would
       // otherwise drop the last ~15s of heartbeats on the floor.
@@ -3251,11 +3383,22 @@ const INDEX_HTML = `<!doctype html>
      nobody has answered, which is the only number here with a person waiting
      behind it. */
   .live-age.needs-attention { color: var(--danger); font-weight: 600; }
-  /* The hook's own words, next to the age: enough to know WHICH permission
-     without switching terminals, and the first thing clipped when the row runs
-     out of width — the age and the dot must survive on their own. */
-  .live-attn-msg { font-size: 11px; color: var(--muted); flex: 0 1 auto;
+  /* The two quiet sentences a row can carry next to its age, sharing one rule
+     because they are the same thing typographically and clip for the same
+     reason — the dot, the title and the age must survive at any width, and
+     these are what gives way first. The zero min-width is what makes the
+     ellipsis work at all inside a flex row.
+     .live-attn-msg is the hook's own words: enough to know WHICH permission
+     without switching terminals. .live-tool is THE TOOL TAIL (PR 8) —
+     "Bash bun test", in the row's own voice rather than as a chip, because it
+     is a sentence about what the row is doing and a pill would have made it
+     compete with the cost and context figures. */
+  .live-attn-msg, .live-tool { font-size: 11px; color: var(--muted); flex: 0 1 auto;
     min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .live-tool-name { font-weight: 600; }
+  /* The input summary is the least certain thing on the row (one field out of a
+     tool's input, cut at 120 chars), so it is the quietest. */
+  .live-tool-arg { opacity: .8; margin-left: 4px; }
   /* "probably finished" is a HINT and is styled like one: no colour of its own,
      no weight, and gone from the row after a few minutes. */
   /* The honesty markers (live-agents v2 PR 6): "inferred" and "no hooks".

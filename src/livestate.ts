@@ -81,6 +81,7 @@
 // panel would call the busiest machine in the house idle.
 
 import { isInternalSubagentStop, SESSION_END_GONE_REASONS, type HookEvent } from "./events";
+import { agentIdFromPath, AGENT_ID_RE } from "./parse";
 import type { Heartbeat } from "./heartbeat";
 import type { RootConfig } from "./scan";
 
@@ -196,6 +197,104 @@ export function agentLiveState(
     lastActivityMs <= finishedAtMs + AGENT_FINISH_TOLERANCE_MS;
   if (!stopped) return age <= WORKING_WINDOW_MS + lag ? "running" : null;
   return age <= AGENT_LINGER_MS + lag ? "just-finished" : null;
+}
+
+/** An exact, hook-told subagent finish, ready for `agent_types` (PR 8). */
+export interface SubagentFinish {
+  /** From the PAYLOAD's `agent_id`, never from the transcript path. */
+  agentId: string;
+  /** Non-empty by construction — the empty-type filter runs first. */
+  agentType: string;
+  /** The finish instant, ISO, from the SENDER's clock. See below. */
+  finishedAtIso: string;
+  /**
+   * `agentIdFromPath(agent_transcript_path)`, or null when the path was absent
+   * or in the flat layout. CORROBORATION ONLY — nothing branches on it.
+   */
+  pathAgentId: string | null;
+}
+
+/**
+ * The exact agent-finish marker a `SubagentStop` carries, or null (PR 8).
+ *
+ * WHY THIS EXISTS NEXT TO A WORKING PATH. `agent_types.finished_at` is fed
+ * today by the parent transcript's terminal notification, measured at 99.3%
+ * coverage — which is the other 0.7% rendering as "still running" until it ages
+ * off the panel, and every finish arriving as late as ingest is (a pushed
+ * remote: minutes). `SubagentStop` is the CLI saying it, within a second. The
+ * notification path STAYS: this is a second writer to a greatest-wins column,
+ * not a replacement, and a host with no hooks pasted still gets its finishes.
+ *
+ * THREE FILTERS, all of them measured rather than defensive:
+ *
+ *   1. EMPTY `agent_type` — an internal title/summary agent trails almost every
+ *      `Stop` by ~2 s with a fresh `agent_id` (both hosts). Already dropped at
+ *      the ingress; re-tested here because this function is also callable by
+ *      anything else that has an event.
+ *   2. NO `agent_id` — nothing to file the finish under. The id comes from the
+ *      PAYLOAD, which is what rescues the ~8% of agents whose transcripts sit
+ *      in the flat project-level layout that `agentIdFromPath` yields nothing
+ *      for; a path-shape rule would drop exactly those.
+ *   3. AN AGENT THIS SESSION NEVER RAN A TOOL FOR — see `agentSeen`. Writing a
+ *      `finished_at` for an unknown id would mint an `agent_types` row keyed on
+ *      something no transcript will ever type, which is the rule `parse.ts`
+ *      already keeps on the scan side.
+ *
+ * THE CLOCK IS THE SENDER'S (`capturedAt`), falling back to this server's.
+ * `finished_at` is compared against the agent's own transcript timestamps —
+ * which the same machine wrote — so a cross-host comparison against the
+ * dashboard's clock would be the wrong pairing, and MAX() over the two writers
+ * only means anything if they measure the same thing.
+ */
+export function subagentFinish(
+  prev: LiveSessionState | null,
+  ev: HookEvent,
+  nowMs: number,
+): SubagentFinish | null {
+  if (ev.event !== "SubagentStop") return null;
+  // `isInternalSubagentStop` is exactly `!ev.agentType` for a `SubagentStop`,
+  // and the event check above has already been made — so naming both would
+  // read as two filters where there is one.
+  if (!ev.agentType || !ev.agentId) return null;
+  // THE VOCABULARY GATE, and the reason this ingress can write to the DB at
+  // all. `agent_types` is an UNAUTHENTICATED persistent table: anything that
+  // reaches this line mints a permanent row keyed on whatever string arrived.
+  // `idish` only proves the id is session-id-shaped, which admits `constructor`
+  // and every other Object.prototype key; `AGENT_ID_RE` is `parse.ts`'s own
+  // rule for what an agent id IS (662 of 662 in the corpus), and it exists
+  // precisely to keep junk out of this vocabulary on the scan side. The writer
+  // that takes its id off the wire needs it more, not less.
+  if (!AGENT_ID_RE.test(ev.agentId)) return null;
+  if (!prev || !hasKey(prev.agentSeen, ev.agentId)) return null;
+  return {
+    agentId: ev.agentId,
+    agentType: ev.agentType,
+    // CLAMPED to the same skew allowance every other clock comparison here
+    // uses. `finished_at` is greatest-wins across two writers, so a sender
+    // whose clock reads 2096 does not merely file one wrong finish — it pins
+    // the column at a value nothing can ever beat, and `agentLiveState` then
+    // renders a genuinely running agent as just-finished for seventy years.
+    // Trusting the sender to ORDER its own events is cheap; trusting it to
+    // bound a persisted timestamp is not.
+    finishedAtIso: new Date(
+      Math.min(ev.capturedAtMs ?? nowMs, nowMs + MAX_SIGNAL_SKEW_MS),
+    ).toISOString(),
+    pathAgentId: ev.agentTranscriptPath ? agentIdFromPath(ev.agentTranscriptPath) : null,
+  };
+}
+
+/**
+ * Own-property membership — never `in`.
+ *
+ * Both maps this file keys off the wire (`inTool` by `tool_use_id`, `agentSeen`
+ * by `agent_id`) are plain objects reconstructed by `JSON.parse` and by object
+ * spread, so they carry `Object.prototype`. `"constructor" in map` is TRUE on
+ * an empty one, and `constructor` passes the id charset — which is how a
+ * membership test meant as a gate answers yes for a key nobody ever added. The
+ * repo already keeps a test for a HOST named `toString` for the same reason.
+ */
+function hasKey(map: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(map, key);
 }
 
 /**
@@ -413,6 +512,17 @@ function liveArms(inTool: Record<string, number>, nowMs: number): Record<string,
 const MAX_IN_TOOL = 64;
 
 /**
+ * Ceiling on remembered subagent ids per session (PR 8).
+ *
+ * The set exists to answer one question — "did this session ever launch the
+ * agent whose `SubagentStop` just arrived?" — and entries leave it the moment
+ * that question is answered, so it is normally the number of agents running at
+ * once. The cap is the bound for the case where it isn't: an agent that never
+ * stops, on a session that keeps launching more.
+ */
+export const MAX_AGENTS_SEEN = 32;
+
+/**
  * The zero state for a record that has never been folded — used when an event
  * creates a record before any heartbeat has.
  */
@@ -435,6 +545,9 @@ export function emptyLiveState(nowMs: number): LiveSessionState {
     toldGoneAtMs: null,
     inferred: false,
     compactionPending: false,
+    lastToolName: null,
+    lastToolSummary: null,
+    agentSeen: {},
   };
 }
 
@@ -616,6 +729,69 @@ export function applyHookEvent(
     next.needsAttentionAtMs = null;
     next.attentionMessage = null;
   };
+  /**
+   * Remember the tool this session is on, for the row's tool tail (PR 8).
+   *
+   * MAIN-LOOP EVENTS ONLY. A subagent's tool hooks carry the PARENT's
+   * `session_id` (measured on both hosts), so without the `agentId` test a
+   * delegating session's row would narrate its subagent's `Read` calls as its
+   * own — the same misattribution the in-tool set is guarded against, and more
+   * visible here because this one is rendered as a sentence.
+   *
+   * Ordering applies: the tail is a claim about the LATEST thing, which a
+   * straggler by definition is not. An event with no `tool_name` at all leaves
+   * the previous tail alone rather than blanking it — the field is optional to
+   * this server by construction, and a null is not evidence the tool ended.
+   */
+  const setToolTail = () => {
+    if (outOfOrder || ev.agentId || !ev.toolName) return;
+    next.lastToolName = ev.toolName;
+    next.lastToolSummary = ev.toolSummary;
+  };
+  /** A finished turn has no current tool call. See `UserPromptSubmit`/`Stop`. */
+  const clearToolTail = () => {
+    if (outOfOrder) return;
+    next.lastToolName = null;
+    next.lastToolSummary = null;
+  };
+  /**
+   * Record that this session really did launch the subagent an event names.
+   *
+   * The discriminator PR 8's finish-marking needs (plan: ignore a
+   * `SubagentStop` whose `agent_id` was never seen on a `PreToolUse`). The
+   * empty-`agent_type` filter catches the internal summariser that is KNOWN to
+   * trail every `Stop`; this catches the general shape of it — any agent this
+   * server never watched do any work — so a future internal agent that arrives
+   * with a type filled in cannot write a finish for an id nothing else refers
+   * to. `PostToolUse` counts too: the id is proof either way, and requiring the
+   * arm half would lose the agents whose `PreToolUse` was the one event that
+   * raced or got shed.
+   */
+  const noteAgent = () => {
+    if (outOfOrder || !ev.agentId) return;
+    // The same vocabulary gate `subagentFinish` applies, applied a step
+    // earlier: this map is the ONLY thing standing between the wire and an
+    // `agent_types` row, so a key that could never be a real agent id has no
+    // business being remembered as one. It also means the map cannot hold
+    // `constructor` or `toString` at all, which is belt to `hasKey`s braces.
+    if (!AGENT_ID_RE.test(ev.agentId)) return;
+    const seen = { ...next.agentSeen };
+    // RE-SIGHT REFRESHES RECENCY: delete then set, so insertion order is
+    // least-recently-ACTIVE first and the slice below sheds that end. The old
+    // early-return kept first-seen order instead, which evicted the
+    // longest-RUNNING agent — precisely the one whose `SubagentStop` is still
+    // to come, and whose finish the eviction would then throw away.
+    delete seen[ev.agentId];
+    seen[ev.agentId] = nowMs;
+    const keys = Object.keys(seen);
+    if (keys.length <= MAX_AGENTS_SEEN) {
+      next.agentSeen = seen;
+      return;
+    }
+    next.agentSeen = Object.fromEntries(
+      keys.slice(keys.length - MAX_AGENTS_SEEN).map((k) => [k, seen[k]!]),
+    );
+  };
 
   switch (ev.event) {
     case "SessionStart":
@@ -627,12 +803,18 @@ export function applyHookEvent(
       // The set clear is a claim about the TURN ("everything outstanding is
       // stale now"), so unlike a single tool's arm it follows the ordering rule.
       if (!outOfOrder) next.inTool = {};
+      // ...and so is the tool tail: a new turn has no current tool call, and a
+      // row that still said `Bash: bun test` under a fresh prompt would be
+      // describing the previous turn.
+      clearToolTail();
       told("working");
       clearAttention();
       break;
     case "PreToolUse":
       told("working");
       clearAttention(true);
+      noteAgent();
+      setToolTail();
       // UNCONDITIONAL, watermark or no watermark: see the doc comment.
       if (!ev.agentId && ev.toolUseId && Object.keys(next.inTool).length < MAX_IN_TOOL) {
         next.inTool = { ...next.inTool, [ev.toolUseId]: nowMs };
@@ -642,9 +824,11 @@ export function applyHookEvent(
     case "PostToolUseFailure":
       told("working");
       clearAttention(true);
+      noteAgent();
+      setToolTail();
       // Also unconditional, and idempotent by construction — the key is the
       // tool's own id, so a duplicate or reordered clear removes the same arm.
-      if (!ev.agentId && ev.toolUseId && ev.toolUseId in next.inTool) {
+      if (!ev.agentId && ev.toolUseId && hasKey(next.inTool, ev.toolUseId)) {
         const { [ev.toolUseId]: _drop, ...rest } = next.inTool;
         next.inTool = rest;
       }
@@ -655,6 +839,7 @@ export function applyHookEvent(
         next.compactionPending = false;
         next.toldTerminalWmMs = wm;
       }
+      clearToolTail();
       told("idle");
       clearAttention();
       break;
@@ -663,10 +848,28 @@ export function applyHookEvent(
       // subagent rule is that such an event never touches the set. The parent's
       // own told state is whatever its own events last said.
       if (next.toldState === null) told("working");
+      // The agent has returned, so the question this entry existed to answer
+      // has been answered (see `subagentFinish`, which the endpoint calls with
+      // the PREVIOUS state, before this removal). Dropping it here is what
+      // keeps the map the size of the running set rather than of the session's
+      // whole history.
+      // UNCONDITIONAL, watermark or no watermark — the same argument
+      // `PostToolUse` disarming makes. The removal is keyed on the agent id
+      // the event carries about ITSELF, so it is idempotent and cannot touch a
+      // sibling: applying it out of order removes exactly the entry that would
+      // have been removed in order. Gating it on the watermark leaked an entry
+      // every time a `SubagentStop` lost the race to a straggler from the
+      // parent turn, and the map that leaks is the one whose LRU then evicts a
+      // live agent.
+      if (ev.agentId && hasKey(next.agentSeen, ev.agentId)) {
+        const { [ev.agentId]: _done, ...rest } = next.agentSeen;
+        next.agentSeen = rest;
+      }
       break;
     case "SessionEnd":
       if (!outOfOrder) {
         next.inTool = {};
+        clearToolTail();
         if (ev.reason && SESSION_END_GONE_REASONS.has(ev.reason)) {
           next.toldGoneAtMs = nowMs;
           next.toldTerminalWmMs = wm;
@@ -825,6 +1028,32 @@ export interface LiveSessionState {
    * the mac pro's.
    */
   compactionPending: boolean;
+  /**
+   * The tool this session's MAIN LOOP last started or finished, and a one-line
+   * summary of what it was given (`Bash` / `bun test`) — PR 8's tool tail, or
+   * null when the current turn has none.
+   *
+   * "What is it doing" is the question the panel could not answer before: a row
+   * could say `working 4m` and nothing more, and the difference between a
+   * 4-minute test run and a 4-minute stuck `curl` is the whole reason anyone
+   * looks. Cleared on `UserPromptSubmit`, `Stop` and `SessionEnd`, because a
+   * finished turn has no current tool and a stale one would be read as a live
+   * one.
+   */
+  lastToolName: string | null;
+  /** The capped, sanitized input summary beside `lastToolName`. */
+  lastToolSummary: string | null;
+  /**
+   * Subagent ids this session was seen running a tool call for, → the
+   * server-clock ms they were first seen (PR 8).
+   *
+   * The gate on `SubagentStop` finish-marking: an `agent_id` that never did any
+   * work under this session is not an agent this session launched, and filing a
+   * `finished_at` for it would write a row into `agent_types` keyed on an id no
+   * transcript will ever type. Entries leave on the agent's own `SubagentStop`,
+   * so this is the RUNNING set in the steady state, not a history.
+   */
+  agentSeen: Record<string, number>;
   /** The counter values the last decision was made against. */
   lastCounters: Record<string, number>;
   /** Server-clock ms when a counter last moved; null if never observed. */
@@ -1175,6 +1404,14 @@ export function liveState(
     toldGoneAtMs: prev?.toldGoneAtMs ?? null,
     inferred,
     compactionPending: prev?.compactionPending ?? false,
+    // Told-only, like the two above: nothing a poll can see says which tool a
+    // session is on, so these are carried through untouched rather than
+    // re-derived. A decay to idle deliberately does NOT clear the tail — the
+    // last thing this session was seen doing is exactly the context that makes
+    // a decayed row diagnosable ("inferred, last seen on `Bash: ./deploy.sh`").
+    lastToolName: prev?.lastToolName ?? null,
+    lastToolSummary: prev?.lastToolSummary ?? null,
+    agentSeen: prev?.agentSeen ?? {},
   };
 }
 

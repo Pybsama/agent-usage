@@ -334,7 +334,7 @@ const TASK_STATUS_RE = /<status>([^<\s]+)<\/status>/;
  * 409 agent-shaped notification ids matched, and every non-matching one was a
  * `b…` background shell.
  */
-const AGENT_ID_RE = /^a[0-9a-f]{16}$/;
+export const AGENT_ID_RE = /^a[0-9a-f]{16}$/;
 
 /**
  * Entry types that ever CARRY a task-notification, from the corpus: the queue

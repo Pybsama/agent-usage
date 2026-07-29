@@ -44,7 +44,6 @@ import {
 } from "./series";
 import { countAxis } from "./concurrency";
 import {
-  LIVE_CONTEXT_WARN_PCT,
   liveContextLeftPct,
   liveDuration,
   liveFolds,
@@ -431,8 +430,20 @@ interface LiveSession {
    * ended the turn was lost, so the verdict is this dashboard's guess again.
    */
   inferred?: boolean;
-  /** `PreCompact` fired and nothing has closed it out yet (PR 8 renders the chip). */
+  /**
+   * `PreCompact` fired and nothing has closed it out yet — the compaction chip.
+   *
+   * Told, not guessed. It replaced a chip that fired on "context ≤ 15%
+   * remaining", which was a guess at a threshold this dashboard does not know,
+   * built on a number an event-only row does not report at all.
+   */
   compactionPending?: boolean;
+  /**
+   * The tool this session's main loop is on, and a one-line summary of its
+   * input (`Bash` / `bun test`) — PR 8's tool tail. Null between turns.
+   */
+  toolName?: string | null;
+  toolSummary?: string | null;
   state: "needs-attention" | "working" | "idle";
   /** When the CURRENT state began — what "working 4m" counts from. */
   stateSinceIso: string;
@@ -1224,6 +1235,23 @@ function liveRow(s: LiveSession, nowMs: number, lim: Limits | null): HTMLElement
     );
   }
 
+  // THE TOOL TAIL (PR 8): what this row is actually doing. `working 4m` alone
+  // could equally be a test run and a hung `curl`, and telling them apart meant
+  // switching to the terminal — which is the thing this panel exists to save.
+  // Appended as TEXT NODES via `el`, never as HTML: the summary is CLI-shaped
+  // but prompt-authored (a `Bash` summary is the command line verbatim), so
+  // `<script>` in a command renders as the characters of a command.
+  if (s.toolName) {
+    const tool = el("span", { class: "live-tool" });
+    tool.append(el("span", { class: "live-tool-name" }, s.toolName));
+    if (s.toolSummary) tool.append(el("span", { class: "live-tool-arg" }, s.toolSummary));
+    tool.title =
+      s.state === "working"
+        ? "the tool call this session is on, from its hook events"
+        : "the last tool call of this session's turn";
+    row.append(tool);
+  }
+
   const chips = el("span", { class: "live-chips" });
   // Delegated work first: it explains the row's state (a session can read
   // `working` purely because one of these is running) and it is the part that
@@ -1276,17 +1304,36 @@ function liveRow(s: LiveSession, nowMs: number, lim: Limits | null): HTMLElement
     }
   }
   if (s.contextPct !== null) {
-    // Threshold and label read the SAME rounded number: comparing the raw value
-    // while printing the rounded one made "15% ctx" render warn or not warn
-    // depending on which side of 15.5 it happened to be.
-    const left = liveContextLeftPct(s.contextPct);
-    const ctx = el(
-      "span",
-      { class: left <= LIVE_CONTEXT_WARN_PCT ? "pill warn-pill" : "pill", title: "context window remaining" },
-      `${left}% ctx`,
+    // Plain, and only informational since PR 8. This chip used to shout —
+    // `warn-pill`, "compaction imminent" — once the remaining context crossed
+    // 15%, which was a guess at a threshold the CLI never told it, on a number
+    // an event-only row does not report at all. The real signal now has its own
+    // chip below; a percentage stays a percentage.
+    chips.append(
+      el(
+        "span",
+        { class: "pill", title: "context window remaining" },
+        `${liveContextLeftPct(s.contextPct)}% ctx`,
+      ),
     );
-    if (left <= LIVE_CONTEXT_WARN_PCT) ctx.title = "context nearly full — compaction imminent";
-    chips.append(ctx);
+  }
+  // TOLD, not guessed: `PreCompact` fired and neither `PostCompact`, a
+  // `SessionStart{source:compact}` nor the turn's `Stop` has closed it. Last on
+  // the row and loud, because it is the one chip that explains a session about
+  // to spend a minute doing nothing the user asked for.
+  if (s.compactionPending) {
+    chips.append(
+      el(
+        "span",
+        {
+          class: "pill warn-pill",
+          title:
+            "the CLI raised PreCompact for this session — it is compacting its " +
+            "context now, and clears when the compaction finishes or the turn ends",
+        },
+        "compacting",
+      ),
+    );
   }
   row.append(chips);
   return row;

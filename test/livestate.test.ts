@@ -64,6 +64,9 @@ const NO_ATTENTION = {
   toldGoneAtMs: null,
   inferred: false,
   compactionPending: false,
+  lastToolName: null,
+  lastToolSummary: null,
+  agentSeen: {},
 } satisfies Partial<LiveSessionState>;
 
 /** No DB signals, local host — counters alone decide. */

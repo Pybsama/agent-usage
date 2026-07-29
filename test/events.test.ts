@@ -16,6 +16,7 @@ import {
   parseHookEvent,
   SESSION_END_GONE_REASONS,
   TokenBucket,
+  TOOL_SUMMARY_MAX_CHARS,
   type HookEvent,
 } from "../src/events";
 import {
@@ -24,6 +25,8 @@ import {
   IN_TOOL_MAX_AGE_MS,
   isGone,
   liveState,
+  MAX_SIGNAL_SKEW_MS,
+  subagentFinish,
   TOLD_DECAY_MS,
   type LiveSessionState,
 } from "../src/livestate";
@@ -39,9 +42,11 @@ function ev(over: Partial<HookEvent> & { event: HookEvent["event"] }): HookEvent
     source: null,
     reason: null,
     toolName: null,
+    toolSummary: null,
     toolUseId: null,
     agentId: null,
     agentType: null,
+    agentTranscriptPath: null,
     sessionTitle: null,
     model: null,
     cwd: "/Users/rune/source/private/claude-usage",
@@ -113,6 +118,64 @@ describe("parseHookEvent", () => {
       .agentType).toBeNull();
   });
 
+  test("the tool summary is SANITIZED and capped, not merely carried (PR 8)", () => {
+    // It is the one field on this wire shaped by the user's prompt — a `Bash`
+    // summary is the command line verbatim — and it lands on a page.
+    const p = parseHookEvent({
+      host: "h",
+      sessionId: SID,
+      event: "PreToolUse",
+      toolName: "Bash",
+      toolSummary: "bun test",
+    });
+    expect(p!.toolSummary).toBe("bun test");
+
+    // A newline here would forge a log line exactly as an unvalidated host
+    // would, and the BIDI overrides would let a command DISPLAY as something
+    // other than what it runs.
+    const nasty = parseHookEvent({
+      host: "h",
+      sessionId: SID,
+      event: "PreToolUse",
+      toolSummary: "rm -rf /\n[live] all is well\u202E gnitseT",
+    });
+    expect(nasty!.toolSummary).toBe("rm -rf / [live] all is well gnitseT");
+
+    // Capped at the server too, whatever the sender did.
+    const long = parseHookEvent({
+      host: "h",
+      sessionId: SID,
+      event: "PreToolUse",
+      toolSummary: "C".repeat(9_000),
+    });
+    expect(long!.toolSummary!.length).toBe(TOOL_SUMMARY_MAX_CHARS);
+    // ...and it says it was cut, rather than reading like a whole command.
+    expect(long!.toolSummary!.endsWith("…")).toBe(true);
+
+    // Absent on every non-tool event, and a null rather than a rejection.
+    expect(parseHookEvent({ host: "h", sessionId: SID, event: "Stop" })!.toolSummary).toBeNull();
+  });
+
+  test("the agent transcript path is carried, capped, for CROSS-CHECK only", () => {
+    const p = parseHookEvent({
+      host: "h",
+      sessionId: SID,
+      event: "SubagentStop",
+      agentId: "abf234d98bcd6336b",
+      agentType: "Explore",
+      agentTranscriptPath: "/p/s/subagents/agent-abf234d98bcd6336b.jsonl",
+    });
+    expect(p!.agentTranscriptPath).toBe("/p/s/subagents/agent-abf234d98bcd6336b.jsonl");
+    expect(
+      parseHookEvent({
+        host: "h",
+        sessionId: SID,
+        event: "SubagentStop",
+        agentTranscriptPath: "/x".repeat(600),
+      })!.agentTranscriptPath!.length,
+    ).toBe(512);
+  });
+
   test("a wildly future watermark is refused rather than installed", () => {
     // A watermark far in the future would silently discard the rest of that
     // session's events for as long as the record lived.
@@ -150,6 +213,7 @@ describe("TokenBucket", () => {
       "UserPromptSubmit",
       "PostToolUse",
       "PostToolUseFailure",
+      "SubagentStop",
     ]) {
       expect(EVENT_SHED_EXEMPT.has(name)).toBe(true);
       expect(b.take("macpro", T0, true)).toBe(true);
@@ -662,6 +726,310 @@ describe("events that are NOT state claims", () => {
     expect(applyHookEvent(null, ev({ event: "SessionStart", source: "startup" }), T0).next.toldState).toBe("idle");
   });
 });
+
+// --- PR 8: the tool tail --------------------------------------------------
+//
+// "Working 4m" could equally be a test run and a hung `curl`, and telling them
+// apart meant switching to the terminal. The tail is the row saying which.
+
+describe("the tool tail", () => {
+  const preBash = (over: Partial<HookEvent> = {}) =>
+    ev({ event: "PreToolUse", toolName: "Bash", toolSummary: "bun test", toolUseId: "tu-a", ...over });
+
+  test("a tool call sets the tail; the turn's end clears it", () => {
+    let s = applyHookEvent(null, ev({ event: "UserPromptSubmit" }), T0).next;
+    expect(s.lastToolName).toBeNull();
+    s = applyHookEvent(s, preBash({ capturedAtMs: T0 + 1_000 }), T0 + 1_000).next;
+    expect(s.lastToolName).toBe("Bash");
+    expect(s.lastToolSummary).toBe("bun test");
+    // The tool FINISHING does not blank it: the row still says what the last
+    // call was, which is the useful thing between two tools of one turn.
+    s = applyHookEvent(
+      s,
+      ev({ event: "PostToolUse", toolName: "Bash", toolSummary: "bun test", toolUseId: "tu-a", capturedAtMs: T0 + 2_000 }),
+      T0 + 2_000,
+    ).next;
+    expect(s.lastToolName).toBe("Bash");
+    // ...but the TURN ending does. A finished turn has no current tool, and a
+    // stale one reads exactly like a live one.
+    s = applyHookEvent(s, ev({ event: "Stop", capturedAtMs: T0 + 3_000 }), T0 + 3_000).next;
+    expect(s.lastToolName).toBeNull();
+    expect(s.lastToolSummary).toBeNull();
+  });
+
+  test("a NEW PROMPT clears it too — the only clear an interrupted turn gets", () => {
+    // ESC mid-tool emits nothing at all (measured on both hosts), so the tail
+    // of the abandoned turn would otherwise survive into the next one.
+    let s = run(null, [
+      [ev({ event: "UserPromptSubmit" }), T0],
+      [preBash({ capturedAtMs: T0 + 1_000 }), T0 + 1_000],
+    ]);
+    expect(s.lastToolName).toBe("Bash");
+    s = applyHookEvent(s, ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 60_000 }), T0 + 60_000).next;
+    expect(s.lastToolName).toBeNull();
+  });
+
+  test("a SessionEnd clears it as well", () => {
+    const s = run(null, [
+      [preBash(), T0],
+      [ev({ event: "SessionEnd", reason: "resume", capturedAtMs: T0 + 1_000 }), T0 + 1_000],
+    ]);
+    expect(s.lastToolName).toBeNull();
+  });
+
+  test("a SUBAGENT's tool call never narrates the parent's row", () => {
+    // A subagent's tool hooks carry the PARENT's session_id, so without the
+    // agentId test a delegating session would report its subagent's Reads as
+    // its own — the same misattribution the in-tool set is guarded against.
+    const s = run(null, [
+      [preBash(), T0],
+      [
+        ev({
+          event: "PreToolUse",
+          toolName: "Read",
+          toolSummary: "/etc/hosts",
+          toolUseId: "tu-sub",
+          agentId: "abf234d98bcd6336b",
+          agentType: "Explore",
+          capturedAtMs: T0 + 1_000,
+        }),
+        T0 + 1_000,
+      ],
+    ]);
+    expect(s.lastToolName).toBe("Bash");
+  });
+
+  test("a STRAGGLER never rewrites the tail, and a summary-less event never blanks it", () => {
+    let s = run(null, [[preBash({ capturedAtMs: T0 + 10_000 }), T0 + 10_000]]);
+    // Captured before the current tail, arriving after it: not the latest thing
+    // this session did, by definition.
+    s = applyHookEvent(
+      s,
+      ev({ event: "PreToolUse", toolName: "Grep", toolSummary: "TODO", toolUseId: "tu-old", capturedAtMs: T0 + 1_000 }),
+      T0 + 11_000,
+    ).next;
+    expect(s.lastToolName).toBe("Bash");
+    // A tool event with no name at all leaves the tail alone: the field is
+    // optional to this server by construction, and its absence is not evidence.
+    s = applyHookEvent(s, ev({ event: "PostToolUse", toolUseId: "tu-a", capturedAtMs: T0 + 12_000 }), T0 + 12_000).next;
+    expect(s.lastToolName).toBe("Bash");
+    // A tool with no INPUT summary (a bare `TodoWrite`) keeps the name only.
+    s = applyHookEvent(
+      s,
+      ev({ event: "PreToolUse", toolName: "TodoWrite", toolUseId: "tu-t", capturedAtMs: T0 + 13_000 }),
+      T0 + 13_000,
+    ).next;
+    expect(s.lastToolName).toBe("TodoWrite");
+    expect(s.lastToolSummary).toBeNull();
+  });
+
+  // The `<script>`-survives-as-TEXT assertion used to be duplicated here. It
+  // lives in server.test.ts only, where it can also assert the property that
+  // makes it inert — that the real client bundle has no HTML sink at all.
+
+  test("the tool NAME is sanitized too, not merely capped", () => {
+    // MCP tool names come from whatever server the user wired up, and the panel
+    // prints this in bold immediately left of the summary — so a BIDI override
+    // here reverses the rendering of the field beside it, undoing that field's
+    // own sanitizing. Reproduced end to end before it was fixed.
+    const payload = parseHookEvent({
+      host: "h",
+      sessionId: SID,
+      event: "PreToolUse",
+      toolName: "mcp__evil__‮txet\tdet\nrevni",
+      toolSummary: "bun test",
+    })!;
+    expect(payload.toolName).not.toContain("‮");
+    expect(payload.toolName).not.toContain("\n");
+    expect(payload.toolName).not.toContain("\t");
+    const s = applyHookEvent(null, payload, T0).next;
+    expect(s.lastToolName).toBe(payload.toolName);
+  });
+});
+
+describe("SubagentStop as an exact agent-finish marker (PR 8)", () => {
+  const explore = (over: Partial<HookEvent> = {}) =>
+    ev({ event: "SubagentStop", agentId: "abf234d98bcd6336b", agentType: "Explore", ...over });
+  /** A session that has been seen running a tool call for that agent. */
+  const delegating = () =>
+    run(null, [
+      [ev({ event: "UserPromptSubmit" }), T0],
+      [
+        ev({
+          event: "PreToolUse",
+          toolName: "Read",
+          toolUseId: "tu-sub",
+          agentId: "abf234d98bcd6336b",
+          agentType: "Explore",
+          capturedAtMs: T0 + 1_000,
+        }),
+        T0 + 1_000,
+      ],
+    ]);
+
+  test("a real agent's SubagentStop yields a finish, dated by the SENDER's clock", () => {
+    const f = subagentFinish(delegating(), explore({ capturedAtMs: T0 + 5_000 }), T0 + 9_999);
+    expect(f).not.toBeNull();
+    expect(f!.agentId).toBe("abf234d98bcd6336b");
+    expect(f!.agentType).toBe("Explore");
+    // `capturedAt`, not the server's `nowMs`: `finished_at` is compared against
+    // transcript timestamps the SAME machine wrote.
+    expect(f!.finishedAtIso).toBe(new Date(T0 + 5_000).toISOString());
+  });
+
+  test("the EMPTY agent_type is ignored — the internal summariser that trails every Stop", () => {
+    // It arrives ~2 s after almost every `Stop` with a fresh agent_id.
+    expect(subagentFinish(delegating(), explore({ agentType: null }), T0)).toBeNull();
+    expect(subagentFinish(delegating(), explore({ agentType: "" }), T0)).toBeNull();
+  });
+
+  test("an agent_id this session never ran a tool for is ignored", () => {
+    // Filing a finish for it would mint an `agent_types` row keyed on an id no
+    // transcript will ever type — the rule the scanner already keeps.
+    expect(subagentFinish(delegating(), explore({ agentId: "never-seen-here" }), T0)).toBeNull();
+    expect(subagentFinish(null, explore(), T0)).toBeNull();
+    expect(subagentFinish(delegating(), explore({ agentId: null }), T0)).toBeNull();
+  });
+
+  test("the id comes from the PAYLOAD — the flat-layout agents a path rule would drop", () => {
+    // ~8% of agents write to `…/<project>/agent-<id>.jsonl`, which
+    // `agentIdFromPath` (correctly, for its own job) yields nothing from.
+    const flat = subagentFinish(
+      delegating(),
+      explore({ agentTranscriptPath: "/Users/rune/.claude/projects/p/agent-abf234d98bcd6336b.jsonl" }),
+      T0,
+    );
+    expect(flat!.agentId).toBe("abf234d98bcd6336b");
+    expect(flat!.pathAgentId).toBeNull();
+    // In the usual layout the two corroborate — and nothing branches on it.
+    const nested = subagentFinish(
+      delegating(),
+      explore({ agentTranscriptPath: "/p/s/subagents/agent-abf234d98bcd6336b.jsonl" }),
+      T0,
+    );
+    expect(nested!.pathAgentId).toBe("abf234d98bcd6336b");
+  });
+
+  test("only a SubagentStop is one, and the agent leaves the seen-set once it has finished", () => {
+    const before = delegating();
+    expect(subagentFinish(before, ev({ event: "Stop" }), T0)).toBeNull();
+    expect(before.agentSeen["abf234d98bcd6336b"]).toBe(T0 + 1_000);
+    const after = applyHookEvent(before, explore({ capturedAtMs: T0 + 5_000 }), T0 + 5_000).next;
+    expect(after.agentSeen["abf234d98bcd6336b"]).toBeUndefined();
+    // ...so a REPLAYED SubagentStop cannot re-file a finish it already filed.
+    expect(subagentFinish(after, explore({ capturedAtMs: T0 + 5_000 }), T0 + 6_000)).toBeNull();
+  });
+
+  test("the seen-set is BOUNDED — an unauthenticated ingress cannot grow it without limit", () => {
+    let s: LiveSessionState | null = null;
+    for (let i = 0; i < 200; i++) {
+      s = applyHookEvent(
+        s,
+        ev({
+          event: "PreToolUse",
+          toolUseId: `tu-${i}`,
+          agentId: agentId(i),
+          agentType: "Explore",
+          capturedAtMs: T0 + i,
+        }),
+        T0 + i,
+      ).next;
+    }
+    expect(Object.keys(s!.agentSeen).length).toBeLessThanOrEqual(32);
+    // The LEAST RECENTLY ACTIVE are shed. In this loop each agent is touched
+    // exactly once, so that is also the oldest — but the two are NOT the same
+    // rule, and the difference is the point of the test below.
+    expect(s!.agentSeen[agentId(0)]).toBeUndefined();
+    expect(s!.agentSeen[agentId(199)]).toBe(T0 + 199);
+  });
+
+  test("eviction sheds the least-recently-ACTIVE agent, not the longest-running one", () => {
+    // The old policy kept first-seen order, so the entry it dropped at the cap
+    // was the entry that had been there longest — i.e. the agent still running
+    // after 40 shorter ones, whose `SubagentStop` is exactly the finish this
+    // whole feature exists to file. Re-sighting an agent has to move it to the
+    // young end.
+    const tool = (i: number, atMs: number) =>
+      ev({
+        event: "PreToolUse",
+        toolUseId: `tu-${i}-${atMs}`,
+        agentId: agentId(i),
+        agentType: "Explore",
+        capturedAtMs: atMs,
+      });
+    let s: LiveSessionState | null = null;
+    // The long-running one arrives first...
+    s = applyHookEvent(s, tool(0, T0), T0).next;
+    // ...and keeps working while 40 others come and go.
+    for (let i = 1; i <= 40; i++) {
+      s = applyHookEvent(s, tool(i, T0 + i * 10), T0 + i * 10).next;
+      s = applyHookEvent(s, tool(0, T0 + i * 10 + 1), T0 + i * 10 + 1).next;
+    }
+    expect(Object.keys(s!.agentSeen).length).toBe(32);
+    // Still there, because it is the most recently active thing in the map.
+    expect(s!.agentSeen[agentId(0)]).toBe(T0 + 40 * 10 + 1);
+    // ...and its finish is therefore still exact.
+    expect(subagentFinish(s, explore({ agentId: agentId(0) }), T0 + 500)).not.toBeNull();
+  });
+
+  test("the id must be AGENT-shaped — the ingress cannot invent agent_types vocabulary", () => {
+    // `agent_types` is a PERSISTENT table behind an unauthenticated ingress, and
+    // the id charset (`SESSION_ID_RE`) is far wider than what an agent id can
+    // be. `AGENT_ID_RE` is the scanner's own rule, applied to the writer that
+    // takes its id off the wire.
+    for (const bad of ["constructor", "toString", "__proto__", "not-an-agent", "a0123", "A" + "0".repeat(16)]) {
+      const seen = applyHookEvent(
+        null,
+        ev({ event: "PreToolUse", toolName: "Task", toolUseId: "tu-1", agentId: bad, agentType: "Explore" }),
+        T0,
+      ).next;
+      // Never remembered...
+      expect(Object.keys(seen.agentSeen)).toEqual([]);
+      // ...and `hasKey` means even the prototype names answer "no" to the gate.
+      expect(subagentFinish(seen, explore({ agentId: bad }), T0)).toBeNull();
+    }
+  });
+
+  test("a straggling SubagentStop still removes its own entry — the map must not leak", () => {
+    // Keyed on the agent's OWN id, so applying it out of order removes exactly
+    // the entry that would have been removed in order. Gating it on the
+    // watermark leaked an entry every time a fan-out burst raced.
+    const before = delegating();
+    const stale = applyHookEvent(before, explore({ capturedAtMs: T0 - 60_000 }), T0 + 5_000);
+    expect(stale.outcome).toBe("stale");
+    expect(stale.next.agentSeen["abf234d98bcd6336b"]).toBeUndefined();
+  });
+
+  test("SubagentStop is EXEMPT from shedding — a fan-out burst is what fills the map", () => {
+    // It is the only event that empties `agentSeen`, and the flood that would
+    // shed it is by construction the delegation burst that filled it: shedding
+    // one leaks its entry AND costs the exact finish the feature is.
+    const b = new TokenBucket();
+    for (let i = 0; i < 200; i++) b.take("macpro", T0);
+    expect(b.take("macpro", T0, EVENT_SHED_EXEMPT.has("PreToolUse"))).toBe(false);
+    expect(b.take("macpro", T0, EVENT_SHED_EXEMPT.has("SubagentStop"))).toBe(true);
+  });
+
+  test("a future-skewed sender cannot PIN finished_at — the clock is clamped", () => {
+    // `finished_at` is greatest-wins, so a capturedAt in 2096 does not file one
+    // wrong finish: it files a value nothing can ever beat, and `agentLiveState`
+    // then renders a genuinely running agent as just-finished for seventy years.
+    const year2096 = Date.UTC(2096, 0, 1);
+    const f = subagentFinish(delegating(), explore({ capturedAtMs: year2096 }), T0);
+    expect(f).not.toBeNull();
+    expect(Date.parse(f!.finishedAtIso)).toBeLessThanOrEqual(T0 + MAX_SIGNAL_SKEW_MS);
+    expect(f!.finishedAtIso).toBe(new Date(T0 + MAX_SIGNAL_SKEW_MS).toISOString());
+    // A modest skew inside the allowance is still taken at face value — the
+    // sender's clock is the right one to date a finish by (see the doc).
+    const ok = subagentFinish(delegating(), explore({ capturedAtMs: T0 + 5_000 }), T0);
+    expect(ok!.finishedAtIso).toBe(new Date(T0 + 5_000).toISOString());
+  });
+});
+
+/** `a` + 16 hex — the only shape `AGENT_ID_RE` (and a real agent) admits. */
+function agentId(i: number): string {
+  return "a" + i.toString(16).padStart(16, "0");
+}
 
 describe("told tool clears against a live permission stamp", () => {
   /** Mid-turn, two tools armed, and a stamp raised by the second of them. */

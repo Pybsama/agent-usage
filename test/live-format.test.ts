@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  LIVE_CONTEXT_WARN_PCT,
   liveContextLeftPct,
   liveDuration,
   liveFolds,
@@ -104,18 +103,13 @@ describe("liveProjectedPct", () => {
 });
 
 describe("liveContextLeftPct", () => {
-  test("the chip's threshold and its label read the same rounded number", () => {
-    // 84.6% consumed => 15.4 remaining => prints "15%", and must therefore also
-    // WARN at 15 — comparing the raw 15.4 against the threshold made two rows
-    // both printing "15% ctx" disagree about whether it was urgent.
-    const left = liveContextLeftPct(84.6);
-    expect(left).toBe(15);
-    expect(left <= LIVE_CONTEXT_WARN_PCT).toBe(true);
-
-    // 84.4% consumed => 15.6 remaining => prints "16%", and does not warn.
-    const above = liveContextLeftPct(84.4);
-    expect(above).toBe(16);
-    expect(above <= LIVE_CONTEXT_WARN_PCT).toBe(false);
+  test("it prints the ROUNDED remainder, both ways", () => {
+    // The threshold this rounding was introduced for is gone (PR 8 replaced the
+    // 15%-remaining "compaction imminent" chip with the told `PreCompact` one),
+    // but the rounding still decides what the chip SAYS, so both sides of the
+    // half stay pinned.
+    expect(liveContextLeftPct(84.6)).toBe(15);
+    expect(liveContextLeftPct(84.4)).toBe(16);
   });
 
   test("an over-full context floors at 0 rather than going negative", () => {

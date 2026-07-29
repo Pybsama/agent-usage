@@ -45,8 +45,14 @@ import { dirname } from "node:path";
 // this file takes its headless-entrypoint constant) and a safe one: neither
 // module reads the other's exports at evaluation time, only inside functions.
 // Duplicating either constant instead is how the two copies drift.
-import { HEADLESS_ENTRYPOINT, type HookEvent } from "./events";
-import { goneAtMs, IDLE_FOLD_MS, isGone, type LiveSessionState } from "./livestate";
+import { HEADLESS_ENTRYPOINT, TOOL_SUMMARY_MAX_CHARS, type HookEvent } from "./events";
+import {
+  goneAtMs,
+  IDLE_FOLD_MS,
+  isGone,
+  MAX_AGENTS_SEEN,
+  type LiveSessionState,
+} from "./livestate";
 
 /** Default mirror file for the in-memory store (see `HeartbeatStore`). */
 export const DEFAULT_HEARTBEAT_PATH = "data/heartbeats.json";
@@ -312,22 +318,39 @@ function parseDerived(raw: unknown): LiveSessionState | null {
     toldGoneAtMs: mirroredMs(o.toldGoneAtMs),
     inferred: o.inferred === true,
     compactionPending: o.compactionPending === true,
+    // The tool tail (PR 8), re-sanitized on the way in for the same reason the
+    // attention message is: this file is on disk, in a directory a deploy can
+    // touch, and both fields end up on a page.
+    // `sanitizeOneLine`, not `str`: it is the tool NAME the panel prints in
+    // bold beside the summary, MCP servers name their own tools, and a BIDI
+    // override in it reverses the summary next to it — see events.ts.
+    lastToolName: sanitizeOneLine(o.lastToolName, 64),
+    lastToolSummary: sanitizeOneLine(o.lastToolSummary, TOOL_SUMMARY_MAX_CHARS),
+    // Restored so a restart mid-delegation does not cost the exact finish
+    // marker for every agent already running (the notification path would still
+    // catch them, minutes later). Re-validated like the in-tool set, and by the
+    // same function: the keys are id-shaped and arrive off the same ingress.
+    // The cap is the LIVE one (`MAX_AGENTS_SEEN`), not the in-tool set's 64 —
+    // a mirror must not be able to restore a map larger than the transition
+    // table would ever build, or a hand-edited file buys an oversized map that
+    // then only shrinks.
+    agentSeen: parseInTool(o.agentSeen, MAX_AGENTS_SEEN),
   };
 }
 
 /**
- * Accept a mirrored in-tool set: id-shaped keys, finite arm instants, capped.
+ * Accept a mirrored id-keyed map: id-shaped keys, finite instants, capped.
  *
  * Re-validated on load rather than trusted: this file is on disk in a dir a
  * deploy can touch, and the set's keys arrive off an unauthenticated ingress. An
  * unbounded or garbage set here would suspend the decay forever on whatever
  * session it was attached to.
  */
-function parseInTool(raw: unknown): Record<string, number> {
+function parseInTool(raw: unknown, max = 64): Record<string, number> {
   const out: Record<string, number> = {};
   if (!raw || typeof raw !== "object") return out;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (Object.keys(out).length >= 64) break;
+    if (Object.keys(out).length >= max) break;
     if (!SESSION_ID_RE.test(k)) continue;
     if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
   }
@@ -386,7 +409,13 @@ export interface AttentionSignal {
 }
 
 /**
- * Strip a hook message down to one harmless line, or null.
+ * Strip a CLI-authored free-text field down to one harmless line, or null.
+ *
+ * Two ingresses now carry such a field — the `Notification` hook's `message` and
+ * (PR 8) the tool-tail's input summary — and both are strings the CLI writes but
+ * the USER's prompt fills: the summary of a `Bash` call is the command line
+ * verbatim. One definition, so there is one place for the rules below to be
+ * right rather than two places for one of them to relax.
  *
  * The message is written by the CLI but its content is not: it names a tool and
  * can quote a command, so it carries whatever a prompt put there. Control
@@ -402,15 +431,21 @@ export interface AttentionSignal {
  * tell you which tool you are about to authorize is the difference between a
  * message and a disguise.
  */
-export function sanitizeAttentionMessage(raw: unknown): string | null {
+export function sanitizeOneLine(raw: unknown, max: number): string | null {
   if (typeof raw !== "string") return null;
   // Control characters as ESCAPES, never literally: a literal NUL in a source
   // file makes git treat it as binary and makes grep stop finding this line.
   const oneLine = raw.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim();
   if (!oneLine) return null;
-  return oneLine.length > ATTENTION_MESSAGE_MAX_CHARS
-    ? `${oneLine.slice(0, ATTENTION_MESSAGE_MAX_CHARS - 1)}…`
-    : oneLine;
+  // The ellipsis is part of the contract rather than decoration: a command cut
+  // mid-token must not read as the whole command. It costs one of the `max`
+  // characters, so the result is never longer than `max`.
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
+}
+
+/** `sanitizeOneLine` at the needs-attention cap — the PR 4 spelling, kept. */
+export function sanitizeAttentionMessage(raw: unknown): string | null {
+  return sanitizeOneLine(raw, ATTENTION_MESSAGE_MAX_CHARS);
 }
 
 /**

@@ -35,7 +35,7 @@
 //      the events that CLEAR state; shedding one leaks an arm that then suspends
 //      the decay on a quiet session for its full age bound.
 
-import { num, parseIdentity, SESSION_ID_RE, str } from "./heartbeat";
+import { num, parseIdentity, sanitizeOneLine, SESSION_ID_RE, str } from "./heartbeat";
 
 /**
  * Hard body cap for `POST /api/event`, enforced on `Content-Length` BEFORE the
@@ -93,6 +93,13 @@ const HOOK_EVENT_SET = new Set<string>(HOOK_EVENTS);
  * watched the next real prompt shed: the arm it would have cleared then sat for
  * the full `IN_TOOL_MAX_AGE_MS`, holding a finished session `working` for half
  * an hour. An event that is the sole recovery path cannot be sheddable.
+ *
+ * `SubagentStop` (PR 8) is on it for the mirror-image reason. It is the ONLY
+ * event that removes an entry from `agentSeen`, and the flood that would shed
+ * it is by construction a delegation fan-out — the exact burst that filled the
+ * map in the first place. A shed `SubagentStop` leaks its entry until the LRU
+ * evicts it AND costs the exact `finished_at` the whole feature is, leaving
+ * that agent on the transcript path minutes behind.
  */
 export const EVENT_SHED_EXEMPT: ReadonlySet<string> = new Set<string>([
   "SessionStart",
@@ -101,6 +108,7 @@ export const EVENT_SHED_EXEMPT: ReadonlySet<string> = new Set<string>([
   "UserPromptSubmit",
   "PostToolUse",
   "PostToolUseFailure",
+  "SubagentStop",
 ]);
 
 /**
@@ -145,6 +153,17 @@ export const SESSION_END_GONE_REASONS: ReadonlySet<string> = new Set<string>([
 export const HEADLESS_ENTRYPOINT = "sdk-cli";
 
 /**
+ * Cap on the tool-input summary carried for the row's tool tail.
+ *
+ * The same 120 characters the needs-attention message gets, for the same
+ * reason: it has to fit on one row next to the state age, and it is
+ * prompt-authored text. A `bun test` fits; a 4 KB heredoc is cut to its opening
+ * words with an ellipsis, which is the honest rendering of "this is what it is
+ * running" without becoming a second transcript.
+ */
+export const TOOL_SUMMARY_MAX_CHARS = 120;
+
+/**
  * One hook event, exactly as `scripts/capture-hook-event.sh` sends it.
  *
  * Every field beyond `host`/`sessionId`/`event` is optional by construction: the
@@ -163,8 +182,21 @@ export interface HookEvent {
   source: string | null;
   /** `SessionEnd.reason`, or null. See `SESSION_END_GONE_REASONS`. */
   reason: string | null;
-  /** `tool_name` on the tool hooks. Display/diagnostic only in PR 6. */
+  /** `tool_name` on the tool hooks. Drives the row's tool tail (PR 8). */
   toolName: string | null;
+  /**
+   * A ONE-LINE, ≤120-char summary of the tool's input — the command, the file
+   * path, the pattern (PR 8's tool tail: `Bash: bun test`).
+   *
+   * It is NOT `tool_input`, and the distinction is the whole design. The real
+   * `tool_input` is an arbitrary object holding a file's entire new contents on
+   * a `Write`, a multi-kilobyte patch on an `Edit`, and the user's own words on
+   * a `Task`; forwarding it would put the thing this pipeline exists not to
+   * carry on the wire and in a mirror file on disk. The capture script selects
+   * ONE scalar out of it and caps it there, and this re-caps and sanitizes what
+   * arrives: it is CLI-shaped but prompt-authored text that lands on a page.
+   */
+  toolSummary: string | null;
   /** `tool_use_id` — the key the in-tool set is keyed by, so arms pair with clears. */
   toolUseId: string | null;
   /**
@@ -183,6 +215,17 @@ export interface HookEvent {
    * session back to working two seconds after each turn.
    */
   agentType: string | null;
+  /**
+   * `agent_transcript_path` on a `SubagentStop` — `…/<parentSessionId>/
+   * subagents/agent-<agentId>.jsonl` in the usual layout.
+   *
+   * CORROBORATION ONLY (PR 8). The agent id that PR 8's finish-marking uses
+   * comes from `agentId` above, never from here: about 8% of agents write to a
+   * FLAT project-level path that `agentIdFromPath` yields nothing for, and a
+   * path-shape rule would silently drop exactly those. This field exists so the
+   * two can be compared and a disagreement logged.
+   */
+  agentTranscriptPath: string | null;
   /** `session_title`, present only when the session is named. */
   sessionTitle: string | null;
   /** `model`, present only on an INTERACTIVE `SessionStart` (absent headless). */
@@ -231,12 +274,25 @@ export function parseHookEvent(raw: unknown): HookEvent | null {
     event: event as HookEventName,
     source: str(o.source, 32),
     reason: str(o.reason, 32),
-    toolName: str(o.toolName, 64),
+    // Sanitized on the same footing as the summary beside it, and for the same
+    // reason: MCP tool names are USER-CONFIGURABLE (they come from whatever
+    // server the user wired up), the panel prints this in bold immediately left
+    // of `toolSummary`, and a BIDI override here reverses the rendering of the
+    // summary it introduces — so the sanitizing of that field would be undone
+    // by the field next to it.
+    toolName: sanitizeOneLine(o.toolName, 64),
+    // Sanitized, not merely capped: it is the only field on this wire that is
+    // shaped by the user's prompt (a `Bash` summary is the command line), and
+    // it is rendered on the panel. Control characters and BIDI overrides go
+    // first — a newline here would forge a log line, and an override would let
+    // a command display as something other than what it runs.
+    toolSummary: sanitizeOneLine(o.toolSummary, TOOL_SUMMARY_MAX_CHARS),
     // Same charset as a session id: it becomes a key in the in-tool set, which
     // is mirrored to disk and serialized, and it comes off the wire.
     toolUseId: idish(o.toolUseId),
     agentId: idish(o.agentId),
     agentType: str(o.agentType, 64),
+    agentTranscriptPath: str(o.agentTranscriptPath, 512),
     sessionTitle: str(o.sessionTitle, 200),
     model: str(o.model, 128),
     cwd: str(o.cwd, 512),
