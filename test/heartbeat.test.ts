@@ -1,7 +1,8 @@
 import { expect, test, describe } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { HookEvent } from "../src/events";
 import {
   ATTENTION_MESSAGE_MAX_CHARS,
   HEARTBEAT_MAX_SESSIONS_PER_HOST,
@@ -11,8 +12,12 @@ import {
   parseAttention,
   parseHeartbeat,
   sanitizeAttentionMessage,
+  TOLD_IDLE_MAX_MS,
+  TOMBSTONE_REVIVAL_GRACE_MS,
+  TOMBSTONE_TTL_MS,
   type Heartbeat,
 } from "../src/heartbeat";
+import { applyHookEvent } from "../src/livestate";
 
 const GOOD = {
   host: "example-laptop",
@@ -113,7 +118,7 @@ describe("HeartbeatStore", () => {
     expect(s.record(hb({ sessionCostUSD: 1 }), ALIAS, 0)).toBe("accepted");
     expect(s.record(hb({ sessionCostUSD: 2 }), ALIAS, 5_000)).toBe("accepted");
     expect(s.size).toBe(1);
-    expect(s.entries(5_000)[0]!.latest.sessionCostUSD).toBe(2);
+    expect(s.entries(5_000)[0]!.latest!.sessionCostUSD).toBe(2);
   });
 
   test("a re-resolved host MOVES the session instead of duplicating it", () => {
@@ -475,5 +480,311 @@ describe("sanitizeAttentionMessage", () => {
     expect(sanitizeAttentionMessage(undefined)).toBeNull();
     expect(sanitizeAttentionMessage(7)).toBeNull();
     expect(sanitizeAttentionMessage("\n\t ")).toBeNull();
+  });
+});
+
+// --- Event-borne records (live-agents v2, PR 6) ------------------------------
+//
+// The store's first-class change: existence is no longer the same fact as a
+// heartbeat. These cover the record shape, the three eviction bounds, the
+// capacity invariant, and the mirror round trip in both directions.
+
+describe("HeartbeatStore.upsertFromEvent", () => {
+  const evt = (over: Partial<HookEvent> & { event: HookEvent["event"] }): HookEvent => ({
+    host: "example-laptop",
+    sessionId: GOOD.sessionId,
+    source: null,
+    reason: null,
+    toolName: null,
+    toolUseId: null,
+    agentId: null,
+    agentType: null,
+    sessionTitle: null,
+    model: null,
+    cwd: "/Users/rune/src/thing",
+    entrypoint: "cli",
+    pid: 4242,
+    capturedAtMs: 1_000,
+    ...over,
+  });
+
+  test("mints a record for a session that has NEVER sent a heartbeat", () => {
+    const s = new HeartbeatStore({ path: null });
+    const { outcome, rec } = s.upsertFromEvent(evt({ event: "UserPromptSubmit" }), ALIAS, 1_000);
+    expect(outcome).toBe("accepted");
+    // The whole decoupling, in three fields: no blob, no heartbeat clock, and
+    // an event clock instead.
+    expect(rec!.latest).toBeNull();
+    expect(rec!.receivedAtMs).toBeNull();
+    expect(rec!.lastEventAtMs).toBe(1_000);
+    expect(rec!.hooksFirstSeenMs).toBe(1_000);
+    // ...plus the display material a beat-less row renders from.
+    expect(rec!.eventCwd).toBe("/Users/rune/src/thing");
+    expect(s.entries(1_000).length).toBe(1);
+  });
+
+  test("hooksFirstSeenMs is 'armed since' and never moves; lastEventAtMs is activity", () => {
+    // Held apart deliberately: a healthy all-idle host emits nothing for hours,
+    // so a rolling "no events lately" window would declare the feature's
+    // headline case unarmed.
+    const s = new HeartbeatStore({ path: null });
+    s.upsertFromEvent(evt({ event: "UserPromptSubmit" }), ALIAS, 1_000);
+    const { rec } = s.upsertFromEvent(evt({ event: "Stop", capturedAtMs: 9_000 }), ALIAS, 9_000);
+    expect(rec!.hooksFirstSeenMs).toBe(1_000);
+    expect(rec!.lastEventAtMs).toBe(9_000);
+  });
+
+  test("a headless sdk-cli event creates NO record at all", () => {
+    // 95 of 127 sessions on a sampled mac pro day were headless. Storing them
+    // hidden would still burn the host's 64-session ceiling on invocations that
+    // live six seconds — a silent lockout of the real sessions.
+    const s = new HeartbeatStore({ path: null });
+    const r = s.upsertFromEvent(
+      evt({ event: "UserPromptSubmit", entrypoint: "sdk-cli" }),
+      ALIAS,
+      1_000,
+    );
+    expect(r.outcome).toBe("suppressed");
+    expect(r.rec).toBeNull();
+    expect(s.size).toBe(0);
+  });
+
+  test("SessionStart alone is existence, not a row — a prompt or a beat promotes it", () => {
+    const s = new HeartbeatStore({ path: null });
+    const { rec } = s.upsertFromEvent(evt({ event: "SessionStart", source: "startup" }), ALIAS, 1_000);
+    expect(rec!.renderable).toBe(false);
+    expect(s.entries(1_000).length).toBe(0);
+    // The registry still knows it exists, which is what the resurrection rule
+    // and PR 7's reaper need.
+    expect(s.find(GOOD.sessionId)).not.toBeNull();
+    s.upsertFromEvent(evt({ event: "UserPromptSubmit", capturedAtMs: 2_000 }), ALIAS, 2_000);
+    expect(s.entries(2_000).length).toBe(1);
+  });
+
+  test("a heartbeat also promotes a SessionStart-only record — a status line means a TUI", () => {
+    const s = new HeartbeatStore({ path: null });
+    s.upsertFromEvent(evt({ event: "SessionStart" }), ALIAS, 1_000);
+    expect(s.entries(1_000).length).toBe(0);
+    expect(s.record(hb(), ALIAS, 2_000)).toBe("accepted");
+    expect(s.entries(2_000).length).toBe(1);
+    // ...and the two halves are ONE record, not two.
+    expect(s.size).toBe(1);
+  });
+
+  test("an event-only record is never throttled on its FIRST heartbeat", () => {
+    // Null-clock semantics, stated: the heartbeat throttle is keyed to the
+    // heartbeat clock alone, so a record that has never had a beat has nothing
+    // to be throttled against.
+    const s = new HeartbeatStore({ path: null, minIntervalMs: 4_000 });
+    s.upsertFromEvent(evt({ event: "UserPromptSubmit" }), ALIAS, 1_000);
+    expect(s.precheck(GOOD.sessionId, 1_100)).toBeNull();
+    expect(s.record(hb(), ALIAS, 1_100)).toBe("accepted");
+    // ...and the ordinary floor applies from the second beat onward.
+    expect(s.precheck(GOOD.sessionId, 2_000)).toBe("throttled");
+  });
+});
+
+describe("HeartbeatStore eviction bounds", () => {
+  const evt = (over: Partial<HookEvent> & { event: HookEvent["event"] }): HookEvent => ({
+    host: "example-laptop",
+    sessionId: GOOD.sessionId,
+    source: null, reason: null, toolName: null, toolUseId: null,
+    agentId: null, agentType: null, sessionTitle: null, model: null,
+    cwd: "/tmp", entrypoint: "cli", pid: 1, capturedAtMs: 0,
+    ...over,
+  });
+
+  test("a TOLD-IDLE row outlives the 15-minute heartbeat bound", () => {
+    // The headline: an idle session emits NOTHING, so the heartbeat-silence
+    // bound would delete exactly the rows this rewrite exists to keep.
+    const s = new HeartbeatStore({ path: null, staleMs: 15 * 60_000 });
+    const { rec } = s.upsertFromEvent(evt({ event: "Stop" }), ALIAS, 0);
+    s.setDerived(rec!, applyHookEvent(null, evt({ event: "Stop" }), 0).next, 0);
+    expect(s.entries(20 * 60_000).length).toBe(1);
+    expect(s.entries(60 * 60_000).length).toBe(1);
+    // ...up to the interim 90-minute bound, which PR 7's reaper raises to 24 h.
+    expect(s.entries(TOLD_IDLE_MAX_MS + 60_000).length).toBe(0);
+  });
+
+  test("a TOMBSTONE is evicted on the short TTL, not the told-idle bound", () => {
+    const s = new HeartbeatStore({ path: null });
+    const { rec } = s.upsertFromEvent(evt({ event: "SessionEnd", reason: "clear" }), ALIAS, 0);
+    s.setDerived(rec!, applyHookEvent(null, evt({ event: "SessionEnd", reason: "clear" }), 0).next, 0);
+    // Hidden from the payload the instant it is tombstoned — `gone` is a
+    // removal, never a rendered state value.
+    expect(s.entries(1_000).length).toBe(0);
+    // ...but retained, so a straggler is discarded against it rather than
+    // resurrecting the session.
+    expect(s.find(GOOD.sessionId)).not.toBeNull();
+    s.evict(TOMBSTONE_TTL_MS + 1_000);
+    expect(s.find(GOOD.sessionId)).toBeNull();
+  });
+
+  test("a HEARTBEAT after a tombstone revives the session", () => {
+    // A status line renders only for a session that still exists, so a beat
+    // arriving after a `SessionEnd` is the session contradicting it. Without
+    // this the record stayed hidden for the whole 10-minute TTL and was then
+    // REBORN as a new one — losing its counters, its clocks and its "working
+    // 4m" — which is exactly what a spurious `SessionEnd{other}` produced.
+    const s = new HeartbeatStore({ path: null });
+    const end = evt({ event: "SessionEnd", reason: "other" });
+    const { rec } = s.upsertFromEvent(end, ALIAS, 0);
+    s.setDerived(rec!, applyHookEvent(null, end, 0).next, 0);
+    expect(s.entries(1_000).length).toBe(0);
+    // A beat inside the grace is the one that was already in flight when the
+    // session ended, and must not undo a correct tombstone.
+    s.record(hb(), ALIAS, TOMBSTONE_REVIVAL_GRACE_MS - 1_000);
+    expect(s.entries(TOMBSTONE_REVIVAL_GRACE_MS).length).toBe(0);
+    // One render interval later it is a live process saying so.
+    s.record(hb(), ALIAS, TOMBSTONE_REVIVAL_GRACE_MS + 5_000);
+    const back = s.entries(TOMBSTONE_REVIVAL_GRACE_MS + 6_000);
+    expect(back.length).toBe(1);
+    expect(back[0]!.sessionId).toBe(GOOD.sessionId);
+    // Revived, not re-created: the record it comes back as is the same one,
+    // with its history intact.
+    expect(back[0]!.hooksFirstSeenMs).toBe(0);
+    expect(back[0]!.derived!.toldGoneAtMs).toBeNull();
+  });
+
+  test("an UNARMED record keeps the shipped 15-minute bound", () => {
+    const s = new HeartbeatStore({ path: null, staleMs: 15 * 60_000 });
+    s.record(hb(), ALIAS, 0);
+    expect(s.entries(14 * 60_000).length).toBe(1);
+    expect(s.entries(16 * 60_000).length).toBe(0);
+  });
+});
+
+describe("the capacity invariant", () => {
+  const evt = (sessionId: string): HookEvent => ({
+    host: "example-laptop", sessionId, event: "UserPromptSubmit",
+    source: null, reason: null, toolName: null, toolUseId: null,
+    agentId: null, agentType: null, sessionTitle: null, model: null,
+    cwd: "/tmp", entrypoint: "cli", pid: 1, capturedAtMs: 0,
+  });
+
+  test("a new key is NEVER refused while a tombstone or a ghost holds a slot", () => {
+    // The invariant, and the reason it needs one: told-idle rows are retained
+    // for 90 minutes instead of 15, so the per-host ceiling is far closer than
+    // it was — and the store drops NEW keys when full, which makes "full" a
+    // silent lockout where new sessions simply stop appearing.
+    const s = new HeartbeatStore({ path: null, maxPerHost: 3, maxTotal: 3 });
+    for (const id of ["a", "b", "c"]) {
+      const { rec } = s.upsertFromEvent(evt(id), ALIAS, 0);
+      s.setDerived(rec!, applyHookEvent(null, evt(id), 0).next, 0);
+    }
+    expect(s.size).toBe(3);
+    // Forty-five minutes on — inside the told-idle bound, so nothing ages out
+    // on its own: one session ended a minute ago, one has been quiet past the
+    // fold, one is still working. A brand-new session must still get in.
+    const later = 45 * 60_000;
+    const a = s.find("a")!;
+    a.derived = { ...a.derived!, toldGoneAtMs: later - 60_000 };
+    const b = s.find("b")!;
+    b.derived = { ...b.derived!, toldState: "idle", state: "idle" };
+    const fresh = s.upsertFromEvent(evt("d"), ALIAS, later);
+    expect(fresh.outcome).toBe("accepted");
+    // The tombstone went first — it exists only to match stragglers — and the
+    // working session is untouched.
+    expect(s.find("a")).toBeNull();
+    expect(s.find("b")).not.toBeNull();
+    expect(s.find("c")).not.toBeNull();
+    // ...and with the tombstone spent, the ghost is next in line rather than
+    // the ceiling turning into a silent lockout.
+    expect(s.upsertFromEvent(evt("e"), ALIAS, later).outcome).toBe("accepted");
+    expect(s.find("b")).toBeNull();
+    expect(s.find("c")).not.toBeNull();
+  });
+
+  test("a working session is never shed to make room, so a junk-id flood still cannot evict it", () => {
+    const s = new HeartbeatStore({ path: null, maxPerHost: 2, maxTotal: 2 });
+    for (const id of ["real-1", "real-2"]) {
+      const { rec } = s.upsertFromEvent(evt(id), ALIAS, 0);
+      s.setDerived(rec!, applyHookEvent(null, evt(id), 0).next, 0);
+    }
+    for (let i = 0; i < 50; i++) {
+      expect(s.upsertFromEvent(evt(`junk-${i}`), ALIAS, 1_000).outcome).toBe("over-capacity");
+    }
+    expect(s.find("real-1")).not.toBeNull();
+    expect(s.find("real-2")).not.toBeNull();
+  });
+});
+
+describe("the mirror, in both directions", () => {
+  const evt = (over: Partial<HookEvent> = {}): HookEvent => ({
+    host: "example-laptop", sessionId: GOOD.sessionId, event: "Stop",
+    source: null, reason: null, toolName: null, toolUseId: null,
+    agentId: null, agentType: null, sessionTitle: "named session", model: null,
+    cwd: "/Users/rune/src/thing", entrypoint: "cli", pid: 1, capturedAtMs: 0,
+    ...over,
+  });
+
+  test("an EVENT-ONLY record survives the round trip", () => {
+    // Before PR 6 a record with no valid blob was dropped on load, which for an
+    // idle mac pro session would mean every deploy blanking exactly the rows
+    // the rewrite exists to keep.
+    const dir = mkdtempSync(join(tmpdir(), "hb-ev-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    const s = new HeartbeatStore({ path });
+    const { rec } = s.upsertFromEvent(evt(), ALIAS, now);
+    s.setDerived(rec!, applyHookEvent(null, evt(), now).next, now);
+    s.mirror(now, true);
+
+    const b = new HeartbeatStore({ path });
+    const back = b.find(GOOD.sessionId);
+    expect(back).not.toBeNull();
+    expect(back!.latest).toBeNull();
+    expect(back!.receivedAtMs).toBeNull();
+    expect(back!.lastEventAtMs).toBe(now);
+    expect(back!.hooksFirstSeenMs).toBe(now);
+    expect(back!.eventCwd).toBe("/Users/rune/src/thing");
+    expect(back!.eventTitle).toBe("named session");
+    // Told state comes back too, or a deploy would blank every idle row.
+    expect(back!.derived!.toldState).toBe("idle");
+  });
+
+  test("ROLLBACK: the pre-PR-6 loader SKIPS an event-only record rather than crashing", () => {
+    // Rollback tolerance is a property of the OLD reader, and this is that
+    // reader's rule, exercised directly: `parseHeartbeat(rec.latest)` returns
+    // null for a null blob, and the loop `continue`s.
+    expect(parseHeartbeat(null)).toBeNull();
+    const dir = mkdtempSync(join(tmpdir(), "hb-rb-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 2,
+        writtenAtMs: now,
+        records: [
+          { host: "macpro", rawHost: "example-laptop", sessionId: "event-only",
+            latest: null, receivedAtMs: null, lastEventAtMs: now, hooksFirstSeenMs: now,
+            renderable: true, firstSeenMs: now, derived: null },
+          { host: "macpro", hostVia: "alias", rawHost: "example-laptop", sessionId: GOOD.sessionId,
+            latest: GOOD, receivedAtMs: now, firstSeenMs: now, derived: null },
+        ],
+      }),
+    );
+    // The new reader keeps both...
+    expect(new HeartbeatStore({ path }).size).toBe(2);
+    // ...and the old reader's rule keeps exactly the blob-bearing one, with no
+    // throw in sight.
+    const raw = JSON.parse(readFileSync(path, "utf8")) as { records: unknown[] };
+    const oldReaderKept = raw.records.filter(
+      (r) => parseHeartbeat((r as { latest?: unknown }).latest) !== null,
+    );
+    expect(oldReaderKept.length).toBe(1);
+  });
+
+  test("a tombstone past its TTL is not resurrected by a restart", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hb-tomb-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    const s = new HeartbeatStore({ path });
+    const gone = evt({ event: "SessionEnd", reason: "clear" });
+    const { rec } = s.upsertFromEvent(gone, ALIAS, now - TOMBSTONE_TTL_MS - 60_000);
+    s.setDerived(rec!, applyHookEvent(null, gone, now - TOMBSTONE_TTL_MS - 60_000).next, now - TOMBSTONE_TTL_MS - 60_000);
+    s.mirror(now, true);
+    expect(new HeartbeatStore({ path }).size).toBe(0);
   });
 });

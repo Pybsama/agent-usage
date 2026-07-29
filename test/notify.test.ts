@@ -6,10 +6,14 @@ import {
   type NotifyPayload,
 } from "../src/notify";
 import {
+  applyHookEvent,
   FINISHED_HINT_WINDOW_MS,
   hasFinishedHint,
+  liveState,
+  TOLD_DECAY_MS,
   type LiveSessionState,
 } from "../src/livestate";
+import type { HookEvent } from "../src/events";
 
 const T0 = 1_700_000_000_000;
 
@@ -131,6 +135,15 @@ describe("startedEvents", () => {
     needsAttentionAtMs: null,
     attentionMessage: null,
     finishedHintUntilMs: null,
+    toldState: null,
+    toldAtMs: null,
+    toldPulseAtMs: null,
+    inTool: {},
+    toldWatermarkMs: null,
+    toldTerminalWmMs: null,
+    toldGoneAtMs: null,
+    inferred: false,
+    compactionPending: false,
     ...over,
   });
 
@@ -190,5 +203,82 @@ describe("startedEvents", () => {
     // ...but the hint half still has to be showing, and `hasFinishedHint` is
     // false for a red row, so this is the stamp alone.
     expect(startedEvents(null, both, T0)).toEqual(["needs-attention"]);
+  });
+});
+
+describe("the done-hint against TOLD state (live-agents v2, PR 6)", () => {
+  // A told `Stop` dates the idle flip to the instant the CLI said the turn
+  // ended, with no working window to backdate through — so both the floor and
+  // the window this hint is calibrated against shift, and "one hint per finish"
+  // has to be re-established rather than assumed.
+  const ev = (event: string, capturedAtMs: number): HookEvent => ({
+    host: "example-laptop",
+    sessionId: "hint-1",
+    event: event as HookEvent["event"],
+    source: null, reason: null, toolName: null, toolUseId: null,
+    agentId: null, agentType: null, sessionTitle: null, model: null,
+    cwd: "/tmp", entrypoint: "cli", pid: 1, capturedAtMs,
+  });
+
+  test("a six-minute told turn fires exactly ONE done-hint, however often it is re-folded", () => {
+    const working = applyHookEvent(null, ev("UserPromptSubmit", T0), T0).next;
+    const stopAt = T0 + 6 * 60_000;
+    const idle = applyHookEvent(working, ev("Stop", stopAt), stopAt).next;
+    // The floor is a TRUE five minutes on a told record: the flip is dated to
+    // the Stop, not to `last evidence + WORKING_WINDOW_MS`.
+    expect(idle.sinceMs).toBe(stopAt);
+    expect(startedEvents(working, idle, stopAt)).toEqual(["done-hint"]);
+    // The poll path re-folds every 10s per open browser; none of those may
+    // re-fire it, because the hint is carried unchanged through every fold that
+    // does not change the state.
+    let s = idle;
+    for (let i = 1; i <= 10; i++) {
+      const at = stopAt + i * 10_000;
+      const next = liveState(s, null, null, at);
+      expect(startedEvents(s, next, at)).toEqual([]);
+      s = next;
+    }
+  });
+
+  test("a short told turn is a turn boundary, not a finish", () => {
+    const working = applyHookEvent(null, ev("UserPromptSubmit", T0), T0).next;
+    const stopAt = T0 + 40_000;
+    const idle = applyHookEvent(working, ev("Stop", stopAt), stopAt).next;
+    expect(startedEvents(working, idle, stopAt)).toEqual([]);
+  });
+
+  test("a DECAYED idle does NOT hint — the dashboard lost the events, it did not see a finish", () => {
+    // Recalibrated deliberately: this used to assert the opposite. The decay
+    // fires ten minutes after the last corroboration and says nothing about
+    // WHAT happened — the turn may have finished, the machine may have slept,
+    // the session may have been killed — so "probably finished" off it is a
+    // push that is both a guess and ten minutes late. The row still goes idle
+    // and still carries the visible `inferred` marker, which is the honest
+    // statement; a notification is not.
+    const working = applyHookEvent(null, ev("UserPromptSubmit", T0), T0).next;
+    const at = T0 + TOLD_DECAY_MS + 1_000;
+    const decayed = liveState(working, null, null, at);
+    expect(decayed.state).toBe("idle");
+    expect(decayed.inferred).toBe(true);
+    expect(decayed.finishedHintUntilMs).toBeNull();
+    expect(startedEvents(working, decayed, at)).toEqual([]);
+  });
+
+  test("a KILLED session does not hint either — SessionEnd is an exit, not a finish", () => {
+    // A gone `SessionEnd` routes through the same told `idle` as a `Stop`, so
+    // without the suppression a SIGHUP'd terminal (or a `/clear`, or a logout)
+    // after a long turn pushed "probably finished" about a session whose row
+    // left the payload in the very same fold — a notification pointing at
+    // nothing.
+    const working = applyHookEvent(null, ev("UserPromptSubmit", T0), T0).next;
+    const endAt = T0 + 6 * 60_000;
+    const end = { ...ev("SessionEnd", endAt), reason: "other" };
+    const gone = applyHookEvent(working, end, endAt).next;
+    expect(gone.toldGoneAtMs).toBe(endAt);
+    expect(gone.finishedHintUntilMs).toBeNull();
+    expect(startedEvents(working, gone, endAt)).toEqual([]);
+    // ...and a later fold of the tombstone cannot arm one retroactively.
+    const later = liveState(gone, null, null, endAt + 30_000);
+    expect(startedEvents(gone, later, endAt + 30_000)).toEqual([]);
   });
 });

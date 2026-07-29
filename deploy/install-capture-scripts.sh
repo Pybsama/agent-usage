@@ -73,10 +73,12 @@ else
 fi
 HEARTBEAT_URL="${DASHBOARD_BASE}/api/heartbeat"
 ATTENTION_URL="${DASHBOARD_BASE}/api/attention"
+EVENT_URL="${DASHBOARD_BASE}/api/event"
 
 echo "Host: ${HOST}"
 echo "  heartbeat  -> ${HEARTBEAT_URL}"
 echo "  attention  -> ${ATTENTION_URL}  (hook — printed, not installed)"
+echo "  events     -> ${EVENT_URL}      (hooks — printed, not installed)"
 echo "  ratelimits -> ${RL_DIR:-<repo default: data/ratelimits/>}"
 echo
 
@@ -102,12 +104,15 @@ install_script() {
 RL_SRC="${REPO}/scripts/capture-ratelimits.sh"
 HB_SRC="${REPO}/scripts/capture-session-heartbeat.sh"
 AT_SRC="${REPO}/scripts/capture-needs-attention.sh"
+EV_SRC="${REPO}/scripts/capture-hook-event.sh"
 RL_DST="${CLAUDE_DIR}/capture-ratelimits.sh"
 HB_DST="${CLAUDE_DIR}/capture-session-heartbeat.sh"
 AT_DST="${CLAUDE_DIR}/capture-needs-attention.sh"
+EV_DST="${CLAUDE_DIR}/capture-hook-event.sh"
 
 install_script "$RL_SRC" "$RL_DST" || true
 install_script "$HB_SRC" "$HB_DST" || true
+install_script "$EV_SRC" "$EV_DST" || true
 # Installed even though nothing here wires it: the hook snippet below points at
 # the CHECKOUT path, so the link is for symmetry and for anyone who registers
 # the hook by hand against ~/.claude/. Its own `ln -sfn` is the idempotence
@@ -136,14 +141,21 @@ else
 fi
 HB_LINE="printf '%s' \"\$input\" | CLAUDE_USAGE_HEARTBEAT_URL=\"${HEARTBEAT_URL}\" \"${HB_SRC}\" >/dev/null 2>&1 &"
 
+# A machine with no status line still needs the HOOKS block — they are
+# registered in settings.json and have nothing to do with the status line. So
+# this branch skips the wiring and falls through to the print, rather than
+# exiting: on a first-install host (the mac pro is one) exiting here would have
+# hidden the entire point of this PR behind a missing file.
+HAVE_STATUSLINE=1
 if [ ! -f "$STATUSLINE" ]; then
+  HAVE_STATUSLINE=0
   echo "NOTE: no ${STATUSLINE} found. Create one that reads the status-line JSON, e.g.:" >&2
   echo "  input=\$(cat)" >&2
   echo "  ${RL_LINE}" >&2
   echo "  ${HB_LINE}" >&2
-  exit 0
 fi
 
+if [ "$HAVE_STATUSLINE" = 1 ]; then
 # Follow a symlinked status line to the real file before rewriting it. The
 # awk-to-tmp + `mv` below replaces whatever path it is handed with a regular
 # file, which for a dotfiles-managed ~/.claude/statusline.sh means quietly
@@ -203,6 +215,7 @@ wire "capture-session-heartbeat.sh" \
   "$HB_LINE"
 
 [ "$backed_up" = 1 ] && echo "(backup of the previous status line saved alongside it)"
+fi  # HAVE_STATUSLINE
 
 # ---------------------------------------------------------------------------
 # The needs-attention HOOK: printed, never applied.
@@ -233,29 +246,64 @@ AT_COMMAND="CLAUDE_USAGE_ATTENTION_URL=\"${ATTENTION_URL}\" ${AT_SRC_SQ}"
 # matcher can't restore the failure.
 AT_MATCHER="permission_prompt|idle_prompt|agent_needs_input|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog"
 
+# The hook-event registration set (live-agents v2, PR 6). Ten events, one
+# script, one endpoint. `PermissionDenied` is deliberately NOT here: it was
+# registered on both machines during PR 0h and fired zero times on either,
+# including across two deliberately denied tool calls — it does not exist in
+# 2.1.220. `PostCompact` IS here: it fired on the mini and not on the mac pro's
+# probe, so the compaction chip is cleared by it OR by SessionStart{compact} OR
+# by the next Stop, belt and braces.
+EV_SRC_SQ="'$(printf '%s' "$EV_SRC" | sed "s/'/'\\\\''/g")'"
+EV_COMMAND="CLAUDE_USAGE_EVENT_URL=\"${EVENT_URL}\" ${EV_SRC_SQ}"
+EV_EVENTS="SessionStart UserPromptSubmit PreToolUse PostToolUse PostToolUseFailure Stop SubagentStop SessionEnd PreCompact PostCompact"
+
+json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
 echo
-if [ -f "$SETTINGS" ] && grep -q "capture-needs-attention.sh" "$SETTINGS"; then
-  echo "~/.claude/settings.json already registers capture-needs-attention.sh — nothing to paste."
+if [ -f "$SETTINGS" ] && grep -q "capture-needs-attention.sh" "$SETTINGS" \
+  && grep -q "capture-hook-event.sh" "$SETTINGS"; then
+  echo "~/.claude/settings.json already registers both hook scripts — nothing to paste."
 else
-  echo "NEEDS-ATTENTION HOOK — paste this into ${SETTINGS} yourself."
+  echo "HOOKS — paste this into ${SETTINGS} yourself."
   echo "(Not applied automatically: hooks config is yours, and this script does not"
   echo " rewrite a file other tools also write. Merge it into an existing \"hooks\""
   echo " block rather than replacing one.)"
   echo
-  cat <<EOF
-  "hooks": {
-    "Notification": [
-      {
-        "matcher": "${AT_MATCHER}",
-        "hooks": [
-          { "type": "command", "command": "$(printf '%s' "$AT_COMMAND" | sed 's/\\/\\\\/g; s/"/\\"/g')" }
-        ]
-      }
-    ]
-  }
-EOF
+  echo "  \"hooks\": {"
+  echo "    \"Notification\": ["
+  echo "      {"
+  echo "        \"matcher\": \"${AT_MATCHER}\","
+  echo "        \"hooks\": ["
+  echo "          { \"type\": \"command\", \"command\": \"$(json_escape "$AT_COMMAND")\" }"
+  echo "        ]"
+  echo "      }"
+  echo "    ],"
+  # One entry per event, each with an empty matcher: only the tool hooks take a
+  # matcher at all, and `""` there means "every tool", which is what the in-tool
+  # set needs — a set that misses one tool's arms never empties.
+  n=0
+  set -- $EV_EVENTS
+  total=$#
+  for e in "$@"; do
+    n=$((n + 1))
+    sep=","
+    [ "$n" = "$total" ] && sep=""
+    echo "    \"${e}\": ["
+    echo "      {"
+    echo "        \"matcher\": \"\","
+    echo "        \"hooks\": ["
+    echo "          { \"type\": \"command\", \"command\": \"$(json_escape "$EV_COMMAND")\" }"
+    echo "        ]"
+    echo "      }"
+    echo "    ]${sep}"
+  done
+  echo "  }"
   echo
-  echo "Claude Code re-reads settings.json per session — open a NEW session to arm it."
+  echo "Claude Code HOT-RELOADS settings.json into running sessions (measured in"
+  echo "PR 0h — a session started 8 minutes earlier began emitting immediately), so"
+  echo "the paste arms sessions that are already open as well as future ones."
+  echo "An UNPASTED host is not broken: its sessions fall back to the inference"
+  echo "layer and the panel labels them, but idle sessions will vanish at 15 min."
 fi
 
 echo

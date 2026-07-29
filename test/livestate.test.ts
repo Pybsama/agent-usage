@@ -53,6 +53,17 @@ const NO_ATTENTION = {
   needsAttentionAtMs: null,
   attentionMessage: null,
   finishedHintUntilMs: null,
+  // UNARMED (`toldState: null`): these cases are all about the inference layer,
+  // which is exactly what a record with no hook event ever seen still runs on.
+  toldState: null,
+  toldAtMs: null,
+  toldPulseAtMs: null,
+  inTool: {},
+  toldWatermarkMs: null,
+  toldTerminalWmMs: null,
+  toldGoneAtMs: null,
+  inferred: false,
+  compactionPending: false,
 } satisfies Partial<LiveSessionState>;
 
 /** No DB signals, local host — counters alone decide. */

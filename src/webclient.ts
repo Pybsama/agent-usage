@@ -406,8 +406,33 @@ interface LiveSession {
   contextTokens: number | null;
   sessionCostUSD: number | null;
   sessionDurationMs: number | null;
-  lastHeartbeatIso: string;
-  lastHeartbeatAgeSeconds: number;
+  /**
+   * NULLABLE since live-agents v2 PR 6 — a deliberate client-type change, not
+   * an additive one. An EVENT-ONLY row is a session the hooks told us about
+   * that has never rendered a status line (the normal state of an idle mac pro
+   * session), so it has no heartbeat clock at all. Null means "this pipe has
+   * never delivered", never "long ago".
+   */
+  lastHeartbeatIso: string | null;
+  lastHeartbeatAgeSeconds: number | null;
+  /**
+   * When the hooks first told us about this session ("armed since"), or null.
+   *
+   * NOT optional: the server emits it on every row, and the `· no hooks` marker
+   * is rendered on `=== null`. Typed with a `?` it would have compared
+   * `undefined === null` — false — on any payload that ever dropped the field,
+   * and the marker would have vanished silently rather than failed loudly.
+   */
+  hooksFirstSeenIso: string | null;
+  /** When they last did. Held apart from the above: a quiet armed host emits nothing. */
+  lastEventIso: string | null;
+  /**
+   * This row's `idle` was DECAYED rather than told — every event that would have
+   * ended the turn was lost, so the verdict is this dashboard's guess again.
+   */
+  inferred?: boolean;
+  /** `PreCompact` fired and nothing has closed it out yet (PR 8 renders the chip). */
+  compactionPending?: boolean;
   state: "needs-attention" | "working" | "idle";
   /** When the CURRENT state began — what "working 4m" counts from. */
   stateSinceIso: string;
@@ -466,7 +491,10 @@ interface LiveHost {
 }
 interface Live {
   generatedAt: string;
+  /** How long an UNARMED (no hook events ever) row survives heartbeat silence. */
   staleAfterSeconds: number;
+  /** The sibling bound: how long a row the HOOKS told us about survives silence. */
+  toldIdleAfterSeconds?: number;
   unaliasedHosts: string[];
   hosts: LiveHost[];
 }
@@ -1135,6 +1163,35 @@ function liveRow(s: LiveSession, nowMs: number, lim: Limits | null): HTMLElement
     { class: `live-age ${s.state}` },
     liveStateLabel(s.state, Date.parse(s.stateSinceIso), s.lastActiveAtMs !== null, nowMs),
   );
+  // HONESTY MARKERS (live-agents v2, PR 6). Three provenances now reach this
+  // row and they are not equally trustworthy, so the panel says which one it is
+  // rather than presenting all three as the same dot:
+  //
+  //   * TOLD — the CLI's hook events said so. The default, and unmarked: an
+  //     unmarked row is the exact case, which is what the rewrite bought.
+  //   * INFERRED — this row was told `working` and then every event that would
+  //     have ended the turn was lost, so the dashboard decayed it to idle on a
+  //     10-minute timer. Marked, because "we guessed" and "the CLI said" must
+  //     not look identical.
+  //   * UNARMED — no hook event has EVER reached this session, so it is running
+  //     on the pre-v2 counter/transcript inference entirely. Marked per ROW and
+  //     not per host, deliberately: the hooks arm a machine going forward, so a
+  //     host can legitimately have both kinds of row at once, and a host-level
+  //     label would be wrong about half of them.
+  if (s.inferred) {
+    const mark = el("span", { class: "live-infer" }, "· inferred");
+    mark.title =
+      "no hook event ended this turn — the dashboard decayed it to idle after " +
+      "10 minutes without corroboration, rather than the CLI telling it";
+    row.append(mark);
+  } else if (s.hooksFirstSeenIso === null) {
+    const mark = el("span", { class: "live-infer" }, "· no hooks");
+    mark.title =
+      "this session has never sent a hook event, so its state is inferred from " +
+      "counter movement and transcript growth (the pre-v2 behaviour). Paste the " +
+      "hooks block from deploy/install-capture-scripts.sh on this machine.";
+    row.append(mark);
+  }
   if (s.lastActiveAtMs === null && s.state !== "needs-attention") {
     // Not "idle 3s": this server has never seen this session move, so it has no
     // idea how long it has been quiet — most often a tab left open for days
@@ -1272,10 +1329,16 @@ function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null
         // Says what the dot actually means, including the third signal that
         // covers delegation: a session whose work is entirely in subagents moves
         // no counters of its own, and used to read idle for that reason alone.
+        // Says what the dot means NOW that hooks are the signal: the CLI's own
+        // events, with the counter/transcript inference behind them only for
+        // rows the hooks have never reached (marked "no hooks") and for turns
+        // whose end events were lost (marked "inferred").
         title:
-          "working = its counters or its main transcript moved in the last 90s, " +
-          "or one of its subagents is still running; waiting = the CLI asked " +
-          "for a human and nothing has moved since",
+          "working / idle is what the CLI's hook events said — working from " +
+          "the prompt or an outstanding tool call, idle from the turn's Stop; " +
+          "waiting = the CLI asked for a human and nothing has moved since. " +
+          "Rows marked \"no hooks\" or \"inferred\" fall back to counter and " +
+          "transcript movement instead.",
       },
       // The waiting count leads when there is one: it is the only number here
       // that is a request rather than a report.

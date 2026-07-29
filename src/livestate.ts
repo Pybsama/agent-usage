@@ -80,6 +80,7 @@
 // without the allowance it would never once satisfy a 90s recency test, and the
 // panel would call the busiest machine in the house idle.
 
+import { isInternalSubagentStop, SESSION_END_GONE_REASONS, type HookEvent } from "./events";
 import type { Heartbeat } from "./heartbeat";
 import type { RootConfig } from "./scan";
 
@@ -270,6 +271,15 @@ export const ATTENTION_CLEAR_GRACE_MS = 15_000;
  * ~3.5 min rather than 5. That is deliberate and is why the constant is not
  * corrected for it: the floor's job is to separate a turn boundary (seconds of
  * work) from a long run, and both readings sit far from either.
+ *
+ * TOLD state (PR 6) changes the arithmetic without changing the constant. A
+ * told `Stop` dates the idle flip to the instant the CLI said the turn ended,
+ * with no window to backdate through, so the effective floor on an ARMED record
+ * is a true 5 minutes of work rather than ~3.5 — a small tightening, in the
+ * direction that makes the hint mean more. The floor and the window are left
+ * alone deliberately: both readings still sit far from "a turn boundary", and
+ * moving a user-visible threshold in the same PR that changes what feeds it
+ * would make a regression impossible to attribute.
  */
 export const FINISHED_HINT_MIN_WORK_MS = 5 * 60_000;
 
@@ -287,6 +297,440 @@ export const FINISHED_HINT_MIN_WORK_MS = 5 * 60_000;
 export const FINISHED_HINT_WINDOW_MS = 5 * 60_000;
 
 /**
+ * How long a told-`working` session with an EMPTY in-tool set survives with no
+ * corroborating evidence before it decays to `idle` with the `inferred` marker.
+ *
+ * The missed-event backstop. Every POST is fire-and-forget, so a turn whose
+ * `Stop` was dropped on the network would otherwise stay working forever. Ten
+ * minutes is far above any gap a real turn produces (the probe's longest
+ * event-free stretch inside a turn was a 131 s Bash call, and that one is
+ * covered by the in-tool set instead) and far below the point where a stuck row
+ * stops being obviously stuck.
+ *
+ * Corroboration is the demoted inference machinery doing its remaining job: a
+ * counter advance, a transcript signal, or any hook event at all resets it.
+ */
+export const TOLD_DECAY_MS = 10 * 60_000;
+
+/**
+ * How fresh a told-`working` claim has to be before it is allowed to OUTRANK an
+ * incoming `idle_prompt` notification (see `toldWorkingCorroborated`).
+ *
+ * Half the decay, deliberately, and it is the decay's own logic rather than a
+ * new rule: a told `working` with no in-tool arm and no event for this long is
+ * already in the half of its life where the record is more guess than fact, and
+ * `TOLD_DECAY_MS` later this module will call it idle-by-inference anyway. A
+ * lost `Stop` leaves exactly that shape — told-working, empty set, a pulse from
+ * before the turn ended — and the CLI's own 60-second idle timer firing into it
+ * is corroboration of the loss, not a contradiction to be discarded.
+ *
+ * Above it, the told state wins and the timer is dropped (Hazard 2: a
+ * backgrounded shell still running while `idle_prompt` fires). Below it, the
+ * stamp is accepted, because the alternative measured here is worse: a record
+ * stuck told-working for the full ten minutes swallows the ONE `idle_prompt`
+ * the CLI ever sends for that turn, and the row never goes red at all.
+ */
+export const TOLD_WORKING_TRUST_MS = TOLD_DECAY_MS / 2;
+
+/**
+ * Age bound on ONE outstanding in-tool arm.
+ *
+ * Measured evidence that this matters more than the plan assumed: an ESC
+ * interrupt mid-tool emits NOTHING — no `Stop`, no `PostToolUse`, no
+ * `PostToolUseFailure` (both hosts) — so the arm is left dangling with no
+ * clearing event. The overwhelmingly common recovery is the next
+ * `UserPromptSubmit` (the user interrupts in order to type something else),
+ * which clears the whole set; this bound is what covers the case where they
+ * interrupt and then walk away. 30 minutes is above any tool call this codebase
+ * has ever seen finish and below the told-idle retention bound.
+ */
+export const IN_TOOL_MAX_AGE_MS = 30 * 60_000;
+
+/**
+ * The transitions a hook event can produce, as reported by `applyHookEvent`.
+ *
+ * `stale` and `ignored` are NOT errors: the first is the ordering rule doing its
+ * job on a raced or post-tombstone event, the second is the empty-`agent_type`
+ * `SubagentStop` filter. Both answer 200 upstream.
+ */
+export type HookEventOutcome = "applied" | "stale" | "ignored";
+
+/** Whether this session is tombstoned — hidden from `/api/live`, aged out fast. */
+export function isGone(s: LiveSessionState | null): boolean {
+  return goneAtMs(s) !== null;
+}
+
+/**
+ * WHEN this session was tombstoned, or null. The value half of `isGone`, so the
+ * store's eviction bounds (which need the instant, not the verdict) read the
+ * tombstone through the same accessor as everything that only needs the verdict.
+ */
+export function goneAtMs(s: LiveSessionState | null): number | null {
+  return s?.toldGoneAtMs ?? null;
+}
+
+/**
+ * Whether a told-`working` claim is CORROBORATED right now — i.e. whether the
+ * record has any live reason to believe the turn is still going.
+ *
+ * Two ways to qualify, and they are the same two the decay reads:
+ *
+ *   * a live in-tool arm. A tool call the CLI started and has not ended is the
+ *     strongest statement there is that the session is mid-turn — it is what
+ *     carries a 20-minute Bash — and it is exactly the shape of the measured
+ *     false red (a backgrounded shell still running when `idle_prompt` fires).
+ *   * a hook pulse newer than `TOLD_WORKING_TRUST_MS`.
+ *
+ * Uncorroborated told-working is the LOST-`Stop` shape, and reading it as
+ * authoritative is what dropped the only `idle_prompt` a turn ever sends.
+ */
+export function toldWorkingCorroborated(s: LiveSessionState | null, nowMs: number): boolean {
+  if (!s || s.toldState !== "working") return false;
+  for (const armedAtMs of Object.values(s.inTool)) {
+    if (nowMs - armedAtMs <= IN_TOOL_MAX_AGE_MS) return true;
+  }
+  const pulse = s.toldPulseAtMs ?? s.toldAtMs;
+  return pulse !== null && nowMs - pulse <= TOLD_WORKING_TRUST_MS;
+}
+
+/** The in-tool arms that are still within `IN_TOOL_MAX_AGE_MS`. */
+function liveArms(inTool: Record<string, number>, nowMs: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(inTool)) {
+    if (nowMs - v <= IN_TOOL_MAX_AGE_MS) out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * Ceiling on outstanding arms held for one session.
+ *
+ * The set is fed by an unauthenticated ingress and mirrored to disk, so it needs
+ * a bound that does not depend on the CLI behaving. Far above any real turn (the
+ * widest parallel burst measured was three) and low enough that a sender
+ * inventing `tool_use_id`s cannot grow the mirror.
+ */
+const MAX_IN_TOOL = 64;
+
+/**
+ * The zero state for a record that has never been folded — used when an event
+ * creates a record before any heartbeat has.
+ */
+export function emptyLiveState(nowMs: number): LiveSessionState {
+  return {
+    state: "idle",
+    sinceMs: nowMs,
+    lastCounters: {},
+    lastAdvancedAtMs: null,
+    lastSignalAtMs: null,
+    needsAttentionAtMs: null,
+    attentionMessage: null,
+    finishedHintUntilMs: null,
+    toldState: null,
+    toldAtMs: null,
+    toldPulseAtMs: null,
+    inTool: {},
+    toldWatermarkMs: null,
+    toldTerminalWmMs: null,
+    toldGoneAtMs: null,
+    inferred: false,
+    compactionPending: false,
+  };
+}
+
+/**
+ * Fold ONE hook event into a session's told state — the transition table.
+ *
+ * Ordering first, meaning second — but ordering gates the TRANSITION, not the
+ * whole event. An event whose `capturedAt` is OLDER than the last applied one
+ * may not move the told state (it reports `stale`), and that is what makes the
+ * terminal-precedence rule mostly fall out for free: `Stop` and `SessionEnd` set
+ * the watermark like everything else, so a `PostToolUse` that overtakes them
+ * loses on the comparison rather than on a special case. Equal watermarks are
+ * ACCEPTED — two `PreToolUse` at the identical millisecond were measured on the
+ * mac pro, and server receive order is the documented tie-break — EXCEPT against
+ * a terminal event, which needs a strictly newer watermark to be overridden
+ * (`toldTerminalWmMs`): a `PostToolUse` stamped the same millisecond as the
+ * `Stop` and received after it would otherwise flip a finished turn back to
+ * working until the decay noticed. `UserPromptSubmit`/`SessionStart` are exempt
+ * from that extra strictness — a queued prompt legitimately ties its `Stop`.
+ *
+ * IN-TOOL SET MEMBERSHIP IS NOT GATED BY THE WATERMARK, and that is a bug fix
+ * rather than an inconsistency. Discarding a whole stale event threw away its
+ * arm, and the sequence that produces is ordinary rather than exotic:
+ * `PreToolUse` A, `PostToolUse` A (watermark now A's end), then A's SIBLING
+ * `PreToolUse` B — stamped BEFORE A finished — arriving late off a racing
+ * fire-and-forget POST. Dropping B's arm leaves a 20-minute Bash with nothing
+ * holding it, and the decay flips the session idle mid-tool. So adds and removes
+ * apply unconditionally; removes are keyed by `toolUseId` and therefore
+ * idempotent, and an add for a tool that already ended is bounded by
+ * `IN_TOOL_MAX_AGE_MS` in the worst case.
+ *
+ * The one exception is resurrection: a `SessionStart` (any source) or a
+ * `UserPromptSubmit` newer than a TOMBSTONE clears the terminal marker. Claude
+ * Code reuses the session id on `--resume` (measured), so without this a
+ * `SessionEnd` would brick that session for the tombstone's whole TTL.
+ *
+ * The transitions themselves:
+ *
+ *   * `SessionStart` — EXISTENCE ONLY. No state reset when the record exists,
+ *     which is what a resume needs (`SessionEnd{resume}` then
+ *     `SessionStart{resume}` on the same id must not blank a working session),
+ *     and what makes `source` irrelevant to state. `source:compact` closes the
+ *     compaction chip, since it arrives on the same id as the `PreCompact`.
+ *   * `UserPromptSubmit` — working, AND CLEARS THE WHOLE IN-TOOL SET. A new turn
+ *     means every outstanding arm is stale, and this is the reliable clear for
+ *     both miss classes measured in PR 0h: a denial (which can end with no
+ *     `Stop` at all — mini) and an ESC interrupt (which emits nothing — both
+ *     hosts).
+ *   * `PreToolUse` — working + arm, keyed by `toolUseId`.
+ *   * `PostToolUse` / `PostToolUseFailure` — working pulse + disarm that id.
+ *   * `Stop` — idle, UNCONDITIONALLY, and clears the set. Never paired against a
+ *     preceding `UserPromptSubmit`: a backgrounded task's completion was
+ *     measured waking a session into a full assistant turn and a `Stop` with no
+ *     user prompt at all, and a paired implementation would underflow there.
+ *   * `SubagentStop` — a pulse, unless `agent_type` is empty, in which case it
+ *     is IGNORED ENTIRELY. An internal title/summary agent trails almost every
+ *     `Stop` by ~2 s with a fresh `agent_id`; without the filter every told-idle
+ *     session would flip back to working two seconds after each turn.
+ *   * `SessionEnd` — tombstone on a gone-reason, existence upsert otherwise.
+ *   * `PreCompact` / `PostCompact` — the chip only; neither is a state claim.
+ *
+ * "NOT A STATE CLAIM" IS LITERAL for the last three. They used to bootstrap a
+ * told `idle` on an UNARMED record (`if (toldState === null) told("idle")`),
+ * which reads as harmless and is not: told state outranks inference, so a
+ * `PreCompact` on a session the counters correctly showed as `working` pinned it
+ * idle for the whole compaction window — the one moment it is most obviously
+ * busy. A record is armed by the event's arrival (the store stamps
+ * `hooksFirstSeenMs`); it does not need a fabricated verdict to prove it.
+ * `SessionStart` keeps its bootstrap: a session that has only just started, and
+ * has submitted no prompt, genuinely is idle.
+ *
+ * Events carrying `agentId` are working PULSES and never set members, on both
+ * halves: a subagent's `PreToolUse` does not arm, and its `PostToolUse` does not
+ * disarm (there is nothing of its to disarm, and the id space is the parent's).
+ */
+export function applyHookEvent(
+  prev: LiveSessionState | null,
+  ev: HookEvent,
+  nowMs: number,
+): { next: LiveSessionState; outcome: HookEventOutcome } {
+  const base = prev ?? emptyLiveState(nowMs);
+
+  // The empty-`agent_type` `SubagentStop` filter, applied before ANYTHING —
+  // including the watermark — so an internal agent cannot even advance the
+  // ordering clock and thereby discard a real event that raced it. The ingress
+  // now drops these before the store is touched at all (see
+  // `isInternalSubagentStop`); this is the defence in depth for any other
+  // caller, and the reason the predicate is shared rather than re-spelled.
+  if (isInternalSubagentStop(ev)) {
+    return { next: base, outcome: "ignored" };
+  }
+
+  const wm = ev.capturedAtMs;
+  const reviving =
+    base.toldGoneAtMs !== null &&
+    (ev.event === "SessionStart" || ev.event === "UserPromptSubmit");
+  // A tombstoned record accepts NOTHING but its two revival events. Without
+  // this, a straggler pulse with no `capturedAt` at all (a sender whose `perl`
+  // is missing) would sail past the watermark test and un-kill the session.
+  if (base.toldGoneAtMs !== null && !reviving) {
+    return { next: base, outcome: "stale" };
+  }
+  // A revival must still be NEWER than the tombstone it clears. `capturedAt` is
+  // the sender's clock and the tombstone's watermark is the same sender's, so
+  // this is a like-for-like comparison; an event with no watermark at all is
+  // allowed through, since refusing it would make a `perl`-less host unable to
+  // ever resume a session.
+  if (reviving && wm !== null && base.toldWatermarkMs !== null && wm < base.toldWatermarkMs) {
+    return { next: base, outcome: "stale" };
+  }
+
+  // ORDERING, applied to the TRANSITION half of the event only (see the doc
+  // comment): older than the last applied event, or not strictly newer than the
+  // last TERMINAL one, and this event may not move the told state. Its in-tool
+  // membership still applies below.
+  const outOfOrder =
+    !reviving &&
+    wm !== null &&
+    ((base.toldWatermarkMs !== null && wm < base.toldWatermarkMs) ||
+      (base.toldTerminalWmMs !== null &&
+        wm <= base.toldTerminalWmMs &&
+        // Turn-openers may TIE a terminal event: a queued prompt (typed while
+        // working, submitted the instant the turn ends) can carry the same
+        // millisecond as its `Stop`, and dropping it would hold the row idle
+        // until the first `PreToolUse`. Strictly-older openers still lose on
+        // the plain-watermark clause above.
+        ev.event !== "UserPromptSubmit" &&
+        ev.event !== "SessionStart"));
+
+  const next: LiveSessionState = {
+    ...base,
+    inTool: liveArms(base.inTool, nowMs),
+    // A stale event is not a pulse and never rewinds the watermark: both of
+    // those are statements about the LATEST thing this session did, and a
+    // straggler is by definition not it.
+    toldPulseAtMs: outOfOrder ? base.toldPulseAtMs : nowMs,
+    toldWatermarkMs: outOfOrder ? base.toldWatermarkMs : (wm ?? base.toldWatermarkMs),
+    // Cleared by every APPLIED event and re-set by the terminal ones below, so
+    // the extra-strict comparison only ever guards the state a terminal event
+    // actually put the record in.
+    toldTerminalWmMs: outOfOrder ? base.toldTerminalWmMs : null,
+  };
+  if (reviving) next.toldGoneAtMs = null;
+
+  /** Move to a told state, remembering WHEN it changed (for "working 4m"). */
+  const told = (state: "working" | "idle") => {
+    if (outOfOrder) return;
+    if (next.toldState !== state) next.toldAtMs = nowMs;
+    next.toldState = state;
+    // Any told transition is fresh evidence, so a previous decay verdict is no
+    // longer what is being shown.
+    next.inferred = false;
+  };
+  /**
+   * Told evidence the session moved — the exact needs-attention clear.
+   *
+   * `fromTool` is the PR 4 latch discipline restated for told events. A
+   * permission prompt is raised by ONE tool call, and its siblings keep running
+   * and keep reporting: a 3-way parallel burst was measured, so a `PostToolUse`
+   * for the sibling that finished a second after the dialog appeared would wipe
+   * a red row with the dialog still on screen. Such an event is recognisable —
+   * it was CAPTURED before the stamp — so a tool clear whose watermark predates
+   * the stamp is not evidence of anything and is refused. The two clocks differ:
+   * the stamp is this SERVER's receive time for the host's `Notification` POST,
+   * the watermark is the SENDER's capture instant. Both POSTs are direct HTTP
+   * with `--max-time 1` (never the minutes-scale DB-sync lag), so the gap is
+   * capture-to-receive latency plus NTP skew — sub-second on the mini, small
+   * either way cross-host. A host clock running behind biases toward keeping
+   * the row red, which `ATTENTION_STALE_MS` bounds; one running ahead can defeat
+   * this guard within the skew, which the next `Stop`/`UserPromptSubmit` heals.
+   * `UserPromptSubmit` and `Stop` clear unconditionally — a new prompt or an
+   * ended turn is the human having moved on either way.
+   */
+  const clearAttention = (fromTool = false) => {
+    if (outOfOrder) return;
+    const stampedAtMs = next.needsAttentionAtMs;
+    if (stampedAtMs === null) return;
+    if (fromTool && wm !== null && wm < stampedAtMs) return;
+    next.needsAttentionAtMs = null;
+    next.attentionMessage = null;
+  };
+
+  switch (ev.event) {
+    case "SessionStart":
+      // Existence only. A brand-new record already starts told-idle below.
+      if (next.toldState === null) told("idle");
+      if (ev.source === "compact" && !outOfOrder) next.compactionPending = false;
+      break;
+    case "UserPromptSubmit":
+      // The set clear is a claim about the TURN ("everything outstanding is
+      // stale now"), so unlike a single tool's arm it follows the ordering rule.
+      if (!outOfOrder) next.inTool = {};
+      told("working");
+      clearAttention();
+      break;
+    case "PreToolUse":
+      told("working");
+      clearAttention(true);
+      // UNCONDITIONAL, watermark or no watermark: see the doc comment.
+      if (!ev.agentId && ev.toolUseId && Object.keys(next.inTool).length < MAX_IN_TOOL) {
+        next.inTool = { ...next.inTool, [ev.toolUseId]: nowMs };
+      }
+      break;
+    case "PostToolUse":
+    case "PostToolUseFailure":
+      told("working");
+      clearAttention(true);
+      // Also unconditional, and idempotent by construction — the key is the
+      // tool's own id, so a duplicate or reordered clear removes the same arm.
+      if (!ev.agentId && ev.toolUseId && ev.toolUseId in next.inTool) {
+        const { [ev.toolUseId]: _drop, ...rest } = next.inTool;
+        next.inTool = rest;
+      }
+      break;
+    case "Stop":
+      if (!outOfOrder) {
+        next.inTool = {};
+        next.compactionPending = false;
+        next.toldTerminalWmMs = wm;
+      }
+      told("idle");
+      clearAttention();
+      break;
+    case "SubagentStop":
+      // A pulse, nothing more: it carries `agentId` by construction, and the
+      // subagent rule is that such an event never touches the set. The parent's
+      // own told state is whatever its own events last said.
+      if (next.toldState === null) told("working");
+      break;
+    case "SessionEnd":
+      if (!outOfOrder) {
+        next.inTool = {};
+        if (ev.reason && SESSION_END_GONE_REASONS.has(ev.reason)) {
+          next.toldGoneAtMs = nowMs;
+          next.toldTerminalWmMs = wm;
+          told("idle");
+        }
+        // A NON-gone reason (`resume`, `bypass_permissions_disabled`, an
+        // unknown one) is an existence upsert and nothing else — see the doc
+        // comment on why it must not bootstrap a told `idle`.
+      }
+      break;
+    case "PreCompact":
+      // The chip, and only the chip. A compacting session is the busiest thing
+      // on the panel; claiming it idle is the one reading that cannot be right.
+      if (!outOfOrder) next.compactionPending = true;
+      break;
+    case "PostCompact":
+      if (!outOfOrder) next.compactionPending = false;
+      break;
+  }
+
+  // `state`/`sinceMs` are recomputed by `liveState` on the very next fold, but
+  // an event ingress is also the moment a notification fires, so they are
+  // brought into agreement here rather than one poll later.
+  //
+  // `stale` is still reported for an out-of-order event even though its in-tool
+  // membership was applied: the word describes the ORDERING verdict, which is
+  // what a caller inspecting `transition` is asking about.
+  return { next: settleToldState(next, nowMs), outcome: outOfOrder ? "stale" : "applied" };
+}
+
+/**
+ * Bring `state`/`sinceMs` into agreement with the told verdict.
+ *
+ * Told-idle is dated to the instant it was TOLD, not backdated by the working
+ * window the way an inferred idle is: the CLI said the turn ended, so there is
+ * nothing to estimate. That is also what changes the "probably finished" hint's
+ * arithmetic — see `FINISHED_HINT_MIN_WORK_MS`.
+ *
+ * A TOMBSTONED record never carries a hint. `SessionEnd{clear|logout|
+ * prompt_input_exit|other}` routes through the same told `idle` as a `Stop`, so
+ * without this a `/clear`, a logout or a SIGHUP'd terminal would push "probably
+ * finished" about a session that was killed — and the row it refers to leaves
+ * the payload in the same fold, so the push points at nothing. A finish is
+ * something a turn does; an exit is not one.
+ */
+function settleToldState(s: LiveSessionState, nowMs: number): LiveSessionState {
+  if (s.toldState === null) return s;
+  const state: LiveSessionState["state"] =
+    s.needsAttentionAtMs !== null ? "needs-attention" : s.toldState;
+  const sinceMs =
+    state === "needs-attention"
+      ? (s.needsAttentionAtMs ?? nowMs)
+      : s.state === state
+        ? s.sinceMs
+        : (s.toldAtMs ?? nowMs);
+  return {
+    ...s,
+    state,
+    sinceMs,
+    finishedHintUntilMs: isGone(s) ? null : finishedHintFor(s, state, sinceMs),
+  };
+}
+
+/**
  * Derived activity state for one (host, sessionId), carried across heartbeats
  * and across server restarts (the heartbeat store mirrors it to disk).
  *
@@ -300,6 +744,87 @@ export interface LiveSessionState {
   state: "needs-attention" | "working" | "idle";
   /** Server-clock ms at which `state` last CHANGED (backdated on expiry). */
   sinceMs: number;
+  /**
+   * TOLD state (live-agents v2, PR 6): what the CLI's hook events SAID, or null
+   * when this record has never received one.
+   *
+   * Null is what makes armedness PER RECORD rather than per host, which is the
+   * whole reason a session that was already open when the hooks were pasted
+   * keeps working: the paste arms future events, and a session that never emits
+   * one keeps the inference machinery plus a visible `inferred` marker. A
+   * host-level flag would strand every record that predates the paste as
+   * permanently idle. (PR 0h Correction 4 measured that hooks HOT-RELOAD into
+   * running sessions, so that population is smaller than feared — but "smaller"
+   * is not "empty", and a host with no hooks at all still has to work.)
+   */
+  toldState: "working" | "idle" | null;
+  /** Server-clock ms when `toldState` was last SET (not merely re-affirmed). */
+  toldAtMs: number | null;
+  /** Server-clock ms of the most recent hook event of any kind. */
+  toldPulseAtMs: number | null;
+  /**
+   * Outstanding tool calls, `toolUseId` → server-clock ms it was armed.
+   *
+   * A SET, not a boolean, on measured evidence: the mac pro probe caught a
+   * 3-way parallel `Bash` burst emitting three `PreToolUse` before any
+   * `PostToolUse`, so a boolean would be cleared by the first sibling to finish.
+   * While it is non-empty the decay is SUSPENDED — this is what holds a session
+   * `working` through a 20-minute Bash call that emits nothing at all in the
+   * middle. Each entry carries its own age so a lost `PostToolUse` (an ESC
+   * interrupt emits nothing — measured on both hosts) cannot pin a session
+   * working forever.
+   */
+  inTool: Record<string, number>;
+  /**
+   * The sender-side `capturedAt` (ms) of the last APPLIED event, or null.
+   *
+   * Every POST is fire-and-forget, so a turn's events race; this is what makes
+   * a `PostToolUse` that overtakes its `Stop` a discard rather than a
+   * resurrection. Server receive order is the tie-break at equal watermarks
+   * (there is deliberately no `seq` counter — a per-session counter file is a
+   * read-modify-write race under parallel hook processes).
+   */
+  toldWatermarkMs: number | null;
+  /**
+   * The `capturedAt` of the last applied TERMINAL event (`Stop`, or a gone
+   * `SessionEnd`), or null when the last applied event was not one.
+   *
+   * The watermark answers "is this event older than what we have"; this answers
+   * "is it new enough to overturn an ENDED turn", and the two differ by one
+   * millisecond of strictness. Equal watermarks are otherwise accepted (two
+   * `PreToolUse` at the identical millisecond were measured), but a
+   * `PostToolUse` stamped the same millisecond as the `Stop` it raced — and
+   * received after it — is the turn's last tool reporting in, not the turn
+   * restarting. Without the stricter test it flipped `idle` back to `working`
+   * until the decay caught it ten minutes later.
+   */
+  toldTerminalWmMs: number | null;
+  /**
+   * Server-clock ms at which a terminal event TOMBSTONED this session, or null.
+   *
+   * A tombstone, never a deletion: the record is retained with its watermark so
+   * a straggler `PostToolUse` arriving after `SessionEnd` is discarded against
+   * it instead of `upsertFromEvent` resurrecting the session. It is hidden from
+   * `/api/live` (this is what `gone` means — a removal from the payload, never a
+   * rendered `state` value) and aged out on a SHORT TTL. A `SessionStart` or
+   * `UserPromptSubmit` with a NEWER watermark revives it, because Claude Code
+   * reuses the session id on `--resume` and a tombstone must not brick that.
+   */
+  toldGoneAtMs: number | null;
+  /**
+   * True when this session's `working` was ended by the DECAY rather than by a
+   * told `Stop` — i.e. every event of the turn's end was lost. The panel labels
+   * it, because the honest statement is "we inferred this", not "the CLI said
+   * so". Cleared by the next told transition.
+   */
+  inferred: boolean;
+  /**
+   * `PreCompact` fired and nothing has closed it out yet. Cleared by
+   * `PostCompact`, by `SessionStart{source:compact}`, or by the next `Stop` —
+   * belt and braces, because `PostCompact` fired on the mini's probe and not on
+   * the mac pro's.
+   */
+  compactionPending: boolean;
   /** The counter values the last decision was made against. */
   lastCounters: Record<string, number>;
   /** Server-clock ms when a counter last moved; null if never observed. */
@@ -404,10 +929,19 @@ function advanced(prev: Record<string, number>, next: Record<string, number>): b
  * kept the 30-minute fold from ever hiding a 23-day-old ghost.
  */
 export function lastActiveAtMs(s: LiveSessionState): number | null {
-  const seen = [s.lastAdvancedAtMs, s.lastSignalAtMs].filter(
-    (v): v is number => typeof v === "number",
-  );
-  return seen.length ? Math.max(...seen) : null;
+  // `toldPulseAtMs` joined the other two in PR 6, and it is what lets an
+  // EVENT-ONLY session fold: such a record has no counters and often no rows
+  // yet, so both of the original clocks are null forever and a told-idle row
+  // would sit unfolded at the top of the panel for the whole retention bound.
+  //
+  // Written as a fold rather than a filtered `Math.max(...)` because it runs
+  // inside `/api/live`'s per-record scan and inside the store's sort comparator:
+  // the array-and-spread form allocated twice per comparison.
+  let best = -Infinity;
+  if (typeof s.lastAdvancedAtMs === "number" && s.lastAdvancedAtMs > best) best = s.lastAdvancedAtMs;
+  if (typeof s.lastSignalAtMs === "number" && s.lastSignalAtMs > best) best = s.lastSignalAtMs;
+  if (typeof s.toldPulseAtMs === "number" && s.toldPulseAtMs > best) best = s.toldPulseAtMs;
+  return Number.isFinite(best) ? best : null;
 }
 
 /**
@@ -558,7 +1092,51 @@ export function liveState(
     }
   }
 
-  const base: "working" | "idle" = counterWorking || signalWorking ? "working" : "idle";
+  // TOLD STATE (live-agents v2, PR 6). On an ARMED record — one that has ever
+  // received a hook event — the CLI's word is authoritative and the two
+  // extend-only signals above may NO LONGER flip idle -> working. That is the
+  // whole point of the rewrite: without it, a told `Stop` on the mac pro is
+  // flipped back to `working` at the very next poll by rows still landing from
+  // the finished turn, for up to WORKING_WINDOW_MS + REMOTE_SIGNAL_LAG_MS (~4
+  // min) — turning the acceptance test's exact server-side idle into a
+  // four-minute lie. The signals are DEMOTED, not deleted: they still fold
+  // (above), they still feed the agent chips and the burn slice, and here they
+  // are the corroboration that holds off the decay.
+  //
+  // The DECAY is the missed-event backstop. A told `working` whose in-tool set
+  // is empty and which nothing has corroborated for TOLD_DECAY_MS becomes idle
+  // with the `inferred` marker — the honest reading of "every event that would
+  // have ended this turn was lost". While the set is NON-EMPTY the decay is
+  // suspended outright, which is what carries a 20-minute Bash call: the CLI
+  // emits nothing at all between its `PreToolUse` and its `PostToolUse`, so
+  // there is no evidence to decay against and the arm is the evidence.
+  let toldState = prev?.toldState ?? null;
+  let toldAtMs = prev?.toldAtMs ?? null;
+  let inferred = prev?.inferred ?? false;
+  /** True only on the fold that DECAYED this record — never on later ones. */
+  let decayedNow = false;
+  const inTool = prev ? liveArms(prev.inTool, nowMs) : {};
+  if (toldState === "working" && !Object.keys(inTool).length) {
+    const corroborated = [
+      prev?.toldPulseAtMs ?? null,
+      toldAtMs,
+      lastAdvancedAtMs,
+      lastSignalAtMs,
+    ].filter((v): v is number => typeof v === "number");
+    const freshest = corroborated.length ? Math.max(...corroborated) : null;
+    if (freshest === null || nowMs - freshest > TOLD_DECAY_MS) {
+      toldState = "idle";
+      // Backdated to when the evidence ran out, never to now: a session whose
+      // last event was forty minutes ago must not read "idle 0s" at the first
+      // fold that notices.
+      toldAtMs = freshest === null ? nowMs : freshest + TOLD_DECAY_MS;
+      inferred = true;
+      decayedNow = true;
+    }
+  }
+
+  const base: "working" | "idle" =
+    toldState !== null ? toldState : counterWorking || signalWorking ? "working" : "idle";
   // Precedence: a session blocked on a human outranks both other verdicts. It
   // can legitimately coincide with `working` — a subagent keeps writing rows
   // while the main loop waits at a prompt — and when it does, the thing the
@@ -574,6 +1152,7 @@ export function liveState(
     lastAdvancedAtMs,
     lastSignalAtMs,
     nowMs,
+    toldState !== null ? toldAtMs : null,
   );
 
   return {
@@ -584,7 +1163,18 @@ export function liveState(
     lastSignalAtMs,
     needsAttentionAtMs,
     attentionMessage,
-    finishedHintUntilMs: finishedHintFor(prev, state, sinceMs),
+    finishedHintUntilMs: isGone(prev)
+      ? null
+      : finishedHintFor(prev, state, sinceMs, decayedNow),
+    toldState,
+    toldAtMs,
+    toldPulseAtMs: prev?.toldPulseAtMs ?? null,
+    inTool,
+    toldWatermarkMs: prev?.toldWatermarkMs ?? null,
+    toldTerminalWmMs: prev?.toldTerminalWmMs ?? null,
+    toldGoneAtMs: prev?.toldGoneAtMs ?? null,
+    inferred,
+    compactionPending: prev?.compactionPending ?? false,
   };
 }
 
@@ -600,15 +1190,25 @@ export function liveState(
  * Both instants are the states' own (backdated) `sinceMs`, so a session that
  * went quiet while nothing was watching gets a hint window measured from when
  * it ACTUALLY stopped — which, if that was long enough ago, is already over.
+ *
+ * `decayed` suppresses it. A told `working` that ran out of corroboration and
+ * fell to `idle` by the ten-minute decay is the dashboard admitting it lost the
+ * events, and it happens ten minutes AFTER whatever really occurred: pushing
+ * "probably finished" off it is a notification that is both a guess and late, on
+ * a session that may equally have been killed. The armed hint therefore fires on
+ * a told `Stop` — and, on a record no hook has ever reached, on the shipped
+ * heartbeat inference, which is a live signal rather than the absence of one.
  */
 function finishedHintFor(
   prev: LiveSessionState | null,
   state: LiveSessionState["state"],
   sinceMs: number,
+  decayed = false,
 ): number | null {
   if (prev && prev.state === state) return prev.finishedHintUntilMs;
   if (state !== "idle") return null;
   if (prev?.state !== "working") return null;
+  if (decayed) return null;
   return sinceMs - prev.sinceMs >= FINISHED_HINT_MIN_WORK_MS
     ? sinceMs + FINISHED_HINT_WINDOW_MS
     : null;
@@ -646,12 +1246,20 @@ function sinceFor(
   lastAdvancedAtMs: number | null,
   lastSignalAtMs: number | null,
   nowMs: number,
+  /**
+   * When the TOLD verdict last changed, on an armed record; null on an unarmed
+   * one. It replaces every estimate below, because there is nothing to estimate:
+   * the CLI said when the turn ended. (A decayed told-idle passes the backdated
+   * expiry instant here, so it is honest about that too.)
+   */
+  toldAtMs: number | null = null,
 ): number {
   // A REFRESHED stamp re-dates the row even though the state didn't change:
   // the second prompt is the one waiting, and this is the one case where
   // "unchanged state keeps its instant" would show the age of an answered one.
   if (state === "needs-attention" && needsAttentionAtMs !== null) return needsAttentionAtMs;
   if (prev && prev.state === state) return prev.sinceMs;
+  if (toldAtMs !== null) return toldAtMs;
   if (state === "working") {
     const active: number[] = [];
     if (counterWorking && lastAdvancedAtMs !== null) active.push(lastAdvancedAtMs);

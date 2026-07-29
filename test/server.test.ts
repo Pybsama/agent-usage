@@ -14,6 +14,7 @@ import {
   type RunningServer,
 } from "../src/server";
 import type { UsageRow } from "../src/parse";
+import { TOLD_WORKING_TRUST_MS } from "../src/livestate";
 
 // Attribute the fixture transcripts to real project roots, matching the other
 // tests. The fixture data lives under test/fixtures/projects.
@@ -2384,4 +2385,446 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(body.via).toBeNull();
   });
 
+});
+
+// --- POST /api/event (live-agents v2, PR 6) ----------------------------------
+//
+// The told-state ingress, end to end through the real HTTP surface: ingress
+// discipline, the row-creation rule, the transitions, and the two places told
+// state now outranks something that shipped earlier.
+
+describe("POST /api/event", () => {
+  let live: RunningServer;
+  let lbase: string;
+
+  beforeAll(async () => {
+    live = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "no-ratelimits"),
+      heartbeatPath: null,
+      hostAliases: { "example-laptop": "macpro", "example-mini": "mini" },
+    });
+    lbase = `http://127.0.0.1:${live.port}`;
+  });
+
+  afterAll(() => live.stop());
+
+  let wm = Date.now();
+  const post = (path: string, body: unknown, init: RequestInit = {}) =>
+    fetch(lbase + path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+      ...init,
+    });
+  /** One event, with a monotonically advancing watermark so nothing races. */
+  const evBody = (over: Record<string, unknown> = {}) => ({
+    host: "example-laptop",
+    sessionId: "ev-1",
+    event: "UserPromptSubmit",
+    cwd: "/Users/rune/source/private/torrent-manager",
+    entrypoint: "cli",
+    capturedAt: (wm += 1000),
+    ...over,
+  });
+  const sessions = async () =>
+    ((await (await fetch(lbase + "/api/live")).json()).hosts as any[]).flatMap(
+      (h) => h.sessions,
+    );
+  const one = async (id: string) => (await sessions()).find((s: any) => s.sessionId === id);
+
+  test("accepts a well-formed event and resolves the raw hostname", async () => {
+    const res = await post("/api/event", evBody({ sessionId: "ev-accept" }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.host).toBe("macpro");
+    expect(body.outcome).toBe("accepted");
+    expect(body.transition).toBe("applied");
+  });
+
+  test("rejects a malformed body with 400, never a 500", async () => {
+    expect((await post("/api/event", "not json")).status).toBe(400);
+    expect((await post("/api/event", { host: "h", sessionId: "x" })).status).toBe(400);
+    expect((await post("/api/event", { host: "h", sessionId: "a b", event: "Stop" })).status).toBe(400);
+    // An unknown event name: this server would have no idea what it meant.
+    expect((await post("/api/event", evBody({ event: "SessionSuspend" }))).status).toBe(400);
+    // ...including the one the plan expected and PR 0h proved does not exist.
+    expect((await post("/api/event", evBody({ event: "PermissionDenied" }))).status).toBe(400);
+  });
+
+  test("rejects an oversized body on Content-Length, before reading it", async () => {
+    const fat = await post("/api/event", evBody({ cwd: "/x".repeat(4096) }));
+    expect(fat.status).toBe(413);
+    // ...and the connection survives it.
+    expect((await post("/api/event", evBody({ sessionId: "ev-after-fat" }))).status).toBe(200);
+  });
+
+  test("rejects a body with no Content-Length at all", async () => {
+    const chunked = await fetch(lbase + "/api/event", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(JSON.stringify(evBody())));
+          c.close();
+        },
+      }),
+      // @ts-expect-error — Bun/undici requires this for a streaming body.
+      duplex: "half",
+    });
+    expect(chunked.status).toBe(411);
+  });
+
+  test("a GET is not the event route (the method guard is in the condition)", async () => {
+    expect((await fetch(lbase + "/api/event")).status).toBe(404);
+  });
+
+  test("THE ACCEPTANCE TEST, server-side: working on submit, working through a long tool call, idle on Stop", async () => {
+    const sid = "ev-acceptance";
+    await post("/api/event", evBody({ sessionId: sid, event: "UserPromptSubmit" }));
+    expect((await one(sid)).state).toBe("working");
+    // A tool call arms; the CLI then emits NOTHING for its whole duration.
+    await post("/api/event", evBody({ sessionId: sid, event: "PreToolUse", toolName: "Bash", toolUseId: "tu-a" }));
+    expect((await one(sid)).state).toBe("working");
+    // Two polls with no events at all in between — the arm is the evidence.
+    expect((await one(sid)).state).toBe("working");
+    await post("/api/event", evBody({ sessionId: sid, event: "PostToolUse", toolName: "Bash", toolUseId: "tu-a" }));
+    expect((await one(sid)).state).toBe("working");
+    await post("/api/event", evBody({ sessionId: sid, event: "Stop" }));
+    const idle = await one(sid);
+    expect(idle.state).toBe("idle");
+    // Told, not inferred — that distinction is the whole point of the rewrite.
+    expect(idle.inferred).toBe(false);
+    expect(typeof idle.hooksFirstSeenIso).toBe("string");
+    expect(typeof idle.lastEventIso).toBe("string");
+  });
+
+  test("an EVENT-ONLY row renders: project from the event cwd, no cost or context", async () => {
+    const sid = "ev-only";
+    await post("/api/event", evBody({ sessionId: sid, event: "UserPromptSubmit" }));
+    const s = await one(sid);
+    expect(s).toBeDefined();
+    // The DB knows nothing about this session, so the cwd basename is the label.
+    expect(s.project).toBe("torrent-manager");
+    expect(s.projectPending).toBe(true);
+    // Cost and context live in the status-line blob, which has never rendered.
+    // Null says "not reported"; 0 would say "free".
+    expect(s.sessionCostUSD).toBeNull();
+    expect(s.contextPct).toBeNull();
+    expect(s.sessionDurationMs).toBeNull();
+    // NULLABLE, and the client-type change this PR calls out.
+    expect(s.lastHeartbeatIso).toBeNull();
+    expect(s.lastHeartbeatAgeSeconds).toBeNull();
+  });
+
+  test("session_title and model from the events give a beat-less row a real name", async () => {
+    const sid = "ev-titled";
+    await post("/api/event", evBody({
+      sessionId: sid,
+      event: "SessionStart",
+      source: "startup",
+      sessionTitle: "PROBE TITLE ABC",
+      model: "claude-opus-5[1m]",
+    }));
+    // SessionStart alone is existence, not a row.
+    expect(await one(sid)).toBeUndefined();
+    await post("/api/event", evBody({ sessionId: sid, event: "UserPromptSubmit" }));
+    const s = await one(sid);
+    expect(s.title).toBe("PROBE TITLE ABC");
+    expect(s.model).toBe("claude-opus-5[1m]");
+  });
+
+  test("a headless sdk-cli session never gets a row", async () => {
+    // 95 of 127 sessions on a sampled mac pro day were headless.
+    const res = await post("/api/event", evBody({ sessionId: "ev-headless", entrypoint: "sdk-cli" }));
+    expect(res.status).toBe(200);
+    expect((await res.json()).outcome).toBe("suppressed");
+    expect(await one("ev-headless")).toBeUndefined();
+  });
+
+  test("SessionEnd tombstones the session OUT OF THE PAYLOAD — `gone` is never a state value", async () => {
+    const sid = "ev-gone";
+    await post("/api/event", evBody({ sessionId: sid, event: "UserPromptSubmit" }));
+    expect(await one(sid)).toBeDefined();
+    await post("/api/event", evBody({ sessionId: sid, event: "SessionEnd", reason: "clear" }));
+    expect(await one(sid)).toBeUndefined();
+    for (const s of await sessions()) expect(s.state).not.toBe("gone");
+    // A straggler from the finished turn is discarded against the tombstone
+    // rather than resurrecting the session.
+    const straggler = await post("/api/event", {
+      ...evBody({ sessionId: sid, event: "PostToolUse", toolUseId: "tu-late" }),
+      capturedAt: wm - 5_000,
+    });
+    expect((await straggler.json()).transition).toBe("stale");
+    expect(await one(sid)).toBeUndefined();
+    // ...but a newer UserPromptSubmit revives it: `claude --resume` reuses the id.
+    await post("/api/event", evBody({ sessionId: sid, event: "UserPromptSubmit" }));
+    expect((await one(sid)).state).toBe("working");
+  });
+
+  test("every event of a tool-heavy turn is accepted, and no terminal event is ever shed", async () => {
+    // PR 0h gate (e): 24 tool events in 23 s, peak 6/s. Nothing real may be shed.
+    const sid = "ev-heavy";
+    await post("/api/event", evBody({ sessionId: sid, event: "UserPromptSubmit" }));
+    for (let i = 0; i < 12; i++) {
+      const pre = await post("/api/event", evBody({ sessionId: sid, event: "PreToolUse", toolUseId: `tu-${i}` }));
+      const post_ = await post("/api/event", evBody({ sessionId: sid, event: "PostToolUse", toolUseId: `tu-${i}` }));
+      expect((await pre.json()).outcome).toBe("accepted");
+      expect((await post_.json()).outcome).toBe("accepted");
+    }
+    // Now exhaust the bucket deliberately with shed-able events...
+    for (let i = 0; i < 200; i++) {
+      await post("/api/event", evBody({ sessionId: sid, event: "PreToolUse", toolUseId: `flood-${i}` }));
+    }
+    // ...and the `Stop` that reconciles the whole turn still lands.
+    const stop = await post("/api/event", evBody({ sessionId: sid, event: "Stop" }));
+    expect((await stop.json()).outcome).toBe("accepted");
+    expect((await one(sid)).state).toBe("idle");
+  });
+
+  test("told-working outranks the CLI's idle_prompt timer, but not a permission prompt", async () => {
+    // Hazard 2 (mini): `idle_prompt` fired on a session whose backgrounded shell
+    // was still running, and the server painted it needs-attention — the exact
+    // false red this feature exists to avoid.
+    // On the OTHER machine deliberately: the rate ceiling is per host, and the
+    // tool-heavy test above just emptied the mac pro's bucket.
+    const sid = "ev-attn";
+    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "UserPromptSubmit" }));
+    const timer = await post("/api/attention", {
+      host: "example-mini",
+      sessionId: sid,
+      notificationType: "idle_prompt",
+      message: "Claude is waiting for your input",
+    });
+    expect((await timer.json()).outcome).toBe("told-working");
+    expect((await one(sid)).state).toBe("working");
+    // A permission prompt on a working session is not a contradiction at all —
+    // the tool call that raised it IS the work.
+    const perm = await post("/api/attention", {
+      host: "example-mini",
+      sessionId: sid,
+      notificationType: "permission_prompt",
+      message: "Claude needs your permission to use Bash",
+    });
+    expect((await perm.json()).outcome).toBe("accepted");
+    expect((await one(sid)).state).toBe("needs-attention");
+    // ...and a told clear outranks the shipped counter latch: no counter has
+    // moved and no transcript row has landed, but the CLI says the session went
+    // on with its work.
+    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "PreToolUse", toolUseId: "tu-approved" }));
+    expect((await one(sid)).state).toBe("working");
+  });
+
+  test("an internal SubagentStop makes no row and touches nothing", async () => {
+    // Amendment 6: ignored for ALL state and counting purposes. It used to be
+    // filtered inside the transition table, which is one layer too late — the
+    // store had already minted a record for it (an internal summariser trails
+    // almost every `Stop`, so every session got a phantom sibling row) and had
+    // already refreshed `lastEventAtMs` on the ones that existed.
+    const sid = "ev-internal";
+    const res = await post("/api/event", evBody({
+      sessionId: sid,
+      host: "example-mini",
+      event: "SubagentStop",
+      agentId: "abf234d98bcd6336b",
+      agentType: "",
+    }));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.outcome).toBe("ignored");
+    expect(body.transition).toBe("ignored");
+    expect(await one(sid)).toBeUndefined();
+    // ...and it does not refresh an EXISTING row's event clock either.
+    const live = "ev-internal-host";
+    await post("/api/event", evBody({ sessionId: live, host: "example-mini", event: "UserPromptSubmit" }));
+    const before = (await one(live)).lastEventIso;
+    await Bun.sleep(5);
+    await post("/api/event", evBody({
+      sessionId: live,
+      host: "example-mini",
+      event: "SubagentStop",
+      agentId: "abf234d98bcd6336c",
+      agentType: "",
+    }));
+    expect((await one(live)).lastEventIso).toBe(before);
+  });
+
+  test("a SUPPRESSED headless event costs nothing — no bucket token, no reclaim, no resolution", async () => {
+    // A probe caught the capacity precheck's `reclaim` deleting a real
+    // folded-idle row on behalf of an event that was then dropped as headless:
+    // the store paid the eviction and the panel lost a row for a session that
+    // never existed. Suppression now happens before the bucket, the precheck
+    // and the resolver, so the only thing it costs is a map scan.
+    const res = await post("/api/event", evBody({
+      sessionId: "ev-suppressed-cheap",
+      host: "example-mini",
+      entrypoint: "sdk-cli",
+    }));
+    const body = await res.json();
+    expect(body.outcome).toBe("suppressed");
+    // No host label, because the resolver was never consulted.
+    expect(body.host).toBeNull();
+    expect(await one("ev-suppressed-cheap")).toBeUndefined();
+  });
+
+  test("a tombstoned session cannot be stamped at all", async () => {
+    const sid = "ev-attn-gone";
+    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "UserPromptSubmit" }));
+    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "SessionEnd", reason: "clear" }));
+    expect(await one(sid)).toBeUndefined();
+    const stamp = await post("/api/attention", {
+      host: "example-mini",
+      sessionId: sid,
+      notificationType: "permission_prompt",
+      message: "Claude needs your permission to use Bash",
+    });
+    expect((await stamp.json()).outcome).toBe("gone");
+    // No red state was written onto a record the payload has already dropped —
+    // it stays gone rather than reappearing as a permanent sort-first ghost.
+    expect(await one(sid)).toBeUndefined();
+  });
+
+  test("the told-idle bound is its own field, not a redefinition of staleAfterSeconds", async () => {
+    const body = await (await fetch(lbase + "/api/live")).json();
+    // `staleAfterSeconds` is fed from STALE_SNAPSHOT_SECONDS, which also governs
+    // rate-limit snapshot staleness at two unrelated sites — widening it there
+    // would have quietly stopped the limits panel flagging a stale snapshot.
+    expect(body.staleAfterSeconds).toBe(15 * 60);
+    expect(body.toldIdleAfterSeconds).toBe(90 * 60);
+  });
+});
+
+// --- idle_prompt against a STALE told-working (the lost-Stop shape) ----------
+//
+// Its own server, because the record has to be OLDER than the trust window and
+// the only honest way to age one across a real HTTP surface is to load it from
+// a mirror. That is also the realistic path: this is exactly the state a
+// restart finds a session in after its `Stop` went missing.
+
+describe("POST /api/attention against a stale told-working", () => {
+  let live: RunningServer;
+  let lbase: string;
+  let mirrorPath: string;
+  const SID = "attn-stale-1";
+
+  /** A mirrored record: armed, told-working, last pulse `pulseAgoMs` ago. */
+  const writeMirror = (pulseAgoMs: number, inTool: Record<string, number>) => {
+    const now = Date.now();
+    const at = now - pulseAgoMs;
+    writeFileSync(
+      mirrorPath,
+      JSON.stringify({
+        version: 2,
+        writtenAtMs: now,
+        records: [
+          {
+            host: "mini",
+            hostVia: "alias",
+            rawHost: "example-mini",
+            sessionId: SID,
+            latest: null,
+            receivedAtMs: null,
+            lastEventAtMs: at,
+            hooksFirstSeenMs: at,
+            entrypoint: "cli",
+            renderable: true,
+            eventCwd: "/Users/rune/source/private/torrent-manager",
+            eventTitle: null,
+            eventModel: null,
+            firstSeenMs: at,
+            derived: {
+              state: "working",
+              sinceMs: at,
+              lastCounters: {},
+              lastAdvancedAtMs: null,
+              lastSignalAtMs: null,
+              needsAttentionAtMs: null,
+              attentionMessage: null,
+              finishedHintUntilMs: null,
+              toldState: "working",
+              toldAtMs: at,
+              toldPulseAtMs: at,
+              inTool,
+              toldWatermarkMs: at,
+              toldTerminalWmMs: null,
+              toldGoneAtMs: null,
+              inferred: false,
+              compactionPending: false,
+            },
+          },
+        ],
+      }),
+    );
+  };
+
+  const start = async () => {
+    live = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "no-ratelimits"),
+      heartbeatPath: mirrorPath,
+      hostAliases: { "example-mini": "mini" },
+    });
+    lbase = `http://127.0.0.1:${live.port}`;
+  };
+
+  const timer = () =>
+    fetch(lbase + "/api/attention", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        host: "example-mini",
+        sessionId: SID,
+        notificationType: "idle_prompt",
+        message: "Claude is waiting for your input",
+      }),
+    });
+
+  const state = async () => {
+    const body = await (await fetch(lbase + "/api/live")).json();
+    return (body.hosts as any[])
+      .flatMap((h) => h.sessions)
+      .find((s: any) => s.sessionId === SID);
+  };
+
+  beforeAll(() => {
+    mirrorPath = join(mkdtempSync(join(tmpdir(), "attn-stale-")), "heartbeats.json");
+  });
+  afterAll(() => live?.stop());
+
+  test("an UNCORROBORATED told-working accepts the stamp instead of swallowing it", async () => {
+    // The lost-`Stop` shape: told-working, empty in-tool set, nothing since
+    // before the turn ended. The record holds that claim for the full
+    // ten-minute decay, and the CLI fires `idle_prompt` exactly ONCE at +60 s —
+    // so dropping it against the raw flag meant the row never went red at all.
+    writeMirror(TOLD_WORKING_TRUST_MS + 60_000, {});
+    await start();
+    expect((await timer().then((r) => r.json())).outcome).toBe("accepted");
+    expect((await state()).state).toBe("needs-attention");
+    live.stop();
+  });
+
+  test("a LIVE in-tool arm still outranks the timer, however old the pulse", async () => {
+    // Hazard 2, and the reason the override exists: a tool call the CLI started
+    // and has not ended is the strongest statement there is that the session is
+    // mid-turn. A 20-minute Bash is exactly an old pulse with a live arm.
+    writeMirror(TOLD_WORKING_TRUST_MS + 60_000, { "tu-long": Date.now() - 60_000 });
+    await start();
+    expect((await timer().then((r) => r.json())).outcome).toBe("told-working");
+    expect((await state()).state).toBe("working");
+    live.stop();
+  });
+
+  test("a FRESH told-working still drops it — the shipped behaviour is intact", async () => {
+    writeMirror(5_000, {});
+    await start();
+    expect((await timer().then((r) => r.json())).outcome).toBe("told-working");
+    expect((await state()).state).toBe("working");
+  });
 });

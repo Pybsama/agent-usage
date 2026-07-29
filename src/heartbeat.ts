@@ -41,7 +41,12 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { LiveSessionState } from "./livestate";
+// A genuine import cycle with events.ts (it takes this file's identity regexes,
+// this file takes its headless-entrypoint constant) and a safe one: neither
+// module reads the other's exports at evaluation time, only inside functions.
+// Duplicating either constant instead is how the two copies drift.
+import { HEADLESS_ENTRYPOINT, type HookEvent } from "./events";
+import { goneAtMs, IDLE_FOLD_MS, isGone, type LiveSessionState } from "./livestate";
 
 /** Default mirror file for the in-memory store (see `HeartbeatStore`). */
 export const DEFAULT_HEARTBEAT_PATH = "data/heartbeats.json";
@@ -80,8 +85,53 @@ export const HEARTBEAT_MAX_SESSIONS_PER_HOST = 64;
  */
 export const HEARTBEAT_MAX_SESSIONS_TOTAL = 512;
 
-/** Session ids are uuids; anything else is a malformed or hostile sender. */
-const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+/**
+ * Interim upper bound on how long a TOLD-IDLE session is retained (PR 6).
+ *
+ * Told-idle rows are the headline feature — an idle session emits nothing at
+ * all, so the 15-minute heartbeat-silence eviction would delete exactly the rows
+ * this rewrite exists to keep. The design's real bound is 24 hours, but that
+ * arrives WITH PR 7's reaper: shipping 24 h before anything can detect a gone
+ * session means every crashed session ghosts for a day. 90 minutes is the
+ * interim — long enough that "leave it untouched for 20 minutes" (the acceptance
+ * test) is nowhere near it, short enough that a ghost clears itself within the
+ * hour.
+ */
+export const TOLD_IDLE_MAX_MS = 90 * 60_000;
+
+/**
+ * How long a TOMBSTONE is retained before eviction.
+ *
+ * Sized to the straggler window, not to the record's lifetime: the tombstone's
+ * whole job is to be there when a `PostToolUse` that raced its `SessionEnd`
+ * arrives, so that `upsertFromEvent` discards it instead of resurrecting the
+ * session. Ten minutes is far beyond any observed POST delay and short enough
+ * that tombstones are never a meaningful share of the store — which matters,
+ * because they are the FIRST thing evicted when a host approaches its ceiling.
+ */
+export const TOMBSTONE_TTL_MS = 10 * 60_000;
+
+/**
+ * How long after a tombstone a HEARTBEAT is still treated as a straggler rather
+ * than as proof the session is alive.
+ *
+ * The status line renders roughly every 10 s (self-throttled to >= 8 s), so a
+ * beat that lands within one render interval of a `SessionEnd` is most likely
+ * the one that was already in flight when the session ended — believing it
+ * would undo a correct tombstone. Anything later is a render by a process that
+ * is still running, which no terminal event has any business outranking; see
+ * the revival branch in `record`.
+ */
+export const TOMBSTONE_REVIVAL_GRACE_MS = 15_000;
+
+/**
+ * Session ids are uuids; anything else is a malformed or hostile sender.
+ *
+ * Exported since PR 6: `parseHookEvent` validates the same id space (it comes
+ * from the same CLI) and must apply the same rule, at full length, rather than
+ * carrying a second copy that can drift.
+ */
+export const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 /**
  * `hostname -s`, held to the same charset as the session id.
@@ -92,7 +142,7 @@ const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
  * would also let one machine occupy several host groups by suffix, so anything
  * off-charset (or over-long) is refused outright.
  */
-const HOST_RE = /^[A-Za-z0-9._-]{1,64}$/;
+export const HOST_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 /** One condensed status-line blob, exactly as the capture script sends it. */
 export interface Heartbeat {
@@ -122,7 +172,17 @@ export interface Heartbeat {
   capturedAt: string | null;
 }
 
-/** One live session as held in the store. */
+/**
+ * One live session as held in the store.
+ *
+ * EXISTENCE IS DECOUPLED FROM HEARTBEATS (live-agents v2, PR 6). Through PR 5
+ * this record equated the two: `latest` was non-optional, `record()` only
+ * accepted a blob, eviction ran on the heartbeat receive clock, and the mirror
+ * loader discarded anything without a valid blob. On the mac pro those two
+ * lifetimes are now disjoint — an idle session emits no blobs at all, and a
+ * headless one emits nothing but events — so both clocks are nullable and every
+ * `latest.*` read is guarded.
+ */
 export interface HeartbeatRecord {
   /** Host in the CONFIG vocabulary (`mini` / `macpro`), post-alias-resolution. */
   host: string;
@@ -131,11 +191,56 @@ export interface HeartbeatRecord {
   /** The `hostname -s` the sender actually reported. */
   rawHost: string;
   sessionId: string;
-  /** Latest heartbeat for this key; earlier ones are discarded, not merged. */
-  latest: Heartbeat;
-  /** SERVER receive time (ms). The only clock staleness is measured against. */
-  receivedAtMs: number;
-  /** Server receive time of the FIRST heartbeat seen for this key. */
+  /**
+   * Latest heartbeat for this key, or NULL for an event-only record — a session
+   * the hooks told us about that has never rendered a status line (an idle mac
+   * pro session, from the moment the server restarts onward). Earlier beats are
+   * discarded, not merged.
+   */
+  latest: Heartbeat | null;
+  /**
+   * SERVER receive time of the last HEARTBEAT (ms), or null when none has ever
+   * arrived. Null is not "old": it means this clock does not apply to this
+   * record, and every consumer has to say which of the two clocks it means.
+   */
+  receivedAtMs: number | null;
+  /** SERVER receive time of the last HOOK EVENT (ms), or null when none has. */
+  lastEventAtMs: number | null;
+  /**
+   * SERVER receive time of the FIRST hook event ever seen for this record —
+   * "armed since", surfaced on `/api/live` as `hooksFirstSeenIso`.
+   *
+   * Held per RECORD and never per host: the paste arms a machine going forward,
+   * so a host-level flag would strand every pre-paste session as permanently
+   * idle. Kept SEPARATE from `lastEventAtMs` (activity) because a healthy
+   * all-idle host emits nothing for hours, and a rolling "no events lately"
+   * window would declare exactly the feature's headline case unarmed.
+   */
+  hooksFirstSeenMs: number | null;
+  /**
+   * `CLAUDE_CODE_ENTRYPOINT` as last reported — `cli` for interactive, `sdk-cli`
+   * for `claude -p`. The row-creation rule's honest discriminator (nothing in
+   * any hook PAYLOAD distinguishes the two).
+   */
+  entrypoint: string | null;
+  /**
+   * Whether this session has earned a panel row yet.
+   *
+   * A `SessionStart` alone upserts existence but renders nothing: hooks fire for
+   * every headless invocation reading the same settings.json, and 95 of the mac
+   * pro's 127 sessions on a sampled day had fewer than five messages. The row
+   * arrives with the first proof of interactivity — a `UserPromptSubmit`, any
+   * non-`SessionStart` event, or a heartbeat (a TUI renders; a headless run
+   * does not).
+   */
+  renderable: boolean;
+  /** The session's `cwd` from its events — how a beat-less row gets a project. */
+  eventCwd: string | null;
+  /** `session_title` from an event, when the session is named. */
+  eventTitle: string | null;
+  /** `model` from an interactive `SessionStart`, when it carried one. */
+  eventModel: string | null;
+  /** Server receive time of the FIRST signal of any kind for this key. */
   firstSeenMs: number;
   /**
    * Working/idle verdict for this key, or null until something has computed
@@ -193,7 +298,40 @@ function parseDerived(raw: unknown): LiveSessionState | null {
     attentionMessage:
       needsAttentionAtMs === null ? null : str(o.attentionMessage, ATTENTION_MESSAGE_MAX_CHARS),
     finishedHintUntilMs: mirroredMs(o.finishedHintUntilMs),
+    // TOLD state (PR 6). Restored for the same reason the counters are: a deploy
+    // must not blank the one thing that keeps idle sessions on the panel. A
+    // mirror written before these fields existed reads as an UNARMED record
+    // (`toldState: null`), which is the correct reading of it — that server
+    // never saw a hook event — and the next event re-arms it.
+    toldState: o.toldState === "working" || o.toldState === "idle" ? o.toldState : null,
+    toldAtMs: mirroredMs(o.toldAtMs),
+    toldPulseAtMs: mirroredMs(o.toldPulseAtMs),
+    inTool: parseInTool(o.inTool),
+    toldWatermarkMs: mirroredMs(o.toldWatermarkMs),
+    toldTerminalWmMs: mirroredMs(o.toldTerminalWmMs),
+    toldGoneAtMs: mirroredMs(o.toldGoneAtMs),
+    inferred: o.inferred === true,
+    compactionPending: o.compactionPending === true,
   };
+}
+
+/**
+ * Accept a mirrored in-tool set: id-shaped keys, finite arm instants, capped.
+ *
+ * Re-validated on load rather than trusted: this file is on disk in a dir a
+ * deploy can touch, and the set's keys arrive off an unauthenticated ingress. An
+ * unbounded or garbage set here would suspend the decay forever on whatever
+ * session it was attached to.
+ */
+function parseInTool(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (Object.keys(out).length >= 64) break;
+    if (!SESSION_ID_RE.test(k)) continue;
+    if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+  }
+  return out;
 }
 
 /**
@@ -231,6 +369,18 @@ export interface AttentionSignal {
   sessionId: string;
   /** Sanitized excerpt of the hook's `message`, or null when it carried none. */
   message: string | null;
+  /**
+   * The hook's `notification_type` (`permission_prompt`, `idle_prompt`, …), or
+   * null on a stamp from a capture script that predates PR 6.
+   *
+   * Carried because the two types mean opposite things about a session that the
+   * hooks say is WORKING. A `permission_prompt` on a working session is exactly
+   * right — the tool call that raised it is the work. An `idle_prompt` on one is
+   * a false red: the mini's probe caught the CLI's 60-second idle notification
+   * firing while a backgrounded shell was still running, and the server painted
+   * that session needs-attention. Told-working outranks it; see `/api/attention`.
+   */
+  notificationType: string | null;
   /** Sender's clock at capture. DIAGNOSTIC ONLY — see the file header. */
   capturedAt: string | null;
 }
@@ -276,22 +426,37 @@ export function sanitizeAttentionMessage(raw: unknown): string | null {
  * which is one fewer thing an unauthenticated sender can spend.
  */
 export function parseAttention(raw: unknown): AttentionSignal | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const o = raw as Record<string, unknown>;
-  const host = typeof o.host === "string" ? o.host.trim() : "";
-  if (!HOST_RE.test(host)) return null;
-  const sessionId = typeof o.sessionId === "string" ? o.sessionId.trim() : "";
-  if (!SESSION_ID_RE.test(sessionId)) return null;
+  const id = parseIdentity(raw);
+  if (!id) return null;
+  const { o, host, sessionId } = id;
   return {
     host,
     sessionId,
     message: sanitizeAttentionMessage(o.message),
+    notificationType: str(o.notificationType, 40),
     capturedAt: str(o.capturedAt, 40),
   };
 }
 
-/** Cap a string field, or return null when it isn't a usable string. */
-function str(v: unknown, max: number): string | null {
+/**
+ * The `notification_type` that is a TIMER, not a request.
+ *
+ * `idle_prompt` fires 60 seconds after `Stop` on a genuinely idle session
+ * (measured, replicated three times on the mini) — which is fine — and ALSO on a
+ * session whose backgrounded work is still running, which is the false red this
+ * whole feature exists to avoid. It is the only notification type whose meaning
+ * a told-working state contradicts, so it is the only one told state overrides.
+ */
+export const ATTENTION_TIMER_TYPE = "idle_prompt";
+
+/**
+ * Cap a string field, or return null when it isn't a usable string.
+ *
+ * Exported for `events.ts`, which validates a third body off the same
+ * unauthenticated ingress and had an identical private copy. One definition,
+ * because "what counts as a usable string here" is one decision.
+ */
+export function str(v: unknown, max: number): string | null {
   if (typeof v !== "string") return null;
   const t = v.trim();
   if (!t) return null;
@@ -299,10 +464,32 @@ function str(v: unknown, max: number): string | null {
 }
 
 /** A finite number in [min, max], or null. Rejects (rather than clamps) NaN. */
-function num(v: unknown, min: number, max: number): number | null {
+export function num(v: unknown, min: number, max: number): number | null {
   if (typeof v !== "number" || !Number.isFinite(v)) return null;
   if (v < min || v > max) return null;
   return v;
+}
+
+/**
+ * The identity preamble every one of the three live ingresses runs: the decoded
+ * body must be a plain object carrying a charset-valid `host` and `sessionId`.
+ *
+ * Shared rather than copied because the strictness is the security property, not
+ * a style: both fields are validated at FULL length and never truncated first (a
+ * 400-char session id sliced to 128 would be accepted as some other session's
+ * prefix, and a truncated hostname would silently found a host group), and three
+ * copies of that rule is three places for one of them to relax.
+ */
+export function parseIdentity(
+  raw: unknown,
+): { o: Record<string, unknown>; host: string; sessionId: string } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const host = typeof o.host === "string" ? o.host.trim() : "";
+  if (!HOST_RE.test(host)) return null;
+  const sessionId = typeof o.sessionId === "string" ? o.sessionId.trim() : "";
+  if (!SESSION_ID_RE.test(sessionId)) return null;
+  return { o, host, sessionId };
 }
 
 /**
@@ -317,17 +504,11 @@ function num(v: unknown, min: number, max: number): number | null {
  * failing the whole beat.
  */
 export function parseHeartbeat(raw: unknown): Heartbeat | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const o = raw as Record<string, unknown>;
-
-  // Both key fields are validated at FULL length, never truncated first: a
-  // 400-char session id truncated to 128 would be accepted as some other
-  // session's prefix, and a truncated hostname would silently found a new host
-  // group. Length is part of the shape, so an over-long value is a rejection.
-  const host = typeof o.host === "string" ? o.host.trim() : "";
-  if (!HOST_RE.test(host)) return null;
-  const sessionId = typeof o.sessionId === "string" ? o.sessionId.trim() : "";
-  if (!SESSION_ID_RE.test(sessionId)) return null;
+  // Both key fields are validated at FULL length, never truncated first — see
+  // `parseIdentity`, which is that rule, shared with the other two ingresses.
+  const id = parseIdentity(raw);
+  if (!id) return null;
+  const { o, host, sessionId } = id;
 
   return {
     host,
@@ -352,14 +533,54 @@ export interface HeartbeatStoreOptions {
    * load and the writes (tests, and any read-only deployment).
    */
   path?: string | null;
-  /** Age (ms) at which a key with no fresh heartbeat is evicted. */
+  /**
+   * Age (ms) at which an UNARMED key with no fresh heartbeat is evicted.
+   *
+   * Deliberately still fed from `STALE_SNAPSHOT_SECONDS` by the server, and
+   * deliberately NOT redefined: that constant also governs rate-limit snapshot
+   * staleness at two unrelated sites. The told-idle bound is its own option
+   * below rather than a redefinition of this one.
+   */
   staleMs?: number;
+  /**
+   * Age (ms) at which a TOLD-IDLE key is evicted — the interim ~90 min bound
+   * (see `TOLD_IDLE_MAX_MS`); PR 7 raises it to 24 h once the reaper can detect
+   * a gone session.
+   */
+  toldIdleMs?: number;
+  /** How long a tombstone is kept for straggler matching (`TOMBSTONE_TTL_MS`). */
+  tombstoneTtlMs?: number;
   minIntervalMs?: number;
   maxPerHost?: number;
   /** Ceiling across ALL hosts — the cap that actually bounds the map. */
   maxTotal?: number;
   /** Minimum spacing between mirror writes; the map itself is the source of truth. */
   mirrorIntervalMs?: number;
+}
+
+/** What `HeartbeatStore.upsertFromEvent` did with an event. All are non-errors. */
+export type EventOutcome = "accepted" | "over-capacity" | "suppressed";
+
+/**
+ * The clock a record's AGE is measured on: the freshest of its two receive
+ * clocks, or its first-seen instant when it has somehow neither.
+ *
+ * Every ordering, eviction and fold decision that used to read `receivedAtMs`
+ * reads this instead — that field is null on an event-only record, and
+ * `NaN`-comparing it silently failed OPEN (`NaN < 4000` is false, so `precheck`
+ * would have waved through every beat) or never at all (`NaN > staleMs` is
+ * false, so `evict` would have kept a record forever).
+ */
+export function recordActivityMs(rec: HeartbeatRecord): number {
+  // A fold, not a filtered `Math.max(...)`: this is the store's sort key and is
+  // called twice per comparison in `entries`, plus once per record in `evict`
+  // and `reclaim`. The array-and-spread form allocated on every one of them.
+  let best = -Infinity;
+  const r = rec.receivedAtMs;
+  if (typeof r === "number" && Number.isFinite(r)) best = r;
+  const e = rec.lastEventAtMs;
+  if (typeof e === "number" && Number.isFinite(e) && e > best) best = e;
+  return Number.isFinite(best) ? best : rec.firstSeenMs;
 }
 
 const KEY_SEP = "\u0000";
@@ -375,6 +596,8 @@ export class HeartbeatStore {
   private readonly map = new Map<string, HeartbeatRecord>();
   private readonly path: string | null;
   readonly staleMs: number;
+  readonly toldIdleMs: number;
+  private readonly tombstoneTtlMs: number;
   private readonly minIntervalMs: number;
   private readonly maxPerHost: number;
   private readonly maxTotal: number;
@@ -385,6 +608,8 @@ export class HeartbeatStore {
   constructor(opts: HeartbeatStoreOptions = {}) {
     this.path = opts.path === undefined ? DEFAULT_HEARTBEAT_PATH : opts.path;
     this.staleMs = opts.staleMs ?? 15 * 60_000;
+    this.toldIdleMs = opts.toldIdleMs ?? TOLD_IDLE_MAX_MS;
+    this.tombstoneTtlMs = opts.tombstoneTtlMs ?? TOMBSTONE_TTL_MS;
     this.minIntervalMs = opts.minIntervalMs ?? HEARTBEAT_MIN_INTERVAL_MS;
     this.maxPerHost = opts.maxPerHost ?? HEARTBEAT_MAX_SESSIONS_PER_HOST;
     this.maxTotal = opts.maxTotal ?? HEARTBEAT_MAX_SESSIONS_TOTAL;
@@ -421,10 +646,55 @@ export class HeartbeatStore {
   precheck(sessionId: string, nowMs: number): RecordOutcome | null {
     const existing = this.findBySession(sessionId);
     if (existing) {
-      return nowMs - existing[1].receivedAtMs < this.minIntervalMs ? "throttled" : null;
+      // NULL-CLOCK SEMANTICS, stated: the heartbeat throttle is keyed to the
+      // HEARTBEAT clock alone, so a record that has never had a beat (an
+      // event-only session whose status line has not rendered yet) is never
+      // throttled. That is the intended reading — its first beat should land
+      // immediately — and it is now explicit rather than an accident of
+      // `NaN < 4000` being false, which failed open in the same direction by
+      // luck rather than by decision.
+      const last = existing[1].receivedAtMs;
+      return last !== null && nowMs - last < this.minIntervalMs ? "throttled" : null;
     }
+    return this.capacityForNewKey(nowMs);
+  }
+
+  /**
+   * The capacity half both prechecks share: evict what has aged out, then answer
+   * whether a NEW key would fit (shedding a tombstone or a ghost if it must).
+   *
+   * It is deliberately the same code for both ingresses rather than the same
+   * three lines twice — the sequence has a side effect (`evict`, then `reclaim`)
+   * whose ORDER is load-bearing, and two copies of it is two places for that
+   * order to drift.
+   */
+  private capacityForNewKey(nowMs: number): "over-capacity" | null {
     this.evict(nowMs);
-    return this.map.size >= this.maxTotal ? "over-capacity" : null;
+    return this.map.size >= this.maxTotal && !this.reclaim(null, nowMs)
+      ? "over-capacity"
+      : null;
+  }
+
+  /**
+   * The capacity verdict for a NEW event-borne session, without resolving its
+   * host — the same precheck-before-resolve discipline the heartbeat path uses,
+   * and for the same reason: without it, every novel session id an
+   * unauthenticated sender invents buys an unthrottled DB lookup.
+   *
+   * There is no rate half here: the per-HOST token bucket in front of
+   * `/api/event` is the rate ceiling (see events.ts), and a per-session floor is
+   * exactly the shape that would drop the `Stop` after a turn's last tool call.
+   *
+   * It takes the record the handler ALREADY found rather than a session id, so
+   * one event costs one `findBySession` instead of three (precheck, upsert, and
+   * the handler's own headless-suppression test). It also has a side effect —
+   * `evict` and possibly `reclaim` — so the handler must not reach it with an
+   * event it is going to suppress: a probe caught the reclaim deleting a real
+   * folded-idle row on behalf of a headless invocation that was then dropped.
+   */
+  precheckEvent(existing: HeartbeatRecord | null, nowMs: number): "over-capacity" | null {
+    if (existing) return null;
+    return this.capacityForNewKey(nowMs);
   }
 
   /**
@@ -452,7 +722,11 @@ export class HeartbeatStore {
     const existing = this.findBySession(hb.sessionId);
     if (existing) {
       const [prevKey, prev] = existing;
-      if (nowMs - prev.receivedAtMs < this.minIntervalMs) return "throttled";
+      // Null heartbeat clock => no beat has ever been throttled against, so the
+      // first beat for an event-only record always lands. See `precheck`.
+      if (prev.receivedAtMs !== null && nowMs - prev.receivedAtMs < this.minIntervalMs) {
+        return "throttled";
+      }
       if (prevKey !== key) {
         this.map.delete(prevKey);
         prev.host = resolved.host;
@@ -462,6 +736,25 @@ export class HeartbeatStore {
       prev.receivedAtMs = nowMs;
       prev.rawHost = hb.host;
       prev.hostVia = resolved.via;
+      // A status line renders only for an interactive TUI, so a beat is proof of
+      // interactivity in its own right — the other half of the row-creation rule
+      // (see `renderable`), and the reason a session already open at paste time
+      // shows up without waiting for its next prompt.
+      prev.renderable = true;
+      // ...which makes it a REVIVAL too, on the same footing as `SessionStart`
+      // and `UserPromptSubmit` (see `applyHookEvent`). A tombstone is a claim
+      // that the session is over; a status line that renders after it is the
+      // session saying otherwise, and without this a live session tombstoned by
+      // a spurious `SessionEnd{other}` was hidden for the whole 10-minute TTL
+      // and then REBORN as a new record, losing its history and its clocks.
+      // The grace is what keeps a beat that was already in flight when the
+      // session really ended from undoing a correct tombstone: the status line
+      // renders about every 10 s, so anything later than that is a new render
+      // by a process that is still alive.
+      const goneMs = goneAtMs(prev.derived);
+      if (goneMs !== null && nowMs - goneMs > TOMBSTONE_REVIVAL_GRACE_MS && prev.derived) {
+        prev.derived = { ...prev.derived, toldGoneAtMs: null };
+      }
       this.map.set(key, prev);
       this.dirty = true;
       this.mirror(nowMs);
@@ -471,11 +764,7 @@ export class HeartbeatStore {
     // New key: enforce the ceilings, but only after clearing out dead entries —
     // a machine that churns through short sessions would otherwise hit the cap
     // on stale keys that were about to be evicted anyway.
-    this.evict(nowMs);
-    if (this.map.size >= this.maxTotal) return "over-capacity";
-    let onHost = 0;
-    for (const r of this.map.values()) if (r.host === resolved.host) onHost++;
-    if (onHost >= this.maxPerHost) return "over-capacity";
+    if (!this.makeRoom(resolved.host, nowMs)) return "over-capacity";
 
     this.map.set(key, {
       host: resolved.host,
@@ -484,12 +773,189 @@ export class HeartbeatStore {
       sessionId: hb.sessionId,
       latest: hb,
       receivedAtMs: nowMs,
+      lastEventAtMs: null,
+      hooksFirstSeenMs: null,
+      entrypoint: null,
+      renderable: true,
+      eventCwd: null,
+      eventTitle: null,
+      eventModel: null,
       firstSeenMs: nowMs,
       derived: null,
     });
     this.dirty = true;
     this.mirror(nowMs);
     return "accepted";
+  }
+
+  /**
+   * Create or refresh the record ONE hook event belongs to.
+   *
+   * This is the path that decouples existence from heartbeats: it can MINT a
+   * record for a session that has never rendered a status line, which is the
+   * normal case on the mac pro (an idle session emits no blobs at all) and the
+   * only case for a session opened after the last restart on a host whose
+   * dashboard is asleep.
+   *
+   * It resolves the host itself — with the resolver's negative-TTL memo, which
+   * is load-bearing here rather than merely nice: a brand-new session has NO
+   * rows in `messages`, so the DB tier necessarily answers "unknown", and
+   * without the negative TTL that answer would be cached for the session's whole
+   * life and the row would sit under a raw hostname forever.
+   *
+   * NO STATE IS DECIDED HERE. The transition table is `applyHookEvent`'s, called
+   * by the endpoint on the record this returns — the store's job is where the
+   * record lives, not what it means.
+   *
+   * `suppressed` is the row-creation rule at its cheapest: a headless
+   * `claude -p` event that would CREATE a record is dropped outright rather than
+   * stored-and-hidden. Storing them would let a scripted host burn its whole
+   * 64-session ceiling on invocations that live six seconds and can never
+   * appear on the panel — a silent lockout of the real sessions, which is the
+   * exact failure the ceiling exists to prevent.
+   */
+  upsertFromEvent(
+    ev: HookEvent,
+    resolved: { host: string; via: "alias" | "db" | "raw" },
+    nowMs: number,
+    /**
+     * The record the handler already looked up, when it has one. `undefined`
+     * means "look it up here" (the store's own tests, and any caller that has
+     * not); an explicit `null` means "known absent" and skips the scan.
+     */
+    known?: HeartbeatRecord | null,
+  ): { outcome: EventOutcome; rec: HeartbeatRecord | null } {
+    const key = HeartbeatStore.key(resolved.host, ev.sessionId);
+    const existing =
+      known === undefined
+        ? this.findBySession(ev.sessionId)
+        : known
+          ? ([HeartbeatStore.key(known.host, known.sessionId), known] as [string, HeartbeatRecord])
+          : null;
+    if (existing) {
+      const [prevKey, prev] = existing;
+      if (prevKey !== key) {
+        this.map.delete(prevKey);
+        prev.host = resolved.host;
+      }
+      prev.rawHost = ev.host;
+      prev.hostVia = resolved.via;
+      prev.lastEventAtMs = nowMs;
+      prev.hooksFirstSeenMs = prev.hooksFirstSeenMs ?? nowMs;
+      if (ev.entrypoint) prev.entrypoint = ev.entrypoint;
+      if (ev.cwd) prev.eventCwd = ev.cwd;
+      if (ev.sessionTitle) prev.eventTitle = ev.sessionTitle;
+      if (ev.model) prev.eventModel = ev.model;
+      if (ev.event !== "SessionStart") prev.renderable = true;
+      this.map.set(key, prev);
+      this.dirty = true;
+      this.mirror(nowMs);
+      return { outcome: "accepted", rec: prev };
+    }
+
+    if (ev.entrypoint === HEADLESS_ENTRYPOINT) return { outcome: "suppressed", rec: null };
+    if (!this.makeRoom(resolved.host, nowMs)) return { outcome: "over-capacity", rec: null };
+
+    const rec: HeartbeatRecord = {
+      host: resolved.host,
+      hostVia: resolved.via,
+      rawHost: ev.host,
+      sessionId: ev.sessionId,
+      latest: null,
+      receivedAtMs: null,
+      lastEventAtMs: nowMs,
+      hooksFirstSeenMs: nowMs,
+      entrypoint: ev.entrypoint,
+      // `SessionStart` alone is existence, not a row — see `renderable`.
+      renderable: ev.event !== "SessionStart",
+      eventCwd: ev.cwd,
+      eventTitle: ev.sessionTitle,
+      eventModel: ev.model,
+      firstSeenMs: nowMs,
+      derived: null,
+    };
+    this.map.set(key, rec);
+    this.dirty = true;
+    this.mirror(nowMs);
+    return { outcome: "accepted", rec };
+  }
+
+  /**
+   * Make room for one new key on `host`, or report that there is none.
+   *
+   * THE INVARIANT, and it has a test: a new session key is NEVER refused while
+   * any tombstone or folded-idle row exists. The store drops NEW keys when full
+   * (rather than evicting old ones), which is the right default — a flood of
+   * invented ids must not be able to push the real sessions out — but it makes
+   * "full" a silent lockout: new sessions simply stop appearing, and nothing
+   * says so. With told-idle rows retained for 90 minutes instead of 15, that
+   * ceiling is much closer than it was, so reaching it has to degrade to
+   * shedding the least valuable rows instead.
+   *
+   * The order is the value order: dead tombstones first (they exist only to
+   * match stragglers), then the least-recently-active folded-idle rows (a ghost
+   * tab, already collapsed away in the panel). A working session is never shed.
+   *
+   * Sizing, measured: the mac pro mints 106-186 distinct session ids/day, but
+   * the great majority are headless and never enter the store at all (see
+   * `upsertFromEvent`). At the top of that range an interactive session every
+   * ~8 minutes puts ~11 told-idle rows in a 90-minute window against a 64/host
+   * ceiling — so this path is the backstop for a pathological day, not the
+   * steady state.
+   */
+  private makeRoom(host: string, nowMs: number): boolean {
+    this.evict(nowMs);
+    for (;;) {
+      let onHost = 0;
+      for (const r of this.map.values()) if (r.host === host) onHost++;
+      if (this.map.size < this.maxTotal && onHost < this.maxPerHost) return true;
+      // Only shed from the host that is actually full: shedding a row on
+      // another host to satisfy a per-host ceiling would be theft.
+      const from = onHost >= this.maxPerHost ? host : null;
+      if (!this.reclaim(from, nowMs)) return false;
+    }
+  }
+
+  /**
+   * Drop ONE shed-able record (optionally restricted to a host), or report none.
+   *
+   * Only two kinds of record are shed-able, and the narrowness is the point:
+   * TOMBSTONES (dead by definition, kept only to match stragglers) and
+   * FOLDED-IDLE rows (idle with nothing of any kind for `IDLE_FOLD_MS` — the
+   * ghost tabs the panel already collapses away). Everything else is refused
+   * room, INCLUDING a record nothing has folded yet: a brand-new record has no
+   * derived state at all, and treating that as idle would hand a sender that
+   * invents session ids the eviction lever the ceiling exists to deny it. So the
+   * shipped guarantee — a flood of junk ids can never push the real sessions out
+   * — survives PR 6 intact, and the invariant it now also has is the converse: a
+   * new key is never refused while a tombstone or a ghost is holding a slot.
+   *
+   * Oldest first within each tier, so the row that has been dead longest goes.
+   */
+  private reclaim(host: string | null, nowMs: number): boolean {
+    let victim: [string, HeartbeatRecord] | null = null;
+    let victimRank = -1;
+    let victimAge = -1;
+    for (const e of this.map) {
+      const r = e[1];
+      if (host !== null && r.host !== host) continue;
+      const age = nowMs - recordActivityMs(r);
+      const rank = isGone(r.derived)
+        ? 2
+        : r.derived?.state === "idle" && age > IDLE_FOLD_MS
+          ? 1
+          : 0;
+      if (rank === 0) continue;
+      if (rank > victimRank || (rank === victimRank && age > victimAge)) {
+        victim = e;
+        victimRank = rank;
+        victimAge = age;
+      }
+    }
+    if (!victim) return false;
+    this.map.delete(victim[0]);
+    this.dirty = true;
+    return true;
   }
 
   /**
@@ -515,11 +981,36 @@ export class HeartbeatStore {
     return this.findBySession(sessionId)?.[1] ?? null;
   }
 
-  /** Drop every key whose last SERVER-SIDE receive is older than `staleMs`. */
+  /**
+   * Drop every key that has aged out, on whichever bound applies to it.
+   *
+   * THREE bounds, not one, because the records are no longer one kind of thing:
+   *
+   *   * a TOMBSTONE goes at `tombstoneTtlMs` (~10 min). It exists only to be
+   *     there when a straggler from the finished turn arrives; it is also the
+   *     first thing shed when a host nears its ceiling (see `reclaim`).
+   *   * an ARMED record goes at `toldIdleMs` (~90 min interim). This is the
+   *     rewrite's headline: an idle session emits NOTHING, so the heartbeat
+   *     bound below would delete exactly the rows this exists to keep.
+   *   * an UNARMED record keeps the shipped 15-minute heartbeat-silence bound.
+   *     Nothing has ever told us about it, so its silence is all we have.
+   *
+   * All three measure against `recordActivityMs` — the freshest of the two
+   * receive clocks — never against `receivedAtMs` directly, which is null on an
+   * event-only record and would make `NaN > staleMs` (false) mean "immortal".
+   */
   evict(nowMs: number): number {
     let dropped = 0;
     for (const [k, r] of this.map) {
-      if (nowMs - r.receivedAtMs > this.staleMs) {
+      const gone = goneAtMs(r.derived);
+      const bound =
+        gone !== null
+          ? this.tombstoneTtlMs
+          : r.hooksFirstSeenMs !== null
+            ? this.toldIdleMs
+            : this.staleMs;
+      const age = gone !== null ? nowMs - gone : nowMs - recordActivityMs(r);
+      if (age > bound) {
         this.map.delete(k);
         dropped++;
       }
@@ -528,10 +1019,27 @@ export class HeartbeatStore {
     return dropped;
   }
 
-  /** Live records, freshest first, after evicting stale ones. */
+  /**
+   * Records worth rendering, freshest first, after evicting aged-out ones.
+   *
+   * Two filters that did not exist before PR 6, and both are the definition of
+   * something rather than a nicety: a TOMBSTONED record is what `gone` means
+   * (removal from the payload — never a rendered `state` value), and a record
+   * that has not proven itself interactive has no row yet (see `renderable`).
+   * Both stay in the map: the first to discard stragglers against, the second
+   * because the next `UserPromptSubmit` promotes it.
+   *
+   * Sorted on `recordActivityMs`, not on `receivedAtMs`: the latter is null on
+   * an event-only record, and a comparator that returns NaN leaves the array in
+   * an implementation-defined order — which is to say the panel's row order
+   * would have quietly become arbitrary the first time an idle mac pro session
+   * appeared.
+   */
   entries(nowMs: number): HeartbeatRecord[] {
     this.evict(nowMs);
-    return [...this.map.values()].sort((a, b) => b.receivedAtMs - a.receivedAtMs);
+    return [...this.map.values()]
+      .filter((r) => r.renderable && !isGone(r.derived))
+      .sort((a, b) => recordActivityMs(b) - recordActivityMs(a));
   }
 
   get size(): number {
@@ -550,7 +1058,14 @@ export class HeartbeatStore {
     try {
       mkdirSync(dirname(this.path), { recursive: true });
       const body = JSON.stringify({
-        version: 1,
+        // Bumped for PR 6's event-only records. ROLLBACK TOLERANCE is the point
+        // and it is a property of the OLD reader, not of this number: that
+        // reader ignores `version` entirely and calls `parseHeartbeat(rec.latest)`
+        // per record, which returns null for a null blob and `continue`s — so a
+        // downgrade skips the event-only rows and keeps the rest, rather than
+        // throwing on startup. The field is here to make the format legible, not
+        // to gate anything.
+        version: 2,
         writtenAtMs: nowMs,
         records: [...this.map.values()],
       });
@@ -588,27 +1103,61 @@ export class HeartbeatStore {
         if (this.map.size >= this.maxTotal) break;
         const rec = r as Partial<HeartbeatRecord>;
         const hb = parseHeartbeat(rec?.latest);
-        if (!hb) continue;
-        const host = typeof rec.host === "string" && rec.host ? rec.host : hb.host;
+        // EVENT-ONLY records survive the round trip since PR 6. Before it, a
+        // record with no valid blob was dropped here, which for an idle mac pro
+        // session would have meant every deploy blanking exactly the rows the
+        // rewrite exists to keep. Identity then has to come from the record
+        // itself rather than from the blob, so both key fields are re-validated
+        // to the same rules `parseHeartbeat` applies — this file is on disk in a
+        // dir a deploy can touch.
+        const sessionId = typeof rec.sessionId === "string" ? rec.sessionId.trim() : "";
+        const sid = hb ? hb.sessionId : SESSION_ID_RE.test(sessionId) ? sessionId : null;
+        if (!sid) continue;
+        const rawHost = typeof rec.rawHost === "string" ? rec.rawHost.trim() : "";
+        const host =
+          typeof rec.host === "string" && rec.host
+            ? rec.host
+            : hb
+              ? hb.host
+              : HOST_RE.test(rawHost)
+                ? rawHost
+                : null;
+        if (!host) continue;
         const onHost = perHost.get(host) ?? 0;
         if (onHost >= this.maxPerHost) continue;
-        const receivedAtMs =
-          typeof rec.receivedAtMs === "number" && Number.isFinite(rec.receivedAtMs)
-            ? rec.receivedAtMs
-            : 0;
-        if (nowMs - receivedAtMs > this.staleMs) continue;
+        const receivedAtMs = hb ? (mirroredMs(rec.receivedAtMs) ?? 0) : mirroredMs(rec.receivedAtMs);
+        const lastEventAtMs = mirroredMs(rec.lastEventAtMs);
+        const hooksFirstSeenMs = mirroredMs(rec.hooksFirstSeenMs);
+        const firstSeenMs = mirroredMs(rec.firstSeenMs) ?? receivedAtMs ?? lastEventAtMs ?? 0;
+        const derived = parseDerived(rec.derived);
+        // The SAME three bounds `evict` applies, so a restart cannot resurrect
+        // what the running process would already have dropped — including a
+        // tombstone, whose whole value is being younger than its short TTL.
+        const activity = Math.max(receivedAtMs ?? -Infinity, lastEventAtMs ?? -Infinity, firstSeenMs);
+        const goneMs = goneAtMs(derived);
+        if (goneMs !== null) {
+          if (nowMs - goneMs > this.tombstoneTtlMs) continue;
+        } else if (hooksFirstSeenMs !== null) {
+          if (nowMs - activity > this.toldIdleMs) continue;
+        } else if (nowMs - activity > this.staleMs) continue;
         perHost.set(host, onHost + 1);
-        this.map.set(HeartbeatStore.key(host, hb.sessionId), {
+        this.map.set(HeartbeatStore.key(host, sid), {
           host,
           hostVia: rec.hostVia === "alias" || rec.hostVia === "db" ? rec.hostVia : "raw",
-          rawHost: typeof rec.rawHost === "string" ? rec.rawHost : hb.host,
-          sessionId: hb.sessionId,
+          rawHost: HOST_RE.test(rawHost) ? rawHost : (hb?.host ?? host),
+          sessionId: sid,
           latest: hb,
           receivedAtMs,
-          firstSeenMs:
-            typeof rec.firstSeenMs === "number" && Number.isFinite(rec.firstSeenMs)
-              ? rec.firstSeenMs
-              : receivedAtMs,
+          lastEventAtMs,
+          hooksFirstSeenMs,
+          entrypoint: str(rec.entrypoint, 32),
+          // Absent in a pre-PR-6 mirror, where every record was a heartbeat and
+          // a heartbeat is itself proof of interactivity.
+          renderable: rec.renderable === undefined ? true : rec.renderable !== false,
+          eventCwd: str(rec.eventCwd, 512),
+          eventTitle: str(rec.eventTitle, 200),
+          eventModel: str(rec.eventModel, 128),
+          firstSeenMs,
           // Restored, not reset: without this a deploy would put every live
           // session back to square one — no last counters to compare the next
           // beat against (so a working session reads idle for one beat) and a

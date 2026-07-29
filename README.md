@@ -116,6 +116,7 @@ once both cover a full day.
 | `scripts/capture-ratelimits.sh` | Status-line hook: write a rate-limit snapshot per refresh |
 | `scripts/capture-session-heartbeat.sh` | Status-line hook: POST this session's live heartbeat to `/api/heartbeat` |
 | `scripts/capture-needs-attention.sh` | **Notification** hook: POST a stamp saying this session is waiting for a human, to `/api/attention` |
+| `scripts/capture-hook-event.sh` | **Ten hook events** (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SubagentStop`, `SessionEnd`, `PreCompact`, `PostCompact`): POST a ~350-byte told-state event to `/api/event`. Always exits 0 — a non-zero `PreToolUse` hook blocks the user's tool call |
 | `deploy/install-capture-scripts.sh` | Host-agnostic installer for the status-line captures; **prints** the Notification hook snippet (run it on every machine) |
 | `deploy/*.plist` | launchd templates for the sync + serve jobs (B3) |
 
@@ -272,8 +273,9 @@ privacy note below.
 | `GET /api/recent?window=` | `{ window, projects[], models[] }` — recent usage over a rolling window (minutes; default 60, clamped 5–1440), broken down by project and, within each project, by model; backs the "recent usage by project & model" panel |
 | `GET /api/concurrency?window=` | `{ window, windowMinutes, sinceIso, generatedAt, bucketMinutes, gapMinutes, peak, peakAtIso, spans, buckets[] }` — how many agents were working **at the same time** over a rolling window, backing the overview's "Agents working at once" panel. Same `window` vocabulary and the same server-chosen bucket ladder as `/api/recent-series`, so the two charts' columns line up. Derived entirely from `messages` timestamps (no new collection — it backfills over the whole corpus). An **actor** is a session's main loop or ONE subagent, keyed `session_id\|agent_id` (agent ids recur across sessions, so the agent id alone is not a key). An actor's rows are folded into working **spans** by a gap rule, NOT by MIN/MAX: consecutive rows more than `gapMinutes` (5 min, `ACTIVITY_GAP_MS`) apart open a new span, so a session idle for six hours is two spans and not one six-hour one. A span ends at its last row — never extended by a tail — so a lone row is an instant that still counts as one worker. Each bucket carries `peak`/`peakMain`/`peakAgents` — the highest number of spans overlapping any single INSTANT in the bucket, with the main/subagent split taken as one snapshot AT that instant, so the split always sums to the peak and stacks — plus `active`/`activeMain`/`activeAgents`, the distinct actors that touched the bucket at all (always ≥ `peak`, and much larger at wide bucket sizes: over a week, ~90 actors ran but at most ~11 ever overlapped). Rows are read from `sinceIso − gapMinutes` so a span straddling the left edge is joined across it rather than restarted |
 | `POST /api/heartbeat` | Live-session ingress for `scripts/capture-session-heartbeat.sh` (see **Live sessions** below). Body is one condensed status-line blob, `{ host, sessionId, cwd, model, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, sessionName, capturedAt }` (~300 bytes). Answers `{ ok, host, via, outcome }`, where `host` is the resolved dashboard host label, `via` is `alias`\|`db`\|`raw` and `outcome` is `accepted`\|`throttled`\|`over-capacity`. `host`/`via` are **null** on a throttled or over-capacity beat: those are decided before host resolution runs, precisely so a rejected beat never costs a DB lookup. **411** when `Content-Length` is absent, **413** above 4 KB (both checked on the headers, before the body is read; the bounded body drain that follows is time-bounded too, so a client that declares a length and then stalls still gets its answer — it just forfeits the connection), **400** for a body that isn't JSON or carries no usable `host`+`sessionId` (both must match `[A-Za-z0-9._-]`, ≤64 and ≤128 chars, validated at full length rather than truncated). Throttling (min 4 s per session) and the session ceilings (per host, and a global one — `host` is sender-chosen, so a per-host cap alone bounds nothing) answer **200** — they are normal steady state for an unauthenticated ingress, and a 4xx would only make senders retry |
-| `POST /api/attention` | Needs-attention ingress for `scripts/capture-needs-attention.sh`, driven by Claude Code's **Notification** hook (see **Needs attention** below). Body is `{ host, sessionId, message, capturedAt }`. Answers `{ ok, host, outcome }` with `outcome` one of `accepted`\|`throttled`\|`unknown-session`, and `host` the resolved dashboard label on `accepted` and explicitly **null** otherwise (same shape discipline as the heartbeat's early-outcome reply). A **separate endpoint** rather than a `kind` field on `/api/heartbeat`, for one load-bearing reason: `parseHeartbeat`'s counters are the input to the working/idle fold, and an attention body has none — routed through the beat path its *vanished* counters would read as movement (deliberately: a torn blob must not mask a real advance) and answer a permission prompt with a fabricated `working`. Same discipline as its neighbour otherwise: **411** without `Content-Length`, **413** above 4 KB (both on the headers, with the same time-bounded drain), **400** for a body that isn't JSON or carries no usable `host`+`sessionId` (same charset and lengths — the hook's `session_id` is the same id space as the heartbeat's, one CLI). `message` is optional and never fatal: a stamp with no usable message still turns the row red. Throttling (min 4 s per session) and a stamp for a session that isn't beating (`unknown-session` — the live layer only shows what beats, so there is no row to mark) both answer **200**. **No host resolution runs here**, so this endpoint can never cost a DB lookup: the label was already resolved by the heartbeat that put the session in the store |
-| `GET /api/live` | `{ generatedAt, staleAfterSeconds, unaliasedHosts[], hosts[] }` — every session currently heartbeating, grouped by resolved host. Each host is `{ host, sessions[], signalLagSeconds, synced }`: `signalLagSeconds` is how late that host's DB-derived figures are (never 0 — even the dashboard's own ingest loop runs once a minute), and `synced` is true only for an rsync'd remote, which is the case the panel captions. Each session is `{ sessionId, project, projectPending, title, model, cwd, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, lastHeartbeatIso, lastHeartbeatAgeSeconds, state, stateSinceIso, attentionMessage, finishedHint, lastAdvancedAtMs, lastActiveAtMs, burnPerHour }`. `project` is the **stored, already-normalized** project of that session's rows — a session with none yet (brand new, or ingest hasn't caught up) gets a display-only cwd basename with `projectPending: true`. `title` prefers the blob's live `session_name`, then the harvested `session_meta.title`, then the cwd basename. `state` is `needs-attention`\|`working`\|`idle` from the state machine below, in that display precedence, `stateSinceIso` when that state began (**backdated** to the expiry instant when a session falls out of `working`, never set to the moment something noticed; for `needs-attention` it is the **stamp**, so the panel counts the age of the unanswered prompt). `attentionMessage` is the CLI hook's own sanitized, ≤120-char message while the session is waiting, and null in every other state; `finishedHint` is true for the first few minutes of an idle spell that ended a working spell of 5 minutes or more — a hint, never a claim that the session finished. `lastAdvancedAtMs` the last observed counter move and `lastActiveAtMs` the last moment ANY signal vouched for the session — **null on both means this server process has never seen it move**, which is a ghost, not a fresh idle. `burnPerHour` is measured $/h and is null for a session younger than 15 minutes, one with no ingested rows at all, and one folded away as long-idle (the server does not run the query for those). `agents[]` is the session's recently-active **subagents**, each `{ agentId, agentType, skill, model, state, tokens, costUSD, startedAt }` — see **Live subagents** below |
+| `POST /api/attention` | Needs-attention ingress for `scripts/capture-needs-attention.sh`, driven by Claude Code's **Notification** hook (see **Needs attention** below). Body is `{ host, sessionId, message, capturedAt }`. Answers `{ ok, host, outcome }` with `outcome` one of `accepted`\|`throttled`\|`unknown-session`\|`told-working`\|`gone`, and `host` the resolved dashboard label on `accepted` and explicitly **null** otherwise (same shape discipline as the heartbeat's early-outcome reply). A **separate endpoint** rather than a `kind` field on `/api/heartbeat`, for one load-bearing reason: `parseHeartbeat`'s counters are the input to the working/idle fold, and an attention body has none — routed through the beat path its *vanished* counters would read as movement (deliberately: a torn blob must not mask a real advance) and answer a permission prompt with a fabricated `working`. Same discipline as its neighbour otherwise: **411** without `Content-Length`, **413** above 4 KB (both on the headers, with the same time-bounded drain), **400** for a body that isn't JSON or carries no usable `host`+`sessionId` (same charset and lengths — the hook's `session_id` is the same id space as the heartbeat's, one CLI). `message` is optional and never fatal: a stamp with no usable message still turns the row red. Throttling (min 4 s per session) and a stamp for a session that isn't beating (`unknown-session` — the live layer only shows what beats, so there is no row to mark) both answer **200**, and so do two told-state outcomes: `told-working` drops an `idle_prompt` (the CLI's 60-second timer) against a session the hooks say is *still mid-turn* — but only while that claim is **corroborated**, by a live in-tool arm or a hook pulse newer than half the decay (`TOLD_WORKING_TRUST_MS`), since a turn whose `Stop` was lost sits told-working for ten minutes and would otherwise swallow the single `idle_prompt` that turn ever sends; and `gone` refuses a stamp for a **tombstoned** session, which has no row to mark and must not come back red. **No host resolution runs here**, so this endpoint can never cost a DB lookup: the label was already resolved by the heartbeat that put the session in the store |
+| `POST /api/event` | **Told-state ingress** (live-agents v2) for `scripts/capture-hook-event.sh` — one Claude Code hook event, ~350 bytes. Body is `{ host, sessionId, event, source?, reason?, toolName?, toolUseId?, agentId?, agentType?, sessionTitle?, model?, cwd?, entrypoint?, pid?, capturedAt }`; `capturedAt` is the sender's clock in **milliseconds** and orders transitions *within* a session only (server receive order is the tie-break, and the server's own clock still governs staleness and eviction). Answers `{ ok, host, outcome, transition }` with `outcome` one of `accepted`\|`shed`\|`over-capacity`\|`suppressed`\|`ignored` and `transition` one of `applied`\|`stale`\|`ignored`. A `SubagentStop` with an empty `agent_type` — Claude Code's internal title/summary agent, which trails almost every `Stop` by ~2 s — answers `ignored` and is dropped **before the store is touched at all**: no record creation, no arming, no `lastEventIso` refresh, no watermark. **411**/**413**/**400** exactly like its two neighbours (headers first, bounded time-limited drain, full-length charset validation), and an unknown `event` name is a 400 — this server would have no idea whether it meant "started" or "ended". The rate ceiling is a **per-host token bucket** (~20 events/s sustained, burst ~40; the measured peak on both machines is 6/s), *not* the per-session floor the other two ingresses use: that shape would drop the `Stop` landing milliseconds after a turn's last `PostToolUse`, and `Stop` is what clears the in-tool set. `SessionStart`, `SessionEnd`, `Stop`, `UserPromptSubmit`, `PostToolUse` and `PostToolUseFailure` are **exempt from shedding** outright — `UserPromptSubmit` because it is the *only* reliable clear for a denied tool call (which can end with no `Stop` at all) and for an ESC interrupt (which emits nothing whatsoever). `suppressed` is the row-creation rule: an event from a headless `claude -p` session (`entrypoint: "sdk-cli"`) that would create a *new* record is dropped, so scripted invocations can never consume the per-host session ceiling — and it is decided **before** the token bucket, the capacity precheck and host resolution, so a suppressed event costs no tokens, no eviction pass and no DB lookup |
+| `GET /api/live` | `{ generatedAt, staleAfterSeconds, toldIdleAfterSeconds, unaliasedHosts[], hosts[] }` — `staleAfterSeconds` is how long an **unarmed** row survives heartbeat silence (unchanged at 15 min, still fed from the same constant that governs rate-limit snapshot staleness, which is deliberately *not* redefined), and `toldIdleAfterSeconds` is its sibling: how long a row the hooks told us about survives with no events (an interim 90 min; PR 7's reaper raises it to 24 h) — every session currently heartbeating, grouped by resolved host. Each host is `{ host, sessions[], signalLagSeconds, synced }`: `signalLagSeconds` is how late that host's DB-derived figures are (never 0 — even the dashboard's own ingest loop runs once a minute), and `synced` is true only for an rsync'd remote, which is the case the panel captions. Each session is `{ sessionId, project, projectPending, title, model, cwd, contextPct, contextTokens, sessionCostUSD, sessionDurationMs, lastHeartbeatIso, lastHeartbeatAgeSeconds, hooksFirstSeenIso, lastEventIso, inferred, compactionPending, state, stateSinceIso, attentionMessage, finishedHint, lastAdvancedAtMs, lastActiveAtMs, burnPerHour }`. **Breaking client-type change (live-agents v2):** `lastHeartbeatIso` and `lastHeartbeatAgeSeconds` are now **nullable**, and every blob-derived counter (`contextPct`, `contextTokens`, `sessionCostUSD`, `sessionDurationMs`) can be null on a row that has never rendered a status line — an *event-only* row, which is the normal state of an idle session on a host that emits no renders. Null means "this pipe has never delivered", never "long ago" or "free". `hooksFirstSeenIso` is when the hooks first told us about this session ("armed since") and `lastEventIso` when they last did — held apart deliberately, because a healthy all-idle host emits nothing for hours and a single field could not distinguish it from an unarmed one; `hooksFirstSeenIso: null` is an **unarmed** row, still running on the pre-v2 inference. `inferred` is true when a told-`working` row decayed to idle because every event that would have ended the turn was lost. `compactionPending` is true between a `PreCompact` and whichever of `PostCompact` / `SessionStart{source:compact}` / the next `Stop` closes it (PR 8 renders the chip). A session the hooks reported as **gone** is tombstoned *out of the payload* — `gone` is a removal, never a `state` value, and `state`'s three values are unchanged. `project` is the **stored, already-normalized** project of that session's rows — a session with none yet (brand new, or ingest hasn't caught up) gets a display-only cwd basename with `projectPending: true`. `title` prefers the blob's live `session_name`, then the harvested `session_meta.title`, then the cwd basename. `state` is `needs-attention`\|`working`\|`idle` from the state machine below, in that display precedence, `stateSinceIso` when that state began (**backdated** to the expiry instant when a session falls out of `working`, never set to the moment something noticed; for `needs-attention` it is the **stamp**, so the panel counts the age of the unanswered prompt). `attentionMessage` is the CLI hook's own sanitized, ≤120-char message while the session is waiting, and null in every other state; `finishedHint` is true for the first few minutes of an idle spell that ended a working spell of 5 minutes or more — a hint, never a claim that the session finished. `lastAdvancedAtMs` the last observed counter move and `lastActiveAtMs` the last moment ANY signal vouched for the session — **null on both means this server process has never seen it move**, which is a ghost, not a fresh idle. `burnPerHour` is measured $/h and is null for a session younger than 15 minutes, one with no ingested rows at all, and one folded away as long-idle (the server does not run the query for those). `agents[]` is the session's recently-active **subagents**, each `{ agentId, agentType, skill, model, state, tokens, costUSD, startedAt }` — see **Live subagents** below |
 
 `GET /` serves the HTML shell and `GET /app.js` the bundled client. `/api/models`
 is an addition beyond PLAN.md B4's three named routes — it backs the detail
@@ -297,10 +299,45 @@ Everything above is **retrospective**: transcripts land on disk, the scanner
 ingests them, rollups read the DB. That pipeline can only ever show you what a
 session already finished, minutes late. The live layer is the other half —
 *which sessions are open right now, on which machine, in which project, costing
-what* — and it comes from the same status-line blob the rate-limit capture uses,
-because that is the only thing on the machine that emits while a session is
-merely open. Claude Code renders the status line roughly every 10 seconds per
-open session, idle or not.
+what*.
+
+**The signal is Claude Code's hook events, not the status line.** That is a
+change: v1 of this layer took the status-line blob as its liveness signal on the
+belief that a session renders every ~10 s whether or not it is doing anything. A
+probe on the Mac Pro measured **zero renders across a 21-minute idle window** —
+the status line is a *repaint side effect*, so on a machine without
+`statusLine.refreshInterval` set, an idle session emits nothing at all. State is
+therefore **told**, not inferred: `UserPromptSubmit` means working, `Stop` means
+idle, and a `PreToolUse` with no matching `PostToolUse` yet means a tool call is
+still running, which is what holds a twenty-minute Bash call `working` while the
+CLI emits nothing in the middle. The status-line heartbeat is **demoted to a
+counter feed** — it still carries cost, context and the session title, and it no
+longer decides anything — and the old counter/transcript inference survives in
+two roles only: as the corroboration that holds off the decay, and as the sole
+verdict for a session no hook event has ever reached.
+
+Three provenances therefore reach a row, and the panel says which:
+
+* **told** — the CLI's own events. Unmarked, because it is the exact case.
+* **inferred** — told `working`, then every event that would have ended the turn
+  was lost, so the dashboard decayed it to idle after ten minutes without
+  corroboration. Marked `· inferred`.
+* **unarmed** — no hook event has ever reached this session, so it runs entirely
+  on the pre-v2 inference. Marked `· no hooks`. Armedness is tracked **per
+  session, never per host**: pasting the hooks arms a machine going forward, so a
+  host legitimately has both kinds of row at once.
+
+Sessions the hooks report as gone (`SessionEnd` with `clear`, `logout`,
+`prompt_input_exit` or `other`) are **tombstoned out of the payload** rather than
+deleted — a straggler `PostToolUse` that raced its `SessionEnd` is then discarded
+against the tombstone instead of resurrecting the session, and a newer
+`SessionStart`/`UserPromptSubmit` revives it, because `claude --resume` reuses the
+session id. **A heartbeat revives it too**, once one status-line render interval
+has passed (`TOMBSTONE_REVIVAL_GRACE_MS`, so a beat already in flight when the
+session ended cannot undo a correct tombstone): the status line only renders for
+a session that still exists, so a beat after a spurious `SessionEnd{other}` is
+the session contradicting it — and without that the row stayed hidden for the
+whole TTL and then came back as a *new* record with none of its history.
 
 1. **Capture.** `scripts/capture-session-heartbeat.sh` reads the blob on stdin,
    condenses it to ~300 bytes (`session_id`, cwd, model, context %, session cost,
@@ -356,16 +393,31 @@ open session, idle or not.
 
 4. **Serve.** `GET /api/live` returns the sessions grouped by host. The store is
    in-memory (mirrored to a small JSON file under `data/` so a restart doesn't
-   blank the panel), latest-write-wins per `(host, sessionId)`, and evicts a
-   session after 15 minutes with no heartbeat. **Staleness is measured against
+   blank the panel), latest-write-wins per `(host, sessionId)`, and **existence
+   is decoupled from heartbeats**: a record can be minted by a hook event alone,
+   with no blob and no heartbeat clock at all. Three eviction bounds apply
+   rather than one — a **tombstone** goes after ~10 minutes (it exists only to
+   match stragglers, and is the first thing shed when a host nears its ceiling),
+   an **armed** record after ~90 minutes with no events (the interim bound; PR
+   7's reaper raises it to 24 h), and an **unarmed** record keeps the shipped
+   15-minute heartbeat-silence bound. **Staleness is measured against
    the server's receive clock, never the heartbeat's own `capturedAt`** — the
    senders are different machines with independently drifting clocks, and
    trusting their timestamps would let a skewed host pin a dead session alive.
 
-The store is fed by an unauthenticated endpoint on a tailnet address, so it is
-bounded on both axes: a minimum interval per session and a ceiling on sessions
-per host, with excess **dropped** rather than errored (see `POST /api/heartbeat`
-in the API table). `total_duration_ms` from the blob is wall clock — it advances
+The store is fed by unauthenticated endpoints on a tailnet address, so it is
+bounded on both axes: a minimum interval per session (heartbeats) or a per-host
+token bucket (events), and a ceiling on sessions per host, with excess
+**dropped** rather than errored (see `POST /api/heartbeat` and `POST /api/event`
+in the API table). Because told-idle rows are now retained for 90 minutes rather
+than 15, that ceiling is much closer than it was, so it degrades rather than
+locking out: **a new session key is never refused while a tombstone or a
+long-quiet ghost is holding a slot** — those are shed first, in that order. A
+*working* session is never shed, so a flood of invented session ids still cannot
+push the real sessions out. Headless `claude -p` sessions (`sdk-cli` entrypoint)
+never enter the store at all: 95 of 127 sessions on a sampled Mac Pro day were
+headless, and storing them hidden would have burned the ceiling on invocations
+that live six seconds. `total_duration_ms` from the blob is wall clock — it advances
 on every render whether or not the session is doing anything — so it is reported
 as the session's age and is never a work signal.
 
@@ -506,6 +558,15 @@ poll. Anything below the 5-minute floor is an ordinary turn boundary — a sessi
 flips working/idle several times a minute in conversation, and hinting on each
 would make the marker mean nothing. No sound, no push: the marker is on the page.
 
+Two idle flips deliberately earn **no** hint. A session tombstoned by a
+`SessionEnd` (a `/clear`, a logout, a closed terminal) did not *finish* — it
+exited, and its row leaves the payload in the same fold, so the hint would point
+at nothing. And an idle reached by the **decay** (`inferred`) is the dashboard
+admitting every event that would have ended the turn was lost: it fires ten
+minutes after whatever really happened and cannot tell a finish from a kill. The
+row still says `· inferred`, which is the honest statement; a "probably
+finished" push is not.
+
 ### Forwarding the two events (`notifyCommand`)
 
 The panel is a page you have to be looking at. The two states above are worth
@@ -598,6 +659,41 @@ Unlike the status-line captures, this one is *not* backgrounded and does not nee
 to be: a hook does not run in the prompt's render path, and by definition it
 fires at a moment when the CLI is already waiting for a human. `--max-time 1` is
 the entire latency budget.
+
+### Rollout: registering the ten hook events
+
+Same rule, same reason: the installer symlinks `scripts/capture-hook-event.sh`
+and **prints** the block, with this machine's absolute path and URL substituted,
+for you to merge into `"hooks"` yourself. It registers ten events —
+`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+`PostToolUseFailure`, `Stop`, `SubagentStop`, `SessionEnd`, `PreCompact`,
+`PostCompact` — each with an empty `"matcher"` (only the tool hooks take one at
+all, and `""` there means *every* tool, which the in-tool set requires: a set
+that misses one tool's arms never empties).
+
+`PermissionDenied` is deliberately **not** registered: it was registered on both
+machines during the probe and fired zero times on either, across two deliberate
+denials. It does not exist in Claude Code 2.1.220. A denied tool call's dangling
+arm is cleared by the next `UserPromptSubmit` — a denied turn was measured ending
+with no `Stop` at all — or by the ten-minute decay.
+
+> **The capture script always exits 0, and never writes a byte to stdout or
+> stderr.** This is not hygiene. A `PreToolUse` hook that exits 2 *blocks the
+> user's tool call*, and during the probe a hook that exited non-zero blocked
+> every tool in every session on the machine — including the tool call needed to
+> remove it. `trap 'exit 0' EXIT`, `exec >/dev/null 2>&1`, and a test file whose
+> only job is to assert both halves under a malformed payload, a missing `jq`,
+> and an unreachable server.
+
+Claude Code **hot-reloads** `settings.json` into running sessions (measured: a
+session started eight minutes before the paste began emitting immediately), so
+this arms sessions that are already open as well as future ones. An unpasted host
+is not broken — its sessions fall back to the inference layer and the panel marks
+them `· no hooks` — but its idle sessions still vanish at 15 minutes. Confirm:
+
+```bash
+curl -s localhost:8787/api/live | jq '.hosts[].sessions[] | {sessionId, state, hooksFirstSeenIso, inferred}'
+```
 
 ### Live subagents (`agents[]`)
 

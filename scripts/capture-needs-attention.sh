@@ -139,6 +139,13 @@ body="$(printf '%s' "$input" | jq -c \
     host: $host,
     sessionId: (.session_id // ""),
     message: (if (.message | type) == "string" then (.message | .[0:200]) else null end),
+    # Carried since PR 6, because the server now has a told working/idle state
+    # to weigh it against. `idle_prompt` is a TIMER — it fires 60s after `Stop`,
+    # and it was measured firing on a session whose backgrounded shell was still
+    # running, painting a busy session red. A `permission_prompt` on a working
+    # session is not a contradiction at all, so only the timer type is
+    # overridden, and only on a session the hooks have armed.
+    notificationType: (.notification_type // null),
     capturedAt: $at
   }' 2>/dev/null || true)"
 [ -n "$body" ] || exit 0

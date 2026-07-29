@@ -23,6 +23,7 @@ import { renderMetrics, type RateLimitGaugeInput } from "./metrics";
 import {
   ATTENTION_MAX_BYTES,
   ATTENTION_MIN_INTERVAL_MS,
+  ATTENTION_TIMER_TYPE,
   DEFAULT_HEARTBEAT_PATH,
   HEARTBEAT_MAX_BYTES,
   HeartbeatStore,
@@ -32,12 +33,23 @@ import {
   type HeartbeatRecord,
 } from "./heartbeat";
 import {
+  EVENT_MAX_BYTES,
+  EVENT_SHED_EXEMPT,
+  HEADLESS_ENTRYPOINT,
+  isInternalSubagentStop,
+  parseHookEvent,
+  TokenBucket,
+} from "./events";
+import {
   agentLiveState,
   agentWindowMs,
+  applyHookEvent,
   hasFinishedHint,
   isFoldedIdle,
+  isGone,
   lastActiveAtMs,
   liveState,
+  toldWorkingCorroborated,
   REMOTE_SIGNAL_LAG_MS,
   signalLagByHost,
   type HostSignalLag,
@@ -226,6 +238,47 @@ export async function drainAtMost(
     // the pump already finished.
     void reader.cancel().catch(() => {});
     void pump.catch(() => {});
+  }
+}
+
+/**
+ * The ingress preamble all three live POST endpoints share: enforce the size cap
+ * on `Content-Length` BEFORE reading a byte, drain a bounded prefix of a refused
+ * body, and decode JSON — or hand back the exact `Response` to return.
+ *
+ * One helper rather than three copies because every line of it is a decision
+ * that was made once and must not drift per endpoint:
+ *
+ *   * SIZE is checked on the declared length, because `await req.json()` has to
+ *     buffer the whole body to discover it was too big. An ABSENT length is
+ *     refused too — chunked encoding is the hole that would slip past the cap.
+ *   * A refused body is DRAINED, bounded by the same cap and raced against a
+ *     deadline: bytes left queued on a keep-alive connection get parsed as the
+ *     start of the NEXT request on it, so a rejected beat would turn into a
+ *     bogus error for the good one behind it. `connection: close` is the
+ *     fallback when the drain did not finish.
+ *   * MALFORMED JSON is a 400 and nothing else. The PR 0 probe found torn
+ *     writes in the wild (a status-line render killed mid-`jq`), so this is
+ *     routine, not an attack, and must never cost a 500 or a stack trace.
+ */
+async function readBoundedJson(
+  req: Request,
+  max: number,
+): Promise<{ ok: true; value: unknown } | { ok: false; res: Response }> {
+  const len = Number(req.headers.get("content-length"));
+  if (!Number.isFinite(len) || len <= 0 || len > max) {
+    const { drained } = await drainAtMost(req, max);
+    const res =
+      !Number.isFinite(len) || len <= 0
+        ? json({ error: "content-length is required" }, 411)
+        : json({ error: `body must be <= ${max} bytes` }, 413);
+    if (!drained) res.headers.set("connection", "close");
+    return { ok: false, res };
+  }
+  try {
+    return { ok: true, value: JSON.parse(await req.text()) };
+  } catch {
+    return { ok: false, res: json({ error: "body must be JSON" }, 400) };
   }
 }
 
@@ -480,7 +533,15 @@ const LIVE_BURN_LOOKBACK_MS = MIN_RECENT_SECONDS * 1000;
  */
 function sessionBurnPerHour(
   store: SqliteStore,
-  rec: { sessionId: string; latest: { sessionDurationMs: number | null } },
+  sessionId: string,
+  /**
+   * The session's wall-clock age from the blob's `total_duration_ms`, or null
+   * when no blob has ever arrived. Passed as a SCALAR since PR 6 rather than
+   * reached out of `rec.latest`: that field is now nullable, and a structural
+   * parameter naming a nested shape is exactly the kind of coupling that
+   * turns a nullable field into a crash at the one site nobody re-read.
+   */
+  sessionDurationMs: number | null,
   firstRowIso: string | null,
   lagMs: number,
   nowMs: number,
@@ -489,7 +550,7 @@ function sessionBurnPerHour(
   const starts: number[] = [];
   const rowStart = Date.parse(firstRowIso);
   if (Number.isFinite(rowStart)) starts.push(rowStart);
-  const dur = rec.latest.sessionDurationMs;
+  const dur = sessionDurationMs;
   if (typeof dur === "number" && dur > 0) starts.push(nowMs - dur);
   if (!starts.length) return null;
   const toMs = nowMs - Math.max(0, lagMs);
@@ -497,7 +558,7 @@ function sessionBurnPerHour(
   if (sliceMs < LIVE_BURN_LOOKBACK_MS) return null;
   const seconds = sliceMs / 1000;
   const fromIso = new Date(toMs - sliceMs).toISOString();
-  const usage = store.sessionUsageBetween(rec.sessionId, fromIso, new Date(toMs).toISOString());
+  const usage = store.sessionUsageBetween(sessionId, fromIso, new Date(toMs).toISOString());
   return usage.costUSD / (seconds / 3600);
 }
 
@@ -1502,6 +1563,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // browser is polling — a notification you only get while looking at the page
   // is not a notification.
   const notifier = new Notifier({ command: opts.notifyCommand ?? null });
+  // The rate ceiling in front of `POST /api/event`, per RAW host. Sized from PR
+  // 0h's measurement (peak 6 events/s on both machines) with more than 3x
+  // headroom, so a tool-heavy turn never notices it — see events.ts.
+  const eventBucket = new TokenBucket();
   /**
    * Persist a freshly folded state AND forward whatever it just started.
    *
@@ -1545,7 +1610,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
             host: rec.host,
             sessionId: rec.sessionId,
             project,
-            title: rec.latest.sessionName,
+            // Blob title first, then the one an event carried: a `session_name`
+            // is the live user-visible title, and `session_title` only appears
+            // on a `SessionStart` for a session that was named at launch.
+            title: rec.latest?.sessionName ?? rec.eventTitle,
             message: event === "needs-attention" ? next.attentionMessage : null,
             at: new Date(nowMs).toISOString(),
           },
@@ -1970,47 +2038,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // machine. This is the only WRITE path on the dashboard reachable from
       // another host, so it is defensive on every axis and never throws:
       //
-      //   * SIZE is capped on `Content-Length` BEFORE the body is read. Reading
-      //     first and checking after (which `await req.json()` forces) means
-      //     buffering whatever was sent in order to discover it was too big.
-      //     An absent length is refused too — it's the chunked-encoding hole
-      //     that would slip past the cap.
-      //   * MALFORMED bodies are a 400 and nothing else. The PR 0 probe found
-      //     torn writes in the wild (a status-line render killed mid-`jq`), so
-      //     this is a routine event, not an attack; it must cost one rejected
-      //     beat, never a 500 or a stack trace.
+      //   * SIZE, the bounded drain on refusal, and malformed JSON are
+      //     `readBoundedJson`'s — the preamble all three live ingresses share.
       //   * THROTTLING and the per-host session ceiling answer 200. They are
       //     normal steady state for an unauthenticated ingress, and a 4xx would
       //     only teach senders to retry — see `HeartbeatStore.record`.
-      const len = Number(req.headers.get("content-length"));
-      if (!Number.isFinite(len) || len <= 0 || len > HEARTBEAT_MAX_BYTES) {
-        // Discard the unread body before answering, but never more of it than
-        // the cap we are enforcing. Refusing a request without touching its body
-        // leaves bytes queued on a keep-alive connection, and the NEXT request
-        // on it gets parsed starting from those bytes — a rejected beat turning
-        // into a bogus error for the perfectly good beat behind it. Draining a
-        // BOUNDED prefix fixes that for anything near-legitimate while still
-        // refusing to read an unbounded stream; a genuinely huge body just
-        // costs its sender the connection, which is the right trade.
-        //     The drain is time-bounded too — a client that declares a length
-        //     and then stalls must still get its 411/413 promptly; it just
-        //     forfeits the connection, since bytes it never sent would corrupt
-        //     the next request on it.
-        const { drained } = await drainAtMost(req, HEARTBEAT_MAX_BYTES);
-        const res =
-          !Number.isFinite(len) || len <= 0
-            ? json({ error: "content-length is required" }, 411)
-            : json({ error: `body must be <= ${HEARTBEAT_MAX_BYTES} bytes` }, 413);
-        if (!drained) res.headers.set("connection", "close");
-        return res;
-      }
-      let raw: unknown;
-      try {
-        raw = JSON.parse(await req.text());
-      } catch {
-        return json({ error: "body must be JSON" }, 400);
-      }
-      const hb = parseHeartbeat(raw);
+      const read = await readBoundedJson(req, HEARTBEAT_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const hb = parseHeartbeat(read.value);
       if (!hb) return json({ error: "malformed heartbeat" }, 400);
       // Server clock, deliberately: `hb.capturedAt` comes from a different
       // machine whose clock drifts independently (see heartbeat.ts).
@@ -2057,23 +2092,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // not mask a real advance) and would answer a permission prompt with a
       // fabricated `working`. Same size cap, same charset validation, same
       // drain-on-reject, same 200-for-throttled discipline as its neighbour.
-      const len = Number(req.headers.get("content-length"));
-      if (!Number.isFinite(len) || len <= 0 || len > ATTENTION_MAX_BYTES) {
-        const { drained } = await drainAtMost(req, ATTENTION_MAX_BYTES);
-        const res =
-          !Number.isFinite(len) || len <= 0
-            ? json({ error: "content-length is required" }, 411)
-            : json({ error: `body must be <= ${ATTENTION_MAX_BYTES} bytes` }, 413);
-        if (!drained) res.headers.set("connection", "close");
-        return res;
-      }
-      let raw: unknown;
-      try {
-        raw = JSON.parse(await req.text());
-      } catch {
-        return json({ error: "body must be JSON" }, 400);
-      }
-      const stamp = parseAttention(raw);
+      const read = await readBoundedJson(req, ATTENTION_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const stamp = parseAttention(read.value);
       if (!stamp) return json({ error: "malformed attention stamp" }, 400);
       const nowMs = Date.now();
       // A stamp marks a session the store already knows, and does no host
@@ -2089,6 +2110,36 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // rather than test for its presence.
       const rec = heartbeats.find(stamp.sessionId);
       if (!rec) return json({ ok: true, host: null, outcome: "unknown-session" });
+      // A TOMBSTONED record is not on the panel and is about to be evicted, so
+      // there is no row for a stamp to mark — and marking it anyway wrote a red
+      // state onto a record that `entries` filters out, which then survived the
+      // mirror and came back red if anything ever revived it. `gone` means gone
+      // for writes too, not only for reads.
+      if (isGone(rec.derived)) return json({ ok: true, host: null, outcome: "gone" });
+      // TOLD-WORKING OUTRANKS THE IDLE TIMER (PR 6). `idle_prompt` is the CLI's
+      // 60-second "waiting for your input" notification, and the mini's probe
+      // caught it firing on a session whose backgrounded shell was still
+      // running — the server painted it needs-attention, which is the exact
+      // false red this feature exists to avoid. Now that the hooks TELL us the
+      // session is mid-turn, that contradiction is resolvable instead of
+      // guessed at. Deliberately narrow: a `permission_prompt` on a working
+      // session is not a contradiction at all (the tool call that raised it IS
+      // the work), so only the timer type is overridden, and only on a record
+      // the hooks have armed.
+      //
+      // ...and only while that told `working` is still CORROBORATED. Reading the
+      // raw flag made the override strictly stronger than the state machine that
+      // produces it: a turn whose `Stop` was lost sits told-working for the full
+      // ten-minute decay, the CLI fires its ONE `idle_prompt` at +60 s into that
+      // window, and dropping it meant the session never went red at all — a
+      // silent miss, on the one row the panel exists to surface. See
+      // `toldWorkingCorroborated`.
+      if (
+        stamp.notificationType === ATTENTION_TIMER_TYPE &&
+        toldWorkingCorroborated(rec.derived, nowMs)
+      ) {
+        return json({ ok: true, host: null, outcome: "told-working" });
+      }
       const prevStampMs = rec.derived?.needsAttentionAtMs ?? null;
       if (prevStampMs !== null && nowMs - prevStampMs < ATTENTION_MIN_INTERVAL_MS) {
         return json({ ok: true, host: null, outcome: "throttled" });
@@ -2099,6 +2150,78 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         nowMs,
       );
       return json({ ok: true, host: rec.host, outcome: "accepted" });
+    }
+    if (path === "/api/event" && req.method === "POST") {
+      // THE TOLD-STATE INGRESS (live-agents v2, PR 6): one hook event from
+      // `scripts/capture-hook-event.sh`, ~350 bytes, one POST per event.
+      //
+      // This is the endpoint that makes the panel exact. Through PR 5 the only
+      // liveness signal was the status-line heartbeat, and PR 0h measured that
+      // signal to be a repaint side effect — an idle session renders NOTHING —
+      // so working/idle had to be inferred from counter movement and could only
+      // ever be approximately right. Hook events are the CLI SAYING what
+      // happened, so `Stop` means idle at the instant it says so.
+      //
+      // Same ingress discipline as its two neighbours (Content-Length before
+      // the body, bounded and time-limited drain on reject, charset validation,
+      // 200 for every non-error outcome), plus one thing they don't have: a
+      // per-HOST TOKEN BUCKET instead of a per-session minimum-interval floor.
+      // The floor shape is actively wrong here — it would drop the `Stop` that
+      // lands milliseconds after a turn's last `PostToolUse`, and `Stop` is what
+      // clears the in-tool set. The bucket sheds only a genuine flood's surplus,
+      // and the events that carry transitions are exempt from shedding outright.
+      const read = await readBoundedJson(req, EVENT_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const ev = parseHookEvent(read.value);
+      if (!ev) return json({ error: "malformed event" }, 400);
+      // THE INTERNAL SUMMARISER, dropped before anything at all — before the
+      // bucket, before the store, before the clock. A `SubagentStop` with an
+      // empty `agent_type` trails almost every `Stop` by ~2 s, and letting it
+      // reach `upsertFromEvent` (which is where it used to be filtered, one
+      // layer too late) minted a phantom record for a session that had sent
+      // nothing else and refreshed `lastEventAtMs` on the ones that had. It is
+      // ignored for ALL state and counting purposes, which has to mean this
+      // early to be true.
+      if (isInternalSubagentStop(ev)) {
+        return json({ ok: true, host: null, outcome: "ignored", transition: "ignored" });
+      }
+      // Server clock for everything that ages; the sender's `capturedAt` orders
+      // transitions WITHIN this session and nothing else (see events.ts).
+      const nowMs = Date.now();
+      // ONE lookup for the whole request — it decides suppression, capacity and
+      // the upsert below. It is a scan over a map the caps hold to a few hundred
+      // entries, with no side effects and no DB access, which is exactly why it
+      // can come first.
+      const known = heartbeats.find(ev.sessionId);
+      // HEADLESS SUPPRESSION AHEAD OF EVERYTHING IT WOULD OTHERWISE PAY FOR. A
+      // `claude -p` invocation that would CREATE a record is dropped outright
+      // (95 of 127 sessions on a sampled mac pro day were headless), and a
+      // dropped event must cost nothing: no bucket token, no eviction pass, and
+      // above all no `reclaim` — a probe caught the capacity precheck deleting a
+      // real folded-idle row on behalf of an event that was then suppressed.
+      // No host resolution either, which is the only DB touch on this path.
+      if (!known && ev.entrypoint === HEADLESS_ENTRYPOINT) {
+        return json({ ok: true, host: null, outcome: "suppressed" });
+      }
+      // Rate ceiling, keyed on the RAW host — before capacity, before
+      // resolution, before anything that touches the DB.
+      if (!eventBucket.take(ev.host, nowMs, EVENT_SHED_EXEMPT.has(ev.event))) {
+        return json({ ok: true, host: null, outcome: "shed" });
+      }
+      // ...then capacity, still before resolution: a novel session id must not
+      // buy an unthrottled DB lookup (the `precheck` lesson, kept).
+      const early = heartbeats.precheckEvent(known, nowMs);
+      if (early) return json({ ok: true, host: null, outcome: early });
+      const resolved = hostResolver.resolve(ev.host, ev.sessionId, nowMs);
+      const { outcome, rec } = heartbeats.upsertFromEvent(ev, resolved, nowMs, known);
+      if (!rec) return json({ ok: true, host: null, outcome });
+      const applied = applyHookEvent(rec.derived, ev, nowMs);
+      // `stale` and `ignored` still return the record's CURRENT state unchanged,
+      // so filing it is a no-op rather than a special case — but it must not
+      // fire a notification, and `applyDerived` compares stamps, so an unchanged
+      // state fires nothing by construction.
+      applyDerived(rec, applied.next, nowMs);
+      return json({ ok: true, host: resolved.host, outcome, transition: applied.outcome });
     }
     if (path === "/api/live" && req.method === "GET") {
       // Every session currently heartbeating, grouped by host. Read-only over
@@ -2143,7 +2266,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       const byHost = new Map<string, Record<string, unknown>[]>();
       for (const rec of live) {
         const origin = store.sessionOrigin(rec.sessionId);
-        const cwdName = rec.latest.cwd.replace(/\/+$/, "").split("/").pop() || null;
+        // An EVENT-ONLY row has no blob at all, so its cwd comes from the hook
+        // payload — which is the whole reason the capture script forwards one.
+        // Without it a beat-less row would render a bare session id, which is
+        // the least useful thing on a panel whose columns are all identity.
+        const cwd = rec.latest?.cwd || rec.eventCwd || "";
+        const cwdName = cwd.replace(/\/+$/, "").split("/").pop() || null;
         const span = spans.get(rec.sessionId);
 
         // The DB/agent half of the fold. The counter half already ran on the
@@ -2196,7 +2324,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         // Ghosts skip the burn query entirely: it walks every row the session
         // ever wrote, and in the real corpus 4 of 6 beating sessions are
         // days-idle tabs that the panel folds away unread.
-        const folded = isFoldedIdle(derived, rec.latest.sessionDurationMs, nowMs);
+        const sessionDurationMs = rec.latest?.sessionDurationMs ?? null;
+        const folded = isFoldedIdle(derived, sessionDurationMs, nowMs);
         byHost.set(rec.host, byHost.get(rec.host) ?? []);
         byHost.get(rec.host)!.push({
           sessionId: rec.sessionId,
@@ -2205,15 +2334,44 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           // Title precedence: the blob's own `session_name` is the live,
           // user-visible title and beats the DB's harvested first-prompt line,
           // which is a fixed opening snippet from whenever the session started.
-          title: rec.latest.sessionName ?? store.sessionTitle(rec.sessionId) ?? cwdName,
-          model: rec.latest.model,
-          cwd: rec.latest.cwd || null,
-          contextPct: rec.latest.contextPct,
-          contextTokens: rec.latest.contextTokens,
-          sessionCostUSD: rec.latest.sessionCostUSD,
-          sessionDurationMs: rec.latest.sessionDurationMs,
-          lastHeartbeatIso: new Date(rec.receivedAtMs).toISOString(),
-          lastHeartbeatAgeSeconds: Math.round((nowMs - rec.receivedAtMs) / 1000),
+          title:
+            rec.latest?.sessionName ??
+            rec.eventTitle ??
+            store.sessionTitle(rec.sessionId) ??
+            cwdName,
+          model: rec.latest?.model ?? rec.eventModel,
+          cwd: cwd || null,
+          // Every counter below is BLOB-ONLY and stays null on an event-only
+          // row. That is the honest rendering: the status line is where cost and
+          // context live, and a session that has never rendered one has not told
+          // anyone what it spent. Null says "not reported"; 0 would say "free".
+          contextPct: rec.latest?.contextPct ?? null,
+          contextTokens: rec.latest?.contextTokens ?? null,
+          sessionCostUSD: rec.latest?.sessionCostUSD ?? null,
+          sessionDurationMs,
+          // NULLABLE since PR 6 — a client-type change, called out in the README
+          // rather than hidden behind "additive". An event-only row has never
+          // received a heartbeat, and dating one from `lastEventAtMs` would be a
+          // lie about which pipe delivered it.
+          lastHeartbeatIso: rec.receivedAtMs === null ? null : new Date(rec.receivedAtMs).toISOString(),
+          lastHeartbeatAgeSeconds:
+            rec.receivedAtMs === null ? null : Math.round((nowMs - rec.receivedAtMs) / 1000),
+          // When the hooks first told us about this session ("armed since") and
+          // when they last did. Held apart deliberately: a healthy all-idle host
+          // emits nothing for hours, so a single "last event" field would make
+          // the panel unable to tell a quiet armed host from an unarmed one.
+          hooksFirstSeenIso:
+            rec.hooksFirstSeenMs === null ? null : new Date(rec.hooksFirstSeenMs).toISOString(),
+          lastEventIso:
+            rec.lastEventAtMs === null ? null : new Date(rec.lastEventAtMs).toISOString(),
+          // This row's `idle` was DECAYED, not told: every event that would have
+          // ended the turn was lost. The panel says so rather than presenting a
+          // guess as the CLI's word.
+          inferred: derived.inferred,
+          // `PreCompact` fired and nothing has closed it out. PR 8 turns this
+          // into the row's compaction chip (replacing the 15%-context
+          // heuristic); PR 6 only tracks and reports it.
+          compactionPending: derived.compactionPending,
           state: derived.state,
           stateSinceIso: new Date(derived.sinceMs).toISOString(),
           // The hook's own words, sanitized and capped ("Claude needs your
@@ -2236,7 +2394,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           lastActiveAtMs: lastActiveAtMs(derived),
           burnPerHour: folded
             ? null
-            : sessionBurnPerHour(store, rec, span?.firstIso ?? null, hostLag.lagMs, nowMs),
+            : sessionBurnPerHour(
+                store,
+                rec.sessionId,
+                sessionDurationMs,
+                span?.firstIso ?? null,
+                hostLag.lagMs,
+                nowMs,
+              ),
           // Delegated work, from the transcripts rather than the heartbeat: the
           // status line has no idea its session spawned anything. `agentType` is
           // null only inside the seconds-wide window before the agent's first
@@ -2256,7 +2421,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       }
       return json({
         generatedAt: nowIso,
+        // How long an UNARMED row survives heartbeat silence — unchanged, and
+        // still fed from `STALE_SNAPSHOT_SECONDS`, which is deliberately NOT
+        // redefined for the told-idle bound: that constant also governs
+        // rate-limit snapshot staleness at two unrelated sites, and widening it
+        // to 90 minutes there would have quietly stopped the limits panel
+        // flagging a stale snapshot.
         staleAfterSeconds: Math.round(heartbeats.staleMs / 1000),
+        // The sibling: how long a row the HOOKS told us about survives with no
+        // events. An interim ~90 min in PR 6; PR 7's reaper raises it to 24 h,
+        // because only then is there something that can detect a gone session.
+        toldIdleAfterSeconds: Math.round(heartbeats.toldIdleMs / 1000),
         // Loud, structured surfacing of hosts whose raw name no `hostAliases`
         // entry covered — they are grouped separately above, so a phantom host
         // group in the panel always has a matching line here explaining it.
@@ -3083,6 +3258,12 @@ const INDEX_HTML = `<!doctype html>
     min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* "probably finished" is a HINT and is styled like one: no colour of its own,
      no weight, and gone from the row after a few minutes. */
+  /* The honesty markers (live-agents v2 PR 6): "inferred" and "no hooks".
+     Deliberately the quietest thing on the row — they qualify the dot, they are
+     not a fourth state, and a row that is merely inferred is still usually
+     right. Same weight as the "probably finished" hint next to them. */
+  .live-infer { font-size: 11px; color: var(--muted); white-space: nowrap;
+    flex: 0 0 auto; }
   .live-finished { font-size: 11px; color: var(--muted); white-space: nowrap;
     opacity: .8; }
   .live-chips { display: flex; align-items: baseline; gap: 6px; flex: 0 1 auto;
