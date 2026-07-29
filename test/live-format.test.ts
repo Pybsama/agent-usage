@@ -6,6 +6,7 @@ import {
   liveProjectedPct,
   liveQuietMs,
   liveStateLabel,
+  reaperNote,
 } from "../src/live-format";
 import { IDLE_FOLD_MS } from "../src/livestate";
 
@@ -147,5 +148,148 @@ describe("liveFolds: a waiting session is never folded", () => {
     expect(liveFolds("needs-attention", 6 * 3600_000, 6 * 3600_000)).toBe(false);
     expect(liveFolds("needs-attention", null, 30 * 86_400_000)).toBe(false);
     expect(liveFolds("idle", 6 * 3600_000, 6 * 3600_000)).toBe(true);
+  });
+});
+
+describe("reaperNote", () => {
+  const T0 = 1_700_000_000_000;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const healthy = {
+    lastReaperIso: iso(T0 - 42_000),
+    reaperExamined: 5,
+    reaperReaped: 0,
+    reaperRefused: false,
+    reaperExemption: null,
+    toldIdleAfterSeconds: 86_400,
+  };
+
+  test("a healthy pass is one muted line with the counts", () => {
+    const n = reaperNote(healthy, T0, true);
+    expect(n).not.toBeNull();
+    expect(n!.text).toBe("reaper 42s ago · 5 checked · 0 reaped");
+    expect(n!.warn).toBe(false);
+    // The retention bound the host is actually living under is in the hover —
+    // it is the number that changes when coverage is lost.
+    expect(n!.title).toContain("1d 0h");
+  });
+
+  test("zero examined still prints: an empty registry is a real report", () => {
+    const n = reaperNote({ ...healthy, reaperExamined: 0 }, T0, true);
+    expect(n!.text).toBe("reaper 42s ago · 0 checked · 0 reaped");
+    expect(n!.warn).toBe(false);
+  });
+
+  test("a sweep that has stopped reporting goes warn, on the SERVER's threshold", () => {
+    // REAPER_FRESH_MS is what decides whether the host keeps its 24 h bound, so
+    // the amber means exactly "this host has lost reaper coverage" — nothing
+    // vaguer. Just inside the window is still quiet.
+    const justInside = reaperNote({ ...healthy, lastReaperIso: iso(T0 - 9 * 60_000) }, T0, true);
+    expect(justInside!.warn).toBe(false);
+    const outside = reaperNote(
+      { ...healthy, lastReaperIso: iso(T0 - 31 * 60_000), toldIdleAfterSeconds: 5_400 },
+      T0,
+      true,
+    );
+    expect(outside!.warn).toBe(true);
+    // The word is in the TEXT, not only in the colour.
+    expect(outside!.text).toContain("reaper stale — last pass 31m ago");
+    expect(outside!.title).toContain("launchd job may be dead");
+    expect(outside!.title).toContain("1h 30m");
+  });
+
+  test("a refused valve is named, and outranks nothing — it is additive", () => {
+    const n = reaperNote({ ...healthy, reaperExamined: 4, reaperRefused: true }, T0, true);
+    expect(n!.warn).toBe(true);
+    expect(n!.text).toBe("reaper 42s ago · 4 checked · 0 reaped · valve refused");
+    expect(n!.title).toContain("REFUSED");
+  });
+
+  test("an exempted mass reap says which exemption let it through", () => {
+    const n = reaperNote(
+      { ...healthy, reaperExamined: 6, reaperReaped: 6, reaperExemption: "reboot" },
+      T0,
+      true,
+    );
+    expect(n!.warn).toBe(true);
+    expect(n!.text).toBe("reaper 42s ago · 6 checked · 6 reaped · mass reap (reboot)");
+    expect(n!.title).toContain("machine rebooted");
+    // An exemption code this client has never heard of is still reported, not
+    // swallowed — the server owns that vocabulary and may grow it.
+    const odd = reaperNote({ ...healthy, reaperExemption: "future-code" }, T0, true);
+    expect(odd!.text).toContain("mass reap (future-code)");
+    expect(odd!.title).toContain('"future-code"');
+  });
+
+  test("no report on an ARMED host is the loud case; on an unarmed one, silence", () => {
+    const armed = reaperNote({ toldIdleAfterSeconds: 5_400 }, T0, true, 86_400);
+    expect(armed!.text).toBe("no reaper");
+    expect(armed!.warn).toBe(true);
+    expect(armed!.title).toContain("1h 30m");
+    // A host whose sessions never sent a hook event has nothing to sweep, so a
+    // permanent amber line there would be a false alarm about correct behaviour.
+    expect(reaperNote({ toldIdleAfterSeconds: 5_400 }, T0, false, 86_400)).toBeNull();
+    // Same for a payload that predates the reaper entirely.
+    expect(reaperNote({}, T0, false)).toBeNull();
+  });
+
+  test("a restart's report-less minute stays SILENT while the server calls the host covered", () => {
+    // Reaper reports are not mirrored and the in-process sweep skips its first
+    // pass, so for up to a sweep interval after `make restart` every host has no
+    // report — while the startup grace still hands it the covered bound. Amber
+    // on every host on every deploy, under a tooltip promising 24 h retention,
+    // is the amber-means-nothing failure this function is written against.
+    expect(reaperNote({ toldIdleAfterSeconds: 86_400 }, T0, true, 86_400)).toBeNull();
+    // Once the grace lapses the server drops THIS host to the uncovered bound,
+    // and the same absent report becomes the accusation it always was.
+    const lapsed = reaperNote({ toldIdleAfterSeconds: 5_400 }, T0, true, 86_400);
+    expect(lapsed!.text).toBe("no reaper");
+    expect(lapsed!.warn).toBe(true);
+    // A payload with no covered bound to compare against (a server predating the
+    // field) keeps the old behaviour rather than going silent on a real gap.
+    expect(reaperNote({ toldIdleAfterSeconds: 5_400 }, T0, true, undefined)!.warn).toBe(true);
+    // ...and coverage never silences a report that DID arrive and went stale:
+    // the grace is a retention decision, not evidence the sweep is alive.
+    const stale = reaperNote(
+      { ...healthy, lastReaperIso: iso(T0 - 3 * 3600_000) },
+      T0,
+      true,
+      86_400,
+    );
+    expect(stale!.warn).toBe(true);
+  });
+
+  test("an exemption code that collides with Object.prototype does not render a function", () => {
+    // The map is null-prototype and read through Object.hasOwn — the same guard
+    // HostResolver puts on its alias map. On a plain object literal this
+    // rendered "allowed past the valve because function toString() {...}".
+    const n = reaperNote({ ...healthy, reaperExemption: "toString" }, T0, true, 86_400);
+    expect(n!.text).toContain("mass reap (toString)");
+    expect(n!.title).toContain('of the exemption "toString"');
+    expect(n!.title).not.toContain("native code");
+    const c = reaperNote({ ...healthy, reaperExemption: "constructor" }, T0, true, 86_400);
+    expect(c!.title).toContain('of the exemption "constructor"');
+  });
+
+  test("a timestamp that does not parse warns rather than rendering NaN", () => {
+    const n = reaperNote({ ...healthy, lastReaperIso: "not-a-date" }, T0, true);
+    expect(n!.text).toBe("reaper (unknown age) · 5 checked · 0 reaped");
+    expect(n!.warn).toBe(true);
+    expect(n!.text).not.toContain("NaN");
+  });
+
+  test("a clock-skewed future pass reads 0s, never a negative age", () => {
+    const n = reaperNote({ ...healthy, lastReaperIso: iso(T0 + 30_000) }, T0, true);
+    expect(n!.text).toBe("reaper 0s ago · 5 checked · 0 reaped");
+    expect(n!.warn).toBe(false);
+  });
+
+  test("missing counts drop their segments instead of printing null", () => {
+    const n = reaperNote(
+      { lastReaperIso: iso(T0 - 5_000), reaperExamined: null, reaperReaped: null },
+      T0,
+      true,
+    );
+    expect(n!.text).toBe("reaper 5s ago");
+    expect(n!.warn).toBe(false);
   });
 });

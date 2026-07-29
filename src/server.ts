@@ -2833,7 +2833,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         toldIdleNoReaperSeconds: Math.round(heartbeats.toldIdleNoReaperMs / 1000),
         // Loud, structured surfacing of hosts whose raw name no `hostAliases`
         // entry covered — they are grouped separately above, so a phantom host
-        // group in the panel always has a matching line here explaining it.
+        // group with SESSIONS in it always has a matching line here explaining
+        // it. It no longer covers every group on the panel: a host that only
+        // ever posted a reaper report is seeded as an empty group below and
+        // resolves through `aliasOrRaw`, which does not feed this set on
+        // purpose (see its doc comment — an unauthenticated ingress must not be
+        // able to crowd a bounded diagnostic with invented names). The panel
+        // explains that case where it arises instead, in the empty group's own
+        // body line.
         unaliasedHosts: [...hostResolver.unaliased].sort(),
         hosts: [...byHost.entries()]
           .sort((a, b) => a[0].localeCompare(b[0]))
@@ -3714,6 +3721,18 @@ const INDEX_HTML = `<!doctype html>
      top gap. NOT :first-of-type — the panel head is the first div in here, so
      that never matched a .live-host at all. */
   .live-panel .panel-head + .live-host { margin-top: 0; }
+  /* The reaper note: muted and easy to ignore while the sweep is healthy, which
+     is nearly always. It carries no background in that state on purpose — a
+     host header is not a place for a chip that reads as a status every time you
+     glance at the panel. The warn variant is the exception it exists for. */
+  .live-reaper { font-size: 11px; color: var(--muted); cursor: help;
+    font-variant-numeric: tabular-nums; }
+  /* NOT the shared .warn class (no backticks in here — this whole sheet is a
+     template literal): that one is a block banner (12px margins, its
+     own padding and font size) and reusing it inline shoved the host header
+     around. Own modifier, pill-shaped, same palette. */
+  .live-reaper.alarm { color: var(--warn-fg); background: var(--warn-bg);
+    border: 1px solid var(--warn); border-radius: 999px; padding: 1px 7px; }
   .live-row { display: flex; align-items: baseline; gap: 8px; padding: 5px 6px;
     border-radius: 6px; cursor: pointer; }
   .live-row:hover { background: var(--panel2); }

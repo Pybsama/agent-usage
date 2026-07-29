@@ -50,6 +50,7 @@ import {
   liveProjectedPct,
   liveQuietMs,
   liveStateLabel,
+  reaperNote,
 } from "./live-format";
 import { IDLE_FOLD_MS as LIVE_IDLE_FOLD_MS } from "./livestate";
 import { promptBucketBounds, promptBucketForSpan, spanOverlapsBucket } from "./timeline-util";
@@ -499,6 +500,19 @@ interface LiveHost {
   signalLagSeconds: number;
   /** True only for an rsync'd remote: the case worth a caveat in the panel. */
   synced: boolean;
+  /**
+   * The PR 7 pid sweep's last pass on this host — null on every field until one
+   * reports, and absent entirely from a payload that predates the reaper. The
+   * panel's only witness to a sweep that has stopped running, a refused >50%
+   * valve, or an exempted mass reap; see `reaperNote`.
+   */
+  lastReaperIso?: string | null;
+  reaperExamined?: number | null;
+  reaperReaped?: number | null;
+  reaperRefused?: boolean | null;
+  reaperExemption?: string | null;
+  /** This host's own told-idle retention (24 h covered, ~90 min uncovered). */
+  toldIdleAfterSeconds?: number | null;
 }
 interface Live {
   generatedAt: string;
@@ -1350,6 +1364,12 @@ function liveRow(s: LiveSession, nowMs: number, lim: Limits | null): HTMLElement
  * collapses into one expandable line per host.
  */
 function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null {
+  // Still gated on a session existing SOMEWHERE, even though a reaper-only host
+  // now renders as an empty group below. A house with nothing running is the
+  // common overnight state, and turning the panel into a permanent "no live
+  // sessions · reaper 30s ago" fixture would cost the one thing its absence
+  // says clearly. The empty group earns its place beside a host that IS busy —
+  // which is when "that machine went quiet" is a claim worth doubting.
   if (!l || !l.hosts.length || !l.hosts.some((h) => h.sessions.length)) return null;
   // One reference instant for the render, taken from the SERVER's clock: every
   // age in this panel is server-relative, and the browser's clock may not agree.
@@ -1395,7 +1415,18 @@ function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null
   panel.append(head);
 
   for (const h of l.hosts.sort((a, b) => a.host.localeCompare(b.host))) {
-    if (!h.sessions.length) continue;
+    // A host with no sessions used to be skipped outright. It can't be: the
+    // server seeds an EMPTY GROUP for every host that has a reaper report
+    // precisely so a machine whose rows were all wiped still says something,
+    // and skipping it collapsed "reaper ran away with this host" back into
+    // "this host is quiet" — the ambiguity the report exists to remove.
+    const note = reaperNote(
+      h,
+      nowMs,
+      h.sessions.some((s) => s.hooksFirstSeenIso !== null),
+      l.toldIdleAfterSeconds,
+    );
+    if (!h.sessions.length && !note) continue;
     const hostHead = el("div", { class: "live-host" });
     hostHead.append(el("span", { class: "pill" }, h.host));
     if (h.synced) {
@@ -1413,7 +1444,46 @@ function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null
         ),
       );
     }
+    if (note) {
+      hostHead.append(
+        el(
+          "span",
+          {
+            class: `live-reaper${note.warn ? " alarm" : ""}`,
+            title: note.title,
+          },
+          note.text,
+        ),
+      );
+    }
     panel.append(hostHead);
+
+    if (!h.sessions.length) {
+      // The empty group's body, and it names WHY the group is here. A group with
+      // no rows exists for exactly one reason — a sweep reported under this
+      // name — and `POST /api/reaper` resolves that name through alias-or-raw
+      // without feeding the `unaliasedHosts` diagnostic (deliberately: that set
+      // is bounded, and an unauthenticated ingress must not be able to crowd out
+      // a real config gap with invented names). So a typo'd or unmapped sender
+      // can put a host on this panel that nothing else explains — unless the
+      // group explains itself, which is what this line is for.
+      panel.append(
+        el(
+          "div",
+          {
+            class: "muted",
+            style: "font-size:12px; padding: 2px 6px 4px",
+            title:
+              "This host group has no live sessions at all — it is here because " +
+              "a reaper sweep reported under this name. Either the machine is " +
+              "genuinely empty, or its rows were wiped; if the name itself is " +
+              "unfamiliar, some sender is posting reports under it.",
+          },
+          "no live sessions — group shown because its reaper reported",
+        ),
+      );
+      continue;
+    }
 
     const live: LiveSession[] = [];
     const folded: LiveSession[] = [];
