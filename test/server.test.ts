@@ -2626,6 +2626,69 @@ describe("POST /api/event", () => {
     expect((await one(sid)).state).toBe("working");
   });
 
+  test("told-IDLE outranks the idle_prompt timer too, but still not a real request", async () => {
+    // The other half of the same idea, and the one that decides what red MEANS.
+    // The CLI fires this timer 60 s after EVERY `Stop` — it cannot tell "I asked
+    // you a question and stopped" from "I finished and stopped" — so letting it
+    // through painted every session anyone walked away from red for the full
+    // ATTENTION_STALE_MS, in the same colour and at the same sort priority as a
+    // session blocked at a permission dialog.
+    const sid = "ev-attn-idle";
+    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "UserPromptSubmit" }));
+    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "Stop" }));
+    expect((await one(sid)).state).toBe("idle");
+    const timer = await post("/api/attention", {
+      host: "example-mini",
+      sessionId: sid,
+      notificationType: "idle_prompt",
+      message: "Claude is waiting for your input",
+    });
+    expect((await timer.json()).outcome).toBe("told-idle");
+    const row = await one(sid);
+    expect(row.state).toBe("idle");
+    // ...and the exact idle age `Stop` dated is still intact. The stamp used to
+    // overwrite `stateSinceIso`, so a row that could say "idle 13m" said
+    // "waiting 12m" and the real age was gone.
+    expect(row.attentionMessage).toBeNull();
+    // A genuine request on the same idle session is NOT the timer and still
+    // goes red: this is narrow to `idle_prompt` by type, not to idleness.
+    const perm = await post("/api/attention", {
+      host: "example-mini",
+      sessionId: sid,
+      notificationType: "permission_prompt",
+      message: "Claude needs your permission to use Bash",
+    });
+    expect((await perm.json()).outcome).toBe("accepted");
+    expect((await one(sid)).state).toBe("needs-attention");
+  });
+
+  test("an UNARMED session keeps the timer — there it is the only signal", async () => {
+    // No hook has ever reached this row, so there is no `Stop` to reason from
+    // and nothing to outrank the CLI's word with. Suppressing here would delete
+    // the feature on every host that is not armed.
+    const sid = "attn-unarmed-1";
+    await post("/api/heartbeat", {
+      host: "example-mini",
+      sessionId: sid,
+      cwd: "/Users/rune/source/private/torrent-manager",
+      model: "Fable 5",
+      contextPct: 12,
+      contextTokens: 40_000,
+      sessionCostUSD: 0.5,
+      sessionDurationMs: 60_000,
+      capturedAt: new Date().toISOString(),
+    });
+    expect((await one(sid)).hooksFirstSeenIso).toBeNull();
+    const timer = await post("/api/attention", {
+      host: "example-mini",
+      sessionId: sid,
+      notificationType: "idle_prompt",
+      message: "Claude is waiting for your input",
+    });
+    expect((await timer.json()).outcome).toBe("accepted");
+    expect((await one(sid)).state).toBe("needs-attention");
+  });
+
   test("an internal SubagentStop makes no row and touches nothing", async () => {
     // Amendment 6: ignored for ALL state and counting purposes. It used to be
     // filtered inside the transition table, which is one layer too late — the
@@ -2940,8 +3003,18 @@ describe("POST /api/attention against a stale told-working", () => {
   let mirrorPath: string;
   const SID = "attn-stale-1";
 
-  /** A mirrored record: armed, told-working, last pulse `pulseAgoMs` ago. */
-  const writeMirror = (pulseAgoMs: number, inTool: Record<string, number>) => {
+  /**
+   * A mirrored record: armed, told-working, last pulse `pulseAgoMs` ago.
+   *
+   * `derivedOver` exists for the INFERRED-idle case, which is the same shape
+   * arriving from the other side and cannot be produced over HTTP either: only
+   * the decay writes it, and the decay needs a record older than TOLD_DECAY_MS.
+   */
+  const writeMirror = (
+    pulseAgoMs: number,
+    inTool: Record<string, number>,
+    derivedOver: Record<string, unknown> = {},
+  ) => {
     const now = Date.now();
     const at = now - pulseAgoMs;
     writeFileSync(
@@ -2983,6 +3056,7 @@ describe("POST /api/attention against a stale told-working", () => {
               toldGoneAtMs: null,
               inferred: false,
               compactionPending: false,
+              ...derivedOver,
             },
           },
         ],
@@ -3055,6 +3129,52 @@ describe("POST /api/attention against a stale told-working", () => {
     await start();
     expect((await timer().then((r) => r.json())).outcome).toBe("told-working");
     expect((await state()).state).toBe("working");
+    live.stop();
+  });
+
+  test("an INFERRED idle keeps the timer — told-idle only outranks the CLI's OWN word", async () => {
+    // The decay produces `toldState: "idle"` for a record whose turn-ending
+    // events were all lost, and that verdict is a guess — which is why it
+    // carries `inferred` onto the panel. Suppressing the timer against it would
+    // throw away the ONE notification that turn will ever produce, on exactly
+    // the records where events are already going missing: the swallowed-timer
+    // failure TOLD_WORKING_TRUST_MS exists to prevent, arriving from the other
+    // side. Only an idle the CLI itself put there — and recently enough to be
+    // the verdict this timer belongs to — earns the suppression.
+    writeMirror(60_000, {}, { state: "idle", toldState: "idle", inferred: true });
+    await start();
+    expect((await timer().then((r) => r.json())).outcome).toBe("accepted");
+    expect((await state()).state).toBe("needs-attention");
+    live.stop();
+  });
+
+  test("...and a FRESH authoritative told-idle drops it", async () => {
+    // The same record, one field different: this idle is the CLI's own word.
+    // `writeMirror`'s age feeds `toldAtMs`, so 60 s is exactly the timing the
+    // suppression is for — the timer that belongs to THIS `Stop`.
+    writeMirror(60_000, {}, { state: "idle", toldState: "idle", inferred: false });
+    await start();
+    expect((await timer().then((r) => r.json())).outcome).toBe("told-idle");
+    expect((await state()).state).toBe("idle");
+    live.stop();
+  });
+
+  test("a STALE told-idle keeps the timer — `inferred` alone does not cover this", async () => {
+    // The hole a review found in the first cut. The decay only ever fires FROM
+    // told-working, so a record that is already authoritatively idle and then
+    // loses an entire subsequent turn never decays and keeps `inferred: false`.
+    // Its stale verdict would swallow the new turn's timer — the swallowed-timer
+    // failure from a direction `inferred` cannot see. The timer arrives 60 s
+    // after the `Stop` it belongs to, so a told-idle this old cannot be that
+    // `Stop` and must not answer for it.
+    writeMirror(TOLD_WORKING_TRUST_MS + 60_000, {}, {
+      state: "idle",
+      toldState: "idle",
+      inferred: false,
+    });
+    await start();
+    expect((await timer().then((r) => r.json())).outcome).toBe("accepted");
+    expect((await state()).state).toBe("needs-attention");
   });
 });
 

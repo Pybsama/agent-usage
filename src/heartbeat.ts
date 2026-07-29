@@ -473,12 +473,15 @@ export interface AttentionSignal {
    * The hook's `notification_type` (`permission_prompt`, `idle_prompt`, …), or
    * null on a stamp from a capture script that predates PR 6.
    *
-   * Carried because the two types mean opposite things about a session that the
-   * hooks say is WORKING. A `permission_prompt` on a working session is exactly
-   * right — the tool call that raised it is the work. An `idle_prompt` on one is
-   * a false red: the mini's probe caught the CLI's 60-second idle notification
-   * firing while a backgrounded shell was still running, and the server painted
-   * that session needs-attention. Told-working outranks it; see `/api/attention`.
+   * Carried because the two types mean opposite things about a session the
+   * hooks have told us about, in EITHER told state. A `permission_prompt` is a
+   * request and is always right — on a working session the tool call that
+   * raised it is the work, on an idle one it is the whole reason the session
+   * stopped. An `idle_prompt` is a timer and is overridden by both: on a
+   * working session it is a false red (the mini's probe caught it firing while
+   * a backgrounded shell was still running), and on an idle one it is
+   * redundant with a `Stop` that already dated the idle exactly. See the two
+   * overrides in `/api/attention`.
    */
   notificationType: string | null;
   /** Sender's clock at capture. DIAGNOSTIC ONLY — see the file header. */
@@ -553,11 +556,18 @@ export function parseAttention(raw: unknown): AttentionSignal | null {
 /**
  * The `notification_type` that is a TIMER, not a request.
  *
- * `idle_prompt` fires 60 seconds after `Stop` on a genuinely idle session
- * (measured, replicated three times on the mini) — which is fine — and ALSO on a
- * session whose backgrounded work is still running, which is the false red this
- * whole feature exists to avoid. It is the only notification type whose meaning
- * a told-working state contradicts, so it is the only one told state overrides.
+ * `idle_prompt` fires 60 seconds after `Stop` — on a genuinely idle session
+ * (measured, replicated three times on the mini) AND on a session whose
+ * backgrounded work is still running, which is the false red this whole feature
+ * exists to avoid. It fires after EVERY turn either way, so it cannot tell a
+ * session that stopped to ask you something from one that simply finished.
+ *
+ * That makes it the only notification type a TOLD state can contradict, in
+ * both directions, and the only one either override touches: told-working
+ * outranks it because the turn is still going, and told-idle outranks it
+ * because `Stop` already dated the idle exactly and more precisely than a
+ * 60-second timer can. Every other type is a request from the CLI for a human,
+ * which no told state contradicts. See `/api/attention`.
  */
 export const ATTENTION_TIMER_TYPE = "idle_prompt";
 

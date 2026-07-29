@@ -140,11 +140,14 @@ body="$(printf '%s' "$input" | jq -c \
     sessionId: (.session_id // ""),
     message: (if (.message | type) == "string" then (.message | .[0:200]) else null end),
     # Carried since PR 6, because the server now has a told working/idle state
-    # to weigh it against. `idle_prompt` is a TIMER — it fires 60s after `Stop`,
-    # and it was measured firing on a session whose backgrounded shell was still
-    # running, painting a busy session red. A `permission_prompt` on a working
-    # session is not a contradiction at all, so only the timer type is
-    # overridden, and only on a session the hooks have armed.
+    # to weigh it against. `idle_prompt` is a TIMER — it fires 60s after EVERY
+    # `Stop`, so it cannot tell a session that stopped to ask you something from
+    # one that simply finished. The server overrides it in BOTH told states: on
+    # a working session it is a false red (measured firing while a backgrounded
+    # shell was still running), and on an idle one the `Stop` already dated the
+    # idle exactly. Every other type is a request from the CLI for a human and
+    # is never overridden. Both overrides apply only to a session the hooks have
+    # armed — unarmed rows have no told state and keep the timer.
     notificationType: (.notification_type // null),
     capturedAt: $at
   }' 2>/dev/null || true)"

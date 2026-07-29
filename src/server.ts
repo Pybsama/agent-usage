@@ -62,6 +62,7 @@ import {
   lastActiveAtMs,
   liveState,
   subagentFinish,
+  toldIdleAuthoritative,
   toldWorkingCorroborated,
   REMOTE_SIGNAL_LAG_MS,
   signalLagByHost,
@@ -2405,6 +2406,49 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         toldWorkingCorroborated(rec.derived, nowMs)
       ) {
         return json({ ok: true, host: null, outcome: "told-working" });
+      }
+      // ...AND TOLD-IDLE OUTRANKS IT TOO, which is the other half of the same
+      // idea and the one that decides what red MEANS on this panel.
+      //
+      // The timer cannot tell "I asked you a question and stopped" from "I
+      // finished the work and stopped": the CLI fires it 60 s after EVERY
+      // `Stop`, both cases identically. So letting it through does not buy a
+      // question detector — it paints every session anyone walks away from red
+      // for the full `ATTENTION_STALE_MS`, in the same colour, at the same sort
+      // priority, as "Claude is blocked at a permission dialog and physically
+      // cannot continue". One of those is actionable in seconds and the other
+      // usually is not actionable at all, and a red that means both is a red
+      // nobody reads.
+      //
+      // It also costs precision the rest of v2 was built to win. `Stop` dates
+      // the idle exactly; the stamp then overwrites `stateSinceIso`, so a row
+      // that could say "idle 13m" says "waiting 12m" instead and the real age
+      // is gone.
+      //
+      // WHAT THIS COSTS, stated rather than discovered later. Returning here
+      // skips `applyDerived`, which is the only thing that fires `notifyCommand`
+      // — so on an armed session the idle timer no longer produces a push
+      // either, and `finishedHintFor` does not fully cover the gap (it wants a
+      // working spell of `FINISHED_HINT_MIN_WORK_MS`, so a 40-second turn that
+      // ends with a question arms no hint). That is the accepted trade: the
+      // timer fires after EVERY `Stop`, so keeping it meant a push after every
+      // turn, and a notification that fires every time is one you turn off. If
+      // the question case turns out to matter in practice, the fix is a signal
+      // that can actually tell a question from a completion — not this one.
+      //
+      // Deliberately narrow, in the same two ways as the rule above it. Only
+      // the TIMER type — a `permission_prompt`, `agent_needs_input` or an
+      // elicitation dialog on an idle session is a genuine request and still
+      // goes red. And only on an AUTHORITATIVE told-idle: an unarmed session
+      // has no `Stop` to reason from and keeps the timer as its only signal, an
+      // INFERRED idle must keep it too, and so must a STALE one — a told-idle
+      // older than the trust window cannot be the verdict this timer belongs
+      // to. See `toldIdleAuthoritative`.
+      if (
+        stamp.notificationType === ATTENTION_TIMER_TYPE &&
+        toldIdleAuthoritative(rec.derived, nowMs)
+      ) {
+        return json({ ok: true, host: null, outcome: "told-idle" });
       }
       const prevStampMs = rec.derived?.needsAttentionAtMs ?? null;
       if (prevStampMs !== null && nowMs - prevStampMs < ATTENTION_MIN_INTERVAL_MS) {

@@ -492,6 +492,51 @@ export function toldWorkingCorroborated(s: LiveSessionState | null, nowMs: numbe
   return pulse !== null && nowMs - pulse <= TOLD_WORKING_TRUST_MS;
 }
 
+/**
+ * Whether told-`idle` is the CLI'S OWN WORD, recently enough to be the verdict
+ * an arriving idle timer belongs to.
+ *
+ * The sibling of `toldWorkingCorroborated`, and bounded for the mirror-image
+ * reason. Two tests, and neither is redundant:
+ *
+ *   * NOT INFERRED. The decay also produces `toldState === "idle"` — for a
+ *     record whose every turn-ending event was lost — and that verdict is a
+ *     guess, which is why it carries the `inferred` marker onto the panel.
+ *     "The CLI told us the turn ended" and "nothing has said anything for ten
+ *     minutes and we drew the obvious conclusion" must not read alike.
+ *   * FRESH. `inferred` alone is not enough, and assuming it was is the hole a
+ *     review found. The decay only ever fires FROM told-`working` (its guard is
+ *     `toldState === "working"`), so a record that is ALREADY authoritatively
+ *     idle and then loses an entire subsequent turn never decays and keeps
+ *     `inferred: false`. Its stale verdict would then swallow the new turn's
+ *     timer. The bound closes that without new state, because the timer's own
+ *     timing gives it away: the CLI fires it 60 s after the `Stop` it belongs
+ *     to, so a told-idle much older than that CANNOT be the verdict this timer
+ *     came from — it must belong to a turn whose events went missing, and those
+ *     are exactly the ones that must keep their timer.
+ *
+ * `TOLD_WORKING_TRUST_MS` is the bound: the same window its sibling trusts a
+ * told-`working` pulse for, and generous by an order of magnitude against the
+ * 60 s it has to cover. It expires the SUPPRESSION, never the state — a session
+ * legitimately reads idle for days, and all this decides is whether an
+ * `idle_prompt` arriving now is the one this `Stop` already accounted for.
+ *
+ * The CLI sends exactly ONE idle timer per turn (measured on both hosts,
+ * replicated ×3 on the mini: `Stop`, then one `Notification{idle_prompt}` 60 s
+ * later, then total silence), which is why swallowing one wrongly is not a
+ * missed notification but the ONLY notification that turn will ever produce.
+ *
+ * NOT `Stop`-EXCLUSIVE, despite what a turn-ending story would suggest:
+ * `SessionStart` on an unarmed record also calls `told("idle")`, so a session
+ * the CLI just opened at its prompt qualifies too. That is intended — a fresh
+ * session sitting at a prompt is idle by the CLI's own word — and the freshness
+ * bound is what keeps it from answering for a later turn.
+ */
+export function toldIdleAuthoritative(s: LiveSessionState | null, nowMs: number): boolean {
+  if (!s || s.toldState !== "idle" || s.inferred) return false;
+  return s.toldAtMs !== null && nowMs - s.toldAtMs <= TOLD_WORKING_TRUST_MS;
+}
+
 /** The in-tool arms that are still within `IN_TOOL_MAX_AGE_MS`. */
 function liveArms(inTool: Record<string, number>, nowMs: number): Record<string, number> {
   const out: Record<string, number> = {};
