@@ -1590,13 +1590,99 @@ const PREVIEW_MAX_CHARS = 200;
 const PREVIEW_CONCURRENCY = 8;
 
 /**
+ * The largest SINGLE line `headScan` will buffer, whatever its budget.
+ *
+ * The budget only advances on COMPLETE lines, so an in-progress line has to be
+ * bounded separately or a file with no newline in it would be read into memory
+ * whole — times the scan concurrency. But that bound cannot be the budget
+ * itself: one typed line legitimately exceeds it. A pasted image arrives as a
+ * base64 blob on the FIRST line of the transcript, and the next line — the
+ * user's actual prompt, at byte offset 1452 of session e3f55c27 — was never
+ * reached, because line 1 was 512 KB against a 256 KB budget and the scan gave
+ * up mid-line. So a line is allowed to finish past the budget, up to here; only
+ * then is the file hopeless.
+ */
+const HEAD_SCAN_LINE_CAP = 4 * 1024 * 1024;
+
+/**
+ * Read complete lines off the FRONT of a JSONL transcript, newest-first-file
+ * callers included, and stop as soon as `onLine` says it has what it came for.
+ *
+ * The two head-scanners in this file (delegation-prompt previews and session
+ * list titles) differ only in what they do with a line; everything below —
+ * decoding, line splitting, the budget, the trailing line of a file with no
+ * final newline, cancelling the stream so the rest of a ~100 MB transcript is
+ * never read — is the same both times, and was hand-copied the second time
+ * MINUS the trailing-line branch, so a single-line file with no final newline
+ * silently yielded nothing.
+ *
+ * Returns whether `onLine` ever returned true. Fail-soft: a missing or
+ * unreadable file is `false`, not a throw — every caller treats "no result" as
+ * simply nothing to show.
+ */
+export async function headScan(
+  file: string,
+  onLine: (line: string) => boolean,
+  opts: { budgetChars?: number; lineCapChars?: number } = {},
+): Promise<boolean> {
+  const budget = opts.budgetChars ?? PREVIEW_HEAD_CHARS;
+  const lineCap = opts.lineCapChars ?? HEAD_SCAN_LINE_CAP;
+  const path = isAbsolute(file) ? file : join(process.cwd(), file);
+  try {
+    const handle = Bun.file(path);
+    if (!(await handle.exists())) return false;
+    const reader = handle.stream().getReader();
+    const decoder = new TextDecoder();
+    let rest = "";
+    let scanned = 0;
+    let found = false;
+    // Set when the in-progress line blew the cap. What is buffered then is HALF
+    // a line, and handing it to `onLine` as if it were the trailing line of the
+    // file would offer a truncated record as a whole one.
+    let abandoned = false;
+    try {
+      outer: for (;;) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        rest += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = rest.indexOf("\n")) >= 0) {
+          const line = rest.slice(0, nl);
+          rest = rest.slice(nl + 1);
+          scanned += line.length + 1;
+          if (onLine(line)) {
+            found = true;
+            break outer;
+          }
+          if (scanned >= budget) break outer;
+        }
+        // Only the in-progress line is left, and it is allowed to be bigger than
+        // the budget — see HEAD_SCAN_LINE_CAP.
+        if (rest.length >= lineCap) {
+          abandoned = true;
+          break;
+        }
+      }
+    } finally {
+      // Stops the read at the head of the file instead of streaming all of it.
+      await reader.cancel().catch(() => {});
+    }
+    // Trailing line of a file with no final newline.
+    if (!found && !abandoned && rest && scanned < budget) found = onLine(rest);
+    return found;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The first line of one agent's delegation prompt, collapsed to a single line —
  * what the timeline paints after that agent's bar so a fan-out of forty
  * identically-typed `general-purpose` rows says what each one was actually FOR.
  *
  * Deliberately a cheaper read than `collectAgentDetail`, not a call into it:
  * this runs for every agent of the session at once, so it stops at the first
- * prompt it finds (usually line 1-3) and never reads past `PREVIEW_HEAD_BYTES`.
+ * prompt it finds (usually line 1-3) and never reads past `PREVIEW_HEAD_CHARS`.
  * It also skips the main-transcript fallback entirely — see `sessionAgentFiles`.
  *
  * Fail-soft in every branch: a missing, unreadable or prompt-less file simply
@@ -1610,7 +1696,6 @@ export async function collectAgentPromptPreview(
 ): Promise<string | null> {
   const headChars = opts.headChars ?? PREVIEW_HEAD_CHARS;
   const maxChars = opts.maxChars ?? PREVIEW_MAX_CHARS;
-  const path = isAbsolute(file) ? file : join(process.cwd(), file);
   const isAgentFile = AGENT_FILE_RE.test(file);
 
   let found: string | null = null;
@@ -1629,42 +1714,7 @@ export async function collectAgentPromptPreview(
     return true;
   };
 
-  try {
-    const handle = Bun.file(path);
-    if (!(await handle.exists())) return null;
-    const reader = handle.stream().getReader();
-    const decoder = new TextDecoder();
-    let rest = "";
-    let scanned = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done || !value) break;
-        rest += decoder.decode(value, { stream: true });
-        let nl: number;
-        while ((nl = rest.indexOf("\n")) >= 0) {
-          const line = rest.slice(0, nl);
-          rest = rest.slice(nl + 1);
-          if (handleLine(line)) break;
-          scanned += line.length + 1;
-          if (scanned >= headChars) break;
-        }
-        // `rest` is the other way past the budget: `scanned` only advances on a
-        // COMPLETE line, so a file with no newline in it (or one enormous first
-        // line) would buffer the whole thing into memory while `scanned` stayed
-        // 0 — times PREVIEW_CONCURRENCY. A JSON line holding the largest prompt
-        // the server will serve is ~100 KB, well inside this.
-        if (found !== null || scanned >= headChars || rest.length >= headChars) break;
-      }
-    } finally {
-      // Stops the read at the head of the file instead of streaming all of it.
-      await reader.cancel().catch(() => {});
-    }
-    // Trailing line of a file with no final newline.
-    if (found === null && rest && scanned < headChars) handleLine(rest);
-  } catch {
-    return null;
-  }
+  await headScan(file, handleLine, { budgetChars: headChars });
   if (found === null) return null;
   const collapsed = (found as string).replace(/\s+/g, " ").trim();
   if (!collapsed) return null;
@@ -2498,62 +2548,49 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       for (const [agentId, text] of Object.entries(described)) previews[agentId] = text;
       return json({ sessionId: id, previews });
     }
-    if (path === "/api/proto/session-titles") {
-      // PROTOTYPE ONLY — longer session-list titles than the stored ones.
-      // `session_meta.title` is capped at SESSION_TITLE_MAX (120) AT SCAN TIME
-      // and written INSERT OR IGNORE, so raising the constant would only help
-      // sessions ingested afterwards; the existing rows would stay short until
-      // a re-scan, which this repo does not do casually (cursor resets have
-      // corrupted host labels before). So the prototype re-reads the first
+    // `/api/proto/session-titles` is the same handler under its pre-promotion
+    // path: proto/index.html (the layout spec, still served at `/proto`) fetches
+    // that one, and the alias goes when the prototype directory does.
+    if (path === "/api/session-titles" || path === "/api/proto/session-titles") {
+      // Longer session-list titles than the stored ones, for the project page's
+      // Sessions tab. `session_meta.title` is capped at SESSION_TITLE_MAX (120)
+      // AT SCAN TIME and written INSERT OR IGNORE, so raising the constant would
+      // only help sessions ingested afterwards; the existing rows would stay
+      // short until a re-scan, which this repo does not do casually (cursor
+      // resets have corrupted host labels before). So this re-reads the first
       // typed line per session instead — HEAD-scanned with an early exit at
       // the first match, which is a few KB per session, not the ~100 MB file.
+      // The client fires it AFTER first paint and upgrades the rows in place.
       const project = q.get("project") ?? undefined;
       const limit = clampInt(q.get("limit"), 50, 1, 200);
       const maxChars = clampInt(q.get("chars"), 300, 60, 2000);
       const sessions = store.sessions({ project, limit });
 
-      const HEAD_BYTES = 256 * 1024;
+      // Decoded CHARACTERS of complete lines, not bytes off the wire — the same
+      // unit (and the same reasoning) as PREVIEW_HEAD_CHARS. A first prompt this
+      // far into a transcript is not the first prompt.
+      const TITLE_HEAD_CHARS = 256 * 1024;
       const headTitle = async (sessionId: string): Promise<string | null> => {
-        const file = store.sessionTranscriptFiles(sessionId).files[0];
+        // The EARLIEST-STARTING file, not the newest-activity one: the upgraded
+        // title must be the same prompt `session_meta.title` holds, only longer,
+        // or a resumed session's row would change its mind about what it was
+        // when this lands. See `sessionTranscriptFilesByStart`.
+        const file = store.sessionTranscriptFilesByStart(sessionId)[0];
         if (!file) return null;
-        const path2 = isAbsolute(file) ? file : join(process.cwd(), file);
-        try {
-          const handle = Bun.file(path2);
-          if (!(await handle.exists())) return null;
-          const reader = handle.stream().getReader();
-          const decoder = new TextDecoder();
-          let rest = "";
-          let scanned = 0;
-          let found: string | null = null;
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done || !value) break;
-              rest += decoder.decode(value, { stream: true });
-              let nl: number;
-              while ((nl = rest.indexOf("\n")) >= 0) {
-                const line = rest.slice(0, nl);
-                rest = rest.slice(nl + 1);
-                scanned += line.length + 1;
-                const entry = parseEntry(line) as { sessionId?: string } | null;
-                if (entry && entry.sessionId === sessionId) {
-                  const text = firstUserTextFromEntry(entry, maxChars);
-                  if (text) {
-                    found = text;
-                    break;
-                  }
-                }
-                if (scanned >= HEAD_BYTES) break;
-              }
-              if (found !== null || scanned >= HEAD_BYTES || rest.length >= HEAD_BYTES) break;
-            }
-          } finally {
-            await reader.cancel().catch(() => {});
-          }
-          return found;
-        } catch {
-          return null;
-        }
+        let found: string | null = null;
+        await headScan(
+          file,
+          (line) => {
+            const entry = parseEntry(line) as { sessionId?: string } | null;
+            if (!entry || entry.sessionId !== sessionId) return false;
+            const text = firstUserTextFromEntry(entry, maxChars);
+            if (!text) return false;
+            found = text;
+            return true;
+          },
+          { budgetChars: TITLE_HEAD_CHARS },
+        );
+        return found;
       };
 
       const titles: Record<string, string> = Object.create(null);
@@ -2567,7 +2604,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         }
       };
       await Promise.all(
-        Array.from({ length: Math.min(8, sessions.length) }, worker),
+        Array.from({ length: Math.min(PREVIEW_CONCURRENCY, sessions.length) }, worker),
       );
       return json({ project: project ?? null, titles });
     }
@@ -4027,6 +4064,68 @@ const INDEX_HTML = `<!doctype html>
     border-radius: 6px; font-size: 13px; }
   .tab:hover { color: var(--fg); }
   .tab.active { background: var(--border); color: var(--fg); font-weight: 600; }
+  .tab .tab-count { font-size: 11px; opacity: .7; margin-left: 6px;
+    font-variant-numeric: tabular-nums; }
+
+  /* --- project page: the Sessions tab's list -------------------------------
+     One row per session: a two-line-clamped title over a meta line, then three
+     measures (cost, duration, messages) as value + bar. The two encodings answer
+     two questions and must not be collapsed into one: the BAR is relative (share
+     of the list, scaled to p95 by percentile()), while the colour and weight are
+     ABSOLUTE tiers (magnitudeTier()), so a big session reads big whatever else
+     is listed beside it. */
+  .list-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin: 14px 0 6px; }
+  .list-toolbar input { background: var(--panel); border: 1px solid var(--border);
+    color: var(--fg); border-radius: 7px; padding: 5px 10px; font: inherit;
+    font-size: 13px; min-width: 260px; }
+  .list-toolbar input:focus { outline: none; border-color: var(--accent); }
+  .day-head { color: var(--muted); font-size: 11px; text-transform: uppercase;
+    letter-spacing: .06em; margin: 18px 0 6px; display: flex; gap: 10px;
+    align-items: baseline; }
+  .day-head .day-tot { font-variant-numeric: tabular-nums; opacity: .8; }
+  /* The oldest heading when the list is truncated — that day's rows are the
+     newest slice of it, not the day. Flagged, not merely dimmed. */
+  .day-head .day-partial { font-style: italic; opacity: .75; cursor: help; }
+  .srow { display: flex; align-items: center; gap: 20px; padding: 9px 12px;
+    border: 1px solid var(--border); border-radius: 9px; background: var(--panel);
+    margin-bottom: 6px; cursor: pointer; }
+  .srow:hover { border-color: var(--accent); }
+  .srow-main { flex: 1; min-width: 0; }
+  .srow:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .srow-title { color: var(--fg); font-size: 13.5px; line-height: 1.45;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    line-clamp: 2; overflow: hidden;
+    /* Both lines of the clamp are reserved whether or not the title fills them:
+       the post-paint upgrade from /api/session-titles lengthens most titles
+       (measured: 185 of 200 muninn rows gain a second line), and without the
+       reservation that reflows the entire list under the reader's cursor. */
+    min-height: 2.9em; }
+  /* A row with no stored title falls back to its 8-char id — a placeholder, and
+     dimmed like every other placeholder. Needs the compound selector: the bare
+     .muted rule is earlier in this sheet and .srow-title would win the tie. */
+  .srow-title.muted { color: var(--muted); }
+  .srow-meta { color: var(--muted); font-size: 11.5px; margin-top: 3px;
+    font-variant-numeric: tabular-nums; }
+  .srow-metrics { width: 300px; flex-shrink: 0; display: grid;
+    grid-template-columns: 74px 1fr; gap: 3px 8px; align-items: center; }
+  .srow-val { text-align: right; font-size: 12px; font-variant-numeric: tabular-nums;
+    color: var(--muted); white-space: nowrap; }
+  .srow-track { height: 7px; border-radius: 3px; background: var(--panel2);
+    overflow: hidden; }
+  .srow-fill { height: 100%; border-radius: 3px; background: var(--muted); opacity: .55; }
+  /* Weight as well as colour on the tiers, so the emphasis survives a
+     colour-blind reader and a greyscale print. */
+  .srow-val.tier-mid { color: var(--fg); }
+  .srow-track.tier-mid .srow-fill { background: var(--accent); opacity: .8; }
+  .srow-val.tier-high { color: var(--warn); font-weight: 650; }
+  .srow-track.tier-high .srow-fill { background: var(--warn); opacity: 1; }
+  /* Under ~820px the metrics column would squeeze the title to a few
+     characters; drop it under the title instead, full width. */
+  @media (max-width: 820px) {
+    .srow { flex-direction: column; align-items: stretch; gap: 8px; }
+    .srow-metrics { width: auto; }
+  }
   .seg { display: flex; gap: 2px; background: var(--panel2); border: 1px solid var(--border);
     border-radius: 7px; padding: 2px; }
   .seg button { background: none; border: 0; color: var(--muted); border-radius: 5px;

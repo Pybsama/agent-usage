@@ -2262,6 +2262,53 @@ export class SqliteStore
   }
 
   /**
+   * The same main-loop transcript files, ordered EARLIEST-STARTING first
+   * (`MIN(timestamp)`), for the session-list title reader (`/api/session-titles`)
+   * — which head-scans ONE file per session and wants the session's ORIGINAL
+   * first prompt.
+   *
+   * That is USUALLY the same line `session_meta.title` holds, but it is not
+   * provable: the title is written `INSERT OR IGNORE` in SCAN order, so for a
+   * session whose segments were ingested out of order the stored title can
+   * itself come from a resumed segment. Measured on this corpus: the two
+   * disagree for ~9% of multi-file sessions (e.g. session 311b461f). The
+   * earliest-starting file is still the right choice — it is the one answer that
+   * is stable and means something ("what this session opened with") — but a row
+   * whose stored title came from elsewhere WILL change its wording, not just its
+   * length, when the upgrade lands.
+   *
+   * Deliberately not `sessionTranscriptFiles` read from either end. That list is
+   * ordered by each file's MAX(timestamp), so:
+   *
+   *   - `files[0]` is the file whose activity extends LATEST — for a resumed or
+   *     forked session that is the resumed segment, whose first prompt is not
+   *     what the session was about. The list would render the stored title, then
+   *     visibly change its mind when the longer one landed.
+   *   - `files[len - 1]` is the file whose activity ENDED first, which is not the
+   *     file that STARTED first either: a long file running 09:00–15:00 sorts
+   *     ahead of a short one running 10:00–11:00, so the tail is the short one.
+   *
+   * Same `agent_id IS NULL` main-loop discriminator as its sibling, with
+   * `source_file ASC` as the deterministic tiebreak (forked/replayed files can
+   * share timestamps). No existence probe: the caller iterates sessions the store
+   * has just listed, and treats "no file" as simply absent from its map rather
+   * than as an error. Rows predating `source_file` are excluded outright, so the
+   * result never carries a null path.
+   */
+  sessionTranscriptFilesByStart(sessionId: string): string[] {
+    const rows = this.db
+      .query(
+        `SELECT source_file, MIN(timestamp) AS firstTs
+         FROM messages
+         WHERE session_id = ? AND agent_id IS NULL AND source_file IS NOT NULL
+         GROUP BY source_file
+         ORDER BY firstTs ASC, source_file ASC`,
+      )
+      .all(sessionId) as { source_file: string }[];
+    return rows.map((r) => r.source_file);
+  }
+
+  /**
    * Per-session waterfall (PLAN-right-rail-charts PR 4): one span for the main
    * loop (`agent_id IS NULL`) plus one per distinct subagent `agent_id`, each
    * folded across every model it used. Returns null for an empty/missing session

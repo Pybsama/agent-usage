@@ -239,6 +239,35 @@ activity can lag up to ~10 min. The panel labels this honestly. Changing the
 interval takes effect only after `make install` (re-renders the LaunchAgent), not
 `make restart`.
 
+**Project page.** Clicking a project opens two tabs, and which one you were on
+is remembered: **Sessions** (default) and **Stats** (the recent-activity panel,
+the two daily charts and the model split — what the page showed before the tabs
+existed). Sessions is a filter box over day-grouped rows, one row per session: a
+two-line title, a meta line (`11:10–14:33 · 23h ago · mini · 239.1M tokens` —
+carrying the date on both ends when the session crossed midnight, so `22:05–12:58`
+beside `62.9 h` isn't a riddle), then cost, duration and messages as a value plus
+a bar. The two encodings answer two different questions on purpose. The **bar is
+relative** — this session's share of the list, scaled to the 95th percentile and
+pinned above it, because one resumed session spanning 213 h against a 23 h
+runner-up would otherwise squash every other duration bar to a stub. Where p95
+*collapses onto the bottom of the list* the bar falls back to the maximum
+instead: a bot project whose sessions are 95% one-message pings has a p95 of 1,
+and scaling to that painted all 200 bars full. The **colour and weight are
+absolute** — ≥$50 / ≥4 h / ≥500 messages is the emphasis tier, ≥$10 / ≥90 min /
+≥150 messages is normal ink, below that muted — so a 900-message session does not
+stop looking big because a bigger one happens to be listed beside it.
+
+Every number on the tab is scoped to what it actually describes, because the page
+loads only the newest 200 sessions of a project that may have thousands: the tab
+badge is the project's **real** session count, the toolbar says how much of it is
+loaded, day headings say `matching` when a filter is narrowing them, and the
+oldest heading is marked `(partial day)` when the list runs out mid-day rather
+than reporting a truncated slice as that day's total. The filter is remembered
+across tab flips but cleared when you open a different project. Each row's title
+is upgraded in place from `/api/session-titles` a beat after first paint — once
+per project, into height the row has already reserved, so the list doesn't reflow
+under the cursor. Rows are focusable and open on Enter.
+
 **Model colors** (this legend, the waterfall and every model swatch). A model's
 *family* fixes the hue (opus blue, sonnet green, haiku purple, fable orange,
 mythos pink) and its *version* fixes the lightness, so the newest version of a
@@ -297,6 +326,7 @@ button for the rest; a deep link to a capped-out agent drops the cap by itself.
 | `GET /api/session-agent?id=&agent=` | `{ agentId, prompt, result, toolCounts, available, reason?, promptTruncated, resultTruncated }` — ONE subagent's delegation prompt and final report, read on demand from that agent's own `agent-<id>.jsonl` (clicking a bar in the session waterfall fetches exactly one). **Returns raw prompt and report prose verbatim** — see the privacy note below. The transcript is found in any of the three on-disk layouts (session-nested, workflow-nested `wf_…`, flat project-level) by BASENAME; for the handful of agents with no file of their own, whatever file the agent's rows DID come from (usually a parent's main transcript) is filtered by `agentId`, with the launching `toolUseResult.prompt` as a last resort. `prompt` is the first substantive user line (a pre-warmed agent's `Warmup` line is not one), `result` the last assistant text (async agents sometimes have none), `toolCounts` a histogram of the agent's `tool_use` names. Both texts are capped at 100k chars independently (`promptTruncated` / `resultTruncated`). 400 without `id`/`agent`, 404 when the session has no rows for that agent (also the membership check — a few agent ids recur across sessions); everything else is a 200. `available: false` covers every file-level shortfall: `file-missing` (gone or unreadable) and `file-too-large` (a fallback file over the 256 MB budget — not worth streaming for one prompt). A readable file still yields `prompt: null` with `reason: "no-prompt-in-agent-file"` (the agent's own file records no task, e.g. pre-warmed) or `no-agent-lines-in-transcript` (the fallback file no longer holds a single line of that agent) |
 | `GET /api/session-tools?id=` | `{ sessionId, generatedAt, available, reason?, mainToolCounts?, toolCountsUnavailable?, truncation: { byBytes }, filesMissing }` — histogram of the **main loop's** `tool_use` names for one session (`{ Bash: 41, Read: 12, … }`), streamed on demand from the same transcript files as `/api/session-prompts` but in its own pass — the drill-down fetches it AFTER first paint, so it never delays the page. **Returns tool names verbatim**, including `mcp__<server>__<operation>` — see the privacy note below. Complements `/api/session-agent`'s per-agent `toolCounts`: lines carrying an `agentId` (a delegated agent's turns, inline in the main transcript of a handful of sessions) are excluded here and counted there instead, and replayed parent-session lines are excluded by `sessionId` (plus a uuid dedup across the file boundary when a session has more than one transcript file). An `isSidechain` line WITHOUT an `agentId` is deliberately kept: the parser attributes its usage row to the main loop, so its tools belong to the same panel as its cost. Same 256 MB whole-file byte budget as the prompt reader (`truncation.byBytes`, also set when a file fails part-way through and only what was parsed is counted). 400 without an `id`, 404 for an unknown session; `available: false` with `reason` `no-transcript` (no main-loop file indexed AND no `<sessionId>.jsonl` found next to the session's other files) or `file-missing` (every file gone/unreadable). When the read was incomplete in any way (`truncation.byBytes` or `filesMissing > 0`) `mainToolCounts` is **omitted** and `toolCountsUnavailable: "incomplete-transcript-read"` is set instead — a partly read transcript undercounts every tool with nothing in the numbers to show it. The `no-transcript` early return omits `mainToolCounts` too (`{}` would claim the main loop called no tools) and, like the prompts route's early return, carries no `toolCountsUnavailable` |
 | `GET /api/session-agent-previews?id=` | `{ sessionId, previews }` — one collapsed line per subagent of a session, keyed by agent id: the label the timeline paints after each bar so a fan-out of forty identically-typed `general-purpose` rows says what each one was FOR. **Returns caller-written task descriptions and raw delegation-prompt heads verbatim** — see the privacy note below. Two sources, best first: the launching `Task`/`Agent` call's own `input.description` ("Review PR44: correctness"), joined to `toolUseResult.agentId` on the tool_use id across one pass over the session's main transcripts (the same 256 MB whole-file budget as the prompt reader); failing that, the head of the agent's own delegation prompt, head-scanned out of its `agent-<id>.jsonl` with the read stopping at the first prompt found and never going past 512k characters. Each line is collapsed to one line and capped at 200 chars. Only agents whose OWN transcript was found are prompt-scanned — the fallback file is a parent's main transcript, not worth streaming for a label. 400 without an `id`; everything else is a 200, and an unknown session, a missing file, a pre-warmed agent or a prompt in a shape we don't recognise are all simply ABSENT from `previews` rather than an error, because a bar with no label is the status quo. The drill-down fetches this after first paint and only when the session has subagents |
+| `GET /api/session-titles?project=&limit=&chars=` | `{ project, titles }` — longer session titles than the stored ones, keyed by session id: the first typed prose line of each session, for the project page's **Sessions** tab. **Returns raw prompt heads verbatim** — see the privacy note below. `session_meta.title` is capped at 120 chars AT SCAN TIME and written `INSERT OR IGNORE`, so raising that constant would only lengthen titles for sessions ingested afterwards; this re-reads the line instead. One transcript per session, HEAD-scanned with an early exit at the first prose line and a hard stop at 256 KB — a few KB per session, not the ~100 MB file — over a pool of 8 sessions at a time. The file scanned is the session's **earliest-STARTING** main-loop transcript (`MIN(timestamp)`, see `sessionTranscriptFilesByStart`), NOT the newest-activity one `/api/session-prompts` reads first: the upgraded title must be the same prompt `session_meta.title` holds, only longer, or a resumed session's row would visibly change its mind about what it was when this lands. Caps: `limit` sessions clamped 1–200 (default 50 — the project page asks for 200, the same slice its list renders), `chars` clamped 60–2000 (default 300), with `…` appended only when a title was actually cut. Newest-active sessions first, same ordering and `project` scoping as `/api/sessions`. Never an error: a session with no typed prose line at all (bot-driven, noise-only), no main-loop transcript, or a file that has aged off disk is simply **ABSENT** from `titles` rather than present-but-empty — the row keeps its stored title, which is the status quo. The client fires this AFTER first paint and upgrades the rows in place, so it never delays the list. Measured on the busiest real project (1194 sessions): ~194 ms median at `limit=200`, of which ~130 ms is the limit-independent `/api/sessions` fold and ~65 ms the scans |
 | `GET /api/models?project=` | `{ models[] }` — per-model token/cost split for a project (`priced` flags the unknown-model bucket) |
 | `GET /api/agents?hours=` | `{ agents[] }` — token/cost totals per **subagent type** (plus `(main session)` / `(unknown agent)` buckets; the slices partition the grand total), optionally over a trailing window; backs the overview **Agents** tab |
 | `GET /api/tags?kind=skill\|mcp&hours=` | `{ tags[] }` — token/cost totals per **skill** or **MCP server**. Overlapping slices (a message can carry several tags), so they do NOT sum to the grand total; backs the **Skills** / **MCP** tabs |
@@ -321,7 +351,10 @@ caller-written `description`, or failing that the head of the delegation prompt,
 which puts prose from every agent of a session in one response,
 `/api/session-tools` returns the main loop's tool names — including
 `mcp__<server>__<operation>`, which names the individual MCP operations a session
-called and is more granular than the per-server totals `/api/tags` exposes — the
+called and is more granular than the per-server totals `/api/tags` exposes —
+`/api/session-titles` returns the head of every listed session's opening prompt
+in ONE response (up to 200 of them, 300 chars each — longer than the stored
+titles the same list already showed), the
 session drill-down now renders all of it on screen (title, previews, full
 bodies, the tools panel, and the per-agent panel under the waterfall), and the
 server binds `0.0.0.0` with no authentication. That is an accepted trade-off for

@@ -12,6 +12,7 @@ import {
   collectSessionPrompts,
   collectSessionTools,
   drainAtMost,
+  headScan,
   startServer,
   type RunningServer,
 } from "../src/server";
@@ -3751,5 +3752,312 @@ describe("a restart does not wipe the rows it just reloaded", () => {
     // on every restart before the fix, and what it will still do for a host
     // whose reaper really never reports.
     expect(await rowsAfterRestart(0)).not.toContain("restart-survivor");
+  });
+});
+
+describe("headScan", () => {
+  // The shared head-scanner behind both `collectAgentPromptPreview` and
+  // `/api/session-titles`. Tested directly because the two callers used to be
+  // hand-copies of each other that had already drifted apart.
+  let hdir: string;
+  const write = (name: string, text: string): string => {
+    const p = join(hdir, name);
+    writeFileSync(p, text);
+    return p;
+  };
+
+  beforeAll(() => {
+    hdir = mkdtempSync(join(tmpdir(), "claude-usage-headscan-"));
+  });
+  afterAll(() => rmSync(hdir, { recursive: true, force: true }));
+
+  test("stops at the first line the predicate claims", async () => {
+    const seen: string[] = [];
+    const p = write("three.txt", "a\nb\nc\n");
+    expect(await headScan(p, (l) => (seen.push(l), l === "b"))).toBe(true);
+    expect(seen).toEqual(["a", "b"]); // "c" never read
+  });
+
+  test("false when nothing matches, and for a file that is not there", async () => {
+    expect(await headScan(write("none.txt", "a\nb\n"), () => false)).toBe(false);
+    expect(await headScan(join(hdir, "absent.txt"), () => true)).toBe(false);
+  });
+
+  test("the trailing line of a file with no final newline is scanned", async () => {
+    const seen: string[] = [];
+    const p = write("tail.txt", "a\nb");
+    expect(await headScan(p, (l) => (seen.push(l), l === "b"))).toBe(true);
+    expect(seen).toEqual(["a", "b"]);
+    // Even when it is the ONLY line — the case the titles route used to drop.
+    const only: string[] = [];
+    expect(await headScan(write("one.txt", "solo"), (l) => (only.push(l), true))).toBe(true);
+    expect(only).toEqual(["solo"]);
+  });
+
+  test("the budget stops the scan, counted over COMPLETE lines", async () => {
+    const seen: string[] = [];
+    // Four 10-char lines (9 + newline). A 25-char budget gets through three.
+    const p = write("budget.txt", ["aaaaaaaaa", "bbbbbbbbb", "ccccccccc", "ddddddddd"].join("\n") + "\n");
+    await headScan(p, (l) => (seen.push(l), false), { budgetChars: 25 });
+    expect(seen.length).toBe(3);
+  });
+
+  test("ONE line may exceed the budget — it is completed, not abandoned", async () => {
+    // The image-paste shape: the line carrying the prompt is itself bigger than
+    // the whole head budget. Bailing out mid-line loses the only line that
+    // mattered, so the line is allowed to finish.
+    const big = "B".repeat(200 * 1024);
+    const p = write("big.txt", `small\n${big}\nafter\n`);
+    const seen: string[] = [];
+    const found = await headScan(p, (l) => (seen.push(l), l.length > 1000), {
+      budgetChars: 1024,
+    });
+    expect(found).toBe(true);
+    expect(seen.length).toBe(2);
+    expect(seen[1]!.length).toBe(big.length);
+  });
+
+  test("but the line cap is a real bound — a file with no newline gives up", async () => {
+    const seen: string[] = [];
+    const p = write("nonl-huge.txt", "C".repeat(200 * 1024));
+    expect(await headScan(p, (l) => (seen.push(l), true), { lineCapChars: 4096 })).toBe(false);
+    expect(seen).toEqual([]); // never buffered the whole thing to hand over
+  });
+});
+
+describe("GET /api/session-titles", () => {
+  // Its own store + server: this suite points message rows at hand-written
+  // transcripts, which must never land in fixtures/projects (that tree is
+  // scanned with exact-count assertions above and in scan.test.ts).
+  let tdir: string;
+  let tstore: SqliteStore;
+  let trunning: RunningServer;
+  let tbase: string;
+
+  const trow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+    dedupKey: `${over.messageId} req`,
+    requestId: "req",
+    timestamp: "2026-07-20T10:00:00.000Z",
+    model: "claude-opus-4-8",
+    project: "/Users/rune/source/private/torrent-manager",
+    sessionId: "t-a",
+    sourceFile: "/nowhere.jsonl",
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId: null,
+    ...over,
+  });
+
+  const tget = async (path: string) => {
+    const r = await fetch(tbase + path);
+    return { status: r.status, body: await r.json() };
+  };
+  const userLine = (o: { sessionId: string; uuid: string; content: unknown }) =>
+    JSON.stringify({
+      type: "user",
+      sessionId: o.sessionId,
+      uuid: o.uuid,
+      timestamp: "2026-07-20T10:00:00.000Z",
+      message: { role: "user", content: o.content },
+    }) + "\n";
+
+  // 250 chars of prose: past the stored 120-char title cap, inside the 300-char
+  // default of this route — the exact gap the route exists to close.
+  const LONG_PROMPT = "Refactor the session list ".repeat(10).trim().slice(0, 250);
+
+  beforeAll(async () => {
+    tdir = mkdtempSync(join(tmpdir(), "claude-usage-titles-"));
+    tstore = new SqliteStore(join(tdir, "t.db"), { host: "test-host" });
+
+    // A plain session with one long typed prompt.
+    const plain = join(tdir, "plain.jsonl");
+    writeFileSync(plain, userLine({ sessionId: "t-plain", uuid: "p1", content: LONG_PROMPT }));
+    tstore.upsert(trow({ messageId: "p", sessionId: "t-plain", sourceFile: plain }));
+
+    // A RESUMED session: two files. The resumed segment holds the newest
+    // activity, the original file holds the prompt the session was opened with —
+    // and the original is ALSO the longer-running file, so the MAX-ordered file
+    // list has the resumed one first and the original NOT last.
+    const orig = join(tdir, "resumed-original.jsonl");
+    const resumed = join(tdir, "resumed-later.jsonl");
+    const between = join(tdir, "resumed-middle.jsonl");
+    writeFileSync(orig, userLine({ sessionId: "t-resumed", uuid: "o1", content: "the original first prompt" }));
+    writeFileSync(between, userLine({ sessionId: "t-resumed", uuid: "b1", content: "a middle segment prompt" }));
+    writeFileSync(resumed, userLine({ sessionId: "t-resumed", uuid: "r1", content: "the resumed segment prompt" }));
+    // orig runs 09:00-15:00, between 10:00-11:00, resumed 16:00-17:00.
+    tstore.upsert(trow({ messageId: "o1", sessionId: "t-resumed", sourceFile: orig, timestamp: "2026-07-20T09:00:00.000Z" }));
+    tstore.upsert(trow({ messageId: "o2", sessionId: "t-resumed", sourceFile: orig, timestamp: "2026-07-20T15:00:00.000Z" }));
+    tstore.upsert(trow({ messageId: "b1", sessionId: "t-resumed", sourceFile: between, timestamp: "2026-07-20T10:00:00.000Z" }));
+    tstore.upsert(trow({ messageId: "b2", sessionId: "t-resumed", sourceFile: between, timestamp: "2026-07-20T11:00:00.000Z" }));
+    tstore.upsert(trow({ messageId: "r1", sessionId: "t-resumed", sourceFile: resumed, timestamp: "2026-07-20T16:00:00.000Z" }));
+
+    // A readable transcript with NOT ONE typed prose line: tool-result and
+    // XML-ish noise only. Must be ABSENT from the map, never "".
+    const noise = join(tdir, "noise.jsonl");
+    writeFileSync(
+      noise,
+      userLine({ sessionId: "t-noise", uuid: "n1", content: "<local-command-stdout>Set model</local-command-stdout>" }) +
+        userLine({ sessionId: "t-noise", uuid: "n2", content: [{ type: "tool_result", tool_use_id: "x", content: "ok" }] }) +
+        userLine({ sessionId: "t-noise", uuid: "n3", content: "[Request interrupted by user]" }),
+    );
+    tstore.upsert(trow({ messageId: "n", sessionId: "t-noise", sourceFile: noise }));
+
+    // Indexed file that no longer exists on disk.
+    tstore.upsert(trow({ messageId: "g", sessionId: "t-gone", sourceFile: join(tdir, "vanished.jsonl") }));
+
+    // Subagent rows only: no main-loop file to scan at all.
+    tstore.upsert(
+      trow({ messageId: "s", sessionId: "t-sub", sourceFile: join(tdir, "agent-a1.jsonl"), agentId: "a1" }),
+    );
+
+    // A file whose only line has NO final newline. The route's hand-copied
+    // scanner dropped `collectAgentPromptPreview`'s trailing-line branch, so
+    // this yielded no title at all until both went through `headScan`.
+    const noNl = join(tdir, "no-final-newline.jsonl");
+    writeFileSync(
+      noNl,
+      userLine({ sessionId: "t-nonl", uuid: "w1", content: "a single line with no final newline" }).trimEnd(),
+    );
+    tstore.upsert(trow({ messageId: "w", sessionId: "t-nonl", sourceFile: noNl }));
+
+    // A pasted image: the typed prompt shares its LINE with a base64 blob, so
+    // the line is far larger than the head budget even though it sits at the
+    // very front of the file. Measured shape (session e3f55c27): the first
+    // typed line starts at byte offset 1452 and is 512 KB long — the old
+    // scanner bailed out mid-line and the session got no title.
+    const bigLine = join(tdir, "bigline.jsonl");
+    writeFileSync(
+      bigLine,
+      userLine({
+        sessionId: "t-big",
+        uuid: "z0",
+        content: [{ type: "tool_result", tool_use_id: "t", content: "x".repeat(1400) }],
+      }) +
+        userLine({
+          sessionId: "t-big",
+          uuid: "z1",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/png", data: "B".repeat(400 * 1024) } },
+            { type: "text", text: "the prompt that shared a line with a pasted image" },
+          ],
+        }),
+    );
+    tstore.upsert(trow({ messageId: "z", sessionId: "t-big", sourceFile: bigLine }));
+
+    // A session in ANOTHER project, to exercise ?project= scoping.
+    const other = join(tdir, "other.jsonl");
+    writeFileSync(other, userLine({ sessionId: "t-other", uuid: "x1", content: "a prompt in another project" }));
+    tstore.upsert(
+      trow({
+        messageId: "x",
+        sessionId: "t-other",
+        sourceFile: other,
+        project: "/Users/rune/source/private/aksje-trader",
+      }),
+    );
+
+    trunning = await startServer({
+      heartbeatPath: null,
+      store: tstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(tdir, "no-ratelimits"),
+    });
+    tbase = `http://127.0.0.1:${trunning.port}`;
+  });
+
+  afterAll(() => {
+    trunning.stop();
+    tstore.close();
+    rmSync(tdir, { recursive: true, force: true });
+  });
+
+  test("returns the first typed prompt per session, past the stored title cap", async () => {
+    const { status, body } = await tget("/api/session-titles");
+    expect(status).toBe(200);
+    expect(body.project).toBeNull();
+    expect(body.titles["t-plain"]).toBe(LONG_PROMPT);
+    // The whole point: longer than what session_meta.title could have held.
+    expect(body.titles["t-plain"].length).toBeGreaterThan(120);
+  });
+
+  test("scans the earliest-STARTING file, not the newest-activity one", async () => {
+    const { body } = await tget("/api/session-titles");
+    expect(body.titles["t-resumed"]).toBe("the original first prompt");
+    // Not the resumed segment (files[0] of the MAX-ordered list)...
+    expect(body.titles["t-resumed"]).not.toBe("the resumed segment prompt");
+    // ...and not the file whose activity merely ENDED first, which is what
+    // files[files.length - 1] would have handed over.
+    expect(body.titles["t-resumed"]).not.toBe("a middle segment prompt");
+  });
+
+  test("a session with no typed prose line is ABSENT from the map, not empty", async () => {
+    const { body } = await tget("/api/session-titles");
+    expect("t-noise" in body.titles).toBe(false);
+    expect(body.titles["t-noise"]).toBeUndefined();
+    // Same for a vanished file and a session with no main-loop transcript: a row
+    // keeps its stored title, which is the status quo, not an error.
+    expect("t-gone" in body.titles).toBe(false);
+    expect("t-sub" in body.titles).toBe(false);
+    // Every value present is non-empty prose.
+    for (const v of Object.values(body.titles)) {
+      expect(typeof v).toBe("string");
+      expect((v as string).length).toBeGreaterThan(0);
+    }
+  });
+
+  test("?project= scopes the map and is echoed back", async () => {
+    const { body } = await tget(
+      "/api/session-titles?project=" + encodeURIComponent("/Users/rune/source/private/torrent-manager"),
+    );
+    expect(body.project).toBe("/Users/rune/source/private/torrent-manager");
+    expect(body.titles["t-plain"]).toBe(LONG_PROMPT);
+    expect("t-other" in body.titles).toBe(false);
+
+    const other = await tget(
+      "/api/session-titles?project=" + encodeURIComponent("/Users/rune/source/private/aksje-trader"),
+    );
+    expect(other.body.titles["t-other"]).toBe("a prompt in another project");
+    expect("t-plain" in other.body.titles).toBe(false);
+  });
+
+  test("?limit= bounds how many sessions are scanned", async () => {
+    const { body } = await tget("/api/session-titles?limit=1");
+    expect(Object.keys(body.titles).length).toBeLessThanOrEqual(1);
+  });
+
+  test("?chars= caps the title, clamped to 60..2000, ellipsis only when cut", async () => {
+    const short = await tget("/api/session-titles?chars=60");
+    expect(short.body.titles["t-plain"]).toBe(LONG_PROMPT.slice(0, 59) + "…");
+    expect(short.body.titles["t-plain"].length).toBe(60);
+    // Below the floor clamps UP to 60 rather than returning a useless stub.
+    const clamped = await tget("/api/session-titles?chars=1");
+    expect(clamped.body.titles["t-plain"].length).toBe(60);
+    // A cap wider than the prompt leaves it whole — no trailing ellipsis.
+    const wide = await tget("/api/session-titles?chars=2000");
+    expect(wide.body.titles["t-plain"]).toBe(LONG_PROMPT);
+    expect(wide.body.titles["t-plain"].endsWith("…")).toBe(false);
+  });
+
+  test("a transcript whose only line has no final newline still yields a title", async () => {
+    const { body } = await tget("/api/session-titles");
+    expect(body.titles["t-nonl"]).toBe("a single line with no final newline");
+  });
+
+  test("a typed line bigger than the head budget is read to its end", async () => {
+    const { body } = await tget("/api/session-titles");
+    expect(body.titles["t-big"]).toBe("the prompt that shared a line with a pasted image");
+  });
+
+  test("the pre-promotion /api/proto/session-titles path still answers", async () => {
+    // proto/index.html (served at /proto) fetches it; same handler, same body.
+    const promoted = await tget("/api/session-titles?limit=5");
+    const proto = await tget("/api/proto/session-titles?limit=5");
+    expect(proto.status).toBe(200);
+    expect(proto.body).toEqual(promoted.body);
   });
 });

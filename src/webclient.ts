@@ -7,16 +7,23 @@ import {
   barHeights,
   chartScale,
   collapseWs,
+  dayBucketLabel,
   formatCountdown,
+  formatDurationMinutes,
   formatRelative,
   formatTokens,
   formatUsd,
   localHm,
+  magnitudeTier,
   modelColor,
   modelLabel,
   prepSessionHours,
+  SESSION_MAGNITUDE,
+  sessionBarScale,
+  spanMinutes,
   timelineSpansDays,
   timelineTimeLabel,
+  type MagnitudeTier,
 } from "./format";
 import {
   buildProjectTree,
@@ -3191,50 +3198,272 @@ function renderModelSplit(models: ModelSplit[]): HTMLElement {
   return panel;
 }
 
-function renderSessions(sessions: SessionSummary[]): HTMLElement {
-  const panel = el("div", { class: "panel" });
-  panel.append(el("h2", {}, `Recent sessions (${sessions.length})`));
-  if (!sessions.length) {
-    panel.append(el("div", { class: "muted" }, "No sessions."));
-    return panel;
+// --- Project page: the Sessions tab -------------------------------------------
+
+/**
+ * How many sessions the project page loads. `/api/sessions` defaults to 50, and
+ * EVERY number the Sessions tab prints — the tab count, the per-day totals, the
+ * filter's "N of M" — describes exactly the slice that was loaded, so the
+ * default silently mislabelled any project with more history than that. 200 is
+ * also the cap `/api/session-titles` clamps to, so one figure covers both
+ * requests; the toolbar says so out loud when the list is actually at the cap.
+ */
+const PROJECT_SESSION_LIMIT = 200;
+
+/**
+ * The Sessions tab's filter text, and the project it belongs to. Module scope
+ * like the tab selection, so flipping to Stats and back keeps the list you had
+ * narrowed down — but scoped to ONE project: a filter carried into a different
+ * project silently pre-narrows a list you have never seen, and "muninn" typed on
+ * one project matches nothing on the next, so the new page just looks empty.
+ * Cleared on the first render of a different project.
+ */
+let sessionFilter = "";
+let sessionFilterFor: string | null = null;
+
+/**
+ * The project whose titles `/api/session-titles` has already been fetched for.
+ * That route head-scans up to 200 transcripts per call, and the upgrade is
+ * written onto the session objects the project page holds — so re-fetching on
+ * every tab flip and every return from a session page paid for 200 server-side
+ * scans to compute a result the client then threw away (`long.length >` is
+ * already false for every row). Same memo as `agentPreviewsFor`.
+ */
+let sessionTitlesFor: string | null = null;
+
+/**
+ * Sessions tab: a filter box, day-grouped rows with per-day totals, one row per
+ * session. The bar scales come from the WHOLE loaded list rather than the
+ * filtered subset — the bar means "share of this project's sessions", and having
+ * it rescale as you type would make two searches incomparable.
+ *
+ * `total` is the project's REAL session count (ProjectSummary.sessionCount);
+ * `sessions` is only the newest PROJECT_SESSION_LIMIT of them. Everything the
+ * tab prints has to keep those two apart — see `paintList`.
+ */
+function renderSessionList(
+  sessions: SessionSummary[],
+  project: string,
+  total: number,
+  token: number,
+): HTMLElement {
+  if (sessionFilterFor !== project) {
+    sessionFilter = "";
+    sessionFilterFor = project;
   }
-  const table = el("table");
-  const thead = el("thead");
-  thead.append(
-    (() => {
-      const tr = el("tr");
-      tr.append(
-        el("th", {}, "Session"),
-        el("th", {}, "Last activity"),
-        el("th", { class: "num" }, "Cost"),
-        el("th", { class: "num" }, "Tokens"),
-        el("th", { class: "num" }, "Messages"),
+  const wrap = el("div", {});
+  const listBox = el("div", {});
+  const search = el("input", {
+    type: "search",
+    placeholder: "Filter sessions…",
+    value: sessionFilter,
+  });
+  const count = el("div", { class: "sub" });
+  search.oninput = () => {
+    sessionFilter = search.value;
+    paintList();
+  };
+  wrap.append(el("div", { class: "list-toolbar" }, search, count), listBox);
+
+  // The list is truncated when the project has more sessions than were loaded —
+  // NOT merely when it filled the limit exactly. A project with exactly 200
+  // sessions is complete, and claiming otherwise sends the reader looking for
+  // history that is already on screen.
+  const truncated = total > sessions.length;
+
+  const scales = {
+    cost: sessionBarScale(sessions.map((s) => s.costUSD)),
+    minutes: sessionBarScale(
+      sessions.map((s) => spanMinutes(s.firstActivity, s.lastActivity)),
+    ),
+    messages: sessionBarScale(sessions.map((s) => s.messages)),
+  };
+
+  const paintList = () => {
+    const now = new Date();
+    const q = sessionFilter.trim().toLowerCase();
+    const filtered = q.length > 0;
+    const rows = filtered
+      ? sessions.filter(
+          (s) =>
+            (s.title ?? "").toLowerCase().includes(q) ||
+            s.sessionId.toLowerCase().startsWith(q),
+        )
+      : sessions;
+    count.textContent =
+      `${rows.length} of ${sessions.length} sessions` +
+      (truncated ? ` loaded (newest ${PROJECT_SESSION_LIMIT} of ${total.toLocaleString()})` : "") +
+      ` · ${formatUsd(rows.reduce((n, s) => n + s.costUSD, 0))} total`;
+
+    const out = el("div", {});
+    if (!rows.length) {
+      out.append(
+        el("div", { class: "muted" }, sessions.length ? "Nothing matches." : "No sessions."),
       );
-      return tr;
-    })(),
-  );
-  const tbody = el("tbody");
-  for (const s of sessions) {
-    const tr = el("tr");
-    // Title when we harvested one, else the short session id as a fallback.
-    const label = s.title
-      ? el("span", { title: s.sessionId }, s.title)
-      : el("span", { class: "muted" }, s.sessionId.slice(0, 8));
-    tr.append(
-      el("td", {}, label),
-      el("td", {}, formatRelative(s.lastActivity)),
-      el("td", { class: "num" }, formatUsd(s.costUSD)),
-      el("td", { class: "num" }, formatTokens(s.totalTokens)),
-      el("td", { class: "num" }, String(s.messages)),
-    );
-    tr.onclick = () => {
-      location.hash = "#/session/" + encodeURIComponent(s.sessionId);
-    };
-    tbody.append(tr);
+      listBox.replaceChildren(out);
+      return;
+    }
+    // Sessions arrive newest-activity first, so each day's rows are contiguous
+    // and one pass groups them (no per-heading rescan of the whole list).
+    const groups: { day: string; rows: SessionSummary[] }[] = [];
+    for (const s of rows) {
+      const day = dayBucketLabel(s.lastActivity, now);
+      const last = groups[groups.length - 1];
+      if (last && last.day === day) last.rows.push(s);
+      else groups.push({ day, rows: [s] });
+    }
+    for (const g of groups) {
+      // What a day heading may honestly claim:
+      //   - unfiltered and complete: the day's total, full stop;
+      //   - filtered: only the MATCHING rows of that day, said out loud, because
+      //     the same heading otherwise reports a fraction as the day's total;
+      //   - the OLDEST group when the list is truncated: the newest slice of a
+      //     day the load cut in half. Measured on this repo: "197 · $5.58" for a
+      //     day that really ran 2994 sessions and $128.86.
+      const partial = truncated && g === groups[groups.length - 1];
+      const head = el("div", { class: "day-head" }, g.day);
+      head.append(
+        el(
+          "span",
+          { class: "day-tot" },
+          `${g.rows.length}${filtered ? " matching" : ""}` +
+            ` · ${formatUsd(g.rows.reduce((n, r) => n + r.costUSD, 0))}`,
+        ),
+      );
+      if (partial) {
+        head.append(
+          el(
+            "span",
+            {
+              class: "day-tot day-partial",
+              title:
+                `Only the newest ${PROJECT_SESSION_LIMIT} sessions of this project are ` +
+                `loaded, and this day is where the list runs out — its real total is higher.`,
+            },
+            "(partial day)",
+          ),
+        );
+      }
+      out.append(head);
+      for (const s of g.rows) out.append(sessionRow(s, scales, now));
+    }
+    listBox.replaceChildren(out);
+  };
+  paintList();
+
+  // Longer titles than the stored ones (`session_meta.title` is capped at 120
+  // chars AT SCAN TIME, so raising that cap would only help future sessions).
+  // Fired AFTER first paint and upgraded in place: the list is already on screen
+  // and readable from the stored titles, so a head-scan of 200 transcripts costs
+  // a beat rather than blocking the page. `title` is mutated on the array the
+  // project page holds, so flipping tabs keeps the upgrade — which is also why
+  // this runs at most ONCE per project (see `sessionTitlesFor`), and not at all
+  // for a project with nothing to upgrade.
+  if (sessions.length && sessionTitlesFor !== project) {
+    sessionTitlesFor = project; // claimed up front, so a tab flip mid-flight can't refire it
+    void getJSON<{ titles: Record<string, string> }>(
+      `/api/session-titles?limit=${PROJECT_SESSION_LIMIT}&project=${encodeURIComponent(project)}`,
+    )
+      .then((d) => {
+        let changed = false;
+        for (const s of sessions) {
+          const long = d.titles[s.sessionId];
+          if (long && long.length > (s.title ?? "").length) {
+            s.title = long;
+            changed = true;
+          }
+        }
+        // The file's standard stale-response guard: a newer route owns the page,
+        // or this particular list node has been replaced by a tab flip.
+        if (token !== routeReq || !listBox.isConnected) return;
+        if (changed) paintList();
+      })
+      .catch(() => {
+        sessionTitlesFor = null; // a failed fetch must not memoize as "done"
+      });
   }
-  table.append(thead, tbody);
-  panel.append(table);
-  return panel;
+  return wrap;
+}
+
+/**
+ * One measure of a session row: the value, then its bar. `scale` is relative to
+ * the list (see `sessionBarScale`), `measure` picks the ABSOLUTE emphasis
+ * thresholds — see SESSION_MAGNITUDE.
+ */
+function metricCells(
+  value: number,
+  text: string,
+  scale: number,
+  measure: keyof typeof SESSION_MAGNITUDE,
+): [HTMLElement, HTMLElement] {
+  const tier: MagnitudeTier = magnitudeTier(value, measure);
+  const cls = tier === 2 ? " tier-high" : tier === 1 ? " tier-mid" : "";
+  const fill = el("div", { class: "srow-fill" });
+  // Floor of 2%: an empty track and a genuinely tiny value must still differ —
+  // which only works if a value of zero gets the EMPTY track it describes.
+  const pct = Number.isFinite(value) && value > 0 ? Math.max(2, Math.min(100, (value / scale) * 100)) : 0;
+  fill.style.width = `${pct}%`;
+  return [
+    el("div", { class: "srow-val" + cls }, text),
+    el("div", { class: "srow-track" + cls }, fill),
+  ];
+}
+
+function sessionRow(
+  s: SessionSummary,
+  scales: { cost: number; minutes: number; messages: number },
+  now: Date,
+): HTMLElement {
+  const minutes = spanMinutes(s.firstActivity, s.lastActivity);
+  const from = new Date(s.firstActivity);
+  const to = new Date(s.lastActivity);
+  // "22:05–12:58" beside "62.9 h" is not a typo the reader can resolve — a
+  // resumed session's clock times run backwards without the date. Same switch
+  // the session timeline uses for the same reason.
+  const withDate = timelineSpansDays(from.getTime(), to.getTime(), 0);
+  const meta = [
+    `${timelineTimeLabel(from, withDate)}–${timelineTimeLabel(to, withDate)}`,
+    formatRelative(s.lastActivity, now),
+    ...(s.hosts.length ? [s.hosts.join(", ")] : []),
+    `${formatTokens(s.totalTokens)} tokens`,
+  ].join(" · ");
+  // No stored title yet (or a blank one): the 8-char id is a placeholder, not a
+  // name, and must not read like one.
+  const stored = collapseWs(s.title ?? "");
+  const title = stored || s.sessionId.slice(0, 8);
+
+  const row = el(
+    "div",
+    // Rows navigate, so they are reachable and operable from the keyboard.
+    { class: "srow", tabindex: "0", role: "link" },
+    el(
+      "div",
+      { class: "srow-main" },
+      el(
+        "div",
+        { class: stored ? "srow-title" : "srow-title muted", title: s.sessionId },
+        title,
+      ),
+      el("div", { class: "srow-meta" }, meta),
+    ),
+    el(
+      "div",
+      { class: "srow-metrics" },
+      ...metricCells(s.costUSD, formatUsd(s.costUSD), scales.cost, "costUSD"),
+      ...metricCells(minutes, formatDurationMinutes(minutes), scales.minutes, "minutes"),
+      ...metricCells(s.messages, `${s.messages.toLocaleString()} msg`, scales.messages, "messages"),
+    ),
+  );
+  const open = () => {
+    location.hash = "#/session/" + encodeURIComponent(s.sessionId);
+  };
+  row.onclick = open;
+  row.onkeydown = (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    open();
+  };
+  return row;
 }
 
 // --- Routing -----------------------------------------------------------------
@@ -3607,30 +3836,104 @@ async function renderRoute(): Promise<void> {
   }
 }
 
+/** Which project-page tab is showing. Persisted — see PROJECT_TAB_KEY. */
+type ProjectTab = "sessions" | "stats";
+const PROJECT_TAB_KEY = "projectTab";
+function loadProjectTab(): ProjectTab {
+  return localStorage.getItem(PROJECT_TAB_KEY) === "stats" ? "stats" : "sessions";
+}
+let projectTab: ProjectTab = loadProjectTab();
+
+/**
+ * Stats tab: the four panels the project page rendered before the tabs existed
+ * — recent activity, the two daily charts, the model split — unchanged. This
+ * dashboard runs from `main` under launchd, so tabs whose Stats half was empty
+ * until a later PR filled it would be a live regression, not an interim state.
+ */
+function renderProjectStats(
+  project: string,
+  days: DayTotals[],
+  models: ModelSplit[],
+): HTMLElement {
+  return el(
+    "div",
+    {},
+    renderDetailRecent(project),
+    renderChart(days, "costUSD"),
+    renderChart(days, "totalTokens"),
+    renderModelSplit(models),
+  );
+}
+
 async function renderDetail(project: string): Promise<void> {
   const token = routeReq;
   app.replaceChildren(el("div", { class: "loading" }, "Loading project…"));
-  const [usage, models, sess] = await Promise.all([
+  // The fourth fetch is the project's REAL session count, and only happens on a
+  // cold entry (a reload or a deep link straight to #/project/…). Coming from
+  // the overview, `projects` is already in hand — and filling it here also warms
+  // the overview's own cache. Without it the tab badge can only report the size
+  // of the slice it loaded, which is the number this list must NOT conflate with
+  // the project total.
+  const [usage, models, sess, projectList] = await Promise.all([
     getJSON<{ days: DayTotals[] }>("/api/usage?project=" + encodeURIComponent(project)),
     getJSON<{ models: ModelSplit[] }>("/api/models?project=" + encodeURIComponent(project)),
     getJSON<{ sessions: SessionSummary[] }>(
-      "/api/sessions?project=" + encodeURIComponent(project),
+      "/api/sessions?project=" + encodeURIComponent(project) +
+        "&limit=" + PROJECT_SESSION_LIMIT,
     ),
+    projects
+      ? Promise.resolve({ projects })
+      : getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
   ]);
   if (token !== routeReq) return; // a newer route owns the page now
+  projects = projectList.projects;
+  // Fall back to the loaded slice only if this project is somehow not in the
+  // summary list — then `total === loaded` and nothing claims truncation.
+  const sessionTotal =
+    projects.find((p) => p.project === project)?.sessionCount ?? sess.sessions.length;
   sub.textContent = project;
   const back = el("a", { class: "back" }, "← All projects");
   back.onclick = () => {
     location.hash = "";
   };
+
+  // Tab flips repaint the body in place instead of going through renderRoute:
+  // re-routing would refetch all three endpoints, and would drop the filter text
+  // and the upgraded titles the Sessions tab has accumulated.
+  const tabs = el("div", { class: "tabs" });
+  const body = el("div", {});
+  const paint = () => {
+    body.replaceChildren(
+      projectTab === "sessions"
+        ? renderSessionList(sess.sessions, project, sessionTotal, token)
+        : renderProjectStats(project, usage.days, models.models),
+    );
+  };
+  // The badge is the project's session count, NOT the loaded slice: a badge
+  // reading "200" on a project with 4283 sessions is a wrong number, and the
+  // toolbar underneath it already says how much of that is on screen.
+  const mkTab = (id: ProjectTab, label: string, count?: number): HTMLElement => {
+    const t = el("div", { class: id === projectTab ? "tab active" : "tab" }, label);
+    if (count !== undefined) {
+      t.append(el("span", { class: "tab-count" }, count.toLocaleString()));
+    }
+    t.onclick = () => {
+      if (id === projectTab) return;
+      projectTab = id;
+      localStorage.setItem(PROJECT_TAB_KEY, id);
+      for (const c of tabs.children) c.classList.toggle("active", c === t);
+      paint();
+    };
+    return t;
+  };
+  tabs.append(mkTab("sessions", "Sessions", sessionTotal), mkTab("stats", "Stats"));
+  paint();
+
   app.replaceChildren(
     back,
     el("h1", { style: "font-size:20px;margin:4px 0 0" }, projectLabel(project)),
-    renderDetailRecent(project),
-    renderChart(usage.days, "costUSD"),
-    renderChart(usage.days, "totalTokens"),
-    renderModelSplit(models.models),
-    renderSessions(sess.sessions),
+    tabs,
+    body,
   );
 }
 
@@ -3950,8 +4253,10 @@ function renderAgentDetail(
 
   const a = Date.parse(s.startIso);
   const b = Date.parse(s.endIso);
-  const durMin = Math.round((b - a) / 60_000);
-  const dur = b <= a ? "instant" : durMin < 60 ? `${durMin} min` : `${(durMin / 60).toFixed(1)} h`;
+  // One duration formatter across the app: the session list said "2 h" where
+  // this said "2.0 h" for the same span. "instant" stays a special case — a
+  // zero-length agent run is a fact about the run, not a rounded duration.
+  const dur = b <= a ? "instant" : formatDurationMinutes(spanMinutes(s.startIso, s.endIso));
   box.append(
     el(
       "div",
@@ -4371,9 +4676,7 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     });
     if (isMain) rect.setAttribute("opacity", "0.92");
 
-    const durMin = Math.round((b - a) / 60_000);
-    const dur =
-      b <= a ? "instant" : durMin < 60 ? `${durMin} min` : `${(durMin / 60).toFixed(1)} h`;
+    const dur = b <= a ? "instant" : formatDurationMinutes(spanMinutes(s.startIso, s.endIso));
     const title = svgEl("title");
     const baseTitle = [
       typeLabel,
@@ -5175,11 +5478,13 @@ function sessionStatCards(d: SessionDetail, t: SessionTimeline | null): HTMLElem
   // Wall-clock first→last, which is what the timeline axis spans — not the sum
   // of the bars (a fan-out runs its agents at the same time, so that number
   // would exceed the session's own length and mean nothing).
-  const a = Date.parse(d.firstActivity);
-  const b = Date.parse(d.lastActivity);
-  const mins = Number.isFinite(a) && Number.isFinite(b) ? Math.max(0, (b - a) / 60_000) : 0;
+  const mins = spanMinutes(d.firstActivity, d.lastActivity);
+  // Shared formatter under two days, so this card and the project session list
+  // agree on "2 h" vs "2.0 h" for the same session. The day step above that is
+  // this card's own: a resumed session spanning 213 h reads as "8.9 d" here,
+  // where there is room for one honest number rather than a column of bars.
   const span =
-    mins < 60 ? `${Math.round(mins)} min` : mins < 60 * 48 ? `${(mins / 60).toFixed(1)} h` : `${(mins / 1440).toFixed(1)} d`;
+    mins < 60 * 48 ? formatDurationMinutes(mins) : `${(mins / 1440).toFixed(1)} d`;
   const runs = t?.agents.length ?? 0;
   cards.append(
     statCard(

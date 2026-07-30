@@ -465,6 +465,43 @@ describe("firstUserTextFromEntry", () => {
     expect(title.length).toBeLessThanOrEqual(120);
     expect(title.endsWith("…")).toBe(true);
   });
+
+  // The `max` override backs /api/session-titles, which renders the same first
+  // prompt in a much wider row than the stored 120-char title column.
+  describe("max override", () => {
+    test("raises the cap: text between the default and max survives whole", () => {
+      const long = "x".repeat(200);
+      expect(firstUserTextFromEntry(user(long), 300)).toBe(long);
+      // ...and is cut at the DEFAULT cap when max is not passed.
+      expect(firstUserTextFromEntry(user(long))!.length).toBe(120);
+    });
+
+    test("the ellipsis is appended ONLY when the text was cut", () => {
+      // Exactly at the cap: no cut, so no ellipsis.
+      const exact = "y".repeat(50);
+      expect(firstUserTextFromEntry(user(exact), 50)).toBe(exact);
+      expect(firstUserTextFromEntry(user(exact), 50)!.endsWith("…")).toBe(false);
+      // Shorter than the cap: likewise untouched.
+      expect(firstUserTextFromEntry(user("short"), 50)).toBe("short");
+      // One character over: cut, ellipsis, and the total stays within the cap.
+      const over = "y".repeat(51);
+      const cut = firstUserTextFromEntry(user(over), 50)!;
+      expect(cut).toBe("y".repeat(49) + "…");
+      expect(cut.length).toBe(50);
+    });
+
+    test("lowering the cap tightens it, and the cap counts COLLAPSED chars", () => {
+      expect(firstUserTextFromEntry(user("abcdefghij"), 4)).toBe("abc…");
+      // Whitespace is collapsed before the measurement, so the newlines in this
+      // 3-word prompt do not eat into the budget.
+      expect(firstUserTextFromEntry(user("one\n\n  two   three"), 13)).toBe("one two three");
+    });
+
+    test("the cap applies to prose only — noise is still dropped, not truncated", () => {
+      expect(firstUserTextFromEntry(user("<command-name>/x</command-name>"), 300)).toBeNull();
+      expect(firstUserTextFromEntry(user("[Request interrupted by user]"), 300)).toBeNull();
+    });
+  });
 });
 
 describe("userPromptFromEntry", () => {

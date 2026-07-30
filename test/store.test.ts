@@ -1097,6 +1097,61 @@ describe("SqliteStore.sessionTranscriptFiles", () => {
   });
 });
 
+describe("SqliteStore.sessionTranscriptFilesByStart", () => {
+  test("earliest-STARTING file first — not the tail of the MAX-ordered list", () => {
+    const store = new SqliteStore(join(dir, "stfs1.db"), { host: "h" });
+    // A long file (09:00–15:00) and a short one that ran inside it (10:00–11:00).
+    // Ordered by MAX(timestamp) the long one still sorts FIRST, so the sibling
+    // accessor's LAST element is the short file — which is not where the session
+    // started. This accessor must answer /long.jsonl from the front.
+    store.upsert(row({ messageId: "l1", sessionId: "s1", sourceFile: "/long.jsonl", timestamp: "2026-07-03T09:00:00.000Z" }));
+    store.upsert(row({ messageId: "l2", sessionId: "s1", sourceFile: "/long.jsonl", timestamp: "2026-07-03T15:00:00.000Z" }));
+    store.upsert(row({ messageId: "s1a", sessionId: "s1", sourceFile: "/short.jsonl", timestamp: "2026-07-03T10:00:00.000Z" }));
+    store.upsert(row({ messageId: "s1b", sessionId: "s1", sourceFile: "/short.jsonl", timestamp: "2026-07-03T11:00:00.000Z" }));
+
+    const byMax = store.sessionTranscriptFiles("s1").files;
+    expect(byMax).toEqual(["/long.jsonl", "/short.jsonl"]);
+    expect(byMax[byMax.length - 1]).toBe("/short.jsonl"); // the trap this replaces
+    expect(store.sessionTranscriptFilesByStart("s1")).toEqual([
+      "/long.jsonl",
+      "/short.jsonl",
+    ]);
+    store.close();
+  });
+
+  test("a resumed segment does not win the front", () => {
+    const store = new SqliteStore(join(dir, "stfs2.db"), { host: "h" });
+    // The newest-activity file is the RESUMED one; the original session opened in
+    // /first.jsonl, which is the prompt session_meta.title holds.
+    store.upsert(row({ messageId: "f", sessionId: "s1", sourceFile: "/first.jsonl", timestamp: "2026-07-01T08:00:00.000Z" }));
+    store.upsert(row({ messageId: "r", sessionId: "s1", sourceFile: "/resumed.jsonl", timestamp: "2026-07-05T08:00:00.000Z" }));
+    expect(store.sessionTranscriptFiles("s1").files[0]).toBe("/resumed.jsonl");
+    expect(store.sessionTranscriptFilesByStart("s1")[0]).toBe("/first.jsonl");
+    store.close();
+  });
+
+  test("equal first-activity ties break on source_file ASC", () => {
+    const store = new SqliteStore(join(dir, "stfs3.db"), { host: "h" });
+    const ts = "2026-07-03T10:00:00.000Z";
+    store.upsert(row({ messageId: "b", sessionId: "s1", sourceFile: "/b.jsonl", timestamp: ts }));
+    store.upsert(row({ messageId: "a", sessionId: "s1", sourceFile: "/a.jsonl", timestamp: ts }));
+    expect(store.sessionTranscriptFilesByStart("s1")).toEqual([
+      "/a.jsonl",
+      "/b.jsonl",
+    ]);
+    store.close();
+  });
+
+  test("subagent files are excluded, and an unknown session is empty", () => {
+    const store = new SqliteStore(join(dir, "stfs4.db"), { host: "h" });
+    store.upsert(row({ messageId: "m", sessionId: "s1", sourceFile: "/main.jsonl", agentId: null }));
+    store.upsert(row({ messageId: "s", sessionId: "s1", sourceFile: "/agent-a1.jsonl", agentId: "a1" }));
+    expect(store.sessionTranscriptFilesByStart("s1")).toEqual(["/main.jsonl"]);
+    expect(store.sessionTranscriptFilesByStart("nope")).toEqual([]);
+    store.close();
+  });
+});
+
 describe("SqliteStore.sessionTimeline", () => {
   test("null for an empty/missing session", () => {
     const store = new SqliteStore(join(dir, "tl0.db"), { host: "h" });

@@ -390,6 +390,155 @@ export function timelineTimeLabel(d: Date, withDate: boolean): string {
   return withDate ? `${ymd(d).slice(5)} ${localHm(d)}` : localHm(d);
 }
 
+// --- Project session list (Sessions tab) --------------------------------------
+//
+// Each row carries three measures (cost, duration, messages) in TWO encodings
+// answering two different questions, and the split is the whole design:
+//
+//   - the BAR is RELATIVE — this session's share of what is listed, scaled by
+//     `sessionBarScale` below (p95, or the max where p95 has collapsed);
+//   - the COLOUR and WEIGHT are ABSOLUTE — `magnitudeTier` against fixed
+//     thresholds, so "this was an expensive/long/chatty session" never changes
+//     meaning because of what else happens to be on screen.
+
+/**
+ * The `p`-quantile (0–1) of `values`, by nearest-rank on the sorted sample.
+ * Non-finite entries are dropped.
+ *
+ * The session list scales its bars to p95 and NOT to the max, because the max is
+ * routinely an outlier that flattens the rest of the list: one resumed session
+ * spans 213 h against a 23 h runner-up, and against that every other duration
+ * bar is a 2px stub. Anything above the scale simply pins the bar at full —
+ * "off the scale" is the honest reading, and the exact number is printed beside
+ * it either way.
+ *
+ * Never returns 0: the result is a divisor, so an empty or all-zero sample
+ * yields a tiny positive floor and the bars come out empty rather than
+ * NaN/Infinity wide.
+ *
+ * The rank is `floor((n - 1) * p)`, so p=0 is the minimum and p=1 the maximum.
+ * NOT the prototype's `floor(n * p)`: that lands on the last index for every
+ * n ≤ 20 (`floor(20 * 0.95) === 19`), which makes p95 mean "the max" for exactly
+ * the short lists where a single outlier is most visible — the thing this is
+ * here to avoid. The two agree to within one index once a list is long enough
+ * for it not to matter.
+ */
+export function percentile(values: number[], p: number): number {
+  const v = values.filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+  if (!v.length) return 1;
+  const rank = Math.floor((v.length - 1) * Math.min(1, Math.max(0, p)));
+  return Math.max(v[rank]!, 1e-4);
+}
+
+/**
+ * The bar scale for one measure of the session list: p95 normally, the MAX when
+ * p95 is degenerate.
+ *
+ * p95 is the right divisor for a spread-out sample (see `percentile`), but on a
+ * bot-heavy project the sample isn't spread out at all — 95% of the rows carry
+ * the identical value and the interesting sessions are the thin tail above it.
+ * Measured: `capra` has messages p95 = 1, so every one of its 200 rows pinned at
+ * a full bar and the column said nothing; `muninn` floored 161 of 200 rows on
+ * all three measures for the mirror-image reason. Both are the failure the p95
+ * scale exists to prevent, arrived at from the other side.
+ *
+ * Degenerate means p95 has collapsed onto the bottom of the sample: at or below
+ * the minimum (so the majority of the list is "full"), or at `percentile`'s
+ * positive floor (an empty or all-zero sample). Then the max is the only divisor
+ * that still separates the rows, and nothing is pinned. Otherwise p95 stands,
+ * and values above it pin at 100% exactly as before.
+ */
+export function sessionBarScale(values: number[]): number {
+  const v = values.filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
+  if (!v.length) return 1;
+  const p95 = percentile(v, 0.95);
+  const min = v[0]!;
+  const max = v[v.length - 1]!;
+  if (p95 <= min || p95 <= 1e-4) return Math.max(max, 1e-4);
+  return p95;
+}
+
+/**
+ * The thresholds the session list emphasises against, inherited verbatim from
+ * the layout prototype. `high` is "big by any standard" — $50, 4 h, 500 messages
+ * — and `mid` is the "worth noticing" step below it: $10, 90 minutes, 150
+ * messages. The mids are hand-picked round numbers a reader can hold, NOT a
+ * fixed ratio of `high` (they work out to a fifth, three eighths and three
+ * tenths of it respectively).
+ *
+ * Fixed on purpose: a 900-message session must not stop looking big just because
+ * a bigger one happens to be listed beside it. Only the BAR is relative.
+ */
+export const SESSION_MAGNITUDE: Record<"costUSD" | "minutes" | "messages", { mid: number; high: number }> = {
+  costUSD: { mid: 10, high: 50 },
+  minutes: { mid: 90, high: 240 },
+  messages: { mid: 150, high: 500 },
+};
+
+/** How much emphasis one measure of a session row gets. */
+export type MagnitudeTier = 0 | 1 | 2;
+
+/**
+ * ABSOLUTE magnitude of one measure: 2 = the emphasis tier, 1 = normal ink,
+ * 0 = muted. Non-finite values are tier 0 (nothing to shout about).
+ *
+ * Keyed on the measure rather than taking a mid/high pair, so a call site cannot
+ * spell the thresholds out — and cannot pair `messages`' value with `minutes`'
+ * thresholds. SESSION_MAGNITUDE is the only table there is.
+ */
+export function magnitudeTier(
+  value: number,
+  measure: keyof typeof SESSION_MAGNITUDE,
+): MagnitudeTier {
+  if (!Number.isFinite(value)) return 0;
+  const { mid, high } = SESSION_MAGNITUDE[measure];
+  return value >= high ? 2 : value >= mid ? 1 : 0;
+}
+
+/**
+ * Minutes between two ISO instants, floored at 0. Either side unparseable
+ * (or the pair inverted) yields 0 rather than NaN — a row with a broken
+ * timestamp gets an empty bar, not a missing one.
+ */
+export function spanMinutes(fromIso: string, toIso: string): number {
+  const a = Date.parse(fromIso);
+  const b = Date.parse(toIso);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+  return Math.max(0, (b - a) / 60000);
+}
+
+/** Compact duration from minutes: "45 min" under an hour, else "3.2 h". */
+export function formatDurationMinutes(minutes: number): string {
+  if (!Number.isFinite(minutes) || minutes <= 0) return "0 min";
+  const m = Math.round(minutes);
+  return m < 60 ? `${m} min` : `${trimZero((m / 60).toFixed(1))} h`;
+}
+
+/**
+ * Day-group heading for a session's activity: "Today", "Yesterday", else a
+ * short local date ("Mon, Jul 27"). Local-day comparison against `now`, matching
+ * every other date bucket in the app.
+ *
+ * A day in a different calendar year carries the year ("Mon, Jul 27, 2025"): a
+ * project's session list scrolls back years, and two "Jul 27" headings a screen
+ * apart otherwise read as the same day.
+ */
+export function dayBucketLabel(iso: string, now: Date = new Date()): string {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "Unknown date";
+  const d = new Date(t);
+  const key = ymd(d);
+  if (key === todayStr(now)) return "Today";
+  const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (key === ymd(y)) return "Yesterday";
+  return d.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+}
+
 /**
  * Turn the store's UTC hour buckets into chart-ready buckets labelled in LOCAL
  * time (every other surface in the app is local), zero-filling idle hours so a

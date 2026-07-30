@@ -16,6 +16,13 @@ import {
   timelineSpansDays,
   timelineTimeLabel,
   collapseWs,
+  percentile,
+  magnitudeTier,
+  sessionBarScale,
+  SESSION_MAGNITUDE,
+  spanMinutes,
+  formatDurationMinutes,
+  dayBucketLabel,
   hexToHsl,
   modelColor,
   modelLabel,
@@ -348,6 +355,217 @@ describe("collapseWs", () => {
   test("non-whitespace content is preserved verbatim", () => {
     // Prompt prose: punctuation, emoji and markup must survive untouched.
     expect(collapseWs("  <cmd>  🎉  a—b  ")).toBe("<cmd> 🎉 a—b");
+  });
+});
+
+describe("percentile", () => {
+  test("nearest-rank quantile of a sorted sample", () => {
+    const v = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    expect(percentile(v, 0.95)).toBe(9);
+    expect(percentile(v, 0.5)).toBe(5);
+    // The endpoints are the actual min and max.
+    expect(percentile(v, 0)).toBe(1);
+    expect(percentile(v, 1)).toBe(10);
+  });
+
+  test("input order does not matter", () => {
+    expect(percentile([10, 1, 5, 3, 2], 0.5)).toBe(percentile([1, 2, 3, 5, 10], 0.5));
+  });
+
+  test("numeric sort, not lexicographic", () => {
+    // The bug a bare .sort() would introduce: "100" sorts before "9".
+    expect(percentile([9, 100, 20], 1)).toBe(100);
+  });
+
+  test("p95 ignores a lone outlier — the whole point of not using max", () => {
+    // 19 one-hour sessions and one 213-hour resumed monster, in minutes. The
+    // prototype's floor(n*p) rank would return the monster here (a 20-item list
+    // puts index 19 at the end), leaving every other bar a 2px stub.
+    const minutes = [...Array.from({ length: 19 }, () => 60), 213 * 60];
+    expect(percentile(minutes, 0.95)).toBe(60);
+    // So a 23h runner-up pins its bar at full instead of drawing a stub.
+    expect((23 * 60) / percentile(minutes, 0.95)).toBeGreaterThan(1);
+  });
+
+  test("a long list keeps a few big sessions above the scale, not one", () => {
+    // 100 sessions: 95 cheap, 5 expensive. p95 must sit at the top of the cheap
+    // mass so all five expensive ones pin, rather than only the single biggest.
+    const cost = [...Array.from({ length: 95 }, () => 1), 40, 50, 60, 70, 900];
+    expect(percentile(cost, 0.95)).toBe(1);
+  });
+
+  test("non-finite values are dropped", () => {
+    expect(percentile([NaN, 5, Infinity, 5], 0.5)).toBe(5);
+  });
+
+  test("never returns zero — the result is a divisor", () => {
+    expect(percentile([], 0.95)).toBe(1);
+    expect(percentile([0, 0, 0], 0.95)).toBeGreaterThan(0);
+    expect(percentile([NaN], 0.95)).toBe(1);
+  });
+
+  test("p outside 0..1 is clamped rather than reading off the end", () => {
+    expect(percentile([1, 2, 3], 5)).toBe(3);
+    expect(percentile([1, 2, 3], -1)).toBe(1);
+  });
+});
+
+describe("magnitudeTier", () => {
+  test("both thresholds are inclusive", () => {
+    // costUSD is { mid: 10, high: 50 }.
+    expect(magnitudeTier(50, "costUSD")).toBe(2);
+    expect(magnitudeTier(10, "costUSD")).toBe(1);
+    expect(magnitudeTier(49.99, "costUSD")).toBe(1);
+    expect(magnitudeTier(9.99, "costUSD")).toBe(0);
+    expect(magnitudeTier(0, "costUSD")).toBe(0);
+  });
+
+  test("absolute: the tier does not depend on the rest of the list", () => {
+    // A 900-message session stays emphasised next to a 5000-message one.
+    expect(magnitudeTier(900, "messages")).toBe(2);
+    expect(magnitudeTier(5000, "messages")).toBe(2);
+  });
+
+  test("each measure reads its OWN row of the table", () => {
+    // The reason the measure is a key rather than a mid/high pair: 150 is the
+    // mid for messages and well under the mid for minutes, so a call site that
+    // paired the wrong two would emphasise the wrong rows and typecheck fine.
+    expect(magnitudeTier(150, "messages")).toBe(1); // exactly the messages mid
+    expect(magnitudeTier(150, "minutes")).toBe(1); // 2.5 h — past mid, under 4 h
+    expect(magnitudeTier(150, "costUSD")).toBe(2); // $150 is well past $50
+  });
+
+  test("the shipped thresholds: emphasis at $50 / 4h / 500 msg", () => {
+    // The table is the spec, so it is asserted exactly. The mids are hand-picked
+    // round numbers, NOT a fixed ratio of `high` — see the SESSION_MAGNITUDE doc
+    // comment, which used to claim "a third" for two rows that are not.
+    expect(SESSION_MAGNITUDE).toEqual({
+      costUSD: { mid: 10, high: 50 },
+      minutes: { mid: 90, high: 240 },
+      messages: { mid: 150, high: 500 },
+    });
+    expect(SESSION_MAGNITUDE.minutes.high).toBe(4 * 60);
+    for (const k of ["costUSD", "minutes", "messages"] as const) {
+      const { mid, high } = SESSION_MAGNITUDE[k];
+      expect(mid).toBeGreaterThan(0);
+      expect(mid).toBeLessThan(high);
+    }
+  });
+
+  test("non-finite values are muted, not emphasised", () => {
+    expect(magnitudeTier(NaN, "costUSD")).toBe(0);
+  });
+});
+
+describe("sessionBarScale", () => {
+  test("a healthy spread still scales to p95, outliers pinned", () => {
+    // 19 sessions spread 5–95 minutes, plus one 213-hour resumed monster.
+    const minutes = [...Array.from({ length: 19 }, (_, i) => (i + 1) * 5), 213 * 60];
+    expect(sessionBarScale(minutes)).toBe(percentile(minutes, 0.95));
+    expect(sessionBarScale(minutes)).toBe(95);
+    // The 23h runner-up pins at full rather than drawing a stub — the whole
+    // reason the scale is p95 and not the max.
+    expect((23 * 60) / sessionBarScale(minutes)).toBeGreaterThan(1);
+  });
+
+  test("a spread of exactly two values is not degenerate", () => {
+    // p95 sits on the upper value, above the min, so it stands.
+    expect(sessionBarScale([...Array.from({ length: 10 }, () => 1), 5, 5, 5, 5, 5])).toBe(5);
+  });
+
+  test("19 identical values under one outlier ARE degenerate, deliberately", () => {
+    // The `percentile` suite uses this same sample to show p95 ignoring an
+    // outlier, and in isolation it does. As a BAR SCALE it is still useless:
+    // p95 = 60 = the min, so all 19 rows AND the 213-hour monster pin at 100%
+    // and the column draws twenty identical full bars. Scaling by the max at
+    // least separates the monster from the rest.
+    const minutes = [...Array.from({ length: 19 }, () => 60), 213 * 60];
+    expect(percentile(minutes, 0.95)).toBe(60);
+    expect(sessionBarScale(minutes)).toBe(213 * 60);
+  });
+
+  test("all-equal: p95 has collapsed onto the min, so the max scales", () => {
+    // Every bar is full either way, but via the max the divisor is a real
+    // number from the list rather than a coincidence of the quantile.
+    const v = Array.from({ length: 200 }, () => 7);
+    expect(sessionBarScale(v)).toBe(7);
+  });
+
+  test("95% identical plus a tail: the tail is what the bars must show", () => {
+    // The measured `capra` shape — 195 one-message rows and five real sessions.
+    // p95 lands at 1, which would paint all 200 bars full and say nothing.
+    const messages = [...Array.from({ length: 195 }, () => 1), 40, 90, 300, 800, 2000];
+    expect(percentile(messages, 0.95)).toBe(1);
+    expect(sessionBarScale(messages)).toBe(2000);
+    // The bulk now draws near-empty and the tail is legible.
+    expect((1 / sessionBarScale(messages)) * 100).toBeLessThan(1);
+    expect((800 / sessionBarScale(messages)) * 100).toBeGreaterThan(30);
+  });
+
+  test("an all-zero or empty sample never yields a zero divisor", () => {
+    expect(sessionBarScale([])).toBe(1);
+    expect(sessionBarScale([0, 0, 0])).toBeGreaterThan(0);
+    // 0 / scale is 0, so those rows get the empty track they describe.
+    expect(0 / sessionBarScale([0, 0, 0])).toBe(0);
+  });
+
+  test("non-finite values are dropped, like percentile", () => {
+    expect(sessionBarScale([NaN, 1, 1, 1, Infinity, 8])).toBe(8);
+  });
+});
+
+describe("spanMinutes", () => {
+  test("minutes between two instants", () => {
+    expect(spanMinutes("2026-07-03T10:00:00Z", "2026-07-03T14:33:00Z")).toBeCloseTo(273);
+  });
+
+  test("inverted or unparseable pairs are 0, never NaN", () => {
+    expect(spanMinutes("2026-07-03T14:00:00Z", "2026-07-03T10:00:00Z")).toBe(0);
+    expect(spanMinutes("nonsense", "2026-07-03T10:00:00Z")).toBe(0);
+    expect(spanMinutes("2026-07-03T10:00:00Z", "")).toBe(0);
+  });
+});
+
+describe("formatDurationMinutes", () => {
+  test("minutes under an hour, hours above", () => {
+    expect(formatDurationMinutes(45)).toBe("45 min");
+    expect(formatDurationMinutes(59.4)).toBe("59 min");
+    expect(formatDurationMinutes(60)).toBe("1 h");
+    expect(formatDurationMinutes(203)).toBe("3.4 h");
+    expect(formatDurationMinutes(213 * 60)).toBe("213 h");
+  });
+
+  test("zero and non-finite read as 0 min", () => {
+    expect(formatDurationMinutes(0)).toBe("0 min");
+    expect(formatDurationMinutes(-5)).toBe("0 min");
+    expect(formatDurationMinutes(NaN)).toBe("0 min");
+  });
+});
+
+describe("dayBucketLabel", () => {
+  const now = new Date(2026, 6, 30, 12, 0, 0); // local noon, Thu 30 Jul 2026
+
+  test("today and yesterday are named", () => {
+    expect(dayBucketLabel(new Date(2026, 6, 30, 1, 0, 0).toISOString(), now)).toBe("Today");
+    expect(dayBucketLabel(new Date(2026, 6, 29, 23, 30, 0).toISOString(), now)).toBe("Yesterday");
+  });
+
+  test("older days get a short local date", () => {
+    const label = dayBucketLabel(new Date(2026, 6, 27, 9, 0, 0).toISOString(), now);
+    expect(label).not.toBe("Today");
+    expect(label).not.toBe("Yesterday");
+    expect(label.length).toBeGreaterThan(3);
+  });
+
+  test("buckets are LOCAL days, so 'yesterday' survives a month boundary", () => {
+    const firstOfMonth = new Date(2026, 7, 1, 9, 0, 0);
+    expect(
+      dayBucketLabel(new Date(2026, 6, 31, 22, 0, 0).toISOString(), firstOfMonth),
+    ).toBe("Yesterday");
+  });
+
+  test("an unparseable timestamp does not crash the grouping", () => {
+    expect(dayBucketLabel("", now)).toBe("Unknown date");
   });
 });
 
