@@ -4285,7 +4285,14 @@ const INDEX_HTML = `<!doctype html>
      stacking elsewhere on the page) would double up with the gap/margin-bottom
      above. Zero it here — row-top's and row2's own 16px handle all spacing for
      these two rows, matching main's 16px top padding above them. */
-  .row-top > .panel, .row2 > .panel { margin: 0; }
+  /* min-width:0 is insurance for the charts inside these tracks: a grid item's
+     automatic minimum size is its CONTENT's min-content width, so an engine that
+     doesn't fold the SVG's percentage max-width into intrinsic sizing would let
+     a wide chart push its own column past 1fr and the whole page into horizontal
+     scroll. The charts lay themselves out to fit (see chartWidth in
+     webclient.ts), so this should never bind — it just makes "should" not the
+     only thing standing between the page and a scrollbar. */
+  .row-top > .panel, .row2 > .panel { margin: 0; min-width: 0; }
   .series-head { display: flex; justify-content: space-between; align-items: center;
     gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
   .series-note { color: var(--muted); font-size: 11px; margin: 8px 0 0; }

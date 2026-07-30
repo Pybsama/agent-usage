@@ -612,6 +612,192 @@ function svgEl(tag: string, attrs: Record<string, string> = {}): SVGElement {
   return node;
 }
 
+// --- Chart width (charts are LAID OUT at the page width, never stretched) -----
+
+/**
+ * Horizontal space the page spends outside a panel's content box, split into
+ * the parts that scale differently when a panel only gets half the page (see
+ * the CSS in server.ts). For a full-width panel they add up to 82.
+ */
+/** `main`'s 24px each side — spent once per page, however a row is split. */
+const CHART_MAIN_PADDING = 24 * 2;
+/** `.panel`'s own 16px padding each side plus its 1px border each side. */
+const CHART_PANEL_CHROME = 16 * 2 + 1 * 2;
+/** The gap between the columns of the two 50/50 rows (`.row-top`, `.row2`). */
+const CHART_COLUMN_GAP = 16;
+/**
+ * Below this viewport width both 50/50 rows collapse to a single column (the
+ * `max-width: 1100px` media queries), so a nominally half-width panel is in
+ * fact full width and the `fraction` hint below must not be applied.
+ */
+const CHART_ROW_COLLAPSE = 1100;
+
+/**
+ * Below this the chart keeps the old behaviour — a fixed-width viewBox scaled
+ * down by `max-width:100%` — instead of laying out into a plot too narrow to
+ * hold its own gutters. Charts with a smaller natural width (see `renderChart`)
+ * apply their own, lower floor to what they DRAW; this floor only governs how
+ * much room a chart believes it has.
+ */
+const CHART_MIN_WIDTH = 720;
+
+/**
+ * How wide, in CSS px, a chart may lay itself out.
+ *
+ * The page has no max-width (layout 1C), so a chart drawn at a fixed size and
+ * stretched to fill it magnifies its own labels: a 720-unit viewBox across a
+ * 1600px column renders 10px axis text at 22px. Charts are laid out at the real
+ * width instead — the viewBox is this many user units wide AND the SVG is this
+ * many px wide, so one user unit is one pixel and text stays the size the CSS
+ * says at every window width.
+ *
+ * `measured` is the container's real content width, which only exists AFTER the
+ * panel is in the document: every panel in this file is built detached and
+ * inserted later by a single `app.replaceChildren`, so `clientWidth` at build
+ * time is 0 — the same hazard `applyPreviews` documents for
+ * `getComputedTextLength`. So the first paint ESTIMATES from the viewport minus
+ * the chrome above, and `observeChartWidth` feeds the real measurement back for
+ * a relayout.
+ *
+ * The estimate is only exact for a FULL-WIDTH panel. `opts.fraction` is the
+ * share of the page the panel's grid column gets (0.5 for one half of
+ * `.row-top` / `.row2`); without it a half-width panel estimates ~2x its real
+ * box and rebuilds itself on the observer's very first callback — on every
+ * render and every 60s refresh. Even with it the estimate assumes the panel is
+ * a direct child of `main` or of one of those rows; any other nesting shows up
+ * as one extra relayout, never as a wrong chart.
+ *
+ * Idempotent by construction: `chartWidth(chartWidth(x)) === chartWidth(x)`,
+ * because all it does to a positive measurement is floor it and raise it to
+ * CHART_MIN_WIDTH, and both are already true of its own output. That is the
+ * loop-safety argument — `observeChartWidth` compares the width it was laid out
+ * for against `chartWidth(next measurement)`, so a chart re-measured at exactly
+ * the width it was drawn at can never produce a different number, and a
+ * relayout can never trigger another relayout at the same size.
+ */
+function chartWidth(measured?: number, opts: { fraction?: number } = {}): number {
+  // documentElement.clientWidth, not innerWidth: it excludes a classic
+  // scrollbar, which innerWidth counts as usable page width.
+  const viewport = document.documentElement.clientWidth || window.innerWidth;
+  const fraction = viewport <= CHART_ROW_COLLAPSE ? 1 : (opts.fraction ?? 1);
+  // The page padding and the inter-column gaps come off the width the columns
+  // SHARE; the panel's own chrome comes off this column's share of the rest.
+  const columns = Math.round(1 / fraction);
+  const shared = viewport - CHART_MAIN_PADDING - CHART_COLUMN_GAP * (columns - 1);
+  const estimate = shared * fraction - CHART_PANEL_CHROME;
+  const raw = measured !== undefined && measured > 0 ? measured : estimate;
+  return Math.max(CHART_MIN_WIDTH, Math.floor(raw));
+}
+
+/** Ignore sub-pixel and near-nothing width changes; a relayout is not free. */
+const CHART_WIDTH_EPSILON = 4;
+/** Coalesce a window drag into one relayout per settled size. */
+const CHART_RESIZE_MS = 150;
+
+/**
+ * Every observed panel's teardown (stop the observer, drop any queued relayout),
+ * so a path that replaces a panel from OUTSIDE the observer can dispose it.
+ * A WeakMap rather than a property: the entry dies with the detached node.
+ */
+const chartObserverDisposers = new WeakMap<HTMLElement, () => void>();
+
+/** Stop `panel`'s width observer and cancel anything it had queued. */
+function disposeChartWidth(panel: HTMLElement): void {
+  const dispose = chartObserverDisposers.get(panel);
+  if (!dispose) return;
+  chartObserverDisposers.delete(panel);
+  dispose();
+}
+
+/**
+ * Swap a chart panel for its relayout. EVERY path that replaces an observed
+ * panel goes through here, because a live observer on a node that has left the
+ * document is a stale relayout waiting to fire — and for the timeline that is
+ * not cosmetic: its rebuild re-publishes the module-level hooks, so relayouting
+ * a panel the user has already navigated away from repoints `rebuildTimeline`,
+ * `paintTimelineBand`, `openAgentHook` and `paintAgentPreviews` at nodes in no
+ * document at all, and the page in front of the user goes inert.
+ */
+function replaceChartPanel(panel: HTMLElement, next: HTMLElement): void {
+  disposeChartWidth(panel);
+  panel.replaceWith(next);
+}
+
+/**
+ * Re-lay `panel` out whenever the width available to it stops matching the
+ * width it was built for.
+ *
+ * Two jobs, and the first one is not a resize at all: the panel was laid out
+ * from a viewport ESTIMATE while detached, so the first callback after insertion
+ * is the correction to the real container width, and it runs immediately — a
+ * debounced correction is a visible flash of wrong-sized text. Every callback
+ * after that is a real resize and is debounced.
+ *
+ * `relayout` must REPLACE the panel (its row count, bar geometry and text
+ * fitting are all decided at build time; there is no honest way to re-stretch
+ * one in place). That means the observer is watching a node that is about to
+ * leave the document, so it disposes itself first and the replacement
+ * re-registers by calling this again — a resize after a rebuild must still work.
+ */
+function observeChartWidth(
+  panel: HTMLElement,
+  laidOutFor: number,
+  relayout: (width: number) => void,
+): void {
+  if (typeof ResizeObserver === "undefined") return; // no observer, no resize support
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let firstMeasurement = true;
+  const ro = new ResizeObserver((entries) => {
+    const entry = entries[entries.length - 1];
+    if (!entry) return;
+    // contentBoxSize is the padding-free inline size — `clientWidth` would
+    // include the panel's own 16px padding and over-report by 32.
+    const raw = entry.contentBoxSize?.[0]?.inlineSize ?? entry.contentRect.width;
+    // A panel with no box yet (detached, or an ancestor still display:none) has
+    // nothing to say, and must not consume the immediate-correction budget.
+    if (!Number.isFinite(raw) || raw <= 0) return;
+    const wasFirst = firstMeasurement;
+    firstMeasurement = false;
+    const next = chartWidth(raw);
+    // Height changes fire this observer too (the timeline's detail panel opens
+    // below the chart), and they are none of its business.
+    if (Math.abs(next - laidOutFor) <= CHART_WIDTH_EPSILON) {
+      // Back at the width we are already drawn for — and a relayout an earlier
+      // callback queued is now a relayout to a width that is no longer true.
+      // Drop it: dragging the window edge out and back inside the debounce
+      // window must end in nothing happening at all, not in a rebuild at the
+      // width the drag passed through.
+      clearTimeout(timer);
+      timer = undefined;
+      return;
+    }
+    const go = () => {
+      disposeChartWidth(panel);
+      // A debounced relayout outlives its panel: the user resizes, then within
+      // the debounce navigates (or another path rebuilds), and this fires on a
+      // node that is no longer in the document. `replaceWith` on a detached
+      // node is a silent no-op, but the timeline's relayout also re-publishes
+      // the module-level hooks — pointing them at a panel nobody can see is how
+      // the live page's prompt ◎ went dead. Nothing to re-lay out, so don't.
+      if (!panel.isConnected) return;
+      relayout(next);
+    };
+    if (wasFirst) {
+      go();
+      return;
+    }
+    clearTimeout(timer);
+    timer = setTimeout(go, CHART_RESIZE_MS);
+  });
+  const dispose = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    ro.disconnect();
+  };
+  chartObserverDisposers.set(panel, dispose);
+  ro.observe(panel);
+}
+
 // --- Header (totals + unknown-model warning) ---------------------------------
 
 function renderHeader(s: Summary): HTMLElement {
@@ -2007,7 +2193,11 @@ function bucketTimeLabel(d: Date, bucketMinutes: number, windowMinutes: number):
   return localHm(d);
 }
 
-function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLElement {
+function renderSeriesPanel(
+  data: RecentModelSeries,
+  lim: Limits | null,
+  width?: number,
+): HTMLElement {
   const panel = el("div", { class: "panel" });
   const metricVal = (u: BucketModelUsage) => (overviewMetric === "cost" ? u.costUSD : u.tokens);
 
@@ -2058,10 +2248,15 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
   panel.append(modelLegend(order, legendLabel, (m) => metricVal(m) > 0));
 
   const cols = buckets.length;
-  // Sized for the main column (was 360×170 in the old 400px rail): the SVG
-  // scales to 100% width, so a wider viewBox keeps fonts and strokes from
-  // blowing up when the container is ~1000px.
-  const W = 720;
+  // Laid out at the width the panel actually has, not drawn at 720 and
+  // stretched — the stretch is what used to blow the fonts and strokes up (see
+  // `chartWidth`). The columns fill their step, so a wide plot means wide
+  // columns rather than empty space, and no step cap is needed here.
+  //
+  // This panel is one half of `.row-top`, so the pre-insertion estimate needs
+  // the fraction hint; without it it guesses ~2x its real box and every render
+  // — including the 60s refresh — pays an immediate rebuild.
+  const W = chartWidth(width, { fraction: 0.5 });
   const H = 220;
   const padL = 44;
   // Wider than PR 1's 6px: the PR 2 burn-rate overlay hangs its own $/h (or
@@ -2077,8 +2272,10 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
 
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
-    width: "100%",
-    style: "max-width:100%;height:auto;overflow:visible",
+    // width in px, and max-width as the belt: below CHART_MIN_WIDTH (and for the
+    // one frame before the observer's correction lands) the SVG scales to fit
+    // rather than pushing the page into horizontal scroll.
+    style: `width:${W}px;max-width:100%;height:auto;overflow:visible`,
   });
 
   const fmtTick = (v: number) => (overviewMetric === "cost" ? formatUsd(v) : formatTokens(v));
@@ -2354,6 +2551,9 @@ function renderSeriesPanel(data: RecentModelSeries, lim: Limits | null): HTMLEle
     ),
   );
   panel.append(statRow);
+  observeChartWidth(panel, W, (w) =>
+    replaceChartPanel(panel, renderSeriesPanel(data, lim, w)),
+  );
   return panel;
 }
 
@@ -2544,7 +2744,7 @@ const CONC_AGENT_COLOR = "#e3b341";
  * Shares the overview's window toggle, and its bucket grid is the by-model
  * chart's grid, so a spike here lines up with the spend it caused up there.
  */
-function renderConcurrencyPanel(data: Concurrency): HTMLElement {
+function renderConcurrencyPanel(data: Concurrency, width?: number): HTMLElement {
   const panel = el("div", { class: "panel" });
   const head = el("div", { class: "series-head" });
   head.append(el("h2", { style: "margin:0" }, "Agents working at once"));
@@ -2580,9 +2780,14 @@ function renderConcurrencyPanel(data: Concurrency): HTMLElement {
   }
   panel.append(legend);
 
-  // Same geometry as the by-model chart so the two read as one pair.
+  // Same geometry as the by-model chart so the two read as one pair, except for
+  // the width, which is now each panel's own real width (see `chartWidth`) —
+  // this chart is full width and the by-model one is half a row, so their
+  // columns are different sizes and have never been aligned with each other.
+  // What ties them together is the shared bucket GRID (see the doc above): the
+  // n-th column of each covers the same slice of time whatever it is drawn at.
   const cols = buckets.length;
-  const W = 720;
+  const W = chartWidth(width);
   const H = 180;
   const padL = 44;
   const padR = 34;
@@ -2596,8 +2801,7 @@ function renderConcurrencyPanel(data: Concurrency): HTMLElement {
 
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
-    width: "100%",
-    style: "max-width:100%;height:auto;overflow:visible",
+    style: `width:${W}px;max-width:100%;height:auto;overflow:visible`,
   });
 
   for (const t of ticks) {
@@ -2744,6 +2948,9 @@ function renderConcurrencyPanel(data: Concurrency): HTMLElement {
     ),
   );
   panel.append(statRow);
+  observeChartWidth(panel, W, (w) =>
+    replaceChartPanel(panel, renderConcurrencyPanel(data, w)),
+  );
   return panel;
 }
 
@@ -3094,10 +3301,30 @@ function renderOverviewBody(
 
 // --- Daily bar chart (hand-rolled SVG) ---------------------------------------
 
+/** The bar's own width cap (pre-existing). */
+const CHART_MAX_BAR = 28;
+/**
+ * …and the per-bucket STEP cap this PR adds, deliberately the bar cap plus its
+ * 4px gap so the bar cap is exactly reachable and never over-budgeted. See the
+ * geometry note in `renderChart` for why the step needs a cap of its own.
+ */
+const CHART_MAX_STEP = CHART_MAX_BAR + 4;
+/**
+ * The pre-existing floor on what this chart DRAWS (distinct from
+ * CHART_MIN_WIDTH, which is how much room a chart believes it has). A chart
+ * this narrow has already stopped responding to the page width.
+ */
+const CHART_FLOOR_WIDTH = 320;
+
 function renderChart(
   days: DayTotals[],
   metric: "costUSD" | "totalTokens",
-  opts: { heading?: string; xLabel?: (d: DayTotals) => string } = {},
+  opts: {
+    heading?: string;
+    xLabel?: (d: DayTotals) => string;
+    /** Container width measured after insertion (see `observeChartWidth`). */
+    width?: number;
+  } = {},
 ): HTMLElement {
   const panel = el("div", { class: "panel" });
   panel.append(
@@ -3113,16 +3340,33 @@ function renderChart(
   }
 
   const values = days.map((d) => d[metric]);
-  const W = Math.max(320, days.length * 22 + 60);
   const H = 200;
   const padL = 48;
+  const padR = 10;
   const padB = 40;
   const padT = 10;
   const plotH = H - padB - padT;
-  const plotW = W - padL - 10;
+  // How much room the panel has (viewport estimate on the first paint, the real
+  // measurement on the relayout) — and separately, how much of it this chart
+  // should USE. The bar is capped at CHART_MAX_BAR, so unlike the by-model
+  // chart's columns the bars here don't grow to fill a wider step: all a wider
+  // step buys is empty space between them, and a 4-hour session's hourly cost
+  // spread across 1600px is four slabs 400px apart — a diagram of nothing. Cap
+  // the STEP at the bar cap plus its gap (so the bar cap is exactly reachable
+  // and no wider), which still lets a 90-day chart fill the page.
+  //
+  // The step cap is what keeps a LONG-ish chart honest, not what keeps a short
+  // one compact: at n buckets the natural width is n*32 + 58, so the
+  // pre-existing CHART_FLOOR_WIDTH decides the whole answer up to n = 8
+  // (a 4-bucket hourly chart's natural width is 186, and it renders at 320
+  // exactly as it did before this cap existed). The cap first binds at n = 9.
+  const avail = chartWidth(opts.width);
+  const natural = days.length * CHART_MAX_STEP + padL + padR;
+  const W = Math.max(CHART_FLOOR_WIDTH, Math.min(avail, natural));
+  const plotW = W - padL - padR;
   const { max, ticks } = chartScale(values, 4);
   const heights = barHeights(values, max, plotH);
-  const bw = Math.max(3, Math.min(28, plotW / days.length - 4));
+  const bw = Math.max(3, Math.min(CHART_MAX_BAR, plotW / days.length - 4));
   const step = plotW / days.length;
 
   const svg = svgEl("svg", {
@@ -3135,7 +3379,7 @@ function renderChart(
 
   for (const t of ticks) {
     const y = padT + plotH - (t / max) * plotH;
-    svg.append(svgEl("line", { class: "gridline", x1: String(padL), y1: String(y), x2: String(W - 10), y2: String(y) }));
+    svg.append(svgEl("line", { class: "gridline", x1: String(padL), y1: String(y), x2: String(W - padR), y2: String(y) }));
     const label = svgEl("text", { x: String(padL - 6), y: String(y + 3), "text-anchor": "end" });
     label.textContent = fmtTick(t);
     svg.append(label);
@@ -3171,6 +3415,19 @@ function renderChart(
   });
 
   panel.append(svg);
+  // A chart whose natural width is already at or below the floor can never
+  // change size — W is `max(FLOOR, min(avail, natural))`, which is the floor for
+  // every possible `avail` — so observing it would buy a guaranteed no-op
+  // rebuild on every window drag. That is the common case on the session page,
+  // where the hourly chart usually has a handful of buckets.
+  //
+  // Observed against `avail`, never against `W`: W is what the step cap let this
+  // chart draw, so comparing the next measurement to it would see a permanent
+  // mismatch on every capped chart and relayout forever.
+  if (natural > CHART_FLOOR_WIDTH)
+    observeChartWidth(panel, avail, (w) =>
+      replaceChartPanel(panel, renderChart(days, metric, { ...opts, width: w })),
+    );
   return panel;
 }
 
@@ -4004,12 +4261,45 @@ let agentPromptExpanded = false;
 let timelineShowAll = false;
 
 /**
+ * Responses the cache policy declined to KEEP (a still-running agent, an
+ * unreadable file — see `cacheAgentDetail`), held only for as long as the page
+ * is showing that session.
+ *
+ * Module-level and keyed by session, the same shape as `agentPreviewsFor`
+ * below, so a timeline REBUILD (a resize) re-opens the agent from memory
+ * instead of blanking its panel and refetching. Still deliberately outside
+ * `agentDetailCache`: these are exactly the entries whose content is not final,
+ * and a page that browsed many drill-downs would accumulate them without the
+ * FIFO bound that map has. One session's worth is the whole exposure.
+ */
+let uncachedDetailsFor: string | null = null;
+let uncachedDetails = new Map<string, AgentDetail>();
+
+/** That map for `sessionId`, dropping another session's on the way. */
+function uncachedDetailsOf(sessionId: string): Map<string, AgentDetail> {
+  if (uncachedDetailsFor !== sessionId) {
+    uncachedDetailsFor = sessionId;
+    uncachedDetails = new Map();
+  }
+  return uncachedDetails;
+}
+
+/**
  * Open/close one agent's detail panel from OUTSIDE the timeline — the hash
  * router's half of the deep link (`#/session/<id>/agent/<agentId>`). Absolute,
  * never a toggle: the bar's own click handler decides what "clicking the open
  * bar" means and calls this with the answer.
+ *
+ * `preserveExpanded` / `flash` are for the REBUILD path, where this is not a
+ * user opening anything: see the re-application block in the timeline's
+ * `rebuild`.
  */
-let openAgentHook: ((agentId: string | null, opts?: { scroll?: boolean }) => void) | null = null;
+let openAgentHook:
+  | ((
+      agentId: string | null,
+      opts?: { scroll?: boolean; preserveExpanded?: boolean; flash?: boolean },
+    ) => void)
+  | null = null;
 
 /**
  * The session whose per-agent prompt snippets have been fetched, and them. Held
@@ -4020,6 +4310,32 @@ let agentPreviewsFor: string | null = null;
 let agentPreviews: Record<string, string> = {};
 /** Paint those snippets onto the bars — set by the timeline, needs live layout. */
 let paintAgentPreviews: (() => void) | null = null;
+
+/**
+ * Redraw the session timeline panel from OUTSIDE it, keeping everything it
+ * paints imperatively (the open agent's detail, the prompt snippets, the
+ * selected prompt's band and in-window rings — see the doc on the closure that
+ * implements this).
+ *
+ * A rebuild, not a mutation: the row count decides the SVG's height, every bar's
+ * y, and the band's height, and the chart's WIDTH decides every x — so there is
+ * no honest way to re-stretch a chart that has already been laid out.
+ *
+ * Deliberately does NOT touch `timelineShowAll`. Anything that means "drop the
+ * 40-row cap" says so itself and then calls this; a caller that only wants the
+ * chart redrawn (a window resize, a payload that landed late) must not silently
+ * uncap it.
+ *
+ * `width` re-lays it out at a measured container width; leaving it out keeps
+ * the width the panel is ALREADY laid out at, which is what a caller with no
+ * opinion about width (a late payload) wants — not the viewport estimate, which
+ * is a different number and would visibly jump the chart.
+ *
+ * Published narrower than the closure that implements it: `focusChart` and the
+ * `then` callback exist for the "show all" button, which is inside that closure
+ * and calls it directly. Nothing outside needs them.
+ */
+let rebuildTimeline: ((opts?: { width?: number }) => void) | null = null;
 
 /**
  * Forget WHICH agent is open, without touching the hooks — closing a panel on
@@ -4035,10 +4351,11 @@ function resetAgentSelectionOnly(): void {
 function resetAgentSelection(): void {
   resetAgentSelectionOnly();
   timelineShowAll = false;
-  // Both hooks close over the nodes of the page being replaced, exactly like
-  // the prompt-link hooks below.
+  // All three hooks close over the nodes of the page being replaced, exactly
+  // like the prompt-link hooks below.
   openAgentHook = null;
   paintAgentPreviews = null;
+  rebuildTimeline = null;
 }
 
 /** `#/session/<id>` or, with an agent open, `#/session/<id>/agent/<agentId>`. */
@@ -4331,7 +4648,7 @@ function renderAgentDetail(
  * per click — the whole reason the SVG tooltip stays a summary and never
  * carries prompt text.
  */
-function renderSessionTimeline(t: SessionTimeline): HTMLElement {
+function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement {
   const panel = el("div", { class: "panel" });
   panel.append(el("h2", {}, "Session timeline"));
 
@@ -4372,7 +4689,11 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
   // give it a 1-minute nominal span so bars still map onto the axis.
   const denom = Math.max(60_000, t1 - t0);
 
-  const W = 700;
+  // Laid out at the panel's real width (see `chartWidth`), so the gutter labels,
+  // the cost labels and the task snippets stay 10px however wide the window is —
+  // and every extra pixel of window goes into the PLOT, which is the whole point
+  // of a waterfall.
+  const W = chartWidth(width);
   const padL = 150; // gutter for the agent-type label
   const padR = 56; // room for the trailing cost label
   const padT = 24; // top time axis
@@ -4468,11 +4789,11 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     }
   };
 
-  // Responses this panel has seen but the cache policy declined to keep (a still
-  // running agent, an unreadable file). Panel-local and short-lived, so re-opening
-  // the bar still re-fetches — this only stops the panel from blanking between a
-  // render and its own "show more" toggle.
-  const uncached = new Map<string, AgentDetail>();
+  // Responses this page has seen but the cache policy declined to keep (a still
+  // running agent, an unreadable file). Keyed by session at module scope rather
+  // than per panel, so a REBUILD of this panel (a resize) re-opens the agent
+  // from what is already in hand instead of blanking its detail and refetching.
+  const uncached = uncachedDetailsOf(t.sessionId);
 
   const show = (s: TimelineSpan, error: unknown = null, refocus?: "prompt" | "result") => {
     const key = t.sessionId + ":" + s.agentId;
@@ -4493,34 +4814,64 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
   };
 
   /**
-   * Redraw this panel with every agent row, keeping what was open.
+   * Redraw this panel, keeping what was open. Published as the module-level
+   * `rebuildTimeline` so a resize (and, later, a late-arriving payload) can ask
+   * for a redraw from outside — see that declaration for why it is a rebuild and
+   * why it must not touch `timelineShowAll`.
    *
-   * A rebuild, not a mutation: the row count decides the SVG's height, every
-   * bar's y, and the band's height, so there is no honest way to add rows to a
-   * chart that has already been laid out. The rebuilt panel installs its own
-   * hooks, which is why `then` runs against the module-level ones.
+   * The rebuilt panel installs its own hooks, which is why the re-application
+   * below runs against the module-level ones and not this closure's.
    */
-  const expandAllRows = (opts: { focusChart?: boolean } = {}, then?: () => void) => {
-    timelineShowAll = true;
-    const next = renderSessionTimeline(t);
-    panel.replaceWith(next);
+  const rebuild = (
+    opts: { width?: number; focusChart?: boolean } = {},
+    then?: () => void,
+  ) => {
+    // Whether the user is standing inside the panel we are about to throw away.
+    // Must be read BEFORE the swap, and only the answer is kept: the node itself
+    // is about to stop existing.
+    const hadFocus = panel.contains(document.activeElement);
+    // No width from the caller means "redraw at the size you already are", not
+    // "re-estimate": W is the width this panel was actually laid out at, and a
+    // fresh viewport estimate is a different (and for a half-width panel a very
+    // different) number that would jump the chart for no reason.
+    const next = renderSessionTimeline(t, opts.width ?? W);
+    replaceChartPanel(panel, next);
     // Everything the new panel paints imperatively has to be re-applied, because
     // its nodes are new and every piece of that state is module-level and
     // SURVIVED the rebuild:
-    //  - the open agent's detail (from cache, so no second fetch),
+    //  - the open agent's detail (from cache, so no second fetch), INCLUDING
+    //    whether its result and prompt blocks were expanded past their clamps —
+    //    a rebuild is not a click, and re-collapsing what the user opened is a
+    //    visible loss of their place,
     //  - the prompt snippets (they need live layout as well as new nodes),
     //  - the selected prompt's band and in-window rings — the prompts panel is
     //    NOT rebuilt, so its row stays tinted and its ◎ stays pressed; without
     //    this the row would claim to own a band that is no longer drawn.
-    if (selectedAgentId) openAgentHook?.(selectedAgentId, { scroll: false });
+    // …and one thing that must NOT be re-applied: the launching prompt row's
+    // flash. It answers "which prompt started this agent", and nobody asked the
+    // question again — a row blinking on every window drag is just noise.
+    if (selectedAgentId)
+      openAgentHook?.(selectedAgentId, {
+        scroll: false,
+        preserveExpanded: true,
+        flash: false,
+      });
     paintAgentPreviews?.();
     paintTimelineBand?.(selectedPromptIdx);
-    // The button that was pressed no longer exists (there is nothing left to
-    // expand), so keyboard focus would fall to <body> and the user would lose
-    // their place in the tab order entirely. Hand it to the chart they just
-    // grew — its first bar is the next thing they would tab to anyway.
-    if (opts.focusChart) next.querySelector<SVGElement>("rect.tl-click")?.focus();
+    // Focus would otherwise fall to <body> — either because the button that was
+    // pressed no longer exists (there is nothing left to expand), or because a
+    // resize rebuilt the panel out from under whatever the user had tabbed to.
+    // Hand it to the chart: its first bar is the next thing they would tab to
+    // anyway. A resize with focus somewhere ELSE on the page must not steal it.
+    if (opts.focusChart || hadFocus)
+      next.querySelector<SVGElement>("rect.tl-click")?.focus();
     then?.();
+  };
+
+  /** Drop the MAX_ROWS cap and redraw. The ONLY thing that sets that flag. */
+  const expandAllRows = (opts: { focusChart?: boolean } = {}, then?: () => void) => {
+    timelineShowAll = true;
+    rebuild(opts, then);
   };
 
   /**
@@ -4538,8 +4889,16 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
    * Open (or close, with `null`) one agent's panel. ABSOLUTE, not a toggle —
    * the click handler works out what a second click on the open bar means, and
    * the hash router calls this with whatever the URL says.
+   *
+   * `preserveExpanded` and `flash: false` are what separate a REBUILD's
+   * re-application from a real open: the rebuild is re-painting a panel the user
+   * already had open, so the clamp toggles they had set must survive and the
+   * launching prompt row must not flash again.
    */
-  const applyAgent = (agentId: string | null, opts: { scroll?: boolean } = {}) => {
+  const applyAgent = (
+    agentId: string | null,
+    opts: { scroll?: boolean; preserveExpanded?: boolean; flash?: boolean } = {},
+  ) => {
     if (agentId === null) {
       resetAgentSelectionOnly();
       detail.replaceChildren();
@@ -4558,8 +4917,11 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     }
     const s = row.span;
     selectedAgentId = agentId;
-    agentResultExpanded = false;
-    agentPromptExpanded = false;
+    // Opening an agent starts it collapsed — but a rebuild is not an opening.
+    if (!opts.preserveExpanded) {
+      agentResultExpanded = false;
+      agentPromptExpanded = false;
+    }
     applySelection();
     show(s);
     // Bar → prompt: open and light up the prompt row this agent was LAUNCHED
@@ -4573,7 +4935,7 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     // index precisely so it can flash too.
     const owner = promptBucketForSpan(promptTimestamps, s.startIso);
     const settle = () => {
-      flashPromptRow?.(owner);
+      if (opts.flash !== false) flashPromptRow?.(owner);
       if (opts.scroll !== false) revealDetail();
     };
     const key = t.sessionId + ":" + s.agentId;
@@ -4827,6 +5189,11 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
   // without rebuilding the page (see renderRoute's same-session fast path).
   openAgentHook = (agentId, opts) => applyAgent(agentId, opts ?? {});
 
+  // Redraw from outside: a resize below, and PR 3's late `/api/session-extras`.
+  // Published last, with the other hooks, and typed narrower than it is —
+  // `focusChart` and `then` belong to the "show all" button, which is in here.
+  rebuildTimeline = rebuild;
+
   panel.append(svg);
   if (hiddenNote) {
     // A control, not a note: the capped rows are the CHEAPEST ones, and the
@@ -4838,6 +5205,13 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     panel.append(el("div", {}, more));
   }
   panel.append(detail);
+  // Re-lay the chart out at the container's REAL width once it has one, and on
+  // every resize after that. Through `rebuild`, NOT `expandAllRows`: dragging a
+  // window edge must not drop the 40-row cap. The replacement panel registers
+  // its own observer (this same call, one level down), so a resize after a
+  // rebuild — including after "show all" — still works, and `rebuild` disposes
+  // this one on its way out so a queued relayout can never land on the corpse.
+  observeChartWidth(panel, W, (w) => rebuild({ width: w }));
   return panel;
 }
 

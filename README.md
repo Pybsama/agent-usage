@@ -312,6 +312,25 @@ rebuilding the page. A whole drill-down costs ONE history entry, not one per bar
 Charts cap at 40 agent rows (the costliest kept) with a `show all N agents`
 button for the rest; a deep link to a capped-out agent drops the cap by itself.
 
+**Chart geometry.** The page has no max-width, so every chart is *laid out* at
+the width it actually has rather than drawn at a fixed size and stretched:
+`chartWidth()` (`src/webclient.ts`) is the one source of that width, the viewBox
+and the SVG's px width are the same number, and 10px axis text therefore renders
+at 10px at every window size. Panels are built detached (a single
+`app.replaceChildren` inserts them), where `clientWidth` is 0, so the first paint
+estimates from the viewport minus the page's known chrome — halved, for a panel
+that sits in one of the 50/50 rows — and a per-panel `ResizeObserver` re-lays the
+chart out at the real measurement, immediately for that first correction and
+debounced ~150ms for real resizes. Below 720px of usable width the older
+behaviour still applies: the chart is drawn at 720 and scaled down to fit, rather
+than laid out into a plot too narrow to hold its own gutters. A relayout REPLACES
+the panel, so the timeline's rebuild path re-applies everything it paints
+imperatively (the open agent and which of its blocks were expanded, the prompt
+band, the in-window rings, the task snippets) and deliberately does not touch the
+40-row cap. The daily/hourly bar chart caps its per-bucket *step* as well as its
+bar width, so a 90-day chart fills the page while a short one stays at its 320px
+floor instead of spreading four bars across the window.
+
 **JSON API.**
 
 | Route | Returns |
