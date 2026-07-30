@@ -338,6 +338,34 @@ interface SessionTools {
   truncation: { byBytes: boolean };
   filesMissing: number;
 }
+// Mirrors the /api/session-extras envelope (server.ts). Two facts the store does
+// not carry: Claude Code's own session title, and the reasoning-effort mix per
+// timeline row. INCOMPLETENESS IS PER READ here, not per response — `main` is
+// ABSENT (not `{}`) when the MAIN transcript read fell short, and an agent whose
+// own file could not be read is ABSENT from `agents` rather than present-and-
+// empty. The summed counters at the bottom are diagnostics; nothing is gated on
+// them, because one aged-out `agent-<id>.jsonl` out of 363 must not suppress a
+// main-loop map that was read perfectly.
+interface SessionExtras {
+  sessionId: string;
+  generatedAt: string;
+  available: boolean;
+  reason?: string;
+  /** Claude Code's own short session title; null when the transcript has none. */
+  aiTitle: string | null;
+  /** `{ high: 412, medium: 3 }` for the main loop. Absent = could not read it. */
+  main?: Record<string, number>;
+  /** The MAIN read's own counters — what `main`'s presence is keyed on. */
+  mainFilesRead: number;
+  mainByBytes: boolean;
+  /** Per subagent id, each keyed on that agent's OWN read. */
+  agents: Record<string, Record<string, number>>;
+  /** Set instead of `main` when the main read was incomplete. */
+  effortUnavailable?: string;
+  truncation: { byBytes: boolean };
+  filesMissing: number;
+  filesRead: number;
+}
 interface Summary {
   host: string;
   generatedAt: string;
@@ -4620,6 +4648,31 @@ let agentPreviews: Record<string, string> = {};
 let paintAgentPreviews: (() => void) | null = null;
 
 /**
+ * The session `/api/session-extras` has been fetched for, and its payload.
+ *
+ * Module-level and session-keyed for exactly the reasons `agentPreviewsFor`
+ * above is: the payload arrives AFTER first paint and has to survive a timeline
+ * REBUILD (which re-renders from the module state, not from a closure), and one
+ * session's effort mix must never be able to label another's rows.
+ *
+ * It does NOT save the refetch. The route is asked again on every visit (the
+ * fetch at the bottom of the session route is unconditional, deliberately — the
+ * transcript may have grown since), so what this memo buys on a revisit is
+ * purely that the headline paints right the FIRST time instead of visibly
+ * correcting itself a beat later. Flicker, not bytes.
+ *
+ * Read it through `extrasFor(sessionId)`, never directly — the key check is the
+ * whole safety property.
+ */
+let sessionExtrasFor: string | null = null;
+let sessionExtras: SessionExtras | null = null;
+
+/** The extras already in hand FOR THIS SESSION, or null. */
+function extrasFor(sessionId: string): SessionExtras | null {
+  return sessionExtrasFor === sessionId ? sessionExtras : null;
+}
+
+/**
  * Redraw the session timeline panel from OUTSIDE it, keeping everything it
  * paints imperatively (the open agent's detail, the prompt snippets, the
  * selected prompt's band and in-window rings — see the doc on the closure that
@@ -5694,7 +5747,7 @@ function promptCostSplit(cost: PromptCost): string {
  */
 function renderPromptsPanel(
   p: SessionPrompts,
-  opts: { h1Text?: string | null } = {},
+  opts: { openingShownAbove?: boolean } = {},
 ): HTMLElement {
   const panel = el("div", { class: "panel" });
   panel.append(el("h2", {}, "Prompts"));
@@ -5746,19 +5799,31 @@ function renderPromptsPanel(
   list.forEach((prompt, i) => {
     const row = el("details", { class: "prompt-row" });
     rowByIdx.set(i, row);
-    // The first row opens by default UNLESS the H1 is already showing exactly
-    // this text — which is the usual case, and auto-opening it printed the
-    // identical paragraph twice a few hundred pixels apart.
+    // The first row opens by default UNLESS the opening prompt is ALREADY on
+    // screen above — otherwise the identical paragraph printed twice a few
+    // hundred pixels apart, which is a bug that has shipped here once already.
     //
-    // Compared against the H1's actual text, not inferred from "the H1 came
-    // from a prompt", because that inference is wrong in BOTH directions:
-    // `promptTitle` skips slash commands and XML-ish turns, so a session opening
-    // with `/checkpoint` puts a LATER prompt in the H1 while row 0 is the
-    // command (collapsing it would hide text shown nowhere else) — and when it
-    // declines entirely, the stored 120-char title standing in is often the
-    // whole short first prompt anyway (leaving it open printed it twice).
-    if (i === 0 && collapseWs(prompt?.text ?? "") !== opts.h1Text)
-      row.setAttribute("open", "");
+    // The guard used to compare this row's text against the H1's rendered text,
+    // because the H1 WAS the first prompt in full and "did the H1 come from a
+    // prompt" was wrong in both directions. That comparison cannot survive PR 3:
+    // the H1 is now a short headline — Claude Code's ai-title when there is one
+    // — so it never equals a prompt's full text, row 0 would always auto-open,
+    // and the prompt would render twice again (once in the card, once expanded
+    // below). So the contract moved to where the duplicate now lives: the caller
+    // renders `prompts[0]` verbatim in the opening-prompt card and says so here.
+    // A FLAG, not a text compare, and that is now exact rather than a heuristic
+    // — the card renders this very object's `.text`, so there is nothing to
+    // infer. When there is no card (an incomplete list, where `openingPrompt`
+    // refuses to name an opening prompt at all) row 0 opens as it always did.
+    //
+    // ONE narrow case the old text-comparison covered and this flag does not,
+    // accepted rather than fixed: an INCOMPLETE list (so no card, so row 0
+    // auto-opens) whose stored `session_meta.title` happens to be the whole of a
+    // short first prompt. The H1 falls through to that stored title, and the
+    // identical text is then on screen twice — once as the H1, once in the open
+    // row. It needs a truncated read AND a first prompt under the 120-char title
+    // cap AND no ai-title, and it costs a repeated line rather than a wrong one.
+    if (i === 0 && !opts.openingShownAbove) row.setAttribute("open", "");
     const when = prompt?.timestamp ? new Date(prompt.timestamp) : null;
     const stamp =
       when && !Number.isNaN(when.getTime()) ? timelineTimeLabel(when, true) : "—";
@@ -5893,33 +5958,110 @@ function renderPromptsPanel(
 }
 
 /**
- * The session H1: the FULL first typed prompt, collapsed to one line — but only
- * when the list is known complete from the start. Any truncation and the first
- * prompt we can see may not be the first prompt there was, so the stored
- * (120-char) title wins instead. Near-identical predicate to the title harvest
- * (`firstUserTextFromEntry` in parse.ts): first `kind: "prompt"` whose collapsed
- * form doesn't start with `<`, so this H1 and the sessions-list title USUALLY
- * agree — measured ~0.7% disagree, because the prompt path drops machine turns
- * the harvester kept (multi-block turns, and the injected turns of a
- * compaction/continuation).
- *
- * The envelope's shape is not trusted (see renderPromptsPanel): a 200 missing
- * `truncation` or `prompts` must yield null, not throw.
+ * How much of a headline the H1 shows before it is cut. An ai-title is a dozen
+ * words; a prompt's first line can be a whole paragraph that never hit a
+ * newline, and an H1 that wraps four times is not a headline.
  */
-function promptTitle(p: SessionPrompts | null): string | null {
-  if (!p || !p.available || !Array.isArray(p.prompts)) return null;
+const HEADLINE_MAX = 150;
+
+/**
+ * The first non-empty LINE of `text`, whitespace collapsed — uncut.
+ *
+ * The split runs on the RAW text and has to: `collapseWs` turns every newline
+ * into a space, so a caller that collapsed first and split afterwards found no
+ * line breaks left at all and got the whole prompt back as one "line". That was
+ * this file's bug — the H1 showed 150 characters of run-together prompt.
+ */
+function firstLine(text: string): string {
+  return collapseWs(text.split("\n").find((l) => l.trim()) ?? text);
+}
+
+/** `firstLine`, cut at `HEADLINE_MAX` — an H1, not a body. */
+function headline(text: string): string {
+  const one = firstLine(text);
+  return one.length > HEADLINE_MAX ? one.slice(0, HEADLINE_MAX) + "…" : one;
+}
+
+/**
+ * The session's OPENING prompt — row 0 — for the card under the H1, or null when
+ * the payload cannot honestly say which prompt that is.
+ *
+ * Gated on a completely-read list, and strictly: `byCount` sheds the OLDEST
+ * prompts, so on a 500+ prompt session `prompts[0]` is simply the oldest
+ * SURVIVING prompt, and a card headed "Opening prompt" would be captioning it
+ * with a claim the payload never made. `byBytes` and a missing file can drop
+ * prompts anywhere, including the front.
+ *
+ * The H1 reads this SAME object when there is no ai-title (see the headline
+ * block in the session route), which is what makes the "from first prompt"
+ * pill literally true. It used to come from a separate scan that skipped
+ * `kind: "command"` and `<`-prefixed turns, so a session opening with `/clear`
+ * showed that command in the card and a LATER prompt in the H1 — both badged as
+ * the first prompt (observed on session b0712e21). One source, one claim: a
+ * `/model` H1 on a command-opening session is the accepted cost, and the
+ * ai-title replaces it a beat later anyway.
+ */
+function openingPrompt(p: SessionPrompts | null): SessionPrompt | null {
+  if (!p || !p.available || !Array.isArray(p.prompts) || !p.prompts.length) return null;
   if (p.truncation?.byBytes || p.truncation?.byCount || (p.filesMissing ?? 0) > 0) return null;
-  for (const prompt of p.prompts) {
-    if (prompt?.kind !== "prompt") continue;
-    const collapsed = collapseWs(prompt.text ?? "");
-    if (!collapsed || collapsed.startsWith("<")) continue;
-    // The first prompt is the title candidate — but a prompt cut at 100k chars
-    // would put a silently-severed sentence in the H1. Fall back to the stored
-    // title rather than titling the page with a later prompt.
-    if (prompt.truncated) return null;
-    return collapsed;
-  }
-  return null;
+  const first = p.prompts[0];
+  if (!first || typeof first.text !== "string" || !first.text.trim()) return null;
+  return first;
+}
+
+/**
+ * The opening prompt as a bordered card: three mono lines, Show all / Collapse,
+ * its character count and the cost of the work that followed it.
+ *
+ * This is what lets the H1 be a HEADLINE. The prompt used to BE the H1 — a
+ * three-line 20px wall of text — and demoting it here reads as the same kind of
+ * thing a Prompts row is, which is the point: the panel below therefore leaves
+ * its first row collapsed while this card is on screen.
+ */
+function openingPromptCard(prompt: SessionPrompt, costUnavailable: boolean): HTMLElement {
+  const when = prompt.timestamp ? new Date(prompt.timestamp) : null;
+  const stamp = when && !Number.isNaN(when.getTime()) ? ` · ${timelineTimeLabel(when, true)}` : "";
+  const body = el("div", { class: "opening-body clamped" }, prompt.text);
+  const more = el(
+    "button",
+    { class: "show-more", type: "button", "aria-expanded": "false" },
+    "Show all",
+  );
+  more.onclick = () => {
+    const open = body.classList.toggle("clamped") === false;
+    more.textContent = open ? "Collapse" : "Show all";
+    more.setAttribute("aria-expanded", String(open));
+  };
+  // A prompt cut at 100k chars must say so here as well as in the panel row —
+  // the count below it would otherwise read as the whole prompt's length. Same
+  // wording as the row's note, because it is the same 100k server cap.
+  const count = `${prompt.text.length.toLocaleString()} chars${
+    prompt.truncated ? " shown — cut at 100k chars" : ""
+  }`;
+  const foot = el("div", { class: "opening-foot" }, el("span", { class: "sub" }, count));
+  const card = el(
+    "div",
+    { class: "opening" },
+    el(
+      "div",
+      { class: "opening-head" },
+      el("span", { class: "opening-label" }, `Opening prompt${stamp}`),
+      promptCostChip(prompt.cost, costUnavailable),
+    ),
+    body,
+    foot,
+  );
+  // The button only appears once the clamp is ACTUALLY hiding something —
+  // `agentTextBlock`'s rule, translated from its char count to this card's CSS
+  // line clamp, which no character count can predict (three lines is a different
+  // number of characters at every window width). Measured after layout, so it is
+  // deferred to a frame in which the card is in the document; until then the
+  // foot carries the count alone, which is what a short prompt keeps forever.
+  requestAnimationFrame(() => {
+    if (!card.isConnected) return;
+    if (body.scrollHeight > body.clientHeight + 1) foot.prepend(more);
+  });
+  return card;
 }
 
 /** Why the main-loop tool histogram is missing, in the user's words. */
@@ -6228,14 +6370,19 @@ async function renderSessionDetail(
   // The bucket boundaries both panels link through, in place before either is
   // built (the timeline renders first and its band reads this list).
   promptTimestamps = promptBoundaryList(prompts);
-  const fullTitle = promptTitle(prompts);
-  const title = fullTitle ?? d.meta?.title ?? sessionId.slice(0, 8);
-  // WHERE you are, not WHAT the session was about: the H1 right below already
-  // carries the first prompt in full, and printing it here as well made the
-  // same paragraph appear twice before the page even started (three times with
-  // the prompts panel's auto-opened first row, which is why that no longer
-  // opens either). The header's job on every other route is the same one —
-  // host on the overview, project name on a project page.
+  // The opening prompt gets its own card below the H1 — see `openingPromptCard`
+  // and the dedup contract it owns in `renderPromptsPanel`. It is also the H1's
+  // prompt-path source, so the "from first prompt" pill names this exact object.
+  const opening = openingPrompt(prompts);
+  // Extras already in hand for THIS session (a revisit within the page's life):
+  // no reason to render the prompt-derived headline and then correct it a beat
+  // later when we already know the answer. The fetch below still runs — the
+  // payload may have grown — but the correction is invisible.
+  const cachedExtras = extrasFor(sessionId);
+  // WHERE you are, not WHAT the session was about: the headline right below
+  // already answers that, and printing it here as well made the same text
+  // appear twice before the page even started. The header's job on every other
+  // route is the same one — host on the overview, project name on a project page.
   sub.textContent = [
     d.project ? projectLabel(d.project) : "session",
     ...(d.hosts.length ? [d.hosts.join(", ")] : []),
@@ -6279,50 +6426,69 @@ async function renderSessionDetail(
     promptsPanel = panelError("Prompts", promptsRes.reason);
   } else {
     try {
-      // The H1's RENDERED text — not `fullTitle` — so the panel can collapse its
-      // first row whenever the H1 is already showing it. The stored 120-char
-      // title often IS the whole first prompt on a short one, and comparing
-      // against `fullTitle` alone let that case print the paragraph twice.
-      promptsPanel = renderPromptsPanel(promptsRes.value, { h1Text: title });
+      // The opening prompt is rendered ABOVE, in its own card, whenever
+      // `opening` is non-null — so row 0 must stay collapsed. See the contract
+      // comment at that check: it used to compare the H1's text, which a short
+      // ai-title headline can never satisfy.
+      promptsPanel = renderPromptsPanel(promptsRes.value, {
+        openingShownAbove: opening !== null,
+      });
     } catch (err) {
       promptsPanel = panelError("Prompts", err);
     }
   }
 
-  // A prompt-derived H1 can be arbitrarily long: clamp it in CSS and let a
-  // click (or Enter/Space — it is a real control, so it must be reachable by
-  // keyboard) toggle the clamp. Both handlers live on the element itself, no
-  // global listener. The stored title is already capped at 120 chars and needs
-  // none of this.
-  const h1 = el(
-    "h1",
-    {
-      style: "font-size:20px;margin:4px 0 0",
-      ...(fullTitle
-        ? {
-            class: "session-title",
-            title: "Click to expand / collapse",
-            tabindex: "0",
-            role: "button",
-          }
-        : {}),
-    },
-    title,
+  /**
+   * The H1, in the order the reader would want it:
+   *   ai-title → the opening prompt's first line → the stored title → the id.
+   *
+   * The prompt-path headline is the first non-empty line of the RAW text of the
+   * very prompt the card below renders — the same object, not a second scan of
+   * the list — so the "from first prompt" pill is literally true rather than
+   * approximately so. It also carries the same `/command` pill the matching
+   * Prompts row shows, because a session that opens with `/clear` will now say
+   * `/clear` up here and an unlabelled slash command reads as a typo.
+   *
+   * Only the prompt-derived one gets the "from first prompt" pill: an ai-title
+   * is Claude Code's own summary of the session and needs no caveat, while a
+   * first line is a fragment of one prompt and the reader has to know which of
+   * the two they are looking at. The stored title and the id prefix are the same
+   * fallbacks the page has always had and are unlabelled for the same reason.
+   *
+   * `title` carries the whole line whenever it was cut — an H1 ending in `…`
+   * with no way to see the rest is a dead end, and the card below only holds the
+   * prompt, not this line.
+   */
+  const h1 = el("h1", { class: "session-headline" });
+  const paintHeadline = (text: string, full: string, fromPrompt: boolean): void => {
+    h1.replaceChildren(text);
+    h1.removeAttribute("title");
+    if (text !== full) h1.title = full;
+    if (fromPrompt) {
+      if (opening?.kind === "command") h1.append(el("span", { class: "pill" }, "/command"));
+      h1.append(el("span", { class: "pill" }, "from first prompt"));
+    }
+  };
+  const aiTitle = cachedExtras?.aiTitle?.trim() ? headline(cachedExtras.aiTitle) : null;
+  // The RAW text: `headline` splits on newlines, and a pre-collapsed string has
+  // none left to split on.
+  const promptHeadline = opening ? headline(opening.text) || null : null;
+  const chosen = aiTitle ?? promptHeadline ?? d.meta?.title ?? sessionId.slice(0, 8);
+  paintHeadline(
+    chosen,
+    aiTitle !== null
+      ? (cachedExtras?.aiTitle ?? chosen)
+      : promptHeadline !== null
+        ? firstLine(opening!.text)
+        : chosen,
+    aiTitle === null && promptHeadline !== null,
   );
-  if (fullTitle) {
-    const toggle = () => h1.classList.toggle("expanded");
-    h1.onclick = toggle;
-    h1.onkeydown = (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      e.preventDefault(); // Space would scroll the page
-      toggle();
-    };
-  }
 
   const children: (Node | string)[] = [
     back,
     h1,
     metaLine,
+    ...(opening ? [openingPromptCard(opening, Boolean(prompts?.costUnavailable))] : []),
     sessionStatCards(d, timelineRes.status === "fulfilled" ? timelineRes.value : null),
     timelinePanel,
     promptsPanel,
@@ -6416,6 +6582,51 @@ async function renderSessionDetail(
       if (token !== routeReq || !toolsPanel.isConnected) return;
       toolsPanel.replaceWith(panelError("Tools", err));
     });
+
+  // The ai-title and the reasoning-effort mix. Also deliberately outside the
+  // fan-out at the top: this is a streaming pass over the same ~98 MB main
+  // transcript, and putting it there would hold the WHOLE page behind it. So the
+  // page paints the real timeline now, at today's latency and with no effort
+  // segment, and this upgrades it in place when it lands — the same shape as the
+  // agent-preview upgrade above, and the same guards.
+  //
+  // Nothing here is deferred or stranded: `renderSessionTimeline` has already
+  // installed openAgentHook / paintAgentPreviews / paintTimelineBand at first
+  // paint exactly as before, and `rebuildTimeline` re-applies all three (plus
+  // the open agent's expanded blocks) against the panel it builds. On a REJECTED
+  // fetch we simply do not rebuild and the page keeps the effort-free timeline it
+  // already has — there is no timeout to speak of, though: `getJSON` sets no
+  // AbortSignal, so a request that never answers leaves this pending for as long
+  // as the browser allows, which is exactly the status quo for every other
+  // after-paint fetch on this page.
+  void getJSON<SessionExtras>("/api/session-extras?id=" + encodeURIComponent(sessionId))
+    .then((x) => {
+      // `h1.isConnected` is the "still the page on screen" half of the guard the
+      // fetches above use on their own panels — a rebuild against a detached
+      // panel would re-publish the module-level hooks at nodes nobody can see,
+      // which is how the live page's prompt ◎ went dead once before.
+      if (token !== routeReq || !h1.isConnected || !x) return;
+      sessionExtrasFor = sessionId;
+      sessionExtras = x;
+      // Upgrade the headline in place, and drop the "from first prompt" pill
+      // with it — the reader is no longer looking at a prompt fragment.
+      const arrived = x.aiTitle?.trim() ? headline(x.aiTitle) : null;
+      if (arrived) paintHeadline(arrived, x.aiTitle!, false);
+      // Only when the payload actually CARRIES effort data. Until PR 4 lands the
+      // renderer nothing else in the payload changes what the timeline draws, so
+      // a rebuild on an effort-free session re-renders byte-identical SVG — and
+      // pays for it by yanking focus to the first bar, which is a visible defect
+      // in exchange for nothing. When PR 4 starts painting the honesty fields
+      // too, this predicate widens to match what it reads.
+      const hasEfforts =
+        Object.keys(x.main ?? {}).length > 0 ||
+        Object.values(x.agents ?? {}).some((m) => Object.keys(m ?? {}).length > 0);
+      if (hasEfforts) rebuildTimeline?.();
+    })
+    // A headline that stays the opening prompt's first line, and a timeline with
+    // no effort on it, are both exactly the status quo — not a failure worth a
+    // warning box.
+    .catch(() => {});
 }
 
 window.addEventListener("hashchange", () => {

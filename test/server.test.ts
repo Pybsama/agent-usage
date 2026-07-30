@@ -9,6 +9,7 @@ import {
   collectAgentDetail,
   collectAgentPromptPreview,
   collectAgentPromptPreviews,
+  collectSessionEfforts,
   collectSessionPrompts,
   collectSessionTools,
   drainAtMost,
@@ -1640,6 +1641,499 @@ describe("GET /api/session-tools", () => {
     const unknown = await tget("/api/session-tools?id=nope");
     expect(unknown.status).toBe(404);
     expect(unknown.body.error).toBe("session not found");
+  });
+});
+
+describe("GET /api/session-extras", () => {
+  // Own store + server, same reason as the suites around it: these rows point
+  // at hand-written transcripts under a temp dir.
+  let xdir: string;
+  let xstore: SqliteStore;
+  let xrunning: RunningServer;
+  let xbase: string;
+
+  const xrow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+    dedupKey: `${over.messageId} req`,
+    requestId: "req",
+    timestamp: "2026-07-22T10:00:00.000Z",
+    model: "claude-opus-4-8",
+    project: "/Users/rune/source/private/torrent-manager",
+    sessionId: "x-main",
+    sourceFile: "/nowhere.jsonl",
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId: null,
+    ...over,
+  });
+
+  const xget = async (path: string) => {
+    const r = await fetch(xbase + path);
+    return { status: r.status, body: await r.json() };
+  };
+
+  const xline = (o: Record<string, unknown>) => JSON.stringify(o) + "\n";
+  /** An assistant line, optionally carrying a top-level reasoning effort. */
+  const easst = (sessionId: string, uuid: string, effort?: string) =>
+    xline({
+      type: "assistant",
+      uuid,
+      timestamp: "2026-07-22T10:00:00.000Z",
+      ...(effort ? { effort } : {}),
+      sessionId,
+      message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
+    });
+  const etitle = (sessionId: string, aiTitle: string) =>
+    xline({ type: "ai-title", aiTitle, sessionId });
+  /**
+   * An assistant line in the REAL on-disk key order — `message` serialised
+   * BEFORE the entry's own `effort` — carrying a tool_use whose input has an
+   * `effort` field of its own. This is the shape that made a
+   * first-match-anywhere regex read the nested value: it comes first in the
+   * line. `topEffort` omitted means the ONLY `effort` in the line is the
+   * nested one.
+   */
+  const enested = (
+    sessionId: string,
+    uuid: string,
+    nestedEffort: string,
+    topEffort?: string,
+  ) =>
+    xline({
+      parentUuid: null,
+      isSidechain: false,
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "tool_use",
+            id: "tu_1",
+            name: "StructuredOutput",
+            input: { findings: [{ title: "a finding", effort: nestedEffort }] },
+          },
+        ],
+      },
+      type: "assistant",
+      uuid,
+      timestamp: "2026-07-22T10:00:00.000Z",
+      sessionId,
+      ...(topEffort ? { effort: topEffort } : {}),
+    });
+
+  beforeAll(async () => {
+    xdir = mkdtempSync(join(tmpdir(), "claude-usage-extras-"));
+    xstore = new SqliteStore(join(xdir, "x.db"), { host: "test-host" });
+
+    // The main fixture: a mixed-effort session, two ai-title lines (the LAST
+    // wins), a replayed line from a DIFFERENT session, and two non-assistant
+    // lines that carry the effort literal — one as prose (which the JSONL
+    // escaping already defuses) and one as real structure (which it does not).
+    const mainFile = join(xdir, "x-main.jsonl");
+    writeFileSync(
+      mainFile,
+      etitle("x-main", "First guess at the topic") +
+        easst("x-main", "a1", "high") +
+        easst("x-main", "a2", "high") +
+        easst("x-main", "a3", "medium") +
+        // No effort at all: transcripts predating the field, which must not
+        // invent one.
+        easst("x-main", "a4") +
+        // Prose quoting the field — escaped by JSON.stringify, so it could not
+        // match even without the pre-filter. Here to keep that true.
+        xline({
+          type: "user",
+          sessionId: "x-main",
+          message: { role: "user", content: 'scan for "effort":"low" in the transcripts' },
+        }) +
+        // The real hazard: the key as STRUCTURE on a non-assistant line.
+        xline({ type: "user", sessionId: "x-main", toolUseResult: { effort: "low" } }) +
+        // A fork replaying a parent session's line.
+        easst("x-other", "o1", "low") +
+        etitle("x-main", "What it turned out to be"),
+    );
+    xstore.upsert(xrow({ messageId: "x1", sessionId: "x-main", sourceFile: mainFile }));
+
+    // Same session across two files, the second replaying the first verbatim:
+    // the efforts must not double-count across the file boundary.
+    const forkA = join(xdir, "x-fork-a.jsonl");
+    const forkB = join(xdir, "x-fork-b.jsonl");
+    const shared = easst("x-fork", "f1", "high") + easst("x-fork", "f2", "high");
+    writeFileSync(forkA, shared);
+    writeFileSync(forkB, shared + easst("x-fork", "f3", "medium"));
+    xstore.upsert(
+      xrow({ messageId: "xfa", sessionId: "x-fork", sourceFile: forkA, timestamp: "2026-07-22T10:00:00.000Z" }),
+    );
+    xstore.upsert(
+      xrow({ messageId: "xfb", sessionId: "x-fork", sourceFile: forkB, timestamp: "2026-07-22T11:00:00.000Z" }),
+    );
+
+    // No ai-title line anywhere.
+    const noTitleFile = join(xdir, "x-notitle.jsonl");
+    writeFileSync(noTitleFile, easst("x-notitle", "n1", "high"));
+    xstore.upsert(xrow({ messageId: "xn", sessionId: "x-notitle", sourceFile: noTitleFile }));
+
+    // A title whose escape sequence is broken (`\uZZZZ`), written RAW so
+    // JSON.stringify cannot fix it up. Preceded by a good one, which must
+    // survive the failed parse.
+    const badTitleFile = join(xdir, "x-badtitle.jsonl");
+    writeFileSync(
+      badTitleFile,
+      etitle("x-badtitle", "A perfectly good title") +
+        '{"type":"ai-title","aiTitle":"broken \\uZZZZ escape","sessionId":"x-badtitle"}\n' +
+        easst("x-badtitle", "b1", "high"),
+    );
+    xstore.upsert(xrow({ messageId: "xb", sessionId: "x-badtitle", sourceFile: badTitleFile }));
+
+    // Ten agents — more than the 8-wide read pool, so the pool has to come back
+    // round for the last two.
+    const manyMain = join(xdir, "x-many.jsonl");
+    writeFileSync(manyMain, etitle("x-many", "Ten agents") + easst("x-many", "m1", "high"));
+    xstore.upsert(xrow({ messageId: "xm", sessionId: "x-many", sourceFile: manyMain }));
+    mkdirSync(join(xdir, "many-subagents"), { recursive: true });
+    for (let i = 0; i < 10; i++) {
+      const f = join(xdir, "many-subagents", `agent-g${i}.jsonl`);
+      writeFileSync(f, easst("x-many", `g${i}-1`, i % 2 ? "medium" : "high"));
+      xstore.upsert(
+        xrow({ messageId: `xm${i}`, sessionId: "x-many", sourceFile: f, agentId: `g${i}` }),
+      );
+    }
+
+    // Two agents, one of whose transcripts has aged off disk. `sessionAgentFiles`
+    // returns a resolved PATH, not a proven-present file.
+    const goneMain = join(xdir, "x-agentgone.jsonl");
+    writeFileSync(goneMain, easst("x-agentgone", "ag1", "high"));
+    xstore.upsert(xrow({ messageId: "xag", sessionId: "x-agentgone", sourceFile: goneMain }));
+    const herePath = join(xdir, "agent-here.jsonl");
+    writeFileSync(herePath, easst("x-agentgone", "h1", "medium"));
+    xstore.upsert(
+      xrow({ messageId: "xag1", sessionId: "x-agentgone", sourceFile: herePath, agentId: "here" }),
+    );
+    xstore.upsert(
+      xrow({
+        messageId: "xag2",
+        sessionId: "x-agentgone",
+        sourceFile: join(xdir, "agent-vanished.jsonl"),
+        agentId: "vanished",
+      }),
+    );
+
+    // An agent transcript over the per-agent byte budget (8 MB): skipped whole
+    // by `streamTranscriptFiles`, which is exactly the case the prototype's
+    // discarded return value hid.
+    const bigMain = join(xdir, "x-bigagent.jsonl");
+    writeFileSync(bigMain, easst("x-bigagent", "bg1", "high"));
+    xstore.upsert(xrow({ messageId: "xbg", sessionId: "x-bigagent", sourceFile: bigMain }));
+    const bigAgent = join(xdir, "agent-huge.jsonl");
+    writeFileSync(bigAgent, easst("x-bigagent", "bg2", "medium").repeat(60_000));
+    expect(statSync(bigAgent).size).toBeGreaterThan(8 * 1024 * 1024);
+    xstore.upsert(
+      xrow({ messageId: "xbg2", sessionId: "x-bigagent", sourceFile: bigAgent, agentId: "huge" }),
+    );
+
+    // Every main-loop row is a SUBAGENT row, so `sessionTranscriptFiles` returns
+    // no files — but `<sessionId>.jsonl` is on disk one directory up.
+    mkdirSync(join(xdir, "fb", "subagents"), { recursive: true });
+    writeFileSync(
+      join(xdir, "fb", "x-fallback.jsonl"),
+      etitle("x-fallback", "Found by walking up") + easst("x-fallback", "fb1", "high"),
+    );
+    const fbAgent = join(xdir, "fb", "subagents", "agent-fb.jsonl");
+    writeFileSync(fbAgent, easst("x-fallback", "fb2", "low"));
+    xstore.upsert(
+      xrow({ messageId: "xfb1", sessionId: "x-fallback", sourceFile: fbAgent, agentId: "fb" }),
+    );
+
+    // Subagent rows only AND no main transcript to walk up to.
+    xstore.upsert(
+      xrow({
+        messageId: "xso",
+        sessionId: "x-subagent-only",
+        sourceFile: join(xdir, "nowhere", "agent-z.jsonl"),
+        agentId: "z",
+      }),
+    );
+
+    // Every indexed main-loop file gone.
+    xstore.upsert(
+      xrow({ messageId: "xg", sessionId: "x-gone", sourceFile: join(xdir, "gone.jsonl") }),
+    );
+
+    // The nested-effort hazard: a tool_use input carrying its own `effort`,
+    // serialised (as real transcripts do) BEFORE the entry's own top-level one.
+    const nestedFile = join(xdir, "x-nested.jsonl");
+    writeFileSync(
+      nestedFile,
+      enested("x-nested", "ne1", "minimal", "high") + enested("x-nested", "ne2", "small"),
+    );
+    xstore.upsert(xrow({ messageId: "xne", sessionId: "x-nested", sourceFile: nestedFile }));
+
+    // An agent's turn inline in the MAIN transcript — the `agentId` case
+    // `collectSessionTools` already excludes from the main map.
+    const delegatedFile = join(xdir, "x-delegated.jsonl");
+    writeFileSync(
+      delegatedFile,
+      easst("x-delegated", "d1", "high") +
+        xline({
+          type: "assistant",
+          uuid: "d2",
+          timestamp: "2026-07-22T10:00:00.000Z",
+          effort: "low",
+          sessionId: "x-delegated",
+          agentId: "adelegated",
+          message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        }) +
+        // An `isSidechain` line with NO agentId stays in the main map: the
+        // parser attributes its usage row to the main loop, so its effort
+        // belongs to the same row as its cost.
+        xline({
+          type: "assistant",
+          uuid: "d3",
+          isSidechain: true,
+          timestamp: "2026-07-22T10:00:00.000Z",
+          effort: "medium",
+          sessionId: "x-delegated",
+          message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        }),
+    );
+    xstore.upsert(xrow({ messageId: "xd", sessionId: "x-delegated", sourceFile: delegatedFile }));
+
+    // Two files of one session, the NEWER (by last activity) carrying a later
+    // title than the older — the order `sessionTranscriptFiles` returns them in.
+    const titleOld = join(xdir, "x-titles-old.jsonl");
+    const titleNew = join(xdir, "x-titles-new.jsonl");
+    writeFileSync(titleOld, etitle("x-titles", "What the older file thought"));
+    writeFileSync(
+      titleNew,
+      etitle("x-titles", "A middle guess") + etitle("x-titles", "What it turned out to be"),
+    );
+    xstore.upsert(
+      xrow({
+        messageId: "xt1",
+        sessionId: "x-titles",
+        sourceFile: titleOld,
+        timestamp: "2026-07-22T10:00:00.000Z",
+      }),
+    );
+    xstore.upsert(
+      xrow({
+        messageId: "xt2",
+        sessionId: "x-titles",
+        sourceFile: titleNew,
+        timestamp: "2026-07-22T11:00:00.000Z",
+      }),
+    );
+
+    xrunning = await startServer({
+      heartbeatPath: null,
+      store: xstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(xdir, "no-ratelimits"),
+    });
+    xbase = `http://127.0.0.1:${xrunning.port}`;
+  });
+
+  afterAll(() => {
+    xrunning.stop();
+    xstore.close();
+    rmSync(xdir, { recursive: true, force: true });
+  });
+
+  test("counts the main loop's effort mix and reports the read", async () => {
+    const { status, body } = await xget("/api/session-extras?id=x-main");
+    expect(status).toBe(200);
+    expect(body.sessionId).toBe("x-main");
+    expect(typeof body.generatedAt).toBe("string");
+    expect(body.available).toBe(true);
+    expect(body.reason).toBeUndefined();
+    expect(body.effortUnavailable).toBeUndefined();
+    // `low` appears twice in the file — once as escaped prose, once as
+    // structure on a `type:"user"` line — and once on a replayed `x-other`
+    // line. None of the three is this session's main loop.
+    expect(body.main).toEqual({ high: 2, medium: 1 });
+    expect(body.mainFilesRead).toBe(1);
+    expect(body.mainByBytes).toBe(false);
+    expect(body.truncation).toEqual({ byBytes: false });
+    expect(body.filesMissing).toBe(0);
+    expect(body.filesRead).toBe(1);
+    expect(body.agents).toEqual({});
+  });
+
+  test("the last ai-title line wins", async () => {
+    const { body } = await xget("/api/session-extras?id=x-main");
+    expect(body.aiTitle).toBe("What it turned out to be");
+  });
+
+  test("a session with no ai-title line returns null, not an empty string", async () => {
+    const { body } = await xget("/api/session-extras?id=x-notitle");
+    expect(body.aiTitle).toBeNull();
+    expect(body.main).toEqual({ high: 1 });
+  });
+
+  test("a malformed aiTitle escape falls back without throwing", async () => {
+    const { status, body } = await xget("/api/session-extras?id=x-badtitle");
+    expect(status).toBe(200);
+    // The broken line is the LAST one, so "last wins" would hand it the title
+    // if the failed parse were not swallowed — the good earlier title stands.
+    expect(body.aiTitle).toBe("A perfectly good title");
+    expect(body.main).toEqual({ high: 1 });
+  });
+
+  test("a fork replaying its parent's lines is not double-counted", async () => {
+    const { body } = await xget("/api/session-extras?id=x-fork");
+    expect(body.main).toEqual({ high: 2, medium: 1 });
+  });
+
+  test("a session with more agents than the read pool returns all of them", async () => {
+    const { body } = await xget("/api/session-extras?id=x-many");
+    expect(Object.keys(body.agents).sort()).toEqual(
+      ["g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9"].sort(),
+    );
+    expect(body.agents.g0).toEqual({ high: 1 });
+    expect(body.agents.g1).toEqual({ medium: 1 });
+    expect(body.filesRead).toBe(11);
+  });
+
+  test("an agent whose file is missing is ABSENT from the map, not zeroed", async () => {
+    const { body } = await xget("/api/session-extras?id=x-agentgone");
+    expect(body.agents.here).toEqual({ medium: 1 });
+    // Not `{}` — `{}` is the positive claim "this agent ran at no effort".
+    expect(Object.hasOwn(body.agents, "vanished")).toBe(false);
+    // And the one bad agent read must NOT suppress the main-loop map: that is
+    // the whole point of scoping incompleteness per read.
+    expect(body.main).toEqual({ high: 1 });
+    expect(body.effortUnavailable).toBeUndefined();
+    expect(body.mainFilesRead).toBe(1);
+    // The summed counters still say what went wrong — diagnostics only.
+    expect(body.filesMissing).toBe(1);
+  });
+
+  test("an agent over the per-agent byte budget sets the truncation flag", async () => {
+    const { body } = await xget("/api/session-extras?id=x-bigagent");
+    expect(body.truncation).toEqual({ byBytes: true });
+    expect(Object.hasOwn(body.agents, "huge")).toBe(false);
+    // Again scoped: the oversized agent file says nothing about the main read.
+    expect(body.main).toEqual({ high: 1 });
+    expect(body.mainByBytes).toBe(false);
+  });
+
+  test("a budget-exceeded read is flagged by the collector itself", async () => {
+    const budgeted = await collectSessionEfforts([join(xdir, "x-main.jsonl")], "x-main", {
+      byteBudget: 10,
+    });
+    expect(budgeted.byBytes).toBe(true);
+    expect(budgeted.filesRead).toBe(0);
+    expect(budgeted.efforts).toEqual({});
+    expect(budgeted.aiTitle).toBeNull();
+  });
+
+  test("falls back to <sessionId>.jsonl when no main-loop rows are indexed", async () => {
+    const { body } = await xget("/api/session-extras?id=x-fallback");
+    expect(body.available).toBe(true);
+    expect(body.reason).toBeUndefined();
+    expect(body.aiTitle).toBe("Found by walking up");
+    expect(body.main).toEqual({ high: 1 });
+    expect(body.mainFilesRead).toBe(1);
+    expect(body.agents.fb).toEqual({ low: 1 });
+  });
+
+  test("an incomplete MAIN read omits `main` entirely", async () => {
+    const { status, body } = await xget("/api/session-extras?id=x-gone");
+    expect(status).toBe(200);
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("file-missing");
+    expect(body.main).toBeUndefined();
+    expect(body.effortUnavailable).toBe("incomplete-transcript-read");
+    expect(body.aiTitle).toBeNull();
+    expect(body.mainFilesRead).toBe(0);
+    expect(body.filesMissing).toBe(1);
+  });
+
+  test("no transcript anywhere is a fail-soft 200 with a reason", async () => {
+    const { status, body } = await xget("/api/session-extras?id=x-subagent-only");
+    expect(status).toBe(200);
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("no-transcript");
+    expect(body.main).toBeUndefined();
+    // No read happened, so nothing was incomplete — same as the prompts and
+    // tools routes' no-transcript branches.
+    expect(body.effortUnavailable).toBeUndefined();
+    expect(body.aiTitle).toBeNull();
+    expect(body.truncation).toEqual({ byBytes: false });
+  });
+
+  test("400 without an id, 404 for an unknown session", async () => {
+    expect((await xget("/api/session-extras")).status).toBe(400);
+    const unknown = await xget("/api/session-extras?id=nope");
+    expect(unknown.status).toBe(404);
+    expect(unknown.body.error).toBe("session not found");
+  });
+
+  test("the pre-promotion /api/proto path is the same handler", async () => {
+    const promoted = await xget("/api/session-extras?id=x-main");
+    const proto = await xget("/api/proto/session-extras?id=x-main");
+    expect(proto.status).toBe(200);
+    expect(proto.body.main).toEqual(promoted.body.main);
+    expect(proto.body.aiTitle).toBe(promoted.body.aiTitle);
+  });
+
+  test("only the TOP-LEVEL effort counts — a nested one is not an effort", async () => {
+    const { body } = await xget("/api/session-extras?id=x-nested");
+    // Line 1 has `input.effort: "minimal"` (first in the line) and its own
+    // `effort: "high"` (last). Line 2 has ONLY the nested `"small"`, so it
+    // contributes nothing at all — its true effort is none.
+    expect(body.main).toEqual({ high: 1 });
+    expect(body.mainFilesRead).toBe(1);
+  });
+
+  test("a delegated turn inline in the main transcript is not the main loop's", async () => {
+    const { body } = await xget("/api/session-extras?id=x-delegated");
+    // `high` from the plain main-loop line and `medium` from the agentId-less
+    // sidechain line; the `low` line carries an `agentId` and belongs to that
+    // agent's row instead. Same contract `collectSessionTools` documents.
+    expect(body.main).toEqual({ high: 1, medium: 1 });
+  });
+
+  test("an agent file's own agentId does not empty its effort map", async () => {
+    // Every assistant line of a real `agent-<id>.jsonl` carries an agentId (it
+    // is that agent's own), so the exclusion above must be scoped to a
+    // main-transcript read or every per-agent map would come back `{}`.
+    const f = join(xdir, "x-agentid-agentfile.jsonl");
+    writeFileSync(
+      f,
+      xline({
+        type: "assistant",
+        uuid: "af1",
+        timestamp: "2026-07-22T10:00:00.000Z",
+        effort: "high",
+        sessionId: "x-parent",
+        agentId: "aself",
+        message: { role: "assistant", content: [{ type: "text", text: "ok" }] },
+      }),
+    );
+    const read = await collectSessionEfforts([f], null);
+    expect(read.efforts).toEqual({ high: 1 });
+  });
+
+  test("the NEWEST file's last ai-title wins, not the oldest file's", async () => {
+    const { body } = await xget("/api/session-extras?id=x-titles");
+    // `sessionTranscriptFiles` returns newest-activity first, so a collector
+    // that simply overwrote on every match would end on the OLDER file's title.
+    expect(body.aiTitle).toBe("What it turned out to be");
+  });
+
+  test("an effort named __proto__ cannot reach Object.prototype", async () => {
+    const f = join(xdir, "x-proto-effort.jsonl");
+    // `[a-z]+` cannot spell `__proto__`, but it spells `constructor` fine, and
+    // the map is built prototype-less so neither could ever shadow anything.
+    writeFileSync(f, easst("x-pe", "p1", "constructor"));
+    const read = await collectSessionEfforts([f], "x-pe");
+    expect(read.efforts["constructor"]).toBe(1);
+    expect(Object.getPrototypeOf(read.efforts)).toBeNull();
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });
 
