@@ -4162,8 +4162,11 @@ const INDEX_HTML = `<!doctype html>
   .back { display: inline-block; margin-bottom: 8px; cursor: pointer; }
   .panel { background: var(--panel); border: 1px solid var(--border);
     border-radius: 10px; padding: 16px; margin: 16px 0; }
-  .panel h2 { font-size: 13px; margin: 0 0 12px; color: var(--muted);
-    text-transform: uppercase; letter-spacing: .04em; }
+  /* The stats-fold summary is a panel heading that happens not to live inside a
+     .panel (see details.stats-fold below), so it rides along here rather than
+     re-typing the same five declarations. */
+  .panel h2, details.stats-fold > summary h2 { font-size: 13px; margin: 0 0 12px;
+    color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
   /* Full-screen toggle for the four window-driven panels (by-model chart,
      Recent usage, Delegation, Agents working at once) — see addExpandToggle()
      in webclient.ts. The
@@ -4178,18 +4181,42 @@ const INDEX_HTML = `<!doctype html>
   .panel-expanded { position: fixed; inset: 16px; z-index: 100; overflow: auto;
     box-shadow: 0 20px 60px rgba(0, 0, 0, .5); }
   .panel-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 99; }
-  /* Collapsible panels (calibration history): a <details> reusing .panel, with
-     a hand-drawn twisty (the native marker can't be styled consistently). */
-  details.panel > summary { cursor: pointer; display: flex; align-items: baseline;
+  /* Collapsible sections with a hand-drawn twisty (the native marker can't be
+     styled consistently): the calibration-history panels (a <details> reusing
+     .panel) and the session page's Session stats fold, which wears the same
+     twisty and heading but no panel box. Shared here; what stats-fold does
+     DIFFERENTLY is the short block further down. */
+  details.panel > summary,
+  details.stats-fold > summary { cursor: pointer; display: flex; align-items: baseline;
     gap: 10px; list-style: none; }
-  details.panel > summary::-webkit-details-marker { display: none; }
-  details.panel > summary::before { content: "▸"; color: var(--muted);
+  details.panel > summary::-webkit-details-marker,
+  details.stats-fold > summary::-webkit-details-marker { display: none; }
+  details.panel > summary::before,
+  details.stats-fold > summary::before { content: "▸"; color: var(--muted);
     font-size: 13px; line-height: 1; }
-  details.panel[open] > summary::before { content: "▾"; }
-  details.panel > summary h2 { margin: 0; }
-  details.panel > summary .muted { font-size: 12px; }
+  details.panel[open] > summary::before,
+  details.stats-fold[open] > summary::before { content: "▾"; }
+  details.panel > summary h2,
+  details.stats-fold > summary h2 { margin: 0; }
+  details.panel > summary .muted,
+  details.stats-fold > summary .muted { font-size: 12px; }
   details.panel[open] > summary { margin-bottom: 12px; }
-  details.panel > summary:hover h2 { color: var(--fg); }
+  details.panel > summary:hover h2,
+  details.stats-fold > summary:hover h2 { color: var(--fg); }
+  /* Session stats: the reference panels at the foot of the session page (model
+     split, hourly cost, tools, agent/skill/MCP usage) folded behind one heading.
+     The reasoning lives with the code that builds it — see the block comment
+     above the Session stats fold in renderSessionDetail (src/webclient.ts).
+     Layout-wise all that means here: no panel box of its own (its children are
+     already .panel boxes) and no horizontal padding, so a chart inside the fold
+     is laid out at exactly the width it would have had unfolded (chartWidth). */
+  details.stats-fold { margin: 16px 0; }
+  /* A rule line and some air stand in for the box it does not draw. */
+  details.stats-fold > summary { padding: 10px 0; border-top: 1px solid var(--border); }
+  /* The first panel already carries .panel's 16px top margin; halve the gap so
+     the heading reads as attached to what it opened. Matched by POSITION, not by
+     element type — the panel right after the summary is the one that means. */
+  details.stats-fold > summary + .panel { margin-top: 8px; }
   /* Session Prompts panel: one collapsible row per typed prompt. Deliberately
      NOT details.panel — that class paints full panel chrome (background,
      border, padding, margin), which would nest a panel box per prompt inside

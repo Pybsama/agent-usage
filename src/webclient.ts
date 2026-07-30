@@ -4044,8 +4044,10 @@ async function renderRoute(): Promise<void> {
   // and the bare session) is a selection change, not a navigation: rebuilding
   // the page would re-run four fetches, collapse every open prompt row and lose
   // the scroll position, all to move one highlight. Do that BEFORE bumping
-  // routeReq — the tools/previews fetches of the page we are keeping are still
-  // in flight, and a bump would make them discard their own responses.
+  // routeReq — the after-paint fetches of the page we are KEEPING may still be
+  // in flight (agent previews, extras, and the Session stats fold's tool
+  // histogram if the reader has opened it), and a bump would make them discard
+  // their own responses.
   if (sessionId !== null && sessionId === currentSessionId && openAgentHook) {
     openAgentHook(agentId);
     return;
@@ -6742,7 +6744,44 @@ async function renderSessionDetail(
     sessionStatCards(d, timelineRes.status === "fulfilled" ? timelineRes.value : null),
     timelinePanel,
     promptsPanel,
-    renderModelSplit(d.models),
+  ];
+
+  /**
+   * The Session stats fold. THIS COMMENT IS THE ONE HOME for why it exists —
+   * the CSS (`details.stats-fold` in server.ts) and the README both point back
+   * here rather than restating it.
+   *
+   * Everything below the prompts is REFERENCE material — the per-model, per-hour
+   * and per-tool numbers you look up once you already know which session you are
+   * in — so it goes behind one fold instead of standing between the reader and
+   * the end of the page.
+   *
+   * A fold and not a tab strip: the timeline and the prompts above are two halves
+   * of one story and link to each other (the band, the ◎ locate button), so a tab
+   * would have to hide half of that story to show a lookup table. A fold costs
+   * nothing when it is not wanted and hides nothing that is.
+   *
+   * Not `details.panel` either: every child here is already a `.panel` with its
+   * own box, and a panel box drawn around panel boxes reads as a mistake. The
+   * fold adds no horizontal padding, which is what keeps the hourly chart's
+   * first-paint width ESTIMATE (`chartWidth`, viewport minus page chrome) exactly
+   * as true inside the section as it was outside it.
+   *
+   * Two constraints the code below holds to:
+   *   - the section is COLLAPSED on every entry and the state is never persisted.
+   *     The session page does not re-render itself (the 60s refresh is
+   *     overview-only), so there is no "snaps shut under you" problem a
+   *     remembered flag would solve — it would only make the page's shape depend
+   *     on what the reader did last week.
+   *   - the tool histogram is fetched ONLY when the fold is opened, never on
+   *     load (see `fetchSessionTools`). Building it closed every time is what
+   *     lets that gate be a one-shot `toggle` listener.
+   *
+   * One list and not two parallel ones: each panel carries the short name the
+   * summary line prints for it, so the hint and the panel it names cannot drift.
+   */
+  const stats: { name: string; panel: HTMLElement }[] = [
+    { name: "model split", panel: renderModelSplit(d.models) },
   ];
 
   // Hourly usage (message-time). The store buckets in UTC (correct for the API);
@@ -6770,23 +6809,94 @@ async function renderSessionDetail(
       return day;
     });
     const hourLabel = (dd: DayTotals) => labelByDay.get(dd) ?? dd.date;
-    children.push(
-      renderChart(asDays, "costUSD", { heading: "Hourly cost", xLabel: hourLabel }),
-    );
+    stats.push({
+      name: "hourly cost",
+      panel: renderChart(asDays, "costUSD", { heading: "Hourly cost", xLabel: hourLabel }),
+    });
   }
 
   // Main-loop tool histogram. DELIBERATELY not part of the fan-out above: it is
   // its own streaming pass over the same ~100 MB transcripts, and the page has
-  // nothing to gain from waiting for it. A placeholder goes in now and the real
-  // panel replaces it whenever the fetch lands (see below).
+  // nothing to gain from waiting for it. Behind the fold it is not fetched at
+  // page load AT ALL — this placeholder goes in, and the first open of the
+  // section runs the fetch that replaces it (see `fetchSessionTools`).
   const toolsPanel = el("div", { class: "panel" });
-  toolsPanel.append(el("h2", {}, "Tools"), el("div", { class: "muted" }, "Loading tool counts…"));
-  children.push(toolsPanel);
+  const paintToolsLoading = (): void =>
+    toolsPanel.replaceChildren(
+      el("h2", {}, "Tools"),
+      el("div", { class: "muted" }, "Loading tool counts…"),
+    );
+  paintToolsLoading();
+  stats.push({ name: "tools", panel: toolsPanel });
 
-  // Skip empty slices quietly — most sessions carry no tags/subagents.
-  if (d.agents.length) children.push(renderAgentUsageBars(d.agents));
-  if (d.skills.length) children.push(renderTagUsageBars("Usage during skill turns", d.skills));
-  if (d.mcp.length) children.push(renderTagUsageBars("Usage by MCP server", d.mcp));
+  // Empty slices drop out quietly, but in practice only the two tag ones ever
+  // do: a session with no messages at all is a 404 upstream, so `d.agents`
+  // always carries at least the `(main session)` bucket. Most sessions carry no
+  // skill or MCP tags.
+  if (d.agents.length) stats.push({ name: "agent types", panel: renderAgentUsageBars(d.agents) });
+  if (d.skills.length)
+    stats.push({ name: "skills", panel: renderTagUsageBars("Usage during skill turns", d.skills) });
+  if (d.mcp.length)
+    stats.push({ name: "MCP servers", panel: renderTagUsageBars("Usage by MCP server", d.mcp) });
+
+  const statsFold = el("details", { class: "stats-fold" });
+  statsFold.append(
+    el(
+      "summary",
+      {},
+      el("h2", {}, "Session stats"),
+      el("span", { class: "muted" }, stats.map((s) => s.name).join(" · ")),
+    ),
+    ...stats.map((s) => s.panel),
+  );
+
+  /**
+   * The tool histogram's fetch, on FIRST open and never on load.
+   *
+   * `{ once: true }` IS the open-gate, with no flag beside it: the fold is built
+   * closed on every entry (see above), so the first `toggle` event it can fire is
+   * the first open. A listener that removes itself after that event can neither
+   * double-fetch under rapid toggling nor re-run the ~100 MB transcript pass when
+   * the reader closes and reopens the section.
+   *
+   * A FAILED fetch is the one thing that re-arms, deliberately. Opening the
+   * section is a request for these numbers, and a request that fails once must
+   * not leave a permanently dead panel only a page reload can revive. So the
+   * failure paints INTO the placeholder (`replaceChildren`, not `replaceWith`,
+   * which would drop the only node a retry has left to write to) and offers a
+   * Retry button that runs this again. Success is still once and for all: it
+   * replaces the placeholder outright, and the toggle listener is long gone.
+   *
+   * Same staleness contract as every other after-paint write on this page —
+   * open the section, navigate away before the pass finishes, and the response
+   * must not paint into the next session's DOM. `isConnected` covers the second
+   * half of it; note that a panel inside a CLOSED `<details>` is still connected
+   * (it is `display:none`, not detached), so closing the section mid-flight
+   * correctly still paints the answer it will show when reopened.
+   */
+  const fetchSessionTools = (): void => {
+    // Doubles as the retry button's double-click guard: repainting the loading
+    // state takes the button out of the DOM before a second click can land.
+    paintToolsLoading();
+    void getJSON<SessionTools>("/api/session-tools?id=" + encodeURIComponent(sessionId))
+      .then((t) => {
+        if (token !== routeReq || !toolsPanel.isConnected) return;
+        toolsPanel.replaceWith(renderSessionToolsPanel(t));
+      })
+      .catch((err) => {
+        if (token !== routeReq || !toolsPanel.isConnected) return;
+        const retry = el("button", { class: "show-more", type: "button" }, "Retry");
+        retry.addEventListener("click", fetchSessionTools);
+        toolsPanel.replaceChildren(
+          el("h2", {}, "Tools"),
+          el("div", { class: "warn" }, `Error: ${errorText(err)}`),
+          retry,
+        );
+      });
+  };
+  statsFold.addEventListener("toggle", fetchSessionTools, { once: true });
+
+  children.push(statsFold);
 
   app.replaceChildren(...children);
   // Only now is this the page on screen, which is what the same-session fast
@@ -6823,15 +6933,8 @@ async function renderSessionDetail(
       // warning box — the whole panel still works without it.
       .catch(() => {});
 
-  void getJSON<SessionTools>("/api/session-tools?id=" + encodeURIComponent(sessionId))
-    .then((t) => {
-      if (token !== routeReq || !toolsPanel.isConnected) return;
-      toolsPanel.replaceWith(renderSessionToolsPanel(t));
-    })
-    .catch((err) => {
-      if (token !== routeReq || !toolsPanel.isConnected) return;
-      toolsPanel.replaceWith(panelError("Tools", err));
-    });
+  // (The tool histogram is NOT fetched here: it hangs off the Session stats
+  // fold's first open — see `fetchSessionTools` above.)
 
   // The ai-title and the reasoning-effort mix. Also deliberately outside the
   // fan-out at the top: this is a streaming pass over the same ~98 MB main
