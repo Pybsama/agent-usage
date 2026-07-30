@@ -4290,6 +4290,26 @@ const INDEX_HTML = `<!doctype html>
   .tl-label { fill: var(--fg); }
   .tl-main { font-weight: 650; }
   .tl-cost { fill: var(--muted); }
+  /* Drill-down v2 PR 4 — the gutter reads "gp · opus-5 · med": the abbreviated
+     agent type is the row's identity and keeps the foreground ink above, and
+     everything after it sits in one muted <tspan> so the eye can run down the
+     column of types without the models competing for it. */
+  .tl-dim { fill: var(--muted); }
+  /* …but a hovered, in-window or selected row is lit WHOLE: the tspan's own fill
+     would otherwise beat the parent's, leaving half a highlighted label muted.
+     Two different mechanisms decide between the three, and NOT source order
+     alone:
+       - hover is (0,3,1) because :hover counts as a class, so it outranks the
+         other two (0,2,1) rules however they are ordered. That is the behaviour
+         we want — the row under the pointer answers the pointer, even when it is
+         also the open row — and it is not something the ordering could achieve.
+       - between the two equal ones, the later .tl-selected wins, so a bar that
+         is both open and inside the selected prompt's window reads as OPEN. That
+         is the same precedence rect.tl-selected.tl-in-prompt states below, where
+         the rects need an explicit rule to say it. */
+  text.tl-click:hover .tl-dim { fill: var(--accent); opacity: .75; }
+  text.tl-in-prompt .tl-dim { fill: var(--accent); opacity: .6; }
+  text.tl-selected .tl-dim { fill: var(--accent); opacity: .75; }
   /* The task snippet trailing each subagent's cost: dimmer than the cost, and
      never a pointer target — the bar and gutter label are the row's controls,
      and a third hit area with different hover behaviour reads as a bug. */
@@ -4314,6 +4334,21 @@ const INDEX_HTML = `<!doctype html>
   text.tl-in-prompt { fill: var(--accent); }
   /* …and the ring of the OPEN bar still wins where a bar is both. */
   rect.tl-selected.tl-in-prompt { stroke-width: 2; stroke-opacity: 1; }
+  /* The timeline's head line ("29 agents · all general-purpose · all medium
+     effort") and its effort toggle, in the panel head's own flex row —
+     .panel-head's space-between already pushes this pair to the right.
+     The gap below the head has to be restored here: the .panel-head h2 rule
+     further down zeroes the 12px .panel h2 bottom margin (equal specificity,
+     later in this sheet), and the chart follows with no margin of its own. */
+  .tl-head { margin-bottom: 12px; }
+  .tl-head-right { display: flex; gap: 8px; align-items: baseline; }
+  .tl-summary { color: var(--muted); font-size: 12px; }
+  .tl-effort-toggle { background: none; border: 1px solid var(--border);
+    color: var(--muted); border-radius: 6px; padding: 1px 6px; font: inherit;
+    font-size: 11px; cursor: pointer; white-space: nowrap; }
+  /* Legend under the chart, drawn ONLY when the session mixes agent types (a
+     single-type session gets the statement once in the head instead). */
+  .tl-legend { color: var(--muted); font-size: 11px; margin-top: 6px; }
   /* The prompt row's "band this window" toggle: a quiet glyph in the summary,
      lit while it owns the band. */
   .prompt-locate { background: none; border: none; color: var(--muted); padding: 0 2px;
@@ -4368,7 +4403,7 @@ const INDEX_HTML = `<!doctype html>
   /* One hover treatment for every small outline button. Must stay ABOVE
      .copy-btn.copied: equal specificity, so source order decides whether
      hovering a just-copied button drops it back out of the accent colour. */
-  .expand-btn:hover, .show-more:hover, .copy-btn:hover {
+  .expand-btn:hover, .show-more:hover, .copy-btn:hover, .tl-effort-toggle:hover {
     color: var(--fg); border-color: var(--accent); }
   .copy-btn.copied { color: var(--accent); border-color: var(--accent); }
   .split-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }

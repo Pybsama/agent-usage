@@ -4,25 +4,41 @@
 // CDN — plain DOM + hand-rolled SVG bar charts.
 
 import {
+  abbrevLegend,
+  agentTypeAbbrevs,
   barHeights,
   chartScale,
   collapseWs,
   dayBucketLabel,
+  effortChangesTimeline,
+  effortTooltipLine,
+  effortVerdict,
   formatCountdown,
   formatDurationMinutes,
   formatRelative,
+  formatRowEffort,
   formatTokens,
   formatUsd,
+  gutterTail,
   localHm,
   magnitudeTier,
   modelColor,
   modelLabel,
+  modelShortLabel,
   prepSessionHours,
+  rowEffort,
   SESSION_MAGNITUDE,
   sessionBarScale,
+  showEffortToggle,
+  showRowEffort,
   spanMinutes,
+  timelineHeadSummary,
   timelineSpansDays,
   timelineTimeLabel,
+  uniformAgentType,
+  type EffortDisplay,
+  type EffortExtras,
+  type EffortSource,
   type MagnitudeTier,
 } from "./format";
 import {
@@ -346,22 +362,21 @@ interface SessionTools {
 // empty. The summed counters at the bottom are diagnostics; nothing is gated on
 // them, because one aged-out `agent-<id>.jsonl` out of 363 must not suppress a
 // main-loop map that was read perfectly.
-interface SessionExtras {
+//
+// EXTENDS `EffortExtras`, which is `format.ts`'s structural view of the four
+// fields the gutter's honesty rules are decided from (`available`, `main`,
+// `agents`, `effortUnavailable`). Declared there so a test can state a case
+// without fabricating an envelope, and welded here so the two can never drift
+// into disagreeing about what the route returns.
+interface SessionExtras extends EffortExtras {
   sessionId: string;
   generatedAt: string;
-  available: boolean;
   reason?: string;
   /** Claude Code's own short session title; null when the transcript has none. */
   aiTitle: string | null;
-  /** `{ high: 412, medium: 3 }` for the main loop. Absent = could not read it. */
-  main?: Record<string, number>;
   /** The MAIN read's own counters — what `main`'s presence is keyed on. */
   mainFilesRead: number;
   mainByBytes: boolean;
-  /** Per subagent id, each keyed on that agent's OWN read. */
-  agents: Record<string, Record<string, number>>;
-  /** Set instead of `main` when the main read was incomplete. */
-  effortUnavailable?: string;
   truncation: { byBytes: boolean };
   filesMissing: number;
   filesRead: number;
@@ -4545,6 +4560,36 @@ function truncLabel(s: string, max: number): string {
 }
 
 /**
+ * What a subagent row is called when the store has no type for it — one spelling
+ * shared by the gutter, the legend, the head summary and the tooltip, so the
+ * abbreviation the chart prints always has something in the legend to match.
+ *
+ * Empty and whitespace-only types normalise here too, not just null: 77 rows of
+ * this corpus carry `agent_type = ''`, which a `?? "unknown agent"` misses and
+ * which used to render as a blank gutter label.
+ */
+const UNKNOWN_AGENT_TYPE = "unknown agent";
+function gutterAgentType(agentType: string | null): string {
+  return agentType && agentType.trim() ? agentType : UNKNOWN_AGENT_TYPE;
+}
+
+/**
+ * The rows whose effort the chart will ask about: `null` for the main loop, one
+ * id per subagent. Over the WHOLE session, not the 40-row rendered subset — the
+ * cap hides rows, it does not shrink the session.
+ *
+ * Shared by the renderer and by the arrival-time rebuild predicate, and it has
+ * to be: `effortChangesTimeline` cannot tell that an agent is missing from the
+ * payload without the list of agents that were expected in it.
+ */
+function timelineEffortRowIds(t: SessionTimeline): (string | null)[] {
+  const ids: (string | null)[] = [];
+  if (t.main) ids.push(null);
+  for (const a of t.agents) if (a.agentId !== null) ids.push(a.agentId);
+  return ids;
+}
+
+/**
  * `/api/session-agent` responses, keyed `<sessionId>:<agentId>` — an agent id is
  * NOT unique on its own (4 real ids recur across sessions). Module-scope so
  * re-opening a bar (or coming back to the page) is instant; it is a pure
@@ -4667,10 +4712,83 @@ let paintAgentPreviews: (() => void) | null = null;
 let sessionExtrasFor: string | null = null;
 let sessionExtras: SessionExtras | null = null;
 
+/**
+ * The session whose `/api/session-extras` fetch REJECTED — the third way the
+ * effort read fails, and the only one that leaves no payload to read it off.
+ *
+ * Session-keyed for the same reason the payload above is: a rejection belongs to
+ * the session it happened on, and must never make another session's timeline
+ * claim its transcript went unread. Cleared when a fetch for that session is
+ * fired again (a revisit re-asks the route) and when one lands.
+ */
+let sessionExtrasFailedFor: string | null = null;
+
 /** The extras already in hand FOR THIS SESSION, or null. */
 function extrasFor(sessionId: string): SessionExtras | null {
   return sessionExtrasFor === sessionId ? sessionExtras : null;
 }
+
+/**
+ * What this page knows about the session's effort read — the four-state input
+ * the gutter's decisions in `format.ts` are made from.
+ *
+ * `pending` (no payload, no rejection) is NOT `failed`: the fetch is fired after
+ * first paint and streams a transcript that reaches ~100 MB, so for the first
+ * seconds of every session page there is simply no answer yet, and the panel
+ * must not accuse a request that is still running.
+ */
+function effortSourceFor(sessionId: string): EffortSource {
+  const extras = extrasFor(sessionId);
+  if (extras) return { state: "loaded", extras };
+  return sessionExtrasFailedFor === sessionId ? { state: "failed" } : { state: "pending" };
+}
+
+/**
+ * Whether the timeline gutter prints an effort segment per row: `auto` (only
+ * when the head cannot state it once — see `showRowEffort`), `always`, or `off`.
+ *
+ * Persisted, like the overview's metric and the project page's tab: it is a
+ * reading preference about a panel the user comes back to, not a property of the
+ * session on screen.
+ */
+const TIMELINE_EFFORT_KEY = "timelineEffort";
+/**
+ * Read LAZILY, out of the render path, and guarded on both sides.
+ *
+ * `localStorage` is not a plain object: touching it THROWS a SecurityError when
+ * the browser has blocked storage for the origin, and this read used to sit at
+ * module scope — where the throw is not a preference that failed to load, it is
+ * the whole client module failing to evaluate, and a blank page. The cached
+ * value doubles as the fallback store: with storage blocked the toggle still
+ * works for the life of the page, it just does not survive a reload.
+ */
+let effortDisplay: EffortDisplay | null = null;
+function currentEffortDisplay(): EffortDisplay {
+  if (effortDisplay) return effortDisplay;
+  let v: string | null = null;
+  try {
+    v = localStorage.getItem(TIMELINE_EFFORT_KEY);
+  } catch {
+    // Storage blocked. The default is a perfectly good answer.
+  }
+  effortDisplay = v === "always" || v === "off" ? v : "auto";
+  return effortDisplay;
+}
+/**
+ * Same guard, for a second reason: a throwing `setItem` used to abort the click
+ * handler BEFORE its rebuild, leaving the button's label one press behind the
+ * chart it controls. The in-memory value is set first and unconditionally.
+ */
+function setEffortDisplay(mode: EffortDisplay): void {
+  effortDisplay = mode;
+  try {
+    localStorage.setItem(TIMELINE_EFFORT_KEY, mode);
+  } catch {
+    // Not persisted; this page still honours the click.
+  }
+}
+/** The toggle's cycle order — one button, not three, in a crowded panel head. */
+const EFFORT_DISPLAY_CYCLE: EffortDisplay[] = ["auto", "always", "off"];
 
 /**
  * Redraw the session timeline panel from OUTSIDE it, keeping everything it
@@ -4923,7 +5041,10 @@ function renderAgentDetail(
   const box = el("div", { class: "agent-detail" });
 
   const head = el("div", { class: "agent-head" });
-  head.append(el("span", { class: "agent-type" }, s.agentType ?? "unknown agent"));
+  // The same normalisation the gutter and the legend use — `?? "unknown agent"`
+  // missed the 77 rows of this corpus whose `agent_type` is `''`, so the chart
+  // said `ua` and the panel it opened headed itself with a blank.
+  head.append(el("span", { class: "agent-type" }, gutterAgentType(s.agentType)));
   if (s.skill) head.append(el("span", { class: "pill" }, "skill: " + s.skill));
   if (s.workflowId) head.append(el("span", { class: "pill" }, s.workflowId));
   head.append(el("span", { class: "pill" }, modelLabel(s.model)));
@@ -5011,13 +5132,48 @@ function renderAgentDetail(
  */
 function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement {
   const panel = el("div", { class: "panel" });
-  panel.append(el("h2", {}, "Session timeline"));
+  // A flex head rather than a bare <h2>: the summary line ("29 agents · all
+  // general-purpose · all medium effort") and the effort toggle live up here
+  // BECAUSE they are things the head can say once instead of the chart repeating
+  // them on every row — see `timelineHeadSummary`.
+  const head = el("div", { class: "panel-head tl-head" });
+  head.append(el("h2", {}, "Session timeline"));
+  const headRight = el("div", { class: "tl-head-right" });
+  head.append(headRight);
+  panel.append(head);
 
   const agents = t.agents; // already start-sorted by the server
   if (!t.main && agents.length === 0) {
     panel.append(el("div", { class: "muted" }, "No timeline data."));
     return panel;
   }
+
+  // --- What the gutter says, decided in format.ts ---------------------------
+  //
+  // Over the WHOLE session, not the rendered subset: the 40-row cap hides rows,
+  // it does not shrink the session, and "all general-purpose" is a claim about
+  // the session. Keeping the abbreviation map over every type also makes it
+  // stable across "show all" — a row must not change its label by being
+  // uncapped.
+  const effortSource = effortSourceFor(t.sessionId);
+  const abbrevs = agentTypeAbbrevs(agents.map((a) => gutterAgentType(a.agentType)));
+  const legend = abbrevLegend(abbrevs);
+  const verdict = effortVerdict(timelineEffortRowIds(t), effortSource);
+  // Read here rather than held at module scope: a preference is a property of
+  // the render, and `localStorage` is a throwing API (see `currentEffortDisplay`).
+  const effortDisplay = currentEffortDisplay();
+  const rowEffortShown = showRowEffort(verdict, effortDisplay);
+  headRight.append(
+    el(
+      "span",
+      { class: "tl-summary" },
+      timelineHeadSummary({
+        agentCount: agents.length,
+        uniformType: uniformAgentType(abbrevs),
+        verdict,
+      }),
+    ),
+  );
 
   // Cap agent rows so a fan-out of hundreds stays legible: keep the costliest,
   // draw them in start order, and offer the remainder rather than hiding it.
@@ -5055,7 +5211,14 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
   // and every extra pixel of window goes into the PLOT, which is the whole point
   // of a waterfall.
   const W = chartWidth(width);
-  const padL = 150; // gutter for the agent-type label
+  // Gutter for `gp · opus-5 · med`, 40px wider than the type-only label it
+  // replaced. The label is anchored 6px in from the plot, so this leaves 184px
+  // of text — and `gutterTail` CAPS the line at `GUTTER_MAX_CHARS`, whose widest
+  // measured output is 176px. Both halves are needed: at 168px the real line
+  // `main loop · sonnet-4-5 · med·high` had a bounding box starting at x = -11,
+  // painting outside the card (this SVG sets `overflow: visible`, so nothing
+  // clipped it), and no gutter width survives an uncapped label.
+  const padL = 190;
   const padR = 56; // room for the trailing cost label
   const padT = 24; // top time axis
   const rowH = 24;
@@ -5224,7 +5387,12 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
     // resize rebuilt the panel out from under whatever the user had tabbed to.
     // Hand it to the chart: its first bar is the next thing they would tab to
     // anyway. A resize with focus somewhere ELSE on the page must not steal it.
-    if (opts.focusChart || hadFocus)
+    //
+    // …unless the caller brought its own restorer. `then` exists precisely to
+    // put focus somewhere better than the first bar (the effort toggle that was
+    // just pressed), and doing both means focusing the top of the chart and then
+    // the head — two scroll-into-views in one frame, which reads as a jump.
+    if (!then && (opts.focusChart || hadFocus))
       next.querySelector<SVGElement>("rect.tl-click")?.focus();
     then?.();
   };
@@ -5367,7 +5535,7 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
     const w = Math.max(MIN_BAR, xOf(b) - x);
 
     const isMain = s.agentId === null;
-    const typeLabel = isMain ? "main loop" : (s.agentType ?? "unknown agent");
+    const typeLabel = isMain ? "main loop" : gutterAgentType(s.agentType);
 
     // Faint full-width track so an idle row still reads as a lane.
     svg.append(
@@ -5380,13 +5548,34 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
       }),
     );
 
+    // The gutter line: `gp · opus-5 · med`. The abbreviated type is the row's
+    // identity and stays in foreground ink; the model (and the effort, when the
+    // head cannot state it once) follow in one muted <tspan>, so the eye can run
+    // down the column of types without the rest of the line competing.
+    //
+    // The main row keeps its full "main loop" — there is exactly one of it, it
+    // is already the boldest label on the chart, and abbreviating a unique thing
+    // buys nothing.
+    const eff = rowEffort(s.agentId, effortSource);
     const glabel = svgEl("text", {
       x: String(padL - 6),
       y: String(cy + barH - 3),
       "text-anchor": "end",
       class: isMain ? "tl-label tl-main" : "tl-label",
     });
-    glabel.textContent = truncLabel(typeLabel, 22);
+    // `abbrevs` is built over EVERY agent of the session from this same
+    // `gutterAgentType`, which never yields a blank name, and `agentTypeAbbrevs`
+    // drops only blank ones — so a rendered subagent row is always a key of it.
+    const ink = isMain ? typeLabel : abbrevs[typeLabel];
+    const dim = svgEl("tspan", { class: "tl-dim" });
+    // Sized against the ink beside it, and empty rather than a dangling " · "
+    // when there is nothing to put after the type. See `gutterTail`.
+    dim.textContent = gutterTail({
+      ink,
+      model: modelShortLabel(s.model),
+      effort: rowEffortShown ? formatRowEffort(eff) : "",
+    });
+    glabel.append(document.createTextNode(ink), dim);
     svg.append(glabel);
 
     const rect = svgEl("rect", {
@@ -5401,10 +5590,17 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
 
     const dur = b <= a ? "instant" : formatDurationMinutes(spanMinutes(s.startIso, s.endIso));
     const title = svgEl("title");
+    // The effort line is the ONE place the gutter's abbreviations are spelled
+    // out with their counts — including, for a row that could not be read, why
+    // it shows a "—", which is a different sentence when NOTHING was read than
+    // when this row alone fell short. Both of those, and the silence while the
+    // payload is still in flight, are the availability's business.
+    const effLine = effortTooltipLine(eff, verdict.availability);
     const baseTitle = [
       typeLabel,
       ...(s.skill ? [`skill: ${s.skill}`] : []),
       `model: ${modelLabel(s.model)}`,
+      ...(effLine ? [effLine] : []),
       `${timelineTimeLabel(new Date(a), withDate)}–${timelineTimeLabel(new Date(b), withDate)} (${dur})`,
       `cost: ${formatUsd(s.costUSD)}`,
       `tokens: ${formatTokens(s.totalTokens)}`,
@@ -5555,7 +5751,55 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
   // `focusChart` and `then` belong to the "show all" button, which is in here.
   rebuildTimeline = rebuild;
 
+  // The effort toggle, next to the summary it can override. Rendered only when
+  // there is something for it to do — a session whose payload has not landed, or
+  // that named no effort anywhere, has no segment to force on or off, and an
+  // inert control in a panel head is worse than no control. Asked of the VERDICT,
+  // the same object `showRowEffort` above is asked, so the button and the thing
+  // it controls cannot disagree (they did — see `showEffortToggle`).
+  if (showEffortToggle(verdict)) {
+    const toggle = el(
+      "button",
+      {
+        class: "tl-effort-toggle",
+        title:
+          "auto: show each row's reasoning effort only when the session mixes " +
+          "levels (otherwise the head states it once)\nalways: show it on every " +
+          "row\noff: never show it",
+      },
+      `effort: ${effortDisplay}`,
+    );
+    toggle.onclick = () => {
+      const next =
+        EFFORT_DISPLAY_CYCLE[
+          (EFFORT_DISPLAY_CYCLE.indexOf(effortDisplay) + 1) % EFFORT_DISPLAY_CYCLE.length
+        ]!;
+      setEffortDisplay(next);
+      // The rebuild destroys the button that was pressed. Without this its focus
+      // falls to the chart's first bar (see `rebuild`), which is the right answer
+      // for a resize and the wrong one for a click on a control the user is very
+      // likely to press again. Queried off the document because the panel that
+      // holds the replacement is `rebuild`'s local, and there is only ever one
+      // timeline panel on the page.
+      rebuild({}, () =>
+        document.querySelector<HTMLElement>("button.tl-effort-toggle")?.focus(),
+      );
+    };
+    headRight.append(toggle);
+  }
+
   panel.append(svg);
+  // The legend, only when the session mixes agent types — `abbrevLegend` returns
+  // nothing for a single-type session, where the head already said it once.
+  if (legend.length) {
+    panel.append(
+      el(
+        "div",
+        { class: "tl-legend" },
+        legend.map((e) => `${e.abbrev} = ${e.type}`).join(" · "),
+      ),
+    );
+  }
   if (hiddenNote) {
     // A control, not a note: the capped rows are the CHEAPEST ones, and the
     // cheap-but-interesting agent is exactly the one you go looking for.
@@ -6341,6 +6585,12 @@ async function renderSessionDetail(
   // Same story for the timeline ↔ prompts link: its hooks close over nodes of
   // the page being replaced, and a stale hook would paint into a detached SVG.
   resetPromptLink();
+  // …and the same story for a REMEMBERED fetch failure. Cleared here, at the top
+  // of the route, and not down beside the fetch it belongs to: the timeline's
+  // FIRST paint happens in between, and revisiting a session whose extras fetch
+  // had failed used to paint "effort unknown — no transcript read" off the stale
+  // flag while the retry that would disprove it had not even been issued.
+  sessionExtrasFailedFor = null;
   const token = routeReq;
   app.replaceChildren(el("div", { class: "loading" }, "Loading session…"));
   // Fetch the detail (required — its failure is the whole page) plus the
@@ -6593,40 +6843,65 @@ async function renderSessionDetail(
   // Nothing here is deferred or stranded: `renderSessionTimeline` has already
   // installed openAgentHook / paintAgentPreviews / paintTimelineBand at first
   // paint exactly as before, and `rebuildTimeline` re-applies all three (plus
-  // the open agent's expanded blocks) against the panel it builds. On a REJECTED
-  // fetch we simply do not rebuild and the page keeps the effort-free timeline it
-  // already has — there is no timeout to speak of, though: `getJSON` sets no
-  // AbortSignal, so a request that never answers leaves this pending for as long
-  // as the browser allows, which is exactly the status quo for every other
-  // after-paint fetch on this page.
-  void getJSON<SessionExtras>("/api/session-extras?id=" + encodeURIComponent(sessionId))
-    .then((x) => {
+  // the open agent's expanded blocks) against the panel it builds. There is no
+  // timeout to speak of: `getJSON` sets no AbortSignal, so a request that never
+  // answers leaves this pending for as long as the browser allows, which is
+  // exactly the status quo for every other after-paint fetch on this page — and
+  // `pending` is a state the gutter renders honestly (no effort segment at all,
+  // rather than a claim about a read that has not finished).
+  //
+  // A REJECTED fetch is NOT that state, and this is the one place that knows the
+  // difference: it records the failure and rebuilds, so the panel head says
+  // "effort unknown — no transcript read" instead of leaving a silence that
+  // reads as "this session ran at no effort". (The flag is CLEARED at the top of
+  // this route, before first paint — see there.)
+  const extrasFailed = () => {
+    if (token !== routeReq || !h1.isConnected) return;
+    sessionExtrasFailedFor = sessionId;
+    rebuildTimeline?.();
+  };
+  // The rows the chart drew, which is what makes "an agent is missing from
+  // `agents`" a fact rather than a shape — see `effortChangesTimeline`. A
+  // timeline whose own fetch failed drew no rows and expects nothing.
+  const extrasRowIds =
+    timelineRes.status === "fulfilled" && timelineRes.value
+      ? timelineEffortRowIds(timelineRes.value)
+      : [];
+  void getJSON<SessionExtras>("/api/session-extras?id=" + encodeURIComponent(sessionId)).then(
+    (x) => {
       // `h1.isConnected` is the "still the page on screen" half of the guard the
       // fetches above use on their own panels — a rebuild against a detached
       // panel would re-publish the module-level hooks at nodes nobody can see,
       // which is how the live page's prompt ◎ went dead once before.
-      if (token !== routeReq || !h1.isConnected || !x) return;
+      if (token !== routeReq || !h1.isConnected) return;
+      // A 200 with no body is a read that produced nothing, same as a rejection.
+      if (!x) {
+        extrasFailed();
+        return;
+      }
       sessionExtrasFor = sessionId;
       sessionExtras = x;
+      sessionExtrasFailedFor = null;
       // Upgrade the headline in place, and drop the "from first prompt" pill
       // with it — the reader is no longer looking at a prompt fragment.
       const arrived = x.aiTitle?.trim() ? headline(x.aiTitle) : null;
       if (arrived) paintHeadline(arrived, x.aiTitle!, false);
-      // Only when the payload actually CARRIES effort data. Until PR 4 lands the
-      // renderer nothing else in the payload changes what the timeline draws, so
-      // a rebuild on an effort-free session re-renders byte-identical SVG — and
-      // pays for it by yanking focus to the first bar, which is a visible defect
-      // in exchange for nothing. When PR 4 starts painting the honesty fields
-      // too, this predicate widens to match what it reads.
-      const hasEfforts =
-        Object.keys(x.main ?? {}).length > 0 ||
-        Object.values(x.agents ?? {}).some((m) => Object.keys(m ?? {}).length > 0);
-      if (hasEfforts) rebuildTimeline?.();
-    })
-    // A headline that stays the opening prompt's first line, and a timeline with
-    // no effort on it, are both exactly the status quo — not a failure worth a
-    // warning box.
-    .catch(() => {});
+      // Only when the payload changes what the timeline DRAWS — an effort level
+      // to print, a row it cannot account for, or a read that failed and has to
+      // say so. A session whose transcript predates the effort field re-renders
+      // byte-identical SVG, and would pay for it by yanking focus to the first
+      // bar. See `effortChangesTimeline`, which owns that predicate.
+      if (effortChangesTimeline(x, extrasRowIds)) rebuildTimeline?.();
+    },
+    // The REJECTION handler, passed as `then`'s second argument rather than
+    // chained as a `.catch`: chained, it also catches whatever the success
+    // handler above throws, and a `paintHeadline` that blew up would have the
+    // page announce "no transcript read" about a transcript it had just read
+    // perfectly. The headline staying the opening prompt's first line is the
+    // status quo and not worth a warning box; the timeline is not — see
+    // `extrasFailed`.
+    extrasFailed,
+  );
 }
 
 window.addEventListener("hashchange", () => {

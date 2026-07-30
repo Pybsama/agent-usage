@@ -284,6 +284,22 @@ export function modelLabel(model: string): string {
   return model.replace(/^claude-/, "");
 }
 
+/**
+ * `modelLabel` sized for the session timeline's gutter: the release-date suffix
+ * dropped, so `claude-sonnet-4-5-20250929` reads `sonnet-4-5`.
+ *
+ * The gutter is ~160px of 10px type shared between the agent type, the model and
+ * the effort, and the date is the one part of an id that never separates two
+ * rows of the SAME session from each other — where a legend has room to print
+ * the id whole, this does not. The full id stays in the row's tooltip.
+ *
+ * The context-variant bracket STAYS (`opus-5[1m]`): unlike the date it IS a real
+ * difference between two rows, and it costs four characters.
+ */
+export function modelShortLabel(model: string): string {
+  return modelLabel(model).replace(/-\d{8}(?!\d)/, "");
+}
+
 // --- Chart scaling (hand-rolled SVG bars, no chart library) -------------------
 
 /** Round `v` up to a "nice" 1/2/2.5/5 * 10^k value for a clean axis top. */
@@ -596,4 +612,524 @@ export function prepSessionHours(hours: SessionHourInput[]): PreparedSessionHour
       messages: bucket?.messages ?? 0,
     };
   });
+}
+
+// --- Session-timeline gutter: agent type · model · effort ---------------------
+//
+// The waterfall's gutter reads `gp · opus-5 · med` — an abbreviated agent type
+// in foreground ink, then the row's model and (only when it is worth printing)
+// its reasoning effort, muted beside it.
+//
+// Every DECISION behind that line lives here rather than in the renderer, and
+// deliberately so: `webclient.ts` is DOM-bound and is never imported by the test
+// suite, and these functions carry the panel's whole honesty contract — "we
+// could not read this" must never render as "this ran at no effort". Silence in
+// the effort segment means exactly one thing, that the transcript was read and
+// nothing in it named an effort; everything else says so out loud.
+
+/**
+ * The longest abbreviation the gutter will print.
+ *
+ * A HARD cap, because the derivation has no natural one: a nine-word agent type
+ * initials to nine characters, and `a-b-c-d-e-f-g-h-i-j-k-l` measured 198px in
+ * the gutter — wider than the whole 190px column, painting over the plot. Eight
+ * covers every type in this corpus with room to spare (the widest, a slashed
+ * `code-review/empirical-finder`, is five) and the legend spells out whatever
+ * the cap cut.
+ */
+const ABBREV_MAX_CHARS = 8;
+
+/** One word of an agent type, reduced to gutter size. */
+function abbrevWord(word: string): string {
+  // `-`, `_`, `:` and whitespace all separate words: `general-purpose`,
+  // `understand-anything:article-analyzer` and `Explore` are all real spellings
+  // in this corpus.
+  const parts = word.split(/[-_:\s]+/).filter((p) => p !== "");
+  if (parts.length === 0) return "";
+  if (parts.length === 1) return parts[0]!.slice(0, 3).toLowerCase();
+  return parts.map((p) => p[0]!).join("").toLowerCase();
+}
+
+/**
+ * A gutter-sized abbreviation of ONE agent type, DERIVED and not tabled — a
+ * hardcoded map goes stale the day someone adds an agent, and would then print
+ * a wrong-but-plausible label rather than an obviously derived one.
+ *
+ * - A multi-word name is its words' initials: `general-purpose` -> `gp`,
+ *   `claude-code-guide` -> `ccg`.
+ * - A single word is its first three letters: `Explore` -> `exp`.
+ * - A `/` is STRUCTURE, not a separator to be eaten: each side is abbreviated on
+ *   its own and the slash survives, so a skill's `plugin/reviewer` reads
+ *   `plu/rev` and stays recognisable as a two-part name.
+ * - Lowercased throughout — the gutter is 10px type and `GP` shouts.
+ *
+ * Never returns "" for a name with any character in it: a name made only of
+ * separators falls back to the (lowercased) name itself, which is at least
+ * honest about what it is. Only a blank name yields a blank abbreviation.
+ *
+ * Capped at `ABBREV_MAX_CHARS` — see there for why the derivation needs one.
+ * Cut plainly rather than with an ellipsis: this is already a lossy label whose
+ * expansion is in the legend, and an `…` would spend one of the eight characters
+ * saying so.
+ */
+export function abbreviateAgentType(type: string): string {
+  const name = type.trim();
+  if (!name) return "";
+  const out = name.includes("/")
+    ? name
+        .split("/")
+        .filter((p) => p !== "")
+        .map((p) => abbrevWord(p))
+        .join("/")
+    : abbrevWord(name);
+  return (out || name.toLowerCase()).slice(0, ABBREV_MAX_CHARS);
+}
+
+/**
+ * Abbreviations for a whole session's agent types, keyed by type and
+ * DISAMBIGUATED: two types that reduce to the same letters get a numeric suffix
+ * (`gp`, `gp2`) in first-appearance order, so the first type listed keeps the
+ * clean form.
+ *
+ * Per session on purpose, and this is the reason the collision rule exists at
+ * all: `gp` is unambiguous in a session of general-purpose agents and ambiguous
+ * in one that also ran `git-push`, and only the session knows which it is. A
+ * global table would have to be pessimistic in every session to be right in one.
+ *
+ * The map's SIZE is also the "does this session mix agent types" verdict — one
+ * key means the head can say `all general-purpose` once instead of the chart
+ * carrying a legend (see `uniformAgentType` / `abbrevLegend`).
+ */
+export function agentTypeAbbrevs(types: readonly string[]): Record<string, string> {
+  // Prototype-less: the keys are agent types out of a transcript, and one
+  // spelling `constructor` must land as an own key rather than shadow anything.
+  const out: Record<string, string> = Object.create(null);
+  const used = new Set<string>();
+  for (const type of types) {
+    if (Object.hasOwn(out, type)) continue;
+    const base = abbreviateAgentType(type);
+    if (!base) continue;
+    let abbrev = base;
+    for (let n = 2; used.has(abbrev); n++) abbrev = base + n;
+    used.add(abbrev);
+    out[type] = abbrev;
+  }
+  return out;
+}
+
+/** The one agent type a session ran, or null when it ran more than one. */
+export function uniformAgentType(abbrevs: Record<string, string>): string | null {
+  const keys = Object.keys(abbrevs);
+  return keys.length === 1 ? keys[0]! : null;
+}
+
+/** One `gp = general-purpose` pair of the chart's legend. */
+export interface AbbrevLegendEntry {
+  abbrev: string;
+  type: string;
+}
+
+/**
+ * The legend under the chart — EMPTY when the session ran a single agent type,
+ * because then the panel head says `all general-purpose` once and a legend
+ * repeating it for forty identical rows is noise.
+ */
+export function abbrevLegend(abbrevs: Record<string, string>): AbbrevLegendEntry[] {
+  const entries = Object.entries(abbrevs);
+  return entries.length > 1 ? entries.map(([type, abbrev]) => ({ abbrev, type })) : [];
+}
+
+/**
+ * The `/api/session-extras` fields that decide what the gutter says about
+ * effort. Structural rather than the client's whole `SessionExtras`, so a test
+ * can state the case it is about without fabricating an envelope.
+ *
+ * INCOMPLETENESS IS PER READ, which is the whole reason these are three separate
+ * facts: `main` ABSENT means the MAIN transcript read fell short, an agent
+ * ABSENT from `agents` means that one agent's own file did not read, and
+ * `available: false` means there was no transcript to read at all. None of them
+ * is `{}` — `{}` is the positive statement "read fine, nothing named an effort".
+ */
+export interface EffortExtras {
+  available: boolean;
+  main?: Record<string, number>;
+  agents: Record<string, Record<string, number>>;
+  effortUnavailable?: string;
+}
+
+/**
+ * What the page knows about `/api/session-extras` for the session on screen.
+ *
+ * FOUR states, not three: `pending` is first paint, before the fetch has
+ * answered, and it is NOT the same as `failed`. The page paints the timeline
+ * immediately and upgrades it when the payload lands (that request is a
+ * streaming pass over a transcript that reaches ~100 MB), so a panel that
+ * announced "effort unknown — no transcript read" on the way up would be
+ * accusing a request that is still in flight.
+ */
+export type EffortSource =
+  | { state: "pending" }
+  | { state: "failed" }
+  | { state: "loaded"; extras: EffortExtras };
+
+/** How much of the effort read succeeded — what the panel head has to say. */
+export type EffortAvailability = "pending" | "ok" | "partial" | "none";
+
+/**
+ * The three ways an effort read fails, plus the two ways it does not.
+ *
+ * `available: false` (no transcript at all) and a REJECTED fetch are the same
+ * fact to a reader — nothing was read — and both read `none`. An incomplete main
+ * read is `partial`: some of it was counted, so per-agent maps that DID read
+ * through stay printable, and only the session-wide claim is withheld.
+ */
+export function effortAvailability(src: EffortSource): EffortAvailability {
+  if (src.state === "pending") return "pending";
+  if (src.state === "failed") return "none";
+  const x = src.extras;
+  if (x.available === false) return "none";
+  // Both spellings of the same fact: the route sets `effortUnavailable` and
+  // omits `main` together, but a reader of this must not have to know that.
+  if (x.effortUnavailable || !x.main) return "partial";
+  return "ok";
+}
+
+/** One reasoning-effort level and how many assistant turns ran at it. */
+export interface EffortLevel {
+  level: string;
+  count: number;
+}
+
+/**
+ * One row's efforts, most-used first (ties broken alphabetically, so a repaint
+ * never reorders them).
+ *
+ * `known: false` is the row whose OWN read failed — the main row when `main` is
+ * absent, an agent absent from `agents` — and is the difference between a `—` in
+ * the gutter and silence. Silence would say "this ran at no effort", which is
+ * what `known: true` with no levels says, and they are not the same claim.
+ */
+export interface RowEffort {
+  known: boolean;
+  levels: EffortLevel[];
+}
+
+/** `null` agentId is the main-loop row, which reads `main` rather than `agents`. */
+export function rowEffort(agentId: string | null, src: EffortSource): RowEffort {
+  if (src.state !== "loaded") return { known: false, levels: [] };
+  const x = src.extras;
+  // Own-property only: `agents` is a server-supplied object, and a plain lookup
+  // would answer "constructor" with a stringified function.
+  const map =
+    agentId === null
+      ? x.main
+      : x.agents && Object.hasOwn(x.agents, agentId)
+        ? x.agents[agentId]
+        : undefined;
+  if (!map) return { known: false, levels: [] };
+  const levels = Object.entries(map)
+    .filter(([, n]) => Number.isFinite(n) && n > 0)
+    .map(([level, count]) => ({ level, count }))
+    .sort((a, b) => b.count - a.count || (a.level < b.level ? -1 : a.level > b.level ? 1 : 0));
+  return { known: true, levels };
+}
+
+/** Whether the session's rows agree on one effort level, and whether any read. */
+export interface EffortVerdict {
+  /**
+   * The payload's own availability, DOWNGRADED to `partial` when a row the chart
+   * expects has no effort of its own — see `effortVerdict`.
+   */
+  availability: EffortAvailability;
+  /** Rows whose own read succeeded — the only ones with a vote. */
+  voters: number;
+  /** Expected rows whose own read did NOT succeed: `rowIds.length - voters`. */
+  unreadRows: number;
+  /** True when the voters do NOT all sit at exactly one shared level. */
+  mixed: boolean;
+  /** The level every voter sat at; null when mixed, or when none named one. */
+  uniformLevel: string | null;
+  /** Some voter named at least one level — there is an effort mix to show. */
+  anyLevels: boolean;
+}
+
+/**
+ * Does this session mix effort levels? Over the rows given (`null` for the main
+ * loop, an agent id for each subagent row).
+ *
+ * A row whose own read failed DOES NOT VOTE. That is the point of counting
+ * `voters` separately: one aged-out `agent-<id>.jsonl` out of 363 must not be
+ * able to turn a uniform session into a mixed one, nor a mixed one into a
+ * uniform one — it knows nothing, and a thing that knows nothing gets no say.
+ *
+ * A voter with NO levels (`{}` — read fine, nothing named an effort) is not
+ * uniform with a voter at `medium`: mixing them would let the head claim "all
+ * medium effort" over rows that ran at no recorded effort at all. It counts as
+ * its own answer, which makes the session mixed and pushes the levels down onto
+ * the rows, where each row states its own case.
+ *
+ * …but a non-voter is still an INCOMPLETE READ, and that is what the returned
+ * `availability` is for. It is the payload's own answer downgraded to `partial`
+ * whenever `voters < rowIds.length`, because only this function knows both
+ * halves of that comparison: `/api/session-extras` reports `main` and each agent
+ * separately and has no idea which rows the chart will draw, so a session whose
+ * one agent aged off disk arrives as a perfectly healthy `available: true`. Left
+ * at `ok` it let the head say "all medium effort" over a row nobody could read —
+ * AND, in `auto`, suppressed the `—` that would have shown it. `none` (nothing
+ * read at all) and `pending` (nothing read YET) are already truer than "partly
+ * read" and are never downgraded.
+ */
+export function effortVerdict(
+  rowIds: readonly (string | null)[],
+  src: EffortSource,
+): EffortVerdict {
+  const payload = effortAvailability(src);
+  const union = new Set<string>();
+  let voters = 0;
+  let silentVoter = false;
+  for (const id of rowIds) {
+    const e = rowEffort(id, src);
+    if (!e.known) continue;
+    voters++;
+    if (e.levels.length === 0) silentVoter = true;
+    for (const l of e.levels) union.add(l.level);
+  }
+  const unreadRows = rowIds.length - voters;
+  const uniformLevel = union.size === 1 && !silentVoter ? [...union][0]! : null;
+  const anyLevels = union.size > 0;
+  return {
+    availability: payload === "ok" && unreadRows > 0 ? "partial" : payload,
+    voters,
+    unreadRows,
+    mixed: voters > 0 && anyLevels && uniformLevel === null,
+    uniformLevel,
+    anyLevels,
+  };
+}
+
+/** `medium` -> `med`; every other level verbatim (`high`, `low`, `none`). */
+export function effortShort(level: string): string {
+  return level === "medium" ? "med" : level;
+}
+
+/**
+ * The gutter's effort segment for one row: `med`, `med·high` (most-used first),
+ * `—` when the row's own read failed, or "" when it read fine and nothing named
+ * an effort.
+ *
+ * Capped at `maxLevels` with an ellipsis — the gutter has room for two, and the
+ * row's tooltip lists them all with their counts anyway.
+ */
+export function formatRowEffort(e: RowEffort, maxLevels = 2): string {
+  if (!e.known) return "—";
+  if (e.levels.length === 0) return "";
+  const shown = e.levels.slice(0, maxLevels).map((l) => effortShort(l.level));
+  return shown.join("·") + (e.levels.length > maxLevels ? "…" : "");
+}
+
+/**
+ * The row tooltip's effort line — every level with its turn count, unabbreviated
+ * — or null when there is nothing to say. A row that could not be read says so
+ * HERE rather than leaving the reader to guess what the `—` in the gutter meant.
+ *
+ * WHY it could not be read is a session-wide question, which is why the
+ * availability comes in: with `none` nothing was read at ALL (no transcript, or
+ * the fetch rejected), and blaming the row — "this row's transcript could not be
+ * read" — would send the reader looking for a broken `agent-<id>.jsonl` that is
+ * sitting on disk perfectly intact. Only under a `partial` read is the failure
+ * this row's own. `pending` says nothing: the request has not answered yet, and
+ * "could not be read" would be an accusation rather than a fact.
+ */
+export function effortTooltipLine(e: RowEffort, availability: EffortAvailability): string | null {
+  if (availability === "pending") return null;
+  if (!e.known)
+    return availability === "none"
+      ? "effort: unknown — no transcript was read for this session"
+      : "effort: unknown — this row's transcript could not be read in full";
+  if (e.levels.length === 0) return null;
+  return "effort: " + e.levels.map((l) => `${l.level} ${l.count}`).join(" · ");
+}
+
+/** How the gutter treats the effort segment. Persisted by the client. */
+export type EffortDisplay = "auto" | "always" | "off";
+
+/**
+ * Does the gutter print a per-row effort segment?
+ *
+ * `auto` prints it exactly when the head CANNOT say it once: the session mixes
+ * levels, or part of the read failed, so there is no single true statement to
+ * put up top. A uniform session gets it once in the head and forty clean rows.
+ *
+ * Two states ignore the mode entirely, because in neither is there anything a
+ * row could honestly print: `pending` (the payload has not landed — the first
+ * paint has no effort segment by design) and `none` (nothing was read at all, so
+ * every row would carry an identical `—` under a head that already said why).
+ */
+export function showRowEffort(v: EffortVerdict, mode: EffortDisplay): boolean {
+  if (v.availability === "pending" || v.availability === "none") return false;
+  if (mode === "off") return false;
+  if (mode === "always") return true;
+  return v.mixed || v.availability === "partial";
+}
+
+/**
+ * Does the effort toggle have anything to do? Derived from the SAME verdict the
+ * segment is, so the button and the thing it controls can never disagree.
+ *
+ * They did: the button used to render on `anyLevels || partial` while the
+ * segment asked `showRowEffort`, which put an inert control in the head of a
+ * session whose payload said `available: false` (nothing any mode can reveal),
+ * and left a session whose rows were all unread with no way to see the `—` it
+ * was hiding. Two conditions, one for each half: a mode must EXIST that shows
+ * the segment (`always` is the most permissive there is), and there must be
+ * something for it to show — a level, or a row that will print `—`.
+ */
+export function showEffortToggle(v: EffortVerdict): boolean {
+  return showRowEffort(v, "always") && (v.anyLevels || v.unreadRows > 0);
+}
+
+/** The head's effort clause, or null when the head has nothing to add. */
+export function effortHeadClause(v: EffortVerdict): string | null {
+  switch (v.availability) {
+    // Nothing has failed — the request is still in flight.
+    case "pending":
+      return null;
+    case "none":
+      return "effort unknown — no transcript read";
+    case "partial":
+      return "effort unknown — transcript only partly read";
+    case "ok":
+      // Mixed levels go on the rows; a session where nothing named an effort
+      // stays silent, which is what silence means here.
+      if (!v.uniformLevel) return null;
+      // `none` is a LEVEL — a real, recorded "this model reasoned at no effort"
+      // — and "all none effort" reads as a failure to determine it, which is the
+      // one thing this panel must never be mistaken about. Say it as the fact it
+      // is instead, in wording no unavailable state uses.
+      return v.uniformLevel === "none"
+        ? "all turns at effort none"
+        : `all ${v.uniformLevel} effort`;
+  }
+}
+
+/**
+ * The line beside the panel's `Session timeline` heading:
+ * `29 agents · all general-purpose · all medium effort`.
+ *
+ * Each clause is a statement the head is allowed to make ONCE instead of the
+ * chart repeating it on every row — and each is dropped the moment it stops
+ * being true of the whole session, at which point the rows (and the legend) say
+ * it individually. The count is over the session's subagents, not the rendered
+ * rows: the 40-row cap hides rows, it does not shrink the session.
+ */
+export function timelineHeadSummary(input: {
+  agentCount: number;
+  uniformType: string | null;
+  verdict: EffortVerdict;
+}): string {
+  const n = input.agentCount;
+  const parts = [n === 0 ? "no subagents" : n === 1 ? "1 agent" : `${n} agents`];
+  if (input.uniformType) parts.push(`all ${input.uniformType}`);
+  const effort = effortHeadClause(input.verdict);
+  if (effort) parts.push(effort);
+  return parts.join(" · ");
+}
+
+/**
+ * Would this payload change what the timeline draws? The predicate the arrival
+ * of `/api/session-extras` rebuilds on.
+ *
+ * A rebuild is not free: it re-renders the SVG and hands focus to the first bar.
+ * On a session whose transcript predates the effort field the payload adds
+ * nothing to the chart — same gutter, same head — and rebuilding for it would
+ * yank focus in exchange for byte-identical output.
+ *
+ * Answered from the VERDICT, over the rows the chart is actually drawing, and
+ * that argument is the whole correctness of it: an agent missing from `agents`
+ * is not a fact about the payload at all until you know a row expected it. Read
+ * off the payload alone this said `false` for the real session
+ * `f9278761` — `available: true`, an empty `main`, its one agent absent — so the
+ * `—` and its tooltip did not paint until an unrelated resize happened to
+ * rebuild the panel.
+ *
+ * The three things a loaded payload can add to a panel that was rendered
+ * `pending`, all of which the verdict already decides: a head clause, the
+ * toggle, and the per-row segments (with the tooltip lines that come with them).
+ * The last needs no term of its own — a row can only print a level or a `—` when
+ * `showEffortToggle` is true as well, since that asks the same question of the
+ * most permissive mode there is. Which is also why the reader's `auto | always |
+ * off` does not enter into it: `always` cannot reveal anything the toggle's own
+ * predicate has not already found.
+ */
+export function effortChangesTimeline(
+  extras: EffortExtras,
+  rowIds: readonly (string | null)[],
+): boolean {
+  const v = effortVerdict(rowIds, { state: "loaded", extras });
+  return effortHeadClause(v) !== null || showEffortToggle(v);
+}
+
+/**
+ * The longest gutter line the chart will print, in characters.
+ *
+ * Measured, not guessed: the gutter is `padL` (190px) wide and its text is
+ * anchored 6px in from the plot, so a line has 184px before it paints over the
+ * card's left edge — which is what `main loop · sonnet-4-5 · med·high` did at
+ * the old 168px gutter, its bounding box starting at x = -11. The strings this
+ * function can assemble measure 5.0-5.4px per character at 10px in the page's UI
+ * font (a real `gp · opus-5` row: 56.1px over 11 characters), and the widest
+ * 33-character line it can produce — a maxed-out abbreviation, a clipped model
+ * and two levels, `abcdefgh · some-enor… · med·high…` — measures 176px. Inside
+ * 184px, with the slack going to whatever font the next OS ships.
+ *
+ * Not a px bound, though, and deliberately not sold as one: 33 characters of
+ * `m` measure 291px. Nothing this assembles is that dense (lowercase model
+ * names, digits, dashes and the separator are the alphabet), and a per-glyph
+ * width table to bound the pathological case would be a lot of machinery for a
+ * label that has a legend under it.
+ *
+ * A character budget rather than a measured fit because the SVG is composed
+ * DETACHED — `getComputedTextLength` returns 0 until the panel is on the page,
+ * and a first paint that overflows and then corrects itself is worse than one
+ * that was conservative.
+ */
+export const GUTTER_MAX_CHARS = 33;
+
+/**
+ * The longest model label the gutter prints. The longest real one is
+ * `sonnet-4-5[1m]` at exactly 14; anything longer is a model this app has never
+ * seen and is not worth the width it would take from the row's identity.
+ */
+const GUTTER_MODEL_MAX_CHARS = 14;
+
+/** `s` cut to `max` characters with a trailing ellipsis when it had to cut. */
+function clipChars(s: string, max: number): string {
+  if (max <= 0) return "";
+  if (s.length <= max) return s;
+  return max === 1 ? "…" : s.slice(0, max - 1) + "…";
+}
+
+/**
+ * The gutter's muted tail — ` · opus-5 · med` — sized to what will fit beside
+ * `ink`, and EMPTY when there is nothing to say rather than a dangling ` · `
+ * (a row whose model is `''` used to render `gp · `, which reads as a label that
+ * failed to load).
+ *
+ * The model is what gives up characters when the line is too long. The effort
+ * segment does not: `—` is this panel's honesty contract and `med·high` is the
+ * thing the column exists for, and neither survives being cut to `me…`.
+ */
+export function gutterTail(input: {
+  ink: string;
+  model: string;
+  effort?: string;
+  maxChars?: number;
+}): string {
+  const sep = " · ";
+  const effort = (input.effort ?? "").trim();
+  const max = input.maxChars ?? GUTTER_MAX_CHARS;
+  const room = max - input.ink.length - sep.length - (effort ? sep.length + effort.length : 0);
+  const model = clipChars(input.model.trim(), Math.min(room, GUTTER_MODEL_MAX_CHARS));
+  const parts = [model, effort].filter((p) => p !== "");
+  return parts.length === 0 ? "" : sep + parts.join(sep);
 }

@@ -26,8 +26,28 @@ import {
   hexToHsl,
   modelColor,
   modelLabel,
+  modelShortLabel,
   MODEL_VERSION_LADDERS,
   ymd as ymdLocal,
+  abbreviateAgentType,
+  agentTypeAbbrevs,
+  uniformAgentType,
+  abbrevLegend,
+  effortAvailability,
+  rowEffort,
+  effortVerdict,
+  effortShort,
+  formatRowEffort,
+  effortTooltipLine,
+  showRowEffort,
+  showEffortToggle,
+  effortHeadClause,
+  timelineHeadSummary,
+  effortChangesTimeline,
+  gutterTail,
+  GUTTER_MAX_CHARS,
+  type EffortExtras,
+  type EffortSource,
 } from "../src/format";
 
 // The colours currently in production, one per family. Every model id in the
@@ -729,5 +749,593 @@ describe("modelLabel", () => {
     expect(modelLabel("claude-haiku-4-5-20251001")).toBe("haiku-4-5-20251001");
     expect(modelLabel("claude-opus-5[1m]")).toBe("opus-5[1m]");
     expect(modelLabel("gpt-4o")).toBe("gpt-4o");
+  });
+});
+
+describe("modelShortLabel", () => {
+  test("the release date goes, the context-variant bracket stays", () => {
+    // The date never separates two rows of one session; the bracket does.
+    expect(modelShortLabel("claude-opus-5")).toBe("opus-5");
+    expect(modelShortLabel("claude-sonnet-4-5-20250929")).toBe("sonnet-4-5");
+    expect(modelShortLabel("claude-sonnet-4-20250514")).toBe("sonnet-4");
+    expect(modelShortLabel("claude-opus-5[1m]")).toBe("opus-5[1m]");
+    // A version that merely LOOKS date-ish (wrong digit count) is not a date.
+    expect(modelShortLabel("claude-opus-4-1234567")).toBe("opus-4-1234567");
+  });
+});
+
+// --- Session-timeline gutter (drill-down v2 PR 4) ----------------------------
+
+describe("abbreviateAgentType", () => {
+  test("a multi-word name is its words' initials", () => {
+    expect(abbreviateAgentType("general-purpose")).toBe("gp");
+    expect(abbreviateAgentType("claude-code-guide")).toBe("ccg");
+    expect(abbreviateAgentType("kotlin-test-refactorer")).toBe("ktr");
+    // `:` and `_` and spaces separate words too — all three are real spellings.
+    expect(abbreviateAgentType("understand-anything:article-analyzer")).toBe("uaaa");
+    expect(abbreviateAgentType("news_content_processor")).toBe("ncp");
+  });
+
+  test("a single word is its first three letters, lowercased", () => {
+    expect(abbreviateAgentType("Explore")).toBe("exp");
+    expect(abbreviateAgentType("Plan")).toBe("pla");
+    expect(abbreviateAgentType("Bash")).toBe("bas");
+    // Shorter than three characters keeps what there is.
+    expect(abbreviateAgentType("ab")).toBe("ab");
+  });
+
+  test("a skill keeps its slash: each side is abbreviated on its own", () => {
+    expect(abbreviateAgentType("plugin/reviewer")).toBe("plu/rev");
+    expect(abbreviateAgentType("code-review/empirical-finder")).toBe("cr/ef");
+    expect(abbreviateAgentType("a/b/c")).toBe("a/b/c");
+  });
+
+  test("a name with nothing to initial still gets a label, never a blank", () => {
+    // A blank gutter label is indistinguishable from a missing row.
+    expect(abbreviateAgentType("---")).toBe("---");
+    expect(abbreviateAgentType("/")).toBe("/");
+    expect(abbreviateAgentType("  Explore  ")).toBe("exp");
+    // Only a genuinely empty name is empty — the caller substitutes for it.
+    expect(abbreviateAgentType("")).toBe("");
+    expect(abbreviateAgentType("   ")).toBe("");
+  });
+
+  test("a name with no natural end is capped, so the gutter has one", () => {
+    // Uncapped, a twelve-word type initials to twelve characters and measured
+    // 198px in a 190px gutter — a label painting over the plot beside it.
+    expect(abbreviateAgentType("a-b-c-d-e-f-g-h-i-j-k-l")).toBe("abcdefgh");
+    // The fallback for a name with nothing to initial is capped by the same
+    // rule, for the same reason.
+    expect(abbreviateAgentType("-".repeat(40))).toBe("--------");
+    // …and every real spelling is comfortably inside it.
+    expect(abbreviateAgentType("understand-anything:article-analyzer")).toBe("uaaa");
+    expect(abbreviateAgentType("code-review/empirical-finder")).toBe("cr/ef");
+  });
+});
+
+describe("gutterTail", () => {
+  test("the ordinary line: model, then effort, behind one separator each", () => {
+    expect(gutterTail({ ink: "gp", model: "opus-5", effort: "med" })).toBe(" · opus-5 · med");
+    expect(gutterTail({ ink: "gp", model: "opus-5" })).toBe(" · opus-5");
+  });
+
+  test("an empty segment leaves no dangling separator", () => {
+    // A row with no model used to render `gp · `, which reads as a label that
+    // failed to load rather than one that has nothing more to say.
+    expect(gutterTail({ ink: "gp", model: "" })).toBe("");
+    expect(gutterTail({ ink: "gp", model: "   " })).toBe("");
+    expect(gutterTail({ ink: "gp", model: "", effort: "—" })).toBe(" · —");
+    expect(gutterTail({ ink: "gp", model: "opus-5", effort: "" })).toBe(" · opus-5");
+  });
+
+  test("the whole line fits the gutter, ink included", () => {
+    // The line that overflowed at the old 168px gutter, now inside the cap.
+    const main = gutterTail({ ink: "main loop", model: "sonnet-4-5", effort: "med·high" });
+    expect(main).toBe(" · sonnet-4-5 · med·high");
+    expect("main loop".length + main.length).toBeLessThanOrEqual(GUTTER_MAX_CHARS);
+    // …and a line that cannot fit is cut to the cap, never past it.
+    const long = gutterTail({
+      ink: "abcdefgh",
+      model: "some-enormous-model-name",
+      effort: "med·high…",
+    });
+    expect("abcdefgh".length + long.length).toBeLessThanOrEqual(GUTTER_MAX_CHARS);
+  });
+
+  test("the MODEL gives up the characters, never the effort", () => {
+    // `—` says a read failed and `med·high` is what the column exists for;
+    // neither survives being cut, so the model is what shrinks.
+    const t = gutterTail({
+      ink: "main loop",
+      model: "sonnet-4-5[1m]",
+      effort: "med·high…",
+      maxChars: 30,
+    });
+    expect(t.endsWith(" · med·high…")).toBe(true);
+    expect(t).toContain("…");
+    expect("main loop".length + t.length).toBeLessThanOrEqual(30);
+    // With no room left at all the model drops out rather than printing "…".
+    const squeezed = gutterTail({ ink: "gp", model: "opus-5", effort: "—", maxChars: 8 });
+    expect(squeezed).toBe(" · —");
+  });
+
+  test("an unheard-of model is capped on its own, however much room there is", () => {
+    // 14 is `sonnet-4-5[1m]`, the longest real one; the gutter is the row's
+    // identity first and a model nobody has seen may not crowd it out.
+    expect(gutterTail({ ink: "gp", model: "x".repeat(40) })).toBe(" · " + "x".repeat(13) + "…");
+  });
+});
+
+describe("agentTypeAbbrevs", () => {
+  test("collisions get a numeric suffix, first appearance keeping the clean form", () => {
+    const map = agentTypeAbbrevs(["general-purpose", "git-push", "grand-plan"]);
+    expect(map["general-purpose"]).toBe("gp");
+    expect(map["git-push"]).toBe("gp2");
+    expect(map["grand-plan"]).toBe("gp3");
+    // Deterministic: the same list yields the same map.
+    expect(agentTypeAbbrevs(["general-purpose", "git-push", "grand-plan"])).toEqual(map);
+    // …and the order is the input's, so swapping it swaps who is clean.
+    const swapped = agentTypeAbbrevs(["git-push", "general-purpose"]);
+    expect(swapped["git-push"]).toBe("gp");
+    expect(swapped["general-purpose"]).toBe("gp2");
+  });
+
+  test("a repeated type is one entry; a blank type gets none", () => {
+    const map = agentTypeAbbrevs(["Explore", "Explore", "Explore"]);
+    expect(map).toEqual({ Explore: "exp" });
+    expect(agentTypeAbbrevs(["", "  "])).toEqual({});
+  });
+
+  test("a type spelled `constructor` lands as an own key", () => {
+    const map = agentTypeAbbrevs(["constructor", "code-reviewer"]);
+    expect(Object.hasOwn(map, "constructor")).toBe(true);
+    expect(map["constructor"]).toBe("con");
+  });
+
+  test("the map's size is the mix verdict the head and legend read", () => {
+    const one = agentTypeAbbrevs(["general-purpose", "general-purpose"]);
+    expect(uniformAgentType(one)).toBe("general-purpose");
+    expect(abbrevLegend(one)).toEqual([]); // the head says it once instead
+    const many = agentTypeAbbrevs(["general-purpose", "Explore"]);
+    expect(uniformAgentType(many)).toBe(null);
+    expect(abbrevLegend(many)).toEqual([
+      { abbrev: "gp", type: "general-purpose" },
+      { abbrev: "exp", type: "Explore" },
+    ]);
+    // No agents at all is not "one type".
+    expect(uniformAgentType(agentTypeAbbrevs([]))).toBe(null);
+  });
+});
+
+// The payload shape the honesty rules are decided from. Helpers rather than
+// literals so each test can state ONLY the fact it is about.
+const loaded = (x: Partial<EffortExtras>): EffortSource => ({
+  state: "loaded",
+  extras: { available: true, main: {}, agents: {}, ...x },
+});
+/** The acceptance session: 29 general-purpose agents, all at medium, plus main. */
+const uniformSession = (): EffortSource => {
+  const agents: Record<string, Record<string, number>> = {};
+  for (let i = 0; i < 29; i++) agents["a" + i] = { medium: 40 + i };
+  return loaded({ main: { medium: 271 }, agents });
+};
+const uniformRowIds = (): (string | null)[] => [
+  null,
+  ...Array.from({ length: 29 }, (_, i) => "a" + i),
+];
+
+describe("effortAvailability", () => {
+  test("the two states where the read succeeded", () => {
+    expect(effortAvailability(loaded({ main: { medium: 3 } }))).toBe("ok");
+    // Read fine, nothing named an effort — a real answer, not a failure.
+    expect(effortAvailability(loaded({ main: {} }))).toBe("ok");
+  });
+
+  test("the three ways it fails, and the one state that is not a failure", () => {
+    // 1. an incomplete MAIN read — the route omits `main` and says why.
+    expect(
+      effortAvailability(loaded({ main: undefined, effortUnavailable: "incomplete-transcript-read" })),
+    ).toBe("partial");
+    // …and the omission alone is enough, without the flag.
+    expect(effortAvailability(loaded({ main: undefined }))).toBe("partial");
+    // 2. no transcript at all.
+    expect(effortAvailability(loaded({ available: false, main: undefined }))).toBe("none");
+    // 3. the fetch itself rejected — no payload to read anything off.
+    expect(effortAvailability({ state: "failed" })).toBe("none");
+    // …and NOT a failure: the request is still in flight.
+    expect(effortAvailability({ state: "pending" })).toBe("pending");
+  });
+});
+
+describe("rowEffort", () => {
+  test("levels come back most-used first, ties alphabetical", () => {
+    const src = loaded({ agents: { a1: { low: 2, high: 9, medium: 9 } } });
+    expect(rowEffort("a1", src)).toEqual({
+      known: true,
+      levels: [
+        { level: "high", count: 9 },
+        { level: "medium", count: 9 },
+        { level: "low", count: 2 },
+      ],
+    });
+  });
+
+  test("a null id reads the main map, and its absence is not-known", () => {
+    expect(rowEffort(null, loaded({ main: { high: 4 } })).levels).toEqual([
+      { level: "high", count: 4 },
+    ]);
+    expect(rowEffort(null, loaded({ main: undefined }))).toEqual({ known: false, levels: [] });
+  });
+
+  test("an agent ABSENT from the map is unknown, not effort-free", () => {
+    // The whole distinction this PR exists for: `{}` is "read fine, no effort",
+    // absence is "its own file could not be read".
+    const src = loaded({ agents: { present: {} } });
+    expect(rowEffort("present", src)).toEqual({ known: true, levels: [] });
+    expect(rowEffort("absent", src)).toEqual({ known: false, levels: [] });
+    // Inherited properties are not entries.
+    expect(rowEffort("constructor", src).known).toBe(false);
+  });
+
+  test("nothing is known before the payload lands, or after it failed", () => {
+    expect(rowEffort("a1", { state: "pending" })).toEqual({ known: false, levels: [] });
+    expect(rowEffort("a1", { state: "failed" })).toEqual({ known: false, levels: [] });
+  });
+});
+
+describe("effortVerdict", () => {
+  test("the acceptance session: 29 agents plus main, all at medium", () => {
+    const v = effortVerdict(uniformRowIds(), uniformSession());
+    expect(v.availability).toBe("ok");
+    expect(v.voters).toBe(30);
+    expect(v.mixed).toBe(false);
+    expect(v.uniformLevel).toBe("medium");
+  });
+
+  test("two rows at different levels is mixed", () => {
+    const src = loaded({ main: { medium: 5 }, agents: { a1: { high: 2 } } });
+    const v = effortVerdict([null, "a1"], src);
+    expect(v.mixed).toBe(true);
+    expect(v.uniformLevel).toBe(null);
+  });
+
+  test("one row that changed effort mid-run is enough to be mixed", () => {
+    const src = loaded({ main: { medium: 9, high: 2 } });
+    const v = effortVerdict([null], src);
+    expect(v.mixed).toBe(true);
+    expect(v.uniformLevel).toBe(null);
+    // …and that row prints its levels most-used first.
+    expect(formatRowEffort(rowEffort(null, src))).toBe("med·high");
+  });
+
+  test("a row that named NO effort does not read as 'all medium'", () => {
+    // Otherwise the head would claim medium over a row that ran at none.
+    const src = loaded({ main: { medium: 5 }, agents: { a1: {} } });
+    const v = effortVerdict([null, "a1"], src);
+    expect(v.voters).toBe(2);
+    expect(v.mixed).toBe(true);
+    expect(v.uniformLevel).toBe(null);
+    // Where NOBODY named one, there is no mix and nothing to say.
+    const silent = effortVerdict([null, "a1"], loaded({ main: {}, agents: { a1: {} } }));
+    expect(silent.mixed).toBe(false);
+    expect(silent.anyLevels).toBe(false);
+    expect(effortHeadClause(silent)).toBe(null);
+  });
+
+  test("an agent absent from the map does not vote", () => {
+    // `gone` knows nothing, so it can neither create a mix nor break one.
+    const src = loaded({ main: { medium: 5 }, agents: { a1: { medium: 3 } } });
+    const v = effortVerdict([null, "a1", "gone"], src);
+    expect(v.voters).toBe(2);
+    expect(v.mixed).toBe(false);
+    expect(v.uniformLevel).toBe("medium");
+    // …and it renders as an explicit "unknown", never as silence.
+    expect(formatRowEffort(rowEffort("gone", src))).toBe("—");
+    expect(effortTooltipLine(rowEffort("gone", src), v.availability)).toMatch(
+      /could not be read/,
+    );
+  });
+
+  test("…but it DOES make the read partial, and the head stop claiming", () => {
+    // The other half of "does not vote": a row nobody could read is a row the
+    // session-wide claim cannot cover. Left at `ok` the head said "all medium
+    // effort" over it AND `auto` hid the `—` that would have shown it.
+    const src = loaded({ main: { medium: 10 }, agents: {} });
+    const v = effortVerdict([null, "a1"], src);
+    expect(v.voters).toBe(1);
+    expect(v.unreadRows).toBe(1);
+    // The payload's own answer is "ok" — the route reported no failure at all.
+    expect(effortAvailability(src)).toBe("ok");
+    expect(v.availability).toBe("partial");
+    expect(effortHeadClause(v)).toBe("effort unknown — transcript only partly read");
+    // …so the `—` is drawn without the reader having to ask for it.
+    expect(showRowEffort(v, "auto")).toBe(true);
+    expect(formatRowEffort(rowEffort("a1", src))).toBe("—");
+  });
+
+  test("every row read is not partial, and voters counts rows not maps", () => {
+    // The uniform acceptance session: 30 rows, 30 voters, nothing withheld.
+    const v = effortVerdict(uniformRowIds(), uniformSession());
+    expect(v.unreadRows).toBe(0);
+    expect(v.availability).toBe("ok");
+    // A payload carrying MORE agents than the chart draws is not partial either
+    // — the count that matters is the rows, not the map.
+    const extra = effortVerdict([null], loaded({ main: {}, agents: { a1: {}, a2: {} } }));
+    expect(extra.unreadRows).toBe(0);
+    expect(extra.availability).toBe("ok");
+  });
+
+  test("a total loss stays 'none', a pending read stays 'pending'", () => {
+    // Unread rows are everywhere in both, and neither is "partly read": one read
+    // nothing, the other has not finished reading.
+    expect(effortVerdict([null, "a1"], { state: "failed" }).availability).toBe("none");
+    expect(effortVerdict([null, "a1"], loaded({ available: false })).availability).toBe("none");
+    expect(effortVerdict([null, "a1"], { state: "pending" }).availability).toBe("pending");
+    expect(effortVerdict([null, "a1"], { state: "pending" }).unreadRows).toBe(2);
+  });
+});
+
+describe("formatRowEffort / effortShort / effortTooltipLine", () => {
+  test("medium abbreviates, other levels stay verbatim", () => {
+    expect(effortShort("medium")).toBe("med");
+    expect(effortShort("high")).toBe("high");
+    expect(effortShort("low")).toBe("low");
+    expect(effortShort("xhigh")).toBe("xhigh");
+  });
+
+  test("the gutter caps at two levels; the tooltip lists them all", () => {
+    const src = loaded({ agents: { a1: { medium: 9, high: 4, low: 1 } } });
+    const e = rowEffort("a1", src);
+    expect(formatRowEffort(e)).toBe("med·high…");
+    expect(effortTooltipLine(e, "ok")).toBe("effort: medium 9 · high 4 · low 1");
+  });
+
+  test("read fine with no effort is silent in BOTH the gutter and the tooltip", () => {
+    const e = rowEffort("a1", loaded({ agents: { a1: {} } }));
+    expect(formatRowEffort(e)).toBe("");
+    expect(effortTooltipLine(e, "ok")).toBe(null);
+  });
+
+  test("an unread row's tooltip blames the read that actually failed", () => {
+    const unread = rowEffort("gone", loaded({ agents: {} }));
+    // This row's own file fell short — the rest of the session read fine.
+    expect(effortTooltipLine(unread, "partial")).toBe(
+      "effort: unknown — this row's transcript could not be read in full",
+    );
+    // Nothing was read at all: sending the reader after a broken
+    // `agent-<id>.jsonl` that is sitting on disk intact is a wrong answer.
+    expect(effortTooltipLine(unread, "none")).toBe(
+      "effort: unknown — no transcript was read for this session",
+    );
+    // Still in flight — an accusation, not yet a fact.
+    expect(effortTooltipLine(unread, "pending")).toBe(null);
+    // …and pending withholds the counts too, not just the failure line.
+    expect(effortTooltipLine(rowEffort("a1", loaded({ agents: { a1: { high: 2 } } })), "pending")).toBe(
+      null,
+    );
+  });
+});
+
+describe("showRowEffort", () => {
+  const uniform = () => effortVerdict(uniformRowIds(), uniformSession());
+  const mixed = () =>
+    effortVerdict([null, "a1"], loaded({ main: { medium: 5 }, agents: { a1: { high: 1 } } }));
+  const partial = () =>
+    effortVerdict([null, "a1"], loaded({ main: undefined, agents: { a1: { high: 1 } } }));
+
+  test("auto: only when the head cannot state it once", () => {
+    expect(showRowEffort(uniform(), "auto")).toBe(false);
+    expect(showRowEffort(mixed(), "auto")).toBe(true);
+    // A partial read has no session-wide claim to make, so the rows carry it.
+    expect(showRowEffort(partial(), "auto")).toBe(true);
+  });
+
+  test("always and off override the verdict", () => {
+    expect(showRowEffort(uniform(), "always")).toBe(true);
+    expect(showRowEffort(mixed(), "off")).toBe(false);
+  });
+
+  test("no mode can show what is not there", () => {
+    const pending = effortVerdict([null], { state: "pending" });
+    const none = effortVerdict([null], { state: "failed" });
+    for (const mode of ["auto", "always", "off"] as const) {
+      expect(showRowEffort(pending, mode)).toBe(false);
+      // Every row would carry an identical "—" under a head that already
+      // says why; the head is the honest place for a session-wide loss.
+      expect(showRowEffort(none, mode)).toBe(false);
+    }
+  });
+});
+
+describe("showEffortToggle", () => {
+  test("shown when a mode could reveal something, hidden when none could", () => {
+    // A level to print.
+    expect(showEffortToggle(effortVerdict(uniformRowIds(), uniformSession()))).toBe(true);
+    // Nothing but a row that will print "—" — the case with no levels at all,
+    // where the old `anyLevels || partial` predicate still worked only by
+    // accident of the availability, and did not work when it was `ok`.
+    expect(showEffortToggle(effortVerdict([null, "a1"], loaded({ main: {}, agents: {} })))).toBe(
+      true,
+    );
+  });
+
+  test("never an inert button", () => {
+    // available:false with a non-empty map: no mode shows a segment (the head
+    // already said nothing was read), so the button had nothing to do.
+    const dead = effortVerdict(
+      [null, "a1"],
+      loaded({ available: false, agents: { a1: { high: 3 } } }),
+    );
+    expect(showRowEffort(dead, "always")).toBe(false);
+    expect(showEffortToggle(dead)).toBe(false);
+    // Nothing has landed yet.
+    expect(showEffortToggle(effortVerdict([null], { state: "pending" }))).toBe(false);
+    // Read through, every row accounted for, nobody named an effort: there is
+    // no segment any mode could put on a row.
+    expect(
+      showEffortToggle(effortVerdict([null, "a1"], loaded({ main: {}, agents: { a1: {} } }))),
+    ).toBe(false);
+  });
+
+  test("the button and the segment it controls agree", () => {
+    // The property, over every shape above: a mode that shows something implies
+    // a button to change it.
+    const shapes: EffortSource[] = [
+      uniformSession(),
+      loaded({ main: { medium: 5 }, agents: { a1: { high: 1 } } }),
+      loaded({ main: {}, agents: {} }),
+      loaded({ main: undefined, agents: { a1: { high: 1 } } }),
+      loaded({ main: {}, agents: { a1: {} } }),
+      loaded({ available: false, agents: { a1: { high: 3 } } }),
+      { state: "pending" },
+      { state: "failed" },
+    ];
+    for (const src of shapes) {
+      const v = effortVerdict([null, "a1"], src);
+      for (const mode of ["auto", "always", "off"] as const) {
+        const rowsSay = showRowEffort(v, mode) && (v.anyLevels || v.unreadRows > 0);
+        if (rowsSay) expect(showEffortToggle(v)).toBe(true);
+      }
+    }
+  });
+});
+
+describe("timelineHeadSummary", () => {
+  test("the acceptance line", () => {
+    expect(
+      timelineHeadSummary({
+        agentCount: 29,
+        uniformType: "general-purpose",
+        verdict: effortVerdict(uniformRowIds(), uniformSession()),
+      }),
+    ).toBe("29 agents · all general-purpose · all medium effort");
+  });
+
+  test("a mixed session drops the clauses it cannot state", () => {
+    const verdict = effortVerdict(
+      [null, "a1"],
+      loaded({ main: { medium: 5 }, agents: { a1: { high: 1 } } }),
+    );
+    // No type clause (the legend carries it), no effort clause (the rows do).
+    expect(timelineHeadSummary({ agentCount: 12, uniformType: null, verdict })).toBe("12 agents");
+  });
+
+  test("the head says nothing about effort until the payload lands", () => {
+    const verdict = effortVerdict([null, "a1"], { state: "pending" });
+    expect(timelineHeadSummary({ agentCount: 2, uniformType: "Explore", verdict })).toBe(
+      "2 agents · all Explore",
+    );
+  });
+
+  test("each of the three unavailable shapes says so out loud", () => {
+    const head = (src: EffortSource) =>
+      timelineHeadSummary({
+        agentCount: 3,
+        uniformType: "general-purpose",
+        verdict: effortVerdict([null, "a1"], src),
+      });
+    // 1. the main read was incomplete — some of it WAS counted.
+    expect(head(loaded({ main: undefined, effortUnavailable: "incomplete-transcript-read" }))).toBe(
+      "3 agents · all general-purpose · effort unknown — transcript only partly read",
+    );
+    // 2. no transcript at all.
+    expect(head(loaded({ available: false, main: undefined }))).toBe(
+      "3 agents · all general-purpose · effort unknown — no transcript read",
+    );
+    // 3. the fetch rejected — the shape with no payload to inspect.
+    expect(head({ state: "failed" })).toBe(
+      "3 agents · all general-purpose · effort unknown — no transcript read",
+    );
+  });
+
+  test("a uniform `none` is a fact about the turns, not a failed read", () => {
+    // `none` is a real recorded level, and "all none effort" reads as "we could
+    // not determine it" — the one thing this panel must never be mistaken
+    // about. It must not borrow any wording the unavailable states use.
+    const verdict = effortVerdict(
+      [null, "a1"],
+      loaded({ main: { none: 20 }, agents: { a1: { none: 4 } } }),
+    );
+    expect(verdict.uniformLevel).toBe("none");
+    expect(effortHeadClause(verdict)).toBe("all turns at effort none");
+    expect(effortHeadClause(verdict)).not.toContain("unknown");
+    expect(timelineHeadSummary({ agentCount: 1, uniformType: "Explore", verdict })).toBe(
+      "1 agent · all Explore · all turns at effort none",
+    );
+    // Every other level keeps the plain wording.
+    const high = effortVerdict([null], loaded({ main: { high: 3 } }));
+    expect(effortHeadClause(high)).toBe("all high effort");
+  });
+
+  test("the agent count is singular, plural, or none", () => {
+    const verdict = effortVerdict([], { state: "pending" });
+    expect(timelineHeadSummary({ agentCount: 1, uniformType: null, verdict })).toBe("1 agent");
+    expect(timelineHeadSummary({ agentCount: 0, uniformType: null, verdict })).toBe("no subagents");
+  });
+});
+
+describe("effortChangesTimeline", () => {
+  test("a payload with a level to print, or a failure to admit, is worth a rebuild", () => {
+    expect(effortChangesTimeline({ available: true, main: { medium: 1 }, agents: {} }, [null])).toBe(
+      true,
+    );
+    expect(
+      effortChangesTimeline({ available: true, main: {}, agents: { a1: { high: 2 } } }, [
+        null,
+        "a1",
+      ]),
+    ).toBe(true);
+    expect(effortChangesTimeline({ available: false, agents: {} }, [null])).toBe(true);
+    expect(
+      effortChangesTimeline({ available: true, agents: {}, effortUnavailable: "incomplete" }, [
+        null,
+      ]),
+    ).toBe(true);
+  });
+
+  test("a session that predates the effort field is not", () => {
+    // Rebuilding would re-render byte-identical SVG and yank focus to the
+    // first bar for it.
+    expect(
+      effortChangesTimeline({ available: true, main: {}, agents: { a1: {}, a2: {} } }, [
+        null,
+        "a1",
+        "a2",
+      ]),
+    ).toBe(false);
+  });
+
+  test("a row the payload cannot account for IS a rebuild", () => {
+    // The real session f9278761: available, an empty main, and its one agent
+    // absent from the map. Read off the payload alone this said "nothing to
+    // draw", so the row's `—` and its tooltip did not appear until an unrelated
+    // resize rebuilt the panel.
+    const extras: EffortExtras = { available: true, main: {}, agents: {} };
+    expect(effortChangesTimeline(extras, [null, "a1"])).toBe(true);
+    // …and the same payload against the rows it DOES account for is still not.
+    expect(effortChangesTimeline(extras, [null])).toBe(false);
+  });
+
+  test("the reader's display mode cannot change the answer", () => {
+    // `always` is the most permissive mode there is, and `showEffortToggle`
+    // already asks the question of it — so a payload that is not worth a
+    // rebuild in `auto` is not worth one in `always` either. Anything a mode
+    // could reveal implies a toggle, which is a term of the predicate.
+    const payloads: EffortExtras[] = [
+      { available: true, main: {}, agents: { a1: {} } },
+      { available: true, main: { medium: 4 }, agents: { a1: { medium: 4 } } },
+      { available: true, main: {}, agents: {} },
+      { available: false, agents: {} },
+    ];
+    for (const extras of payloads) {
+      const rowIds = [null, "a1"];
+      const v = effortVerdict(rowIds, { state: "loaded", extras });
+      const drawsSomething =
+        effortHeadClause(v) !== null ||
+        (["auto", "always", "off"] as const).some(
+          (m) => showRowEffort(v, m) && (v.anyLevels || v.unreadRows > 0),
+        );
+      expect(effortChangesTimeline(extras, rowIds)).toBe(drawsSomething);
+    }
   });
 });
