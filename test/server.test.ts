@@ -1820,8 +1820,8 @@ describe("GET /api/session-extras", () => {
     );
 
     // An agent transcript over the per-agent byte budget (8 MB): skipped whole
-    // by `streamTranscriptFiles`, which is exactly the case the prototype's
-    // discarded return value hid.
+    // by `streamTranscriptFiles`, which is exactly the case the pre-promotion
+    // prototype route's discarded return value hid (deleted in #58).
     const bigMain = join(xdir, "x-bigagent.jsonl");
     writeFileSync(bigMain, easst("x-bigagent", "bg1", "high"));
     xstore.upsert(xrow({ messageId: "xbg", sessionId: "x-bigagent", sourceFile: bigMain }));
@@ -2072,12 +2072,15 @@ describe("GET /api/session-extras", () => {
     expect(unknown.body.error).toBe("session not found");
   });
 
-  test("the pre-promotion /api/proto path is the same handler", async () => {
+  test("the pre-promotion /api/proto alias is gone, the promoted path answers", async () => {
+    // The prototype it existed for (proto/index.html, served at /proto) is
+    // deleted, so the alias 404s like any other unrouted path — while the
+    // promoted route it aliased is untouched.
     const promoted = await xget("/api/session-extras?id=x-main");
+    expect(promoted.status).toBe(200);
     const proto = await xget("/api/proto/session-extras?id=x-main");
-    expect(proto.status).toBe(200);
-    expect(proto.body.main).toEqual(promoted.body.main);
-    expect(proto.body.aiTitle).toBe(promoted.body.aiTitle);
+    expect(proto.status).toBe(404);
+    expect(proto.body.error).toBe("not found");
   });
 
   test("only the TOP-LEVEL effort counts — a nested one is not an effort", async () => {
@@ -4547,11 +4550,17 @@ describe("GET /api/session-titles", () => {
     expect(body.titles["t-big"]).toBe("the prompt that shared a line with a pasted image");
   });
 
-  test("the pre-promotion /api/proto/session-titles path still answers", async () => {
-    // proto/index.html (served at /proto) fetches it; same handler, same body.
+  test("the prototype's three paths are gone; the promoted route stays", async () => {
+    // proto/index.html and its two pre-promotion API aliases were deleted once
+    // the layout they specified shipped. All three now fall through to the
+    // catch-all 404 — this is the assertion that keeps them deleted.
     const promoted = await tget("/api/session-titles?limit=5");
-    const proto = await tget("/api/proto/session-titles?limit=5");
-    expect(proto.status).toBe(200);
-    expect(proto.body).toEqual(promoted.body);
+    expect(promoted.status).toBe(200);
+    // `/api/proto/session-extras` has its own guard in the session-extras describe.
+    for (const path of ["/proto", "/api/proto/session-titles"]) {
+      const gone = await tget(path);
+      expect(gone.status).toBe(404);
+      expect(gone.body.error).toBe("not found");
+    }
   });
 });

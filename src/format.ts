@@ -433,7 +433,7 @@ export function timelineTimeLabel(d: Date, withDate: boolean): string {
  * NaN/Infinity wide.
  *
  * The rank is `floor((n - 1) * p)`, so p=0 is the minimum and p=1 the maximum.
- * NOT the prototype's `floor(n * p)`: that lands on the last index for every
+ * NOT the deleted layout prototype's `floor(n * p)`: that lands on the last index for every
  * n ≤ 20 (`floor(20 * 0.95) === 19`), which makes p95 mean "the max" for exactly
  * the short lists where a single outlier is most visible — the thing this is
  * here to avoid. The two agree to within one index once a list is long enough
@@ -476,7 +476,7 @@ export function sessionBarScale(values: number[]): number {
 
 /**
  * The thresholds the session list emphasises against, inherited verbatim from
- * the layout prototype. `high` is "big by any standard" — $50, 4 h, 500 messages
+ * the pre-promotion layout prototype (deleted in #58). `high` is "big by any standard" — $50, 4 h, 500 messages
  * — and `mid` is the "worth noticing" step below it: $10, 90 minutes, 150
  * messages. The mids are hand-picked round numbers a reader can hold, NOT a
  * fixed ratio of `high` (they work out to a fifth, three eighths and three

@@ -2475,19 +2475,6 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         headers: { "content-type": "text/html; charset=utf-8" },
       });
     }
-    if (path === "/proto" || path === "/proto/") {
-      // PROTOTYPE ONLY: the layout sandbox (proto/index.html), read fresh from
-      // disk on every request so editing it needs no restart. Never bundled and
-      // never cached — it is a scratch page, not part of the dashboard.
-      const file = Bun.file(new URL("../proto/index.html", import.meta.url).pathname);
-      if (!(await file.exists())) return new Response("no prototype", { status: 404 });
-      return new Response(await file.text(), {
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-store",
-        },
-      });
-    }
     if (path === "/app.js") {
       return new Response(await buildClient(), {
         headers: {
@@ -2754,10 +2741,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       for (const [agentId, text] of Object.entries(described)) previews[agentId] = text;
       return json({ sessionId: id, previews });
     }
-    // `/api/proto/session-titles` is the same handler under its pre-promotion
-    // path: proto/index.html (the layout spec, still served at `/proto`) fetches
-    // that one, and the alias goes when the prototype directory does.
-    if (path === "/api/session-titles" || path === "/api/proto/session-titles") {
+    if (path === "/api/session-titles") {
       // Longer session-list titles than the stored ones, for the project page's
       // Sessions tab. `session_meta.title` is capped at SESSION_TITLE_MAX (120)
       // AT SCAN TIME and written INSERT OR IGNORE, so raising the constant would
@@ -2806,13 +2790,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       });
       return json({ project: project ?? null, titles });
     }
-    // `/api/proto/session-extras` is the same handler under its pre-promotion
-    // path, exactly like `/api/proto/session-titles` above: proto/index.html
-    // (the layout spec, still served at `/proto`) fetches that one, and the
-    // alias goes when the prototype directory does. The prototype already
-    // tolerates an absent `main` (`if (!mix) return []`), so the honesty fields
-    // this route adds cost it nothing.
-    if (path === "/api/session-extras" || path === "/api/proto/session-extras") {
+    if (path === "/api/session-extras") {
       // Two facts the store does not carry, read on demand off the transcripts:
       //   - `aiTitle`: Claude Code's own short session title (`type:"ai-title"`
       //     lines in the main transcript), a far better H1 than the first 120
