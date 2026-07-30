@@ -107,6 +107,183 @@ export function monthStartStr(now: Date = new Date()): string {
   return ymd(new Date(now.getFullYear(), now.getMonth(), 1));
 }
 
+// --- Model identity (colour + label) -----------------------------------------
+
+/**
+ * The model families this module knows how to colour. Every family named here
+ * must also have a version ladder (`MODEL_VERSION_LADDERS` is a `Record` over
+ * this union), so adding a sixth family without a ladder is a compile error
+ * rather than a silent fall-through.
+ */
+type ModelFamily = "opus" | "sonnet" | "haiku" | "fable" | "mythos";
+
+/** A family's versions, newest first — non-empty, so `[0]` is always a version. */
+type VersionLadder = readonly [number, ...number[]];
+
+/**
+ * Per-family colour anchor. The hex literal is the single source of truth: hue
+ * and saturation for the family's darker shades are derived from it, and the
+ * family's newest shipped version returns it verbatim (see `modelColor`).
+ * Matched in order, first `includes` hit wins — an array rather than a `Record`
+ * because that match order is part of the contract.
+ */
+const MODEL_FAMILIES: [family: ModelFamily, hex: string][] = [
+  ["opus", "#4c9aff"],
+  ["sonnet", "#7ee787"],
+  ["haiku", "#d2a8ff"],
+  ["fable", "#f0a35e"],
+  ["mythos", "#ff7b9c"],
+];
+
+/**
+ * Each family's version ladder, newest first. A version's INDEX here is its
+ * rank, which picks its lightness — so these hold exactly the versions that
+ * exist in the corpus and nothing else. A speculative head (say `haiku: [50,
+ * 45]` for an unshipped haiku-5) would demote the shipped haiku to rank 1 and,
+ * on a two-entry ladder, hand it the whole range in one step — the current
+ * `claude-haiku-4-5-*` would go from #d2a8ff to the darkest shade. With
+ * single-entry ladders it stays rank 0 and byte-identical to before.
+ *
+ * Versions are the two-digit form from `modelVersion` (5 -> 50, 4-8 -> 48).
+ * Newest first, so the head doubles as "the current generation" (see
+ * `modelVersion`) — the tuple type keeps a ladder from being empty, which is
+ * what makes that head lookup total.
+ */
+export const MODEL_VERSION_LADDERS: Record<ModelFamily, VersionLadder> = {
+  opus: [50, 48, 47, 46, 45],
+  sonnet: [50, 46, 45, 40],
+  haiku: [45],
+  fable: [50],
+  mythos: [50],
+};
+
+/** Lightness (%) of a family's oldest ranked version — the bottom of the ramp. */
+const MODEL_OLDEST_L = 38;
+/** Saturation/lightness (%) for a version missing from its family's ladder. */
+const MODEL_UNRANKED_S = 45;
+const MODEL_UNRANKED_L = 55;
+
+/** An HSL triple in CSS units: h in degrees, s and l in percent. */
+export interface Hsl {
+  h: number;
+  s: number;
+  l: number;
+}
+
+/**
+ * Convert a `#rrggbb` literal to HSL. Used to derive the family shade ramps.
+ *
+ * The six-digit form is the whole contract: anything else throws rather than
+ * returning a plausible-looking wrong colour. `#fff` would otherwise parse as
+ * 0x000fff (a blue), and a non-hex string as NaN (black).
+ */
+export function hexToHsl(hex: string): Hsl {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) {
+    throw new Error(`hexToHsl expects a #rrggbb literal, got ${JSON.stringify(hex)}`);
+  }
+  const n = parseInt(hex.replace("#", ""), 16);
+  const r = ((n >> 16) & 0xff) / 255;
+  const g = ((n >> 8) & 0xff) / 255;
+  const b = (n & 0xff) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return { h: 0, s: 0, l: l * 100 };
+  const s = d / (1 - Math.abs(2 * l - 1));
+  let h: number;
+  if (max === r) h = 60 * (((g - b) / d + 6) % 6);
+  else if (max === g) h = 60 * ((b - r) / d + 2);
+  else h = 60 * ((r - g) / d + 4);
+  return { h, s: s * 100, l: l * 100 };
+}
+
+/** Version digits of one side of the family name, date/bracket noise removed. */
+function versionDigits(part: string): string {
+  return part
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/(?<!\d)\d{8}(?!\d)/g, "")
+    .replace(/\D/g, "");
+}
+
+/** Sentinel from `modelVersion`: no ladder rank, so `modelColor` washes it out. */
+const MODEL_VERSION_UNRANKED = -1;
+
+/**
+ * The two-digit version encoded in a model id, relative to its family name:
+ * `opus-5` -> 50, `opus-4-8` -> 48, `haiku-4-5-20251001` -> 45.
+ *
+ * A trailing date token and a bracketed context variant are stripped FIRST, so
+ * `claude-sonnet-4-20250514` does not read "42" out of the date and
+ * `claude-opus-5[1m]` reduces to `claude-opus-5`. Without that, the dated and
+ * bracketed spellings of a model would get a different colour from the plain
+ * one.
+ *
+ * Two id shapes carry no version AFTER the family name, and they must not be
+ * conflated:
+ * - Nothing before it either (`claude-opus`, `claude-haiku-latest`) reads as
+ *   the family's current generation — the HEAD of its ladder, whatever that is:
+ *   50 for opus, but 45 for haiku, whose newest shipped version is 4-5.
+ * - Legacy pre-4 ids put the version BEFORE the family name
+ *   (`claude-3-opus-20240229`, `claude-3-5-sonnet-20241022`). Those are the
+ *   OLDEST ids in the corpus, so reading them as the current generation would
+ *   paint claude-3-opus the same blue as claude-opus-5 — and each other. They
+ *   get no rank, which routes them to the washout shade.
+ */
+function modelVersion(lowerId: string, family: string, ladder: VersionLadder): number {
+  const parts = lowerId.split(family);
+  const after = versionDigits(parts[1] ?? "").slice(0, 2);
+  if (after !== "") return Number(after.padEnd(2, "0"));
+  return versionDigits(parts[0] ?? "") === "" ? ladder[0] : MODEL_VERSION_UNRANKED;
+}
+
+/**
+ * Stable per-model colour: the family fixes hue and saturation, and the
+ * version's rank within that family's ladder fixes lightness, so the newest
+ * version of a family is its brightest and superseded versions step darker.
+ * Nothing depends on what else is on screen, and nothing depends on the id's
+ * date suffix or context-variant bracket.
+ *
+ * - Rank 0 (the family's newest shipped version) returns the hex literal
+ *   verbatim rather than a recomputed HSL: the round trip is lossy (#4c9aff ->
+ *   hsl(214 100% 65%) -> #4d97ff), and every model in the corpus today is a
+ *   rank-0 or older version, so recomputing would nudge live colours.
+ * - A version ABSENT from the ladder — a model that shipped after this table
+ *   was written, or a legacy pre-4 id whose version precedes the family name —
+ *   renders as the family hue washed out (lower saturation, mid lightness):
+ *   recognisably in the family, deliberately not a ranked shade. It gets no
+ *   rank in either direction; ranking it below the tail would twin the oldest
+ *   version and ranking it at 0 would twin the newest, and a new major release
+ *   is the likelier case. All un-laddered versions of one family share this one
+ *   shade, so two of them are family-distinct but not version-distinct.
+ * - An unknown FAMILY still falls back to a deterministic hash -> hue so it
+ *   stays consistent across repaints.
+ *
+ * Shared by the chart segments, timeline bars and legend swatches.
+ */
+export function modelColor(model: string): string {
+  const m = model.toLowerCase();
+  const fam = MODEL_FAMILIES.find(([family]) => m.includes(family));
+  if (!fam) {
+    let h = 0;
+    for (let i = 0; i < model.length; i++) h = (h * 31 + model.charCodeAt(i)) >>> 0;
+    return `hsl(${h % 360} 55% 60%)`;
+  }
+  const [family, hex] = fam;
+  const ladder = MODEL_VERSION_LADDERS[family];
+  const rank = ladder.indexOf(modelVersion(m, family, ladder));
+  if (rank === 0) return hex;
+  const { h, s, l } = hexToHsl(hex);
+  if (rank < 0) return `hsl(${Math.round(h)} ${MODEL_UNRANKED_S}% ${MODEL_UNRANKED_L}%)`;
+  const step = (l - MODEL_OLDEST_L) / Math.max(1, ladder.length - 1);
+  return `hsl(${Math.round(h)} ${Math.round(s)}% ${Math.round(l - rank * step)}%)`;
+}
+
+/** Short model label for the legend (drop the "claude-" prefix). */
+export function modelLabel(model: string): string {
+  return model.replace(/^claude-/, "");
+}
+
 // --- Chart scaling (hand-rolled SVG bars, no chart library) -------------------
 
 /** Round `v` up to a "nice" 1/2/2.5/5 * 10^k value for a clean axis top. */

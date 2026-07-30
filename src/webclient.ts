@@ -12,6 +12,8 @@ import {
   formatTokens,
   formatUsd,
   localHm,
+  modelColor,
+  modelLabel,
   prepSessionHours,
   timelineSpansDays,
   timelineTimeLabel,
@@ -1668,28 +1670,6 @@ let overviewMetric: OverviewMetric = loadOverviewMetric();
 // section (toggles 1h/24h/7d, defaults to 24h) so it stays independent of the
 // overview panel above.
 let detailWindowMin = 1440;
-
-/**
- * Stable per-model color: known tiers get a fixed hue; unknown ids get a
- * deterministic hash → hue so they stay consistent across repaints. Shared by
- * the chart segments and legend swatches.
- */
-function modelColor(model: string): string {
-  const m = model.toLowerCase();
-  if (m.includes("opus")) return "#4c9aff";
-  if (m.includes("sonnet")) return "#7ee787";
-  if (m.includes("haiku")) return "#d2a8ff";
-  if (m.includes("fable")) return "#f0a35e";
-  if (m.includes("mythos")) return "#ff7b9c";
-  let h = 0;
-  for (let i = 0; i < model.length; i++) h = (h * 31 + model.charCodeAt(i)) >>> 0;
-  return `hsl(${h % 360} 55% 60%)`;
-}
-
-/** Short model label for the legend (drop the "claude-" prefix). */
-function modelLabel(model: string): string {
-  return model.replace(/^claude-/, "");
-}
 
 /**
  * The shared color legend (a swatch + label row per model). Callers pass the

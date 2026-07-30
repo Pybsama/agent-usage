@@ -225,8 +225,8 @@ segments colored by model), sorted biggest-first, click-through to the project
 detail. This is the project dimension Grafana/OTel lacks, so it complements
 rather than duplicates the Track A time-series. A window toggle (**Since reset**
 default / **1h** / **24h** / **7d**) and a Cost/Tokens toggle sit in the header; a
-shared color legend maps segments to models. **Since reset** spans usage since the
-last weekly limit reset — the same window as the *Weekly · all models* gauge (the
+shared color legend maps segments to models (how each color is picked: below).
+**Since reset** spans usage since the last weekly limit reset — the same window as the *Weekly · all models* gauge (the
 server resolves the reset instant from the rate-limit snapshot, falling back to a
 trailing 7 days when none is available), so the panel lines up with what the gauge
 is measuring. The ephemeral session scratchpads (see the Projects tree) fold into a
@@ -238,6 +238,18 @@ remote-host (Mac Pro) rows arrive only via the ~10-min push/sync job, so remote
 activity can lag up to ~10 min. The panel labels this honestly. Changing the
 interval takes effect only after `make install` (re-renders the LaunchAgent), not
 `make restart`.
+
+**Model colors** (this legend, the waterfall and every model swatch). A model's
+*family* fixes the hue (opus blue, sonnet green, haiku purple, fable orange,
+mythos pink) and its *version* fixes the lightness, so the newest version of a
+family keeps that family's color and superseded ones step darker (`opus-4-6` is
+a darker blue than `opus-5`). A date suffix or a context-variant bracket never changes the color —
+`claude-opus-5[1m]` and `claude-opus-5` are the same blue. A version the table
+doesn't know yet renders as a washed-out member of its family rather than
+borrowing a neighbour's shade: **a washed-out swatch means that version is
+missing from its family's ladder in `src/format.ts` — add it there** (newest
+first). All un-laddered versions of one family share that single washout shade,
+so until they are added two unknown versions of a family look identical.
 
 **Session drill-down.** Clicking a session opens its detail page: a
 cost/tokens/duration stat row (the cost card splits main loop vs delegated
