@@ -1859,16 +1859,28 @@ function loadOverviewMetric(): OverviewMetric {
   return localStorage.getItem(OVERVIEW_METRIC_KEY) === "tokens" ? "tokens" : "cost";
 }
 let overviewMetric: OverviewMetric = loadOverviewMetric();
-// Same idea, but its OWN var for the project detail page's "Recent activity"
-// section (toggles 1h/24h/7d, defaults to 24h) so it stays independent of the
-// overview panel above.
-let detailWindowMin = 1440;
+
+/**
+ * Set by the project page while it is on screen (see `renderDetail`), null on
+ * every other route.
+ *
+ * The window/metric bar is shared verbatim with the overview — same buttons,
+ * same localStorage keys, so a choice made on either page is the choice on the
+ * other — but the WORK a click does is not: `setOverviewWindow`'s four
+ * unscoped fetches are the overview's panels, and off the overview they are
+ * four wasted all-projects round trips that refresh nothing on screen (and
+ * whose trailing `renderRoute()` would rebuild the project page from scratch,
+ * blanking the Sessions tab's filter and scroll on the very control the user
+ * just clicked). When this hook is set, the two setters hand the click to it
+ * and do nothing else.
+ */
+let projectWindowHook: ((changed: "window" | "metric") => void) | null = null;
 
 /**
  * The shared color legend (a swatch + label row per model). Callers pass the
  * models in the order to show them, a per-model `label` (the detail panel adds
- * `· cost · tokens`), and `include` to drop models with no usage in the active
- * metric so a swatch never dangles without a matching bar segment.
+ * `· cost · tokens`), and `include` to drop models with nothing to show, so a
+ * swatch never dangles without anything it could be naming.
  */
 function modelLegend(
   models: ModelUsage[],
@@ -1888,6 +1900,26 @@ function modelLegend(
 /** Human label for the current window ("hour", "24 hours", "7 days", …, or "N min"). */
 function windowLabel(min: number): string {
   return OVERVIEW_WINDOWS.find((w) => w.min === min)?.label ?? `${min} min`;
+}
+
+/**
+ * A window as a scope phrase, in the two grammars the panels need: a heading
+ * ("Last 6 hours") and a sentence tail ("in the last 6 hours"). "Since reset" is
+ * open-ended — server-anchored to the weekly limit reset — so it reads
+ * differently from the fixed rolling windows.
+ *
+ * `win` defaults to the live selection, but any panel labelling data it is
+ * HOLDING must pass the window that data was fetched for: the global moves the
+ * moment the bar is clicked, and a repaint mid-fetch would otherwise put old
+ * numbers under the new window's name. `renderRecent` (which labels off its own
+ * response) is the same call, so the two are phrased identically by
+ * construction rather than by two copies of the same strings.
+ */
+function overviewScopeLabel(win: number | "weekly" = overviewWindow): string {
+  return win === "weekly" ? "Since the weekly reset" : `Last ${windowLabel(win)}`;
+}
+function overviewScopeTail(win: number | "weekly" = overviewWindow): string {
+  return win === "weekly" ? "since the weekly reset" : `in the last ${windowLabel(win)}`;
 }
 
 /** A recent-usage row: a real project, or the folded scratchpad aggregate. */
@@ -1935,16 +1967,13 @@ function renderRecent(data: RecentUsage): HTMLElement {
   const val = (u: ModelUsage | ProjectModelUsage) =>
     overviewMetric === "cost" ? u.costUSD : u.tokens;
   const fmt = overviewMetric === "cost" ? formatUsd : formatTokens;
-  // Window phrasing for the freshness note and empty states. "Since reset" is
-  // an open-ended span (server-anchored to the weekly reset), so it reads
-  // differently from the fixed rolling windows.
-  const weekly = overviewWindow === "weekly";
-  const spanNote = weekly
-    ? "Since the weekly reset"
-    : `Last ${windowLabel(data.window.windowMinutes)}`;
-  const spanTail = weekly
-    ? "since the weekly reset"
-    : `in the last ${windowLabel(data.window.windowMinutes)}`;
+  // Window phrasing for the freshness note and empty states, taken from THIS
+  // response's own window rather than the live selection. The weekly flag is
+  // not on the wire (the server resolves it to a minute count), so it is the one
+  // part that still reads the global.
+  const win = overviewWindow === "weekly" ? "weekly" : data.window.windowMinutes;
+  const spanNote = overviewScopeLabel(win);
+  const spanTail = overviewScopeTail(win);
 
   // Window and metric (Cost/Tokens) both live in the shared header bar now.
   const head = el("div", { class: "recent-head" });
@@ -2030,67 +2059,11 @@ function renderRecent(data: RecentUsage): HTMLElement {
   return panel;
 }
 
-// --- Recent activity for a single project (detail page) ----------------------
-
-/**
- * "Recent activity" panel on the project detail page: a 1h/24h/7d window toggle
- * plus, for the selected window, this project's totals and a per-model split.
- * Self-contained — the toggle re-fetches `/api/recent?project=…&window=…` and
- * re-renders only this panel's body (never the whole detail page), mirroring the
- * overview's `renderRecent` window toggle. The response carries tokens + cost
- * (RecentUsage has no per-project message count), so those are what we show.
- */
-function renderDetailRecent(project: string): HTMLElement {
-  const panel = el("div", { class: "panel" });
-
-  const head = el("div", { class: "recent-head" });
-  head.append(el("h2", { style: "margin:0" }, "Recent activity"));
-  const winToggle = el("div", { class: "seg" });
-  const buttons: { min: number; b: HTMLButtonElement }[] = [];
-  const body = el("div", {});
-
-  const load = async () => {
-    const win = detailWindowMin;
-    body.replaceChildren(el("div", { class: "loading" }, "Loading…"));
-    let data: RecentUsage;
-    try {
-      data = await getJSON<RecentUsage>(
-        "/api/recent?window=" + win +
-          "&project=" + encodeURIComponent(project),
-      );
-    } catch (err) {
-      if (win !== detailWindowMin) return;
-      body.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
-      return;
-    }
-    // A slower fetch for a since-abandoned window must not clobber the newer one.
-    if (win !== detailWindowMin) return;
-    body.replaceChildren(renderDetailRecentBody(data));
-  };
-
-  const mkWin = (text: string, min: number) => {
-    const b = el("button", min === detailWindowMin ? { class: "active" } : {}, text);
-    b.onclick = () => {
-      if (min === detailWindowMin) return;
-      detailWindowMin = min;
-      for (const { min: m, b: btn } of buttons) btn.className = m === min ? "active" : "";
-      void load();
-    };
-    buttons.push({ min, b });
-    return b;
-  };
-  winToggle.append(mkWin("1h", 60), mkWin("24h", 1440), mkWin("7d", 10080));
-  head.append(winToggle);
-  panel.append(head, body);
-  void load();
-  return panel;
-}
-
 /**
  * A stat tile: uppercase label over a big value, optional muted sub-line. The
- * shared `.card` styling used by both the project-detail recent panel
- * (`renderDetailRecentBody`) and the PR 2 series stat row — one definition so
- * the two stay visually identical.
+ * shared `.card` styling used by both the project page's Stats tab
+ * (`renderProjectStats`) and the series stat row — one definition so the two
+ * stay visually identical.
  */
 function statCard(label: string, big: string, small?: string): HTMLElement {
   const c = el("div", { class: "card" },
@@ -2098,51 +2071,6 @@ function statCard(label: string, big: string, small?: string): HTMLElement {
     el("div", { class: "big" }, big));
   if (small !== undefined) c.append(el("div", { class: "small" }, small));
   return c;
-}
-
-/** Body of the detail "Recent activity" panel for one already-fetched window. */
-function renderDetailRecentBody(data: RecentUsage): HTMLElement {
-  const wrap = el("div", {});
-  const label = windowLabel(data.window.windowMinutes);
-  const p = data.projects[0];
-
-  if (!p || p.tokens <= 0) {
-    wrap.append(el("div", { class: "muted" }, `No activity in the last ${label}.`));
-    return wrap;
-  }
-
-  // Window totals.
-  const cards = el("div", { class: "cards" });
-  cards.append(
-    statCard(`Cost · last ${label}`, formatUsd(p.costUSD)),
-    statCard(`Tokens · last ${label}`, formatTokens(p.tokens)),
-  );
-  wrap.append(cards);
-
-  // Legend: one row per model with usage in this window (cost + tokens inline).
-  wrap.append(
-    modelLegend(
-      p.byModel,
-      (m) => `${modelLabel(m.model)} · ${formatUsd(m.costUSD)} · ${formatTokens(m.tokens)}`,
-      (m) => m.tokens > 0,
-    ),
-  );
-
-  // Stacked per-model bar (segments ∝ each model's token share of the window).
-  const track = el("div", { class: "pm-track" });
-  const fill = el("div", { class: "pm-fill" });
-  fill.style.width = "100%";
-  for (const m of p.byModel) {
-    if (m.tokens <= 0) continue;
-    const seg = el("div", { class: "pm-seg" });
-    seg.style.width = `${(m.tokens / p.tokens) * 100}%`;
-    seg.style.background = modelColor(m.model);
-    seg.title = `${modelLabel(m.model)}: ${formatTokens(m.tokens)} · ${formatUsd(m.costUSD)}`;
-    fill.append(seg);
-  }
-  track.append(fill);
-  wrap.append(el("div", { class: "pm-row", style: "cursor:default" }, track));
-  return wrap;
 }
 
 // --- By-model time series (stacked columns) ----------------------------------
@@ -2169,7 +2097,10 @@ let seriesError: string | null = null;
 // Human label for the current series window, shared by the empty-state text
 // and the caption under the chart.
 function seriesWindowLabel(): string {
-  if (overviewWindow === "weekly") return "Since weekly reset";
+  // Same phrasing as `overviewScopeLabel` — the project tab's Stats heading and
+  // this note can sit on the same panel, and two spellings of one window read as
+  // two different windows.
+  if (overviewWindow === "weekly") return "Since the weekly reset";
   const w = OVERVIEW_WINDOWS.find((w) => w.min === overviewWindow);
   return w ? `Last ${w.text}` : "Last 7d";
 }
@@ -2193,22 +2124,52 @@ function bucketTimeLabel(d: Date, bucketMinutes: number, windowMinutes: number):
   return localHm(d);
 }
 
+/**
+ * `opts` is what the project page's Stats tab needs to reuse this panel as-is
+ * for ONE project — it draws the same chart from the same route, just with
+ * `project=` on the query:
+ *   - `heading` names the metric there ("Cost by model · Last 6 hours"), since
+ *     that tab is scoped to the shared Cost/Tokens selection by construction.
+ *     It carries the window, so the `.series-note` drops its own copy of it;
+ *   - `expandable: false` drops the Expand button, whose full-screen mode is
+ *     overview-only state (`renderRoute` clears `expandedPanel` off the
+ *     overview, so the button would be a control that does nothing);
+ *   - `error` is this panel's own error, replacing the module-level
+ *     `seriesError` — which belongs to the OVERVIEW's window refetch, and a
+ *     stale one must not surface inside a project panel that loaded fine. Both
+ *     call sites pass their own (the overview passes `seriesError` itself);
+ *   - `width` is the container width this layout is for, and `fraction` the
+ *     share of the page its column gets — the overview mounts it as one half of
+ *     `.row-top` (0.5), the project Stats tab full-width (1). See `chartWidth`:
+ *     the pre-insertion estimate is only right with the matching fraction, and
+ *     the resize relayout below MUST forward the whole bag or the panel would
+ *     come back as an overview panel — overview heading, Expand button, and the
+ *     overview's `seriesError` — on the observer's very first callback, which
+ *     fires synchronously on mount whenever the measurement differs from the
+ *     estimate.
+ */
 function renderSeriesPanel(
   data: RecentModelSeries,
   lim: Limits | null,
-  width?: number,
+  opts: {
+    heading?: string;
+    expandable?: boolean;
+    error?: string | null;
+    width?: number;
+    fraction?: number;
+  } = {},
 ): HTMLElement {
   const panel = el("div", { class: "panel" });
   const metricVal = (u: BucketModelUsage) => (overviewMetric === "cost" ? u.costUSD : u.tokens);
 
   // Window and metric (Cost/Tokens) both live in the shared header bar now.
   const head = el("div", { class: "series-head" });
-  head.append(el("h2", { style: "margin:0" }, "By model over time"));
-  addExpandToggle(head, panel, "series", "By model over time");
+  head.append(el("h2", { style: "margin:0" }, opts.heading ?? "By model over time"));
+  if (opts.expandable !== false) addExpandToggle(head, panel, "series", "By model over time");
   panel.append(head);
 
-  if (seriesError) {
-    panel.append(el("div", { class: "warn" }, `Error: ${seriesError}`));
+  if (opts.error) {
+    panel.append(el("div", { class: "warn" }, `Error: ${opts.error}`));
     return panel;
   }
 
@@ -2238,14 +2199,17 @@ function renderSeriesPanel(
     return panel;
   }
 
-  // Shared color legend — only models with usage in the current metric.
+  // Shared color legend — every model that RAN in the window, which is the same
+  // test the project tab's Activity legend uses. Keyed on tokens rather than the
+  // active metric so an unpriced model (tokens, no cost) is not listed by one
+  // panel and missing from the one directly below it on the same tab.
   // Full-screen has the room to show both cost and tokens per model (not just
   // the active metric), instead of blowing up the axis text to fill the space.
   const legendLabel = (m: ModelUsage) =>
     expandedPanel === "series"
       ? `${modelLabel(m.model)} · ${formatUsd(m.costUSD)} · ${formatTokens(m.tokens)}`
       : modelLabel(m.model);
-  panel.append(modelLegend(order, legendLabel, (m) => metricVal(m) > 0));
+  panel.append(modelLegend(order, legendLabel, (m) => m.tokens > 0));
 
   const cols = buckets.length;
   // Laid out at the width the panel actually has, not drawn at 720 and
@@ -2253,10 +2217,11 @@ function renderSeriesPanel(
   // `chartWidth`). The columns fill their step, so a wide plot means wide
   // columns rather than empty space, and no step cap is needed here.
   //
-  // This panel is one half of `.row-top`, so the pre-insertion estimate needs
-  // the fraction hint; without it it guesses ~2x its real box and every render
-  // — including the 60s refresh — pays an immediate rebuild.
-  const W = chartWidth(width, { fraction: 0.5 });
+  // On the overview this panel is one half of `.row-top`, so the pre-insertion
+  // estimate needs the fraction hint; without it it guesses ~2x its real box and
+  // every render — including the 60s refresh — pays an immediate rebuild. On the
+  // project page's Stats tab it is full-width, hence the caller-supplied share.
+  const W = chartWidth(opts.width, { fraction: opts.fraction ?? 0.5 });
   const H = 220;
   const padL = 44;
   // Wider than PR 1's 6px: the PR 2 burn-rate overlay hangs its own $/h (or
@@ -2508,7 +2473,11 @@ function renderSeriesPanel(
     el(
       "div",
       { class: "series-note" },
-      `${seriesWindowLabel()} · ${
+      // The window is stated ONCE per panel: in the heading when the caller
+      // supplied one (the project tab's "Cost by model · Last 6 hours"), here
+      // otherwise (the overview's heading is just "By model over time").
+      // Bucket size only ever lives here.
+      `${opts.heading ? "" : `${seriesWindowLabel()} · `}${
         data.bucketMinutes % 60 === 0 ? `${data.bucketMinutes / 60}h` : `${data.bucketMinutes}-min`
       } buckets · ` +
         `line = ${overviewMetric === "cost" ? "$/h" : "tok/h"} burn (${
@@ -2551,8 +2520,12 @@ function renderSeriesPanel(
     ),
   );
   panel.append(statRow);
+  // Forward the WHOLE bag, not just the width: this fires synchronously on the
+  // first measurement, so dropping `heading`/`expandable`/`fraction` here would
+  // turn the project tab's panel back into an overview panel the moment it
+  // mounted.
   observeChartWidth(panel, W, (w) =>
-    replaceChartPanel(panel, renderSeriesPanel(data, lim, w)),
+    replaceChartPanel(panel, renderSeriesPanel(data, lim, { ...opts, width: w })),
   );
   return panel;
 }
@@ -3873,6 +3846,24 @@ async function setOverviewWindow(win: number | "weekly"): Promise<void> {
   if (win === overviewWindow) return;
   overviewWindow = win;
   localStorage.setItem(OVERVIEW_WINDOW_KEY, win === "weekly" ? "weekly" : String(win));
+  // Off the overview the four fetches below are all-projects data for panels
+  // that are not on screen; the page that IS on screen refreshes itself.
+  //
+  // But the payloads they would have replaced are now for the OLD window, and
+  // nothing else invalidates them: `renderRoute`'s overview branch only calls
+  // `loadOverview` when one of them is null, and the 60s poll is hash-gated to
+  // the overview. So "← All projects" would render 7d numbers under a 1h-active
+  // bar. Null them (and the error that belongs to the same batch) so returning
+  // to the overview refetches at the window the bar is showing.
+  if (projectWindowHook) {
+    recent = null;
+    series = null;
+    delegation = null;
+    concurrency = null;
+    seriesError = null;
+    projectWindowHook("window");
+    return;
+  }
   const token = ++overviewReq;
   seriesError = null;
   delegationError = null;
@@ -3906,6 +3897,13 @@ function setOverviewMetric(metric: OverviewMetric): void {
   if (metric === overviewMetric) return;
   overviewMetric = metric;
   localStorage.setItem(OVERVIEW_METRIC_KEY, metric);
+  // Same reasoning as the window: `renderRoute()` off the overview would blank
+  // and rebuild the project page (losing the Sessions tab's filter and scroll)
+  // to restyle panels the page can repaint from data it already holds.
+  if (projectWindowHook) {
+    projectWindowHook("metric");
+    return;
+  }
   void renderRoute();
 }
 
@@ -3935,8 +3933,15 @@ function windowTotal(): { costUSD: number; tokens: number } {
  * Trailing sum is that metric totaled over the selected window, so switching
  * window or metric always shows what's currently selected, not just Today/
  * Week/Month/All-time from the header totals.
+ *
+ * The project page reuses this exact bar (`showTotal: false`) so one control
+ * drives both pages. The total is dropped there rather than reused: it sums
+ * `recent`, which is ALL projects and is null outright on a deep link straight
+ * to `#/project/…` — a "$0.00" or an all-projects figure sitting beside one
+ * project's panels would be a wrong number in the header. The Stats tab's own
+ * Cost/Tokens cards are that page's project-scoped totals.
  */
-function renderWindowBar(): HTMLElement {
+function renderWindowBar({ showTotal = true }: { showTotal?: boolean } = {}): HTMLElement {
   const bar = el("div", { class: "window-bar" });
   bar.append(el("span", { class: "window-bar-label" }, "Activity window"));
   const seg = el("div", { class: "seg" });
@@ -3957,9 +3962,11 @@ function renderWindowBar(): HTMLElement {
   metricSeg.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
   bar.append(metricSeg);
 
-  const total = windowTotal();
-  const fmt = overviewMetric === "cost" ? formatUsd(total.costUSD) : formatTokens(total.tokens);
-  bar.append(el("span", { class: "window-bar-total" }, fmt));
+  if (showTotal) {
+    const total = windowTotal();
+    const fmt = overviewMetric === "cost" ? formatUsd(total.costUSD) : formatTokens(total.tokens);
+    bar.append(el("span", { class: "window-bar-total" }, fmt));
+  }
   return bar;
 }
 
@@ -4011,6 +4018,10 @@ async function renderRoute(): Promise<void> {
   // cheap, and it keeps that function correct on its own.
   resetAgentSelection();
   resetPromptLink();
+  // Project-page-only, same reasoning: the hook closes over that page's nodes,
+  // and leaving it must put the window/metric setters back on their overview
+  // path. `renderDetail` re-arms it once its page is on screen.
+  projectWindowHook = null;
   try {
     if (session) {
       // Header stats belong to the overview only — clear them so a detail/session
@@ -4032,7 +4043,11 @@ async function renderRoute(): Promise<void> {
     }
     if (detail) {
       hstats.replaceChildren();
-      hwindow.replaceChildren();
+      // The project page's Stats tab is scoped to the SAME window and metric as
+      // the overview (same buttons, same storage keys), so the shared bar stays
+      // in the header here rather than being cleared — minus its all-projects
+      // total, see `renderWindowBar`.
+      hwindow.replaceChildren(renderWindowBar({ showTotal: false }));
       expandedPanel = null;
       liveNode = null;
       await renderDetail(decodeURIComponent(detail[1]!));
@@ -4054,7 +4069,11 @@ async function renderRoute(): Promise<void> {
     // material, below the fold.
     const layout = el("div", { class: "layout" });
     const topRow = el("div", { class: "row-top" });
-    topRow.append(renderLimits(limits!), renderSeriesPanel(series!, limits));
+    topRow.append(
+      renderLimits(limits!),
+      // Half of `.row-top`, and the overview owns `seriesError`.
+      renderSeriesPanel(series!, limits, { error: seriesError, fraction: 0.5 }),
+    );
     const row2 = el("div", { class: "row2" });
     row2.append(renderRecent(recent!), renderDelegationPanel(delegation!));
     // The live panel sits above everything: it is the only thing on the page
@@ -4076,7 +4095,6 @@ async function renderRoute(): Promise<void> {
     );
     const hist = renderFableHistory(calHistory ?? []);
     if (hist) layout.append(hist);
-    hwindow.replaceChildren(renderWindowBar()); // the shared window toggle sits in the header
     // A dimmed backdrop behind whichever panel is full-screen (see
     // `addExpandToggle`); clicking it collapses back to the normal layout.
     if (expandedPanel) {
@@ -4085,10 +4103,20 @@ async function renderRoute(): Promise<void> {
       layout.prepend(backdrop);
     }
     if (token !== routeReq) return; // navigated away while the overview loaded
+    // Below the guard, with the body: this bar carries the all-projects total,
+    // and an aborted overview load must not stamp it into the header of the
+    // project page that superseded it.
+    hwindow.replaceChildren(renderWindowBar()); // the shared window toggle sits in the header
     app.replaceChildren(renderHeader(summary!), layout);
     liveNode = livePanel; // only now is it the node actually on screen
   } catch (err) {
     if (token !== routeReq) return;
+    // The page never rendered, so the shared window bar is a control for
+    // nothing — and `renderDetail`'s provisional hook, armed before its first
+    // await, would otherwise survive as the setters' only path while an error
+    // message is on screen. Take both away with the page.
+    projectWindowHook = null;
+    hwindow.replaceChildren();
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
   }
 }
@@ -4102,38 +4130,280 @@ function loadProjectTab(): ProjectTab {
 let projectTab: ProjectTab = loadProjectTab();
 
 /**
- * Stats tab: the four panels the project page rendered before the tabs existed
- * — recent activity, the two daily charts, the model split — unchanged. This
- * dashboard runs from `main` under launchd, so tabs whose Stats half was empty
- * until a later PR filled it would be a live regression, not an interim state.
+ * The Stats tab's live view: the node to mount, plus the two ways the shared
+ * header bar drives it. `load` re-fetches (a window change means different
+ * rows); `repaint` re-draws what is already in hand (a Cost/Tokens change is
+ * client-side — every panel's data carries both).
+ */
+type ProjectStatsView = {
+  node: HTMLElement;
+  load: () => void;
+  repaint: () => void;
+};
+
+/**
+ * Stats tab: three panels, EVERY one of them scoped to the front page's own
+ * window and Cost/Tokens selection (`overviewWindow`/`overviewMetric`, driven
+ * by the same bar in the header) and to this project — Activity (window totals
+ * + the per-model stacked bar), the front page's stacked by-model series
+ * chart, and the Model split.
+ *
+ * What used to be here — two ALL-TIME daily charts (cost and tokens) and an
+ * all-time model split — is gone: under a 6-hour window a chart of every day
+ * this project ever ran answers a different question than the control above it
+ * claims to be asking. `/api/usage?project=` had no other client and is no
+ * longer fetched at all.
+ *
+ * The Model split does NOT come from `/api/models`: `store.modelSplit()` has no
+ * time bound whatsoever (it groups the whole `messages` table), so that route
+ * cannot honour a window without a server change. It is built from the
+ * project-scoped `byModel` of `/api/recent`, which this tab already fetches.
+ * The cost is two columns — `ModelUsage` carries {model, tokens, costUSD} where
+ * `ModelSplit` also had `messages` and `priced`. `messages` was never rendered;
+ * `priced` is inferred (see `renderProjectModelSplit`) rather than assumed.
+ *
+ * The query is built INSIDE `load`, not captured when the panels are
+ * constructed: frozen at construction time, switching the window would relabel
+ * all three panels while refetching exactly the same data.
  */
 function renderProjectStats(
   project: string,
-  days: DayTotals[],
-  models: ModelSplit[],
-): HTMLElement {
-  return el(
-    "div",
-    {},
-    renderDetailRecent(project),
-    renderChart(days, "costUSD"),
-    renderChart(days, "totalTokens"),
-    renderModelSplit(models),
+  onSettled: (ok: boolean) => void,
+): ProjectStatsView {
+  const node = el("div", {}, el("div", { class: "loading" }, "Loading…"));
+  // Latest-issued-wins, exactly like the overview's `overviewReq`: rapid window
+  // clicks can resolve out of order, and a stale batch must never paint under
+  // the current window's labels.
+  let req = 0;
+  // `win` is the window the two payloads were FETCHED for, and it — not the live
+  // `overviewWindow` — names them. The global moves on the click, the data
+  // arrives later, so labelling off the global paints the old window's numbers
+  // under the new window's heading for the length of the fetch.
+  let held: { win: number | "weekly"; recent: RecentUsage; series: RecentModelSeries } | null = null;
+
+  const paint = () => {
+    if (!held) return;
+    const scope = overviewScopeLabel(held.win);
+    const p = held.recent.projects[0];
+    if (!p || p.tokens <= 0) {
+      node.replaceChildren(
+        el(
+          "div",
+          { class: "panel" },
+          el("div", { class: "muted" }, `No activity ${overviewScopeTail(held.win)}.`),
+        ),
+      );
+      return;
+    }
+    node.replaceChildren(
+      renderProjectActivity(p, scope),
+      // Full-width on this tab (the overview mounts it at half a row), its own
+      // error slot (never the overview's `seriesError`), and NO limits: the
+      // weekly-pace reference line is an all-account allowance, which means
+      // nothing beside one project's series — and `limits` is loaded only when
+      // the visitor arrived via the overview, so leaving it in drew the line on
+      // one navigation path and not on a deep link.
+      renderSeriesPanel(held.series, null, {
+        heading: `${overviewMetric === "cost" ? "Cost" : "Tokens"} by model · ${scope}`,
+        expandable: false,
+        error: null,
+        fraction: 1,
+      }),
+      renderProjectModelSplit(p.byModel, held.win),
+    );
+  };
+
+  const load = () => {
+    const mine = ++req;
+    // Captured, not read again in `.then`: see `held.win`.
+    const win = overviewWindow;
+    const q = `window=${win}&project=${encodeURIComponent(project)}`;
+    // The header already says the new window, so the panels below it must stop
+    // claiming to be about the old one for the length of the fetch. Dropping
+    // `held` also parks `repaint()` (a Cost↔Tokens click mid-fetch has nothing
+    // honest to redraw) until the new payloads land.
+    held = null;
+    node.replaceChildren(el("div", { class: "loading" }, "Loading…"));
+    setRefreshing(true);
+    void Promise.all([
+      getJSON<RecentUsage>("/api/recent?" + q),
+      getJSON<RecentModelSeries>("/api/recent-series?" + q),
+    ])
+      .then(([recentData, seriesData]) => {
+        if (mine !== req) return; // a later window click owns the panels now
+        held = { win, recent: recentData, series: seriesData };
+        paint();
+        onSettled(true);
+      })
+      .catch((err: unknown) => {
+        if (mine !== req) return;
+        held = null;
+        node.replaceChildren(
+          el("div", { class: "panel" }, el("div", { class: "warn" }, `Error: ${String(err)}`)),
+        );
+        // Mark the view stale so the next mount RETRIES. Without it the error
+        // panel is the view forever: `renderDetail` keeps one Stats view per
+        // page, so every Sessions→Stats flip would re-show the same failure
+        // without ever asking the server again.
+        onSettled(false);
+      })
+      .finally(() => {
+        // Unconditional, like `setOverviewWindow`'s: `setRefreshing` is a
+        // refcount, so a superseded load that skipped its decrement would leak
+        // +1 and pin the header's refresh dot on for the rest of the page.
+        setRefreshing(false);
+      });
+  };
+
+  load();
+  return { node, load, repaint: paint };
+}
+
+/**
+ * Activity panel: this project's totals for the selected window, and the
+ * per-model split as one stacked bar with a legend (the `.pm-*` idiom the
+ * overview's Recent usage panel uses). Cost and tokens are BOTH shown whatever
+ * the metric toggle says — they are the two headline numbers of the window, and
+ * the toggle is about what the charts below are drawn in.
+ *
+ * `scope` is passed in rather than read off `overviewWindow`: it must name the
+ * window `p` was fetched for, not the one the bar is showing right now (see
+ * `renderProjectStats`).
+ */
+function renderProjectActivity(p: ProjectModelUsage, scope: string): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  panel.append(el("div", { class: "panel-head" }, el("h2", {}, `Activity · ${scope}`)));
+
+  const used = p.byModel.filter((m) => m.tokens > 0);
+  panel.append(
+    el(
+      "div",
+      { class: "cards", style: "margin-top:0" },
+      statCard("Cost", formatUsd(p.costUSD), scope),
+      statCard("Tokens", formatTokens(p.tokens), scope),
+      statCard(
+        "Models",
+        String(used.length),
+        used.map((m) => modelLabel(m.model)).join(", "),
+      ),
+    ),
   );
+
+  panel.append(
+    modelLegend(
+      p.byModel,
+      (m) => `${modelLabel(m.model)} · ${formatUsd(m.costUSD)} · ${formatTokens(m.tokens)}`,
+      (m) => m.tokens > 0,
+    ),
+  );
+
+  // Segments ∝ each model's TOKEN share of the window — the shape of the work,
+  // which is why this one bar stays in tokens under both metric settings.
+  const track = el("div", { class: "pm-track" });
+  const fill = el("div", { class: "pm-fill" });
+  fill.style.width = "100%";
+  for (const m of used) {
+    const seg = el("div", { class: "pm-seg" });
+    seg.style.width = `${(m.tokens / p.tokens) * 100}%`;
+    seg.style.background = modelColor(m.model);
+    seg.title = `${modelLabel(m.model)}: ${formatTokens(m.tokens)} · ${formatUsd(m.costUSD)}`;
+    fill.append(seg);
+  }
+  track.append(fill);
+  panel.append(el("div", { class: "pm-row", style: "cursor:default" }, track));
+  return panel;
+}
+
+/**
+ * Model split for ONE window: a bar per model, ranked and scaled by the metric
+ * currently selected, with both cost and tokens spelled out beside it.
+ *
+ * The window-scoped sibling of `renderModelSplit` (which still draws the
+ * all-time split on the session page from `ModelSplit` rows). Two columns don't
+ * survive the move to `/api/recent`'s `ModelUsage`: `messages`, which nothing
+ * rendered, and `priced`. Rather than hardcode a `priced: true` that would
+ * quietly drop the unpriced warning, it is INFERRED — a model with tokens in
+ * the window and no cost at all has no pricing entry, which is exactly the
+ * bucket the flag existed to mark (`costForTokens` returns a real, non-zero
+ * figure for any priced model that has tokens).
+ *
+ * `win` is the window the rows were fetched for, not the live selection — see
+ * `renderProjectStats`.
+ */
+function renderProjectModelSplit(models: ModelUsage[], win: number | "weekly"): HTMLElement {
+  const panel = el("div", { class: "panel" });
+  panel.append(
+    el("div", { class: "panel-head" }, el("h2", {}, `Model split · ${overviewScopeLabel(win)}`)),
+  );
+  const used = models.filter((m) => m.tokens > 0);
+  if (!used.length) {
+    panel.append(el("div", { class: "muted" }, `No activity ${overviewScopeTail(win)}.`));
+    return panel;
+  }
+  const value = (m: ModelUsage) => (overviewMetric === "cost" ? m.costUSD : m.tokens);
+  // A cost-metric split of an unpriced-only window would be every bar at zero,
+  // so fall back to ranking by tokens rather than drawing an empty panel.
+  const max = Math.max(...used.map(value), 0);
+  const scaleBy = max > 0 ? value : (m: ModelUsage) => m.tokens;
+  // Floor at an epsilon, not at 1, exactly like `renderModelSplit`: a 1 is a
+  // phantom $1 model in the scale, so a window whose priciest model cost $0.72
+  // would draw its top bar at 72% instead of full.
+  const scaleMax = Math.max(...used.map(scaleBy), 0.0001);
+  for (const m of [...used].sort((a, b) => scaleBy(b) - scaleBy(a))) {
+    // `costUSD <= 0` means unpriced only because PRICING has no zero-rate
+    // models — the server's own test is `priceForModel(model) !== null`, and
+    // every entry it can return costs something.
+    const unpriced = m.costUSD <= 0;
+    const fill = el("div", { class: "ubar-fill" });
+    fill.style.width = `${Math.max(1, (scaleBy(m) / scaleMax) * 100)}%`;
+    // Warn colour for the unpriced ones, as `renderModelSplit` does — the
+    // "(unpriced)" suffix names it, the fill is what makes it visible in a
+    // column of bars.
+    fill.style.background = unpriced ? "var(--warn)" : modelColor(m.model);
+    panel.append(
+      el(
+        "div",
+        { class: "ubar-row", style: "cursor:default" },
+        el(
+          "div",
+          { class: "ubar-label", title: m.model },
+          modelLabel(m.model) + (unpriced ? " (unpriced)" : ""),
+        ),
+        el("div", { class: "ubar-track" }, fill),
+        el("div", { class: "ubar-val" }, formatUsd(m.costUSD)),
+        el("div", { class: "ubar-val" }, formatTokens(m.tokens)),
+      ),
+    );
+  }
+  return panel;
 }
 
 async function renderDetail(project: string): Promise<void> {
   const token = routeReq;
   app.replaceChildren(el("div", { class: "loading" }, "Loading project…"));
-  // The fourth fetch is the project's REAL session count, and only happens on a
+  // A PROVISIONAL hook, armed before the first await. The window bar is already
+  // in the header (`renderRoute` put it there), so it is clickable during the
+  // fetches below — and with no hook set that click takes the full overview
+  // path: four unscoped fetches for panels that are not on screen, plus a
+  // `renderRoute()` that rebuilds this page from the start. There is nothing to
+  // refetch yet (the Stats tab has not mounted; when it does it reads
+  // `overviewWindow`, which the setter has already persisted), so all this owes
+  // the click is the bar's own active state. The real hook replaces it at the
+  // end.
+  projectWindowHook = () => {
+    hwindow.replaceChildren(renderWindowBar({ showTotal: false }));
+  };
+  // The second fetch is the project's REAL session count, and only happens on a
   // cold entry (a reload or a deep link straight to #/project/…). Coming from
   // the overview, `projects` is already in hand — and filling it here also warms
   // the overview's own cache. Without it the tab badge can only report the size
   // of the slice it loaded, which is the number this list must NOT conflate with
   // the project total.
-  const [usage, models, sess, projectList] = await Promise.all([
-    getJSON<{ days: DayTotals[] }>("/api/usage?project=" + encodeURIComponent(project)),
-    getJSON<{ models: ModelSplit[] }>("/api/models?project=" + encodeURIComponent(project)),
+  //
+  // Nothing window-scoped is fetched here: the Stats tab builds its own query
+  // when it mounts (and again on every window change), so a visitor who never
+  // opens that tab pays for neither request.
+  const [sess, projectList] = await Promise.all([
     getJSON<{ sessions: SessionSummary[] }>(
       "/api/sessions?project=" + encodeURIComponent(project) +
         "&limit=" + PROJECT_SESSION_LIMIT,
@@ -4155,16 +4425,28 @@ async function renderDetail(project: string): Promise<void> {
   };
 
   // Tab flips repaint the body in place instead of going through renderRoute:
-  // re-routing would refetch all three endpoints, and would drop the filter text
+  // re-routing would refetch the endpoints above, and would drop the filter text
   // and the upgraded titles the Sessions tab has accumulated.
   const tabs = el("div", { class: "tabs" });
   const body = el("div", {});
+  // One Stats view per page, built the first time that tab is opened and kept
+  // afterwards: a flip back to Stats then costs nothing, and the header bar has
+  // one live thing to talk to. A window change while Sessions is showing is
+  // remembered instead of fetched — the panels are not on screen to be wrong.
+  let stats: ProjectStatsView | null = null;
+  // "What is on screen (or held) is not the current window" — set by a window
+  // change while Sessions is showing, and by a FAILED load, which is stale in
+  // exactly the same sense: the next mount must re-ask rather than re-show it.
+  let statsStale = false;
   const paint = () => {
-    body.replaceChildren(
-      projectTab === "sessions"
-        ? renderSessionList(sess.sessions, project, sessionTotal, token)
-        : renderProjectStats(project, usage.days, models.models),
-    );
+    if (projectTab === "sessions") {
+      body.replaceChildren(renderSessionList(sess.sessions, project, sessionTotal, token));
+      return;
+    }
+    if (!stats) stats = renderProjectStats(project, (ok) => { statsStale = !ok; });
+    else if (statsStale) stats.load();
+    statsStale = false;
+    body.replaceChildren(stats.node);
   };
   // The badge is the project's session count, NOT the loaded slice: a badge
   // reading "200" on a project with 4283 sessions is a wrong number, and the
@@ -4192,6 +4474,32 @@ async function renderDetail(project: string): Promise<void> {
     tabs,
     body,
   );
+
+  // The header's window/metric bar now drives THIS page. Only the Stats panels
+  // react — repainting the whole route (what the overview does) would rebuild
+  // the page through `renderDetail` again, blanking the Sessions tab's filter
+  // text and scroll position on a control the reader may be clicking while
+  // reading that very list.
+  projectWindowHook = (changed) => {
+    hwindow.replaceChildren(renderWindowBar({ showTotal: false })); // repaint the active button
+    // Cost↔Tokens is a redraw of data already held, and works just as well on
+    // the detached node of a tab that isn't showing — so it never needs to be
+    // deferred. A window change means different ROWS, so off-tab it is deferred
+    // to the mount rather than fetched for panels nobody is looking at.
+    if (changed === "metric") {
+      // Not while stale: what `stats` holds is then either the wrong window's
+      // rows or nothing at all, and the pending `load()` on the next mount is
+      // what fixes it. Redrawing it in the other metric only makes it wrong
+      // twice over.
+      if (!statsStale) stats?.repaint();
+      return;
+    }
+    if (projectTab !== "stats") {
+      statsStale = true;
+      return;
+    }
+    stats?.load();
+  };
 }
 
 // Pick a "nice" tick interval (minutes) so the timeline axis lands ~4–6 labels

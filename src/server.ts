@@ -3412,8 +3412,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     }
     if (path === "/api/recent") {
       // Recent usage over a rolling window, broken down by project and model.
-      // `window` is minutes (default 60 = last hour; the overview UI and the
-      // project detail page both toggle 60/1440/10080), OR the literal string
+      // `window` is minutes (default 60 = last hour; the client's shared
+      // activity bar — one control, driving the overview and the project page's
+      // Stats tab alike — offers 60/180/360/720/1440/10080/43200/129600/259200/
+      // 525600), OR the literal string
       // `weekly` — usage since the last weekly limit reset, resolved from the
       // same snapshot the "Weekly · all models" gauge uses (falls back to a
       // trailing 7 days when no snapshot is available). An optional `project`

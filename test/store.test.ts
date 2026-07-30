@@ -357,6 +357,7 @@ describe("SqliteStore.recentByModelBuckets", () => {
   const SINCE = "2026-07-03T10:00:00.000Z";
   const UNTIL = "2026-07-03T11:00:00.000Z";
   const PA = "/Users/rune/source/private/torrent-manager";
+  const PB = "/Users/rune/source/private/aksje-trader";
 
   test("dense series: bucket boundaries, model split, empty buckets emitted", () => {
     const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
@@ -454,6 +455,51 @@ describe("SqliteStore.recentByModelBuckets", () => {
     expect(r.buckets.every((b) => b.messages === 0 && b.input === 0 && b.output === 0 && b.cacheRead === 0)).toBe(true);
     // No in-window rows → no model totals either.
     expect(r.models).toEqual([]);
+    store.close();
+  });
+
+  test("project filter scopes the series, and it sums to that project's recent total", () => {
+    // The project page's Stats tab draws BOTH panels from the same window: the
+    // Activity totals come from recentByProjectModel(project) and the chart from
+    // recentByModelBuckets(project). If those two disagreed, one panel would
+    // contradict the one directly above it — so the reconciliation is the test.
+    const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
+    store.upsert(row({ messageId: "a1", timestamp: "2026-07-03T10:05:00.000Z", project: PA, model: "claude-opus-4-8", input: 100, output: 10 }));
+    store.upsert(row({ messageId: "a2", timestamp: "2026-07-03T10:35:00.000Z", project: PA, model: "claude-sonnet-5", input: 200, output: 20 }));
+    store.upsert(row({ messageId: "a3", timestamp: "2026-07-03T10:40:00.000Z", project: PA, model: "claude-opus-4-8", input: 300, output: 30 }));
+    // Same window, other project — must not appear in a PA-scoped series.
+    store.upsert(row({ messageId: "b1", timestamp: "2026-07-03T10:36:00.000Z", project: PB, model: "claude-opus-4-8", input: 9000, output: 900 }));
+    // Same project, outside the window — must not appear either.
+    store.upsert(row({ messageId: "aOld", timestamp: "2026-07-03T09:00:00.000Z", project: PA, model: "claude-opus-4-8", input: 500, output: 50 }));
+
+    const s = store.recentByModelBuckets(SINCE, UNTIL, 30, PA);
+    const r = store.recentByProjectModel(SINCE, UNTIL, PA);
+
+    // Every bucket, every model, summed → the project's window total.
+    const bucketTokens = s.buckets.reduce(
+      (n, b) => n + Object.values(b.models).reduce((m, u) => m + u.tokens, 0),
+      0,
+    );
+    const bucketCost = s.buckets.reduce(
+      (n, b) => n + Object.values(b.models).reduce((m, u) => m + u.costUSD, 0),
+      0,
+    );
+    expect(bucketTokens).toBe(r.projects[0]!.tokens);
+    expect(bucketCost).toBeCloseTo(r.projects[0]!.costUSD, 10);
+    // …which is PA's in-window rows only — PB's much bigger row is absent.
+    expect(bucketTokens).toBe(100 + 10 + 200 + 20 + 300 + 30);
+    // Same models in the SAME ORDER, which is the contract and not an accident:
+    // both folds sort cost-desc (tokens-desc as the tiebreak) over the same
+    // project-scoped rows. The Stats tab reads the order as meaning — the
+    // series' stacking and legend come from `s.models`, the Activity legend
+    // right above it from `byModel` — so a divergence would put the same models
+    // in two different rankings on one screen.
+    expect(s.models.map((m) => m.model)).toEqual(r.projects[0]!.byModel.map((m) => m.model));
+    for (const m of s.models) {
+      const same = r.projects[0]!.byModel.find((x) => x.model === m.model)!;
+      expect(m.tokens).toBe(same.tokens);
+      expect(m.costUSD).toBeCloseTo(same.costUSD, 10);
+    }
     store.close();
   });
 
