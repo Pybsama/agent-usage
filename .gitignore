@@ -2,6 +2,8 @@ node_modules/
 data/
 *.log
 .DS_Store
+.claude/
+.playwright-cli/
 
 # Real sync config (secrets/paths); commit claude-usage.example.json instead.
 claude-usage.json

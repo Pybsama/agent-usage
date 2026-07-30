@@ -561,14 +561,18 @@ function userTurnText(
  * be conservative, so anything starting with `<` is out. The scanner keeps the
  * FIRST such line per session (the session_meta store's INSERT OR IGNORE), so
  * a later prose line never wins.
+ *
+ * `max` overrides the stored-title cap for callers that render the line
+ * somewhere wider than the session list's stored `title` column.
  */
-export function firstUserTextFromEntry(entry: unknown): string | null {
+export function firstUserTextFromEntry(
+  entry: unknown,
+  max: number = SESSION_TITLE_MAX,
+): string | null {
   const turn = userTurnText(entry);
   if (!turn || turn.collapsed.startsWith("<")) return null;
   const collapsed = turn.collapsed;
-  return collapsed.length > SESSION_TITLE_MAX
-    ? collapsed.slice(0, SESSION_TITLE_MAX - 1) + "…"
-    : collapsed;
+  return collapsed.length > max ? collapsed.slice(0, max - 1) + "…" : collapsed;
 }
 
 /** One typed user turn as `/api/session-prompts` renders it. */

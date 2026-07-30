@@ -10,6 +10,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import {
   type AgentTypeRecord,
   assistantTextFromEntry,
+  firstUserTextFromEntry,
   parseEntry,
   userPromptFromEntry,
 } from "./parse";
@@ -2218,6 +2219,19 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         headers: { "content-type": "text/html; charset=utf-8" },
       });
     }
+    if (path === "/proto" || path === "/proto/") {
+      // PROTOTYPE ONLY: the layout sandbox (proto/index.html), read fresh from
+      // disk on every request so editing it needs no restart. Never bundled and
+      // never cached — it is a scratch page, not part of the dashboard.
+      const file = Bun.file(new URL("../proto/index.html", import.meta.url).pathname);
+      if (!(await file.exists())) return new Response("no prototype", { status: 404 });
+      return new Response(await file.text(), {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    }
     if (path === "/app.js") {
       return new Response(await buildClient(), {
         headers: {
@@ -2483,6 +2497,136 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       for (const [agentId, text] of Object.entries(fromPrompts)) previews[agentId] = text;
       for (const [agentId, text] of Object.entries(described)) previews[agentId] = text;
       return json({ sessionId: id, previews });
+    }
+    if (path === "/api/proto/session-titles") {
+      // PROTOTYPE ONLY — longer session-list titles than the stored ones.
+      // `session_meta.title` is capped at SESSION_TITLE_MAX (120) AT SCAN TIME
+      // and written INSERT OR IGNORE, so raising the constant would only help
+      // sessions ingested afterwards; the existing rows would stay short until
+      // a re-scan, which this repo does not do casually (cursor resets have
+      // corrupted host labels before). So the prototype re-reads the first
+      // typed line per session instead — HEAD-scanned with an early exit at
+      // the first match, which is a few KB per session, not the ~100 MB file.
+      const project = q.get("project") ?? undefined;
+      const limit = clampInt(q.get("limit"), 50, 1, 200);
+      const maxChars = clampInt(q.get("chars"), 300, 60, 2000);
+      const sessions = store.sessions({ project, limit });
+
+      const HEAD_BYTES = 256 * 1024;
+      const headTitle = async (sessionId: string): Promise<string | null> => {
+        const file = store.sessionTranscriptFiles(sessionId).files[0];
+        if (!file) return null;
+        const path2 = isAbsolute(file) ? file : join(process.cwd(), file);
+        try {
+          const handle = Bun.file(path2);
+          if (!(await handle.exists())) return null;
+          const reader = handle.stream().getReader();
+          const decoder = new TextDecoder();
+          let rest = "";
+          let scanned = 0;
+          let found: string | null = null;
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done || !value) break;
+              rest += decoder.decode(value, { stream: true });
+              let nl: number;
+              while ((nl = rest.indexOf("\n")) >= 0) {
+                const line = rest.slice(0, nl);
+                rest = rest.slice(nl + 1);
+                scanned += line.length + 1;
+                const entry = parseEntry(line) as { sessionId?: string } | null;
+                if (entry && entry.sessionId === sessionId) {
+                  const text = firstUserTextFromEntry(entry, maxChars);
+                  if (text) {
+                    found = text;
+                    break;
+                  }
+                }
+                if (scanned >= HEAD_BYTES) break;
+              }
+              if (found !== null || scanned >= HEAD_BYTES || rest.length >= HEAD_BYTES) break;
+            }
+          } finally {
+            await reader.cancel().catch(() => {});
+          }
+          return found;
+        } catch {
+          return null;
+        }
+      };
+
+      const titles: Record<string, string> = Object.create(null);
+      let next = 0;
+      const worker = async () => {
+        for (;;) {
+          const s = sessions[next++];
+          if (!s) return;
+          const text = await headTitle(s.sessionId);
+          if (text) titles[s.sessionId] = text;
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(8, sessions.length) }, worker),
+      );
+      return json({ project: project ?? null, titles });
+    }
+    if (path === "/api/proto/session-extras") {
+      // PROTOTYPE ONLY (see proto/index.html) — two facts the store does not
+      // carry yet, read straight off the transcripts so the layout prototype
+      // can show them before either becomes a real column:
+      //   - `aiTitle`: Claude Code's own short session title (`type:"ai-title"`
+      //     entries in the main transcript), a far better H1 than the first
+      //     120 chars of the opening prompt.
+      //   - `efforts`: the reasoning-effort mix per timeline row, from the
+      //     top-level `effort` field every assistant entry carries.
+      // Both are regex-scanned rather than JSON-parsed per line: this walks the
+      // same ~100 MB transcripts as /api/session-tools and only needs two
+      // fields. When the shape is agreed, `effort` becomes a `messages` column
+      // and this route goes away.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const main = store.sessionTranscriptFiles(id);
+      if (!main.exists) return json({ error: "session not found" }, 404);
+
+      const EFFORT_RE = /"effort":"([a-z]+)"/;
+      const AI_TITLE_RE = /"aiTitle":"((?:[^"\\]|\\.)*)"/;
+      const countEfforts = async (files: string[], budget: number) => {
+        const efforts: Record<string, number> = Object.create(null);
+        let aiTitle: string | null = null;
+        await streamTranscriptFiles(files, budget, (line) => {
+          const e = EFFORT_RE.exec(line);
+          if (e) efforts[e[1]!] = (efforts[e[1]!] ?? 0) + 1;
+          if (line.includes('"ai-title"')) {
+            const t = AI_TITLE_RE.exec(line);
+            // JSON-unescape by parsing just the matched string literal.
+            if (t) {
+              try {
+                aiTitle = JSON.parse(`"${t[1]}"`) as string;
+              } catch {
+                /* keep the previous title */
+              }
+            }
+          }
+        });
+        return { efforts, aiTitle };
+      };
+
+      const agentFiles = store.sessionAgentFiles(id);
+      const [mainRead, ...agentReads] = await Promise.all([
+        countEfforts(main.files, 64 * 1024 * 1024),
+        ...agentFiles.map((a) => countEfforts([a.file], 8 * 1024 * 1024)),
+      ]);
+      const agents: Record<string, Record<string, number>> = Object.create(null);
+      agentFiles.forEach((a, i) => {
+        agents[a.agentId] = agentReads[i]!.efforts;
+      });
+      return json({
+        sessionId: id,
+        aiTitle: mainRead!.aiTitle,
+        main: mainRead!.efforts,
+        agents,
+      });
     }
     if (path === "/api/models") {
       // No project => split across all projects (overview Models tab).
@@ -3378,7 +3522,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         (now.getTime() - Date.parse(sinceIso)) / 60_000,
       );
       const bucketMinutes = seriesBucketMinutes(windowMinutes);
-      const series = store.recentByModelBuckets(sinceIso, now.toISOString(), bucketMinutes);
+      // An optional `project` scopes the whole series to one project, like
+      // /api/recent's — that is what the project drill-down asks for.
+      const series = store.recentByModelBuckets(
+        sinceIso,
+        now.toISOString(),
+        bucketMinutes,
+        q.get("project") ?? undefined,
+      );
       return json({
         ...series,
         window: resolveWindowLabel(q.get("window")),

@@ -1408,11 +1408,16 @@ export class SqliteStore
    * floored to `bucketSeconds`), then steps slot by slot through `lastIdx`
    * inclusive — the slot containing `untilIso` — so a live current bucket's rows
    * are never dropped and every returned column is uniform.
+   *
+   * `project` (optional) restricts the fold to one project, exactly as
+   * `recentByProjectModel` does — the project drill-down draws the same chart
+   * for one project that the overview draws for all of them.
    */
   recentByModelBuckets(
     sinceIso: string,
     untilIso: string,
     bucketMinutes: number,
+    project?: string,
   ): RecentModelSeries {
     const mins = Math.max(1, Math.round(bucketMinutes));
     const bucketSeconds = mins * 60;
@@ -1425,10 +1430,12 @@ export class SqliteStore
                 SUM(cache_write_1h) AS cacheWrite1h,
                 COUNT(*) AS messages
          FROM messages
-         WHERE timestamp >= ? AND timestamp <= ?
+         WHERE timestamp >= ? AND timestamp <= ?${project ? " AND project = ?" : ""}
          GROUP BY k, model`,
       )
-      .all(bucketSeconds, sinceIso, untilIso) as (GroupRow & { k: number })[];
+      .all(
+        ...([bucketSeconds, sinceIso, untilIso, ...(project ? [project] : [])] as never[]),
+      ) as (GroupRow & { k: number })[];
 
     // Each bucket accumulates its per-model split PLUS bucket-level component
     // sums (messages + input/output/cacheRead) for the stat row — one pass.
