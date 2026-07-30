@@ -1500,6 +1500,215 @@ export async function collectAgentDetail(
   return out;
 }
 
+/**
+ * How much of one agent file the snippet reader is willing to scan before
+ * giving up on finding a delegation prompt in it. A prompt lives in the first
+ * handful of lines of an `agent-<id>.jsonl`; a file that has not produced one
+ * by half a million characters does not have one in a shape we recognise, and
+ * this endpoint reads dozens of files per page load.
+ *
+ * Counted in decoded characters over LINES ALREADY SCANNED, not in bytes read:
+ * a stream chunk can be megabytes, so a per-chunk check would parse the whole
+ * first chunk however small the budget. The first line is always scanned —
+ * that is where the prompt almost always is.
+ */
+const PREVIEW_HEAD_CHARS = 512 * 1024;
+
+/** How much of the prompt a bar label gets. Trimmed again, to fit, in the SVG. */
+const PREVIEW_MAX_CHARS = 200;
+
+/** How many agent files the snippet reader opens at once. */
+const PREVIEW_CONCURRENCY = 8;
+
+/**
+ * The first line of one agent's delegation prompt, collapsed to a single line —
+ * what the timeline paints after that agent's bar so a fan-out of forty
+ * identically-typed `general-purpose` rows says what each one was actually FOR.
+ *
+ * Deliberately a cheaper read than `collectAgentDetail`, not a call into it:
+ * this runs for every agent of the session at once, so it stops at the first
+ * prompt it finds (usually line 1-3) and never reads past `PREVIEW_HEAD_BYTES`.
+ * It also skips the main-transcript fallback entirely — see `sessionAgentFiles`.
+ *
+ * Fail-soft in every branch: a missing, unreadable or prompt-less file simply
+ * has no entry in the result, and the bar keeps its plain type label.
+ */
+export async function collectAgentPromptPreview(
+  file: string,
+  sessionId: string,
+  agentId: string,
+  opts: { headChars?: number; maxChars?: number } = {},
+): Promise<string | null> {
+  const headChars = opts.headChars ?? PREVIEW_HEAD_CHARS;
+  const maxChars = opts.maxChars ?? PREVIEW_MAX_CHARS;
+  const path = isAbsolute(file) ? file : join(process.cwd(), file);
+  const isAgentFile = AGENT_FILE_RE.test(file);
+
+  let found: string | null = null;
+  const handleLine = (line: string): boolean => {
+    const entry = parseEntry(line) as any;
+    if (!entry) return false;
+    // Every line of an agent file carries the PARENT session's id — the same
+    // guard `collectAgentDetail` uses, and the reason a replayed line of some
+    // other session cannot supply a snippet here.
+    if (entry.sessionId !== sessionId) return false;
+    if (!isAgentFile && entry.agentId !== agentId) return false;
+    if (entry.type !== "user") return false;
+    const text = agentPromptText(entry);
+    if (text === null) return false;
+    found = text;
+    return true;
+  };
+
+  try {
+    const handle = Bun.file(path);
+    if (!(await handle.exists())) return null;
+    const reader = handle.stream().getReader();
+    const decoder = new TextDecoder();
+    let rest = "";
+    let scanned = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        rest += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = rest.indexOf("\n")) >= 0) {
+          const line = rest.slice(0, nl);
+          rest = rest.slice(nl + 1);
+          if (handleLine(line)) break;
+          scanned += line.length + 1;
+          if (scanned >= headChars) break;
+        }
+        // `rest` is the other way past the budget: `scanned` only advances on a
+        // COMPLETE line, so a file with no newline in it (or one enormous first
+        // line) would buffer the whole thing into memory while `scanned` stayed
+        // 0 — times PREVIEW_CONCURRENCY. A JSON line holding the largest prompt
+        // the server will serve is ~100 KB, well inside this.
+        if (found !== null || scanned >= headChars || rest.length >= headChars) break;
+      }
+    } finally {
+      // Stops the read at the head of the file instead of streaming all of it.
+      await reader.cancel().catch(() => {});
+    }
+    // Trailing line of a file with no final newline.
+    if (found === null && rest && scanned < headChars) handleLine(rest);
+  } catch {
+    return null;
+  }
+  if (found === null) return null;
+  const collapsed = (found as string).replace(/\s+/g, " ").trim();
+  if (!collapsed) return null;
+  return collapsed.length > maxChars ? collapsed.slice(0, maxChars - 1) + "…" : collapsed;
+}
+
+/**
+ * The `description` the launching Task/Agent call gave each subagent, keyed by
+ * agent id — "Blind plan review A", "Correctness review", "Reuse review".
+ *
+ * BY FAR the best label there is, and the reason this is worth a pass over the
+ * parent transcript: it is the 3-5 words the caller wrote to tell one fan-out
+ * agent from another, whereas the head of a delegation prompt is usually the
+ * boilerplate that is IDENTICAL across all of them ("Repo: …. Get the diff
+ * with `git diff --cached`…"). It is also the only source that exists for an
+ * agent whose own transcript is gone.
+ *
+ * Two halves on two different lines of the PARENT transcript, joined on the
+ * tool_use id, exactly as `agentLinksFromEntry` joins the type: the assistant's
+ * `tool_use` block carries `input.description`, and the user line that reports
+ * the launch carries `toolUseResult.agentId`. Neither half is in the DB (the
+ * scanner keeps the type, not the description), so it is read on demand — and
+ * on demand rather than persisted specifically so this needs no ALTER TABLE and
+ * no cursor reset to cover history.
+ *
+ * COST: one more pass over the same main transcripts `/api/session-tools`
+ * streams, and it does not early-exit. Measured against the largest transcript
+ * in the local corpus (98.5 MB, warm): 149 ms, because the `includes` pre-filter
+ * keeps JSON.parse off almost every line. That is the whole reason this is an
+ * after-paint fetch and not part of the page's first round of requests.
+ */
+export async function collectAgentDescriptions(
+  files: string[],
+  sessionId: string,
+  opts: { byteBudget?: number; maxChars?: number } = {},
+): Promise<Record<string, string>> {
+  const maxChars = opts.maxChars ?? PREVIEW_MAX_CHARS;
+  const byId = new Map<string, string>(); // tool_use id -> description
+  /**
+   * `[toolUseId, agentId]` as the result lines report them, resolved against
+   * `byId` only once the whole read is done: in a resumed or forked transcript
+   * the launch line can come after the result line, and a lookup at result time
+   * would silently drop those agents.
+   */
+  const pairs: [string, string][] = [];
+  const out: Record<string, string> = Object.create(null);
+
+  await streamTranscriptFiles(files, opts.byteBudget ?? PROMPT_BYTE_BUDGET, (line) => {
+    // Cheap pre-filter, same shape as collectSessionTools': a line with neither
+    // half in it cannot contribute, and this runs over ~100 MB files.
+    if (!line.includes('"tool_use"') && !line.includes('"agentId"')) return;
+    const entry = parseEntry(line) as any;
+    if (!entry) return;
+    // Replayed parent-session lines (and sessionId-less meta lines) belong elsewhere.
+    if (entry.sessionId !== sessionId) return;
+    const content = entry.message?.content;
+    if (Array.isArray(content))
+      for (const b of content as any[]) {
+        if (
+          b?.type === "tool_use" &&
+          (b.name === "Task" || b.name === "Agent") &&
+          typeof b.id === "string" && b.id
+        ) {
+          const desc = b.input?.description;
+          if (typeof desc === "string" && desc.trim()) byId.set(b.id, desc.trim());
+        }
+      }
+    const agentId = entry.toolUseResult?.agentId;
+    if (typeof agentId !== "string" || !agentId) return;
+    if (!Array.isArray(content)) return;
+    const result = content.find(
+      (b: any) => b?.type === "tool_result" && typeof b.tool_use_id === "string",
+    );
+    if (result) pairs.push([result.tool_use_id as string, agentId]);
+  });
+
+  for (const [toolUseId, agentId] of pairs) {
+    const desc = byId.get(toolUseId);
+    if (!desc) continue;
+    const flat = desc.replace(/\s+/g, " ").trim();
+    if (flat) out[agentId] = flat.length > maxChars ? flat.slice(0, maxChars - 1) + "…" : flat;
+  }
+  return out;
+}
+
+/**
+ * `collectAgentPromptPreview` across a whole session, a few files at a time —
+ * a page with forty agents must not open forty file handles at once, and it
+ * must not read them strictly one after another either.
+ */
+export async function collectAgentPromptPreviews(
+  entries: { agentId: string; file: string }[],
+  sessionId: string,
+  opts: { headChars?: number; maxChars?: number; concurrency?: number } = {},
+): Promise<Record<string, string>> {
+  // Prototype-less: the keys are agent ids straight out of the transcripts, and
+  // one called `__proto__` must land as an own key, not mutate a prototype.
+  const out: Record<string, string> = Object.create(null);
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      const i = next++;
+      const e = entries[i];
+      if (!e) return;
+      const text = await collectAgentPromptPreview(e.file, sessionId, e.agentId, opts);
+      if (text) out[e.agentId] = text;
+    }
+  };
+  const width = Math.min(opts.concurrency ?? PREVIEW_CONCURRENCY, entries.length);
+  await Promise.all(Array.from({ length: Math.max(0, width) }, worker));
+  return out;
+}
+
 /** `capPromptText` lifted to the nullable case, with the flag it implies. */
 function capField(text: string | null): { text: string | null; truncated: boolean } {
   if (text === null || text.length <= PROMPT_TEXT_MAX) return { text, truncated: false };
@@ -2182,6 +2391,30 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       if (!file) return json({ error: "agent not found in session" }, 404);
       const detail = await collectAgentDetail(file, id, agentId);
       return json({ agentId, ...detail });
+    }
+    if (path === "/api/session-agent-previews") {
+      // One line of every subagent's delegation prompt, for the timeline's bar
+      // labels. Fetched ONCE per session-detail page after first paint (the bars
+      // are already on screen by then), never per bar — that is what
+      // /api/session-agent above is for. Fail-soft throughout: an agent with no
+      // readable prompt is simply absent from `previews`.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const files = store.sessionAgentFiles(id);
+      // Two sources, best first. The launching call's `description` is what the
+      // caller actually wrote to tell one fan-out agent from another; the head
+      // of the delegation prompt is the fallback, and on a fan-out it is often
+      // the SAME paragraph of boilerplate for every agent. Both passes run
+      // together — the parent transcript and the agent files are different
+      // files, so there is nothing to serialise.
+      const [described, fromPrompts] = await Promise.all([
+        collectAgentDescriptions(store.sessionTranscriptFiles(id).files, id),
+        collectAgentPromptPreviews(files, id),
+      ]);
+      const previews: Record<string, string> = Object.create(null);
+      for (const [agentId, text] of Object.entries(fromPrompts)) previews[agentId] = text;
+      for (const [agentId, text] of Object.entries(described)) previews[agentId] = text;
+      return json({ sessionId: id, previews });
     }
     if (path === "/api/models") {
       // No project => split across all projects (overview Models tab).
@@ -3468,12 +3701,6 @@ const INDEX_HTML = `<!doctype html>
   h1.session-title { cursor: pointer; display: -webkit-box; -webkit-box-orient: vertical;
     -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
   h1.session-title.expanded { display: block; overflow: visible; }
-  /* The header subtitle mirrors that title, so clamp it too — a full first
-     prompt must not grow the header bar to the height of a paragraph. A class,
-     not #sub: the subtitle element is shared by every route, and only the
-     session page puts a whole prompt in it (webclient adds/removes this). */
-  .sub-clamp { max-width: 70ch; display: -webkit-box; -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
   svg text { fill: var(--muted); font-size: 10px; }
   .bar { fill: var(--accent); }
   .bar:hover { fill: var(--accent2); }
@@ -3483,6 +3710,10 @@ const INDEX_HTML = `<!doctype html>
   .tl-label { fill: var(--fg); }
   .tl-main { font-weight: 650; }
   .tl-cost { fill: var(--muted); }
+  /* The task snippet trailing each subagent's cost: dimmer than the cost, and
+     never a pointer target — the bar and gutter label are the row's controls,
+     and a third hit area with different hover behaviour reads as a bug. */
+  .tl-task { fill: var(--muted); opacity: .72; pointer-events: none; }
   .tl-track { stroke: var(--border); stroke-width: 1; opacity: .4; }
   /* A subagent bar/label is a control: it opens that agent's prompt + report. */
   .tl-click { cursor: pointer; }
@@ -3510,8 +3741,9 @@ const INDEX_HTML = `<!doctype html>
   .prompt-locate:hover { color: var(--accent); }
   .prompt-locate[aria-pressed="true"] { color: var(--accent); }
   .prompt-row.prompt-located { background: color-mix(in srgb, var(--accent) 8%, transparent); }
-  /* Bar → prompt: a one-shot flash on the owning row, so the eye can find it
-     after the scroll. Motion-free fallback: the row still gets the tint below. */
+  /* Bar → prompt: a one-shot flash on the owning row, so it is already marked
+     when the user scrolls down to it (the page does NOT scroll for this — see
+     applyAgent). Motion-free fallback: the row still gets the tint below. */
   .prompt-row.prompt-flash { animation: prompt-flash 1.2s ease-out 1; }
   @keyframes prompt-flash {
     from { background: color-mix(in srgb, var(--accent) 28%, transparent); }
@@ -3534,6 +3766,11 @@ const INDEX_HTML = `<!doctype html>
   .agent-block { margin-top: 8px; }
   .agent-block-label { color: var(--muted); font-size: 11px; text-transform: uppercase;
     letter-spacing: .04em; margin-bottom: 3px; }
+  /* How much of a clamped block is still hidden, in its caption — "show more"
+     alone doesn't say whether that is two lines or forty. Lower case against
+     the upper-case label it sits beside. */
+  .agent-block-more { text-transform: none; letter-spacing: 0; opacity: .8; }
+  .agent-block-more::before { content: " · "; }
   /* The .prompt-body inside a detail block already has its own left margin for
      the prompt-row twisty; there is no twisty here, so drop it. */
   .agent-block .prompt-body { margin-left: 0; }

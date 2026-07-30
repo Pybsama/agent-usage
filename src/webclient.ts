@@ -264,6 +264,13 @@ interface AgentDetail {
   promptTruncated: boolean;
   resultTruncated: boolean;
 }
+// Mirrors /api/session-agent-previews: one collapsed line of each subagent's
+// delegation prompt, keyed by agent id. Agents whose prompt could not be read
+// are simply absent — the timeline treats a missing entry as "no label".
+interface AgentPreviews {
+  sessionId: string;
+  previews: Record<string, string>;
+}
 // Mirrors the /api/session-prompts envelope (server.ts). `available: true`
 // implies a non-empty `prompts`; every other outcome is a 200 with
 // `available: false` and a `reason` explaining WHY there is nothing to show.
@@ -3491,14 +3498,37 @@ function renderWindowBar(): HTMLElement {
  */
 let routeReq = 0;
 
+/**
+ * The session whose detail page is currently ON SCREEN (set only after its
+ * `app.replaceChildren`), or null on any other route. What lets a hash change
+ * within one session — opening, closing or switching the drilled-down agent —
+ * skip the rebuild and just move the selection.
+ */
+let currentSessionId: string | null = null;
+
 async function renderRoute(): Promise<void> {
-  const token = ++routeReq;
   const hash = location.hash;
   const detail = hash.match(/^#\/project\/(.+)$/);
-  const session = hash.match(/^#\/session\/(.+)$/);
-  // The clamped subtitle belongs to the session page alone (`sub` is a header
-  // element that outlives every route); renderSessionDetail re-adds it.
-  sub.classList.remove("sub-clamp");
+  // `#/session/<id>` with an optional `/agent/<agentId>` tail. Session ids are
+  // UUIDs and agent ids are opaque tokens — neither contains a slash, and both
+  // arrive percent-encoded, so `[^/]+` is the whole rule.
+  const session = hash.match(/^#\/session\/([^/]+)(?:\/agent\/([^/]+))?$/);
+  const sessionId = session ? decodeURIComponent(session[1]!) : null;
+  const agentId = session?.[2] ? decodeURIComponent(session[2]) : null;
+  // Back/Forward between two agents of the SAME session (or between an agent
+  // and the bare session) is a selection change, not a navigation: rebuilding
+  // the page would re-run four fetches, collapse every open prompt row and lose
+  // the scroll position, all to move one highlight. Do that BEFORE bumping
+  // routeReq — the tools/previews fetches of the page we are keeping are still
+  // in flight, and a bump would make them discard their own responses.
+  if (sessionId !== null && sessionId === currentSessionId && openAgentHook) {
+    openAgentHook(agentId);
+    return;
+  }
+  const token = ++routeReq;
+  // The session page is the only route that publishes this, and leaving it must
+  // withdraw the fast path above — the hooks are about to be reset anyway.
+  if (sessionId === null) currentSessionId = null;
   // Session-page-only state, cleared on EVERY route rather than only on the way
   // into a session: the link hooks are closures over that page's DOM, so leaving
   // for the overview would otherwise pin the whole detached page in memory until
@@ -3522,7 +3552,7 @@ async function renderRoute(): Promise<void> {
       // in is about to be replaced wholesale, so holding the reference would
       // leave refreshLive with a detached node to "replace".
       liveNode = null;
-      await renderSessionDetail(decodeURIComponent(session[1]!));
+      await renderSessionDetail(sessionId!, agentId);
       return;
     }
     if (detail) {
@@ -3676,11 +3706,76 @@ function cacheAgentDetail(key: string, d: AgentDetail): void {
 let selectedAgentId: string | null = null;
 /** Whether that panel's result block is showing past the clamp. */
 let agentResultExpanded = false;
+/** …and the same for its prompt block, which has its own (tighter) clamp. */
+let agentPromptExpanded = false;
+/** Whether the timeline is showing every agent row past its MAX_ROWS cap. */
+let timelineShowAll = false;
+
+/**
+ * Open/close one agent's detail panel from OUTSIDE the timeline — the hash
+ * router's half of the deep link (`#/session/<id>/agent/<agentId>`). Absolute,
+ * never a toggle: the bar's own click handler decides what "clicking the open
+ * bar" means and calls this with the answer.
+ */
+let openAgentHook: ((agentId: string | null, opts?: { scroll?: boolean }) => void) | null = null;
+
+/**
+ * The session whose per-agent prompt snippets have been fetched, and them. Held
+ * across renders (the bar labels survive a "show all" rebuild and a revisit)
+ * and keyed by session so one session's snippets can never label another's.
+ */
+let agentPreviewsFor: string | null = null;
+let agentPreviews: Record<string, string> = {};
+/** Paint those snippets onto the bars — set by the timeline, needs live layout. */
+let paintAgentPreviews: (() => void) | null = null;
+
+/**
+ * Forget WHICH agent is open, without touching the hooks — closing a panel on
+ * a page that is staying put. The hooks point at live nodes of that same page.
+ */
+function resetAgentSelectionOnly(): void {
+  selectedAgentId = null;
+  agentResultExpanded = false;
+  agentPromptExpanded = false;
+}
 
 /** Reset the timeline's per-page selection state (see the cache note above). */
 function resetAgentSelection(): void {
-  selectedAgentId = null;
-  agentResultExpanded = false;
+  resetAgentSelectionOnly();
+  timelineShowAll = false;
+  // Both hooks close over the nodes of the page being replaced, exactly like
+  // the prompt-link hooks below.
+  openAgentHook = null;
+  paintAgentPreviews = null;
+}
+
+/** `#/session/<id>` or, with an agent open, `#/session/<id>/agent/<agentId>`. */
+function sessionHash(sessionId: string, agentId: string | null): string {
+  return (
+    "#/session/" + encodeURIComponent(sessionId) +
+    (agentId ? "/agent/" + encodeURIComponent(agentId) : "")
+  );
+}
+
+/**
+ * Record an opened/closed agent in the URL.
+ *
+ * Never `location.hash =`: assigning the hash fires `hashchange`, which would
+ * re-run the router over a page that has already applied the change.
+ * Back/Forward still fire it — and renderRoute's same-session fast path turns
+ * that event into a selection change instead of a page rebuild.
+ *
+ * ONE history entry for a whole drill-down, not one per bar: entering an agent
+ * from the bare session pushes, and every move from there (another agent, or
+ * back to none) REPLACES. Inspecting ten agents otherwise cost ten presses of
+ * Back to leave a page you visited once — which is what Back is for here.
+ */
+function pushSessionHash(sessionId: string, agentId: string | null): void {
+  const next = sessionHash(sessionId, agentId);
+  if (location.hash === next) return;
+  const wasDrilledIn = /\/agent\/[^/]+$/.test(location.hash);
+  if (wasDrilledIn) history.replaceState(null, "", next);
+  else history.pushState(null, "", next);
 }
 
 /**
@@ -3708,10 +3803,10 @@ let paintTimelineBand: ((idx: number) => void) | null = null;
 /** Mark which prompt row owns the band. */
 let paintPromptRows: ((idx: number) => void) | null = null;
 /**
- * Briefly light up (and open, and scroll to) one prompt row. `-1` is the
- * synthetic "before first prompt" row. `viaKeyboard` suppresses the scroll.
+ * Briefly light up (and open) one prompt row. `-1` is the synthetic "before
+ * first prompt" row. Deliberately does NOT scroll — see `applyAgent`.
  */
-let flashPromptRow: ((idx: number, viaKeyboard?: boolean) => void) | null = null;
+let flashPromptRow: ((idx: number) => void) | null = null;
 
 /**
  * Pending `prompt-flash` removal timers, per row. Keyed on the node so a second
@@ -3760,8 +3855,24 @@ function promptBoundaryList(p: SessionPrompts | null): string[] {
   );
 }
 
-/** How much of an agent's report shows before "show more". */
-const AGENT_RESULT_CLAMP = 500;
+/**
+ * The main-loop bucket of the agent-type partition, spelled exactly as
+ * `MAIN_SESSION_AGENT` in store.ts — hand-duplicated like every other shape in
+ * this file (webclient can't import store.ts; it pulls in bun:sqlite).
+ */
+const MAIN_SESSION_AGENT = "(main session)";
+
+/**
+ * How much of an agent's PROMPT and REPORT show before "show more".
+ *
+ * The prompt is clamped hard and the report is not, which is the opposite of
+ * what the first version did. A delegation prompt is boilerplate you wrote —
+ * rubric, safety rules, file lists, often 3000 chars of it — and burying the
+ * report under a screenful of it means the one thing you opened the bar to read
+ * (what the agent came back with) starts below the fold every time.
+ */
+const AGENT_PROMPT_CLAMP = 320;
+const AGENT_RESULT_CLAMP = 2000;
 
 /** Why a `/api/session-agent` response has no prompt, in the user's words. */
 const AGENT_REASONS: Record<string, string> = {
@@ -3784,13 +3895,46 @@ function agentReasonText(reason: string | undefined): string {
     : "No prompt recorded for this agent.";
 }
 
-/** A `pre-wrap` block of untrusted transcript prose under a small caption. */
-function agentTextBlock(label: string, text: string): HTMLElement {
+/**
+ * A `pre-wrap` block of untrusted transcript prose under a small caption,
+ * clamped to `clamp` chars with a "show more" that toggles the caller's state.
+ *
+ * `expanded`/`onToggle` are optional: a short block (or one the caller wants
+ * whole) passes neither and gets no button.
+ */
+function agentTextBlock(
+  label: string,
+  text: string,
+  opts: { clamp?: number; expanded?: boolean; onToggle?: () => void; cut?: boolean } = {},
+): HTMLElement {
   const box = el("div", { class: "agent-block" });
-  box.append(el("div", { class: "agent-block-label" }, label));
+  const clamp = opts.clamp ?? Infinity;
+  const long = text.length > clamp;
+  const shown =
+    long && !opts.expanded
+      ? text.slice(0, clamp).replace(LONE_HIGH_SURROGATE_END, "") + "…"
+      : text;
+  const head = el("div", { class: "agent-block-label" }, label);
+  // How much is hidden, in the caption — "show more" alone doesn't say whether
+  // it is two more lines or forty.
+  if (long && !opts.expanded)
+    head.append(
+      el("span", { class: "agent-block-more" }, `${(text.length - clamp).toLocaleString()} more chars`),
+    );
+  box.append(head);
   // Text node only (el() appends strings as text) — transcript prose is
   // untrusted and never touches innerHTML.
-  box.append(el("div", { class: "prompt-body" }, text));
+  box.append(el("div", { class: "prompt-body" }, shown));
+  // The 100k-char server cap is only worth mentioning once the whole (capped)
+  // text is actually on screen — under the clamp it says nothing.
+  if (opts.cut && (!long || opts.expanded))
+    box.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
+  if (long && opts.onToggle) {
+    const btn = el("button", { class: "show-more" }, opts.expanded ? "show less" : "show more");
+    btn.dataset.block = label.toLowerCase();
+    btn.onclick = opts.onToggle;
+    box.append(btn);
+  }
   return box;
 }
 
@@ -3804,7 +3948,7 @@ function renderAgentDetail(
   s: TimelineSpan,
   d: AgentDetail | null,
   error: unknown,
-  onToggleResult: () => void,
+  onToggle: (which: "prompt" | "result") => void,
 ): HTMLElement {
   const box = el("div", { class: "agent-detail" });
 
@@ -3848,31 +3992,35 @@ function renderAgentDetail(
     box.append(row);
   }
 
-  if (d.prompt) {
-    box.append(agentTextBlock("Prompt", d.prompt));
-    if (d.promptTruncated) box.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
-  } else {
-    box.append(el("div", { class: "muted" }, agentReasonText(d.reason)));
-  }
-
+  // Result FIRST: it is the answer, the prompt is the question you already
+  // asked. (The blocks were the other way round in v1, which put a 3000-char
+  // rubric between the click and the finding.)
   if (d.result) {
-    const long = d.result.length > AGENT_RESULT_CLAMP;
-    const shown =
-      long && !agentResultExpanded
-        ? d.result.slice(0, AGENT_RESULT_CLAMP).replace(LONE_HIGH_SURROGATE_END, "") + "…"
-        : d.result;
-    box.append(agentTextBlock("Result", shown));
-    if (d.resultTruncated && agentResultExpanded)
-      box.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
-    if (long) {
-      const btn = el("button", { class: "show-more" }, agentResultExpanded ? "show less" : "show more");
-      btn.onclick = onToggleResult;
-      box.append(btn);
-    }
+    box.append(
+      agentTextBlock("Result", d.result, {
+        clamp: AGENT_RESULT_CLAMP,
+        expanded: agentResultExpanded,
+        onToggle: () => onToggle("result"),
+        cut: d.resultTruncated,
+      }),
+    );
   } else if (d.available) {
     box.append(
       el("div", { class: "muted" }, "No final report recorded (async agents sometimes have none)."),
     );
+  }
+
+  if (d.prompt) {
+    box.append(
+      agentTextBlock("Prompt", d.prompt, {
+        clamp: AGENT_PROMPT_CLAMP,
+        expanded: agentPromptExpanded,
+        onToggle: () => onToggle("prompt"),
+        cut: d.promptTruncated,
+      }),
+    );
+  } else {
+    box.append(el("div", { class: "muted" }, agentReasonText(d.reason)));
   }
   return box;
 }
@@ -3900,16 +4048,16 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
   }
 
   // Cap agent rows so a fan-out of hundreds stays legible: keep the costliest,
-  // draw them in start order, and note the remainder rather than hiding it.
+  // draw them in start order, and offer the remainder rather than hiding it.
   const MAX_ROWS = 40;
   let visibleAgents = agents;
   let hiddenNote: string | null = null;
-  if (agents.length > MAX_ROWS) {
+  if (agents.length > MAX_ROWS && !timelineShowAll) {
     const byCost = [...agents].sort((a, b) => b.costUSD - a.costUSD);
     const keep = new Set(byCost.slice(0, MAX_ROWS));
     const hidden = byCost.slice(MAX_ROWS);
     const hiddenCost = hidden.reduce((n, a) => n + a.costUSD, 0);
-    hiddenNote = `+${hidden.length} more agents · ${formatUsd(hiddenCost)}`;
+    hiddenNote = `show all ${agents.length} agents · +${hidden.length} more · ${formatUsd(hiddenCost)}`;
     visibleAgents = agents.filter((a) => keep.has(a));
   }
 
@@ -3986,6 +4134,24 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
   });
   svg.append(band);
 
+  /**
+   * One per subagent row that has room for a task label: the empty <text> node
+   * the snippet goes into, the cost label it has to clear, and the tooltip it
+   * also joins. Filled by `applyPreviews` once the snippets have been fetched
+   * AND the chart is in the document — both are needed, because fitting the
+   * text to the row measures it (`getComputedTextLength`), which a detached SVG
+   * answers 0 for.
+   */
+  const previewSlots: {
+    agentId: string;
+    node: SVGElement;
+    cost: SVGElement;
+    title: SVGElement;
+    baseTitle: string;
+    /** Where the row's bar starts — the budget for a label placed BEFORE it. */
+    barX: number;
+  }[] = [];
+
   // The lazily-filled detail panel below the chart, plus the per-agent handles
   // the selection highlight is toggled on.
   const detail = el("div", { class: "agent-detail-slot" });
@@ -4014,50 +4180,114 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
   // render and its own "show more" toggle.
   const uncached = new Map<string, AgentDetail>();
 
-  const show = (s: TimelineSpan, error: unknown = null, refocusShowMore = false) => {
+  const show = (s: TimelineSpan, error: unknown = null, refocus?: "prompt" | "result") => {
     const key = t.sessionId + ":" + s.agentId;
     const cached = agentDetailCache.get(key) ?? uncached.get(key) ?? null;
     detail.replaceChildren(
-      renderAgentDetail(s, cached, error, () => {
-        agentResultExpanded = !agentResultExpanded;
+      renderAgentDetail(s, cached, error, (which) => {
+        if (which === "result") agentResultExpanded = !agentResultExpanded;
+        else agentPromptExpanded = !agentPromptExpanded;
         // The toggle rebuilds the panel, destroying the button that was pressed:
         // without this, keyboard focus falls to <body> and the user cannot
-        // collapse what they just expanded.
-        show(s, null, true);
+        // collapse what they just expanded. Two blocks now carry a button, so
+        // the one to restore focus to is named rather than "the first one".
+        show(s, null, which);
       }),
     );
-    if (refocusShowMore) detail.querySelector<HTMLElement>(".show-more")?.focus();
+    if (refocus)
+      detail.querySelector<HTMLElement>(`.show-more[data-block="${refocus}"]`)?.focus();
   };
 
-  const open = (s: TimelineSpan, viaKeyboard = false) => {
-    if (s.agentId === null) return;
-    if (selectedAgentId === s.agentId) {
-      // Clicking the open bar closes it.
-      resetAgentSelection();
+  /**
+   * Redraw this panel with every agent row, keeping what was open.
+   *
+   * A rebuild, not a mutation: the row count decides the SVG's height, every
+   * bar's y, and the band's height, so there is no honest way to add rows to a
+   * chart that has already been laid out. The rebuilt panel installs its own
+   * hooks, which is why `then` runs against the module-level ones.
+   */
+  const expandAllRows = (opts: { focusChart?: boolean } = {}, then?: () => void) => {
+    timelineShowAll = true;
+    const next = renderSessionTimeline(t);
+    panel.replaceWith(next);
+    // Everything the new panel paints imperatively has to be re-applied, because
+    // its nodes are new and every piece of that state is module-level and
+    // SURVIVED the rebuild:
+    //  - the open agent's detail (from cache, so no second fetch),
+    //  - the prompt snippets (they need live layout as well as new nodes),
+    //  - the selected prompt's band and in-window rings — the prompts panel is
+    //    NOT rebuilt, so its row stays tinted and its ◎ stays pressed; without
+    //    this the row would claim to own a band that is no longer drawn.
+    if (selectedAgentId) openAgentHook?.(selectedAgentId, { scroll: false });
+    paintAgentPreviews?.();
+    paintTimelineBand?.(selectedPromptIdx);
+    // The button that was pressed no longer exists (there is nothing left to
+    // expand), so keyboard focus would fall to <body> and the user would lose
+    // their place in the tab order entirely. Hand it to the chart they just
+    // grew — its first bar is the next thing they would tab to anyway.
+    if (opts.focusChart) next.querySelector<SVGElement>("rect.tl-click")?.focus();
+    then?.();
+  };
+
+  /**
+   * Bring the detail panel into view when the click that filled it left it
+   * off-screen — a 40-row chart is taller than the viewport, so a bar near the
+   * top can open a panel nobody can see. `block: "nearest"` is a NO-OP when the
+   * panel is already visible, which is the common case and the whole point:
+   * the page must not move for a click whose result is already in front of you.
+   */
+  const revealDetail = () => {
+    if (detail.isConnected && detail.firstChild) detail.scrollIntoView({ block: "nearest" });
+  };
+
+  /**
+   * Open (or close, with `null`) one agent's panel. ABSOLUTE, not a toggle —
+   * the click handler works out what a second click on the open bar means, and
+   * the hash router calls this with whatever the URL says.
+   */
+  const applyAgent = (agentId: string | null, opts: { scroll?: boolean } = {}) => {
+    if (agentId === null) {
+      resetAgentSelectionOnly();
       detail.replaceChildren();
       applySelection();
       return;
     }
-    selectedAgentId = s.agentId;
+    const row = [...clickable.values()].find((c) => c.agentId === agentId);
+    if (!row) {
+      // A deep link to an agent the MAX_ROWS cap left out: drop the cap and try
+      // again on the redrawn chart, rather than answering a shared URL with a
+      // page that quietly does nothing. An id that isn't in this session at all
+      // (a stale link, another session's agent) falls through to no-op.
+      if (!timelineShowAll && agents.some((a) => a.agentId === agentId))
+        expandAllRows({}, () => openAgentHook?.(agentId, opts));
+      return;
+    }
+    const s = row.span;
+    selectedAgentId = agentId;
     agentResultExpanded = false;
+    agentPromptExpanded = false;
     applySelection();
     show(s);
     // Bar → prompt: open and light up the prompt row this agent was LAUNCHED
     // from (start-of-span ownership — not the overlap rule the band's ring uses;
     // see paintTimelineBand). A flash, not a selection — the band stays wherever
-    // the user last put it, and the row is scrolled to but never focused (the
-    // bar keeps focus). -1 is the synthetic "before first prompt" row, which the
-    // prompts panel registers under that index precisely so it can flash too.
+    // the user last put it, and the row is never scrolled to or focused: it sits
+    // in the panel BELOW this one, and scrolling down to it was the single most
+    // disorienting thing this page did (you clicked a bar, and the answer that
+    // appeared right under it scrolled off the top). -1 is the synthetic
+    // "before first prompt" row, which the prompts panel registers under that
+    // index precisely so it can flash too.
     const owner = promptBucketForSpan(promptTimestamps, s.startIso);
-    const flashOwner = () => flashPromptRow?.(owner, viaKeyboard);
+    const settle = () => {
+      flashPromptRow?.(owner);
+      if (opts.scroll !== false) revealDetail();
+    };
     const key = t.sessionId + ":" + s.agentId;
-    // Uncached: the detail panel below is about to grow by hundreds of px once
-    // the fetch lands, which would leave a scroll issued NOW pointing at the
-    // wrong place. Defer the flash to the settle path (both branches, behind the
-    // same staleness guard as the render). Cached renders synchronously, so it
-    // can flash right away.
+    // Uncached: the panel is about to grow by hundreds of px once the fetch
+    // lands, so both the flash and the reveal wait for it (behind the same
+    // staleness guard as the render). Cached renders synchronously.
     if (agentDetailCache.has(key)) {
-      flashOwner();
+      settle();
       return;
     }
     // A response is only ever rendered into THIS panel while it is still the
@@ -4069,7 +4299,7 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     if (!req) {
       req = getJSON<AgentDetail>(
         "/api/session-agent?id=" + encodeURIComponent(t.sessionId) +
-          "&agent=" + encodeURIComponent(s.agentId),
+          "&agent=" + encodeURIComponent(agentId),
       );
       agentDetailInFlight.set(key, req);
       // Clear the slot on settle whoever else is awaiting it, so a failed fetch
@@ -4085,13 +4315,29 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
         if (!agentDetailCache.has(key)) uncached.set(key, d);
         if (!stillOurs()) return;
         show(s);
-        flashOwner();
+        settle();
       })
       .catch((err) => {
         if (!stillOurs()) return;
         show(s, err);
-        flashOwner();
+        settle();
       });
+  };
+
+  /**
+   * A bar's own click: the toggle rule ("clicking the open bar closes it")
+   * lives here and nowhere else, and the result goes into the URL so a
+   * drill-down survives a refresh and can be pasted to someone.
+   */
+  const open = (s: TimelineSpan, viaKeyboard = false) => {
+    if (s.agentId === null) return;
+    const target = selectedAgentId === s.agentId ? null : s.agentId;
+    // viaKeyboard: the bar KEEPS focus, so scrolling the detail panel into view
+    // would scroll the focused bar off screen and strand the keyboard user
+    // looking at something they can no longer tab away from sensibly. They get
+    // the panel; they just don't get moved to it.
+    applyAgent(target, viaKeyboard ? { scroll: false } : {});
+    pushSessionHash(t.sessionId, target);
   };
 
   const MIN_BAR = 3;
@@ -4140,7 +4386,7 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     const dur =
       b <= a ? "instant" : durMin < 60 ? `${durMin} min` : `${(durMin / 60).toFixed(1)} h`;
     const title = svgEl("title");
-    title.textContent = [
+    const baseTitle = [
       typeLabel,
       ...(s.skill ? [`skill: ${s.skill}`] : []),
       `model: ${modelLabel(s.model)}`,
@@ -4149,6 +4395,7 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
       `tokens: ${formatTokens(s.totalTokens)}`,
       `${s.messages} messages`,
     ].join("\n");
+    title.textContent = baseTitle;
     rect.append(title);
     svg.append(rect);
 
@@ -4164,6 +4411,23 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     });
     clbl.textContent = formatUsd(s.costUSD);
     svg.append(clbl);
+
+    // …and, past the cost, as much of this agent's delegation prompt as the row
+    // has room for. THE point of the label: forty rows all reading
+    // "general-purpose" say nothing about which one is which, and the cost alone
+    // doesn't either. Empty until /api/session-agent-previews lands (see
+    // `applyPreviews`), and skipped entirely on a bar that already reaches the
+    // right edge — there is nowhere to put it.
+    if (!isMain && s.agentId !== null && !overflow) {
+      const slbl = svgEl("text", {
+        x: "0", // placed in applyPreviews, once the cost label can be measured
+        y: String(cy + barH - 3),
+        "text-anchor": "start",
+        class: "tl-task",
+      });
+      svg.append(slbl);
+      previewSlots.push({ agentId: s.agentId, node: slbl, cost: clbl, title, baseTitle, barX: x });
+    }
 
     // A subagent row is a control: its bar AND its gutter label open the detail
     // panel, by click or by Enter/Space (same keyboard contract as the session
@@ -4185,9 +4449,6 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
           if (ev.repeat) return;
           if (ev.key !== "Enter" && ev.key !== " ") return;
           e.preventDefault(); // Space would scroll the page
-          // viaKeyboard: the bar keeps focus, so scrolling the prompt row into
-          // view would strand the keyboard user looking at a bar they can no
-          // longer see. They still get the flash when they come back to it.
           open(s, true);
         });
       }
@@ -4235,11 +4496,88 @@ function renderSessionTimeline(t: SessionTimeline): HTMLElement {
     }
   };
 
+  /**
+   * Paint the fetched prompt snippets onto the bars that have room.
+   *
+   * Measured, not estimated: each row's budget is whatever is left between its
+   * cost label and the right edge of the plot, and the text is trimmed until it
+   * fits. `getComputedTextLength` needs live layout, so this does nothing while
+   * the chart is detached and is called again once it is on the page.
+   */
+  const applyPreviews = () => {
+    if (agentPreviewsFor !== t.sessionId || !svg.isConnected) return;
+    for (const slot of previewSlots) {
+      // Own-property only: `previews` is a server-supplied object, and a plain
+      // lookup would answer "constructor" with a stringified function.
+      if (!Object.hasOwn(agentPreviews, slot.agentId)) continue;
+      const text = agentPreviews[slot.agentId]!;
+      // The tooltip gets the whole snippet whatever the row's width allows.
+      slot.title.textContent = `task: ${text}\n${slot.baseTitle}`;
+      const costEnd = Number(slot.cost.getAttribute("x")) + measureText(slot.cost);
+      const right = W - (costEnd + 10);
+      // A bar late in the session leaves almost nothing after its cost label,
+      // and a whole empty lane BEFORE it. Put the label there instead — the row
+      // still reads left-to-right as "what it was · when it ran · what it cost",
+      // and "Review PR46: cross-file/regres…" is worth more whole than aligned.
+      const left = slot.barX - padL - 12;
+      const useLeft = right < 140 && left > right;
+      const avail = useLeft ? left : right;
+      // Under ~8 characters a snippet is noise, not a label.
+      if (avail < 40) continue;
+      slot.node.setAttribute("text-anchor", useLeft ? "end" : "start");
+      slot.node.setAttribute("x", String(useLeft ? slot.barX - 8 : costEnd + 10));
+      fitText(slot.node, text, avail);
+    }
+  };
+  paintAgentPreviews = applyPreviews;
+
+  // The hash router's way in: `#/session/<id>/agent/<agentId>` opens that bar
+  // without rebuilding the page (see renderRoute's same-session fast path).
+  openAgentHook = (agentId, opts) => applyAgent(agentId, opts ?? {});
+
   panel.append(svg);
-  if (hiddenNote)
-    panel.append(el("div", { class: "muted", style: "margin-top:6px" }, hiddenNote));
+  if (hiddenNote) {
+    // A control, not a note: the capped rows are the CHEAPEST ones, and the
+    // cheap-but-interesting agent is exactly the one you go looking for.
+    const more = el("button", { class: "show-more" }, hiddenNote);
+    more.onclick = () => expandAllRows({ focusChart: true });
+    // Wrapped: the chart is an inline <svg>, so a bare inline-block button
+    // flows onto its last line and lands halfway across the panel.
+    panel.append(el("div", {}, more));
+  }
   panel.append(detail);
   return panel;
+}
+
+/** An SVG text node's rendered width, or 0 when it has no layout yet. */
+function measureText(node: SVGElement): number {
+  const len = (node as SVGTextContentElement).getComputedTextLength?.();
+  return Number.isFinite(len) && len! > 0 ? len! : 0;
+}
+
+/**
+ * Put as much of `text` into `node` as fits in `avail` user units, ending in an
+ * ellipsis when it had to cut. Proportional first guess (text this size is
+ * near enough to uniform), then a short verify-and-shrink loop — trimming one
+ * character at a time from 200 would mean 200 layout measurements per row.
+ */
+function fitText(node: SVGElement, text: string, avail: number): void {
+  node.textContent = text;
+  const full = measureText(node);
+  if (full === 0) return; // no layout — leave it and let the next call try
+  if (full <= avail) return;
+  const cut = (n: number) => {
+    node.textContent =
+      n <= 1 ? "" : text.slice(0, n - 1).replace(LONE_HIGH_SURROGATE_END, "") + "…";
+  };
+  let n = Math.max(0, Math.floor((text.length * avail) / full));
+  cut(n);
+  // Bounded: each step drops 2 chars from a guess that is already within a few
+  // percent, so this runs a handful of times at most.
+  while (n > 1 && measureText(node) > avail) {
+    n -= 2;
+    cut(n);
+  }
 }
 
 /** Why `available: false`, in the user's words. Unknown reasons stay generic. */
@@ -4380,7 +4718,10 @@ function promptCostSplit(cost: PromptCost): string {
  * (no `truncation`, no `prompts` array) must degrade to the panel-scoped error
  * box, never throw out of renderSessionDetail and blank the page.
  */
-function renderPromptsPanel(p: SessionPrompts): HTMLElement {
+function renderPromptsPanel(
+  p: SessionPrompts,
+  opts: { h1Text?: string | null } = {},
+): HTMLElement {
   const panel = el("div", { class: "panel" });
   panel.append(el("h2", {}, "Prompts"));
 
@@ -4431,7 +4772,19 @@ function renderPromptsPanel(p: SessionPrompts): HTMLElement {
   list.forEach((prompt, i) => {
     const row = el("details", { class: "prompt-row" });
     rowByIdx.set(i, row);
-    if (i === 0) row.setAttribute("open", "");
+    // The first row opens by default UNLESS the H1 is already showing exactly
+    // this text — which is the usual case, and auto-opening it printed the
+    // identical paragraph twice a few hundred pixels apart.
+    //
+    // Compared against the H1's actual text, not inferred from "the H1 came
+    // from a prompt", because that inference is wrong in BOTH directions:
+    // `promptTitle` skips slash commands and XML-ish turns, so a session opening
+    // with `/checkpoint` puts a LATER prompt in the H1 while row 0 is the
+    // command (collapsing it would hide text shown nowhere else) — and when it
+    // declines entirely, the stored 120-char title standing in is often the
+    // whole short first prompt anyway (leaving it open printed it twice).
+    if (i === 0 && collapseWs(prompt?.text ?? "") !== opts.h1Text)
+      row.setAttribute("open", "");
     const when = prompt?.timestamp ? new Date(prompt.timestamp) : null;
     const stamp =
       when && !Number.isNaN(when.getTime()) ? timelineTimeLabel(when, true) : "—";
@@ -4516,10 +4869,12 @@ function renderPromptsPanel(p: SessionPrompts): HTMLElement {
     }
   };
 
-  // Bar → prompt: open the owning row, flash it, bring it on screen. Focus is
-  // deliberately left alone — the user clicked a bar in the chart above, and
-  // moving focus down here would strand the keyboard.
-  flashPromptRow = (idx, viaKeyboard) => {
+  // Bar → prompt: open the owning row and flash it, so it is already waiting
+  // when the user scrolls down. Neither focus NOR scroll moves — the user
+  // clicked a bar in the chart above and is reading the panel that opened
+  // there; yanking the page down to this row (which v1 did) threw away the
+  // thing they had just asked for.
+  flashPromptRow = (idx) => {
     const row = rowByIdx.get(idx);
     if (!row || !row.isConnected) return;
     // The pre row is a plain <div>, not a <details> — nothing to open.
@@ -4541,9 +4896,6 @@ function renderPromptsPanel(p: SessionPrompts): HTMLElement {
     };
     row.addEventListener("animationend", clear, { once: true });
     flashTimers.set(row, window.setTimeout(clear, 1300));
-    // "auto", not "smooth": the panel above may have just grown by the height of
-    // an agent detail, and a smooth scroll animates toward a target that moved.
-    if (!viaKeyboard) row.scrollIntoView({ block: "nearest", behavior: "auto" });
   };
 
   return panel;
@@ -4775,6 +5127,65 @@ function resumeButton(sessionId: string, hosts: string[], project: string): HTML
   return btn;
 }
 
+/**
+ * The three numbers a session is actually judged on, above the waterfall: what
+ * it cost (and how much of that was delegated), how big it got, and how long it
+ * ran. All of it was previously derivable only by reading the bars and adding
+ * them up — the page led with a chart and never stated a total.
+ *
+ * The main-vs-agents split comes from the agent-type partition on the detail
+ * payload (`(main session)` is one of its buckets), so it holds even when the
+ * timeline fetch failed; the timeline only supplies the subagent COUNT, which
+ * is a count of runs and not of types.
+ */
+function sessionStatCards(d: SessionDetail, t: SessionTimeline | null): HTMLElement {
+  const cards = el("div", { class: "cards" });
+
+  let mainUSD = 0;
+  let agentsUSD = 0;
+  for (const a of d.agents) {
+    if (a.agentType === MAIN_SESSION_AGENT) mainUSD += a.costUSD;
+    else agentsUSD += a.costUSD;
+  }
+  const delegated = mainUSD + agentsUSD > 0 ? (agentsUSD / (mainUSD + agentsUSD)) * 100 : 0;
+  cards.append(
+    statCard(
+      "Cost",
+      formatUsd(d.totals.costUSD),
+      agentsUSD > 0
+        ? `main ${formatUsd(mainUSD)} · agents ${formatUsd(agentsUSD)} (${delegated.toFixed(0)}%)`
+        : "no delegated work",
+    ),
+  );
+
+  cards.append(
+    statCard(
+      "Tokens",
+      formatTokens(d.totals.totalTokens),
+      `${d.totals.messages.toLocaleString()} messages`,
+    ),
+  );
+
+  // Wall-clock first→last, which is what the timeline axis spans — not the sum
+  // of the bars (a fan-out runs its agents at the same time, so that number
+  // would exceed the session's own length and mean nothing).
+  const a = Date.parse(d.firstActivity);
+  const b = Date.parse(d.lastActivity);
+  const mins = Number.isFinite(a) && Number.isFinite(b) ? Math.max(0, (b - a) / 60_000) : 0;
+  const span =
+    mins < 60 ? `${Math.round(mins)} min` : mins < 60 * 48 ? `${(mins / 60).toFixed(1)} h` : `${(mins / 1440).toFixed(1)} d`;
+  const runs = t?.agents.length ?? 0;
+  cards.append(
+    statCard(
+      "Duration",
+      span,
+      runs ? `${runs} subagent run${runs === 1 ? "" : "s"}` : "no subagents",
+    ),
+  );
+
+  return cards;
+}
+
 /** The failure box an OPTIONAL session panel renders in place of its content. */
 function panelError(heading: string, reason: unknown): HTMLElement {
   const p = el("div", { class: "panel" });
@@ -4783,7 +5194,10 @@ function panelError(heading: string, reason: unknown): HTMLElement {
   return p;
 }
 
-async function renderSessionDetail(sessionId: string): Promise<void> {
+async function renderSessionDetail(
+  sessionId: string,
+  openAgentId: string | null = null,
+): Promise<void> {
   // This rebuilds the whole page DOM, so any remembered timeline selection
   // refers to nodes that are about to be thrown away — clear it unconditionally
   // (same reason renderRoute clears `expandedPanel`). The response cache is
@@ -4823,11 +5237,16 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
   promptTimestamps = promptBoundaryList(prompts);
   const fullTitle = promptTitle(prompts);
   const title = fullTitle ?? d.meta?.title ?? sessionId.slice(0, 8);
-  sub.textContent = title;
-  // A prompt-derived subtitle is a whole first prompt: clamp it here (and only
-  // here — renderRoute drops the class on every other route) so the header bar
-  // can't grow to the height of a paragraph.
-  sub.classList.add("sub-clamp");
+  // WHERE you are, not WHAT the session was about: the H1 right below already
+  // carries the first prompt in full, and printing it here as well made the
+  // same paragraph appear twice before the page even started (three times with
+  // the prompts panel's auto-opened first row, which is why that no longer
+  // opens either). The header's job on every other route is the same one —
+  // host on the overview, project name on a project page.
+  sub.textContent = [
+    d.project ? projectLabel(d.project) : "session",
+    ...(d.hosts.length ? [d.hosts.join(", ")] : []),
+  ].join(" · ");
 
   // Back to the session's project page (falls back to all-projects if absent).
   const back = el("a", { class: "back" }, "← " + (d.project ? projectLabel(d.project) : "All projects"));
@@ -4835,9 +5254,9 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
     location.hash = d.project ? "#/project/" + encodeURIComponent(d.project) : "";
   };
 
+  // Project and host moved up into the header subtitle; what is left here is
+  // the session's own identity — when it ran, how big it is, and how to resume it.
   const metaBits: string[] = [];
-  if (d.project) metaBits.push(projectLabel(d.project));
-  if (d.hosts.length) metaBits.push(d.hosts.join(", "));
   metaBits.push(`first ${formatRelative(d.firstActivity)}`);
   metaBits.push(`last ${formatRelative(d.lastActivity)}`);
   metaBits.push(`${d.totals.messages} messages`);
@@ -4867,7 +5286,11 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
     promptsPanel = panelError("Prompts", promptsRes.reason);
   } else {
     try {
-      promptsPanel = renderPromptsPanel(promptsRes.value);
+      // The H1's RENDERED text — not `fullTitle` — so the panel can collapse its
+      // first row whenever the H1 is already showing it. The stored 120-char
+      // title often IS the whole first prompt on a short one, and comparing
+      // against `fullTitle` alone let that case print the paragraph twice.
+      promptsPanel = renderPromptsPanel(promptsRes.value, { h1Text: title });
     } catch (err) {
       promptsPanel = panelError("Prompts", err);
     }
@@ -4907,6 +5330,7 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
     back,
     h1,
     metaLine,
+    sessionStatCards(d, timelineRes.status === "fulfilled" ? timelineRes.value : null),
     timelinePanel,
     promptsPanel,
     renderModelSplit(d.models),
@@ -4956,11 +5380,40 @@ async function renderSessionDetail(sessionId: string): Promise<void> {
   if (d.mcp.length) children.push(renderTagUsageBars("Usage by MCP server", d.mcp));
 
   app.replaceChildren(...children);
+  // Only now is this the page on screen, which is what the same-session fast
+  // path in renderRoute keys on.
+  currentSessionId = sessionId;
+  // Snippets already fetched for this session (a revisit within the page's
+  // life) can be painted straight away — the chart is in the document now.
+  paintAgentPreviews?.();
+  // A deep link (`#/session/<id>/agent/<x>`) opens that bar as if it had been
+  // clicked, including the scroll down to it — here the user asked for that
+  // agent by URL, so landing on the chart alone would be the wrong answer.
+  if (openAgentId) openAgentHook?.(openAgentId);
 
   // After first paint: same staleness contract as the lazy agent-detail fetch —
   // the response is only ever written into a panel that is still the current
   // route's AND still in the document, so a slow response for session A can
   // never paint into the freshly-rendered page of session B.
+  //
+  // One line of every subagent's delegation prompt, for the bar labels. Its own
+  // fetch (not part of the fan-out above) because it opens one file per agent:
+  // the bars are worth showing long before the labels are ready, and a session
+  // with no subagents never pays for it at all.
+  if (timelineRes.status === "fulfilled" && timelineRes.value.agents.length)
+    void getJSON<AgentPreviews>(
+      "/api/session-agent-previews?id=" + encodeURIComponent(sessionId),
+    )
+      .then((p) => {
+        if (token !== routeReq) return;
+        agentPreviewsFor = sessionId;
+        agentPreviews = p?.previews && typeof p.previews === "object" ? p.previews : {};
+        paintAgentPreviews?.();
+      })
+      // A bar with no task label is the status quo, not a failure worth a
+      // warning box — the whole panel still works without it.
+      .catch(() => {});
+
   void getJSON<SessionTools>("/api/session-tools?id=" + encodeURIComponent(sessionId))
     .then((t) => {
       if (token !== routeReq || !toolsPanel.isConnected) return;

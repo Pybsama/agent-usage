@@ -7,6 +7,8 @@ import { SqliteStore } from "../src/store";
 import {
   bucketPromptCosts,
   collectAgentDetail,
+  collectAgentPromptPreview,
+  collectAgentPromptPreviews,
   collectSessionPrompts,
   collectSessionTools,
   drainAtMost,
@@ -1749,6 +1751,60 @@ describe("GET /api/session-agent", () => {
     // Real agent id, wrong session — the store query IS the membership check.
     expect((await aget("/api/session-agent?id=s2&agent=a1")).status).toBe(404);
     expect((await aget("/api/session-agent?id=s1&agent=nope")).status).toBe(404);
+  });
+
+  test("previews: one collapsed line per agent, from the agent's own file", async () => {
+    const { status, body } = await aget("/api/session-agent-previews?id=s1");
+    expect(status).toBe(200);
+    expect(body.sessionId).toBe("s1");
+    expect(body.previews.a1).toBe("Review the plan and report blockers.");
+    // Newlines collapse — the label is one line of SVG text, not a paragraph.
+    const flat = await aget("/api/session-agent-previews?id=s3");
+    expect(flat.body.previews.a3).toBe("Search the repo for the parser.");
+  });
+
+  test("previews: agents with nothing readable are simply absent", async () => {
+    // Pre-warmed (no task in the file), missing file, and a session whose only
+    // resolvable file is the parent's main transcript — none of them can supply
+    // a label, and none of them is an error either.
+    expect((await aget("/api/session-agent-previews?id=s4")).body.previews).toEqual({});
+    expect((await aget("/api/session-agent-previews?id=s7")).body.previews).toEqual({});
+    expect((await aget("/api/session-agent-previews?id=s6")).body.previews).toEqual({});
+    // Unknown session: an empty map, not a 404 — the bars this labels are drawn
+    // from a payload that already 404'd if the session was not real.
+    expect((await aget("/api/session-agent-previews?id=nope")).body.previews).toEqual({});
+    expect((await aget("/api/session-agent-previews")).status).toBe(400);
+  });
+
+  test("previews: capped in length and bounded in how far they scan", async () => {
+    const hugeFile = join(adir, "agent-a8.jsonl");
+    const long = await collectAgentPromptPreview(hugeFile, "s8", "a8");
+    expect(long).not.toBeNull();
+    expect(long!.length).toBe(200);
+    expect(long!.endsWith("…")).toBe(true);
+
+    // A prompt that only shows up deep in the file is given up on rather than
+    // scanned to: this endpoint opens one file per agent, dozens per page load.
+    const buriedDir = join(adir, "s12", "subagents");
+    mkdirSync(buriedDir, { recursive: true });
+    const buried = join(buriedDir, "agent-a12.jsonl");
+    writeFileSync(
+      buried,
+      aAsst("s12", [txt("noise ".repeat(200))]) + aUser("s12", "The real task."),
+    );
+    expect(await collectAgentPromptPreview(buried, "s12", "a12")).toBe("The real task.");
+    expect(await collectAgentPromptPreview(buried, "s12", "a12", { headChars: 50 })).toBeNull();
+  });
+
+  test("previews: an agent id of __proto__ lands as an own key", async () => {
+    const protoDir = join(adir, "s11", "subagents");
+    mkdirSync(protoDir, { recursive: true });
+    const f = join(protoDir, "agent-__proto__.jsonl");
+    writeFileSync(f, aUser("s11", "Odd id, real prompt.") + aAsst("s11", [txt("ok")]));
+    const previews = await collectAgentPromptPreviews([{ agentId: "__proto__", file: f }], "s11");
+    expect(Object.hasOwn(previews, "__proto__")).toBe(true);
+    expect(JSON.parse(JSON.stringify(previews)).__proto__).toBe("Odd id, real prompt.");
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });
 

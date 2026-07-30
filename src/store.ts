@@ -2441,6 +2441,30 @@ export class SqliteStore
   }
 
   /**
+   * The same resolution as `sessionAgentSourceFile`, for EVERY subagent of a
+   * session in one query — the bulk source for the timeline's per-bar prompt
+   * snippets, which would otherwise be one query (and one endpoint round-trip)
+   * per bar.
+   *
+   * Only agents whose OWN `agent-<id>.jsonl` was found are returned: the
+   * snippet reader head-scans each file, and the fallback file is the parent's
+   * main transcript, which is up to ~100 MB and would have to be streamed in
+   * full to find one agent's opening line. A missing snippet is a non-event on
+   * the bar (it keeps its type label), so paying that is not worth it.
+   */
+  sessionAgentFiles(sessionId: string): { agentId: string; file: string }[] {
+    return this.db
+      .query(
+        `SELECT agent_id AS agentId, ${agentFileCase()} AS file
+         FROM messages
+         WHERE session_id = ? AND agent_id IS NOT NULL
+         GROUP BY agent_id
+         HAVING file IS NOT NULL`,
+      )
+      .all(sessionId) as { agentId: string; file: string }[];
+  }
+
+  /**
    * Recent sessions, optionally scoped to a project, newest activity first.
    * Each carries full pricing-folded totals plus first/last activity and host.
    */
