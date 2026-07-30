@@ -289,6 +289,15 @@ interface SessionPrompt {
   kind: "prompt" | "command";
   /** The text itself was cut at 100k chars. */
   truncated: boolean;
+  /**
+   * The model's LAST prose message before the next prompt — usually how it
+   * signed off, but on an interrupted turn whatever narration it had reached.
+   * Null (or absent, on an older server) when the turn produced no prose at
+   * all: still being worked on, or every assistant entry a tool call.
+   */
+  reply?: string | null;
+  /** The reply was cut at 4k chars. */
+  replyTruncated?: boolean;
   /** Cost of the work that FOLLOWED this prompt; null when unattributable. */
   cost?: PromptCost | null;
 }
@@ -4849,6 +4858,23 @@ function renderPromptsPanel(
     row.append(el("div", { class: "prompt-body" }, text));
     if (prompt?.truncated)
       row.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
+
+    // What the model last said in this turn, under the prompt it answers.
+    // Labelled, because an unlabelled second text block below a prompt reads as
+    // more prompt. Absent when the turn produced no prose — no placeholder: the
+    // newest row of a live session would carry one on every visit, and "nothing
+    // to show yet" is not worth a line.
+    const reply = prompt?.reply;
+    if (reply) {
+      row.append(
+        el("div", { class: "muted prompt-reply-label" }, "reply"),
+        // Untrusted transcript content, same as the prompt: a text node, never
+        // innerHTML.
+        el("div", { class: "prompt-body prompt-reply" }, reply),
+      );
+      if (prompt?.replyTruncated)
+        row.append(el("div", { class: "muted prompt-cut" }, "cut at 4k chars"));
+    }
     panel.append(row);
   });
 

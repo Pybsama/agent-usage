@@ -615,8 +615,17 @@ const BASH_INPUT_ONE = /<bash-input>([\s\S]*?)<\/bash-input>/;
  *   markup (`<!DOCTYPE html>…`). Not enumerating tags keeps
  *   `<task-notification>`, `<local-command-stdout>`, `<conversation_history>`
  *   and future injected tags excluded for free.
+ * - **Compaction boundaries** (`isCompactSummary`) are dropped. The CLI writes
+ *   one as an ordinary prose user turn ("This session is being continued from a
+ *   previous conversation…"), so nothing in the shared predicate catches it, and
+ *   it listed as a prompt nobody typed — which also stranded the interrupted
+ *   turn's closing prose on that phantom row instead of on the real prompt.
+ *   Filtered HERE and not in `userTurnText`: the title path is differential-
+ *   tested against the scanner's historical output, and a resumed session whose
+ *   first user line is the summary has that text as its stored title.
  */
 export function userPromptFromEntry(entry: unknown): UserPrompt | null {
+  if ((entry as any)?.isCompactSummary) return null;
   const turn = userTurnText(entry, { allTextBlocks: true });
   if (!turn) return null;
   const { raw, collapsed } = turn;
@@ -637,6 +646,36 @@ export function userPromptFromEntry(entry: unknown): UserPrompt | null {
 
   if (collapsed.startsWith("<") && !collapsed.startsWith("<!")) return null;
   return { kind: "prompt", text: raw };
+}
+
+/**
+ * The MAIN LOOP's prose reply in one assistant entry — its `text` blocks joined
+ * — or null when the entry carries none. A turn is many assistant entries and
+ * most of them are pure tool calls; only the ones with prose come back here, so
+ * a caller that keeps the LAST non-null per user turn ends up with what the
+ * model said when it finished, which is the summary a reader wants.
+ *
+ * Sidechain entries are excluded: a subagent's prose is its own report to the
+ * main loop, not an answer to the user's prompt. (In practice subagents write
+ * separate `subagents/agent-*.jsonl` files, but the flag is the contract.)
+ *
+ * So are `isApiErrorMessage` entries — "API Error: 529 Overloaded…", "Not
+ * logged in · Please run /login". The CLI synthesises those as assistant text,
+ * and they land LAST in an aborted turn, so a caller keeping the last prose
+ * would show the harness's failure notice as the model's answer.
+ */
+export function assistantTextFromEntry(entry: unknown): string | null {
+  const obj = entry as any;
+  if (obj?.type !== "assistant" || obj?.message?.role !== "assistant") return null;
+  if (obj.isSidechain || obj.isMeta || obj.isApiErrorMessage) return null;
+  const content = obj.message.content;
+  if (!Array.isArray(content)) return null;
+  const text = content
+    .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+    .map((b: any) => b.text as string)
+    .join("\n")
+    .trim();
+  return text || null;
 }
 
 /**

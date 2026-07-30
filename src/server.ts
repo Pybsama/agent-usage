@@ -7,7 +7,12 @@
 // the same store, so the dashboard stays current without a separate cron.
 
 import { dirname, isAbsolute, join } from "node:path";
-import { type AgentTypeRecord, parseEntry, userPromptFromEntry } from "./parse";
+import {
+  type AgentTypeRecord,
+  assistantTextFromEntry,
+  parseEntry,
+  userPromptFromEntry,
+} from "./parse";
 import { UsageScanner, type RootConfig } from "./scan";
 import type { SqliteStore, MetricsRow, SessionMessageRow } from "./store";
 import { AGENT_FILE_RE, shortHostname, UNATTRIBUTED_PARENT } from "./store";
@@ -862,14 +867,21 @@ const PROMPT_LIST_MAX = 500;
  * a single request's IO while guaranteeing what is lost is the oldest history.
  */
 const PROMPT_BYTE_BUDGET = 256 * 1024 * 1024;
+/**
+ * Longest reply carried per prompt. Far tighter than `PROMPT_TEXT_MAX`: this is
+ * the model's CLOSING message, which is normally a short summary, and 500 of
+ * them ride along in one response — an uncapped field would let a handful of
+ * long answers dominate the payload the drill-down blocks on.
+ */
+const REPLY_TEXT_MAX = 4_000;
 
 /**
- * Cut a prompt at `PROMPT_TEXT_MAX`, never in the middle of a surrogate pair:
- * a cut landing between the high and low half would leave a lone high surrogate
- * that JSON-encodes to an unpaired \uD800-\uDBFF, which some clients reject.
+ * Cut text at `max`, never in the middle of a surrogate pair: a cut landing
+ * between the high and low half would leave a lone high surrogate that
+ * JSON-encodes to an unpaired \uD800-\uDBFF, which some clients reject.
  */
-function capPromptText(text: string): string {
-  const cut = text.slice(0, PROMPT_TEXT_MAX);
+function capPromptText(text: string, max = PROMPT_TEXT_MAX): string {
+  const cut = text.slice(0, max);
   const last = cut.charCodeAt(cut.length - 1);
   return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
 }
@@ -979,6 +991,23 @@ interface SessionPrompt {
   kind: "prompt" | "command";
   /** True when the text was cut at `PROMPT_TEXT_MAX`. */
   truncated: boolean;
+  /**
+   * The main loop's LAST prose message before the next typed prompt. Usually
+   * that is how the model signed off, which is what a reader wants — but it is
+   * the last prose, not provably the closing one: a turn interrupted after some
+   * narration ("Let me look at…") and before any conclusion reports that
+   * narration, since the transcript records no difference between the two.
+   *
+   * Null only when the turn produced NO prose at all — a prompt still being
+   * worked on, or one whose every assistant entry was a tool call.
+   *
+   * Deliberately the last message and not the whole turn: intermediate prose is
+   * narration and 500 full turns would not fit a response the drill-down blocks
+   * on.
+   */
+  reply: string | null;
+  /** True when the reply was cut at `REPLY_TEXT_MAX`. */
+  replyTruncated: boolean;
 }
 
 interface CollectedPrompts {
@@ -1030,14 +1059,51 @@ export async function collectSessionPrompts(
     files,
     opts.byteBudget ?? PROMPT_BYTE_BUDGET,
     (line) => {
-      // Cheap pre-filter: only user entries can carry a typed prompt. Both
-      // spacings occur in the wild depending on the writer.
-      if (!line.includes('"type":"user"') && !line.includes('"type": "user"')) return;
+      // Cheap pre-filter, and the reason this pass can afford to read replies
+      // too: only a user entry can carry a typed prompt, and only an entry with
+      // a `text` block can carry prose (a transcript is mostly tool_use /
+      // tool_result lines — 103 of 911 on a measured session). Both spacings
+      // occur in the wild depending on the writer.
+      //
+      // Purely a "could this line matter at all" gate — which branch a line
+      // takes is decided on the PARSED type below. A substring test can't tell
+      // an entry's own type from one quoted inside a tool_use input (an edit to
+      // this very function serialises `"type":"user"` into an assistant line),
+      // and branching on it would silently drop that entry's prose.
+      if (
+        !line.includes('"type":"user"') &&
+        !line.includes('"type": "user"') &&
+        !line.includes('"type":"text"') &&
+        !line.includes('"type": "text"')
+      )
+        return;
       const entry = parseEntry(line) as any;
       if (!entry) return;
       // Replayed parent-session lines (and sessionId-less lines like
       // file-history-snapshot / summary, never user turns) belong elsewhere.
       if (entry.sessionId !== sessionId) return;
+      if (entry.type !== "user") {
+        // The main loop's prose. Attached to the prompt it FOLLOWS, overwriting
+        // any earlier prose of the same turn — last one wins, which is the
+        // closing message.
+        //
+        // Prose with no prompt above it in THIS file is dropped: before the
+        // session's first prompt there is nothing to attach it to (the
+        // pre-first-prompt row shows cost only), and `buffer` is emptied at
+        // every file boundary, so the same is true of prose opening a newer
+        // file whose owning prompt closed the older one. The latter is latent
+        // rather than observed — a resumed session replays its parent verbatim,
+        // and 161/161 prompts across the 60 multi-file sessions in the local
+        // corpus kept their replies — but a genuinely non-overlapping split
+        // would lose that one reply.
+        const said = assistantTextFromEntry(entry);
+        if (!said) return;
+        const owner = buffer[buffer.length - 1];
+        if (!owner) return;
+        owner.replyTruncated = said.length > REPLY_TEXT_MAX;
+        owner.reply = owner.replyTruncated ? capPromptText(said, REPLY_TEXT_MAX) : said;
+        return;
+      }
       const prompt = userPromptFromEntry(entry);
       if (!prompt) return;
       const truncated = prompt.text.length > PROMPT_TEXT_MAX;
@@ -1046,6 +1112,8 @@ export async function collectSessionPrompts(
         text: truncated ? capPromptText(prompt.text) : prompt.text,
         kind: prompt.kind,
         truncated,
+        reply: null,
+        replyTruncated: false,
         uuid: typeof entry.uuid === "string" ? entry.uuid : null,
       });
       if (buffer.length > PROMPT_LIST_MAX) {
@@ -3671,6 +3739,13 @@ const INDEX_HTML = `<!doctype html>
     background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
     padding: 10px 12px; margin: 6px 0 0 18px; max-height: 60vh; overflow: auto; }
   .prompt-cut { font-size: 11px; margin: 4px 0 0 18px; }
+  /* The model's reply. Same box as .prompt-body so long answers stay
+     scrollable, plus an accent bar down the left so the eye can tell at a
+     glance which half of the row is the question and which is the answer. */
+  .prompt-reply-label { font-size: 10px; letter-spacing: .08em;
+    text-transform: uppercase; margin: 8px 0 0 18px; }
+  .prompt-reply { border-left: 3px solid var(--accent); margin-top: 3px;
+    max-height: 40vh; }
   /* Right-aligned per-prompt cost chip. flex-shrink:0 keeps it whole — the
      .prompt-preview next to it is the flex item that gives way (min-width:0). */
   .prompt-cost { color: var(--fg); font-size: 11px; white-space: nowrap;

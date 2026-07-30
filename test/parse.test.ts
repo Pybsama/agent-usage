@@ -3,6 +3,7 @@ import {
   agentCompletionFromEntry,
   agentLinksFromEntry,
   agentTypeFromEntry,
+  assistantTextFromEntry,
   firstUserTextFromEntry,
   isUserTurnBoundary,
   mcpServersFromEntry,
@@ -624,11 +625,96 @@ describe("userPromptFromEntry", () => {
     ).toBeNull();
   });
 
+  test("a compaction boundary is not a prompt anybody typed", () => {
+    // The CLI writes it as an ordinary prose user turn, so only the flag tells
+    // it apart. Left in, it listed as a prompt AND stranded the interrupted
+    // turn's closing prose on that phantom row.
+    const summary =
+      "This session is being continued from a previous conversation that ran out of context.";
+    expect(
+      userPromptFromEntry(user(summary, { isCompactSummary: true })),
+    ).toBeNull();
+    // The flag is what does it — the same text without one is a real prompt.
+    expect(userPromptFromEntry(user(summary))).toEqual({
+      kind: "prompt",
+      text: summary,
+    });
+  });
+
   test("the title path stays conservative about the same entries", () => {
     // `<!--` is a prompt but never a title, and commands are neither.
     expect(firstUserTextFromEntry(user("<!-- research:jira --> hi"))).toBeNull();
     expect(
       firstUserTextFromEntry(user("<command-name>/commit</command-name>")),
     ).toBeNull();
+    // A compaction boundary is dropped from the PROMPT path only: the title
+    // path is differential-tested against the scanner's historical output, and
+    // a resumed session whose first user line is the summary has it stored as
+    // its title. Changing that would rewrite existing titles.
+    expect(
+      firstUserTextFromEntry(user("Continued from a previous conversation.", { isCompactSummary: true })),
+    ).toBe("Continued from a previous conversation.");
+  });
+});
+
+describe("assistantTextFromEntry", () => {
+  const asst = (content: unknown, extra: Record<string, unknown> = {}) => ({
+    type: "assistant",
+    ...extra,
+    message: { role: "assistant", content },
+  });
+
+  test("joins the prose blocks of an assistant entry", () => {
+    expect(
+      assistantTextFromEntry(asst([{ type: "text", text: "  Done.  " }])),
+    ).toBe("Done.");
+    expect(
+      assistantTextFromEntry(
+        asst([
+          { type: "text", text: "First." },
+          { type: "tool_use", id: "t", name: "Read", input: {} },
+          { type: "text", text: "Second." },
+        ]),
+      ),
+    ).toBe("First.\nSecond.");
+  });
+
+  test("entries with no prose of their own yield null", () => {
+    expect(
+      assistantTextFromEntry(asst([{ type: "tool_use", id: "t", name: "Read", input: {} }])),
+    ).toBeNull();
+    expect(assistantTextFromEntry(asst([{ type: "text", text: "   " }]))).toBeNull();
+    expect(assistantTextFromEntry(asst([]))).toBeNull();
+    // A string content shape never appears on assistant entries in the wild;
+    // treated as "no blocks" rather than guessed at.
+    expect(assistantTextFromEntry(asst("plain"))).toBeNull();
+  });
+
+  test("CLI-synthesised API error text is not the model's prose", () => {
+    // Written as an assistant entry, and LAST in an aborted turn, so without
+    // the flag check "last one wins" would show the harness's failure notice
+    // under the reply label.
+    expect(
+      assistantTextFromEntry(
+        asst([{ type: "text", text: "API Error: 529 Overloaded." }], {
+          isApiErrorMessage: true,
+          error: "server_error",
+          apiErrorStatus: 529,
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  test("sidechain, meta and non-assistant entries are not the main loop's prose", () => {
+    expect(
+      assistantTextFromEntry(asst([{ type: "text", text: "report" }], { isSidechain: true })),
+    ).toBeNull();
+    expect(
+      assistantTextFromEntry(asst([{ type: "text", text: "report" }], { isMeta: true })),
+    ).toBeNull();
+    expect(
+      assistantTextFromEntry({ type: "user", message: { role: "user", content: "hi" } }),
+    ).toBeNull();
+    expect(assistantTextFromEntry(null)).toBeNull();
   });
 });

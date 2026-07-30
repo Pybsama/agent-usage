@@ -1241,6 +1241,172 @@ describe("GET /api/session-prompts", () => {
       "after the fork",
     ]);
   });
+
+  describe("replies", () => {
+    // An assistant entry as the CLI writes it: prose blocks plus, usually, the
+    // tool calls that carry no prose at all.
+    const asstLine = (o: {
+      sessionId: string;
+      uuid: string;
+      timestamp: string;
+      content: unknown;
+      extra?: Record<string, unknown>;
+    }) =>
+      line({
+        type: "assistant",
+        sessionId: o.sessionId,
+        uuid: o.uuid,
+        timestamp: o.timestamp,
+        ...(o.extra ?? {}),
+        message: { role: "assistant", content: o.content },
+      });
+    const textBlock = (t: string) => [{ type: "text", text: t }];
+
+    test("each prompt gets the turn's LAST prose, not its narration", async () => {
+      const f = join(pdir, "replies.jsonl");
+      writeFileSync(
+        f,
+        userLine({ sessionId: "sess-reply", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "first question" }) +
+          asstLine({ sessionId: "sess-reply", uuid: "a1", timestamp: "2026-07-20T10:00:05.000Z", content: textBlock("Let me look.") }) +
+          // A pure tool call in between: no prose, must not blank the reply.
+          asstLine({ sessionId: "sess-reply", uuid: "a2", timestamp: "2026-07-20T10:00:06.000Z", content: [{ type: "tool_use", id: "t1", name: "Read", input: {} }] }) +
+          // The model's own tool loop — a user-role turn that is not a prompt,
+          // so it must not open a new bucket and strand the answer below it.
+          userLine({ sessionId: "sess-reply", uuid: "u2", timestamp: "2026-07-20T10:00:07.000Z", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] }) +
+          asstLine({ sessionId: "sess-reply", uuid: "a3", timestamp: "2026-07-20T10:00:10.000Z", content: textBlock("Answer to the first.") }) +
+          userLine({ sessionId: "sess-reply", uuid: "u3", timestamp: "2026-07-20T10:05:00.000Z", content: "second question" }) +
+          asstLine({ sessionId: "sess-reply", uuid: "a4", timestamp: "2026-07-20T10:05:10.000Z", content: textBlock("Answer to the second.") }),
+      );
+      const read = await collectSessionPrompts([f], "sess-reply");
+      expect(read.prompts.map((p) => p.reply)).toEqual([
+        "Answer to the first.",
+        "Answer to the second.",
+      ]);
+      expect(read.prompts.every((p) => p.replyTruncated === false)).toBe(true);
+    });
+
+    test("an auto-compact in the middle of a turn does not steal the reply", async () => {
+      const f = join(pdir, "reply-compact.jsonl");
+      writeFileSync(
+        f,
+        userLine({ sessionId: "sess-reply-compact", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "do the thing" }) +
+          // The CLI's compaction boundary: a prose user turn nobody typed. It
+          // must neither list as a prompt nor take the answer below it.
+          userLine({
+            sessionId: "sess-reply-compact",
+            uuid: "c1",
+            timestamp: "2026-07-20T10:02:00.000Z",
+            content: "This session is being continued from a previous conversation that ran out of context.",
+            extra: { isCompactSummary: true },
+          }) +
+          asstLine({ sessionId: "sess-reply-compact", uuid: "a1", timestamp: "2026-07-20T10:03:00.000Z", content: textBlock("Thing done.") }),
+      );
+      const read = await collectSessionPrompts([f], "sess-reply-compact");
+      expect(read.prompts.map((p) => p.text)).toEqual(["do the thing"]);
+      expect(read.prompts[0]!.reply).toBe("Thing done.");
+    });
+
+    test("a CLI API-error notice is not reported as the reply", async () => {
+      const f = join(pdir, "reply-apierror.jsonl");
+      writeFileSync(
+        f,
+        userLine({ sessionId: "sess-reply-err", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "run the review" }) +
+          asstLine({ sessionId: "sess-reply-err", uuid: "a1", timestamp: "2026-07-20T10:00:05.000Z", content: textBlock("Kicking it off.") }) +
+          asstLine({
+            sessionId: "sess-reply-err",
+            uuid: "a2",
+            timestamp: "2026-07-20T10:00:09.000Z",
+            content: textBlock("API Error: 529 Overloaded."),
+            extra: { isApiErrorMessage: true, apiErrorStatus: 529 },
+          }),
+      );
+      const read = await collectSessionPrompts([f], "sess-reply-err");
+      expect(read.prompts[0]!.reply).toBe("Kicking it off.");
+    });
+
+    test("a quoted \"type\":\"user\" inside a tool call does not misroute prose", async () => {
+      // The pre-filter is a substring test; the branch is on the parsed type.
+      // An assistant line editing THIS function serialises the marker into its
+      // tool_use input, and branching on the substring would drop its prose.
+      const f = join(pdir, "reply-quoted-type.jsonl");
+      writeFileSync(
+        f,
+        userLine({ sessionId: "sess-reply-quoted", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "edit the collector" }) +
+          asstLine({
+            sessionId: "sess-reply-quoted",
+            uuid: "a1",
+            timestamp: "2026-07-20T10:00:05.000Z",
+            content: [
+              { type: "text", text: "Edited." },
+              { type: "tool_use", id: "t1", name: "Edit", input: { new_string: 'line.includes(\'"type":"user"\')' } },
+            ],
+          }),
+      );
+      const read = await collectSessionPrompts([f], "sess-reply-quoted");
+      expect(read.prompts.length).toBe(1);
+      expect(read.prompts[0]!.reply).toBe("Edited.");
+    });
+
+    test("no prose after a prompt leaves the reply null", async () => {
+      const f = join(pdir, "reply-none.jsonl");
+      writeFileSync(
+        f,
+        userLine({ sessionId: "sess-reply-none", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "still working on this" }) +
+          asstLine({ sessionId: "sess-reply-none", uuid: "a1", timestamp: "2026-07-20T10:00:05.000Z", content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] }),
+      );
+      const read = await collectSessionPrompts([f], "sess-reply-none");
+      expect(read.prompts.length).toBe(1);
+      expect(read.prompts[0]!.reply).toBeNull();
+    });
+
+    test("a subagent's prose is not the main loop's answer", async () => {
+      const f = join(pdir, "reply-sidechain.jsonl");
+      writeFileSync(
+        f,
+        userLine({ sessionId: "sess-reply-side", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "delegate this" }) +
+          asstLine({ sessionId: "sess-reply-side", uuid: "a1", timestamp: "2026-07-20T10:00:05.000Z", content: textBlock("Main loop closing."), }) +
+          asstLine({ sessionId: "sess-reply-side", uuid: "a2", timestamp: "2026-07-20T10:00:09.000Z", content: textBlock("Subagent report."), extra: { isSidechain: true } }),
+      );
+      const read = await collectSessionPrompts([f], "sess-reply-side");
+      expect(read.prompts[0]!.reply).toBe("Main loop closing.");
+    });
+
+    test("prose from another session in the same file is ignored", async () => {
+      const f = join(pdir, "reply-other-session.jsonl");
+      writeFileSync(
+        f,
+        userLine({ sessionId: "sess-reply-mine", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "mine" }) +
+          asstLine({ sessionId: "sess-reply-mine", uuid: "a1", timestamp: "2026-07-20T10:00:05.000Z", content: textBlock("Mine.") }) +
+          asstLine({ sessionId: "sess-reply-theirs", uuid: "a2", timestamp: "2026-07-20T10:00:06.000Z", content: textBlock("Theirs.") }),
+      );
+      const read = await collectSessionPrompts([f], "sess-reply-mine");
+      expect(read.prompts[0]!.reply).toBe("Mine.");
+    });
+
+    test("a long reply is cut and flagged", async () => {
+      const f = join(pdir, "reply-long.jsonl");
+      writeFileSync(
+        f,
+        userLine({ sessionId: "sess-reply-long", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "write me an essay" }) +
+          asstLine({ sessionId: "sess-reply-long", uuid: "a1", timestamp: "2026-07-20T10:00:05.000Z", content: textBlock("y".repeat(9_000)) }),
+      );
+      const read = await collectSessionPrompts([f], "sess-reply-long");
+      expect(read.prompts[0]!.replyTruncated).toBe(true);
+      expect(read.prompts[0]!.reply!.length).toBe(4_000);
+    });
+
+    test("prose before the first prompt attaches to nothing", async () => {
+      const f = join(pdir, "reply-orphan.jsonl");
+      writeFileSync(
+        f,
+        asstLine({ sessionId: "sess-reply-orphan", uuid: "a0", timestamp: "2026-07-20T09:00:00.000Z", content: textBlock("Resumed-session leftovers.") }) +
+          userLine({ sessionId: "sess-reply-orphan", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "the first prompt" }),
+      );
+      const read = await collectSessionPrompts([f], "sess-reply-orphan");
+      expect(read.prompts.length).toBe(1);
+      expect(read.prompts[0]!.reply).toBeNull();
+    });
+  });
 });
 
 describe("GET /api/session-tools", () => {
