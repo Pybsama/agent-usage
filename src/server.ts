@@ -5076,13 +5076,35 @@ const INDEX_HTML = `<!doctype html>
      capped at four and clipped at 46ch — and they still took the width the
      title needed, cutting a 60-character title to 30. One indented row per
      subagent instead, drawn with a ├/└ gutter so a fan-out of six reads as one
-     family rather than six loose rows. */
+     family rather than six loose rows.
+
+     THE INDENT IS 36px, AND THE NUMBER IS AN ALIGNMENT RATHER THAN A TASTE.
+     A child row's dot lands at 41 + 36 + 6 = 83px, which is exactly where the
+     parent line's own project name starts — so a subagent hangs under the first
+     character of the name of the session that launched it, the way a tree is
+     normally read. It was 24px, which put the child dot at 71 against a parent
+     dot at 67: a 4px step, and once the twisty's column went onto every parent
+     row (making the panel's left edge uniform) that step was the WEAKEST
+     containment signal on the panel — 4px carrying real nesting while a phantom
+     20px had, until then, been carrying none. The connector below did the work
+     the indent should have been doing.
+
+     THE VERTICAL RULE DOES NOT MOVE WITH IT. "left: 13px" puts the 1px rule at
+     x=54.0-55.0 against a twisty box of 47-59, so it sits about 1.5px right of
+     that control's exact centre (53) rather than on it — near enough to read as
+     descending from the twisty, which is the point, and left alone because
+     "left" is also the origin the tick and the last-child elbow height are
+     measured from. Deepening the indent by moving the rule instead would have
+     kept the elbow short and broken even that approximate alignment, so the
+     tick widens: 21px carries it from the rule to 8px short of the child's dot
+     — near enough to the 9px the 8px tick left at the 24px indent that the
+     elbow reads the same, though it is not the identical gap. */
   .live-kids { margin: 0 0 2px; }
-  .live-kid { position: relative; padding-left: 24px; }
+  .live-kid { position: relative; padding-left: 36px; }
   .live-kid::before { content: ""; position: absolute; left: 13px; top: 0; bottom: 0;
     width: 1px; background: var(--border); }
   .live-kid:last-child::before { bottom: auto; height: 13px; }
-  .live-kid::after { content: ""; position: absolute; left: 13px; top: 13px; width: 8px;
+  .live-kid::after { content: ""; position: absolute; left: 13px; top: 13px; width: 21px;
     height: 1px; background: var(--border); }
   /* Tighter than the parent line it hangs under: six of these must not cost
      more vertical space than the six sessions above them. */

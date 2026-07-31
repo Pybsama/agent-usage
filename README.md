@@ -868,6 +868,17 @@ siblings'. The slot carries no `data-twisty`, so it is invisible to the click
 routing below, and `pointer-events: none`, so a click in that column belongs to
 the row.
 
+**A child row hangs under its parent's name.** The subagent indent is 36px,
+which puts a child's dot at the same x as the project name on the session line
+above it — so a fan-out reads as belonging to the session whose name it starts
+under. It was 24px, a 4px step against the parent's dot, which was legible only
+because the ├/└ connector, the smaller dot and the cost-only rail were carrying
+the nesting; once the gutter above made the panel's left edge uniform, that 4px
+was the only containment signal left on the page. The connector's vertical rule
+stays put at the twisty's column whatever the indent is — that is what makes it
+read as descending from the control — so the elbow's horizontal tick is what
+widens to reach the deeper rows.
+
 The block is also the **click target**, and that is not a detail. The panel is
 re-rendered every 10 s and `swapLivePanel` keeps the node of every session still
 present, copying the fresh children into it — so a block keeps the handler it
@@ -1826,7 +1837,13 @@ twisty's column being on every parent row (both row kinds carrying it in the
 same position, the slot holding no `data-twisty`/glyph/title so it cannot pass
 for a control, a click in it routing to the row and toggling nothing, folded
 ghosts and between-waves sessions keeping it, and slot↔control swapping both
-ways across a poll with exactly one element either way). It
+ways across a poll with exactly one element either way). `test/server.test.ts`
+separately guards the inline stylesheet itself: it strips the comments, counts
+the blocks the source declares and requires the parser to have produced exactly
+that many rules — the sheet lives in a template literal, so a comment that
+closes early leaks prose into the CSS, and the prose is then parsed as a
+selector that swallows the rule after it. That failure is invisible to `tsc` and
+to every other test here, and it has shipped once. It
 imports `src/liveview.ts`, never `webclient.ts` — importing the
 entry point paints a route and installs three timers, and the test process
 would never exit; and

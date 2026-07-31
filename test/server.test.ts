@@ -2,6 +2,8 @@ import { expect, test, describe, beforeAll, afterAll } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+// Parsed, not string-matched: see the stylesheet test at the foot of this file.
+import { Window } from "happy-dom";
 import { UsageScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
 import {
@@ -732,6 +734,78 @@ describe("static assets", () => {
     const html = await r.text();
     expect(html).toContain("Claude Usage");
     expect(html).toContain('src="/app.js"');
+  });
+
+  test("the inline stylesheet parses, and its rules survive to a real parser", async () => {
+    // A GUARD FOR A FAILURE NOTHING ELSE HERE CAN SEE. The sheet is prose-heavy
+    // (this repo's comments carry the design record) and it lives inside a
+    // TEMPLATE LITERAL, so a comment that closes early — a paragraph left
+    // sitting after a `*/` instead of inside it — is not a TypeScript error and
+    // not a test failure. It is valid string content that the BROWSER then
+    // drops on the floor: the prose is parsed as CSS, and every rule from the
+    // break to the next recovery point stops applying. Measured when it
+    // happened on this sheet: `.live-kid`'s padding resolved to 0 and
+    // `.live-kdot` to zero width, with 1115 tests and `tsc` green.
+    //
+    // THE CHECK IS A STRUCTURAL INVARIANT, NOT A DELIMITER COUNT, and the
+    // difference is the whole reason this test is worth having. Two earlier
+    // shapes were tried and both were measured to be too weak:
+    //
+    //   * Walking `/*`/`*/` for a depth of -1 or 2 catches a STRAY `*/` and
+    //     misses the BALANCED escape, where the prose runs to the next `/*` and
+    //     the delimiters still pair up. Both delete rules; only one is
+    //     unbalanced. It also fails the build on CORRECT css the day someone
+    //     documents a rule with a literal `*/` in prose — a live hazard in a
+    //     sheet that carries its design record in comments.
+    //   * Probing named rules (`.live-kid` has `padding-left: 36px`) misses
+    //     both shapes outright. Leaked prose is parsed as a SELECTOR and
+    //     swallows exactly the one rule that follows it, so the probe has to
+    //     name that rule to fire. Measured: both shapes lost `.live-kids` and
+    //     nothing else, 315 rules -> 314, with every probed rule intact.
+    //
+    // So: strip the comments, count the blocks the source declares, and require
+    // the parser to have produced exactly that many rules. Leaked prose absorbs
+    // its follower and the counts diverge, wherever in the sheet it happens and
+    // whichever shape it takes. Nothing to maintain as rules are added.
+    const html = await (await fetch(base + "/")).text();
+    const style = /<style[^>]*>([\s\S]*?)<\/style>/.exec(html);
+    expect(style).not.toBeNull(); // never a silent slice of the wrong bytes
+    const css = style![1]!;
+    expect(css.length).toBeGreaterThan(1000);
+
+    // Top-level blocks only: `@keyframes`/`@media` nest, and each is ONE rule
+    // to the parser too, so depth-0 openings are the thing both sides agree on.
+    let depth = 0;
+    let blocks = 0;
+    for (const ch of css.replace(/\/\*[\s\S]*?\*\//g, "")) {
+      if (ch === "{") depth++ === 0 && blocks++;
+      else if (ch === "}") depth--;
+    }
+    expect(blocks).toBeGreaterThan(300); // the sheet is real, not a stub
+
+    const window = new Window();
+    const el = window.document.createElement("style");
+    el.textContent = css;
+    window.document.head.appendChild(el);
+    const sheet = (el as unknown as { sheet: CSSStyleSheet }).sheet;
+
+    // THE INVARIANT: every block the source declares became a rule.
+    expect(sheet.cssRules.length).toBe(blocks);
+
+    // And the three geometry facts the panel's alignment rests on, asserted on
+    // their PARSED values — the uniform left gutter, the child indent, and the
+    // child dot. Belt to the invariant's braces: these also fail on a
+    // truncation that happens to drop whole blocks evenly.
+    const rules = new Map<string, CSSStyleDeclaration>();
+    for (const rule of sheet.cssRules) {
+      const r = rule as CSSStyleRule;
+      if (r.selectorText) rules.set(r.selectorText, r.style);
+    }
+    expect(rules.get(".live-twisty.empty")?.getPropertyValue("pointer-events")).toBe("none");
+    expect(rules.get(".live-kid")?.getPropertyValue("padding-left")).toBe("36px");
+    expect(rules.get(".live-kdot")?.getPropertyValue("width")).toBe("6px");
+
+    window.close();
   });
 
   test("/app.js bundles the client to JavaScript", async () => {
