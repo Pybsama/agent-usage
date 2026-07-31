@@ -108,6 +108,7 @@ once both cover a full day.
 | `src/pace.ts` | Burn rate vs. allowance for a limit window ("will it last?") |
 | `src/server.ts` | `Bun.serve` dashboard: JSON API + inline HTML shell |
 | `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts |
+| `src/liveview.ts` | LIVE panel rendering (rows, the subagent tree, the click contract, the 10 s swap) — split out of `webclient.ts` so it can be DOM-tested; imports nothing from it |
 | `src/config.ts` | Sync config parse + root resolution + rsync argv (B3) |
 | `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI |
 | `src/heartbeat.ts` | LIVE layer: heartbeat + attention-stamp validation, the bounded in-memory session store, host-alias resolution |
@@ -689,6 +690,56 @@ range is a post-filter on `idx_messages_session`, not a bound inside it). The
 lag, so a pushed remote's structurally un-ingested tail doesn't drag the rate
 ~17 % low and then multiply that error into the "% by reset" projection.
 
+### The subagent tree
+
+A session and everything it delegated to render as **one block**: the session's
+own line, then a `main loop` row carrying its tool tail, then one indented row
+per subagent (dot, type, model, age, that agent's own tool tail, cost). They
+used to be pills on the session's line, four at most, and they took the width
+the title needed — a 60-character title was cut to 30 by a fan-out nobody could
+read anyway. Running agents sort ahead of finished ones, then by start time
+(as a **timestamp**, not lexically), then by id.
+
+The `main loop` row is **unconditional** once the tree renders — it is drawn
+even when the session's own tail is null, with an em dash in the tail cell.
+Gating it on the tail made it blink in and out on the parent's turn boundary
+(the tail is null between tool calls), which shifted every agent row under it up
+one line mid-poll and sent a click aimed at row N to row N−1.
+
+The first **6 agent** rows show and the rest collapse behind a `+N more` row
+that expands in place — the cap counts agents only, so a session with a main
+loop and 6 subagents draws 7 rows before anything collapses. Expanding is itself
+capped at **40** rows; past that the row reads `show fewer · N not shown` rather
+than truncating silently. A session that shrinks back under the cap **forgets**
+its expansion (there would be no `+N more` row left to collapse it, and it would
+otherwise re-expand by itself the next time it fanned out). A **folded** ghost
+keeps its one line and renders no tree, and a session with no agents keeps the
+shipped one-line shape with its tail on the session line.
+
+The block is also the **click target**, and that is not a detail. The panel is
+re-rendered every 10 s and `swapLivePanel` keeps the node of every session still
+present, copying the fresh children into it — so a block keeps the handler it
+was created with for as long as its session lives, while its contents are
+replaced wholesale. There is therefore exactly **one** handler shape, bound to
+the block, for every session on the panel whether it has agents or not: a
+session rendered flat that later fans out would otherwise keep a "go to the
+session" handler and send every click on its new children to the parent. The
+handler routes **positively**, and **controls before links**, in this order:
+`[data-twisty]` (reserved for the per-session expand control PR 4 draws — it
+swallows the click and navigates nowhere), `[data-more]` toggles the cap,
+`[data-agent]` opens that agent's drill-down, `[data-parent-row]` opens the
+session, and anything else (a press that straddled a swap and released on the
+block itself) is **dropped**. The order is load-bearing: every branch matches
+with `closest`, so a control drawn *inside* an agent row matches both selectors,
+and testing the row first would navigate away from a button whose only job is to
+toggle. The inverse rule — navigate unless the target is a child — is what would
+turn a straddled click into a wrong one. Child rows never carry `data-session`:
+a second one per session would collide in the swap's keep map. The swap defends
+itself against that anyway, since the id comes from a payload this dashboard
+does not author — a **duplicated** `data-session` drops out of the keep map
+entirely, so both rows render fresh and the worst case is a lost node identity
+rather than a row deleted from the page.
+
 ### Needs attention: the red dot
 
 The state machine above can tell a *busy* session from a *quiet* one. It cannot
@@ -1003,17 +1054,18 @@ and reaped none is the healthy steady state, and it looks different.
 ### Live subagents (`agents[]`)
 
 Each live session carries the subagents it has recently been running, rendered
-as row chips (`code-reviewer · opus-5 · $0.84`) and feeding signal 3. Per agent:
+as **indented rows under their parent** (see *The subagent tree* above) and
+feeding signal 3. Per agent:
 
 | field | meaning |
 | --- | --- |
 | `agentId` | the subagent's own id (`a` + 16 hex), the same one `subagents/agent-<id>.jsonl` is named for |
-| `agentType` | its type, `COALESCE`d from `agent_types` (the agent's **own** transcript, available from its first assistant line) over the `agent_links` join (which needs both halves and so only resolves once the agent is finished). **null** only in the seconds-wide window before that first line is ingested, and for legacy transcripts that predate `attributionAgent` — rendered as a provisional untyped chip, never as an error |
+| `agentType` | its type, `COALESCE`d from `agent_types` (the agent's **own** transcript, available from its first assistant line) over the `agent_links` join (which needs both halves and so only resolves once the agent is finished). **null** only in the seconds-wide window before that first line is ingested, and for legacy transcripts that predate `attributionAgent` — rendered as a provisional untyped row, never as an error |
 | `skill` | the skill the launch happened inside, when the link half recorded one |
 | `model` | the agent's dominant (max-cost) model across its rows |
 | `state` | `running` \| `just-finished` (see below) |
 | `tokens`, `costUSD` | the agent's **full** totals, over its whole history — never over the selection window, or a running agent's cost would fall as its early rows aged out |
-| `startedAt` | its genuine first row, likewise unbounded, and the chip sort key |
+| `startedAt` | its genuine first row, likewise unbounded, and the row sort key (after the running-first rank) |
 | `toolName` | the tool **this agent** was last seen on (`Grep`), from its own `PreToolUse`/`PostToolUse` events. A subagent's tool hooks carry the *parent's* `session_id` — which is why they may never write the parent's tail — but their own `agent_id`, so they are kept keyed by agent instead of dropped. **null** for an agent on an unarmed host, for one whose `SubagentStop` has landed, and for one nothing has been heard from for 30 minutes (`IN_TOOL_MAX_AGE_MS`, applied **on read**, since an ESC interrupt mid-tool emits no closing event at all). Sanitized and capped exactly like the session's tail, on ingress and again on the way back off the disk mirror; the map is bounded at 32 agents per session, least-recently-active evicted first |
 | `toolSummary` | the one scalar out of that call's `tool_input` (`phase( src/ --type ts`), ≤120 chars, null on the same terms as `toolName` and served **unescaped** for the same reason the session's is — the panel appends it as a text node |
 
@@ -1065,7 +1117,7 @@ into a small bounded in-memory queue (256, drop-oldest) that the recurring
 ingest tick drains. `upsertAgentType` was the only DB write any handler did, and
 this process opens SQLite behind `busy_timeout = 60000` — a write arriving while
 the sync job holds the lock would stall *every* route for up to a minute over
-one agent chip. One tick of freshness is the right price: the agent chips are
+one agent row. One tick of freshness is the right price: the agent rows are
 DB-derived and lag-bound anyway, and even a tick late this beats the transcript
 path by minutes.
 
@@ -1601,8 +1653,16 @@ probably-finished hint's arming floor, backdated window and expiry;
 per-event rate limit, and a spawn that throws being logged rather than raised);
 `test/live-format.test.ts` pins the panel's own
 arithmetic (duration formatting, the quiet/never-observed distinction, the fold
-predicate, the reset projection and the context-chip rounding boundary), which
-is otherwise untested because `webclient.ts` is DOM-bound end to end; and
+predicate, the reset projection and the context-chip rounding boundary);
+`test/webclient.test.ts` drives the panel's **DOM** against a happy-dom
+registered inside that one file (never a repo-wide preload — registration
+replaces `globalThis.fetch`, and four test files here drive real Bun servers
+over it): parent- and child-row routing across a swap, the grow-from-flat case
+the single-handler rule exists for, stable child order over shuffled input, and
+the `+N more` cap's expansion surviving a swap and being pruned against the
+payload. It imports `src/liveview.ts`, never `webclient.ts` — importing the
+entry point paints a route and installs three timers, and the test process
+would never exit; and
 `test/server.test.ts` adds the routes end to end — `example-laptop` → `macpro`,
 the 411/413 size caps checked before the body is read, `/api/live`'s grouping and
 DB attribution, the burn chip's three null cases plus its lag-shifted slice, and

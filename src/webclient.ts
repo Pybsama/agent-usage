@@ -68,16 +68,23 @@ import {
   type BucketComponents,
 } from "./series";
 import { countAxis } from "./concurrency";
+// The LIVE panel lives in its own module (live-nesting PR 2) so it can be
+// DOM-tested: importing THIS file runs a route render and installs three
+// timers, which a test process cannot survive. The dependency is one-way —
+// `liveview.ts` imports nothing from here — and the payload types it owns
+// (`Limits` and its parts included, since a live row projects against them)
+// come back in the same import.
 import {
-  liveContextLeftPct,
-  liveDuration,
-  liveFolds,
-  liveProjectedPct,
-  liveQuietMs,
-  liveStateLabel,
-  reaperNote,
-} from "./live-format";
-import { IDLE_FOLD_MS as LIVE_IDLE_FOLD_MS } from "./livestate";
+  el,
+  projectLabel,
+  renderLivePanel,
+  setLiveRepaint,
+  swapLivePanel,
+  type LimitWindow,
+  type Limits,
+  type Live,
+  type Pace,
+} from "./liveview";
 import { promptBucketBounds, promptBucketForSpan, spanOverlapsBucket } from "./timeline-util";
 
 interface Totals {
@@ -390,207 +397,6 @@ interface Summary {
   thisMonth: Totals;
   unknownModel: { model: string; tokens: number }[];
 }
-interface LimitEstimate {
-  costBudgetUSD: number;
-  costRemainingUSD: number;
-  tokenBudget: number;
-  tokenRemaining: number;
-}
-/** Burn-rate pacing for one window (see `pace.ts`); null when it can't be projected. */
-interface Pace {
-  elapsedSeconds: number;
-  elapsedFraction: number;
-  remainingSeconds: number;
-  avgPctPerHour: number;
-  allowancePctPerHour: number;
-  recentPctPerHour: number | null;
-  /** "recent" = measured over the window's tail; "average" = whole-window mean. */
-  basis: "recent" | "average";
-  projectedEndPercentage: number;
-  /** Same projection off the whole-window average (what the bar's tick implies). */
-  averageProjectedEndPercentage: number;
-  exhaustsInSeconds: number | null;
-  status: "ok" | "tight" | "over";
-  allowanceUSDPerHour: number | null;
-  recentUSDPerHour: number | null;
-  allowanceTokensPerHour: number | null;
-  recentTokensPerHour: number | null;
-}
-interface LimitWindow {
-  usedPercentage: number;
-  resetsAt: number;
-  resetsInSeconds: number;
-  estimate: LimitEstimate | null;
-  pace: Pace | null;
-}
-interface Limits {
-  snapshot: {
-    host: string;
-    capturedAt: string;
-    ageSeconds: number;
-    /** Server-side judgment: old capture OR a frozen idle-session blob. */
-    stale: boolean;
-    modelId: string;
-    modelDisplay: string;
-    fiveHour: LimitWindow | null;
-    sevenDay: LimitWindow | null;
-  } | null;
-  fable: {
-    windowStart: string;
-    alignedToLimit: boolean;
-    totalTokens: number;
-    totalCostUSD: number;
-    fableTokens: number;
-    fableCostUSD: number;
-    tokenShare: number;
-    costShare: number;
-    estimate: {
-      budgetUSD: number;
-      offsetUSD?: number;
-      /** "calibrated" = fitted from GUI points; "config" = static seed values. */
-      source?: "calibrated" | "config";
-      estimatedUsedPercentage: number;
-      estimatedRemainingUSD: number;
-      pace: Pace | null;
-    } | null;
-    /** GUI calibration state for the current window (null before any point). */
-    calibration: { points: number; lastAt: string | null; lastPct: number | null } | null;
-  };
-}
-// Mirrors the /api/live envelope (server.ts + livestate.ts). The LIVE layer is
-// the only panel that isn't retrospective: it is fed by status-line heartbeats
-// from every machine, ~10s apart, and says what is running RIGHT NOW.
-interface LiveSession {
-  sessionId: string;
-  /** Normalized project path from the session's own rows, or a cwd basename. */
-  project: string | null;
-  /** The project is the provisional cwd fallback (no ingested rows yet). */
-  projectPending: boolean;
-  title: string | null;
-  model: string | null;
-  cwd: string | null;
-  /** Percent of the context window CONSUMED (so remaining is 100 - this). */
-  contextPct: number | null;
-  contextTokens: number | null;
-  sessionCostUSD: number | null;
-  sessionDurationMs: number | null;
-  /**
-   * NULLABLE since live-agents v2 PR 6 — a deliberate client-type change, not
-   * an additive one. An EVENT-ONLY row is a session the hooks told us about
-   * that has never rendered a status line (the normal state of an idle mac pro
-   * session), so it has no heartbeat clock at all. Null means "this pipe has
-   * never delivered", never "long ago".
-   */
-  lastHeartbeatIso: string | null;
-  lastHeartbeatAgeSeconds: number | null;
-  /**
-   * When the hooks first told us about this session ("armed since"), or null.
-   *
-   * NOT optional: the server emits it on every row, and the `· no hooks` marker
-   * is rendered on `=== null`. Typed with a `?` it would have compared
-   * `undefined === null` — false — on any payload that ever dropped the field,
-   * and the marker would have vanished silently rather than failed loudly.
-   */
-  hooksFirstSeenIso: string | null;
-  /** When they last did. Held apart from the above: a quiet armed host emits nothing. */
-  lastEventIso: string | null;
-  /**
-   * This row's `idle` was DECAYED rather than told — every event that would have
-   * ended the turn was lost, so the verdict is this dashboard's guess again.
-   */
-  inferred?: boolean;
-  /**
-   * `PreCompact` fired and nothing has closed it out yet — the compaction chip.
-   *
-   * Told, not guessed. It replaced a chip that fired on "context ≤ 15%
-   * remaining", which was a guess at a threshold this dashboard does not know,
-   * built on a number an event-only row does not report at all.
-   */
-  compactionPending?: boolean;
-  /**
-   * The tool this session's main loop is on, and a one-line summary of its
-   * input (`Bash` / `bun test`) — PR 8's tool tail. Null between turns.
-   */
-  toolName?: string | null;
-  toolSummary?: string | null;
-  state: "needs-attention" | "working" | "idle";
-  /** When the CURRENT state began — what "working 4m" counts from. */
-  stateSinceIso: string;
-  /**
-   * The CLI hook's own message, sanitized and capped, while the session is
-   * waiting for a human ("Claude needs your permission to use Bash"). Null in
-   * every other state, and absent from a payload that predates PR 4.
-   */
-  attentionMessage?: string | null;
-  /**
-   * This session was working for a while and then stopped — a hint shown for
-   * the first few minutes of the idle spell, never a claim that it finished.
-   */
-  finishedHint?: boolean;
-  /** Server-clock ms of the last counter movement; null if never observed. */
-  lastAdvancedAtMs: number | null;
-  /**
-   * Server-clock ms when ANY signal last vouched for this session; null when
-   * this server process has never observed it move. Null is the ghost profile,
-   * not a fresh age — see `liveQuietMs`.
-   */
-  lastActiveAtMs: number | null;
-  /**
-   * Measured $/h over the last 15 min; null when the session is younger, has no
-   * ingested rows at all, or is a folded-away ghost the server didn't measure.
-   */
-  burnPerHour: number | null;
-  /**
-   * Subagents this session is running right now, plus the ones that returned in
-   * the last few minutes (live-agents PR 3). Transcript-derived, so it lags the
-   * host's ingest like every other DB-derived figure on this panel — the host
-   * group's "synced host" note already covers that for the whole group.
-   * Optional: a payload from a server that predates PR 3 has no field at all.
-   */
-  agents?: LiveAgentChip[];
-}
-/** One delegated subagent of a live session, as a row chip. */
-interface LiveAgentChip {
-  agentId: string;
-  /** Null only pre-ingest, or for a legacy transcript with no link yet. */
-  agentType: string | null;
-  skill: string | null;
-  model: string | null;
-  state: "running" | "just-finished";
-  tokens: number;
-  costUSD: number;
-  startedAt: string;
-}
-interface LiveHost {
-  host: string;
-  sessions: LiveSession[];
-  /** How late this host's DB-derived figures are (never 0 — local ingest lags too). */
-  signalLagSeconds: number;
-  /** True only for an rsync'd remote: the case worth a caveat in the panel. */
-  synced: boolean;
-  /**
-   * The PR 7 pid sweep's last pass on this host — null on every field until one
-   * reports, and absent entirely from a payload that predates the reaper. The
-   * panel's only witness to a sweep that has stopped running, a refused >50%
-   * valve, or an exempted mass reap; see `reaperNote`.
-   */
-  lastReaperIso?: string | null;
-  reaperExamined?: number | null;
-  reaperReaped?: number | null;
-  reaperRefused?: boolean | null;
-  reaperExemption?: string | null;
-  /** This host's own told-idle retention (24 h covered, ~90 min uncovered). */
-  toldIdleAfterSeconds?: number | null;
-}
-interface Live {
-  generatedAt: string;
-  /** How long an UNARMED (no hook events ever) row survives heartbeat silence. */
-  staleAfterSeconds: number;
-  /** The sibling bound: how long a row the HOOKS told us about survives silence. */
-  toldIdleAfterSeconds?: number;
-  unaliasedHosts: string[];
-  hosts: LiveHost[];
-}
 /** One weekly window from /api/limits/calibration (newest first). */
 interface CalWeek {
   windowStart: string;
@@ -624,30 +430,14 @@ async function getJSON<T>(url: string): Promise<T> {
   return (await r.json()) as T;
 }
 
-/** Short project label: last path segment (keep it readable in the table). */
-function projectLabel(p: string): string {
-  const parts = p.split("/").filter(Boolean);
-  return parts.length ? parts[parts.length - 1]! : p;
-}
-
 /** True when a project path is an ephemeral session scratchpad. */
 function isScratchpad(p: string): boolean {
   return classifyProject(p).group === SCRATCHPAD_GROUP;
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  attrs: Record<string, string> = {},
-  ...children: (Node | string)[]
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (k === "class") node.className = v;
-    else node.setAttribute(k, v);
-  }
-  for (const c of children) node.append(c);
-  return node;
-}
+// `el` and `projectLabel` moved to `liveview.ts` with the panel that needed
+// them there (live-nesting PR 2) and are imported back above — one definition,
+// and the extracted module stays free of any import from this file.
 
 function svgEl(tag: string, attrs: Record<string, string> = {}): SVGElement {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -1324,491 +1114,12 @@ function renderFableHistory(weeks: CalWeek[]): HTMLElement | null {
   return panel;
 }
 
-// --- LIVE panel (live-agents PR 2) -------------------------------------------
-//
-// Every other panel on this page is retrospective: transcripts land on disk,
-// the scanner ingests them, the rollups read that — minutes behind, always.
-// This one is fed by status-line heartbeats (~10s per open session per machine)
-// and answers a different question: what is running right now, and is it doing
-// anything? The server owns the working/idle verdict (see livestate.ts); the
-// client's job is to make six sessions across two machines readable at a glance.
+// The LIVE panel lives in `liveview.ts` (what it is and why, in its header).
+// All that is left here is the poll spacing below and `repaintLive`, which owns
+// `liveNode` — the node actually on screen.
 
 /** Poll spacing for /api/live, matching the capture script's own cadence. */
 const LIVE_POLL_MS = 10_000;
-
-/** Which host groups have their idle fold open (per host, survives re-renders). */
-const liveFoldOpen = new Set<string>();
-
-/**
- * How long this session has been quiet, or null when nothing has ever seen it
- * move. Sorting, folding and the fold header all read this ONE clock, so the
- * "quiet up to 3h" summary and the rows underneath it cannot contradict each
- * other the way they did when the header counted from `lastAdvancedAtMs` and
- * the rows from `stateSinceIso`.
- */
-function quietMs(s: LiveSession, nowMs: number): number | null {
-  return liveQuietMs(s.lastActiveAtMs, nowMs);
-}
-
-/** Projection wrapper: pulls the four numbers `liveProjectedPct` needs off the limits payload. */
-function projectedPct(s: LiveSession, lim: Limits | null): number | null {
-  const w = lim?.snapshot?.fiveHour;
-  return liveProjectedPct(
-    s.burnPerHour,
-    w?.pace?.basis ?? null,
-    w?.resetsInSeconds ?? null,
-    w?.estimate?.costBudgetUSD ?? null,
-  );
-}
-
-/** How many agent chips one row shows before collapsing the rest into "+N". */
-const LIVE_AGENT_CHIP_MAX = 4;
-
-/** Row order within a host: waiting for a human, then working, then idle. */
-function liveStateRank(state: LiveSession["state"]): number {
-  return state === "needs-attention" ? 0 : state === "working" ? 1 : 2;
-}
-
-/**
- * One delegated subagent as a chip: `code-reviewer · opus-5 · $0.84`.
- *
- * The two states are deliberately close in weight — a running agent and one
- * that returned ten seconds ago are the same kind of fact about the row, and the
- * difference is legible without being a second traffic light next to the state
- * dot. Running chips get the accent border and a live dot; just-finished ones
- * dim to the muted palette and lose the dot.
- *
- * A typeless chip is not an error state: for a few seconds after an agent starts
- * its transcript hasn't been ingested, so nothing on this machine knows its type
- * yet. It says so in the tooltip rather than rendering an alarming label.
- */
-function liveAgentChip(a: LiveAgentChip): HTMLElement {
-  const running = a.state === "running";
-  const parts = [
-    a.agentType ?? "agent",
-    a.model ? modelLabel(a.model) : null,
-    formatUsd(a.costUSD),
-  ].filter((p): p is string => !!p);
-  const chip = el(
-    "span",
-    { class: running ? "pill agent-pill" : "pill agent-pill done" },
-    parts.join(" · "),
-  );
-  if (running) chip.prepend(el("span", { class: "agent-dot" }));
-  if (!a.agentType) {
-    // `.untyped`, not `.muted`: the latter is defined earlier in the sheet and
-    // loses to `.agent-pill` on specificity, so it changed nothing at all.
-    chip.classList.add("untyped");
-    chip.title =
-      "subagent type not known yet — its transcript hasn't been ingested " +
-      "(or it predates the type field)";
-  } else {
-    chip.title =
-      `${running ? "running" : "just finished"} subagent` +
-      (a.skill ? ` · launched inside /${a.skill}` : "") +
-      ` · started ${a.startedAt}`;
-  }
-  return chip;
-}
-
-/** One session line: dot, identity, state age, money, context. */
-function liveRow(s: LiveSession, nowMs: number, lim: Limits | null): HTMLElement {
-  // Keyed by session id, and the click target is a closure over THIS session —
-  // never a lookup by position. `swapLivePanel` reuses the element for the same
-  // key across the 10s re-render, so a click that straddles a swap either lands
-  // on the same session it started on or is dropped; it can never land on
-  // another one.
-  const row = el("div", { class: "live-row" });
-  row.dataset.session = s.sessionId;
-  row.onclick = () => {
-    location.hash = "#/session/" + encodeURIComponent(s.sessionId);
-  };
-  row.append(el("span", { class: `live-dot ${s.state}` }));
-
-  const proj = s.project ? projectLabel(s.project) : "—";
-  const projEl = el("span", { class: "live-proj" }, proj);
-  if (s.projectPending) {
-    // Provisional: derived from the heartbeat's cwd because the session has no
-    // ingested rows yet. Marked, never silently presented as the real thing.
-    projEl.classList.add("muted");
-    projEl.title = "project not ingested yet — showing the session's working dir";
-  }
-  row.append(projEl);
-  row.append(el("span", { class: "live-title" }, s.title ?? s.sessionId.slice(0, 8)));
-  if (s.model) row.append(el("span", { class: "pill" }, s.model));
-
-  const age = el(
-    "span",
-    { class: `live-age ${s.state}` },
-    liveStateLabel(s.state, Date.parse(s.stateSinceIso), s.lastActiveAtMs !== null, nowMs),
-  );
-  // HONESTY MARKERS (live-agents v2, PR 6). Three provenances now reach this
-  // row and they are not equally trustworthy, so the panel says which one it is
-  // rather than presenting all three as the same dot:
-  //
-  //   * TOLD — the CLI's hook events said so. The default, and unmarked: an
-  //     unmarked row is the exact case, which is what the rewrite bought.
-  //   * INFERRED — this row was told `working` and then every event that would
-  //     have ended the turn was lost, so the dashboard decayed it to idle on a
-  //     10-minute timer. Marked, because "we guessed" and "the CLI said" must
-  //     not look identical.
-  //   * UNARMED — no hook event has EVER reached this session, so it is running
-  //     on the pre-v2 counter/transcript inference entirely. Marked per ROW and
-  //     not per host, deliberately: the hooks arm a machine going forward, so a
-  //     host can legitimately have both kinds of row at once, and a host-level
-  //     label would be wrong about half of them.
-  if (s.inferred) {
-    const mark = el("span", { class: "live-infer" }, "· inferred");
-    mark.title =
-      "no hook event ended this turn — the dashboard decayed it to idle after " +
-      "10 minutes without corroboration, rather than the CLI telling it";
-    row.append(mark);
-  } else if (s.hooksFirstSeenIso === null) {
-    const mark = el("span", { class: "live-infer" }, "· no hooks");
-    mark.title =
-      "this session has never sent a hook event, so its state is inferred from " +
-      "counter movement and transcript growth (the pre-v2 behaviour). Paste the " +
-      "hooks block from deploy/install-capture-scripts.sh on this machine.";
-    row.append(mark);
-  }
-  if (s.lastActiveAtMs === null && s.state !== "needs-attention") {
-    // Not "idle 3s": this server has never seen this session move, so it has no
-    // idea how long it has been quiet — most often a tab left open for days
-    // that only outlived the last restart. Excluded for a waiting session,
-    // whose age is the prompt's, and is known exactly.
-    age.title = "no activity observed since the dashboard started";
-  }
-  if (s.state === "needs-attention") {
-    age.title =
-      "this session is waiting for you — it clears when the session moves " +
-      "again (or after 30 minutes)";
-  }
-  row.append(age);
-  if (s.state === "needs-attention" && s.attentionMessage) {
-    // The hook's own words. Appended as a TEXT node by `el`, never as HTML: it
-    // is CLI-authored but quotes whatever the prompt asked to run.
-    row.append(el("span", { class: "live-attn-msg" }, s.attentionMessage));
-  } else if (s.finishedHint) {
-    row.append(
-      el(
-        "span",
-        {
-          class: "live-finished",
-          title:
-            "was working for a while and then went quiet — a guess from the " +
-            "shape of the activity, not something the transcript states",
-        },
-        "· probably finished",
-      ),
-    );
-  }
-
-  // THE TOOL TAIL (PR 8): what this row is actually doing. `working 4m` alone
-  // could equally be a test run and a hung `curl`, and telling them apart meant
-  // switching to the terminal — which is the thing this panel exists to save.
-  // Appended as TEXT NODES via `el`, never as HTML: the summary is CLI-shaped
-  // but prompt-authored (a `Bash` summary is the command line verbatim), so
-  // `<script>` in a command renders as the characters of a command.
-  if (s.toolName) {
-    const tool = el("span", { class: "live-tool" });
-    tool.append(el("span", { class: "live-tool-name" }, s.toolName));
-    if (s.toolSummary) tool.append(el("span", { class: "live-tool-arg" }, s.toolSummary));
-    tool.title =
-      s.state === "working"
-        ? "the tool call this session is on, from its hook events"
-        : "the last tool call of this session's turn";
-    row.append(tool);
-  }
-
-  const chips = el("span", { class: "live-chips" });
-  // Delegated work first: it explains the row's state (a session can read
-  // `working` purely because one of these is running) and it is the part that
-  // changes fastest. Running agents lead, so a long list never buries them.
-  const agents = [...(s.agents ?? [])].sort(
-    (a, b) =>
-      (a.state === b.state ? 0 : a.state === "running" ? -1 : 1) ||
-      a.startedAt.localeCompare(b.startedAt) ||
-      a.agentId.localeCompare(b.agentId),
-  );
-  if (agents.length) {
-    // Their own group, so the row's width cap and clipping land on THESE chips
-    // (see `.live-agents`) rather than on the cost/burn/context pills after
-    // them, which must stay visible on every row.
-    const agentChips = el("span", { class: "live-agents" });
-    for (const a of agents.slice(0, LIVE_AGENT_CHIP_MAX)) agentChips.append(liveAgentChip(a));
-    if (agents.length > LIVE_AGENT_CHIP_MAX) {
-      agentChips.append(
-        el(
-          "span",
-          { class: "pill agent-pill done", title: "more subagents than fit on the row" },
-          `+${agents.length - LIVE_AGENT_CHIP_MAX}`,
-        ),
-      );
-    }
-    chips.append(agentChips);
-  }
-  if (s.sessionCostUSD !== null) {
-    chips.append(
-      el("span", { class: "live-cost", title: "session cost (subagents included)" }, formatUsd(s.sessionCostUSD)),
-    );
-  }
-  if (s.burnPerHour !== null) {
-    chips.append(
-      el(
-        "span",
-        { class: "pill", title: "measured over the last 15 minutes of this session" },
-        `${formatUsd(s.burnPerHour)}/h`,
-      ),
-    );
-    const pct = projectedPct(s, lim);
-    if (pct !== null) {
-      chips.append(
-        el(
-          "span",
-          { class: "pill", title: "share of the 5-hour limit this burn eats by the reset" },
-          `${pct < 1 ? pct.toFixed(1) : Math.round(pct)}% by reset`,
-        ),
-      );
-    }
-  }
-  if (s.contextPct !== null) {
-    // Plain, and only informational since PR 8. This chip used to shout —
-    // `warn-pill`, "compaction imminent" — once the remaining context crossed
-    // 15%, which was a guess at a threshold the CLI never told it, on a number
-    // an event-only row does not report at all. The real signal now has its own
-    // chip below; a percentage stays a percentage.
-    chips.append(
-      el(
-        "span",
-        { class: "pill", title: "context window remaining" },
-        `${liveContextLeftPct(s.contextPct)}% ctx`,
-      ),
-    );
-  }
-  // TOLD, not guessed: `PreCompact` fired and neither `PostCompact`, a
-  // `SessionStart{source:compact}` nor the turn's `Stop` has closed it. Last on
-  // the row and loud, because it is the one chip that explains a session about
-  // to spend a minute doing nothing the user asked for.
-  if (s.compactionPending) {
-    chips.append(
-      el(
-        "span",
-        {
-          class: "pill warn-pill",
-          title:
-            "the CLI raised PreCompact for this session — it is compacting its " +
-            "context now, and clears when the compaction finishes or the turn ends",
-        },
-        "compacting",
-      ),
-    );
-  }
-  row.append(chips);
-  return row;
-}
-
-/**
- * The LIVE panel: one row per beating session, grouped by host, hidden when
- * nothing is beating.
- *
- * The idle fold is the load-bearing bit. In the real corpus most beating
- * sessions are ghosts — terminal tabs left open for days, whose status line
- * still renders every 10s forever. Listing them flat buries the two sessions
- * that are actually doing something, so anything idle longer than 30 minutes
- * collapses into one expandable line per host.
- */
-function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null {
-  // Still gated on a session existing SOMEWHERE, even though a reaper-only host
-  // now renders as an empty group below. A house with nothing running is the
-  // common overnight state, and turning the panel into a permanent "no live
-  // sessions · reaper 30s ago" fixture would cost the one thing its absence
-  // says clearly. The empty group earns its place beside a host that IS busy —
-  // which is when "that machine went quiet" is a claim worth doubting.
-  if (!l || !l.hosts.length || !l.hosts.some((h) => h.sessions.length)) return null;
-  // One reference instant for the render, taken from the SERVER's clock: every
-  // age in this panel is server-relative, and the browser's clock may not agree.
-  const nowMs = Date.parse(l.generatedAt) || Date.now();
-
-  const panel = el("div", { class: "panel live-panel" });
-  const head = el("div", { class: "panel-head" });
-  const working = l.hosts.reduce(
-    (n, h) => n + h.sessions.filter((s) => s.state === "working").length,
-    0,
-  );
-  const total = l.hosts.reduce((n, h) => n + h.sessions.length, 0);
-  const waiting = l.hosts.reduce(
-    (n, h) => n + h.sessions.filter((s) => s.state === "needs-attention").length,
-    0,
-  );
-  head.append(
-    el("h2", {}, "Live sessions"),
-    el(
-      "span",
-      {
-        class: "muted",
-        style: "font-size:12px",
-        // Says what the dot actually means, including the third signal that
-        // covers delegation: a session whose work is entirely in subagents moves
-        // no counters of its own, and used to read idle for that reason alone.
-        // Says what the dot means NOW that hooks are the signal: the CLI's own
-        // events, with the counter/transcript inference behind them only for
-        // rows the hooks have never reached (marked "no hooks") and for turns
-        // whose end events were lost (marked "inferred").
-        title:
-          "working / idle is what the CLI's hook events said — working from " +
-          "the prompt or an outstanding tool call, idle from the turn's Stop; " +
-          "waiting = the CLI asked for a human and nothing has moved since. " +
-          "Rows marked \"no hooks\" or \"inferred\" fall back to counter and " +
-          "transcript movement instead.",
-      },
-      // The waiting count leads when there is one: it is the only number here
-      // that is a request rather than a report.
-      `${waiting ? `${waiting} waiting · ` : ""}${working} working · ${total} open`,
-    ),
-  );
-  panel.append(head);
-
-  for (const h of l.hosts.sort((a, b) => a.host.localeCompare(b.host))) {
-    // A host with no sessions used to be skipped outright. It can't be: the
-    // server seeds an EMPTY GROUP for every host that has a reaper report
-    // precisely so a machine whose rows were all wiped still says something,
-    // and skipping it collapsed "reaper ran away with this host" back into
-    // "this host is quiet" — the ambiguity the report exists to remove.
-    const note = reaperNote(
-      h,
-      nowMs,
-      h.sessions.some((s) => s.hooksFirstSeenIso !== null),
-      l.toldIdleAfterSeconds,
-    );
-    if (!h.sessions.length && !note) continue;
-    const hostHead = el("div", { class: "live-host" });
-    hostHead.append(el("span", { class: "pill" }, h.host));
-    if (h.synced) {
-      // Same note pattern as the retrospective panels' freshness caveats: this
-      // machine pushes its transcripts, so anything DB-derived for it (the $/h
-      // chip, and the transcript signal behind the dot) lags by about this much.
-      // Gated on `synced`, not on a non-zero lag — the local host has one too
-      // (its own ingest runs once a minute), and calling this machine a "synced
-      // host" was exactly the mislabel a missing lag map used to produce.
-      hostHead.append(
-        el(
-          "span",
-          { class: "muted", style: "font-size:11px" },
-          `synced host — costs up to ~${Math.round(h.signalLagSeconds / 60)} min behind`,
-        ),
-      );
-    }
-    if (note) {
-      hostHead.append(
-        el(
-          "span",
-          {
-            class: `live-reaper${note.warn ? " alarm" : ""}`,
-            title: note.title,
-          },
-          note.text,
-        ),
-      );
-    }
-    panel.append(hostHead);
-
-    if (!h.sessions.length) {
-      // The empty group's body, and it names WHY the group is here. A group with
-      // no rows exists for exactly one reason — a sweep reported under this
-      // name — and `POST /api/reaper` resolves that name through alias-or-raw
-      // without feeding the `unaliasedHosts` diagnostic (deliberately: that set
-      // is bounded, and an unauthenticated ingress must not be able to crowd out
-      // a real config gap with invented names). So a typo'd or unmapped sender
-      // can put a host on this panel that nothing else explains — unless the
-      // group explains itself, which is what this line is for.
-      panel.append(
-        el(
-          "div",
-          {
-            class: "muted",
-            style: "font-size:12px; padding: 2px 6px 4px",
-            title:
-              "This host group has no live sessions at all — it is here because " +
-              "a reaper sweep reported under this name. Either the machine is " +
-              "genuinely empty, or its rows were wiped; if the name itself is " +
-              "unfamiliar, some sender is posting reports under it.",
-          },
-          "no live sessions — group shown because its reaper reported",
-        ),
-      );
-      continue;
-    }
-
-    const live: LiveSession[] = [];
-    const folded: LiveSession[] = [];
-    for (const s of h.sessions) {
-      (liveFolds(s.state, quietMs(s, nowMs), s.sessionDurationMs) ? folded : live).push(s);
-    }
-    // Waiting-for-a-human first, then working, then the freshly-idle, newest
-    // activity first within each — and `sessionId` last, always. Every key
-    // above it changes on its own schedule while the whole panel is swapped
-    // every 10s, so without a total order two rows can trade places between
-    // renders; a click that straddles the swap then lands on a DIFFERENT
-    // session's drill-down. (A rank function, not the two-way ternary this
-    // used to be: with three states that comparator ordered `idle` ahead of
-    // `working` whenever it met a red row.)
-    live.sort(
-      (a, b) =>
-        liveStateRank(a.state) - liveStateRank(b.state) ||
-        Date.parse(b.stateSinceIso) - Date.parse(a.stateSinceIso) ||
-        a.sessionId.localeCompare(b.sessionId),
-    );
-    for (const s of live) panel.append(liveRow(s, nowMs, lim));
-
-    if (folded.length) {
-      const fold = el("details", { class: "live-fold" });
-      if (liveFoldOpen.has(h.host)) fold.open = true;
-      fold.addEventListener("toggle", () => {
-        if (fold.open) liveFoldOpen.add(h.host);
-        else liveFoldOpen.delete(h.host);
-      });
-      // The header counts from the SAME clock as the rows it hides, so the two
-      // can't disagree. A session nothing has ever seen move has no age at all,
-      // so the summary drops to a floor ("30m+") rather than inventing one.
-      const ages = folded.map((s) => quietMs(s, nowMs));
-      const known = ages.filter((v): v is number => v !== null);
-      const oldest =
-        known.length === ages.length
-          ? `quiet up to ${liveDuration(Math.max(...known))}`
-          : `quiet ${liveDuration(LIVE_IDLE_FOLD_MS)}+`;
-      fold.append(
-        el(
-          "summary",
-          {},
-          `${folded.length} idle session${folded.length > 1 ? "s" : ""} · ${oldest}`,
-        ),
-      );
-      // Freshest first; never-observed (null) sorts last, then session id to
-      // keep the order total.
-      folded.sort((a, b) => {
-        const qa = quietMs(a, nowMs);
-        const qb = quietMs(b, nowMs);
-        if (qa === null || qb === null) {
-          if (qa !== qb) return qa === null ? 1 : -1;
-        } else if (qa !== qb) return qa - qb;
-        return a.sessionId.localeCompare(b.sessionId);
-      });
-      for (const s of folded) fold.append(liveRow(s, nowMs, lim));
-      panel.append(fold);
-    }
-  }
-
-  if (l.unaliasedHosts.length) {
-    panel.append(
-      el(
-        "div",
-        { class: "muted", style: "font-size:11px;margin-top:8px" },
-        `unmapped sender${l.unaliasedHosts.length > 1 ? "s" : ""}: ${l.unaliasedHosts.join(", ")} — add config.hostAliases`,
-      ),
-    );
-  }
-  return panel;
-}
 
 function renderLimits(l: Limits): HTMLElement {
   const wrap = el("div", {});
@@ -7016,6 +6327,18 @@ window.addEventListener("hashchange", () => {
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && expandedPanel) collapseExpandedPanel();
 });
+// The row handlers live in `liveview.ts`, which deliberately does not know about
+// `liveNode`; this hands them the one repaint they are allowed to ask for.
+//
+// BEFORE the bootstrap render below, not after it. `renderRoute` is async today
+// so nothing paints a live panel synchronously here — but a panel painted while
+// the module-scope default (a no-op) is still installed would be fully
+// clickable and its `+N more` toggle would flip the expansion set and then draw
+// nothing, which reads as a dead control rather than as a bug. Registering
+// first costs nothing and removes the ordering hazard outright.
+// (`repaintLive` is a function DECLARATION further down this file, so it is
+// hoisted and defined by the time this line runs.)
+setLiveRepaint(repaintLive);
 void renderRoute();
 
 // Light auto-refresh of the overview so the recurring ingest shows up. Old
@@ -7066,6 +6389,22 @@ async function refreshLive(): Promise<void> {
   }
   if (!acceptLive(next)) return; // an even fresher payload is already on screen
   if (location.hash) return; // navigated away while the poll was in flight
+  repaintLive();
+}
+
+/**
+ * Paint the panel from whatever payload is already in hand, keeping the node
+ * the poll loop holds.
+ *
+ * THE ONLY WAY the panel is repainted, and named rather than inlined because it
+ * has a second caller now: the `+N more` toggle inside a row (live-nesting PR
+ * 2) has to redraw its own block, and the obvious `liveNode.replaceWith(fresh)`
+ * is a trap. It detaches the element `liveNode` points at without updating the
+ * variable, so `refreshLive`'s `isConnected` branch never fires again — and its
+ * fallback refuses to prepend a second panel while one is in the layout. One
+ * click on `+N more` would freeze the live panel for the life of the page.
+ */
+function repaintLive(): void {
   const panel = renderLivePanel(liveData, limits);
   if (liveNode?.isConnected) {
     // Replacing with nothing (every session went stale) removes the panel.
@@ -7084,34 +6423,6 @@ async function refreshLive(): Promise<void> {
     layout.prepend(panel);
     liveNode = panel;
   }
-}
-
-/**
- * Put a freshly rendered live panel on screen, KEEPING the element identity of
- * every row whose session is still there.
- *
- * The whole panel is re-rendered every 10s, and a plain `replaceWith` destroys
- * every row node in it. A pointer press that straddles that swap then releases
- * over a brand-new element: the click either resolves to whatever row now
- * occupies that spot — a different session's drill-down — or is dropped on the
- * common ancestor. Transplanting the original row nodes into the new tree and
- * refreshing their contents in place means the element under the pointer is the
- * same object before and after, and its handler is a closure over its OWN
- * session id, so the worst case is a dropped click rather than a wrong one.
- */
-function swapLivePanel(oldPanel: HTMLElement, next: HTMLElement): void {
-  const keep = new Map<string, HTMLElement>();
-  for (const r of oldPanel.querySelectorAll<HTMLElement>(".live-row[data-session]")) {
-    if (r.dataset.session) keep.set(r.dataset.session, r);
-  }
-  for (const fresh of [...next.querySelectorAll<HTMLElement>(".live-row[data-session]")]) {
-    const existing = keep.get(fresh.dataset.session!);
-    if (!existing) continue;
-    existing.replaceChildren(...fresh.childNodes);
-    existing.className = fresh.className;
-    fresh.replaceWith(existing);
-  }
-  oldPanel.replaceWith(next);
 }
 
 async function refreshOverview(): Promise<void> {

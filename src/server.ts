@@ -4397,10 +4397,10 @@ const INDEX_HTML = `<!doctype html>
   @media (prefers-reduced-motion: reduce) {
     .prompt-row.prompt-flash { animation: none;
       background: color-mix(in srgb, var(--accent) 12%, transparent); }
-    /* The live panel's breathing dot is the page's only other animation. The
-       colour alone still separates working from idle, so dropping the pulse
-       costs nothing but the motion. */
-    .live-dot.working, .live-dot.needs-attention, .agent-dot { animation: none; }
+    /* The live panel's breathing dots used to be cancelled here too, and never
+       were: the rules that start them sit LATER in this same sheet at equal
+       specificity, so they won every time. The override now lives directly
+       below them — see the end of the live-panel block. */
   }
   /* Clicked-subagent detail panel, directly under the waterfall inside the same
      panel — a divider row, not nested panel chrome (same call as .prompt-row). */
@@ -4728,10 +4728,20 @@ const INDEX_HTML = `<!doctype html>
      around. Own modifier, pill-shaped, same palette. */
   .live-reaper.alarm { color: var(--warn-fg); background: var(--warn-bg);
     border: 1px solid var(--warn); border-radius: 999px; padding: 1px 7px; }
-  .live-row { display: flex; align-items: baseline; gap: 8px; padding: 5px 6px;
-    border-radius: 6px; cursor: pointer; }
-  .live-row:hover { background: var(--panel2); }
-  .live-row:hover .live-title { color: var(--accent); }
+  /* THE FAMILY BLOCK (live-nesting PR 2). A session and everything it delegated
+     to is ONE node: .live-row still carries data-session — it is what
+     swapLivePanel keeps across the 10s poll, and what the single click handler
+     is bound to — but it is now a block container rather than the flex row
+     itself. The session's own line is .live-parent inside it, with one
+     .live-krow per subagent under that. */
+  .live-row { border-radius: 6px; }
+  /* Hover, the pointer and the title highlight belong to the ROWS, never to the
+     block: hovering a child must not light the parent's title, and the block's
+     own padding (and PR 4's twisty) must not read as a link. */
+  .live-parent, .live-krow { display: flex; align-items: baseline; gap: 8px;
+    padding: 5px 6px; border-radius: 6px; cursor: pointer; }
+  .live-parent:hover, .live-krow:hover { background: var(--panel2); }
+  .live-parent:hover .live-title { color: var(--accent); }
   /* The state dot: green and breathing while the session is working, a flat
      amber while it is idle. The pulse is the one animation on the page that
      means something — it is the only signal that this panel is live rather
@@ -4752,9 +4762,11 @@ const INDEX_HTML = `<!doctype html>
   .live-proj { font-weight: 600; white-space: nowrap; }
   /* Ellipsis, not overflow: a long session title must be cut, not push the cost
      and context chips off the panel (see the .prompt-preview note above). The
-     floor is a readable MINIMUM rather than 0 — the agent chips are wide enough
-     that a zero-width title was a real outcome, and a row with no title at all
-     is not identifiable. */
+     floor is a readable MINIMUM rather than 0 — the cost, burn and context
+     chips beside it are all nowrap, so a zero-width title was a real outcome,
+     and a row with no title at all is not identifiable. (It was worse before
+     the tree: the agent chips this row used to carry were nowrap too, and
+     unbounded.) */
   .live-title { flex: 1 1 auto; min-width: 8ch; overflow: hidden; text-overflow: ellipsis;
     white-space: nowrap; color: var(--muted); font-size: 12px; }
   .live-age { font-size: 11px; white-space: nowrap; color: var(--muted); }
@@ -4779,6 +4791,11 @@ const INDEX_HTML = `<!doctype html>
   /* The input summary is the least certain thing on the row (one field out of a
      tool's input, cut at 120 chars), so it is the quietest. */
   .live-tool-arg { opacity: .8; margin-left: 4px; }
+  /* The main-loop row's placeholder while the session's own loop is between
+     tool calls. The row itself is FIXED once a session fans out (an appearing
+     and disappearing first child shifted every agent row under it), so what
+     varies is this one cell — and it varies quietly. */
+  .live-tool.idle { opacity: .5; }
   /* "probably finished" is a HINT and is styled like one: no colour of its own,
      no weight, and gone from the row after a few minutes. */
   /* The honesty markers (live-agents v2 PR 6): "inferred" and "no hooks".
@@ -4791,31 +4808,49 @@ const INDEX_HTML = `<!doctype html>
     opacity: .8; }
   .live-chips { display: flex; align-items: baseline; gap: 6px; flex: 0 1 auto;
     min-width: 0; }
-  /* The AGENT chips are the part that grows without bound (four nowrap pills of
-     type, model and cost), and they are the part that may be cut: with the
-     whole group at flex 0 0 auto they pushed the row past the panel and
-     crushed the title to zero width. Capping and clipping HERE — rather than on
-     .live-chips — keeps the cut on the least important chips, so the cost, burn
-     and context pills at the end of the row are never the ones clipped. */
-  .live-agents { display: flex; align-items: baseline; gap: 6px;
-    flex: 0 1 auto; min-width: 0; max-width: 46ch; overflow: hidden; }
   .live-cost { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
-  /* Delegated subagents (live-agents PR 3). A running agent carries the same
-     accent as a working session — it is often the reason the row reads working
-     at all — with its own small dot; one that just returned dims to the muted
-     palette and drops the dot. Two weights of the same chip, never two
-     competing traffic lights. */
-  .agent-pill { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
-    border-color: var(--accent2); color: var(--accent2); }
-  .agent-pill.done { border-color: var(--border); color: var(--muted); opacity: .75; }
-  /* A chip whose agent has no type YET (its transcript isn't ingested). It must
-     read as provisional, and the .muted class cannot do it: that rule sits earlier in
-     this sheet and loses to .agent-pill's own colour on specificity alone, so
-     the placeholder rendered identically to a fully resolved chip. */
-  .agent-pill.untyped { color: var(--muted); border-color: var(--border);
-    font-style: italic; }
-  .agent-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent2);
-    flex: 0 0 auto; animation: live-pulse 1.6s ease-in-out infinite; }
+  /* THE TREE (live-nesting PR 2), which replaced the agent CHIPS. Four nowrap
+     pills of type · model · cost grew without bound along the row, so they were
+     capped at four and clipped at 46ch — and they still took the width the
+     title needed, cutting a 60-character title to 30. One indented row per
+     subagent instead, drawn with a ├/└ gutter so a fan-out of six reads as one
+     family rather than six loose rows. */
+  .live-kids { margin: 0 0 2px; }
+  .live-kid { position: relative; padding-left: 24px; }
+  .live-kid::before { content: ""; position: absolute; left: 13px; top: 0; bottom: 0;
+    width: 1px; background: var(--border); }
+  .live-kid:last-child::before { bottom: auto; height: 13px; }
+  .live-kid::after { content: ""; position: absolute; left: 13px; top: 13px; width: 8px;
+    height: 1px; background: var(--border); }
+  /* Tighter than the parent line it hangs under: six of these must not cost
+     more vertical space than the six sessions above them. */
+  .live-krow { padding: 2px 6px; }
+  /* A running agent carries the same accent as a working session — it is often
+     the reason the parent reads working at all — with its own small dot; one
+     that just returned dims to the muted palette and stops breathing. Two
+     weights of the same row, never two competing traffic lights. */
+  .live-kdot { width: 6px; height: 6px; border-radius: 50%; flex: 0 0 auto;
+    align-self: center; background: var(--accent2);
+    animation: live-pulse 1.6s ease-in-out infinite; }
+  .live-kdot.done { background: var(--muted); animation: none; opacity: .6; }
+  .live-kdot.main { background: var(--accent); animation: none; }
+  /* The agent's type is its NAME at this indent — same weight as a project name
+     on the parent row, because it answers the same question. */
+  .live-ktype { font-size: 12px; font-weight: 600; white-space: nowrap; color: var(--accent2); }
+  .live-krow.done .live-ktype { color: var(--muted); font-weight: 500; }
+  .live-krow.main .live-ktype { color: var(--accent); }
+  /* An agent whose type isn't known YET (its transcript isn't ingested). It must
+     read as provisional, and the .muted class cannot do it: that rule sits
+     earlier in this sheet and loses to .live-ktype's own colour on specificity
+     alone, so the placeholder would render as a fully resolved type. */
+  .live-ktype.untyped { color: var(--muted); font-weight: 500; font-style: italic; }
+  .live-kmodel, .live-kage { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  /* Quieter than the parent's cost and pushed to the right edge, so the money
+     reads down the panel as a column instead of at a different x per row. */
+  .live-kcost { font-size: 11px; color: var(--muted); white-space: nowrap;
+    font-variant-numeric: tabular-nums; margin-left: auto; }
+  .live-kmore { font-size: 11px; color: var(--muted); }
+  .live-kmore:hover { color: var(--fg); }
   /* Context nearly full — compaction is imminent, which changes what the
      session will cost and how it behaves. Same palette as the warn banner. */
   .warn-pill { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }
@@ -4827,6 +4862,17 @@ const INDEX_HTML = `<!doctype html>
   details.live-fold > summary::before { content: "▸ "; }
   details.live-fold[open] > summary::before { content: "▾ "; }
   details.live-fold > summary:hover { color: var(--fg); }
+  /* REDUCED MOTION, and it has to be HERE — after every rule above that starts
+     an animation. The sheet's other reduced-motion block sits ~350 lines up,
+     which is where this pair used to live: same specificity, earlier in source
+     order, so .live-dot.working's own animation declaration simply overrode it
+     and the dots pulsed for everyone. Unnoticed while it was two dots per panel; a
+     fanned-out session now draws one per subagent on top of its own.
+     The colour alone still separates working from idle, so dropping the pulse
+     costs nothing but the motion. */
+  @media (prefers-reduced-motion: reduce) {
+    .live-dot.working, .live-dot.needs-attention, .live-kdot { animation: none; }
+  }
 </style>
 </head>
 <body>

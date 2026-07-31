@@ -10,6 +10,7 @@
     "test": "bun test"
   },
   "devDependencies": {
+    "@happy-dom/global-registrator": "^20.11.1",
     "@types/bun": "latest",
     "typescript": "7.0.2"
   }
