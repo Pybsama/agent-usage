@@ -183,7 +183,18 @@ class MapRowStore implements RowStore {
   }
 }
 
-/** In-memory link backend (default): merge halves per toolUseId. */
+/**
+ * In-memory link backend (default): merge halves per toolUseId.
+ *
+ * FIELD FOR FIELD with `SqliteStore.upsertLink`'s COALESCE merge, and the list
+ * has to be kept complete: this rebuilds the record rather than spreading it,
+ * so a column added to the row but not to this literal is silently DROPPED on
+ * the in-memory path — the direction matters as much as the presence. `link.x
+ * ?? existing?.x` keeps a value the LAUNCH half wrote when the RESULT half
+ * arrives later carrying nothing (the two halves land in either order, and half
+ * of them carry only an agentId); the inverse would let the second write null
+ * the first one's label.
+ */
 class MapLinkStore implements AgentLinkStore {
   constructor(private readonly map: Map<string, AgentLink>) {}
   upsertLink(link: AgentLink) {
@@ -193,6 +204,7 @@ class MapLinkStore implements AgentLinkStore {
       agentType: link.agentType ?? existing?.agentType,
       agentId: link.agentId ?? existing?.agentId,
       skill: link.skill ?? existing?.skill,
+      description: link.description ?? existing?.description,
     });
   }
 }

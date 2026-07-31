@@ -162,6 +162,31 @@ describe("agentLinksFromEntry", () => {
     ]);
   });
 
+  test("the launch half also carries the call's description, when it wrote one", () => {
+    const entry = {
+      type: "assistant",
+      message: {
+        content: [
+          {
+            type: "tool_use",
+            id: "t1",
+            name: "Agent",
+            input: { subagent_type: "opus-finder", description: "review:correctness" },
+          },
+          // No description, and a blank one: neither may invent a label — an
+          // empty string would still count as an observation downstream.
+          { type: "tool_use", id: "t2", name: "Task", input: { prompt: "x" } },
+          { type: "tool_use", id: "t3", name: "Agent", input: { description: "   " } },
+        ],
+      },
+    };
+    expect(agentLinksFromEntry(entry)).toEqual([
+      { toolUseId: "t1", agentType: "opus-finder", description: "review:correctness" },
+      { toolUseId: "t2", agentType: "general-purpose" },
+      { toolUseId: "t3", agentType: "general-purpose" },
+    ]);
+  });
+
   test("a tool_result with toolUseResult.agentId yields the id half", () => {
     const entry = {
       type: "user",

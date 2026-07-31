@@ -2830,7 +2830,16 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     store.upsertAgentType({ agentId: "ag-run", agentType: "code-reviewer" });
     // The async LAUNCH half — present for a running agent, which is exactly why
     // it cannot be the finished signal.
-    store.upsertLink({ toolUseId: "tu-run", agentType: "code-reviewer", agentId: "ag-run" });
+    store.upsertLink({
+      toolUseId: "tu-run",
+      agentType: "code-reviewer",
+      agentId: "ag-run",
+      // The launch label (live-nesting PR 5). Asserted on the WIRE below because
+      // this is the one site the compiler cannot check: the payload literal
+      // lands in `Record<string, unknown>[]`, so a forgotten field there is
+      // silently `undefined` rather than a type error.
+      description: "review:correctness",
+    });
     // ...plus one that returned a moment ago: still shown, briefly.
     store.upsert(
       arow({
@@ -2875,6 +2884,10 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(run.tokens).toBe(1500);
     expect(run.costUSD).toBeGreaterThan(0);
     expect(typeof run.startedAt).toBe("string");
+    // The launch label rides the payload; an agent whose link carried none is
+    // an explicit null, never a missing key or an empty string.
+    expect(run.description).toBe("review:correctness");
+    expect((byId.get("ag-done") as any).description).toBeNull();
     expect((byId.get("ag-done") as any).state).toBe("just-finished");
     // The point of the whole signal: flat counters, a stale main transcript, and
     // the session still reads working because a subagent is running.

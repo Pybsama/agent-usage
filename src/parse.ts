@@ -53,6 +53,20 @@ export interface AgentLink {
    * skill like /code-review's cost is in its subagents, not the main turn.
    */
   skill?: string;
+  /**
+   * What the launching call said this agent was FOR, verbatim off the tool_use
+   * block's `input.description` ("review:correctness", "verify:src/store.ts").
+   * Launch side, like the type — so it reaches a live row only once the two
+   * halves join, which for an async dispatch is immediately and for a
+   * synchronous one is when the agent returns.
+   *
+   * Raw here, and capped where it is stored (`SqliteStore.upsertLink`): the
+   * sanitizer lives in `heartbeat.ts`, and importing it into this module —
+   * which today depends on `./project` and nothing else — would close a
+   * `parse -> heartbeat -> livestate -> parse` cycle for a field this module
+   * never renders.
+   */
+  description?: string;
 }
 
 /**
@@ -217,7 +231,9 @@ export function rowFromEntry(entry: unknown, ctx: ParseContext): UsageRow | null
  *
  * - An assistant message's Agent/Task `tool_use` blocks yield
  *   `{ toolUseId, agentType }` (from `input.subagent_type`, defaulting to
- *   general-purpose like the tool itself).
+ *   general-purpose like the tool itself), plus `description` when the call
+ *   wrote one — the same block, one field over, and the only thing that tells
+ *   three simultaneous `opus-finder`s apart.
  * - A user tool-result line whose `toolUseResult.agentId` names the launched
  *   agent yields `{ toolUseId, agentId }` — Claude Code writes one tool_result
  *   per line, so the line's single tool_result block provides the join key.
@@ -239,10 +255,17 @@ export function agentLinksFromEntry(entry: unknown): AgentLink[] {
       block.id
     ) {
       const st = block.input?.subagent_type;
-      links.push({
+      const link: AgentLink = {
         toolUseId: block.id,
         agentType: typeof st === "string" && st ? st : DEFAULT_AGENT_TYPE,
-      });
+      };
+      // The caller's own words for the job, when it wrote any. Omitted rather
+      // than set to a blank string: `upsertLink` COALESCEs, so an empty value
+      // would still count as an observation and could overwrite nothing useful
+      // while dirtying the row.
+      const desc = block.input?.description;
+      if (typeof desc === "string" && desc.trim()) link.description = desc;
+      links.push(link);
     }
   }
 

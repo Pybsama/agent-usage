@@ -178,6 +178,67 @@ describe("self-declared agent types (attributionAgent)", () => {
     expect([...done.agentTypes.keys()]).toEqual([aid]);
   });
 
+  test("the in-memory link merge keeps every field the SQLite one does", () => {
+    // `MapLinkStore` — the DEFAULT link backend, used by every ingest that runs
+    // without a DB — rebuilds the record field by field rather than spreading
+    // it, so a column that lands on the row and not in that literal is dropped
+    // there and nowhere else, invisible to every test that goes through
+    // `SqliteStore`. The description was exactly that until this test.
+    mkdirSync(join(dir, "p"), { recursive: true });
+    const aid = "a0123456789abcdef";
+    const launch =
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-07-03T10:00:00.000Z",
+        cwd: "/Users/rune/source/private/torrent-manager",
+        sessionId: "s1",
+        message: {
+          content: [
+            {
+              type: "tool_use",
+              id: "t1",
+              name: "Agent",
+              input: { subagent_type: "opus-finder", description: "review:correctness" },
+            },
+          ],
+        },
+      }) + "\n";
+    // The RESULT half, carrying nothing but the agent id — the half that must
+    // not blank the launch half's fields on its way past. It arrives on a LATER
+    // line, which for an async launch is the normal order.
+    const result =
+      JSON.stringify({
+        type: "user",
+        timestamp: "2026-07-03T10:00:01.000Z",
+        cwd: "/Users/rune/source/private/torrent-manager",
+        sessionId: "s1",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1" }] },
+        toolUseResult: { agentId: aid, isAsync: true, status: "async_launched" },
+      }) + "\n";
+
+    const s = new UsageScanner(opts);
+    writeFileSync(join(dir, "p", "main.jsonl"), launch + result);
+    s.scan([dir]);
+    expect(s.agentLinks.get("t1")).toEqual({
+      toolUseId: "t1",
+      agentType: "opus-finder",
+      agentId: aid,
+      skill: undefined,
+      description: "review:correctness",
+    });
+
+    // ...and in the other order, which is what a launch split across two scan
+    // increments looks like: the result half lands alone first, and the launch
+    // half fills the rest in without being overwritten by the earlier nulls.
+    const s2 = new UsageScanner(opts);
+    writeFileSync(join(dir, "p", "main.jsonl"), result);
+    s2.scan([dir]);
+    writeFileSync(join(dir, "p", "main.jsonl"), result + launch);
+    s2.scan([dir]);
+    expect(s2.agentLinks.get("t1")?.description).toBe("review:correctness");
+    expect(s2.agentLinks.get("t1")?.agentId).toBe(aid);
+  });
+
   test("a RESUMED agent's finish moves forward, it does not stick at the first", () => {
     // 23 of 1043 real task ids carry two terminal notifications more than a
     // minute apart — genuine resumes. Sticking at the first one leaves the

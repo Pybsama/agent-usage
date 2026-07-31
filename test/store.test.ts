@@ -3,7 +3,12 @@ import { mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner } from "../src/scan";
-import { SqliteStore, UNATTRIBUTED_PARENT, type DelegationRow } from "../src/store";
+import {
+  AGENT_DESCRIPTION_MAX_CHARS,
+  SqliteStore,
+  UNATTRIBUTED_PARENT,
+  type DelegationRow,
+} from "../src/store";
 import { costForTokens } from "../src/pricing";
 import type { UsageRow } from "../src/parse";
 
@@ -855,6 +860,125 @@ describe("liveSessionAgents", () => {
     store.close();
   });
 
+  test("a launch description written on the link comes back on the live agent", () => {
+    // THE ROUND TRIP, end to end through every site the column has to land in:
+    // schema, upsert statement, upsert parameters, the sub-select, the outer
+    // SELECT and the accumulator. Without it a forgotten site is indistinguish-
+    // able from "the CLI never sent a description" — both are a null on a row.
+    const store = new SqliteStore(join(dir, "la6.db"), { host: "h" });
+    store.upsert(row({ messageId: "d1", sessionId: "s1", agentId: "lab", timestamp: iso(5_000) }));
+    store.upsertLink({
+      toolUseId: "t1",
+      agentType: "opus-finder",
+      agentId: "lab",
+      description: "review:correctness",
+    });
+    // An agent with a link but no description on it, and one with no link at
+    // all: both are a plain null, never a placeholder.
+    store.upsert(row({ messageId: "d2", sessionId: "s1", agentId: "plain", timestamp: iso(5_000) }));
+    store.upsertLink({ toolUseId: "t2", agentType: "Explore", agentId: "plain" });
+    store.upsert(row({ messageId: "d3", sessionId: "s1", agentId: "sync", timestamp: iso(5_000) }));
+
+    const by = new Map(
+      store.liveSessionAgents(["s1"], iso(60_000)).get("s1")!.map((a) => [a.agentId, a]),
+    );
+    expect(by.get("lab")!.description).toBe("review:correctness");
+    expect(by.get("plain")!.description).toBeNull();
+    expect(by.get("sync")!.description).toBeNull();
+
+    // The two halves merge on the tool_use id exactly like the type does: a
+    // description that arrives on a LATER line still reaches the agent.
+    store.upsertLink({ toolUseId: "t2", description: "verify:src/store.ts" });
+    expect(
+      store.liveSessionAgents(["s1"], iso(60_000)).get("s1")!.find((a) => a.agentId === "plain")!
+        .description,
+    ).toBe("verify:src/store.ts");
+
+    // ...and the merge keeps it in the direction the ASYNC ORDERING needs,
+    // which is the half nothing else here would catch. The launch half writes
+    // the type and the description with no agent id; the RESULT half lands
+    // seconds later carrying an agent id and NOTHING ELSE. That second write
+    // really does fire the UPDATE — the agent id differs, which is the whole
+    // point of it — so the description's SET expression is evaluated for real,
+    // and a `description = excluded.description` blanks the label at the exact
+    // moment the row becomes renderable. Both halves are needed to see it: an
+    // update that changes nothing is skipped by the statement's own WHERE, so
+    // a result half on an already-linked row proves nothing.
+    store.upsert(row({ messageId: "d4", sessionId: "s1", agentId: "async", timestamp: iso(5_000) }));
+    store.upsertLink({
+      toolUseId: "t4",
+      agentType: "opus-finder",
+      description: "review:the async half",
+    });
+    store.upsertLink({ toolUseId: "t4", agentId: "async" });
+    expect(
+      store.liveSessionAgents(["s1"], iso(60_000)).get("s1")!.find((a) => a.agentId === "async")!
+        .description,
+    ).toBe("review:the async half");
+    store.close();
+  });
+
+  test("two links on one agent: the LATEST wins, and its columns stay together", () => {
+    // An agent id CAN carry two link rows — two tool_use ids resolving to the
+    // same agent (a resume, a re-delivered result half). A per-column MAX()
+    // over that group answers each column on its own: it pairs one launch's
+    // type with the OTHER launch's description, describing the agent as
+    // something it never was, and picks the LEXICOGRAPHICALLY largest label
+    // rather than the newest ("verify:…" beats "review:…" whichever came
+    // first). Both are asserted here, because the fix — one whole row, chosen
+    // by MAX(rowid) — is the same fix for both.
+    const store = new SqliteStore(join(dir, "la8.db"), { host: "h" });
+    store.upsert(row({ messageId: "x1", sessionId: "s1", agentId: "twice", timestamp: iso(5_000) }));
+    // The EARLIER link sorts higher on both text columns, so a lexicographic
+    // MAX() would return this row's values and a mixing one would return one
+    // of each.
+    store.upsertLink({
+      toolUseId: "t-old",
+      agentId: "twice",
+      agentType: "zzz-old-type",
+      skill: "zzz-old-skill",
+      description: "zzz-old-description",
+    });
+    store.upsertLink({
+      toolUseId: "t-new",
+      agentId: "twice",
+      agentType: "opus-finder",
+      skill: "ship-pr",
+      description: "review:correctness",
+    });
+    const a = store.liveSessionAgents(["s1"], iso(60_000)).get("s1")!.find((x) => x.agentId === "twice")!;
+    expect(a.agentType).toBe("opus-finder");
+    expect(a.skill).toBe("ship-pr");
+    expect(a.description).toBe("review:correctness");
+    store.close();
+  });
+
+  test("a stored description is one sanitized, capped line", () => {
+    // Prompt-authored text on a row and in a JSON payload: newlines (which
+    // would forge a line), the BIDI EMBEDDING AND ISOLATE controls (U+202A-202E
+    // and U+2066-2069, which disguise one) and unbounded length are all cut at
+    // the single write point into the DB. Not every bidi-adjacent codepoint is:
+    // the plain marks (U+200E/200F, U+061C) and the zero-width joiner pass
+    // through, as they do on every other field `sanitizeOneLine` guards. That
+    // char class is shared by the attention message and both tool tails, so
+    // widening it is a decision about all of them and not one this column gets
+    // to make on its own.
+    const store = new SqliteStore(join(dir, "la7.db"), { host: "h" });
+    store.upsert(row({ messageId: "s1m", sessionId: "s1", agentId: "a", timestamp: iso(5_000) }));
+    store.upsertLink({
+      toolUseId: "t1",
+      agentId: "a",
+      description: "review:\n‮correctness   over " + "x".repeat(200),
+    });
+    const d = store.liveSessionAgents(["s1"], iso(60_000)).get("s1")![0]!.description!;
+    expect(d).not.toContain("\n");
+    expect(d).not.toContain("‮");
+    expect(d.length).toBeLessThanOrEqual(AGENT_DESCRIPTION_MAX_CHARS);
+    expect(d.startsWith("review: correctness over ")).toBe(true);
+    expect(d.endsWith("…")).toBe(true);
+    store.close();
+  });
+
   test("the since bound excludes stale agents entirely", () => {
     // The ghost guard: an agent of a long-idle session never reaches the caller,
     // so it can neither render a chip nor vouch for the session's state.
@@ -1519,6 +1643,71 @@ describe("session_meta migration (cursor reset only on existing DBs)", () => {
     const c2 = (store2.db.query("SELECT COUNT(*) AS n FROM cursors").get() as { n: number }).n;
     expect(c2).toBeGreaterThan(0); // cursors survived the reopen
     store2.close();
+  });
+});
+
+describe("agent_links.description migration (an ALTER, and nothing else)", () => {
+  test("an existing DB gains the column and KEEPS every cursor", () => {
+    const dbPath = join(dir, "desc.db");
+    const { Database } = require("bun:sqlite");
+    const raw = new Database(dbPath, { create: true });
+    // A DB that is current in every other respect — agent_id, open_skills and
+    // session_meta all present, so the three older migrations no-op — but whose
+    // agent_links predates the description column. This is the shape of the
+    // live DB on both machines.
+    raw.exec(`CREATE TABLE messages (
+      message_id TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
+      timestamp TEXT NOT NULL, local_date TEXT NOT NULL, model TEXT NOT NULL,
+      host TEXT NOT NULL, project TEXT NOT NULL, session_id TEXT,
+      source_file TEXT NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
+      cache_read INTEGER NOT NULL, cache_write_5m INTEGER NOT NULL,
+      cache_write_1h INTEGER NOT NULL, agent_id TEXT,
+      PRIMARY KEY (message_id, request_id));
+      CREATE TABLE cursors (file TEXT PRIMARY KEY, offset INTEGER NOT NULL,
+        size INTEGER NOT NULL, mtime_ms REAL NOT NULL, open_skills TEXT);
+      CREATE TABLE session_meta (session_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+        created_at TEXT NOT NULL);
+      CREATE TABLE agent_links (tool_use_id TEXT PRIMARY KEY, agent_id TEXT,
+        agent_type TEXT, skill TEXT);`);
+    raw.query(
+      `INSERT INTO messages VALUES ('m1', '', '2026-07-03T10:00:00.000Z',
+       '2026-07-03', 'claude-opus-4-8', 'h', '/p', 's1', '/tree/p/main.jsonl',
+       1, 0, 0, 0, 0, NULL)`,
+    ).run();
+    raw.query("INSERT INTO cursors VALUES ('/tree/p/main.jsonl', 10, 10, 1, NULL)").run();
+    raw.query("INSERT INTO agent_links VALUES ('t1', 'a1', 'Explore', NULL)").run();
+    raw.close();
+
+    const store = new SqliteStore(dbPath, { host: "h" });
+    // The column is there and the pre-existing link kept its NULL — forward-only
+    // by design, never backfilled.
+    expect(
+      (store.db.query("PRAGMA table_info(agent_links)").all() as { name: string }[]).map(
+        (c) => c.name,
+      ),
+    ).toContain("description");
+    expect(
+      (store.db.query("SELECT description FROM agent_links WHERE tool_use_id = 't1'").get() as {
+        description: string | null;
+      }).description,
+    ).toBeNull();
+    // NO CURSOR RESET. A re-read of every transcript re-runs `host =
+    // excluded.host` over all history, which is the exact mechanism that
+    // corrupted the Track B counters on 2026-07-07.
+    expect(store.get("/tree/p/main.jsonl")).toBeDefined();
+    expect(store.count()).toBe(1);
+    store.close();
+
+    // Idempotent: reopening no-ops rather than re-running the ALTER.
+    const again = new SqliteStore(dbPath, { host: "h" });
+    expect(again.get("/tree/p/main.jsonl")).toBeDefined();
+    again.upsertLink({ toolUseId: "t1", description: "review:correctness" });
+    expect(
+      (again.db.query("SELECT description FROM agent_links WHERE tool_use_id = 't1'").get() as {
+        description: string | null;
+      }).description,
+    ).toBe("review:correctness");
+    again.close();
   });
 });
 

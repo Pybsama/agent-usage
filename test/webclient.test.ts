@@ -248,6 +248,61 @@ describe("the live panel's click routing", () => {
     expect(location.hash).toBe("#/session/s1/agent/ag-1");
   });
 
+  test("the launch label rides the child row, and a missing one renders NOTHING", () => {
+    // Three identical `opus-finder` rows say nothing about which finder is
+    // stuck; the launching call's description does. A row without one is still
+    // a complete row: no placeholder, no empty quotes.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          agents: [
+            agent({ agentId: "ag-1", description: "review:correctness" }),
+            agent({ agentId: "ag-2", description: null }),
+            agent({ agentId: "ag-3" }), // a payload that predates the field
+          ],
+        }),
+      ]),
+    );
+    const labelled = document.querySelector<HTMLElement>('[data-agent="ag-1"]')!;
+    expect(labelled.querySelector(".live-kdesc")?.textContent).toBe("review:correctness");
+    expect(document.querySelector('[data-agent="ag-2"] .live-kdesc')).toBeNull();
+    expect(document.querySelector('[data-agent="ag-3"] .live-kdesc')).toBeNull();
+    // It is drawn INSIDE the row and carries no handler of its own, so a click
+    // on the label routes exactly where a click on the row does.
+    click(labelled.querySelector(".live-kdesc")!);
+    expect(location.hash).toBe("#/session/s1/agent/ag-1");
+  });
+
+  test("a clipped launch label is still readable — in its own title and the row's", () => {
+    // The cell ELLIPSISES (it is one of the two shrinkable cells on the row),
+    // and below ~900px it is the one still shrinking after the tool tail has
+    // gone entirely. Every other truncatable thing on this panel — the model
+    // pill, the project name, each rail cell — carries its untruncated value in
+    // a tooltip, and this is the cell whose whole job is to be read. Both
+    // targets, because at the widths where the label is a few characters and an
+    // ellipsis, hitting the span itself is a far smaller target than the row.
+    const long = "review:correctness of the live panel shrink priority rules and their tooltips";
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          agents: [
+            agent({ agentId: "ag-1", description: long, agentType: "opus-finder" }),
+            agent({ agentId: "ag-2", description: null, agentType: "opus-finder" }),
+          ],
+        }),
+      ]),
+    );
+    const row = document.querySelector<HTMLElement>('[data-agent="ag-1"]')!;
+    expect(row.querySelector<HTMLElement>(".live-kdesc")!.title).toBe(long);
+    expect(row.title).toContain(long);
+    // A row with no label says nothing about one — the tooltip is composed of
+    // the clauses that apply, and an absent label adds no empty clause.
+    const bare = document.querySelector<HTMLElement>('[data-agent="ag-2"]')!;
+    expect(bare.title).not.toContain("asked to");
+  });
+
   test("a session with NO agents carries the same block shape and handler", () => {
     paint(live([session({ sessionId: "s1", toolName: "Read", toolSummary: "src/x.ts" })]));
     const only = block("s1");

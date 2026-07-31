@@ -1950,10 +1950,17 @@ export async function collectAgentPromptPreview(
  * Two halves on two different lines of the PARENT transcript, joined on the
  * tool_use id, exactly as `agentLinksFromEntry` joins the type: the assistant's
  * `tool_use` block carries `input.description`, and the user line that reports
- * the launch carries `toolUseResult.agentId`. Neither half is in the DB (the
- * scanner keeps the type, not the description), so it is read on demand — and
- * on demand rather than persisted specifically so this needs no ALTER TABLE and
- * no cursor reset to cover history.
+ * the launch carries `toolUseResult.agentId`.
+ *
+ * SINCE live-nesting PR 5 the scanner ALSO stores the description, in
+ * `agent_links.description` — but only FORWARD, from the launch lines ingested
+ * after that column landed, because the alternative was a cursor reset over
+ * every transcript (the 2026-07-07 host-relabelling incident). So the two
+ * sources are a deliberate split rather than a duplication: the LIVE panel
+ * reads the indexed column, which is enough because it only ever shows agents
+ * from the last few minutes; this pass stays the SESSION page's source, because
+ * it is the only one that covers history — and the only one that can label an
+ * agent whose own transcript is gone.
  *
  * COST: one more pass over the same main transcripts `/api/session-tools`
  * streams, and it does not early-exit. Measured against the largest transcript
@@ -3620,6 +3627,15 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
               agentId: a.agentId,
               agentType: a.agentType,
               skill: a.skill,
+              // The launching call's own label for this agent
+              // ("review:correctness"), from `agent_links.description`. Null is
+              // ROUTINE and renders as nothing at all: the column is
+              // forward-only, and a synchronous agent has no `agent_id` to join
+              // on until it returns. Typed nowhere on the way out of this
+              // literal (it lands in `Record<string, unknown>[]`), so this line
+              // is the one site the compiler cannot check — the store
+              // round-trip test is what covers it.
+              description: a.description,
               model: a.model,
               state: a.agentState,
               tokens: a.totalTokens,
@@ -5039,12 +5055,44 @@ const INDEX_HTML = `<!doctype html>
      alone, so the placeholder would render as a fully resolved type. */
   .live-ktype.untyped { color: var(--muted); font-weight: 500; font-style: italic; }
   .live-kmodel, .live-kage { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  /* THE LAUNCH LABEL (live-nesting PR 5): what the caller asked this agent to
+     do, right after its type — quieter than the type (it qualifies it, it does
+     not replace it) and the SECOND thing to give way, after the tool tail; the
+     two of them are the only shrinkable cells on the row. Nowrap plus a zero
+     min-width is what makes the ellipsis work inside a flex row at all; without
+     it a long label does not shorten, it overflows, and an overflowing child
+     row is a horizontal scrollbar on the whole page. */
+  .live-kdesc { font-size: 11px; color: var(--muted); flex: 0 1 auto; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* The three nowrap cells hold their width; the TOOL TAIL is what gives way on
      a narrow window. A nowrap cell allowed to shrink does not get shorter, it
      overflows — and an overflowing row is a horizontal scrollbar on the whole
      page, which is the failure mode this row has the most ways to reach. */
   .live-ktype, .live-kmodel, .live-kage { flex: 0 0 auto; }
-  .live-krow .live-tool { flex: 1 1 auto; }
+  /* THAT PRIORITY IS THIS NUMBER, and it has to be a lopsided one. Two cells
+     that both carry "flex-shrink: 1" do not take turns: flexbox splits the
+     missing pixels between them in proportion to their BASE widths, so a label
+     and a tail were cut simultaneously and neither ended up readable. Measured
+     at 1100px with a 64-char label beside a 115-char tail, both rows carrying
+     the SAME tail: shrink 1 gave the tail 272px against a label-less sibling's
+     425px, with the label itself down to 145px of the 326px it wanted — the
+     label cost the tail 153px and still did not survive. At 1000 the tail
+     absorbs 99.95% of every missing pixel (326 / 614326 of it reaches the
+     label): the tail gives way to nothing first, and only then does the label
+     start to go. Same row, shrink 1000: the label whole at 326px and the tail
+     at 92px. That is the order this row wants — the label is the row's
+     IDENTITY, the one thing that tells three simultaneous "opus-finder · Opus
+     5" rows apart, and the tail is 120 characters of someone else's command
+     line. It is also the priority the parent line already documents for its
+     own tail.
+     AT ~900px AND BELOW the tail is fully collapsed and the label shrinks;
+     it ELLIPSISES on the way (it keeps its text-overflow all the way down) and
+     is squeezed to zero width around 650px, where every flexible cell on the
+     page is already at nothing. It never overflows: the zero min-width above
+     is what the row's ability to compress at all rests on, and both cells keep
+     it. The full text is recoverable at every width from the span's own title
+     and from the row tooltip. */
+  .live-krow .live-tool { flex: 1 1000 auto; }
   /* A subagent's cost shares its parent's column (it is the same rail) and is
      one voice quieter: it is a PART of the figure on the line above it, not a
      competing total. */

@@ -208,6 +208,16 @@ export interface LiveAgentRow {
   /** Null only pre-ingest, or for a legacy transcript with no link yet. */
   agentType: string | null;
   skill: string | null;
+  /**
+   * What the launching call asked this agent to do ("review:correctness") —
+   * the one thing that tells three simultaneous `opus-finder` rows apart.
+   * Null is ordinary, not an error: the column is forward-only, and a
+   * SYNCHRONOUS agent is not linked to its launch line until it returns. A
+   * missing label renders as NOTHING — never a placeholder, never an empty
+   * quoted string; the row is complete without it. Absent entirely from a
+   * payload that predates live-nesting PR 5.
+   */
+  description?: string | null;
   model: string | null;
   state: "running" | "just-finished";
   tokens: number;
@@ -675,6 +685,24 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
   const type = el("span", { class: a.agentType ? "live-ktype" : "live-ktype untyped" },
     a.agentType ?? "agent");
   row.append(type);
+  // THE LAUNCH LABEL, and the reason this row is worth reading at all when six
+  // of them say `opus-finder · Opus 5`. Absent means ABSENT: no placeholder, no
+  // empty quotes, no "(no description)" — the row already says everything else
+  // it knows, and a synchronous agent simply has no link to its launch line
+  // yet. Appending it as a text node, like every other untrusted string on this
+  // panel (it is prompt-authored; it is sanitized and capped on the way into
+  // the DB, not escaped, because escaping here would print `&amp;` on the row).
+  //
+  // RECOVERABLE WHEN CLIPPED, on this panel's standing rule: anything that can
+  // ellipsise carries its untruncated value in a tooltip (the model pill, the
+  // project name, every rail cell). A clipped label is otherwise unreadable,
+  // and this is the one cell on the row whose whole job is to be read. It is
+  // tooltipped BOTH on the span (hovering the label itself) and in the row
+  // tooltip below (hovering anywhere else on the row) — the span's own title
+  // wins over the row's inside its box, which is the behaviour wanted.
+  if (a.description) {
+    row.append(el("span", { class: "live-kdesc", title: a.description }, a.description));
+  }
   if (a.model) row.append(el("span", { class: "live-kmodel" }, modelLabel(a.model)));
   row.append(el("span", { class: "live-kage" }, agentAge(a, nowMs)));
   if (running && a.toolName) {
@@ -708,6 +736,11 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
       : "subagent type not known yet — its transcript hasn't been ingested " +
         "(or it predates the type field)",
   ];
+  // The label again, in full. It is on the span too, but the span is exactly
+  // the box that gets narrow: at the widths where the row is worth hovering the
+  // label may be a few characters and an ellipsis, and hitting it is a smaller
+  // target than the row it sits in.
+  if (a.description) parts.push(`asked to: ${a.description}`);
   if (a.skill) parts.push(`launched inside /${a.skill}`);
   if (!running && a.toolName) {
     parts.push(`last tool call: ${a.toolName}${a.toolSummary ? " " + a.toolSummary : ""}`);

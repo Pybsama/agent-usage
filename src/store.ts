@@ -43,11 +43,24 @@ import {
   type Totals,
 } from "./aggregate";
 import { costForTokens, priceForModel, type TokenCounts } from "./pricing";
+import { sanitizeOneLine } from "./heartbeat";
 
 /** This machine's short hostname (domain stripped) — the default `host`. */
 export function shortHostname(): string {
   return hostname().split(".")[0] || "unknown";
 }
+
+/**
+ * Cap on the stored launch `description` of a subagent.
+ *
+ * The field is the caller's 3-5 words ("review:correctness"), so this is a
+ * backstop rather than a working limit — but it is prompt-authored text that
+ * ends up in a JSON payload and on a row, so it goes through the same
+ * `sanitizeOneLine` every other such field on this panel does. Shorter than the
+ * tool tail's 120: it shares a row with the type, the model and the age, and a
+ * label that pushes those off the line is worse than one that ends in "…".
+ */
+export const AGENT_DESCRIPTION_MAX_CHARS = 80;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages (
@@ -91,15 +104,25 @@ CREATE TABLE IF NOT EXISTS cursors (
 
 -- agentId -> subagent-type links, keyed by the Agent/Task tool_use id. The
 -- launch line contributes agent_type (and the skill span it happened inside,
--- so subagent rows inherit the skill), the result line agent_id; upsertLink
--- merges the halves. Joined against messages.agent_id at query time (derive
--- on read), so a link that arrives after its subagent rows still attributes
--- them — no row rewrite needed.
+-- so subagent rows inherit the skill, and the caller's own description of
+-- the job), the result line agent_id; upsertLink merges the halves. Joined
+-- against messages.agent_id at query time (derive on read), so a link that
+-- arrives after its subagent rows still attributes them — no row rewrite
+-- needed.
+--
+-- description is what the LAUNCHING call wrote to tell one fan-out agent from
+-- another ("review:correctness", "verify:src/store.ts"). Three identical
+-- "opus-finder · Opus 5" rows on the live panel say nothing about which finder
+-- is stuck; this does. Forward-only by design: it is filled from the launch
+-- lines the ingest reads from here on, and NOT backfilled — the live panel only
+-- ever shows agents from the last few minutes, and the session page still reads
+-- full history off the transcripts (collectAgentDescriptions).
 CREATE TABLE IF NOT EXISTS agent_links (
   tool_use_id TEXT PRIMARY KEY,
   agent_id    TEXT,
   agent_type  TEXT,
-  skill       TEXT
+  skill       TEXT,
+  description TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_agent_links_agent_id ON agent_links(agent_id);
 
@@ -564,6 +587,16 @@ export interface LiveAgent {
   agentType: string | null;
   /** Skill span the launch happened inside (from the link half), if any. */
   skill: string | null;
+  /**
+   * What the launching call said this agent was for ("review:correctness"),
+   * from the same link half. Null for every agent launched before the column
+   * existed (it is forward-only, never backfilled) and for one whose launch
+   * carried no description — and, until it returns, for a SYNCHRONOUS agent:
+   * the description is on the launch line keyed by `tool_use_id`, and the
+   * `agent_id` that joins it here only arrives on the result line. An async
+   * fan-out writes both at launch, so it is labelled from the first second.
+   */
+  description: string | null;
   /** Dominant (max-cost) model across the agent's rows. */
   model: string;
   startedAt: string;
@@ -619,6 +652,7 @@ export class SqliteStore
     this.migrateSessionMeta();
     this.db.exec(SCHEMA);
     this.migrateTagAttribution();
+    this.migrateAgentDescription();
 
     // Upsert with latest-occurrence-by-timestamp-wins dedup: on a key conflict
     // only overwrite when the incoming row is at least as new. Never lets an
@@ -664,15 +698,17 @@ export class SqliteStore
     // re-read from 0 (migration catch-up, rsync temp+rename) re-emits all of a
     // file's launch/result lines, and without it each one dirties the row.
     this.upsertLinkStmt = this.db.query(
-      `INSERT INTO agent_links (tool_use_id, agent_id, agent_type, skill)
-       VALUES ($tool_use_id, $agent_id, $agent_type, $skill)
+      `INSERT INTO agent_links (tool_use_id, agent_id, agent_type, skill, description)
+       VALUES ($tool_use_id, $agent_id, $agent_type, $skill, $description)
        ON CONFLICT(tool_use_id) DO UPDATE SET
          agent_id = COALESCE(excluded.agent_id, agent_links.agent_id),
          agent_type = COALESCE(excluded.agent_type, agent_links.agent_type),
-         skill = COALESCE(excluded.skill, agent_links.skill)
+         skill = COALESCE(excluded.skill, agent_links.skill),
+         description = COALESCE(excluded.description, agent_links.description)
        WHERE agent_links.agent_id IS NOT COALESCE(excluded.agent_id, agent_links.agent_id)
           OR agent_links.agent_type IS NOT COALESCE(excluded.agent_type, agent_links.agent_type)
-          OR agent_links.skill IS NOT COALESCE(excluded.skill, agent_links.skill)`,
+          OR agent_links.skill IS NOT COALESCE(excluded.skill, agent_links.skill)
+          OR agent_links.description IS NOT COALESCE(excluded.description, agent_links.description)`,
     );
     // Per-FIELD merge, but the two fields have DIFFERENT rules on purpose.
     //
@@ -833,6 +869,47 @@ export class SqliteStore
     }
   }
 
+  /**
+   * Third upgrade (the live panel's subagent labels): add
+   * `agent_links.description` — the launching call's own words for the job.
+   *
+   * RUNS AFTER SCHEMA, and that placement is the whole correctness argument.
+   * `hasColumn` returns false for a table that does not EXIST, so an
+   * `ALTER TABLE agent_links` among the pre-SCHEMA migrations would throw
+   * `no such table` on a DB that predates agent attribution and take the whole
+   * dashboard down on start. It is also NOT a line inside
+   * `migrateTagAttribution`: that method early-returns on
+   * `hasColumn("cursors", "open_skills")`, which is already true on every DB
+   * that has been opened since tags shipped, so an ALTER hidden there would
+   * never run on an existing DB at all. Same BEGIN IMMEDIATE + re-check locking
+   * as its siblings, so concurrent first opens serialize.
+   *
+   * NO CURSOR RESET, deliberately — the one migration shape that has caused
+   * real damage here (the 2026-07-07 incident: a full re-read rewrote
+   * `messages.host` on historical rows and corrupted the Track B counters).
+   * Nothing needs one: the column is forward-only, the live panel only ever
+   * shows agents that wrote a row in the last few minutes, and the session
+   * page's full history still comes from `collectAgentDescriptions` reading the
+   * transcripts on demand. Existing rows keep a NULL description, which renders
+   * as nothing at all.
+   */
+  private migrateAgentDescription(): void {
+    if (this.hasColumn("agent_links", "description")) return;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.hasColumn("agent_links", "description")) {
+        this.db.exec("COMMIT");
+        return;
+      }
+      this.db.exec("ALTER TABLE agent_links ADD COLUMN description TEXT");
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
   /** Whether `table` exists at all. */
   private tableExists(table: string): boolean {
     return (
@@ -960,6 +1037,13 @@ export class SqliteStore
       $agent_id: link.agentId ?? null,
       $agent_type: link.agentType ?? null,
       $skill: link.skill ?? null,
+      // CAPPED HERE, at the single write point into the DB, rather than in the
+      // parser: `sanitizeOneLine` lives in `heartbeat.ts`, and importing it from
+      // `parse.ts` would close a `parse -> heartbeat -> livestate -> parse`
+      // cycle for a field that only ever exists to be stored. This is also the
+      // one place every ingest path funnels through, so the column's invariant
+      // — one harmless, bounded line — cannot be bypassed by a future caller.
+      $description: sanitizeOneLine(link.description, AGENT_DESCRIPTION_MAX_CHARS),
     });
   }
 
@@ -1959,6 +2043,18 @@ export class SqliteStore
    * `agent_links` result half: an async launch writes that half at LAUNCH time
    * (`status: "async_launched"`), so it would mark every async agent finished
    * the instant it started. See `agentCompletionFromEntry`.
+   *
+   * THE LINK JOIN TAKES ONE WHOLE ROW, via `MAX(rowid)` per `agent_id`, and not
+   * a `MAX()` per column over the group. An `agent_id` CAN carry two link rows —
+   * two `tool_use_id`s resolving to the same agent (a resumed agent, a
+   * re-delivered result half) — and a per-column `MAX()` then answers each
+   * column independently: it happily pairs one launch's `agent_type` with a
+   * DIFFERENT launch's `description`, describing an agent as something it never
+   * was. `MAX()` over text is also LEXICOGRAPHIC, so the label it picked was
+   * whichever sorted highest ("verify:…" over "review:…"), never the newest.
+   * The newest row is the one that describes the agent running now, and rowid
+   * order is insertion order — an upsert on an existing `tool_use_id` keeps its
+   * rowid, so a re-written half does not jump the queue.
    */
   liveSessionAgents(sessionIds: string[], sinceIso: string): Map<string, LiveAgent[]> {
     const out = new Map<string, LiveAgent[]>();
@@ -1999,12 +2095,15 @@ export class SqliteStore
                 COUNT(*) AS messages,
                 COALESCE(t.agent_type, l.agent_type) AS agentType,
                 l.skill AS skill,
+                l.description AS description,
                 t.finished_at AS finishedAt
          FROM messages m
          LEFT JOIN agent_types t ON t.agent_id = m.agent_id
-         LEFT JOIN (SELECT agent_id, MAX(agent_type) AS agent_type, MAX(skill) AS skill
-                    FROM agent_links WHERE agent_id IS NOT NULL
-                    GROUP BY agent_id) l
+         LEFT JOIN (SELECT agent_id, agent_type, skill, description
+                    FROM agent_links
+                    WHERE rowid IN (SELECT MAX(rowid) FROM agent_links
+                                    WHERE agent_id IS NOT NULL
+                                    GROUP BY agent_id)) l
            ON l.agent_id = m.agent_id
          WHERE (m.session_id, m.agent_id) IN (VALUES ${pairHoles})
          GROUP BY m.session_id, m.agent_id, m.model`,
@@ -2016,6 +2115,7 @@ export class SqliteStore
       lastIso: string;
       agentType: string | null;
       skill: string | null;
+      description: string | null;
       finishedAt: string | null;
     })[];
 
@@ -2037,6 +2137,7 @@ export class SqliteStore
             agentId: r.agentId,
             agentType: r.agentType,
             skill: r.skill,
+            description: r.description,
             model: r.model,
             startedAt: r.startIso,
             lastActivityIso: r.lastIso,
