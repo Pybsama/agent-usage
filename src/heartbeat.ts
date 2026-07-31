@@ -46,11 +46,15 @@ import { dirname } from "node:path";
 // module reads the other's exports at evaluation time, only inside functions.
 // Duplicating either constant instead is how the two copies drift.
 import { HEADLESS_ENTRYPOINT, TOOL_SUMMARY_MAX_CHARS, type HookEvent } from "./events";
+// The agent-id vocabulary, from the scanner that defines it — the same import
+// `livestate.ts` makes, and cycle-free: `parse.ts` imports only `project.ts`.
+import { AGENT_ID_RE } from "./parse";
 import {
   goneAtMs,
   IDLE_FOLD_MS,
   isGone,
   MAX_AGENTS_SEEN,
+  type AgentToolTail,
   type LiveSessionState,
 } from "./livestate";
 
@@ -341,8 +345,14 @@ function mirroredMs(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
-/** Accept a mirrored derived record, or null when it isn't one. */
-function parseDerived(raw: unknown): LiveSessionState | null {
+/**
+ * Accept a mirrored derived record, or null when it isn't one.
+ *
+ * `nowMs` is the LOAD's own clock, threaded in rather than read here so both
+ * call sites in one `load()` agree on it: it is the ceiling a mirrored
+ * per-agent tail is clamped to (see `parseAgentTool`).
+ */
+function parseDerived(raw: unknown, nowMs: number): LiveSessionState | null {
   if (!raw || typeof raw !== "object") return null;
   const o = raw as Record<string, unknown>;
   if (o.state !== "working" && o.state !== "idle" && o.state !== "needs-attention") return null;
@@ -412,7 +422,66 @@ function parseDerived(raw: unknown): LiveSessionState | null {
     // table would ever build, or a hand-edited file buys an oversized map that
     // then only shrinks.
     agentSeen: parseInTool(o.agentSeen, MAX_AGENTS_SEEN),
+    // The PER-AGENT tool tail, restored for the reason its parent map is: a
+    // restart mid-delegation must not blank what every running subagent is on.
+    // Absent in a mirror written before this field existed, which reads
+    // correctly as "no agent tail known" and refills on the next tool event.
+    agentTool: parseAgentTool(o.agentTool, nowMs),
   };
+}
+
+/**
+ * Accept a mirrored per-agent tool tail map: agent-id-shaped keys, finite
+ * instants, both strings RE-SANITIZED, capped at `MAX_AGENTS_SEEN`.
+ *
+ * `parseInTool` cannot be reused — it validates `Record<string, number>`, and
+ * these values are objects with two attacker-influenced strings in them. The
+ * re-sanitization is the same one `lastToolName`/`lastToolSummary` get above and
+ * is there for the same stated reason: this file is on disk in a directory a
+ * deploy can touch, and both fields end up on a page. The key gate is
+ * `AGENT_ID_RE` rather than `SESSION_ID_RE`, because these keys are agent ids —
+ * the same vocabulary `noteAgent` admits to the live map.
+ *
+ * `atMs` is CLAMPED to the load's own clock, the discipline `subagentFinish`
+ * applies to a sender's `capturedAt`: the read-side age-out is
+ * `nowMs - atMs <= IN_TOOL_MAX_AGE_MS`, which a FUTURE stamp satisfies forever,
+ * so a corrupt or hand-edited entry dated 2099 would narrate one tool call for
+ * the rest of the process's life and survive every restart that re-read the
+ * file. No skew allowance is granted (unlike `subagentFinish`, whose input is a
+ * remote sender's clock): every legitimate `atMs` here was written by THIS
+ * server's own `Date.now()`, so a mirror ahead of the loader's clock is
+ * corruption, not skew.
+ *
+ * The cap keeps the LAST `MAX_AGENTS_SEEN` valid entries, not the first. The
+ * live map's insertion order is least-recently-ACTIVE first (`setAgentToolTail`
+ * deletes before it sets, and sheds from the front), and the mirror preserves
+ * that order — so truncating from the front would restore exactly the 32
+ * stalest tails of an oversized file and drop the running agents' ones, which
+ * is the opposite of what the bound is for.
+ */
+function parseAgentTool(raw: unknown, nowMs: number): Record<string, AgentToolTail> {
+  const out: Record<string, AgentToolTail> = {};
+  if (!raw || typeof raw !== "object") return out;
+  // A rolling window rather than a collect-then-slice: the entry count is
+  // attacker-influenced, and this way nothing wider than the cap is ever held.
+  const kept: [string, AgentToolTail][] = [];
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!AGENT_ID_RE.test(k)) continue;
+    if (!v || typeof v !== "object") continue;
+    const t = v as Record<string, unknown>;
+    const stamped = mirroredMs(t.atMs);
+    if (stamped === null) continue;
+    const atMs = Math.min(stamped, nowMs);
+    // A tail with no NAME is not a tail: the name is the only half that is
+    // always rendered, and an entry carrying a summary alone would print a
+    // bare argument with nothing to attach it to.
+    const name = sanitizeOneLine(t.name, 64);
+    if (name === null) continue;
+    kept.push([k, { name, summary: sanitizeOneLine(t.summary, TOOL_SUMMARY_MAX_CHARS), atMs }]);
+    if (kept.length > MAX_AGENTS_SEEN) kept.shift();
+  }
+  for (const [k, tail] of kept) out[k] = tail;
+  return out;
 }
 
 /**
@@ -1328,7 +1397,7 @@ export class HeartbeatStore {
         const lastEventAtMs = mirroredMs(rec.lastEventAtMs);
         const hooksFirstSeenMs = mirroredMs(rec.hooksFirstSeenMs);
         const firstSeenMs = mirroredMs(rec.firstSeenMs) ?? receivedAtMs ?? lastEventAtMs ?? 0;
-        const derived = parseDerived(rec.derived);
+        const derived = parseDerived(rec.derived, nowMs);
         // The SAME bounds `evict` applies, so a restart cannot resurrect what
         // the running process would already have dropped — including a
         // tombstone, whose whole value is being younger than its short TTL.
@@ -1377,7 +1446,7 @@ export class HeartbeatStore {
           // session back to square one — no last counters to compare the next
           // beat against (so a working session reads idle for one beat) and a
           // "working 4m" clock restarted at 0.
-          derived: parseDerived(rec.derived),
+          derived: parseDerived(rec.derived, nowMs),
         });
       }
     } catch {

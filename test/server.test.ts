@@ -18,7 +18,7 @@ import {
   type RunningServer,
 } from "../src/server";
 import type { UsageRow } from "../src/parse";
-import { applyHookEvent, TOLD_WORKING_TRUST_MS } from "../src/livestate";
+import { applyHookEvent, IN_TOOL_MAX_AGE_MS, TOLD_WORKING_TRUST_MS } from "../src/livestate";
 import { HeartbeatStore } from "../src/heartbeat";
 import { parseHookEvent } from "../src/events";
 
@@ -2924,6 +2924,217 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(nowMs - Date.parse(span.lastIso!)).toBeGreaterThan(60 * 60_000);
     expect(s.agents.map((a: any) => a.state)).toEqual(["running"]);
     expect(s.state).toBe("working");
+  });
+
+  test("/api/live carries each agent's OWN tool tail, aged out on read", async () => {
+    // The payload literal lands in a `Record<string, unknown>[]`, so nothing
+    // type-checks these two fields — this test is the only thing that does.
+    const nowMs = Date.now();
+    const AG = "a1234567890abcdef"; // `a` + 16 hex: the only shape admitted
+    const QUIET = "a00000000000000ff";
+    const trow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+      dedupKey: `${over.messageId} req`,
+      requestId: "req",
+      timestamp: new Date(nowMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "live-agent-tail",
+      sourceFile: "/nowhere/agent.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...over,
+    });
+    store.upsert(trow({ messageId: "tail-main", agentId: null }));
+    store.upsert(trow({ messageId: "tail-run", agentId: AG }));
+    store.upsertAgentType({ agentId: AG, agentType: "opus-finder" });
+    store.upsert(trow({ messageId: "tail-quiet", agentId: QUIET }));
+    store.upsertAgentType({ agentId: QUIET, agentType: "opus-implementer" });
+
+    expect((await beat(hbBody({ sessionId: "live-agent-tail" }))).status).toBe(200);
+    // The subagent's tool hook — carrying the PARENT's session_id, which is
+    // exactly why the parent's own tail may not take it.
+    const ev = (body: Record<string, unknown>) =>
+      fetch(lbase + "/api/event", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          host: "example-laptop",
+          sessionId: "live-agent-tail",
+          cwd: "/Users/rune/source/private/torrent-manager",
+          entrypoint: "cli",
+          ...body,
+        }),
+      });
+    expect(
+      (
+        await ev({
+          event: "PreToolUse",
+          toolName: "Grep",
+          toolSummary: "phase( src/ --type ts",
+          toolUseId: "tu-tail",
+          agentId: AG,
+          agentType: "opus-finder",
+          capturedAt: nowMs,
+        })
+      ).status,
+    ).toBe(200);
+    const s = (await (await fetch(lbase + "/api/live")).json()).hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-agent-tail");
+    const byId = new Map<string, any>(s.agents.map((a: any) => [a.agentId, a]));
+    expect(byId.get(AG).toolName).toBe("Grep");
+    expect(byId.get(AG).toolSummary).toBe("phase( src/ --type ts");
+    // The PARENT's own tail is untouched by its subagent's call — the guard the
+    // per-agent map exists beside rather than instead of.
+    expect(s.toolName).toBeNull();
+    expect(s.toolSummary).toBeNull();
+    // A sibling agent no tool event has ever named carries the two fields as
+    // nulls rather than omitting them — the same "not reported" discipline the
+    // rest of the row's counters follow.
+    expect(byId.get(QUIET).toolName).toBeNull();
+    expect(byId.get(QUIET).toolSummary).toBeNull();
+    expect(Object.hasOwn(byId.get(QUIET), "toolSummary")).toBe(true);
+
+    // The agent's OWN SubagentStop takes the tail with it, and the next poll
+    // says so.
+    expect(
+      (await ev({ event: "SubagentStop", agentId: AG, agentType: "opus-finder", capturedAt: nowMs + 1_000 }))
+        .status,
+    ).toBe(200);
+    const after = (await (await fetch(lbase + "/api/live")).json()).hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-agent-tail");
+    expect(after.agents.find((a: any) => a.agentId === AG).toolName).toBeNull();
+  });
+
+  test("/api/live serves NO tail for an agent named `constructor` — the map is indexed", async () => {
+    // The prototype-chain fabrication, end to end. `messages.agent_id` is NOT
+    // `AGENT_ID_RE`-gated on the scan side — `parse.ts` takes the transcript's
+    // own `agentId` verbatim when it is non-empty — so an agents[] row keyed
+    // `constructor` is reachable, and the payload builds each agent's tail by
+    // INDEXING the per-agent map. On a prototype-bearing map that lookup answers
+    // `Object`, whose `.name` is the string `"Object"`, and the row narrates a
+    // tool call that never happened for an agent nothing was heard from.
+    const nowMs = Date.now();
+    const prow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+      dedupKey: `${over.messageId} req`,
+      requestId: "req",
+      timestamp: new Date(nowMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "live-proto-tail",
+      sourceFile: "/nowhere/agent.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...over,
+    });
+    store.upsert(prow({ messageId: "pt-main", agentId: null }));
+    for (const bad of ["constructor", "toString", "hasOwnProperty"]) {
+      store.upsert(prow({ messageId: `pt-${bad}`, agentId: bad }));
+    }
+    expect((await beat(hbBody({ sessionId: "live-proto-tail" }))).status).toBe(200);
+    const s = (await (await fetch(lbase + "/api/live")).json()).hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-proto-tail");
+    const byId = new Map<string, any>(s.agents.map((a: any) => [a.agentId, a]));
+    for (const bad of ["constructor", "toString", "hasOwnProperty"]) {
+      expect(byId.has(bad)).toBe(true); // the row really is served...
+      expect(byId.get(bad).toolName).toBeNull(); // ...saying nothing about a tool
+      expect(byId.get(bad).toolSummary).toBeNull();
+    }
+  });
+
+  test("/api/live ages a stale per-agent tail out ON READ", async () => {
+    // The read-side bound, exercised where it actually runs. It cannot be
+    // reached through the event ingress: `atMs` is the SERVER's receive clock,
+    // so a back-dated `capturedAt` produces a fresh entry (and an out-of-order
+    // one at that). A mirror, though, is exactly how a half-hour-old entry
+    // reaches a running process — a restart reloads one — so this starts a
+    // server on a hand-written mirror and asks the endpoint what it will say.
+    const nowMs = Date.now();
+    const FRESH = "a00000000000000aa";
+    const STALE = "a00000000000000bb";
+    const mrow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+      dedupKey: `${over.messageId} req`,
+      requestId: "req",
+      timestamp: new Date(nowMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "live-mirror-tail",
+      sourceFile: "/nowhere/agent.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...over,
+    });
+    store.upsert(mrow({ messageId: "mt-main", agentId: null }));
+    for (const id of [FRESH, STALE]) {
+      store.upsert(mrow({ messageId: `mt-${id}`, agentId: id }));
+      store.upsertAgentType({ agentId: id, agentType: "opus-finder" });
+    }
+
+    const mdir = mkdtempSync(join(tmpdir(), "live-mirror-tail-"));
+    const mpath = join(mdir, "heartbeats.json");
+    writeFileSync(
+      mpath,
+      JSON.stringify({
+        version: 2,
+        writtenAtMs: nowMs,
+        records: [
+          {
+            host: "macpro", hostVia: "alias", rawHost: "example-laptop",
+            sessionId: "live-mirror-tail", latest: null, receivedAtMs: null,
+            lastEventAtMs: nowMs, hooksFirstSeenMs: nowMs, renderable: true,
+            firstSeenMs: nowMs,
+            derived: {
+              state: "working", sinceMs: nowMs, toldState: "working",
+              toldAtMs: nowMs, toldPulseAtMs: nowMs,
+              agentSeen: { [FRESH]: nowMs, [STALE]: nowMs },
+              agentTool: {
+                [FRESH]: { name: "Grep", summary: "recent", atMs: nowMs - 1_000 },
+                [STALE]: { name: "Edit", summary: "ancient", atMs: nowMs - IN_TOOL_MAX_AGE_MS - 1 },
+              },
+            },
+          },
+        ],
+      }),
+    );
+    const mserver = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "no-ratelimits"),
+      heartbeatPath: mpath,
+      hostAliases: { "example-laptop": "macpro" },
+    });
+    try {
+      const s = (await (await fetch(`http://127.0.0.1:${mserver.port}/api/live`)).json()).hosts
+        .flatMap((h: any) => h.sessions)
+        .find((x: any) => x.sessionId === "live-mirror-tail");
+      const byId = new Map<string, any>(s.agents.map((a: any) => [a.agentId, a]));
+      // Both survived the mirror (that is `parseAgentTool`'s job)...
+      expect(byId.get(FRESH).toolName).toBe("Grep");
+      // ...and only one of them is still worth narrating. A row saying an agent
+      // is on `Edit` when nothing has been heard from it for half an hour is
+      // worse than a row saying nothing.
+      expect(byId.get(STALE).toolName).toBeNull();
+      expect(byId.get(STALE).toolSummary).toBeNull();
+    } finally {
+      await mserver.stop();
+      rmSync(mdir, { recursive: true, force: true });
+    }
   });
 
   test("an unaliased host is grouped on its own and reported, not silently merged", async () => {

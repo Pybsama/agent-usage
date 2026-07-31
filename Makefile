@@ -28,8 +28,28 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
 		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 
+# `bun test` TRANSPILES rather than type-checks, so nothing in this repo ran
+# `tsc` until this target existed: a missing interface field or a wrong type was
+# only ever found at runtime. The local binary is called deliberately — `bunx
+# tsc` re-resolves the package on every run, so `make test` (and therefore `make
+# deploy`) would type-check with whatever major version resolves that day, which
+# is TypeScript 7 today and something else tomorrow. `--frozen-lockfile` buys
+# the same property from the other side: the version in bun.lock is the one this
+# target checks with. Neither makes the target offline — a host with a cold bun
+# cache still reaches the registry for that one install; what is pinned is WHAT
+# gets fetched, not whether anything does.
+#
+# The binary is named off $(REPO) like every other path in this file (`run`,
+# `install`): make's working directory need not be this checkout — `make -f
+# path/to/Makefile` keeps the caller's — and a bare ./node_modules was the one
+# recipe path that assumed otherwise.
+.PHONY: typecheck
+typecheck: ## Type-check src/ and test/ with the pinned tsc (no emit)
+	$(BUN) install --frozen-lockfile
+	$(REPO)/node_modules/.bin/tsc --noEmit
+
 .PHONY: test
-test: ## Run the test suite
+test: typecheck ## Type-check, then run the test suite
 	$(BUN) test
 
 .PHONY: run

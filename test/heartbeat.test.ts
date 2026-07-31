@@ -20,7 +20,12 @@ import {
   TOMBSTONE_TTL_MS,
   type Heartbeat,
 } from "../src/heartbeat";
-import { applyHookEvent, MAX_AGENTS_SEEN } from "../src/livestate";
+import {
+  applyHookEvent,
+  IN_TOOL_MAX_AGE_MS,
+  liveAgentTools,
+  MAX_AGENTS_SEEN,
+} from "../src/livestate";
 
 const GOOD = {
   host: "example-laptop",
@@ -945,6 +950,213 @@ describe("the mirror, in both directions", () => {
     );
     const back = new HeartbeatStore({ path }).find("seen-cap")!;
     expect(Object.keys(back.derived!.agentSeen).length).toBe(MAX_AGENTS_SEEN);
+  });
+
+  test("the PER-AGENT tool tail survives the mirror, and an old mirror simply has none", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hb-agent-tail-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    const s = new HeartbeatStore({ path });
+    const arm = evt({
+      event: "PreToolUse",
+      toolName: "Grep",
+      toolSummary: "TODO src/",
+      toolUseId: "tu-sub",
+      agentId: "abf234d98bcd6336b",
+      agentType: "Explore",
+      capturedAtMs: now,
+    });
+    const { rec } = s.upsertFromEvent(arm, ALIAS, now);
+    s.setDerived(rec!, applyHookEvent(null, arm, now).next, now);
+    s.mirror(now, true);
+
+    // `parseDerived` is a hand-written ALLOWLIST — a field it does not name is
+    // dropped on every restart, silently, and a deploy mid-fan-out would blank
+    // what every running subagent is on.
+    const back = new HeartbeatStore({ path }).find(GOOD.sessionId)!;
+    expect(back.derived!.agentTool["abf234d98bcd6336b"]).toEqual({
+      name: "Grep",
+      summary: "TODO src/",
+      atMs: now,
+    });
+
+    // A mirror written BEFORE this field existed: absent reads as an empty map,
+    // which is the correct reading of it (that server never recorded one), and
+    // the next agent tool event refills it.
+    const oldPath = join(dir, "old.json");
+    writeFileSync(
+      oldPath,
+      JSON.stringify({
+        version: 2,
+        writtenAtMs: now,
+        records: [
+          {
+            host: "macpro", hostVia: "alias", rawHost: "example-laptop",
+            sessionId: "pre-field", latest: null, receivedAtMs: null,
+            lastEventAtMs: now, hooksFirstSeenMs: now, renderable: true,
+            firstSeenMs: now,
+            derived: { state: "working", sinceMs: now, toldState: "working" },
+          },
+        ],
+      }),
+    );
+    expect(new HeartbeatStore({ path: oldPath }).find("pre-field")!.derived!.agentTool).toEqual({});
+  });
+
+  test("a mirrored per-agent tail is re-sanitized, id-gated and capped", () => {
+    // Same argument as the main tool tail's: the file is on disk in a directory
+    // a deploy can touch, both strings end up on a page, and the keys arrive off
+    // an unauthenticated ingress in the first place. `parseInTool` CANNOT be
+    // reused here — it validates `Record<string, number>`, and these values are
+    // objects with two attacker-influenced strings in them.
+    const dir = mkdtempSync(join(tmpdir(), "hb-agent-tail-evil-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    // 64 valid entries FIRST, to prove the cap is the LIVE bound — and, since
+    // this map's order is least-recently-active first, they are also the half a
+    // correct cap must SHED. The entries that have to be inspected therefore go
+    // last, at the recently-active end. (Which end survives is its own test,
+    // below; here the ordering only keeps this test's subjects in the window.)
+    const agentTool: Record<string, unknown> = {};
+    for (let i = 0; i < 64; i++) {
+      agentTool["a" + (i + 0x100).toString(16).padStart(16, "0")] = {
+        name: "Read",
+        summary: `f${i}`,
+        atMs: now,
+      };
+    }
+    Object.assign(agentTool, {
+      "not a valid id": { name: "Read", summary: "x", atMs: now },
+      a000000000000dead: { name: "Read", summary: "x", atMs: "soon" },
+      a000000000000beef: { summary: "no name at all", atMs: now },
+      a000000000000cafe: "not even an object",
+      abf234d98bcd6336b: { name: "Bash‮", summary: "one\nline‮two", atMs: now },
+    });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 2,
+        writtenAtMs: now,
+        records: [
+          {
+            host: "macpro", hostVia: "alias", rawHost: "example-laptop",
+            sessionId: "agent-tail-evil", latest: null, receivedAtMs: null,
+            lastEventAtMs: now, hooksFirstSeenMs: now, renderable: true,
+            firstSeenMs: now,
+            derived: { state: "working", sinceMs: now, toldState: "working", agentTool },
+          },
+        ],
+      }),
+    );
+    const back = new HeartbeatStore({ path }).find("agent-tail-evil")!.derived!;
+    expect(back.agentTool["abf234d98bcd6336b"]).toEqual({
+      name: "Bash",
+      summary: "one line two",
+      atMs: now,
+    });
+    // Bad key, bad instant, missing name, non-object value: all dropped — and
+    // dropped BEFORE the cap counts them, or four junk entries would each cost
+    // a real agent's tail its place.
+    expect(back.agentTool["not a valid id"]).toBeUndefined();
+    expect(back.agentTool["a000000000000dead"]).toBeUndefined();
+    expect(back.agentTool["a000000000000beef"]).toBeUndefined();
+    expect(back.agentTool["a000000000000cafe"]).toBeUndefined();
+    expect(Object.keys(back.agentTool).length).toBe(MAX_AGENTS_SEEN);
+  });
+
+  test("an oversized mirrored per-agent map keeps the LAST 32 — the running agents', not the stalest", () => {
+    // WHICH 32, not how many. `setAgentToolTail` deletes before it sets, so the
+    // live map's insertion order is least-recently-ACTIVE first and it sheds
+    // from the FRONT; the mirror is `JSON.stringify` of that map, so the file
+    // preserves that order. A loader that stopped at the first 32 keys would
+    // therefore restore exactly the 32 stalest tails of an oversized file and
+    // drop every currently-running agent's — the cap held, and the feature
+    // silently stopped working for the agents it exists for.
+    const dir = mkdtempSync(join(tmpdir(), "hb-agent-tail-order-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    // 100 valid entries, oldest-active first: `a…00` is the stalest, `a…63` the
+    // one that ran a tool most recently.
+    const id = (i: number) => "a" + i.toString().padStart(16, "0");
+    const agentTool: Record<string, unknown> = {};
+    for (let i = 0; i < 100; i++) {
+      agentTool[id(i)] = { name: "Read", summary: `f${i}`, atMs: now - (100 - i) * 1_000 };
+    }
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 2,
+        writtenAtMs: now,
+        records: [
+          {
+            host: "macpro", hostVia: "alias", rawHost: "example-laptop",
+            sessionId: "agent-tail-order", latest: null, receivedAtMs: null,
+            lastEventAtMs: now, hooksFirstSeenMs: now, renderable: true,
+            firstSeenMs: now,
+            derived: { state: "working", sinceMs: now, toldState: "working", agentTool },
+          },
+        ],
+      }),
+    );
+    const back = new HeartbeatStore({ path }).find("agent-tail-order")!.derived!.agentTool;
+    // Exactly the last 32, in the file's order — so the restored map's own LRU
+    // still reads least-recently-active first and the next eviction sheds the
+    // right end too.
+    const expected = Array.from({ length: MAX_AGENTS_SEEN }, (_, n) => id(100 - MAX_AGENTS_SEEN + n));
+    expect(Object.keys(back)).toEqual(expected);
+    expect(back[id(99)]!.summary).toBe("f99");
+    // ...and the stalest end is gone, including the very first key, which is
+    // precisely what a front-truncating loader would have kept.
+    expect(back[id(0)]).toBeUndefined();
+    expect(back[id(100 - MAX_AGENTS_SEEN - 1)]).toBeUndefined();
+  });
+
+  test("a mirrored per-agent tail dated in the FUTURE is clamped, so it can still age out", () => {
+    // The age-out is `nowMs - atMs <= IN_TOOL_MAX_AGE_MS`, which a future stamp
+    // satisfies FOREVER — negative age is trivially under any bound. Nothing
+    // else would ever clear it either: the map's only clearing event is this
+    // agent's `SubagentStop`, and an agent whose tail arrived by way of a
+    // corrupt (or hand-edited) mirror is not running to send one. So a single
+    // bad `atMs` would narrate one tool call for the life of the process and
+    // come back on every restart that re-read the file.
+    //
+    // No skew allowance, unlike `subagentFinish`'s clamp on a sender's
+    // `capturedAt`: every legitimate `atMs` here was written by THIS server's
+    // own clock, so a mirror ahead of the loader is corruption, not skew.
+    const dir = mkdtempSync(join(tmpdir(), "hb-agent-tail-future-"));
+    const path = join(dir, "heartbeats.json");
+    const now = Date.now();
+    const AG = "a00000000000000f0"; // `a` + 16 hex
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 2,
+        writtenAtMs: now,
+        records: [
+          {
+            host: "macpro", hostVia: "alias", rawHost: "example-laptop",
+            sessionId: "agent-tail-future", latest: null, receivedAtMs: null,
+            lastEventAtMs: now, hooksFirstSeenMs: now, renderable: true,
+            firstSeenMs: now,
+            derived: {
+              state: "working", sinceMs: now, toldState: "working",
+              agentTool: { [AG]: { name: "Edit", summary: "src/x.ts", atMs: now + 1e12 } },
+            },
+          },
+        ],
+      }),
+    );
+    const loadedAtMs = Date.now();
+    const back = new HeartbeatStore({ path }).find("agent-tail-future")!.derived!.agentTool;
+    // Kept — the entry is otherwise well-formed — but no longer dated 2057.
+    expect(back[AG]!.name).toBe("Edit");
+    expect(back[AG]!.atMs).toBeLessThanOrEqual(Date.now());
+    expect(back[AG]!.atMs).toBeGreaterThanOrEqual(loadedAtMs);
+    // ...and therefore ages out on the ordinary bound, which is the whole point.
+    expect(liveAgentTools(back, back[AG]!.atMs + 1_000)[AG]).toBeDefined();
+    expect(
+      liveAgentTools(back, back[AG]!.atMs + IN_TOOL_MAX_AGE_MS + 1)[AG],
+    ).toBeUndefined();
   });
 
   test("ROLLBACK: the pre-PR-6 loader SKIPS an event-only record rather than crashing", () => {

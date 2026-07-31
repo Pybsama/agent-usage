@@ -10,14 +10,17 @@ import {
   FINISHED_HINT_WINDOW_MS,
   hasFinishedHint,
   IDLE_FOLD_MS,
+  IN_TOOL_MAX_AGE_MS,
   isFoldedIdle,
   lastActiveAtMs,
+  liveAgentTools,
   liveState,
   LOCAL_SIGNAL_LAG_MS,
   MAX_SIGNAL_SKEW_MS,
   REMOTE_SIGNAL_LAG_MS,
   signalLagByHost,
   WORKING_WINDOW_MS,
+  type AgentToolTail,
   type LiveSessionState,
   type LiveSignals,
 } from "../src/livestate";
@@ -67,6 +70,7 @@ const NO_ATTENTION = {
   lastToolName: null,
   lastToolSummary: null,
   agentSeen: {},
+  agentTool: {},
 } satisfies Partial<LiveSessionState>;
 
 /** No DB signals, local host — counters alone decide. */
@@ -255,6 +259,80 @@ describe("liveState", () => {
     expect(torn.lastCounters.sessionCostUSD).toBeUndefined();
     const whole = liveState(torn, hb(), QUIET, T0 + 20_000);
     expect(whole.lastAdvancedAtMs).toBe(T0 + 20_000);
+  });
+
+  test("a POLL preserves a populated agentTool instead of clearing it", () => {
+    // THE trap this field's shape sets. `liveState`'s return is the WHOLE
+    // record — no `...prev` spread — and `/api/live` calls it and PERSISTS the
+    // result on every poll (~10 s). A forgotten line here does not fail: the
+    // map is simply emptied every poll and every per-agent tail reads null,
+    // which looks like "the feature does not work" rather than like a bug. The
+    // sibling `agentSeen` has no test of this at all, which is why it is easy
+    // to miss twice.
+    const prev: LiveSessionState = {
+      state: "working",
+      sinceMs: T0,
+      lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
+      lastAdvancedAtMs: T0,
+      lastSignalAtMs: null,
+      ...NO_ATTENTION,
+      toldState: "working",
+      toldAtMs: T0,
+      toldPulseAtMs: T0,
+      agentSeen: { abf234d98bcd6336b: T0 },
+      agentTool: { abf234d98bcd6336b: { name: "Grep", summary: "TODO src/", atMs: T0 } },
+    };
+    const polled = liveState(prev, hb(), QUIET, T0 + 10_000);
+    expect(polled.agentTool).toEqual(prev.agentTool);
+    // ...and a SECOND poll off the first's output, which is what actually runs:
+    // the endpoint persists what it gets back and feeds that in next time.
+    expect(liveState(polled, hb(), QUIET, T0 + 20_000).agentTool).toEqual(prev.agentTool);
+    // The fold does NOT age entries out — that is `liveAgentTools`, on read.
+    expect(
+      liveState(polled, hb(), QUIET, T0 + IN_TOOL_MAX_AGE_MS + 60_000).agentTool,
+    ).toEqual(prev.agentTool);
+  });
+});
+
+describe("liveAgentTools", () => {
+  const tail = (atMs: number): AgentToolTail => ({ name: "Read", summary: "src/x.ts", atMs });
+
+  test("an entry older than IN_TOOL_MAX_AGE_MS is not returned", () => {
+    // Aged out ON READ: the map's only clearing event is `SubagentStop`, and an
+    // ESC interrupt mid-tool emits nothing at all, so an agent's last
+    // `PreToolUse` can be the last thing this server ever hears about it. A row
+    // narrating a half-hour-old `Read` as current is worse than a silent one.
+    const map = {
+      fresh: tail(T0 - 1_000),
+      edge: tail(T0 - IN_TOOL_MAX_AGE_MS),
+      stale: tail(T0 - IN_TOOL_MAX_AGE_MS - 1),
+    };
+    const live = liveAgentTools(map, T0);
+    expect(Object.keys(live).sort()).toEqual(["edge", "fresh"]);
+    expect(live.fresh).toEqual(map.fresh);
+    // Non-destructive: the stored map is untouched, so the next poll re-reads
+    // the same entries rather than the fold having rewritten them.
+    expect(Object.keys(map).length).toBe(3);
+    expect(liveAgentTools({}, T0)).toEqual({});
+  });
+
+  test("the returned map has NO PROTOTYPE — its caller reads it by index", () => {
+    // `/api/live` does `agentTools[a.agentId]`, and that id comes from
+    // `messages.agent_id`, which `parse.ts` takes VERBATIM off a transcript with
+    // no `AGENT_ID_RE` gate anywhere on the scan side. On a plain `{}` the
+    // lookup for an agent named `constructor` walks the prototype chain and
+    // hands back `Object` — a truthy value with a `.name` — so the panel would
+    // serve `toolName: "Object"` for an agent nothing was ever heard from.
+    // This file's answer to the same trap where a map is only TESTED is
+    // `hasKey`; here the VALUE is wanted, so the prototype is removed instead.
+    const live = liveAgentTools({ a000000000000001: tail(T0) }, T0);
+    expect(Object.getPrototypeOf(live)).toBeNull();
+    for (const proto of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
+      expect(live[proto]).toBeUndefined();
+    }
+    // Empty is empty for the same names, which is the case a fan-out on an
+    // unarmed host actually hits.
+    expect(liveAgentTools({}, T0)["constructor"]).toBeUndefined();
   });
 });
 

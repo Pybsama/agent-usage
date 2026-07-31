@@ -547,6 +547,43 @@ function liveArms(inTool: Record<string, number>, nowMs: number): Record<string,
 }
 
 /**
+ * The per-agent tool tails that are still within `IN_TOOL_MAX_AGE_MS`.
+ *
+ * `liveArms`'s sibling, and aged out on the same bound for the same reason: an
+ * ESC interrupt mid-tool emits nothing at all, so an agent's last `PreToolUse`
+ * can be the last thing this server ever hears about it. Unlike the arms this
+ * ages out ON READ rather than on write — the map has no clearing event of its
+ * own besides `SubagentStop`, and an agent that stopped emitting is one whose
+ * tail should stop being narrated rather than one whose stored entry must be
+ * rewritten on every poll.
+ *
+ * A FUNCTION rather than a filter inlined into the `/api/live` literal: that
+ * literal is a `Record<string, unknown>[]`, so nothing type-checks it, and it
+ * is the one place in this codebase where the only read-side logic would have
+ * had no test able to name it.
+ *
+ * NULL-PROTOTYPE result, and load-bearing. Its one caller reads it by INDEX —
+ * `agentTools[a.agentId]` — with an agent id that came off `messages.agent_id`,
+ * which the scanner takes VERBATIM from a transcript (`parse.ts`) and never
+ * gates on `AGENT_ID_RE`. On a plain `{}` the lookup for an agent literally
+ * named `constructor` resolves up the prototype chain to `Object`, and the
+ * panel serves `toolName: "Object"` for an agent nothing was ever heard from.
+ * `hasKey` is this file's answer wherever a map is TESTED for membership; here
+ * the value itself is wanted, so the prototype is removed instead of guarded
+ * around — one fix, at the only place the map is built for reading.
+ */
+export function liveAgentTools(
+  agentTool: Record<string, AgentToolTail>,
+  nowMs: number,
+): Record<string, AgentToolTail> {
+  const out: Record<string, AgentToolTail> = Object.create(null);
+  for (const [k, v] of Object.entries(agentTool)) {
+    if (nowMs - v.atMs <= IN_TOOL_MAX_AGE_MS) out[k] = v;
+  }
+  return out;
+}
+
+/**
  * Ceiling on outstanding arms held for one session.
  *
  * The set is fed by an unauthenticated ingress and mirrored to disk, so it needs
@@ -593,6 +630,7 @@ export function emptyLiveState(nowMs: number): LiveSessionState {
     lastToolName: null,
     lastToolSummary: null,
     agentSeen: {},
+    agentTool: {},
   };
 }
 
@@ -797,6 +835,40 @@ export function applyHookEvent(
     next.lastToolName = ev.toolName;
     next.lastToolSummary = ev.toolSummary;
   };
+  /**
+   * The SAME tool tail for a SUBAGENT — the exact events `setToolTail` above
+   * refuses, kept instead of dropped.
+   *
+   * Its guard is not weakened by this and must not be: the parent's row still
+   * may not narrate its subagent's `Read` calls as its own. What changes is
+   * only that such an event now lands somewhere, keyed by the agent it is
+   * actually about, so a nested rendering can say what each delegated agent is
+   * on. Ordering applies for the same reason it does to the main tail — this is
+   * a claim about the LATEST thing that agent did.
+   *
+   * `AGENT_ID_RE` gates the key exactly as `noteAgent` does: the map is
+   * mirrored to disk off an unauthenticated ingress, and a key that could never
+   * be a real agent id has no business being remembered as one (it is also what
+   * keeps `constructor` and friends out of the map entirely).
+   */
+  const setAgentToolTail = () => {
+    if (outOfOrder || !ev.agentId || !ev.toolName) return;
+    if (!AGENT_ID_RE.test(ev.agentId)) return;
+    const tails = { ...next.agentTool };
+    // RE-SIGHT REFRESHES RECENCY, the `noteAgent` discipline restated: delete
+    // then set, so insertion order is least-recently-ACTIVE first and the slice
+    // below sheds that end rather than the longest-running agent's tail.
+    delete tails[ev.agentId];
+    tails[ev.agentId] = { name: ev.toolName, summary: ev.toolSummary, atMs: nowMs };
+    const keys = Object.keys(tails);
+    if (keys.length <= MAX_AGENTS_SEEN) {
+      next.agentTool = tails;
+      return;
+    }
+    next.agentTool = Object.fromEntries(
+      keys.slice(keys.length - MAX_AGENTS_SEEN).map((k) => [k, tails[k]!]),
+    );
+  };
   /** A finished turn has no current tool call. See `UserPromptSubmit`/`Stop`. */
   const clearToolTail = () => {
     if (outOfOrder) return;
@@ -864,6 +936,7 @@ export function applyHookEvent(
       clearAttention(true);
       noteAgent();
       setToolTail();
+      setAgentToolTail();
       // UNCONDITIONAL, watermark or no watermark: see the doc comment.
       if (!ev.agentId && ev.toolUseId && Object.keys(next.inTool).length < MAX_IN_TOOL) {
         next.inTool = { ...next.inTool, [ev.toolUseId]: nowMs };
@@ -875,6 +948,7 @@ export function applyHookEvent(
       clearAttention(true);
       noteAgent();
       setToolTail();
+      setAgentToolTail();
       // Also unconditional, and idempotent by construction — the key is the
       // tool's own id, so a duplicate or reordered clear removes the same arm.
       if (!ev.agentId && ev.toolUseId && hasKey(next.inTool, ev.toolUseId)) {
@@ -913,6 +987,18 @@ export function applyHookEvent(
       if (ev.agentId && hasKey(next.agentSeen, ev.agentId)) {
         const { [ev.agentId]: _done, ...rest } = next.agentSeen;
         next.agentSeen = rest;
+      }
+      // The agent's tool tail goes with it — a finished agent is not "on" a
+      // tool. DELIBERATELY OUTSIDE the `agentSeen` guard above rather than
+      // nested in it: the two maps' LRUs diverge (`noteAgent` refreshes on
+      // every agent-bearing event, `setAgentToolTail` only on the ones carrying
+      // a `tool_name`), so an entry can be in one and not the other — and a
+      // RE-DELIVERED `SubagentStop` finds no `agentSeen` key the second time
+      // at all. Nested, either case would leak a finished agent's tail onto the
+      // panel until the 30-minute read-time age-out cleared it.
+      if (ev.agentId && hasKey(next.agentTool, ev.agentId)) {
+        const { [ev.agentId]: _tail, ...restTails } = next.agentTool;
+        next.agentTool = restTails;
       }
       break;
     case "SessionEnd":
@@ -1012,6 +1098,17 @@ function settleToldState(s: LiveSessionState, nowMs: number): LiveSessionState {
  * BACKDATED to the expiry instant, never set to now: a session that went quiet
  * five minutes ago must not read "idle 0s" the first time anything looks at it.
  */
+/**
+ * One subagent's tool tail: the tool it was last seen on, the one-line summary
+ * of what it was given, and when that was observed (server clock, for the
+ * read-side age-out).
+ */
+export interface AgentToolTail {
+  name: string;
+  summary: string | null;
+  atMs: number;
+}
+
 export interface LiveSessionState {
   state: "needs-attention" | "working" | "idle";
   /** Server-clock ms at which `state` last CHANGED (backdated on expiry). */
@@ -1123,6 +1220,25 @@ export interface LiveSessionState {
    * so this is the RUNNING set in the steady state, not a history.
    */
   agentSeen: Record<string, number>;
+  /**
+   * The tool each RUNNING SUBAGENT of this session was last seen on, by agent
+   * id — the per-agent sibling of `lastToolName`/`lastToolSummary`.
+   *
+   * Written from exactly the events `setToolTail` refuses. A subagent's tool
+   * hooks carry the PARENT's `session_id` (measured on both hosts), which is
+   * why the main-loop tail must drop them; but they carry the agent's own
+   * `agent_id` too, so the information is not lost, only mis-keyed. Keying it
+   * by agent is what lets a nested panel say what each delegated agent is
+   * doing instead of leaving a fan-out of six rows narrating nothing.
+   *
+   * Entries leave on the agent's own `SubagentStop`, and stale ones are aged
+   * out ON READ by `liveAgentTools` — see there for why the ageing is not done
+   * on write. Bounded by `MAX_AGENTS_SEEN`, least-recently-active evicted
+   * first, exactly like `agentSeen`; the two maps' LRUs are NOT in lockstep,
+   * since `agentSeen` refreshes on every agent-bearing event and this one only
+   * on the events that carry a `tool_name`.
+   */
+  agentTool: Record<string, AgentToolTail>;
   /** The counter values the last decision was made against. */
   lastCounters: Record<string, number>;
   /** Server-clock ms when a counter last moved; null if never observed. */
@@ -1481,6 +1597,13 @@ export function liveState(
     lastToolName: prev?.lastToolName ?? null,
     lastToolSummary: prev?.lastToolSummary ?? null,
     agentSeen: prev?.agentSeen ?? {},
+    // Carried, not re-derived, and NOT ageing out here: this literal is the
+    // whole record, so a field left off it is a field CLEARED. `/api/live`
+    // calls `liveState` and persists the result on every poll, so an omission
+    // would empty the map every ~10 s and leave every per-agent tail reading
+    // null — the failure looks like "the feature does not work" rather than
+    // like a bug. The read-side age-out is `liveAgentTools`, at the endpoint.
+    agentTool: prev?.agentTool ?? {},
   };
 }
 

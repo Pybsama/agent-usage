@@ -147,6 +147,7 @@ describe("startedEvents", () => {
     lastToolName: null,
     lastToolSummary: null,
     agentSeen: {},
+    agentTool: {},
     ...over,
   });
 

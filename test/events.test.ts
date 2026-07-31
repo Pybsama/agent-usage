@@ -847,6 +847,147 @@ describe("the tool tail", () => {
   });
 });
 
+// --- the PER-AGENT tool tail ----------------------------------------------
+//
+// The events `setToolTail` refuses, kept instead of dropped. The parent's guard
+// above stays exactly as strict; this map is what makes those events land
+// somewhere honest — keyed by the agent they are actually about.
+
+describe("the per-agent tool tail", () => {
+  const A = "abf234d98bcd6336b";
+  const parentBash = (over: Partial<HookEvent> = {}) =>
+    ev({ event: "PreToolUse", toolName: "Bash", toolSummary: "bun test", toolUseId: "tu-main", ...over });
+  const agentRead = (over: Partial<HookEvent> = {}) =>
+    ev({
+      event: "PreToolUse",
+      toolName: "Read",
+      toolSummary: "/etc/hosts",
+      toolUseId: "tu-sub",
+      agentId: A,
+      agentType: "Explore",
+      ...over,
+    });
+
+  test("a subagent's tool call fills agentTool and STILL leaves the parent's tail alone", () => {
+    // The sibling of "a SUBAGENT's tool call never narrates the parent's row"
+    // above, and the reason that test has to keep passing: this feature adds a
+    // second, agent-keyed destination — it does not relax the first guard, which
+    // is what keeps a delegating session from reporting its subagent's Reads as
+    // its own.
+    const s = run(null, [
+      [parentBash(), T0],
+      [agentRead({ capturedAtMs: T0 + 1_000 }), T0 + 1_000],
+    ]);
+    expect(s.lastToolName).toBe("Bash");
+    expect(s.lastToolSummary).toBe("bun test");
+    expect(s.agentTool[A]).toEqual({ name: "Read", summary: "/etc/hosts", atMs: T0 + 1_000 });
+    // ...and the parent's own call never lands in the agent map either.
+    expect(Object.keys(s.agentTool)).toEqual([A]);
+  });
+
+  test("a PostToolUse updates it, and a summary-less agent tool keeps the name only", () => {
+    let s = run(null, [[agentRead(), T0]]);
+    s = applyHookEvent(
+      s,
+      ev({
+        event: "PostToolUse",
+        toolName: "Grep",
+        toolSummary: "TODO src/",
+        toolUseId: "tu-sub",
+        agentId: A,
+        capturedAtMs: T0 + 1_000,
+      }),
+      T0 + 1_000,
+    ).next;
+    expect(s.agentTool[A]).toEqual({ name: "Grep", summary: "TODO src/", atMs: T0 + 1_000 });
+    s = applyHookEvent(
+      s,
+      ev({ event: "PreToolUse", toolName: "TodoWrite", toolUseId: "tu-t", agentId: A, capturedAtMs: T0 + 2_000 }),
+      T0 + 2_000,
+    ).next;
+    expect(s.agentTool[A]).toEqual({ name: "TodoWrite", summary: null, atMs: T0 + 2_000 });
+  });
+
+  test("SubagentStop clears that agent's entry — and a DUPLICATE one still clears it", () => {
+    // The delete is guarded on `ev.agentId` alone, deliberately OUTSIDE the
+    // `agentSeen` membership test: the two maps' LRUs diverge, and a
+    // re-delivered `SubagentStop` finds no `agentSeen` key the second time at
+    // all. Nested inside that guard, a re-delivery would leak the finished
+    // agent's tail onto the panel until the 30-minute read-time age-out.
+    const stop = (at: number) =>
+      ev({ event: "SubagentStop", agentId: A, agentType: "Explore", capturedAtMs: at });
+    let s = run(null, [
+      [agentRead(), T0],
+      [stop(T0 + 1_000), T0 + 1_000],
+    ]);
+    expect(s.agentTool[A]).toBeUndefined();
+    expect(s.agentSeen[A]).toBeUndefined();
+
+    // Re-deliver the tail, then the SAME stop twice: the second finds an empty
+    // `agentSeen` and must still take the tail with it.
+    s = applyHookEvent(s, agentRead({ capturedAtMs: T0 + 2_000 }), T0 + 2_000).next;
+    expect(s.agentTool[A]!.name).toBe("Read");
+    // Hand-clear `agentSeen` to reproduce exactly the divergence: the tail is
+    // present, the seen-entry is not.
+    s = { ...s, agentSeen: {} };
+    s = applyHookEvent(s, stop(T0 + 3_000), T0 + 3_000).next;
+    expect(s.agentTool[A]).toBeUndefined();
+    // ...and a third delivery is a harmless no-op rather than a resurrection.
+    s = applyHookEvent(s, stop(T0 + 4_000), T0 + 4_000).next;
+    expect(s.agentTool[A]).toBeUndefined();
+  });
+
+  test("an OUT-OF-ORDER agent tool event is ignored", () => {
+    // The tail is a claim about the LATEST thing that agent did, and a
+    // straggler is by definition not it — the same rule the main tail follows.
+    let s = run(null, [[agentRead({ capturedAtMs: T0 + 10_000 }), T0 + 10_000]]);
+    s = applyHookEvent(
+      s,
+      agentRead({ toolName: "Glob", toolSummary: "**/*.ts", capturedAtMs: T0 + 1_000 }),
+      T0 + 11_000,
+    ).next;
+    expect(s.agentTool[A]).toEqual({ name: "Read", summary: "/etc/hosts", atMs: T0 + 10_000 });
+  });
+
+  test("the id must be AGENT-shaped — the map is mirrored off an open ingress", () => {
+    for (const bad of ["constructor", "toString", "__proto__", "not-an-agent", "a0123"]) {
+      const s = applyHookEvent(null, agentRead({ agentId: bad }), T0).next;
+      expect(Object.keys(s.agentTool)).toEqual([]);
+    }
+  });
+
+  test("the map is BOUNDED and sheds the least-recently-ACTIVE agent", () => {
+    const tool = (i: number, atMs: number) =>
+      ev({
+        event: "PreToolUse",
+        toolName: "Read",
+        toolSummary: `file-${i}`,
+        toolUseId: `tu-${i}-${atMs}`,
+        agentId: agentId(i),
+        agentType: "Explore",
+        capturedAtMs: atMs,
+      });
+    let s: LiveSessionState | null = null;
+    // The long-running agent arrives first and keeps working while 40 others
+    // come and go — the exact case a first-seen eviction order got wrong for
+    // `agentSeen`, restated for the map that says what it is DOING.
+    s = applyHookEvent(s, tool(0, T0), T0).next;
+    for (let i = 1; i <= 40; i++) {
+      s = applyHookEvent(s, tool(i, T0 + i * 10), T0 + i * 10).next;
+      s = applyHookEvent(s, tool(0, T0 + i * 10 + 1), T0 + i * 10 + 1).next;
+    }
+    expect(Object.keys(s!.agentTool).length).toBe(32);
+    expect(s!.agentTool[agentId(0)]).toEqual({
+      name: "Read",
+      summary: "file-0",
+      atMs: T0 + 40 * 10 + 1,
+    });
+    // The oldest of the short-lived ones is gone, the newest is not.
+    expect(s!.agentTool[agentId(1)]).toBeUndefined();
+    expect(s!.agentTool[agentId(40)]).toBeDefined();
+  });
+});
+
 describe("SubagentStop as an exact agent-finish marker (PR 8)", () => {
   const explore = (over: Partial<HookEvent> = {}) =>
     ev({ event: "SubagentStop", agentId: "abf234d98bcd6336b", agentType: "Explore", ...over });

@@ -66,6 +66,7 @@ import {
   isFoldedIdle,
   isGone,
   lastActiveAtMs,
+  liveAgentTools,
   liveState,
   subagentFinish,
   toldIdleAuthoritative,
@@ -3500,6 +3501,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           nowMs,
         );
         applyDerived(rec, derived, nowMs, origin);
+        // The per-agent tool tails, aged out HERE rather than in the fold: the
+        // map has no clearing event but `SubagentStop`, and an agent that went
+        // quiet is one whose tail should stop being narrated, not one whose
+        // stored entry must be rewritten on every poll.
+        const agentTools = liveAgentTools(derived.agentTool, nowMs);
         // Ghosts skip the burn query entirely: it walks every row the session
         // ever wrote, and in the real corpus 4 of 6 beating sessions are
         // days-idle tabs that the panel folds away unread.
@@ -3594,16 +3600,35 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           // null only inside the seconds-wide window before the agent's first
           // assistant line is ingested, and for legacy transcripts that predate
           // `attributionAgent` and whose link half hasn't arrived either.
-          agents: agents.map((a) => ({
-            agentId: a.agentId,
-            agentType: a.agentType,
-            skill: a.skill,
-            model: a.model,
-            state: a.agentState,
-            tokens: a.totalTokens,
-            costUSD: a.costUSD,
-            startedAt: a.startedAt,
-          })),
+          agents: agents.map((a) => {
+            // This agent's own tool tail, from the hook events its PARENT's
+            // `session_id` delivered — aged out on read (`liveAgentTools`), so
+            // an agent nothing has been heard from for half an hour narrates
+            // nothing rather than narrating something half an hour stale.
+            // Absent for every agent on an unarmed host, and for one whose
+            // `SubagentStop` has landed: both are null, like the main loop's
+            // tail between turns.
+            //
+            // Indexed, not `hasKey`-guarded, and safe only because
+            // `liveAgentTools` returns a NULL-PROTOTYPE map: `a.agentId` comes
+            // from `messages.agent_id`, which the scanner takes verbatim off a
+            // transcript, so an agent named `constructor` would otherwise index
+            // straight into `Object.prototype` and be served `toolName:
+            // "Object"`.
+            const tail = agentTools[a.agentId] ?? null;
+            return {
+              agentId: a.agentId,
+              agentType: a.agentType,
+              skill: a.skill,
+              model: a.model,
+              state: a.agentState,
+              tokens: a.totalTokens,
+              costUSD: a.costUSD,
+              startedAt: a.startedAt,
+              toolName: tail?.name ?? null,
+              toolSummary: tail?.summary ?? null,
+            };
+          }),
         });
       }
       return json({
