@@ -541,6 +541,47 @@ function liveTwisty(expanded: boolean, agentCount: number, defaultOpen: boolean)
 }
 
 /**
+ * The twisty's EMPTY SLOT: the same 12px column on a session that has no tree.
+ *
+ * Every parent line in this panel gets one of these two elements, and that is
+ * the whole point. The twisty was appended CONDITIONALLY when it shipped, so a
+ * session with subagents started 20px (12 of column, 8 of `.live-main`'s gap)
+ * right of a session without them — and a reader does not measure an indent
+ * against an absent baseline, they measure it against the row above. Two
+ * unrelated projects on one host read as parent and child: `muninn` appeared to
+ * be a subagent of `meadow-e2e-tests`, and the panel's own children sat 4px
+ * further right than the "parent" it had invented.
+ *
+ * The indent was deliberate — an indented line was meant to say "something is
+ * folded here". The glyph already says that. What the indent added was the one
+ * ambiguity this panel cannot carry, on the one axis that means containment.
+ *
+ * TWO PLACES ALREADY SETTLED THIS ARGUMENT. The projects tree does exactly this
+ * (`renderTree` in `webclient.ts`: `n.children.length ? "twisty" : "twisty
+ * empty"`, "so labels line up whether or not a row can expand") — same idea,
+ * same class suffix, and the closer precedent of the two. And `.live-rail` puts
+ * cost/burn/reset/ctx in four fixed columns on every row of THIS panel precisely
+ * so a row's x cannot depend on that row's own contents; an `auto` track there
+ * was rejected in the same words. This is that rule applied to the left edge.
+ *
+ * NO `data-twisty`, and that is load-bearing rather than tidy: the block's click
+ * handler routes on the control's presence, and the DOM tests read a block's
+ * twisty as `[data-twisty]` and assert NULL on a treeless one. A slot that
+ * carried the attribute would be a control that toggles nothing. Via `.empty` in
+ * the stylesheet it is also `pointer-events: none` — a click in this column
+ * belongs to the row, which is a link.
+ *
+ * `aria-hidden` is belt-and-braces rather than load-bearing: the slot has no
+ * text and no role, so there is nothing to announce either way. It is here so
+ * the intent survives someone later giving the slot content.
+ */
+function liveTwistySlot(): HTMLElement {
+  const slot = el("span", { class: "live-twisty empty" });
+  slot.setAttribute("aria-hidden", "true");
+  return slot;
+}
+
+/**
  * The collapsed block's one chip: `3 agents · 2 running`.
  *
  * A STATUS INDICATOR, not a second control. The twisty toggles; this says what
@@ -874,14 +915,17 @@ export function liveRow(
   // shared one flex row with the chips and lost, so a 60-character title was
   // cut to 30 while a `$0.00` sat at full width beside it.
   const main = el("span", { class: "live-main" });
-  // The twisty leads the line — the ONLY thing before the state dot, and only on
-  // a block that has a tree to open. It indents the rows that head a family by
-  // its own width, which is the one place this panel's left edge is allowed to
-  // be ragged: an indented parent line is the affordance saying there is
-  // something under it. It lives inside `.live-main` rather than as a fourth
-  // cell of the parent row so the three-cell structure PR 3 established (who /
-  // what qualifies / the numbers) is not widened by a control.
-  if (nests) main.append(liveTwisty(tree, agents.length, liveTreeDefaultOpen(agents)));
+  // The twisty column leads the line — the ONLY thing before the state dot, and
+  // present on EVERY parent row: the control on a block that has a tree, an
+  // inert slot of the same width on one that doesn't (`liveTwistySlot`, which
+  // carries the argument). One left edge for every session, whatever it happens
+  // to be running; only real children indent past it. It lives inside
+  // `.live-main` rather than as a fourth cell of the parent row so the
+  // three-cell structure PR 3 established (who / what qualifies / the numbers)
+  // is not widened by a control.
+  main.append(
+    nests ? liveTwisty(tree, agents.length, liveTreeDefaultOpen(agents)) : liveTwistySlot(),
+  );
   main.append(el("span", { class: `live-dot ${s.state}` }));
 
   const proj = s.project ? projectLabel(s.project) : "—";

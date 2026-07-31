@@ -854,6 +854,20 @@ agents the reader asked to see. A **folded** ghost keeps its one line, renders n
 tree and gets **no twisty** — the fold wins — and a session with no agents keeps
 the shipped one-line shape with its tail on the session line.
 
+**The twisty's column is on every session row**, though, whether or not that row
+has a control to put in it: a session with a tree gets the twisty, one without
+(including a folded ghost, and one between fan-out waves) gets an inert slot of
+the same 12px. Every session therefore starts at the same x and only real
+children indent past it — the same rule the money rail applies to the right edge,
+and the same idiom the projects tree uses for its own twisty. While the column
+was conditional, a session that happened to be delegating sat 20px right of one
+that wasn't, and adjacent sibling sessions read as parent and child: on a real
+panel `muninn` rendered as an apparent subagent of the unrelated
+`meadow-e2e-tests`, its name 2px from its own children's and 20px from its
+siblings'. The slot carries no `data-twisty`, so it is invisible to the click
+routing below, and `pointer-events: none`, so a click in that column belongs to
+the row.
+
 The block is also the **click target**, and that is not a detail. The panel is
 re-rendered every 10 s and `swapLivePanel` keeps the node of every session still
 present, copying the fresh children into it — so a block keeps the handler it
@@ -1807,7 +1821,12 @@ surviving two poll swaps, both defaults, a toggle that never navigates, the
 collapsed chip's count, a pruned id not resurrecting, an exact undo restoring
 *untouched* while a toggle against the default is kept, the default being read
 off the current render rather than the block's birth payload, and an
-agentless interval resetting the choice at the wave boundary). It
+agentless interval resetting the choice at the wave boundary), and the
+twisty's column being on every parent row (both row kinds carrying it in the
+same position, the slot holding no `data-twisty`/glyph/title so it cannot pass
+for a control, a click in it routing to the row and toggling nothing, folded
+ghosts and between-waves sessions keeping it, and slot↔control swapping both
+ways across a poll with exactly one element either way). It
 imports `src/liveview.ts`, never `webclient.ts` — importing the
 entry point paints a route and installs three timers, and the test process
 would never exit; and

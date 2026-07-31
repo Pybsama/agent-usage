@@ -1155,3 +1155,119 @@ describe("the per-session collapse twisty", () => {
     expect(main.children[1]!.className).toBe("live-dot working");
   });
 });
+
+// --- one left edge for every session row -------------------------------------
+
+describe("the twisty's column is on every parent row", () => {
+  /** The twisty column of a block — the control or the empty slot. */
+  const gutter = (id: string) =>
+    block(id).querySelector<HTMLElement>(".live-parent .live-main > .live-twisty");
+
+  test("a treeless session reserves the column the nesting one spends", () => {
+    // THE BUG, structurally. The column was appended only to a session that had
+    // subagents, so a nesting row started 20px (12 of column, 8 of the gap)
+    // right of a flat one — and a reader measures an indent against the row
+    // above, not against an absent baseline. On the live panel `muninn` (one
+    // subagent) rendered indented under `meadow-e2e-tests` (none), two
+    // unrelated projects, with muninn's own children only 4px further right
+    // than the parent it had apparently acquired.
+    paint(
+      live([
+        session({ sessionId: "flat" }),
+        session({ sessionId: "nest", agents: [agent({ agentId: "ag-1" })] }),
+      ]),
+    );
+    for (const id of ["flat", "nest"]) {
+      const main = block(id).querySelector<HTMLElement>(".live-parent .live-main")!;
+      // Same two things, in the same order, on both: the column then the dot.
+      expect(main.firstElementChild!.classList.contains("live-twisty")).toBe(true);
+      expect(main.children[1]!.classList.contains("live-dot")).toBe(true);
+    }
+    // Only the nesting one gets a control; both get the space.
+    expect(twisty("nest")).not.toBeNull();
+    expect(twisty("flat")).toBeNull();
+    expect(gutter("flat")!.classList.contains("empty")).toBe(true);
+  });
+
+  test("the slot is not a control: no data-twisty, no glyph, aria-hidden", () => {
+    // `data-twisty` is what the block's handler and every test above read as
+    // "there is a tree here". A slot that carried it would be a control that
+    // toggles nothing, and `twisty()` would start matching treeless blocks.
+    paint(live([session({ sessionId: "flat", toolName: "Read" })]));
+    const slot = gutter("flat")!;
+    expect(slot.dataset.twisty).toBeUndefined();
+    expect(slot.dataset.twistyDefault).toBeUndefined();
+    expect(slot.textContent).toBe("");
+    expect(slot.getAttribute("aria-hidden")).toBe("true");
+    expect(slot.title).toBe("");
+  });
+
+  test("a click in the empty column belongs to the row, and toggles nothing", () => {
+    // The stylesheet's `pointer-events: none` hands the click to the row, but
+    // jsdom does not do layout, so this pins the JS half: the slot is inside
+    // `[data-parent-row]` and carries no toggle of its own.
+    let repaints = 0;
+    setLiveRepaint(() => {
+      repaints++;
+    });
+    paint(live([session({ sessionId: "flat" })]));
+    click(gutter("flat")!);
+    expect(location.hash).toBe("#/session/flat");
+    expect(repaints).toBe(0);
+    expect(liveTreeOpen.has("flat")).toBe(false);
+  });
+
+  test("a folded ghost and a between-waves session keep the column too", () => {
+    // Both render through `.live-parent` with `nests === false`. They are
+    // sessions, so they belong on the sessions' left edge — the fold suppresses
+    // the TREE, not the row's alignment with its siblings.
+    const ghost = session({
+      sessionId: "old",
+      state: "idle",
+      lastActiveAtMs: NOW_MS - 2 * 60 * 60_000,
+      stateSinceIso: new Date(NOW_MS - 2 * 60 * 60_000).toISOString(),
+      agents: [agent({ agentId: "ag-1" })],
+    });
+    const first = paint(live([session({ sessionId: "s1", agents: [agent({ agentId: "a" })] }), ghost]));
+    expect(twisty("old")).toBeNull();
+    expect(gutter("old")!.classList.contains("empty")).toBe(true);
+
+    // The fan-out returns; the session stays, now treeless. Its row must not
+    // slide 20px left while its neighbours hold still.
+    poll(first, live([session({ sessionId: "s1", agents: [] }), ghost]));
+    expect(twisty("s1")).toBeNull();
+    expect(gutter("s1")!.classList.contains("empty")).toBe(true);
+  });
+
+  test("slot and control swap both ways across a poll, one element either way", () => {
+    // The direction that matters most, and the one the case above does not
+    // cover: a FLAT session gaining its first subagent. `swapLivePanel` keeps
+    // the block node and copies fresh children into it, so this is where a
+    // stale gutter would survive — two `.live-twisty` in one row, or a slot
+    // still sitting in front of a session that now has a tree.
+    const flat = () => live([session({ sessionId: "s1" })]);
+    const nesting = () => live([session({ sessionId: "s1", agents: [agent({ agentId: "ag-1" })] })]);
+    const gutters = () => block("s1").querySelectorAll(".live-parent .live-main > .live-twisty");
+
+    const first = paint(flat());
+    const born = block("s1");
+    expect(gutters().length).toBe(1);
+    expect(twisty("s1")).toBeNull();
+
+    // …gains a fan-out.
+    const second = poll(first, nesting());
+    expect(block("s1")).toBe(born); // same node, the handler it was born with
+    expect(gutters().length).toBe(1);
+    expect(twisty("s1")!.dataset.twisty).toBe("open");
+    expect(gutter("s1")!.classList.contains("empty")).toBe(false);
+
+    // …and loses it again.
+    poll(second, flat());
+    expect(block("s1")).toBe(born);
+    expect(gutters().length).toBe(1);
+    expect(twisty("s1")).toBeNull();
+    expect(gutter("s1")!.classList.contains("empty")).toBe(true);
+    // Nothing left anywhere claiming to be a control.
+    expect(document.querySelectorAll("[data-twisty]").length).toBe(0);
+  });
+});

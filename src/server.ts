@@ -4797,6 +4797,28 @@ const INDEX_HTML = `<!doctype html>
     padding: 5px 0; margin: -5px 0;
     color: var(--muted); cursor: pointer; user-select: none; }
   .live-twisty:hover { color: var(--fg); }
+  /* THE EMPTY SLOT: the same column on a session with no tree to open, which is
+     what gives every parent row in this panel one left edge. It inherits the
+     12px, the "flex: 0 0 auto" and the height-owning padding/margin pair above
+     and overrides only what makes the base rule a CONTROL — it holds space and
+     nothing else. See "liveTwistySlot" for why the column is unconditional.
+
+     THE SAME IDIOM THE PROJECTS TREE ALREADY USES, down to the class suffix:
+     ".twisty.empty" above, whose own comment says the slot exists "so labels
+     line up whether or not a row can expand". That is this rule's argument too,
+     and the two should be read together. They differ in one deliberate way —
+     that one keeps an empty glyph node and hides it ("visibility: hidden"),
+     this one emits no glyph at all, which keeps the character out of the text
+     and accessibility trees rather than only off the screen.
+
+     "pointer-events: none" hands a click in this column back to the row, which
+     is a link; without it the slot would be a 12px dead zone at the start of
+     every treeless row, and the base rule's hover would light a glyph that
+     isn't there. NO "cursor" here on purpose: pointer-events makes this element
+     unhittable, so its own cursor can never resolve — the row's pointer is what
+     shows, which is what a link row should show. A "cursor: default" beside
+     that would read as a deliberate "not a control" and be inert. */
+  .live-twisty.empty { pointer-events: none; }
   /* THREE CELLS on the parent line (live-nesting PR 3), and only the first
      grows: who the row is, what qualifies it, and the numbers.
 
@@ -4807,24 +4829,44 @@ const INDEX_HTML = `<!doctype html>
      0 — sees a pixel. Main is therefore not the elastic winner by construction;
      it is the residue. Measured: a row carrying a long attention message gave
      the title 90px and the marks 703px.
-     "max-width: 32%" is what makes the intended order true. Marks may claim its
+     "max-width: 31%" is what makes the intended order true. Marks may claim its
      content up to about a third of the row and no further, so main's share is
      bounded BELOW instead of being whatever the marks left over.
 
      The number is the narrowest supported window's arithmetic rather than a
-     round one, and it is now TWO numbers — a row that heads a family carries
-     one more thing. Main has a hard FLOOR: the dot (8), a 12ch title (90.7),
-     the model pill at its own ceiling (124.6), the age (39-53, it is a variable
-     string) and four 8px gaps — 294px on a session with no subagents, 309px
-     with the longest age, and ".live-proj" below contributes 0 to it because it
-     can shrink away. A row WITH subagents adds the twisty (12) and a fifth gap
-     (8): 314px, 329px with the longest age. At 1100px this row has ~1006px of
-     content and the rail takes 329 of it plus two gaps, so with the marks at a
-     cap of C the floor survives while (1 − C)·1006 − 345 >= floor. At 32% that
-     is 339px — 30px of slack on a flat row and 10px on a nesting one, which is
-     the tighter of the two and the one that decides the cap. At the 40% this
-     first shipped with it is 259px, i.e. 50px short flat and 70px short
-     nesting — which is the 1100px overlap below, arrived at from the other
+     round one, and it is now ONE floor, because every parent row carries the
+     twisty's 12px column — the control on a block with a tree, an inert slot of
+     the same width on one without. It was two (294/309 flat, 314/329 nesting)
+     while the column was conditional; the nesting pair was the binding one, so
+     making the column unconditional does not move which case decides the cap.
+     It does spend the flat row's slack, and that mattered — see the age below.
+
+     Main has a hard FLOOR: the twisty column (12), the dot (8), a 12ch title
+     (90.7), the model pill at its own ceiling (124.6), the age and five 8px
+     gaps, with ".live-proj" contributing 0 because it can shrink away.
+
+     THE AGE IS THE TERM THIS COMMENT GOT WRONG, and the gutter is what exposed
+     it. It was written as "39-53, it is a variable string", which is "idle 7m"
+     (37.9) and a little headroom — but the string this cell actually holds at
+     its widest is "working 46m", measured 68.3px in this stack's -apple-system
+     at 11px. So the true floor is 12 + 8 + 90.7 + 124.6 + 68.3 + 40 = 343.6,
+     not 329. At 1100px this row has ~1006px of content and the rail takes 329
+     of it plus two gaps, so with the marks at a cap of C the floor survives
+     while (1 − C)·1006 − 345 >= floor. At 32% that is 339px, which is 5px UNDER
+     the real floor: measured on the live panel at 1100px, a row carrying a long
+     tool tail (so the marks are at the cap) gave main 339.3px against 344px of
+     content and clipped "working 46m" mid-glyph.
+
+     That clip is not new to the gutter — a NESTING row has always had the 343.6
+     floor and has always been ~4px short at 1100px. What the gutter changed is
+     that flat rows now share it, which is what made a latent 4px wrong on some
+     rows into a visible wrong on every row. So the cap moves to 31%: (1 − 0.31)
+     ·1006 − 345 = 349px, 5px of slack over the real floor, verified at 1100px
+     (main 349.4 against 344 of content, no clip on either row kind). The marks
+     give up ~10px of tool tail at that width, which is a cell that is already
+     clipping there and whose content is 120 characters of someone else's
+     command line. At the 40% this first shipped with it is 259px, i.e. 85px
+     short, which is the 1100px overlap below, arrived at from the other
      direction.
 
      "flex-basis: 0" on main, NOT "auto", and it is why the row cannot push
@@ -4840,11 +4882,21 @@ const INDEX_HTML = `<!doctype html>
      model pill — so below a certain width main's CONTENT stops fitting main's
      box, and with no clip it spilled straight out and painted over its
      neighbours: 77px of overlap at 1280px on a realistic row, 257px at 1100px,
-     with "working 4m" rendered on top of "· inferred". The 32% cap keeps that
-     width off the supported range — measured, the boxes stop fitting at ~868px
-     of window, well under the 1100px this panel is checked at; the clip is what
-     makes the failure BELOW that a clip rather than an overlap, and the age is
-     what it eats. A cell may cut its own content; it may never
+     with "working 4m" rendered on top of "· inferred". The cap keeps that width
+     off the supported range; the clip is what makes the failure BELOW it a clip
+     rather than an overlap, and the age is what it eats.
+
+     WHERE "below" IS was also wrong here, from the same 39-53 age: this said
+     the boxes stop fitting at ~868px, "well under the 1100px this panel is
+     checked at". With the real 68.3px age the threshold is (1 − C)·(W − 94) −
+     345 >= 343.6, so at the old 32% it was ~1107px for a nesting row — i.e.
+     ABOVE the checked width, which is exactly the clip found at 1100px — and
+     ~1077px for a flat one. At 31% it is ~1092px for every row. So this cap
+     move is not merely a patch for what the gutter spent: it is the first
+     arrangement in which the whole panel actually holds at the width it claims
+     to support. The margin is thin (~8px, about one more character of age), and
+     the honest reading is that 1100px is the floor rather than a comfortable
+     one. A cell may cut its own content; it may never
      draw on the cell beside it. Clipping is also the right failure for what the
      marks carry — a tool summary is 120 characters of someone else's command
      line — and both cells clip from the RIGHT, which is why the append order
@@ -4862,7 +4914,7 @@ const INDEX_HTML = `<!doctype html>
     flex: 1 1 0%; min-width: 0; overflow: hidden;
     padding: 5px 0; margin: -5px 0; }
   .live-marks { display: flex; align-items: baseline; gap: 8px;
-    flex: 0 1 auto; min-width: 0; max-width: 32%; overflow: hidden; }
+    flex: 0 1 auto; min-width: 0; max-width: 31%; overflow: hidden; }
   /* The state dot: green and breathing while the session is working, a flat
      amber while it is idle. The pulse is the one animation on the page that
      means something — it is the only signal that this panel is live rather
