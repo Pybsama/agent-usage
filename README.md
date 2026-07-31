@@ -774,15 +774,63 @@ Gating it on the tail made it blink in and out on the parent's turn boundary
 (the tail is null between tool calls), which shifted every agent row under it up
 one line mid-poll and sent a click aimed at row N to row N−1.
 
+**The whole tree folds, per session**, behind a ▸/▾ **twisty** at the head of the
+parent line — the same glyphs the idle fold uses one level up. Its default is
+the state of the session's agents, not a constant: a fan-out with **anything
+still running** draws open, one that has **entirely returned** draws collapsed,
+because the panel's job is the sessions doing something and a finished fan-out
+is history. Touching the twisty overrides that for as long as the session lives.
+The default is affordable only because expanding does no work — every agent row
+is already in the payload. Its **hit box is the full height of the row**, not
+the 15px of the glyph: everything else on that line navigates, so a press that
+lands a few pixels high used to cost the reader the page they were on.
+
+A **collapsed** block renders exactly like a session with no agents plus one
+chip: `3 agents · 2 running`, accented while anything runs and muted once
+nothing does, with the session's own tool tail back on the parent line and no
+`main loop` row. The chip is a **status indicator, not a second control** — it
+sits inside the parent row, so clicking it opens the session like the title
+beside it; the twisty is the only thing on the row that toggles.
+
+The state behind it is a `Map<sessionId, boolean>`, and the map is the point:
+absent means *untouched, follow the default*, `true` and `false` mean the reader
+chose. A membership Set could not tell "absent because untouched" from "absent
+because collapsed", so a collapsed block whose session still had a running agent
+would re-open on the next 10 s render — the reader's click undone by the poll,
+four times a minute, on exactly the sessions worth collapsing. (The idle fold
+gets away with a Set because its default is uniformly closed.) It is pruned
+against every payload alongside the `+N more` set, so a recycled session id
+follows the default rather than inheriting a stranger's collapse, and the toggle
+repaints through the registered `repaintLive` — the poll is otherwise the only
+renderer, and a click would look dead for up to ten seconds.
+
+Three things return a block to *untouched*, and between them a choice cannot
+outlive what it was made about. The session leaves the payload. **The session
+reports no agents at all** — the wave boundary: the choice was made about a
+fan-out that has since been torn down, the collapsed block draws no twisty while
+it has nothing to fold, and a brand-new fan-out hours later must not start
+silently folded. Or the reader **toggles back to what the default would have
+given anyway**, which is an undo rather than a new standing order: without that,
+collapse-then-reopen turned "untouched" into a permanent `true` and the block
+went on drawing a finished fan-out for days. A **one-poll flicker** — a payload
+that momentarily reports zero agents for a session that still has them — is
+therefore enough to reset the choice; accepted, because the same flicker already
+re-renders the block flat for that poll, and the alternative is state that
+outlives its subject.
+
 The first **6 agent** rows show and the rest collapse behind a `+N more` row
 that expands in place — the cap counts agents only, so a session with a main
 loop and 6 subagents draws 7 rows before anything collapses. Expanding is itself
 capped at **40** rows; past that the row reads `show fewer · N not shown` rather
 than truncating silently. A session that shrinks back under the cap **forgets**
 its expansion (there would be no `+N more` row left to collapse it, and it would
-otherwise re-expand by itself the next time it fanned out). A **folded** ghost
-keeps its one line and renders no tree, and a session with no agents keeps the
-shipped one-line shape with its tail on the session line.
+otherwise re-expand by itself the next time it fanned out) — including while its
+tree is **collapsed**, which is the one shape where the reader can see neither
+the rows nor the `+N more` row that would clear it. That state is otherwise
+independent of the twisty's: collapsing a block does not throw away which of its
+agents the reader asked to see. A **folded** ghost keeps its one line, renders no
+tree and gets **no twisty** — the fold wins — and a session with no agents keeps
+the shipped one-line shape with its tail on the session line.
 
 The block is also the **click target**, and that is not a detail. The panel is
 re-rendered every 10 s and `swapLivePanel` keeps the node of every session still
@@ -793,8 +841,10 @@ the block, for every session on the panel whether it has agents or not: a
 session rendered flat that later fans out would otherwise keep a "go to the
 session" handler and send every click on its new children to the parent. The
 handler routes **positively**, and **controls before links**, in this order:
-`[data-twisty]` (reserved for the per-session expand control PR 4 draws — it
-swallows the click and navigates nowhere), `[data-more]` toggles the cap,
+`[data-twisty]` opens or closes the session's tree (and navigates nowhere — it
+reads the state it is toggling off the element's own `data-twisty`, never
+recomputing it from the payload the block was born with, which the swap does not
+refresh), `[data-more]` toggles the cap,
 `[data-agent]` opens that agent's drill-down, `[data-parent-row]` opens the
 session, and anything else (a press that straddled a swap and released on the
 block itself) is **dropped**. The order is load-bearing: every branch matches
@@ -1728,7 +1778,14 @@ replaces `globalThis.fetch`, and four test files here drive real Bun servers
 over it): parent- and child-row routing across a swap, the grow-from-flat case
 the single-handler rule exists for, stable child order over shuffled input, and
 the `+N more` cap's expansion surviving a swap and being pruned against the
-payload. It imports `src/liveview.ts`, never `webclient.ts` — importing the
+payload (including while the block is collapsed and its rows unreachable), and
+the per-session twisty's tri-state (a hand-collapsed block with a running agent
+surviving two poll swaps, both defaults, a toggle that never navigates, the
+collapsed chip's count, a pruned id not resurrecting, an exact undo restoring
+*untouched* while a toggle against the default is kept, the default being read
+off the current render rather than the block's birth payload, and an
+agentless interval resetting the choice at the wave boundary). It
+imports `src/liveview.ts`, never `webclient.ts` — importing the
 entry point paints a route and installs three timers, and the test process
 would never exit; and
 `test/server.test.ts` adds the routes end to end — `example-laptop` → `macpro`,

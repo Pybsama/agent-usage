@@ -4736,12 +4736,51 @@ const INDEX_HTML = `<!doctype html>
      .live-krow per subagent under that. */
   .live-row { border-radius: 6px; }
   /* Hover, the pointer and the title highlight belong to the ROWS, never to the
-     block: hovering a child must not light the parent's title, and the block's
-     own padding (and PR 4's twisty) must not read as a link. */
+     block: hovering a child must not light the parent's title, and the gap
+     between a block's rows is not a click target. PR 4's twisty sits INSIDE a
+     row and therefore inherits this pointer — it is a control, not a link, and
+     the cursor does not say so; its own hover colour and glyph do. */
   .live-parent, .live-krow { display: flex; align-items: baseline; gap: 8px;
     padding: 5px 6px; border-radius: 6px; cursor: pointer; }
   .live-parent:hover, .live-krow:hover { background: var(--panel2); }
   .live-parent:hover .live-title { color: var(--accent); }
+  /* THE TWISTY (live-nesting PR 4): the per-session control that opens and
+     closes the tree. Same glyphs as the idle fold's summary marker one level
+     up — the same gesture should not look like a different one.
+
+     A FIXED WIDTH, so ▸ and ▾ (which are not the same advance) cannot shift the
+     dot and the project name half a pixel sideways on every toggle. Measured
+     across a toggle at 1440px: the dot, the project name and the title hold
+     their x to the pixel (0.00px of shift), because the glyph is centred inside
+     a 12px box rather than sizing it. "flex: 0 0 auto" because ".live-main"
+     clips: a control that shrank away on a narrow window would leave a
+     collapsed block with no way to open it.
+
+     IT OWNS THE FULL HEIGHT OF THE ROW, and that is the whole point of the
+     negative margins. The glyph's own box is 15px inside a 32.5px row, so a
+     press aimed at the twisty and landing 6px high used to miss the control,
+     hit "[data-parent-row]" and NAVIGATE — a mis-click on a 12px target cost
+     the reader the page they were on. "align-self: stretch" takes the height of
+     ".live-main"'s content box (22.5px); the 5px padding then extends the box
+     over the row's own padding band and the matching negative margin keeps that
+     extension out of the layout, so the hit box is the row's full 32.5px while
+     the row's height and every other cell's position are unchanged. It is not
+     clipped away because ".live-main" clips to its PADDING box, which is what
+     the mirrored "margin/padding" pair on that rule widens to the same 32.5px.
+     Horizontal geometry is untouched by all of this: the padding is vertical
+     only, so the 12px column the floor arithmetic below counts stays 12px.
+
+     The cursor is the ROW's — ".live-parent" sets pointer on everything in it,
+     and this control cannot be told from a link by the cursor. What tells them
+     apart is the hover colour (the row lights its title, the twisty lights
+     itself) and the glyph, which says "there is something folded here" in the
+     same voice the idle fold uses. Restated locally so the control keeps a
+     pointer if the row ever stops being a link. */
+  .live-twisty { flex: 0 0 auto; width: 12px; font-size: 10px;
+    align-self: stretch; display: flex; align-items: center; justify-content: center;
+    padding: 5px 0; margin: -5px 0;
+    color: var(--muted); cursor: pointer; user-select: none; }
+  .live-twisty:hover { color: var(--fg); }
   /* THREE CELLS on the parent line (live-nesting PR 3), and only the first
      grows: who the row is, what qualifies it, and the numbers.
 
@@ -4757,15 +4796,20 @@ const INDEX_HTML = `<!doctype html>
      bounded BELOW instead of being whatever the marks left over.
 
      The number is the narrowest supported window's arithmetic rather than a
-     round one. Main has a hard FLOOR: the dot (8), a 12ch title (90.7), the
-     model pill at its own ceiling (124.6), the age (39-53, it is a variable
-     string) and four 8px gaps — 294px measured, 309px with the longest age, and
-     ".live-proj" below contributes 0 to it because it can shrink away. At
-     1100px this row has ~1006px of content and the rail takes 329 of it plus
-     two gaps, so with the marks at a cap of C the floor survives while
-     (1 − C)·1006 − 345 >= 309. At 32% that is 339px, 30px of slack; at the 40%
-     this first shipped with it is 259px, i.e. 50px SHORT — which is the 1100px
-     overlap below, arrived at from the other direction.
+     round one, and it is now TWO numbers — a row that heads a family carries
+     one more thing. Main has a hard FLOOR: the dot (8), a 12ch title (90.7),
+     the model pill at its own ceiling (124.6), the age (39-53, it is a variable
+     string) and four 8px gaps — 294px on a session with no subagents, 309px
+     with the longest age, and ".live-proj" below contributes 0 to it because it
+     can shrink away. A row WITH subagents adds the twisty (12) and a fifth gap
+     (8): 314px, 329px with the longest age. At 1100px this row has ~1006px of
+     content and the rail takes 329 of it plus two gaps, so with the marks at a
+     cap of C the floor survives while (1 − C)·1006 − 345 >= floor. At 32% that
+     is 339px — 30px of slack on a flat row and 10px on a nesting one, which is
+     the tighter of the two and the one that decides the cap. At the 40% this
+     first shipped with it is 259px, i.e. 50px short flat and 70px short
+     nesting — which is the 1100px overlap below, arrived at from the other
+     direction.
 
      "flex-basis: 0" on main, NOT "auto", and it is why the row cannot push
      itself wider than the panel. With an auto basis a long title makes the
@@ -4788,9 +4832,19 @@ const INDEX_HTML = `<!doctype html>
      draw on the cell beside it. Clipping is also the right failure for what the
      marks carry — a tool summary is 120 characters of someone else's command
      line — and both cells clip from the RIGHT, which is why the append order
-     inside each is a priority order (see liveRow). */
+     inside each is a priority order (see liveRow).
+
+     THE MIRRORED "padding/margin" PAIR is not spacing — it is what lets the
+     twisty own the full height of the row. Main's box is 10px shorter than the
+     row it sits in (the row's own vertical padding), and a cell that clips
+     cannot hand a child a hit box taller than what it clips to. The padding
+     grows main's PADDING BOX — the clip rectangle — to the row's full height,
+     and the negative margin takes those same 10px back out of the layout, so
+     nothing moves and no row gets taller. Vertical only: the horizontal clip,
+     which is the part the arithmetic above is about, is untouched. */
   .live-main { display: flex; align-items: baseline; gap: 8px;
-    flex: 1 1 0%; min-width: 0; overflow: hidden; }
+    flex: 1 1 0%; min-width: 0; overflow: hidden;
+    padding: 5px 0; margin: -5px 0; }
   .live-marks { display: flex; align-items: baseline; gap: 8px;
     flex: 0 1 auto; min-width: 0; max-width: 32%; overflow: hidden; }
   /* The state dot: green and breathing while the session is working, a flat
@@ -5005,6 +5059,26 @@ const INDEX_HTML = `<!doctype html>
   .live-rail .live-cost.live-kcost.zero { font-weight: 400; }
   .live-kmore { font-size: 11px; color: var(--muted); }
   .live-kmore:hover { color: var(--fg); }
+  /* THE COLLAPSED BLOCK'S CHIP (live-nesting PR 4): "3 agents · 2 running",
+     the whole family as a count on the session's own line. It lives in
+     ".live-marks" — it qualifies the row, it is not a number — and it is
+     "flex: 0 0 auto" for the same reason every nowrap cell in that row is: a
+     nowrap chip allowed to shrink does not get shorter, it overflows, and the
+     marks cell's job is to CLIP the thing after it instead.
+     TWO VOICES, and the running count picks between them: "--accent2" (the
+     working dot's own green, as an outline and a text colour rather than the
+     dot's fill) while anything is still running, because the chip is standing
+     in for rows that are doing something and should read as live; the
+     border/muted pair once nothing is. Collapsed is the DEFAULT for a fan-out
+     that has entirely returned, so most of these chips are history — and
+     history drawn in the live colour would make every collapsed block look
+     busy. Not a ".pill": it borrows the pill's
+     shape but carries its own colour, and ".pill"'s panel background would make
+     a status chip look like the model label two cells to its left. */
+  .live-agents-sum { flex: 0 0 auto; font-size: 11px; white-space: nowrap;
+    border: 1px solid var(--accent2); border-radius: 999px; padding: 0 8px;
+    color: var(--accent2); }
+  .live-agents-sum.idle { border-color: var(--border); color: var(--muted); }
   /* Context nearly full — compaction is imminent, which changes what the
      session will cost and how it behaves. Same palette as the warn banner. */
   .warn-pill { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }

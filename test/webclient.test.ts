@@ -24,6 +24,7 @@ import {
   LIVE_AGENT_ROW_MAX,
   liveAgentsExpanded,
   liveFoldOpen,
+  liveTreeOpen,
   renderLivePanel,
   setLiveRepaint,
   swapLivePanel,
@@ -124,9 +125,15 @@ function click(node: Element): void {
   node.dispatchEvent(new MouseEvent("click", { bubbles: true }));
 }
 
+/** The per-session twisty, or null on a block that has no tree to open. */
+function twisty(id: string): HTMLElement | null {
+  return block(id).querySelector<HTMLElement>("[data-twisty]");
+}
+
 beforeEach(() => {
   liveAgentsExpanded.clear();
   liveFoldOpen.clear();
+  liveTreeOpen.clear();
   setLiveRepaint(() => {});
   location.hash = "";
   document.body.replaceChildren();
@@ -352,6 +359,11 @@ describe("the subagent tree", () => {
   test("an UNTYPED agent's tooltip still carries its last tool call", () => {
     // The ternary this replaced branched the whole tooltip on `agentType`, so
     // an untyped row lost the one line that could identify it at all.
+    //
+    // Opened explicitly: this session's only agent has FINISHED, which since
+    // PR 4 defaults the block to collapsed — so the row under test exists only
+    // for a reader who asked for it.
+    liveTreeOpen.set("s1", true);
     paint(
       live([
         session({
@@ -766,6 +778,29 @@ describe("the +N more cap", () => {
     expect(block("s1").querySelector<HTMLElement>("[data-more]")?.textContent).toBe("+2 more");
   });
 
+  test("it forgets the expansion while the block is COLLAPSED, too", () => {
+    // The cleanup used to sit inside the tree, below the collapsed block's
+    // early return — so the one shape where the reader can see nothing at all
+    // was the one shape that kept its stale expansion. A later wave then came
+    // back fully expanded, with no `+N more` click anywhere in its history.
+    const first = paint(live([session({ sessionId: "s1", agents: many(8) })]));
+    click(block("s1").querySelector("[data-more]")!);
+    expect(liveAgentsExpanded.has("s1")).toBe(true);
+
+    const second = poll(first, live([session({ sessionId: "s1", agents: many(8) })]));
+    click(twisty("s1")!); // fold the whole tree away
+    const third = poll(second, live([session({ sessionId: "s1", agents: many(2) })]));
+    expect(block("s1").querySelector(".live-kids")).toBeNull(); // still collapsed
+    expect(liveAgentsExpanded.has("s1")).toBe(false); // …and forgotten anyway
+
+    const fourth = poll(third, live([session({ sessionId: "s1", agents: many(9) })]));
+    click(twisty("s1")!); // open it again
+    poll(fourth, live([session({ sessionId: "s1", agents: many(9) })]));
+    expect(agentIds(block("s1")).length).toBe(LIVE_AGENT_ROW_MAX);
+    expect(block("s1").querySelector<HTMLElement>("[data-more]")?.textContent).toBe("+3 more");
+    expect(liveAgentsExpanded.has("s1")).toBe(false);
+  });
+
   test("the expanded list is capped too, and says how many it is not drawing", () => {
     const n = LIVE_AGENT_EXPANDED_MAX + 5;
     paint(live([session({ sessionId: "s1", agents: many(n) })]));
@@ -779,6 +814,27 @@ describe("the +N more cap", () => {
     );
   });
 
+  test("the +N state and the twisty's state are independent", () => {
+    // Collapsing a block does not throw away which of its agents the reader had
+    // asked to see: they answer different questions ("show me this family" vs
+    // "show me all of it"), and re-opening a block must not silently undo the
+    // second one.
+    const payload = live([session({ sessionId: "s1", agents: many(8) })]);
+    const first = paint(payload);
+    click(block("s1").querySelector("[data-more]")!);
+    expect(liveAgentsExpanded.has("s1")).toBe(true);
+
+    const second = poll(first, payload);
+    click(twisty("s1")!); // collapse
+    const third = poll(second, payload);
+    expect(block("s1").querySelector(".live-krow")).toBeNull();
+    expect(liveAgentsExpanded.has("s1")).toBe(true); // untouched by the collapse
+
+    click(twisty("s1")!); // open it again
+    poll(third, payload);
+    expect(agentIds(block("s1")).length).toBe(8); // still expanded past the cap
+  });
+
   test("expansion state is pruned against the payload — including on a quiet night", () => {
     liveAgentsExpanded.add("gone");
     liveAgentsExpanded.add("s1");
@@ -789,5 +845,258 @@ describe("the +N more cap", () => {
     // session went away, so the panel returns null before any row is rendered.
     expect(renderLivePanel(live([]), null)).toBeNull();
     expect([...liveAgentsExpanded]).toEqual([]);
+  });
+});
+
+// --- the per-session collapse twisty -----------------------------------------
+
+describe("the per-session collapse twisty", () => {
+  const running = (id: string) => agent({ agentId: id, state: "running" });
+  const finished = (id: string) => agent({ agentId: id, state: "just-finished" });
+
+  /** A session with one running and two finished agents — the default-open shape. */
+  const busy = (agents = [running("r-1"), finished("d-1"), finished("d-2")]) =>
+    live([session({ sessionId: "s1", toolName: "Bash", toolSummary: "bun test", agents })]);
+
+  test("a click collapses the block, and the choice is remembered as FALSE", () => {
+    const first = paint(busy());
+    expect(agentIds(block("s1")).length).toBe(3);
+
+    click(twisty("s1")!);
+    // `false`, not "absent": absent would mean untouched, and this session has a
+    // running agent, so the default would re-open it on the very next render.
+    expect(liveTreeOpen.get("s1")).toBe(false);
+
+    // The same payload, re-rendered: still collapsed.
+    poll(first, busy());
+    expect(block("s1").querySelectorAll(".live-krow").length).toBe(0);
+    expect(twisty("s1")!.dataset.twisty).toBe("closed");
+  });
+
+  test("a collapsed block with a RUNNING agent survives two poll swaps", () => {
+    // The acceptance line, and the reason this state is a Map rather than a Set.
+    // With membership-only state the reader's click would be undone by the poll
+    // four times a minute on exactly the sessions worth collapsing.
+    const first = paint(busy());
+    click(twisty("s1")!);
+
+    const second = poll(first, busy());
+    expect(block("s1").querySelectorAll(".live-krow").length).toBe(0);
+    const third = poll(second, busy());
+    expect(block("s1").querySelectorAll(".live-krow").length).toBe(0);
+    expect(liveTreeOpen.get("s1")).toBe(false);
+    // …and it is still the same node, with the handler it was born with.
+    expect(third.contains(block("s1"))).toBe(true);
+  });
+
+  test("untouched: a running fan-out defaults OPEN, a finished one defaults collapsed", () => {
+    paint(busy([running("r-1"), finished("d-1")]));
+    expect(agentIds(block("s1")).length).toBe(2);
+    expect(twisty("s1")!.dataset.twisty).toBe("open");
+    expect(block("s1").querySelector(".live-agents-sum")).toBeNull();
+
+    document.body.replaceChildren();
+    liveTreeOpen.clear();
+    paint(busy([finished("d-1"), finished("d-2")]));
+    expect(agentIds(block("s1")).length).toBe(0);
+    expect(twisty("s1")!.dataset.twisty).toBe("closed");
+    expect(block("s1").querySelector(".live-agents-sum")).not.toBeNull();
+  });
+
+  test("a defaulted-collapsed block that the reader OPENS stays open", () => {
+    const payload = () => busy([finished("d-1"), finished("d-2")]);
+    const first = paint(payload());
+    expect(agentIds(block("s1")).length).toBe(0);
+
+    click(twisty("s1")!);
+    expect(liveTreeOpen.get("s1")).toBe(true);
+    const second = poll(first, payload());
+    expect(agentIds(block("s1")).length).toBe(2);
+    poll(second, payload());
+    expect(agentIds(block("s1")).length).toBe(2);
+  });
+
+  test("the toggle asks webclient for the repaint rather than doing it itself", () => {
+    // A hand-rolled `replaceWith` here detaches the node the poll loop holds and
+    // the panel never updates again — the same trap the `+N more` row documents.
+    let repaints = 0;
+    setLiveRepaint(() => {
+      repaints++;
+    });
+    paint(busy());
+    click(twisty("s1")!);
+    expect(repaints).toBe(1);
+  });
+
+  test("the twisty never navigates, open or closed", () => {
+    const first = paint(busy());
+    click(twisty("s1")!); // collapse
+    expect(location.hash).toBe("");
+
+    const second = poll(first, busy());
+    click(twisty("s1")!); // expand again
+    expect(location.hash).toBe("");
+    // Open again, and drawn open — as an UNDO, not as a new standing order:
+    // this session has a running agent, so open is what the default gives.
+    poll(second, busy());
+    expect(agentIds(block("s1")).length).toBe(3);
+  });
+
+  test("an exact undo restores UNTOUCHED rather than pinning the block", () => {
+    // Collapse then re-open on a session whose default is open. Writing the new
+    // state unconditionally left a standing `true` behind, and there was no
+    // gesture that gave the block back to the default — so it kept drawing a
+    // fan-out that had entirely finished for as long as the session lived.
+    const first = paint(busy());
+    click(twisty("s1")!); // collapse — against the default, so it is recorded
+    expect(liveTreeOpen.get("s1")).toBe(false);
+
+    const second = poll(first, busy());
+    click(twisty("s1")!); // and back
+    expect(liveTreeOpen.has("s1")).toBe(false); // untouched again, not `true`
+
+    // The proof that it matters: the agents finish, and the default applies.
+    poll(second, busy([finished("r-1"), finished("d-1"), finished("d-2")]));
+    expect(agentIds(block("s1")).length).toBe(0);
+    expect(twisty("s1")!.dataset.twisty).toBe("closed");
+  });
+
+  test("a toggle AGAINST the default is still recorded", () => {
+    // The other half of the undo rule: the entry is only dropped when the new
+    // state is what an untouched block would draw. This one is not.
+    const payload = () => busy([finished("d-1"), finished("d-2")]);
+    const first = paint(payload()); // default: collapsed
+    click(twisty("s1")!); // open it
+    expect(liveTreeOpen.get("s1")).toBe(true);
+    poll(first, payload());
+    expect(agentIds(block("s1")).length).toBe(2);
+  });
+
+  test("the default is read off THIS render, not the payload the block was born with", () => {
+    // The staleness trap the twisty's `data-twisty` already guards for the
+    // current state, now for the DEFAULT half too: the handler is a closure
+    // over the session the block was created with, and here every agent in it
+    // has since finished. Recomputing the default from that closure would call
+    // this collapse "the default" and drop it.
+    const first = paint(busy()); // one running agent — default open
+    const second = poll(first, busy([finished("r-1"), finished("d-1")])); // all done now
+    expect(twisty("s1")!.dataset.twistyDefault).toBe("closed");
+
+    click(twisty("s1")!); // open, against the CURRENT default
+    expect(liveTreeOpen.get("s1")).toBe(true);
+    poll(second, busy([finished("r-1"), finished("d-1")]));
+    expect(agentIds(block("s1")).length).toBe(2);
+  });
+
+  test("a wave boundary — an interval with NO agents — resets the choice", () => {
+    // The collapse was a choice about a fan-out. When the fan-out is gone the
+    // block renders no twisty at all, so the state is unreachable: a brand-new
+    // wave hours later would start silently folded with nothing on screen
+    // saying why.
+    const nine = Array.from({ length: 9 }, (_, i) => running(`r-${i}`));
+    const first = paint(busy(nine));
+    click(twisty("s1")!); // collapse it by hand
+    expect(liveTreeOpen.get("s1")).toBe(false);
+
+    // One interval with no agents at all: the session is still here, between
+    // waves. `pruneLiveExpansion` does not cover this — the session never left.
+    const second = poll(first, busy([]));
+    expect(twisty("s1")).toBeNull();
+    expect(liveTreeOpen.has("s1")).toBe(false);
+
+    // The next fan-out defaults OPEN again, like any untouched block with
+    // something running.
+    poll(second, busy(nine));
+    expect(twisty("s1")!.dataset.twisty).toBe("open");
+    expect(agentIds(block("s1")).length).toBe(LIVE_AGENT_ROW_MAX);
+  });
+
+  test("the collapsed chip counts what the payload says", () => {
+    paint(busy([running("r-1"), running("r-2"), finished("d-1")]));
+    click(twisty("s1")!);
+    const first = poll(document.querySelector<HTMLElement>(".live-panel")!, busy([
+      running("r-1"),
+      running("r-2"),
+      finished("d-1"),
+    ]));
+    const chip = block("s1").querySelector<HTMLElement>(".live-agents-sum")!;
+    expect(chip.textContent).toBe("3 agents · 2 running");
+    // Accented while anything is still running…
+    expect(chip.classList.contains("idle")).toBe(false);
+    // The chip is a status indicator, not a second control: clicking it opens
+    // the session like the rest of the line it sits on.
+    click(chip);
+    expect(location.hash).toBe("#/session/s1");
+
+    // …and muted once nothing is.
+    poll(first, busy([finished("d-1"), finished("d-2")]));
+    const done = block("s1").querySelector<HTMLElement>(".live-agents-sum")!;
+    expect(done.textContent).toBe("2 agents · 0 running");
+    expect(done.classList.contains("idle")).toBe(true);
+  });
+
+  test("a collapsed block renders like a session with no agents, plus the chip", () => {
+    const first = paint(busy());
+    expect(block("s1").querySelector(".live-parent .live-tool")).toBeNull();
+
+    click(twisty("s1")!);
+    poll(first, busy());
+    const b = block("s1");
+    expect(b.querySelectorAll(".live-krow").length).toBe(0); // no main loop, no agents
+    expect(b.querySelector(".live-kids")).toBeNull();
+    // The tool tail comes back to the parent line it left when the tree opened.
+    expect(b.querySelector(".live-parent .live-tool")?.textContent).toBe("Bashbun test");
+    // The rail is untouched: still one four-cell rail, still last on the row.
+    const rails = [...b.querySelectorAll(".live-rail")];
+    expect(rails.length).toBe(1);
+    expect(rails[0]!.childElementCount).toBe(4);
+    expect(b.querySelector<HTMLElement>(".live-parent")!.lastElementChild).toBe(rails[0]!);
+  });
+
+  test("a folded ghost has no twisty — the fold wins", () => {
+    const ghost = session({
+      sessionId: "old",
+      state: "idle",
+      lastActiveAtMs: NOW_MS - 2 * 60 * 60_000,
+      stateSinceIso: new Date(NOW_MS - 2 * 60 * 60_000).toISOString(),
+      agents: [agent({ agentId: "ag-1" })],
+    });
+    paint(live([session({ sessionId: "s1" }), ghost]));
+    expect(twisty("old")).toBeNull();
+    expect(block("old").querySelector(".live-agents-sum")).toBeNull();
+  });
+
+  test("a session with no agents has no twisty either", () => {
+    paint(live([session({ sessionId: "s1", toolName: "Read" })]));
+    expect(twisty("s1")).toBeNull();
+  });
+
+  test("a pruned session id does not resurrect, and a recycled one follows the default", () => {
+    const first = paint(busy());
+    click(twisty("s1")!); // collapsed by hand
+    expect(liveTreeOpen.get("s1")).toBe(false);
+
+    // The session goes away entirely — the quiet-night path, above the guard.
+    expect(renderLivePanel(live([]), null)).toBeNull();
+    expect(liveTreeOpen.has("s1")).toBe(false);
+
+    // A brand-new session that happens to reuse the id must not inherit a
+    // stranger's collapse: it has a running agent, so it opens.
+    poll(first, busy());
+    expect(agentIds(block("s1")).length).toBe(3);
+    expect(twisty("s1")!.dataset.twisty).toBe("open");
+  });
+
+  test("the twisty leads the parent line and does not disturb its three cells", () => {
+    paint(busy());
+    const row = block("s1").querySelector<HTMLElement>(".live-parent")!;
+    expect([...row.children].map((c) => c.className)).toEqual([
+      "live-main",
+      "live-marks",
+      "live-rail",
+    ]);
+    const main = row.querySelector<HTMLElement>(".live-main")!;
+    expect(main.firstElementChild!.className).toBe("live-twisty");
+    expect(main.children[1]!.className).toBe("live-dot working");
   });
 });

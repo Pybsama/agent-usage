@@ -315,6 +315,75 @@ export const liveFoldOpen = new Set<string>();
 export const liveAgentsExpanded = new Set<string>();
 
 /**
+ * Which sessions the reader has TOUCHED the twisty on, and what they chose
+ * (live-nesting PR 4). Pruned against every payload, like the set above.
+ *
+ * A MAP, and the value is the whole point — this state has THREE values, not
+ * two:
+ *
+ *   * absent  — untouched, so the block follows the default below;
+ *   * `true`  — the reader opened it;
+ *   * `false` — the reader closed it.
+ *
+ * A membership Set cannot tell "absent because nobody has touched it" from
+ * "absent because the reader closed it", so a collapsed block whose session
+ * still has a running agent would re-open on the next 10s render — the reader's
+ * click undone by the poll, four times a minute. (`liveFoldOpen` gets away with
+ * a Set because its default is uniformly closed, so absent and closed mean the
+ * same thing there. This default is not uniform.)
+ *
+ * THREE THINGS RETURN AN ENTRY TO "untouched", and between them they are why a
+ * choice cannot outlive the thing it was made about:
+ *
+ *   * the session leaves the payload (`pruneLiveExpansion`);
+ *   * the session reports NO agents at all — the wave boundary, in `liveRow`:
+ *     the choice was made about a fan-out that has since been torn down, and
+ *     the next one, hours later, must not start silently folded;
+ *   * the reader toggles back to what the default would have given anyway (the
+ *     block handler) — an exact undo is an undo, not a new standing order.
+ *
+ * KEYED BY SESSION ID, so the corrupt-mirror case where two hosts report the
+ * SAME session id draws two blocks that share one entry: collapsing either
+ * collapses both. Left as is — a duplicated id is a broken payload the panel
+ * already renders twice, and the alternative (keying by host+id) would make the
+ * duplicate look like two independent sessions, which is worse.
+ */
+export const liveTreeOpen = new Map<string, boolean>();
+
+/**
+ * Is this session's tree drawn open?
+ *
+ * THE DEFAULT IS THE STATE OF ITS AGENTS, not a constant: a session with
+ * something still running is the thing this panel exists to show, and a fan-out
+ * that has entirely returned is history — it collapses to one line and says how
+ * many it was. The reader's own choice overrides it from the first click and
+ * for as long as the session lives.
+ *
+ * The default costs nothing to be generous with because expansion does no work:
+ * every agent row is already in the payload and already rendered by
+ * `renderLivePanel`, so an open block fetches nothing an open block would not.
+ */
+export function liveTreeExpanded(sessionId: string, agents: LiveAgentRow[]): boolean {
+  const chosen = liveTreeOpen.get(sessionId);
+  if (chosen !== undefined) return chosen;
+  return liveTreeDefaultOpen(agents);
+}
+
+/**
+ * The default half of `liveTreeExpanded`, on its own — what an UNTOUCHED block
+ * of these agents draws as.
+ *
+ * Split out because the toggle needs it too: a click that lands back on the
+ * default deletes the entry instead of writing it, so an exact undo restores
+ * "untouched" rather than pinning the block for the life of the session. It is
+ * carried to the handler through the twisty's own `data-twisty-default` (this
+ * render's answer), never recomputed from the closure's stale payload.
+ */
+export function liveTreeDefaultOpen(agents: LiveAgentRow[]): boolean {
+  return agents.some((a) => a.state === "running");
+}
+
+/**
  * How many subagent rows a block shows before the rest collapse behind `+N more`.
  *
  * Six, not the four the old chip row fit: these are full-width rows now, and an
@@ -351,17 +420,24 @@ export function setLiveRepaint(fn: () => void): void {
 }
 
 /**
- * Drop expansion state for sessions the payload no longer carries.
+ * Drop expansion state for sessions the payload no longer carries — BOTH kinds:
+ * the `+N more` set and the per-session twisty's map.
  *
  * Called at the TOP of `renderLivePanel`, before its `return null` guard: a
  * pruning pass inside the per-session loop never runs on a quiet night (the
  * guard returns first), so the set would grow for the life of the tab and — the
  * part that shows — a recycled session id would inherit a stranger's expansion.
+ *
+ * A stale entry in the MAP is the worse of the two, which is why it is pruned
+ * on the same pass rather than left to age out: a `false` there is a standing
+ * instruction to keep a block closed, so a recycled id would inherit a stranger's
+ * collapse and the reader would have to open a fan-out they never closed.
  */
 export function pruneLiveExpansion(l: Live): void {
   const present = new Set<string>();
   for (const h of l.hosts) for (const s of h.sessions) present.add(s.sessionId);
   for (const id of liveAgentsExpanded) if (!present.has(id)) liveAgentsExpanded.delete(id);
+  for (const id of [...liveTreeOpen.keys()]) if (!present.has(id)) liveTreeOpen.delete(id);
 }
 
 // --- Rows --------------------------------------------------------------------
@@ -415,6 +491,78 @@ function toolTail(name: string, summary: string | null | undefined, title: strin
   if (summary) tool.append(el("span", { class: "live-tool-arg" }, summary));
   tool.title = title;
   return tool;
+}
+
+/**
+ * The per-session twisty (live-nesting PR 4): the one control that opens and
+ * closes a block's tree.
+ *
+ * IT CARRIES ITS OWN STATE IN THE DOM (`data-twisty="open" | "closed"`), and
+ * that is not decoration either. The block's click handler is a closure over
+ * the payload the block was BORN with — `swapLivePanel` keeps the node and
+ * replaces its contents, so a block created ten minutes ago is still routing
+ * clicks with a ten-minute-old `LiveSession` in scope. A handler that recomputed
+ * "am I open?" from that stale object would toggle against a default derived
+ * from agents that have long since finished. This element is rebuilt on every
+ * render, so what it says is always this render's answer.
+ *
+ * It carries THE DEFAULT alongside the current state (`data-twisty-default`),
+ * for the same staleness reason: the handler deletes the reader's entry when a
+ * toggle lands back on what an untouched block would have drawn, and that
+ * comparison has to be made against THIS render's agents rather than the ones
+ * the closure was born with.
+ *
+ * The glyph matches the idle fold's summary marker (▸ / ▾) — the same gesture
+ * one level down, so it should not look like a different one.
+ *
+ * The titles say SUBAGENTS, not "subagent rows". A 12-agent session expands to
+ * six rows and a `+6 more`, so promising twelve rows would be a promise the
+ * block does not keep.
+ */
+function liveTwisty(expanded: boolean, agentCount: number, defaultOpen: boolean): HTMLElement {
+  const tw = el("span", { class: "live-twisty" }, expanded ? "▾" : "▸");
+  tw.dataset.twisty = expanded ? "open" : "closed";
+  tw.dataset.twistyDefault = defaultOpen ? "open" : "closed";
+  const subs = `${agentCount} subagent${agentCount === 1 ? "" : "s"}`;
+  tw.title = expanded
+    ? `collapse this session — its ${subs} become a count on this line`
+    : `expand this session's ${subs}`;
+  return tw;
+}
+
+/**
+ * The collapsed block's one chip: `3 agents · 2 running`.
+ *
+ * A STATUS INDICATOR, not a second control. The twisty toggles; this says what
+ * is behind it, and a click on it navigates to the session like a click on the
+ * title beside it — which is what the handler's positive routing does with any
+ * target that is neither a control nor a child row, since it sits inside
+ * `[data-parent-row]`. Two adjacent things that toggle, one of which also looks
+ * like a label, is how a reader learns not to trust either.
+ *
+ * TWO VOICES, and the split is the running count. While anything is still
+ * running the chip is drawn in the accent the working dot uses — it is standing
+ * in for rows that are doing something, and it should read as live. Once
+ * nothing is, it drops to the muted/border pair: collapsed is the DEFAULT for a
+ * fan-out that has entirely returned, so most of these chips are history, and
+ * history in the panel's live colour would make every collapsed block look busy.
+ */
+function liveAgentsSummary(agents: LiveAgentRow[]): HTMLElement {
+  const running = agents.filter((a) => a.state === "running").length;
+  const many = agents.length !== 1;
+  const chip = el(
+    "span",
+    { class: running ? "live-agents-sum" : "live-agents-sum idle" },
+    `${agents.length} agent${many ? "s" : ""} · ${running} running`,
+  );
+  const see = many ? "see them as rows" : "see it as a row";
+  chip.title =
+    running > 0
+      ? `this session has ${running} of ${agents.length} subagent${many ? "s" : ""} ` +
+        `still running — open the twisty to ${see}`
+      : `this session's ${agents.length} subagent${many ? "s" : ""} ` +
+        `${many ? "have all returned" : "has returned"} — open the twisty to ${see}`;
+  return chip;
 }
 
 /**
@@ -608,10 +756,28 @@ export function liveRow(
     // testing `[data-agent]` first would navigate away from a button whose only
     // job is to toggle. A control must never be a link, at any nesting depth.
     //
-    // The per-session expand twisty (PR 4 draws it) is RESERVED here: the branch
-    // ships now so the routing shape is settled while there is one handler to
-    // settle it in.
-    if (t.closest("[data-twisty]")) return;
+    // THE PER-SESSION TWISTY (PR 4). It reads the state it is toggling off the
+    // ELEMENT rather than recomputing it from `s`: this closure holds the
+    // payload the block was born with, which the 10s swap does not refresh, so
+    // a default recomputed here would be derived from agents that may have
+    // finished several polls ago. The twisty itself is rebuilt every render.
+    //
+    // AN EXACT UNDO IS AN UNDO. Writing the new state unconditionally made the
+    // state one-way: collapse then re-open turned "untouched" into a standing
+    // `true`, and there was no gesture left that returned the block to
+    // following the default — so a block the reader opened once kept drawing
+    // its finished fan-out for days. When the new state equals what an
+    // untouched block would draw right now, the entry is DELETED instead.
+    // (`data-twisty-default` is this render's default, written by `liveTwisty`;
+    // recomputing it from `s` here would read agents that finished long ago.)
+    const twisty = t.closest<HTMLElement>("[data-twisty]");
+    if (twisty) {
+      const want = twisty.dataset.twisty !== "open";
+      if (want === (twisty.dataset.twistyDefault === "open")) liveTreeOpen.delete(s.sessionId);
+      else liveTreeOpen.set(s.sessionId, want);
+      liveRepaint();
+      return;
+    }
     if (t.closest("[data-more]")) {
       if (liveAgentsExpanded.has(s.sessionId)) liveAgentsExpanded.delete(s.sessionId);
       else liveAgentsExpanded.add(s.sessionId);
@@ -626,6 +792,46 @@ export function liveRow(
     if (t.closest("[data-parent-row]")) location.hash = sessionHash;
   };
 
+  // THE TREE, OR NOT, decided before anything is drawn — the parent line's own
+  // contents depend on it (the twisty, the collapsed chip and where the tool
+  // tail goes).
+  //
+  // A session with subagents moves its own tool tail down to a `main loop` child
+  // row, so "who is running what" reads as one column of rows rather than a
+  // sentence wedged between the title and the money. A session WITHOUT them
+  // keeps the shipped one-line shape — and so does a FOLDED ghost, whatever it
+  // has running: the fold's whole job is one line per dead-looking session, and
+  // a tree inside it (or a twisty offering one) would defeat it. THE FOLD WINS.
+  //
+  // A COLLAPSED block renders exactly like a session with no agents, plus the
+  // chip: tail back on the parent line, no `.live-kids`, no main-loop row.
+  const agents = sortLiveAgents(s.agents ?? []);
+  const nests = !folded && agents.length > 0;
+  const tree = nests && liveTreeExpanded(s.sessionId, agents);
+
+  // THE WAVE BOUNDARY, and both kinds of expansion state are reset on it.
+  //
+  // An interval in which the session reports NO agents is the end of the
+  // fan-out every choice on this block was made about. `pruneLiveExpansion`
+  // does not cover it — the SESSION is still here, it is merely between waves —
+  // so without this a block collapsed at 09:00 was still collapsed when a
+  // brand-new fan-out arrived at 14:00, silently folded away with no twisty
+  // ever drawn in between to say why. Same argument the `+N more` state has
+  // made since it shipped: state whose subject is gone is a state the reader
+  // never asked for and cannot see the cause of.
+  if (agents.length === 0) liveTreeOpen.delete(s.sessionId);
+  // STICKY EXPANSION, dropped here — ABOVE the `!tree` return below and not
+  // inside the tree, which is where it sat when the twisty landed. A session
+  // expanded at 8 agents that shrinks back under the cap has no `+N more` row
+  // left to collapse it, so its id would sit in the set for the life of the tab
+  // and a later fan-out would re-expand by itself; a COLLAPSED block returns
+  // before the tree renders, so gating the cleanup on the tree meant exactly
+  // the sessions whose rows nobody can see never got cleaned. Under the cap
+  // there is nothing to expand, so the state has no meaning: forget it.
+  // (Folded ghosts are left alone: their rows are unreachable either way, and
+  // this is the shape the state had before the fold existed.)
+  if (!folded && agents.length <= LIVE_AGENT_ROW_MAX) liveAgentsExpanded.delete(s.sessionId);
+
   const row = el("div", { class: "live-parent" });
   row.dataset.parentRow = "";
   // THREE CELLS, in this order and no other (live-nesting PR 3): who this row
@@ -635,6 +841,14 @@ export function liveRow(
   // shared one flex row with the chips and lost, so a 60-character title was
   // cut to 30 while a `$0.00` sat at full width beside it.
   const main = el("span", { class: "live-main" });
+  // The twisty leads the line — the ONLY thing before the state dot, and only on
+  // a block that has a tree to open. It indents the rows that head a family by
+  // its own width, which is the one place this panel's left edge is allowed to
+  // be ragged: an indented parent line is the affordance saying there is
+  // something under it. It lives inside `.live-main` rather than as a fourth
+  // cell of the parent row so the three-cell structure PR 3 established (who /
+  // what qualifies / the numbers) is not widened by a control.
+  if (nests) main.append(liveTwisty(tree, agents.length, liveTreeDefaultOpen(agents)));
   main.append(el("span", { class: `live-dot ${s.state}` }));
 
   const proj = s.project ? projectLabel(s.project) : "—";
@@ -758,6 +972,15 @@ export function liveRow(
       "again (or after 30 minutes)";
   }
   main.append(age);
+  // THE COLLAPSED BLOCK'S CHIP, and its place in this cell is the same priority
+  // argument as everything else here. It goes AFTER the honesty markers, which
+  // are glued to the age they qualify one cell to the left, and BEFORE the
+  // attention message and the tool tail — it is the only thing on a collapsed
+  // line that says what the line is hiding, so it must outlive the prose beside
+  // it when the cell clips from the right. It is short (`3 agents · 2 running`,
+  // nowrap, ~90px) and it is drawn only while the block is collapsed, so the
+  // expanded case pays nothing for it.
+  if (nests && !tree) marks.append(liveAgentsSummary(agents));
   if (s.state === "needs-attention" && s.attentionMessage) {
     // The hook's own words. Appended as a TEXT node by `el`, never as HTML: it
     // is CLI-authored but quotes whatever the prompt asked to run.
@@ -777,18 +1000,15 @@ export function liveRow(
     );
   }
 
-  // THE TREE, or not. A session with subagents moves its own tool tail down to a
-  // `main loop` child row, so "who is running what" reads as one column of rows
-  // rather than a sentence wedged between the title and the money. A session
-  // WITHOUT them keeps the shipped one-line shape — and so does a FOLDED ghost,
-  // whatever it has running: the fold's whole job is one line per dead-looking
-  // session, and a tree inside it would defeat it.
-  const agents = sortLiveAgents(s.agents ?? []);
-  const tree = !folded && agents.length > 0;
-
   // THE TOOL TAIL (PR 8): what this row is actually doing. `working 4m` alone
   // could equally be a test run and a hung `curl`, and telling them apart meant
   // switching to the terminal — which is the thing this panel exists to save.
+  //
+  // It comes BACK here whenever there is no `main loop` row to hold it — a
+  // session with no agents, a folded ghost, and (PR 4) a collapsed block. The
+  // condition is "is a tree drawn", never "does this session have agents": the
+  // one thing a collapsed line must not do is lose the sentence saying what the
+  // session itself is doing.
   if (!tree && s.toolName) {
     marks.append(
       toolTail(
@@ -846,14 +1066,9 @@ export function liveRow(
 
   const kids = el("div", { class: "live-kids" });
   kids.append(liveMainRow(s));
-  // STICKY EXPANSION, dropped here. A session expanded at 8 agents that shrinks
-  // back under the cap has no `+N more` row left to collapse it, so its id would
-  // sit in the set for the life of the tab and the session would re-expand the
-  // moment it fanned out again — a state the reader never asked for and cannot
-  // see the cause of. Under the cap there is nothing to expand, so the state has
-  // no meaning: forget it. (`pruneLiveExpansion` only covers sessions that left
-  // the payload entirely; this is the same session, merely smaller.)
-  if (agents.length <= LIVE_AGENT_ROW_MAX) liveAgentsExpanded.delete(s.sessionId);
+  // Sticky expansion was already dropped up by the tree decision, where it runs
+  // for a collapsed block too (`pruneLiveExpansion` only covers sessions that
+  // left the payload entirely; that one is the same session, merely smaller).
   const expanded = liveAgentsExpanded.has(s.sessionId);
   // The expanded path is CAPPED too. The server sends every agent in the window
   // and the map is bounded at 32 per session there — but "the server currently
