@@ -454,8 +454,53 @@ function liveMainRow(s: LiveSession): HTMLElement {
       "what is running";
     row.append(idle);
   }
+  // AN EMPTY RAIL, and it is not decoration. `liveRail`'s invariant is that
+  // every row of this panel draws the same four tracks; this was the one row
+  // that drew none, so its tool tail — `flex: 1 1 auto` — ran straight through
+  // all four money columns and out to the panel's right edge, crossing under
+  // the costs of every row above and below it. Four empty cells give the tail
+  // the same right boundary its siblings have. It carries no figures of its own
+  // (the session's cost is on the parent line above it, and this row is a part
+  // of that session rather than a second one), so every cell stays empty.
+  row.append(liveRail());
   kid.append(row);
   return kid;
+}
+
+/**
+ * THE RAIL (live-nesting PR 3): the four fixed columns every row ends with.
+ *
+ * Cost, burn, % by reset and ctx are a GRID, not the tail of a flex row, and
+ * every row on the panel — a parent's line and each of its children — draws the
+ * same four tracks. That is what lets the money be read straight down the panel
+ * instead of hunted for at a different x on every line.
+ *
+ * The cells are ALWAYS FOUR, empty ones included. A child fills only the cost
+ * cell; dropping the other three would slide its cost out from under its
+ * parent's, which is the one thing this whole structure exists to prevent. For
+ * the same reason a parent with no burn figure still emits the burn cell.
+ *
+ * EVERY row means every row, including the `main loop` row, whose four cells
+ * are all empty. It has no figures to show — but a row with no rail has no
+ * right boundary either, and its `flex: 1 1 auto` tool tail ran the full width
+ * of the panel, straight through the four columns the rest of the block lines
+ * up in. An empty rail is a reserved column, which is exactly what the
+ * alignment invariant is made of.
+ */
+function liveRail(...cells: HTMLElement[]): HTMLElement {
+  const rail = el("div", { class: "live-rail" });
+  for (const c of cells) rail.append(c);
+  while (rail.childElementCount < 4) rail.append(el("span", {}));
+  return rail;
+}
+
+/** One rail cell: its text and its tooltip, or an empty placeholder cell. */
+function railCell(cls: string, text: string | null, title?: string): HTMLElement {
+  const cell = el("span", { class: cls });
+  if (text === null) return cell;
+  cell.append(text);
+  if (title) cell.title = title;
+  return cell;
 }
 
 /**
@@ -487,7 +532,23 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
   if (running && a.toolName) {
     row.append(toolTail(a.toolName, a.toolSummary, "the tool call this subagent is on"));
   }
-  row.append(el("span", { class: "live-kcost" }, formatUsd(a.costUSD)));
+  // The child's own rail: its cost, in the same column as its parent's, and
+  // three empty cells so it lands there rather than one cell to the left.
+  //
+  // MUTED AT ZERO on the same rule as the parent's, and for the reason the
+  // shared column exists: an agent that has cost nothing yet is the same figure
+  // as a session that has, one line up and one size down. Muting only the
+  // parent gave two `$0.00`s in one column two different emphases, which reads
+  // as a difference in the numbers rather than a difference in the rows.
+  row.append(
+    liveRail(
+      railCell(
+        a.costUSD === 0 ? "live-cost live-kcost zero" : "live-cost live-kcost",
+        formatUsd(a.costUSD),
+        "this subagent's cost so far",
+      ),
+    ),
+  );
   // Composed from independent clauses rather than branched on `agentType`: a
   // ternary over the type dropped the "last tool call" line for an UNTYPED
   // finished agent, which is the row that needs it most — its type is the one
@@ -567,19 +628,41 @@ export function liveRow(
 
   const row = el("div", { class: "live-parent" });
   row.dataset.parentRow = "";
-  row.append(el("span", { class: `live-dot ${s.state}` }));
+  // THREE CELLS, in this order and no other (live-nesting PR 3): who this row
+  // is (`.live-main`, and the only cell that grows), what qualifies it
+  // (`.live-marks`), and the numbers (`.live-rail`, four fixed columns). The
+  // split is what gives the TITLE the elastic width — before it, the title
+  // shared one flex row with the chips and lost, so a 60-character title was
+  // cut to 30 while a `$0.00` sat at full width beside it.
+  const main = el("span", { class: "live-main" });
+  main.append(el("span", { class: `live-dot ${s.state}` }));
 
   const proj = s.project ? projectLabel(s.project) : "—";
   const projEl = el("span", { class: "live-proj" }, proj);
+  // The FULL label in the tooltip, because the cell is capped in CSS now
+  // (`meadow-contribution-beregning` is 190px of nowrap, unshrinkable width and
+  // it took that width out of the title) and an ellipsised project name must
+  // still be identifiable. Set unconditionally, then overwritten below for a
+  // pending one — that row's tooltip has something more important to say, and
+  // it names the directory the label came from anyway.
+  projEl.title = s.project ?? proj;
   if (s.projectPending) {
     // Provisional: derived from the heartbeat's cwd because the session has no
     // ingested rows yet. Marked, never silently presented as the real thing.
     projEl.classList.add("muted");
-    projEl.title = "project not ingested yet — showing the session's working dir";
+    projEl.title = `${s.project ?? proj} — project not ingested yet, showing the session's working dir`;
   }
-  row.append(projEl);
-  row.append(el("span", { class: "live-title" }, s.title ?? s.sessionId.slice(0, 8)));
-  if (s.model) row.append(el("span", { class: "pill" }, s.model));
+  main.append(projEl);
+  main.append(el("span", { class: "live-title" }, s.title ?? s.sessionId.slice(0, 8)));
+  if (s.model) {
+    // Its own column, and it may not wrap: `Opus 5 (1M context)` breaking over
+    // two lines is what made the shipped row twice as tall as it needed to be.
+    // Ellipsised past its ceiling rather than allowed to grow, with the full
+    // label in the tooltip so nothing is lost by the cut.
+    const model = el("span", { class: "pill live-model" }, s.model);
+    model.title = s.model;
+    main.append(model);
+  }
 
   const age = el(
     "span",
@@ -601,19 +684,66 @@ export function liveRow(
   //     not per host, deliberately: the hooks arm a machine going forward, so a
   //     host can legitimately have both kinds of row at once, and a host-level
   //     label would be wrong about half of them.
+  //
+  // They live in `.live-marks` — the SECOND of the parent line's three cells,
+  // between the age (the last thing in `.live-main`) and the rail — along with
+  // the "probably finished" hint, the waiting session's message and the
+  // `compacting` chip. Everything in it either qualifies the state to its left
+  // or is the tool call the row is on; nothing in it is a number. Before the
+  // rail these were loose children of one flex row and the markers rendered on
+  // the WRONG SIDE of the age they qualify ("· inferred idle 4m").
+  //
+  // The cell CLIPS FROM THE RIGHT, so the append order below is a priority
+  // order, most important first: the `compacting` chip (above), then these
+  // markers, then the attention message or finished hint, then the tool tail.
+  // The tail is the longest thing here and the one whose loss costs least — it
+  // is 120 characters of someone else's command line, and its first word (the
+  // tool's name) survives the clip.
+  const marks = el("span", { class: "live-marks" });
+
+  // THE COMPACTING CHIP, and it is FIRST in this cell rather than last.
+  //
+  // TOLD, not guessed: `PreCompact` fired and neither `PostCompact`, a
+  // `SessionStart{source:compact}` nor the turn's `Stop` has closed it. It sits
+  // in `.live-marks` and not in the rail because it is not a figure — it is the
+  // one chip that explains a session about to spend a minute doing nothing the
+  // user asked for, and the rail's four columns are reserved for numbers that
+  // must line up down the panel.
+  //
+  // Its POSITION is the second half of the same argument. This cell clips from
+  // the right (`overflow: hidden`), so the last child in it is the first thing
+  // to disappear on a narrow window — and appended last, the chip was fully
+  // invisible by ~460px of row width. The one element that explains why a row
+  // has been sitting still cannot be the one the row drops first: it goes ahead
+  // of the honesty markers and the tool tail, both of which qualify a state the
+  // reader can already see.
+  if (s.compactionPending) {
+    marks.append(
+      el(
+        "span",
+        {
+          class: "pill warn-pill",
+          title:
+            "the CLI raised PreCompact for this session — it is compacting its " +
+            "context now, and clears when the compaction finishes or the turn ends",
+        },
+        "compacting",
+      ),
+    );
+  }
   if (s.inferred) {
     const mark = el("span", { class: "live-infer" }, "· inferred");
     mark.title =
       "no hook event ended this turn — the dashboard decayed it to idle after " +
       "10 minutes without corroboration, rather than the CLI telling it";
-    row.append(mark);
+    marks.append(mark);
   } else if (s.hooksFirstSeenIso === null) {
     const mark = el("span", { class: "live-infer" }, "· no hooks");
     mark.title =
       "this session has never sent a hook event, so its state is inferred from " +
       "counter movement and transcript growth (the pre-v2 behaviour). Paste the " +
       "hooks block from deploy/install-capture-scripts.sh on this machine.";
-    row.append(mark);
+    marks.append(mark);
   }
   if (s.lastActiveAtMs === null && s.state !== "needs-attention") {
     // Not "idle 3s": this server has never seen this session move, so it has no
@@ -627,13 +757,13 @@ export function liveRow(
       "this session is waiting for you — it clears when the session moves " +
       "again (or after 30 minutes)";
   }
-  row.append(age);
+  main.append(age);
   if (s.state === "needs-attention" && s.attentionMessage) {
     // The hook's own words. Appended as a TEXT node by `el`, never as HTML: it
     // is CLI-authored but quotes whatever the prompt asked to run.
-    row.append(el("span", { class: "live-attn-msg" }, s.attentionMessage));
+    marks.append(el("span", { class: "live-attn-msg" }, s.attentionMessage));
   } else if (s.finishedHint) {
-    row.append(
+    marks.append(
       el(
         "span",
         {
@@ -660,7 +790,7 @@ export function liveRow(
   // could equally be a test run and a hung `curl`, and telling them apart meant
   // switching to the terminal — which is the thing this panel exists to save.
   if (!tree && s.toolName) {
-    row.append(
+    marks.append(
       toolTail(
         s.toolName,
         s.toolSummary,
@@ -671,64 +801,45 @@ export function liveRow(
     );
   }
 
-  const chips = el("span", { class: "live-chips" });
-  if (s.sessionCostUSD !== null) {
-    chips.append(
-      el("span", { class: "live-cost", title: "session cost (subagents included)" }, formatUsd(s.sessionCostUSD)),
-    );
-  }
-  if (s.burnPerHour !== null) {
-    chips.append(
-      el(
-        "span",
-        { class: "pill", title: "measured over the last 15 minutes of this session" },
-        `${formatUsd(s.burnPerHour)}/h`,
+  row.append(main, marks);
+
+  // THE RAIL. Burn, % by reset and ctx were `.pill`s in a flex tail until PR 3;
+  // they are right-aligned cells in a fixed grid now, so they are read as one
+  // column each rather than as chips whose x depends on what else the row
+  // happened to carry. The tooltips came with them — the figures are projections
+  // and measurements, and each still says over what.
+  const pct = s.burnPerHour !== null ? projectedPct(s, lim) : null;
+  row.append(
+    liveRail(
+      railCell(
+        // Muted at zero, the way the mockup has it: a session that has cost
+        // nothing yet should not be the loudest number in its own column.
+        s.sessionCostUSD === 0 ? "live-cost zero" : "live-cost",
+        s.sessionCostUSD !== null ? formatUsd(s.sessionCostUSD) : null,
+        "session cost (subagents included)",
       ),
-    );
-    const pct = projectedPct(s, lim);
-    if (pct !== null) {
-      chips.append(
-        el(
-          "span",
-          { class: "pill", title: "share of the 5-hour limit this burn eats by the reset" },
-          `${pct < 1 ? pct.toFixed(1) : Math.round(pct)}% by reset`,
-        ),
-      );
-    }
-  }
-  if (s.contextPct !== null) {
-    // Plain, and only informational since PR 8. This chip used to shout —
-    // `warn-pill`, "compaction imminent" — once the remaining context crossed
-    // 15%, which was a guess at a threshold the CLI never told it, on a number
-    // an event-only row does not report at all. The real signal now has its own
-    // chip below; a percentage stays a percentage.
-    chips.append(
-      el(
-        "span",
-        { class: "pill", title: "context window remaining" },
-        `${liveContextLeftPct(s.contextPct)}% ctx`,
+      railCell(
+        "live-burn",
+        s.burnPerHour !== null ? `${formatUsd(s.burnPerHour)}/h` : null,
+        "measured over the last 15 minutes of this session",
       ),
-    );
-  }
-  // TOLD, not guessed: `PreCompact` fired and neither `PostCompact`, a
-  // `SessionStart{source:compact}` nor the turn's `Stop` has closed it. Last on
-  // the row and loud, because it is the one chip that explains a session about
-  // to spend a minute doing nothing the user asked for.
-  if (s.compactionPending) {
-    chips.append(
-      el(
-        "span",
-        {
-          class: "pill warn-pill",
-          title:
-            "the CLI raised PreCompact for this session — it is compacting its " +
-            "context now, and clears when the compaction finishes or the turn ends",
-        },
-        "compacting",
+      railCell(
+        "live-reset",
+        pct !== null ? `${pct < 1 ? pct.toFixed(1) : Math.round(pct)}% by reset` : null,
+        "share of the 5-hour limit this burn eats by the reset",
       ),
-    );
-  }
-  row.append(chips);
+      railCell(
+        // Informational since PR 8, and still. This cell used to shout —
+        // `warn-pill`, "compaction imminent" — once the remaining context
+        // crossed 15%, which was a guess at a threshold the CLI never told it,
+        // on a number an event-only row does not report at all. The real signal
+        // is the `compacting` chip above; a percentage stays a percentage.
+        "live-ctx",
+        s.contextPct !== null ? `${liveContextLeftPct(s.contextPct)}% ctx` : null,
+        "context window remaining",
+      ),
+    ),
+  );
   block.append(row);
 
   if (!tree) return block;

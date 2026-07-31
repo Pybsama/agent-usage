@@ -481,6 +481,223 @@ describe("the subagent tree", () => {
   });
 });
 
+// --- the rail ----------------------------------------------------------------
+
+describe("the four-column rail", () => {
+  test("every rail on the panel has exactly four cells, parent and child alike", () => {
+    // The alignment invariant, and the only part of it a DOM test can hold: the
+    // tracks are fixed in CSS, so a parent's cost and a child's cost share an x
+    // for as long as both rails have the same number of cells and the cost is
+    // the first of them. A child that emitted its cost ALONE would render it in
+    // the burn column of the row above it.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          burnPerHour: 3.2,
+          contextPct: 25,
+          agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
+        }),
+      ]),
+    );
+    const rails = [...block("s1").querySelectorAll(".live-rail")];
+    // The session's own line + the `main loop` row + one per subagent. The main
+    // loop row's four cells are all empty — it carries no figures — but a row
+    // with no rail has no right boundary either, and its tool tail ran the full
+    // width of the panel straight through the four money columns.
+    expect(rails.length).toBe(4);
+    for (const r of rails) expect(r.childElementCount).toBe(4);
+    // The cost is cell ONE on every rail that carries one.
+    for (const r of rails) {
+      const first = r.firstElementChild!;
+      expect(first.textContent === "" || first.classList.contains("live-cost")).toBe(true);
+    }
+    // A child fills only that cell; the other three stay empty rather than
+    // letting its cost slide left into a column it does not belong in.
+    const kid = document.querySelector<HTMLElement>('[data-agent="ag-1"] .live-rail')!;
+    expect([...kid.children].map((c) => c.textContent)).toEqual(["$0.42", "", "", ""]);
+  });
+
+  test("the main loop row draws a rail too, and every cell of it is empty", () => {
+    // The one row on the panel that had none. Its tool tail is `flex: 1 1 auto`,
+    // so with nothing to its right it ran the full width of the panel and
+    // crossed under the four money columns of every row above and below it.
+    paint(
+      live([session({ sessionId: "s1", toolName: "Bash", agents: [agent({ agentId: "ag-1" })] })]),
+    );
+    const main = block("s1").querySelector<HTMLElement>("[data-parent-row].live-krow")!;
+    const rail = main.querySelector<HTMLElement>(".live-rail")!;
+    expect(rail.childElementCount).toBe(4);
+    expect(rail.textContent).toBe("");
+    // And it is the LAST thing on the row — the tail's right boundary, not a
+    // cell wedged in front of it.
+    expect(main.lastElementChild).toBe(rail);
+  });
+
+  test("a session missing every figure still emits four cells", () => {
+    // Otherwise the first row of the night — no cost, no burn, no context — is
+    // the one that shifts the column for everything under it.
+    paint(live([session({ sessionId: "s1", sessionCostUSD: null, burnPerHour: null })]));
+    const rail = block("s1").querySelector<HTMLElement>(".live-rail")!;
+    expect(rail.childElementCount).toBe(4);
+    expect(rail.textContent).toBe("");
+  });
+
+  test("the rail carries only numbers — no pills sneak back into it", () => {
+    paint(
+      live([
+        session({ sessionId: "s1", burnPerHour: 3.2, contextPct: 25, compactionPending: true }),
+      ]),
+    );
+    expect(block("s1").querySelector(".live-rail .pill")).toBeNull();
+  });
+
+  test("a zero cost is muted on a child exactly as it is on its parent", () => {
+    // Same figure, same column, one line apart: muting only the parent made
+    // "$0.00" read as two different numbers depending on which row it sat on.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          sessionCostUSD: 0,
+          agents: [agent({ agentId: "ag-0", costUSD: 0 }), agent({ agentId: "ag-1", costUSD: 4.2 })],
+        }),
+      ]),
+    );
+    const parentCost = block("s1").querySelector<HTMLElement>(".live-parent .live-cost")!;
+    expect(parentCost.textContent).toBe("$0.00");
+    expect(parentCost.classList.contains("zero")).toBe(true);
+
+    const zeroKid = document.querySelector<HTMLElement>('[data-agent="ag-0"] .live-cost')!;
+    expect(zeroKid.textContent).toBe("$0.00");
+    expect(zeroKid.classList.contains("zero")).toBe(true);
+    // And a child that HAS spent something keeps the full child weight — the
+    // muting is about the figure, not about being a child.
+    const paidKid = document.querySelector<HTMLElement>('[data-agent="ag-1"] .live-cost')!;
+    expect(paidKid.textContent).toBe("$4.20");
+    expect(paidKid.classList.contains("zero")).toBe(false);
+  });
+});
+
+// --- the fifth cell ----------------------------------------------------------
+
+describe("the honesty markers keep their place in the fifth cell", () => {
+  // Dropping any of these is a regression of live-agents v2 PR 6: "we guessed"
+  // and "the CLI said" must not be able to look identical. The rail gave the row
+  // three structural cells, so the assertion is where they are, not just that
+  // they exist — a marker that fell into the rail would be pushed out of a
+  // fixed-width column by the next figure that lands there.
+  const marks = (id: string) => block(id).querySelector<HTMLElement>(".live-marks")!;
+
+  test("· inferred", () => {
+    paint(live([session({ sessionId: "s1", inferred: true })]));
+    expect(marks("s1").querySelector(".live-infer")?.textContent).toBe("· inferred");
+  });
+
+  test("· no hooks", () => {
+    paint(live([session({ sessionId: "s1", hooksFirstSeenIso: null })]));
+    expect(marks("s1").querySelector(".live-infer")?.textContent).toBe("· no hooks");
+  });
+
+  test("· probably finished", () => {
+    paint(live([session({ sessionId: "s1", state: "idle", finishedHint: true })]));
+    expect(marks("s1").querySelector(".live-finished")?.textContent).toBe("· probably finished");
+  });
+
+  test("compacting, and it is still a warn pill", () => {
+    paint(live([session({ sessionId: "s1", compactionPending: true })]));
+    const chip = marks("s1").querySelector<HTMLElement>(".warn-pill")!;
+    expect(chip.textContent).toBe("compacting");
+  });
+
+  test("the waiting session's own message, and the tool tail", () => {
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          state: "needs-attention",
+          attentionMessage: "Claude needs your permission to use Bash",
+          toolName: "Bash",
+          toolSummary: "rm -rf /",
+        }),
+      ]),
+    );
+    const m = marks("s1");
+    expect(m.querySelector(".live-attn-msg")?.textContent).toBe(
+      "Claude needs your permission to use Bash",
+    );
+    expect(m.querySelector(".live-tool")?.textContent).toBe("Bashrm -rf /");
+  });
+
+  test("the compacting chip is FIRST in the cell — it is the last thing clipped", () => {
+    // `.live-marks` clips from the right, so the last child in it is the first
+    // to disappear on a narrow window; appended last, the chip was fully
+    // invisible by ~460px of row width. It is the one element that explains a
+    // session sitting still, so it goes ahead of everything that merely
+    // qualifies a state the reader can already see.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          compactionPending: true,
+          inferred: true,
+          toolName: "Bash",
+          toolSummary: "bun test",
+        }),
+      ]),
+    );
+    const kids = [...marks("s1").children].map((c) => c.className);
+    expect(kids[0]).toBe("pill warn-pill");
+    expect(kids).toEqual(["pill warn-pill", "live-infer", "live-tool"]);
+  });
+
+  test("the markers sit AFTER the age, which is what they qualify", () => {
+    // They used to be appended before it ("· inferred idle 4m") because the age
+    // element was built early and appended late to one flat flex row.
+    paint(live([session({ sessionId: "s1", state: "idle", inferred: true })]));
+    const row = block("s1").querySelector<HTMLElement>(".live-parent")!;
+    const order = [...row.children].map((c) => c.className);
+    expect(order).toEqual(["live-main", "live-marks", "live-rail"]);
+    expect(row.querySelector(".live-main")!.lastElementChild!.classList.contains("live-age")).toBe(
+      true,
+    );
+  });
+});
+
+// --- the capped cells on the parent line -------------------------------------
+
+describe("the project name is capped, and says so in its tooltip", () => {
+  // The cell is nowrap and `flex: 0 0 auto` — it neither wraps nor shrinks — so
+  // an uncapped one took unbounded width straight off the title beside it
+  // (`meadow-contribution-beregning` measured 190px). The ceiling is in CSS;
+  // what this file can hold is that nothing is LOST to it.
+  test("the full path is the tooltip, whatever the label got cut to", () => {
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          project: "/Users/rune/source/acme/meadow-contribution-beregning",
+        }),
+      ]),
+    );
+    const p = block("s1").querySelector<HTMLElement>(".live-proj")!;
+    expect(p.textContent).toBe("meadow-contribution-beregning");
+    expect(p.title).toBe("/Users/rune/source/acme/meadow-contribution-beregning");
+  });
+
+  test("a pending project keeps saying it is provisional", () => {
+    // The tooltip is now set on every row, so the one row whose tooltip has
+    // something more important to say must not lose it to the default.
+    paint(
+      live([session({ sessionId: "s1", project: "/tmp/scratch", projectPending: true })]),
+    );
+    const p = block("s1").querySelector<HTMLElement>(".live-proj")!;
+    expect(p.classList.contains("muted")).toBe(true);
+    expect(p.title).toContain("not ingested yet");
+    expect(p.title).toContain("/tmp/scratch");
+  });
+});
+
 // --- the +N more cap ---------------------------------------------------------
 
 describe("the +N more cap", () => {

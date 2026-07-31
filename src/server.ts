@@ -4742,6 +4742,57 @@ const INDEX_HTML = `<!doctype html>
     padding: 5px 6px; border-radius: 6px; cursor: pointer; }
   .live-parent:hover, .live-krow:hover { background: var(--panel2); }
   .live-parent:hover .live-title { color: var(--accent); }
+  /* THREE CELLS on the parent line (live-nesting PR 3), and only the first
+     grows: who the row is, what qualifies it, and the numbers.
+
+     WHO ACTUALLY WINS THE WIDTH, stated as the machine resolves it rather than
+     as the intent. ".live-rail" is "flex: 0 0 auto" and settles first: it never
+     grows and never shrinks. ".live-marks" has an AUTO basis, so it claims its
+     full content width out of what is left BEFORE ".live-main" — whose basis is
+     0 — sees a pixel. Main is therefore not the elastic winner by construction;
+     it is the residue. Measured: a row carrying a long attention message gave
+     the title 90px and the marks 703px.
+     "max-width: 32%" is what makes the intended order true. Marks may claim its
+     content up to about a third of the row and no further, so main's share is
+     bounded BELOW instead of being whatever the marks left over.
+
+     The number is the narrowest supported window's arithmetic rather than a
+     round one. Main has a hard FLOOR: the dot (8), a 12ch title (90.7), the
+     model pill at its own ceiling (124.6), the age (39-53, it is a variable
+     string) and four 8px gaps — 294px measured, 309px with the longest age, and
+     ".live-proj" below contributes 0 to it because it can shrink away. At
+     1100px this row has ~1006px of content and the rail takes 329 of it plus
+     two gaps, so with the marks at a cap of C the floor survives while
+     (1 − C)·1006 − 345 >= 309. At 32% that is 339px, 30px of slack; at the 40%
+     this first shipped with it is 259px, i.e. 50px SHORT — which is the 1100px
+     overlap below, arrived at from the other direction.
+
+     "flex-basis: 0" on main, NOT "auto", and it is why the row cannot push
+     itself wider than the panel. With an auto basis a long title makes the
+     row's hypothetical width exceed the panel, which puts every cell into the
+     SHRINK phase — and shrink factors scale by basis, so a zero-basis main
+     absorbs none of it while ".live-marks" (auto basis, shrink 1) takes all of
+     it. From a zero basis there is no shrink phase at all while the marks and
+     the rail fit.
+
+     "overflow: hidden" ON BOTH, and main's is the one that was missing. Main's
+     children have floors of their own — a 12ch title minimum, a nowrap age and
+     model pill — so below a certain width main's CONTENT stops fitting main's
+     box, and with no clip it spilled straight out and painted over its
+     neighbours: 77px of overlap at 1280px on a realistic row, 257px at 1100px,
+     with "working 4m" rendered on top of "· inferred". The 32% cap keeps that
+     width off the supported range — measured, the boxes stop fitting at ~868px
+     of window, well under the 1100px this panel is checked at; the clip is what
+     makes the failure BELOW that a clip rather than an overlap, and the age is
+     what it eats. A cell may cut its own content; it may never
+     draw on the cell beside it. Clipping is also the right failure for what the
+     marks carry — a tool summary is 120 characters of someone else's command
+     line — and both cells clip from the RIGHT, which is why the append order
+     inside each is a priority order (see liveRow). */
+  .live-main { display: flex; align-items: baseline; gap: 8px;
+    flex: 1 1 0%; min-width: 0; overflow: hidden; }
+  .live-marks { display: flex; align-items: baseline; gap: 8px;
+    flex: 0 1 auto; min-width: 0; max-width: 32%; overflow: hidden; }
   /* The state dot: green and breathing while the session is working, a flat
      amber while it is idle. The pulse is the one animation on the page that
      means something — it is the only signal that this panel is live rather
@@ -4759,17 +4810,53 @@ const INDEX_HTML = `<!doctype html>
     0%, 100% { opacity: .45; transform: scale(.8); }
     50% { opacity: 1; transform: scale(1); }
   }
-  .live-proj { font-weight: 600; white-space: nowrap; }
-  /* Ellipsis, not overflow: a long session title must be cut, not push the cost
-     and context chips off the panel (see the .prompt-preview note above). The
-     floor is a readable MINIMUM rather than 0 — the cost, burn and context
-     chips beside it are all nowrap, so a zero-width title was a real outcome,
-     and a row with no title at all is not identifiable. (It was worse before
-     the tree: the agent chips this row used to carry were nowrap too, and
-     unbounded.) */
-  .live-title { flex: 1 1 auto; min-width: 8ch; overflow: hidden; text-overflow: ellipsis;
+  /* THE PROJECT NAME: capped, AND allowed to give way. It used to be nowrap
+     "flex: 0 0 auto" with no ceiling at all — unbounded, unshrinkable width
+     taken straight off the title beside it, and
+     "meadow-contribution-beregning" measured 190px, more than the title's
+     whole 12ch floor.
+     The ceiling alone was not the fix: 20ch resolves against this cell's
+     inherited 14px, which is 186.6px, so it cut that 190px name by 3px and left
+     the row's floor exactly where it was. The SHRINK is what actually bounds
+     it — with "min-width: 0" (flex items default to a min-content floor, which
+     for nowrap text is the whole string) this cell can be squeezed to nothing,
+     which is what takes it out of the row's hard minimum altogether.
+     It shrinks WITH the title, not after it — flexbox distributes the squeeze
+     in proportion to each item's content width, and there is no ordering to ask
+     for. Measured on a row carrying both a 30-character project and a
+     100-character title: at 1440px the title is 480px and this cell 182px; at
+     1100px, 234px and 89px. What IS ordered is where each one stops — the title
+     has a 12ch floor and this cell has none, so past the point where the title
+     can give no more (~900px window) every further pixel comes out of here,
+     down to zero.
+     The ceiling stays anyway, for the opposite case — a wide window, where
+     nothing shrinks and a long name would simply take the width. liveRow puts
+     the untruncated path in the cell's tooltip, so neither cut loses anything. */
+  .live-proj { font-weight: 600; white-space: nowrap; flex: 0 1 auto;
+    min-width: 0; max-width: 20ch; overflow: hidden; text-overflow: ellipsis; }
+  /* Everything on the parent line that is a PILL is a fixed column now, and may
+     not wrap: "Opus 5 (1M context)" breaking over two lines is what made the
+     shipped row twice as tall as it needed to be, and a skill pill beside it
+     would do it again. Written on ".pill" inside the row rather than on the
+     model alone so the next pill added here inherits the rule instead of
+     re-discovering the bug. */
+  .live-parent .pill { white-space: nowrap; flex: 0 0 auto; }
+  /* The ceiling on the model label. 20ch fits the longest one this dashboard
+     actually renders ("Opus 5 (1M context)", 19) in full and ellipsises
+     anything beyond it; the full string is in the pill's tooltip either way. */
+  .live-model { max-width: 20ch; overflow: hidden; text-overflow: ellipsis; }
+  /* THE ELASTIC CELL, as of live-nesting PR 3 — the one thing on the parent line
+     that takes the leftover width, because it is the one thing that says which
+     session this is. It used to lose that contest to whatever else the row was
+     carrying (agent chips before the tree, the money chips after it), so a
+     60-character title rendered as 30 next to a "$0.00" at full width.
+     Ellipsis, not overflow: a long title must be CUT, not push the rail off the
+     panel (see the .prompt-preview note above). The floor is a readable MINIMUM
+     rather than 0 — everything beside it is nowrap, so a zero-width title was a
+     real outcome, and a row with no title at all is not identifiable. */
+  .live-title { flex: 1 1 auto; min-width: 12ch; overflow: hidden; text-overflow: ellipsis;
     white-space: nowrap; color: var(--muted); font-size: 12px; }
-  .live-age { font-size: 11px; white-space: nowrap; color: var(--muted); }
+  .live-age { font-size: 11px; white-space: nowrap; color: var(--muted); flex: 0 0 auto; }
   .live-age.working { color: var(--accent2); }
   /* The one label on the page allowed to shout. It carries the age of a prompt
      nobody has answered, which is the only number here with a person waiting
@@ -4806,9 +4893,62 @@ const INDEX_HTML = `<!doctype html>
     flex: 0 0 auto; }
   .live-finished { font-size: 11px; color: var(--muted); white-space: nowrap;
     opacity: .8; }
-  .live-chips { display: flex; align-items: baseline; gap: 6px; flex: 0 1 auto;
-    min-width: 0; }
-  .live-cost { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+  /* THE RAIL (live-nesting PR 3). Cost / burn / % by reset / ctx land in the
+     same four columns on EVERY row of this panel — a session's own line and
+     each of its subagents' — so the money reads straight down the page instead
+     of starting at a different x on every line. It replaced a flex tail of
+     chips whose position depended on what else the row happened to carry.
+
+     FIXED "ch" TRACKS, never "auto". An auto track sizes to its own row's
+     content, which is exactly the ragged edge this exists to remove: a parent's
+     "$12.44" and a child's "$0.42" would size two different columns and stop
+     lining up.
+
+     THE TRACKS ARE SIZED IN THIS ELEMENT'S "ch", BUT THE COST IS NOT DRAWN IN
+     IT, and the first cut of this rail got that wrong. A track's "ch" resolves
+     against the GRID CONTAINER's font — 11px here — while ".live-cost" below
+     renders at 13px/650, so the widest figure on the row was measured in the
+     narrowest font on it. Measured in headless Chrome at this stack's
+     "-apple-system" (1ch = 6.92px here):
+
+       cost   "$1,234.56"  at 13px/650 = 68.6px  -> the old 8ch (55.4px) SPILLED
+              "$12,345.67" at 13px/650 = 77.2px  -> 12ch (83.1px), +5.9px slack
+              "$1,234.56"  at 11px/500 = 57.1px  (a child's) -> +26.0px
+       burn   "$124.52/h"    = 55.3px, "$1,234.56/h" = 65.6px -> 11ch (76.1px)
+       reset  "100% by reset" = 76.9px -> 13ch (90.0px). The widest slack on the
+              rail, deliberately: the projection is UNCAPPED, so this is the one
+              cell whose content has no ceiling this sheet can state.
+       ctx    "100% ctx" = 50.6px -> 8ch (55.4px), and 100% is the maximum.
+
+     The slack is not padding for its own sake. "ch" is the advance of "0" in
+     the PROPORTIONAL face, and these cells render with "font-variant-numeric:
+     tabular-nums", whose digit advance is not obliged to match it (they agree
+     in this stack and do not in every fallback); the same figures cost up to 6px
+     more in a Verdana/Tahoma-class fallback than in the system face. Every track
+     above therefore clears its widest REACHABLE content by at least ~5px in the
+     face this measurement used, and the fallbacks land inside that.
+
+     "white-space: nowrap" on ALL FOUR cells, not just the cost. A grid cell is a
+     block box: an over-long figure in one that is allowed to wrap does not
+     overflow, it BREAKS — "0.4% by" over "reset" — and takes the whole row to
+     two lines. Clipping past a fixed track is the failure this rail wants; a
+     doubled row height is not.
+
+     "margin-left: auto" rather than a grow on the cell before it. It is a no-op
+     on the parent line, where ".live-main" already absorbs every pixel of free
+     space with its flex-grow — it is load-bearing on ".live-krow": a subagent
+     row with no tool tail (a finished one has none) has nothing elastic in
+     front of the rail at all, and without the auto margin its rail would sit
+     wherever its age happened to end. Written on ".live-rail" itself so both
+     kinds of row get it from one rule. */
+  .live-rail { display: grid; grid-template-columns: 12ch 11ch 13ch 8ch; gap: 8px;
+    flex: 0 0 auto; margin-left: auto; font-size: 11px; color: var(--muted);
+    font-variant-numeric: tabular-nums; text-align: right; align-items: baseline; }
+  .live-rail > * { white-space: nowrap; }
+  .live-rail .live-cost { font-size: 13px; font-weight: 650; color: var(--fg); }
+  /* A session that has cost nothing yet should not be the loudest figure in its
+     own column. */
+  .live-rail .live-cost.zero { font-weight: 400; color: var(--muted); }
   /* THE TREE (live-nesting PR 2), which replaced the agent CHIPS. Four nowrap
      pills of type · model · cost grew without bound along the row, so they were
      capped at four and clipped at 46ch — and they still took the width the
@@ -4845,10 +4985,24 @@ const INDEX_HTML = `<!doctype html>
      alone, so the placeholder would render as a fully resolved type. */
   .live-ktype.untyped { color: var(--muted); font-weight: 500; font-style: italic; }
   .live-kmodel, .live-kage { font-size: 11px; color: var(--muted); white-space: nowrap; }
-  /* Quieter than the parent's cost and pushed to the right edge, so the money
-     reads down the panel as a column instead of at a different x per row. */
-  .live-kcost { font-size: 11px; color: var(--muted); white-space: nowrap;
-    font-variant-numeric: tabular-nums; margin-left: auto; }
+  /* The three nowrap cells hold their width; the TOOL TAIL is what gives way on
+     a narrow window. A nowrap cell allowed to shrink does not get shorter, it
+     overflows — and an overflowing row is a horizontal scrollbar on the whole
+     page, which is the failure mode this row has the most ways to reach. */
+  .live-ktype, .live-kmodel, .live-kage { flex: 0 0 auto; }
+  .live-krow .live-tool { flex: 1 1 auto; }
+  /* A subagent's cost shares its parent's column (it is the same rail) and is
+     one voice quieter: it is a PART of the figure on the line above it, not a
+     competing total. */
+  .live-rail .live-cost.live-kcost { font-size: 11px; font-weight: 500;
+    color: var(--muted); }
+  /* And a child at zero is muted the same way its parent is. The rule needs its
+     own selector rather than leaning on ".live-cost.zero" above: that one has
+     the same specificity as ".live-cost.live-kcost" and loses to it on source
+     order, so a "$0.00" subagent kept the full child weight while a "$0.00"
+     session went quiet — the same figure, in the same column, at two
+     emphases. */
+  .live-rail .live-cost.live-kcost.zero { font-weight: 400; }
   .live-kmore { font-size: 11px; color: var(--muted); }
   .live-kmore:hover { color: var(--fg); }
   /* Context nearly full — compaction is imminent, which changes what the
