@@ -23,6 +23,7 @@ import {
   LIVE_AGENT_EXPANDED_MAX,
   LIVE_AGENT_ROW_MAX,
   liveAgentsExpanded,
+  liveAttachUrl,
   liveFoldOpen,
   liveTreeOpen,
   renderLivePanel,
@@ -122,7 +123,12 @@ function agentIds(scope: HTMLElement): string[] {
 }
 
 function click(node: Element): void {
-  node.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  // CANCELABLE, like a real click. It used to be `{ bubbles: true }` alone, and
+  // that is not a detail: `preventDefault()` on a non-cancelable event is a
+  // silent no-op, so a test that suppressed a link's default action did not —
+  // happy-dom went on to `window.open` the href for real, which is a real
+  // network request out of the test process.
+  node.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
 }
 
 /** The per-session twisty, or null on a block that has no tree to open. */
@@ -1269,5 +1275,161 @@ describe("the twisty's column is on every parent row", () => {
     expect(gutter("s1")!.classList.contains("empty")).toBe(true);
     // Nothing left anywhere claiming to be a control.
     expect(document.querySelectorAll("[data-twisty]").length).toBe(0);
+  });
+});
+
+describe("the attach link", () => {
+  // `.invalid` is the RFC 2606 reserved TLD: guaranteed never to resolve, on any
+  // network. It used to be the author's real tailnet host, and that is not a
+  // cosmetic difference — happy-dom follows an anchor's default action with a
+  // real fetch, so the suite was firing requests at a machine that, on the
+  // tailnet, is a LIVE WRITABLE ttyd. Off the tailnet it merely filled the run
+  // with ECONNREFUSED noise. The navigation is also suppressed outright below.
+  const TTYD = "http://ttyd.invalid:7681";
+  /** The same payload, with a ttyd base on its one host group. */
+  function withBase(l: Live, base: string | null): Live {
+    l.hosts[0]!.attachBase = base;
+    return l;
+  }
+  const attach = (id: string) => block(id).querySelector<HTMLAnchorElement>("[data-attach]");
+
+  test("a row under zmx on a host with a ttyd gets a link to that session", () => {
+    paint(withBase(live([session({ sessionId: "s1", zmxSession: "supa-1a2b3c4d" })]), TTYD));
+    const a = attach("s1")!;
+    expect(a).not.toBeNull();
+    expect(a.getAttribute("href")).toBe("http://ttyd.invalid:7681/?arg=supa-1a2b3c4d");
+    expect(a.getAttribute("target")).toBe("_blank");
+    expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(a.textContent).toBe("attach");
+    expect(a.closest(".live-main")).not.toBeNull();
+  });
+
+  test("the chip sits between the title and the trailing info, not at the end", () => {
+    // WHERE it sits is the whole of the guarantee, because `.live-main` clips
+    // from the right and DOM order is therefore priority order. Appended last —
+    // which is how this shipped — the chip was the first thing the cell dropped:
+    // measured in headless Chrome against the real stylesheet, whole only at
+    // >= 860px of window and INVISIBLE at <= 800px. Emitted here it is whole
+    // down to 690px. A test on the position is the only cheap way to hold that,
+    // since happy-dom has no layout to measure.
+    paint(withBase(live([session({ sessionId: "s1", zmxSession: "supa-1a2b3c4d" })]), TTYD));
+    const main = block("s1").querySelector<HTMLElement>(".live-main")!;
+    const kids = [...main.children].map((c) => c.className.split(" ")[0]);
+    expect(kids).toContain("live-attach");
+    expect(kids.indexOf("live-attach")).toBe(kids.indexOf("live-title") + 1);
+    // Everything the chip must outlive is behind it: the model pill and the age.
+    expect(kids.indexOf("live-attach")).toBeLessThan(kids.indexOf("live-age"));
+    expect(kids.indexOf("live-attach")).toBeLessThan(kids.indexOf("pill"));
+    // And it is NOT the cell's last child, which is the arrangement that failed.
+    expect(main.lastElementChild!.classList.contains("live-attach")).toBe(false);
+  });
+
+  test("a FOLDED row carries the attach link too", () => {
+    // A folded row is a session the panel has stopped shouting about — an idle
+    // one, a ghost — and it is exactly the row you attach to in order to find
+    // out what happened to it. It already worked; this states it, so that a
+    // future change to what a folded row renders has to decide on purpose.
+    const l = withBase(
+      live([
+        session({ sessionId: "s1", zmxSession: "supa-live" }),
+        session({
+          sessionId: "s2",
+          zmxSession: "supa-ghost",
+          state: "idle",
+          // Old enough to fold: no heartbeat inside the stale window.
+          lastHeartbeatIso: new Date(NOW_MS - 3_600_000).toISOString(),
+          lastHeartbeatAgeSeconds: 3600,
+          lastActiveAtMs: NOW_MS - 3_600_000,
+          stateSinceIso: new Date(NOW_MS - 3_600_000).toISOString(),
+        }),
+      ]),
+      TTYD,
+    );
+    paint(l);
+    const folded = document.querySelector<HTMLElement>(".live-fold")!;
+    expect(folded).not.toBeNull();
+    const ghost = folded.querySelector<HTMLElement>('.live-row[data-session="s2"]')!;
+    expect(ghost).not.toBeNull();
+    const a = ghost.querySelector<HTMLAnchorElement>("[data-attach]")!;
+    expect(a).not.toBeNull();
+    expect(a.getAttribute("href")).toBe("http://ttyd.invalid:7681/?arg=supa-ghost");
+  });
+
+  test("no ttyd base on the host — no link, and no placeholder", () => {
+    paint(withBase(live([session({ sessionId: "s1", zmxSession: "supa-1a2b3c4d" })]), null));
+    expect(attach("s1")).toBeNull();
+    expect(block("s1").textContent).not.toContain("attach");
+  });
+
+  test("no zmx name on the session — no link, and no placeholder", () => {
+    // Both shapes of "this session is not under zmx": an explicit null, and a
+    // payload from a server that predates the field.
+    paint(
+      withBase(
+        live([session({ sessionId: "s1", zmxSession: null }), session({ sessionId: "s2" })]),
+        TTYD,
+      ),
+    );
+    expect(attach("s1")).toBeNull();
+    expect(attach("s2")).toBeNull();
+  });
+
+  test("clicking it opens the terminal WITHOUT navigating the page behind it", () => {
+    // The link is inside `[data-parent-row]`, so without its own branch in the
+    // block handler the same click would also route the page to the drill-down.
+    paint(withBase(live([session({ sessionId: "s1", zmxSession: "supa-1a2b3c4d" })]), TTYD));
+    // SUPPRESS THE DEFAULT ACTION, and only it. What is under test is that the
+    // row's own handler does not route the page — the browser opening the tab
+    // is the browser's job, and in happy-dom "opening" it means a real network
+    // fetch at whatever host the fixture names. This listener runs LAST (the
+    // block handler is on the row and bubbles first), so the assertion below
+    // still sees whatever that handler did.
+    const stop = (e: Event) => e.preventDefault();
+    document.addEventListener("click", stop);
+    try {
+      click(attach("s1")!);
+    } finally {
+      document.removeEventListener("click", stop);
+    }
+    expect(location.hash).toBe("");
+    // …while the row around it still routes.
+    click(block("s1").querySelector(".live-title")!);
+    expect(location.hash).toBe("#/session/s1");
+  });
+
+  test("liveAttachUrl: both halves required, trailing slash absorbed, name encoded", () => {
+    expect(liveAttachUrl(TTYD, "supa-1a2b")).toBe("http://ttyd.invalid:7681/?arg=supa-1a2b");
+    expect(liveAttachUrl(TTYD + "/", "supa-1a2b")).toBe("http://ttyd.invalid:7681/?arg=supa-1a2b");
+    expect(liveAttachUrl(null, "supa-1a2b")).toBeNull();
+    expect(liveAttachUrl(TTYD, null)).toBeNull();
+    expect(liveAttachUrl(undefined, undefined)).toBeNull();
+    // The server drops a name like this before it ever reaches a row; the
+    // escaping is done where the URL is built anyway, not one process away.
+    expect(liveAttachUrl(TTYD, "a b&c=d")).toBe("http://ttyd.invalid:7681/?arg=a%20b%26c%3Dd");
+  });
+
+  test("liveAttachUrl refuses a non-http base on its own, whatever the config allows", () => {
+    // `parseConfig` refuses these already. That is a rule in another process at
+    // another time, and this is the function that actually produces an href, so
+    // it does not get to depend on that rule staying as strict as it is today.
+    for (const bad of [
+      "javascript:alert(1)",
+      "data:text/html,<script>alert(1)</script>",
+      "vbscript:msgbox(1)",
+      "//evil.example",
+      "/relative",
+      "ftp://h:7681",
+    ]) {
+      expect(liveAttachUrl(bad, "supa-1a2b")).toBeNull();
+    }
+    // …and an UPPERCASE scheme is not one of them. Schemes are case-insensitive
+    // and parseConfig now accepts "HTTP://…", so a bare startsWith("http")
+    // would have dropped the link on a correct config.
+    expect(liveAttachUrl("HTTP://ttyd.invalid:7681", "supa-1a2b")).toBe(
+      "HTTP://ttyd.invalid:7681/?arg=supa-1a2b",
+    );
+    expect(liveAttachUrl("https://ttyd.invalid", "supa-1a2b")).toBe(
+      "https://ttyd.invalid/?arg=supa-1a2b",
+    );
   });
 });

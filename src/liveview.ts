@@ -122,6 +122,13 @@ export interface LiveSession {
   title: string | null;
   model: string | null;
   cwd: string | null;
+  /**
+   * The zmx/supacode session this row runs inside (live-attach Tier 1), or null
+   * for a session that is not under one — and for every row of a payload that
+   * predates the field. Half of the attach link; the host's `attachBase` is the
+   * other half, and without BOTH the row renders no link at all.
+   */
+  zmxSession?: string | null;
   /** Percent of the context window CONSUMED (so remaining is 100 - this). */
   contextPct: number | null;
   contextTokens: number | null;
@@ -240,6 +247,13 @@ export interface LiveHost {
   /** True only for an rsync'd remote: the case worth a caveat in the panel. */
   synced: boolean;
   /**
+   * This machine's ttyd base URL (`config.liveAttach`), or null when the
+   * dashboard knows of none — in which case no row in this group gets an attach
+   * link, however many of them are under zmx. Absent on a payload that predates
+   * live-attach.
+   */
+  attachBase?: string | null;
+  /**
    * The PR 7 pid sweep's last pass on this host — null on every field until one
    * reports, and absent entirely from a payload that predates the reaper. The
    * panel's only witness to a sweep that has stopped running, a refused >50%
@@ -305,6 +319,42 @@ export function projectedPct(s: LiveSession, lim: Limits | null): number | null 
     w?.resetsInSeconds ?? null,
     w?.estimate?.costBudgetUSD ?? null,
   );
+}
+
+/**
+ * This row's attach URL — the host's ttyd, opened straight onto the session's
+ * own zmx window — or null when the row cannot have one.
+ *
+ * BOTH halves are required and neither is guessable: the base is the host's
+ * `config.liveAttach` entry, the name is what that session's heartbeat carried.
+ * Missing either renders NOTHING — no placeholder and no dead link, because a
+ * link to a ttyd that isn't running is worse than no link.
+ *
+ * `encodeURIComponent` even though the server already holds the name to
+ * `[A-Za-z0-9._-]`: this is the one string on this panel that becomes part of a
+ * URL rather than a text node, and the escaping belongs where the URL is built
+ * rather than one validator away in another process.
+ *
+ * The SCHEME is checked here for the same reason, and the check is deliberately
+ * the crude one. `parseConfig` already refuses anything that is not an http(s)
+ * URL — but that is a rule in another process, enforced at a different time,
+ * and this function is what actually produces an `href`. A client that is safe
+ * only while a server-side validator stays exactly as strict as it is today is
+ * not safe; `javascript:`, `data:` and `vbscript:` all fail `startsWith("http")`
+ * whatever the config ever comes to allow.
+ *
+ * CASE-FOLDED FIRST, and that is not decoration: URL schemes are
+ * case-insensitive, and `parseConfig` now parses with `new URL` instead of a
+ * lowercase-only regex, so `HTTP://host:7681` is a base this function will
+ * really be handed. A bare `startsWith("http")` would drop the link for it and
+ * the row would render nothing, with a correct config, for no stated reason.
+ */
+export function liveAttachUrl(
+  base: string | null | undefined,
+  zmxSession: string | null | undefined,
+): string | null {
+  if (!base || !zmxSession || !base.toLowerCase().startsWith("http")) return null;
+  return `${base.replace(/\/+$/, "")}/?arg=${encodeURIComponent(zmxSession)}`;
 }
 
 /** Row order within a host: waiting for a human, then working, then idle. */
@@ -816,6 +866,8 @@ export function liveRow(
   nowMs: number,
   lim: Limits | null,
   folded = false,
+  /** This host's ttyd base, or null — see `liveAttachUrl`. */
+  attachBase: string | null = null,
 ): HTMLElement {
   const block = el("div", { class: "live-row" });
   block.dataset.session = s.sessionId;
@@ -858,6 +910,12 @@ export function liveRow(
       liveRepaint();
       return;
     }
+    // THE ATTACH LINK, and this branch exists only to get OUT of the way. It is
+    // a real `<a target="_blank">`, so the browser's default action is what
+    // opens the terminal; without the early return the same click would also
+    // route the page behind it to the session's drill-down, and the reader would
+    // come back from the terminal to a page they never navigated.
+    if (t.closest("[data-attach]")) return;
     const agent = t.closest<HTMLElement>("[data-agent]");
     if (agent?.dataset.agent) {
       location.hash = sessionHash + "/agent/" + encodeURIComponent(agent.dataset.agent);
@@ -945,6 +1003,49 @@ export function liveRow(
   }
   main.append(projEl);
   main.append(el("span", { class: "live-title" }, s.title ?? s.sessionId.slice(0, 8)));
+  // THE ATTACH LINK (live-attach Tier 1): this session's terminal, one click
+  // away, served by the host's own ttyd. Drawn only when the host has a ttyd
+  // base AND the session reported a zmx name; neither half is guessable, so a
+  // row missing either shows nothing — no placeholder, no dead link.
+  //
+  // WHERE IT SITS is the whole of what this comment has to say, and the first
+  // version of it claimed a guarantee it did not have. It said the chip was put
+  // in `.live-main` rather than `.live-marks` because the marks cell clips from
+  // the right — true, and useless, because `.live-main` CLIPS FROM THE RIGHT
+  // TOO. Appended last it was simply the first thing main dropped, and
+  // `flex-shrink: 0` cannot help with that: the loss is the cell's clip, not
+  // the chip's sizing.
+  //
+  // So it goes HERE, between the title and the trailing info (the model pill and
+  // the age). DOM order is what a clipping cell drops in, so order IS the
+  // priority: everything after this point is a fact the reader can get from the
+  // drill-down, while this is the one thing on the row that DOES something.
+  // Narrowing now eats the age, then the model, and the chip survives both.
+  //
+  // Measured rather than asserted — headless Chrome, this module's real output
+  // under the real stylesheet, on the widest row this panel draws (a 20ch
+  // project label, `Opus 5 (1M context)`, a 65-character title):
+  //
+  //   appended last:  whole at >= 860px of window, partial 850-810, GONE <= 800
+  //   here:           whole at >= 690px,           partial 680-640, gone <= 630
+  //
+  // i.e. it now survives 170px further down, and stays whole through 800 and 760
+  // where it used to be invisible. Below ~630px nothing survives in this cell
+  // but the twisty, the dot and the title's own 12ch floor, which already
+  // overruns main's box — that is far under the 1100px this panel supports (see
+  // the `.live-main` note in server.ts) and is not a width the chip can be
+  // rescued at without taking the title's place.
+  const attachUrl = liveAttachUrl(attachBase, s.zmxSession);
+  if (attachUrl) {
+    const attach = el(
+      "a",
+      { class: "live-attach", href: attachUrl, target: "_blank", rel: "noopener noreferrer" },
+      "attach",
+    );
+    attach.dataset.attach = "";
+    attach.title = `open this session's terminal (zmx ${s.zmxSession}) in a new tab`;
+    main.append(attach);
+  }
   if (s.model) {
     // Its own column, and it may not wrap: `Opus 5 (1M context)` breaking over
     // two lines is what made the shipped row twice as tall as it needed to be.
@@ -1344,7 +1445,8 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
         Date.parse(b.stateSinceIso) - Date.parse(a.stateSinceIso) ||
         a.sessionId.localeCompare(b.sessionId),
     );
-    for (const s of live) panel.append(liveRow(s, nowMs, lim));
+    const attachBase = h.attachBase ?? null;
+    for (const s of live) panel.append(liveRow(s, nowMs, lim, false, attachBase));
 
     if (folded.length) {
       const fold = el("details", { class: "live-fold" });
@@ -1379,7 +1481,7 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
         } else if (qa !== qb) return qa - qb;
         return a.sessionId.localeCompare(b.sessionId);
       });
-      for (const s of folded) fold.append(liveRow(s, nowMs, lim, true));
+      for (const s of folded) fold.append(liveRow(s, nowMs, lim, true, attachBase));
       panel.append(fold);
     }
   }

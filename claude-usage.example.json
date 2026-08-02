@@ -8,6 +8,9 @@
     "example-mini": "mac",
     "example-laptop": "macpro"
   },
+  "liveAttach": {
+    "mac": "http://example-mini:7681"
+  },
   "remotes": [
     {
       "host": "macpro",

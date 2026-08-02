@@ -179,6 +179,13 @@ export interface StartServerOptions {
    */
   hostAliases?: Record<string, string>;
   /**
+   * Host label → that machine's ttyd base URL, served per host group on
+   * `/api/live` as `attachBase` (see `SyncConfig.liveAttach`). Omitted, no host
+   * offers an attach link — which is what a deployment that has not stood a
+   * ttyd up gets.
+   */
+  liveAttach?: Record<string, string>;
+  /**
    * Mirror file for the live heartbeat store, so a restart doesn't blank the
    * panel. Defaults to `DEFAULT_HEARTBEAT_PATH`; `null` disables persistence
    * (the tests, which must not read or write the repo's real `data/`).
@@ -2195,6 +2202,40 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // browser is polling — a notification you only get while looking at the page
   // is not a notification.
   const notifier = new Notifier({ command: opts.notifyCommand ?? null });
+  // The per-host ttyd bases, as a MAP rather than the config object itself: it
+  // is looked up by a host label that can be a raw hostname off the wire, and a
+  // Map cannot be indexed into Object.prototype whatever shape the caller passed.
+  const attachBases = new Map(Object.entries(opts.liveAttach ?? {}));
+  // THE KEY IS THE HALF `parseConfig` CANNOT CHECK. It validates every VALUE in
+  // `liveAttach` eagerly, and the comment there used to imply that covered the
+  // typo case the way `hostAliases`'s does. It does not: a key naming no host —
+  // "minni" for "mini" — is a perfectly well-formed entry that simply never
+  // matches a lookup, so the attach links do not appear and nothing anywhere
+  // says why. That is the same silent-nothing failure the unaliased-host warning
+  // below exists for, so it gets the same treatment: said once, at startup,
+  // naming the labels that would have worked.
+  //
+  // The vocabulary is what this process can know before any traffic: the labels
+  // the ingest roots declare, this machine's own, and everything `hostAliases`
+  // maps TO. A host that only ever shows up as an unaliased raw sender is not in
+  // it, so this warns rather than throws — the config may be ahead of the roots.
+  if (attachBases.size) {
+    const known = new Set<string>([
+      ...Object.keys(signalLag),
+      store.host,
+      ...Object.values(opts.hostAliases ?? {}),
+    ]);
+    for (const key of attachBases.keys()) {
+      if (!known.has(key)) {
+        console.warn(
+          `[live] config.liveAttach has an entry for "${key}", which is not a ` +
+            `known host label — no live row will ever match it, so that ttyd ` +
+            `base renders no attach link. Known labels: ` +
+            `${[...known].sort().join(", ") || "(none)"}.`,
+        );
+      }
+    }
+  }
   // The rate ceiling in front of `POST /api/event`, per RAW host. Sized from PR
   // 0h's measurement (peak 6 events/s on both machines) with more than 3x
   // headroom, so a tool-heavy turn never notices it — see events.ts.
@@ -3533,6 +3574,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
             cwdName,
           model: rec.latest?.model ?? rec.eventModel,
           cwd: cwd || null,
+          // The zmx/supacode session this row is running inside, sanitized on
+          // ingress (`ZMX_SESSION_RE`). Null on an event-only row and on any
+          // session not under zmx — both mean the same thing to the panel: no
+          // attach link.
+          zmxSession: rec.latest?.zmxSession ?? null,
           // Every counter below is BLOB-ONLY and stays null on an event-only
           // row. That is the honest rendering: the status line is where cost and
           // context live, and a session that has never rendered one has not told
@@ -3696,6 +3742,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
             // worth a caveat in the panel.
             signalLagSeconds: Math.round(lagFor(hostLabel).lagMs / 1000),
             synced: lagFor(hostLabel).remote,
+            // This machine's ttyd, from `config.liveAttach` — the half of the
+            // attach link the sessions cannot carry. Null (the default) means
+            // no row in this group offers one.
+            attachBase: attachBases.get(hostLabel) ?? null,
           })),
       });
     }
@@ -4979,6 +5029,26 @@ const INDEX_HTML = `<!doctype html>
   .live-title { flex: 1 1 auto; min-width: 12ch; overflow: hidden; text-overflow: ellipsis;
     white-space: nowrap; color: var(--muted); font-size: 12px; }
   .live-age { font-size: 11px; white-space: nowrap; color: var(--muted); flex: 0 0 auto; }
+  /* THE ATTACH LINK (live-attach Tier 1): opens this session's terminal in the
+     host's ttyd, in a new tab. Drawn as an outlined chip rather than an
+     underlined link so it reads as an action; muted until hover, because most
+     rows on this panel are not the one you came to attach to.
+
+     "flex: 0 0 auto" — the shrink half is what earns its place: its neighbours
+     here are elastic (the title has a 12ch floor, the project cell shrinks to
+     nothing) and a chip that shrank with them would read as "att" and then as
+     nothing. But shrink was never the failure mode this rule was blamed for.
+     ".live-main" clips from the right exactly as ".live-marks" does, so a chip
+     appended LAST vanished out of the cell's right edge whatever its flex said.
+     That is fixed in the DOM and not here — liveRow emits the chip between the
+     title and the trailing model/age, so the clip eats those instead, and that
+     comment carries the arithmetic. Measured in headless Chrome against this
+     stylesheet and a real renderLivePanel row (widest case): whole down to
+     690px of window, against 860px when it was appended last. */
+  .live-attach { flex: 0 0 auto; font-size: 11px; white-space: nowrap;
+    border: 1px solid var(--border); border-radius: 999px; padding: 0 8px;
+    color: var(--muted); text-decoration: none; }
+  .live-attach:hover { color: var(--accent2); border-color: var(--accent2); }
   .live-age.working { color: var(--accent2); }
   /* The one label on the page allowed to shout. It carries the age of a prompt
      nobody has answered, which is the only number here with a person waiting

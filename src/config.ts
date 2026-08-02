@@ -102,6 +102,25 @@ export interface SyncConfig {
    */
   hostAliases?: Record<string, string>;
   /**
+   * Host label → base URL of that machine's ttyd, for the LIVE panel's **attach**
+   * link (live-attach Tier 1).
+   *
+   *   "liveAttach": { "mini": "http://example-mini:7681" }
+   *
+   * A live session row whose host has a base here and whose heartbeat carried a
+   * `zmxSession` links to `<base>/?arg=<session>` — `scripts/live-attach.sh` is
+   * the ttyd that serves it. Absent, or a host with no entry, renders no link at
+   * all; the dashboard never proxies a terminal, so auth is ttyd's problem and
+   * the tailnet is the boundary.
+   *
+   * THE KEY IS A DASHBOARD HOST LABEL — the right-hand side of `hostAliases`,
+   * not a raw hostname. `parseConfig` validates the VALUES here and cannot
+   * validate the keys (it has no idea what hosts exist), so a typo'd label is a
+   * legal config that simply renders nothing. `startServer` warns about one at
+   * startup, against the labels the roots and `hostAliases` name.
+   */
+  liveAttach?: Record<string, string>;
+  /**
    * Command to forward the two attention-worthy live events to (a session that
    * needs a human, and a long-running session that just went quiet). Absent —
    * the default — means no forwarding at all, which is what every deployment
@@ -237,6 +256,75 @@ export function parseConfig(text: string): SyncConfig {
     }
   }
 
+  // `liveAttach` is a flat host-label → ttyd base URL map, checked here for a
+  // reason this map alone has: its value becomes the `href` of a link on the
+  // page, and the client then appends `/?arg=<name>` to it.
+  //
+  // ONLY THE VALUES. This used to claim the eager check bought what
+  // `hostAliases`'s does — "a typo renders nothing, silently" — and it does not:
+  // the typo that renders nothing is a wrong KEY, and this function has no idea
+  // which host labels exist. `startServer` is where a key can be checked, and it
+  // warns there. What is validated here is the value, which is worth doing
+  // eagerly because it ends up in an href.
+  //
+  // PARSED, NOT PATTERN-MATCHED. This was `/^https?:\/\/\S+$/`, and a regex is
+  // the wrong tool for all three of the things that matter here:
+  //
+  //   * SCHEME CASE. URLs are case-insensitive in the scheme, so `HTTP://h` is a
+  //     perfectly good base — and the regex crashed startup over it. `new URL`
+  //     normalizes it, so it is now simply accepted.
+  //   * QUERY AND FRAGMENT. `\S+` happily admitted `http://h:7681/?foo=1`, which
+  //     the client turns into `http://h:7681/?foo=1/?arg=name` — an href that is
+  //     not a URL to anything. Refused here, where there is a config line to
+  //     point at, rather than silently producing a dead link on every row of
+  //     that host.
+  //   * WHAT `\S` DOES NOT COVER. A literal NUL is not whitespace, so the regex
+  //     passed it — and `new URL` does NOT catch it either, which is worth
+  //     stating because it is the obvious assumption and it is wrong: the URL
+  //     parser STRIPS leading and trailing C0 controls and percent-encodes an
+  //     embedded one, so `"http://h:7681\0"` parses cleanly as `http:`. Since
+  //     the value kept below is the original string and not the parser's
+  //     serialization, that NUL would have gone straight into an href. Hence
+  //     the explicit control/whitespace refusal ahead of the parse — the parser
+  //     answers "is this a URL", not "is this the string you think it is".
+  //
+  // The scheme allow-list stays the point of the exercise: a base is going into
+  // an href, and `javascript:` must never reach the panel.
+  let liveAttach: Record<string, string> | undefined;
+  if (o.liveAttach !== undefined) {
+    if (!o.liveAttach || typeof o.liveAttach !== "object" || Array.isArray(o.liveAttach)) {
+      throw new Error("config.liveAttach must be an object");
+    }
+    // Null-prototype for the same reason `hostAliases` is: it is indexed by a
+    // host label that can arrive over the wire (an unaliased sender is grouped
+    // under its raw name), and `"constructor"` on a plain object resolves
+    // through Object.prototype to a function that would then become a URL.
+    liveAttach = Object.create(null) as Record<string, string>;
+    for (const [k, v] of Object.entries(o.liveAttach as Record<string, unknown>)) {
+      let u: URL | null = null;
+      // No control character, no whitespace, anywhere in the string — checked
+      // BEFORE the parse, for the reason in the note above.
+      if (typeof v === "string" && v && !/[\u0000-\u0020\u007f]/.test(v)) {
+        try {
+          u = new URL(v);
+        } catch {
+          u = null;
+        }
+      }
+      if (!u || (u.protocol !== "http:" && u.protocol !== "https:") || u.search || u.hash) {
+        throw new Error(
+          `config.liveAttach["${k}"] must be an http(s) base URL with no query or fragment ` +
+            `(e.g. "http://example-mini:7681")`,
+        );
+      }
+      // The trailing-slash trim stays, and it is trimmed off the ORIGINAL string
+      // rather than off `u.href`: `new URL("http://h:7681")` normalizes to a
+      // trailing "/" of its own, so re-serializing would hand the client a base
+      // it then turns into `//?arg=`.
+      liveAttach[k] = (v as string).replace(/\/+$/, "");
+    }
+  }
+
   const remotes: RemoteConfig[] = ((o.remotes as unknown[]) ?? []).map((r, i) => {
     if (!r || typeof r !== "object") {
       throw new Error(`config.remotes[${i}] must be an object`);
@@ -297,6 +385,7 @@ export function parseConfig(text: string): SyncConfig {
     fableWeeklyOffsetUSD: o.fableWeeklyOffsetUSD as number | undefined,
     weeklyWindowStartISO: o.weeklyWindowStartISO as string | undefined,
     hostAliases,
+    liveAttach,
     notifyCommand,
   };
 }

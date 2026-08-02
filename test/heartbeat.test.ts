@@ -110,6 +110,43 @@ describe("parseHeartbeat", () => {
     expect(p!.cwd).toBe("");
   });
 
+  test("accepts a zmxSession, and DROPS one that isn't a zmx name", () => {
+    // It becomes a `?arg=` in an attach URL on the page, so a name that is not
+    // charset-clean has no useful reading — there is no such zmx session — and
+    // the row simply loses its link (the beat itself is never rejected for it).
+    expect(parseHeartbeat({ ...GOOD, zmxSession: "supa-1a2b3c4d" })!.zmxSession).toBe(
+      "supa-1a2b3c4d",
+    );
+    expect(parseHeartbeat(GOOD)!.zmxSession).toBeNull();
+    for (const bad of [
+      "supa 1a2b",
+      "supa/../etc",
+      "supa'\"><script>",
+      "supa\nname",
+      "a".repeat(65),
+      "",
+      42,
+      null,
+      // PADDED NAMES ARE NOT THE SAME NAME. Trimming these to a legal value
+      // would hand the row a link to a DIFFERENT session — and the ttyd behind
+      // it runs `zmx attach` writable, which creates whatever it cannot find.
+      " supa-1a2b",
+      "supa-1a2b ",
+      "  supa-other  ",
+      "\tsupa-1a2b",
+      "supa-1a2b\n",
+      "   ",
+    ]) {
+      const p = parseHeartbeat({ ...GOOD, zmxSession: bad });
+      expect(p).not.toBeNull();
+      expect(p!.zmxSession).toBeNull();
+    }
+    // Cut at the boundary, never truncated into some other session's name.
+    expect(parseHeartbeat({ ...GOOD, zmxSession: "a".repeat(64) })!.zmxSession).toBe(
+      "a".repeat(64),
+    );
+  });
+
   test("out-of-range numerics are refused, not clamped", () => {
     expect(parseHeartbeat({ ...GOOD, contextPct: 140 })!.contextPct).toBeNull();
     expect(parseHeartbeat({ ...GOOD, contextPct: NaN })!.contextPct).toBeNull();

@@ -90,7 +90,8 @@ fi
 # that is the field Claude Code actually populates; `used_percentage` is the
 # fallback. sessionDurationMs is wall clock and advances on every render even
 # when idle, so it is an age, never a work signal — the server treats it as such.
-body="$(printf '%s' "$input" | jq -c --arg host "$HOST" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+body="$(printf '%s' "$input" | jq -c --arg host "$HOST" --arg zmx "${ZMX_SESSION:-}" \
+  --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
   def n: if type == "number" then . else null end;
   {
     host: $host,
@@ -111,7 +112,22 @@ body="$(printf '%s' "$input" | jq -c --arg host "$HOST" --arg at "$(date -u +%Y-
     sessionDurationMs: (.cost.total_duration_ms | n),
     sessionName: (.session_name // null),
     capturedAt: $at
-  }' 2>/dev/null || true)"
+  }
+  # The zmx/supacode session this Claude runs inside, from the environment
+  # (`$ZMX_SESSION`) — nothing in the status-line blob names it. OMITTED rather
+  # than sent as null when there is none: this is the payload every open session
+  # sends every ~10s, and absent already means "not under zmx".
+  #
+  # CAPPED HERE TOO, at the same 64 the server enforces (ZMX_SESSION_RE), and
+  # the cap is about the WHOLE BEAT rather than about this one field. This is
+  # the only value in the payload that comes from the environment instead of
+  # from the status-line blob, so its length is bounded by nothing the CLI
+  # controls — and the beat is read behind a byte cap that answers 413 for the
+  # ENTIRE body. Without this guard one oversized env var does not cost the
+  # attach link, it costs the row: cost, context and state all stop arriving and
+  # the session vanishes from the panel. Dropped rather than truncated, for the
+  # reason the server drops it — a cut zmx name names some other session.
+  + (if $zmx == "" or ($zmx | length) > 64 then {} else { zmxSession: $zmx } end)' 2>/dev/null || true)"
 [ -n "$body" ] || exit 0
 
 # --max-time 1: the caller has already backgrounded us, but a hung connection

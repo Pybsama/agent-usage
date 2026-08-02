@@ -2606,6 +2606,9 @@ describe("POST /api/heartbeat + GET /api/live", () => {
       rateLimitsDir: join(dir, "no-ratelimits"),
       heartbeatPath: null,
       hostAliases: { "example-laptop": "macpro", "example-mini": "mini" },
+      // One host has a ttyd and the other does not — both halves of the attach
+      // link's "no base, no link" rule, in one payload.
+      liveAttach: { mini: "http://example-mini:7681" },
     });
     lbase = `http://127.0.0.1:${live.port}`;
   });
@@ -2745,6 +2748,91 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(fresh.project).toBe("never-ingested");
     expect(fresh.projectPending).toBe(true);
     expect(fresh.title).toBe("never-ingested");
+  });
+
+  test("/api/live serves zmxSession per session and attachBase per host", async () => {
+    // The two halves of the attach link, from the two places they come from:
+    // the beat (the zmx name) and the config (the host's ttyd).
+    expect(
+      (await beat(hbBody({ sessionId: "zmx-ok", zmxSession: "supa-1a2b3c4d" }))).status,
+    ).toBe(200);
+    // A malformed name is DROPPED and the beat is still accepted — the row
+    // renders normally, it just has no link (see ZMX_SESSION_RE).
+    expect(
+      (await beat(hbBody({ sessionId: "zmx-bad", zmxSession: "supa 1a2b'\"><script>" })))
+        .status,
+    ).toBe(200);
+
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const sessions = body.hosts.flatMap((h: any) => h.sessions);
+    expect(sessions.find((s: any) => s.sessionId === "zmx-ok").zmxSession).toBe(
+      "supa-1a2b3c4d",
+    );
+    expect(sessions.find((s: any) => s.sessionId === "zmx-bad").zmxSession).toBeNull();
+    expect(sessions.find((s: any) => s.sessionId === "s1").zmxSession).toBeNull();
+
+    expect(body.hosts.find((h: any) => h.host === "mini").attachBase).toBe(
+      "http://example-mini:7681",
+    );
+    // A host the config says nothing about offers no link, however many of its
+    // sessions are under zmx.
+    expect(body.hosts.find((h: any) => h.host === "macpro").attachBase).toBeNull();
+  });
+
+  test("a liveAttach key naming no known host is WARNED about at startup", async () => {
+    // The failure `parseConfig` cannot catch: it validates the values in this
+    // map and has no idea which host labels exist, so `"minni"` is a perfectly
+    // legal entry that matches nothing and renders nothing, silently — the same
+    // shape as the unaliased-host case, and it gets the same one-line warning.
+    const warnings: string[] = [];
+    const realWarn = console.warn;
+    console.warn = (...a: unknown[]) => void warnings.push(a.join(" "));
+    let s: RunningServer | undefined;
+    try {
+      s = await startServer({
+        store,
+        port: 0,
+        host: "127.0.0.1",
+        roots: [],
+        rateLimitsDir: join(dir, "no-ratelimits"),
+        heartbeatPath: null,
+        hostAliases: { "example-mini": "mini" },
+        liveAttach: { minni: "http://example-mini:7681", mini: "http://example-mini:7681" },
+      });
+    } finally {
+      console.warn = realWarn;
+    }
+    await s!.stop();
+    const hit = warnings.find((w) => w.includes("config.liveAttach"));
+    expect(hit).toBeDefined();
+    expect(hit).toContain('"minni"');
+    expect(hit).toContain("not a known host label");
+    // The label that IS known does not get one — otherwise the warning is noise
+    // on every correct config and stops being read.
+    expect(warnings.filter((w) => w.includes("config.liveAttach")).length).toBe(1);
+  });
+
+  test("a liveAttach map that is entirely correct says nothing at startup", async () => {
+    const warnings: string[] = [];
+    const realWarn = console.warn;
+    console.warn = (...a: unknown[]) => void warnings.push(a.join(" "));
+    let s: RunningServer | undefined;
+    try {
+      s = await startServer({
+        store,
+        port: 0,
+        host: "127.0.0.1",
+        roots: [],
+        rateLimitsDir: join(dir, "no-ratelimits"),
+        heartbeatPath: null,
+        hostAliases: { "example-mini": "mini" },
+        liveAttach: { mini: "http://example-mini:7681" },
+      });
+    } finally {
+      console.warn = realWarn;
+    }
+    await s!.stop();
+    expect(warnings.filter((w) => w.includes("config.liveAttach"))).toEqual([]);
   });
 
   test("/api/live carries state, stateSinceIso and burnPerHour", async () => {

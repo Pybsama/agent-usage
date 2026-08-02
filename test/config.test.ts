@@ -144,6 +144,83 @@ describe("parseConfig", () => {
       parseConfig(JSON.stringify({ hostAliases: { "example-mini": 3 } })),
     ).toThrow(/must be a non-empty string/);
   });
+
+  test("parses liveAttach (host label -> ttyd base URL), trailing slash trimmed", () => {
+    const cfg = parseConfig(
+      JSON.stringify({ liveAttach: { mini: "http://example-mini:7681/" } }),
+    );
+    // Trimmed on the way in so the client's `<base>/?arg=` cannot produce `//?arg=`.
+    expect(cfg.liveAttach).toEqual({ mini: "http://example-mini:7681" });
+    expect(parseConfig("{}").liveAttach).toBeUndefined();
+  });
+
+  test("rejects a liveAttach value that is not an http(s) base URL", () => {
+    // The value becomes the href of a link on the page, so this is the one
+    // config map where a wrong-shaped value is more than a typo.
+    expect(() => parseConfig(JSON.stringify({ liveAttach: "http://x" }))).toThrow(
+      /liveAttach must be an object/,
+    );
+    for (const bad of [
+      "javascript:alert(1)",
+      "example-mini:7681",
+      "",
+      7681,
+      // Not a URL at all, or not an http(s) one: `new URL` catches the first
+      // kind and the scheme allow-list catches ftp.
+      "http://",
+      "http://h ost:7681",
+      "https://",
+      "ftp://example-mini:7681",
+      "//example-mini:7681",
+      // CONTROL CHARACTERS, and the NUL is the one worth naming. Built from a
+      // char code because a literal NUL in a source file makes git treat the
+      // file as binary. `new URL` does NOT reject any of these — it strips a
+      // leading/trailing C0 control and percent-encodes an embedded one, so all
+      // three parse cleanly as `http:` — and the value the config keeps is the
+      // ORIGINAL string, so without the explicit control check a NUL would have
+      // reached an href on the panel. The old regex missed it for the reason it
+      // was always going to: a NUL is not whitespace, so `\S` matched it.
+      `http://example-mini:7681${String.fromCharCode(0)}`,
+      `${String.fromCharCode(0)}http://example-mini:7681`,
+      `http://example-mini:7681/pa${String.fromCharCode(0)}th`,
+      "http://example-mini:7681/a\nb",
+      " http://example-mini:7681",
+    ]) {
+      expect(() => parseConfig(JSON.stringify({ liveAttach: { mini: bad } }))).toThrow(
+        /must be an http\(s\) base URL/,
+      );
+    }
+  });
+
+  test("a liveAttach base may not carry a query or a fragment", () => {
+    // The client appends `/?arg=<zmx name>` to this string, so a base that
+    // already has a `?` or a `#` does not produce a URL to anything — and the
+    // failure would be a dead link on every row of that host, not an error.
+    for (const bad of [
+      "http://example-mini:7681/?a=1",
+      "http://example-mini:7681?a=1",
+      "http://example-mini:7681/#frag",
+      "http://example-mini:7681#frag",
+    ]) {
+      expect(() => parseConfig(JSON.stringify({ liveAttach: { mini: bad } }))).toThrow(
+        /no query or fragment/,
+      );
+    }
+  });
+
+  test("a liveAttach scheme in caps is a valid URL, not a startup crash", () => {
+    // URLs are case-insensitive in the scheme. The regex this replaced refused
+    // "HTTP://…" outright, which turned a legal config line into a server that
+    // would not boot. The value is kept VERBATIM — only the trailing slash is
+    // trimmed — because re-serializing `new URL` would add a "/" back and the
+    // client's `<base>/?arg=` would then emit `//?arg=`.
+    expect(
+      parseConfig(JSON.stringify({ liveAttach: { mini: "HTTP://example-mini:7681" } })).liveAttach,
+    ).toEqual({ mini: "HTTP://example-mini:7681" });
+    expect(
+      parseConfig(JSON.stringify({ liveAttach: { mini: "HTTPS://example-mini/" } })).liveAttach,
+    ).toEqual({ mini: "HTTPS://example-mini" });
+  });
 });
 
 describe("root resolution", () => {

@@ -275,6 +275,9 @@ async function serve(argv: string[]): Promise<void> {
     // dashboard's host labels; without it every machine shows up under its own
     // real hostname in the live panel (see `SyncConfig.hostAliases`).
     hostAliases: cfg?.hostAliases,
+    // Per-host ttyd bases, so a live row under zmx can offer an attach link
+    // (see `SyncConfig.liveAttach`). Absent — no links.
+    liveAttach: cfg?.liveAttach,
     // Off unless the config asks for it: forwards "needs a human" and "probably
     // finished" to a user command (see `SyncConfig.notifyCommand`).
     notifyCommand: cfg?.notifyCommand,

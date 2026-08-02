@@ -231,6 +231,33 @@ export const SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
  */
 export const HOST_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
+/**
+ * The zmx/supacode session a Claude session runs inside (`$ZMX_SESSION`), as
+ * the capture script reports it.
+ *
+ * DROPPED rather than escaped when it doesn't match: the panel interpolates
+ * this name into a ttyd attach URL (`?arg=<name>`), so a value carrying a
+ * quote, a scheme or a newline has no useful reading — there is no such zmx
+ * session — and admitting one only moves the decision to whoever builds the
+ * href. Same charset as a session id, at the length `zmx` names actually take.
+ */
+export const ZMX_SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+/**
+ * The zmx session name off a heartbeat body, or null when it isn't one.
+ *
+ * The RAW string is tested — deliberately NOT trimmed first. Trimming and then
+ * validating makes `"  supa-other  "` the legal name of a DIFFERENT session, and
+ * the ttyd this feeds runs `zmx attach <name>` with `-W`, which CREATES the
+ * session it cannot find. So whitespace is not a formatting nuisance to clean
+ * up here; it is a value the sender never sends and whose only reading would be
+ * "some other session". Anything `ZMX_SESSION_RE` rejects becomes null.
+ */
+export function parseZmxSession(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  return ZMX_SESSION_RE.test(raw) ? raw : null;
+}
+
 /** One condensed status-line blob, exactly as the capture script sends it. */
 export interface Heartbeat {
   /** RAW `hostname -s` of the sender — mapped to the config vocabulary later. */
@@ -255,6 +282,13 @@ export interface Heartbeat {
   sessionDurationMs: number | null;
   /** The real session title straight from the blob (`session_name`). */
   sessionName: string | null;
+  /**
+   * The zmx/supacode session this Claude is running inside, or null — which
+   * covers BOTH "not under zmx" and "a sender that predates the field", the
+   * same "this pipe has never delivered" reading every other nullable here has.
+   * It is what the panel's attach link opens.
+   */
+  zmxSession: string | null;
   /** Sender's clock at capture. DIAGNOSTIC ONLY — see the file header. */
   capturedAt: string | null;
 }
@@ -711,6 +745,10 @@ export function parseHeartbeat(raw: unknown): Heartbeat | null {
     sessionCostUSD: num(o.sessionCostUSD, 0, 1e9),
     sessionDurationMs: num(o.sessionDurationMs, 0, Number.MAX_SAFE_INTEGER),
     sessionName: str(o.sessionName, 200),
+    // Not `str`, which truncates: an over-long or off-charset name is dropped
+    // outright, because a cut zmx name is some OTHER session's name (see
+    // `ZMX_SESSION_RE`).
+    zmxSession: parseZmxSession(o.zmxSession),
     capturedAt: str(o.capturedAt, 40),
   };
 }
