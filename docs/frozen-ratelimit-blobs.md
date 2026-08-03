@@ -50,7 +50,7 @@ reset 44 hours ago.
    This protects the dashboard against hosts still running the old capture
    script and against pre-existing poisoned files.
 
-3. **Window expiry** — `buildLimits()` in `src/server.ts` no longer shows a
+3. **Window expiry** — `buildLimits()` in `src/limits.ts` no longer shows a
    window whose reset has passed (briefly "n/a" after a rollover instead of
    last week's number), and rolls the weekly *cost* window forward so
    "Fable 5 this week" pins to the new week. Frozen-ness feeds the `stale`

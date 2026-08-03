@@ -106,7 +106,11 @@ once both cover a full day.
 | `src/format.ts` | Token/cost formatting, date buckets, chart scaling (shared, tested) |
 | `src/ratelimits.ts` | Parse/read realtime 5h/weekly usage-limit snapshots |
 | `src/pace.ts` | Burn rate vs. allowance for a limit window ("will it last?") |
-| `src/server.ts` | `Bun.serve` dashboard: JSON API + inline HTML shell |
+| `src/server.ts` | `Bun.serve` dashboard **wiring**: `StartServerOptions` → the live layer's long-lived objects, the ingest/reaper timers, the inline HTML shell. Re-exports the four modules below, so `main.ts` and the tests import from one place |
+| `src/http.ts` | The HTTP primitives every route is built from: the JSON envelope, the bounded-ingress preamble (`Content-Length` first, bounded drain on refusal), the query-param clamp |
+| `src/limits.ts` | Rate-limit + calibration arithmetic: the 5h/weekly windows, the estimated Fable gauge, the `?window=` vocabulary the recent/series/concurrency routes share |
+| `src/transcripts.ts` | Every on-demand read of a `.jsonl` file: source-key resolution, budgeted streaming, the prompt/tool/effort/agent collectors |
+| `src/routes.ts` | The route **table** (path → method → handler) and `ServerContext`, the written-down list of what a route may reach |
 | `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts. Boots through `mount()`, called by a `#app` guard at the bottom of the file — so importing it in a test paints nothing and installs no timer |
 | `src/pref.ts` | Every `localStorage` read/write, behind a try/catch — a blocked origin loses the preference, not the page. Both directions: an unguarded READ at module scope blanked the client outright, and an unguarded WRITE inside a click handler abandoned the repaint after it (safe to swallow only because every caller sets its in-memory state first) |
 | `src/liveview.ts` | LIVE panel rendering (rows, the subagent tree, the click contract, the 10 s swap) — split out of `webclient.ts` so it can be DOM-tested; imports nothing from it |
@@ -464,6 +468,31 @@ bar width, so a 90-day chart fills the page while a short one stays at its 320px
 floor instead of spreading four bars across the window.
 
 **JSON API.**
+
+Routes are dispatched from a `Map` keyed on path, then on method (`src/routes.ts`).
+Two consequences worth stating, because one of them changed: an **unknown path is
+`404 {"error":"not found"}`**, and a **known path asked with a method it does not
+implement is `405 {"error":"method not allowed"}`** with an `Allow` header naming
+the methods it does.
+
+That 405 is a **behaviour change on every route, not just the six the if-chain
+guarded.** Only those six (`POST /api/limits/calibrate`, `/api/heartbeat`,
+`/api/attention`, `/api/event`, `/api/reaper`, and `GET /api/live`) carried the
+method in their `if` condition, so a wrong verb on one of them fell through to
+the bottom of the chain and answered 404 — those are the ones that went 404 →
+405. The other 25 paths tested the path ALONE, so they answered **any** verb —
+`POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS` — with `200` and the full payload,
+as if it had been a `GET`. Those now answer 405 as well. Nothing in this repo
+relied on it: no capture script, hook or client sends anything but `GET`/`POST`,
+and the server never implemented CORS, so an `OPTIONS` preflight was never
+answerable here in the first place (it got the 200-with-a-JSON-body that no
+browser accepts as a preflight).
+
+`HEAD` is dispatched as `GET` — the body is dropped on the way out — and `Allow`
+names `HEAD` on the routes that do it. The exception is `GET /api/live`, which
+refuses `HEAD` with a 405: its poll advances live-session state and can send a
+push notification, so a `curl -I` or an uptime monitor must not run it. The
+per-route 400/404/409 rules below are unchanged.
 
 | Route | Returns |
 |---|---|

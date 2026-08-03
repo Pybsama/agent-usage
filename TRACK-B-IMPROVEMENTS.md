@@ -149,6 +149,6 @@ abandon single-writer.
 
 Pipeline + cadences: `TRACK-B-PIPELINE.md`. Design rationale + Track A
 post-mortem + the escape-hatch decision: `PLAN-trackB-grafana.md`. Code:
-`src/store.ts` (`metricsRows`, `dayTotalsFor`), `src/server.ts` (`/metrics`,
+`src/store.ts` (`metricsRows`, `dayTotalsFor`), `src/routes.ts` (`/metrics`,
 `/api/usage`), `src/metrics.ts`, `deploy/*.plist`. Netgate side: the scrape file
 and dashboard JSON named in `TRACK-B-PIPELINE.md` §8.

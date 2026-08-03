@@ -85,6 +85,56 @@ const get = async (path: string) => {
   return { status: r.status, body: await r.json() };
 };
 
+describe("the route table's dispatch", () => {
+  // The two answers the old if-chain could not tell apart. Every route used to
+  // be `if (path === "…")`, so a KNOWN path asked with the wrong verb fell all
+  // the way through to the not-found line at the bottom and answered 404 —
+  // indistinguishable from a path that does not exist, on a server whose only
+  // client is a browser that would then have no way to learn it used the wrong
+  // method. The table keys methods, so the two are now different statuses.
+  // `Allow` NAMES HEAD TOO. The header is built from the entry's methods plus
+  // HEAD when the GET handler is HEAD-dispatchable, not from the entry's keys:
+  // a route that answers HEAD but advertises `Allow: GET` is an RFC 9110 §10.2.1
+  // violation, and a client that trusts it falls back to full GETs it did not
+  // need. (`/api/live` is the one GET route that does NOT serve HEAD, and its
+  // `Allow` says `GET` alone — see its own test.)
+  test("a known path with the wrong method is 405, and says what it allows", async () => {
+    const r = await fetch(base + "/api/summary", { method: "POST" });
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("GET, HEAD");
+    expect((await r.json()).error).toBe("method not allowed");
+  });
+
+  test("an unknown path is still 404, whatever the method", async () => {
+    for (const method of ["GET", "POST"]) {
+      const r = await fetch(base + "/api/no-such-route", { method });
+      expect(r.status).toBe(404);
+      expect(r.headers.get("allow")).toBeNull();
+      expect((await r.json()).error).toBe("not found");
+    }
+  });
+
+  // The table is a `Map` and not an object literal precisely for this: a plain
+  // object would answer `routes["constructor"]` with a function, and the lookup
+  // would then try to call `Object`'s constructor as a route entry.
+  test("a path named after an Object.prototype key is a plain 404", async () => {
+    for (const path of ["/constructor", "/__proto__", "/toString"]) {
+      const r = await fetch(base + path);
+      expect(r.status).toBe(404);
+      expect((await r.json()).error).toBe("not found");
+    }
+  });
+
+  // The if-chain's read routes tested the PATH only, so HEAD read as a GET on
+  // all of them but `/api/live` (the one that also tested the method). Keeping
+  // that means the table maps HEAD onto the GET handler rather than 405ing it,
+  // everywhere except the opted-out `/api/live`.
+  test("HEAD is dispatched as GET, not refused", async () => {
+    const r = await fetch(base + "/api/summary", { method: "HEAD" });
+    expect(r.status).toBe(200);
+  });
+});
+
 describe("GET /api/summary", () => {
   test("returns all-time, today, week, month totals and unknown bucket", async () => {
     const { status, body } = await get("/api/summary");
@@ -2858,12 +2908,37 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect((await beat(hbBody())).status).toBe(200);
   });
 
-  test("a GET is not the heartbeat route (the method guard is in the condition)", async () => {
-    expect((await fetch(lbase + "/api/heartbeat")).status).toBe(404);
+  // 405, not 404, SINCE THE ROUTE TABLE. The method used to ride along in the
+  // `if` condition, so a wrong-verb request fell through the whole chain to the
+  // not-found line — telling a client the route does not exist when what is
+  // wrong is the verb. `Allow` names what the path does answer.
+  test("a GET is not the heartbeat route — 405, with an Allow header", async () => {
+    const r = await fetch(lbase + "/api/heartbeat");
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("POST");
+    expect((await r.json()).error).toBe("method not allowed");
   });
 
-  test("a POST is not the /api/live route", async () => {
-    expect((await fetch(lbase + "/api/live", { method: "POST" })).status).toBe(404);
+  test("a POST is not the /api/live route — 405, with an Allow header", async () => {
+    const r = await fetch(lbase + "/api/live", { method: "POST" });
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("GET");
+  });
+
+  // THE ONE READ ROUTE HEAD MUST NOT REACH. Every other read route answers HEAD
+  // by running its GET handler and dropping the body, which is what the if-chain
+  // did and what RFC 9110 wants. `/api/live` is different because its handler is
+  // not pure: the poll folds derived live state through `applyDerived` (which
+  // writes back via `heartbeats.setDerived`) and can fire a push notification.
+  // A `curl -I` or an uptime monitor must not drive session state or ring a
+  // phone, so the entry opts out with `headOk: false` — and, since it does not
+  // serve HEAD, its `Allow` must not claim it.
+  test("HEAD is refused on /api/live — 405, and Allow does not claim HEAD", async () => {
+    const r = await fetch(lbase + "/api/live", { method: "HEAD" });
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("GET");
+    // The route itself still works — the opt-out is HEAD-only.
+    expect((await fetch(lbase + "/api/live")).status).toBe(200);
   });
 
   test("/api/live groups by resolved host and attributes project/title from the DB", async () => {
@@ -3649,8 +3724,10 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect((await attend(attnBody({ sessionId: "never-heard-of-it" }))).status).toBe(200);
   });
 
-  test("a GET is not the attention route (the method guard is in the condition)", async () => {
-    expect((await fetch(lbase + "/api/attention")).status).toBe(404);
+  test("a GET is not the attention route — 405, with an Allow header", async () => {
+    const r = await fetch(lbase + "/api/attention");
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("POST");
   });
 
   test("a throttled beat answers 200 without resolving a host", async () => {
@@ -3765,8 +3842,10 @@ describe("POST /api/event", () => {
     expect(chunked.status).toBe(411);
   });
 
-  test("a GET is not the event route (the method guard is in the condition)", async () => {
-    expect((await fetch(lbase + "/api/event")).status).toBe(404);
+  test("a GET is not the event route — 405, with an Allow header", async () => {
+    const r = await fetch(lbase + "/api/event");
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("POST");
   });
 
   test("THE ACCEPTANCE TEST, server-side: working on submit, working through a long tool call, idle on Stop", async () => {

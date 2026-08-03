@@ -79,8 +79,8 @@ often does it update?"**
 |---|---|---|---|
 | Laptop → mini push (rsync) | **60 s** | `deploy/com.rune.claude-usage-push.plist` `StartInterval 60` + mtime guard (idle ticks skip the SSH entirely) | Laptop usage lags ~1 min while active; idle costs nothing |
 | Mini ingest into SQLite | **1 min** | `deploy/com.rune.claude-usage-serve.plist` `--interval 1` | Mini-local usage visible ~1 min; pushed laptop rows ingested at next tick |
-| `/metrics` render cache (token/cost rows) | **60 s** | `src/server.ts` `METRICS_CACHE_MS` | The expensive SQL rollup is recomputed at most once/min |
-| `/metrics` rate-limit gauges | **every scrape** (not cached) | `src/server.ts` `/metrics` route | Reset countdown + stale flag are always point-in-time |
+| `/metrics` render cache (token/cost rows) | **60 s** | `src/routes.ts` `METRICS_CACHE_MS` | The expensive SQL rollup is recomputed at most once/min |
+| `/metrics` rate-limit gauges | **every scrape** (not cached) | `src/routes.ts` `/metrics` route | Reset countdown + stale flag are always point-in-time |
 | Prometheus scrape | **60 s** | `netgate: core/prometheus/scrape.d/claude-usage.yml` `scrape_interval` | New sample per series each minute |
 | Grafana dashboard auto-refresh | **60 s** | dashboard JSON `refresh` | Panels re-query each minute |
 | Grafana time-series bucket (`increase` window) | **2 min** | dashboard JSON panel `interval` (Min interval) | Each bar sums a 2-min bucket; must stay ≥ ~2× the 60 s scrape (see §5) |
@@ -232,8 +232,9 @@ valid match-all regex for PromQL.)
 ## 8. Key files & commits
 
 **claude-usage:** `src/metrics.ts` (renderer), `src/store.ts` (`metricsRows`,
-`hourTotalsByProject`), `src/server.ts` (`/metrics` route + `limitsGauges` +
-`/api/usage?bucket=hour`), `src/ratelimits.ts`, `src/pricing.ts`,
+`hourTotalsByProject`), `src/routes.ts` (`/metrics` route +
+`/api/usage?bucket=hour`), `src/limits.ts` (`limitsGauges`),
+`src/ratelimits.ts`, `src/pricing.ts`,
 `deploy/*.plist` (push plist: 60 s + mtime guard), `deploy/ROLLOUT-metrics.md`.
 Endpoint merged as `db1d020`.
 

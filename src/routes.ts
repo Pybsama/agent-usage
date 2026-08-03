@@ -1,0 +1,2077 @@
+// The dashboard's routes, as a TABLE rather than a 1500-line if-chain.
+//
+// What this file replaces was a single `handle(req)` closure inside
+// `startServer`: thirty `if (path === "…")` blocks in a row, each one reaching
+// into whichever of `startServer`'s ~25 locals it happened to need. That shape
+// had three costs worth naming, because they are what the table buys back:
+//
+//   * WHAT A ROUTE DEPENDS ON WAS INVISIBLE. Closure capture is silent, so the
+//     only way to learn that `/api/live` needs the reaper reports was to read
+//     it. `ServerContext` below is that list, written down once and checked by
+//     the compiler.
+//   * A WRONG METHOD ON A KNOWN PATH ANSWERED 404. The method test rode along
+//     in the `if` condition (`path === "/api/live" && req.method === "GET"`),
+//     so a POST to it fell through the whole chain to the not-found line at the
+//     bottom — telling a client the route does not exist when what is wrong is
+//     the verb. Methods are keys here, and the dispatcher answers 405 with an
+//     `Allow` header.
+//   * THE CHAIN WAS ORDER-SENSITIVE AND LINEAR. Thirty string compares per
+//     request, and two routes could silently shadow each other.
+//
+// The table is a `Map`, deliberately, and not an object literal: the key is a
+// path off the wire, and `routes["constructor"]` on a plain object is a
+// function rather than `undefined`. `/api/proto/…` 404ing is a tested contract.
+
+import { lstatSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { clampInt, json, readBoundedJson } from "./http";
+import {
+  buildLimits,
+  FABLE_MODEL_LIKE,
+  limitsGauges,
+  resolveWindowLabel,
+  resolveWindowSince,
+  SEVEN_DAY_SECONDS,
+  sessionBurnPerHour,
+  weeklyWindowFor,
+} from "./limits";
+import {
+  AGENT_EFFORT_BUDGET,
+  bucketPromptCosts,
+  type CollectedEfforts,
+  collectAgentDescriptions,
+  collectAgentDetail,
+  collectAgentPromptPreviews,
+  collectSessionEfforts,
+  collectSessionPrompts,
+  collectSessionTools,
+  effortReadComplete,
+  findSessionTranscript,
+  headScan,
+  mapPool,
+  PREVIEW_CONCURRENCY,
+} from "./transcripts";
+import type { MetricsRow, SqliteStore } from "./store";
+import { UNATTRIBUTED_PARENT } from "./store";
+import type { RootConfig } from "./scan";
+import { monthStartStr, todayStr, weekStartStr } from "./format";
+import {
+  type AgentTypeRecord,
+  firstUserTextFromEntry,
+  parseEntry,
+} from "./parse";
+import { bestSnapshot, readSnapshotsFrom } from "./ratelimits";
+import { renderMetrics, type OpsMetricsInput } from "./metrics";
+import {
+  ATTENTION_MAX_BYTES,
+  ATTENTION_MIN_INTERVAL_MS,
+  ATTENTION_TIMER_TYPE,
+  HEARTBEAT_MAX_BYTES,
+  type HeartbeatRecord,
+  type HeartbeatStore,
+  HOST_RE,
+  type HostResolver,
+  parseAttention,
+  parseHeartbeat,
+} from "./heartbeat";
+import {
+  EVENT_MAX_BYTES,
+  EVENT_SHED_EXEMPT,
+  HEADLESS_ENTRYPOINT,
+  type HookEvent,
+  isInternalSubagentStop,
+  parseHookEvent,
+  REAPER_EVENT,
+  type TokenBucket,
+} from "./events";
+import type { ReaperReports } from "./reaper";
+import {
+  agentLiveState,
+  agentWindowMs,
+  applyHookEvent,
+  hasFinishedHint,
+  type HostSignalLag,
+  isFoldedIdle,
+  isGone,
+  lastActiveAtMs,
+  liveAgentTools,
+  liveState,
+  type LiveSessionState,
+  subagentFinish,
+  toldIdleAuthoritative,
+  toldWorkingCorroborated,
+} from "./livestate";
+import {
+  ACTIVITY_GAP_MS,
+  activitySpans,
+  type ActivityRow,
+  concurrencyBuckets,
+} from "./concurrency";
+import {
+  type CalibrationHistory,
+  loadCalibrationHistory,
+  recordCalibrationPoint,
+  saveCalibrationHistory,
+} from "./calibrate";
+
+/**
+ * TTL for the cached `/metrics` render. Rendering is a full-table `GROUP BY`
+ * with no time bound, and ingest only ticks every few minutes, so a sub-minute
+ * scrape re-aggregating every hit buys nothing — size the cache to the intended
+ * 60s scrape interval instead (PLAN-trackB-grafana Q2).
+ */
+const METRICS_CACHE_MS = 60_000;
+/**
+ * Body cap for `POST /api/limits/calibrate`. The body is `{"pct": 12.3}` — a
+ * kilobyte is three orders of magnitude of slack, and the point of the cap is
+ * that the route no longer buffers an arbitrary declared length before looking
+ * at it. Local-GUI-only, unlike the live ingresses, but the same door.
+ */
+const CALIBRATE_MAX_BYTES = 1024;
+/**
+ * Server-chosen bucket size (minutes) for a RESOLVED window span, so each
+ * window toggle lands on a readable column count: ≤1h → 2-min buckets (30
+ * cols), ≤3h → 5-min (36), ≤6h → 10-min (36), ≤12h → 15-min (48), ≤24h → 30-min
+ * (48), ≤7d → 3h (56 for a full week; a young weekly window simply has fewer
+ * columns), ≤6m (30d/3m/6m) → 1-day (up to 180 cols), otherwise (1y) → 1-week
+ * (≈52 cols).
+ *
+ * Shared by `/api/recent-series` and `/api/concurrency` so the two charts under
+ * the same window toggle have columns that line up instant for instant — their
+ * grids also share one floor origin (`floor(t / bucket)`), so column i of one is
+ * column i of the other.
+ */
+function seriesBucketMinutes(windowMinutes: number): number {
+  return windowMinutes <= 60
+    ? 2
+    : windowMinutes <= 180
+    ? 5
+    : windowMinutes <= 360
+    ? 10
+    : windowMinutes <= 720
+    ? 15
+    : windowMinutes <= 1440
+    ? 30
+    : windowMinutes <= 10080
+    ? 180
+    : windowMinutes <= 259_200
+    ? 1440
+    : 10080;
+}
+
+/** Serialize a Map<string, number> as [{ model, tokens }] for JSON. */
+function unknownBucket(m: Map<string, number>): { model: string; tokens: number }[] {
+  return [...m.entries()]
+    .map(([model, tokens]) => ({ model, tokens }))
+    .sort((a, b) => b.tokens - a.tokens);
+}
+/**
+ * Newest file mtime (ms) anywhere under `dir`, or null when the tree holds no
+ * readable file. The transport-freshness probe behind
+ * `claudeusage_remote_transport_timestamp_seconds`.
+ *
+ * WHY THE WHOLE TREE and not something cheaper. Both transports are `rsync -a`,
+ * which PRESERVES SOURCE MTIMES, so a landed file's mtime is when the source
+ * machine wrote it — exactly the number worth alerting on. Directory mtimes are
+ * not a shortcut: rsync restores those from the source too, and appending to an
+ * existing transcript changes neither the source dir's mtime nor the dest's. And
+ * the push job deliberately makes NO network call when nothing changed (see the
+ * stamp guard in the push plist), so there is no "job ran" artifact on this side
+ * to read instead — data freshness is the only honest signal available here.
+ *
+ * Iterative rather than recursive: a synced tree is a few levels deep with tens
+ * of thousands of files, and a symlink loop must not be able to blow the stack.
+ * Unreadable entries are skipped, never thrown: a scrape must not fail because
+ * one file lost its permissions mid-walk.
+ *
+ * `lstat`, NOT `stat` — the walk must not follow symlinks. `isDirectory()` on a
+ * Dirent already declines to descend into a linked directory, but `statSync` on
+ * the leaf would still resolve the link and report its TARGET's mtime, so one
+ * symlink pointing anywhere outside the synced tree makes an unrelated file's
+ * mtime read as transport freshness. Reproduced: a tree whose only real file is
+ * from 2020, plus a link to a 2026 file elsewhere, reported 2026.
+ *
+ * CLAMPED TO NOW, because the value feeds `time() - metric` alerting and a
+ * timestamp in the future makes that expression negative — permanently below
+ * any threshold, so the alert is not merely wrong but disarmed, and stays
+ * disarmed until someone deletes the file. One file with a bad mtime is enough:
+ * rsync -a preserves source mtimes, so a clock-skewed source machine (or a
+ * `touch -t 2029…`) exports its skew straight into this gauge. Clamping loses
+ * nothing real — "newer than now" is not a freshness reading, it is a broken
+ * clock, and reporting it as "fresh right now" is the safe reading of it.
+ */
+export function newestFileMtimeMs(dir: string): number | null {
+  let newest: number | null = null;
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const p = join(d, e.name);
+      // `isDirectory()` on a Dirent does NOT follow symlinks, so a link back up
+      // the tree is treated as a leaf and lstat'ed, not descended into.
+      if (e.isDirectory()) {
+        stack.push(p);
+        continue;
+      }
+      try {
+        const m = lstatSync(p).mtimeMs;
+        if (newest === null || m > newest) newest = m;
+      } catch {
+        // Vanished between readdir and lstat (rsync --delete), or unreadable.
+      }
+    }
+  }
+  return newest === null ? null : Math.min(newest, Date.now());
+}
+
+/**
+ * EVERYTHING A ROUTE IS ALLOWED TO REACH — the explicit replacement for what
+ * `handle`'s closure used to capture implicitly.
+ *
+ * Assembled once by `startServer` and handed to `makeRoutes` once. Two kinds of
+ * member, and the distinction is the point:
+ *
+ *   * DATA and CONFIGURATION (`store`, `rateLimitsDirs`, the Fable calibration
+ *     knobs) — read-only from a route's point of view.
+ *   * BEHAVIOUR the server owns and a route only triggers (`applyDerived`,
+ *     `applyReap`, `queueAgentFinish`). These stay functions rather than being
+ *     inlined here because each one is a rule about the LIVE layer that must be
+ *     spelled once and shared with the in-process reaper sweep, which is not a
+ *     route at all.
+ *
+ * What is deliberately NOT here: the two `/metrics` caches and the lazily-built
+ * browser bundle. They are per-server mutable state that nothing outside the
+ * routes reads, so they live inside `makeRoutes` where their lifetime is the
+ * table's.
+ *
+ * THE RULE FOR ADDING A MEMBER: `makeRoutes` destructures this object ONCE, at
+ * table-build time, so every handler closes over the VALUE a member had then.
+ * That is safe today only because every member whose contents change later is
+ * an object or a function — `ingestStats` is mutated in place, `calibration` is
+ * called per hit. A member that must be reassignable after the table is built
+ * has to enter as an object or a function too; a bare scalar reassigned on the
+ * context would silently never be seen by a route. The scalars below are
+ * therefore `readonly`, so that mistake is a compile error rather than a stale
+ * read.
+ */
+export interface ServerContext {
+  store: SqliteStore;
+  /** See `StartServerOptions.sourceBase` — the base a relative source key resolves against. */
+  readonly sourceBase?: string;
+  /** Snapshot dirs folded into the most-advanced-wins pool (local + synced remotes). */
+  rateLimitsDirs: string[];
+  readonly fableWeeklyBudgetUSD?: number;
+  readonly fableWeeklyOffsetUSD?: number;
+  readonly weeklyWindowStartISO?: string;
+  readonly calibrationPath?: string;
+  /** The calibration history, re-read per hit so an rsynced copy lands without a restart. */
+  calibration: () => CalibrationHistory | null;
+  heartbeats: HeartbeatStore;
+  hostResolver: HostResolver;
+  reaperReports: ReaperReports;
+  eventBucket: TokenBucket;
+  /** Host label → that machine's ttyd base URL (`config.liveAttach`). */
+  attachBases: Map<string, string>;
+  applyDerived: (
+    rec: HeartbeatRecord,
+    next: LiveSessionState,
+    nowMs: number,
+    origin?: { project: string | null },
+  ) => LiveSessionState;
+  applyReap: (
+    rec: HeartbeatRecord,
+    ev: HookEvent,
+    nowMs: number,
+  ) => { outcome: string; transition?: string };
+  queueAgentFinish: (rec: AgentTypeRecord) => void;
+  /** The reaper fields for one host group, all null until a pass reports in. */
+  reaperFields: (hostLabel: string, nowMs: number) => Record<string, unknown>;
+  /** Lag allowance for a host the roots don't name — see the `/api/live` note. */
+  lagFor: (host: string) => HostSignalLag;
+  /** The ingest loop's own health, written by the tick and read by `/metrics`. */
+  ingestStats: {
+    lastSuccessMs: number | null;
+    lastDurationMs: number | null;
+    errors: number;
+  };
+  /** The REMOTE ingest roots, for the transport-freshness gauge. */
+  remoteRoots: RootConfig[];
+  /** The single self-contained page, served at `/` and `/index.html`. */
+  readonly indexHtml: string;
+}
+
+/**
+ * One route's implementation. `q` rather than the whole `URL` because the
+ * pathname has already been spent on the lookup and nothing else in a handler
+ * ever wanted it.
+ */
+export type RouteHandler = (
+  req: Request,
+  q: URLSearchParams,
+) => Response | Promise<Response>;
+
+/**
+ * The methods one path answers. A method absent here is a 405, not a 404.
+ *
+ * `headOk: false` opts the entry out of the HEAD→GET dispatch below. Only
+ * `/api/live` sets it; see the note on `handleRequest`.
+ */
+export type RouteEntry = Partial<Record<"GET" | "POST", RouteHandler>> & {
+  headOk?: boolean;
+};
+
+export type RouteTable = Map<string, RouteEntry>;
+
+/**
+ * What this entry would put in an `Allow` header — the methods it implements,
+ * plus HEAD when the GET handler is safe to reach that way.
+ *
+ * Built from the method keys rather than `Object.keys(entry)` because the entry
+ * also carries `headOk`, and because HEAD is served without being a key: a GET
+ * route that answers HEAD but advertises `Allow: GET` violates RFC 9110 §10.2.1
+ * and makes a conformant client fall back to full GETs it did not need.
+ */
+function allowHeader(entry: RouteEntry): string {
+  const methods: string[] = [];
+  if (entry.GET) {
+    methods.push("GET");
+    if (entry.headOk !== false) methods.push("HEAD");
+  }
+  if (entry.POST) methods.push("POST");
+  return methods.join(", ");
+}
+
+/**
+ * Look one request up in the table and run it.
+ *
+ * THE 405. A known path asked with the wrong verb used to fall through the
+ * if-chain to the not-found line, which told a client the route does not exist.
+ * The `Allow` header is derived from the entry, so it cannot drift from what
+ * the table actually implements.
+ *
+ * HEAD IS DISPATCHED AS GET for read routes that do not opt out — matching the
+ * if-chain, whose read routes tested only the path and so answered any verb,
+ * and matching RFC 9110: `Bun.serve` drops the body on the way out.
+ *
+ * `/api/live` OPTS OUT (`headOk: false`), because it is the one read route the
+ * if-chain DID method-guard (`path === "/api/live" && req.method === "GET"`),
+ * and the guard was load-bearing rather than incidental: its handler is not
+ * pure. It calls `applyDerived` — which writes back through
+ * `heartbeats.setDerived` — and can fire a push notification via
+ * `notifier.forward`. Dispatching HEAD into it would let a `curl -I` or an
+ * uptime monitor drive live-session state transitions and send phone alerts.
+ * So HEAD lands on the 405 below, with `Allow: GET`.
+ */
+export async function handleRequest(
+  req: Request,
+  table: RouteTable,
+): Promise<Response> {
+  // Parsed ONCE — the pathname and the query come off the same object, as they
+  // did in the `handle` preamble. `/api/live` is polled every 10 s per open
+  // browser, so a second parse here is a second parse on the hot path.
+  const url = new URL(req.url);
+  const entry = table.get(url.pathname);
+  if (!entry) return json({ error: "not found" }, 404);
+  const method =
+    req.method === "HEAD" && entry.headOk !== false ? "GET" : req.method;
+  const handler =
+    method === "GET" || method === "POST" ? entry[method] : undefined;
+  if (!handler) {
+    const res = json({ error: "method not allowed" }, 405);
+    res.headers.set("allow", allowHeader(entry));
+    return res;
+  }
+  return handler(req, url.searchParams);
+}
+
+/**
+ * Build the route table for one server.
+ *
+ * The context is destructured ONCE, here, and the handler bodies below are
+ * unchanged from the if-chain they came out of — which is what makes this
+ * decomposition reviewable as a move. Anything a body says it needs is a name
+ * in the destructure, and anything missing from the destructure is a compile
+ * error rather than a runtime `undefined`.
+ */
+export function makeRoutes(ctx: ServerContext): RouteTable {
+  const {
+    store,
+    sourceBase,
+    rateLimitsDirs,
+    fableWeeklyBudgetUSD,
+    fableWeeklyOffsetUSD,
+    weeklyWindowStartISO,
+    calibrationPath,
+    calibration,
+    heartbeats,
+    hostResolver,
+    reaperReports,
+    eventBucket,
+    attachBases,
+    applyDerived,
+    applyReap,
+    queueAgentFinish,
+    reaperFields,
+    lagFor,
+    ingestStats,
+    remoteRoots,
+  } = ctx;
+  // Bound under the name the `/` handler already used — see `makeRoutes`' note
+  // about the bodies being unchanged.
+  const INDEX_HTML = ctx.indexHtml;
+
+  // Cached `metricsRows()` result — the expensive full-table GROUP BY (see
+  // METRICS_CACHE_MS). Only the SQL rollup is cached; the Prometheus text and
+  // the rate-limit gauges are cheap to (re)build, so the gauges are recomputed
+  // from the best snapshot on every scrape — that keeps the reset countdown
+  // and stale flag point-in-time accurate instead of frozen for the cache TTL.
+  // Per-table (i.e. per-server) so tests don't share cached rows across servers.
+  let rowsCache: { rows: MetricsRow[]; at: number } | null = null;
+  // Newest file mtime under each REMOTE root — transport freshness. Cached on
+  // the same TTL as the row rollup and for the same reason: the walk is
+  // SYNCHRONOUS and covers the whole synced tree (34k files / ~130 ms on this
+  // deployment, measured 2026-08-03), so it holds the event loop for that long.
+  // Once a minute that is the same order as the full-table GROUP BY above it;
+  // on every scrape it would not be.
+  let transportCache: { hosts: Array<{ host: string; sec: number }>; at: number } | null =
+    null;
+  // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
+  // so they never pay the bundle cost.
+  let clientJs: string | null = null;
+  const buildClient = async (): Promise<string> => {
+    if (clientJs !== null) return clientJs;
+    const out = await Bun.build({
+      entrypoints: [new URL("./webclient.ts", import.meta.url).pathname],
+      target: "browser",
+      minify: true,
+    });
+    if (!out.success) {
+      throw new AggregateError(out.logs, "webclient bundle failed");
+    }
+    clientJs = await out.outputs[0]!.text();
+    return clientJs;
+  };
+
+  const table: RouteTable = new Map();
+
+  table.set("/", {
+    GET: async (req, q) => {
+      return new Response(INDEX_HTML, {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+  });
+  table.set("/index.html", table.get("/")!);
+  table.set("/app.js", {
+    GET: async (req, q) => {
+      return new Response(await buildClient(), {
+        headers: {
+          "content-type": "text/javascript; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    },
+  });
+
+  table.set("/api/summary", {
+    GET: async (req, q) => {
+      const now = new Date();
+      return json({
+        host: store.host,
+        generatedAt: now.toISOString(),
+        allTime: store.grandTotals(),
+        today: store.totalsForDate(todayStr(now)),
+        thisWeek: store.totalsSince(weekStartStr(now)),
+        thisMonth: store.totalsSince(monthStartStr(now)),
+        unknownModel: unknownBucket(store.unknownModelTokens()),
+      });
+    },
+  });
+  table.set("/api/projects", {
+    GET: async (req, q) => {
+      return json({ projects: store.projectSummaries(weekStartStr()) });
+    },
+  });
+  table.set("/api/usage", {
+    GET: async (req, q) => {
+      // bucket=hour: message-time hourly buckets split by project, for the
+      // Grafana Infinity panel (exact placement, unlike Prometheus ingest
+      // time). from/to are ISO instants here, not local dates.
+      if (q.get("bucket") === "hour") {
+        const hours = Number(q.get("hours"));
+        // Optional model filter for the $model dashboard dropdown. That
+        // variable is a PromQL regex fragment (All => ".*", a family =>
+        // "claude-opus.*") so it also works as model=~"$model" on the
+        // Prometheus panels; here we normalise it to a SQL LIKE prefix: strip a
+        // trailing ".*", then honour only a real model-id shape and append the
+        // "%" wildcard (kept out of the URL because Grafana's Infinity
+        // datasource doesn't URL-encode it). Everything else (".*", "*",
+        // "$__all", blank, an unresolved "${model}", or a mis-parsed "All :")
+        // degrades to all-models rather than zeroing the panels.
+        const modelParam = (q.get("model") ?? "").replace(/\.\*$/, "");
+        const modelLike = /^claude[a-z0-9.-]+%?$/i.test(modelParam)
+          ? modelParam.includes("%")
+            ? modelParam
+            : `${modelParam}%`
+          : undefined;
+        return json({
+          hours: store.hourTotalsByProject({
+            from: q.get("from") ?? undefined,
+            to: q.get("to") ?? undefined,
+            hours:
+              Number.isFinite(hours) && hours > 0
+                ? Math.min(hours, 24 * 90)
+                : undefined,
+            modelLike,
+          }),
+        });
+      }
+      return json({
+        days: store.dayTotalsFor({
+          project: q.get("project") ?? undefined,
+          from: q.get("from") ?? undefined,
+          to: q.get("to") ?? undefined,
+        }),
+      });
+    },
+  });
+  table.set("/api/sessions", {
+    GET: async (req, q) => {
+      const limit = Number(q.get("limit"));
+      return json({
+        sessions: store.sessions({
+          project: q.get("project") ?? undefined,
+          limit: Number.isFinite(limit) && limit > 0 ? limit : 50,
+        }),
+      });
+    },
+  });
+  table.set("/api/session", {
+    GET: async (req, q) => {
+      // Full drill-down for one session (model/hour/tag/agent slices). 400 on a
+      // missing id, 404 when the session has no messages.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const detail = store.sessionDetail(id);
+      if (!detail) return json({ error: "session not found" }, 404);
+      return json(detail);
+    },
+  });
+  table.set("/api/session-timeline", {
+    GET: async (req, q) => {
+      // Per-session waterfall for the session-detail timeline panel
+      // (PLAN-right-rail-charts PR 4): the main-loop span + one span per subagent.
+      // 400 on a missing id, 404 when the session has no messages. `agents` are
+      // already start-sorted by the store, so the client lays them out top-down
+      // without re-sorting.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const timeline = store.sessionTimeline(id);
+      if (!timeline) return json({ error: "session not found" }, 404);
+      return json({
+        sessionId: id,
+        generatedAt: new Date().toISOString(),
+        main: timeline.main,
+        agents: timeline.agents,
+      });
+    },
+  });
+  table.set("/api/session-prompts", {
+    GET: async (req, q) => {
+      // Every typed user prompt of one session, in full, read on demand from
+      // the transcript files the scanner indexed (the DB stores only the
+      // truncated title). 400 on a missing id, 404 when the session has no
+      // messages at all; every other failure is a 200 with `available: false`
+      // and a `reason`, so the client can say WHY there is nothing to show.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const { exists, files, anySourceFile } = store.sessionTranscriptFiles(id);
+      if (!exists) return json({ error: "session not found" }, 404);
+
+      const base = { sessionId: id, generatedAt: new Date().toISOString() };
+      let toRead = files;
+      if (!toRead.length) {
+        // No main-loop rows — but the transcript is usually still on disk (a
+        // session whose every usage row belongs to a subagent). Probe for it
+        // before declaring there is nothing to read.
+        const found = await findSessionTranscript(anySourceFile, id, sourceBase);
+        if (!found) {
+          return json({
+            ...base,
+            available: false,
+            reason: "no-transcript",
+            truncation: { byBytes: false, byCount: false },
+            filesMissing: 0,
+            prompts: [],
+          });
+        }
+        toRead = [found];
+      }
+
+      const read = await collectSessionPrompts(toRead, id, { sourceBase });
+      const truncation = { byBytes: read.byBytes, byCount: read.byCount };
+      let reason: string | undefined;
+      if (!read.prompts.length) {
+        if (read.filesRead === 0) {
+          // Every file is gone/unreadable — the transcripts aged out.
+          reason = "file-missing";
+        } else if (read.byBytes || read.byCount || read.filesMissing > 0) {
+          // Read only part of the history and found nothing in it: "couldn't
+          // read far enough", NOT "no prompts were typed".
+          reason = "truncated";
+        } else {
+          // Fully read, genuinely no typed prompts — common (~6% of sessions
+          // are bot-driven, every user turn an injected block we drop).
+          reason = "no-prompts";
+        }
+      }
+      // Per-prompt cost of the work that FOLLOWED each prompt, bucketed from the
+      // session's usage rows. Gated on the prompt list being complete: a skipped
+      // oversized file or an unreadable one can drop prompts ANYWHERE in the
+      // timeline, which silently folds their work into a neighbour's bucket.
+      // `byCount` is deliberately not gated — it only sheds the OLDEST prompts,
+      // leaving the surviving windows intact; the shed history's rows land in
+      // `preFirstPrompt`, which the client renders visibly.
+      // With no prompts there is nothing to attribute work TO, and the client
+      // renders the "no prompts" message instead of any cost column — so skip
+      // the whole row scan (~20% of sessions are bot-driven `no-prompts`).
+      const incomplete = truncation.byBytes || read.filesMissing > 0;
+      const buckets =
+        incomplete || read.prompts.length === 0
+          ? null
+          : bucketPromptCosts(read.prompts, store.sessionMessageRows(id));
+      return json({
+        ...base,
+        available: read.prompts.length > 0,
+        ...(reason ? { reason } : {}),
+        truncation,
+        filesMissing: read.filesMissing,
+        ...(buckets ? { preFirstPrompt: buckets.preFirstPrompt } : {}),
+        ...(incomplete ? { costUnavailable: "incomplete-prompt-list" } : {}),
+        prompts: read.prompts.map((p, i) => ({
+          ...p,
+          cost: buckets ? buckets.perPrompt[i] : null,
+        })),
+      });
+    },
+  });
+  table.set("/api/session-tools", {
+    GET: async (req, q) => {
+      // The MAIN LOOP's tool histogram for one session, read on demand from the
+      // same transcript files as `/api/session-prompts` but in its own pass (see
+      // `collectSessionTools`). The client fetches this AFTER first paint, so it
+      // never delays the drill-down. Same status contract as the prompts route:
+      // 400 without an id, 404 for an unknown session, everything else a 200
+      // with `available` + a `reason`.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const { exists, files, anySourceFile } = store.sessionTranscriptFiles(id);
+      if (!exists) return json({ error: "session not found" }, 404);
+
+      const base = { sessionId: id, generatedAt: new Date().toISOString() };
+      let toRead = files;
+      if (!toRead.length) {
+        // No main-loop rows — the transcript is usually still on disk anyway.
+        const found = await findSessionTranscript(anySourceFile, id, sourceBase);
+        if (!found) {
+          return json({
+            ...base,
+            available: false,
+            reason: "no-transcript",
+            // `mainToolCounts` is OMITTED, as in every other unavailable
+            // branch: `{}` is the positive statement "the main loop called no
+            // tools", which is not what "there is no transcript" means.
+            truncation: { byBytes: false },
+            filesMissing: 0,
+          });
+        }
+        toRead = [found];
+      }
+
+      const read = await collectSessionTools(toRead, id, { sourceBase });
+      // A histogram read from PART of a transcript silently undercounts every
+      // tool, and nothing in the numbers says so — so it is withheld entirely
+      // rather than shown as if it were the session's real total. (There is no
+      // `byCount` here: a histogram has no list to shed.)
+      const incomplete = read.byBytes || read.filesMissing > 0;
+      return json({
+        ...base,
+        available: read.filesRead > 0,
+        ...(read.filesRead === 0 ? { reason: "file-missing" } : {}),
+        ...(incomplete
+          ? { toolCountsUnavailable: "incomplete-transcript-read" }
+          : { mainToolCounts: read.mainToolCounts }),
+        truncation: { byBytes: read.byBytes },
+        filesMissing: read.filesMissing,
+      });
+    },
+  });
+  table.set("/api/session-agent", {
+    GET: async (req, q) => {
+      // ONE subagent's delegation prompt + final report + tool histogram, read
+      // on demand from that agent's own transcript (the timeline fetches this
+      // lazily per clicked bar — never in bulk). 400 on a missing param, 404
+      // when the session has no rows for the agent (which is also the
+      // session-membership check: a few agent ids recur across sessions).
+      // Everything else is a fail-soft 200 with `available` + `reason`.
+      const id = q.get("id");
+      const agentId = q.get("agent");
+      if (!id) return json({ error: "id is required" }, 400);
+      if (!agentId) return json({ error: "agent is required" }, 400);
+      const file = store.sessionAgentSourceFile(id, agentId);
+      if (!file) return json({ error: "agent not found in session" }, 404);
+      const detail = await collectAgentDetail(file, id, agentId, { sourceBase });
+      return json({ agentId, ...detail });
+    },
+  });
+  table.set("/api/session-agent-previews", {
+    GET: async (req, q) => {
+      // One line of every subagent's delegation prompt, for the timeline's bar
+      // labels. Fetched ONCE per session-detail page after first paint (the bars
+      // are already on screen by then), never per bar — that is what
+      // /api/session-agent above is for. Fail-soft throughout: an agent with no
+      // readable prompt is simply absent from `previews`.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const files = store.sessionAgentFiles(id);
+      // Two sources, best first. The launching call's `description` is what the
+      // caller actually wrote to tell one fan-out agent from another; the head
+      // of the delegation prompt is the fallback, and on a fan-out it is often
+      // the SAME paragraph of boilerplate for every agent. Both passes run
+      // together — the parent transcript and the agent files are different
+      // files, so there is nothing to serialise.
+      const [described, fromPrompts] = await Promise.all([
+        collectAgentDescriptions(store.sessionTranscriptFiles(id).files, id, {
+          sourceBase,
+        }),
+        collectAgentPromptPreviews(files, id, { sourceBase }),
+      ]);
+      const previews: Record<string, string> = Object.create(null);
+      for (const [agentId, text] of Object.entries(fromPrompts)) previews[agentId] = text;
+      for (const [agentId, text] of Object.entries(described)) previews[agentId] = text;
+      return json({ sessionId: id, previews });
+    },
+  });
+  table.set("/api/session-titles", {
+    GET: async (req, q) => {
+      // Longer session-list titles than the stored ones, for the project page's
+      // Sessions tab. `session_meta.title` is capped at SESSION_TITLE_MAX (120)
+      // AT SCAN TIME and written INSERT OR IGNORE, so raising the constant would
+      // only help sessions ingested afterwards; the existing rows would stay
+      // short until a re-scan, which this repo does not do casually (cursor
+      // resets have corrupted host labels before). So this re-reads the first
+      // typed line per session instead — HEAD-scanned with an early exit at
+      // the first match, which is a few KB per session, not the ~100 MB file.
+      // The client fires it AFTER first paint and upgrades the rows in place.
+      const project = q.get("project") ?? undefined;
+      const limit = clampInt(q.get("limit"), 50, 1, 200);
+      const maxChars = clampInt(q.get("chars"), 300, 60, 2000);
+      const sessions = store.sessions({ project, limit });
+
+      // Decoded CHARACTERS of complete lines, not bytes off the wire — the same
+      // unit (and the same reasoning) as PREVIEW_HEAD_CHARS. A first prompt this
+      // far into a transcript is not the first prompt.
+      const TITLE_HEAD_CHARS = 256 * 1024;
+      const headTitle = async (sessionId: string): Promise<string | null> => {
+        // The EARLIEST-STARTING file, not the newest-activity one: the upgraded
+        // title must be the same prompt `session_meta.title` holds, only longer,
+        // or a resumed session's row would change its mind about what it was
+        // when this lands. See `sessionTranscriptFilesByStart`.
+        const file = store.sessionTranscriptFilesByStart(sessionId)[0];
+        if (!file) return null;
+        let found: string | null = null;
+        await headScan(
+          file,
+          (line) => {
+            const entry = parseEntry(line) as { sessionId?: string } | null;
+            if (!entry || entry.sessionId !== sessionId) return false;
+            const text = firstUserTextFromEntry(entry, maxChars);
+            if (!text) return false;
+            found = text;
+            return true;
+          },
+          { budgetChars: TITLE_HEAD_CHARS, sourceBase },
+        );
+        return found;
+      };
+
+      const titles: Record<string, string> = Object.create(null);
+      await mapPool(sessions, PREVIEW_CONCURRENCY, async (s) => {
+        const text = await headTitle(s.sessionId);
+        if (text) titles[s.sessionId] = text;
+      });
+      return json({ project: project ?? null, titles });
+    },
+  });
+  table.set("/api/session-extras", {
+    GET: async (req, q) => {
+      // Two facts the store does not carry, read on demand off the transcripts:
+      //   - `aiTitle`: Claude Code's own short session title (`type:"ai-title"`
+      //     lines in the main transcript), a far better H1 than the first 120
+      //     characters of the opening prompt.
+      //   - the reasoning-effort mix per timeline row, from the top-level
+      //     `effort` field assistant lines carry.
+      // Neither becomes a column: a new column only holds data for rows scanned
+      // AFTER it exists, and backfilling means a cursor reset — which has
+      // corrupted host labels on this box before. So this reads them, and the
+      // client fires it AFTER first paint (see webclient.ts) because the main
+      // transcript reaches ~100 MB.
+      //
+      // INCOMPLETENESS IS SCOPED PER READ, not per response, and that is the
+      // one thing to preserve here. The obvious port of `/api/session-tools`'
+      // `byBytes || filesMissing > 0` over the SUMMED counters would let a
+      // single aged-out `agent-<id>.jsonl` — one of up to 363 — suppress a
+      // main-loop effort map that was read perfectly. `sessionAgentFiles`
+      // returns a resolved PATH, not a proven-present file, so that is the
+      // COMMON case on old sessions, not a corner. Hence: `main` keyed on the
+      // main read alone, each agent entry on its own read, and the summed
+      // counters kept as diagnostics only.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const { exists, files, anySourceFile } = store.sessionTranscriptFiles(id);
+      if (!exists) return json({ error: "session not found" }, 404);
+
+      const base = { sessionId: id, generatedAt: new Date().toISOString() };
+
+      // Same main-transcript fallback as `/api/session-prompts` and
+      // `/api/session-tools`: 123 real sessions have no `agent_id IS NULL` rows
+      // at all while `<sessionId>.jsonl` is sitting right there on disk, and
+      // without this they would answer `aiTitle: null` having opened nothing.
+      let mainFiles = files;
+      if (!mainFiles.length) {
+        const found = await findSessionTranscript(anySourceFile, id, sourceBase);
+        if (found) mainFiles = [found];
+      }
+
+      // No main transcript at all: answer BEFORE touching the agent pool, the
+      // same early return the two sibling routes make. Reading up to 363 agent
+      // files to then say `available: false` burns the whole budget for a
+      // response whose shape the README does not describe — nothing paints a
+      // per-agent effort mix on a page that has no main-loop row.
+      if (!mainFiles.length) {
+        return json({
+          ...base,
+          available: false,
+          reason: "no-transcript",
+          aiTitle: null,
+          // `main` OMITTED, and no `effortUnavailable`: there was no read to be
+          // incomplete. Exactly the sibling routes' no-transcript branch.
+          mainFilesRead: 0,
+          mainByBytes: false,
+          agents: {},
+          truncation: { byBytes: false },
+          filesMissing: 0,
+          filesRead: 0,
+        });
+      }
+
+      // One file per subagent, over a pool of PREVIEW_CONCURRENCY — NOT a
+      // `Promise.all` over every agent, which on the 363-agent session of this
+      // corpus would open 364 concurrent streams per page load.
+      const agentFiles = store.sessionAgentFiles(id);
+      const agents: Record<string, Record<string, number>> = Object.create(null);
+      // Filled from INSIDE the worker (as `collectAgentPromptPreviews` does), so
+      // there is no sparse array to reconcile afterwards.
+      let agentsMissing = 0;
+      let agentsRead = 0;
+      let agentsByBytes = false;
+      const agentWorker = async (a: { agentId: string; file: string }) => {
+        let read: CollectedEfforts;
+        try {
+          read = await collectSessionEfforts([a.file], null, {
+            byteBudget: AGENT_EFFORT_BUDGET,
+            sourceBase,
+          });
+        } catch {
+          // The stated contract is that one unreadable agent is ABSENT, not a
+          // 500 for the whole page. `streamTranscriptFiles` swallows the
+          // ordinary failures itself, so reaching here means something outside
+          // its try (an OOM on a pathological line, say) — still one agent's
+          // problem and not the route's.
+          agentsMissing++;
+          return;
+        }
+        agentsMissing += read.filesMissing;
+        agentsRead += read.filesRead;
+        agentsByBytes = agentsByBytes || read.byBytes;
+        // An agent whose OWN read fell short is ABSENT, not `{}` — `{}` is the
+        // positive statement "this agent ran at no effort at all".
+        if (effortReadComplete(read)) agents[a.agentId] = read.efforts;
+      };
+
+      // Both started before either is awaited: the main transcript and the agent
+      // files are different files, so there is nothing to serialise. Settled
+      // together rather than awaited in sequence — a throwing main read must not
+      // leave the agent pool running unobserved behind an unhandled rejection.
+      const [mainSettled] = await Promise.all([
+        collectSessionEfforts(mainFiles, id, { sourceBase }).then(
+          (r) => r,
+          // Same fail-soft as one agent, one level up: an unreadable main
+          // transcript is `available: false`, never a 500.
+          () => null,
+        ),
+        mapPool(agentFiles, PREVIEW_CONCURRENCY, agentWorker),
+      ]);
+      const mainRead = mainSettled;
+
+      const mainComplete = effortReadComplete(mainRead);
+      const reason =
+        mainRead === null || mainRead.filesRead === 0
+          ? // `no-transcript` is the early return above; by here there IS a main
+            // file and it could not be read through. `file-missing` covers both
+            // "gone" and "there but over the byte budget", which are the same
+            // fact to a reader — nothing of the main loop was counted — and are
+            // told apart by `mainByBytes` below.
+            "file-missing"
+          : undefined;
+      return json({
+        ...base,
+        available: mainRead !== null && mainRead.filesRead > 0,
+        ...(reason ? { reason } : {}),
+        aiTitle: mainRead?.aiTitle ?? null,
+        // OMITTED, never `{}`, when the main read was incomplete — the contract
+        // `/api/session-tools` keeps for `mainToolCounts`, and for the same
+        // reason: `{}` says "this session ran at no effort", which is not what
+        // "we could not read it" means.
+        ...(mainComplete ? { main: mainRead!.efforts } : {}),
+        ...(mainComplete ? {} : { effortUnavailable: "incomplete-transcript-read" }),
+        // The MAIN read's own counters, which is what the `main` gate keys on
+        // and what a latency measurement of this route has to be read against:
+        // a timing near zero with `mainFilesRead: 0` measured nothing.
+        mainFilesRead: mainRead?.filesRead ?? 0,
+        mainByBytes: mainRead?.byBytes ?? false,
+        agents,
+        // Sums across every read — DIAGNOSTICS. Nothing above is gated on them.
+        truncation: { byBytes: (mainRead?.byBytes ?? false) || agentsByBytes },
+        filesMissing: (mainRead?.filesMissing ?? 0) + agentsMissing,
+        filesRead: (mainRead?.filesRead ?? 0) + agentsRead,
+      });
+    },
+  });
+  table.set("/api/models", {
+    GET: async (req, q) => {
+      // No project => split across all projects (overview Models tab).
+      const project = q.get("project") ?? undefined;
+      return json({ models: store.modelSplit(project) });
+    },
+  });
+  table.set("/api/agents", {
+    GET: async (req, q) => {
+      // Totals per subagent type (plus main-session / unknown buckets).
+      // ?hours=N restricts to a trailing window; absent/0 = all time.
+      const hours = clampInt(q.get("hours"), 0, 0, 24 * 365);
+      const sinceIso =
+        hours > 0
+          ? new Date(Date.now() - hours * 3_600_000).toISOString()
+          : undefined;
+      return json({ agents: store.agentTypeTotals(sinceIso) });
+    },
+  });
+  table.set("/api/tags", {
+    GET: async (req, q) => {
+      // Totals per skill / MCP server — overlapping slices, not a partition
+      // (see SqliteStore.tagTotals). Same ?hours= convention as /api/agents.
+      const kind = q.get("kind");
+      if (kind !== "skill" && kind !== "mcp") {
+        return json({ error: "kind must be 'skill' or 'mcp'" }, 400);
+      }
+      const hours = clampInt(q.get("hours"), 0, 0, 24 * 365);
+      const sinceIso =
+        hours > 0
+          ? new Date(Date.now() - hours * 3_600_000).toISOString()
+          : undefined;
+      return json({ tags: store.tagTotals(kind, sinceIso) });
+    },
+  });
+  table.set("/api/limits", {
+    GET: async (req, q) => {
+      return json(
+        buildLimits(
+          store,
+          rateLimitsDirs,
+          new Date(),
+          fableWeeklyBudgetUSD,
+          fableWeeklyOffsetUSD,
+          weeklyWindowStartISO,
+          calibration(),
+        ),
+      );
+    },
+  });
+  table.set("/api/limits/calibrate", {
+    POST: async (req, q) => {
+      // Record one Claude Desktop reading of the Fable weekly % against our
+      // measured spend, refit the window's line, persist, and return the fresh
+      // limits payload so the client can re-render in place.
+      if (!calibrationPath) {
+        return json({ error: "calibration persistence is not configured" }, 400);
+      }
+      // The same bounded ingress the live POST endpoints use: this route used to
+      // `await req.json()` unbounded, which buffers whatever a client declares
+      // before discovering it is too big. The body is one number.
+      const read = await readBoundedJson(req, CALIBRATE_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const body = read.value;
+      const pct = Number((body as Record<string, unknown>)?.pct);
+      if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+        return json({ error: "pct must be a number in (0, 100]" }, 400);
+      }
+      const now = new Date();
+      const nowSec = Math.floor(now.getTime() / 1000);
+      const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
+      const w = weeklyWindowFor(snap, nowSec, weeklyWindowStartISO);
+      const spentUSD = store.usageSince(w.weeklyStartIso, FABLE_MODEL_LIKE).costUSD;
+      if (!(spentUSD > 0)) {
+        return json(
+          { error: "no measured Fable spend in this window to calibrate against" },
+          409,
+        );
+      }
+      const history = loadCalibrationHistory(calibrationPath);
+      recordCalibrationPoint(
+        history,
+        w.weeklyStartIso,
+        w.weeklyResetSec ? new Date(w.weeklyResetSec * 1000).toISOString() : null,
+        { at: now.toISOString(), spentUSD, pct },
+        fableWeeklyOffsetUSD ?? 0,
+      );
+      saveCalibrationHistory(calibrationPath, history);
+      return json(
+        buildLimits(
+          store,
+          rateLimitsDirs,
+          now,
+          fableWeeklyBudgetUSD,
+          fableWeeklyOffsetUSD,
+          weeklyWindowStartISO,
+          history,
+        ),
+      );
+    },
+  });
+  table.set("/api/limits/calibration", {
+    GET: async (req, q) => {
+      // Per-week calibration history, newest first, each window annotated with
+      // the spend measured inside it — the record that shows whether Anthropic
+      // changed the weekly cap (fitted budget moving week over week) or our
+      // usage pattern changed.
+      const history = calibration();
+      const nowIso = new Date().toISOString();
+      const weeks = (history?.weeks ?? [])
+        .map((wk) => {
+          const endIso =
+            wk.resetsAt ??
+            new Date(Date.parse(wk.windowStart) + SEVEN_DAY_SECONDS * 1000).toISOString();
+          const fable = store.usageBetween(wk.windowStart, endIso, FABLE_MODEL_LIKE);
+          const total = store.usageBetween(wk.windowStart, endIso);
+          return {
+            ...wk,
+            fableCostUSD: fable.costUSD,
+            fableTokens: fable.totalTokens,
+            totalCostUSD: total.costUSD,
+            current: endIso > nowIso,
+          };
+        })
+        .reverse();
+      return json({ weeks });
+    },
+  });
+  table.set("/api/heartbeat", {
+    POST: async (req, q) => {
+      // Live-session ingress: one condensed status-line blob from
+      // `scripts/capture-session-heartbeat.sh`, ~10s per open session per
+      // machine. This is the only WRITE path on the dashboard reachable from
+      // another host, so it is defensive on every axis and never throws:
+      //
+      //   * SIZE, the bounded drain on refusal, and malformed JSON are
+      //     `readBoundedJson`'s — the preamble all three live ingresses share.
+      //   * THROTTLING and the per-host session ceiling answer 200. They are
+      //     normal steady state for an unauthenticated ingress, and a 4xx would
+      //     only teach senders to retry — see `HeartbeatStore.record`.
+      const read = await readBoundedJson(req, HEARTBEAT_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const hb = parseHeartbeat(read.value);
+      if (!hb) return json({ error: "malformed heartbeat" }, 400);
+      // Server clock, deliberately: `hb.capturedAt` comes from a different
+      // machine whose clock drifts independently (see heartbeat.ts).
+      const nowMs = Date.now();
+      // Cheap gates BEFORE host resolution, which can cost a DB query: a beat
+      // that is throttled or over the global ceiling never needed the answer,
+      // and resolving first would let a sender invent session ids to buy an
+      // unthrottled query per beat. `via` is unknown at this point by
+      // construction — the outcome is what the sender is told either way.
+      const early = heartbeats.precheck(hb.sessionId, nowMs);
+      if (early) return json({ ok: true, host: null, via: null, outcome: early });
+      const resolved = hostResolver.resolve(hb.host, hb.sessionId, nowMs);
+      const outcome = heartbeats.record(hb, resolved, nowMs);
+      if (outcome === "accepted") {
+        // Fold the COUNTER signal here, not at poll time. It needs nothing but
+        // the beat, so folding it on the sender's ~10s cadence keeps every
+        // session's working/idle clock honest whether or not a browser is
+        // open — the alternative dated a session that stopped two minutes ago
+        // as freshly `working` at the first poll after a gap, which the client's
+        // own `document.hidden` guard turned into a routine event on refocus.
+        // The DB/agent signals still fold at poll time (see `/api/live`); this
+        // fold carries their last verdict forward untouched.
+        const rec = heartbeats.find(hb.sessionId);
+        if (rec) applyDerived(rec, liveState(rec.derived, rec.latest, null, nowMs), nowMs);
+      }
+      return json({ ok: true, host: resolved.host, via: resolved.via, outcome });
+    },
+  });
+  table.set("/api/attention", {
+    POST: async (req, q) => {
+      // The OTHER live ingress: one stamp from `scripts/capture-needs-attention.sh`,
+      // wired to Claude Code's `Notification` hook, which fires when the CLI
+      // needs the human — a permission prompt (raised only once it has gone ~6s
+      // unanswered), or a turn left idle-waiting past the CLI's configurable
+      // idle timeout. NOT every `Notification`: the informational ones
+      // (`agent_completed`, `auth_success`) are filtered out by the hook matcher
+      // AND by the capture script, or a session whose subagent just returned
+      // would go red while it was working.
+      //
+      // It is a separate endpoint rather than a `kind` on `/api/heartbeat`
+      // because the two bodies are validated against different shapes for a
+      // load-bearing reason: `parseHeartbeat`'s COUNTERS are the input to the
+      // working/idle fold, and a stamp has none. Routed through `record()`, an
+      // attention body would land as a beat whose counters had all VANISHED —
+      // which `advanced()` reads as movement (deliberately; a torn blob must
+      // not mask a real advance) and would answer a permission prompt with a
+      // fabricated `working`. Same size cap, same charset validation, same
+      // drain-on-reject, same 200-for-throttled discipline as its neighbour.
+      const read = await readBoundedJson(req, ATTENTION_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const stamp = parseAttention(read.value);
+      if (!stamp) return json({ error: "malformed attention stamp" }, 400);
+      const nowMs = Date.now();
+      // A stamp marks a session the store already knows, and does no host
+      // resolution of its own: the label was resolved by the heartbeat that put
+      // the session there, and re-resolving here would hand an unauthenticated
+      // sender a DB lookup per POST. A session that isn't beating therefore has
+      // no row to mark — the live layer only shows what beats — so that answers
+      // 200 with `unknown-session`, like every other non-error outcome here.
+      //
+      // `host` is on EVERY answer, explicitly null when there is no accepted
+      // stamp to attach a label to — the same shape discipline as the
+      // heartbeat's early-outcome reply above, so a client can read one field
+      // rather than test for its presence.
+      const rec = heartbeats.find(stamp.sessionId);
+      if (!rec) return json({ ok: true, host: null, outcome: "unknown-session" });
+      // A TOMBSTONED record is not on the panel and is about to be evicted, so
+      // there is no row for a stamp to mark — and marking it anyway wrote a red
+      // state onto a record that `entries` filters out, which then survived the
+      // mirror and came back red if anything ever revived it. `gone` means gone
+      // for writes too, not only for reads.
+      if (isGone(rec.derived)) return json({ ok: true, host: null, outcome: "gone" });
+      // TOLD-WORKING OUTRANKS THE IDLE TIMER (PR 6). `idle_prompt` is the CLI's
+      // 60-second "waiting for your input" notification, and the mini's probe
+      // caught it firing on a session whose backgrounded shell was still
+      // running — the server painted it needs-attention, which is the exact
+      // false red this feature exists to avoid. Now that the hooks TELL us the
+      // session is mid-turn, that contradiction is resolvable instead of
+      // guessed at. Deliberately narrow: a `permission_prompt` on a working
+      // session is not a contradiction at all (the tool call that raised it IS
+      // the work), so only the timer type is overridden, and only on a record
+      // the hooks have armed.
+      //
+      // ...and only while that told `working` is still CORROBORATED. Reading the
+      // raw flag made the override strictly stronger than the state machine that
+      // produces it: a turn whose `Stop` was lost sits told-working for the full
+      // ten-minute decay, the CLI fires its ONE `idle_prompt` at +60 s into that
+      // window, and dropping it meant the session never went red at all — a
+      // silent miss, on the one row the panel exists to surface. See
+      // `toldWorkingCorroborated`.
+      if (
+        stamp.notificationType === ATTENTION_TIMER_TYPE &&
+        toldWorkingCorroborated(rec.derived, nowMs)
+      ) {
+        return json({ ok: true, host: null, outcome: "told-working" });
+      }
+      // ...AND TOLD-IDLE OUTRANKS IT TOO, which is the other half of the same
+      // idea and the one that decides what red MEANS on this panel.
+      //
+      // The timer cannot tell "I asked you a question and stopped" from "I
+      // finished the work and stopped": the CLI fires it 60 s after EVERY
+      // `Stop`, both cases identically. So letting it through does not buy a
+      // question detector — it paints every session anyone walks away from red
+      // for the full `ATTENTION_STALE_MS`, in the same colour, at the same sort
+      // priority, as "Claude is blocked at a permission dialog and physically
+      // cannot continue". One of those is actionable in seconds and the other
+      // usually is not actionable at all, and a red that means both is a red
+      // nobody reads.
+      //
+      // It also costs precision the rest of v2 was built to win. `Stop` dates
+      // the idle exactly; the stamp then overwrites `stateSinceIso`, so a row
+      // that could say "idle 13m" says "waiting 12m" instead and the real age
+      // is gone.
+      //
+      // WHAT THIS COSTS, stated rather than discovered later. Returning here
+      // skips `applyDerived`, which is the only thing that fires `notifyCommand`
+      // — so on an armed session the idle timer no longer produces a push
+      // either, and `finishedHintFor` does not fully cover the gap (it wants a
+      // working spell of `FINISHED_HINT_MIN_WORK_MS`, so a 40-second turn that
+      // ends with a question arms no hint). That is the accepted trade: the
+      // timer fires after EVERY `Stop`, so keeping it meant a push after every
+      // turn, and a notification that fires every time is one you turn off. If
+      // the question case turns out to matter in practice, the fix is a signal
+      // that can actually tell a question from a completion — not this one.
+      //
+      // Deliberately narrow, in the same two ways as the rule above it. Only
+      // the TIMER type — a `permission_prompt`, `agent_needs_input` or an
+      // elicitation dialog on an idle session is a genuine request and still
+      // goes red. And only on an AUTHORITATIVE told-idle: an unarmed session
+      // has no `Stop` to reason from and keeps the timer as its only signal, an
+      // INFERRED idle must keep it too, and so must a STALE one — a told-idle
+      // older than the trust window cannot be the verdict this timer belongs
+      // to. See `toldIdleAuthoritative`.
+      if (
+        stamp.notificationType === ATTENTION_TIMER_TYPE &&
+        toldIdleAuthoritative(rec.derived, nowMs)
+      ) {
+        return json({ ok: true, host: null, outcome: "told-idle" });
+      }
+      const prevStampMs = rec.derived?.needsAttentionAtMs ?? null;
+      if (prevStampMs !== null && nowMs - prevStampMs < ATTENTION_MIN_INTERVAL_MS) {
+        return json({ ok: true, host: null, outcome: "throttled" });
+      }
+      applyDerived(
+        rec,
+        liveState(rec.derived, null, null, nowMs, { atMs: nowMs, message: stamp.message }),
+        nowMs,
+      );
+      return json({ ok: true, host: rec.host, outcome: "accepted" });
+    },
+  });
+  table.set("/api/event", {
+    POST: async (req, q) => {
+      // THE TOLD-STATE INGRESS (live-agents v2, PR 6): one hook event from
+      // `scripts/capture-hook-event.sh`, ~350 bytes, one POST per event.
+      //
+      // This is the endpoint that makes the panel exact. Through PR 5 the only
+      // liveness signal was the status-line heartbeat, and PR 0h measured that
+      // signal to be a repaint side effect — an idle session renders NOTHING —
+      // so working/idle had to be inferred from counter movement and could only
+      // ever be approximately right. Hook events are the CLI SAYING what
+      // happened, so `Stop` means idle at the instant it says so.
+      //
+      // Same ingress discipline as its two neighbours (Content-Length before
+      // the body, bounded and time-limited drain on reject, charset validation,
+      // 200 for every non-error outcome), plus one thing they don't have: a
+      // per-HOST TOKEN BUCKET instead of a per-session minimum-interval floor.
+      // The floor shape is actively wrong here — it would drop the `Stop` that
+      // lands milliseconds after a turn's last `PostToolUse`, and `Stop` is what
+      // clears the in-tool set. The bucket sheds only a genuine flood's surplus,
+      // and the events that carry transitions are exempt from shedding outright.
+      const read = await readBoundedJson(req, EVENT_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const ev = parseHookEvent(read.value);
+      if (!ev) return json({ error: "malformed event" }, 400);
+      // THE INTERNAL SUMMARISER, dropped before anything at all — before the
+      // bucket, before the store, before the clock. A `SubagentStop` with an
+      // empty `agent_type` trails almost every `Stop` by ~2 s, and letting it
+      // reach `upsertFromEvent` (which is where it used to be filtered, one
+      // layer too late) minted a phantom record for a session that had sent
+      // nothing else and refreshed `lastEventAtMs` on the ones that had. It is
+      // ignored for ALL state and counting purposes, which has to mean this
+      // early to be true.
+      if (isInternalSubagentStop(ev)) {
+        return json({ ok: true, host: null, outcome: "ignored", transition: "ignored" });
+      }
+      // Server clock for everything that ages; the sender's `capturedAt` orders
+      // transitions WITHIN this session and nothing else (see events.ts).
+      const nowMs = Date.now();
+      // ONE lookup for the whole request — it decides suppression, capacity and
+      // the upsert below. It is a scan over a map the caps hold to a few hundred
+      // entries, with no side effects and no DB access, which is exactly why it
+      // can come first.
+      const known = heartbeats.find(ev.sessionId);
+      // THE REAPER'S `gone` (PR 7), which is not a hook event and does not go
+      // through `upsertFromEvent` at all. Two rules the store must not be asked
+      // to encode:
+      //
+      //   * it NEVER CREATES a record. A `Reaped` for a session this server has
+      //     never heard of answers 200 and does nothing — the ordinary case
+      //     after a restart, where the host's registry still lists sessions
+      //     whose records died with the old process. Minting a record in order
+      //     to immediately tombstone it would fill the store with rows whose
+      //     only content is that they are dead.
+      //   * it NEVER ARMS one. `hooksFirstSeenMs` means "the hooks told us about
+      //     this session", and the panel labels an unarmed row as running on
+      //     inference. A reap is this machine's own sweep talking, not the CLI,
+      //     and letting it set that stamp would relabel a row's whole provenance
+      //     on the way out. `lastEventAtMs` is left alone for the same reason —
+      //     a tombstone ages on `goneAtMs`, not on its last event.
+      if (ev.event === REAPER_EVENT) {
+        if (!known) return json({ ok: true, host: null, outcome: "unknown" });
+        // Exempt from shedding (see `EVENT_SHED_EXEMPT`): a shed `Reaped` still
+        // answers 200, so the sweep would delete the registry entry believing it
+        // landed and no later pass would have anything to retry with.
+        eventBucket.take(ev.host, nowMs, true);
+        const verdict = applyReap(known, ev, nowMs);
+        return json({ ok: true, host: known.host, ...verdict });
+      }
+      // HEADLESS SUPPRESSION AHEAD OF EVERYTHING IT WOULD OTHERWISE PAY FOR. A
+      // `claude -p` invocation that would CREATE a record is dropped outright
+      // (95 of 127 sessions on a sampled mac pro day were headless), and a
+      // dropped event must cost nothing: no bucket token, no eviction pass, and
+      // above all no `reclaim` — a probe caught the capacity precheck deleting a
+      // real folded-idle row on behalf of an event that was then suppressed.
+      // No host resolution either, which is the only DB touch on this path.
+      if (!known && ev.entrypoint === HEADLESS_ENTRYPOINT) {
+        return json({ ok: true, host: null, outcome: "suppressed" });
+      }
+      // Rate ceiling, keyed on the RAW host — before capacity, before
+      // resolution, before anything that touches the DB.
+      if (!eventBucket.take(ev.host, nowMs, EVENT_SHED_EXEMPT.has(ev.event))) {
+        return json({ ok: true, host: null, outcome: "shed" });
+      }
+      // ...then capacity, still before resolution: a novel session id must not
+      // buy an unthrottled DB lookup (the `precheck` lesson, kept).
+      const early = heartbeats.precheckEvent(known, nowMs);
+      if (early) return json({ ok: true, host: null, outcome: early });
+      const resolved = hostResolver.resolve(ev.host, ev.sessionId, nowMs);
+      const { outcome, rec } = heartbeats.upsertFromEvent(ev, resolved, nowMs, known);
+      if (!rec) return json({ ok: true, host: null, outcome });
+      // THE EXACT AGENT FINISH (PR 8), read off the state BEFORE the fold — the
+      // `SubagentStop` transition removes the agent from `agentSeen`, which is
+      // the very thing this is gated on. It joins the shipped
+      // notification-derived path as a SECOND writer to a greatest-wins column
+      // (see `upsertAgentType`), so the two can only ever agree on the later
+      // finish; nothing here replaces the transcript path, which is what an
+      // unarmed host still runs on.
+      //
+      // AND THE ONE PATH HERE THAT DOES NOT CONSULT THE WATERMARK — deliberate,
+      // and bounded on three sides. Every told-STATE transition is ordered by
+      // `capturedAt` because a straggler pulse would otherwise un-say a `Stop`;
+      // a finish is not a state, it is a fact about an agent that has already
+      // returned, so a late-arriving one is still a TRUE one and dropping it
+      // would only cost the exactness this writer exists for. What could be
+      // abused is bounded elsewhere: the column is greatest-wins (a stale
+      // finish loses to the later real one), `AGENT_ID_RE` bounds which ids can
+      // be written at all, `agentSeen` bounds them to agents THIS session was
+      // seen running, and the clock is clamped to `now + MAX_SIGNAL_SKEW_MS` so
+      // no sender can pin the column with a future timestamp.
+      const finish = subagentFinish(rec.derived, ev, nowMs);
+      if (finish) {
+        // BUFFERED, NOT WRITTEN. `upsertAgentType` behind a 60 s busy timeout on
+        // the request path would let a sync-job lock stall every route — see
+        // `queueAgentFinish`; the ingest tick drains this.
+        queueAgentFinish({
+          agentId: finish.agentId,
+          agentType: finish.agentType,
+          finishedAt: finish.finishedAtIso,
+        });
+        // CORROBORATION ONLY, and the reason the payload carries the path at
+        // all: if the two ever disagree, the id we filed under is still the
+        // payload's, and this line is how that becomes visible instead of
+        // silently splitting one agent across two rows.
+        if (finish.pathAgentId !== null && finish.pathAgentId !== finish.agentId) {
+          console.warn(
+            `[live] SubagentStop agent id mismatch: payload "${finish.agentId}" vs ` +
+              `transcript path "${finish.pathAgentId}" — filed under the payload id.`,
+          );
+        }
+      }
+      const applied = applyHookEvent(rec.derived, ev, nowMs);
+      // `stale` and `ignored` still return the record's CURRENT state unchanged,
+      // so filing it is a no-op rather than a special case — but it must not
+      // fire a notification, and `applyDerived` compares stamps, so an unchanged
+      // state fires nothing by construction.
+      applyDerived(rec, applied.next, nowMs);
+      return json({ ok: true, host: resolved.host, outcome, transition: applied.outcome });
+    },
+  });
+  table.set("/api/reaper", {
+    POST: async (req, q) => {
+      // THE SWEEP'S PASS REPORT (PR 7) — "the reaper ran", with counts.
+      //
+      // A separate ingress from the `gone` events on purpose, and the reason is
+      // the whole point of the field: a healthy pass reaps NOTHING and therefore
+      // sends no `Reaped` at all, so without a report of its own, "twelve live
+      // sessions, all fine" and "the launchd job has been dead for a week" are
+      // the same observation on `/api/live`. `lastReaperIso` exists to tell them
+      // apart, which it can only do if a zero-reap pass still says something.
+      //
+      // It touches no session record, so it skips the token bucket and the
+      // capacity precheck that guard the state path. It is NOT free, though, and
+      // saying so is the point of this paragraph: a report now decides which
+      // told-idle bound this host's records are evicted under (see
+      // `reaperFresh`), so a forged one buys a day of retention for someone
+      // else's machine. Both its bounds are per-host maps — `ReaperReports`' 64
+      // hosts, and `HOST_RE` on the name — which is why an unaliased sender
+      // cannot grow either without limit.
+      const read = await readBoundedJson(req, EVENT_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const body = read.value as Record<string, unknown> | null;
+      const rawHost = typeof body?.host === "string" ? body.host.trim() : "";
+      if (!HOST_RE.test(rawHost)) return json({ error: "malformed report" }, 400);
+      const nowMs = Date.now();
+      // ALIAS-OR-RAW, never the DB tier: there is no session to look up, so the
+      // query could only ever miss, and the resolver's per-name diagnostics
+      // (`unaliased`, the one-shot warning) are about sessions that appear in a
+      // host group — not about a report from a name nothing else mentions. See
+      // `aliasOrRaw`, which is that reasoning at the resolver.
+      const resolved = hostResolver.aliasOrRaw(rawHost);
+      const count = (v: unknown): number =>
+        typeof v === "number" && Number.isFinite(v) ? Math.min(Math.max(0, Math.trunc(v)), 1e6) : 0;
+      const exemption = body?.exemption;
+      reaperReports.record(resolved.host, {
+        atMs: nowMs,
+        examined: count(body?.examined),
+        reaped: count(body?.reaped),
+        refused: body?.refused === true,
+        exemption:
+          exemption === "reboot" || exemption === "no-claude" ? exemption : null,
+      });
+      return json({ ok: true, host: resolved.host });
+    },
+  });
+  table.set("/api/live", {
+    // NOT HEAD-DISPATCHABLE — the one read route the if-chain method-guarded on
+    // purpose. The poll folds live state and can push a notification (see
+    // `applyDerived` below), so a `curl -I` must not run it. `handleRequest`
+    // answers HEAD here with 405 + `Allow: GET`.
+    headOk: false,
+    GET: async (req, q) => {
+      // Every session currently heartbeating, grouped by host. Read-only over
+      // the in-memory store plus TWO batched queries for the whole payload
+      // (activity spans, live subagents) and, per session, one indexed point
+      // lookup for attribution and — for the ones that aren't folded-away
+      // ghosts — one session-scoped scan for burn. Anything per-session that
+      // could be batched has been: this runs every 10s per open browser.
+      // The burn query is NOT a point lookup: it
+      // seeks `idx_messages_session` to the session and walks all of its rows,
+      // applying the timestamp range as a filter (confirmed by EXPLAIN), which
+      // is why it is skipped for the long-idle majority.
+      //
+      // Attribution is deliberately DB-first: `project` is the same normalized
+      // string every other panel groups by, taken from the session's own rows
+      // rather than re-derived from the heartbeat's cwd — re-running the
+      // scanner's root resolution here would mean walking a REMOTE machine's
+      // synced tree on every poll, and would drift from the stored value the
+      // moment the two disagreed. A session with no rows yet (brand new, or
+      // ingest hasn't caught up) falls back to a bare cwd basename, marked
+      // `projectPending` so the client can render it as provisional. That label
+      // is display-only and is never written anywhere.
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const live = heartbeats.entries(nowMs);
+      // ONE grouped query for every beating session's activity span, not one
+      // per session: it feeds both the transcript-growth signal below and each
+      // session's burn anchor, and this handler runs every 10s per open browser.
+      const spans = store.sessionActivitySpans(live.map((r) => r.sessionId));
+      // ...and ONE more for every beating session's recently-active subagents,
+      // on the same budget rule. Its lower bound is the widest window any agent
+      // could still read `running` or `just finished` in, taken over the LAGGIEST
+      // host present — per-host precision comes back below, where each agent is
+      // judged against its OWN session's host allowance. Bounding the query at
+      // all is what keeps it off a session's full history and, just as
+      // importantly, keeps a days-old agent from ever reaching the fold.
+      const maxLagMs = live.reduce((m, r) => Math.max(m, lagFor(r.host).lagMs), 0);
+      const agentsBySession = store.liveSessionAgents(
+        live.map((r) => r.sessionId),
+        new Date(nowMs - agentWindowMs(maxLagMs)).toISOString(),
+      );
+      const byHost = new Map<string, Record<string, unknown>[]>();
+      // A HOST WITH A REAPER BUT NO LIVE SESSIONS IS STILL A HOST. The groups
+      // below are built from live records, so a machine whose sessions have all
+      // ended disappears from the payload entirely — and takes `lastReaperIso`
+      // with it, which is the one field that could have said its sweep is still
+      // running. That makes "this host is quiet" and "this host's reaper died
+      // and its sessions were evicted" the same picture, which is the exact
+      // ambiguity the report exists to remove. Seeded as EMPTY GROUPS (rather
+      // than a second top-level map) so the client's host type is unchanged and
+      // rendering one stays a panel decision.
+      for (const hostLabel of reaperReports.hosts()) {
+        if (!byHost.has(hostLabel)) byHost.set(hostLabel, []);
+      }
+      for (const rec of live) {
+        const origin = store.sessionOrigin(rec.sessionId);
+        // An EVENT-ONLY row has no blob at all, so its cwd comes from the hook
+        // payload — which is the whole reason the capture script forwards one.
+        // Without it a beat-less row would render a bare session id, which is
+        // the least useful thing on a panel whose columns are all identity.
+        const cwd = rec.latest?.cwd || rec.eventCwd || "";
+        const cwdName = cwd.replace(/\/+$/, "").split("/").pop() || null;
+        const span = spans.get(rec.sessionId);
+
+        // The DB/agent half of the fold. The counter half already ran on the
+        // ingest path (see `POST /api/heartbeat`), so this call passes no
+        // heartbeat: it re-ages the counter window against the current instant
+        // and ORs in the two signals that only exist here. Idempotent — a
+        // second poll a second later returns the same verdict with the same
+        // `sinceMs` — which is what makes persisting the merged record safe.
+        //
+        // The DB-derived signals are lag-compensated per host — a pushed
+        // remote's rows are minutes old even mid-burst, so on a 90s recency
+        // test they would never fire and the busiest machine in the house would
+        // read idle. Hosts the config doesn't know (an unaliased sender,
+        // grouped under its raw name) get the REMOTE allowance: they are more
+        // likely to be a machine we sync from than this one, and the failure
+        // modes are not symmetric — these signals can only ever extend
+        // `working`, so an over-generous lag costs a late idle, while a
+        // too-tight one calls live work dead.
+        const hostLag = lagFor(rec.host);
+        // This session's agents, each given a verdict against ITS host's lag
+        // allowance: running, briefly-visible just-finished, or dropped. The
+        // running ones are the third signal — the one that keeps a session whose
+        // main loop is blocked delegating from reading idle on flat counters.
+        const agents = (agentsBySession.get(rec.sessionId) ?? []).flatMap((a) => {
+          const agentState = agentLiveState(
+            Date.parse(a.lastActivityIso),
+            a.finishedAt === null ? null : Date.parse(a.finishedAt),
+            hostLag.lagMs,
+            nowMs,
+          );
+          return agentState === null ? [] : [{ ...a, agentState }];
+        });
+        const runningAgentCount = agents.filter(
+          (a) => a.agentState === "running",
+        ).length;
+        const derived = liveState(
+          rec.derived,
+          null,
+          {
+            // Main-loop rows only (see `sessionActivitySpans`): a session whose
+            // only fresh rows are a subagent's has no transcript signal, and
+            // reads `working` through the running-agent signal instead.
+            transcriptMaxTsMs: span?.lastIso ? Date.parse(span.lastIso) || null : null,
+            runningAgentCount,
+            signalLagMs: hostLag.lagMs,
+          },
+          nowMs,
+        );
+        applyDerived(rec, derived, nowMs, origin);
+        // The per-agent tool tails, aged out HERE rather than in the fold: the
+        // map has no clearing event but `SubagentStop`, and an agent that went
+        // quiet is one whose tail should stop being narrated, not one whose
+        // stored entry must be rewritten on every poll.
+        const agentTools = liveAgentTools(derived.agentTool, nowMs);
+        // Ghosts skip the burn query entirely: it walks every row the session
+        // ever wrote, and in the real corpus 4 of 6 beating sessions are
+        // days-idle tabs that the panel folds away unread.
+        const sessionDurationMs = rec.latest?.sessionDurationMs ?? null;
+        const folded = isFoldedIdle(derived, sessionDurationMs, nowMs);
+        byHost.set(rec.host, byHost.get(rec.host) ?? []);
+        byHost.get(rec.host)!.push({
+          sessionId: rec.sessionId,
+          project: origin.project ?? cwdName,
+          projectPending: origin.project === null,
+          // Title precedence: the blob's own `session_name` is the live,
+          // user-visible title and beats the DB's harvested first-prompt line,
+          // which is a fixed opening snippet from whenever the session started.
+          title:
+            rec.latest?.sessionName ??
+            rec.eventTitle ??
+            store.sessionTitle(rec.sessionId) ??
+            cwdName,
+          model: rec.latest?.model ?? rec.eventModel,
+          cwd: cwd || null,
+          // The zmx/supacode session this row is running inside, sanitized on
+          // ingress (`ZMX_SESSION_RE`). Null on an event-only row and on any
+          // session not under zmx — both mean the same thing to the panel: no
+          // attach link.
+          zmxSession: rec.latest?.zmxSession ?? null,
+          // Every counter below is BLOB-ONLY and stays null on an event-only
+          // row. That is the honest rendering: the status line is where cost and
+          // context live, and a session that has never rendered one has not told
+          // anyone what it spent. Null says "not reported"; 0 would say "free".
+          contextPct: rec.latest?.contextPct ?? null,
+          contextTokens: rec.latest?.contextTokens ?? null,
+          sessionCostUSD: rec.latest?.sessionCostUSD ?? null,
+          sessionDurationMs,
+          // NULLABLE since PR 6 — a client-type change, called out in the README
+          // rather than hidden behind "additive". An event-only row has never
+          // received a heartbeat, and dating one from `lastEventAtMs` would be a
+          // lie about which pipe delivered it.
+          lastHeartbeatIso: rec.receivedAtMs === null ? null : new Date(rec.receivedAtMs).toISOString(),
+          lastHeartbeatAgeSeconds:
+            rec.receivedAtMs === null ? null : Math.round((nowMs - rec.receivedAtMs) / 1000),
+          // When the hooks first told us about this session ("armed since") and
+          // when they last did. Held apart deliberately: a healthy all-idle host
+          // emits nothing for hours, so a single "last event" field would make
+          // the panel unable to tell a quiet armed host from an unarmed one.
+          hooksFirstSeenIso:
+            rec.hooksFirstSeenMs === null ? null : new Date(rec.hooksFirstSeenMs).toISOString(),
+          lastEventIso:
+            rec.lastEventAtMs === null ? null : new Date(rec.lastEventAtMs).toISOString(),
+          // This row's `idle` was DECAYED, not told: every event that would have
+          // ended the turn was lost. The panel says so rather than presenting a
+          // guess as the CLI's word.
+          inferred: derived.inferred,
+          // `PreCompact` fired and nothing has closed it out — the row's
+          // compaction chip, and since PR 8 the ONLY thing that raises it. The
+          // 15%-context-remaining heuristic it replaced was a guess about a
+          // threshold nothing here knows, on a number a session that never
+          // renders a status line does not report at all.
+          compactionPending: derived.compactionPending,
+          // The tool tail (PR 8): what this session's main loop is on right
+          // now, or was when its turn ended. Null between turns by design —
+          // `UserPromptSubmit`, `Stop` and `SessionEnd` all clear it, because a
+          // stale tool name reads exactly like a live one.
+          toolName: derived.lastToolName,
+          toolSummary: derived.lastToolSummary,
+          state: derived.state,
+          stateSinceIso: new Date(derived.sinceMs).toISOString(),
+          // The hook's own words, sanitized and capped ("Claude needs your
+          // permission to use Bash"). Present only while the row is red — it is
+          // the context that makes a red dot actionable without opening the
+          // terminal, and it is meaningless attached to any other state.
+          attentionMessage: derived.state === "needs-attention" ? derived.attentionMessage : null,
+          // "Was working for a while, then stopped" — a HINT, never a claim.
+          // Nothing in the transcripts says a session finished, so this is the
+          // shape of a finish (a long working spell that ended) shown for a few
+          // minutes and then dropped, rather than a state of its own.
+          finishedHint: hasFinishedHint(derived, nowMs),
+          // Server-clock ms of the last observed counter move, and of the last
+          // moment ANY signal vouched for this session. The panel folds
+          // long-idle ghosts on the latter (PR 0: 4 of 6 real sessions were
+          // days-idle re-renders) and renders `null` — never observed moving —
+          // as indefinitely quiet rather than as an age. Payload, not
+          // diagnostics.
+          lastAdvancedAtMs: derived.lastAdvancedAtMs,
+          lastActiveAtMs: lastActiveAtMs(derived),
+          burnPerHour: folded
+            ? null
+            : sessionBurnPerHour(
+                store,
+                rec.sessionId,
+                sessionDurationMs,
+                span?.firstIso ?? null,
+                hostLag.lagMs,
+                nowMs,
+              ),
+          // Delegated work, from the transcripts rather than the heartbeat: the
+          // status line has no idea its session spawned anything. `agentType` is
+          // null only inside the seconds-wide window before the agent's first
+          // assistant line is ingested, and for legacy transcripts that predate
+          // `attributionAgent` and whose link half hasn't arrived either.
+          agents: agents.map((a) => {
+            // This agent's own tool tail, from the hook events its PARENT's
+            // `session_id` delivered — aged out on read (`liveAgentTools`), so
+            // an agent nothing has been heard from for half an hour narrates
+            // nothing rather than narrating something half an hour stale.
+            // Absent for every agent on an unarmed host, and for one whose
+            // `SubagentStop` has landed: both are null, like the main loop's
+            // tail between turns.
+            //
+            // Indexed, not `hasKey`-guarded, and safe only because
+            // `liveAgentTools` returns a NULL-PROTOTYPE map: `a.agentId` comes
+            // from `messages.agent_id`, which the scanner takes verbatim off a
+            // transcript, so an agent named `constructor` would otherwise index
+            // straight into `Object.prototype` and be served `toolName:
+            // "Object"`.
+            const tail = agentTools[a.agentId] ?? null;
+            return {
+              agentId: a.agentId,
+              agentType: a.agentType,
+              skill: a.skill,
+              // The launching call's own label for this agent
+              // ("review:correctness"), from `agent_links.description`. Null is
+              // ROUTINE and renders as nothing at all: the column is
+              // forward-only, and a synchronous agent has no `agent_id` to join
+              // on until it returns. Typed nowhere on the way out of this
+              // literal (it lands in `Record<string, unknown>[]`), so this line
+              // is the one site the compiler cannot check — the store
+              // round-trip test is what covers it.
+              description: a.description,
+              model: a.model,
+              state: a.agentState,
+              tokens: a.totalTokens,
+              costUSD: a.costUSD,
+              startedAt: a.startedAt,
+              toolName: tail?.name ?? null,
+              toolSummary: tail?.summary ?? null,
+            };
+          }),
+        });
+      }
+      return json({
+        generatedAt: nowIso,
+        // How long an UNARMED row survives heartbeat silence — unchanged, and
+        // still fed from `STALE_SNAPSHOT_SECONDS`, which is deliberately NOT
+        // redefined for the told-idle bound: that constant also governs
+        // rate-limit snapshot staleness at two unrelated sites, and widening it
+        // to 90 minutes there would have quietly stopped the limits panel
+        // flagging a stale snapshot.
+        staleAfterSeconds: Math.round(heartbeats.staleMs / 1000),
+        // The sibling: how long a row the HOOKS told us about survives with no
+        // events. An interim ~90 min in PR 6; PR 7's reaper raises it to 24 h,
+        // because only then is there something that can detect a gone session —
+        // and only ON A HOST WHERE THE REAPER IS ACTUALLY REPORTING, which is
+        // why this is the covered-host number and each host group carries the
+        // bound it is really living under.
+        toldIdleAfterSeconds: Math.round(heartbeats.toldIdleMs / 1000),
+        // The bound a host with no fresh reaper report falls back to.
+        toldIdleNoReaperSeconds: Math.round(heartbeats.toldIdleNoReaperMs / 1000),
+        // Loud, structured surfacing of hosts whose raw name no `hostAliases`
+        // entry covered — they are grouped separately above, so a phantom host
+        // group with SESSIONS in it always has a matching line here explaining
+        // it. It no longer covers every group on the panel: a host that only
+        // ever posted a reaper report is seeded as an empty group below and
+        // resolves through `aliasOrRaw`, which does not feed this set on
+        // purpose (see its doc comment — an unauthenticated ingress must not be
+        // able to crowd a bounded diagnostic with invented names). The panel
+        // explains that case where it arises instead, in the empty group's own
+        // body line.
+        unaliasedHosts: [...hostResolver.unaliased].sort(),
+        hosts: [...byHost.entries()]
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .map(([hostLabel, sessions]) => ({
+            host: hostLabel,
+            sessions,
+            // The PR 7 sweep's last pass on this host, with its counts. Held
+            // apart from the sessions for the reason the field exists: a pass
+            // that reaps nothing produces no other trace anywhere, so "ran, saw
+            // zero" and "has not run since Tuesday" would otherwise look
+            // identical. `reaperRefused` is the >50% safety valve having fired —
+            // visible rather than silent, because a refused pass means the panel
+            // is knowingly showing rows the sweep believes are dead.
+            ...reaperFields(hostLabel, nowMs),
+            // How far behind reality this host's DB-derived figures are (burn,
+            // and the transcript signal behind the dot). Non-zero even for the
+            // local machine — its own ingest loop runs once a minute — so
+            // `synced` is what marks a PUSHED remote, which is the only case
+            // worth a caveat in the panel.
+            signalLagSeconds: Math.round(lagFor(hostLabel).lagMs / 1000),
+            synced: lagFor(hostLabel).remote,
+            // This machine's ttyd, from `config.liveAttach` — the half of the
+            // attach link the sessions cannot carry. Null (the default) means
+            // no row in this group offers one.
+            attachBase: attachBases.get(hostLabel) ?? null,
+          })),
+      });
+    },
+  });
+  table.set("/metrics", {
+    GET: async (req, q) => {
+      const now = Date.now();
+      if (!rowsCache || now - rowsCache.at >= METRICS_CACHE_MS) {
+        rowsCache = { rows: store.metricsRows(), at: now };
+      }
+      // Gauges are cheap (small snapshot-file reads + arithmetic), so read the
+      // best snapshot every scrape rather than freezing it in the row cache.
+      const nowSec = Math.floor(now / 1000);
+      const gauges = limitsGauges(
+        bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec),
+        nowSec,
+      );
+      if (!transportCache || now - transportCache.at >= METRICS_CACHE_MS) {
+        transportCache = {
+          at: now,
+          hosts: remoteRoots.flatMap((r) => {
+            // A root with no host label has nothing to label the series with;
+            // `rootsFromConfig` always sets one on a remote, so this is the type
+            // being wider than the producer, not a case in the wild.
+            if (!r.host) return [];
+            const ms = newestFileMtimeMs(r.dir);
+            // An empty or absent tree emits NO sample rather than a 0: a remote
+            // that has never pushed has no freshness to report, and 1970 would
+            // page someone.
+            return ms === null ? [] : [{ host: r.host, sec: Math.floor(ms / 1000) }];
+          }),
+        };
+      }
+      const transport = transportCache.hosts;
+      // Newest INGESTED message per host — end-to-end freshness, read FRESH on
+      // every scrape. It carried a 60 s TTL until this PR, an explicitly-labelled
+      // stopgap for a missing index; `idx_messages_host_timestamp` (store.ts
+      // SCHEMA, where the plan and the measurement are) made the cache cost
+      // resolution on a freshness gauge to save nothing.
+      const lastMessage = store.lastMessageByHost().flatMap(({ host, iso }) => {
+        // A row whose timestamp will not parse is DROPPED, not emitted: a NaN
+        // sample is a parse error for the whole scrape, not one bad series.
+        const ms = Date.parse(iso);
+        return Number.isFinite(ms) ? [{ host, sec: Math.floor(ms / 1000) }] : [];
+      });
+      const ops: OpsMetricsInput = {
+        ingest: {
+          lastSuccessSec:
+            ingestStats.lastSuccessMs === null
+              ? null
+              : Math.floor(ingestStats.lastSuccessMs / 1000),
+          lastDurationSec:
+            ingestStats.lastDurationMs === null
+              ? null
+              : ingestStats.lastDurationMs / 1000,
+          errorsTotal: ingestStats.errors,
+        },
+        lastMessageByHost: lastMessage,
+        remoteTransportByHost: transport,
+      };
+      return new Response(renderMetrics(rowsCache.rows, gauges, ops), {
+        headers: {
+          "content-type": "text/plain; version=0.0.4; charset=utf-8",
+          "cache-control": "no-store",
+        },
+      });
+    },
+  });
+  table.set("/api/recent", {
+    GET: async (req, q) => {
+      // Recent usage over a rolling window, broken down by project and model.
+      // `window` is minutes (default 60 = last hour; the client's shared
+      // activity bar — one control, driving the overview and the project page's
+      // Stats tab alike — offers 60/180/360/720/1440/10080/43200/129600/259200/
+      // 525600), OR the literal string
+      // `weekly` — usage since the last weekly limit reset, resolved from the
+      // same snapshot the "Weekly · all models" gauge uses (falls back to a
+      // trailing 7 days when no snapshot is available). An optional `project`
+      // restricts the fold to a single project.
+      const project = q.get("project") ?? undefined;
+      const now = new Date();
+      const sinceIso = resolveWindowSince(
+        q.get("window"),
+        now,
+        rateLimitsDirs,
+        weeklyWindowStartISO,
+      );
+      return json(store.recentByProjectModel(sinceIso, now.toISOString(), project));
+    },
+  });
+  table.set("/api/delegation", {
+    GET: async (req, q) => {
+      // Parent-model → child-model delegation breakdown over a rolling window
+      // (PLAN-right-rail-charts PR 3). `window` uses the same vocabulary as
+      // /api/recent (60 | 1440 | 10080 minutes, or the literal `weekly`). The
+      // flat store rows are grouped into per-parent stacks here: each parent
+      // carries its child slices (cost-desc, the "kept for itself" slice marked
+      // `isSelf`), its own vs delegated split, and window totals. Parents are
+      // sorted total-cost-desc; the UNATTRIBUTED_PARENT bucket rides along as a
+      // parent so unattributable spend stays visible. The sum over every
+      // parent's totals equals /api/recent's window total (same rows, different
+      // grouping) — the reconciliation invariant.
+      const now = new Date();
+      const sinceIso = resolveWindowSince(
+        q.get("window"),
+        now,
+        rateLimitsDirs,
+        weeklyWindowStartISO,
+      );
+      const rows = store.delegationByModel(sinceIso, now.toISOString());
+
+      interface Child {
+        childModel: string;
+        costUSD: number;
+        totalTokens: number;
+        messages: number;
+        isSelf: boolean;
+      }
+      interface Parent {
+        parentModel: string;
+        unattributed: boolean;
+        totalCostUSD: number;
+        totalTokens: number;
+        ownCostUSD: number;
+        ownTokens: number;
+        delegatedCostUSD: number;
+        delegatedTokens: number;
+        children: Child[];
+      }
+      const byParent = new Map<string, Parent>();
+      for (const r of rows) {
+        let p = byParent.get(r.parentModel);
+        if (!p) {
+          byParent.set(
+            r.parentModel,
+            (p = {
+              parentModel: r.parentModel,
+              unattributed: r.parentModel === UNATTRIBUTED_PARENT,
+              totalCostUSD: 0,
+              totalTokens: 0,
+              ownCostUSD: 0,
+              ownTokens: 0,
+              delegatedCostUSD: 0,
+              delegatedTokens: 0,
+              children: [],
+            }),
+          );
+        }
+        // "Kept for itself" is only the parent's own main-loop spend, which the
+        // store flags with `r.isSelf` — NOT `childModel === parentModel`, since a
+        // same-model subagent (opus main → opus subagent) also has that equality
+        // yet is real delegation and must land under `children`. The unattributed
+        // bucket has no "own" concept (each child is a raw model), so it never
+        // counts toward ownCostUSD.
+        const isSelf = !p.unattributed && r.isSelf;
+        p.children.push({
+          childModel: r.childModel,
+          costUSD: r.costUSD,
+          totalTokens: r.totalTokens,
+          messages: r.messages,
+          isSelf,
+        });
+        p.totalCostUSD += r.costUSD;
+        p.totalTokens += r.totalTokens;
+        if (isSelf) {
+          p.ownCostUSD += r.costUSD;
+          p.ownTokens += r.totalTokens;
+        } else {
+          p.delegatedCostUSD += r.costUSD;
+          p.delegatedTokens += r.totalTokens;
+        }
+      }
+      const parents = [...byParent.values()]
+        .map((p) => ({
+          ...p,
+          // Self slice first (so the stacked bar leads with "kept for itself"),
+          // then children cost-desc.
+          children: p.children.sort(
+            (a, b) =>
+              Number(b.isSelf) - Number(a.isSelf) ||
+              b.costUSD - a.costUSD ||
+              b.totalTokens - a.totalTokens,
+          ),
+        }))
+        // Real parents cost-desc; the unattributed bucket always sinks last so
+        // it reads as a footnote, not a peer.
+        .sort(
+          (a, b) =>
+            Number(a.unattributed) - Number(b.unattributed) ||
+            b.totalCostUSD - a.totalCostUSD ||
+            b.totalTokens - a.totalTokens,
+        );
+      return json({
+        window: resolveWindowLabel(q.get("window")),
+        generatedAt: now.toISOString(),
+        parents,
+      });
+    },
+  });
+  table.set("/api/recent-series", {
+    GET: async (req, q) => {
+      // By-model time series for the stacked chart (PLAN-right-rail-charts
+      // PR 1). `window` speaks the same vocabulary as /api/recent and
+      // /api/delegation: minutes (60 | 180 | 360 | 720 | 1440 | 10080 | 43200
+      // | 129600 | 259200 | 525600) or the literal `weekly` — usage since the
+      // last weekly limit reset. The bucket size is server-chosen from the
+      // RESOLVED span by `seriesBucketMinutes` (shared with /api/concurrency)
+      // so each toggle lands on a readable column count. Full-screen (see
+      // `addExpandToggle` in webclient.ts) reuses this SAME bucket size — it
+      // just gives the existing columns more room, not more of them.
+      // `generatedAt`, `sinceIso`, and the window/bucket sizes ride along so
+      // the client can shade the trailing "still filling in" region and
+      // detect a partial first bucket.
+      const now = new Date();
+      const sinceIso = resolveWindowSince(
+        q.get("window"),
+        now,
+        rateLimitsDirs,
+        weeklyWindowStartISO,
+      );
+      const windowMinutes = Math.round(
+        (now.getTime() - Date.parse(sinceIso)) / 60_000,
+      );
+      const bucketMinutes = seriesBucketMinutes(windowMinutes);
+      // An optional `project` scopes the whole series to one project, like
+      // /api/recent's — that is what the project drill-down asks for.
+      const series = store.recentByModelBuckets(
+        sinceIso,
+        now.toISOString(),
+        bucketMinutes,
+        q.get("project") ?? undefined,
+      );
+      return json({
+        ...series,
+        window: resolveWindowLabel(q.get("window")),
+        windowMinutes,
+        sinceIso,
+        generatedAt: now.toISOString(),
+      });
+    },
+  });
+  table.set("/api/concurrency", {
+    GET: async (req, q) => {
+      // How many agents were working AT ONCE over time (PLAN-right-rail-charts
+      // PR 5), derived entirely from `messages` timestamps — no new collection,
+      // so it backfills over the whole corpus. `window` speaks the same
+      // vocabulary as /api/recent, /api/delegation and /api/recent-series, and
+      // the bucket ladder is literally the same function, so this chart's
+      // columns line up with the by-model chart's.
+      //
+      // Two steps, both in the pure `concurrency.ts` module: rows → per-actor
+      // working SPANS (closing a span on a quiet gap over ACTIVITY_GAP_MS —
+      // see that constant for why 5 minutes), then a sweep of those spans into
+      // the bucket grid. An actor is a session's main loop or one subagent, and
+      // both are reported: the stack's total is the honest "agents at once", and
+      // the split says how much of it was delegated work.
+      //
+      // Rows are read from `sinceIso − ACTIVITY_GAP_MS`, not `sinceIso`: a span
+      // straddling the left edge must be JOINED across it, or the first row
+      // inside the window would always open a fresh span and the leftmost
+      // columns would tell a slightly different story than the same window
+      // fetched a minute earlier. The extra rows only affect span boundaries —
+      // the grid still starts at `sinceIso`, and the sweep clips to it.
+      const now = new Date();
+      const sinceIso = resolveWindowSince(
+        q.get("window"),
+        now,
+        rateLimitsDirs,
+        weeklyWindowStartISO,
+      );
+      const sinceMs = Date.parse(sinceIso);
+      const nowIso = now.toISOString();
+      const windowMinutes = Math.round((now.getTime() - sinceMs) / 60_000);
+      const bucketMinutes = seriesBucketMinutes(windowMinutes);
+      const rows: ActivityRow[] = store
+        .activityRows(new Date(sinceMs - ACTIVITY_GAP_MS).toISOString(), nowIso)
+        .map((r) => ({
+          actor: r.actor,
+          isAgent: r.isAgent === 1,
+          tsMs: Date.parse(r.timestamp),
+        }));
+      const spans = activitySpans(rows);
+      const buckets = concurrencyBuckets(
+        spans,
+        sinceMs,
+        now.getTime(),
+        bucketMinutes * 60_000,
+      );
+      // Window headline: the highest concurrency any single bucket saw, and
+      // where. Taken from the buckets (not a second sweep) so the number on the
+      // stat tile is always a bar the chart actually draws.
+      let spanCount = 0;
+      for (const s of spans) if (s.endMs >= sinceMs) spanCount++;
+      let peak = 0;
+      let peakAtIso: string | null = null;
+      for (const b of buckets) {
+        if (b.peak > peak) {
+          peak = b.peak;
+          peakAtIso = new Date(b.startMs).toISOString();
+        }
+      }
+      return json({
+        window: resolveWindowLabel(q.get("window")),
+        windowMinutes,
+        sinceIso,
+        generatedAt: nowIso,
+        bucketMinutes,
+        gapMinutes: ACTIVITY_GAP_MS / 60_000,
+        peak,
+        peakAtIso,
+        // Spans that INTERSECT the window, so the count matches what the chart
+        // can show (a span joined across the left edge counts once). Counted in
+        // place rather than via `.filter().length`, which would allocate a
+        // 30k-element array on every request just to read its size.
+        spans: spanCount,
+        buckets: buckets.map((b) => ({
+          start: new Date(b.startMs).toISOString(),
+          peak: b.peak,
+          peakMain: b.peakMain,
+          peakAgents: b.peakAgents,
+          active: b.active,
+          activeMain: b.activeMain,
+          activeAgents: b.activeAgents,
+        })),
+      });
+    },
+  });
+
+  return table;
+}
