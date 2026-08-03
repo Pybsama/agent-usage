@@ -115,6 +115,25 @@ claudeusage_ratelimit_stale                    # 1 when the freshest snapshot is
 Sourced from the cross-host rate-limit snapshot pool (status-line captures), not
 from SQLite. See `src/ratelimits.ts`.
 
+**Pipeline-health series** (the serve process's own liveness, not usage —
+added 2026-08; see `deploy/README.md` for the operational reading):
+```
+claudeusage_ingest_last_success_timestamp_seconds        # gauge, unixtime of the last SUCCESSFUL tick
+claudeusage_ingest_duration_seconds                      # gauge, how long that tick took (a real duration)
+claudeusage_ingest_errors_total                          # counter, ticks that threw since process start
+claudeusage_last_message_timestamp_seconds{host}         # gauge, newest INGESTED message per host
+claudeusage_remote_transport_timestamp_seconds{host}     # gauge, newest LANDED file in that remote's tree
+```
+The two `{host}` gauges are the diagnosis pair: transport fresh + messages stale
+means ingest is stuck, both stale means the transport or the source machine is.
+The `_timestamp_seconds` ones are **instants, not ages** — alert with
+`time() - metric`, never `rate()`. Any of them is **omitted rather than zeroed**
+when there is nothing to report, so an age query returns no-data instead of
+1970; a verification `grep` must anchor on `^name{` or `^name ` because the
+`# HELP`/`# TYPE` lines are printed even when no sample is.
+
+Nothing in netgate-monitoring consumes these yet — no panel, no alert rule.
+
 ---
 
 ## 5. Why the graphs look the way they do (spikes + 10-min bucket)

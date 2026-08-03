@@ -35,12 +35,20 @@
     4. Seed the mini's host key so the first unattended run doesn't block:
          ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@100.64.0.10 true
 
-  Install (per-user LaunchAgent, on the Mac Pro):
-    cp deploy/com.rune.claude-usage-push.plist ~/Library/LaunchAgents/
+  Install (per-user LaunchAgent, on the Mac Pro). THERE IS NO make TARGET FOR
+  THIS: this machine has no checkout and no bun, which is also why the paths
+  below are hardcoded rather than __PLACEHOLDER__s — nothing here could render
+  them. FETCH the file from the mini (there is nothing local to `cp` from, and
+  no sshd here for the mini to push into — macpro -> mini is the direction that
+  works, and is the one the transport below already uses):
+    mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
+    scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.claude-usage-push.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push.plist
     launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push   # run once now
+  Updating it later is bootout + bootstrap on THIS machine (see deploy/README.md);
+  the mini's `make restart` cannot touch this job.
 
-  Logs: /tmp/claude-usage-push.{out,err}.log
+  Logs: ~/Library/Logs/claude-usage/claude-usage-push.{out,err}.log
   Uninstall:
     launchctl bootout gui/$(id -u)/com.rune.claude-usage-push
 
@@ -57,15 +65,32 @@
        ~/.claude/projects changed since the last successful push. The stamp is
        created BEFORE rsync runs and only moved into place on success, so
        writes that land mid-push are picked up by the next tick, and a failed
-       push (mini asleep/offline) retries next tick. -->
+       push (mini asleep/offline) retries next tick.
+
+       The temp stamp is mktemp'd NEXT TO its destination (~/.claude/) rather
+       than in the system temp dir: `mv` is only atomic within one filesystem,
+       and the system temp dir is a different volume the moment $HOME is on an
+       external or network mount — at which point the "atomic" stamp swap
+       becomes a copy that can be observed half-written. Same directory, same
+       volume, real rename.
+
+       That move has a cost the /tmp version did not have: ~/.claude is NEVER
+       purged, whereas /tmp was. A kill between the mktemp and the mv (launchd
+       stopping the job, a logout, a reboot mid-push) leaks one
+       `.usage-push-stamp.XXXXXX` per event, forever, in a directory Claude Code
+       itself reads. Hence the sweep on the first line: the glob is safe because
+       the prefix is ours and the directory is not a shared temp dir, and it can
+       only ever match orphans — this script holds at most one such file and
+       creates it after the sweep. -->
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
     <string>
+      rm -f /Users/rune/.claude/.usage-push-stamp.??????
       S=/Users/rune/.claude/.usage-push-stamp
       if [ -f "$S" ] &amp;&amp; [ -z "$(find /Users/rune/.claude/projects -newer "$S" -print -quit 2>/dev/null)" ]; then exit 0; fi
-      T=$(mktemp /tmp/claude-usage-push.stamp.XXXXXX) || exit 1
+      T=$(mktemp /Users/rune/.claude/.usage-push-stamp.XXXXXX) || exit 1
       if /usr/bin/rsync -az --delete \
           -e "ssh -i /Users/rune/.ssh/id_ed25519_claude_usage_push -o IdentitiesOnly=yes -o UseKeychain=yes -o AddKeysToAgent=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes" \
           /Users/rune/.claude/projects/ \
@@ -85,9 +110,13 @@
   <key>RunAtLoad</key>
   <true/>
 
+  <!-- launchd creates the parent dir if it is missing (verified on Darwin
+       25.5.0, recursively, at 0744); the mkdir in the install block above is
+       belt-and-braces for the mode, not a prerequisite. On this host the err
+       log is the only thing that reports a broken push. -->
   <key>StandardOutPath</key>
-  <string>/tmp/claude-usage-push.out.log</string>
+  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-push.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/claude-usage-push.err.log</string>
+  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-push.err.log</string>
 </dict>
 </plist>

@@ -21,6 +21,29 @@ PLIST_SRC := deploy/$(LABEL).plist
 PLIST_DST := $(AGENTS)/$(LABEL).plist
 DOMAIN    := gui/$(UID)
 
+# Where every launchd job writes stdout/stderr. NOT /tmp, which is where all
+# four plists pointed until this: macOS purges /tmp on boot and periodically
+# thereafter, so the log covering the crash was routinely gone before anyone
+# looked, and a stray `/tmp/claude-usage-*.log` owned by another user would make
+# the job fail to start with no log to say so. `~/Library/Logs/<app>` is the
+# platform's own answer — per-user, permission-scoped, survives reboots, and it
+# is where Console.app already looks. Outside the repo on purpose: logs must not
+# be something a `git clean` or a moved checkout can delete.
+#
+# The mkdir below is belt-and-braces, NOT a requirement. launchd does create
+# missing parents for StandardOutPath/StandardErrorPath — verified on Darwin
+# 25.5.0 with throwaway agents, recursively, for one- and two-level gaps. An
+# earlier version of this comment asserted the opposite; it was wrong, and a
+# missing directory is therefore never the explanation for a missing log. We
+# still mkdir because it costs nothing and gets 0755 rather than the 0744
+# launchd creates.
+LOGDIR    := $(HOME)/Library/Logs/claude-usage
+
+# The DB `make backup` snapshots, and where the dated copies land. Overridable
+# so the target can be exercised against a scratch copy: make backup DB=/tmp/x.db
+DB        ?= $(REPO)/data/usage.db
+BACKUPDIR ?= $(REPO)/data/backups
+
 # What `smoke` asks. Loopback rather than the tailnet address: this target is
 # about the LOCAL job having come back up, not about reachability.
 SMOKE_URL := http://127.0.0.1:8787/api/summary
@@ -127,14 +150,41 @@ lint: ## Shellcheck scripts/ + deploy/ and plutil-lint deploy/ (as CI does)
 run: ## Run the dashboard in the foreground (Ctrl-C to stop)
 	$(BUN) run src/main.ts serve --config $(REPO)/claude-usage.json --port 8787
 
-.PHONY: install
-install: ## Render the plist into ~/Library/LaunchAgents and load it
-	@mkdir -p $(AGENTS)
-	@sed -e 's#__BUN__#$(BUN)#g' -e 's#__REPO__#$(REPO)#g' $(PLIST_SRC) > $(PLIST_DST)
-	@echo "Wrote $(PLIST_DST) (BUN=$(BUN) REPO=$(REPO))"
+# THIS TARGET INSTALLS ONE JOB — the dashboard's `serve`. It always did (LABEL
+# is com.rune.claude-usage-serve), but it was called `install`, which reads like
+# "install the deployment" and is not what any host wants:
+#
+#   * serve   — dashboard host only. This target. Templated (__BUN__, __REPO__,
+#               __LOGDIR__).
+#   * sync    — the PULL, dashboard host, retired in this deployment. Same three
+#               placeholders, but no target: it is not installed here.
+#   * push    — the SOURCE machine (the Mac Pro), which needs NO checkout and no
+#               bun (just /usr/bin/rsync), so nothing here can install it and a
+#               placeholder would have nothing to render it. Hardcoded paths,
+#               installed by hand.
+#   * reap    — non-dashboard hosts only (see deploy/install-capture-scripts.sh).
+#               Hardcoded paths, installed by hand. It DOES need a checkout on
+#               that host — it runs scripts/reap-sessions.sh out of one — which
+#               is why its path is hardcoded rather than templated: nothing on
+#               THIS machine knows where the clone on THAT one lives.
+#
+# A sed loop over deploy/*.plist would therefore be a no-op for half of them.
+# deploy/README.md is the per-host instruction sheet for the other three.
+.PHONY: install-serve
+install-serve: ## Render the serve plist into ~/Library/LaunchAgents and load it
+	@mkdir -p $(AGENTS) $(LOGDIR)
+	@sed -e 's#__BUN__#$(BUN)#g' -e 's#__REPO__#$(REPO)#g' -e 's#__LOGDIR__#$(LOGDIR)#g' \
+		$(PLIST_SRC) > $(PLIST_DST)
+	@echo "Wrote $(PLIST_DST) (BUN=$(BUN) REPO=$(REPO) LOGDIR=$(LOGDIR))"
 	@launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null || true
 	@launchctl bootstrap $(DOMAIN) $(PLIST_DST)
 	@echo "Loaded $(LABEL)."
+
+# Kept as the old spelling: README, PLAN-recent-by-model.md and
+# deploy/ROLLOUT-metrics.md all say `make install`, and the muscle memory on both
+# hosts is older than any of them.
+.PHONY: install
+install: install-serve ## Alias for install-serve (the dashboard job)
 
 .PHONY: deploy
 deploy: test install status ## Test, (re)install the LaunchAgent, then smoke it
@@ -210,4 +260,18 @@ status: ## Show whether the job is loaded (PID / exit code)
 
 .PHONY: logs
 logs: ## Tail the dashboard stdout+stderr logs
-	@tail -n 40 -f /tmp/claude-usage-serve.out.log /tmp/claude-usage-serve.err.log
+	@mkdir -p $(LOGDIR)
+	@touch $(LOGDIR)/claude-usage-serve.out.log $(LOGDIR)/claude-usage-serve.err.log
+	@tail -n 40 -f $(LOGDIR)/claude-usage-serve.out.log $(LOGDIR)/claude-usage-serve.err.log
+
+# The pre-migration safety net. `VACUUM INTO` rather than `cp`, because the DB
+# is WAL-mode with a live writer — see the header of scripts/backup-db.ts, which
+# also explains why a second run in the same minute is refused rather than
+# silently overwriting.
+#
+# NOT wired into `deploy` or any other target: this is a deliberate act taken
+# before something risky, and a backup that runs automatically on every deploy
+# is a backup nobody checks.
+.PHONY: backup
+backup: ## VACUUM INTO a dated snapshot under data/backups/ (run before a migration)
+	@$(BUN) run $(REPO)/scripts/backup-db.ts --db $(DB) --out $(BACKUPDIR)

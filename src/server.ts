@@ -6,6 +6,7 @@
 // On startup and every N minutes the server runs an incremental ingest against
 // the same store, so the dashboard stays current without a separate cron.
 
+import { lstatSync, readdirSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import {
   type AgentTypeRecord,
@@ -25,7 +26,11 @@ import {
   type RateWindow,
   type RateLimitSnapshot,
 } from "./ratelimits";
-import { renderMetrics, type RateLimitGaugeInput } from "./metrics";
+import {
+  renderMetrics,
+  type OpsMetricsInput,
+  type RateLimitGaugeInput,
+} from "./metrics";
 import {
   ATTENTION_MAX_BYTES,
   ATTENTION_MIN_INTERVAL_MS,
@@ -128,6 +133,13 @@ const RECENT_BURN_WEEKLY_SECONDS = 24 * 3600;
  * 60s scrape interval instead (PLAN-trackB-grafana Q2).
  */
 const METRICS_CACHE_MS = 60_000;
+/**
+ * Body cap for `POST /api/limits/calibrate`. The body is `{"pct": 12.3}` — a
+ * kilobyte is three orders of magnitude of slack, and the point of the cap is
+ * that the route no longer buffers an arbitrary declared length before looking
+ * at it. Local-GUI-only, unlike the live ingresses, but the same door.
+ */
+const CALIBRATE_MAX_BYTES = 1024;
 
 export interface StartServerOptions {
   /** The (already-open) store to read from and ingest into. */
@@ -2100,6 +2112,71 @@ export function runIngest(
   return store.count() - before;
 }
 
+/**
+ * Newest file mtime (ms) anywhere under `dir`, or null when the tree holds no
+ * readable file. The transport-freshness probe behind
+ * `claudeusage_remote_transport_timestamp_seconds`.
+ *
+ * WHY THE WHOLE TREE and not something cheaper. Both transports are `rsync -a`,
+ * which PRESERVES SOURCE MTIMES, so a landed file's mtime is when the source
+ * machine wrote it — exactly the number worth alerting on. Directory mtimes are
+ * not a shortcut: rsync restores those from the source too, and appending to an
+ * existing transcript changes neither the source dir's mtime nor the dest's. And
+ * the push job deliberately makes NO network call when nothing changed (see the
+ * stamp guard in the push plist), so there is no "job ran" artifact on this side
+ * to read instead — data freshness is the only honest signal available here.
+ *
+ * Iterative rather than recursive: a synced tree is a few levels deep with tens
+ * of thousands of files, and a symlink loop must not be able to blow the stack.
+ * Unreadable entries are skipped, never thrown: a scrape must not fail because
+ * one file lost its permissions mid-walk.
+ *
+ * `lstat`, NOT `stat` — the walk must not follow symlinks. `isDirectory()` on a
+ * Dirent already declines to descend into a linked directory, but `statSync` on
+ * the leaf would still resolve the link and report its TARGET's mtime, so one
+ * symlink pointing anywhere outside the synced tree makes an unrelated file's
+ * mtime read as transport freshness. Reproduced: a tree whose only real file is
+ * from 2020, plus a link to a 2026 file elsewhere, reported 2026.
+ *
+ * CLAMPED TO NOW, because the value feeds `time() - metric` alerting and a
+ * timestamp in the future makes that expression negative — permanently below
+ * any threshold, so the alert is not merely wrong but disarmed, and stays
+ * disarmed until someone deletes the file. One file with a bad mtime is enough:
+ * rsync -a preserves source mtimes, so a clock-skewed source machine (or a
+ * `touch -t 2029…`) exports its skew straight into this gauge. Clamping loses
+ * nothing real — "newer than now" is not a freshness reading, it is a broken
+ * clock, and reporting it as "fresh right now" is the safe reading of it.
+ */
+export function newestFileMtimeMs(dir: string): number | null {
+  let newest: number | null = null;
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const p = join(d, e.name);
+      // `isDirectory()` on a Dirent does NOT follow symlinks, so a link back up
+      // the tree is treated as a leaf and lstat'ed, not descended into.
+      if (e.isDirectory()) {
+        stack.push(p);
+        continue;
+      }
+      try {
+        const m = lstatSync(p).mtimeMs;
+        if (newest === null || m > newest) newest = m;
+      } catch {
+        // Vanished between readdir and lstat (rsync --delete), or unreadable.
+      }
+    }
+  }
+  return newest === null ? null : Math.min(newest, Date.now());
+}
+
 export async function startServer(opts: StartServerOptions): Promise<RunningServer> {
   const { store } = opts;
   const roots = opts.roots ?? [];
@@ -2488,6 +2565,42 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // and stale flag point-in-time accurate instead of frozen for the cache TTL.
   // Per-server instance so tests don't share cached rows across servers.
   let rowsCache: { rows: MetricsRow[]; at: number } | null = null;
+
+  // The ingest loop's own health, exported on /metrics (see `OpsMetricsInput`).
+  // Written by `tick` below, read by the scrape. Milliseconds here, seconds on
+  // the wire — Prometheus timestamps are seconds and the conversion belongs at
+  // the boundary, not in the accounting.
+  const ingestStats = {
+    lastSuccessMs: null as number | null,
+    lastDurationMs: null as number | null,
+    errors: 0,
+  };
+  // Newest file mtime under each REMOTE root — transport freshness. Cached on
+  // the same TTL as the row rollup and for the same reason: the walk is
+  // SYNCHRONOUS and covers the whole synced tree (34k files / ~130 ms on this
+  // deployment, measured 2026-08-03), so it holds the event loop for that long.
+  // Once a minute that is the same order as the full-table GROUP BY above it;
+  // on every scrape it would not be.
+  let transportCache: { hosts: Array<{ host: string; sec: number }>; at: number } | null =
+    null;
+  const remoteRoots = roots.filter(
+    (r): r is RootConfig => typeof r !== "string" && !!r.remote,
+  );
+  // Newest INGESTED message per host — end-to-end freshness. Cached on the same
+  // 60 s TTL as everything else on this route, because it is not the cheap
+  // indexed lookup an earlier comment here claimed: the only indexes on
+  // `messages` are on `timestamp` and `session_id`, neither of which can serve
+  // `GROUP BY host`, and `EXPLAIN QUERY PLAN` accordingly says SCAN messages +
+  // USE TEMP B-TREE FOR GROUP BY (verified 2026-08-03). Review measured that
+  // scan at 849 ms cold / ~80 ms warm on the deployed DB — synchronously, on
+  // every scrape. The TTL costs at most 60 s of resolution on a number an alert
+  // reads with a multi-minute threshold; a full table scan per scrape costs the
+  // event loop. (The index that would make this genuinely cheap belongs with the
+  // schema pass in the migration PR — this route is not the place to add one.)
+  let lastMessageCache: {
+    hosts: Array<{ host: string; sec: number }>;
+    at: number;
+  } | null = null;
 
   // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
   // so they never pay the bundle cost.
@@ -3022,12 +3135,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       if (!calibrationPath) {
         return json({ error: "calibration persistence is not configured" }, 400);
       }
-      let body: unknown;
-      try {
-        body = await req.json();
-      } catch {
-        return json({ error: "body must be JSON" }, 400);
-      }
+      // The same bounded ingress the live POST endpoints use: this route used to
+      // `await req.json()` unbounded, which buffers whatever a client declares
+      // before discovering it is too big. The body is one number.
+      const read = await readBoundedJson(req, CALIBRATE_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const body = read.value;
       const pct = Number((body as Record<string, unknown>)?.pct);
       if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
         return json({ error: "pct must be a number in (0, 100]" }, 400);
@@ -3753,7 +3866,51 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec),
         nowSec,
       );
-      return new Response(renderMetrics(rowsCache.rows, gauges), {
+      if (!transportCache || now - transportCache.at >= METRICS_CACHE_MS) {
+        transportCache = {
+          at: now,
+          hosts: remoteRoots.flatMap((r) => {
+            // A root with no host label has nothing to label the series with;
+            // `rootsFromConfig` always sets one on a remote, so this is the type
+            // being wider than the producer, not a case in the wild.
+            if (!r.host) return [];
+            const ms = newestFileMtimeMs(r.dir);
+            // An empty or absent tree emits NO sample rather than a 0: a remote
+            // that has never pushed has no freshness to report, and 1970 would
+            // page someone.
+            return ms === null ? [] : [{ host: r.host, sec: Math.floor(ms / 1000) }];
+          }),
+        };
+      }
+      const transport = transportCache.hosts;
+      if (!lastMessageCache || now - lastMessageCache.at >= METRICS_CACHE_MS) {
+        lastMessageCache = {
+          at: now,
+          hosts: store.lastMessageByHost().flatMap(({ host, iso }) => {
+            // A row whose timestamp will not parse is DROPPED, not emitted: a
+            // NaN sample is a parse error for the whole scrape, not one bad
+            // series.
+            const ms = Date.parse(iso);
+            return Number.isFinite(ms) ? [{ host, sec: Math.floor(ms / 1000) }] : [];
+          }),
+        };
+      }
+      const ops: OpsMetricsInput = {
+        ingest: {
+          lastSuccessSec:
+            ingestStats.lastSuccessMs === null
+              ? null
+              : Math.floor(ingestStats.lastSuccessMs / 1000),
+          lastDurationSec:
+            ingestStats.lastDurationMs === null
+              ? null
+              : ingestStats.lastDurationMs / 1000,
+          errorsTotal: ingestStats.errors,
+        },
+        lastMessageByHost: lastMessageCache.hosts,
+        remoteTransportByHost: transport,
+      };
+      return new Response(renderMetrics(rowsCache.rows, gauges, ops), {
         headers: {
           "content-type": "text/plain; version=0.0.4; charset=utf-8",
           "cache-control": "no-store",
@@ -4034,10 +4191,19 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   let timer: ReturnType<typeof setInterval> | undefined;
   const tick = () => {
     if (roots.length) {
+      const startedMs = Date.now();
       try {
         const added = runIngest(store, roots);
+        // Recorded BEFORE the callback: `onIngest` is the caller's logging, and
+        // how long that takes is not how long the ingest took.
+        ingestStats.lastDurationMs = Date.now() - startedMs;
+        ingestStats.lastSuccessMs = Date.now();
         opts.onIngest?.(added);
       } catch (err) {
+        // The counter, not the timestamp: a failed tick must leave
+        // `last_success` where the last GOOD tick put it, which is the whole
+        // point of an alert on its age.
+        ingestStats.errors++;
         console.error("ingest failed:", err);
       }
     }

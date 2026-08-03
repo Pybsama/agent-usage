@@ -150,6 +150,27 @@ bun run src/main.ts ingest --db /path/to/usage.db /path/to/projects
 bun run src/main.ts report
 ```
 
+The `serve` loop's ingest tick is **quiet**: it logs only when it actually
+ingested rows, plus one heartbeat line an hour so a silent log still
+distinguishes "nothing to do" from "the loop died". `/metrics` carries the
+machine-readable version (`claudeusage_ingest_last_success_timestamp_seconds`).
+
+#### Backups
+
+```bash
+make backup            # -> data/backups/usage-YYYY-MM-DD-HHMM.db, refuses to overwrite
+```
+`VACUUM INTO`, not `cp`: the DB is WAL-mode with a live writer (`serve` ingests
+every minute), so copying `usage.db` alone captures a file whose newest
+committed transactions are still in `usage.db-wal`. Run it **by hand before any
+migration that touches ingest cursors or host labels**; it is deliberately not
+wired into `make deploy`.
+
+Two limits worth knowing: **nothing prunes `data/backups/`** — each snapshot is a
+full copy (~165 MB here) and deleting old ones is a manual chore, on purpose —
+and the overwrite refusal is **minute-resolution**, so it catches the realistic
+double-tap but not two runs either side of a minute boundary.
+
 ### Web dashboard (B4)
 
 `serve` starts a dependency-free `Bun.serve` HTTP server: a small JSON API over
@@ -1651,10 +1672,15 @@ host keeps that host.
 
 ### launchd — which jobs run where
 
-Three LaunchAgent templates live in `deploy/`; fill in the `__BUN__` (from
-`which bun`) and `__REPO__` (this checkout's absolute path) placeholders where
-present. Which ones you install depends on the machine's role and whether the
-source can run sshd.
+Four LaunchAgent plists live in `deploy/`. Two are **templates** — fill in
+`__BUN__` (from `which bun`), `__REPO__` (this checkout's absolute path) and
+`__LOGDIR__` (`~/Library/Logs/claude-usage`); the other two hardcode their paths
+because they are installed by hand on a machine this checkout's Makefile never
+runs on, so nothing here could render them. (Only the **push** job genuinely
+needs no checkout on that machine — the **reap** job runs
+`scripts/reap-sessions.sh` out of one and needs the repo present, just not bun.)
+Which ones you install depends on the machine's role and whether the source can
+run sshd — [`deploy/README.md`](deploy/README.md) is the table.
 
 **Dashboard host (always-on hub, e.g. the mini) — always:**
 
@@ -1662,8 +1688,12 @@ source can run sshd.
 # Keep the dashboard up (bound to 0.0.0.0 -> reachable over Tailscale). It also
 # ingests the local tree + every data/remote/<host>/ dir every --interval min,
 # so pushed/pulled files are picked up with no separate job.
+make install-serve      # renders all three placeholders, mkdirs, bootstraps
+
+# ...or the same thing by hand:
+mkdir -p ~/Library/Logs/claude-usage
 cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
-#    edit __BUN__ / __REPO__ in the copy
+#    edit __BUN__ / __REPO__ / __LOGDIR__ in the copy
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
 ```
 
@@ -1681,8 +1711,18 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-se
 > its LaunchAgent renamed `.plist.disabled`). The mini runs only `serve` + sshd;
 > the Mac Pro runs `com.rune.claude-usage-push`.
 
-Logs go to `/tmp/claude-usage-{serve,sync,push}.{out,err}.log`. Remove a job with
+Logs go to `~/Library/Logs/claude-usage/claude-usage-{serve,sync,push,reap}.{out,err}.log`
+(`make logs` tails the dashboard's pair). launchd **does** create that directory
+if it is missing (verified on Darwin 25.5.0), so a `mkdir -p` is belt-and-braces
+— worth doing for the `0755` rather than launchd's `0744`, but never the reason
+a log is missing. `make install-serve` does it for you. Remove a job with
 `launchctl bootout gui/$(id -u)/<label>`.
+
+A **changed plist** needs bootout + bootstrap, not `make restart` (which only
+kickstarts the loaded job): `make install-serve` on the dashboard host, and on
+the Mac Pro an `scp` **from** the mini (there is no sshd there to copy *into*)
+plus three `launchctl` lines, run locally on it. See
+[`deploy/README.md`](deploy/README.md) for the per-host sheet.
 
 ### Mac Pro (source machine) setup, end to end — push transport
 
@@ -1707,14 +1747,22 @@ the **Mac Pro**:
    install + start the pusher:
    ```bash
    ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@100.64.0.10 true
-   cp deploy/com.rune.claude-usage-push.plist ~/Library/LaunchAgents/
+   mkdir -p ~/Library/Logs/claude-usage       # belt-and-braces; launchd creates it too
+
+   # Fetch the plist FROM the mini. There is no checkout on this machine to
+   # `cp` from, and no sshd here for the mini to push it into — macpro -> mini
+   # is the only direction that works, and it is the one the transport uses.
+   scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.claude-usage-push.plist \
+       ~/Library/LaunchAgents/
+
    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push.plist
    launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push   # run once now
-   tail -f /tmp/claude-usage-push.err.log                           # watch it
+   tail -f ~/Library/Logs/claude-usage/claude-usage-push.err.log    # watch it
    ```
 
 The push job needs neither bun nor a repo checkout on the Mac Pro — just
-`/usr/bin/rsync` and that one plist. If the mini's Tailscale IP / username / home
+`/usr/bin/rsync` and that one plist (which is why it has to be fetched rather
+than copied out of a clone). If the mini's Tailscale IP / username / home
 path differ from `rune@100.64.0.10:/Users/rune/...`, edit the plist target.
 The dashboard host still needs the same `cleanupPeriodDays` for its own local
 tree and the `serve` job — that's it. Every 10 minutes the Mac Pro pushes into
@@ -1736,7 +1784,7 @@ off (fixed 2026-07-07):
 2. **Tailscale SSH check mode** — the push transport is plain ssh, and if the
    tailnet ACL's `"ssh"` rule uses `"action": "check"`, every SSH session past
    the check period (default 12 h) demands a fresh browser auth, independent of
-   node keys. The symptom in `/tmp/claude-usage-push.err.log`:
+   node keys. The symptom in `~/Library/Logs/claude-usage/claude-usage-push.err.log`:
    ```
    # Tailscale SSH requires an additional check.
    # To authenticate, visit: https://login.tailscale.com/a/...

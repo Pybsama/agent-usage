@@ -510,6 +510,18 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
     expect((await post("not json")).status).toBe(400);
     expect((await post(JSON.stringify({ pct: 0 }))).status).toBe(400);
     expect((await post(JSON.stringify({ pct: 101 }))).status).toBe(400);
+
+    // OVERSIZED BODIES ARE REFUSED ON THE HEADER, not buffered and then judged
+    // — the same `readBoundedJson` door the live ingresses use. The payload is
+    // otherwise perfectly valid, so a 413 here can only come from the cap.
+    const fat = await post(
+      JSON.stringify({ pct: 25, pad: "x".repeat(2048) }),
+    );
+    expect(fat.status).toBe(413);
+    expect((await fat.json()).error).toContain("bytes");
+    // ...and it did not persist anything: the gauge is still on the config seed.
+    const after = await (await fetch(b + "/api/limits")).json();
+    expect(after.fable?.estimate?.source ?? "config").toBe("config");
     r.stop();
 
     // No calibrationPath (tests/legacy setups): the endpoint is disabled.

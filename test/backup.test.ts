@@ -1,0 +1,267 @@
+// `make backup` — the pre-migration safety net (scripts/backup-db.ts).
+//
+// NEVER against data/usage.db: every case here builds its own store in a temp
+// dir. The point of the target is to protect the real DB, and a test that
+// touched it would be the one thing in the repo most able to hurt it.
+
+import { expect, test, describe, beforeEach, afterEach } from "bun:test";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Database } from "bun:sqlite";
+import { SqliteStore } from "../src/store";
+import { backupDb, backupName, humanBytes, parseArgs } from "../scripts/backup-db";
+import type { UsageRow } from "../src/parse";
+
+function row(id: string): UsageRow {
+  return {
+    dedupKey: `${id} `,
+    messageId: id,
+    requestId: null,
+    timestamp: "2026-08-01T10:00:00.000Z",
+    model: "claude-opus-4-8",
+    project: "/Users/rune/source/private/claude-usage",
+    sessionId: "s1",
+    sourceFile: "/tmp/a.jsonl",
+    input: 100,
+    output: 10,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId: null,
+  };
+}
+
+let dir: string;
+let db: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "claude-usage-backup-"));
+  db = join(dir, "usage.db");
+  const store = new SqliteStore(db, { host: "mini" });
+  for (const id of ["m1", "m2", "m3"]) store.upsert(row(id));
+  store.close();
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("backupName", () => {
+  test("is minute-resolution local time, sortable, and .db-suffixed", () => {
+    // Local time on purpose: the human reading `ls data/backups/` is deciding
+    // "which one is from before I ran the migration", in their own clock.
+    const at = new Date(2026, 7, 3, 9, 5); // 2026-08-03 09:05 local
+    expect(backupName(at)).toBe("usage-2026-08-03-0905.db");
+    expect(backupName(new Date(2026, 11, 25, 23, 59))).toBe("usage-2026-12-25-2359.db");
+  });
+});
+
+describe("backupDb", () => {
+  test("produces an openable SQLite file holding the same rows", () => {
+    const dest = join(dir, "backups", "usage-2026-08-03-0905.db");
+    const { path, bytes } = backupDb(db, dest);
+    expect(path).toBe(dest);
+    expect(bytes).toBeGreaterThan(0);
+
+    // THE ASSERTION THAT MATTERS: not "a file appeared" but "SQLite can read it
+    // and the rows are there". A truncated or torn copy opens and then fails
+    // here, which is exactly the failure a `cp` of a WAL-mode DB produces.
+    const copy = new Database(path, { readonly: true });
+    const n = copy.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number };
+    expect(n.n).toBe(3);
+    const hosts = copy.query("SELECT DISTINCT host AS h FROM messages").all() as {
+      h: string;
+    }[];
+    expect(hosts.map((x) => x.h)).toEqual(["mini"]);
+    copy.close();
+  });
+
+  test("captures rows that are still only in the WAL (why it is not a `cp`)", () => {
+    // Leave a live connection open with uncheckpointed writes — the state the
+    // serve job's DB is in essentially always.
+    const store = new SqliteStore(db, { host: "mini" });
+    store.upsert(row("m4"));
+
+    const dest = join(dir, "b.db");
+    backupDb(db, dest);
+    const copy = new Database(dest, { readonly: true });
+    expect((copy.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n)
+      .toBe(4);
+    copy.close();
+    store.close();
+  });
+
+  test("refuses to overwrite an existing backup, and leaves it untouched", () => {
+    const dest = join(dir, "b.db");
+    backupDb(db, dest);
+    const first = Bun.file(dest).size;
+    // The realistic accident the minute-resolution name makes likely: running
+    // `make backup` twice in a row.
+    expect(() => backupDb(db, dest)).toThrow(`refusing to overwrite ${dest}`);
+    expect(Bun.file(dest).size).toBe(first);
+  });
+
+  test("refuses a missing source instead of backing up an empty DB", () => {
+    // SQLite would happily CREATE the source and snapshot the empty result —
+    // a green run producing a useless file, the worst available outcome.
+    const missing = join(dir, "nope.db");
+    expect(() => backupDb(missing, join(dir, "b.db"))).toThrow(`no database at ${missing}`);
+    expect(readdirSync(dir).includes("b.db")).toBe(false);
+    expect(readdirSync(dir).includes("nope.db")).toBe(false);
+  });
+
+  test("does not change the source file", () => {
+    // The connection is deliberately NOT read-only (see below), so this is the
+    // assertion that keeps the "a backup must not mutate what it protects"
+    // promise: `VACUUM INTO` reads the source and writes only the destination.
+    const before = Bun.file(db).size;
+    backupDb(db, join(dir, "b.db"));
+    expect(Bun.file(db).size).toBe(before);
+  });
+
+  test("works on a bare copy of a WAL DB, with no -wal/-shm sidecars alongside", () => {
+    // THE `{ readonly: true }` REGRESSION. A DB written in WAL mode keeps that
+    // in its header even once the WAL is checkpointed away, and opening such a
+    // file requires creating the `-shm` sidecar — which a read-only connection
+    // cannot do, so it fails outright with "unable to open database file".
+    // `cp usage.db /tmp/x.db && make backup DB=/tmp/x.db` is exactly that
+    // shape, and it is the most natural way anyone would rehearse this command
+    // before running it on the real DB.
+    const bare = join(dir, "copied-without-sidecars.db");
+    copyFileSync(db, bare); // the main file ONLY — never the sidecars
+    expect(existsSync(`${bare}-wal`)).toBe(false);
+    expect(existsSync(`${bare}-shm`)).toBe(false);
+
+    const dest = join(dir, "from-bare.db");
+    expect(() => backupDb(bare, dest)).not.toThrow();
+    const copy = new Database(dest, { readonly: true });
+    expect((copy.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n)
+      .toBe(3);
+    copy.close();
+  });
+
+  test("a FAILED vacuum leaves nothing at dest, so the retry is not blocked", () => {
+    // WHY THIS MATTERS. A failed `VACUUM INTO` used to leave the destination
+    // behind, and what it leaves is the worst possible artifact: reproduced on
+    // a full 1 MiB volume, the remnant was a zero-length file that
+    // `PRAGMA integrity_check` reports as "ok" while holding no tables at all,
+    // and the overwrite refusal then treated that corpse as a backup and
+    // blocked the retry into the same minute's filename. Disk-full is not
+    // portable to force in a test; a destination that cannot be opened is, and
+    // it exercises the same cleanup.
+    const dest = join(dir, "dangling.db");
+    symlinkSync(join(dir, "no-such-dir", "target.db"), dest);
+    expect(() => backupDb(db, dest)).toThrow(/unable to open database/);
+
+    // Nothing left at the path — not the symlink, not a journal.
+    expect(existsSync(dest)).toBe(false);
+    expect(readdirSync(dir).some((f) => f.endsWith("-journal"))).toBe(false);
+    // ...and the retry the remnant used to block now goes through.
+    const { bytes } = backupDb(db, dest);
+    expect(bytes).toBeGreaterThan(0);
+  });
+
+  test("a vacuum into an unwritable directory leaves no remnant either", () => {
+    const ro = join(dir, "readonly");
+    mkdirSync(ro);
+    chmodSync(ro, 0o500);
+    try {
+      expect(() => backupDb(db, join(ro, "b.db"))).toThrow();
+      chmodSync(ro, 0o700);
+      expect(readdirSync(ro)).toEqual([]);
+    } finally {
+      chmodSync(ro, 0o700); // or afterEach's rmSync cannot clean up
+    }
+  });
+
+  test("tolerates a path SQL-quoting would break", () => {
+    // Bound as a parameter, not interpolated: a directory named O'Brien is the
+    // classic way a hand-quoted path turns into a syntax error.
+    const odd = join(dir, "O'Brien");
+    const dest = join(odd, "b.db");
+    const { bytes } = backupDb(db, dest);
+    expect(bytes).toBeGreaterThan(0);
+    new Database(dest, { readonly: true }).close();
+  });
+});
+
+describe("parseArgs", () => {
+  test("takes the value after each flag and absolutizes it", () => {
+    const { db: d, out: o } = parseArgs(["--db", "/x/y.db", "--out", "/x/backups"]);
+    expect(d).toBe("/x/y.db");
+    expect(o).toBe("/x/backups");
+    // Relative paths resolve against cwd, so `make backup DB=data/usage.db`
+    // means what it looks like.
+    expect(parseArgs(["--db", "rel.db"]).db).toBe(join(process.cwd(), "rel.db"));
+  });
+
+  test("a flag whose value is another flag is a usage error, not a filename", () => {
+    // `--db --out /x` used to set db to the literal string "--out" and then
+    // report `no database at .../--out`, which reads as a path problem rather
+    // than the typo it is.
+    expect(() => parseArgs(["--db", "--out", "/x"])).toThrow("--db needs a path");
+    expect(() => parseArgs(["--out", "--db"])).toThrow("--out needs a path");
+  });
+
+  test("a trailing flag with no value is refused, not silently defaulted", () => {
+    // The dangerous one: it used to fall back to the DEFAULT db, so an operator
+    // who fat-fingered the argument got a green run backing up the wrong file.
+    expect(() => parseArgs(["--db"])).toThrow("--db needs a path (got nothing)");
+  });
+
+  test("an unrecognized argument is refused rather than ignored", () => {
+    expect(() => parseArgs(["--dbb", "/x"])).toThrow("unknown argument --dbb");
+    expect(() => parseArgs(["/stray/positional"])).toThrow("unknown argument");
+  });
+});
+
+describe("humanBytes", () => {
+  test("scales and keeps one decimal past a KiB", () => {
+    expect(humanBytes(512)).toBe("512 B");
+    expect(humanBytes(2048)).toBe("2.0 KiB");
+    expect(humanBytes(5 * 1024 * 1024)).toBe("5.0 MiB");
+  });
+});
+
+describe("the CLI wrapper", () => {
+  const script = join(import.meta.dir, "..", "scripts", "backup-db.ts");
+  const run = (...args: string[]) =>
+    Bun.spawnSync({
+      cmd: [process.execPath, "run", script, ...args],
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+  test("prints the path and a human size, then refuses the second run", () => {
+    const out = join(dir, "backups");
+    const first = run("--db", db, "--out", out);
+    expect(first.exitCode).toBe(0);
+    const line = first.stdout.toString().trim();
+    expect(line).toMatch(/^Backup: .*usage-\d{4}-\d{2}-\d{2}-\d{4}\.db \(\d/);
+    expect(readdirSync(out)).toHaveLength(1);
+
+    // Same minute -> same filename -> refused, with ONE directed line and no
+    // stack trace, and without disturbing the backup that is already there.
+    const second = run("--db", db, "--out", out);
+    expect(second.exitCode).toBe(1);
+    expect(second.stderr.toString()).toContain("backup failed: refusing to overwrite");
+    expect(second.stderr.toString()).not.toContain("at <anonymous>");
+    expect(readdirSync(out)).toHaveLength(1);
+  });
+
+  test("reports a missing DB as one line, not a stack", () => {
+    writeFileSync(join(dir, "not-a-db-dir-marker"), "");
+    const r = run("--db", join(dir, "absent.db"), "--out", join(dir, "b"));
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr.toString()).toMatch(/^backup failed: no database at /);
+  });
+});

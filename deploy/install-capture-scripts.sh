@@ -326,10 +326,16 @@ if [ "$HOST" = "$DASHBOARD_HOSTNAME" ]; then
 else
   echo "REAPER — install the launchd job that notices sessions that died without"
   echo "saying so (kill -9 and Ctrl-C emit no SessionEnd on either machine):"
+  echo "  mkdir -p ~/Library/Logs/claude-usage"
   echo "  cp ${REPO}/deploy/com.rune.claude-usage-reap.plist ~/Library/LaunchAgents/"
   echo "  launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-reap.plist"
   echo "  launchctl kickstart -k gui/\$(id -u)/com.rune.claude-usage-reap"
-  echo "(Edit the checkout path inside the plist if it is not ${REPO}.)"
+  echo "TWO paths inside that plist are hardcoded and may need editing:"
+  echo "  - the checkout path, if it is not ${REPO} (the job runs"
+  echo "    scripts/reap-sessions.sh out of a clone, so one must be present here)"
+  echo "  - StandardOutPath/StandardErrorPath, which say /Users/rune/Library/Logs/..."
+  echo "    literally; under any other account edit them to \$HOME. (Same for the"
+  echo "    push plist, which hardcodes the same log paths.)"
   echo "It reads ~/.local/state/claude-usage/sessions/, which the hooks block above"
   echo "is what fills — so paste that first or the reaper sweeps an empty dir."
 fi

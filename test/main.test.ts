@@ -19,6 +19,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
 import { runIngest } from "../src/server";
+// Importable because src/main.ts guards its own `main()` behind
+// `import.meta.main` — see the note there.
+import { IDLE_INGEST_LOG_MS, makeIngestLogger } from "../src/main";
 import {
   dumpSqlite,
   writeIngestFixture,
@@ -174,5 +177,62 @@ describe("usage <unknown>", () => {
     const r = cli("nonsense");
     expect(r.code).toBe(1);
     expect(r.err).toContain("Usage: bun run src/main.ts");
+  });
+});
+
+describe("makeIngestLogger (the quiet serve tick)", () => {
+  /** A logger over a fake clock, collecting the lines it would have printed. */
+  function harness(idleMs = IDLE_INGEST_LOG_MS) {
+    const lines: string[] = [];
+    let nowMs = Date.parse("2026-08-03T09:00:00.000Z");
+    const log = makeIngestLogger(() => 1000, {
+      now: () => nowMs,
+      log: (l) => lines.push(l),
+      idleMs,
+    });
+    return { lines, log, advance: (ms: number) => (nowMs += ms) };
+  }
+
+  test("a no-change tick logs NOTHING after the first line", () => {
+    const h = harness();
+    // The first tick after a restart always speaks — a human is looking then.
+    h.log(0);
+    expect(h.lines).toHaveLength(1);
+    expect(h.lines[0]).toContain("ingest: 0 new rows (1,000 total)");
+
+    // 59 minutes of once-a-minute idle ticks: silence. This is the 39,000-line
+    // log the change exists for — at the deployed `--interval 1` the old
+    // logger wrote every one of these.
+    for (let i = 0; i < 59; i++) {
+      h.advance(60_000);
+      h.log(0);
+    }
+    expect(h.lines).toHaveLength(1);
+  });
+
+  test("but says something once an hour, so silence still means 'alive'", () => {
+    const h = harness();
+    h.log(0);
+    h.advance(60 * 60_000);
+    h.log(0);
+    expect(h.lines).toHaveLength(2);
+    // ...and the hourly clock restarts from the line it just wrote.
+    h.advance(59 * 60_000);
+    h.log(0);
+    expect(h.lines).toHaveLength(2);
+  });
+
+  test("a tick that ingested rows always logs, and resets the idle clock", () => {
+    const h = harness();
+    h.log(0); // startup line
+    h.advance(60_000);
+    h.log(7);
+    expect(h.lines).toHaveLength(2);
+    expect(h.lines[1]).toContain("ingest: 7 new rows");
+    // The work line counts as the hourly heartbeat: an idle tick right after it
+    // is still quiet.
+    h.advance(60_000);
+    h.log(0);
+    expect(h.lines).toHaveLength(2);
   });
 });

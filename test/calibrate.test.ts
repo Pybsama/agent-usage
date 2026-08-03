@@ -1,10 +1,15 @@
 import { expect, test, describe } from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   emptyHistory,
   findWeek,
   fitCalibration,
+  loadCalibrationHistory,
   parseCalibrationHistory,
   recordCalibrationPoint,
+  saveCalibrationHistory,
   type CalibrationPoint,
 } from "../src/calibrate";
 
@@ -162,5 +167,73 @@ describe("parseCalibrationHistory / findWeek", () => {
     expect(parsed.weeks).toEqual([]);
     expect(() => parseCalibrationHistory("{")).toThrow("not valid JSON");
     expect(() => parseCalibrationHistory('"weeks"')).toThrow("weeks array");
+  });
+});
+
+describe("saveCalibrationHistory (atomic write)", () => {
+  const historyWith = (pct: number) => {
+    const h = emptyHistory();
+    recordCalibrationPoint(
+      h,
+      "2026-08-01T00:00:00.000Z",
+      null,
+      pt("2026-08-01T01:00:00.000Z", 10, pct),
+      0,
+    );
+    return h;
+  };
+
+  test("replaces the file by rename (new inode), never by truncating in place", () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-calsave-"));
+    const p = join(d, "cal.json");
+
+    saveCalibrationHistory(p, historyWith(25));
+    const first = statSync(p).ino;
+    expect(loadCalibrationHistory(p).weeks[0]!.points[0]!.pct).toBe(25);
+
+    saveCalibrationHistory(p, historyWith(50));
+    // THE DISCRIMINATOR: a truncating writeFileSync keeps the inode, and is
+    // therefore observable half-written by the readers this file has (every
+    // /api/limits hit, plus the rsync that carries it to other hosts).
+    // rename(2) publishes a different inode atomically.
+    expect(statSync(p).ino).not.toBe(first);
+    expect(loadCalibrationHistory(p).weeks[0]!.points[0]!.pct).toBe(50);
+
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("leaves no temp file behind, and creates the parent dir on first save", () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-calsave2-"));
+    const p = join(d, "nested", "deeper", "cal.json");
+    saveCalibrationHistory(p, historyWith(25));
+    saveCalibrationHistory(p, historyWith(30));
+    // Only the real file — the temp is named `.cal.json.<pid>.tmp` in the SAME
+    // directory, which is what makes the rename atomic rather than an EXDEV
+    // cross-device copy.
+    expect(readdirSync(join(d, "nested", "deeper"))).toEqual(["cal.json"]);
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("the published file is complete and parseable, not a zero-length stub", () => {
+    // The durability half of the story. rename(2) guarantees a reader never
+    // sees a PREFIX, but says nothing about the temp's contents having reached
+    // the disk — on a power loss the metadata (the rename) can be replayed over
+    // data that never landed, publishing a zero-length file. That is the exact
+    // silent fallback-to-config-seed this function's design argues against,
+    // arrived at by the other door, so the temp is fsync'ed before the rename.
+    // The crash itself is not reproducible here; what is checkable is that the
+    // fsync'ed write path still publishes complete, well-formed content.
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-calsave3-"));
+    const p = join(d, "cal.json");
+    saveCalibrationHistory(p, historyWith(42));
+
+    const raw = readFileSync(p, "utf8");
+    expect(raw.length).toBeGreaterThan(0);
+    expect(raw.endsWith("\n")).toBe(true); // whole file, not a truncated prefix
+    expect(() => JSON.parse(raw)).not.toThrow();
+    expect(statSync(p).size).toBe(Buffer.byteLength(raw));
+    expect(loadCalibrationHistory(p).weeks[0]!.points[0]!.pct).toBe(42);
+
+    rmSync(d, { recursive: true, force: true });
   });
 });

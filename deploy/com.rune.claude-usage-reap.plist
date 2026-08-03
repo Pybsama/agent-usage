@@ -31,7 +31,10 @@
   holds a handful of files — and it makes no network call at all when there is
   nothing to report beyond the pass report itself.
 
-  Install (per-user LaunchAgent, on the Mac Pro):
+  Install (per-user LaunchAgent, on the Mac Pro). No make target and no
+  __PLACEHOLDER__s — like the push job this is hand-installed on a machine the
+  dashboard's Makefile never runs on (see deploy/README.md):
+    mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
     cp deploy/com.rune.claude-usage-reap.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-reap.plist
     launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-reap   # run once now
@@ -41,7 +44,8 @@
   `lastReaperIso` is what distinguishes "ran, saw zero" from "has not run since
   Tuesday" — a healthy pass reaps nothing and would otherwise leave no trace.
 
-  Logs: /tmp/claude-usage-reap.{out,err}.log  (the script itself is silent)
+  Logs: ~/Library/Logs/claude-usage/claude-usage-reap.{out,err}.log
+        (the script itself is silent, so an empty log is the healthy case)
   Uninstall:
     launchctl bootout gui/$(id -u)/com.rune.claude-usage-reap
 
@@ -87,9 +91,12 @@
   <key>RunAtLoad</key>
   <true/>
 
+  <!-- launchd creates the parent dir if it is missing (verified on Darwin
+       25.5.0, recursively, at 0744); the mkdir in the install block above is
+       belt-and-braces for the mode, not a prerequisite. -->
   <key>StandardOutPath</key>
-  <string>/tmp/claude-usage-reap.out.log</string>
+  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-reap.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/claude-usage-reap.err.log</string>
+  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-reap.err.log</string>
 </dict>
 </plist>

@@ -6,16 +6,18 @@
   remote trees every --interval minutes.
 
   Template. Before installing, replace the __PLACEHOLDERS__:
-    __BUN__  absolute path to the bun binary   (run: which bun)
-    __REPO__ absolute path to this checkout
+    __BUN__    absolute path to the bun binary   (run: which bun)
+    __REPO__   absolute path to this checkout
+    __LOGDIR__ absolute path to the log dir      (~/Library/Logs/claude-usage)
 
-  Install (per-user LaunchAgent):
+  Install (per-user LaunchAgent) — `make install-serve` does all of this:
+    mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
     cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
-    # edit the two placeholders in the copy, then:
+    # edit the three placeholders in the copy, then:
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
 
   The dashboard is then at http://<this-host>:8787/ (and over Tailscale).
-  Logs: /tmp/claude-usage-serve.{out,err}.log
+  Logs: ~/Library/Logs/claude-usage/claude-usage-serve.{out,err}.log  (`make logs`)
   Uninstall:
     launchctl bootout gui/$(id -u)/com.rune.claude-usage-serve
 -->
@@ -48,9 +50,12 @@
   <key>KeepAlive</key>
   <true/>
 
+  <!-- launchd creates the parent dir if it is missing (verified on Darwin
+       25.5.0, recursively, at 0744); `make install-serve` mkdir's it anyway,
+       which is belt-and-braces for the mode, not a prerequisite. -->
   <key>StandardOutPath</key>
-  <string>/tmp/claude-usage-serve.out.log</string>
+  <string>__LOGDIR__/claude-usage-serve.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/claude-usage-serve.err.log</string>
+  <string>__LOGDIR__/claude-usage-serve.err.log</string>
 </dict>
 </plist>

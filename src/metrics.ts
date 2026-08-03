@@ -44,6 +44,39 @@ export interface RateLimitGaugeInput {
 }
 
 /**
+ * The pipeline's own health — the series that answer "is this thing still
+ * running, and is what it is serving current?" rather than "how much did I
+ * spend". Everything here is OPTIONAL and omitted when unknown: an absent series
+ * makes `time() - metric > threshold` return no data, whereas a placeholder 0
+ * reads as 1970 and would alert as if the pipeline were 56 years stale.
+ */
+export interface OpsMetricsInput {
+  /** The ingest loop's last tick. */
+  ingest: {
+    /** Unixtime (seconds) the last SUCCESSFUL tick finished; null = none yet. */
+    lastSuccessSec: number | null;
+    /** Wall-clock seconds that tick took; null = none yet. */
+    lastDurationSec: number | null;
+    /** Ticks that threw, since this process started (monotonic — a counter). */
+    errorsTotal: number;
+  };
+  /**
+   * Per host, the unixtime of the newest message row IN THE DB. This is the
+   * end-to-end freshness number: it only moves once bytes have landed AND been
+   * ingested, so it is what an alert should be written against.
+   */
+  lastMessageByHost: Array<{ host: string; sec: number }>;
+  /**
+   * Per REMOTE host, the unixtime of the newest file under that host's synced
+   * transcript tree — freshness of the push/pull transport alone, upstream of
+   * ingest. Held apart from `lastMessageByHost` because the two disagreeing is
+   * the diagnosis: transport fresh + messages stale means ingest is stuck, both
+   * stale means the transport (or the source machine) is.
+   */
+  remoteTransportByHost: Array<{ host: string; sec: number }>;
+}
+
+/**
  * Escape a Prometheus label value per the exposition format: backslash,
  * double-quote and newline are the only characters that must be escaped.
  */
@@ -65,6 +98,7 @@ function labelSet(pairs: Array<[string, string]>): string {
 export function renderMetrics(
   rows: MetricsRow[],
   limits?: RateLimitGaugeInput,
+  ops?: OpsMetricsInput,
 ): string {
   const out: string[] = [];
 
@@ -123,6 +157,61 @@ export function renderMetrics(
       "# TYPE claudeusage_ratelimit_stale gauge",
       `claudeusage_ratelimit_stale ${limits.stale ? 1 : 0}`,
     );
+  }
+
+  if (ops) {
+    // Timestamp gauges, not counters: they are points in time, so `increase()`
+    // over them is meaningless. The convention is Prometheus's own
+    // (`process_start_time_seconds`) — expose the instant, let the query do
+    // `time() - metric` for the age, so the value survives a scrape gap.
+    //
+    // Hence `…_timestamp_seconds` and not `…_seconds` on the three instants.
+    // The bare `_seconds` suffix is the convention for a DURATION, so
+    // `claudeusage_remote_transport_seconds` read as "the transport took N
+    // seconds" — a name under which `rate()` looks reasonable and is nonsense.
+    // The distinction is only free to make before something scrapes them: a
+    // rename after a dashboard or alert exists is a breaking change.
+    out.push(
+      "# HELP claudeusage_ingest_last_success_timestamp_seconds Unixtime the last successful ingest tick finished.",
+      "# TYPE claudeusage_ingest_last_success_timestamp_seconds gauge",
+    );
+    if (ops.ingest.lastSuccessSec !== null) {
+      out.push(
+        `claudeusage_ingest_last_success_timestamp_seconds ${ops.ingest.lastSuccessSec}`,
+      );
+    }
+    out.push(
+      "# HELP claudeusage_ingest_duration_seconds Wall-clock seconds the last ingest tick took.",
+      "# TYPE claudeusage_ingest_duration_seconds gauge",
+    );
+    if (ops.ingest.lastDurationSec !== null) {
+      out.push(`claudeusage_ingest_duration_seconds ${ops.ingest.lastDurationSec}`);
+    }
+    // A real counter — it only ever goes up within a process, and resets to 0 on
+    // restart, which is exactly what `rate()` expects.
+    out.push(
+      "# HELP claudeusage_ingest_errors_total Ingest ticks that threw, since this process started.",
+      "# TYPE claudeusage_ingest_errors_total counter",
+      `claudeusage_ingest_errors_total ${ops.ingest.errorsTotal}`,
+    );
+    out.push(
+      "# HELP claudeusage_last_message_timestamp_seconds Unixtime of the newest ingested message row, per host.",
+      "# TYPE claudeusage_last_message_timestamp_seconds gauge",
+    );
+    for (const h of ops.lastMessageByHost) {
+      out.push(
+        `claudeusage_last_message_timestamp_seconds${labelSet([["host", h.host]])} ${h.sec}`,
+      );
+    }
+    out.push(
+      "# HELP claudeusage_remote_transport_timestamp_seconds Unixtime of the newest file in a remote host's synced tree (transport freshness, upstream of ingest).",
+      "# TYPE claudeusage_remote_transport_timestamp_seconds gauge",
+    );
+    for (const h of ops.remoteTransportByHost) {
+      out.push(
+        `claudeusage_remote_transport_timestamp_seconds${labelSet([["host", h.host]])} ${h.sec}`,
+      );
+    }
   }
 
   return out.join("\n") + "\n";

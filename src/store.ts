@@ -1334,6 +1334,20 @@ export class SqliteStore
     }));
   }
 
+  /**
+   * Newest ingested message timestamp per host — the end-to-end freshness
+   * number behind `claudeusage_last_message_timestamp_seconds` (see
+   * `OpsMetricsInput`). ISO strings straight out of the column, as stored;
+   * converting to epoch seconds (and dropping anything unparseable, which would
+   * otherwise emit a NaN sample and break the whole scrape) is the exporter's
+   * job in `/metrics`.
+   */
+  lastMessageByHost(): Array<{ host: string; iso: string }> {
+    return this.db
+      .query(`SELECT host, MAX(timestamp) AS iso FROM messages GROUP BY host`)
+      .all() as Array<{ host: string; iso: string }>;
+  }
+
   // --- Web dashboard query helpers (PLAN.md B4) ------------------------------
 
   /**

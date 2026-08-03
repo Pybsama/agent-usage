@@ -106,6 +106,27 @@ describe("host column default", () => {
   });
 });
 
+describe("SqliteStore.lastMessageByHost", () => {
+  test("reports the NEWEST timestamp per host, and nothing for an empty DB", () => {
+    const store = new SqliteStore(join(dir, "u.db"), { host: "mini" });
+    expect(store.lastMessageByHost()).toEqual([]);
+
+    store.upsert(row({ messageId: "a", host: "mini", timestamp: "2026-07-03T10:00:00.000Z" }));
+    store.upsert(row({ messageId: "b", host: "mini", timestamp: "2026-07-03T12:00:00.000Z" }));
+    store.upsert(row({ messageId: "c", host: "macpro", timestamp: "2026-07-02T09:00:00.000Z" }));
+
+    // MAX, not last-written: the newer mini row must win regardless of order,
+    // because this is the freshness number an alert is written against.
+    expect(
+      store.lastMessageByHost().sort((x, y) => x.host.localeCompare(y.host)),
+    ).toEqual([
+      { host: "macpro", iso: "2026-07-02T09:00:00.000Z" },
+      { host: "mini", iso: "2026-07-03T12:00:00.000Z" },
+    ]);
+    store.close();
+  });
+});
+
 describe("local-time day bucketing", () => {
   test("a UTC timestamp falling on a different local day buckets locally", () => {
     // Compute a UTC instant that is a different calendar day locally, whatever

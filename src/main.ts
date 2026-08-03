@@ -213,6 +213,50 @@ function report(argv: string[]): void {
   store.close();
 }
 
+/**
+ * How long an all-quiet ingest loop may stay silent before it says so anyway.
+ * See `makeIngestLogger`.
+ */
+export const IDLE_INGEST_LOG_MS = 60 * 60_000;
+
+/**
+ * The `serve` ingest tick's logger — QUIET BY DEFAULT.
+ *
+ * The tick runs once a minute (the serve plist's `--interval 1`) and used to
+ * log unconditionally, so the deployed job wrote ~1,440 lines a day whose
+ * overwhelming majority read `ingest: 0 new rows`; the log this replaces had
+ * reached 39,000 lines, in which every line that meant something was buried.
+ *
+ * So: a tick that ingested nothing prints nothing — EXCEPT once an hour, which
+ * is the difference between "the loop is running and there is no work" and "the
+ * loop died on Tuesday". That heartbeat line is cheap (24/day) and is the only
+ * evidence of liveness a human reading the log has; `/metrics` carries the
+ * machine-readable version (`claudeusage_ingest_last_success_timestamp_seconds`).
+ *
+ * `now` and `log` are injectable so the policy can be tested without sleeping
+ * for an hour or capturing stdout.
+ */
+export function makeIngestLogger(
+  total: () => number,
+  opts: { now?: () => number; log?: (line: string) => void; idleMs?: number } = {},
+): (added: number) => void {
+  const now = opts.now ?? Date.now;
+  const log = opts.log ?? ((l: string) => console.log(l));
+  const idleMs = opts.idleMs ?? IDLE_INGEST_LOG_MS;
+  // Starts at "never logged", so the first tick after a restart always prints —
+  // a startup line is exactly when a human is looking.
+  let lastLoggedMs: number | null = null;
+  return (added: number) => {
+    const at = now();
+    if (added === 0 && lastLoggedMs !== null && at - lastLoggedMs < idleMs) return;
+    lastLoggedMs = at;
+    log(
+      `[${new Date(at).toISOString()}] ingest: ${num(added)} new rows ` +
+        `(${num(total())} total)`,
+    );
+  };
+}
+
 /** Parse the serve flags out of argv; leftover positionals are roots. */
 function parseServeArgs(argv: string[]): {
   db: string;
@@ -283,11 +327,7 @@ async function serve(argv: string[]): Promise<void> {
     // constructing a server should inherit. A push-only host runs
     // `scripts/reap-sessions.sh` under launchd instead.
     sessionRegistryDir: DEFAULT_SESSION_REGISTRY_DIR,
-    onIngest: (added) =>
-      console.log(
-        `[${new Date().toISOString()}] ingest: ${num(added)} new rows ` +
-          `(${num(store.count())} total)`,
-      ),
+    onIngest: makeIngestLogger(() => store.count()),
   });
 
   console.log(`Claude Usage dashboard on ${running.url}  (db: ${db})`);
@@ -370,4 +410,7 @@ function main(): void {
   }
 }
 
-main();
+// Only when RUN, never when imported: the ingest-log policy above is unit-tested
+// by importing this module, and a bare `main()` would fire on that import with
+// the test runner's argv (printing usage and calling process.exit).
+if (import.meta.main) main();

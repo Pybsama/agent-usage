@@ -1,5 +1,13 @@
 import { expect, test, describe, beforeAll, afterAll } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 // Parsed, not string-matched: see the stylesheet test at the foot of this file.
@@ -16,6 +24,7 @@ import {
   collectSessionTools,
   drainAtMost,
   headScan,
+  newestFileMtimeMs,
   startServer,
   type RunningServer,
 } from "../src/server";
@@ -723,6 +732,129 @@ describe("GET /metrics", () => {
     const text = await (await fetch(base + "/metrics")).text();
     // The test server has no snapshots, so buildLimits yields a null snapshot.
     expect(text).not.toContain("claudeusage_ratelimit_used_ratio");
+  });
+
+  test("per-host message freshness matches the store's own MAX(timestamp)", async () => {
+    const text = await (await fetch(base + "/metrics")).text();
+    for (const { host, iso } of store.lastMessageByHost()) {
+      expect(text).toContain(
+        `claudeusage_last_message_timestamp_seconds{host="${host}"} ` +
+          `${Math.floor(Date.parse(iso) / 1000)}`,
+      );
+    }
+  });
+
+  test("the ingest counter is exposed even on a server with no roots to ingest", async () => {
+    const text = await (await fetch(base + "/metrics")).text();
+    // This server runs with `roots: []`, so no tick ever ran: the timestamp
+    // gauges have no sample, but the counter reports a truthful 0.
+    expect(text).toContain("claudeusage_ingest_errors_total 0");
+    expect(text).not.toMatch(/^claudeusage_ingest_last_success_timestamp_seconds \d/m);
+    // ...and with no remotes there is no transport series at all.
+    expect(text).not.toMatch(/^claudeusage_remote_transport_timestamp_seconds\{/m);
+  });
+});
+
+describe("newestFileMtimeMs (transport freshness probe)", () => {
+  test("finds the newest file at any depth, and null for an empty/absent tree", () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-mtime-"));
+    expect(newestFileMtimeMs(join(d, "does-not-exist"))).toBeNull();
+    expect(newestFileMtimeMs(d)).toBeNull(); // exists, holds no file
+
+    // Both mtimes are in the PAST, deliberately: the probe clamps to now, so a
+    // fixture dated 2033 would be testing the clamp instead of the walk.
+    mkdirSync(join(d, "a", "b", "c"), { recursive: true });
+    writeFileSync(join(d, "a", "old.jsonl"), "x");
+    utimesSync(join(d, "a", "old.jsonl"), new Date(1e12), new Date(1e12));
+    writeFileSync(join(d, "a", "b", "c", "new.jsonl"), "y");
+    utimesSync(join(d, "a", "b", "c", "new.jsonl"), new Date(1.5e12), new Date(1.5e12));
+
+    // The DEEPEST file is the newest one — a one-level scan would miss it,
+    // which is the whole reason the probe walks the tree.
+    expect(newestFileMtimeMs(d)).toBe(1.5e12);
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("does not follow symlinks out of the tree (lstat, not stat)", () => {
+    // The bug: `statSync` resolves the link and reports its TARGET's mtime, so
+    // one symlink pointing anywhere outside the synced tree makes an unrelated
+    // file's mtime read as transport freshness. Reproduced with a tree whose
+    // only real file was from 2020 and a link to a 2026 file elsewhere: the
+    // probe reported 2026, i.e. "the transport is current" about a transport
+    // that had landed nothing in six years.
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-symlink-"));
+    const outside = mkdtempSync(join(tmpdir(), "claude-usage-outside-"));
+
+    const stale = join(d, "really-landed.jsonl");
+    writeFileSync(stale, "x");
+    utimesSync(stale, new Date(1e12), new Date(1e12));
+
+    const fresh = join(outside, "not-part-of-the-transport.jsonl");
+    writeFileSync(fresh, "y");
+    utimesSync(fresh, new Date(1.5e12), new Date(1.5e12));
+    symlinkSync(fresh, join(d, "link.jsonl"));
+
+    // The link's OWN mtime (creation time, i.e. now) is not what we want either,
+    // but it is bounded by now and cannot come from an unrelated file's clock.
+    // What must NOT happen is the target's 1.5e12 being reported.
+    expect(newestFileMtimeMs(d)).not.toBe(1.5e12);
+    expect(newestFileMtimeMs(d)!).toBeLessThanOrEqual(Date.now());
+
+    rmSync(d, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  });
+
+  test("clamps a future mtime to now, so `time() - metric` cannot go negative", () => {
+    // rsync -a preserves source mtimes, so a clock-skewed source machine
+    // exports its skew straight into this gauge. A timestamp in the future
+    // makes `time() - metric` negative — permanently under any threshold, so
+    // the staleness alert is not merely wrong, it is DISARMED, and stays
+    // disarmed until someone finds and deletes the file.
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-future-"));
+    const f = join(d, "skewed.jsonl");
+    writeFileSync(f, "x");
+    const year2029 = new Date("2029-01-01T00:00:00Z");
+    utimesSync(f, year2029, year2029);
+    expect(statSync(f).mtimeMs).toBe(year2029.getTime()); // the fs really holds it
+
+    const got = newestFileMtimeMs(d)!;
+    expect(got).toBeLessThanOrEqual(Date.now());
+    expect(got).toBeLessThan(year2029.getTime());
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("reports a remote root's newest landed file on /metrics", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-transport-"));
+    const remote = join(d, "remote", "macpro");
+    mkdirSync(join(remote, "-Users-rune-proj"), { recursive: true });
+    const f = join(remote, "-Users-rune-proj", "s.jsonl");
+    writeFileSync(f, "{}\n");
+    const landedSec = 1_700_000_000;
+    utimesSync(f, new Date(landedSec * 1000), new Date(landedSec * 1000));
+
+    const st = new SqliteStore(join(d, "t.db"), { host: "mini" });
+    const r = await startServer({
+      heartbeatPath: null,
+      store: st,
+      port: 0,
+      host: "127.0.0.1",
+      // Declared as a root but NOT scanned for this assertion's sake — the
+      // transport probe reads the filesystem, not the DB, which is exactly the
+      // separation the two series exist to expose.
+      roots: [{ dir: remote, host: "macpro", remote: true }],
+      intervalMinutes: 0,
+      rateLimitsDir: join(d, "no-ratelimits"),
+    });
+    const text = await (await fetch(`http://127.0.0.1:${r.port}/metrics`)).text();
+    expect(text).toContain(
+      `claudeusage_remote_transport_timestamp_seconds{host="macpro"} ${landedSec}`,
+    );
+    // The tick ran (roots are non-empty), so the loop's own health is reported.
+    expect(text).toMatch(/^claudeusage_ingest_last_success_timestamp_seconds \d{10}$/m);
+    expect(text).toMatch(/^claudeusage_ingest_duration_seconds \d/m);
+    r.stop();
+    st.close();
+    rmSync(d, { recursive: true, force: true });
   });
 });
 

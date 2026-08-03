@@ -10,16 +10,19 @@
   as a template for sources that can accept SSH.
 
   Template. Before installing, replace the __PLACEHOLDERS__:
-    __BUN__  absolute path to the bun binary   (run: which bun)
-    __REPO__ absolute path to this checkout     (e.g. /Users/rune/source/private/claude-usage)
+    __BUN__    absolute path to the bun binary   (run: which bun)
+    __REPO__   absolute path to this checkout     (e.g. /Users/rune/source/private/claude-usage)
+    __LOGDIR__ absolute path to the log dir       (~/Library/Logs/claude-usage)
 
-  Install (per-user LaunchAgent):
+  Install (per-user LaunchAgent) — there is no make target for this one; the
+  pull is retired in this deployment (see deploy/README.md):
+    mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
     cp deploy/com.rune.claude-usage-sync.plist ~/Library/LaunchAgents/
-    # edit the two placeholders in the copy, then:
+    # edit the three placeholders in the copy, then:
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-sync.plist
     launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-sync   # run once now
 
-  Logs: /tmp/claude-usage-sync.{out,err}.log
+  Logs: ~/Library/Logs/claude-usage/claude-usage-sync.{out,err}.log
   Uninstall:
     launchctl bootout gui/$(id -u)/com.rune.claude-usage-sync
 -->
@@ -50,9 +53,12 @@
   <key>RunAtLoad</key>
   <true/>
 
+  <!-- launchd creates the parent dir if it is missing (verified on Darwin
+       25.5.0, recursively, at 0744); the mkdir in the install block above is
+       belt-and-braces for the mode, not a prerequisite. -->
   <key>StandardOutPath</key>
-  <string>/tmp/claude-usage-sync.out.log</string>
+  <string>__LOGDIR__/claude-usage-sync.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/claude-usage-sync.err.log</string>
+  <string>__LOGDIR__/claude-usage-sync.err.log</string>
 </dict>
 </plist>

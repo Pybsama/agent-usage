@@ -1,5 +1,5 @@
 import { expect, test, describe } from "bun:test";
-import { renderMetrics } from "../src/metrics";
+import { renderMetrics, type OpsMetricsInput } from "../src/metrics";
 import type { MetricsRow } from "../src/store";
 
 function mrow(over: Partial<MetricsRow> = {}): MetricsRow {
@@ -114,5 +114,62 @@ describe("renderMetrics rate-limit gauges", () => {
   test("stale flag flips to 1 when the snapshot is stale", () => {
     const text = renderMetrics([mrow()], { stale: true, windows: [] });
     expect(text).toContain("claudeusage_ratelimit_stale 1");
+  });
+});
+
+describe("renderMetrics pipeline-health series", () => {
+  const ops = (over: Partial<OpsMetricsInput> = {}): OpsMetricsInput => ({
+    ingest: { lastSuccessSec: 1_800_000_000, lastDurationSec: 0.42, errorsTotal: 3 },
+    lastMessageByHost: [
+      { host: "mini", sec: 1_800_000_100 },
+      { host: "macpro", sec: 1_799_999_000 },
+    ],
+    remoteTransportByHost: [{ host: "macpro", sec: 1_799_999_500 }],
+    ...over,
+  });
+
+  test("omitted entirely when no ops input is supplied (existing callers unchanged)", () => {
+    const text = renderMetrics([mrow()], { stale: false, windows: [] });
+    expect(text).not.toContain("claudeusage_ingest_");
+    expect(text).not.toContain("claudeusage_last_message_timestamp_seconds");
+    expect(text).not.toContain("claudeusage_remote_transport_timestamp_seconds");
+  });
+
+  test("emits every series with its value and the right TYPE", () => {
+    const text = renderMetrics([mrow()], undefined, ops());
+    expect(text).toContain("claudeusage_ingest_last_success_timestamp_seconds 1800000000");
+    expect(text).toContain("claudeusage_ingest_duration_seconds 0.42");
+    expect(text).toContain("claudeusage_ingest_errors_total 3");
+    expect(text).toContain('claudeusage_last_message_timestamp_seconds{host="mini"} 1800000100');
+    expect(text).toContain('claudeusage_last_message_timestamp_seconds{host="macpro"} 1799999000');
+    expect(text).toContain('claudeusage_remote_transport_timestamp_seconds{host="macpro"} 1799999500');
+    // Timestamps are instants -> gauges; only the error count is a counter.
+    expect(text).toContain("# TYPE claudeusage_ingest_last_success_timestamp_seconds gauge");
+    expect(text).toContain("# TYPE claudeusage_ingest_duration_seconds gauge");
+    expect(text).toContain("# TYPE claudeusage_last_message_timestamp_seconds gauge");
+    expect(text).toContain("# TYPE claudeusage_remote_transport_timestamp_seconds gauge");
+    expect(text).toContain("# TYPE claudeusage_ingest_errors_total counter");
+  });
+
+  test("a tick that has never run OMITS its sample rather than reporting 0 (=1970)", () => {
+    const text = renderMetrics([mrow()], undefined, {
+      ingest: { lastSuccessSec: null, lastDurationSec: null, errorsTotal: 0 },
+      lastMessageByHost: [],
+      remoteTransportByHost: [],
+    });
+    // Headers declared, no sample lines under them.
+    expect(text).toContain("# TYPE claudeusage_ingest_last_success_timestamp_seconds gauge");
+    expect(samples(text, "claudeusage_ingest_last_success_timestamp_seconds")).toHaveLength(0);
+    expect(samples(text, "claudeusage_ingest_duration_seconds")).toHaveLength(0);
+    // A counter at 0 IS meaningful — "no errors yet" — so it is always emitted.
+    expect(samples(text, "claudeusage_ingest_errors_total")).toEqual([["", 0]]);
+  });
+
+  test("host labels go through the same escaping as the usage series", () => {
+    const text = renderMetrics([mrow()], undefined, {
+      ...ops(),
+      lastMessageByHost: [{ host: 'we"ird', sec: 1 }],
+    });
+    expect(text).toContain('claudeusage_last_message_timestamp_seconds{host="we\\"ird"} 1');
   });
 });

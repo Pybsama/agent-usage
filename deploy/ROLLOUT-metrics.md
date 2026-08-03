@@ -14,6 +14,14 @@ Tailscale IP).
 `/api/*`, and the ingest loop are untouched. No `bun install` needed (dev-types
 only, no runtime deps); no plist change, so `make restart` is the whole rollout.
 
+> **This checklist describes the ORIGINAL `/metrics` rollout (2026-07) and must
+> not be followed verbatim for the 2026-08 ops-floor change.** That one *does*
+> change the plists (log paths move out of `/tmp`), so `make restart` is **not**
+> the whole rollout — a changed plist needs bootout + bootstrap, per host.
+> Follow [`README.md`](README.md) in this directory instead; it also lists the
+> five new pipeline-health series and the per-host delivery steps for the Mac
+> Pro, which has no sshd to be copied into.
+
 ## 1. Pre-merge
 - [ ] CI / `bun test` green (131 tests)
 - [ ] PR reviewed and approved
