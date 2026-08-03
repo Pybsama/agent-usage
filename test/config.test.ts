@@ -1,5 +1,11 @@
 import { expect, test, describe } from "bun:test";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  absolutizeConfig,
+  knownHostsFromConfig,
+  loadConfig,
   parseConfig,
   rootsFromConfig,
   remoteRootDir,
@@ -307,5 +313,97 @@ describe("parseConfig: notifyCommand", () => {
     expect(() => parseConfig(JSON.stringify({ notifyCommand: ["notify", ""] }))).toThrow(
       /notifyCommand\[1\]/,
     );
+  });
+});
+
+describe("absolutizeConfig / loadConfig", () => {
+  test("resolves db, localRoot and remotes[].root against the given base", () => {
+    const cfg = absolutizeConfig(
+      parseConfig(
+        JSON.stringify({
+          db: "data/usage.db",
+          localRoot: "rel/projects",
+          remotes: [
+            { host: "macpro", sshTarget: "x:/", root: "data/remote/macpro" },
+            // No `root` at all: the `data/remote/<host>` DEFAULT is absolutized
+            // too, so a config that omits it is not quietly left cwd-relative.
+            { host: "other", sshTarget: "y:/" },
+          ],
+        }),
+      ),
+      "/base",
+    );
+    expect(cfg.baseDir).toBe("/base");
+    expect(cfg.db).toBe("/base/data/usage.db");
+    expect(cfg.localRoot).toBe("/base/rel/projects");
+    expect(cfg.remotes.map((r) => r.root)).toEqual([
+      "/base/data/remote/macpro",
+      "/base/data/remote/other",
+    ]);
+    expect(rootsFromConfig(cfg).map((r) => (typeof r === "string" ? r : r.dir))).toEqual([
+      "/base/rel/projects",
+      "/base/data/remote/macpro",
+      "/base/data/remote/other",
+    ]);
+  });
+
+  test("absolute values pass through, so it is idempotent", () => {
+    const once = absolutizeConfig(
+      parseConfig(JSON.stringify({ db: "/abs/x.db", remotes: [] })),
+      "/base",
+    );
+    expect(absolutizeConfig(once, "/somewhere-else")).toMatchObject({
+      db: "/abs/x.db",
+    });
+  });
+
+  test("loadConfig uses THE CONFIG FILE'S directory, not the process cwd", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-cfg-"));
+    try {
+      const sub = join(dir, "nested");
+      mkdirSync(sub, { recursive: true });
+      const p = join(sub, "claude-usage.json");
+      writeFileSync(
+        p,
+        JSON.stringify({
+          db: "data/usage.db",
+          remotes: [{ host: "macpro", sshTarget: "x:/", root: "data/remote/macpro" }],
+        }),
+      );
+      const cfg = loadConfig(p)!;
+      // The assertion that matters: `sub`, not `process.cwd()`. A stored cursor
+      // key derived from this root has to mean the same file whichever shell ran
+      // the ingest — that is the 2026-07-07 failure mode.
+      expect(cfg.baseDir).toBe(sub);
+      expect(cfg.db).toBe(join(sub, "data/usage.db"));
+      expect(cfg.remotes[0]!.root).toBe(join(sub, "data/remote/macpro"));
+      expect(cfg.db!.startsWith(process.cwd())).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("parseConfig alone leaves baseDir unset — text has no directory", () => {
+    expect(parseConfig(JSON.stringify({ remotes: [] })).baseDir).toBeUndefined();
+  });
+});
+
+describe("knownHostsFromConfig", () => {
+  test("is localHost plus every remote host", () => {
+    expect(
+      knownHostsFromConfig({
+        localHost: "mini",
+        remotes: [
+          { host: "macpro", sshTarget: "x:/" },
+          { host: "third", sshTarget: "y:/" },
+        ],
+      }),
+    ).toEqual(["mini", "macpro", "third"]);
+  });
+
+  test("falls back to this machine's short hostname when localHost is unset", () => {
+    const hosts = knownHostsFromConfig({ remotes: [] });
+    expect(hosts.length).toBe(1);
+    expect(hosts[0]).toBeTruthy();
   });
 });

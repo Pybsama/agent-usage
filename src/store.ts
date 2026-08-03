@@ -18,6 +18,8 @@
 
 import { Database } from "bun:sqlite";
 import { hostname } from "node:os";
+import { existsSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import {
   agentIdFromPath,
   type AgentLink,
@@ -48,6 +50,25 @@ import { sanitizeOneLine } from "./heartbeat";
 /** This machine's short hostname (domain stripped) — the default `host`. */
 export function shortHostname(): string {
   return hostname().split(".")[0] || "unknown";
+}
+
+/**
+ * Is `p` a relative path whose only meaning is "this many segments below the
+ * base" — no `..`, no `./`, no leading `/`, no empty segment?
+ *
+ * THE rule for a stored path key, and it is shared by the three places that have
+ * to agree about one: the absolutization migration (a prefix swap only equals
+ * `join()` for these), the write-time guard on `messages.source_file` and
+ * `cursors.file`, and `resolveSourceFile` on the read side. A key that fails it
+ * either escapes the base (`../`) or is not the key it looks like (`a/./b`), and
+ * every one of those three treats that as a refusal rather than a best guess.
+ */
+export function isPlainRelativePath(p: string): boolean {
+  return (
+    !isAbsolute(p) &&
+    p.length > 0 &&
+    !p.split("/").some((seg) => seg === ".." || seg === "." || seg === "")
+  );
 }
 
 /**
@@ -93,6 +114,18 @@ CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
 -- single session_id. Same IF NOT EXISTS + run-on-every-open backfill as above,
 -- so an existing DB gains it without a cursor reset.
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
+-- Local-date index for the day rollups (dayTotals, the calendar strip, and every
+-- local_date = ? slice). local_date is a stored column, not derived, so it
+-- indexes cleanly; without it the day views are a full scan + temp B-tree.
+CREATE INDEX IF NOT EXISTS idx_messages_local_date ON messages(local_date);
+-- (host, timestamp) for the /metrics end-to-end freshness gauge
+-- (lastMessageByHost, a GROUP BY host taking MAX(timestamp)). host FIRST and
+-- timestamp second is what makes it a COVERING index SQLite walks one group at a
+-- time instead of scanning the table into a temp B-tree: measured 849 ms cold /
+-- ~80 ms warm before, and EXPLAIN QUERY PLAN now says
+-- "SCAN messages USING COVERING INDEX idx_messages_host_timestamp". That is what
+-- retires the 60 s TTL the /metrics route had to wrap the query in (server.ts).
+CREATE INDEX IF NOT EXISTS idx_messages_host_timestamp ON messages(host, timestamp);
 
 CREATE TABLE IF NOT EXISTS cursors (
   file        TEXT PRIMARY KEY,
@@ -197,6 +230,43 @@ CREATE VIEW IF NOT EXISTS project_totals AS
          COUNT(*) AS messages
   FROM messages GROUP BY project;
 `;
+
+/**
+ * The five token columns plus the row count, SUMmed and aliased to the camelCase
+ * names `GroupRow` (and therefore `costForTokens`) expects — the projection
+ * every grouped aggregate in this file selects.
+ *
+ * ONE spelling, because it was seventeen. The columns, their aliases and the
+ * `COUNT(*) AS messages` that rides with them are a contract with `addGroupRow`,
+ * and a hand-copied projection that drops or misnames one of them does not fail:
+ * `SUM(...)` lands as `undefined`, arithmetic on it yields NaN, and a panel shows
+ * a blank cost instead of an error. Adding a sixth token type meant editing
+ * seventeen literals in lockstep.
+ *
+ * `prefix` is the table alias for the queries that join (`"m."`); the
+ * unqualified form is `TOKEN_SUM_SQL` below.
+ */
+function tokenSums(prefix = ""): string {
+  const p = prefix;
+  return (
+    `SUM(${p}input) AS input, SUM(${p}output) AS output, ` +
+    `SUM(${p}cache_read) AS cacheRead, SUM(${p}cache_write_5m) AS cacheWrite5m, ` +
+    `SUM(${p}cache_write_1h) AS cacheWrite1h, COUNT(*) AS messages`
+  );
+}
+
+/** `tokenSums()` for a single-table query. */
+const TOKEN_SUM_SQL = tokenSums();
+/** `tokenSums("m.")` for the queries that join `messages m` against something. */
+const TOKEN_SUM_SQL_M = tokenSums("m.");
+/**
+ * The same five token columns RAW (no SUM, no count) — the one place rows cross
+ * into JS un-aggregated (`sessionMessageRows`). Aliased identically, so a raw row
+ * and a grouped row are the same shape to `costForTokens`.
+ */
+const TOKEN_COLS_SQL =
+  "input, output, cache_read AS cacheRead, " +
+  "cache_write_5m AS cacheWrite5m, cache_write_1h AS cacheWrite1h";
 
 /** A per-(bucket, model) token-sum row as returned by the grouped queries. */
 interface GroupRow {
@@ -547,6 +617,129 @@ function agentFileCase(col = "source_file"): string {
 }
 
 /**
+ * The ONE way to reach `agent_links` from a per-`agent_id` query.
+ *
+ * THE RULE, stated exactly: the latest whole row per `agent_id` **among the rows
+ * that say something** — `MAX(rowid)` over the rows with at least one non-null
+ * payload column. Two properties, and the second is not free:
+ *
+ *   - WHOLE ROW, so `agent_type`, `skill` and `description` always come from the
+ *     same launch. Three of the four call sites used to dedup with a per-COLUMN
+ *     `MAX()`, which answers each column independently (it will happily pair one
+ *     launch's `agent_type` with another's `description`) and, being `MAX()` over
+ *     text, is LEXICOGRAPHIC — it picked whichever value sorted highest, never
+ *     the newest. `liveSessionAgents` already had the whole-row form; the other
+ *     three now share it rather than re-deriving it differently.
+ *   - NULL-TOLERANT on the row level. `upsertLink` writes an all-null payload
+ *     when a result half arrives before (or without) its launch half — 77 such
+ *     rows on the 2026-08-03 snapshot. A plain `MAX(rowid)` would let one of
+ *     those, landing after a real launch row for a resumed agent, blank the
+ *     agent out: "(unknown agent)" on the bar and dropped from the skill totals.
+ *     The payload predicate is what stops an empty row from erasing a full one.
+ *
+ * What it deliberately does NOT do is restore the per-column null-tolerance of
+ * the old form. If the newest informative launch carries `agent_type` but no
+ * `skill`, the answer is a null skill, not the previous launch's — a relaunch
+ * outside a skill span is not still inside the old one, and carrying that value
+ * forward is exactly the cross-launch mixing the whole-row rule exists to stop.
+ *
+ * rowid order is insertion order, and an upsert on an existing `tool_use_id`
+ * keeps its rowid, so a re-written half does not jump the queue.
+ *
+ * SHAPE IS LOAD-BEARING, not stylistic. The equivalent-looking `WHERE rowid IN
+ * (SELECT MAX(rowid) … GROUP BY agent_id)` does not materialize: SQLite plans it
+ * as a `LIST SUBQUERY` re-evaluated per outer row, and `/api/agents` over the
+ * 315k-row 2026-08-03 snapshot went from 0.3 s to **84 s** — on bun:sqlite's
+ * synchronous handle, which means 84 s of stalled `/metrics` and a skipped
+ * ingest tick. The JOIN form below plans as `MATERIALIZE` (asserted in
+ * store.test.ts, which is why this constant is exported).
+ *
+ * Measured on the 2026-08-03 snapshot before switching: 1 of ~5.8k linked
+ * agents had a second link row, and this rule and the old one disagreed on
+ * nothing — the `/api/agents` and `/api/tags?kind=skill` answers came back
+ * byte-identical.
+ */
+export const AGENT_LINK_LATEST = `(SELECT l.agent_id AS agent_id,
+                           l.agent_type AS agent_type, l.skill AS skill,
+                           l.description AS description
+                    FROM agent_links l
+                    JOIN (SELECT agent_id, MAX(rowid) AS mr
+                          FROM agent_links
+                          WHERE agent_id IS NOT NULL
+                            AND (agent_type IS NOT NULL OR skill IS NOT NULL
+                                 OR description IS NOT NULL)
+                          GROUP BY agent_id) t ON l.rowid = t.mr)`;
+
+/**
+ * Cost difference below which two projects count as equally expensive. A
+ * hundred-millionth of a cent: smaller than any real price difference, larger
+ * than the float error of summing a few thousand per-model costs.
+ */
+const COST_EPSILON = 1e-9;
+
+/**
+ * The project ONE session is displayed under: the project its rows spent the
+ * most MONEY in, folded per model through the pricing table.
+ *
+ * There is exactly one rule because there used to be two, and on the 2026-08-03
+ * snapshot (~17.4k sessions, 109 of them carrying rows from more than one
+ * project — a `cd` mid-session, a nested `.claude/skills` dir the scanner
+ * attributes separately) they disagreed for 100 of them, because:
+ *
+ *   - the session LIST took the bare `m.project` of whichever `(session, model)`
+ *     group row SQLite happened to emit first — arbitrary, and not even stable
+ *     against a query-planner change;
+ *   - the session DETAIL took `MAX(project)`, i.e. the alphabetically greatest
+ *     path, which systematically prefers the deeper nested directory
+ *     (`…/meadow-console/frontend` over `…/meadow-console`).
+ *
+ * Max cost is the rule a human would give: the project a session was ABOUT is
+ * the one it burned its budget in. Tie-break on tokens, then on the project
+ * string, so a session with two genuinely equal halves still renders the same
+ * thing on every request.
+ *
+ * The tie is decided at `COST_EPSILON`, not at float equality, and that is what
+ * makes the TOKEN tie-break reachable at all. `costForTokens` returns 0 for a
+ * model with no pricing entry — every new model id is unpriced for the days
+ * between its launch and a pricing update — so a session split across two
+ * projects that both ran only that model has two zero costs, and exact `===` on
+ * two independently-summed floats is not a comparison to bet the answer on.
+ * Under epsilon they compare equal and the tokens (which are always real)
+ * decide, instead of insertion order deciding.
+ *
+ * Blast radius, measured 2026-08-03: ~87 sessions change what the detail page
+ * shows, 25 change what the list shows (re-measured post-epsilon). Those
+ * numbers move with the corpus — a measurement of one day, not an invariant.
+ */
+function dominantProject(
+  rows: ReadonlyArray<{ project: string; model: string } & TokenCounts>,
+): string {
+  const cost = new Map<string, { cost: number; tokens: number }>();
+  for (const r of rows) {
+    let acc = cost.get(r.project);
+    if (!acc) cost.set(r.project, (acc = { cost: 0, tokens: 0 }));
+    acc.cost += costForTokens(r.model, r);
+    acc.tokens +=
+      r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+  }
+  let best = "";
+  let bestAcc = { cost: -Infinity, tokens: -Infinity };
+  for (const [project, acc] of cost) {
+    const delta = acc.cost - bestAcc.cost;
+    if (
+      delta > COST_EPSILON ||
+      (Math.abs(delta) <= COST_EPSILON &&
+        (acc.tokens > bestAcc.tokens ||
+          (acc.tokens === bestAcc.tokens && project < best)))
+    ) {
+      best = project;
+      bestAcc = acc;
+    }
+  }
+  return best;
+}
+
+/**
  * The waterfall for one session: the main-loop span plus one span per subagent.
  * `main` is null for a 100%-subagent session (orphaned agent transcripts); the
  * whole thing is null for an empty/missing session (server → 404).
@@ -616,6 +809,74 @@ export interface LiveAgent {
 export interface SqliteStoreOptions {
   /** Overrides the `host` column default (this machine's short hostname). */
   host?: string;
+  /**
+   * Every host label this DB may contain — `knownHostsFromConfig(cfg)`. When
+   * set, `upsert` THROWS on a row carrying anything else instead of storing it.
+   *
+   * `messages.host` is the column whose corruption no total can see: re-ingest
+   * is idempotent on `(message_id, request_id)`, so a row that comes back under
+   * a different label keeps every number and merely moves between series — which
+   * is why the 2026-07-07 relabelling was found in Grafana and not in a sum.
+   * A wrong label can only enter through a wrongly-configured root, and that is
+   * a thing worth failing an ingest over rather than half-applying.
+   *
+   * Omitted (tests, and any ingest with no config behind it) disables the check.
+   */
+  knownHosts?: readonly string[];
+  /**
+   * Absolute base for the one-time path-absolutization migration —
+   * `cfg.baseDir`, the config file's own directory.
+   *
+   * REQUIRED for that migration to run: without it the migration declines,
+   * leaves `user_version` below its own number and retries at the next open. It
+   * must never guess, and specifically must never fall back to the process cwd:
+   * rewriting 25.8k stored keys against a base that depends on somebody's shell
+   * is how a cursor set gets invalidated and a full re-read rewrites history.
+   */
+  pathBase?: string;
+  /**
+   * Sink for the one line the store emits at open — the per-host row histogram
+   * (see `hostHistogram`). Injected rather than `console.log`ged so the CLI gets
+   * it and the ~2,000 stores the test suite opens stay silent.
+   *
+   * That histogram is the pre-flight the `migrateSessionMeta` comment has
+   * demanded since 2026-07-07 and nothing printed: the labels a migration is
+   * about to re-read history under, said out loud BEFORE it does.
+   */
+  onOpenLog?: (line: string) => void;
+}
+
+/**
+ * Where a migration runs relative to `SCHEMA`.
+ *
+ * `pre-schema` exists for the migrations whose TRIGGER is the absence of a table
+ * or column that `SCHEMA`'s `CREATE ... IF NOT EXISTS` would silently
+ * materialize — run them after it and they can never observe the old DB they
+ * were written for. `post-schema` is for the ones that ALTER a table `SCHEMA`
+ * may have had to create first. Both facts used to live only in prose at the top
+ * of each method, and the call order in the constructor was the only thing
+ * enforcing them.
+ */
+type MigrationPhase = "pre-schema" | "post-schema";
+
+interface Migration {
+  /** `PRAGMA user_version` this migration raises the DB to. Ascending, gapless. */
+  version: number;
+  /** Short name, for the decline message. */
+  name: string;
+  phase: MigrationPhase;
+  /**
+   * Apply it. Returns whether the DB is now AT this version — false means
+   * "declined, ask me again next open" (the only such case is
+   * `migratePathBase` without a base), which pins the stamp below this
+   * migration so it is retried rather than skipped forever.
+   *
+   * Every step is independently idempotent on top of the version stamp: an
+   * existing DB opens at `user_version = 0` however many of these it has already
+   * had, so the first run after this lands re-executes all of them, and each one
+   * has to no-op by inspecting the schema it owns.
+   */
+  run: (store: SqliteStore) => boolean;
 }
 
 export class SqliteStore
@@ -629,6 +890,18 @@ export class SqliteStore
 {
   readonly db: Database;
   readonly host: string;
+  /** See `SqliteStoreOptions.knownHosts`; null disables the write-time check. */
+  private readonly knownHosts: ReadonlySet<string> | null;
+  /** See `SqliteStoreOptions.pathBase`. */
+  private readonly pathBase: string | undefined;
+  /**
+   * See `SqliteStoreOptions.onOpenLog`. Held as a field, not passed down, so a
+   * migration deep in the list can say why it declined WITHOUT a bare
+   * `console.warn` — this is library code, and three of those were enough to
+   * print a paragraph into the output of every test that opens a relative-key
+   * store.
+   */
+  private readonly onOpenLog: ((line: string) => void) | undefined;
 
   private readonly upsertStmt;
   private readonly upsertLinkStmt;
@@ -641,6 +914,9 @@ export class SqliteStore
 
   constructor(path: string, opts: SqliteStoreOptions = {}) {
     this.host = opts.host ?? shortHostname();
+    this.knownHosts = opts.knownHosts ? new Set(opts.knownHosts) : null;
+    this.pathBase = opts.pathBase;
+    this.onOpenLog = opts.onOpenLog;
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
     // Concurrent writers are routine: the serve process runs a periodic ingest
@@ -648,11 +924,7 @@ export class SqliteStore
     // second writer fails instantly with SQLITE_BUSY instead of queueing.
     this.db.exec("PRAGMA busy_timeout = 60000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
-    this.migrateAgentAttribution();
-    this.migrateSessionMeta();
-    this.db.exec(SCHEMA);
-    this.migrateTagAttribution();
-    this.migrateAgentDescription();
+    this.migrate();
 
     // Upsert with latest-occurrence-by-timestamp-wins dedup: on a key conflict
     // only overwrite when the incoming row is at least as new. Never lets an
@@ -766,6 +1038,158 @@ export class SqliteStore
     this.countStmt = this.db.query("SELECT COUNT(*) AS n FROM messages");
   }
 
+  /**
+   * THE migration order, as data.
+   *
+   * It used to be four method calls in the constructor with the ordering
+   * argument written out in each method's doc comment — "runs BEFORE SCHEMA so
+   * the table's absence is observable", "RUNS AFTER SCHEMA, and that placement
+   * is the whole correctness argument". Prose cannot be checked, and a fifth
+   * migration inserted in the wrong place would have been a silent no-op on
+   * every existing DB (`hasColumn` returns false for a table that does not exist
+   * yet; `IF NOT EXISTS` hides the signal the pre-SCHEMA steps read).
+   *
+   * Here the phase is a field and `version` is what `PRAGMA user_version`
+   * records, so a DB that is current does none of this work at all. `SCHEMA`
+   * itself still runs on EVERY open regardless of version — it is
+   * `IF NOT EXISTS` throughout, and it is how a new index (this PR adds two)
+   * reaches an existing DB without needing a migration entry.
+   *
+   * EXECUTION ORDER IS PHASE FIRST, ARRAY ORDER WITHIN A PHASE — not the array
+   * order outright. `migrate` makes two passes over the pending list, one either
+   * side of `SCHEMA`, so appending a `pre-schema` step after a `post-schema` one
+   * would run the higher version FIRST while the stamp still claimed the lower
+   * one had gone first. That is why `assertMigrationOrder` exists and why it runs
+   * on every open rather than living in a test: the list is the thing a future
+   * change edits, and the constraint it must satisfy is not visible from the
+   * append site.
+   */
+  private static readonly MIGRATIONS: ReadonlyArray<Migration> = [
+    {
+      version: 1,
+      name: "agent-attribution",
+      phase: "pre-schema",
+      run: (s) => s.migrateAgentAttribution(),
+    },
+    {
+      version: 2,
+      name: "session-meta",
+      phase: "pre-schema",
+      run: (s) => s.migrateSessionMeta(),
+    },
+    {
+      version: 3,
+      name: "tag-attribution",
+      phase: "post-schema",
+      run: (s) => s.migrateTagAttribution(),
+    },
+    {
+      version: 4,
+      name: "agent-description",
+      phase: "post-schema",
+      run: (s) => s.migrateAgentDescription(),
+    },
+    {
+      version: 5,
+      name: "absolutize-paths",
+      phase: "post-schema",
+      run: (s) => s.migratePathBase(),
+    },
+  ];
+
+  private userVersion(): number {
+    return (this.db.query("PRAGMA user_version").get() as { user_version: number })
+      .user_version;
+  }
+
+  /**
+   * The two invariants `migrate`'s two-pass dispatch depends on, checked on
+   * every open because the only thing that can break them is an append to
+   * `MIGRATIONS` — and an append is exactly what nobody runs the migration
+   * tests for. Throwing here fails the open loudly; the alternative is a stamp
+   * that says a step ran before one that actually ran after it.
+   */
+  private static assertMigrationOrder(): void {
+    let lastVersion = 0;
+    let sawPostSchema = false;
+    for (const m of SqliteStore.MIGRATIONS) {
+      if (m.version <= lastVersion) {
+        throw new Error(
+          `migration "${m.name}" has version ${m.version}, which does not ` +
+            `follow ${lastVersion}: MIGRATIONS must be strictly ascending, ` +
+            `because the stamp advances through an unbroken prefix of it.`,
+        );
+      }
+      lastVersion = m.version;
+      if (m.phase === "post-schema") sawPostSchema = true;
+      else if (sawPostSchema) {
+        throw new Error(
+          `migration "${m.name}" is pre-schema but follows a post-schema one. ` +
+            `Every pre-schema migration runs before every post-schema one ` +
+            `whatever the array says, so this would execute out of version ` +
+            `order. Move it above them, or make it post-schema.`,
+        );
+      }
+    }
+  }
+
+  /** Run every pending migration in phase order, then stamp `user_version`. */
+  private migrate(): void {
+    SqliteStore.assertMigrationOrder();
+    const from = this.userVersion();
+    const pending = SqliteStore.MIGRATIONS.filter((m) => m.version > from);
+    // Said BEFORE anything runs: the labels history is about to be re-read
+    // under. A cursor-reset migration re-runs `host = excluded.host` over every
+    // historical row, so a stale label sitting in this list is the whole
+    // 2026-07-07 incident, and it was previously discoverable only by an
+    // operator remembering to run the query the comment asked for.
+    //
+    // "attempting" is literal: a migration may DECLINE (see `migratePathBase`),
+    // so the target named here is the one being tried, not one that has been
+    // reached. The achieved version is logged below, after the fact.
+    if (this.onOpenLog && pending.length) {
+      const hist = this.hostHistogram();
+      this.onOpenLog(
+        `[store] attempting migration ${from} -> ` +
+          `${SqliteStore.MIGRATIONS.at(-1)!.version} ` +
+          `(${pending.map((m) => m.name).join(", ")}); hosts: ` +
+          (hist.length
+            ? hist.map((h) => `${h.host}=${h.messages}`).join(" ")
+            : "(empty)"),
+      );
+    }
+
+    const done = new Set<number>();
+    for (const m of pending) {
+      if (m.phase === "pre-schema" && m.run(this)) done.add(m.version);
+    }
+    this.db.exec(SCHEMA);
+    for (const m of pending) {
+      if (m.phase === "post-schema" && m.run(this)) done.add(m.version);
+    }
+
+    // Advance only through an unbroken run of satisfied versions: a declined
+    // step pins the stamp below itself so the next open retries it, instead of
+    // a later success stamping over a migration that never happened.
+    let reached = from;
+    for (const m of SqliteStore.MIGRATIONS) {
+      if (m.version <= from || done.has(m.version)) reached = m.version;
+      else break;
+    }
+    // Interpolated, not bound: PRAGMA takes no bind parameters. `reached` is one
+    // of the literal `version` numbers above, never anything from outside.
+    if (reached > from) this.db.exec(`PRAGMA user_version = ${reached}`);
+    if (this.onOpenLog && pending.length) {
+      this.onOpenLog(
+        `[store] migration finished at user_version ${reached}` +
+          (reached === SqliteStore.MIGRATIONS.at(-1)!.version
+            ? ""
+            : ` (below ${SqliteStore.MIGRATIONS.at(-1)!.version} — a step ` +
+              `declined and will be retried at the next open)`),
+      );
+    }
+  }
+
   /** Whether `table` exists and carries `column`. */
   private hasColumn(table: string, column: string): boolean {
     return (
@@ -796,11 +1220,11 @@ export class SqliteStore
    * fast-forwards the cursors past them. `ingest --relink` (which calls
    * `resetNonSubagentCursors`) recovers from that with one more re-read.
    */
-  private migrateAgentAttribution(): void {
+  private migrateAgentAttribution(): boolean {
     const tableExists =
       (this.db.query("PRAGMA table_info(messages)").all() as unknown[]).length > 0;
     // Fresh DB (no table yet) or already migrated — nothing to do.
-    if (!tableExists || this.hasColumn("messages", "agent_id")) return;
+    if (!tableExists || this.hasColumn("messages", "agent_id")) return true;
 
     // IMMEDIATE takes the write lock up front, so concurrent first opens
     // (serve + the launchd sync job) serialize here; the loser waits out the
@@ -810,7 +1234,7 @@ export class SqliteStore
     try {
       if (this.hasColumn("messages", "agent_id")) {
         this.db.exec("COMMIT");
-        return;
+        return true;
       }
       this.db.exec("ALTER TABLE messages ADD COLUMN agent_id TEXT");
       // Transient index: the backfill updates once per distinct subagent file,
@@ -836,6 +1260,7 @@ export class SqliteStore
       this.db.exec("ROLLBACK");
       throw e;
     }
+    return true;
   }
 
   /**
@@ -848,14 +1273,14 @@ export class SqliteStore
    * re-check locking as `migrateAgentAttribution` so concurrent first opens
    * serialize. Fresh DBs get both columns from SCHEMA and skip this.
    */
-  private migrateTagAttribution(): void {
-    if (this.hasColumn("cursors", "open_skills")) return;
+  private migrateTagAttribution(): boolean {
+    if (this.hasColumn("cursors", "open_skills")) return true;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (this.hasColumn("cursors", "open_skills")) {
         this.db.exec("COMMIT");
-        return;
+        return true;
       }
       this.db.exec("ALTER TABLE cursors ADD COLUMN open_skills TEXT");
       if (!this.hasColumn("agent_links", "skill")) {
@@ -867,6 +1292,7 @@ export class SqliteStore
       this.db.exec("ROLLBACK");
       throw e;
     }
+    return true;
   }
 
   /**
@@ -893,14 +1319,14 @@ export class SqliteStore
    * transcripts on demand. Existing rows keep a NULL description, which renders
    * as nothing at all.
    */
-  private migrateAgentDescription(): void {
-    if (this.hasColumn("agent_links", "description")) return;
+  private migrateAgentDescription(): boolean {
+    if (this.hasColumn("agent_links", "description")) return true;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (this.hasColumn("agent_links", "description")) {
         this.db.exec("COMMIT");
-        return;
+        return true;
       }
       this.db.exec("ALTER TABLE agent_links ADD COLUMN description TEXT");
       this.db.exec("COMMIT");
@@ -908,6 +1334,7 @@ export class SqliteStore
       this.db.exec("ROLLBACK");
       throw e;
     }
+    return true;
   }
 
   /** Whether `table` exists at all. */
@@ -943,15 +1370,15 @@ export class SqliteStore
    * run `SELECT host, COUNT(*) FROM messages GROUP BY host` against the live DB
    * and confirm there are no stale/non-canonical labels waiting to be rewritten.
    */
-  private migrateSessionMeta(): void {
+  private migrateSessionMeta(): boolean {
     // Fresh DB (no messages table) or already upgraded — nothing to do.
-    if (!this.tableExists("messages") || this.tableExists("session_meta")) return;
+    if (!this.tableExists("messages") || this.tableExists("session_meta")) return true;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
       if (this.tableExists("session_meta")) {
         this.db.exec("COMMIT");
-        return;
+        return true;
       }
       // Create it inside the txn so a concurrent loser re-checks and no-ops
       // instead of dropping cursors a second time. SCHEMA's IF NOT EXISTS then
@@ -975,6 +1402,157 @@ export class SqliteStore
       this.db.exec("ROLLBACK");
       throw e;
     }
+    return true;
+  }
+
+  /**
+   * Fifth upgrade — make every stored path key ABSOLUTE, once.
+   *
+   * `messages.source_file` and `cursors.file` are keys derived from the ingest
+   * roots, and on the 2026-08-03 snapshot ~278k of the former plus ~26k of the
+   * latter were stored relative (`data/remote/macpro/…`) — both tables grow, so
+   * read those as the size of the job on the day, not as live counts. They are
+   * not cwd accidents: they come from the supported config field
+   * `"root": "data/remote/macpro"`. What was
+   * missing is a DEFINED base — every reader resolved them against
+   * `process.cwd()`, so their meaning was a property of the shell that last ran
+   * an ingest. Launch one from the wrong directory and the whole cursor set
+   * misses, every transcript is re-read from 0, and that re-read re-runs
+   * `host = excluded.host` over all of history: the 2026-07-07 mechanism.
+   *
+   * With `absolutizeConfig` pinning the roots to the config file's directory,
+   * new keys are absolute. This rewrites the old ones to match, so the cursors
+   * keep hitting — a mechanical prefix swap with a known before and after.
+   *
+   * IT REFUSES TO GUESS. Without `pathBase` it declines (returns false), which
+   * pins `user_version` at 4 and retries at the next open; a fallback to the cwd
+   * here would BE the failure this is fixing, on 25.8k keys at once. Two further
+   * guards, both cheap, both about the base being the RIGHT one:
+   *
+   *   1. every relative key must be "plain" — no `..`, no `./`, no leading `/`
+   *      — so string concatenation is exactly `join()`;
+   *   2. each distinct three-segment prefix, absolutized, must be a directory
+   *      that EXISTS. Three stats on this corpus, and the one check that
+   *      distinguishes the right base from a plausible wrong one.
+   *
+   * NO CURSOR RESET (see `migrateAgentDescription` for why that matters): the
+   * cursors are rewritten, not cleared, so the next ingest reads zero new bytes.
+   */
+  private migratePathBase(): boolean {
+    const relFiles = (
+      this.db
+        .query("SELECT DISTINCT source_file AS f FROM messages WHERE source_file NOT LIKE '/%'")
+        .all() as { f: string }[]
+    ).map((r) => r.f);
+    const relCursors = (
+      this.db.query("SELECT file AS f FROM cursors WHERE file NOT LIKE '/%'").all() as {
+        f: string;
+      }[]
+    ).map((r) => r.f);
+    // Fresh DB, or one already absolutized: satisfied with no base at all, which
+    // is what keeps every test store (and every no-config CLI run) at the head
+    // version instead of re-running the whole list on each open.
+    if (!relFiles.length && !relCursors.length) return true;
+
+    const decline = (why: string) => {
+      // NOT `console.warn`. This is library code, and the test suite opens
+      // stores with relative keys on purpose; a bare warn printed a five-line
+      // paragraph into the output of each one. The CLI passes `onOpenLog` and
+      // sees every word of this; a test that does not ask stays silent.
+      this.onOpenLog?.(`[store] ${why}`);
+      return false;
+    };
+
+    const base = this.pathBase;
+    if (!base || !isAbsolute(base)) {
+      return decline(
+        `${relFiles.length} source_file and ${relCursors.length} cursor ` +
+          `keys are relative, and no absolute pathBase was supplied — declining ` +
+          `to absolutize them. Open the store with the config's baseDir (\`serve\`/` +
+          `\`ingest\`/\`sync\` --config) and it will run then. NOT falling back to ` +
+          `the process cwd: that is what this migration exists to remove.`,
+      );
+    }
+
+    const odd = [...relFiles, ...relCursors].find((p) => !isPlainRelativePath(p));
+    if (odd !== undefined) {
+      return decline(
+        `declining to absolutize: ${JSON.stringify(odd)} is not a plain ` +
+          `relative path, so a prefix swap would not equal join(). Fix it by hand.`,
+      );
+    }
+
+    // Three-segment prefixes (`data/remote/macpro`) — the root each key hangs
+    // off. If the base is right, these are directories on disk.
+    const prefixes = new Set(
+      [...relFiles, ...relCursors].map((p) => p.split("/").slice(0, 3).join("/")),
+    );
+    const missing = [...prefixes].filter((p) => !existsSync(join(base, p)));
+    if (missing.length) {
+      return decline(
+        `declining to absolutize against ${base}: ` +
+          `${missing.map((p) => join(base, p)).join(", ")} ` +
+          `${missing.length === 1 ? "is not" : "are not"} on disk, so that base is ` +
+          `not the one these keys were written under. A remote root whose ` +
+          `directory has been retired while its rows remain pins this ` +
+          `permanently declined — delete those rows or restore the directory.`,
+      );
+    }
+
+    const prefix = base.endsWith("/") ? base : `${base}/`;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // A key that already exists in BOTH spellings would collide on the cursors
+      // PK. None do on the deployed DB, but resolving it to the MORE ADVANCED
+      // cursor is the only answer that cannot cause a re-read: drop the loser of
+      // each pair first, then the swap is free of conflicts.
+      this.db.run(
+        `DELETE FROM cursors WHERE file IN (
+           SELECT r.file FROM cursors r JOIN cursors a ON a.file = ? || r.file
+           WHERE r.file NOT LIKE '/%' AND a.offset >= r.offset)`,
+        [prefix],
+      );
+      this.db.run(
+        `DELETE FROM cursors WHERE file IN (
+           SELECT a.file FROM cursors r JOIN cursors a ON a.file = ? || r.file
+           WHERE r.file NOT LIKE '/%' AND a.offset < r.offset)`,
+        [prefix],
+      );
+      this.db.run(`UPDATE cursors SET file = ? || file WHERE file NOT LIKE '/%'`, [
+        prefix,
+      ]);
+      this.db.run(
+        `UPDATE messages SET source_file = ? || source_file WHERE source_file NOT LIKE '/%'`,
+        [prefix],
+      );
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return true;
+  }
+
+  /**
+   * Rows per host label — the one query the `migrateSessionMeta` comment has
+   * asked an operator to run by hand since 2026-07-07, now emitted at open (see
+   * `SqliteStoreOptions.onOpenLog`) whenever a migration is pending.
+   *
+   * Ordered by label so two runs are diffable. NOT cheap at the call site that
+   * matters: `migrate` runs it before `SCHEMA`, so on the first open after this
+   * lands `idx_messages_host_timestamp` does not exist yet and this is a full
+   * table scan — 0.65 s on the 314k-row snapshot, once. That ordering is the
+   * point (the labels are said out loud BEFORE anything re-reads history under
+   * them), and 0.65 s of one deployment open is the price of it. Every later
+   * call answers off the index.
+   */
+  hostHistogram(): Array<{ host: string; messages: number }> {
+    if (!this.tableExists("messages")) return [];
+    return this.db
+      .query(
+        "SELECT host, COUNT(*) AS messages FROM messages GROUP BY host ORDER BY host",
+      )
+      .all() as Array<{ host: string; messages: number }>;
   }
 
   /**
@@ -1001,18 +1579,79 @@ export class SqliteStore
     return cleared;
   }
 
+  /**
+   * THE PATH GUARD, the write-time half of the absolutization migration.
+   *
+   * The migration is ONE-TIME; the writes it fixes are not. Once `user_version`
+   * is stamped at 5 nothing revisits `messages.source_file` or `cursors.file`
+   * again, so an `ingest --config … <relative-root>` afterwards stores relative
+   * keys that stay relative forever — the migration will not come back for them,
+   * `resolveSourceFile` joins them against a base they were never written under,
+   * and the cursors miss the next time the same tree is scanned from a different
+   * spelling. That is the 2026-07-07 mechanism re-entering through the door the
+   * migration just closed behind itself.
+   *
+   * OPT-IN, exactly like `knownHosts`: a store opened without a `pathBase` has
+   * no defined base, so it has no standing to call a key wrong — that is every
+   * test store and every configless CLI run, all of which keep writing whatever
+   * they like. A store that WAS given a base refuses, rather than normalizing:
+   * a relative root is relative to somebody's cwd, and joining it onto the base
+   * would mint a plausible absolute key pointing at a file that does not exist.
+   * An unreadable transcript panel and a silently missed cursor are worse than
+   * an ingest that stops with the offending path in the message.
+   *
+   * ABSOLUTENESS is all it checks. It deliberately does not demand a normalized
+   * spelling: `walkJsonl` builds paths by string concatenation, so a config root
+   * written with a trailing slash yields `//` in every key under it, and failing
+   * an ingest over a cosmetic double slash would be a guard doing harm. Absolute
+   * is the property the migration establishes and the property every reader
+   * needs.
+   */
+  private assertStorableKey(column: string, key: string): void {
+    if (!this.pathBase || isAbsolute(key)) return;
+    throw new Error(
+      `refusing to store ${column} ${JSON.stringify(key)}: this store has a ` +
+        `path base (${this.pathBase}), so every stored key must be absolute. A ` +
+        `relative root resolves against the process cwd, which is exactly what ` +
+        `the absolutize-paths migration exists to remove, and nothing revisits ` +
+        `these keys once that migration has stamped. Pass the root as an ` +
+        `absolute path (or via the config, which absolutizes it for you).`,
+    );
+  }
+
   // --- RowStore --------------------------------------------------------------
 
   upsert(row: UsageRow): void {
+    // Per-root host (B3 multi-host ingest) if the scanner stamped one; otherwise
+    // this store's default host (the single-host path).
+    const host = row.host ?? this.host;
+    // THE HOST GUARD (see `SqliteStoreOptions.knownHosts`). A wrong label is the
+    // one corruption every total is blind to — the upsert is idempotent on
+    // `(message_id, request_id)`, so a re-ingest under a shifted label leaves
+    // costs, token sums and row counts byte-identical and silently moves history
+    // between Prometheus series. Throwing aborts the scan with the bad label in
+    // the message, which is strictly better than a half-relabelled table: rows
+    // already written keep their labels, and nothing is lost — the ingest is
+    // resumable and the fix is a config line.
+    if (this.knownHosts && !this.knownHosts.has(host)) {
+      throw new Error(
+        `refusing to store a row under host "${host}": not one of the configured ` +
+          `labels (${[...this.knownHosts].sort().join(", ")}). A root is pointing ` +
+          `somewhere it should not, or localHost/remotes[].host has changed — ` +
+          `fix the config rather than letting a re-ingest relabel history.`,
+      );
+    }
+    // THE PATH GUARD, the write-time twin of the host guard above — same opt-in
+    // shape, same refuse-rather-than-half-apply reasoning. See
+    // `assertStorableKey`.
+    this.assertStorableKey("messages.source_file", row.sourceFile);
     this.upsertStmt.run({
       $message_id: row.messageId,
       $request_id: row.requestId ?? "",
       $timestamp: row.timestamp,
       $local_date: localDate(row.timestamp),
       $model: row.model,
-      // Per-root host (B3 multi-host ingest) if the scanner stamped one;
-      // otherwise this store's default host (the single-host path).
-      $host: row.host ?? this.host,
+      $host: host,
       $project: row.project,
       $session_id: row.sessionId,
       $source_file: row.sourceFile,
@@ -1099,6 +1738,10 @@ export class SqliteStore
   }
 
   set(file: string, cursor: FileCursor): void {
+    // The cursor half of the path guard: a relative cursor key is the one that
+    // costs a full re-read (and therefore a full re-label) rather than a blank
+    // panel. See `assertStorableKey`.
+    this.assertStorableKey("cursors.file", file);
     this.setCursorStmt.run({
       $file: file,
       $offset: cursor.offset,
@@ -1121,11 +1764,7 @@ export class SqliteStore
     const rows = this.db
       .query(
         `SELECT ${groupCol} AS k, model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages ${where ? `WHERE ${where}` : ""} GROUP BY ${groupCol}, model`,
       )
       .all(...(params as never[])) as GroupRow[];
@@ -1172,10 +1811,9 @@ export class SqliteStore
    * groups on raw columns (is-main, resolved type); the display labels are
    * attached in JS so they never ride as positional bind params.
    *
-   * The link join is deduped per agent_id first: continuing an agent (e.g. via
-   * SendMessage) can mint a second tool_use for the same agentId, and a raw
-   * join would then double-count that agent's rows. Types for one agent always
-   * agree, so MAX() just picks the non-null one.
+   * The link join is deduped per agent_id first (`AGENT_LINK_LATEST`, whose
+   * header carries the rule): a raw join would double-count the rows of an agent
+   * that carries two link rows.
    *
    * Type resolution is `agent_types` (the subagent's own `attributionAgent`,
    * present from its first assistant line) COALESCEd over that link join. The
@@ -1198,16 +1836,10 @@ export class SqliteStore
       .query(
         `SELECT (m.agent_id IS NULL) AS isMain,
                 COALESCE(t.agent_type, l.agent_type) AS linkedType, m.model,
-                SUM(m.input) AS input, SUM(m.output) AS output,
-                SUM(m.cache_read) AS cacheRead,
-                SUM(m.cache_write_5m) AS cacheWrite5m,
-                SUM(m.cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL_M}
          FROM messages m
          LEFT JOIN agent_types t ON t.agent_id = m.agent_id
-         LEFT JOIN (SELECT agent_id, MAX(agent_type) AS agent_type
-                    FROM agent_links WHERE agent_id IS NOT NULL
-                    GROUP BY agent_id) l
+         LEFT JOIN ${AGENT_LINK_LATEST} l
            ON l.agent_id = m.agent_id
          ${where}
          GROUP BY isMain, linkedType, m.model`,
@@ -1239,9 +1871,11 @@ export class SqliteStore
    * buckets.
    *
    * For skills, rows of subagents launched inside a span are folded in via
-   * `agent_links.skill` (the launch half records the innermost open skill).
-   * The UNION dedups, so a row that is both directly tagged and inherited
-   * counts once.
+   * `agent_links.skill` (the launch half records the innermost open skill),
+   * read through the shared `AGENT_LINK_LATEST` join so a re-linked agent
+   * inherits the skill of its LATEST launch rather than its lexicographically
+   * greatest one. The UNION dedups, so a row that is both directly tagged and
+   * inherited counts once.
    */
   tagTotals(
     kind: "skill" | "mcp",
@@ -1266,17 +1900,12 @@ export class SqliteStore
            UNION
            SELECT m.message_id, m.request_id, l.skill
            FROM messages m
-           JOIN (SELECT agent_id, MAX(skill) AS skill FROM agent_links
-                 WHERE agent_id IS NOT NULL AND skill IS NOT NULL
-                 GROUP BY agent_id) l ON l.agent_id = m.agent_id
+           JOIN ${AGENT_LINK_LATEST} l
+             ON l.agent_id = m.agent_id AND l.skill IS NOT NULL
            WHERE ?2 = 'skill'
          )
          SELECT t.name AS k, m.model,
-                SUM(m.input) AS input, SUM(m.output) AS output,
-                SUM(m.cache_read) AS cacheRead,
-                SUM(m.cache_write_5m) AS cacheWrite5m,
-                SUM(m.cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL_M}
          FROM messages m
          JOIN tagged t
            ON t.message_id = m.message_id AND t.request_id = m.request_id
@@ -1313,11 +1942,7 @@ export class SqliteStore
     const rows = this.db
       .query(
         `SELECT project, model, host,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages GROUP BY project, model, host`,
       )
       .all() as (Omit<GroupRow, "k"> & { project: string; host: string })[];
@@ -1343,6 +1968,8 @@ export class SqliteStore
    * job in `/metrics`.
    */
   lastMessageByHost(): Array<{ host: string; iso: string }> {
+    // Answered off `idx_messages_host_timestamp` — see its definition in SCHEMA
+    // for the plan, the measurement and the /metrics TTL it retired.
     return this.db
       .query(`SELECT host, MAX(timestamp) AS iso FROM messages GROUP BY host`)
       .all() as Array<{ host: string; iso: string }>;
@@ -1360,11 +1987,7 @@ export class SqliteStore
     const rows = this.db
       .query(
         `SELECT model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages ${where ? `WHERE ${where}` : ""} GROUP BY model`,
       )
       .all(...(params as never[])) as GroupRow[];
@@ -1430,11 +2053,7 @@ export class SqliteStore
     const rows = this.db
       .query(
         `SELECT project, model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages
          WHERE timestamp >= ? AND timestamp <= ?${project !== undefined ? " AND project = ?" : ""}
          GROUP BY project, model`,
@@ -1522,11 +2141,7 @@ export class SqliteStore
     const rows = this.db
       .query(
         `SELECT CAST(unixepoch(timestamp) / ? AS INTEGER) AS k, model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages
          WHERE timestamp >= ? AND timestamp <= ?${project ? " AND project = ?" : ""}
          GROUP BY k, model`,
@@ -1667,11 +2282,7 @@ export class SqliteStore
     const rows = this.db
       .query(
         `SELECT session_id AS session, (agent_id IS NULL) AS isMain, model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages
          WHERE timestamp >= ? AND timestamp <= ?
          GROUP BY session_id, isMain, model`,
@@ -1756,11 +2367,7 @@ export class SqliteStore
     const rows = this.db
       .query(
         `SELECT project AS k, model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages WHERE ${where} GROUP BY project, model`,
       )
       .all(...(params as never[])) as GroupRow[];
@@ -1882,11 +2489,7 @@ export class SqliteStore
     const rows = this.db
       .query(
         `SELECT strftime('%Y-%m-%dT%H:00:00Z', timestamp) AS hour, project, model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages WHERE ${clauses.join(" AND ")}
          GROUP BY hour, project, model`,
       )
@@ -1927,11 +2530,7 @@ export class SqliteStore
     const rows = this.db
       .query(
         `SELECT model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages ${where} GROUP BY model`,
       )
       .all(...(params as never[])) as GroupRow[];
@@ -2058,17 +2657,9 @@ export class SqliteStore
    * (`status: "async_launched"`), so it would mark every async agent finished
    * the instant it started. See `agentCompletionFromEntry`.
    *
-   * THE LINK JOIN TAKES ONE WHOLE ROW, via `MAX(rowid)` per `agent_id`, and not
-   * a `MAX()` per column over the group. An `agent_id` CAN carry two link rows —
-   * two `tool_use_id`s resolving to the same agent (a resumed agent, a
-   * re-delivered result half) — and a per-column `MAX()` then answers each
-   * column independently: it happily pairs one launch's `agent_type` with a
-   * DIFFERENT launch's `description`, describing an agent as something it never
-   * was. `MAX()` over text is also LEXICOGRAPHIC, so the label it picked was
-   * whichever sorted highest ("verify:…" over "review:…"), never the newest.
-   * The newest row is the one that describes the agent running now, and rowid
-   * order is insertion order — an upsert on an existing `tool_use_id` keeps its
-   * rowid, so a re-written half does not jump the queue.
+   * The link join is `AGENT_LINK_LATEST`, whose header carries the rule. This
+   * method is where it was first worked out: `description` is the column a
+   * per-column `MAX()` mismatches most visibly.
    */
   liveSessionAgents(sessionIds: string[], sinceIso: string): Map<string, LiveAgent[]> {
     const out = new Map<string, LiveAgent[]>();
@@ -2102,22 +2693,14 @@ export class SqliteStore
       .query(
         `SELECT m.session_id AS sessionId, m.agent_id AS agentId, m.model AS model,
                 MIN(m.timestamp) AS startIso, MAX(m.timestamp) AS lastIso,
-                SUM(m.input) AS input, SUM(m.output) AS output,
-                SUM(m.cache_read) AS cacheRead,
-                SUM(m.cache_write_5m) AS cacheWrite5m,
-                SUM(m.cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages,
+                ${TOKEN_SUM_SQL_M},
                 COALESCE(t.agent_type, l.agent_type) AS agentType,
                 l.skill AS skill,
                 l.description AS description,
                 t.finished_at AS finishedAt
          FROM messages m
          LEFT JOIN agent_types t ON t.agent_id = m.agent_id
-         LEFT JOIN (SELECT agent_id, agent_type, skill, description
-                    FROM agent_links
-                    WHERE rowid IN (SELECT MAX(rowid) FROM agent_links
-                                    WHERE agent_id IS NOT NULL
-                                    GROUP BY agent_id)) l
+         LEFT JOIN ${AGENT_LINK_LATEST} l
            ON l.agent_id = m.agent_id
          WHERE (m.session_id, m.agent_id) IN (VALUES ${pairHoles})
          GROUP BY m.session_id, m.agent_id, m.model`,
@@ -2210,6 +2793,25 @@ export class SqliteStore
     ]);
   }
 
+  /**
+   * The project one session is displayed under — `dominantProject` (max folded
+   * cost) over that session's `(project, model)` sums. The session DETAIL's half
+   * of the shared rule; `sessions()` gets the same answer by widening the fold
+   * it already runs, so neither view can drift from the other.
+   *
+   * "" for a session with no rows, which only `sessionDetail` can ask for and
+   * which it already returns null on.
+   */
+  sessionProject(sessionId: string): string {
+    const rows = this.db
+      .query(
+        `SELECT project, model, ${TOKEN_SUM_SQL}
+         FROM messages WHERE session_id = ? GROUP BY project, model`,
+      )
+      .all(sessionId) as (GroupRow & { project: string })[];
+    return dominantProject(rows);
+  }
+
   /** The harvested title for one session, or null if none was recorded. */
   sessionTitle(sessionId: string): string | null {
     const row = this.db
@@ -2230,11 +2832,7 @@ export class SqliteStore
     const modelRows = this.db
       .query(
         `SELECT model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages WHERE session_id = ? GROUP BY model`,
       )
       .all(sessionId) as GroupRow[];
@@ -2254,19 +2852,18 @@ export class SqliteStore
     });
     models.sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
 
-    // Scope meta. MAX(project) is a deterministic pick — a session is normally
-    // one project, and the aggregate keeps SQLite from returning an arbitrary
-    // row's value.
+    // Scope meta. The project is NOT in this query any more: it used to be
+    // `MAX(project)` here and an arbitrary group row's `m.project` in
+    // `sessions()`, and the two disagreed for 100 sessions — see
+    // `dominantProject`, which both now go through.
     const scope = this.db
       .query(
-        `SELECT MAX(project) AS project,
-                MIN(timestamp) AS firstActivity,
+        `SELECT MIN(timestamp) AS firstActivity,
                 MAX(timestamp) AS lastActivity,
                 GROUP_CONCAT(DISTINCT host) AS hosts
          FROM messages WHERE session_id = ?`,
       )
       .get(sessionId) as {
-      project: string | null;
       firstActivity: string;
       lastActivity: string;
       hosts: string | null;
@@ -2283,11 +2880,7 @@ export class SqliteStore
     const hourRows = this.db
       .query(
         `SELECT strftime('%Y-%m-%dT%H:00:00Z', timestamp) AS hour, model,
-                SUM(input) AS input, SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,
-                SUM(cache_write_5m) AS cacheWrite5m,
-                SUM(cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL}
          FROM messages WHERE session_id = ? GROUP BY hour, model`,
       )
       .all(sessionId) as (GroupRow & { hour: string })[];
@@ -2312,7 +2905,7 @@ export class SqliteStore
       meta: metaRow
         ? { title: metaRow.title, createdAt: metaRow.createdAt }
         : null,
-      project: scope.project ?? "",
+      project: this.sessionProject(sessionId),
       hosts: scope.hosts ? scope.hosts.split(",").filter(Boolean).sort() : [],
       firstActivity: scope.firstActivity,
       lastActivity: scope.lastActivity,
@@ -2431,8 +3024,8 @@ export class SqliteStore
    *
    * A single grouped query feeds it — per `(agent_id, model)` token/time sums,
    * with the agent type resolved the same way `agentTypeTotals` does it
-   * (`agent_types` over a per-`agent_id`-deduped `agent_links` subquery, which
-   * also carries the skill) so a re-linked agent can't double-count its rows.
+   * (`agent_types` over the shared `AGENT_LINK_LATEST` join, which also carries
+   * the skill) so a re-linked agent can't double-count its rows.
    * Folding to spans and picking each span's dominant model (max cost, like
    * delegationByModel) happens in JS: per-model rates and cache multipliers
    * can't be expressed in the GROUP BY.
@@ -2442,19 +3035,13 @@ export class SqliteStore
       .query(
         `SELECT m.agent_id AS agentId, m.model AS model,
                 MIN(m.timestamp) AS startIso, MAX(m.timestamp) AS endIso,
-                SUM(m.input) AS input, SUM(m.output) AS output,
-                SUM(m.cache_read) AS cacheRead,
-                SUM(m.cache_write_5m) AS cacheWrite5m,
-                SUM(m.cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages,
+                ${TOKEN_SUM_SQL_M},
                 ${agentFileCase("m.source_file")} AS agentFile,
                 MAX(m.source_file) AS anyFile,
                 COALESCE(t.agent_type, l.agent_type) AS agentType, l.skill AS skill
          FROM messages m
          LEFT JOIN agent_types t ON t.agent_id = m.agent_id
-         LEFT JOIN (SELECT agent_id, MAX(agent_type) AS agent_type, MAX(skill) AS skill
-                    FROM agent_links WHERE agent_id IS NOT NULL
-                    GROUP BY agent_id) l
+         LEFT JOIN ${AGENT_LINK_LATEST} l
            ON l.agent_id = m.agent_id
          WHERE m.session_id = ?
          GROUP BY m.agent_id, m.model`,
@@ -2576,8 +3163,7 @@ export class SqliteStore
     return this.db
       .query(
         `SELECT timestamp, model, agent_id AS agentId,
-                input, output, cache_read AS cacheRead,
-                cache_write_5m AS cacheWrite5m, cache_write_1h AS cacheWrite1h
+                ${TOKEN_COLS_SQL}
          FROM messages WHERE session_id = ?
          ORDER BY timestamp ASC`,
       )
@@ -2636,6 +3222,15 @@ export class SqliteStore
   /**
    * Recent sessions, optionally scoped to a project, newest activity first.
    * Each carries full pricing-folded totals plus first/last activity and host.
+   *
+   * The grouping carries `m.project` as a KEY rather than as a bare column, so
+   * the project each row shows is `dominantProject` over the same rows the fold
+   * already walks — the identical rule `sessionDetail` applies, at the cost of a
+   * few extra group rows (109 of ~17.4k sessions spanned more than one project
+   * on the 2026-08-03 snapshot — see `dominantProject`) and
+   * no extra query. Under a `project` filter every returned row is that project
+   * by construction, so a project-scoped list still labels its sessions with the
+   * project it is a list OF.
    */
   sessions(filter: { project?: string; limit?: number } = {}): SessionSummary[] {
     const where = filter.project
@@ -2649,15 +3244,11 @@ export class SqliteStore
                 MIN(m.timestamp) AS firstActivity,
                 GROUP_CONCAT(DISTINCT m.host) AS hosts,
                 sm.title AS title,
-                SUM(m.input) AS input, SUM(m.output) AS output,
-                SUM(m.cache_read) AS cacheRead,
-                SUM(m.cache_write_5m) AS cacheWrite5m,
-                SUM(m.cache_write_1h) AS cacheWrite1h,
-                COUNT(*) AS messages
+                ${TOKEN_SUM_SQL_M}
          FROM messages m
          LEFT JOIN session_meta sm ON sm.session_id = m.session_id
          WHERE ${where}
-         GROUP BY m.session_id, m.model`,
+         GROUP BY m.session_id, m.project, m.model`,
       )
       .all(...(params as never[])) as (GroupRow & {
       project: string;
@@ -2668,7 +3259,23 @@ export class SqliteStore
     })[];
 
     const map = new Map<string, SessionSummary>();
+    // Per-session `(project, model)` candidates for `dominantProject`, kept
+    // beside the fold rather than re-queried.
+    const projectRows = new Map<string, (GroupRow & { project: string })[]>();
+    // Hosts accumulate across EVERY group row, like the timestamps and the
+    // token sums beside them — `GROUP_CONCAT(DISTINCT m.host)` is distinct only
+    // within its own group, and a session's groups are now `(project, model)`
+    // rather than `(model)`. Reading the first row's list would drop the host of
+    // a session that changed machine and project, which is the two-host case the
+    // column exists to show.
+    const hosts = new Map<string, Set<string>>();
     for (const r of rows) {
+      const cands = projectRows.get(r.k);
+      if (cands) cands.push(r);
+      else projectRows.set(r.k, [r]);
+      let seen = hosts.get(r.k);
+      if (!seen) hosts.set(r.k, (seen = new Set<string>()));
+      for (const h of (r.hosts ?? "").split(",")) if (h) seen.add(h);
       let s = map.get(r.k);
       if (!s) {
         s = {
@@ -2676,7 +3283,7 @@ export class SqliteStore
           project: r.project,
           lastActivity: r.lastActivity,
           firstActivity: r.firstActivity,
-          hosts: r.hosts ? r.hosts.split(",").filter(Boolean).sort() : [],
+          hosts: [],
           ...(r.title ? { title: r.title } : {}),
           ...emptyTotals(),
         };
@@ -2693,6 +3300,10 @@ export class SqliteStore
         r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
       s.costUSD += costForTokens(r.model, r);
       s.messages += r.messages;
+    }
+    for (const [k, s] of map) {
+      s.project = dominantProject(projectRows.get(k)!);
+      s.hosts = [...hosts.get(k)!].sort();
     }
     const sorted = [...map.values()].sort((a, b) =>
       b.lastActivity.localeCompare(a.lastActivity),

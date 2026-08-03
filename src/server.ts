@@ -17,7 +17,12 @@ import {
 } from "./parse";
 import { makeScanner, type RootConfig } from "./scan";
 import type { SqliteStore, MetricsRow, SessionMessageRow } from "./store";
-import { AGENT_FILE_RE, shortHostname, UNATTRIBUTED_PARENT } from "./store";
+import {
+  AGENT_FILE_RE,
+  isPlainRelativePath,
+  shortHostname,
+  UNATTRIBUTED_PARENT,
+} from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
   bestSnapshot,
@@ -153,6 +158,21 @@ export interface StartServerOptions {
    * tests, which pre-populate the store).
    */
   roots?: Array<string | RootConfig>;
+  /**
+   * Absolute base a RELATIVE `messages.source_file` resolves against — `SyncConfig.baseDir`,
+   * i.e. the config file's own directory, and the same base `absolutizeConfig`
+   * resolves the ingest roots against.
+   *
+   * The four transcript readers used to resolve those keys against
+   * `process.cwd()`, so what a stored key meant depended on where the process was
+   * launched. Given here, the answer is a property of the deployment instead. Omitted
+   * (tests, and any server with no config behind it), a relative key is simply
+   * UNRESOLVABLE and renders as an unreadable file — never a cwd guess, and never
+   * a 500. In the deployed configuration nothing is relative anyway: the
+   * `absolutize-paths` migration rewrites the stored keys before the server that
+   * reads them ever starts.
+   */
+  sourceBase?: string;
   /** Minutes between incremental ingests. 0 disables the recurring loop. */
   intervalMinutes?: number;
   /** Called after each ingest with the number of new rows (for logging). */
@@ -922,6 +942,38 @@ interface StreamedFiles {
 }
 
 /**
+ * Turn a stored `messages.source_file` into a path on disk, against a base that
+ * is GIVEN rather than guessed.
+ *
+ * Four readers used to spell this `isAbsolute(file) ? file : join(process.cwd(),
+ * file)` — resolving a stored key against whatever directory the server happened
+ * to be started in. That works right up until it doesn't, and the failure is
+ * silent in both directions: the wrong cwd makes every relative row look like a
+ * missing file, and (at ingest time, where the same assumption lived) it makes
+ * every cursor miss and re-reads history under new labels. That is the
+ * 2026-07-07 mechanism, and no STORED key is resolved against `process.cwd()`
+ * any more. (Argv still is, in `loadConfig` and `scripts/backup-db.ts` — a path
+ * a human just typed is meant to be cwd-relative.)
+ *
+ * `base` is `StartServerOptions.sourceBase` — the config file's directory, the
+ * same base `absolutizeConfig` resolves the ingest roots against, so a stored
+ * key and a live root can only ever mean the same file.
+ *
+ * `null` means UNRESOLVABLE — a relative key with no base, or one that would
+ * escape the base (the same plain-path rule the migration and the write guard
+ * apply, so all three agree on what a key may say). Every caller renders that as
+ * a file it could not read; never a throw, never a 500.
+ */
+export function resolveSourceFile(
+  base: string | undefined,
+  file: string,
+): string | null {
+  if (isAbsolute(file)) return file;
+  if (base && isPlainRelativePath(file)) return join(base, file);
+  return null;
+}
+
+/**
  * Stream a session's transcript files line by line, newest file first, under a
  * shared byte budget — the read half of both on-demand collectors
  * (`collectSessionPrompts`, `collectSessionTools`), which differ only in what
@@ -943,14 +995,21 @@ async function streamTranscriptFiles(
   byteBudget: number,
   onLine: (line: string) => void,
   onFileEnd?: () => void,
+  sourceBase?: string,
 ): Promise<StreamedFiles> {
   const out: StreamedFiles = { byBytes: false, filesMissing: 0, filesRead: 0 };
   let budget = byteBudget;
 
   for (const file of files) {
-    // Remote roots default to a RELATIVE dir (`data/remote/<host>`), so a
-    // relative source_file resolves against the process cwd, as at scan time.
-    const path = isAbsolute(file) ? file : join(process.cwd(), file);
+    const path = resolveSourceFile(sourceBase, file);
+    if (path === null) {
+      // Unresolvable — a relative key with no base to resolve it against. Counted
+      // as missing (which the panels already render as "N files unreadable"),
+      // never thrown: see `resolveSourceFile`.
+      out.filesMissing++;
+      onFileEnd?.();
+      continue;
+    }
     let opened = false;
     try {
       const handle = Bun.file(path);
@@ -1061,7 +1120,7 @@ export async function collectSessionPrompts(
   sessionId: string,
   // Overridable only so tests can exercise the budget without writing 256 MB
   // of fixtures; the endpoint always uses the constant.
-  opts: { byteBudget?: number } = {},
+  opts: { byteBudget?: number; sourceBase?: string } = {},
 ): Promise<CollectedPrompts> {
   const out: CollectedPrompts = {
     prompts: [],
@@ -1148,6 +1207,7 @@ export async function collectSessionPrompts(
       collected.push(...buffer);
       buffer = [];
     },
+    opts.sourceBase,
   );
   out.byBytes = read.byBytes;
   out.filesMissing = read.filesMissing;
@@ -1212,7 +1272,7 @@ export async function collectSessionTools(
   sessionId: string,
   // Overridable only so tests can exercise the budget without writing 256 MB
   // of fixtures; the endpoint always uses the constant.
-  opts: { byteBudget?: number } = {},
+  opts: { byteBudget?: number; sourceBase?: string } = {},
 ): Promise<CollectedTools> {
   const out: CollectedTools = {
     // Prototype-less: tool names are third-party strings (MCP servers name their
@@ -1250,7 +1310,7 @@ export async function collectSessionTools(
     for (const b of content as any[])
       if (b?.type === "tool_use" && typeof b.name === "string" && b.name)
         out.mainToolCounts[b.name] = (out.mainToolCounts[b.name] ?? 0) + 1;
-  });
+  }, undefined, opts.sourceBase);
 
   // A partial read (skipped file, mid-read failure) leaves REAL but incomplete
   // counts — which is exactly what `byBytes` means to the caller, and why the
@@ -1374,7 +1434,7 @@ export async function collectSessionEfforts(
   sessionId: string | null,
   // Overridable only so tests can exercise the budget without writing 256 MB of
   // fixtures; the endpoint always uses a constant.
-  opts: { byteBudget?: number } = {},
+  opts: { byteBudget?: number; sourceBase?: string } = {},
 ): Promise<CollectedEfforts> {
   const out: CollectedEfforts = {
     // Prototype-less for the same reason the tool histogram is: the keys come
@@ -1432,6 +1492,7 @@ export async function collectSessionEfforts(
       if (out.aiTitle === null && fileTitle !== null) out.aiTitle = fileTitle;
       fileTitle = null;
     },
+    opts.sourceBase,
   );
 
   out.byBytes = read.byBytes;
@@ -1653,7 +1714,7 @@ export async function collectAgentDetail(
   agentId: string,
   // Overridable only so tests can exercise the fallback size guard without
   // writing 256 MB of fixtures; the endpoint always uses the constant.
-  opts: { byteBudget?: number } = {},
+  opts: { byteBudget?: number; sourceBase?: string } = {},
 ): Promise<AgentDetail> {
   const out: AgentDetail = {
     prompt: null,
@@ -1666,8 +1727,10 @@ export async function collectAgentDetail(
     promptTruncated: false,
     resultTruncated: false,
   };
-  // Remote roots default to a RELATIVE dir, so resolve against cwd as at scan time.
-  const path = isAbsolute(file) ? file : join(process.cwd(), file);
+  const path = resolveSourceFile(opts.sourceBase, file);
+  // Unresolvable relative key: `available: false`, the same answer a file that
+  // has aged off disk gets. Never a throw — see `resolveSourceFile`.
+  if (path === null) return out;
   const isAgentFile = AGENT_FILE_RE.test(file);
 
   let launchPrompt: string | null = null;
@@ -1857,11 +1920,13 @@ const HEAD_SCAN_LINE_CAP = 4 * 1024 * 1024;
 export async function headScan(
   file: string,
   onLine: (line: string) => boolean,
-  opts: { budgetChars?: number; lineCapChars?: number } = {},
+  opts: { budgetChars?: number; lineCapChars?: number; sourceBase?: string } = {},
 ): Promise<boolean> {
   const budget = opts.budgetChars ?? PREVIEW_HEAD_CHARS;
   const lineCap = opts.lineCapChars ?? HEAD_SCAN_LINE_CAP;
-  const path = isAbsolute(file) ? file : join(process.cwd(), file);
+  const path = resolveSourceFile(opts.sourceBase, file);
+  // Unresolvable relative key — the same "nothing to show" as a missing file.
+  if (path === null) return false;
   try {
     const handle = Bun.file(path);
     if (!(await handle.exists())) return false;
@@ -1926,7 +1991,7 @@ export async function collectAgentPromptPreview(
   file: string,
   sessionId: string,
   agentId: string,
-  opts: { headChars?: number; maxChars?: number } = {},
+  opts: { headChars?: number; maxChars?: number; sourceBase?: string } = {},
 ): Promise<string | null> {
   const headChars = opts.headChars ?? PREVIEW_HEAD_CHARS;
   const maxChars = opts.maxChars ?? PREVIEW_MAX_CHARS;
@@ -1948,7 +2013,7 @@ export async function collectAgentPromptPreview(
     return true;
   };
 
-  await headScan(file, handleLine, { budgetChars: headChars });
+  await headScan(file, handleLine, { budgetChars: headChars, sourceBase: opts.sourceBase });
   if (found === null) return null;
   const collapsed = (found as string).replace(/\s+/g, " ").trim();
   if (!collapsed) return null;
@@ -1990,7 +2055,7 @@ export async function collectAgentPromptPreview(
 export async function collectAgentDescriptions(
   files: string[],
   sessionId: string,
-  opts: { byteBudget?: number; maxChars?: number } = {},
+  opts: { byteBudget?: number; maxChars?: number; sourceBase?: string } = {},
 ): Promise<Record<string, string>> {
   const maxChars = opts.maxChars ?? PREVIEW_MAX_CHARS;
   const byId = new Map<string, string>(); // tool_use id -> description
@@ -2030,7 +2095,7 @@ export async function collectAgentDescriptions(
       (b: any) => b?.type === "tool_result" && typeof b.tool_use_id === "string",
     );
     if (result) pairs.push([result.tool_use_id as string, agentId]);
-  });
+  }, undefined, opts.sourceBase);
 
   for (const [toolUseId, agentId] of pairs) {
     const desc = byId.get(toolUseId);
@@ -2049,7 +2114,7 @@ export async function collectAgentDescriptions(
 export async function collectAgentPromptPreviews(
   entries: { agentId: string; file: string }[],
   sessionId: string,
-  opts: { headChars?: number; maxChars?: number; concurrency?: number } = {},
+  opts: { headChars?: number; maxChars?: number; concurrency?: number; sourceBase?: string } = {},
 ): Promise<Record<string, string>> {
   // Prototype-less: the keys are agent ids straight out of the transcripts, and
   // one called `__proto__` must land as an own key, not mutate a prototype.
@@ -2084,9 +2149,12 @@ const TRANSCRIPT_PROBE_DEPTH = 3;
 async function findSessionTranscript(
   anySourceFile: string | null,
   sessionId: string,
+  sourceBase?: string,
 ): Promise<string | null> {
   if (!anySourceFile) return null;
-  let dir = dirname(isAbsolute(anySourceFile) ? anySourceFile : join(process.cwd(), anySourceFile));
+  const anchor = resolveSourceFile(sourceBase, anySourceFile);
+  if (anchor === null) return null;
+  let dir = dirname(anchor);
   for (let i = 0; i <= TRANSCRIPT_PROBE_DEPTH; i++) {
     const candidate = join(dir, `${sessionId}.jsonl`);
     try {
@@ -2180,6 +2248,9 @@ export function newestFileMtimeMs(dir: string): number | null {
 export async function startServer(opts: StartServerOptions): Promise<RunningServer> {
   const { store } = opts;
   const roots = opts.roots ?? [];
+  // See `StartServerOptions.sourceBase`: handed to every transcript reader below
+  // so none of them has to invent one.
+  const sourceBase = opts.sourceBase;
   const host = opts.host ?? "0.0.0.0";
   const port = opts.port ?? 8787;
   const intervalMinutes = opts.intervalMinutes ?? 5;
@@ -2586,22 +2657,6 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const remoteRoots = roots.filter(
     (r): r is RootConfig => typeof r !== "string" && !!r.remote,
   );
-  // Newest INGESTED message per host — end-to-end freshness. Cached on the same
-  // 60 s TTL as everything else on this route, because it is not the cheap
-  // indexed lookup an earlier comment here claimed: the only indexes on
-  // `messages` are on `timestamp` and `session_id`, neither of which can serve
-  // `GROUP BY host`, and `EXPLAIN QUERY PLAN` accordingly says SCAN messages +
-  // USE TEMP B-TREE FOR GROUP BY (verified 2026-08-03). Review measured that
-  // scan at 849 ms cold / ~80 ms warm on the deployed DB — synchronously, on
-  // every scrape. The TTL costs at most 60 s of resolution on a number an alert
-  // reads with a multi-minute threshold; a full table scan per scrape costs the
-  // event loop. (The index that would make this genuinely cheap belongs with the
-  // schema pass in the migration PR — this route is not the place to add one.)
-  let lastMessageCache: {
-    hosts: Array<{ host: string; sec: number }>;
-    at: number;
-  } | null = null;
-
   // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
   // so they never pay the bundle cost.
   let clientJs: string | null = null;
@@ -2746,7 +2801,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         // No main-loop rows — but the transcript is usually still on disk (a
         // session whose every usage row belongs to a subagent). Probe for it
         // before declaring there is nothing to read.
-        const found = await findSessionTranscript(anySourceFile, id);
+        const found = await findSessionTranscript(anySourceFile, id, sourceBase);
         if (!found) {
           return json({
             ...base,
@@ -2760,7 +2815,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         toRead = [found];
       }
 
-      const read = await collectSessionPrompts(toRead, id);
+      const read = await collectSessionPrompts(toRead, id, { sourceBase });
       const truncation = { byBytes: read.byBytes, byCount: read.byCount };
       let reason: string | undefined;
       if (!read.prompts.length) {
@@ -2822,7 +2877,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       let toRead = files;
       if (!toRead.length) {
         // No main-loop rows — the transcript is usually still on disk anyway.
-        const found = await findSessionTranscript(anySourceFile, id);
+        const found = await findSessionTranscript(anySourceFile, id, sourceBase);
         if (!found) {
           return json({
             ...base,
@@ -2838,7 +2893,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         toRead = [found];
       }
 
-      const read = await collectSessionTools(toRead, id);
+      const read = await collectSessionTools(toRead, id, { sourceBase });
       // A histogram read from PART of a transcript silently undercounts every
       // tool, and nothing in the numbers says so — so it is withheld entirely
       // rather than shown as if it were the session's real total. (There is no
@@ -2868,7 +2923,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       if (!agentId) return json({ error: "agent is required" }, 400);
       const file = store.sessionAgentSourceFile(id, agentId);
       if (!file) return json({ error: "agent not found in session" }, 404);
-      const detail = await collectAgentDetail(file, id, agentId);
+      const detail = await collectAgentDetail(file, id, agentId, { sourceBase });
       return json({ agentId, ...detail });
     }
     if (path === "/api/session-agent-previews") {
@@ -2887,8 +2942,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // together — the parent transcript and the agent files are different
       // files, so there is nothing to serialise.
       const [described, fromPrompts] = await Promise.all([
-        collectAgentDescriptions(store.sessionTranscriptFiles(id).files, id),
-        collectAgentPromptPreviews(files, id),
+        collectAgentDescriptions(store.sessionTranscriptFiles(id).files, id, {
+          sourceBase,
+        }),
+        collectAgentPromptPreviews(files, id, { sourceBase }),
       ]);
       const previews: Record<string, string> = Object.create(null);
       for (const [agentId, text] of Object.entries(fromPrompts)) previews[agentId] = text;
@@ -2932,7 +2989,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
             found = text;
             return true;
           },
-          { budgetChars: TITLE_HEAD_CHARS },
+          { budgetChars: TITLE_HEAD_CHARS, sourceBase },
         );
         return found;
       };
@@ -2979,7 +3036,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // without this they would answer `aiTitle: null` having opened nothing.
       let mainFiles = files;
       if (!mainFiles.length) {
-        const found = await findSessionTranscript(anySourceFile, id);
+        const found = await findSessionTranscript(anySourceFile, id, sourceBase);
         if (found) mainFiles = [found];
       }
 
@@ -3020,6 +3077,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         try {
           read = await collectSessionEfforts([a.file], null, {
             byteBudget: AGENT_EFFORT_BUDGET,
+            sourceBase,
           });
         } catch {
           // The stated contract is that one unreadable agent is ABSENT, not a
@@ -3043,7 +3101,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // together rather than awaited in sequence — a throwing main read must not
       // leave the agent pool running unobserved behind an unhandled rejection.
       const [mainSettled] = await Promise.all([
-        collectSessionEfforts(mainFiles, id).then(
+        collectSessionEfforts(mainFiles, id, { sourceBase }).then(
           (r) => r,
           // Same fail-soft as one agent, one level up: an unreadable main
           // transcript is `available: false`, never a 500.
@@ -3883,18 +3941,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         };
       }
       const transport = transportCache.hosts;
-      if (!lastMessageCache || now - lastMessageCache.at >= METRICS_CACHE_MS) {
-        lastMessageCache = {
-          at: now,
-          hosts: store.lastMessageByHost().flatMap(({ host, iso }) => {
-            // A row whose timestamp will not parse is DROPPED, not emitted: a
-            // NaN sample is a parse error for the whole scrape, not one bad
-            // series.
-            const ms = Date.parse(iso);
-            return Number.isFinite(ms) ? [{ host, sec: Math.floor(ms / 1000) }] : [];
-          }),
-        };
-      }
+      // Newest INGESTED message per host — end-to-end freshness, read FRESH on
+      // every scrape. It carried a 60 s TTL until this PR, an explicitly-labelled
+      // stopgap for a missing index; `idx_messages_host_timestamp` (store.ts
+      // SCHEMA, where the plan and the measurement are) made the cache cost
+      // resolution on a freshness gauge to save nothing.
+      const lastMessage = store.lastMessageByHost().flatMap(({ host, iso }) => {
+        // A row whose timestamp will not parse is DROPPED, not emitted: a NaN
+        // sample is a parse error for the whole scrape, not one bad series.
+        const ms = Date.parse(iso);
+        return Number.isFinite(ms) ? [{ host, sec: Math.floor(ms / 1000) }] : [];
+      });
       const ops: OpsMetricsInput = {
         ingest: {
           lastSuccessSec:
@@ -3907,7 +3964,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
               : ingestStats.lastDurationMs / 1000,
           errorsTotal: ingestStats.errors,
         },
-        lastMessageByHost: lastMessageCache.hosts,
+        lastMessageByHost: lastMessage,
         remoteTransportByHost: transport,
       };
       return new Response(renderMetrics(rowsCache.rows, gauges, ops), {

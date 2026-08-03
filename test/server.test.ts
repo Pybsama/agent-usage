@@ -24,6 +24,7 @@ import {
   collectSessionTools,
   drainAtMost,
   headScan,
+  resolveSourceFile,
   newestFileMtimeMs,
   startServer,
   type RunningServer,
@@ -974,6 +975,12 @@ describe("GET /api/session-prompts", () => {
   // fixtures/projects — that tree is scanned with exact-count assertions here
   // and in scan.test.ts.
   const PROMPT_FIXTURES = join(import.meta.dir, "fixtures", "prompts");
+  /**
+   * The `sourceBase` this suite's server runs with — the stand-in for a
+   * deployment's `SyncConfig.baseDir`. Fixed to the test dir rather than taken
+   * from the ambient cwd, which is the property under test.
+   */
+  const PROMPT_SOURCE_BASE = import.meta.dir;
   let pdir: string;
   let pstore: SqliteStore;
   let prunning: RunningServer;
@@ -1024,14 +1031,35 @@ describe("GET /api/session-prompts", () => {
     pstore = new SqliteStore(join(pdir, "p.db"), { host: "test-host" });
 
     // The shared multi-turn fixture, referenced by a RELATIVE path so the
-    // endpoint's cwd resolution (remote roots default to `data/remote/<host>`)
-    // is exercised too. Both sessions live in the same file.
+    // endpoint's `sourceBase` resolution (remote roots are spelled
+    // `data/remote/<host>` in the config, relative to the config file) is
+    // exercised too. Both sessions live in the same file.
+    //
+    // Relative to PROMPT_SOURCE_BASE, which is handed to `startServer` below —
+    // NOT to the process cwd, which is what this used to be and what
+    // `resolveSourceFile` exists to remove: a stored key's meaning must not
+    // depend on where the server was started.
     const relFixture = relative(
-      process.cwd(),
+      PROMPT_SOURCE_BASE,
       join(PROMPT_FIXTURES, "multi-turn.jsonl"),
     );
     pstore.upsert(prow({ messageId: "a", sessionId: "sess-a", sourceFile: relFixture }));
     pstore.upsert(prow({ messageId: "b", sessionId: "sess-b", sourceFile: relFixture }));
+
+    // A SECOND endpoint reading a relative key through `sourceBase`. One
+    // endpoint's worth of coverage is not enough: `sourceBase` is threaded
+    // through every transcript reader by hand, so a dropped argument at any
+    // other call site compiles and passes with only the prompts test watching.
+    pstore.upsert(
+      prow({
+        messageId: "reltools",
+        sessionId: "sess-rel-tools",
+        sourceFile: relative(
+          PROMPT_SOURCE_BASE,
+          join(PROMPT_FIXTURES, "relative-tools.jsonl"),
+        ),
+      }),
+    );
 
     // Subagent rows only => no main-loop transcript at all.
     pstore.upsert(
@@ -1140,6 +1168,7 @@ describe("GET /api/session-prompts", () => {
       port: 0,
       host: "127.0.0.1",
       roots: [],
+      sourceBase: PROMPT_SOURCE_BASE,
       rateLimitsDir: join(pdir, "no-ratelimits"),
     });
     pbase = `http://127.0.0.1:${prunning.port}`;
@@ -1177,6 +1206,18 @@ describe("GET /api/session-prompts", () => {
       "2026-07-20T10:03:00.000Z",
       "2026-07-20T10:08:00.000Z",
     ]);
+  });
+
+  test("session-tools reads a relative key through sourceBase too", async () => {
+    // The point is the RESOLUTION, not the counting: without `sourceBase`
+    // reaching `collectSessionTools`, this file is unfindable and the endpoint
+    // answers `filesMissing: 1` with an empty count — green under any assertion
+    // that only checks the shape.
+    const { status, body } = await pget("/api/session-tools?id=sess-rel-tools");
+    expect(status).toBe(200);
+    expect(body.available).toBe(true);
+    expect(body.filesMissing).toBe(0);
+    expect(body.mainToolCounts).toEqual({ Bash: 2, Read: 1 });
   });
 
   test("two sessions sharing one transcript file stay disjoint back-to-back", async () => {
@@ -5080,5 +5121,48 @@ describe("GET /api/session-titles", () => {
       expect(gone.status).toBe(404);
       expect(gone.body.error).toBe("not found");
     }
+  });
+});
+
+describe("resolveSourceFile", () => {
+  // The single replacement for four hand-copied
+  // `isAbsolute(f) ? f : join(process.cwd(), f)` fallbacks.
+  test("an absolute key ignores the base entirely", () => {
+    expect(resolveSourceFile("/base", "/abs/x.jsonl")).toBe("/abs/x.jsonl");
+    expect(resolveSourceFile(undefined, "/abs/x.jsonl")).toBe("/abs/x.jsonl");
+  });
+
+  test("a relative key resolves against the GIVEN base", () => {
+    expect(resolveSourceFile("/base", "data/remote/macpro/x.jsonl")).toBe(
+      "/base/data/remote/macpro/x.jsonl",
+    );
+  });
+
+  test("a key that would escape the base is unresolvable", () => {
+    // The same plain-path rule the migration applies before it rewrites a key
+    // and the store applies before it writes one — all three have to agree on
+    // what a stored key may say, or the read side reaches somewhere the write
+    // side would have refused.
+    expect(resolveSourceFile("/base", "../etc/passwd")).toBeNull();
+    expect(resolveSourceFile("/base", "a/../../b.jsonl")).toBeNull();
+    expect(resolveSourceFile("/base", "./x.jsonl")).toBeNull();
+    expect(resolveSourceFile("/base", "")).toBeNull();
+    // A `..` INSIDE a segment name is just a filename, not a traversal.
+    expect(resolveSourceFile("/base", "a..b/x.jsonl")).toBe("/base/a..b/x.jsonl");
+  });
+
+  test("a relative key with no base is unresolvable — never a cwd guess", () => {
+    expect(resolveSourceFile(undefined, "data/remote/macpro/x.jsonl")).toBeNull();
+    // Specifically NOT the old behaviour, which would have produced this:
+    expect(resolveSourceFile(undefined, "rel.jsonl")).not.toBe(
+      join(process.cwd(), "rel.jsonl"),
+    );
+  });
+
+  test("an unresolvable key is a missing file to the readers, not a throw", async () => {
+    // headScan is the exported half of the four; the others share the helper.
+    expect(await headScan("data/remote/macpro/nope.jsonl", () => true)).toBe(false);
+    const d = await collectAgentDetail("data/remote/macpro/nope.jsonl", "s", "a");
+    expect(d.available).toBe(false);
   });
 });

@@ -14,14 +14,22 @@
 // cwd in a temp dir, so even a dropped `--db` could not reach it.
 
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, existsSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, existsSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
 import { runIngest } from "../src/server";
+import { absolutizeConfig, parseConfig } from "../src/config";
 // Importable because src/main.ts guards its own `main()` behind
 // `import.meta.main` — see the note there.
-import { IDLE_INGEST_LOG_MS, makeIngestLogger } from "../src/main";
+import {
+  IDLE_INGEST_LOG_MS,
+  makeIngestLogger,
+  openStore,
+  parseArgs,
+  parseServeArgs,
+  resolveDb,
+} from "../src/main";
 import {
   dumpSqlite,
   writeIngestFixture,
@@ -142,6 +150,128 @@ describe("usage ingest", () => {
     expect(cli("ingest", "--db", db, root).code).toBe(0);
     expect(existsSync(join(dir, "data", "usage.db"))).toBe(false);
     expect(existsSync(db)).toBe(true);
+  });
+});
+
+/**
+ * A config file in the temp dir, valid for the fixture tree. `localHost` is a
+ * LABEL, deliberately unlike any real `hostname -s` — which is the whole point
+ * of the tests below.
+ */
+function writeConfig(over: Record<string, unknown> = {}): string {
+  const path = join(dir, "claude-usage.json");
+  writeFileSync(
+    path,
+    JSON.stringify({
+      localRoot: root,
+      localHost: "mini",
+      remotes: [{ host: "macpro", sshTarget: "macpro:.claude/projects/", root: "data/remote/macpro" }],
+      ...over,
+    }),
+  );
+  return path;
+}
+
+describe("config + positional roots", () => {
+  test("ingest --config X <root> stores rows under the config's own host label", () => {
+    // THE DEFECT: with a config, the store gets `knownHosts` = ["mini",
+    // "macpro"] but kept defaulting its own `host` to `shortHostname()`
+    // ("example-mini"). A positional root carries no per-root host, so every row
+    // took that default and the host guard threw on the FIRST one — this whole
+    // command was unrunnable, and the same wiring under `serve --config X <dir>`
+    // failed every tick forever behind a caught exception.
+    const db = join(dir, "cfg.db");
+    const cfg = writeConfig();
+    const r = cli("ingest", "--db", db, "--config", cfg, root);
+    expectNoErrors(r.err);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`Rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`);
+
+    const store = new SqliteStore(db);
+    expect(store.hostHistogram()).toEqual([{ host: "mini", messages: FIXTURE_ROW_COUNT }]);
+    store.close();
+  });
+
+  test("openStore takes the host from the same file as the allow-list", () => {
+    const cfg = absolutizeConfig(
+      parseConfig(JSON.stringify({ localHost: "mini", remotes: [] })),
+      dir,
+    );
+    const store = openStore(join(dir, "os.db"), cfg);
+    expect(store.host).toBe("mini");
+    // And the pair is consistent: the store's own default host passes its own
+    // guard, which is the invariant that was broken.
+    expect(() =>
+      store.upsert({
+        dedupKey: "k",
+        messageId: "k",
+        requestId: "r",
+        timestamp: "2026-08-03T10:00:00.000Z",
+        model: "claude-opus-4-8",
+        project: "/p",
+        sessionId: "s",
+        sourceFile: "/p/s.jsonl",
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        agentId: null,
+      }),
+    ).not.toThrow();
+    store.close();
+  });
+
+  test("no config, no opinion: the store keeps its hostname default", () => {
+    const store = openStore(join(dir, "os2.db"), null);
+    expect(store.host).toBe(new SqliteStore(join(dir, "os3.db")).host);
+    store.close();
+  });
+});
+
+describe("--db resolution", () => {
+  test("a TYPED --db wins even when it equals the default string", () => {
+    const cfg = absolutizeConfig(parseConfig(JSON.stringify({ db: "/cfg/usage.db" })), dir);
+    // The bug: `data/usage.db` typed out and `data/usage.db` defaulted are the
+    // same string, and comparing to the default silently threw away the
+    // operator's instruction and opened the config's DB instead.
+    expect(resolveDb("data/usage.db", cfg, true)).toBe("data/usage.db");
+    expect(resolveDb("data/usage.db", cfg, false)).toBe("/cfg/usage.db");
+    expect(resolveDb("/elsewhere.db", cfg, true)).toBe("/elsewhere.db");
+    expect(resolveDb("data/usage.db", null, false)).toBe("data/usage.db");
+  });
+
+  test("both parsers report whether --db was typed", () => {
+    expect(parseArgs(["--db", "data/usage.db", "root"])).toMatchObject({
+      db: "data/usage.db",
+      dbExplicit: true,
+      rest: ["root"],
+    });
+    expect(parseArgs(["root"])).toMatchObject({ db: "data/usage.db", dbExplicit: false });
+    expect(parseServeArgs(["--db", "data/usage.db"])).toMatchObject({ dbExplicit: true });
+    expect(parseServeArgs([])).toMatchObject({ dbExplicit: false });
+  });
+});
+
+describe("usage serve --config", () => {
+  test("a --config that cannot be loaded exits 1 instead of degrading", () => {
+    // `loadConfig` returned null and serve carried on: no host guard, no
+    // pathBase, no sourceBase, and `resolveDb` falling back to the cwd-relative
+    // data/usage.db — which under the deployed plist IS the live DB. A typo in
+    // the plist would have re-ingested history under the raw hostname.
+    const r = cli("serve", "--config", join(dir, "does-not-exist.json"));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("Config not found");
+    expect(existsSync(join(dir, "data", "usage.db"))).toBe(false);
+  });
+
+  test("an invalid --config exits 1 too", () => {
+    const bad = join(dir, "bad.json");
+    writeFileSync(bad, "{ not json");
+    const r = cli("serve", "--config", bad);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("Invalid config");
+    expect(existsSync(join(dir, "data", "usage.db"))).toBe(false);
   });
 });
 

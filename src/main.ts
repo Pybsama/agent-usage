@@ -20,11 +20,12 @@ import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { makeScanner, type RootConfig } from "./scan";
-import { MAIN_SESSION_AGENT, SqliteStore } from "./store";
+import { MAIN_SESSION_AGENT, shortHostname, SqliteStore } from "./store";
 import { DEFAULT_CALIBRATION_PATH, startServer } from "./server";
 import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
 import {
   DEFAULT_CONFIG_PATH,
+  knownHostsFromConfig,
   loadConfig,
   remoteRootDir,
   rootsFromConfig,
@@ -44,17 +45,28 @@ const num = (n: number) => n.toLocaleString("en-US");
  * Pull `--db <path>` and `--config <path>` out of argv; the rest are positional
  * args (roots). `--config` with no value means "use the default config path".
  */
-function parseArgs(argv: string[]): {
+export function parseArgs(argv: string[]): {
   db: string;
+  /**
+   * Whether `--db` was TYPED, as opposed to `db` being the default. `resolveDb`
+   * needs the difference: `--db data/usage.db` and no `--db` at all produce the
+   * same string, and only one of them is an instruction.
+   */
+  dbExplicit: boolean;
   config: string | undefined;
   rest: string[];
 } {
   let db = DEFAULT_DB;
+  let dbExplicit = false;
   let config: string | undefined;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--db") {
-      db = argv[++i] ?? DEFAULT_DB;
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) {
+        db = argv[++i];
+        dbExplicit = true;
+      }
     } else if (argv[i] === "--config") {
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) {
@@ -67,12 +79,69 @@ function parseArgs(argv: string[]): {
       rest.push(argv[i]!);
     }
   }
-  return { db, config, rest };
+  return { db, dbExplicit, config, rest };
 }
 
-function openStore(db: string): SqliteStore {
+/**
+ * Open the DB for a CLI command.
+ *
+ * `cfg`, when there is one, supplies the three things the store cannot work out
+ * for itself and must never guess:
+ *
+ *   * `pathBase` — the config file's own directory, the base the one-time
+ *     path-absolutization migration rewrites relative `source_file`/`cursors`
+ *     keys against, and the base the write-time path guard measures new keys
+ *     against. Without a config the migration declines rather than inventing a
+ *     base (which is what `process.cwd()` was).
+ *   * `knownHosts` — every host label the config can legitimately produce, so an
+ *     ingest that would write anything else fails loudly instead of silently
+ *     relabelling history.
+ *   * `host` — the label THIS machine's own rows get. It must come from the same
+ *     file as `knownHosts` or the two contradict each other: the store defaults
+ *     to `shortHostname()` ("example-mini"), the config's labels are "mini" and
+ *     "macpro", and a store built from both would refuse its own first local row.
+ *     That is not hypothetical — it is `ingest --config X <root>` and
+ *     `serve --config X --root <dir>`, both of which take the positional-root
+ *     path where nothing else stamps a host.
+ *
+ * The histogram line goes to stdout for the same reason: it is the pre-flight
+ * before a migration touches history, and until now the only place it existed
+ * was as an instruction in a code comment.
+ */
+export function openStore(db: string, cfg?: SyncConfig | null): SqliteStore {
   mkdirSync(dirname(db), { recursive: true });
-  return new SqliteStore(db);
+  return new SqliteStore(db, {
+    ...(cfg?.baseDir ? { pathBase: cfg.baseDir } : {}),
+    ...(cfg
+      ? {
+          knownHosts: knownHostsFromConfig(cfg),
+          host: cfg.localHost ?? shortHostname(),
+        }
+      : {}),
+    onOpenLog: (line) => console.log(line),
+  });
+}
+
+/**
+ * Which DB file a command opens: a TYPED `--db` always wins, otherwise the
+ * config's (already absolute) `db`, otherwise the cwd-relative default.
+ *
+ * Preferring the config's path is what makes the deployed job independent of its
+ * working directory: the serve LaunchAgent passes an absolute `--config` and no
+ * `--db` at all, and relied on `WorkingDirectory` being the repo for
+ * `data/usage.db` to mean the right file. Only `sync` already did this; the
+ * other three, `serve` — the one that runs unattended — included, did not.
+ *
+ * `explicit` is why this takes three arguments instead of comparing to
+ * `DEFAULT_DB`: `--db data/usage.db` and no `--db` are the same string, and
+ * string-comparing them silently ignored an operator who had typed the path out.
+ */
+export function resolveDb(
+  db: string,
+  cfg: SyncConfig | null | undefined,
+  explicit: boolean,
+): string {
+  return !explicit && cfg?.db ? cfg.db : db;
 }
 
 function requireConfig(path: string): SyncConfig {
@@ -99,11 +168,11 @@ function requireConfig(path: string): SyncConfig {
  * remote roots; otherwise the single-host default (`~/.claude/projects`).
  */
 function resolveRoots(
-  config: string | undefined,
+  cfg: SyncConfig | null,
   positional: string[],
 ): Array<string | RootConfig> {
   if (positional.length) return positional;
-  if (config) return rootsFromConfig(requireConfig(config));
+  if (cfg) return rootsFromConfig(cfg);
   return [`${homedir()}/.claude/projects`];
 }
 
@@ -119,10 +188,15 @@ function ingest(argv: string[]): void {
   // old-code ingest consumed the migration's one-time cursor reset (see
   // SqliteStore.resetNonSubagentCursors).
   const relink = argv.includes("--relink");
-  const { db, config, rest } = parseArgs(argv.filter((a) => a !== "--relink"));
-  const roots = resolveRoots(config, rest);
+  const { db, dbExplicit, config, rest } = parseArgs(argv.filter((a) => a !== "--relink"));
+  // ONE load, so the roots, the host allow-list and the migration base all come
+  // from the same file — two loads could not disagree today, but the base is the
+  // sort of thing that must be provably the same one.
+  const cfg = config ? requireConfig(config) : null;
+  const roots = resolveRoots(cfg, rest);
 
-  const store = openStore(db);
+  const dbPath = resolveDb(db, cfg, dbExplicit);
+  const store = openStore(dbPath, cfg);
   if (relink) {
     const cleared = store.resetNonSubagentCursors();
     console.log(`--relink: cleared ${num(cleared)} main-transcript cursors`);
@@ -132,16 +206,18 @@ function ingest(argv: string[]): void {
   const after = store.count();
   store.close();
 
-  console.log(`Ingested into ${db} (default host: ${store.host})`);
+  console.log(`Ingested into ${dbPath} (default host: ${store.host})`);
   console.log(`Roots: ${describeRoots(roots)}`);
   console.log(`Rows: ${num(after)} total, ${num(after - before)} new`);
 }
 
 function report(argv: string[]): void {
-  const { db } = parseArgs(argv);
-  const store = openStore(db);
+  const { db, dbExplicit, config } = parseArgs(argv);
+  const cfg = config ? requireConfig(config) : null;
+  const dbPath = resolveDb(db, cfg, dbExplicit);
+  const store = openStore(dbPath, cfg);
 
-  console.log(`Report from ${db}\n`);
+  console.log(`Report from ${dbPath}\n`);
 
   const projects = store.projectTotals();
   console.log("Per-project totals:");
@@ -258,8 +334,10 @@ export function makeIngestLogger(
 }
 
 /** Parse the serve flags out of argv; leftover positionals are roots. */
-function parseServeArgs(argv: string[]): {
+export function parseServeArgs(argv: string[]): {
   db: string;
+  /** See `parseArgs`. */
+  dbExplicit: boolean;
   config: string | undefined;
   port: number;
   host: string;
@@ -267,6 +345,7 @@ function parseServeArgs(argv: string[]): {
   roots: string[];
 } {
   let db = DEFAULT_DB;
+  let dbExplicit = false;
   let config: string | undefined;
   let port = DEFAULT_PORT;
   let host = DEFAULT_HOST;
@@ -274,8 +353,13 @@ function parseServeArgs(argv: string[]): {
   const roots: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--db") db = argv[++i] ?? DEFAULT_DB;
-    else if (a === "--config") {
+    if (a === "--db") {
+      const next = argv[i + 1];
+      if (next && !next.startsWith("--")) {
+        db = argv[++i];
+        dbExplicit = true;
+      }
+    } else if (a === "--config") {
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) config = argv[++i];
       else config = DEFAULT_CONFIG_PATH;
@@ -286,15 +370,31 @@ function parseServeArgs(argv: string[]): {
   }
   if (!Number.isFinite(port) || port < 0) port = DEFAULT_PORT;
   if (!Number.isFinite(interval) || interval < 0) interval = DEFAULT_INTERVAL;
-  return { db, config, port, host, interval, roots };
+  return { db, dbExplicit, config, port, host, interval, roots };
 }
 
 async function serve(argv: string[]): Promise<void> {
-  const { db, config, port, host, interval, roots: rootArgs } = parseServeArgs(argv);
-  const roots = resolveRoots(config, rootArgs);
-  const store = openStore(db);
-  // The estimated Fable weekly gauge is calibrated in the sync config (if any).
-  const cfg = config ? loadConfig(config) : undefined;
+  const { db, dbExplicit, config, port, host, interval, roots: rootArgs } =
+    parseServeArgs(argv);
+  // Loaded FIRST: the store needs the config's baseDir before it migrates, and
+  // the server needs it before it resolves a single stored source_file.
+  //
+  // `requireConfig`, like every other command — NOT `loadConfig`. A `--config`
+  // that fails to load used to yield a null cfg and carry on: no `knownHosts`
+  // guard, no `pathBase`, no `sourceBase`, and `resolveDb` falling back to the
+  // cwd-relative `data/usage.db`. Under the serve plist (WorkingDirectory = the
+  // repo, no `--db`) that IS the live DB, so a typo in the plist's config path
+  // would have re-ingested all of history under `shortHostname()` — the
+  // 2026-07-07 incident, re-armed and unattended. Exiting 1 with a directed
+  // message also ends the stack-trace-per-KeepAlive-restart loop.
+  //
+  // NO `--config` at all still works configless (`serve <root>` for a local
+  // one-off), exactly as on main: the flag's absence is a choice, its failure
+  // is not.
+  const cfg = config ? requireConfig(config) : undefined;
+  const roots = resolveRoots(cfg ?? null, rootArgs);
+  const dbPath = resolveDb(db, cfg, dbExplicit);
+  const store = openStore(dbPath, cfg);
   const fableWeeklyBudgetUSD = cfg?.fableWeeklyBudgetUSD;
   const fableWeeklyOffsetUSD = cfg?.fableWeeklyOffsetUSD;
   const weeklyWindowStartISO = cfg?.weeklyWindowStartISO;
@@ -305,6 +405,10 @@ async function serve(argv: string[]): Promise<void> {
     host,
     roots,
     intervalMinutes: interval,
+    // The base every stored `source_file` resolves against — see
+    // `StartServerOptions.sourceBase`. Absent without a config, in which case a
+    // relative key renders as an unreadable file rather than a cwd guess.
+    ...(cfg?.baseDir ? { sourceBase: cfg.baseDir } : {}),
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,
@@ -330,7 +434,10 @@ async function serve(argv: string[]): Promise<void> {
     onIngest: makeIngestLogger(() => store.count()),
   });
 
-  console.log(`Claude Usage dashboard on ${running.url}  (db: ${db})`);
+  // The RESOLVED path, not the flag: with a config and no `--db` those differ,
+  // and the banner naming a file the process never opened is how you spend an
+  // afternoon looking at the wrong DB.
+  console.log(`Claude Usage dashboard on ${running.url}  (db: ${dbPath})`);
   console.log(
     `Ingesting ${describeRoots(roots)} every ${interval} min` +
       (interval === 0 ? " (once, loop disabled)" : ""),
@@ -354,7 +461,7 @@ async function serve(argv: string[]): Promise<void> {
  * temp+rename, which the scanner's offset-invalidation rule already tolerates.
  */
 function sync(argv: string[]): void {
-  const { db, config } = parseArgs(argv);
+  const { db, dbExplicit, config } = parseArgs(argv);
   const cfg = requireConfig(config ?? DEFAULT_CONFIG_PATH);
 
   if (!cfg.remotes.length) {
@@ -380,7 +487,7 @@ function sync(argv: string[]): void {
 
   // Ingest local + every remote tree into the one DB, attributing per host.
   const roots = rootsFromConfig(cfg);
-  const store = openStore(db === DEFAULT_DB && cfg.db ? cfg.db : db);
+  const store = openStore(resolveDb(db, cfg, dbExplicit), cfg);
   const before = store.count();
   makeScanner(store).scan(roots);
   const after = store.count();

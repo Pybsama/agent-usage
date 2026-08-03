@@ -9,6 +9,7 @@
 
 import { homedir } from "node:os";
 import { existsSync, readFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { RootConfig } from "./scan";
 import { shortHostname } from "./store";
 
@@ -26,16 +27,36 @@ export interface RemoteConfig {
   sshTarget: string;
   /**
    * Local destination the tree is pulled into. Defaults to
-   * `data/remote/<host>`. Relative to the process cwd.
+   * `data/remote/<host>`.
+   *
+   * A relative value here is resolved against THE CONFIG FILE'S OWN DIRECTORY
+   * (see `absolutizeConfig`), never against the process cwd — `loadConfig`
+   * returns it already absolute. That base is what makes `"root":
+   * "data/remote/macpro"` a stable, supported spelling rather than a statement
+   * about which directory somebody happened to launch the ingest from.
    */
   root?: string;
 }
 
 /** Parsed sync config. */
 export interface SyncConfig {
-  /** SQLite DB path (default `data/usage.db`). */
+  /**
+   * Absolute directory of the config FILE — the base every relative path in it
+   * resolves against. Set by `loadConfig`/`absolutizeConfig`; `undefined` on a
+   * config that came straight out of `parseConfig` (text with no file behind
+   * it), which is why everything downstream treats it as optional.
+   *
+   * This field exists so the base is DEFINED rather than implied. The DB stores
+   * `messages.source_file` and `cursors.file` keys derived from the roots, and
+   * for as long as those roots were cwd-relative the meaning of a stored key
+   * depended on where the last ingest was launched from. That is the 2026-07-07
+   * failure mode (a re-read under a different interpretation rewrites historical
+   * rows); a base anchored to the config file cannot move with the shell.
+   */
+  baseDir?: string;
+  /** SQLite DB path (default `data/usage.db`), absolute after `loadConfig`. */
   db?: string;
-  /** Local transcript root (default `~/.claude/projects`). */
+  /** Local transcript root (default `~/.claude/projects`), absolute after `loadConfig`. */
   localRoot?: string;
   /** Host label for local rows (default this machine's short hostname). */
   localHost?: string;
@@ -377,6 +398,8 @@ export function parseConfig(text: string): SyncConfig {
   }
 
   return {
+    // Deliberately unset: `parseConfig` is given TEXT, and text has no
+    // directory. Only `loadConfig` (which knows the path) can fill this in.
     db: o.db as string | undefined,
     localRoot: o.localRoot as string | undefined,
     localHost: o.localHost as string | undefined,
@@ -390,13 +413,62 @@ export function parseConfig(text: string): SyncConfig {
   };
 }
 
-/** Load + parse a config file, or return null if the path doesn't exist. */
-export function loadConfig(path = DEFAULT_CONFIG_PATH): SyncConfig | null {
-  if (!existsSync(path)) return null;
-  return parseConfig(readFileSync(path, "utf8"));
+/**
+ * Resolve every path a config carries — `db`, `localRoot`, `remotes[].root`
+ * INCLUDING its `data/remote/<host>` default — to an absolute path against
+ * `baseDir`, and record that base on the result.
+ *
+ * ONE base, and it is the config file's own directory (`loadConfig` passes
+ * `dirname(resolve(path))`), never the process cwd. The distinction is the whole
+ * point of this function: `"root": "data/remote/macpro"` is a supported spelling
+ * that has to mean the same directory whichever shell the ingest ran from, and
+ * every stored `cursors.file` / `messages.source_file` key is derived from it.
+ * Resolve it against the cwd instead and the identity of 25.8k stored keys
+ * becomes a property of somebody's `cd` — a full re-read, and the host-rewriting
+ * re-ingest of 2026-07-07.
+ *
+ * The remote default is materialized here rather than left to `remoteRootDir` so
+ * that a config which omits `root` is absolutized exactly like one that spells
+ * the same directory out; there is no second, implicitly-relative path.
+ *
+ * Absolute values pass through untouched, so this is idempotent.
+ */
+export function absolutizeConfig(cfg: SyncConfig, baseDir: string): SyncConfig {
+  const abs = (p: string) => (isAbsolute(p) ? p : join(baseDir, p));
+  return {
+    ...cfg,
+    baseDir,
+    db: cfg.db === undefined ? undefined : abs(cfg.db),
+    localRoot: cfg.localRoot === undefined ? undefined : abs(cfg.localRoot),
+    remotes: cfg.remotes.map((r) => ({
+      ...r,
+      root: abs(r.root ?? `data/remote/${r.host}`),
+    })),
+  };
 }
 
-/** Local destination dir for a remote's pulled tree (default data/remote/<host>). */
+/**
+ * Load + parse a config file, or return null if the path doesn't exist. Paths
+ * in the result are ABSOLUTE (see `absolutizeConfig`).
+ *
+ * `resolve(path)` is the one place a cwd may legitimately enter: `path` comes
+ * from `--config` on the command line, and an argv path is cwd-relative by shell
+ * convention. From here on nothing is — the base is pinned to the config file,
+ * and no later stage re-interprets a stored key.
+ */
+export function loadConfig(path = DEFAULT_CONFIG_PATH): SyncConfig | null {
+  if (!existsSync(path)) return null;
+  return absolutizeConfig(
+    parseConfig(readFileSync(path, "utf8")),
+    dirname(resolve(path)),
+  );
+}
+
+/**
+ * Local destination dir for a remote's pulled tree (default data/remote/<host>).
+ * Absolute for any config that came through `loadConfig`, which fills `root` in;
+ * the relative default below is only reachable for a hand-built `RemoteConfig`.
+ */
 export function remoteRootDir(remote: RemoteConfig): string {
   return remote.root ?? `data/remote/${remote.host}`;
 }
@@ -419,6 +491,23 @@ export function rootsFromConfig(cfg: SyncConfig): RootConfig[] {
     roots.push({ dir: remoteRootDir(r), host: r.host, remote: true });
   }
   return roots;
+}
+
+/**
+ * The complete set of host labels a config can legitimately attribute rows to —
+ * the same `localHost ?? shortHostname()` plus `remotes[].host` that
+ * `rootsFromConfig` stamps onto its roots, derived HERE from the same
+ * expression so the two can never drift apart.
+ *
+ * Handed to `SqliteStore` as `knownHosts`, where it becomes a write-time
+ * assertion: a row arriving under any other label is refused rather than
+ * stored. `messages.host` is the one column whose corruption is invisible in
+ * every total (re-ingest is PK-idempotent, so a relabelled row keeps its
+ * numbers and only moves between series), which is why it gets a guard the
+ * other columns do not.
+ */
+export function knownHostsFromConfig(cfg: SyncConfig): string[] {
+  return [cfg.localHost ?? shortHostname(), ...cfg.remotes.map((r) => r.host)];
 }
 
 /**

@@ -1,5 +1,5 @@
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner } from "../src/scan";
@@ -1984,6 +1984,425 @@ describe("SqliteStore.delegationByModel", () => {
     expect(delCost).toBeCloseTo(recentCost, 10);
     expect(delTokens).toBe(recentTokens);
     expect(delMsgs).toBe(4);
+    store.close();
+  });
+});
+
+describe("schema versioning and migrations", () => {
+  test("a fresh store stamps the head version and re-opens as a no-op", () => {
+    const p = join(dir, "v.db");
+    const logs: string[] = [];
+    const a = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) });
+    const v = (a.db.query("PRAGMA user_version").get() as { user_version: number })
+      .user_version;
+    expect(v).toBeGreaterThan(0);
+    // A brand-new DB has nothing stored, so `absolutize-paths` is satisfied
+    // without a base and the head version is reached on the first open.
+    a.close();
+
+    const logs2: string[] = [];
+    const b = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs2.push(l) });
+    expect(
+      (b.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(v);
+    // Nothing pending => nothing said. The histogram line is a pre-flight, not
+    // a banner.
+    expect(logs2).toEqual([]);
+    b.close();
+  });
+
+  test("the open-time histogram names every host before a migration runs", () => {
+    const p = join(dir, "h.db");
+    const a = new SqliteStore(p, { host: "h" });
+    a.upsert(row({ messageId: "x1", host: "mini" }));
+    a.upsert(row({ messageId: "x2", host: "macpro" }));
+    a.upsert(row({ messageId: "x3", host: "macpro" }));
+    expect(a.hostHistogram()).toEqual([
+      { host: "macpro", messages: 2 },
+      { host: "mini", messages: 1 },
+    ]);
+    a.close();
+
+    // Force the list to be pending again so the pre-flight fires.
+    const raw = new SqliteStore(p, { host: "h" });
+    raw.db.exec("PRAGMA user_version = 0");
+    raw.close();
+    const logs: string[] = [];
+    new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) }).close();
+    expect(logs.length).toBe(2);
+    expect(logs[0]).toContain("attempting migration 0 -> ");
+    expect(logs[0]).toContain("macpro=2");
+    expect(logs[0]).toContain("mini=1");
+    // The second line is the ACHIEVED version. The first names the target it is
+    // trying for, which a declining step can leave unreached — a log that only
+    // pre-announced would have claimed a migration that did not happen.
+    expect(logs[1]).toMatch(/^\[store\] migration finished at user_version \d+$/);
+  });
+
+  test("a declined migration says so, and only through onOpenLog", () => {
+    const p = join(dir, "declined.db");
+    const s0 = new SqliteStore(p, { host: "h" });
+    s0.upsert(row({ messageId: "d1", sourceFile: "data/remote/macpro/p/s.jsonl" }));
+    s0.db.exec("PRAGMA user_version = 0");
+    s0.close();
+
+    const logs: string[] = [];
+    // No base => absolutize-paths declines. Without a sink NOTHING is printed:
+    // this is library code, and the three `console.warn`s this replaced landed
+    // in the output of every test that opened such a store.
+    const s = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) });
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(4);
+    expect(logs.some((l) => l.includes("no absolute pathBase was supplied"))).toBe(true);
+    expect(logs.at(-1)).toContain("migration finished at user_version 4");
+    expect(logs.at(-1)).toContain("declined");
+    s.close();
+  });
+
+  test("MIGRATIONS is rejected if a future append breaks the dispatch order", () => {
+    // The dispatch is two passes around SCHEMA, so array order is only the real
+    // order WITHIN a phase. Both halves of the assertion, exercised directly —
+    // the list itself is correct, so there is nothing else to check them on.
+    const check = (
+      ms: { version: number; name: string; phase: "pre-schema" | "post-schema" }[],
+    ) => {
+      const orig = (SqliteStore as unknown as { MIGRATIONS: unknown }).MIGRATIONS;
+      (SqliteStore as unknown as { MIGRATIONS: unknown }).MIGRATIONS = ms;
+      try {
+        (SqliteStore as unknown as { assertMigrationOrder(): void }).assertMigrationOrder();
+      } finally {
+        (SqliteStore as unknown as { MIGRATIONS: unknown }).MIGRATIONS = orig;
+      }
+    };
+    expect(() =>
+      check([
+        { version: 1, name: "a", phase: "pre-schema" },
+        { version: 1, name: "b", phase: "pre-schema" },
+      ]),
+    ).toThrow(/strictly ascending/);
+    expect(() =>
+      check([
+        { version: 1, name: "a", phase: "post-schema" },
+        { version: 2, name: "b", phase: "pre-schema" },
+      ]),
+    ).toThrow(/pre-schema but follows a post-schema one/);
+    // And the real list passes, on every open — this is the assertion firing in
+    // anger if anyone appends wrongly.
+    expect(() =>
+      new SqliteStore(join(dir, "order-ok.db"), { host: "h" }).close(),
+    ).not.toThrow();
+  });
+});
+
+describe("path absolutization migration", () => {
+  /** A store seeded with one relative source_file + its cursor, at version 0. */
+  const seedRelative = (p: string, rel: string) => {
+    const s = new SqliteStore(p, { host: "h" });
+    s.upsert(row({ messageId: "r1", sourceFile: rel }));
+    s.set(rel, { offset: 42, size: 42, mtimeMs: 1 });
+    s.db.exec("PRAGMA user_version = 0");
+    s.close();
+  };
+
+  test("rewrites relative keys against the given base and keeps cursors intact", () => {
+    const p = join(dir, "abs.db");
+    // The base has to contain the key's three-segment prefix on disk, which is
+    // the guard that the base is the RIGHT one.
+    const rel = "data/remote/macpro/proj/s.jsonl";
+    mkdirSync(join(dir, "data/remote/macpro/proj"), { recursive: true });
+    seedRelative(p, rel);
+
+    const s = new SqliteStore(p, { host: "h", pathBase: dir });
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBeGreaterThanOrEqual(5);
+    expect(
+      (s.db.query("SELECT source_file f FROM messages").get() as { f: string }).f,
+    ).toBe(join(dir, rel));
+    // The cursor moved with it, at its offset — that is the whole point: no
+    // re-read, so no re-upsert of history under a new host label.
+    expect(s.get(join(dir, rel))).toEqual({ offset: 42, size: 42, mtimeMs: 1 });
+    expect(s.get(rel)).toBeUndefined();
+    expect(s.hostHistogram()).toEqual([{ host: "h", messages: 1 }]);
+    s.close();
+  });
+
+  test("declines (and stays retryable) with no base — never falls back to a cwd", () => {
+    const p = join(dir, "nobase.db");
+    const rel = "data/remote/macpro/proj/s.jsonl";
+    mkdirSync(join(dir, "data/remote/macpro/proj"), { recursive: true });
+    seedRelative(p, rel);
+
+    const s = new SqliteStore(p, { host: "h" });
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(4);
+    expect(
+      (s.db.query("SELECT source_file f FROM messages").get() as { f: string }).f,
+    ).toBe(rel);
+    s.close();
+
+    // Retried, and satisfied, once the base shows up.
+    const t = new SqliteStore(p, { host: "h", pathBase: dir });
+    expect(
+      (t.db.query("SELECT source_file f FROM messages").get() as { f: string }).f,
+    ).toBe(join(dir, rel));
+    t.close();
+  });
+
+  test("declines when the base does not have the keys' prefix on disk", () => {
+    const p = join(dir, "wrongbase.db");
+    seedRelative(p, "data/remote/macpro/proj/s.jsonl"); // prefix NOT created
+    const s = new SqliteStore(p, { host: "h", pathBase: dir });
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(4);
+    expect(
+      (s.db.query("SELECT source_file f FROM messages").get() as { f: string }).f,
+    ).toBe("data/remote/macpro/proj/s.jsonl");
+    s.close();
+  });
+
+  test("is idempotent: a second open changes nothing", () => {
+    const p = join(dir, "idem.db");
+    const rel = "data/remote/macpro/proj/s.jsonl";
+    mkdirSync(join(dir, "data/remote/macpro/proj"), { recursive: true });
+    seedRelative(p, rel);
+    const a = new SqliteStore(p, { host: "h", pathBase: dir });
+    const snap = a.db.query("SELECT source_file f FROM messages").all();
+    const cur = a.db.query("SELECT file, offset FROM cursors").all();
+    a.close();
+    const b = new SqliteStore(p, { host: "h", pathBase: dir });
+    expect(b.db.query("SELECT source_file f FROM messages").all()).toEqual(snap);
+    expect(b.db.query("SELECT file, offset FROM cursors").all()).toEqual(cur);
+    b.close();
+  });
+});
+
+describe("known-host guard", () => {
+  test("refuses a row whose host is not a configured label", () => {
+    const store = new SqliteStore(join(dir, "kh.db"), {
+      host: "mini",
+      knownHosts: ["mini", "macpro"],
+    });
+    store.upsert(row({ messageId: "ok1", host: "macpro" }));
+    expect(() => store.upsert(row({ messageId: "bad", host: "example-laptop" }))).toThrow(
+      /example-laptop/,
+    );
+    // The refusal is a refusal: nothing landed, and the rows already stored keep
+    // their labels.
+    expect(store.count()).toBe(1);
+    expect(store.hostHistogram()).toEqual([{ host: "macpro", messages: 1 }]);
+    store.close();
+  });
+
+  test("the store's own default host is checked too, not just a stamped one", () => {
+    const store = new SqliteStore(join(dir, "kh2.db"), {
+      host: "some-raw-hostname",
+      knownHosts: ["mini", "macpro"],
+    });
+    expect(() => store.upsert(row({ messageId: "d", host: undefined }))).toThrow(
+      /some-raw-hostname/,
+    );
+    store.close();
+  });
+
+  test("omitted knownHosts disables the check entirely", () => {
+    const store = new SqliteStore(join(dir, "kh3.db"), { host: "anything" });
+    store.upsert(row({ messageId: "a", host: "whatever" }));
+    expect(store.count()).toBe(1);
+    store.close();
+  });
+});
+
+describe("one session-project rule", () => {
+  /** A session split across two projects, with the cost weighted onto `big`. */
+  const seed = (store: SqliteStore) => {
+    // `zzz-small` sorts LAST, so MAX(project) — the old detail rule — picks it.
+    store.upsert(
+      row({ messageId: "b1", sessionId: "s", project: "/a/big", input: 1_000_000 }),
+    );
+    store.upsert(
+      row({ messageId: "s1", sessionId: "s", project: "/zzz-small", input: 10 }),
+    );
+  };
+
+  test("list and detail agree, on the max-cost project", () => {
+    const store = new SqliteStore(join(dir, "sp.db"), { host: "h" });
+    seed(store);
+    expect(store.sessionProject("s")).toBe("/a/big");
+    expect(store.sessionDetail("s")!.project).toBe("/a/big");
+    expect(store.sessions().find((x) => x.sessionId === "s")!.project).toBe("/a/big");
+    store.close();
+  });
+
+  test("a project-scoped list still labels its sessions with that project", () => {
+    const store = new SqliteStore(join(dir, "sp2.db"), { host: "h" });
+    seed(store);
+    const scoped = store.sessions({ project: "/zzz-small" });
+    expect(scoped.map((x) => x.project)).toEqual(["/zzz-small"]);
+    store.close();
+  });
+
+  test("ties resolve deterministically (tokens, then the project string)", () => {
+    const store = new SqliteStore(join(dir, "sp3.db"), { host: "h" });
+    store.upsert(row({ messageId: "t1", sessionId: "t", project: "/b", input: 100 }));
+    store.upsert(row({ messageId: "t2", sessionId: "t", project: "/a", input: 100 }));
+    expect(store.sessionProject("t")).toBe("/a");
+    store.close();
+  });
+
+  test("two unpriced halves are decided on tokens, not on insertion order", () => {
+    // Both models are unknown to the pricing table — every new model id is, for
+    // the days between its launch and a pricing update — so both project costs
+    // are 0. Under exact float equality the tokens tie-break was reachable, but
+    // only by accident; here it is the rule, and `/a/tiny` is inserted FIRST so
+    // an order-dependent answer would name it.
+    const store = new SqliteStore(join(dir, "sp4.db"), { host: "h" });
+    expect(costForTokens("claude-unpriced-tomorrow", { input: 1, output: 0, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 })).toBe(0);
+    store.upsert(
+      row({
+        messageId: "u1",
+        sessionId: "u",
+        project: "/a/tiny",
+        model: "claude-unpriced-tomorrow",
+        input: 10,
+      }),
+    );
+    store.upsert(
+      row({
+        messageId: "u2",
+        sessionId: "u",
+        project: "/z/huge",
+        model: "claude-unpriced-tomorrow",
+        input: 5_000_000,
+      }),
+    );
+    expect(store.sessionProject("u")).toBe("/z/huge");
+    expect(store.sessions()[0]!.project).toBe("/z/huge");
+    store.close();
+  });
+});
+
+describe("session list hosts", () => {
+  test("merges hosts across every (project, model) group of a session", () => {
+    // The list groups by `(session, project, model)` now, so one session that
+    // moved machine AND project has its hosts split over two group rows.
+    // Reading the first row's GROUP_CONCAT would show one host.
+    const store = new SqliteStore(join(dir, "hosts.db"), { host: "h" });
+    store.upsert(
+      row({ messageId: "h1", sessionId: "s", project: "/p/one", host: "mini" }),
+    );
+    store.upsert(
+      row({ messageId: "h2", sessionId: "s", project: "/p/two", host: "macpro" }),
+    );
+    const s = store.sessions().find((x) => x.sessionId === "s")!;
+    expect(s.hosts).toEqual(["macpro", "mini"]);
+    store.close();
+  });
+});
+
+describe("the agent_links latest-row join", () => {
+  /**
+   * The plan shape is the assertion, not a wall-clock budget: the equivalent
+   * `WHERE rowid IN (SELECT MAX(rowid) … GROUP BY agent_id)` spelling plans as a
+   * per-outer-row `LIST SUBQUERY`, which cost 84 s on `/api/agents` over the
+   * deployed DB against 0.3 s here. On a 3-row fixture both spellings are
+   * instant, so a timing test would pass either way; the planner's answer is the
+   * thing that differs, and it differs on any table size.
+   */
+  test("plans as a MATERIALIZE, never a per-row LIST SUBQUERY", async () => {
+    const { AGENT_LINK_LATEST } = await import("../src/store");
+    const store = new SqliteStore(join(dir, "plan.db"), { host: "h" });
+    store.upsertLink({ toolUseId: "t1", agentId: "a1", agentType: "x" });
+    store.upsert(row({ messageId: "p1", agentId: "a1" }));
+    const plan = (
+      store.db
+        .query(
+          `EXPLAIN QUERY PLAN
+           SELECT COALESCE(t.agent_type, l.agent_type) AS ty, COUNT(*) AS n
+           FROM messages m
+           LEFT JOIN agent_types t ON t.agent_id = m.agent_id
+           LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
+           GROUP BY ty`,
+        )
+        .all() as { detail: string }[]
+    ).map((r) => r.detail);
+    expect(plan.some((d) => d.includes("MATERIALIZE"))).toBe(true);
+    expect(plan.some((d) => d.includes("LIST SUBQUERY"))).toBe(false);
+    store.close();
+  });
+
+  test("an empty later link row cannot blank out an agent's type or skill", () => {
+    // `upsertLink` writes an all-null payload when a result half arrives without
+    // its launch half — the resumed-agent case. A plain latest-row rule would
+    // let that row win and drop the agent to "(unknown agent)" plus out of the
+    // skill totals; the rule skips rows that say nothing.
+    const store = new SqliteStore(join(dir, "nulls.db"), { host: "h" });
+    store.upsertLink({
+      toolUseId: "launch",
+      agentId: "a1",
+      agentType: "code-reviewer",
+      skill: "ship-pr",
+    });
+    store.upsertLink({ toolUseId: "later-result", agentId: "a1" });
+    store.upsert(row({ messageId: "n1", agentId: "a1", input: 1000 }));
+
+    expect(store.agentTypeTotals().map((t) => t.agentType)).toEqual(["code-reviewer"]);
+    expect(store.tagTotals("skill").map((t) => t.name)).toEqual(["ship-pr"]);
+    store.close();
+  });
+
+  test("a genuinely newer launch still wins the whole row", () => {
+    const store = new SqliteStore(join(dir, "latest.db"), { host: "h" });
+    // `zzz` sorts after `aaa`, so the old per-column MAX() would pick it whatever
+    // the order; inserting it FIRST is what separates "newest" from "greatest".
+    store.upsertLink({ toolUseId: "old", agentId: "a1", agentType: "zzz-old" });
+    store.upsertLink({ toolUseId: "new", agentId: "a1", agentType: "aaa-new" });
+    store.upsert(row({ messageId: "l1", agentId: "a1" }));
+    expect(store.agentTypeTotals().map((t) => t.agentType)).toEqual(["aaa-new"]);
+    store.close();
+  });
+});
+
+describe("write-time path guard", () => {
+  test("a store with a path base refuses a relative source_file", () => {
+    const store = new SqliteStore(join(dir, "pg.db"), { host: "h", pathBase: dir });
+    expect(() =>
+      store.upsert(row({ messageId: "rel", sourceFile: "data/remote/macpro/s.jsonl" })),
+    ).toThrow(/messages\.source_file/);
+    // A refusal is a refusal: nothing landed.
+    expect(store.count()).toBe(0);
+    store.upsert(row({ messageId: "abs", sourceFile: "/abs/s.jsonl" }));
+    expect(store.count()).toBe(1);
+    store.close();
+  });
+
+  test("…and a relative cursor key, which is the one that costs a re-read", () => {
+    const store = new SqliteStore(join(dir, "pg2.db"), { host: "h", pathBase: dir });
+    expect(() => store.set("data/remote/macpro/s.jsonl", { offset: 1, size: 1, mtimeMs: 1 })).toThrow(
+      /cursors\.file/,
+    );
+    store.set("/abs/s.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
+    expect(store.get("/abs/s.jsonl")).toEqual({ offset: 1, size: 1, mtimeMs: 1 });
+    store.close();
+  });
+
+  test("no path base, no opinion — every test store and configless run", () => {
+    const store = new SqliteStore(join(dir, "pg3.db"), { host: "h" });
+    store.upsert(row({ messageId: "rel", sourceFile: "data/remote/macpro/s.jsonl" }));
+    store.set("data/remote/macpro/s.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
+    expect(store.count()).toBe(1);
+    store.close();
+  });
+
+  test("a doubled slash from a trailing-slash root is not a hanging offence", () => {
+    // `walkJsonl` concatenates, so `--config`-supplied `"/root/"` yields `//`
+    // in every key under it. Absolute is the invariant; tidy is not.
+    const store = new SqliteStore(join(dir, "pg4.db"), { host: "h", pathBase: dir });
+    store.upsert(row({ messageId: "dbl", sourceFile: "/root//p/s.jsonl" }));
+    expect(store.count()).toBe(1);
     store.close();
   });
 });

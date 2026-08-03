@@ -1250,7 +1250,7 @@ feeding signal 3. Per agent:
 | `agentId` | the subagent's own id (`a` + 16 hex), the same one `subagents/agent-<id>.jsonl` is named for |
 | `agentType` | its type, `COALESCE`d from `agent_types` (the agent's **own** transcript, available from its first assistant line) over the `agent_links` join (which needs both halves and so only resolves once the agent is finished). **null** only in the seconds-wide window before that first line is ingested, and for legacy transcripts that predate `attributionAgent` — rendered as a provisional untyped row, never as an error |
 | `skill` | the skill the launch happened inside, when the link half recorded one |
-| `description` | what the **launching call** asked this agent to do (`review:correctness`), from `agent_links.description` — the only thing that tells three simultaneous `opus-finder` rows apart. Sanitized and capped at 80 chars on the way into the DB, served unescaped (the panel appends it as a text node) and rendered **as nothing at all** when null, never as a placeholder. Where it renders it is **recoverable when clipped** — the full text is both the label's own `title` and a clause in the row tooltip, like every other truncatable cell on this panel. Several links can resolve to one `agent_id` (a resume, a re-delivered result half); the live query takes the **newest link row whole** (`MAX(rowid)` per agent), so the label, the type and the skill on a row always come from the same launch. The column is **forward-only**: it is filled from the launch lines ingested since it shipped and deliberately not backfilled (a backfill means a cursor reset, and a cursor reset rewrites `messages.host`), which the live panel does not need — it only ever shows agents from the last few minutes. Null is therefore routine, and mostly means one of: the launch carried no description, or the agent is **synchronous** and not linked yet (the description is on the launch line keyed by `tool_use_id`, and the `agent_id` that joins it arrives only on the result line — at launch for an async dispatch, on return for a sync one). The session page's full-history labels still come from a transcript read (`collectAgentDescriptions`), which is unchanged |
+| `description` | what the **launching call** asked this agent to do (`review:correctness`), from `agent_links.description` — the only thing that tells three simultaneous `opus-finder` rows apart. Sanitized and capped at 80 chars on the way into the DB, served unescaped (the panel appends it as a text node) and rendered **as nothing at all** when null, never as a placeholder. Where it renders it is **recoverable when clipped** — the full text is both the label's own `title` and a clause in the row tooltip, like every other truncatable cell on this panel. Several links can resolve to one `agent_id` (a resume, a re-delivered result half); the live query takes the **newest link row that says anything** whole (`MAX(rowid)` per agent, over the rows with a non-null payload), so the label, the type and the skill on a row always come from the same launch — and an empty result-half row landing later cannot blank an agent back out. The column is **forward-only**: it is filled from the launch lines ingested since it shipped and deliberately not backfilled (a backfill means a cursor reset, and a cursor reset rewrites `messages.host`), which the live panel does not need — it only ever shows agents from the last few minutes. Null is therefore routine, and mostly means one of: the launch carried no description, or the agent is **synchronous** and not linked yet (the description is on the launch line keyed by `tool_use_id`, and the `agent_id` that joins it arrives only on the result line — at launch for an async dispatch, on return for a sync one). The session page's full-history labels still come from a transcript read (`collectAgentDescriptions`), which is unchanged |
 | `model` | the agent's dominant (max-cost) model across its rows |
 | `state` | `running` \| `just-finished` (see below) |
 | `tokens`, `costUSD` | the agent's **full** totals, over its whole history — never over the selection window, or a running agent's cost would fall as its early rows aged out |
@@ -1597,6 +1597,42 @@ cp claude-usage.example.json claude-usage.json
 - `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).
+
+**Every relative path in this file — `db`, `localRoot`, `remotes[].root`, and the
+`data/remote/<host>` default — resolves against the config file's own directory,
+never the process working directory.** The stored ingest cursors and
+`messages.source_file` keys are derived from those roots, so their meaning has to
+be a property of the deployment rather than of whichever shell last ran an
+ingest: run the ingest from the wrong directory under the old cwd rule and every
+cursor missed, the whole corpus was re-read, and that re-read rewrote
+`messages.host` on historical rows (the 2026-07-07 incident). Three guards
+enforce it now:
+
+- the store refuses a row whose `host` is not `localHost` or a `remotes[].host`;
+- a one-time migration (`PRAGMA user_version = 5`) rewrites the existing relative
+  keys to absolute against that same base, declining rather than guessing if it
+  is not given one — it runs at the first open of a store that has a base, and
+  until it does the DB stays stamped at 4 and retries;
+- and once it has run, the store refuses to *write* a relative key at all, so an
+  `ingest --config X <relative-root>` cannot re-introduce what the migration just
+  removed.
+
+Two consequences worth knowing before you run it:
+
+- **Absolutizing pins the keys to this checkout's path.** Move or rename the repo
+  and every stored cursor stops matching, so the next ingest re-reads the whole
+  corpus (minutes, and — since a re-read re-applies `host`— it is the one moment
+  a wrong `localHost` would be applied to all of history). Fix the config and
+  re-run in place rather than moving the directory under a live DB.
+- **The DB grows by about a quarter** — measured 173 MB → 216 MB on the
+  2026-08-03 snapshot: the absolute prefix added to ~278k `source_file` values
+  and ~26k cursor keys, plus ~19 MB for the two indexes `SCHEMA` adds in the same
+  release (`idx_messages_local_date`, `idx_messages_host_timestamp`). `VACUUM`
+  afterwards if that matters.
+- If a remote root's directory has been retired while its rows are still in the
+  DB, the migration will decline permanently (it checks each key prefix is on
+  disk, which is how it tells the right base from a plausible wrong one). Restore
+  the directory or delete those rows.
 
 ### Sync
 
