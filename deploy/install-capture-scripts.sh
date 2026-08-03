@@ -255,13 +255,21 @@ AT_MATCHER="permission_prompt|idle_prompt|agent_needs_input|worker_permission_pr
 # by the next Stop, belt and braces.
 EV_SRC_SQ="'$(printf '%s' "$EV_SRC" | sed "s/'/'\\\\''/g")'"
 EV_COMMAND="CLAUDE_USAGE_EVENT_URL=\"${EVENT_URL}\" ${EV_SRC_SQ}"
-EV_EVENTS="SessionStart UserPromptSubmit PreToolUse PostToolUse PostToolUseFailure Stop SubagentStop SessionEnd PreCompact PostCompact"
+# An ARRAY, not a space-separated string: the loop below wants these as ten
+# separate words, and getting them that way by unquoted word splitting is both
+# an SC2086 finding and a real hazard — a glob character in the list would be
+# expanded against the working directory on its way into `set --`.
+EV_EVENTS=(SessionStart UserPromptSubmit PreToolUse PostToolUse PostToolUseFailure Stop SubagentStop SessionEnd PreCompact PostCompact)
 
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
 echo
 if [ -f "$SETTINGS" ] && grep -q "capture-needs-attention.sh" "$SETTINGS" \
   && grep -q "capture-hook-event.sh" "$SETTINGS"; then
+  # The tilde is DISPLAY TEXT — this line names the file to a human, it does not
+  # address it (the check above uses "$SETTINGS", which is already absolute), so
+  # SC2088's "use $HOME" would only make the message longer and machine-specific.
+  # shellcheck disable=SC2088
   echo "~/.claude/settings.json already registers both hook scripts — nothing to paste."
 else
   echo "HOOKS — paste this into ${SETTINGS} yourself."
@@ -282,7 +290,7 @@ else
   # matcher at all, and `""` there means "every tool", which is what the in-tool
   # set needs — a set that misses one tool's arms never empties.
   n=0
-  set -- $EV_EVENTS
+  set -- "${EV_EVENTS[@]}"
   total=$#
   for e in "$@"; do
     n=$((n + 1))

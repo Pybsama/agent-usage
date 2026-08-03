@@ -172,10 +172,10 @@ if [ -d "$REG_DIR" ]; then
       skipped=$((skipped + 1))
       continue
     fi
-    sids[$examined]="$sid"
-    pids[$examined]="$pid"
-    starts[$examined]="$start"
-    boots[$examined]="$boot"
+    sids[examined]="$sid"
+    pids[examined]="$pid"
+    starts[examined]="$start"
+    boots[examined]="$boot"
     examined=$((examined + 1))
   done
 fi
@@ -211,13 +211,17 @@ if [ "$ps_ok" = 1 ] && [ -n "$ps_out" ]; then
   # a `*` would otherwise be expanded against the working directory.
   set -f
   while IFS= read -r line; do
+    # The split is the point — `ps` emits pid/lstart/comm as whitespace-separated
+    # columns — and the globbing half of SC2206's warning is exactly what the
+    # `set -f` above already answers.
+    # shellcheck disable=SC2206
     parts=($line)
     [ "${#parts[@]}" -ge 7 ] || continue
     comm="${parts[*]:6}"
     n="${#fpids[@]}"
-    fpids[$n]="${parts[0]}"
+    fpids[n]="${parts[0]}"
     # "<lstart>|<comm basename>", the same shape the per-entry probe produced.
-    ffacts[$n]="${parts[1]} ${parts[2]} ${parts[3]} ${parts[4]} ${parts[5]}|${comm##*/}"
+    ffacts[n]="${parts[1]} ${parts[2]} ${parts[3]} ${parts[4]} ${parts[5]}|${comm##*/}"
   done <<<"$ps_out"
   set +f
 fi

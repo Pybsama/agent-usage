@@ -30,10 +30,17 @@ git log --oneline -1                     # should show the merge commit with src
 
 ## 3. Restart the serve job
 ```bash
-make restart          # launchctl kickstart -k — relaunches, re-reads src on start
+make restart          # typecheck-only gate, then launchctl kickstart -k, then smoke
 make status           # LABEL present with a live PID (not a non-zero exit code)
 make logs             # clean startup + an ingest tick, no stack trace
 ```
+`make restart` is no longer a bare kickstart: it refuses to relaunch unless
+`tsc --noEmit` passes (leaving the OLD, working process serving) and it ends by
+polling `/api/summary` for up to 30 s, so a job that comes back up and dies is a
+red target rather than a silent one. The type check uses the already-installed
+tsc and never touches the network.
+
+- [ ] `make restart` printed a `smoke: … answered` line (not a smoke failure)
 - [ ] `make status` shows a PID, no crash-loop
 - [ ] `make logs` shows a clean startup + ingest tick
 
@@ -82,6 +89,12 @@ Additive change, but if serve misbehaves:
 ```bash
 git checkout <previous-commit> && make restart && make status
 ```
+`make restart` type-checks before it relaunches and smokes afterwards, so a
+rollback that does not compile stops with the old process still serving. On a
+host with no `node_modules` (a fresh checkout) that gate has no tsc to run and
+says so — run `make typecheck` **once** first to install the pinned one, then
+retry the rollback. That install is the only network access in this sequence.
+
 - [ ] Endpoint / dashboard healthy on the prior commit
 
 ## After this is green — the rest of the sequence

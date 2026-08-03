@@ -1766,6 +1766,7 @@ on its own 12-hour cycle even with non-expiring keys.
 ```bash
 make test      # type-check, then run the suite
 bun test       # the suite alone
+make lint      # shellcheck scripts/ + deploy/, plutil -lint deploy/ — CI's job 2
 ```
 
 `make test` depends on `make typecheck`, which runs `bun install
@@ -1781,6 +1782,74 @@ own `bun install --frozen-lockfile` installs the exact version in `bun.lock`,
 and on a host with a cold bun cache that first install still reaches the
 registry. Pinned means it is always the same `tsc`, not that nothing is
 fetched.
+
+### CI, and the gates around a restart
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request,
+on **`macos-latest`** — this repo is macOS-*coupled*, not merely
+macOS-developed. `plutil` has no Linux equivalent, and `scripts/reap-sessions.sh`
+reads `stat -f %m` and `ps -o lstart=` (BSD spellings GNU coreutils rejects)
+from tests that spawn the real script. A Linux runner would not be a cheaper
+version of this job, it would be a green one that proves less; the suite is
+~26 s, so the macOS minute multiplier costs nothing worth optimising. Both jobs
+carry a 15-minute timeout (the default is 360) and the workflow cancels
+superseded runs on the same ref. Job 1 is `bun install --frozen-lockfile` → a
+`jq` assertion → `tsc --noEmit` → `bun test`; the assertion is there because the
+capture-script suites spawn the real scripts, which exit 0 *in silence* without
+jq, so their happy paths would pass on a bodyless POST. Job 2 is a single
+**`make lint LINT_STRICT=1`**.
+
+`scripts/live-attach.sh` is the one file excluded from shellcheck: it is
+`#!/bin/zsh`, which shellcheck refuses outright with SC1071 (an error, not a
+finding) rather than checking. That exclusion, and the file set it applies to
+(`scripts/*.sh` plus `deploy/*.sh`), are spelled **once** — in the Makefile's
+`SHELL_SRC`, which CI calls rather than re-globbing. Every path in it is
+anchored on `$(REPO)`, so `make -f /path/to/Makefile lint` from another
+directory checks the same files instead of silently checking none.
+
+`make lint` therefore *is* job 2, run locally. shellcheck is not installed on
+either host, so the target fetches it through `bunx` — pinned to
+`shellcheck@4.1.0` (binary 0.11.0), so local and CI agree on what a finding is.
+That fetch reaches npm and then GitHub releases, and it flaked once on this
+repo's first strict CI run and succeeded minutes later on the same commit, so it
+is retried once. When even the retry fails (offline) the target warns and
+carries on, which is right on a laptop and wrong in CI; `LINT_STRICT=1` turns
+that skip into an error — printing what the fetch actually said — and the
+workflow sets it.
+
+Two targets guard the running service:
+
+```bash
+make restart   # type-check, relaunch the launchd job, then smoke it
+make smoke     # curl http://127.0.0.1:8787/api/summary until it answers
+```
+
+`restart` depends on **`typecheck-only`** — the same `tsc --noEmit` as
+`typecheck`, minus the `bun install`. `bun test` transpiles and launchd's job
+does too, so before this existed the fastest way to put a type error into the
+running service was `make restart`: the job came back up and failed at whichever
+request first touched the bad code. Refusing costs a few seconds and leaves the
+old, working process serving. The install is dropped because a restart **must
+never reach the network** — it is what you run when the dashboard is already
+misbehaving, and a cold bun cache would turn "put the service back" into a hang.
+That costs the version pin here, which is why `typecheck` and CI keep the frozen
+install: they remain the two enforcing sites for it. A missing `node_modules`
+answers with a directed message rather than a raw exec failure:
+
+```
+No pinned tsc at <repo>/node_modules/.bin/tsc — run `make typecheck` once to install it.
+```
+
+`smoke` **polls for 30 seconds** — bounded on the wall clock (`$SECONDS`), not
+on an attempt count, so the label is true whether each attempt fails fast
+(connection refused, ~0 s) or slowly (`--max-time 2`). `launchctl kickstart -k`
+returns once the job is *spawned*, not once its listener is *bound*, so a single
+curl fails intermittently on a perfectly healthy deploy; measured on the
+reference host, the first attempt is refused and the second answers, and a total
+failure takes ~27 s to report. Every attempt but the last is `-fs` (an expected
+refusal on the way to a green restart is not worth printing); the last is
+`-fsS`, so the one failure you do see says *why* — refused, timed out, or a 500.
+`restart` and `deploy` both end in it.
 
 Fixtures under `test/fixtures/` cover duplicate `(message.id, requestId)` with
 differing usage, missing `requestId`, subagent nested paths, worktree cwd
@@ -1868,7 +1937,38 @@ the 411/413 size caps checked before the body is read, `/api/live`'s grouping an
 DB attribution, the burn chip's three null cases plus its lag-shifted slice, and
 `POST /api/attention` end to end (a stamp turning a live row red with its message
 excerpt, transcript growth clearing it, and the `unknown-session` / throttled /
-411 / 413 / 400 outcomes). The installer is not unit-tested — there is no harness
+411 / 413 / 400 outcomes).
+
+**The capture scripts are tested by spawning them**, end to end, against a
+one-shot `Bun.serve` on an ephemeral port: `test/capture-ratelimits.test.ts`,
+`test/capture-needs-attention.test.ts` and `test/capture-session-heartbeat.test.ts`
+share the rig in `test/capture-env.ts` (not a `*.test.ts`, so importing it from
+three files does not re-register anyone's tests); `test/capture-hook-event.test.ts`
+covers the same ground for the hook-event script — the always-exit-0 invariant
+and the host-local registry — but predates the rig and stands alone. What they
+mostly assert is **refusals**, since that is where these scripts earn their
+keep: a frozen or regressing rate-limit blob that would clobber a live snapshot,
+an *informational* `Notification` (`agent_completed`, `auth_success`) that would
+paint a working session red, a hostile session id about to become a path
+component, a numeric field that is missing rather than zero, and an oversize
+`$ZMX_SESSION` dropped whole so one runaway env var costs the attach link
+instead of the row. The two POSTing scripts also pin the **verb and content
+type** (`POST` + `application/json`, both of which the server gates on, and
+neither of which this rig's permissive server would otherwise notice) and their
+`--max-time` bound, against a server that accepts the connection and never
+answers.
+
+Every one of them is **hermetic**: the URL and stamp/snapshot-dir env seams are
+overridden on every spawn. For the two that POST, `run()` seeds the URL with a
+refused loopback address *before* spreading the caller's overrides, because
+their defaults point at the live dashboard
+(`http://100.64.0.10:8787/api/…`) — a test that forgot to override one would
+not fail, it would quietly write to production. `capture-ratelimits.sh` makes no
+network call at all; its hazard is the snapshot *directory*, whose default is
+`<repo>/data/ratelimits` — the very dir the running server reads — so `run()`
+there always points it at a fresh temp dir instead.
+
+The installer is not unit-tested — there is no harness
 for a script that rewrites `~/.claude/statusline.sh`, and its idempotence is per
 wire-line `grep` guards exercised by re-running it on a real machine.
 

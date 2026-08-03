@@ -1,0 +1,87 @@
+# CI for claude-usage.
+#
+# macos-latest, not ubuntu: this repo is macOS-COUPLED, not merely
+# macOS-developed. `plutil` is an Apple tool with no Linux equivalent, and
+# scripts/reap-sessions.sh reads `stat -f %m` and `ps -o lstart=` — BSD spellings
+# that GNU coreutils rejects — from tests that spawn the real script
+# (test/reap-sessions.test.ts). A Linux runner would not be a cheaper version of
+# this job, it would be a green one that proves less. The suite is ~26s, so the
+# macOS minute multiplier costs nothing worth optimising.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# macOS minutes bill at 10x, and a branch that is pushed three times in a minute
+# would otherwise pay for three full runs of which only the last is read.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: typecheck + test
+    runs-on: macos-latest
+    # The default job timeout is 360 minutes. A wedged `bun test` (these suites
+    # spawn servers and sleep) would burn six hours of 10x-billed runner before
+    # anyone noticed; the suite itself is ~26s.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # PINNED, for the same reason `make typecheck` calls the local tsc
+          # rather than `bunx tsc`: `latest` re-decides the toolchain on every
+          # run, so a bun release can turn this job red on a branch that did not
+          # change. This is the version in use on both hosts.
+          bun-version: 1.3.14
+      # --frozen-lockfile so the tsc that runs below is the version bun.lock
+      # pins, the same property `make typecheck` buys locally. `make
+      # typecheck-only` deliberately drops it (a restart must not reach the
+      # network), which leaves this job and `make typecheck` as the two places
+      # the pin is actually enforced.
+      - run: bun install --frozen-lockfile
+      # The capture-script suites SPAWN the real scripts, and those scripts exit
+      # 0 in silence when jq is missing (by design — they run off the status
+      # line). Without jq their ~30 happy-path tests would therefore pass while
+      # asserting on a body that was never built. Assert the tool instead of
+      # debugging that: jq ships in the macOS runner image, so this step is a
+      # tripwire for the image changing under us, not an install.
+      - name: assert jq is present (the capture tests are vacuous without it)
+        run: command -v jq && jq --version
+      # `bun test` TRANSPILES rather than type-checks, so this is not redundant
+      # with the step below it — it is the only step that reads types at all.
+      - run: ./node_modules/.bin/tsc --noEmit
+      - run: bun test
+
+  lint:
+    name: shellcheck + plutil
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # bun is here for `bunx`, which is how `make lint` obtains shellcheck: it
+      # is not in the runner image, and the Makefile's fallback pins the npm
+      # package (shellcheck@4.1.0 -> binary 0.11.0) so local and CI agree on
+      # what a finding is.
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      # ONE call, because the Makefile is the only place the file set and its
+      # one exclusion are spelled: every scripts/*.sh and deploy/*.sh except
+      # scripts/live-attach.sh, which is zsh (#!/bin/zsh) and which shellcheck
+      # refuses outright with SC1071 (an error, not a finding) rather than
+      # checking. A second spelling here — a `ls | grep -v` — drifted from
+      # SHELL_SRC the moment deploy/*.sh joined it, and went ARGLESS (shellcheck
+      # exits 3 with a usage dump) if the glob ever came up empty.
+      #
+      # LINT_STRICT=1: `make lint` warns and carries on when shellcheck can be
+      # neither found nor fetched, which is right for a laptop and wrong here —
+      # a skipped lint must not be a green tick.
+      - name: make lint (shellcheck + plutil -lint)
+        run: make lint LINT_STRICT=1
