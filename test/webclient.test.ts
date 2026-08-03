@@ -13,8 +13,11 @@
 // (server.test.ts alone makes ~50 calls). `afterAll` unregisters so the rest of
 // the run gets its own fetch back.
 //
-// It imports `liveview.ts`, never `webclient.ts`: importing the entry point
-// paints a route and installs three timers, and the test process would hang.
+// Most of it imports `liveview.ts` rather than `webclient.ts`, because that is
+// where the panel lives. The entry point itself is now importable too — see the
+// last describe in this file, which pins that: `webclient.ts` used to paint a
+// route and install two polling timers by the mere act of being imported, and
+// the test process would hang. That work moved into `mount()`.
 
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
@@ -1431,5 +1434,442 @@ describe("the attach link", () => {
     expect(liveAttachUrl("https://ttyd.invalid", "supa-1a2b")).toBe(
       "https://ttyd.invalid/?arg=supa-1a2b",
     );
+  });
+});
+
+// --- the entry seam ----------------------------------------------------------
+
+describe("the client's entry seam", () => {
+  // The four facts this block exists for:
+  //
+  //   1. Importing `webclient.ts` is INERT, and SAYS SO. It used to paint a route
+  //      and install two polling timers at module scope, which is why the header
+  //      of this file used to state the entry point could not be imported at all.
+  //      The `#app` guard that replaced the module-scope boot warns when it
+  //      declines to boot, so a shell that has lost its root never becomes a
+  //      blank page with a clean console.
+  //   2. `mount()` is IDEMPOTENT. Nothing inside it can dedupe itself — a second
+  //      call would install a second pair of intervals, and `addEventListener`
+  //      cannot collapse the hashchange/keydown/visibilitychange handlers either,
+  //      because each call hands it a fresh closure.
+  //   3. `mount()` WIRES THE LIVE REPAINT. That assertion lives inside the mount
+  //      test on purpose: the file-level `beforeEach` above installs a no-op
+  //      repaint before every test in this file, which is the very hook `mount()`
+  //      overwrites. Asserted in any later test it would be checking the
+  //      beforeEach's stub and passing without proving anything.
+  //   4. `mount()` boots the dashboard on an origin where `localStorage` THROWS
+  //      on every touch — the WRITE path as much as the read one. Three of the
+  //      five reads ran at module scope, so on such an origin nothing lost a mere
+  //      preference: the module failed to evaluate and the page was blank.
+  //      (`pref.ts` owns the guard now.)
+  //
+  // Everything below runs with storage blocked, the successful renders included:
+  // the whole client working through a throwing `localStorage` is the claim.
+  //
+  // SEVEN of `pref.ts`'s ten call sites execute in here — the three module-scope
+  // reads (on import), the calibration fold's read and its `toggle` write, and
+  // the timeline effort pref's lazy read and its toggle-click write. Two of those
+  // seven carry a failing assertion rather than mere coverage: the calibration
+  // read blanks the whole overview when unguarded (renderRoute catches it and
+  // paints an error box instead of the page), and the effort write aborts its own
+  // click handler before the rebuild, leaving the button's label one press behind.
+  // The remaining three sites are `setOverviewWindow`, `setOverviewMetric` and the
+  // project page's tab — all writes, all in-memory-first like the two covered here.
+
+  const NOW = "2026-07-31T12:00:00.000Z";
+  const PROJECT = "/Users/rune/source/private/claude-usage";
+  const SESSION = "sess-entry-seam";
+  const zeros = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    totalTokens: 0,
+    costUSD: 0,
+    messages: 0,
+  };
+  const some = { ...zeros, input: 10, output: 5, totalTokens: 15, costUSD: 1.5, messages: 2 };
+  const model = { model: "claude-opus-5", totalTokens: 15, costUSD: 1.5, messages: 2, priced: true };
+
+  /** The twelve routes `loadOverview` awaits, plus the live payload riding along. */
+  const API: Record<string, unknown> = {
+    "/api/summary": {
+      host: "mini",
+      generatedAt: NOW,
+      allTime: some,
+      today: some,
+      thisWeek: some,
+      thisMonth: some,
+      unknownModel: [],
+    },
+    "/api/projects": {
+      projects: [
+        {
+          ...some,
+          project: PROJECT,
+          lastActivity: NOW,
+          sessionCount: 1,
+          hosts: ["mini"],
+          costThisWeek: 1.5,
+        },
+      ],
+    },
+    "/api/models": { models: [model] },
+    "/api/agents": { agents: [] },
+    "/api/tags": { tags: [] },
+    "/api/limits": {
+      snapshot: null,
+      fable: {
+        windowStart: NOW,
+        alignedToLimit: false,
+        totalTokens: 15,
+        totalCostUSD: 1.5,
+        fableTokens: 0,
+        fableCostUSD: 0,
+        tokenShare: 0,
+        costShare: 0,
+        estimate: null,
+        calibration: null,
+      },
+    },
+    // NON-EMPTY on purpose, and it is the difference between this block covering
+    // three of the ten `pref.ts` sites and covering seven. `renderFableHistory`
+    // returns at its `if (!weeks.length)` guard on an empty payload — one line
+    // above the `readPref` that, unguarded, throws out of the overview render and
+    // costs the reader the entire page.
+    "/api/limits/calibration": {
+      weeks: [
+        {
+          windowStart: NOW,
+          resetsAt: null,
+          points: [{ at: NOW, spentUSD: 1.5, pct: 3 }],
+          fit: { budgetUSD: 50, offsetUSD: 0 },
+          fableCostUSD: 1.5,
+          fableTokens: 15,
+          totalCostUSD: 1.5,
+          current: true,
+        },
+      ],
+    },
+    "/api/recent": {
+      window: { sinceIso: NOW, nowIso: NOW, windowMinutes: 10080 },
+      projects: [{ project: PROJECT, tokens: 15, costUSD: 1.5, byModel: [] }],
+      models: [{ model: "claude-opus-5", tokens: 15, costUSD: 1.5 }],
+    },
+    "/api/recent-series": {
+      bucketMinutes: 60,
+      buckets: [],
+      models: [],
+      window: "10080",
+      windowMinutes: 10080,
+      sinceIso: NOW,
+      generatedAt: NOW,
+    },
+    "/api/delegation": { window: "10080", generatedAt: NOW, parents: [] },
+    "/api/concurrency": {
+      window: "10080",
+      windowMinutes: 10080,
+      sinceIso: NOW,
+      generatedAt: NOW,
+      bucketMinutes: 60,
+      gapMinutes: 5,
+      peak: 0,
+      peakAtIso: null,
+      spans: 0,
+      buckets: [],
+    },
+    // The session carries a RUNNING subagent so its block has a twisty — which is
+    // the gesture that calls the repaint hook, and therefore the only way to tell
+    // `mount()`'s wiring apart from the no-op the file's `beforeEach` installs.
+    "/api/live": live([
+      session({ sessionId: "s1", agents: [agent({ agentId: "ag-1", state: "running" })] }),
+    ]),
+    // The project page's own route (see the hashchange test below).
+    "/api/sessions": { sessions: [] },
+    // …and the session drill-down's, for the effort-preference pair.
+    "/api/session": {
+      meta: { title: "the entry seam", createdAt: NOW },
+      project: PROJECT,
+      hosts: ["mini"],
+      firstActivity: NOW,
+      lastActivity: NOW,
+      totals: some,
+      models: [model],
+      hours: [],
+      skills: [],
+      mcp: [],
+      agents: [{ ...some, agentType: "(main session)" }],
+    },
+    "/api/session-timeline": {
+      sessionId: SESSION,
+      generatedAt: NOW,
+      main: {
+        agentId: null,
+        agentType: null,
+        skill: null,
+        model: "claude-opus-5",
+        startIso: NOW,
+        endIso: NOW,
+        costUSD: 1.5,
+        totalTokens: 15,
+        messages: 2,
+        workflowId: null,
+      },
+      // Empty on purpose: a timeline with subagents fires a second
+      // (`/api/session-agent-previews`) fetch this block has no use for.
+      agents: [],
+    },
+    "/api/session-prompts": {
+      sessionId: SESSION,
+      generatedAt: NOW,
+      available: false,
+      reason: "no-transcript",
+      truncation: { byBytes: false, byCount: false },
+      filesMissing: 0,
+      prompts: [],
+    },
+    // A read that SUCCEEDED and named a level: that is what makes the timeline
+    // rebuild after first paint and render the effort toggle at all (see
+    // `effortChangesTimeline`), and the toggle is the click that reaches the
+    // preference WRITE.
+    "/api/session-extras": {
+      sessionId: SESSION,
+      generatedAt: NOW,
+      available: true,
+      main: { high: 3 },
+      agents: {},
+      aiTitle: null,
+      mainFilesRead: 1,
+      mainByBytes: false,
+      truncation: { byBytes: false },
+      filesMissing: 0,
+      filesRead: 1,
+    },
+  };
+
+  let client: typeof import("../src/webclient");
+  /** What the document and the timer count looked like the instant after the import. */
+  let bodyAtImport = -1;
+  let intervalsAtImport = -1;
+  /** Whatever the module's `#app` guard said on its way past. */
+  const warnsAtImport: string[] = [];
+  let intervals = 0;
+  const realSetInterval = globalThis.setInterval;
+  const realFetch = globalThis.fetch;
+  // happy-dom installs `localStorage` as an OWN property of `globalThis`, so the
+  // override below must be UNDONE with the descriptor rather than deleted:
+  // deleting it leaves every later file in this process with a `localStorage`
+  // that is a ReferenceError, not a working storage.
+  const realLocalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  // Whatever `setInterval` handed back — a `number` under the DOM lib, a
+  // `Timeout` under bun's — narrowed to what `clearInterval` will take.
+  const timerIds: Parameters<typeof clearInterval>[0][] = [];
+  /** The five nodes the shell's HTML provides, retained across the body wipes. */
+  const shell: HTMLElement[] = [];
+
+  beforeAll(async () => {
+    // A blocked origin: the property ACCESS throws, not just the call — which is
+    // what a SecurityError from `localStorage` actually looks like.
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: storage is blocked for this origin");
+      },
+    });
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost:8787/");
+      const body = API[url.pathname];
+      if (body === undefined) return new Response("not found", { status: 404 });
+      return new Response(JSON.stringify(body), {
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof globalThis.fetch;
+    // Counted, not stubbed: the timers `mount()` installs are the real ones, and
+    // they are cleared in `afterAll` so a 10s poll cannot outlive the file.
+    globalThis.setInterval = ((fn: TimerHandler, ms?: number, ...rest: unknown[]) => {
+      intervals++;
+      const id = realSetInterval(fn, ms, ...rest);
+      timerIds.push(id);
+      return id;
+    }) as typeof globalThis.setInterval;
+
+    // THE IMPORT ITSELF IS THE FIRST ASSERTION: the document is empty here, so
+    // the module's browser entry finds no `#app` and boots nothing — loudly.
+    const realWarn = console.warn;
+    console.warn = (...args: unknown[]) => void warnsAtImport.push(args.join(" "));
+    try {
+      client = await import("../src/webclient");
+    } finally {
+      console.warn = realWarn;
+    }
+    bodyAtImport = document.body.childElementCount;
+    intervalsAtImport = intervals;
+
+    for (const [tag, id] of [
+      ["div", "sub"],
+      ["div", "hwindow"],
+      ["div", "hstats"],
+      ["div", "refreshDot"],
+      ["main", "app"],
+    ] as const) {
+      const node = document.createElement(tag);
+      node.id = id;
+      shell.push(node);
+    }
+  });
+
+  afterAll(() => {
+    for (const id of timerIds) clearInterval(id);
+    globalThis.setInterval = realSetInterval;
+    globalThis.fetch = realFetch;
+    // RESTORED, not deleted — see `realLocalStorage`.
+    if (realLocalStorage) Object.defineProperty(globalThis, "localStorage", realLocalStorage);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  });
+
+  // The outer `beforeEach` empties the body, and these are the very nodes
+  // `mount()` bound — so they go back in rather than being rebuilt.
+  beforeEach(() => {
+    document.body.append(...shell);
+  });
+
+  /** Spin the loop until `done()`, or give up after ~1s of ticks. */
+  async function settle(done: () => boolean): Promise<void> {
+    for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => setTimeout(r, 5));
+  }
+
+  /**
+   * The overview, mounted and painted.
+   *
+   * EVERY test below starts here rather than leaning on the one before it: with
+   * `mount()` idempotent this costs nothing after the first call, and a test that
+   * depended on its predecessor's mount failed outright under `bun test -t`.
+   */
+  async function mounted(): Promise<HTMLElement> {
+    client.mount();
+    await settle(() => document.querySelector(".layout") !== null);
+    return document.getElementById("app")!;
+  }
+
+  test("importing the module paints nothing, installs no timer, and says so", () => {
+    // The hang this file's header used to document, pinned from the other side.
+    expect(bodyAtImport).toBe(0);
+    expect(intervalsAtImport).toBe(0);
+    expect(typeof client.mount).toBe("function");
+    // …and the half that is not silence. A guard that declines to boot has to
+    // announce it: on the real page a missing `#app` is a broken shell, and the
+    // module-scope version at least threw a TypeError where this would otherwise
+    // leave a blank page and an empty console.
+    expect(warnsAtImport.join("\n")).toContain("#app");
+  });
+
+  test("mount() boots and renders the overview with localStorage throwing", async () => {
+    expect(() => localStorage.getItem("anything")).toThrow(); // the origin under test
+    const app = await mounted();
+
+    expect(app.querySelector(".layout")).not.toBeNull();
+    expect(app.textContent).toContain("claude-usage");
+    // The live panel came up too, from the payload that rides the overview.
+    expect(app.querySelector('.live-row[data-session="s1"]')).not.toBeNull();
+    // …and the preferences that could not be read fell back to their defaults:
+    // 7d is the window bar's, and it is the active button.
+    const active = document.getElementById("hwindow")!.querySelector("button.active");
+    expect(active?.textContent).toBe("7d");
+
+    // The two polls are installed by `mount()`, and only by `mount()`.
+    expect(intervals).toBe(2);
+
+    // THE LIVE REPAINT IS MOUNT'S, and this is the only place in the file where
+    // that can be established: the file-level `beforeEach` puts a no-op back
+    // before the next test starts. The subagent is `running`, so its block draws
+    // open by default; clicking the twisty asks `liveview.ts` for a repaint, and
+    // ONLY a real one takes the row back out of the document. Under the no-op the
+    // expansion map flips and the DOM does not move.
+    expect(document.querySelector('[data-agent="ag-1"]')).not.toBeNull();
+    click(document.querySelector('.live-row[data-session="s1"] [data-twisty]')!);
+    expect(document.querySelector('[data-agent="ag-1"]')).toBeNull();
+
+    // THE CALIBRATION FOLD, the pref site that costs the whole page when it is
+    // unguarded: `renderFableHistory` reads it while building the panel, inside
+    // `renderRoute`'s try — so an unguarded read paints an error box instead of
+    // the dashboard, and every assertion above fails with it.
+    const fold = app.querySelector<HTMLDetailsElement>("details.panel")!;
+    expect(fold.textContent).toContain("Fable weekly calibration history");
+    expect(fold.open).toBe(false); // the blocked read fell back to "closed"
+    // Its `toggle` listener is the matching WRITE. Executed, not asserted: happy-dom
+    // reports a throwing listener the way a browser does — to the console, without
+    // propagating — and nothing follows the write inside that handler, so an
+    // unguarded `setItem` here costs a console line and nothing observable. The
+    // write with teeth is the effort toggle's, further down.
+    fold.open = true;
+    expect(fold.open).toBe(true);
+  });
+
+  test("a second mount() installs no second timer and no second listener", async () => {
+    await mounted();
+    const before = intervals;
+    // Both halves of what a non-idempotent second call would do, counted at the
+    // source. The listener half is the one that cannot be seen by eye:
+    // `addEventListener` gets a FRESH closure each call, so it has nothing to
+    // dedupe and the page would route every hashchange twice.
+    const added: string[] = [];
+    const realWindowAdd = window.addEventListener;
+    const realDocAdd = document.addEventListener;
+    window.addEventListener = function (this: Window, type: string, ...rest: unknown[]) {
+      added.push("window:" + type);
+      return (realWindowAdd as (...a: unknown[]) => void).call(this, type, ...rest);
+    } as typeof window.addEventListener;
+    document.addEventListener = function (this: Document, type: string, ...rest: unknown[]) {
+      added.push("document:" + type);
+      return (realDocAdd as (...a: unknown[]) => void).call(this, type, ...rest);
+    } as typeof document.addEventListener;
+    try {
+      client.mount();
+    } finally {
+      window.addEventListener = realWindowAdd;
+      document.addEventListener = realDocAdd;
+    }
+    expect(intervals).toBe(before);
+    expect(added).toEqual([]);
+  });
+
+  test("the hashchange route came up with the mount, and repaints on a change", async () => {
+    // The other half of the seam: the listeners moved into `mount()` with the
+    // boot block, so the router is live only once something has mounted — which
+    // is why this starts by mounting rather than inheriting the test above's.
+    const app = await mounted();
+    location.hash = "#/project/" + encodeURIComponent(PROJECT);
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => app.textContent!.includes("All projects"));
+    expect(app.textContent).toContain("All projects");
+    location.hash = "";
+  });
+
+  test("a session route's effort toggle survives a throwing setItem", async () => {
+    const app = await mounted();
+    location.hash = "#/session/" + encodeURIComponent(SESSION);
+    window.dispatchEvent(new Event("hashchange"));
+    // The toggle is absent on first paint (the extras fetch has not answered, and
+    // a control with nothing to reveal is worse than none) and appears when the
+    // payload lands and rebuilds the panel — which is also when the effort
+    // preference is READ for the first time, lazily, out of the render path.
+    await settle(() => document.querySelector("button.tl-effort-toggle") !== null);
+    const toggle = app.querySelector<HTMLElement>("button.tl-effort-toggle")!;
+    expect(toggle.textContent).toBe("effort: auto"); // the blocked read's default
+
+    // …and the WRITE with teeth. `setEffortDisplay` sets the in-memory value and
+    // then persists; unguarded, the throw takes the rest of the click handler
+    // with it — including the rebuild — and the button keeps the label it was
+    // pressed with while the chart behind it has already changed.
+    click(toggle);
+    await settle(
+      () =>
+        document.querySelector("button.tl-effort-toggle")?.textContent === "effort: always",
+    );
+    expect(document.querySelector("button.tl-effort-toggle")!.textContent).toBe(
+      "effort: always",
+    );
+    location.hash = "";
   });
 });

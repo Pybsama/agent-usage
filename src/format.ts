@@ -621,8 +621,9 @@ export function prepSessionHours(hours: SessionHourInput[]): PreparedSessionHour
 // its reasoning effort, muted beside it.
 //
 // Every DECISION behind that line lives here rather than in the renderer, and
-// deliberately so: `webclient.ts` is DOM-bound and is never imported by the test
-// suite, and these functions carry the panel's whole honesty contract — "we
+// deliberately so: `webclient.ts` is DOM-bound (testing anything through it
+// means standing up a DOM first), and these functions carry the panel's whole
+// honesty contract — "we
 // could not read this" must never render as "this ran at no effort". Silence in
 // the effort segment means exactly one thing, that the transcript was read and
 // nothing in it named an effort; everything else says so out loud.

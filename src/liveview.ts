@@ -1,13 +1,15 @@
 // The LIVE panel's rendering, lifted out of `webclient.ts` (live-nesting PR 2).
 //
-// WHY IT IS ITS OWN MODULE. `webclient.ts` is the browser ENTRY point: importing
-// it runs a route render and installs three polling timers at module scope, so a
-// test that imports it paints a page, starts fetching `/api/live` every 10s and
-// never lets the process exit. That is why the panel had no DOM test at all
-// until now, and why the nesting tree — which is the first part of this panel
-// with real state (an expansion set, a click handler that routes four ways
-// across a node the poll keeps) — could not be landed without pulling it out
-// first.
+// WHY IT IS ITS OWN MODULE. `webclient.ts` is the browser ENTRY point, and it
+// used to boot at module scope: importing it ran a route render and installed
+// two polling timers, so a test that imported it painted a page, started
+// fetching `/api/live` every 10s and never let the process exit. That is why
+// the panel had no DOM test at all until this split, and why the nesting tree —
+// the first part of this panel with real state (an expansion set, a click
+// handler that routes four ways across a node the poll keeps) — could not be
+// landed without pulling it out first. (The boot has since moved behind
+// `mount()`, so the entry point is importable too — but this module stays the
+// panel's home, and the one-way rule below is what keeps it testable.)
 //
 // The rule this module lives by: it imports NOTHING from `webclient.ts`. One
 // import back would drag the entry point's module scope into every test that

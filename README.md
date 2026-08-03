@@ -107,7 +107,8 @@ once both cover a full day.
 | `src/ratelimits.ts` | Parse/read realtime 5h/weekly usage-limit snapshots |
 | `src/pace.ts` | Burn rate vs. allowance for a limit window ("will it last?") |
 | `src/server.ts` | `Bun.serve` dashboard: JSON API + inline HTML shell |
-| `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts |
+| `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts. Boots through `mount()`, called by a `#app` guard at the bottom of the file — so importing it in a test paints nothing and installs no timer |
+| `src/pref.ts` | Every `localStorage` read/write, behind a try/catch — a blocked origin loses the preference, not the page. Both directions: an unguarded READ at module scope blanked the client outright, and an unguarded WRITE inside a click handler abandoned the repaint after it (safe to swallow only because every caller sets its in-memory state first) |
 | `src/liveview.ts` | LIVE panel rendering (rows, the subagent tree, the click contract, the 10 s swap) — split out of `webclient.ts` so it can be DOM-tested; imports nothing from it |
 | `src/config.ts` | Sync config parse + root resolution + rsync argv (B3) |
 | `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI |
@@ -1928,10 +1929,19 @@ the blocks the source declares and requires the parser to have produced exactly
 that many rules — the sheet lives in a template literal, so a comment that
 closes early leaks prose into the CSS, and the prose is then parsed as a
 selector that swallows the rule after it. That failure is invisible to `tsc` and
-to every other test here, and it has shipped once. It
-imports `src/liveview.ts`, never `webclient.ts` — importing the
-entry point paints a route and installs three timers, and the test process
-would never exit; and
+to every other test here, and it has shipped once. Most of that file reaches for
+`src/liveview.ts` rather than `webclient.ts`, because that is where the panel
+lives — but the entry point is importable now too, and its last describe says
+so: importing `webclient.ts` used to paint a route and install two polling
+timers (the test process would never exit), and that work moved into `mount()`.
+What the block pins is the import being inert (nothing painted, no timer
+installed, and a warning saying the dashboard did not boot), `mount()` being
+idempotent, and `mount()` booting the whole dashboard on an origin where
+`localStorage` throws on every touch — the overview and a session route, the
+live panel with its repaint wired through `mount()`, the preferences that could
+not be read falling back to their defaults, and the two preference WRITES
+(the calibration fold, the timeline's effort toggle) not aborting the handlers
+they sit in. And
 `test/server.test.ts` adds the routes end to end — `example-laptop` → `macpro`,
 the 411/413 size caps checked before the body is read, `/api/live`'s grouping and
 DB attribution, the burn chip's three null cases plus its lag-shifted slice, and

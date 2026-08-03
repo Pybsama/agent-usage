@@ -1,7 +1,7 @@
 // Pure, DOM-free span + concurrency math behind the "Concurrent agents" panel
 // (PLAN-right-rail-charts PR 5). Kept out of both store.ts (which owns SQL) and
-// webclient.ts (which is DOM-bound and never imported by the suite) so `bun test`
-// can pin the span rule directly. Deterministic given its arguments (no
+// webclient.ts (which is DOM-bound) so `bun test` can pin the span rule directly
+// without standing up a DOM at all. Deterministic given its arguments (no
 // Date.now(), no DOM); zero dependencies.
 //
 // The whole panel is derived from `messages` timestamps that were already

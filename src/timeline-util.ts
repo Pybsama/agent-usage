@@ -1,7 +1,7 @@
 // Pure, DOM-free bucketing behind the session drill-down's timeline ↔ prompts
-// linking. Kept out of webclient.ts — which does module-scope DOM lookups and
-// is therefore never imported by the suite — so `bun test` can pin the bucket
-// rule directly. Deterministic given its arguments; zero dependencies.
+// linking. Kept out of webclient.ts — which is DOM-bound, and testable only
+// with a DOM standing up around it — so `bun test` can pin the bucket rule
+// directly. Deterministic given its arguments; zero dependencies.
 //
 // The rule mirrors `bucketPromptCosts` in server.ts EXACTLY, because the band
 // the client paints must cover the same window the cost chip was computed over:

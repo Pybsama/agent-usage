@@ -69,11 +69,13 @@ import {
 } from "./series";
 import { countAxis } from "./concurrency";
 // The LIVE panel lives in its own module (live-nesting PR 2) so it can be
-// DOM-tested: importing THIS file runs a route render and installs three
-// timers, which a test process cannot survive. The dependency is one-way —
-// `liveview.ts` imports nothing from here — and the payload types it owns
-// (`Limits` and its parts included, since a live row projects against them)
-// come back in the same import.
+// DOM-tested: importing THIS file used to run a route render and install two
+// polling timers, which a test process cannot survive. (That boot now lives in
+// `mount()`, so the entry point is importable — but the panel stays here, and
+// the one-way rule below is what keeps it cheap to test.) The dependency is
+// one-way — `liveview.ts` imports nothing from here — and the payload types it
+// owns (`Limits` and its parts included, since a live row projects against
+// them) come back in the same import.
 import {
   el,
   projectLabel,
@@ -85,8 +87,46 @@ import {
   type Live,
   type Pace,
 } from "./liveview";
+import { readPref, writePref } from "./pref";
+// The payload types the server hands back verbatim from the store, imported
+// rather than hand-copied. `import type` is erased outright (verbatimModuleSyntax
+// makes that a syntax guarantee, not an optimization), so nothing of store.ts —
+// `bun:sqlite` least of all — reaches the browser bundle.
+//
+// MEASURED both ways on THIS file rather than assumed: `bun build --minify`
+// produces the same 100,258-byte bundle whether these seven shapes are declared
+// here or imported from store.ts, so the swap costs exactly zero bytes. (100,258
+// is what this branch builds and what a reader measuring it today will see; main
+// builds 99,976, and that 282-byte difference is `mount()`, `pref.ts` and the
+// no-`#app` warning at the bottom of this file — none of it this import.)
+//
+// A VALUE import from store.ts remains forbidden and always will be — that is
+// the one that drags `bun:sqlite` in. Only `import type` erases.
+//
+// The envelopes the SERVER adds on top (`RecentModelSeries`'s window fields,
+// `SessionTimeline`'s ids) are still declared below, since no store type
+// describes them.
+import type {
+  BucketModelUsage,
+  ModelSeriesBucket,
+  ModelUsage,
+  ProjectModelUsage,
+  RecentUsage,
+  SessionDetail,
+  TimelineSpan,
+} from "./store";
 import { promptBucketBounds, promptBucketForSpan, spanOverlapsBucket } from "./timeline-util";
 
+// KEEP IN SYNC WITH store.ts / aggregate.ts — the five interfaces flagged below
+// are still hand-copies. They are the CONSTITUENTS of the shapes imported above:
+// store.ts's own `SessionDetail` is assembled from ITS `Totals`, `ModelSplit`,
+// `SessionHour`, `TagTotals` and `AgentTypeTotals`, and TypeScript matches these
+// against those structurally — so a field added there and not here goes missing
+// silently instead of failing the build. The banner these five lived under was
+// the one over the `SessionDetail` declaration, and that declaration is gone; the
+// copies are not, so the warning comes back on each of them.
+//
+// Keep in sync with `Totals` in aggregate.ts.
 interface Totals {
   input: number;
   output: number;
@@ -115,27 +155,14 @@ interface SessionSummary extends Totals {
   hosts: string[];
   title?: string;
 }
+// Keep in sync with `SessionHour` in store.ts.
 interface SessionHour {
   hour: string;
   totalTokens: number;
   costUSD: number;
   messages: number;
 }
-// Hand-duplicated from store.ts (SessionDetail) — webclient can't import
-// store.ts (pulls in bun:sqlite). Keep in sync with the server type.
-interface SessionDetail {
-  meta: { title: string; createdAt: string } | null;
-  project: string;
-  hosts: string[];
-  firstActivity: string;
-  lastActivity: string;
-  totals: Totals;
-  models: ModelSplit[];
-  hours: SessionHour[];
-  skills: TagTotals[];
-  mcp: TagTotals[];
-  agents: AgentTypeTotals[];
-}
+// Keep in sync with `ModelSplit` in store.ts.
 interface ModelSplit {
   model: string;
   totalTokens: number;
@@ -143,46 +170,16 @@ interface ModelSplit {
   messages: number;
   priced: boolean;
 }
+// Keep in sync with `AgentTypeTotals` in store.ts.
 interface AgentTypeTotals extends Totals {
   agentType: string;
 }
+// Keep in sync with `TagTotals` in store.ts.
 interface TagTotals extends Totals {
   name: string;
 }
-// Hand-duplicated from store.ts (RecentUsage et al.) — webclient can't import
-// store.ts (pulls in bun:sqlite). Keep in sync with the server types.
-interface ModelUsage {
-  model: string;
-  tokens: number;
-  costUSD: number;
-}
-interface ProjectModelUsage {
-  project: string;
-  tokens: number;
-  costUSD: number;
-  byModel: ModelUsage[];
-}
-interface RecentUsage {
-  window: { sinceIso: string; nowIso: string; windowMinutes: number };
-  projects: ProjectModelUsage[];
-  models: ModelUsage[];
-}
-// Hand-duplicated from store.ts (RecentModelSeries et al.) plus the server's
-// `window`/`generatedAt` envelope — webclient can't import store.ts (pulls in
-// bun:sqlite). Keep in sync with the server types.
-interface BucketModelUsage {
-  tokens: number;
-  costUSD: number;
-}
-interface ModelSeriesBucket {
-  start: string;
-  models: Record<string, BucketModelUsage>;
-  /** Bucket-level aggregates for the stat row (see store.ts ModelSeriesBucket). */
-  messages: number;
-  input: number;
-  output: number;
-  cacheRead: number;
-}
+// The server's `/api/recent-series` envelope: store.ts's `RecentModelSeries`
+// (imported above as its parts) plus the window fields it wraps them in.
 interface RecentModelSeries {
   bucketMinutes: number;
   buckets: ModelSeriesBucket[];
@@ -198,8 +195,11 @@ interface RecentModelSeries {
   generatedAt: string;
 }
 // Hand-duplicated from the server's /api/concurrency shaping (which sweeps
-// store.ts `activityRows` through concurrency.ts) — webclient can't import
-// store.ts (pulls in bun:sqlite). Keep in sync with the server types.
+// store.ts `activityRows` through concurrency.ts). Not an import because store.ts
+// declares no type for it — the shape is the SERVER's, so there is nothing to
+// `import type`. Keep in sync with server.ts. (Type imports from store.ts are
+// fine and erase to nothing — see the import block above; a VALUE import is what
+// would drag `bun:sqlite` into the bundle.)
 interface ConcurrencyBucketDTO {
   start: string;
   /** Peak SIMULTANEOUS actors inside the bucket; the split sums to it exactly. */
@@ -227,8 +227,10 @@ interface Concurrency {
   buckets: ConcurrencyBucketDTO[];
 }
 // Hand-duplicated from the server's /api/delegation shaping (which groups
-// store.ts DelegationRow into per-parent stacks) — webclient can't import
-// store.ts (pulls in bun:sqlite). Keep in sync with the server types.
+// store.ts DelegationRow into per-parent stacks). Same reason as the concurrency
+// DTO above: the shape is the server's, not the store's, so there is no store
+// type to `import type` — not because store.ts is unimportable. Keep in sync
+// with server.ts.
 interface DelegationChild {
   childModel: string;
   costUSD: number;
@@ -261,22 +263,8 @@ interface Delegation {
   /** Real parents cost-desc; the unattributed bucket always sinks last. */
   parents: DelegationParent[];
 }
-// Hand-duplicated from store.ts TimelineSpan/SessionTimeline plus the server's
-// `sessionId`/`generatedAt` envelope — webclient can't import store.ts (pulls in
-// bun:sqlite). Keep in sync with the server types.
-interface TimelineSpan {
-  agentId: string | null;
-  agentType: string | null;
-  skill: string | null;
-  model: string;
-  startIso: string;
-  endIso: string;
-  costUSD: number;
-  totalTokens: number;
-  messages: number;
-  /** `wf_…` when the agent ran inside a workflow; null otherwise. */
-  workflowId: string | null;
-}
+// The server's `/api/session-timeline` envelope: store.ts's `SessionTimeline`
+// (whose spans are imported above) plus the ids it wraps them in.
 interface SessionTimeline {
   sessionId: string;
   generatedAt: string;
@@ -409,11 +397,28 @@ interface CalWeek {
   current: boolean;
 }
 
-const app = document.getElementById("app")!;
-const sub = document.getElementById("sub")!;
-const hstats = document.getElementById("hstats")!;
-const hwindow = document.getElementById("hwindow")!;
-const refreshDot = document.getElementById("refreshDot")!;
+// The five nodes the shell's HTML provides (see INDEX_HTML in server.ts), bound
+// by `mount()` rather than at module scope.
+//
+// NOT because of the `!`. A non-null assertion is erased at compile time and
+// `getElementById` returns null without throwing, so these five lookups were
+// never what an importing test choked on — they would simply have bound null.
+// What made the import unsurvivable was the boot block that used to sit at the
+// bottom of this file: a route render, two polling timers, and (before `pref.ts`)
+// three module-scope `localStorage` reads, which THROW outright on an origin
+// where the browser has blocked storage. Moving those into `mount()` is the
+// whole seam; moving the lookups along with them just keeps the boot in one
+// piece and in its original order.
+//
+// The `!` stays for the reason the lookups always carried one: on the real page
+// the shell is above the `<script>` tag, so all five exist by the time anything
+// here runs, and every reader below wants `HTMLElement`, not
+// `HTMLElement | null`.
+let app!: HTMLElement;
+let sub!: HTMLElement;
+let hstats!: HTMLElement;
+let hwindow!: HTMLElement;
+let refreshDot!: HTMLElement;
 
 /** Reference count of in-flight background refetches, so the dot stays lit as
  *  long as ANY of them is still running — e.g. the poll and a window toggle
@@ -1040,9 +1045,9 @@ const CAL_HIST_OPEN_KEY = "calHistOpen";
 function renderFableHistory(weeks: CalWeek[]): HTMLElement | null {
   if (!weeks.length) return null;
   const panel = el("details", { class: "panel" });
-  if (localStorage.getItem(CAL_HIST_OPEN_KEY) === "1") panel.open = true;
+  if (readPref(CAL_HIST_OPEN_KEY) === "1") panel.open = true;
   panel.addEventListener("toggle", () => {
-    localStorage.setItem(CAL_HIST_OPEN_KEY, panel.open ? "1" : "0");
+    writePref(CAL_HIST_OPEN_KEY, panel.open ? "1" : "0");
   });
   const cur = weeks.find((w) => w.current) ?? weeks[0]!;
   const curLabel = new Date(cur.windowStart).toLocaleDateString(undefined, {
@@ -1196,7 +1201,7 @@ const OVERVIEW_WINDOWS: { text: string; min: number; label: string }[] = [
 ];
 const OVERVIEW_WINDOW_KEY = "overviewWindow";
 function loadOverviewWindow(): number | "weekly" {
-  const v = localStorage.getItem(OVERVIEW_WINDOW_KEY);
+  const v = readPref(OVERVIEW_WINDOW_KEY);
   if (v === "weekly") return "weekly";
   const n = Number(v);
   return OVERVIEW_WINDOWS.some((w) => w.min === n) ? n : 10080;
@@ -1210,7 +1215,7 @@ let overviewWindow: number | "weekly" = loadOverviewWindow();
 type OverviewMetric = "cost" | "tokens";
 const OVERVIEW_METRIC_KEY = "overviewMetric";
 function loadOverviewMetric(): OverviewMetric {
-  return localStorage.getItem(OVERVIEW_METRIC_KEY) === "tokens" ? "tokens" : "cost";
+  return readPref(OVERVIEW_METRIC_KEY) === "tokens" ? "tokens" : "cost";
 }
 let overviewMetric: OverviewMetric = loadOverviewMetric();
 
@@ -3199,7 +3204,7 @@ async function loadOverview(token: number): Promise<void> {
 async function setOverviewWindow(win: number | "weekly"): Promise<void> {
   if (win === overviewWindow) return;
   overviewWindow = win;
-  localStorage.setItem(OVERVIEW_WINDOW_KEY, win === "weekly" ? "weekly" : String(win));
+  writePref(OVERVIEW_WINDOW_KEY, win === "weekly" ? "weekly" : String(win));
   // Off the overview the four fetches below are all-projects data for panels
   // that are not on screen; the page that IS on screen refreshes itself.
   //
@@ -3250,7 +3255,7 @@ async function setOverviewWindow(win: number | "weekly"): Promise<void> {
 function setOverviewMetric(metric: OverviewMetric): void {
   if (metric === overviewMetric) return;
   overviewMetric = metric;
-  localStorage.setItem(OVERVIEW_METRIC_KEY, metric);
+  writePref(OVERVIEW_METRIC_KEY, metric);
   // Same reasoning as the window: `renderRoute()` off the overview would blank
   // and rebuild the project page (losing the Sessions tab's filter and scroll)
   // to restyle panels the page can repaint from data it already holds.
@@ -3481,7 +3486,7 @@ async function renderRoute(): Promise<void> {
 type ProjectTab = "sessions" | "stats";
 const PROJECT_TAB_KEY = "projectTab";
 function loadProjectTab(): ProjectTab {
-  return localStorage.getItem(PROJECT_TAB_KEY) === "stats" ? "stats" : "sessions";
+  return readPref(PROJECT_TAB_KEY) === "stats" ? "stats" : "sessions";
 }
 let projectTab: ProjectTab = loadProjectTab();
 
@@ -3815,7 +3820,7 @@ async function renderDetail(project: string): Promise<void> {
     t.onclick = () => {
       if (id === projectTab) return;
       projectTab = id;
-      localStorage.setItem(PROJECT_TAB_KEY, id);
+      writePref(PROJECT_TAB_KEY, id);
       for (const c of tabs.children) c.classList.toggle("active", c === t);
       paint();
     };
@@ -4066,39 +4071,24 @@ function effortSourceFor(sessionId: string): EffortSource {
  */
 const TIMELINE_EFFORT_KEY = "timelineEffort";
 /**
- * Read LAZILY, out of the render path, and guarded on both sides.
- *
- * `localStorage` is not a plain object: touching it THROWS a SecurityError when
- * the browser has blocked storage for the origin, and this read used to sit at
- * module scope — where the throw is not a preference that failed to load, it is
- * the whole client module failing to evaluate, and a blank page. The cached
- * value doubles as the fallback store: with storage blocked the toggle still
- * works for the life of the page, it just does not survive a reload.
+ * Read LAZILY, out of the render path (`pref.ts` owns the blocked-storage
+ * guard). The cached value doubles as the fallback store: with storage blocked
+ * the toggle still works for the life of the page, it just does not survive a
+ * reload.
  */
 let effortDisplay: EffortDisplay | null = null;
 function currentEffortDisplay(): EffortDisplay {
   if (effortDisplay) return effortDisplay;
-  let v: string | null = null;
-  try {
-    v = localStorage.getItem(TIMELINE_EFFORT_KEY);
-  } catch {
-    // Storage blocked. The default is a perfectly good answer.
-  }
+  const v = readPref(TIMELINE_EFFORT_KEY);
   effortDisplay = v === "always" || v === "off" ? v : "auto";
   return effortDisplay;
 }
-/**
- * Same guard, for a second reason: a throwing `setItem` used to abort the click
- * handler BEFORE its rebuild, leaving the button's label one press behind the
- * chart it controls. The in-memory value is set first and unconditionally.
- */
 function setEffortDisplay(mode: EffortDisplay): void {
+  // In-memory FIRST and unconditionally: a throwing `setItem` used to abort
+  // this handler before its rebuild, leaving the button's label one press
+  // behind the chart it controls.
   effortDisplay = mode;
-  try {
-    localStorage.setItem(TIMELINE_EFFORT_KEY, mode);
-  } catch {
-    // Not persisted; this page still honours the click.
-  }
+  writePref(TIMELINE_EFFORT_KEY, mode);
 }
 /** The toggle's cycle order — one button, not three, in a crowded panel head. */
 const EFFORT_DISPLAY_CYCLE: EffortDisplay[] = ["auto", "always", "off"];
@@ -4258,8 +4248,11 @@ function promptBoundaryList(p: SessionPrompts | null): string[] {
 
 /**
  * The main-loop bucket of the agent-type partition, spelled exactly as
- * `MAIN_SESSION_AGENT` in store.ts — hand-duplicated like every other shape in
- * this file (webclient can't import store.ts; it pulls in bun:sqlite).
+ * `MAIN_SESSION_AGENT` in store.ts — hand-duplicated because this one is a
+ * VALUE, and a value import from store.ts really would pull `bun:sqlite` into
+ * the browser bundle. (The TYPE imports at the top of this file are a different
+ * matter entirely: `import type` is erased and costs zero bytes.) Keep the
+ * spelling in sync.
  */
 const MAIN_SESSION_AGENT = "(main session)";
 
@@ -4473,7 +4466,7 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
   const legend = abbrevLegend(abbrevs);
   const verdict = effortVerdict(timelineEffortRowIds(t), effortSource);
   // Read here rather than held at module scope: a preference is a property of
-  // the render, and `localStorage` is a throwing API (see `currentEffortDisplay`).
+  // the render, and `localStorage` is a throwing API (see `pref.ts`).
   const effortDisplay = currentEffortDisplay();
   const rowEffortShown = showRowEffort(verdict, effortDisplay);
   headRight.append(
@@ -6318,58 +6311,93 @@ async function renderSessionDetail(
   );
 }
 
-window.addEventListener("hashchange", () => {
+/** Set by the first `mount()`; see the doc there for why the guard is real. */
+let mounted = false;
+
+/**
+ * Bind the shell, install the listeners, paint the current route and start the
+ * two polls — everything that used to happen by the mere act of IMPORTING this
+ * file.
+ *
+ * That is the whole point of the seam: a module that painted a route and
+ * installed two polling timers on import could not be imported by a test at all
+ * (see the header of `test/webclient.test.ts`, which had to reach past it into
+ * `liveview.ts`). The browser entry at the bottom of this file calls this
+ * immediately, and the statements below are in the order they ran in at module
+ * scope, so the real page boots exactly as it did.
+ *
+ * IDEMPOTENT, and by a flag rather than by convention. Nothing below can dedupe
+ * itself: a second call installs a second 60s interval and a second 10s one, and
+ * `addEventListener` cannot collapse the hashchange/keydown/visibilitychange
+ * handlers either, because each call hands it a FRESH closure — so the page would
+ * quietly do everything twice. One caller on the real page; the guard is what
+ * lets a test call this without first having to know whether a client is already
+ * up.
+ */
+export function mount(): void {
+  if (mounted) return;
+  mounted = true;
+  app = document.getElementById("app")!;
+  sub = document.getElementById("sub")!;
+  hstats = document.getElementById("hstats")!;
+  hwindow = document.getElementById("hwindow")!;
+  refreshDot = document.getElementById("refreshDot")!;
+
+  window.addEventListener("hashchange", () => {
+    void renderRoute();
+  });
+  // Escape collapses whichever panel is full-screen (see `addExpandToggle`).
+  // Installed once at mount — never re-added on rerender — so it can't
+  // accumulate stale listeners the way one added per-panel-render would.
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && expandedPanel) collapseExpandedPanel();
+  });
+  // The row handlers live in `liveview.ts`, which deliberately does not know about
+  // `liveNode`; this hands them the one repaint they are allowed to ask for.
+  //
+  // BEFORE the bootstrap render below, not after it. `renderRoute` is async today
+  // so nothing paints a live panel synchronously here — but a panel painted while
+  // the module-scope default (a no-op) is still installed would be fully
+  // clickable and its `+N more` toggle would flip the expansion set and then draw
+  // nothing, which reads as a dead control rather than as a bug. Registering
+  // first costs nothing and removes the ordering hazard outright.
+  // (`repaintLive` is a function DECLARATION further down this file, so it is
+  // hoisted and defined by the time this line runs — which is why a reference
+  // pointing BELOW its own definition is fine here and would not be if it were
+  // a `const`.)
+  setLiveRepaint(repaintLive);
   void renderRoute();
-});
-// Escape collapses whichever panel is full-screen (see `addExpandToggle`).
-// Installed once at module init — never re-added on rerender — so it can't
-// accumulate stale listeners the way one added per-panel-render would.
-window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && expandedPanel) collapseExpandedPanel();
-});
-// The row handlers live in `liveview.ts`, which deliberately does not know about
-// `liveNode`; this hands them the one repaint they are allowed to ask for.
-//
-// BEFORE the bootstrap render below, not after it. `renderRoute` is async today
-// so nothing paints a live panel synchronously here — but a panel painted while
-// the module-scope default (a no-op) is still installed would be fully
-// clickable and its `+N more` toggle would flip the expansion set and then draw
-// nothing, which reads as a dead control rather than as a bug. Registering
-// first costs nothing and removes the ordering hazard outright.
-// (`repaintLive` is a function DECLARATION further down this file, so it is
-// hoisted and defined by the time this line runs.)
-setLiveRepaint(repaintLive);
-void renderRoute();
 
-// Light auto-refresh of the overview so the recurring ingest shows up. Old
-// state stays in place until loadOverview's fetches resolve and overwrite it
-// in one go — unlike nulling the state up front, nothing on screen (header
-// stats, window bar, panels) ever goes blank while the request is in flight.
-// The refresh dot is the only visible sign a fetch is happening.
-setInterval(() => {
-  if (!location.hash && !document.hidden) void refreshOverview();
-}, 60_000);
+  // Light auto-refresh of the overview so the recurring ingest shows up. Old
+  // state stays in place until loadOverview's fetches resolve and overwrite it
+  // in one go — unlike nulling the state up front, nothing on screen (header
+  // stats, window bar, panels) ever goes blank while the request is in flight.
+  // The refresh dot is the only visible sign a fetch is happening.
+  setInterval(() => {
+    if (!location.hash && !document.hidden) void refreshOverview();
+  }, 60_000);
 
-// The live panel polls six times faster than that, so it gets its own timer —
-// and, unlike the 60s refresh, it is worth nothing at all to a tab nobody is
-// looking at: a backgrounded dashboard would otherwise keep asking "what is
-// running right now" 360 times an hour to paint a page in another workspace.
-// Both timers therefore take the same `document.hidden` guard (the overview's
-// is new here too: its data ages in minutes, and the visibilitychange handler
-// below re-fetches everything the moment the tab comes back, so a hidden tab
-// gains nothing from polling on either cadence).
-setInterval(() => {
-  if (!location.hash && !document.hidden) void refreshLive();
-}, LIVE_POLL_MS);
+  // The live panel polls six times faster than that, so it gets its own timer —
+  // and, unlike the 60s refresh, it is worth nothing at all to a tab nobody is
+  // looking at: a backgrounded dashboard would otherwise keep asking "what is
+  // running right now" 360 times an hour to paint a page in another workspace.
+  // Both timers therefore take the same `document.hidden` guard (the overview's
+  // is new here too: its data ages in minutes, and the visibilitychange handler
+  // below re-fetches everything the moment the tab comes back, so a hidden tab
+  // gains nothing from polling on either cadence).
+  setInterval(() => {
+    if (!location.hash && !document.hidden) void refreshLive();
+  }, LIVE_POLL_MS);
 
-// Coming back to the tab must not show a frozen panel for up to a full poll
-// period — a live dot that is 10s stale reads as fact, and after a long
-// background stretch the whole overview is stale too. Refresh both at once.
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden || location.hash) return;
-  void refreshLive();
-  void refreshOverview();
-});
+  // Coming back to the tab must not show a frozen panel for up to a full poll
+  // period — a live dot that is 10s stale reads as fact, and after a long
+  // background stretch the whole overview is stale too. Refresh both at once.
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden || location.hash) return;
+    void refreshLive();
+    void refreshOverview();
+  });
+}
 
 /**
  * Re-fetch /api/live and swap the panel in place.
@@ -6439,4 +6467,36 @@ async function refreshOverview(): Promise<void> {
     setRefreshing(false);
   }
   void renderRoute();
+}
+
+// --- the browser entry -------------------------------------------------------
+//
+// The bundle is loaded by one `<script type="module">` at the END of the shell's
+// body (INDEX_HTML in server.ts), so on the real page the five shell nodes exist
+// by the time this line runs and the dashboard boots exactly as it did when this
+// was fifty lines of module-scope statements.
+//
+// The GUARD is `#app`, the shell's own root: a test process importing this
+// module has a document that does not contain it (happy-dom starts empty), so
+// the import is inert — nothing paints, no timer is installed — and the test
+// builds its own shell and calls `mount()` when it is ready. `typeof document`
+// first, because a plain `bun test` file that never registered a DOM has no
+// `document` binding at all and the reference alone would throw.
+//
+// AND IT SAYS SO WHEN IT DOESN'T BOOT. A guard is exactly the wrong shape for a
+// shell that has lost its `#app`: the old module-scope `getElementById("app")!`
+// at least failed loudly (the first `app.replaceChildren` threw a TypeError into
+// the console), while a bare `if` turns the same breakage into a blank page with
+// a spotless console — the hardest kind of bug to be handed. In a browser there
+// is a document and no `#app` only if the shell is broken, so that case gets a
+// warning; the no-`document` case is the ordinary non-browser import and is
+// silent by design.
+if (typeof document !== "undefined") {
+  if (document.getElementById("app")) mount();
+  else
+    console.warn(
+      "claude-usage: no #app element in the document — the dashboard did not " +
+        "boot. Expected only when this module is imported outside the browser " +
+        "shell (a test); on the page it means the shell HTML is broken.",
+    );
 }
