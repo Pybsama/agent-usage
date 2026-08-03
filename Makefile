@@ -59,7 +59,7 @@ help: ## Show this help
 # path/to/Makefile` keeps the caller's — and a bare ./node_modules was the one
 # recipe path that assumed otherwise.
 .PHONY: typecheck
-typecheck: ## Type-check src/ and test/ with the pinned tsc (no emit)
+typecheck: ## Type-check src/, test/ and scripts/ with the pinned tsc (no emit)
 	$(BUN) install --frozen-lockfile
 	$(REPO)/node_modules/.bin/tsc --noEmit
 

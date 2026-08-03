@@ -14,7 +14,7 @@
 import { homedir, tmpdir } from "node:os";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { UsageScanner } from "../src/scan";
+import { makeScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
 import { localDate } from "../src/aggregate";
 
@@ -25,8 +25,10 @@ const dbPath = join(dir, "usage.db");
 function ingest(): { total: number; newRows: number; store: SqliteStore } {
   const store = new SqliteStore(dbPath);
   const before = store.count();
-  const scanner = new UsageScanner({ cursors: store, rows: store });
-  scanner.scan(roots);
+  // The full production sink set, not just cursors+rows: this script is the
+  // acceptance check for what an ingest actually writes, so it must exercise
+  // the same wiring `usage ingest` does.
+  makeScanner(store).scan(roots);
   const total = store.count();
   return { total, newRows: total - before, store };
 }

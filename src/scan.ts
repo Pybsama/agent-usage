@@ -266,7 +266,14 @@ export class UsageScanner {
   readonly messageTags = new Map<string, MessageTag>();
   /** sessionId -> harvested title for the default in-memory backend. */
   readonly sessionMeta = new Map<string, SessionMeta>();
-  private readonly memCursors = new Map<string, FileCursor>();
+  /**
+   * file -> cursor for the default in-memory backend. Public like its five
+   * siblings so the differential test can compare this sink too: a scan's
+   * cursors are the one output that message-id dedup MASKS — drop the `cursors`
+   * sink from `makeScanner` and every row/link/tag still lands, because the
+   * re-read is idempotent. Only reading the cursors back catches it.
+   */
+  readonly cursors = new Map<string, FileCursor>();
   private readonly cursorStore: CursorStore;
   private readonly rowStore: RowStore;
   private readonly linkStore: AgentLinkStore;
@@ -277,7 +284,7 @@ export class UsageScanner {
 
   constructor(opts: ScannerOptions = {}) {
     this.isProjectRoot = opts.isProjectRoot ?? gitProjectRoot;
-    this.cursorStore = opts.cursors ?? new MapCursorStore(this.memCursors);
+    this.cursorStore = opts.cursors ?? new MapCursorStore(this.cursors);
     this.rowStore = opts.rows ?? new MapRowStore(this.rows);
     this.linkStore = opts.links ?? new MapLinkStore(this.agentLinks);
     this.agentTypeStore =
@@ -476,6 +483,60 @@ export class UsageScanner {
       openSkills: openSkills.size ? [...openSkills] : undefined,
     });
   }
+}
+
+/**
+ * A backend that can absorb EVERY kind of thing an ingest produces — what
+ * `SqliteStore` is. Spelled as an intersection of the individual sink
+ * interfaces rather than as one nominal type so ANY object satisfying all six
+ * methods qualifies structurally — no `implements IngestStore` declaration, and
+ * no coupling of the store to this module.
+ *
+ * The intersection itself demands all six: what lets a test double back a
+ * SINGLE sink is `ScannerOptions`' optional fields, which take the sinks one by
+ * one and default the rest to the `Map*Store`s.
+ */
+export type IngestStore = CursorStore &
+  RowStore &
+  AgentLinkStore &
+  AgentTypeStore &
+  TagStore &
+  SessionMetaStore;
+
+/**
+ * The one way production code builds a scanner: every sink wired to `store`.
+ *
+ * Before this existed the four production call sites each hand-wrote the option
+ * object, and two of them — the `ingest` and `sync` CLI paths in main.ts —
+ * omitted `sessionMeta`. Omitting a sink does not fail, it FALLS BACK to the
+ * in-memory default: whichever path reached a transcript first harvested its
+ * title into a Map that was discarded at process exit, while persisting the
+ * cursor that stops the next scan from ever re-reading those bytes. The title
+ * was lost for good.
+ *
+ * The `Required<…>` annotation on the literal below is the guard against a
+ * repeat: add a sink to `ScannerOptions` and this stops compiling until it is
+ * wired here too.
+ *
+ * `UsageScanner`'s own optional-opts constructor is deliberately left alone —
+ * its `Map*Store` defaults are the reference implementation that
+ * test/ingest-differential.test.ts checks the SQLite sinks against.
+ */
+export function makeScanner(
+  store: IngestStore,
+  isProjectRoot?: IsProjectRoot,
+): UsageScanner {
+  const sinks: Required<Omit<ScannerOptions, "isProjectRoot">> = {
+    cursors: store,
+    rows: store,
+    links: store,
+    agentTypes: store,
+    tags: store,
+    sessionMeta: store,
+  };
+  // `isProjectRoot: undefined` is what the constructor's `?? gitProjectRoot`
+  // already expects, so the default needs no branch here.
+  return new UsageScanner({ ...sinks, isProjectRoot });
 }
 
 /** Yield every `*.jsonl` path under `dir`, recursively. */

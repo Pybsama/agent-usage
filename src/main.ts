@@ -19,7 +19,7 @@
 import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { UsageScanner, type RootConfig } from "./scan";
+import { makeScanner, type RootConfig } from "./scan";
 import { MAIN_SESSION_AGENT, SqliteStore } from "./store";
 import { DEFAULT_CALIBRATION_PATH, startServer } from "./server";
 import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
@@ -128,14 +128,7 @@ function ingest(argv: string[]): void {
     console.log(`--relink: cleared ${num(cleared)} main-transcript cursors`);
   }
   const before = store.count();
-  const scanner = new UsageScanner({
-    cursors: store,
-    rows: store,
-    links: store,
-    agentTypes: store,
-    tags: store,
-  });
-  scanner.scan(roots);
+  makeScanner(store).scan(roots);
   const after = store.count();
   store.close();
 
@@ -349,14 +342,7 @@ function sync(argv: string[]): void {
   const roots = rootsFromConfig(cfg);
   const store = openStore(db === DEFAULT_DB && cfg.db ? cfg.db : db);
   const before = store.count();
-  const scanner = new UsageScanner({
-    cursors: store,
-    rows: store,
-    links: store,
-    agentTypes: store,
-    tags: store,
-  });
-  scanner.scan(roots);
+  makeScanner(store).scan(roots);
   const after = store.count();
   store.close();
 

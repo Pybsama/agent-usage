@@ -14,7 +14,7 @@ import {
   parseEntry,
   userPromptFromEntry,
 } from "./parse";
-import { UsageScanner, type RootConfig } from "./scan";
+import { makeScanner, type RootConfig } from "./scan";
 import type { SqliteStore, MetricsRow, SessionMessageRow } from "./store";
 import { AGENT_FILE_RE, shortHostname, UNATTRIBUTED_PARENT } from "./store";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
@@ -2096,15 +2096,7 @@ export function runIngest(
 ): number {
   if (!roots.length) return 0;
   const before = store.count();
-  const scanner = new UsageScanner({
-    cursors: store,
-    rows: store,
-    links: store,
-    agentTypes: store,
-    tags: store,
-    sessionMeta: store,
-  });
-  scanner.scan(roots);
+  makeScanner(store).scan(roots);
   return store.count() - before;
 }
 
