@@ -712,6 +712,14 @@ function limitCard(opts: {
   projectedPct?: number | null;
   /** 0–1 of the window elapsed: the on-track mark (even burn to the reset). */
   tickFraction?: number | null;
+  /**
+   * Drawn INSTEAD of the flat bar when present (the weekly card's burn-up
+   * chart — see `weeklyWhenChart`). It carries the same three readings the bar
+   * does, over time rather than at a point: the fill becomes the curve, the
+   * projection ghost becomes the dashed continuation, the on-track tick becomes
+   * the even-burn diagonal. Passing both would say the same thing twice.
+   */
+  chart?: Node | null;
   notes?: (string | Node)[];
   title?: string; // hover detail for the whole card
 }): HTMLElement {
@@ -739,6 +747,11 @@ function limitCard(opts: {
     // The number itself turns amber/red past the shared thresholds (the bar
     // always carries the ramp color); below the warn mark it stays default.
     if (used >= GAUGE_WARN_PCT) pct.style.color = gaugeColor(used);
+    // The chart is the bar's replacement, not its companion — see `chart`.
+    if (opts.chart) {
+      card.append(pct, opts.chart);
+      return finish(card, opts);
+    }
     const track = el("div", { class: "limit-track" });
     const fill = el("div", { class: "limit-fill" });
     fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
@@ -779,6 +792,11 @@ function limitCard(opts: {
     }
     card.append(pct, track);
   }
+  return finish(card, opts);
+}
+
+/** The tail every `limitCard` body shares: the note lines, then the hover. */
+function finish(card: HTMLElement, opts: { notes?: (string | Node)[]; title?: string }): HTMLElement {
   for (const note of opts.notes ?? []) {
     card.append(typeof note === "string" ? el("div", { class: "limit-note" }, note) : note);
   }
@@ -882,8 +900,266 @@ function paceNotes(p: Pace): HTMLElement[] {
   return [rates, verdict];
 }
 
+/**
+ * Plot-area height of the weekly burn-up chart, in px (== viewBox units). The
+ * card is ~700px wide at full span, so this is a ~10:1 box — enough to read a
+ * plateau against a climb without the card growing taller than the two it sits
+ * under.
+ */
+export const WHEN_H = 72;
+/**
+ * Headroom above the 100% line, in the same units. The cap line needs its whole
+ * stroke inside the box, and a projection that overruns the cap has to have
+ * somewhere to be drawn — pinning 100% to y=0 put both half outside it.
+ */
+export const WHEN_TOP_PAD = 4;
+/**
+ * viewBox width. The SVG stretches to whatever width the card has
+ * (`preserveAspectRatio: none`), so this is an ASPECT, not a size — which is
+ * why this chart needs none of the `chartWidth()` measuring machinery the
+ * series/concurrency panels use. Strokes carry `vector-effect` so the
+ * stretching cannot thicken them; every label is HTML, not SVG text, so no
+ * glyph is ever scaled.
+ */
+const WHEN_W = 400;
+
+/**
+ * The weekly card's burn-up chart, which REPLACES that card's flat bar (the 5h
+ * and Fable cards keep theirs). x is time across the real reset-to-reset
+ * window; y is 0–100% of the limit; the curve is cumulative spend.
+ *
+ * The flat bar can only ever answer "how much" and "on pace?" — a week burned
+ * in two days and a week burned evenly draw the IDENTICAL bar. This answers
+ * "when", which is the one question the pacing notes underneath keep implying
+ * ("0.4%/h now" — since when?) without ever showing.
+ *
+ * The anchoring is the load-bearing trick. We do NOT have a sampled history of
+ * the limit percentage: the status line only ever reports the CURRENT value and
+ * `data/ratelimits/<host>.json` is overwritten in place, so there is no curve to
+ * read back. What we do have is per-message cost with timestamps. So we plot
+ * cumulative cost SCALED so that its last point lands exactly on the measured
+ * `usedPercentage`. That way the chart never asserts that dollars and the
+ * limit are the same currency (they are not — cache reads and the weekly cap
+ * price differently); it asserts only the SHAPE of the week, and its endpoint
+ * is the same ground-truth number the card prints above it. A drifting
+ * cost↔limit ratio bends the curve slightly, it can never make the chart
+ * disagree with the gauge.
+ *
+ * Returns null when the shape cannot be trusted — no window, no spend, or a
+ * degenerate span — and the card falls back to the plain bar.
+ */
+export function weeklyWhenChart(series: RecentModelSeries | null, w: LimitWindow): Node | null {
+  if (!series || series.buckets.length === 0) return null;
+  const startMs = Date.parse(series.sinceIso);
+  const nowMs = Date.parse(series.generatedAt);
+  const resetMs = w.resetsAt * 1000;
+  const spanMs = resetMs - startMs;
+  if (!Number.isFinite(startMs) || !Number.isFinite(nowMs) || !(spanMs > 0)) return null;
+
+  const bucketMs = series.bucketMinutes * 60_000;
+  const costs = series.buckets.map((b) =>
+    Object.values(b.models).reduce((a, m) => a + m.costUSD, 0),
+  );
+  const total = costs.reduce((a, c) => a + c, 0);
+  const maxCost = Math.max(...costs);
+  // A window with no recorded spend has no shape to draw; the bar says "0%"
+  // perfectly well on its own.
+  if (!(total > 0) || !(maxCost > 0)) return null;
+
+  const used = w.usedPercentage;
+  const color = gaugeColor(used);
+  const x = (ms: number) => ((ms - startMs) / spanMs) * WHEN_W;
+  const plotH = WHEN_H - WHEN_TOP_PAD;
+  // The clamp is the TOP OF THE BOX, computed from the geometry rather than
+  // guessed: `.when` sets overflow:visible (so the cap's stroke and a modest
+  // overrun both stay drawn), which means a y above 0 is not clipped — it is
+  // painted over the "% used" number above the card. A projection of 260% is
+  // routine on a burst (the bar path clamps it to 100), and a hard-coded 118
+  // here put it 8px into that text.
+  const maxPct = (WHEN_H / plotH) * 100;
+  const y = (pct: number) => WHEN_H - (Math.max(0, Math.min(maxPct, pct)) / 100) * plotH;
+  const nowX = Math.max(0, Math.min(WHEN_W, x(nowMs)));
+
+  const svg = svgEl("svg", {
+    class: "when",
+    viewBox: `0 0 ${WHEN_W} ${WHEN_H}`,
+    preserveAspectRatio: "none",
+    height: String(WHEN_H),
+  });
+
+  // Everything right of "now" is the part of the window still to come. Shaded,
+  // not cropped: the empty space IS the headroom, and cropping it would make a
+  // week that is nearly over look like a week that is nearly full.
+  if (nowX < WHEN_W) {
+    svg.append(
+      svgEl("rect", {
+        x: String(nowX),
+        y: "0",
+        width: String(WHEN_W - nowX),
+        height: String(WHEN_H),
+        fill: "var(--fg)",
+        opacity: "0.04",
+      }),
+    );
+  }
+  for (const ms of dayBoundaries(startMs, resetMs)) {
+    const dx = x(ms);
+    svg.append(
+      svgEl("line", {
+        x1: String(dx), x2: String(dx), y1: "0", y2: String(WHEN_H),
+        stroke: "var(--border)", "stroke-width": "1", "vector-effect": "non-scaling-stroke",
+      }),
+    );
+  }
+  // The cap. The curve running into it is what "empty before the reset" looks
+  // like before the words underneath say it.
+  svg.append(
+    svgEl("line", {
+      x1: "0", x2: String(WHEN_W), y1: String(y(100)), y2: String(y(100)),
+      stroke: "var(--danger)", opacity: "0.5", "stroke-width": "1",
+      "vector-effect": "non-scaling-stroke",
+    }),
+  );
+
+  // Per-bucket spend as a faint underlay: the curve shows the EFFECT of a
+  // burst on the total, these show its intensity. Deliberately low-contrast —
+  // they are texture, and the curve is the reading.
+  const colW = Math.max(1, (bucketMs / spanMs) * WHEN_W - 0.6);
+  series.buckets.forEach((b, i) => {
+    if (costs[i]! <= 0) return;
+    const h = Math.max(0.75, (costs[i]! / maxCost) * (WHEN_H * 0.55));
+    // Clipped to the left edge, because the first bucket can START BEFORE the
+    // window does: `recentByModelBuckets` floors bucket starts onto the global
+    // bucket grid, so `buckets[0].start` precedes `sinceIso` by up to one
+    // bucket (an hour of the live weekly window, whose reset is not on a 3h
+    // boundary). Unclipped that column lands at a negative x and — again,
+    // overflow:visible — paints outside the chart, over the card.
+    const cx = x(Date.parse(b.start));
+    const left = Math.max(0, cx);
+    const w = colW - (left - cx);
+    if (w <= 0) return;
+    svg.append(
+      svgEl("rect", {
+        x: String(left), y: String(WHEN_H - h),
+        width: String(w), height: String(h),
+        fill: "var(--fg)", opacity: "0.16",
+      }),
+    );
+  });
+
+  // The even-burn budget: where the curve would run if the cap were spent at a
+  // constant rate from reset to reset. Above the line is ahead of budget. This
+  // is the same reference the flat bar drew as a single tick — as a line it
+  // reads for the whole week instead of only for right now.
+  svg.append(
+    svgEl("line", {
+      x1: "0", x2: String(WHEN_W), y1: String(y(0)), y2: String(y(100)),
+      stroke: "var(--fg)", opacity: "0.3", "stroke-width": "1",
+      "stroke-dasharray": "3 3", "vector-effect": "non-scaling-stroke",
+    }),
+  );
+
+  // The curve itself, sampled at bucket ENDS (a bucket's spend has landed by
+  // the time it closes, not when it opens) with the last point pulled back to
+  // `now` so the head of the curve sits under the "now" edge rather than at
+  // the end of a bucket that has not finished.
+  let acc = 0;
+  const pts: [number, number][] = [[0, y(0)]];
+  series.buckets.forEach((b, i) => {
+    acc += costs[i]!;
+    pts.push([x(Date.parse(b.start) + bucketMs), y((acc / total) * used)]);
+  });
+  pts[pts.length - 1]![0] = nowX;
+  const d = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(" ");
+  svg.append(
+    svgEl("path", { d: `${d} L ${nowX} ${WHEN_H} L 0 ${WHEN_H} Z`, fill: color, opacity: "0.16" }),
+  );
+  svg.append(
+    svgEl("path", {
+      d, fill: "none", stroke: color, "stroke-width": "1.75",
+      "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke",
+    }),
+  );
+
+  // Where the current rate lands at the reset — the projection the bar drew as
+  // a ghost segment, here as the continuation of the curve it actually
+  // continues. Colored by the projection so a run at the cap goes red before
+  // the curve does.
+  const proj = w.pace?.projectedEndPercentage;
+  if (proj !== null && proj !== undefined && nowX < WHEN_W) {
+    svg.append(
+      svgEl("line", {
+        x1: String(nowX), x2: String(WHEN_W), y1: String(y(used)), y2: String(y(proj)),
+        stroke: gaugeColor(proj), opacity: "0.5", "stroke-width": "1.5",
+        "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke",
+      }),
+    );
+  }
+  // The head of the curve == the number printed above the chart.
+  svg.append(
+    svgEl("circle", { cx: String(nowX), cy: String(y(used)), r: "2.6", fill: color }),
+  );
+
+  const wrap = el("div", { class: "when-wrap" });
+  wrap.title =
+    `${formatUsd(total)} spent across this window, oldest to newest; ` +
+    `the curve is scaled to end on the measured ${Math.round(used)}%. ` +
+    `Dashed diagonal: even burn to the reset.`;
+  wrap.append(svg, dayAxis(startMs, resetMs, nowMs));
+  return wrap;
+}
+
+/**
+ * Local-midnight instants strictly inside `(startMs, endMs)` — the gridlines.
+ *
+ * Steps with `setDate`, NOT by adding 86_400_000: across a DST transition a
+ * local day is 23 or 25 hours, and the fixed step walks off midnight and stays
+ * off. On a window spanning Europe/Oslo's autumn fall-back that produced a
+ * duplicate Sunday cell and labelled every following day one weekday early —
+ * exactly the label/gridline drift the proportional sizing in `dayAxis` exists
+ * to prevent, reintroduced one function down.
+ */
+function dayBoundaries(startMs: number, endMs: number): number[] {
+  const out: number[] = [];
+  const d = new Date(startMs);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + 1);
+  for (; d.getTime() < endMs; d.setDate(d.getDate() + 1)) out.push(d.getTime());
+  return out;
+}
+
+/**
+ * Two-letter weekday ticks under the chart, one cell per local day the window
+ * touches, each sized to that day's ACTUAL share of the window.
+ *
+ * The share is the whole point: a limit window runs reset-to-reset, not
+ * midnight-to-midnight, so the first and last days are partial (this window
+ * opens at noon local). Equal-width cells drift visibly out of step with the
+ * midnight gridlines in the SVG beside them — measured on the live page before
+ * this was proportional, "WE" sat a full half-cell left of Wednesday's line.
+ * Flex-grow off the real durations keeps label and gridline locked together at
+ * any card width, which absolutely-positioned labels would also do but only
+ * while the viewBox stretch factor stayed put.
+ */
+function dayAxis(startMs: number, endMs: number, nowMs: number): HTMLElement {
+  const ax = el("div", { class: "when-axis" });
+  const today = new Date(nowMs).toDateString();
+  const edges = [startMs, ...dayBoundaries(startMs, endMs), endMs];
+  const span = endMs - startMs;
+  for (let i = 0; i < edges.length - 1; i++) {
+    const from = edges[i]!;
+    const d = new Date(from);
+    const label = d.toLocaleDateString(undefined, { weekday: "short" }).slice(0, 2).toUpperCase();
+    const cell = el("span", d.toDateString() === today ? { class: "when-today" } : {}, label);
+    cell.style.flexGrow = String((edges[i + 1]! - from) / span);
+    cell.title = d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+    ax.append(cell);
+  }
+  return ax;
+}
+
 /** Card for a measured status-line window (5h session / weekly all-models). */
-function windowCard(label: string, w: LimitWindow | null): HTMLElement {
+function windowCard(label: string, w: LimitWindow | null, when?: Node | null): HTMLElement {
   const notes: (string | Node)[] = [];
   if (w?.estimate) {
     notes.push(
@@ -899,6 +1175,7 @@ function windowCard(label: string, w: LimitWindow | null): HTMLElement {
     usedPct: w ? w.usedPercentage : null,
     projectedPct: w?.pace?.projectedEndPercentage ?? null,
     tickFraction: w?.pace?.elapsedFraction ?? null,
+    chart: when ?? null,
     notes: notes.length ? notes : undefined,
   });
 }
@@ -1167,10 +1444,20 @@ function renderLimits(l: Limits): HTMLElement {
   }
 
   const cards = el("div", { class: "limit-cards" });
+  // Weekly goes LAST because the last card is the one the row-top grid gives
+  // the full width to (`.row-top .limit-cards > :last-child`, server.ts) — and
+  // the weekly card is now the one that needs it: 56 three-hour buckets in the
+  // ~300px half-slot is five pixels a bucket. 5h and Fable pair off above it,
+  // both of which are a number and a bar and neither of which reads worse
+  // narrow. So the layout change is an APPEND ORDER, not a CSS rewrite.
   cards.append(
     windowCard("5-hour session", s.fiveHour),
-    windowCard("Weekly · all models", s.sevenDay),
     fableCard(l.fable),
+    windowCard(
+      "Weekly · all models",
+      s.sevenDay,
+      s.sevenDay ? weeklyWhenChart(weeklySeries, s.sevenDay) : null,
+    ),
   );
   wrap.append(cards);
   return wrap;
@@ -3067,6 +3354,15 @@ let limits: Limits | null = null;
 let calHistory: CalWeek[] | null = null;
 let recent: RecentUsage | null = null;
 let series: RecentModelSeries | null = null;
+/**
+ * The by-model series over the WEEKLY limit window specifically — the weekly
+ * gauge's burn-up chart (`weeklyWhenChart`). Deliberately separate from
+ * `series`, which follows the shared activity-window toggle: this chart is the
+ * weekly limit card's own body, so it has to stay pinned to the reset-to-reset
+ * window whatever the toggle says, and it must not re-fetch when the toggle
+ * moves. Null when the fetch failed — the card falls back to its flat bar.
+ */
+let weeklySeries: RecentModelSeries | null = null;
 let delegation: Delegation | null = null;
 let concurrency: Concurrency | null = null;
 /**
@@ -3158,6 +3454,12 @@ async function loadOverview(token: number): Promise<void> {
   // that refuses to render its historical panels because one heartbeat endpoint
   // hiccuped would be a strictly worse dashboard than the one before PR 1.
   const livePromise = getJSON<Live>("/api/live").catch(() => null);
+  // Same bargain as the live payload: the weekly gauge's chart is an extra on
+  // top of a gauge that has always worked without it, so its failure degrades
+  // to the flat bar instead of taking the whole overview down with it.
+  const weeklyPromise = getJSON<RecentModelSeries>("/api/recent-series?window=weekly").catch(
+    () => null,
+  );
   const [s, p, m, a, sk, mc, l, c, r, sr, dg, cc] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
@@ -3173,7 +3475,9 @@ async function loadOverview(token: number): Promise<void> {
     getJSON<Concurrency>("/api/concurrency?window=" + overviewWindow),
   ]);
   const lv = await livePromise;
+  const wk = await weeklyPromise;
   if (token !== overviewReq) return; // a window toggle superseded this batch
+  weeklySeries = wk;
   // This request was issued before twelve others were awaited, so it is very
   // often the STALEST live payload in flight — see `acceptLive`.
   acceptLive(lv);

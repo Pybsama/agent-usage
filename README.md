@@ -241,8 +241,9 @@ never a cwd) toggle wherever you click. Totals on every group row are the
 sum of the subtree, and the whole tree reconciles to the flat total. The header bar carries compact today / week /
 month / all-time cost stats (tokens in the tooltip), with a visible warning
 banner when the unknown-model (unpriced) bucket is non-empty. Above the tabs, a
-**realtime usage-limits** card row shows the 5-hour and weekly (7-day) limit
-gauges with reset countdowns, plus a Fable-5 weekly card (see below). An **Agents** tab
+**realtime usage-limits** card row shows the 5-hour limit gauge and a Fable-5
+weekly card with reset countdowns, over a full-width weekly (7-day) card whose
+gauge is a [burn-up chart](#when-during-the-week-did-i-spend-it) (see below). An **Agents** tab
 ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
 real dollars — like the built-in `/usage` insights' subagent list, but priced,
 all-time, and cross-machine; `(main session)` is the non-subagent remainder.
@@ -1431,7 +1432,10 @@ model.
 A percentage and a countdown don't answer the question you actually have
 mid-session: *at the rate I'm going, do I run dry before the reset?* So every
 gauge (5-hour, weekly all-models, and the estimated Fable weekly) also carries a
-`pace` block, computed in `src/pace.ts` and rendered under the bar:
+`pace` block, computed in `src/pace.ts` and rendered under the bar. On the
+weekly all-models card the first two bullets below are drawn into the burn-up
+chart rather than onto a bar — same numbers, same colors, see
+[above](#when-during-the-week-did-i-spend-it):
 
 * **A projection on the bar** — a ghost segment from the current fill to where
   the burn rate lands at the reset, colored by *that* number (so a bar heading
@@ -1475,6 +1479,47 @@ Fable paces the same way, on the **same weekly reset** as the all-models window
 `budget − offset` is the `$` that maps 0→100%. It needs a snapshot for the reset
 instant: with no snapshot at all there's nothing to pace against and the block
 is omitted.
+
+### When during the week did I spend it?
+
+A flat bar answers *how much* and *am I on pace*, but it cannot answer *when*: a
+week burned in two days and a week burned evenly draw the identical bar. So the
+**weekly all-models card** renders its gauge as a **burn-up chart** instead of a
+bar (the 5-hour and Fable cards keep theirs) — x is time across the real
+reset-to-reset window, y is 0–100 % of the limit, and the curve is cumulative
+spend. A flat stretch is a pause; a steep one is a burst.
+
+It reuses the existing series route, so **nothing new is collected**:
+`GET /api/recent-series?window=weekly` already returns ~56 three-hour buckets
+aligned to the actual reset (`resolveWindowSince` → `weeklyWindowFor`, not a
+calendar week). The chart carries the same three readings the bar does, over
+time rather than at a point:
+
+| bar | chart |
+| --- | --- |
+| the fill | the curve |
+| the projection ghost | the dashed continuation past `now` |
+| the on-track tick | the dashed 0→100 % diagonal (even burn to the reset) |
+
+plus a faint per-bucket spend underlay (intensity, where the curve shows
+effect), midnight gridlines with weekday ticks, and the remaining window shaded
+rather than cropped — the empty space on the right *is* the headroom.
+
+**The anchoring is what makes it honest.** There is no history of the limit
+percentage to plot: the status line reports only the *current* value and
+`data/ratelimits/<host>.json` is overwritten in place. What we do have is
+per-message cost with timestamps. So the chart plots cumulative **cost, scaled
+so its last point lands exactly on the measured `usedPercentage`**. It therefore
+never claims dollars and the limit are the same currency (they are not — see the
+Fable offset below for the same mismatch); it claims only the *shape* of the
+week, and its head is by construction the number printed above it. A drifting
+cost↔limit ratio bends the curve slightly — it cannot make the chart disagree
+with the gauge. `test/webclient.test.ts` pins that invariant across three very
+different week shapes.
+
+When the shape isn't worth drawing — no series (the fetch is allowed to fail
+independently), no spend in the window, or a reset instant that has already
+passed — the card falls back to the plain bar.
 
 ### The separate Fable weekly limit
 

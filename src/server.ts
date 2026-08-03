@@ -1283,6 +1283,20 @@ const INDEX_HTML = `<!doctype html>
   .limit-tick { position: absolute; top: -2px; bottom: -2px; width: 2px;
     margin-left: -1px; background: var(--fg); opacity: .85; border-radius: 1px;
     box-shadow: 0 0 0 1px var(--panel); }
+  /* The weekly card's burn-up chart, which stands in for .limit-track there.
+     Stretched to the card (preserveAspectRatio: none), so its height is fixed
+     here and its width is whatever the grid gives it — no measuring pass. */
+  .when { display: block; width: 100%; overflow: visible; }
+  .when-wrap { margin-top: 1px; }
+  /* Weekday ticks. Each cell's flex-grow is set inline to that day's real share
+     of the window (dayAxis in webclient.ts) — the window is reset-to-reset, so
+     its first and last days are PARTIAL and equal cells would drift off the
+     midnight gridlines. basis:0 so grow alone decides the widths. */
+  .when-axis { display: flex; color: var(--muted); font-size: 9.5px;
+    letter-spacing: .04em; margin-top: 1px; }
+  .when-axis span { flex-basis: 0; min-width: 0; text-align: center;
+    overflow: hidden; }
+  .when-axis .when-today { color: var(--fg); }
   .pace-pill { display: inline-block; border-radius: 999px; padding: 0 7px;
     border: 1px solid var(--border); font-size: 10px; letter-spacing: .02em; }
   .pace-pill.ok { color: var(--accent2); border-color: var(--accent2); }
@@ -1381,7 +1395,12 @@ const INDEX_HTML = `<!doctype html>
     align-items: stretch; margin-bottom: 16px; }
   .row-top > div:first-child { display: flex; flex-direction: column; }
   .row-top .limit-cards { flex: 1; grid-template-columns: 1fr 1fr;
-    grid-auto-rows: minmax(0, 1fr); }
+    grid-template-rows: auto minmax(0, 1fr); }
+  /* The LAST card gets the full width — which is why renderLimits appends the
+     weekly card last (see the comment there). It was equal rows while all
+     three cards were a number and a bar; now the bottom one carries a week-long
+     chart, so the top row sizes to its content and the slack goes to the card
+     that can use it. */
   .row-top .limit-cards > :last-child { grid-column: 1 / -1; }
   @media (max-width: 1100px) { .row-top { grid-template-columns: 1fr; } }
   @media (max-width: 560px) { .row-top .limit-cards { grid-template-columns: 1fr; } }

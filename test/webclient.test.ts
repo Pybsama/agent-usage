@@ -1873,3 +1873,227 @@ describe("the client's entry seam", () => {
     location.hash = "";
   });
 });
+
+// --- the weekly gauge's burn-up chart ----------------------------------------
+//
+// The chart replaces the weekly card's bar, so its one non-negotiable property
+// is that it cannot contradict the number printed above it. It is drawn from
+// COST (per-message, with timestamps) while the gauge reads a limit PERCENTAGE
+// off the status line — two different currencies — and the only thing keeping
+// them honest is the scaling in `weeklyWhenChart`, which is invisible in a
+// screenshot and would stay invisible while drifting. Hence a test that reads
+// the curve's head back out of the path data and compares it to the gauge.
+describe("weeklyWhenChart", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const START = Date.parse("2026-07-28T10:00:00.000Z");
+  const RESET = Date.parse("2026-08-04T10:00:00.000Z");
+  const NOW = Date.parse("2026-08-03T18:00:00.000Z");
+  const BUCKET_MIN = 180;
+
+  /** A weekly series whose per-bucket costs are exactly `costs`, oldest first. */
+  function seriesOf(costs: number[]): Parameters<typeof client.weeklyWhenChart>[0] {
+    return {
+      bucketMinutes: BUCKET_MIN,
+      buckets: costs.map((c, i) => ({
+        start: new Date(START + i * BUCKET_MIN * 60_000).toISOString(),
+        models: c > 0 ? { "claude-opus-5": { tokens: c * 1000, costUSD: c } } : {},
+        messages: c > 0 ? 1 : 0,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+      })),
+      models: [],
+      window: "weekly",
+      windowMinutes: Math.round((NOW - START) / 60_000),
+      sinceIso: new Date(START).toISOString(),
+      generatedAt: new Date(NOW).toISOString(),
+    } as Parameters<typeof client.weeklyWhenChart>[0];
+  }
+
+  function windowOf(usedPercentage: number): Parameters<typeof client.weeklyWhenChart>[1] {
+    return {
+      usedPercentage,
+      resetsAt: Math.floor(RESET / 1000),
+      resetsInSeconds: Math.floor((RESET - NOW) / 1000),
+      estimate: null,
+      pace: null,
+    } as Parameters<typeof client.weeklyWhenChart>[1];
+  }
+
+  /** The curve is the only stroked, unfilled path; read its last point back. */
+  function headPct(node: Node): number {
+    const line = (node as HTMLElement).querySelector<SVGPathElement>('path[fill="none"]')!;
+    const pts = line.getAttribute("d")!.split(/[ML]/).filter(Boolean);
+    const y = Number(pts[pts.length - 1]!.trim().split(/\s+/)[1]);
+    const plotH = client.WHEN_H - client.WHEN_TOP_PAD;
+    return ((client.WHEN_H - y) / plotH) * 100;
+  }
+
+  test("the curve ends on the gauge's percentage, whatever the costs are", () => {
+    // Three wildly different SHAPES of the same week. The head of the curve is
+    // the gauge's number in all three: that is the invariant the whole design
+    // rests on, and the one a drifting cost-per-percent would break first.
+    for (const costs of [
+      [500, 400, 0, 0, 0, 0, 12, 900], // front-loaded, then a pause, then a spike
+      [1, 1, 1, 1, 1, 1, 1, 1], // perfectly even
+      [0, 0, 0, 0, 0, 0, 0, 7], // everything in the last bucket
+    ]) {
+      for (const used of [3, 47, 93, 100]) {
+        const node = client.weeklyWhenChart(seriesOf(costs), windowOf(used))!;
+        expect(node).not.toBeNull();
+        expect(headPct(node)).toBeCloseTo(used, 5);
+      }
+    }
+  });
+
+  test("falls back to the bar when there is no shape worth drawing", () => {
+    // Each of these is a card that must still render — as the plain bar it has
+    // always been. A chart is an extra; a gauge that vanishes is a regression.
+    expect(client.weeklyWhenChart(null, windowOf(50))).toBeNull();
+    expect(client.weeklyWhenChart(seriesOf([]), windowOf(50))).toBeNull();
+    expect(client.weeklyWhenChart(seriesOf([0, 0, 0]), windowOf(0))).toBeNull();
+    // A reset that has already passed (a stale snapshot the roll-forward has not
+    // caught) would put the window's right edge left of its left edge.
+    const past = { ...windowOf(50), resetsAt: Math.floor(START / 1000) - 60 };
+    expect(client.weeklyWhenChart(seriesOf([1, 2, 3]), past)).toBeNull();
+  });
+
+  test("the weekday cells are sized to each day's real share of the window", () => {
+    // The window is reset-to-reset, so its first and last days are PARTIAL —
+    // equal cells drift off the midnight gridlines drawn beside them. The grows
+    // are fractions of the window and so must sum to 1, and the two edge days
+    // must be strictly smaller than a whole one.
+    const node = client.weeklyWhenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5]), windowOf(60))!;
+    const cells = [...(node as HTMLElement).querySelectorAll<HTMLElement>(".when-axis span")];
+    const grows = cells.map((c) => Number(c.style.flexGrow));
+    expect(cells.length).toBeGreaterThanOrEqual(7);
+    // 5, not more: the grows round-trip through a CSS string, which serializes
+    // to ~1e-6 — a sub-micron error at any width a card has ever had.
+    expect(grows.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 5);
+    const whole = 86_400_000 / (RESET - START);
+    expect(grows[0]!).toBeLessThan(whole);
+    expect(grows[grows.length - 1]!).toBeLessThan(whole);
+    for (const g of grows) expect(g).toBeGreaterThan(0);
+  });
+});
+
+// Three defects an adversarial review found in the chart above, each of which
+// paints OUTSIDE the plot area or mislabels it, and none of which any assertion
+// here would have caught. `.when` is `overflow: visible` on purpose (the cap's
+// stroke and a modest overrun have to survive), so "outside the box" means
+// "over the card", not "clipped".
+describe("weeklyWhenChart edge geometry", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const BUCKET_MIN = 180;
+
+  function chart(opts: {
+    startMs: number;
+    resetMs: number;
+    nowMs: number;
+    costs: number[];
+    firstBucketMs?: number;
+    projected?: number;
+  }): HTMLElement {
+    const first = opts.firstBucketMs ?? opts.startMs;
+    const series = {
+      bucketMinutes: BUCKET_MIN,
+      buckets: opts.costs.map((c, i) => ({
+        start: new Date(first + i * BUCKET_MIN * 60_000).toISOString(),
+        models: c > 0 ? { "claude-opus-5": { tokens: 1000, costUSD: c } } : {},
+        messages: c > 0 ? 1 : 0,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+      })),
+      models: [],
+      window: "weekly",
+      windowMinutes: Math.round((opts.nowMs - opts.startMs) / 60_000),
+      sinceIso: new Date(opts.startMs).toISOString(),
+      generatedAt: new Date(opts.nowMs).toISOString(),
+    };
+    const w = {
+      usedPercentage: 80,
+      resetsAt: Math.floor(opts.resetMs / 1000),
+      resetsInSeconds: Math.floor((opts.resetMs - opts.nowMs) / 1000),
+      estimate: null,
+      pace:
+        opts.projected === undefined
+          ? null
+          : ({ projectedEndPercentage: opts.projected } as never),
+    };
+    return client.weeklyWhenChart(
+      series as Parameters<typeof client.weeklyWhenChart>[0],
+      w as Parameters<typeof client.weeklyWhenChart>[1],
+    ) as HTMLElement;
+  }
+
+  test("weekday cells stay on the weekday across a DST transition", () => {
+    // Europe/Oslo falls back on 2026-10-25. Stepping the gridlines by a fixed
+    // 86_400_000 ms walks off local midnight there and never recovers: the axis
+    // came out `… SA SU SU MO …` — a duplicate Sunday, and every later day
+    // labelled one weekday early, with the SVG gridlines an hour off to match.
+    const start = Date.parse("2026-10-21T10:00:00.000Z");
+    const reset = Date.parse("2026-10-28T10:00:00.000Z");
+    const node = chart({
+      startMs: start,
+      resetMs: reset,
+      nowMs: Date.parse("2026-10-27T10:00:00.000Z"),
+      costs: Array.from({ length: 40 }, () => 5),
+    });
+    const labels = [...node.querySelectorAll(".when-axis span")].map((c) => c.textContent);
+    // Whatever the runner's locale calls them, consecutive cells are distinct
+    // days — a repeat is the transition being counted twice.
+    for (let i = 1; i < labels.length; i++) expect(labels[i]).not.toBe(labels[i - 1]!);
+    // And each cell's tooltip day must match the boundary it was built from.
+    const cells = [...node.querySelectorAll<HTMLElement>(".when-axis span")];
+    expect(new Set(cells.map((c) => c.title)).size).toBe(cells.length);
+  });
+
+  test("a runaway projection is clamped to the top of the box", () => {
+    // 260% at the reset is routine on a burst (the flat-bar path clamps to 100).
+    // Unclamped it was stroked 8px ABOVE the viewBox — i.e. across the "% used"
+    // number, since .when does not clip.
+    const start = Date.parse("2026-07-28T10:00:00.000Z");
+    const node = chart({
+      startMs: start,
+      resetMs: Date.parse("2026-08-04T10:00:00.000Z"),
+      nowMs: Date.parse("2026-08-01T10:00:00.000Z"),
+      costs: [10, 20, 30, 40],
+      projected: 260,
+    });
+    for (const line of node.querySelectorAll<SVGLineElement>("line")) {
+      for (const attr of ["y1", "y2"]) {
+        expect(Number(line.getAttribute(attr))).toBeGreaterThanOrEqual(0);
+      }
+    }
+  });
+
+  test("a first bucket that predates the window start is clipped to the left edge", () => {
+    // `recentByModelBuckets` floors bucket starts onto the global bucket grid,
+    // so buckets[0].start precedes sinceIso whenever the reset is not on a
+    // bucket boundary — which is the LIVE case: sinceIso 10:00Z, first bucket
+    // 09:00Z. That column was drawn at a negative x, outside the chart.
+    const start = Date.parse("2026-07-28T10:00:00.000Z");
+    const node = chart({
+      startMs: start,
+      resetMs: Date.parse("2026-08-04T10:00:00.000Z"),
+      nowMs: Date.parse("2026-08-01T10:00:00.000Z"),
+      costs: [10, 20, 30, 40],
+      firstBucketMs: start - 60 * 60_000, // the real one-hour underhang
+    });
+    const rects = [...node.querySelectorAll<SVGRectElement>("rect")];
+    expect(rects.length).toBeGreaterThan(0);
+    for (const r of rects) {
+      expect(Number(r.getAttribute("x"))).toBeGreaterThanOrEqual(0);
+      expect(Number(r.getAttribute("width"))).toBeGreaterThan(0);
+    }
+  });
+});
