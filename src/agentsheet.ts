@@ -2058,6 +2058,14 @@ function clearInert(): void {
  * detached and the fresh one that took its place carries nothing. Every rebuild
  * that happens while the sheet is open re-issues `applyAgent` for the open agent
  * — which is what gets us back here in time.
+ *
+ * EXCEPT THE SEARCH PALETTE, which is a dialog ABOVE this one and mounts on
+ * `document.body` — so the walk to `<body>` finds it as a sibling and marks it
+ * `inert`. Not hypothetical: ⌘K over an open sheet, then any timeline rebuild
+ * (a poll, a resize), and the palette the reader was typing into went dead —
+ * field unfocusable, chips unclickable, nothing on screen saying why. The sheet
+ * is not the top layer while the palette is up, and a modal must not disable the
+ * modal over it.
  */
 function applyInert(): void {
   clearInert();
@@ -2066,6 +2074,7 @@ function applyInert(): void {
     const parent: HTMLElement = cur.parentElement;
     for (const sib of [...parent.children]) {
       if (sib === cur || sib === sheetScrim || sib === sheetRoot) continue;
+      if (sib.classList.contains("sp-palette") || sib.classList.contains("sp-scrim")) continue;
       // Never take over an `inert` somebody else set — it is not ours to clear.
       if (sib.hasAttribute("inert")) continue;
       sib.setAttribute("inert", "");

@@ -2499,6 +2499,131 @@ const INDEX_HTML = `<!doctype html>
   details.live-fold > summary::before { content: "▸ "; }
   details.live-fold[open] > summary::before { content: "▾ "; }
   details.live-fold > summary:hover { color: var(--fg); }
+  /* --- THE SEARCH PALETTE (searchpalette.ts) --------------------------------
+     The ⌘K type-ahead over /api/search: a header button, a scrim, and a
+     centred dialog holding the field, the facet chips, one status line and the
+     result rows.
+
+     DELIBERATELY WITHOUT AN ANIMATION, which is why it can sit above the
+     reduced-motion block below instead of having to be threaded after it: the
+     one moving part a palette usually has is a busy shimmer, and this one says
+     "in flight" with a colour on the field's underline (.sp-busy) instead.
+     Nothing here starts an animation, so nothing here needs to be exempted from
+     one. */
+  .search-open {
+    display: flex; align-items: center; gap: 6px;
+    background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 12px;
+    cursor: pointer; white-space: nowrap;
+  }
+  .search-open:hover { color: var(--fg); border-color: var(--accent); }
+  .search-open-icon { font-size: 15px; line-height: 1; }
+  /* The shortcut hint reads as a KEY CAP, not as a second word in the label. */
+  .search-open-kbd {
+    font-size: 10px; border: 1px solid var(--border); border-radius: 4px;
+    padding: 0 4px; color: var(--muted); background: var(--bg);
+  }
+  /* THE TOP LAYER OF THE PAGE, and it has to be: ⌘K opens over whatever is
+     already up, and the two things that can be are .panel-expanded (100) with
+     its backdrop (99) and the AGENT SHEET (.agent-scrim 200 / .agent-sheet 201,
+     ~1300 lines up). At the sheet's own numbers the palette drew UNDER the sheet
+     it was opened over — same stacking context, equal z-index, and the sheet is
+     later in the document. 210/211 keeps the pair's shape and puts it above. */
+  .sp-scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, .55); z-index: 210; }
+  .sp-palette {
+    position: fixed; z-index: 211; left: 50%; transform: translateX(-50%);
+    top: 8vh; width: min(760px, 94vw); max-height: 80vh;
+    display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, .55); overflow: hidden;
+  }
+  .sp-head-row { display: flex; align-items: center; gap: 8px; padding: 12px 14px 10px; }
+  .sp-input {
+    flex: 1 1 auto; min-width: 0; background: var(--bg); color: var(--fg);
+    border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 8px;
+    padding: 8px 12px; font: inherit; font-size: 15px; outline: none;
+  }
+  .sp-input:focus { border-color: var(--accent); }
+  /* ONE CLEAR AFFORDANCE, not two. type=search is kept for its semantics, but
+     WebKit/Blink draw a native ✕ inside the field — eight pixels from the
+     palette's own ✕, which closes the dialog rather than clearing the query.
+     Two identical glyphs that do different things is a coin flip.
+     (No backticks in this sheet: it is a template literal with no compiler.) */
+  .sp-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+  /* IN FLIGHT, said without moving anything: the field's underline goes to the
+     accent while a request is out. The result rows below are untouched — that
+     is the whole point of the non-blanking rule in runSearch(). */
+  .sp-busy .sp-input { border-bottom-color: var(--accent2); }
+  .sp-close {
+    flex: 0 0 auto; background: var(--panel2); border: 1px solid var(--border);
+    color: var(--muted); border-radius: 6px; padding: 4px 9px; font-size: 12px;
+    cursor: pointer;
+  }
+  .sp-close:hover { color: var(--fg); }
+  .sp-facets { padding: 0 14px 6px; display: flex; flex-direction: column; gap: 4px; }
+  .sp-facet-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .sp-facet-label {
+    color: var(--muted); font-size: 10px; text-transform: uppercase;
+    letter-spacing: .06em; width: 52px; flex: 0 0 auto;
+  }
+  .sp-chip {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    border-radius: 999px; padding: 2px 9px; font: inherit; font-size: 11px;
+    cursor: pointer; white-space: nowrap; max-width: 220px; overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sp-chip:hover { color: var(--fg); }
+  .sp-chip-on { border-color: var(--accent); color: var(--accent); background: var(--bg); }
+  .sp-status { padding: 2px 14px 8px; color: var(--muted); font-size: 11px; min-height: 16px; }
+  .sp-status-warn { color: var(--warn); }
+  .sp-results-wrap { overflow-y: auto; border-top: 1px solid var(--border); }
+  /* The query is quoted back into this line, and a query can be one unbroken
+     200-character token (a pasted path, a hash). Without the wrap it overflowed
+     a 758px box to 1415px and was clipped on BOTH sides — the reader could not
+     see what was searched OR the "clear filters" button after it. */
+  .sp-empty { padding: 22px 16px; color: var(--muted); font-size: 13px; text-align: center;
+    overflow-wrap: anywhere; }
+  /* A row is an <a> (navigable) or a <div> (exists:false) — the same box either
+     way, so the list does not visibly change shape around one that cannot be
+     opened. What separates them is the cursor, the hover and the "no usage
+     data" pill. */
+  .sp-row {
+    display: block; padding: 9px 14px; border-bottom: 1px solid var(--border);
+    color: var(--fg); text-decoration: none; cursor: pointer;
+  }
+  .sp-row:hover, .sp-row-sel { background: var(--panel2); }
+  .sp-row-sel { box-shadow: inset 3px 0 0 var(--accent); }
+  .sp-row-dead { cursor: default; }
+  .sp-row-dead:hover { background: none; }
+  .sp-row-dead .sp-project, .sp-row-dead .sp-snip { color: var(--muted); }
+  .sp-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .sp-project { font-weight: 600; font-size: 13px; }
+  .sp-host { flex: 0 0 auto; }
+  .sp-date { color: var(--muted); font-size: 11px; }
+  /* Pushed to the right edge of the row's head — it is the row's measure, not
+     part of its title. */
+  .sp-hits { margin-left: auto; color: var(--muted); font-size: 11px;
+    font-variant-numeric: tabular-nums; }
+  .sp-nodata { border-color: var(--warn); color: var(--warn); }
+  /* One line of transcript, clipped. The <mark> inside it is the only thing on
+     this page drawn from message text, and it arrives as TEXT NODES — see
+     snippetSegments(). */
+  .sp-snip {
+    margin-top: 3px; color: var(--muted); font-size: 12px; line-height: 1.45;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .sp-mark { background: none; color: var(--accent2); font-weight: 650; }
+  .sp-snip-date { margin-top: 2px; color: var(--muted); font-size: 10px; opacity: .8; }
+  .sp-foot {
+    padding: 7px 14px; border-top: 1px solid var(--border); background: var(--panel2);
+    color: var(--muted); font-size: 11px;
+  }
+  /* On a phone-width window the palette is the whole screen: a 94vw dialog with
+     an 8vh gap above it wastes the only two dimensions there are. */
+  @media (max-width: 560px) {
+    .sp-palette { top: 0; width: 100vw; max-height: 100vh; height: 100%; border-radius: 0; }
+    .search-open-kbd { display: none; }
+  }
   /* REDUCED MOTION, and it has to be HERE — after every rule above that starts
      an animation. The sheet's other reduced-motion block sits ~350 lines up,
      which is where this pair used to live: same specificity, earlier in source
@@ -2520,6 +2645,10 @@ const INDEX_HTML = `<!doctype html>
   </div>
   <div class="hwindow" id="hwindow"></div>
   <div class="header-right">
+    <button class="search-open" id="searchOpen" type="button"
+            title="Search transcripts (⌘K, or / anywhere on the page)">
+      <span class="search-open-icon" aria-hidden="true">⌕</span>Search<span class="search-open-kbd">⌘K</span>
+    </button>
     <div class="hstats" id="hstats"></div>
     <div class="refresh-dot" id="refreshDot" title="Refreshing…"></div>
   </div>

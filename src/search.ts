@@ -31,36 +31,25 @@
 
 import { Database } from "bun:sqlite";
 
-/**
- * Shortest query we will run.
- *
- * A PRODUCT decision, not a cost one. The cost argument this comment used to
- * make — that a short query falls off the `prefix='3'` index — is already made
- * unconditionally by `PREFIX_MIN_TOKEN_CHARS`, which searches a 1- or
- * 2-character trailing token as a whole word instead; a two-character search is
- * therefore no more expensive than any other whole-word search. What it is, is
- * useless: `is` matches 43,231 of the 264,979 indexed rows (16%), which is a
- * result list that cannot be about what the user is typing. The floor is where
- * one starts to be.
- */
-export const SEARCH_MIN_QUERY_CHARS = 3;
-
-/**
- * Longest raw query we tokenize. Anything past it is sliced off (and the
- * envelope echoes the sliced string back as `query`, so the caller can see what
- * actually ran). A cap rather than a rejection: a paste into the search box
- * should search its first sentence, not 400.
- */
-export const SEARCH_MAX_QUERY_CHARS = 200;
-
-/**
- * How many matching text rows one search may pull back before it stops.
- *
- * This is THE bound on the whole route — the candidate scan takes this many,
- * and `snippetsFor`'s scan is bounded by the same number. `approximate` says
- * which side of it the match set fell on (see `SearchResult`).
- */
-export const SEARCH_CANDIDATE_LIMIT = 500;
+// THE CONTRACT BOTH SIDES RUN ON — the constants and `capQuery` — now lives in
+// `searchshared.ts`, and is re-exported here so every server-side importer
+// (routes.ts, the search tests) still reads it from the module that implements
+// the search. It moved for one reason, written up at length in that file: the
+// search UI needs these as VALUES, and a value import of THIS module puts
+// `bun:sqlite` (line above) in front of the browser bundler, which refuses it.
+// The doc comments moved with them; nothing about what they mean changed.
+//
+// A blanket re-export rather than a name list: the list had every name twice
+// (once to re-export, once to import for use here), which is two places to
+// forget when the contract grows one.
+export * from "./searchshared";
+import {
+  capQuery,
+  SEARCH_CANDIDATE_LIMIT,
+  SNIPPET_MARK_CLOSE,
+  SNIPPET_MARK_OPEN,
+  type SearchKind,
+} from "./searchshared";
 
 /**
  * Minimum length of the trailing token before we make it a PREFIX term.
@@ -92,52 +81,6 @@ export const PREFIX_MIN_TOKEN_CHARS = 3;
 /** Default / maximum number of SESSIONS one response carries. */
 export const SEARCH_DEFAULT_SESSION_LIMIT = 30;
 export const SEARCH_MAX_SESSION_LIMIT = 100;
-
-/**
- * The markers `snippet()` wraps matched terms in.
- *
- * STX/ETX rather than `<mark>`: the snippet is JSON, and a client that pastes
- * HTML from it into the DOM has an injection bug on text this index copies
- * verbatim out of transcripts. Control characters carry no meaning in prose,
- * survive `JSON.stringify` as `\u0002`/`\u0003`, and give the renderer an
- * unambiguous split point. Exported so the client will split on the same
- * constants the server wrote — no client consumes them yet; the search UI
- * (PR 3) is what will.
- */
-export const SNIPPET_MARK_OPEN = "\u0002";
-export const SNIPPET_MARK_CLOSE = "\u0003";
-
-/** The `message_text.kind` values a caller may filter on. */
-export const SEARCH_KINDS = ["user", "assistant", "paths"] as const;
-export type SearchKind = (typeof SEARCH_KINDS)[number];
-
-export function isSearchKind(v: string): v is SearchKind {
-  return (SEARCH_KINDS as readonly string[]).includes(v);
-}
-
-/**
- * The query as it will be searched: capped at `SEARCH_MAX_QUERY_CHARS` and
- * trimmed. THE one place the cap is applied, so the string the envelope echoes
- * back as `query` and the string that was tokenized cannot drift apart.
- *
- * Idempotent, which is what lets both the route and `search` call it without
- * either having to know the other did.
- *
- * The cap counts UTF-16 code units, and does not split a surrogate pair: a
- * paste whose 200th unit is the high half of an astral character (an emoji, a
- * CJK extension) would otherwise put a LONE SURROGATE in `query`, which is not
- * a valid string to echo back — `JSON.stringify` emits it as a bare `\ud83d`
- * and the client renders a replacement character it never typed. Dropping the
- * half-character costs one unit of a 200-unit cap.
- */
-export function capQuery(raw: string): string {
-  let end = Math.min(raw.length, SEARCH_MAX_QUERY_CHARS);
-  if (end < raw.length) {
-    const unit = raw.charCodeAt(end - 1);
-    if (unit >= 0xd800 && unit <= 0xdbff) end--;
-  }
-  return raw.slice(0, end).trim();
-}
 
 /**
  * One FTS token, as `unicode61` would cut it: a maximal run of letters or

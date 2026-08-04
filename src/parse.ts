@@ -757,15 +757,28 @@ export interface MessageTextRecord {
 export const MESSAGE_TEXT_MAX_BYTES = 8 * 1024;
 
 /**
- * `s` cut to `MESSAGE_TEXT_MAX_BYTES` UTF-8 bytes, never mid-codepoint.
+ * `s` cut to `MESSAGE_TEXT_MAX_BYTES` UTF-8 bytes, never mid-codepoint, and
+ * stripped of the two control characters the search snippet format reserves.
  *
  * Bytes rather than chars because the budget being defended is index size, and
  * one emoji is four bytes of it. The backwards walk drops a trailing partial
  * sequence (continuation bytes are `10xxxxxx`) so the result is always valid
  * UTF-8 — a lone cut in the middle of a multi-byte character would otherwise
  * store a U+FFFD that no query can ever match.
+ *
+ * STX/ETX (U+0002/U+0003) go because `snippet()` uses them to mark matched runs
+ * and `snippetSegments` in the palette splits on exactly those (see
+ * `searchshared.ts`). A transcript line containing a literal STX — this session
+ * is one, since the constants are written out in its own source — would forge a
+ * highlight running to the end of the snippet. Cosmetic, not an injection: the
+ * marks become `<mark>` around TEXT NODES either way, and the whole reason the
+ * format uses control characters is that nothing downstream parses HTML. So the
+ * containment is one `replace` at the point the text is captured, and applies to
+ * NEW ROWS ONLY — existing rows keep whatever they stored, which is why the
+ * renderer stays tolerant of an unterminated run rather than trusting this.
  */
 export function truncateMessageText(s: string): string {
+  s = s.replace(/[\u0002\u0003]/g, "");
   const buf = Buffer.from(s, "utf8");
   if (buf.length <= MESSAGE_TEXT_MAX_BYTES) return s;
   let end = MESSAGE_TEXT_MAX_BYTES;

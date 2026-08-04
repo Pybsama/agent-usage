@@ -101,6 +101,11 @@ import {
   type Pace,
 } from "./liveview";
 import { readPref, writePref } from "./pref";
+// The SEARCH PALETTE, on the same terms as the sheet and the live panel: its own
+// module, importing nothing from here. What it needs from the entry point is
+// only that a navigation tears it down (`renderRoute` below) and that the 60s
+// overview refresh does not rebuild the page under an open one (`mount`).
+import { closeSearchPalette, isSearchPaletteOpen, openSearchPalette } from "./searchpalette";
 // The payload types the server hands back verbatim from the store, imported
 // rather than hand-copied. `import type` is erased outright (verbatimModuleSyntax
 // makes that a syntax guarantee, not an optimization), so nothing of store.ts —
@@ -3664,6 +3669,15 @@ let routeReq = 0;
 let currentSessionId: string | null = null;
 
 async function renderRoute(): Promise<void> {
+  // NOTHING ABOUT THE SEARCH PALETTE HAPPENS HERE, and that is the fix rather
+  // than an omission. This function used to open with `closeSearchPalette()`, on
+  // the reasoning that a navigation must not strand the scroll lock and the
+  // document keydown listener — true, and it belongs on the `hashchange`
+  // listener that is the actual navigation (see `mount`). `renderRoute` is ALSO
+  // the tail of `setOverviewWindow`, `submitCalibration` and half a dozen other
+  // background rerenders, none of which the reader asked for: clicking the 30d
+  // window and then pressing ⌘K made the palette vanish the moment those four
+  // fetches landed. Reproduced in headless Chrome before this line was deleted.
   const hash = location.hash;
   const detail = hash.match(/^#\/project\/(.+)$/);
   // `#/session/<id>` with an optional `/agent/<agentId>` tail. Session ids are
@@ -6512,13 +6526,72 @@ export function mount(): void {
   refreshDot = document.getElementById("refreshDot")!;
 
   window.addEventListener("hashchange", () => {
+    // A NAVIGATION CLOSES THE PALETTE, and this is the only place that does it.
+    // The palette mounts on `document.body`, so no render removes it and its
+    // scroll lock plus document keydown listener would outlive a Back press out
+    // of an open palette (`overflow: hidden` on a page with no palette on it is
+    // a dashboard that cannot scroll). Here rather than inside `renderRoute`,
+    // which also runs for background refreshes: see the note at the top of it.
+    // Idempotent, and the palette's own `activate` already closed itself before
+    // setting the hash, so the ordinary "click a result" path is a no-op.
+    closeSearchPalette({ restoreFocus: false });
     void renderRoute();
   });
+  // The search button in the shell's header (INDEX_HTML) — the pointer half of
+  // the ⌘K binding below. Optional-chained rather than asserted: a test that
+  // builds its own shell need not carry every control the real one has.
+  document.getElementById("searchOpen")?.addEventListener("click", () => openSearchPalette());
+  // THE SHORTCUT IS NAMED FOR THE KEYBOARD IN FRONT OF THE READER. The shell's
+  // HTML is one string served to every client, so it ships the Mac spelling and
+  // this line corrects it where that is wrong — the binding below has always
+  // taken Ctrl+K too, and a Linux reader being told to press ⌘K was being told
+  // about a key their keyboard does not have.
+  const mac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+  if (!mac) {
+    const kbd = document.querySelector(".search-open-kbd");
+    if (kbd) kbd.textContent = "Ctrl K";
+    document
+      .getElementById("searchOpen")
+      ?.setAttribute("title", "Search transcripts (Ctrl+K, or / anywhere on the page)");
+  }
+
   // Escape collapses whichever panel is full-screen (see `addExpandToggle`).
   // Installed once at mount — never re-added on rerender — so it can't
   // accumulate stale listeners the way one added per-panel-render would.
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && expandedPanel) collapseExpandedPanel();
+    // ⌘K / Ctrl+K opens the search palette from anywhere on the page, including
+    // from inside it (where it re-focuses and selects the query — see
+    // `openSearchPalette`). It is bound here rather than in the palette because
+    // the palette's own listener only exists while it is up, and this is the
+    // binding that puts it up.
+    // BARE ⌘K / Ctrl+K only. ⌘⇧K is a different chord — bound by browsers and
+    // extensions, and not the one the button, the README and the shell's key cap
+    // all name — so it is not this door.
+    if ((e.key === "k" || e.key === "K") && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+      e.preventDefault();
+      openSearchPalette();
+      return;
+    }
+    // `/` is the same door without a modifier — and it is only a door when the
+    // reader is not typing. A `/` in a text field is a `/`: this page has one
+    // real input (the palette's own) and the guard is written against the whole
+    // class anyway, the same way the agent sheet guards its bare-letter keys.
+    if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const t = e.target as HTMLElement | null;
+      const tag = t?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || t?.isContentEditable) return;
+      e.preventDefault();
+      openSearchPalette();
+      return;
+    }
+    // The palette owns Escape while it is up, and it says so by STOPPING the
+    // event on `document` — which is why this line normally never runs during an
+    // open palette. The state check is the second lock on the same door: it
+    // catches the case where the palette node was torn out without its handler
+    // running, and it is the one a reader of THIS file can see. It cannot carry
+    // the case on its own, because the palette has already closed itself by the
+    // time an un-stopped event reaches window.
+    if (e.key === "Escape" && expandedPanel && !isSearchPaletteOpen()) collapseExpandedPanel();
   });
   // The row handlers live in `liveview.ts`, which deliberately does not know about
   // `liveNode`; this hands them the one repaint they are allowed to ask for.
@@ -6541,8 +6614,16 @@ export function mount(): void {
   // in one go — unlike nulling the state up front, nothing on screen (header
   // stats, window bar, panels) ever goes blank while the request is in flight.
   // The refresh dot is the only visible sign a fetch is happening.
+  //
+  // NOT WHILE THE SEARCH PALETTE IS OPEN. The palette now SURVIVES the
+  // `renderRoute()` this ends in (it mounts on `document.body`, and only a
+  // navigation closes it), so this is no longer the difference between a palette
+  // and no palette — it is the same guard as `document.hidden` and for the same
+  // reason: this refresh exists to keep an UNATTENDED page current, and neither
+  // a hidden tab nor a reader typing into a dialog over the page is that page.
+  // Rebuilding four charts behind a scrim on the minute is work nobody sees.
   setInterval(() => {
-    if (!location.hash && !document.hidden) void refreshOverview();
+    if (!location.hash && !document.hidden && !isSearchPaletteOpen()) void refreshOverview();
   }, 60_000);
 
   // The live panel polls six times faster than that, so it gets its own timer —
@@ -6563,7 +6644,9 @@ export function mount(): void {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden || location.hash) return;
     void refreshLive();
-    void refreshOverview();
+    // Same carve-out as the 60s timer: the live panel's swap is local and
+    // harmless, the overview's rebuild is a page nobody is looking at.
+    if (!isSearchPaletteOpen()) void refreshOverview();
   });
 }
 

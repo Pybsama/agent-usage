@@ -332,6 +332,61 @@ ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
 real dollars — like the built-in `/usage` insights' subagent list, but priced,
 all-time, and cross-machine; `(main session)` is the non-subagent remainder.
 
+**Search (⌘K).** A type-ahead palette over the `GET /api/search` route below —
+`src/searchpalette.ts`, its own module for the same reason `agentsheet.ts` and
+`liveview.ts` are — opened from the header button, from **⌘K/Ctrl-K**, or from a
+bare **`/`** anywhere the reader is not already typing. Results are **one row per
+session**: project, host pill, when it last matched, the server's `snippet()` of
+the best-ranked line and that session's hit count, ordered by bm25. **Chips**
+narrow by `kind` (typed prompts / model prose / tool paths), by project and by
+host, and are derived from the results rather than from a full project list —
+this dashboard knows ~90 projects and a given search concerns four of them. The
+field debounces **100 ms** and refuses to send anything under the API's 3-character
+floor, so a request whose only answer is `reason` is never made. Measured in
+headless Chrome against the live corpus (521 MB DB, 265k indexed rows): last
+keystroke to painted rows **115–143 ms**, of which the debounce is 100.
+
+Three behaviours are contract, not polish, and are covered in
+`test/searchpalette.test.ts` because none of them shows up in a screenshot:
+
+* **The rows never blank mid-word.** A request in flight touches nothing on
+  screen; the list is replaced only by an answer. The obvious "clear, then fetch"
+  spelling flashes empty for every keystroke, which on this corpus is 8–35 ms —
+  long enough to read as *no results* and stop typing.
+* **An answer is accepted only if it is still wanted.** Request identity is the
+  request URL, compared against what the field and the chips ask for *at the
+  moment the response arrives* — not a sequence number, which answers "is this
+  newer?" when the question is "is this what we are waiting for?". A 3-character
+  prefix answers in ~8 ms and a long two-word query in ~35, so answers really do
+  arrive out of order; and a reader who deletes a character or toggles a chip
+  back off has gone *back* to a state whose answer a newer response would
+  silently overwrite (field reading `har` over rows reading `hard`, or a project
+  filter applied with every chip reading `aria-pressed="false"`).
+* **Snippets are text, never markup.** The `\u0002`/`\u0003` marks are split
+  client-side into text nodes and `<mark>` elements. Transcript text is copied
+  verbatim into the index and contains `<script>`, so nothing on this path may
+  reach `innerHTML`.
+
+A session with **`exists: false`** — in the text index, no rows in `messages` —
+renders as a non-navigable row carrying a *no usage data* pill instead of a link
+into a drill-down that would have nothing to show; clicking one says so in the
+status line rather than doing nothing. The chips follow the query even while one
+of them is narrowing (the pool is refreshed from an unfiltered request of its
+own), the selected chip stays on the row when the new query's pool has never
+heard of it, and an empty answer under a filter says *with the active filters*
+and offers a **Clear filters** button — "no sessions match X" is a false
+statement when a project chip is hiding forty of them.
+
+The palette is the **top layer** of the page and its keys are bound on
+`document` in the **capture** phase. Both are about the two dialogs it can open
+over: an expanded panel (`z-index` 100) and the agent sheet (200/201, its Escape
+and Tab on `document` in the *bubble* phase, registered first). Without capture,
+one **Esc** closed the palette *and* the thing underneath it, and two focus traps
+fought over **Tab**; the palette claims only the keys it handles, so ⌘K still
+reaches the window binding that re-focuses the field. Only a **navigation**
+closes the palette — background rerenders (the 60 s refresh, a window toggle)
+leave it alone.
+
 **Recent usage by project & model.** Directly under the usage-limits card, a
 near-realtime panel shows *which project* is burning tokens/cost right now and
 *on which model* — one stacked bar per project (bar length ∝ the project's total,
