@@ -2265,12 +2265,31 @@ directory checks the same files instead of silently checking none.
 `make lint` therefore *is* job 2, run locally. shellcheck is not installed on
 either host, so the target fetches it through `bunx` — pinned to
 `shellcheck@4.1.0` (binary 0.11.0), so local and CI agree on what a finding is.
-That fetch reaches npm and then GitHub releases, and it flaked once on this
-repo's first strict CI run and succeeded minutes later on the same commit, so it
-is retried once. When even the retry fails (offline) the target warns and
-carries on, which is right on a laptop and wrong in CI; `LINT_STRICT=1` turns
-that skip into an error — printing what the fetch actually said — and the
+That fetch is retried once, and when even the retry fails (offline) the target
+warns and carries on: right on a laptop, wrong in CI, where `LINT_STRICT=1`
+turns that skip into an error — printing what the fetch actually said — and the
 workflow sets it.
+
+**CI does not take that path.** The `bunx` fetch pulls the binary
+*anonymously* from GitHub releases, over an egress IP shared with the whole
+macOS runner fleet and routinely rate-limited there: 11 of this repo's 13 CI
+failures in the four days to 2026-08-04 were that one `403 rate limit
+exceeded`, on diffs that were fine, and the lint has never yet been red for an
+actual finding ([#83](https://github.com/RuneLind/claude-usage/issues/83)). So
+the workflow installs the pinned binary itself first, with an authenticated
+`gh release download` — the limit that bites is the anonymous one — and
+`make lint` then finds it via `command -v shellcheck` and never reaches `bunx`.
+The `bunx` branch remains the *local* path, for laptops, which have no token.
+
+The version the workflow installs is read out of the Makefile
+(`make -s print-shellcheck-bin`) rather than spelled again in the workflow.
+That still leaves two numbers that have to agree — the npm package and the
+binary it fetches are versioned separately upstream, so no single value can
+express both — and `make lint` therefore **asserts** it: whichever shellcheck
+it ended up with must report `SHELLCHECK_BIN`, or it says so and, under
+`LINT_STRICT=1`, refuses. That is what catches a `SHELLCHECK_PKG` bump that
+forgot to bump `SHELLCHECK_BIN`, and a `brew install shellcheck` on a laptop
+quietly disagreeing with CI about what a finding is.
 
 Two targets guard the running service:
 

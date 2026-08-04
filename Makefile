@@ -116,10 +116,14 @@ test: typecheck ## Type-check, then run the test suite
 # shellcheck` would lint locally with whatever released that week and disagree
 # with CI about what is a finding.
 #
-# The fetch is retried ONCE. It reaches npm and then GitHub releases for the
-# binary, and it failed on this branch's first CI run and succeeded three
-# minutes later on the same commit — with LINT_STRICT below that transient is a
-# red build on a diff that is fine.
+# The fetch is retried ONCE, which is enough for a laptop's flaky minute and is
+# NOT enough for CI: that fetch pulls the binary ANONYMOUSLY from GitHub
+# releases, and the macOS runner fleet's shared egress IP is rate-limited there
+# — 11 of 13 CI failures in the four days to 2026-08-04 were this one 403, and
+# none was ever a real finding (#83). So CI no longer takes this path at all: it
+# installs the pinned binary itself with an authenticated download and puts it
+# on PATH, which the `command -v shellcheck` in the recipe below then finds.
+# This branch is now the LOCAL path only.
 #
 # When even the retry fails (offline) this warns and carries on rather than
 # failing — a convenience locally, but NOT acceptable in CI, where a skipped
@@ -127,6 +131,18 @@ test: typecheck ## Type-check, then run the test suite
 # into an error, and the workflow sets it.
 LINT_STRICT ?= 0
 SHELLCHECK_PKG := shellcheck@4.1.0
+# The BINARY version $(SHELLCHECK_PKG) fetches, and the one CI downloads
+# directly. The workflow reads it via `print-shellcheck-bin` rather than
+# spelling a version of its own, for the same reason CI calls SHELL_SRC rather
+# than re-globbing.
+#
+# These are still two numbers that must agree, though, and unlike SHELL_SRC no
+# single value can express both — the npm package and the binary it fetches are
+# versioned separately upstream. So the recipe below ASSERTS it instead:
+# whichever shellcheck it ends up using has to report this version. That is
+# what catches a SHELLCHECK_PKG bump that forgot this line (or a brew
+# shellcheck on a laptop quietly disagreeing with CI about what a finding is).
+SHELLCHECK_BIN := 0.11.0
 
 .PHONY: lint
 lint: ## Shellcheck scripts/ + deploy/ and plutil-lint deploy/ (as CI does)
@@ -137,7 +153,13 @@ lint: ## Shellcheck scripts/ + deploy/ and plutil-lint deploy/ (as CI does)
 			sleep 3; \
 		done; \
 	fi; \
-	if [ -n "$$sc" ]; then echo "lint: shellcheck ($$sc)"; $$sc $(SHELL_SRC); \
+	if [ -n "$$sc" ]; then \
+		got="$$($$sc --version 2>/dev/null | sed -n 's/^version: //p')"; \
+		if [ "$$got" != "$(SHELLCHECK_BIN)" ]; then \
+			echo "lint: shellcheck is $${got:-unknown}, but SHELLCHECK_BIN pins $(SHELLCHECK_BIN) — findings here need not match CI's." >&2; \
+			[ "$(LINT_STRICT)" = "1" ] && exit 1; \
+		fi; \
+		echo "lint: shellcheck ($$sc)"; $$sc $(SHELL_SRC); \
 	elif [ "$(LINT_STRICT)" = "1" ]; then \
 		echo "lint: no shellcheck and none fetchable, and LINT_STRICT=1 — refusing to report a lint that did not run. The fetch said:" >&2; \
 		if command -v bunx >/dev/null 2>&1; then bunx $(SHELLCHECK_PKG) --version >&2 || true; \
@@ -145,6 +167,12 @@ lint: ## Shellcheck scripts/ + deploy/ and plutil-lint deploy/ (as CI does)
 		exit 1; \
 	else echo "lint: WARNING — no shellcheck and none fetchable; skipping it (CI enforces it). \`brew install shellcheck\` to check here."; fi
 	@plutil -lint $(REPO)/deploy/*.plist
+
+# Read by ci.yml's install step. Bare `echo` and no `##` help text: this is a
+# machine-read value, not a command anyone runs.
+.PHONY: print-shellcheck-bin
+print-shellcheck-bin:
+	@echo $(SHELLCHECK_BIN)
 
 .PHONY: run
 run: ## Run the dashboard in the foreground (Ctrl-C to stop)

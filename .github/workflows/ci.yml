@@ -65,13 +65,59 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      # bun is here for `bunx`, which is how `make lint` obtains shellcheck: it
-      # is not in the runner image, and the Makefile's fallback pins the npm
-      # package (shellcheck@4.1.0 -> binary 0.11.0) so local and CI agree on
-      # what a finding is.
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.14
+      # shellcheck is not in the macOS runner image, and `make lint`'s own
+      # fallback fetches it through bunx — which pulls the binary ANONYMOUSLY
+      # from GitHub releases, on an egress IP shared with the whole macOS runner
+      # fleet and routinely rate-limited there. That 403 was 11 of this repo's
+      # 13 CI failures in the four days to 2026-08-04, on diffs that were fine,
+      # and the lint has never once been red for a real finding (#83).
+      #
+      # So install it HERE, authenticated with the workflow's own token: the
+      # rate limit that bites is the ANONYMOUS one, and this download does not
+      # spend it. `make lint` prefers a shellcheck already on PATH, so its bunx
+      # branch is simply never reached in CI — the Makefile keeps that branch
+      # for laptops, which have no token.
+      #
+      # The version comes from the Makefile rather than being spelled again
+      # here, so CI and a laptop cannot pin different binaries. `--version` at
+      # the end is a tripwire for the install landing somewhere that is NOT on
+      # PATH: `make lint` would then fall through to its bunx branch, i.e. back
+      # onto the exact fetch this step exists to avoid. (A changed archive
+      # layout fails earlier and louder, at `install`.)
+      #
+      # Retried, for the same reason the Makefile retries: an unlucky 5xx on a
+      # PR whose whole purpose is removing CI flake would be a poor joke. Three
+      # attempts, because the failure this replaces was not transient and a
+      # long backoff would only slow down an honest red.
+      - name: install pinned shellcheck (authenticated — the anonymous fetch is rate-limited, #83)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver="$(make -s print-shellcheck-bin)"
+          # macos-latest is arm64 today; derived, not hardcoded, so an image
+          # change is a download that works rather than one that 404s.
+          case "$(uname -m)" in
+            arm64|aarch64) arch=aarch64 ;;
+            x86_64)        arch=x86_64 ;;
+            *) echo "unhandled runner arch $(uname -m)" >&2; exit 1 ;;
+          esac
+          for attempt in 1 2 3; do
+            if gh release download "v$ver" -R koalaman/shellcheck \
+                 -p "shellcheck-v$ver.darwin.$arch.tar.xz" \
+                 -O "$RUNNER_TEMP/sc.tar.xz" --clobber; then
+              break
+            fi
+            [ "$attempt" = 3 ] && { echo "shellcheck $ver: download failed 3x" >&2; exit 1; }
+            sleep 5
+          done
+          tar -xJf "$RUNNER_TEMP/sc.tar.xz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/shellcheck-v$ver/shellcheck" /usr/local/bin/shellcheck
+          shellcheck --version
+      # NO setup-bun in this job any more. It was here only so `make lint` could
+      # reach `bunx`, and the step above means it never does: if that step
+      # fails the job is already red and `make lint` never runs at all, so a
+      # bun kept "as a fallback" would be a fallback nothing can reach.
       # ONE call, because the Makefile is the only place the file set and its
       # one exclusion are spelled: every scripts/*.sh and deploy/*.sh except
       # scripts/live-attach.sh, which is zsh (#!/bin/zsh) and which shellcheck
