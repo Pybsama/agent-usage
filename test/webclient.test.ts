@@ -19,7 +19,7 @@
 // route and install two polling timers by the mere act of being imported, and
 // the test process would hang. That work moved into `mount()`.
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 
 import {
@@ -1648,6 +1648,27 @@ describe("the client's entry seam", () => {
       filesMissing: 0,
       filesRead: 1,
     },
+    // One agent WITH a feed, so the sheet has both layouts available to pick
+    // between — the layout-default test at the foot of this block is the only
+    // place in the file where the sheet is opened on a module that was imported
+    // while `localStorage` was throwing.
+    "/api/session-agent": {
+      agentId: "ag-1",
+      prompt: "do the thing",
+      result: "did the thing",
+      toolCounts: { Bash: 2 },
+      available: true,
+      promptTruncated: false,
+      resultTruncated: false,
+      steps: [
+        { kind: "say", ts: NOW, text: "starting", textChars: 8 },
+        { kind: "tool", ts: NOW, tool: "Bash", summary: "ls", input: "{}", durMs: 5 },
+        { kind: "tool", ts: NOW, tool: "Bash", summary: "pwd", input: "{}", durMs: 5 },
+      ],
+      files: [],
+      errors: 0,
+      thinkTurns: 0,
+    },
   };
 
   let client: typeof import("../src/webclient");
@@ -1873,6 +1894,52 @@ describe("the client's entry seam", () => {
       "effort: always",
     );
     location.hash = "";
+  });
+
+  test("the agent sheet boots on the STORY when storage is blocked", async () => {
+    // THE ONE PLACE IN THIS FILE WHERE THIS CAN BE ASKED. The sheet's layout
+    // choice is read from `pref.ts` at MODULE SCOPE — once, when the module is
+    // first evaluated — and this block's `beforeAll` is what evaluates it: it
+    // blocks storage and then imports `webclient.ts`, which pulls
+    // `agentsheet.ts` in behind it. By the time the sheet's own describe runs,
+    // the read has long since happened and cannot be re-run (bun shares one
+    // module registry across a file and across the run).
+    //
+    // So the assertion is the boot itself: with the property access throwing,
+    // `readPref` answers null, null is not "log", and the reader gets the
+    // Story. An unguarded read here would not have been a preference that
+    // failed to load — it would have been the client module failing to
+    // evaluate, and a blank page.
+    expect(() => localStorage.getItem("agentSheetLayout")).toThrow();
+    const sheet = await import("../src/agentsheet");
+    await mounted();
+    sheet.openAgentSheet(SESSION, {
+      agentId: "ag-1",
+      agentType: "general-purpose",
+      skill: null,
+      model: "claude-opus-5",
+      startIso: NOW,
+      endIso: NOW,
+      costUSD: 1.5,
+      totalTokens: 15,
+      messages: 2,
+      workflowId: null,
+    });
+    try {
+      await settle(() => document.querySelector(".agent-detail .story") !== null);
+      const node = document.querySelector<HTMLElement>(".agent-sheet")!;
+      expect(node.querySelector(".agent-detail")!.classList.contains("story-layout")).toBe(true);
+      expect(node.querySelector(".log")).toBeNull();
+      const story = node.querySelector<HTMLButtonElement>('.sheet-btn[data-layout="story"]')!;
+      const log = node.querySelector<HTMLButtonElement>('.sheet-btn[data-layout="log"]')!;
+      expect(story.getAttribute("aria-pressed")).toBe("true");
+      expect(log.getAttribute("aria-pressed")).toBe("false");
+      // …and the Log is offered rather than dead: this agent HAS a feed, so the
+      // blocked origin costs the reader a remembered choice and nothing else.
+      expect(log.disabled).toBe(false);
+    } finally {
+      sheet.closeAgentSheet({ restoreFocus: false });
+    }
   });
 });
 
@@ -2605,6 +2672,51 @@ describe("the subagent sheet", () => {
     expect(sheetNode()!.textContent).toContain("the late answer");
   });
 
+  test("the dead layout buttons say WHICH kind of nothing they are dead for", async () => {
+    // Three states, three sentences. "No steps to lay out for this agent" is a
+    // claim about the transcript, and it was being made about a response that
+    // had not arrived and about one that never did.
+    const titles = () =>
+      [...sheetNode()!.querySelectorAll<HTMLButtonElement>(".sheet-btn[data-layout]")].map(
+        (b) => b.title,
+      );
+    details = { [id(1)]: withSteps(steps(4), { result: "done" }) };
+    held = { [id(1)]: null };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(titles()).toEqual(["loading the feed…", "loading the feed…"]);
+
+    held[id(1)]!(null);
+    await tick();
+    // The feed landed: both buttons live, and the pressed pair is back.
+    expect(titles()).toEqual([
+      "chapters, with the outline and the rails",
+      "every step as one filterable list",
+    ]);
+    expect(sheetNode()!.querySelector('.sheet-btn[data-layout="story"]')!.getAttribute(
+      "aria-pressed",
+    )).toBe("true");
+
+    // …and a fetch that FAILED is not evidence about the transcript either. The
+    // stub 404s an agent it has no fixture for, which is what `getJSON` rejects
+    // on.
+    held = {};
+    details = {};
+    paintTimeline([span(id(2))]);
+    click(barFor(id(2)));
+    await tick();
+    expect(sheetNode()!.querySelector(".sheet-body .warn")).not.toBeNull();
+    expect(titles()).toEqual([
+      "couldn't load this agent's feed",
+      "couldn't load this agent's feed",
+    ]);
+    // Pressing one over the error does not swap the message for a skeleton —
+    // `pickLayout` refuses on the same predicate the paint uses.
+    click(sheetNode()!.querySelector<HTMLElement>('.sheet-btn[data-layout="log"]')!);
+    expect(sheetNode()!.querySelector(".sheet-body .warn")).not.toBeNull();
+  });
+
   // --- the empty states -----------------------------------------------------
 
   test("row 1: no prompt and no report — the reason IS the body", async () => {
@@ -2709,10 +2821,13 @@ describe("the subagent sheet", () => {
     // `/api/session-extras` has not landed, so the effort read is `pending` —
     // and a pending read gets NO pill rather than a wrong one.
     expect(pills.some((p) => p!.includes("effort"))).toBe(false);
-    // Both layouts are offered; only the built one is live.
+    // Both layouts are offered, and neither is live: this response carries no
+    // feed. `aria-disabled` rather than `disabled`, so the reason in the title
+    // is reachable by keyboard — see `paintLayoutButtons`.
     const buttons = [...node.querySelectorAll<HTMLButtonElement>(".sheet-actions button")];
     expect(buttons.map((b) => b.textContent)).toEqual(["Story", "Log", "↑", "↓", "✕"]);
-    expect(buttons[1]!.disabled).toBe(true);
+    expect(buttons[1]!.getAttribute("aria-disabled")).toBe("true");
+    expect(buttons[1]!.disabled).toBe(false);
   });
 
   test("the effort pill arrives with a LATE /api/session-extras, on an already-open sheet", async () => {
@@ -2912,9 +3027,15 @@ describe("the subagent sheet", () => {
     expect(byText("↑").getAttribute("aria-label")).toBe("Previous agent");
     expect(byText("↓").getAttribute("aria-label")).toBe("Next agent");
     expect(byText("✕").getAttribute("aria-label")).toBe("Close");
-    // A pressed toggle needs an unpressed partner, or it reads as stuck.
-    expect(byText("Story").getAttribute("aria-pressed")).toBe("true");
-    expect(byText("Log").getAttribute("aria-pressed")).toBe("false");
+    // NO PRESSED STATE while the pair is dead — this agent carries no feed, so
+    // neither layout is on screen and `aria-pressed="true"` would be a claim
+    // about a body that is not rendered. (The pressed pair, on an agent that
+    // HAS a feed, is asserted in the Log block below.) The reason is on the
+    // buttons instead, reachable because they are only `aria-disabled`.
+    expect(byText("Story").hasAttribute("aria-pressed")).toBe(false);
+    expect(byText("Log").hasAttribute("aria-pressed")).toBe(false);
+    expect(byText("Story").getAttribute("aria-disabled")).toBe("true");
+    expect(byText("Story").title).toBe("no steps to lay out for this agent");
 
     // Loading → content and agent → agent are silent DOM swaps otherwise — but
     // the live region is a SMALL status node, not the body: `aria-live` on the
@@ -3326,9 +3447,11 @@ describe("the subagent sheet", () => {
     expect(sheetNode()!.querySelector(".chapter-say")!.textContent).toContain(
       "narration omitted (4,211 chars)",
     );
-    // …and the feed says once, at its head, that the previews stopped.
-    expect(sheetNode()!.querySelector(".story-lbl .agent-block-more")!.textContent).toBe(
-      "previews stop partway",
+    // …and the feed says once, under the report, that the previews stopped —
+    // in the SAME words the Log uses (`PREVIEWS_CUT`), on the same condition.
+    expect(sheetNode()!.querySelectorAll(".previews-cut").length).toBe(1);
+    expect(sheetNode()!.querySelector(".previews-cut")!.textContent).toBe(
+      "step previews stop partway down",
     );
     // The RAIL says the same thing the feed does, on the same evidence.
     expect(sheetNode()!.querySelector(".out-item")!.textContent).toContain("(narration omitted)");
@@ -4155,5 +4278,395 @@ describe("the subagent sheet", () => {
       "Couldn't load this step — close it and open it again to retry. (HTTP 404)",
     );
     expect(warn.textContent).not.toContain("/api/");
+  });
+
+  // --- the LOG: the flat list, its chips, and the layout choice -------------
+  //
+  // DECLARED LAST IN THIS BLOCK, and that is not tidiness. `sheetLayout` is a
+  // PREFERENCE: it is module state that deliberately outlives a sheet, a close
+  // and an agent, so a test that leaves it on Log would fail every Story
+  // assertion above it. The `afterEach` below puts it back, and the ordering is
+  // the second line of defence for the case where it cannot (a test that
+  // failed before its sheet was open).
+  describe("the Log layout", () => {
+    /** The Story/Log pair, by the attribute `paintLayoutButtons` writes from. */
+    function layoutBtn(which: "story" | "log"): HTMLButtonElement | null {
+      return (
+        sheetNode()?.querySelector<HTMLButtonElement>(`.sheet-btn[data-layout="${which}"]`) ?? null
+      );
+    }
+    function logRows(): HTMLElement[] {
+      return [...(sheetNode()?.querySelectorAll<HTMLElement>(".log-list .step-row") ?? [])];
+    }
+    function chips(): string[] {
+      return [...(sheetNode()?.querySelectorAll<HTMLElement>(".log-chip") ?? [])].map(
+        (n) => n.textContent!,
+      );
+    }
+    /** Open `agentId`'s sheet and put it in the Log. */
+    async function openLog(agentId: string): Promise<HTMLElement> {
+      paintTimeline([span(agentId)]);
+      click(barFor(agentId));
+      await tick();
+      click(layoutBtn("log")!);
+      return sheetNode()!;
+    }
+
+    /**
+     * A WORKING `localStorage`, which nothing else in this file has.
+     *
+     * The entry-seam block above deletes the property on its way out — see its
+     * `realLocalStorage` note: happy-dom installs storage in a `beforeAll`, so
+     * the descriptor that block captured while the describes were being
+     * collected was `undefined`, and "restore" means "remove". Every test in
+     * this file therefore runs on an origin with NO storage, which is a fine
+     * default for the sheet and useless for asserting that a choice was
+     * persisted. One is installed per test and removed again, so nothing
+     * outside this block ever sees it.
+     */
+    let stored: Record<string, string>;
+    beforeEach(() => {
+      stored = {};
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: (k: string) => (Object.hasOwn(stored, k) ? stored[k]! : null),
+          setItem: (k: string, v: string) => void (stored[k] = String(v)),
+        },
+      });
+    });
+
+    afterEach(() => {
+      // Back to the Story, by the only control that can do it. A test that left
+      // no sheet open leaves the flag set — which is why this block is last.
+      const story = layoutBtn("story");
+      if (story && story.getAttribute("aria-disabled") !== "true") click(story);
+      Reflect.deleteProperty(globalThis, "localStorage");
+    });
+
+    test("every step is a row, and the chips count what is actually there", async () => {
+      details = { [id(1)]: withSteps(storyFeed("done"), { result: "done" }) };
+      const node = await openLog(id(1));
+      // 27 narration lines + 80 calls + the trailing narration that IS the
+      // report. NOTHING is folded away: the 28 narration lines are rows here,
+      // where in the Story they are chapter headings and the last of them is
+      // dropped into the report card.
+      expect(node.querySelectorAll(".log-list .step-row").length).toBe(108);
+      expect(node.querySelectorAll(".log-list .step-row.step-say").length).toBe(28);
+      expect(node.querySelectorAll(".chapter").length).toBe(0);
+      expect(node.querySelectorAll(".out-item").length).toBe(0);
+      // Edit and Write fold into ONE chip; every other tool gets its own, busiest
+      // first, and the counts are over the whole feed rather than the filter.
+      expect(chips()).toEqual([
+        "everything108",
+        "narration28",
+        "Bash73",
+        "Read6",
+        "edit/write1",
+        "errors2",
+      ]);
+    });
+
+    test("the chips name themselves, and a press is spoken", async () => {
+      details = { [id(1)]: withSteps(storyFeed("done"), { result: "done" }) };
+      const node = await openLog(id(1));
+      // The row is a named GROUP: seven loose buttons with no stated purpose is
+      // what it announced as before.
+      const row = node.querySelector<HTMLElement>(".log-filters")!;
+      expect(row.getAttribute("role")).toBe("group");
+      expect(row.getAttribute("aria-label")).toBe("filter steps");
+      // The label and the count are two nodes with no separator between them,
+      // so the computed name was the run-on "Bash73".
+      const bash = node.querySelector<HTMLElement>('.log-chip[data-chip="tool:Bash"]')!;
+      expect(bash.textContent).toBe("Bash73");
+      expect(bash.getAttribute("aria-label")).toBe("Bash, 73 steps");
+      // …and singular where it is one.
+      const one = node.querySelector<HTMLElement>('.log-chip[data-chip="edit"]')!;
+      expect(one.getAttribute("aria-label")).toBe("edit/write, 1 step");
+      // 108 rows becoming 2 was a silent DOM swap: aria-pressed says which chip
+      // is on and nothing said what that did to the list.
+      click(node.querySelector<HTMLElement>('.log-chip[data-chip="err"]')!);
+      expect(node.querySelector(".sheet-status")!.textContent).toBe("2 of 108 steps · errors");
+      click(node.querySelector<HTMLElement>('.log-chip[data-chip="all"]')!);
+      expect(node.querySelector(".sheet-status")!.textContent).toBe(
+        "108 of 108 steps · everything",
+      );
+    });
+
+    test("NotebookEdit is in edit/write, exactly as the ribbon colours it", async () => {
+      // The disagreement this closes: `stepKind` paints all three edit-coloured,
+      // and the chip used to match two of them.
+      const feed = [
+        { kind: "tool", ts: new Date(T0).toISOString(), tool: "Edit", summary: "a.ts", durMs: 4 },
+        { kind: "tool", ts: new Date(T0 + 10).toISOString(), tool: "Write", summary: "b.ts", durMs: 4 },
+        {
+          kind: "tool",
+          ts: new Date(T0 + 20).toISOString(),
+          tool: "NotebookEdit",
+          summary: "c.ipynb",
+          durMs: 4,
+        },
+      ];
+      details = { [id(1)]: withSteps(feed) };
+      const node = await openLog(id(1));
+      // Its own chip SURVIVES — a notebook cell is a different place to have
+      // changed the tree — while Edit and Write still give theirs up.
+      expect(chips()).toEqual(["everything3", "NotebookEdit1", "edit/write3"]);
+      click(node.querySelector<HTMLElement>('.log-chip[data-chip="edit"]')!);
+      expect(logRows().length).toBe(3);
+      // …and the three ticks the reader clicked from are the three rows.
+      expect([...node.querySelectorAll(".log-list .step-dot.k-edit")].length).toBe(3);
+    });
+
+    test("the report column is FIRST in the document, whatever the grid does", async () => {
+      details = { [id(1)]: withSteps(storyFeed("done"), { result: "done" }) };
+      const node = await openLog(id(1));
+      // Reading and focus order are the DOM's: with the list first, the
+      // report's own expand button was focus stop 233 of 236. The stylesheet
+      // moves the column right at wide widths (`.log-side { order: 1 }`).
+      const kids = [...node.querySelector(".log")!.children].map((n) => n.className);
+      expect(kids).toEqual(["log-side", "log-list"]);
+      // It is a scroller of its own (sticky, and taller than the viewport), so
+      // it is a tab stop with a name, on the same argument as `.sheet-body`.
+      const side = node.querySelector<HTMLElement>(".log-side")!;
+      expect(side.getAttribute("tabindex")).toBe("0");
+      expect(side.getAttribute("role")).toBe("region");
+      expect(side.getAttribute("aria-label")).toBeTruthy();
+    });
+
+    test("the side column keeps its scroll through a show more", async () => {
+      details = { [id(1)]: withSteps(storyFeed("done"), { result: "done" }) };
+      const node = await openLog(id(1));
+      const side = () => node.querySelector<HTMLElement>(".log-side")!;
+      side().scrollTop = 300;
+      // The repaint a "show more" costs rebuilds the whole body — and the
+      // report is IN this column, so the toggle used to throw the reader back
+      // to the top of the very thing they were reading.
+      click(node.querySelector<HTMLElement>('.report-card .show-more[data-block="result"]')!);
+      expect(side().scrollTop).toBe(300);
+    });
+
+    test("the errors chip leaves exactly the failed rows, and nothing else", async () => {
+      // Four errors on the acceptance agent; the fixture's two, plus two more.
+      const feed = storyFeed("done");
+      let seen = 0;
+      for (const s of feed) if (s.kind === "tool" && ++seen % 40 === 0) s.err = true;
+      details = { [id(1)]: withSteps(feed, { result: "done", errors: 4 }) };
+      const node = await openLog(id(1));
+      const errChip = [...node.querySelectorAll<HTMLElement>(".log-chip")].find((n) =>
+        n.textContent!.startsWith("errors"),
+      )!;
+      expect(errChip.textContent).toBe("errors4");
+      click(errChip);
+      const rows = logRows();
+      expect(rows.length).toBe(4);
+      expect(rows.every((r) => r.classList.contains("step-err"))).toBe(true);
+      // The pressed chip is the one that was clicked — re-queried, because the
+      // repaint replaced it — and its count still speaks for the whole feed: a
+      // filter that re-counted itself would always read `errors 4`.
+      const on = node.querySelector<HTMLElement>(".log-chip.on")!;
+      expect(on.textContent).toBe("errors4");
+      expect(on.getAttribute("aria-pressed")).toBe("true");
+      expect(on.dataset.chip).toBe("err");
+      expect(chips()[0]).toBe("everything108");
+      // …and back: `everything` restores every row, including the narration.
+      click(node.querySelector<HTMLElement>('.log-chip[data-chip="all"]')!);
+      expect(logRows().length).toBe(108);
+    });
+
+    test("a chip that would match nothing is not rendered at all", async () => {
+      // No errors and no narration: a run of four clean tool calls.
+      details = { [id(1)]: withSteps(steps(4)) };
+      const node = await openLog(id(1));
+      expect(chips()).toEqual(["everything4", "Bash4"]);
+      expect(node.querySelector('.log-chip[data-chip="err"]')).toBeNull();
+      expect(node.querySelector('.log-chip[data-chip="say"]')).toBeNull();
+      expect(node.querySelector('.log-chip[data-chip="edit"]')).toBeNull();
+    });
+
+    test("a narration row is plain text, and opens into rendered markdown", async () => {
+      const say = {
+        kind: "say",
+        ts: new Date(T0).toISOString(),
+        text: "## Rewiring the plists\n\nNow the **plists**.",
+        textChars: 44,
+      };
+      details = { [id(1)]: withSteps([say, ...steps(2)]) };
+      const node = await openLog(id(1));
+      const row = node.querySelector<HTMLElement>(".step-row.step-say")!;
+      // ONE LINE, whitespace collapsed, and the markers are still the author's
+      // characters — the row is text, not a second renderer.
+      expect(row.querySelector(".step-say-what")!.textContent).toBe(
+        "## Rewiring the plists Now the **plists**.",
+      );
+      expect(row.querySelector(".step-say-what")!.querySelector("h4")).toBeNull();
+      expect(row.dataset.step).toBe("0");
+
+      click(row);
+      await tick();
+      const panel = node.querySelector<HTMLElement>(".step-expand")!;
+      // The same single-step route the tool rows use, and PR 4's renderer on the
+      // way back: a heading element and a <strong>, never markup text.
+      expect(stepFetches[id(1)]).toBe(1);
+      expect(panel.querySelector(".step-lbl")!.textContent).toBe("narration");
+      expect(panel.querySelector("h4")!.textContent).toBe("Rewiring the plists");
+      expect(panel.querySelector("strong")!.textContent).toBe("plists");
+      expect(panel.textContent).not.toContain("no input recorded");
+    });
+
+    test("the report sits in the side column, and it is the same card", async () => {
+      const report = "# Result\n\nIt **worked**.";
+      details = { [id(1)]: withSteps(storyFeed(report), { result: report }) };
+      const node = await openLog(id(1));
+      expect(node.querySelectorAll(".report-card").length).toBe(1);
+      expect(node.querySelector(".log-side .report-card")).not.toBeNull();
+      expect(node.querySelector(".log-list .report-card")).toBeNull();
+      // The rail's blocks and the prompt ride along beside it, so the standing
+      // facts are not something you have to switch layouts to read.
+      expect(node.querySelector(".log-side .log-rail")).not.toBeNull();
+      expect(node.querySelector(".log-side .agent-block .prompt-body")).not.toBeNull();
+      // PR 4's clamp toggle, unchanged, on the node the focus restore names.
+      const body = node.querySelector<HTMLElement>(".report-card .card-body")!;
+      expect(body.classList.contains("clamped")).toBe(true);
+      click(node.querySelector<HTMLElement>('.report-card .show-more[data-block="result"]')!);
+      expect(
+        node.querySelector<HTMLElement>(".report-card .card-body")!.classList.contains("clamped"),
+      ).toBe(false);
+      // The filter survived the repaint the toggle costs.
+      expect(logRows().length).toBe(108);
+    });
+
+    test("a tick reveals its row, dropping a filter that would have hidden it", async () => {
+      const feed = storyFeed("done");
+      details = { [id(1)]: withSteps(feed, { result: "done" }) };
+      const node = await openLog(id(1));
+      // A clean Bash call, hidden behind the errors chip.
+      click(node.querySelector<HTMLElement>('.log-chip[data-chip="err"]')!);
+      expect(logRows().length).toBe(2);
+      // Step 4 is chapter 2's first Bash call — clean, so the errors chip hides
+      // it. (0 is a narration, 1–2 chapter 1's calls, 3 the next narration.)
+      const tick = node.querySelector<HTMLElement>('.ribbon .tick[data-step="4"]');
+      expect(tick).not.toBeNull();
+      click(tick!);
+      // THE RULE: the tick wins. The filter goes back to `everything` — the one
+      // move that cannot fail whatever the step is — and the row is flashed.
+      expect(node.querySelector(".log-chip.on")!.textContent).toBe("everything108");
+      expect(logRows().length).toBe(108);
+      const flashed = node.querySelectorAll<HTMLElement>(".step-flash");
+      expect(flashed.length).toBe(1);
+      expect(flashed[0]!.dataset.step).toBe("4");
+      expect(flashed[0]!.classList.contains("step-row")).toBe(true);
+      // A tick for a step the filter would have kept leaves it alone.
+      click(node.querySelector<HTMLElement>('.log-chip[data-chip="say"]')!);
+      const sayTick = node.querySelector<HTMLElement>('.ribbon .tick[data-step="0"]')!;
+      click(sayTick);
+      expect(node.querySelector(".log-chip.on")!.textContent).toBe("narration28");
+      expect(node.querySelector<HTMLElement>(".step-flash")!.dataset.step).toBe("0");
+    });
+
+    test("the layout outlives the sheet and the agent, and never touches the URL", async () => {
+      details = {
+        [id(1)]: withSteps(storyFeed("done"), { result: "done" }),
+        [id(2)]: withSteps(steps(3)),
+      };
+      paintTimeline([span(id(1)), span(id(2))]);
+      setHash(`#/session/${SESSION}`);
+      click(barFor(id(1)));
+      await tick();
+      click(layoutBtn("log")!);
+      expect(sheetNode()!.querySelector(".log")).not.toBeNull();
+      // Through pref.ts, the only sanctioned localStorage path — and the hash is
+      // untouched by it, which is what makes a shared link open on the
+      // RECIPIENT's layout rather than on the sender's.
+      expect(stored["agentSheetLayout"]).toBe("log");
+      expect(location.hash).not.toContain("log");
+      expect(location.hash).not.toContain("layout");
+
+      // Closed, and re-opened on a DIFFERENT agent: the choice is the reader's,
+      // not the sheet's and not the agent's.
+      press("Escape");
+      expect(sheetNode()).toBeNull();
+      click(barFor(id(2)));
+      await tick();
+      expect(sheetNode()!.querySelector(".log")).not.toBeNull();
+      expect(sheetNode()!.querySelector(".story")).toBeNull();
+      expect(layoutBtn("log")!.getAttribute("aria-pressed")).toBe("true");
+      expect(layoutBtn("story")!.getAttribute("aria-pressed")).toBe("false");
+      expect(location.hash).toBe(`#/session/${SESSION}/agent/${id(2)}`);
+    });
+
+    test("the filter is per AGENT, and switching back to the Story keeps it", async () => {
+      details = {
+        [id(1)]: withSteps(storyFeed("done"), { result: "done" }),
+        [id(2)]: withSteps(storyFeed("done"), { result: "done" }),
+      };
+      paintTimeline([span(id(1)), span(id(2))]);
+      click(barFor(id(1)));
+      await tick();
+      click(layoutBtn("log")!);
+      click(sheetNode()!.querySelector<HTMLElement>('.log-chip[data-chip="err"]')!);
+      expect(logRows().length).toBe(2);
+      // A round trip through the Story is the reader looking at the same run
+      // another way — the chip row states which filter is on, so it is not
+      // hidden state and it is theirs to keep.
+      click(layoutBtn("story")!);
+      expect(sheetNode()!.querySelector(".story")).not.toBeNull();
+      click(layoutBtn("log")!);
+      expect(logRows().length).toBe(2);
+      // …but the next AGENT starts at `everything`: the chips are built from
+      // its own steps, and a filter with no chip to un-press is a dead end.
+      press("j");
+      await tick();
+      expect(sheetNode()!.querySelector(".log-chip.on")!.textContent).toBe("everything108");
+      expect(logRows().length).toBe(108);
+    });
+
+    test("a switch survives a throwing setItem, exactly as the ribbon's does", async () => {
+      details = { [id(1)]: withSteps(steps(4)) };
+      paintTimeline([span(id(1))]);
+      click(barFor(id(1)));
+      await tick();
+      const working = Object.getOwnPropertyDescriptor(globalThis, "localStorage")!;
+      // The property ACCESS throws, not just the call — which is what a
+      // SecurityError from `localStorage` actually looks like.
+      Object.defineProperty(globalThis, "localStorage", {
+        configurable: true,
+        get() {
+          throw new Error("SecurityError: storage is blocked for this origin");
+        },
+      });
+      try {
+        click(layoutBtn("log")!);
+        // The page honours the choice for its own lifetime; only the memory of
+        // it across a reload is lost. `writePref` swallows, and the repaint that
+        // follows it in the same handler still ran.
+        expect(sheetNode()!.querySelector(".log")).not.toBeNull();
+        expect(layoutBtn("log")!.getAttribute("aria-pressed")).toBe("true");
+      } finally {
+        Object.defineProperty(globalThis, "localStorage", working);
+      }
+      expect(stored["agentSheetLayout"]).toBeUndefined();
+    });
+
+    test("an agent with no feed cannot be laid out either way, and says so", async () => {
+      details = { [id(1)]: detail({ stepsReason: "file-missing" }) };
+      paintTimeline([span(id(1))]);
+      click(barFor(id(1)));
+      await tick();
+      // Both buttons dead, on the same predicate the ribbon and the body use:
+      // there is nothing to lay out, and a control that visibly does nothing
+      // when pressed is worse than one that says why. `aria-disabled` keeps them
+      // FOCUSABLE, which is the only way that "why" reaches a keyboard reader;
+      // `pickLayout` is what refuses the press.
+      expect(layoutBtn("story")!.getAttribute("aria-disabled")).toBe("true");
+      expect(layoutBtn("log")!.getAttribute("aria-disabled")).toBe("true");
+      expect(layoutBtn("log")!.title).toBe("no steps to lay out for this agent");
+      // Pressed anyway: nothing happens, and the Story does not appear either.
+      click(layoutBtn("log")!);
+      expect(sheetNode()!.querySelector(".log")).toBeNull();
+      expect(sheetNode()!.querySelector(".log")).toBeNull();
+      expect(sheetNode()!.querySelector(".story")).toBeNull();
+      expect(sheetNode()!.querySelector(".step-empty")!.textContent).toContain("no longer on disk");
+    });
   });
 });

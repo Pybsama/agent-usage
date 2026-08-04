@@ -3,7 +3,7 @@
 // WHY IT IS ITS OWN MODULE. The strip under the sheet header is one tick per
 // step, coloured by work kind and scaled by duration, and the only interesting
 // thing about it is what happens when the steps outnumber the pixels: the
-// prototype (`proto/agent-detail.html.tmpl`) silently clipped its 892-step agent,
+// prototype this campaign was designed against silently clipped its 892-step agent,
 // which needs 1,783px of ticks in a strip that is never wider than ~1,400. The
 // answer — bucket k steps per tick, and in time mode merge until nothing
 // overlaps — is a geometry problem with an exact answer, and an exact answer

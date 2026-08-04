@@ -1024,8 +1024,9 @@ const STEP_PREVIEW_MAX = 600;
 /**
  * Longest assistant-prose step. The list caps this far looser than a tool
  * preview because narration IS the story the feed tells, and the prototype's
- * full-fidelity profile (`scripts/proto-agent-activity.ts`, `CAP_SAY`) is what
- * the design was read against.
+ * full-fidelity profile (its `CAP_SAY`) is what the design was read against. The
+ * prototype itself was deleted when the sheet landed; the number it justified is
+ * the part worth keeping.
  */
 const STEP_SAY_MAX = 4_000;
 
@@ -1092,9 +1093,10 @@ function capStepText(s: string, n: number): string {
  * matters most — a Bash step's story is its `description`, an Edit's is which
  * file moved, and neither survives being stringified.
  *
- * Ported VERBATIM from `scripts/proto-agent-activity.ts`, which is the artifact
- * the summaries were read against on real transcripts. Changing a case here
- * changes what thousands of already-reviewed prototype lines would have said.
+ * Ported VERBATIM from the campaign's prototype (since deleted), which is where
+ * the summaries were read against real transcripts. Changing a case here changes
+ * what thousands of already-reviewed prototype lines would have said —
+ * `test/server.test.ts` pins the whole table rather than re-deriving it.
  */
 export function toolSummary(name: string, input: any): string {
   const i = input ?? {};

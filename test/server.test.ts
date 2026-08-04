@@ -3905,9 +3905,10 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
   });
 
   test("toolSummary is the prototype's rule, tool by tool", async () => {
-    // Ported verbatim from scripts/proto-agent-activity.ts — these are the lines
-    // the design was read against on real transcripts, so they are pinned here
-    // rather than re-derived.
+    // Ported verbatim from the campaign's prototype (since deleted) — these are
+    // the lines the design was read against on real transcripts, so they are
+    // pinned here rather than re-derived. This table is now the only record of
+    // that rule, which is why it is asserted case by case.
     expect(toolSummary("Bash", { description: "Run tests", command: "bun test" })).toBe("Run tests");
     expect(toolSummary("Bash", { command: "ls -la\ncd /tmp" })).toBe("ls -la");
     expect(toolSummary("Read", { file_path: "/a/b/c.ts" })).toBe("c.ts");

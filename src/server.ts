@@ -837,7 +837,7 @@ const INDEX_HTML = `<!doctype html>
        NOT the model palette the timeline draws bars with: this one answers "what
        kind of work", and one page where the same hue means "opus" in one chart
        and "bash" in another is worse than either chart being wrong alone.
-       Ported from proto/agent-detail.html.tmpl.
+       Ported from the campaign's prototype, deleted once the sheet landed.
 
        CONTRAST IS PART OF THE PALETTE, not a review note on it: a tick's colour
        is the only encoding of "what kind of work" it carries, so a swatch a
@@ -1218,9 +1218,17 @@ const INDEX_HTML = `<!doctype html>
      measured 2.85:1 against #4c9aff, under the 4.5:1 floor for 11.5px text. */
   .sheet-btn.on { background: var(--border); border-color: var(--border);
     color: var(--fg); font-weight: 600; }
-  /* The layout that is not built yet. Rendered rather than hidden so the pair
-     reads as a choice that exists, and clearly dead so it is not a broken one. */
-  .sheet-btn:disabled { opacity: .45; cursor: default; }
+  /* Both layouts, for an agent whose feed could not be read (or one still
+     loading): there is nothing to lay out either way. Rendered rather than
+     hidden so the pair still reads as a choice that exists, and clearly dead so
+     it is not a broken one.
+     aria-disabled AND NOT disabled, because the reason is in the title and
+     a disabled button is not focusable — so the one sentence explaining why
+     the control is dead was reachable with a pointer and by no other means.
+     agentsheet.ts's handler no-ops on the same attribute. The :disabled half
+     stays: nothing sets it today, and a rule that only half-covers the state
+     would be worse than either. */
+  .sheet-btn:disabled, .sheet-btn[aria-disabled="true"] { opacity: .45; cursor: default; }
   .sheet-x { font-size: 15px; padding: 4px 9px; }
   /* Errors, as the one thing in this header a reader might act on. Not a stat:
      four errors among 198 tool calls is invisible as the fourth number in a
@@ -1472,17 +1480,118 @@ const INDEX_HTML = `<!doctype html>
     .story-rail { position: static; max-height: none; overflow: visible;
       border-top: 1px solid var(--border); padding-top: 14px; margin-top: 18px; }
   }
-  /* The ONLY scroll container in the sheet — the head stays put above it, and
-     the body's own scrollTop is what a "show more" restores. Focusable
+  /* --- The LOG: one flat filterable list, the report sticky beside it -------
+     The second layout (agentsheet.ts renderLog), chosen by the Story/Log pair in
+     the header and remembered through pref.ts. Two columns inside the same body
+     scroller the Story uses: the list travels and the side column is PINNED,
+     because the report is the question every row is being read against and 226
+     rows would take it off screen after the first one. The side column scrolls
+     in its own right for the same reason the Story's rails do — a report plus a
+     40-file rail plus a delegation prompt is taller than the viewport. */
+  .agent-detail.log-layout { max-width: 1500px; }
+  .log { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 0 24px; }
+  .log-list { min-width: 0; }
+  /* THE SIDE COLUMN IS FIRST IN THE DOM, and order is what puts it second on
+     screen here. Reading order and focus order are the document's, not the
+     grid's (WCAG 1.3.2 / 2.4.3): with the list first in the DOM the report's own
+     expand button was focus stop 233 of 236 — a keyboard reader Tabbed through
+     226 step rows to reach the thing the sheet was opened for. Under 1100px the
+     override goes and the two agree again, with the report on top, which is the
+     order the Story already reads in. */
+  .log-side { position: sticky; top: 0; align-self: start; order: 1;
+    max-height: calc(100vh - 240px); overflow-y: auto;
+    border-left: 1px solid var(--border); padding-left: 16px; }
+  /* Scoped to the rail rather than to the column (it was .log-side .rail-block,
+     which named a class that had no rule anywhere while a test pinned it): the
+     only rail blocks in the side column are the ones inside .log-rail, so the
+     two selectors match the same nodes and this one says which node it means. */
+  .log-rail .rail-block { margin-top: 18px; }
+  /* The response gave up on previews partway (STEP_TEXT_BUDGET) — ONE sentence,
+     one class, both layouts (agentsheet.ts PREVIEWS_CUT). */
+  .previews-cut { font-size: 11.5px; margin-top: 8px; }
+  /* The chips travel with the list rather than scrolling off it: which filter is
+     in force is the whole explanation for a list that is four rows long, and
+     scrolling to row 200 must not take it away. The background is the sheet's
+     own --bg so rows pass UNDER the row instead of through it.
+     The -16px/16px pair is the body's own padding, paid back: a sticky child
+     pins to the scroller's CONTENT box, so at top 0 that 16px stayed above the
+     chips and rows scrolled through the sliver (measured, 2026-08-04). */
+  .log-filters { position: sticky; top: -16px; z-index: 1; display: flex; gap: 6px;
+    flex-wrap: wrap; align-items: center; background: var(--bg);
+    padding: 16px 0 8px; }
+  /* A chip is a flex row of LABEL + count so the label can ellipsize on its own:
+     an MCP server names its own tools, and the widest in this corpus
+     (mcp__claude-in-chrome__read_console_messages, 41 chars) drew a 260px chip
+     that pushed the count out of a 350px strip. The full name stays in title.
+     The label colour is mixed toward --fg rather than left at --muted: at 11px
+     the floor is 4.5:1 and plain --muted measured 5.07:1 dark but 4.50:1 light,
+     which is the line itself. The mix moves in the RIGHT direction in both
+     themes at once (lighter on dark, darker on light) — 5.98:1 and 5.31:1,
+     measured 2026-08-04 against --panel2. */
+  .log-chip { font: inherit; font-size: 11px; line-height: 1; padding: 5px 9px;
+    border-radius: 6px; cursor: pointer; background: var(--panel2);
+    border: 1px solid var(--border); flex-shrink: 0;
+    color: color-mix(in srgb, var(--muted) 85%, var(--fg));
+    display: inline-flex; align-items: baseline; max-width: 190px; }
+  .log-chip .l { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* The live filter, in the same filled --border chip the layout buttons and the
+     page's tabs use — one look for "this is the one that is on". */
+  .log-chip.on { background: var(--border); color: var(--fg); font-weight: 600; }
+  /* NO OPACITY. .8 over the label put the count at 3.78:1 dark and 3.12:1
+     light — the count is the number the chip exists to state, and it was the
+     only text in the row under the floor. It inherits the label's colour now,
+     which is measured above. */
+  .log-chip .n { margin-left: 5px; font-variant-numeric: tabular-nums; }
+  .log-hint { font-size: 11px; margin-left: 4px; }
+  /* The chips and the rows are controls inside a dialog that manages focus, and
+     they were the two left on the UA ring while .srow and .tl-click carry the
+     accent one. Same ring, so "where am I" looks the same everywhere. */
+  .log-chip:focus-visible, .step-row:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px; }
+  /* The chip row is STICKY, so a row Shift+Tabbed back to lands underneath it
+     unless the focus scroll is told to clear it. MEASURED, not derived: the
+     top:-16px pays back the body's own padding, so the row pins FLUSH with the
+     scrollport top and its whole 47px overhangs (2026-08-04, 1440px, Chromium —
+     rows 105-107 were fully obscured, and a 38px margin still left 9px of the
+     row underneath). 52 is that 47 plus five of air. ONE VALUE COVERS BOTH
+     WIDTHS: under 560px the strip stops wrapping (below), so the row is 43px
+     there — shorter, not taller, measured at 390px. */
+  .log-list .step-row { scroll-margin-top: 52px; }
+  /* A narration row. The agent's own voice, in the ribbon's say colour and in the
+     BODY font — a sentence set in the same monospace as a shell command reads as
+     one, and the Log is the only place the two kinds share a list. */
+  .step-row.step-say .step-say-what { font-family: inherit; color: var(--k-say); }
+  /* ONE COLUMN under 1100px, on the Story's own breakpoint — and the side column
+     drops back to its DOM position, which is first. In the Story the report is
+     already at the top of the feed and the rail is a footnote; in the Log the
+     report lives in that column, and stacking it after the list would bury the
+     thing the sheet was opened for under every step of the run. */
+  @media (max-width: 1100px) {
+    .log { grid-template-columns: minmax(0, 1fr); }
+    .log-side { order: 0; position: static; max-height: none; overflow: visible;
+      border-left: 0; padding-left: 0; border-bottom: 1px solid var(--border);
+      padding-bottom: 16px; margin-bottom: 16px; }
+  }
+  /* THE SHEET'S PRIMARY SCROLL CONTAINER — the head stays put above it, and the
+     body's own scrollTop is what a "show more" restores. Focusable
      (tabindex="0" in agentsheet.ts) because a scroll container that is not
-     focused is a scroll container the keyboard cannot drive. */
+     focused is a scroll container the keyboard cannot drive.
+     ONE STATED EXCEPTION, and it is the STICKY columns: .story-outline,
+     .story-rail and .log-side are pinned beside a feed that travels, which means
+     they cannot be scrolled BY the body — and each can be taller than the
+     viewport (a 78-chapter outline; a report + 40-file rail + a delegation
+     prompt at 3,245px inside a 660px port). Pinned and unscrollable is content
+     that cannot be reached at all, so each carries its own max-height +
+     overflow-y, .log-side is focusable on the same argument as this node, and
+     paintBody saves and restores its scrollTop alongside this one. */
   .sheet-body { overflow-y: auto; padding: 16px 22px 40px; }
-  /* …which means the blocks inside it must NOT scroll on their own. .prompt-body
-     caps at 60vh with its own scrollbar for the prompts panel, where it is one
-     row among many in a scrolling page; in here that made a 25,700-char report a
-     540px porthole inside a 770px box that had nothing to scroll, and every
-     "show more" reset the INNER scroller, losing the reader's place. One
-     scroller, and it is the body. */
+  /* Everything that is NOT one of those columns must not scroll on its own.
+     .prompt-body caps at 60vh with its own scrollbar for the prompts panel,
+     where it is one row among many in a scrolling page; in here that made a
+     25,700-char report a 540px porthole inside a 770px box that had nothing to
+     scroll, and every "show more" reset the INNER scroller, losing the reader's
+     place. (The other exception is a fetched call's output, .step-expand
+     .md-pre, which can be 100k characters on its own.) */
   .sheet-body .prompt-body { max-height: none; overflow: visible; }
   /* Centred, not left-pinned: the sheet is 95vw, so at 1500px the 900px column
      sat against the left edge under 511px of dead margin. */
@@ -1537,6 +1646,16 @@ const INDEX_HTML = `<!doctype html>
        already indented 34px. */
     .sheet-body { padding: 12px 10px 30px; }
     .step-expand { padding-left: 14px; }
+    /* …which is the padding the chip row pays back, so it moves with it.
+       ONE LINE THAT SCROLLS SIDEWAYS, rather than a wrapping block. The row is
+       sticky, so whatever it costs it costs on every screen of the list: at
+       390px the 7-chip acceptance agent wrapped to 3 lines (113px, 16% of the
+       scrollport) and a 14-tool agent to 6 (36%). One strip is 47px whatever the
+       agent, and the chips past the edge are a swipe away instead of a wall.
+       The hint goes — it is advice, and it was the widest item in the strip. */
+    .log-filters { top: -12px; padding-top: 12px;
+      flex-wrap: nowrap; overflow-x: auto; }
+    .log-hint { display: none; }
   }
   .show-more { background: none; border: 1px solid var(--border); color: var(--muted);
     border-radius: 6px; padding: 2px 9px; font: inherit; font-size: 11px; cursor: pointer;
@@ -1550,7 +1669,7 @@ const INDEX_HTML = `<!doctype html>
      .copy-btn.copied: equal specificity, so source order decides whether
      hovering a just-copied button drops it back out of the accent colour. */
   .expand-btn:hover, .show-more:hover, .copy-btn:hover, .tl-effort-toggle:hover,
-  .sheet-btn:hover:not(:disabled) {
+  .log-chip:hover, .sheet-btn:hover:not(:disabled):not([aria-disabled="true"]) {
     color: var(--fg); border-color: var(--accent); }
   .copy-btn.copied { color: var(--accent); border-color: var(--accent); }
   .split-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }

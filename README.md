@@ -399,10 +399,14 @@ the bar, when a bar late in the session leaves no room after it) — see
 **sheet** over the page: a header stating what the run cost, how long it took,
 which model it ran at and what it did — `180 messages · 226 steps · 198 tool
 calls · 27 files · 24 min · $16.29`, with a red `4 tool errors` pill when any
-tool result came back flagged — then the **Story**: the agent's run as chapters,
-between an outline on the left and its standing facts on the right. The Story is
-NOT unconditional: it is the body of an agent that has a readable feed, and an
-agent without one (its steps unrecoverable, or none in the file) gets the plain
+tool result came back flagged — then the run itself, in one of **two layouts**:
+the **Story** (the agent's run as chapters, between an outline on the left and
+its standing facts on the right) or the **Log** (every step as one flat,
+filterable list with the report pinned beside it). The header's `Story` / `Log`
+pair switches between them and the choice is remembered — see **The layout
+choice** below. Neither is unconditional: they are the body of an agent that has
+a readable feed, and an agent without one (its steps unrecoverable, or none in
+the file) gets the plain
 **Result / Prompt pair** instead — the report first and the delegation prompt
 second, each clamped with the hidden character count in its caption, with the
 tool histogram above them and whichever of the five empty-state sentences
@@ -460,6 +464,71 @@ rather than dropped, since a rail that disappears reads as one that broke. Under
 report would bury the thing the sheet was opened for) and the rail moves under
 the feed.
 
+**The Log** is the other layout, and it answers the other question: not "what was
+this run about" but "what exactly did it do, in order". Every step is a row —
+offset into the run, tool, summary, duration, output size — with the 28 things
+the agent *said* as rows too, in the ribbon's narration colour and in the body
+font (in the Story those are chapter headings, and the last of them is folded
+into the report card). Nothing is collapsed: a 226-step agent is 226 rows.
+Clicking one opens the same expansion the Story's rows do — the full input and
+result from `/api/session-agent-step`, or the narration at full length rendered
+as markdown — and it is literally the same node, carrying the same `data-step`
+index, so the ribbon's ticks reach both layouts. **Filter chips** sit above the
+list with live counts over the whole feed: `everything`, `narration`, one per
+TOOL (`Bash 102`, `Read 30`, `Skill 2` — the verbatim name the right rail's
+histogram uses), a combined `edit/write` (Edit and Write are one question, "where
+did this change the tree", so they get no chips of their own — `NotebookEdit`
+counts there *and* keeps its own chip, because the ribbon paints it in the edit
+colour and a chip that meant something narrower than the colour it names sent a
+reader clicking three edit-coloured ticks to two rows) and `errors`. **A
+chip that would match nothing is not rendered at all** — a dead `errors 0` on the
+96% of agents that had none would make its presence meaningless on the ones that
+did. They are not capped either: censused over all 8,613 agent transcripts on
+this box, the median agent produces 2 tool chips, p99 is 6 and the widest in the
+corpus is 14, which wraps rather than walls — under 560px it stops wrapping and
+becomes a one-line strip that scrolls sideways, since a sticky row costs its
+height on every screen of the list and a 14-tool agent was spending 36% of a
+390px scrollport on it. Each chip announces as `Bash, 73 steps` rather than the
+run-on `Bash73` its two text nodes computed to, the row itself is a named group,
+and a press is spoken (`4 of 226 steps · errors`) — including the involuntary
+drop back to `everything` a ribbon tick causes. The chip row is sticky, because
+which filter is in force is the whole explanation for a list that is four rows
+long; the rows carry a `scroll-margin-top` sized to it, so a row Shift+Tabbed
+back to is never underneath it. Clicking a ribbon tick while a filter is hiding
+its step **drops the filter back to `everything`** and reveals the row: a tick is
+the reader pointing at that step, which outranks a chip they pressed earlier, and
+it is the one move that cannot fail whatever the step is. The **report card** is
+in the sticky right column rather than at the top of the list — the list is the
+thing being scrolled here, and a report that left the screen after the first row
+would leave every later row with nothing to be read against — with the tool
+histogram, the files touched and the delegation prompt under it. That column is
+FIRST in the document and moved right by CSS, so reading and focus order put the
+report before the 226 rows in every layout (it used to be focus stop 233 of 236);
+under 1100px the CSS override goes and it simply stacks on top. It is the sheet's
+one nested scroller — sticky content taller than the viewport cannot be scrolled
+by the body — so it is a tab stop of its own, and its scroll position survives a
+"show more" the way the body's does. The filter resets per agent (the chips are
+built from that agent's own steps); the layout does not.
+
+**The layout choice** persists through `pref.ts` — the app's only sanctioned
+`localStorage` path — and deliberately **not** through the URL. The hash carries
+which AGENT is open, because that is what a shared link is about; how you like to
+read one is about you, so a link a colleague pastes opens on *your* layout rather
+than re-deciding it for you. A reader with no stored preference, and a reader
+whose browser refuses storage entirely, both get the Story: `readPref` answers
+`null` for a miss and for a blocked origin alike, and `null` is not `log`. A
+blocked origin costs the memory of the choice across a reload and nothing else —
+the switch still works and the page honours it for its own lifetime. Both buttons
+go dead for an agent with no readable feed, on the same predicate the ribbon
+draws on: there is nothing to lay out either way, and a control that visibly does
+nothing when pressed is worse than one that says why. Dead means `aria-disabled`
+and not `disabled` — the reason is in the tooltip, and a `disabled` button cannot
+be focused to read one — and while they are dead neither claims to be pressed,
+since neither layout is what is on screen. The reason is the honest one for the
+case: *loading the feed…* before the response lands, *couldn't load this agent's
+feed* when the fetch failed, and only *no steps to lay out for this agent* once
+the transcript has actually said so.
+
 Narration lines and the report card are rendered **markdown** — headings (four
 levels, four sizes), bold and italics (with markdown's tight-flanking rule, so
 `2 ** 3 ** 4` is arithmetic), inline code, fenced code with its info string kept,
@@ -487,9 +556,10 @@ read/search, edit/write, other — an error overriding all of them) and as tall 
 the step took, `sqrt`-scaled so one four-minute step does not flatten the rest.
 It is deliberately not the model palette the waterfall uses: two charts on one
 page must not mean different things by the same colour. Clicking a tick reveals
-that step where it lives in the Story below — opening the run it is folded into
-when it is a tool call, landing on the chapter itself when it is a narration
-line, and on the report card for the one narration the fold drops. `T` re-spaces the same ticks by REAL
+that step where it lives in the layout below — in the Story, opening the run it
+is folded into when it is a tool call, landing on the chapter itself when it is a
+narration line, and on the report card for the one narration the fold drops; in
+the Log, on its own row, dropping a filter that would have hidden it. `T` re-spaces the same ticks by REAL
 TIME, which is where the idle gaps show. When there are more steps than the strip
 has pixels the ticks BUCKET rather than clip — the caption says `1 tick = 3
 steps` (`up to 3` when the last bucket is short of that), and the tick heights

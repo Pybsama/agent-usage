@@ -474,6 +474,104 @@ function appendSpans(node: HTMLElement, spans: readonly MdSpan[]): void {
   }
 }
 
+// --- The layout choice: Story or Log -----------------------------------------
+
+/**
+ * Which of the two layouts the sheet renders — the reader's, remembered.
+ *
+ * A PREFERENCE AND NOT A URL PARAMETER, deliberately. The hash carries WHICH
+ * AGENT is open (`#/session/…/agent/…`), because that is what a shared link is
+ * about; how you like to read one is about you. Putting the layout in the hash
+ * would mean every link anyone sends re-decides the recipient's layout for them,
+ * and a reader who prefers the Log would be dropped back into the Story by every
+ * link a colleague pastes.
+ *
+ * STORY WINS EVERY TIE, including a browser that will not keep preferences:
+ * `readPref` answers `null` for both "nothing stored" and "storage is blocked"
+ * (see pref.ts), so a boot with `localStorage` throwing renders the Story and
+ * nothing else about the page notices.
+ */
+const SHEET_LAYOUT_PREF = "agentSheetLayout";
+type SheetLayout = "story" | "log";
+let sheetLayout: SheetLayout = readPref(SHEET_LAYOUT_PREF) === "log" ? "log" : "story";
+
+/**
+ * Switch layouts: persist, restate the buttons, and repaint the BODY alone.
+ *
+ * Not `paintDetail`: the header's counts, the error pill and the ribbon are
+ * facts about the run and identical in both layouts, and repainting the ribbon
+ * would drop the tick the reader had just clicked on their way here.
+ */
+function pickLayout(next: SheetLayout): void {
+  // THE NO-OP HALF of `aria-disabled` (see `paintLayoutButtons`): the buttons
+  // stay focusable so their `title` can be read, which means the click and the
+  // Enter key still arrive here and this is the thing that has to refuse them.
+  // Same predicate the buttons are painted from.
+  if (!stepRowsRender(sheetDetail)) return;
+  if (next === sheetLayout) return;
+  sheetLayout = next;
+  writePref(SHEET_LAYOUT_PREF, next);
+  const actions = sheetRoot?.querySelector<HTMLElement>(".sheet-actions");
+  if (actions) paintLayoutButtons(actions, sheetDetail, sheetError);
+  paintBody(sheetDetail, sheetError);
+  // An ARRIVAL, not a return — the same rule `paintBody` applies to a J/K step.
+  // A scroll position 40 chapters into the Story means nothing in a flat list of
+  // 226 rows, and restoring it drops the reader somewhere neither of them chose.
+  if (sheetBody) sheetBody.scrollTop = 0;
+}
+
+/**
+ * Restate the two layout buttons: which is on, and whether either can be used.
+ *
+ * DEAD WHEN THERE IS NO FEED TO LAY OUT. Both layouts render the same body for
+ * an agent whose steps could not be read (there is nothing to lay out either
+ * way), and a pair of buttons that visibly do nothing when pressed is worse than
+ * a pair that says why. `stepRowsRender` is the same predicate the body and the
+ * ribbon branch on, so the three cannot disagree.
+ *
+ * `aria-disabled`, NOT `disabled`, and the difference is the whole point of the
+ * `title`: a `disabled` button is not focusable, so the one sentence saying why
+ * the control is dead could be read with a pointer and by no other means. The
+ * buttons stay in the Tab cycle, announce as dimmed, and `pickLayout` refuses
+ * (see its guard) — so pressing one still does nothing, on purpose.
+ *
+ * AND THREE REASONS, NOT ONE. "No steps to lay out for this agent" is a claim
+ * about the transcript, and it was being made about a response that had not
+ * arrived yet (`d === null` at open, every time) and about one that failed on
+ * the wire. Neither is evidence about what the agent did.
+ */
+function paintLayoutButtons(
+  actions: HTMLElement,
+  d: AgentDetail | null,
+  error: unknown = null,
+): void {
+  const usable = stepRowsRender(d);
+  const why =
+    error !== null
+      ? "couldn't load this agent's feed"
+      : d === null
+        ? "loading the feed…"
+        : "no steps to lay out for this agent";
+  for (const btn of actions.querySelectorAll<HTMLButtonElement>(".sheet-btn[data-layout]")) {
+    const on = usable && btn.dataset.layout === sheetLayout;
+    btn.classList.toggle("on", on);
+    // NO PRESSED STATE AT ALL while the pair is dead. `aria-pressed="true"`
+    // asserts that this layout is what is on screen, and on a feedless agent
+    // neither layout is rendered — the body is the Result/Prompt pair. The
+    // attribute comes back with the feed.
+    if (usable) btn.setAttribute("aria-pressed", String(on));
+    else btn.removeAttribute("aria-pressed");
+    if (usable) btn.removeAttribute("aria-disabled");
+    else btn.setAttribute("aria-disabled", "true");
+    btn.title = usable ? LAYOUT_TITLE[btn.dataset.layout === "log" ? "log" : "story"] : why;
+  }
+}
+
+const LAYOUT_TITLE: Record<SheetLayout, string> = {
+  story: "chapters, with the outline and the rails",
+  log: "every step as one filterable list",
+};
+
 // --- The STORY: chapters, folded runs, and the two rails ---------------------
 //
 // The layout the campaign is for. A narration line opens a chapter; the tool
@@ -488,6 +586,25 @@ function appendSpans(node: HTMLElement, spans: readonly MdSpan[]): void {
 // number the ribbon's ticks and `/api/session-agent-step` use. What is new is
 // that a step can be inside a COLLAPSED run, so `revealStep` opens the run on
 // its way in.
+
+/**
+ * The response gave up on step previews partway (`STEP_TEXT_BUDGET`), in the
+ * reader's words — ONE sentence, said in both layouts.
+ *
+ * It used to be two ("previews stop partway" in the Story's heading, "step
+ * previews stop partway down" beside the Log's list) for one fact about one
+ * response, so switching layouts appeared to change what the server had done.
+ * And the Story only said it when the fold produced CHAPTERS, which has nothing
+ * to do with whether the previews were cut — a chapterless agent with a starved
+ * feed said nothing at all. One string, one condition (`textOmitted`), one
+ * place: directly under the report block in both layouts.
+ */
+const PREVIEWS_CUT = "step previews stop partway down";
+
+/** That sentence as the node both layouts append, or null when it does not apply. */
+function previewsCutNote(d: AgentDetail): HTMLElement | null {
+  return d.textOmitted === true ? el("div", { class: "muted previews-cut" }, PREVIEWS_CUT) : null;
+}
 
 /**
  * How many swatches a run chip's strip has.
@@ -563,9 +680,15 @@ function chapterOfStep(i: number): number | null {
   return null;
 }
 
-/** One narration line: the agent's own prose, as markdown. */
-function renderChapterSay(say: AgentStep): HTMLElement {
-  const box = el("div", { class: "chapter-say md" });
+/**
+ * One narration line's prose into `box`, as markdown.
+ *
+ * Shared by the Story's chapter heading and the Log's expanded narration row —
+ * the same step, said in two layouts, and the budget-starved case below is the
+ * kind of sentence that must not come out differently depending on which one the
+ * reader picked.
+ */
+function narrationInto(box: HTMLElement, say: AgentStep): void {
   if (say.text !== undefined && say.text.trim() !== "") box.append(renderMarkdown(say.text));
   else if (say.textChars)
     // KEYED ON `textChars`, NOT on `!text`: a step with no prose and no count of
@@ -574,6 +697,12 @@ function renderChapterSay(say: AgentStep): HTMLElement {
     box.append(
       el("div", { class: "muted" }, `narration omitted (${say.textChars.toLocaleString()} chars)`),
     );
+}
+
+/** One narration line: the agent's own prose, as markdown. */
+function renderChapterSay(say: AgentStep): HTMLElement {
+  const box = el("div", { class: "chapter-say md" });
+  narrationInto(box, say);
   return box;
 }
 
@@ -652,6 +781,18 @@ function fillStepExpand(box: HTMLElement, full: AgentStepFull): void {
           : stepsReasonText(full.reason),
       ),
     );
+    return;
+  }
+  // A NARRATION step has no input and no result — it has prose, and the
+  // single-step route serves it at 100k chars rather than the list's 600. Only
+  // the Log can get here (the Story renders narration as a chapter heading, and
+  // headings do not expand), but the branch is on the STEP's kind rather than on
+  // the layout: what a step expands to is a fact about the step.
+  if (s.kind === "say") {
+    box.append(el("div", { class: "step-lbl" }, "narration"));
+    const prose = el("div", { class: "md" });
+    narrationInto(prose, s);
+    box.append(prose);
     return;
   }
   box.append(el("div", { class: "step-lbl" }, "input"));
@@ -872,9 +1013,14 @@ function railBlock(label: string, body: (Node | string)[]): HTMLElement {
  * empty-state table, on the rails rather than on the ribbon. A rail that simply
  * disappears for a narration-only agent reads as a rail that failed to render;
  * "this agent called no tools" is the finding.
+ *
+ * `cls` is the one thing the two layouts disagree about: in the Story this node
+ * IS the sticky right column, in the Log it is one block inside one. Same
+ * content, different box — passed rather than branched on the layout, so nothing
+ * here has to know which one asked.
  */
-function renderRail(d: AgentDetail): HTMLElement {
-  const rail = el("aside", { class: "story-rail" });
+function renderRail(d: AgentDetail, cls = "story-rail"): HTMLElement {
+  const rail = el("aside", { class: cls });
   const tools = Object.entries(d.toolCounts ?? {}).sort((x, y) => y[1] - x[1]);
   const think = d.thinkTurns ?? 0;
   const pills = el("div", { class: "agent-tools" });
@@ -953,16 +1099,65 @@ function renderReportCard(result: string, cut: boolean, onToggle: () => void): H
 }
 
 /**
+ * The report card, or the sentence that stands in for one. `null` when the
+ * payload has nothing to say either way (row 1's case, which never gets here).
+ *
+ * SHARED BY BOTH LAYOUTS — pinned at the top of the Story's feed, and at the top
+ * of the Log's side column. Rows 2 and 3 of the empty-state table are still
+ * written twice in this file, but the second copy is `renderSheetBody`'s
+ * feedless branch and not the other layout: a Story and a Log of the SAME agent
+ * disagreeing about whether it filed a report would be a fact that depends on a
+ * button press.
+ */
+function renderReportBlock(
+  d: AgentDetail,
+  s: TimelineSpan,
+  onToggle: (which: "prompt" | "result") => void,
+): HTMLElement | null {
+  if (d.result) return renderReportCard(d.result, d.resultTruncated, () => onToggle("result"));
+  // ROW 3, or the ~2% that simply never wrote a report.
+  if (d.available)
+    return el(
+      "div",
+      { class: "agent-empty" },
+      maybeStillRunning(s)
+        ? "Still running — no final report yet."
+        : "No final report recorded (async agents sometimes have none).",
+    );
+  return null;
+}
+
+/** The delegation prompt, clamped — or ROW 2, the reason there is none. */
+function renderPromptBlock(
+  d: AgentDetail,
+  onToggle: (which: "prompt" | "result") => void,
+): HTMLElement {
+  if (d.prompt)
+    return agentTextBlock("Prompt", d.prompt, {
+      clamp: AGENT_PROMPT_CLAMP,
+      expanded: agentPromptExpanded,
+      onToggle: () => onToggle("prompt"),
+      cut: d.promptTruncated,
+    });
+  // ROW 2, inside a labelled Prompt block so the sentence is visibly ABOUT the
+  // prompt and not about the agent.
+  const block = el("div", { class: "agent-block" });
+  block.append(el("div", { class: "agent-block-label" }, "Prompt"));
+  block.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason)));
+  return block;
+}
+
+/**
  * The whole story for one agent: report card, chapters, prompt, and the rails.
  *
  * The chapter list is kept in module scope on the way out, because `revealStep`
  * has to be able to find the run a tick's step lives in without re-folding.
  *
- * ROWS 2 AND 3 OF THE EMPTY-STATE TABLE ARE WRITTEN TWICE — once here and once
- * in `renderSheetBody`, which is the body an agent with no feed gets. Both
- * copies are load-bearing (a feedless agent never reaches this function) and
- * both are the same sentences on purpose, so an edit to either wording has to be
- * an edit to both. `renderSheetBody`'s copy carries the matching note.
+ * The report and the prompt come from `renderReportBlock` / `renderPromptBlock`,
+ * which the LOG renders too — so rows 2 and 3 of the empty-state table are one
+ * copy across both layouts. The second copy of those sentences is
+ * `renderSheetBody`'s feedless branch, which no agent with a feed reaches; its
+ * comment carries the matching note.
  */
 function renderStory(
   d: AgentDetail,
@@ -983,50 +1178,340 @@ function renderStory(
   else wrap.classList.add("story-solo");
 
   const feed = el("div", { class: "story-feed" });
-  if (d.result) {
-    feed.append(renderReportCard(d.result, d.resultTruncated, () => onToggle("result")));
-  } else if (d.available) {
-    // ROW 3, or the ~2% that simply never wrote a report.
-    feed.append(
-      el(
-        "div",
-        { class: "agent-empty" },
-        maybeStillRunning(s)
-          ? "Still running — no final report yet."
-          : "No final report recorded (async agents sometimes have none).",
-      ),
-    );
-  }
+  const report = renderReportBlock(d, s, onToggle);
+  if (report) feed.append(report);
+  // Under the report and above the chapters, which is the same slot the Log puts
+  // it in — see `PREVIEWS_CUT`. It used to ride inside the "What it did" heading
+  // in different words, and only when there were chapters to head.
+  const cut = previewsCutNote(d);
+  if (cut) feed.append(cut);
   if (chaptered) {
     const what = el("div", { class: "agent-block-label story-lbl" }, "What it did");
-    // The response gave up on previews partway (`STEP_TEXT_BUDGET`). Said once,
-    // here, rather than left as chapters that look like they had nothing to say.
-    if (d.textOmitted === true)
-      what.append(el("span", { class: "agent-block-more" }, "previews stop partway"));
     feed.append(what);
     for (const [ci, ch] of sheetChapters.entries())
       feed.append(renderChapter(ci, ch, sheetStepT0));
   }
 
-  if (d.prompt) {
-    feed.append(
-      agentTextBlock("Prompt", d.prompt, {
-        clamp: AGENT_PROMPT_CLAMP,
-        expanded: agentPromptExpanded,
-        onToggle: () => onToggle("prompt"),
-        cut: d.promptTruncated,
-      }),
-    );
-  } else {
-    // ROW 2, inside a labelled Prompt block so the sentence is visibly ABOUT the
-    // prompt and not about the agent.
-    const block = el("div", { class: "agent-block" });
-    block.append(el("div", { class: "agent-block-label" }, "Prompt"));
-    block.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason)));
-    feed.append(block);
-  }
+  feed.append(renderPromptBlock(d, onToggle));
   wrap.append(feed);
   wrap.append(renderRail(d));
+  return wrap;
+}
+
+// --- The LOG: every step as one flat, filterable list ------------------------
+//
+// The other half of the layout choice. Where the Story asks "what was this run
+// ABOUT", the Log answers "what exactly did it do, in order" — one row per step
+// with its offset into the run, its tool, its summary, how long it took and how
+// much came back, filterable down to the four calls that failed. Nothing is
+// folded: a step's row is on screen whether or not the reader has opened
+// anything, which is the property the Story trades away for its chapters.
+//
+// THE STEP INDEX CONTRACT IS THE SAME ONE, and that is what makes the two
+// layouts interchangeable: a row still carries `data-step` = its index into
+// `steps[]`, which is the number the ribbon's ticks and `/api/session-agent-step`
+// use. `renderStepRow`, `toggleStep`, `renderStepExpand` and the whole
+// in-flight/cache path underneath them are PR 4's, unchanged — a Log row and a
+// Story row are literally the same node, in a different list.
+
+/** Filter keys that are not a tool name. Prefixed keys (`tool:Bash`) are. */
+const LOG_ALL = "all";
+const LOG_SAY = "say";
+const LOG_ERR = "err";
+const LOG_EDIT = "edit";
+/**
+ * PREFIXED, so a tool cannot collide with one of the four above. Tool names are
+ * third-party strings (MCP servers name their own), and a tool called `err`
+ * would otherwise have silently become the error filter.
+ */
+const LOG_TOOL = "tool:";
+
+/**
+ * The chip in force, over the steps on screen. Reset per AGENT (see
+ * `openAgentSheet`) and not per layout: switching to the Story and back is the
+ * reader looking at the same run another way, and the chip row states which
+ * filter is on at the top of the list, so it is never hidden state.
+ */
+let logFilter = LOG_ALL;
+
+/**
+ * What `edit/write` means, and it is `ribbon.ts`'s own list of edit-coloured
+ * tools rather than a shorter one.
+ *
+ * NOTEBOOKEDIT WAS THE DISAGREEMENT. The ribbon paints its ticks in the edit
+ * colour (`stepKind`), so a reader who sees three edit-coloured ticks and
+ * presses the chip that names that colour must get three rows — and with
+ * NotebookEdit left out they got two, with nothing on screen saying which tick
+ * was not counted. A chip and a tick that mean different things by the same word
+ * is the one thing this pair cannot afford.
+ *
+ * It keeps its OWN chip as well, unlike Edit and Write: those two are one
+ * question ("where did this agent change the tree") and a notebook cell is a
+ * different place to have changed it, so the reader can still ask for exactly
+ * that. The counts overlap on purpose — the chips are filters, not a partition.
+ */
+const LOG_EDIT_TOOLS = new Set(["Edit", "Write", "NotebookEdit"]);
+/** …and the two of those that get no chip of their own. */
+const LOG_EDIT_ONLY = new Set(["Edit", "Write"]);
+
+function passesLogFilter(s: AgentStep, f: string): boolean {
+  if (f === LOG_ALL) return true;
+  if (f === LOG_SAY) return s.kind === "say";
+  if (f === LOG_ERR) return s.err === true;
+  if (f === LOG_EDIT) return s.tool !== undefined && LOG_EDIT_TOOLS.has(s.tool);
+  return s.tool === f.slice(LOG_TOOL.length);
+}
+
+interface LogChip {
+  key: string;
+  label: string;
+  n: number;
+}
+
+/**
+ * The chips, with live counts — and NONE that would match nothing.
+ *
+ * A chip whose count is zero is a control that empties the list, which is the
+ * one thing a filter must never do; `errors` in particular is the chip a reader
+ * reaches for first, and rendering a dead `errors 0` on the 96% of agents that
+ * had none would make its presence meaningless on the ones that did.
+ *
+ * NOT CAPPED, unlike the rails. Censused 2026-08-04 over all 8,613 agent
+ * transcripts on this box: a median agent produces 2 tool chips, p99 is 6 and
+ * the widest in the whole corpus is 14 — a wrapping row, not a wall, so a `+N
+ * more` would hide a filter the reader can reach in exchange for nothing.
+ */
+function logChips(steps: AgentStep[]): LogChip[] {
+  let say = 0;
+  let err = 0;
+  let editWrite = 0;
+  const perTool = new Map<string, number>();
+  for (const s of steps) {
+    if (s.kind === "say") say++;
+    if (s.err) err++;
+    if (s.tool !== undefined && LOG_EDIT_TOOLS.has(s.tool)) editWrite++;
+    // NotebookEdit is in BOTH — see `LOG_EDIT_TOOLS`. Only Edit and Write give
+    // up their own chip to the combined one, which is why this is a second `if`
+    // against a second set rather than the `else` it used to be.
+    if (s.tool && !LOG_EDIT_ONLY.has(s.tool))
+      perTool.set(s.tool, (perTool.get(s.tool) ?? 0) + 1);
+  }
+  const chips: LogChip[] = [{ key: LOG_ALL, label: "everything", n: steps.length }];
+  if (say) chips.push({ key: LOG_SAY, label: "narration", n: say });
+  // Busiest tool first, ties by name so two equal counts do not swap places
+  // between two paints of the same feed. The label is the tool's VERBATIM name,
+  // as the right rail's histogram writes it — `Bash 102` here and `Bash ×102`
+  // there are visibly the same fact about the same run.
+  for (const [name, n] of [...perTool].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)))
+    chips.push({ key: LOG_TOOL + name, label: name, n });
+  if (editWrite) chips.push({ key: LOG_EDIT, label: "edit/write", n: editWrite });
+  if (err) chips.push({ key: LOG_ERR, label: "errors", n: err });
+  return chips.filter((c) => c.n > 0);
+}
+
+/** One chip's accessible name: `Bash, 102 steps`, never the run-on `Bash102`. */
+function logChipName(c: LogChip): string {
+  return `${c.label}, ${c.n.toLocaleString()} step${c.n === 1 ? "" : "s"}`;
+}
+
+/** The chip row: one button per filter, the live one pressed. */
+function renderLogChips(chips: LogChip[]): HTMLElement {
+  // A NAMED GROUP, so the row announces as one control with a purpose rather
+  // than as seven loose buttons. Not a radiogroup: these are `aria-pressed`
+  // toggles and a radiogroup would promise arrow-key traversal between them.
+  const row = el("div", { class: "log-filters", role: "group", "aria-label": "filter steps" });
+  for (const c of chips) {
+    const on = c.key === logFilter;
+    const btn = el("button", {
+      class: on ? "log-chip on" : "log-chip",
+      type: "button",
+      "aria-pressed": String(on),
+      // The label and the count are two nodes with no separator between them,
+      // so the accessible name computed from the content was "Bash102". Said
+      // outright here; the visible text is unchanged.
+      "aria-label": logChipName(c),
+    });
+    btn.dataset.chip = c.key;
+    // The label in its own span so the CSS can ellipsize IT and leave the count
+    // standing — an MCP tool name is a third-party string and the longest in
+    // this corpus is 41 chars. The full name goes in `title`, which is where a
+    // clipped label's text belongs.
+    const label = el("span", { class: "l" }, c.label);
+    label.title = c.label;
+    btn.append(label);
+    btn.append(el("span", { class: "n" }, c.n.toLocaleString()));
+    btn.addEventListener("click", () => pickLogFilter(c.key));
+    row.append(btn);
+  }
+  row.append(
+    el("span", { class: "muted log-hint" }, "click a row for its full input and result"),
+  );
+  return row;
+}
+
+/**
+ * Say what the filter just did, in the live region.
+ *
+ * 226 rows becoming 4 is the single biggest change this layout can make, and it
+ * happened in total silence: `aria-pressed` states which chip is on, and nothing
+ * at all stated what that did to the list. It is announced for the tick's
+ * involuntary drop back to `everything` too (`revealStep`) — that one is a
+ * filter the reader did NOT press coming off, which is if anything the case that
+ * needs saying.
+ *
+ * LAYOUT SWITCHES ARE NOT ANNOUNCED HERE, deliberately: `aria-pressed` on the
+ * Story/Log pair already says which is on, and re-announcing the counts on every
+ * press would talk over the report the reader switched layouts to read.
+ */
+function announceLogFilter(steps: AgentStep[]): void {
+  if (!sheetStatus) return;
+  const chip = logChips(steps).find((c) => c.key === logFilter);
+  const shown = steps.reduce((n, s) => n + (passesLogFilter(s, logFilter) ? 1 : 0), 0);
+  sheetStatus.textContent =
+    `${shown.toLocaleString()} of ${steps.length.toLocaleString()} steps · ` +
+    (chip ? chip.label : "everything");
+}
+
+/** Switch the filter and repaint the list alone — the side column has not moved. */
+function pickLogFilter(key: string): void {
+  logFilter = key;
+  paintLogList();
+  const steps = sheetDetail?.steps;
+  if (steps) announceLogFilter(steps);
+  // The chip that was clicked has just been replaced by the repaint. Walked
+  // rather than selected, for the reason `focusOriginatingBar` is: a key can
+  // carry a third-party tool name, and building a selector out of one is how a
+  // quote in the data becomes a thrown SyntaxError.
+  for (const n of sheetBody?.querySelectorAll<HTMLElement>(".log-chip") ?? [])
+    if (n.dataset.chip === key) {
+      n.focus();
+      return;
+    }
+}
+
+/**
+ * One step as a Log row.
+ *
+ * A TOOL row is `renderStepRow` — the Story's row, the same node with the same
+ * `data-step` and the same expansion. A NARRATION row is this function's only
+ * addition: the Story has nowhere to put one (a narration IS a chapter heading
+ * there), and a flat list of every step that quietly dropped the 28 things the
+ * agent said would not be a flat list of every step.
+ */
+function renderLogRow(s: AgentStep, i: number, t0: number): HTMLElement {
+  if (s.kind !== "say") return renderStepRow({ step: s, index: i }, t0);
+  const line = el("div", { class: "step-line" });
+  const row = el("button", {
+    class: "step-row step-say",
+    type: "button",
+    "aria-expanded": String(openSteps.has(i)),
+  });
+  row.dataset.step = String(i);
+  // `stepKind`, not a hardcoded `k-say`: it is the one source of colour truth
+  // (the ticks and the run swatches both ask it), and it answers `err` for a
+  // narration step flagged as one — which the literal could not.
+  row.append(el("span", { class: "step-dot k-" + stepKind(s) }));
+  row.append(el("span", { class: "step-t" }, stepOffsetLabel(s.ts, t0)));
+  row.append(el("b", { class: "step-tool" }, "says"));
+  // PLAIN TEXT, on one clipped line — and a text node either way (el() appends
+  // strings as text), because this is transcript prose. The markdown renderer
+  // gets its turn when the row is opened; a heading's `##` markers and a fenced
+  // block inside a 12px row would be noise where a first line is wanted.
+  row.append(el("span", { class: "step-what step-say-what" }, logSayLine(s)));
+  row.addEventListener("click", () => toggleStep(i));
+  line.append(row);
+  if (openSteps.has(i)) line.append(renderStepExpand(i));
+  return line;
+}
+
+/** How much of a narration a row shows before the CSS clips it. */
+const LOG_SAY_LINE = 300;
+
+/** A narration's first line, whitespace collapsed — or its size when the
+ *  response budget kept only that (`AgentStep.textChars`). */
+function logSayLine(s: AgentStep): string {
+  const text = s.text?.trim();
+  if (!text)
+    return s.textChars ? `narration omitted (${s.textChars.toLocaleString()} chars)` : "";
+  // Collapsed BEFORE the cut, so a step whose prose opens with a blank line or a
+  // 40-space indent does not spend its whole row on whitespace. The lone-surrogate
+  // guard is the same one the tooltip and the text blocks use.
+  const flat = text.replace(/\s+/g, " ");
+  return flat.length > LOG_SAY_LINE
+    ? flat.slice(0, LOG_SAY_LINE).replace(LONE_HIGH_SURROGATE_END, "") + "…"
+    : flat;
+}
+
+/** The chips and the rows that pass the filter, into `list`. */
+function fillLogList(list: HTMLElement, steps: AgentStep[]): void {
+  const nodes: HTMLElement[] = [renderLogChips(logChips(steps))];
+  for (const [i, s] of steps.entries())
+    if (passesLogFilter(s, logFilter)) nodes.push(renderLogRow(s, i, sheetStepT0));
+  list.replaceChildren(...nodes);
+}
+
+/** Repaint the list in place — what a chip press and a tick's reveal each need. */
+function paintLogList(): void {
+  const list = sheetBody?.querySelector<HTMLElement>(".log-list");
+  const steps = sheetDetail?.steps;
+  if (list && steps) fillLogList(list, steps);
+}
+
+/**
+ * The Log for one agent: the filtered list, and the report sticky beside it.
+ *
+ * THE REPORT IS IN THE SIDE COLUMN AND NOT ABOVE THE LIST, which is the whole
+ * point of this layout being a second one. The Story pins the report at the top
+ * of a feed the reader scrolls away from; here the list is the thing being
+ * scrolled — 226 rows of it — and a report that scrolled off after the first
+ * screen would leave the reader matching rows against something they can no
+ * longer see. Sticky, it stays the question every row is being read against.
+ */
+function renderLog(
+  d: AgentDetail,
+  s: TimelineSpan,
+  onToggle: (which: "prompt" | "result") => void,
+): HTMLElement {
+  const steps = d.steps!;
+  sheetStepT0 = Date.parse(steps[0]!.ts);
+  // The Log has no chapters, and saying so is load-bearing: `revealStep` opens
+  // the run a step is folded into, and a stale chapter list from the Story would
+  // have it open a run in a list that is not on screen.
+  sheetChapters = [];
+
+  const wrap = el("div", { class: "log" });
+
+  // THE SIDE COLUMN IS APPENDED FIRST, and the stylesheet moves it right with
+  // `order` (see `.log-side`). Reading order and focus order come from the DOM
+  // whatever the grid does with the boxes: with the list first, the report's own
+  // `expand` was focus stop 233 of 236 — 226 step rows between a keyboard reader
+  // and the thing they opened the sheet to read (WCAG 1.3.2 / 2.4.3). This is
+  // also the order the Story reads in, and the order the narrow layout stacks
+  // in, so all three now agree.
+  const side = el("div", {
+    class: "log-side",
+    // A SCROLLER AND THEREFORE A CONTROL, on exactly the argument `.sheet-body`
+    // carries: it is sticky, so the body cannot scroll it, and it holds a
+    // report + a 40-file rail + a delegation prompt (3,245px, measured, inside a
+    // 660px port). Without a tab stop its lower two thirds were reachable by
+    // pointer alone.
+    tabindex: "0",
+    role: "region",
+    "aria-label": "Final report and standing facts",
+  });
+  const report = renderReportBlock(d, s, onToggle);
+  if (report) side.append(report);
+  // The same note the Story puts under its report, in the same words — see
+  // `PREVIEWS_CUT`.
+  const cut = previewsCutNote(d);
+  if (cut) side.append(cut);
+  side.append(renderRail(d, "log-rail"));
+  side.append(renderPromptBlock(d, onToggle));
+  wrap.append(side);
+
+  const list = el("div", { class: "log-list" });
+  fillLogList(list, steps);
+  wrap.append(list);
   return wrap;
 }
 
@@ -1040,6 +1525,25 @@ let ribbonTimeMode = readPref(RIBBON_TIME_PREF) === "1";
 let sheetRibbon: HTMLElement | null = null;
 /** The detail on screen, for those same repaints. */
 let sheetDetail: AgentDetail | null = null;
+/**
+ * …and the failure that came with it, held for the same reason.
+ *
+ * A layout switch repaints the body from what is already in hand, and the body
+ * an error paints is not the body `null` paints ("Error: …" versus "Loading
+ * prompt…"). Without this, switching layouts over a failed fetch replaced the
+ * error with a skeleton that would never resolve.
+ *
+ * THAT SWITCH IS UNREACHABLE TODAY, and the field is kept anyway. The pair goes
+ * `aria-disabled` whenever `stepRowsRender` is false — which a failed fetch
+ * always is, since `d` is null — and `pickLayout` refuses on the same predicate,
+ * so no press can reach `paintBody` over an error. What the field buys is that
+ * the two arguments `paintBody` takes stay the pair the body is actually painted
+ * from: any future repaint that is not a button press (a retry, a live refresh)
+ * gets the error rather than a skeleton, without having to rediscover this.
+ * `paintLayoutButtons` also reads it, to tell a transport failure apart from a
+ * transcript that could not be read.
+ */
+let sheetError: unknown = null;
 /** The step a tick last revealed, so the tick stays marked across repaints. */
 let sheetSelStep = -1;
 
@@ -1224,18 +1728,38 @@ function fillRibbon(steps: AgentStep[], caption: HTMLElement, strip: HTMLElement
  * the tick they clicked mean anything. A bucketed tick reveals the step that
  * decided its colour (`representative` in ribbon.ts).
  *
- * THE STORY FOLDS ITS TARGET AWAY, which is what the two lookups below are for.
- * A tool step lives inside a run that is collapsed by default, so the run is
- * opened first — a tick whose step has no node is a control that does nothing. A
- * NARRATION step is not a row at all any more: it is the chapter's own heading,
- * which carries the same `data-step`. And the one narration the fold drops (the
- * trailing chapter that IS the report) still has a tick, so it lands on the
- * report card, where its text is.
+ * EACH LAYOUT HIDES ITS TARGET DIFFERENTLY, which is what the work before the
+ * lookup is for.
+ *
+ * In the STORY a tool step lives inside a run that is collapsed by default, so
+ * the run is opened first — a tick whose step has no node is a control that does
+ * nothing. A NARRATION step is not a row at all there: it is the chapter's own
+ * heading, which carries the same `data-step`. And the one narration the fold
+ * drops (the trailing chapter that IS the report) still has a tick, so it lands
+ * on the report card, where its text is.
+ *
+ * In the LOG every step has a row, so the only thing that can hide one is the
+ * reader's own filter — and THE FILTER GIVES WAY: a tick is a reader pointing at
+ * that step, which is a stronger statement of intent than a chip they pressed
+ * earlier, and the alternative is a tick that silently does nothing. Dropping
+ * back to `everything` is also the one move that cannot fail, whatever the step
+ * is: picking "the chip this step would pass" would put the reader on a filter
+ * they never chose, and there is often more than one.
  */
 function revealStep(i: number): void {
   sheetSelStep = i;
   for (const n of sheetRibbon?.querySelectorAll<HTMLElement>(".tick") ?? [])
     n.classList.toggle("sel", n.dataset.step === String(i));
+  const filtered = sheetDetail?.steps?.[i];
+  if (sheetLayout === "log" && filtered && !passesLogFilter(filtered, logFilter)) {
+    logFilter = LOG_ALL;
+    paintLogList();
+    // SAID OUT LOUD, like a chip press — and this one more than a chip press: the
+    // reader did not ask for the filter to come off, so a screen reader that is
+    // not told is a reader whose list silently went back to 226 rows.
+    const steps = sheetDetail?.steps;
+    if (steps) announceLogFilter(steps);
+  }
   const ci = chapterOfStep(i);
   if (ci !== null && !openRuns.has(ci)) {
     openRuns.add(ci);
@@ -1324,20 +1848,24 @@ function renderSheetBody(
     return box;
   }
 
-  // THE STORY, on exactly the predicate the ribbon draws on (`stepRowsRender`):
-  // the two must agree, or a tick is a control that scrolls to nothing.
+  // THE READER'S LAYOUT, on exactly the predicate the ribbon draws on
+  // (`stepRowsRender`): the two must agree, or a tick is a control that scrolls
+  // to nothing. Which of the two it is is `sheetLayout`'s to say and nothing
+  // else's — the choice is the same for every agent in the session.
   if (stepRowsRender(d)) {
-    box.classList.add("story-layout");
-    box.append(renderStory(d, s, onToggle));
+    const log = sheetLayout === "log";
+    box.classList.add(log ? "log-layout" : "story-layout");
+    box.append(log ? renderLog(d, s, onToggle) : renderStory(d, s, onToggle));
     return box;
   }
 
   // Everything below is the sheet WITHOUT a feed — the four remaining rows of
   // the empty-state table, plus the plain report/prompt pair they sit around.
   //
-  // ROWS 2 AND 3 ARE WRITTEN TWICE, here and in `renderStory`, and neither copy
+  // ROWS 2 AND 3 ARE WRITTEN TWICE, here and in `renderReportBlock` /
+  // `renderPromptBlock` (which the Story and the Log share), and neither copy
   // can be deleted: an agent WITH a feed never reaches this code and an agent
-  // without one never reaches that. Same sentences on purpose — change one
+  // without one never reaches those. Same sentences on purpose — change one
   // wording and you have to change the other, or the same absence gets two
   // different names depending on whether the agent happened to call a tool.
   const tools = Object.entries(d.toolCounts ?? {}).sort((x, y) => y[1] - x[1]);
@@ -2018,18 +2546,22 @@ function renderSheetHead(s: TimelineSpan, d: AgentDetail | null): HTMLElement {
   head.append(title);
 
   const actions = el("div", { class: "sheet-actions" });
-  const story = el("button", { class: "sheet-btn on", "aria-pressed": "true" }, "Story");
-  // The Log layout is the same steps rendered as one flat list and lands with
-  // the step payload; rendered now and disabled so the pair reads as a choice
-  // that exists rather than as a control that appeared later. It carries
-  // `aria-pressed="false"` and not nothing: a lone `aria-pressed="true"` on
-  // Story announced "pressed" with no unpressed partner anywhere, which reads as
-  // a toggle that is stuck rather than as one of two layouts.
-  const log = el(
-    "button",
-    { class: "sheet-btn", "aria-pressed": "false", disabled: "", title: "not built yet" },
-    "Log",
-  );
+  // THE PAIR IS ONE CONTROL, and both halves are always rendered: whichever is
+  // pressed, the other is the answer to "what else can this be". They carry
+  // `aria-pressed` on both and not just on the live one — a lone
+  // `aria-pressed="true"` announced "pressed" with no unpressed partner
+  // anywhere, which reads as a toggle that is stuck rather than as one of two
+  // layouts. Their on/off, disabled and title states are all written by
+  // `paintLayoutButtons`, from `data-layout`, so the open state and the repaint
+  // cannot drift apart.
+  const story = el("button", { class: "sheet-btn", type: "button" }, "Story");
+  story.dataset.layout = "story";
+  const log = el("button", { class: "sheet-btn", type: "button" }, "Log");
+  log.dataset.layout = "log";
+  for (const btn of [story, log])
+    btn.addEventListener("click", () =>
+      pickLayout(btn.dataset.layout === "log" ? "log" : "story"),
+    );
   // GLYPH BUTTONS NEED NAMES. `title` is a tooltip, not an accessible name for
   // a button that has text content — the content wins, so these announced as
   // "↑", "↓" and "✕", which a screen reader reads as "up arrow" or as nothing
@@ -2053,6 +2585,9 @@ function renderSheetHead(s: TimelineSpan, d: AgentDetail | null): HTMLElement {
   );
   close.addEventListener("click", requestClose);
   actions.append(story, log, prev, next, close);
+  // After the append, because it walks the row: at open `d` is null, so the pair
+  // starts disabled and gains its state when the feed lands (`paintDetail`).
+  paintLayoutButtons(actions, d);
   head.append(actions);
   return head;
 }
@@ -2069,7 +2604,16 @@ function paintBody(d: AgentDetail | null, error: unknown): void {
   // same node, and carrying the scroll over dropped the reader 2,000px into the
   // next report — or, when it was shorter, at its very end. A different agent is
   // an arrival, not a return, and an arrival starts at the top.
-  const top = sheetBodyKey === sheetOpenKey ? sheetBody.scrollTop : 0;
+  const same = sheetBodyKey === sheetOpenKey;
+  const top = same ? sheetBody.scrollTop : 0;
+  // …AND THE LOG'S SIDE COLUMN, which is the sheet's other scroller (see the
+  // stated exception on `.sheet-body` in the stylesheet). It holds the report,
+  // so the report's own "show more" is the very repaint that used to throw the
+  // reader back to the top of it: measured, a side column scrolled to 300px
+  // came back at 0. Same-agent rule as the body's, for the same reason.
+  const sideTop = same
+    ? (sheetBody.querySelector<HTMLElement>(".log-side")?.scrollTop ?? 0)
+    : 0;
   sheetBody.replaceChildren(
     renderSheetBody(s, d, error, (which) => {
       if (which === "result") agentResultExpanded = !agentResultExpanded;
@@ -2078,10 +2622,25 @@ function paintBody(d: AgentDetail | null, error: unknown): void {
       // The toggle destroyed the button that was pressed: without this, keyboard
       // focus falls to <body> — outside the dialog — and the reader cannot
       // collapse what they just expanded.
-      sheetBody?.querySelector<HTMLElement>(`.show-more[data-block="${which}"]`)?.focus();
+      //
+      // `preventScroll`, because the two scroll positions were restored three
+      // lines up and the browser's own "bring the focus target into view" undid
+      // one of them: in the Log this button lives INSIDE `.log-side`, so
+      // focusing it scrolled that column back to the card head — a side column
+      // parked at 300px came back at 0 however carefully `paintBody` had saved
+      // it. Nothing is hidden by this: the card grows BELOW its head, so a
+      // button that was on screen when it was pressed is in the same place
+      // afterwards, which is the only way it can have been pressed at all.
+      sheetBody
+        ?.querySelector<HTMLElement>(`.show-more[data-block="${which}"]`)
+        ?.focus({ preventScroll: true });
     }),
   );
   sheetBody.scrollTop = top;
+  if (sideTop) {
+    const side = sheetBody.querySelector<HTMLElement>(".log-side");
+    if (side) side.scrollTop = sideTop;
+  }
   sheetBodyKey = sheetOpenKey;
   fitReportClamp();
 }
@@ -2127,6 +2686,7 @@ function paintDetail(d: AgentDetail | null, error: unknown): void {
   const s = sheetSpan;
   if (!s) return;
   sheetDetail = d;
+  sheetError = error;
   // A different agent's ribbon, so the previous one's selection is not carried
   // onto a tick that now means something else.
   sheetSelStep = -1;
@@ -2135,6 +2695,11 @@ function paintDetail(d: AgentDetail | null, error: unknown): void {
     const row = head.querySelector<HTMLElement>(".sheet-title-row");
     if (row) paintErrorPill(row, d);
     head.querySelector(".sheet-stats")?.replaceWith(statStrip(s, d));
+    // The layouts become usable exactly when the feed does — see
+    // `paintLayoutButtons`. The error rides along because a transport failure
+    // and an unreadable transcript are two different sentences.
+    const actions = head.querySelector<HTMLElement>(".sheet-actions");
+    if (actions) paintLayoutButtons(actions, d, error);
   }
   paintRibbon();
   if (sheetStatus) sheetStatus.textContent = statusText(s, d, error);
@@ -2241,6 +2806,12 @@ export function openAgentSheet(
   openRuns.clear();
   openSteps.clear();
   sheetChapters = [];
+  // …and so is the Log's filter, for a reason of its own: the chips are built
+  // from THIS agent's steps, so `tool:Skill` carried onto an agent that called
+  // no Skill would be a filter with no chip to un-press and an empty list under
+  // it. The LAYOUT is not per-agent and is not touched here — it is the reader's
+  // and it is persisted.
+  logFilter = LOG_ALL;
   sheetOpenKey = key;
   sheetSessionId = sessionId;
   sheetSpan = s;
@@ -2295,6 +2866,7 @@ export function closeAgentSheet(opts: { restoreFocus?: boolean } = {}): void {
   openRuns.clear();
   openSteps.clear();
   sheetChapters = [];
+  logFilter = LOG_ALL;
   // The body node goes with the sheet, so the key it was painted for has to go
   // too — left set, the next open of that same agent would "restore" a scroll
   // position belonging to a node that no longer exists.
@@ -2308,6 +2880,7 @@ export function closeAgentSheet(opts: { restoreFocus?: boolean } = {}): void {
   // out of it. Both belong to the sheet that is going away — the SPACING MODE
   // does not, which is why `ribbonTimeMode` is untouched here and persisted.
   sheetDetail = null;
+  sheetError = null;
   sheetSelStep = -1;
 
   if (sheetKeyHandler) {
