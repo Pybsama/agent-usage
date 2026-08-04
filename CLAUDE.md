@@ -1,0 +1,60 @@
+# claude-usage
+
+Bun + TypeScript, **zero runtime dependencies**. Parses `~/.claude/projects/**/*.jsonl`
+into per-message usage rows in SQLite, and serves a dashboard as a launchd LaunchAgent.
+
+Full spec: `README.md` (2500 lines — grep it, don't read it). `PLAN*.md` are historical.
+
+## Commands
+
+```bash
+make test        # typecheck (pinned tsc) + bun test  <- the real gate
+make restart     # typecheck-only, restart the dashboard, smoke it
+make lint        # shellcheck scripts/+deploy/ and plutil -lint (as CI does)
+make logs        # tail ~/Library/Logs/claude-usage/
+make run         # foreground, Ctrl-C to stop
+make backup      # VACUUM INTO data/backups/ — run before ANY migration
+bun test test/search.test.ts   # single suite
+```
+
+`bun test` **transpiles; it does not type-check.** Never treat a green `bun test`
+as a green build — use `make test` or `./node_modules/.bin/tsc --noEmit`.
+
+Restart the dashboard with `make restart`, never `pkill` + `bun run` — it runs as a
+launchd job (`com.rune.claude-usage-serve`), and a hand-started process is not it.
+
+## Layout
+
+- `src/` — flat modules, no framework. `store.ts` (SQLite + migrations), `server.ts`
+  (HTTP + HTML + CSS), `webclient.ts` (browser entry, bundled to `/app.js`),
+  `parse.ts`/`scan.ts`/`transcripts.ts` (ingest), `pricing.ts` (static price table).
+- `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
+- `scripts/` — `*.sh` capture hooks (status line / hooks) + `*.ts` one-shot tools.
+- `deploy/` — four LaunchAgent plists, rendered from `__BUN__`/`__REPO__` templates.
+- `data/` — **gitignored, live**: `usage.db` is the production database.
+
+Track B = this repo (history from JSONL). Track A = live OTel → Grafana, lives in
+the `netgate-monitoring` repo. Don't add OTel plumbing here.
+
+## Gotchas
+
+- **The stylesheet has no compiler.** The whole sheet is a template literal inside
+  `src/server.ts` (`<style>` … `</style>`, ~L857-2623). `tsc` and the full suite
+  cannot see a broken rule. After touching it, load the page and look.
+- **`data/usage.db` is production.** `make backup` first; migrations are an ordered,
+  gapless `user_version` list in `store.ts` (`pre-schema` phase exists for
+  table-absence triggers) — append, never renumber.
+- **`messages.host` must stay `mini` / `macpro`.** Migrations that rewrite paths have
+  rewritten host labels too and corrupted the per-host counters (2026-07-07).
+- **`make backfill-search` order matters:** `make backup && make backfill-search`,
+  immediately after deploying the code that creates the table. Rows written by the
+  serve job first take the low rowids and the backfill refuses rather than misorder.
+- **CI is macOS-only by necessity**, not preference: `plutil` has no Linux equivalent
+  and `reap-sessions.sh` uses BSD `stat -f` / `ps -o lstart=`.
+- `scripts/live-attach.sh` is zsh and is excluded from shellcheck (SC1071). The file
+  set is spelled once, in the Makefile's `SHELL_SRC`.
+- Rate-limit percentages come **only** from the status-line JSON blob
+  (`rate_limits.five_hour` / `.seven_day`), never from transcripts. Account-wide;
+  there is no separate Fable-5 bucket.
+- `claude-usage.json` is the real (gitignored) sync config; commit changes to
+  `claude-usage.example.json` instead.
