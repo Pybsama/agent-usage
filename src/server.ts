@@ -63,6 +63,7 @@ import {
 } from "./livestate";
 import { Notifier, startedEvents } from "./notify";
 import { loadCalibrationHistory, type CalibrationHistory } from "./calibrate";
+import { SearchIndex } from "./search";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
 // Import-invisible moves. `src/main.ts` reads `DEFAULT_CALIBRATION_PATH` from
@@ -643,6 +644,27 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     (r): r is RootConfig => typeof r !== "string" && !!r.remote,
   );
 
+  // The search index's own read-only connection on the store's file (see
+  // `SearchIndex`). Opened here so the cost is paid once per server rather than
+  // per request, and CAUGHT rather than allowed to propagate: a DB that cannot
+  // be opened a second time read-only is a reason for `/api/search` to answer
+  // 503, not a reason for the dashboard to fail to start.
+  //
+  // The store's own `db.filename` names the file — `SqliteStore` is handed to
+  // this function already open, so its connection is the only record of what it
+  // was opened on. The `messages` half of a result (which sessions have usage
+  // rows) is handed IN as a function rather than queried by the index, which
+  // reads the FTS tables and nothing else.
+  let searchIndex: SearchIndex | null = null;
+  try {
+    searchIndex = new SearchIndex(store.db.filename, (ids) => store.sessionsWithUsage(ids));
+  } catch (err) {
+    console.warn(
+      `[search] could not open a read-only handle on ${store.db.filename}; ` +
+        `/api/search will answer 503: ${String((err as Error)?.message ?? err)}`,
+    );
+  }
+
   // THE HANDOVER TO `routes.ts`. Everything above this line is state with a
   // lifetime; everything below it is a request. `ServerContext` is the list of
   // what a route may reach — written down, type-checked, and built once, so a
@@ -669,6 +691,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     lagFor,
     ingestStats,
     remoteRoots,
+    searchIndex,
     indexHtml: INDEX_HTML,
   };
   // Built ONCE per server, not per request: the table owns the `/metrics` row
@@ -812,6 +835,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // case the mirror exists for, and the normal write throttle would
       // otherwise drop the last ~15s of heartbeats on the floor.
       heartbeats.mirror(Date.now(), true);
+      // The store belongs to the caller and is closed by it; this connection is
+      // ours, so it is closed here. Leaving it open holds a file handle (and, on
+      // a WAL database, a read mark) for the lifetime of the process — which the
+      // test suite, which starts and stops many servers, would accumulate.
+      searchIndex?.close();
       server.stop(true);
     },
   };

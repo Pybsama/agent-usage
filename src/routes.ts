@@ -114,6 +114,17 @@ import {
   recordCalibrationPoint,
   saveCalibrationHistory,
 } from "./calibrate";
+import {
+  capQuery,
+  emptySearchResult,
+  isSearchKind,
+  parseSearchBound,
+  SEARCH_DEFAULT_SESSION_LIMIT,
+  SEARCH_KINDS,
+  SEARCH_MAX_SESSION_LIMIT,
+  SEARCH_MIN_QUERY_CHARS,
+  type SearchIndex,
+} from "./search";
 
 /**
  * TTL for the cached `/metrics` render. Rendering is a full-table `GROUP BY`
@@ -303,6 +314,12 @@ export interface ServerContext {
   };
   /** The REMOTE ingest roots, for the transport-freshness gauge. */
   remoteRoots: RootConfig[];
+  /**
+   * Read-only handle on the search index, or null when the server could not
+   * open one (see `startServer`). Null makes `/api/search` a 503 rather than
+   * taking the whole dashboard down over a feature nothing else depends on.
+   */
+  readonly searchIndex: SearchIndex | null;
   /** The single self-contained page, served at `/` and `/index.html`. */
   readonly indexHtml: string;
 }
@@ -422,6 +439,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     lagFor,
     ingestStats,
     remoteRoots,
+    searchIndex,
   } = ctx;
   // Bound under the name the `/` handler already used — see `makeRoutes`' note
   // about the bodies being unchanged.
@@ -551,6 +569,94 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           limit: Number.isFinite(limit) && limit > 0 ? limit : 50,
         }),
       });
+    },
+  });
+  table.set("/api/search", {
+    GET: async (req, q) => {
+      // Session-ranked full-text search over the transcript index (search.ts).
+      // One row per SESSION, ordered by the best bm25 rank any of its matching
+      // text rows scored, each carrying the newest matching timestamp, a
+      // `snippet()` around the best hit, how many of its rows matched, and
+      // whether the session exists in `messages` — a session the index knows
+      // but the usage table does not cannot be opened in the drill-down, and
+      // the client renders those non-navigable rather than linking into a 404.
+      //
+      // A SHORT QUERY IS A 200 WITH A `reason`, not a 400 — the same shape
+      // `/api/session-prompts` uses for "nothing to show, and here is why". The
+      // caller is a type-ahead that necessarily passes through `s`, `st` and a
+      // lone `"` on its way to a real query, and a request that is merely NOT
+      // YET a search is not a client error. The client shows its empty state
+      // for both this and a genuine no-hits answer, which is why they are the
+      // same envelope. A query that is long enough but tokenizes to nothing
+      // (`"!!!"`) needs no reason at all: it really is a search, and it found
+      // nothing.
+      //
+      // EVERY OTHER MALFORMED INPUT IS A 400, because it is one: an unknown
+      // `kind` or an unparseable `from`/`to` would otherwise be answered with a
+      // confident empty list, which reads as "no results" for what is really a
+      // typo. An EMPTY facet is not malformed — it is the `<option value="">`
+      // an HTML select sends for "any" — so `|| undefined` drops it, uniformly
+      // across all five facets (`?? undefined` kept `kind=` as the string "",
+      // which then failed the closed-set check and 400d where `project=` was
+      // quietly ignored).
+      if (!searchIndex) return json({ error: "search index unavailable" }, 503);
+      const raw = capQuery(q.get("q") ?? "");
+      if (raw.length < SEARCH_MIN_QUERY_CHARS) {
+        return json({
+          generatedAt: new Date().toISOString(),
+          ...emptySearchResult(raw),
+          reason: `q must be at least ${SEARCH_MIN_QUERY_CHARS} characters`,
+        });
+      }
+      const kind = q.get("kind") || undefined;
+      if (kind !== undefined && !isSearchKind(kind)) {
+        return json(
+          { error: `kind must be one of ${SEARCH_KINDS.join(", ")}` },
+          400,
+        );
+      }
+      const from = q.get("from") || undefined;
+      const to = q.get("to") || undefined;
+      for (const [name, value] of [
+        ["from", from],
+        ["to", to],
+      ] as const) {
+        if (value !== undefined && parseSearchBound(value, name) === null) {
+          return json(
+            { error: `${name} must be an ISO instant or a YYYY-MM-DD date` },
+            400,
+          );
+        }
+      }
+      // WRAPPED, because this is the one route whose body is a live query
+      // against a second connection. `busy_timeout` is 2 s and the writer
+      // checkpoints a 513 MiB WAL, so SQLITE_BUSY is reachable; so is a schema
+      // change under a running server. Either would otherwise be an unhandled
+      // throw and a raw 500 on a SEARCH BOX, where the contract is the same as
+      // the null-index path above: say the index is unavailable and let the
+      // client retry the next keystroke.
+      try {
+        return json({
+          generatedAt: new Date().toISOString(),
+          ...searchIndex.search({
+            q: raw,
+            kind,
+            project: q.get("project") || undefined,
+            host: q.get("host") || undefined,
+            from,
+            to,
+            limit: clampInt(
+              q.get("limit"),
+              SEARCH_DEFAULT_SESSION_LIMIT,
+              1,
+              SEARCH_MAX_SESSION_LIMIT,
+            ),
+          }),
+        });
+      } catch (err) {
+        console.warn(`[search] query failed: ${String((err as Error)?.message ?? err)}`);
+        return json({ error: "search index unavailable" }, 503);
+      }
     },
   });
   table.set("/api/session", {

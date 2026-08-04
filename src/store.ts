@@ -85,6 +85,9 @@ export function isPlainRelativePath(p: string): boolean {
  */
 export const AGENT_DESCRIPTION_MAX_CHARS = 80;
 
+// NO BACKTICKS ANYWHERE IN `SCHEMA`, comments included: it is a template
+// literal and one closes it. The failure is a wall of TS1005s pointing at the
+// next statement rather than at the offending comment.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages (
   message_id     TEXT    NOT NULL,
@@ -238,13 +241,12 @@ CREATE TABLE IF NOT EXISTS message_text (
   text       TEXT NOT NULL,
   UNIQUE (uuid, kind)
 );
--- Its one intended consumer, named the way every other index comment here names
--- its queries: the search UI's SESSION GROUPING -- "every text row of the
--- session a hit belongs to", i.e. WHERE session_id = ?, plus the drill-down
--- joins that hang off it. NOTHING READS IT YET, in this PR: it is created with
+-- WHERE session_id = ? -- the per-session text queries the drill-down wants.
+-- NOT what /api/search uses: that groups in JS over a bounded candidate set
+-- (search.ts) and probes idx_messages_session for the usage half. Created with
 -- the table rather than added later because building it afterwards means a
--- second full scan of a 265k-row table on the live DB, and because a session_id
--- lookup is the only access path this shape of table has.
+-- second full scan of a 265k-row table on the live DB, and it costs 13.3 MB
+-- either way.
 CREATE INDEX IF NOT EXISTS idx_message_text_session ON message_text(session_id);
 
 -- The full-text index over message_text.text.
@@ -2772,6 +2774,30 @@ export class SqliteStore
     }[];
     for (const r of rows) out.set(r.sessionId, { firstIso: r.firstIso, lastIso: r.lastIso });
     return out;
+  }
+
+  /**
+   * Which of these sessions have USAGE rows, i.e. which ones the drill-down can
+   * actually open. Served by `idx_messages_session`.
+   *
+   * Lives here rather than in `SearchIndex` because it is a `messages` query
+   * and `messages` is this class's: the search index reads the FTS tables and
+   * nothing else, and `/api/search` gets this answer by having the function
+   * handed in (see `startServer`). The text index and the usage table are
+   * filled by different passes, so "searchable" and "costable" are genuinely
+   * different sets — 5 of 377 session hits across a sample of five real queries
+   * were in the first and not the second.
+   */
+  sessionsWithUsage(sessionIds: string[]): Set<string> {
+    if (!sessionIds.length) return new Set();
+    const holes = sessionIds.map(() => "?").join(",");
+    const rows = this.db
+      .query(
+        `SELECT DISTINCT session_id AS sessionId FROM messages
+         WHERE session_id IN (${holes})`,
+      )
+      .all(...(sessionIds as never[])) as { sessionId: string }[];
+    return new Set(rows.map((r) => r.sessionId));
   }
 
   /**
