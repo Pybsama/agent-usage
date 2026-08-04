@@ -166,8 +166,15 @@ function requireConfig(path: string): SyncConfig {
  * Resolve the roots for ingest/serve: explicit positional roots win (each the
  * store's default local host); otherwise a `--config` gives local + per-host
  * remote roots; otherwise the single-host default (`~/.claude/projects`).
+ *
+ * Exported for scripts/backfill-search.ts, which resolves the same three cases
+ * and must not be a second opinion about them. It pins the host label on the
+ * positional case itself (`--root` there REQUIRES `--host`), which is the one
+ * thing it needs that this cannot give it: a bare positional root here means
+ * "the store's own default label", and for a rsync'd remote tree that label is
+ * a lie that first-seen-wins then makes permanent.
  */
-function resolveRoots(
+export function resolveRoots(
   cfg: SyncConfig | null,
   positional: string[],
 ): Array<string | RootConfig> {

@@ -24,13 +24,16 @@
 // accident, not a determined operator.
 //
 // THERE IS NO RETENTION. Nothing here prunes `data/backups/`, and each snapshot
-// is a full copy of the DB (~165 MB on this deployment as of 2026-08), so N runs
-// cost N × that. Deleting old ones is a manual chore on purpose: an automatic
-// pruner is a thing that can delete the backup you were about to need.
+// is a full copy of the DB — 201 MiB on this deployment as of 2026-08-04, and
+// ~500 MiB once the search backfill has run (scripts/backfill-search.ts adds a
+// measured 298 MB) — so N runs cost N × that. Deleting old ones is a manual
+// chore on purpose: an automatic pruner is a thing that can delete the backup
+// you were about to need.
 
 import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
+import { absPath, flagValue } from "./argv";
 
 /** Repo root (this file lives in scripts/), so defaults work from any cwd. */
 const REPO = dirname(import.meta.dir);
@@ -124,32 +127,18 @@ export function humanBytes(n: number): string {
 }
 
 /**
- * Parse `--db` / `--out`.
- *
- * A missing value is a USAGE ERROR, not a silent default. The naive
- * `argv[++i] ?? db` swallowed the next token whatever it was, so
- * `--db --out /x` set db to the literal string `"--out"` and then went looking
- * for a database called that — reported as `no database at .../--out`, which
- * reads like a path problem rather than the typo it is. A trailing `--db` with
- * nothing after it silently backed up the default DB instead of the one asked
- * for, which on a machine with two checkouts is a backup of the wrong thing.
+ * Parse `--db` / `--out`. A missing value is a usage error rather than a silent
+ * default — see `flagValue` in scripts/argv.ts for the two ways that bit.
  */
 export function parseArgs(argv: string[]): { db: string; out: string } {
   let db = DEFAULT_DB;
   let out = DEFAULT_OUT;
-  const value = (flag: string, v: string | undefined): string => {
-    if (v === undefined || v.startsWith("--")) {
-      throw new Error(`${flag} needs a path (got ${v === undefined ? "nothing" : v})`);
-    }
-    return v;
-  };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--db") db = value("--db", argv[++i]);
-    else if (argv[i] === "--out") out = value("--out", argv[++i]);
+    if (argv[i] === "--db") db = flagValue("--db", argv[++i]);
+    else if (argv[i] === "--out") out = flagValue("--out", argv[++i]);
     else throw new Error(`unknown argument ${argv[i]}`);
   }
-  const abs = (p: string) => (isAbsolute(p) ? p : join(process.cwd(), p));
-  return { db: abs(db), out: abs(out) };
+  return { db: absPath(db), out: absPath(out) };
 }
 
 function main(): void {

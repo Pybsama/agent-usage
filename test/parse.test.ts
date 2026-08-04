@@ -5,10 +5,15 @@ import {
   agentTypeFromEntry,
   assistantTextFromEntry,
   firstUserTextFromEntry,
+  isSubagentTranscript,
   isUserTurnBoundary,
   mcpServersFromEntry,
+  messageTextsFromEntry,
+  MESSAGE_TEXT_MAX_BYTES,
   parseLine,
   skillInvocationsFromEntry,
+  toolPathsFromEntry,
+  truncateMessageText,
   userPromptFromEntry,
 } from "../src/parse";
 
@@ -778,5 +783,292 @@ describe("assistantTextFromEntry", () => {
       assistantTextFromEntry({ type: "user", message: { role: "user", content: "hi" } }),
     ).toBeNull();
     expect(assistantTextFromEntry(null)).toBeNull();
+  });
+});
+
+describe("toolPathsFromEntry", () => {
+  const asst = (content: unknown, extra: Record<string, unknown> = {}) => ({
+    type: "assistant",
+    ...extra,
+    message: { role: "assistant", content },
+  });
+  const use = (name: string, input: unknown) => ({
+    type: "tool_use",
+    id: `t_${name}`,
+    name,
+    input,
+  });
+
+  test("reads file_path from Read/Edit/Write and command from Bash", () => {
+    expect(
+      toolPathsFromEntry(asst([use("Read", { file_path: "/a/b.ts", offset: 1 })])),
+    ).toBe("a b ts");
+    expect(
+      toolPathsFromEntry(
+        asst([use("Edit", { file_path: "/a/b.ts", old_string: "x", new_string: "y" })]),
+      ),
+    ).toBe("a b ts");
+    expect(
+      toolPathsFromEntry(asst([use("Write", { file_path: "/a/b.ts", content: "…" })])),
+    ).toBe("a b ts");
+    expect(toolPathsFromEntry(asst([use("Bash", { command: "git log -n 3" })]))).toBe(
+      "git log n 3",
+    );
+  });
+
+  test("several blocks on one entry join into one line, in order", () => {
+    expect(
+      toolPathsFromEntry(
+        asst([
+          { type: "text", text: "prose is not a path" },
+          use("Read", { file_path: "/src/store.ts" }),
+          use("Bash", { command: "bun test" }),
+        ]),
+      ),
+    ).toBe("src store ts bun test");
+  });
+
+  test("separators are pre-split and runs of whitespace collapsed", () => {
+    // A snippet concern, not a matching one: unicode61 splits on these anyway.
+    expect(
+      toolPathsFromEntry(
+        asst([use("Read", { file_path: "/Users/rune/my-repo/some_file.test.ts" })]),
+      ),
+    ).toBe("Users rune my repo some file test ts");
+    expect(
+      toolPathsFromEntry(asst([use("Bash", { command: "ls   -la  ./dir" })])),
+    ).toBe("ls la dir");
+  });
+
+  test("tools this extractor does not read contribute nothing", () => {
+    // Named exhaustively in the doc comment; Grep's `pattern` is the model's
+    // guess rather than a path the session touched, and an Agent launch is
+    // already covered by agent_links.
+    expect(
+      toolPathsFromEntry(
+        asst([
+          use("Grep", { pattern: "TODO", path: "/src" }),
+          use("Glob", { pattern: "**/*.ts" }),
+          use("Agent", { subagent_type: "Explore", prompt: "look" }),
+          use("mcp__github__search_issues", { q: "x" }),
+        ]),
+      ),
+    ).toBeNull();
+  });
+
+  test("entries with no usable tool input yield null", () => {
+    expect(toolPathsFromEntry(asst([{ type: "text", text: "just prose" }]))).toBeNull();
+    expect(toolPathsFromEntry(asst([use("Read", { file_path: "   " })]))).toBeNull();
+    expect(toolPathsFromEntry(asst([use("Bash", { timeout: 5 })]))).toBeNull();
+    expect(toolPathsFromEntry(asst("plain"))).toBeNull();
+    expect(toolPathsFromEntry(null)).toBeNull();
+  });
+
+  test("sidechain and meta entries yield nothing", () => {
+    // A subagent's Read calls are as unwanted in the search corpus as its prose.
+    // The prose extractors inherit this from their shared predicate; this one
+    // has to state it.
+    const blocks = [use("Read", { file_path: "/a/b.ts" })];
+    expect(toolPathsFromEntry(asst(blocks, { isSidechain: true }))).toBeNull();
+    expect(toolPathsFromEntry(asst(blocks, { isMeta: true }))).toBeNull();
+  });
+
+  test("a user tool_result line is not a tool_use line", () => {
+    // Tool RESULTS stay out of the corpus entirely — that is file content.
+    expect(
+      toolPathsFromEntry({
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "t_Read", content: "file body" }],
+        },
+      }),
+    ).toBeNull();
+  });
+
+  test("only the MODEL's own blocks count — the same entry gate as the prose", () => {
+    // Nothing in today's corpus carries tool_use outside assistant/assistant
+    // (measured: all 322,907 such entries), so this gate is about what CANNOT
+    // arrive later: a harness-authored line that embeds tool_use blocks would
+    // otherwise put paths in the corpus, which neither prose extractor allows.
+    const blocks = [use("Read", { file_path: "/a/b.ts" })];
+    expect(toolPathsFromEntry({ type: "system", message: { role: "assistant", content: blocks } }))
+      .toBeNull();
+    expect(toolPathsFromEntry({ type: "assistant", message: { role: "user", content: blocks } }))
+      .toBeNull();
+    expect(toolPathsFromEntry({ type: "assistant", message: { content: blocks } })).toBeNull();
+  });
+});
+
+describe("truncateMessageText", () => {
+  test("leaves anything within the cap untouched", () => {
+    expect(truncateMessageText("short")).toBe("short");
+    const exact = "a".repeat(MESSAGE_TEXT_MAX_BYTES);
+    expect(truncateMessageText(exact)).toBe(exact);
+  });
+
+  test("cuts to the cap in BYTES, not characters", () => {
+    // The budget being defended is index size, and one emoji is four bytes of
+    // it: a char-counting cap would store 4x what it promised.
+    const emoji = "🙂".repeat(MESSAGE_TEXT_MAX_BYTES); // 4 bytes each
+    const cut = truncateMessageText(emoji);
+    expect(Buffer.from(cut, "utf8").length).toBe(MESSAGE_TEXT_MAX_BYTES);
+    // Counted in CODEPOINTS: `.length` is UTF-16 units, and each of these is
+    // two of those on top of being four bytes.
+    expect([...cut].length).toBe(MESSAGE_TEXT_MAX_BYTES / 4);
+  });
+
+  test("never cuts mid-codepoint", () => {
+    // 8191 bytes of ASCII then a 3-byte character straddling the boundary: a
+    // naive byte slice would store a U+FFFD that no query can match.
+    const s = "a".repeat(MESSAGE_TEXT_MAX_BYTES - 1) + "€" + "tail";
+    const cut = truncateMessageText(s);
+    expect(cut).toBe("a".repeat(MESSAGE_TEXT_MAX_BYTES - 1));
+    expect(cut).not.toContain("�");
+  });
+});
+
+describe("isSubagentTranscript", () => {
+  test("basename agent-*.jsonl, wherever it sits", () => {
+    // 696 files in the rsync'd macpro tree use this FLAT layout with no
+    // `subagents/` component at all, so the path rule alone misses every one.
+    expect(isSubagentTranscript("/p/-proj/agent-a0123456789abcdef.jsonl")).toBe(true);
+    expect(isSubagentTranscript("/p/-proj/s/subagents/agent-a01.jsonl")).toBe(true);
+  });
+
+  test("any /subagents/ path component, whatever the basename", () => {
+    // 42 files under a `subagents/` dir are not named `agent-*`.
+    expect(isSubagentTranscript("/p/-proj/s/subagents/chain-1.jsonl")).toBe(true);
+    expect(isSubagentTranscript("/p/subagents/x/y/deep.jsonl")).toBe(true);
+  });
+
+  test("main transcripts are not excluded", () => {
+    expect(isSubagentTranscript("/p/-proj/9f0c-4b1a.jsonl")).toBe(false);
+    // A project dir merely NAMED after an agent, and a session file whose id
+    // starts with the letters: neither is a subagent transcript.
+    expect(isSubagentTranscript("/p/-Users-rune-agent-tools/9f0c.jsonl")).toBe(false);
+    expect(isSubagentTranscript("/p/-proj/agentic.jsonl")).toBe(false);
+  });
+});
+
+describe("messageTextsFromEntry", () => {
+  const tctx = { ...ctx, host: "mini" };
+  const entry = (o: Record<string, unknown>) => ({
+    uuid: "u1",
+    sessionId: "s1",
+    timestamp: "2026-08-01T10:00:00.000Z",
+    cwd: "/Users/rune/source/private/torrent-manager",
+    ...o,
+  });
+
+  test("a typed user turn yields one user row, stamped with its location", () => {
+    expect(
+      messageTextsFromEntry(
+        entry({ type: "user", message: { role: "user", content: "fix the scanner" } }),
+        tctx,
+      ),
+    ).toEqual([
+      {
+        sessionId: "s1",
+        uuid: "u1",
+        kind: "user",
+        project: "/Users/rune/source/private/torrent-manager",
+        host: "mini",
+        timestamp: "2026-08-01T10:00:00.000Z",
+        text: "fix the scanner",
+      },
+    ]);
+  });
+
+  test("one assistant entry can yield BOTH prose and paths", () => {
+    // Which is why the row key is (uuid, kind) and not uuid.
+    const out = messageTextsFromEntry(
+      entry({
+        type: "assistant",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "On it." },
+            { type: "tool_use", id: "t", name: "Read", input: { file_path: "/a/b.ts" } },
+          ],
+        },
+      }),
+      tctx,
+    );
+    expect(out.map((r) => [r.kind, r.text])).toEqual([
+      ["assistant", "On it."],
+      ["paths", "a b ts"],
+    ]);
+  });
+
+  test("text is stored already truncated", () => {
+    const long = "x".repeat(MESSAGE_TEXT_MAX_BYTES * 2);
+    const [row] = messageTextsFromEntry(
+      entry({ type: "user", message: { role: "user", content: long } }),
+      tctx,
+    );
+    expect(row!.text.length).toBe(MESSAGE_TEXT_MAX_BYTES);
+  });
+
+  test("an entry with no uuid yields nothing", () => {
+    // The CLI's `mode` / `permission-mode` / snapshot bookkeeping lines. The row
+    // identity is (uuid, kind); a row that cannot be identified cannot be
+    // de-duplicated on a re-read.
+    expect(
+      messageTextsFromEntry(
+        { type: "user", sessionId: "s1", message: { role: "user", content: "hi" } },
+        tctx,
+      ),
+    ).toEqual([]);
+  });
+
+  test("project falls back to the directory name when the entry has no cwd", () => {
+    const [row] = messageTextsFromEntry(
+      entry({ cwd: undefined, type: "user", message: { role: "user", content: "hi" } }),
+      tctx,
+    );
+    expect(row!.project).toBe("-fallback-dir");
+  });
+
+  test("machine-injected and sidechain turns are not searchable", () => {
+    const content = "This session is being continued from a previous conversation";
+    expect(
+      messageTextsFromEntry(
+        entry({ type: "user", isMeta: true, message: { role: "user", content } }),
+        tctx,
+      ),
+    ).toEqual([]);
+    expect(
+      messageTextsFromEntry(
+        entry({ type: "user", isSidechain: true, message: { role: "user", content } }),
+        tctx,
+      ),
+    ).toEqual([]);
+    // A compaction boundary is prose nobody typed.
+    expect(
+      messageTextsFromEntry(
+        entry({ type: "user", isCompactSummary: true, message: { role: "user", content } }),
+        tctx,
+      ),
+    ).toEqual([]);
+  });
+
+  test("harness-authored assistant text is out, which NARROWS the corpus", () => {
+    // Documented in the extractor: "assistant text" means what the MODEL said,
+    // never what the harness said on its behalf, so an API error notice is not
+    // findable by searching for it.
+    expect(
+      messageTextsFromEntry(
+        entry({
+          type: "assistant",
+          isApiErrorMessage: true,
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "API Error: 529 Overloaded." }],
+          },
+        }),
+        tctx,
+      ),
+    ).toEqual([]);
   });
 });

@@ -19,14 +19,17 @@ import {
   agentLinksFromEntry,
   agentTypeFromEntry,
   firstUserTextFromEntry,
+  isSubagentTranscript,
   isUserTurnBoundary,
   mcpServersFromEntry,
+  messageTextsFromEntry,
   parseEntry,
   rowFromEntry,
   skillInvocationsFromEntry,
   type AgentLink,
   type AgentTypeRecord,
   type MessageTag,
+  type MessageTextRecord,
   type SessionMeta,
   type UsageRow,
 } from "./parse";
@@ -134,6 +137,27 @@ export interface SessionMetaStore {
   upsertSessionMeta(meta: SessionMeta): void;
 }
 
+/**
+ * Pluggable sink for searchable text (`MessageTextRecord`). Keyed on
+ * (uuid, kind), and FIRST-SEEN WINS — `upsertText` must be insert-if-absent,
+ * never an overwrite. Two independent reasons, both routine rather than
+ * theoretical:
+ *
+ * 1. The scanner re-reads a file from byte 0 whenever it shrank or its mtime
+ *    regressed (the rsync temp+rename case, see the header note), so every entry
+ *    in it is re-offered. Like every other sink here, this one has to be
+ *    idempotent under that.
+ * 2. Resumed and forked sessions REPLAY earlier uuids into a new file. Measured
+ *    2026-08-04: 38,877 of 849,950 entries with a uuid (4.6%) repeat one already
+ *    seen, and 34,326 of those repeats carry a DIFFERENT session id. The first
+ *    file to carry a uuid is the one that owns it; a later replay must not move
+ *    the row to the resumed session, which would make the row's session_id
+ *    disagree with the transcript a reader is sent to.
+ */
+export interface TextStore {
+  upsertText(rec: MessageTextRecord): void;
+}
+
 export interface ScannerOptions {
   /** Predicate for project-root detection; defaults to a `.git` check. */
   isProjectRoot?: IsProjectRoot;
@@ -149,6 +173,8 @@ export interface ScannerOptions {
   tags?: TagStore;
   /** Session-title backend; defaults to in-memory. */
   sessionMeta?: SessionMetaStore;
+  /** Searchable-text backend; defaults to in-memory. */
+  text?: TextStore;
 }
 
 const NEWLINE = 0x0a;
@@ -252,6 +278,15 @@ class MapSessionMetaStore implements SessionMetaStore {
   }
 }
 
+/** In-memory text backend (default): insert-if-absent per (uuid, kind). */
+class MapTextStore implements TextStore {
+  constructor(private readonly map: Map<string, MessageTextRecord>) {}
+  upsertText(rec: MessageTextRecord) {
+    const key = `${rec.uuid} ${rec.kind}`;
+    if (!this.map.has(key)) this.map.set(key, rec);
+  }
+}
+
 export class UsageScanner {
   /**
    * dedupKey -> row for the default in-memory backend. When a `rows` store is
@@ -266,8 +301,10 @@ export class UsageScanner {
   readonly messageTags = new Map<string, MessageTag>();
   /** sessionId -> harvested title for the default in-memory backend. */
   readonly sessionMeta = new Map<string, SessionMeta>();
+  /** `<uuid> <kind>` -> searchable text for the default in-memory backend. */
+  readonly messageText = new Map<string, MessageTextRecord>();
   /**
-   * file -> cursor for the default in-memory backend. Public like its five
+   * file -> cursor for the default in-memory backend. Public like its six
    * siblings so the differential test can compare this sink too: a scan's
    * cursors are the one output that message-id dedup MASKS — drop the `cursors`
    * sink from `makeScanner` and every row/link/tag still lands, because the
@@ -280,6 +317,7 @@ export class UsageScanner {
   private readonly agentTypeStore: AgentTypeStore;
   private readonly tagStore: TagStore;
   private readonly sessionMetaStore: SessionMetaStore;
+  private readonly textStore: TextStore;
   private readonly isProjectRoot: IsProjectRoot;
 
   constructor(opts: ScannerOptions = {}) {
@@ -292,6 +330,7 @@ export class UsageScanner {
     this.tagStore = opts.tags ?? new MapTagStore(this.messageTags);
     this.sessionMetaStore =
       opts.sessionMeta ?? new MapSessionMetaStore(this.sessionMeta);
+    this.textStore = opts.text ?? new MapTextStore(this.messageText);
   }
 
   /**
@@ -387,6 +426,15 @@ export class UsageScanner {
     }
     const persistOffset = lastNewline >= start ? lastNewline + 1 : start;
 
+    // Whether this file's prose may enter the SEARCH corpus at all. Subagent
+    // transcripts are excluded WHOLESALE here, at file level, before a single
+    // line is looked at — see `isSubagentTranscript` for the two rules and the
+    // corpus counts that make both necessary. Every other sink still reads the
+    // file: a subagent's usage rows, links and types are exactly as billable and
+    // as interesting as anyone's, it is only its CHATTER that must not surface
+    // when the user searches their own prompts.
+    const searchable = !isSubagentTranscript(file);
+
     // Skill spans open at the resume point. A rescan-from-0 starts empty; an
     // append-resume restores the set saved with the cursor, so a turn that
     // spans several incremental scans keeps tagging. Insertion order is kept
@@ -431,6 +479,16 @@ export class UsageScanner {
             createdAt: typeof e.timestamp === "string" ? e.timestamp : "",
           });
           seenSessions.add(sid);
+        }
+      }
+
+      // The searchable text this entry carries (typed prompt, model prose, the
+      // paths and commands its tool calls named). Independent of `row` like the
+      // extractors above: most searchable entries carry no usage at all, and a
+      // billable one routinely carries no prose.
+      if (searchable) {
+        for (const rec of messageTextsFromEntry(entry, ctx)) {
+          this.textStore.upsertText(rec);
         }
       }
 
@@ -488,11 +546,11 @@ export class UsageScanner {
 /**
  * A backend that can absorb EVERY kind of thing an ingest produces — what
  * `SqliteStore` is. Spelled as an intersection of the individual sink
- * interfaces rather than as one nominal type so ANY object satisfying all six
+ * interfaces rather than as one nominal type so ANY object satisfying all seven
  * methods qualifies structurally — no `implements IngestStore` declaration, and
  * no coupling of the store to this module.
  *
- * The intersection itself demands all six: what lets a test double back a
+ * The intersection itself demands all seven: what lets a test double back a
  * SINGLE sink is `ScannerOptions`' optional fields, which take the sinks one by
  * one and default the rest to the `Map*Store`s.
  */
@@ -501,7 +559,8 @@ export type IngestStore = CursorStore &
   AgentLinkStore &
   AgentTypeStore &
   TagStore &
-  SessionMetaStore;
+  SessionMetaStore &
+  TextStore;
 
 /**
  * The one way production code builds a scanner: every sink wired to `store`.
@@ -533,6 +592,7 @@ export function makeScanner(
     agentTypes: store,
     tags: store,
     sessionMeta: store,
+    text: store,
   };
   // `isProjectRoot: undefined` is what the constructor's `?? gitProjectRoot`
   // already expects, so the default needs no branch here.
@@ -564,8 +624,13 @@ export function* walkJsonl(dir: string): Generator<string> {
  * of each file is read (chunked, stopping at the first cwd), so the pre-pass
  * is cheap even on multi-GB trees. Runs once per remote root per scan, before
  * the row-collecting pass.
+ *
+ * Exported for the standalone search backfill (scripts/backfill-search.ts),
+ * which walks the same trees outside the scanner and must resolve remote
+ * projects the SAME way or its rows would disagree with live ingest's about
+ * which project a macpro session belongs to.
  */
-function collectStartCwds(root: string): Set<string> {
+export function collectStartCwds(root: string): Set<string> {
   const cwds = new Set<string>();
   for (const file of walkJsonl(root)) {
     const cwd = firstCwd(file);
@@ -627,8 +692,13 @@ function firstCwd(file: string): string | undefined {
 /**
  * The dash-encoded top-level project directory name for a file, used only as
  * the project fallback when an entry has no `cwd`.
+ *
+ * Exported for the standalone search backfill (scripts/backfill-search.ts) for
+ * the same reason `collectStartCwds` is: it walks the trees outside the scanner
+ * and must build the SAME `ParseContext`, and a copy of this that drifted would
+ * put a backfilled row and a live row for one entry under different projects.
  */
-function projectDirName(file: string, root: string): string {
+export function projectDirName(file: string, root: string): string {
   let rel = file.startsWith(root) ? file.slice(root.length) : file;
   rel = rel.replace(/^\/+/, "");
   const seg = rel.split("/")[0];

@@ -141,7 +141,7 @@ export function parseLine(line: string, ctx: ParseContext): UsageRow | null {
 /**
  * The subagent id encoded in a `…/subagents/agent-<id>.jsonl` path, if any.
  *
- * One of THREE deliberately different rules for "this file is a subagent's" —
+ * One of FOUR deliberately different rules for "this file is a subagent's" —
  * each is stricter or looser for its own reason, so they must not be unified:
  *
  * 1. this one (`/subagents/` + basename) — scan-time ATTRIBUTION, the strictest.
@@ -153,8 +153,14 @@ export function parseLine(line: string, ctx: ParseContext): UsageRow | null {
  *    it covers the flat layout as well; it answers "is every line in this file
  *    the same agent's", never "whose".
  * 3. `agentFileCase()` (store.ts) — the SQL form, `LIKE '%/agent-%.jsonl'`. SQL
- *    has no regex, so it is the loosest of the three; the leading `/` is what
- *    keeps it from matching main transcripts under agent-named project dirs.
+ *    has no regex, so it is the loosest of the three spelt in terms of
+ *    ownership; the leading `/` is what keeps it from matching main transcripts
+ *    under agent-named project dirs.
+ * 4. `isSubagentTranscript` (below) — the SEARCH corpus's file-level exclusion,
+ *    and the only one that is a UNION of two rules (basename `agent-*.jsonl`
+ *    OR any `/subagents/` component). It is allowed to be the loosest of all
+ *    four because it only ever excludes: it never derives an id, an owner or a
+ *    row, so a false positive costs one unsearchable transcript.
  */
 export function agentIdFromPath(file: string): string | null {
   const m = /\/subagents\/agent-([^/]+)\.jsonl$/.exec(file);
@@ -703,6 +709,211 @@ export function assistantTextFromEntry(entry: unknown): string | null {
     .join("\n")
     .trim();
   return text || null;
+}
+
+// --- Searchable text (message_text / FTS) ----------------------------------
+
+/**
+ * One searchable entry — a row of `message_text`, one per (uuid, kind).
+ *
+ * `kind` says which extractor produced the text, and each is a DIFFERENT slice
+ * of a transcript entry, not three views of one:
+ *
+ * - `user` — a real typed user turn (`userPromptFromEntry`).
+ * - `assistant` — the main loop's prose reply (`assistantTextFromEntry`).
+ * - `paths` — the file paths and shell commands the entry's own tool_use blocks
+ *   ask for (`toolPathsFromEntry`), normalized for snippets.
+ *
+ * An assistant entry can therefore yield BOTH an `assistant` and a `paths` row
+ * — prose and tool calls live in the same message — which is why the key is
+ * (uuid, kind) and not uuid alone.
+ */
+export interface MessageTextRecord {
+  sessionId: string | null;
+  /** The entry's own `uuid`. Half of the row's identity, with `kind`. */
+  uuid: string;
+  kind: "user" | "assistant" | "paths";
+  project: string;
+  /** Host label from the scan root; the store falls back to its own default. */
+  host?: string;
+  timestamp: string;
+  /** Already truncated to `MESSAGE_TEXT_MAX_BYTES` — see `truncateMessageText`. */
+  text: string;
+}
+
+/**
+ * Longest text kept per searchable entry, in UTF-8 BYTES.
+ *
+ * A cap is not optional: the corpus contains pasted files and multi-hundred-KB
+ * prompts, and an uncapped copy of every prose entry would put a second copy of
+ * much of the transcript tree in the DB. 8 KB keeps 91.4% of typed prompts
+ * whole — 2,612 of 30,428 are cut (measured over the full corpus, 2026-08-04).
+ *
+ * Applied at EXTRACTION, not at the write, so both sink families store byte-
+ * identical text and the differential test compares the stored form directly.
+ * (`agent_links.description` is capped at the write instead, and pays for it
+ * with a normalization step in the differential dump.)
+ */
+export const MESSAGE_TEXT_MAX_BYTES = 8 * 1024;
+
+/**
+ * `s` cut to `MESSAGE_TEXT_MAX_BYTES` UTF-8 bytes, never mid-codepoint.
+ *
+ * Bytes rather than chars because the budget being defended is index size, and
+ * one emoji is four bytes of it. The backwards walk drops a trailing partial
+ * sequence (continuation bytes are `10xxxxxx`) so the result is always valid
+ * UTF-8 — a lone cut in the middle of a multi-byte character would otherwise
+ * store a U+FFFD that no query can ever match.
+ */
+export function truncateMessageText(s: string): string {
+  const buf = Buffer.from(s, "utf8");
+  if (buf.length <= MESSAGE_TEXT_MAX_BYTES) return s;
+  let end = MESSAGE_TEXT_MAX_BYTES;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
+
+/**
+ * Whether a transcript file is a SUBAGENT's, for the text sink's file-level
+ * exclusion. Two independent rules, both required — measured over the corpus on
+ * 2026-08-04:
+ *
+ * 1. basename `agent-*.jsonl` — 696 files in the rsync'd macpro tree sit FLAT
+ *    under their project dir with no `subagents/` component at all (the old
+ *    layout), and the path rule alone misses every one.
+ * 2. any `/subagents/` path component — 42 files under a `subagents/` dir are
+ *    NOT named `agent-*` (`chain-*.jsonl` and friends), and the basename rule
+ *    alone misses those.
+ *
+ * Deliberately LOOSER than `agentIdFromPath` (which demands both, because it
+ * derives an ownership claim) and looser than `AGENT_FILE_RE` (basename only).
+ * This one only ever excludes: the cost of a false positive is one unsearchable
+ * main transcript, the cost of a false negative is a subagent's chatter in the
+ * user's search results, and the corpus says the two rules together are what it
+ * takes to have neither.
+ *
+ * The FLAG-level exclusion (`isSidechain` / `isMeta`) is belt to this braces —
+ * it runs inside `userTurnText` and `assistantTextFromEntry` regardless.
+ */
+export function isSubagentTranscript(file: string): boolean {
+  const base = file.slice(file.lastIndexOf("/") + 1);
+  if (/^agent-.+\.jsonl$/.test(base)) return true;
+  return `/${file}/`.includes("/subagents/");
+}
+
+/** Separators pre-split in `paths` text — see `toolPathsFromEntry`. */
+const PATH_SEPARATORS = /[/._-]+/g;
+
+/**
+ * The file paths and shell commands one entry's own `tool_use` blocks ask for,
+ * as one normalized line — or null when it has none.
+ *
+ * WHICH TOOLS, exhaustively: `Read`, `Edit` and `Write` contribute their
+ * `input.file_path`; `Bash` contributes its `input.command`. Nothing else, and
+ * specifically NOT `Glob`/`Grep` (their `pattern` is the model's guess, not a
+ * path the session touched) nor `NotebookEdit`/`MultiEdit` (absent from this
+ * corpus). Tool RESULTS stay out entirely — that is file content, not what the
+ * session was about, and it is the bulk of the bytes.
+ *
+ * NORMALIZATION: `/`, `.`, `-` and `_` become spaces, and runs of whitespace
+ * collapse. This is a SNIPPET concern, not a matching one — unicode61 already
+ * splits on all four when it tokenizes, so `store.ts` matches `store` either
+ * way; storing the pre-split form is what keeps a rendered snippet from being a
+ * 200-char absolute path with one word highlighted in the middle of it.
+ *
+ * WHOSE tool calls: `assistantTextFromEntry`'s entry gate is repeated here
+ * verbatim (`type === 'assistant'` AND `message.role === 'assistant'`), so this
+ * only ever reads the MODEL's own blocks. Measured over the full corpus
+ * (27,291 files, 2026-08-04): every one of the 322,907 entries carrying a
+ * Read/Edit/Write/Bash `tool_use` is already assistant/assistant, so the gate
+ * costs nothing today — it is here so a future `type: 'system'` or harness-
+ * authored line that happens to embed tool_use blocks cannot quietly enter the
+ * corpus, the way the two prose extractors already cannot be entered that way.
+ *
+ * Sidechain/meta entries are dropped here explicitly. The two prose extractors
+ * do it inside their own shared predicate; this one has no such predicate to
+ * inherit, and a subagent's Read calls are exactly as unwanted as its prose.
+ */
+export function toolPathsFromEntry(entry: unknown): string | null {
+  const obj = entry as any;
+  if (obj?.type !== "assistant" || obj?.message?.role !== "assistant") return null;
+  if (obj.isSidechain || obj.isMeta) return null;
+  const content = obj.message.content;
+  if (!Array.isArray(content)) return null;
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block?.type !== "tool_use") continue;
+    const input = block.input;
+    if (!input || typeof input !== "object") continue;
+    const raw =
+      block.name === "Read" || block.name === "Edit" || block.name === "Write"
+        ? input.file_path
+        : block.name === "Bash"
+          ? input.command
+          : undefined;
+    if (typeof raw === "string" && raw.trim()) parts.push(raw);
+  }
+  if (!parts.length) return null;
+  const text = parts
+    .join(" ")
+    .replace(PATH_SEPARATORS, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text || null;
+}
+
+/**
+ * Every searchable row one transcript entry yields (0–2 in practice: prose and
+ * paths never come from the same entry TYPE, but an assistant entry can carry
+ * both prose and tool calls).
+ *
+ * THE single extraction point, shared by the live scanner and the standalone
+ * backfill so the two cannot drift: a backfill that re-implemented "which turns
+ * are searchable" would be a second, unreviewed definition of the corpus.
+ *
+ * What it does NOT include, and why:
+ * - tool RESULTS — file contents, command output, search hits. The bulk of the
+ *   bytes and almost none of the recall value.
+ * - machine-injected user turns (`isMeta`) and cancelled-turn pseudo-lines,
+ *   dropped by `userPromptFromEntry`'s shared predicate.
+ * - `isApiErrorMessage` assistant turns, dropped by `assistantTextFromEntry`.
+ *   NOTE what that narrows: "assistant text" here means what the MODEL said,
+ *   never what the harness said on its behalf ("API Error: 529 Overloaded"), so
+ *   searching for an error notice will not find it. That is the same rule the
+ *   session drill-down already renders under, deliberately kept identical.
+ * - anything from a subagent transcript — see `isSubagentTranscript`, applied
+ *   by the CALLER at file level, plus the per-entry `isSidechain` drop above.
+ *
+ * Entries with no `uuid` (the CLI's `mode` / `permission-mode` / snapshot
+ * bookkeeping lines) yield nothing: the row's identity is (uuid, kind), and a
+ * row that cannot be identified cannot be de-duplicated on re-read.
+ */
+export function messageTextsFromEntry(
+  entry: unknown,
+  ctx: ParseContext,
+): MessageTextRecord[] {
+  const obj = entry as any;
+  const uuid = typeof obj?.uuid === "string" ? obj.uuid : "";
+  if (!uuid) return [];
+
+  const cwd: string | undefined =
+    typeof obj.cwd === "string" && obj.cwd ? obj.cwd : undefined;
+  const base = {
+    sessionId: typeof obj.sessionId === "string" ? obj.sessionId : null,
+    uuid,
+    project: cwd ? normalizeProject(cwd, ctx.isProjectRoot) : ctx.fallbackProject,
+    host: ctx.host,
+    timestamp: typeof obj.timestamp === "string" ? obj.timestamp : "",
+  };
+
+  const out: MessageTextRecord[] = [];
+  const add = (kind: MessageTextRecord["kind"], text: string | null) => {
+    if (text) out.push({ ...base, kind, text: truncateMessageText(text) });
+  };
+  add("user", userPromptFromEntry(entry)?.text ?? null);
+  add("assistant", assistantTextFromEntry(entry));
+  add("paths", toolPathsFromEntry(entry));
+  return out;
 }
 
 /**

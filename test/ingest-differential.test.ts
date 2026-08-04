@@ -4,11 +4,12 @@
 //
 // src/scan.ts states this as PROSE — "FIELD FOR FIELD with
 // `SqliteStore.upsertLink`'s COALESCE merge", "matching the SQLite upsert field
-// for field" — on three of the six sinks. Prose does not fail a build. The
+// for field" — on three of the seven sinks. Prose does not fail a build. The
 // Map* implementations are kept precisely so they can serve as the reference
 // implementation here, so this is what makes the two families' merge rules
 // (latest-timestamp-wins rows, half-merging links, per-field agent types,
-// insert-if-absent tags and titles) an enforced invariant instead of a comment.
+// insert-if-absent tags, titles and text) an enforced invariant instead of a
+// comment.
 
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
@@ -23,9 +24,12 @@ import {
   writeIngestFixture,
   FIXTURE_AGENT_ID,
   FIXTURE_AGENT_TYPE,
+  FIXTURE_ASSISTANT_TEXT,
   FIXTURE_CWD,
   FIXTURE_DESCRIPTION_STORED,
   FIXTURE_FINISHED_AT,
+  FIXTURE_PATHS_TEXT,
+  FIXTURE_REPLAYED_TEXT,
   FIXTURE_ROW_COUNT,
   FIXTURE_SESSION,
   FIXTURE_TITLE,
@@ -72,7 +76,7 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
     store.close();
   });
 
-  test("the fixture actually exercises all six sinks", () => {
+  test("the fixture actually exercises all seven sinks", () => {
     // Without this the test above passes just as happily on two empty dumps.
     const mem = new UsageScanner({ isProjectRoot });
     mem.scan([hosted(root)]);
@@ -115,6 +119,38 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
     expect(d.sessionMeta).toEqual([
       { sessionId: FIXTURE_SESSION, title: FIXTURE_TITLE, createdAt: "2026-07-04T09:00:00.000Z" },
     ]);
+
+    // The searchable corpus, exhaustively — which is the only way to assert the
+    // two EXCLUSIONS, since both are about rows that must not be here. Absent by
+    // design: everything from the subagent transcript (file-level rule, and that
+    // file's prose is deliberately un-flagged so nothing else could catch it),
+    // the sidechain line (flag rule), and the tool_result / Agent-launch lines
+    // (no searchable text at all).
+    expect(d.text.map((t) => `${t.uuid}:${t.kind}`)).toEqual([
+      "u-asst:assistant",
+      "u-asst:paths",
+      "u-commit:user",
+      "u-thanks:user",
+      "u-title:user",
+    ]);
+    const byKey = (uuid: string, kind: string) =>
+      d.text.find((t) => t.uuid === uuid && t.kind === kind)!;
+    expect(byKey("u-title", "user").text).toBe(FIXTURE_TITLE);
+    // The typed slash command as the user typed it, not as the envelope spells
+    // it — the prompt extractor's rule, and the one place it differs from the
+    // title extractor (which rejects the line outright).
+    expect(byKey("u-commit", "user").text).toBe("/commit");
+    expect(byKey("u-asst", "assistant").text).toBe(FIXTURE_ASSISTANT_TEXT);
+    expect(byKey("u-asst", "paths").text).toBe(FIXTURE_PATHS_TEXT);
+    // Location travels with the text: the search UI filters on these without
+    // joining back to `messages` (a session with prose but no billable rows has
+    // no row there at all — 1,049 of them in the live corpus).
+    expect(byKey("u-title", "user")).toMatchObject({
+      sessionId: FIXTURE_SESSION,
+      project: FIXTURE_CWD,
+      host: "h",
+      timestamp: "2026-07-04T09:00:00.000Z",
+    });
   });
 
   test("an APPENDED transcript merges identically on both sides", () => {
@@ -164,6 +200,15 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
       { sessionId: FIXTURE_SESSION, title: FIXTURE_TITLE, createdAt: "2026-07-04T09:00:00.000Z" },
     ]);
     expect(d.agentTypes[0]!.finishedAt).toBe(FIXTURE_FINISHED_AT);
+    // The text sink's own across-writes rule: the tail replays the head's uuid
+    // with different text (a resumed session re-writing an earlier turn) and
+    // first-seen has to win on both sides. Asserted here and not in the
+    // single-scan test because `scanFile` has no per-file guard that would hide
+    // it — the second write really does reach both sinks, and only their
+    // insert-if-absent rule rejects it.
+    const replayed = d.text.find((t) => t.uuid === "u-title" && t.kind === "user")!;
+    expect(replayed.text).toBe(FIXTURE_TITLE);
+    expect(replayed.text).not.toBe(FIXTURE_REPLAYED_TEXT);
     second.close();
   });
 

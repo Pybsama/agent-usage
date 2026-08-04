@@ -275,3 +275,18 @@ logs: ## Tail the dashboard stdout+stderr logs
 .PHONY: backup
 backup: ## VACUUM INTO a dated snapshot under data/backups/ (run before a migration)
 	@$(BUN) run $(REPO)/scripts/backup-db.ts --db $(DB) --out $(BACKUPDIR)
+
+# The one-shot search backfill, next to `backup` because it is the same kind of
+# thing: a deliberate act against the live DB, run by hand, never wired into
+# `deploy`. `--config` and not `--root`: the config is what labels each root
+# with the host its rows belong to, and an unlabelled root is a mislabel that
+# first-seen-wins makes permanent (see the script's header).
+#
+# ORDER MATTERS — `make backup && make backfill-search`, and run it right after
+# deploying the code that creates the table. Rows the serve job writes before
+# the backfill gets there take the low rowids, and the backfill's 265k
+# historical rows then sort ABOVE them; the script refuses rather than doing
+# that silently.
+.PHONY: backfill-search
+backfill-search: ## Populate message_text + the FTS index from the transcript trees (run `make backup` first)
+	@$(BUN) run $(REPO)/scripts/backfill-search.ts --config $(REPO)/claude-usage.json

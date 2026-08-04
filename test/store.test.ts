@@ -10,7 +10,8 @@ import {
   type DelegationRow,
 } from "../src/store";
 import { costForTokens } from "../src/pricing";
-import type { UsageRow } from "../src/parse";
+import type { MessageTextRecord, UsageRow } from "../src/parse";
+import { ftsIntegrityCheck } from "./fts-integrity";
 
 const ROOTS = new Set([
   "/Users/rune/source/private/torrent-manager",
@@ -2404,5 +2405,122 @@ describe("write-time path guard", () => {
     store.upsert(row({ messageId: "dbl", sourceFile: "/root//p/s.jsonl" }));
     expect(store.count()).toBe(1);
     store.close();
+  });
+});
+
+describe("message_text and its FTS index", () => {
+  const rec = (over: Partial<MessageTextRecord> = {}): MessageTextRecord => ({
+    sessionId: "s1",
+    uuid: "u1",
+    kind: "user",
+    project: "/Users/rune/source/private/torrent-manager",
+    host: "mini",
+    timestamp: "2026-08-01T10:00:00.000Z",
+    text: "hardening the ingest scanner",
+    ...over,
+  });
+  const match = (store: SqliteStore, q: string) =>
+    (
+      store.db
+        .query(
+          `SELECT t.uuid AS uuid FROM message_text_fts f
+             JOIN message_text t ON t.id = f.rowid
+           WHERE message_text_fts MATCH ? ORDER BY t.id`,
+        )
+        .all(q) as { uuid: string }[]
+    ).map((r) => r.uuid);
+
+  test("an inserted row is searchable, including by prefix", () => {
+    const store = new SqliteStore(join(dir, "t.db"));
+    store.upsertText(rec());
+    expect(match(store, "ingest")).toEqual(["u1"]);
+    // The reason the tokenizer is unicode61 and not porter: a porter index
+    // stems at write time, so this partial word matches nothing until it is
+    // finished — which is exactly the type-ahead the index exists for.
+    expect(match(store, "hardeni*")).toEqual(["u1"]);
+    ftsIntegrityCheck(store);
+    store.close();
+  });
+
+  test("first-seen wins per (uuid, kind), and an ignored write costs the index nothing", () => {
+    const store = new SqliteStore(join(dir, "t.db"));
+    store.upsertText(rec());
+    store.upsertText(rec({ text: "replayed under a resumed session", sessionId: "s2" }));
+    const rows = store.db.query("SELECT session_id, text FROM message_text").all() as {
+      session_id: string;
+      text: string;
+    }[];
+    expect(rows).toEqual([{ session_id: "s1", text: "hardening the ingest scanner" }]);
+    // The replay's words never entered the index either — a DO NOTHING conflict
+    // fires no trigger at all, which is what makes a whole-file re-read free.
+    expect(match(store, "replayed")).toEqual([]);
+    ftsIntegrityCheck(store);
+    store.close();
+  });
+
+  test("only the (uuid, kind) duplicate is quiet — a NOT NULL violation throws", () => {
+    // Why the insert names its conflict target instead of being `INSERT OR
+    // IGNORE`: the blanket form suppresses EVERY constraint class. Probed on
+    // this schema, a record with a null `project` inserted zero rows and was
+    // counted by the caller as "already present", so an extractor bug would
+    // have shown up as a slightly smaller corpus and nothing else.
+    const store = new SqliteStore(join(dir, "t.db"));
+    expect(() => store.upsertText(rec({ project: null as unknown as string }))).toThrow(
+      /NOT NULL constraint failed: message_text.project/,
+    );
+    expect(store.db.query("SELECT COUNT(*) n FROM message_text").get()).toEqual({ n: 0 });
+    store.close();
+  });
+
+  test("the same uuid under two KINDS is two rows", () => {
+    // One assistant entry carries prose and tool calls both.
+    const store = new SqliteStore(join(dir, "t.db"));
+    store.upsertText(rec({ kind: "assistant", text: "On it." }));
+    store.upsertText(rec({ kind: "paths", text: "src store ts" }));
+    expect(store.db.query("SELECT COUNT(*) n FROM message_text").get()).toEqual({ n: 2 });
+    expect(match(store, "store")).toEqual(["u1"]);
+    ftsIntegrityCheck(store);
+    store.close();
+  });
+
+  test("the triggers keep the index in lockstep through update and delete", () => {
+    // message_text is append-only in practice; these two triggers exist so that
+    // stays a property of the callers rather than a load-bearing assumption of
+    // the index. Without them the content-comparing check below is what fails.
+    const store = new SqliteStore(join(dir, "t.db"));
+    store.upsertText(rec());
+    store.db.exec("UPDATE message_text SET text = 'rewritten entirely' WHERE uuid = 'u1'");
+    expect(match(store, "hardening")).toEqual([]);
+    expect(match(store, "rewritten")).toEqual(["u1"]);
+    ftsIntegrityCheck(store);
+
+    store.db.exec("DELETE FROM message_text WHERE uuid = 'u1'");
+    expect(match(store, "rewritten")).toEqual([]);
+    ftsIntegrityCheck(store);
+    store.close();
+  });
+
+  test("ids ascend with insertion order — what rowid-window sampling rests on", () => {
+    const store = new SqliteStore(join(dir, "t.db"));
+    for (const [i, ts] of ["10:00", "10:01", "10:02"].entries()) {
+      store.upsertText(rec({ uuid: `u${i}`, timestamp: `2026-08-01T${ts}:00.000Z` }));
+    }
+    expect(
+      store.db.query("SELECT uuid FROM message_text ORDER BY id").all(),
+    ).toEqual([{ uuid: "u0" }, { uuid: "u1" }, { uuid: "u2" }]);
+    store.close();
+  });
+
+  test("the table survives a re-open (schema is IF NOT EXISTS, no migration)", () => {
+    const path = join(dir, "t.db");
+    const first = new SqliteStore(path);
+    first.upsertText(rec());
+    first.close();
+    const second = new SqliteStore(path);
+    expect(match(second, "ingest")).toEqual(["u1"]);
+    second.upsertText(rec({ uuid: "u2", text: "a second session's prompt" }));
+    expect(match(second, "second")).toEqual(["u2"]);
+    ftsIntegrityCheck(second);
+    second.close();
   });
 });

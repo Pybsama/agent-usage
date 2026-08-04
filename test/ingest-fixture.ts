@@ -3,7 +3,8 @@
 //
 // One transcript tree that exercises EVERY scanner sink in a single scan:
 // rows, cursors, agent links (both halves + a description), self-declared agent
-// types (+ a completion instant), skill/MCP tags, and a harvested session title.
+// types (+ a completion instant), skill/MCP tags, a harvested session title, and
+// searchable text (typed prompt, model prose, tool paths).
 //
 // Shared by the differential test (Map* sinks vs SQLite sinks over this tree)
 // and the CLI test (`usage ingest` vs the serve path over this tree). It has to
@@ -57,6 +58,31 @@ export const FIXTURE_ROW_COUNT = 4;
 /** The LATEST terminal instant for the agent — the TAIL's, not the HEAD's. */
 export const FIXTURE_FINISHED_AT = "2026-07-04T09:07:00.000Z";
 
+/**
+ * The model prose on the HEAD's first billable line — the `kind: 'assistant'`
+ * text row. The same line also carries a `Read` and a `Bash` tool_use, so it is
+ * the one entry that yields TWO text rows (prose and paths), which is why the
+ * text sink is keyed on (uuid, kind) rather than uuid.
+ */
+export const FIXTURE_ASSISTANT_TEXT = "Reading the store, then committing.";
+/** ...and the two tool inputs that line's `paths` row is built from. */
+export const FIXTURE_READ_PATH = "/Users/rune/source/private/claude-usage/src/store.ts";
+export const FIXTURE_BASH_COMMAND = "git status --short";
+/**
+ * The `paths` row as STORED: `/`, `.`, `-` and `_` pre-split to spaces and runs
+ * collapsed. A literal, not computed with the function under test.
+ */
+export const FIXTURE_PATHS_TEXT =
+  "Users rune source private claude usage src store ts git status short";
+/**
+ * The uuid the TAIL REPLAYS from the HEAD, carrying different text — a resumed
+ * session re-writing an earlier turn. The text sink must keep the HEAD's, which
+ * is only actually decided when the two land in different scans.
+ */
+export const FIXTURE_REPLAYED_UUID = "u-title";
+/** The text that replay carries and the first-seen rule must REJECT. */
+export const FIXTURE_REPLAYED_TEXT = "wire every ingest sink through one factory (resumed)";
+
 const line = (obj: object) => JSON.stringify(obj) + "\n";
 
 const base = { cwd: FIXTURE_CWD, sessionId: FIXTURE_SESSION };
@@ -64,40 +90,54 @@ const base = { cwd: FIXTURE_CWD, sessionId: FIXTURE_SESSION };
 const MAIN_HEAD = [
   // 1. The prose line the title is harvested from. FIRST, so a later prose line
   //    can't win — which is what both sinks' insert-if-absent rule promises.
+  //    Also the tree's `kind: 'user'` text row, and the uuid the TAIL replays.
   line({
     ...base,
+    uuid: FIXTURE_REPLAYED_UUID,
     type: "user",
     timestamp: "2026-07-04T09:00:00.000Z",
     message: { role: "user", content: FIXTURE_TITLE },
   }),
   // 2. A typed slash command: opens a skill span (and is NOT title material —
-  //    it starts with `<`).
+  //    it starts with `<`). It IS a text row though: the prompt path keeps
+  //    typed commands, which is the one place the title and prompt extractors
+  //    disagree.
   line({
     ...base,
+    uuid: "u-commit",
     type: "user",
     timestamp: "2026-07-04T09:00:05.000Z",
     message: { role: "user", content: "<command-name>/commit</command-name>" },
   }),
   // 3. A billable row inside the span that also calls an MCP tool: one row, one
-  //    skill tag, one mcp tag.
+  //    skill tag, one mcp tag. It ALSO carries prose and two path-bearing tool
+  //    calls, so it is the entry that yields both an `assistant` and a `paths`
+  //    text row — the reason that sink is keyed on (uuid, kind).
   line({
     ...base,
+    uuid: "u-asst",
     type: "assistant",
     timestamp: "2026-07-04T09:00:10.000Z",
     requestId: "rq_1",
     message: {
       id: "im_1",
+      role: "assistant",
       model: "claude-opus-4-8",
       content: [
+        { type: "text", text: FIXTURE_ASSISTANT_TEXT },
         { type: "tool_use", id: "toolu_mcp", name: "mcp__github__search_issues", input: { q: "x" } },
+        { type: "tool_use", id: "toolu_read", name: "Read", input: { file_path: FIXTURE_READ_PATH } },
+        { type: "tool_use", id: "toolu_bash", name: "Bash", input: { command: FIXTURE_BASH_COMMAND } },
       ],
       usage: { input_tokens: 100, output_tokens: 20 },
     },
   }),
   // 4. The launch half of an agent link — type, description, and (implicitly)
-  //    the innermost open skill. No usage block, so no row.
+  //    the innermost open skill. No usage block, so no row. `Agent` is NOT one
+  //    of the tools the paths extractor reads, so no text row either.
   line({
     ...base,
+    uuid: "u-launch",
     type: "assistant",
     timestamp: "2026-07-04T09:00:20.000Z",
     message: {
@@ -119,9 +159,11 @@ const MAIN_HEAD = [
   }),
   // 5. The result half, async: carries the agent id and nothing else. Merging
   //    this into #4 without erasing its type/description is the invariant the
-  //    differential test holds both link stores to.
+  //    differential test holds both link stores to. A tool_result user line is
+  //    not a typed turn, so it yields no text row.
   line({
     ...base,
+    uuid: "u-async",
     type: "user",
     timestamp: "2026-07-04T09:00:21.000Z",
     message: {
@@ -133,6 +175,7 @@ const MAIN_HEAD = [
   // 6. A second row still inside the span.
   line({
     ...base,
+    uuid: "u-im2",
     type: "assistant",
     timestamp: "2026-07-04T09:00:30.000Z",
     requestId: "rq_2",
@@ -147,6 +190,7 @@ const MAIN_HEAD = [
   //    boundary, so the skill span survives it.
   line({
     ...base,
+    uuid: "u-done1",
     type: "user",
     timestamp: "2026-07-04T09:05:00.000Z",
     message: {
@@ -164,16 +208,51 @@ const MAIN_HEAD = [
 const MAIN_TAIL = [
   // 8. A real typed turn: closes the span — and is itself title-eligible prose,
   //    so it is the second candidate the insert-if-absent rule must REJECT in
-  //    favour of #1.
+  //    favour of #1. (It is a text row of its own: unlike the title, every
+  //    typed turn is searchable, not just the first.)
   line({
     ...base,
+    uuid: "u-thanks",
     type: "user",
     timestamp: "2026-07-04T09:06:00.000Z",
     message: { role: "user", content: "thanks" },
   }),
+  // 8b. The SAME uuid as #1 carrying different text — a resumed/forked session
+  //     replaying an earlier turn into a later file. First-seen wins, so both
+  //     text sinks must keep #1's text and ignore this. Only decided when the
+  //     two land in different scans, which is what the head/tail split is for.
+  line({
+    ...base,
+    uuid: FIXTURE_REPLAYED_UUID,
+    type: "user",
+    timestamp: "2026-07-04T09:06:05.000Z",
+    message: { role: "user", content: FIXTURE_REPLAYED_TEXT },
+  }),
+  // 8c. A SIDECHAIN assistant line with prose and a path-bearing tool call, in a
+  //     file the file-level subagent rule allows. Nothing may come of it: the
+  //     flag drop inside the extractors is the second of the two exclusion
+  //     rules, and this is the only place it is under test on its own. No usage
+  //     block, so no row either.
+  line({
+    ...base,
+    uuid: "u-sidechain",
+    type: "assistant",
+    isSidechain: true,
+    timestamp: "2026-07-04T09:06:06.000Z",
+    message: {
+      id: "im_sidechain",
+      role: "assistant",
+      model: "claude-opus-4-8",
+      content: [
+        { type: "text", text: "sidechain prose that must never be searchable" },
+        { type: "tool_use", id: "toolu_side", name: "Read", input: { file_path: "/never/indexed.ts" } },
+      ],
+    },
+  }),
   // 9. A row AFTER the span — must carry no skill tag.
   line({
     ...base,
+    uuid: "u-im3",
     type: "assistant",
     timestamp: "2026-07-04T09:06:10.000Z",
     requestId: "rq_3",
@@ -188,6 +267,7 @@ const MAIN_TAIL = [
   //     rule must keep — SQLite's `MAX(...)`, the Map store's `>` compare.
   line({
     ...base,
+    uuid: "u-done2",
     type: "user",
     timestamp: FIXTURE_FINISHED_AT,
     message: {
@@ -200,8 +280,15 @@ const MAIN_TAIL = [
 
 // The subagent's own transcript: it states its type from its first assistant
 // line, long before the parent writes the completion above.
+//
+// It carries PROSE and a path-bearing tool call, and deliberately does NOT set
+// `isSidechain` — so the only thing that can keep this text out of the search
+// corpus is the FILE-level rule (`agent-*.jsonl` / `subagents/`). That is the
+// belt half of the belt-and-braces exclusion, under test on its own here the
+// way the braces half is on the main transcript's #8c.
 const SUBAGENT = line({
   ...base,
+  uuid: "u-sub",
   type: "assistant",
   timestamp: "2026-07-04T09:01:00.000Z",
   requestId: "rq_sub",
@@ -209,7 +296,12 @@ const SUBAGENT = line({
   agentId: FIXTURE_AGENT_ID,
   message: {
     id: "im_sub",
+    role: "assistant",
     model: "claude-haiku-4-5-20251001",
+    content: [
+      { type: "text", text: "subagent prose that must never be searchable" },
+      { type: "tool_use", id: "toolu_sub", name: "Read", input: { file_path: "/never/indexed.ts" } },
+    ],
     usage: { input_tokens: 1000, output_tokens: 100 },
   },
 });
@@ -272,6 +364,7 @@ export interface IngestDump {
   agentTypes: Record<string, unknown>[];
   tags: Record<string, unknown>[];
   sessionMeta: Record<string, unknown>[];
+  text: Record<string, unknown>[];
 }
 
 const nn = (v: unknown) => v ?? null;
@@ -344,6 +437,22 @@ export function dumpSqlite(store: SqliteStore): IngestDump {
     sessionMeta: all("SELECT session_id, title, created_at FROM session_meta")
       .map((r) => ({ sessionId: r.session_id, title: r.title, createdAt: r.created_at }))
       .sort(by("sessionId")),
+    // `id` is NOT dumped: it is the SQLite rowid, and the Map sink has no
+    // counterpart to equal — the same reason `messages.local_date` is excluded.
+    // What the id is FOR (ordering) is asserted separately, in the store suite.
+    text: all(
+      "SELECT session_id, uuid, kind, project, host, timestamp, text FROM message_text",
+    )
+      .map((r) => ({
+        sessionId: nn(r.session_id),
+        uuid: r.uuid,
+        kind: r.kind,
+        project: r.project,
+        host: r.host,
+        timestamp: r.timestamp,
+        text: r.text,
+      }))
+      .sort(by("uuid", "kind")),
   };
 }
 
@@ -407,5 +516,16 @@ export function dumpScanner(s: UsageScanner): IngestDump {
     sessionMeta: [...s.sessionMeta.values()]
       .map((m) => ({ sessionId: m.sessionId, title: m.title, createdAt: m.createdAt }))
       .sort(by("sessionId")),
+    text: [...s.messageText.values()]
+      .map((t) => ({
+        sessionId: nn(t.sessionId),
+        uuid: t.uuid,
+        kind: t.kind,
+        project: t.project,
+        host: t.host,
+        timestamp: t.timestamp,
+        text: t.text,
+      }))
+      .sort(by("uuid", "kind")),
   };
 }

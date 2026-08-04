@@ -25,6 +25,7 @@ import {
   type AgentLink,
   type AgentTypeRecord,
   type MessageTag,
+  type MessageTextRecord,
   type SessionMeta,
   type UsageRow,
 } from "./parse";
@@ -36,6 +37,7 @@ import type {
   RowStore,
   SessionMetaStore,
   TagStore,
+  TextStore,
 } from "./scan";
 import {
   emptyTotals,
@@ -204,6 +206,98 @@ CREATE TABLE IF NOT EXISTS session_meta (
   title      TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+-- Searchable transcript text: one row per (entry uuid, kind), where kind is
+-- 'user' (a typed prompt), 'assistant' (the main loop's prose) or 'paths' (the
+-- files and commands the entry's tool calls named). Text is capped at 8 KB per
+-- entry by the extractor (parse.ts MESSAGE_TEXT_MAX_BYTES).
+--
+-- FIRST-SEEN WINS, enforced by UNIQUE(uuid, kind) + an ON CONFLICT (uuid, kind)
+-- DO NOTHING insert, for the same reason every other sink here is idempotent
+-- and then one more:
+--   * a file that shrank or whose mtime regressed is re-read from byte 0
+--     (scan.ts, the rsync temp+rename case), re-offering every entry in it;
+--   * resumed and forked sessions REPLAY earlier uuids into a new file under a
+--     new session_id. First file to carry a uuid owns it, so a row's session_id
+--     always names the transcript the text was first written to.
+-- The consequence to know when reading these rows: a resumed session has NO row
+-- for the turn it inherited, by design.
+--
+-- id is an explicit INTEGER PRIMARY KEY (the rowid) because the FTS index below
+-- is EXTERNAL-CONTENT and joins back on it, and because ascending id is a
+-- chronological-ish ordering the search UI samples by — which is why the
+-- backfill walks files in ascending mtime.
+CREATE TABLE IF NOT EXISTS message_text (
+  id         INTEGER PRIMARY KEY,
+  session_id TEXT,
+  uuid       TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  project    TEXT NOT NULL,
+  host       TEXT NOT NULL,
+  timestamp  TEXT NOT NULL,
+  text       TEXT NOT NULL,
+  UNIQUE (uuid, kind)
+);
+-- Its one intended consumer, named the way every other index comment here names
+-- its queries: the search UI's SESSION GROUPING -- "every text row of the
+-- session a hit belongs to", i.e. WHERE session_id = ?, plus the drill-down
+-- joins that hang off it. NOTHING READS IT YET, in this PR: it is created with
+-- the table rather than added later because building it afterwards means a
+-- second full scan of a 265k-row table on the live DB, and because a session_id
+-- lookup is the only access path this shape of table has.
+CREATE INDEX IF NOT EXISTS idx_message_text_session ON message_text(session_id);
+
+-- The full-text index over message_text.text.
+--
+-- EXTERNAL CONTENT (content=message_text, content_rowid=id): FTS5 stores only
+-- the inverted index and reads the text itself back from the table, instead of
+-- keeping a second full copy of the corpus. Measured over a 44k-row sample of
+-- the real corpus (2026-08-04): 41.2 MB total this way against 66.4 MB with the
+-- index holding its own copy — a 38% saving, paid for with the triggers below,
+-- since the index has no way to notice a write to the content table on its own.
+--
+-- TOKENIZER, deliberately unicode61 and NOT porter. Porter stems at INDEX time,
+-- so a prefix query cannot match a stem it has not finished spelling:
+-- 'hardeni*' returns nothing until the word completes as 'hardening', which is
+-- precisely the type-ahead this index exists to serve.
+--
+-- prefix='3' ONLY. Queries of 1-2 characters are rejected before they reach
+-- SQLite, so a 2-character prefix index would buy nothing: measured on the same
+-- 44k-row sample, prefix='2 3' is 21.8 MB against prefix='3' at 15.9 MB (+37%)
+-- to accelerate searches that cannot be issued. (The 3-char index is itself
+-- +66% over no prefix index at all, at 9.6 MB — that is the price of
+-- type-ahead, and it is the one we are buying.)
+CREATE VIRTUAL TABLE IF NOT EXISTS message_text_fts USING fts5(
+  text,
+  content=message_text,
+  content_rowid=id,
+  tokenize='unicode61',
+  prefix='3'
+);
+
+-- The external-content contract: FTS5 is only correct if every change to
+-- message_text is mirrored here. A DO NOTHING conflict means a re-read's
+-- duplicate fires no trigger and writes nothing, so these three close the loop
+-- by themselves — there is no reconciliation pass and none is needed.
+--
+-- The 'delete' command form is how an external-content table is told to retract
+-- a row; it needs the OLD text because the index has no copy of its own to look
+-- the tokens up from. An UPDATE is a delete followed by an insert for the same
+-- reason. (message_text is append-only in practice; the update/delete triggers
+-- exist so that stays a property of the callers and not a load-bearing
+-- assumption of the index.)
+CREATE TRIGGER IF NOT EXISTS message_text_ai AFTER INSERT ON message_text BEGIN
+  INSERT INTO message_text_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS message_text_ad AFTER DELETE ON message_text BEGIN
+  INSERT INTO message_text_fts(message_text_fts, rowid, text)
+    VALUES ('delete', old.id, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS message_text_au AFTER UPDATE ON message_text BEGIN
+  INSERT INTO message_text_fts(message_text_fts, rowid, text)
+    VALUES ('delete', old.id, old.text);
+  INSERT INTO message_text_fts(rowid, text) VALUES (new.id, new.text);
+END;
 
 -- Token-only day/project/model rollups. Cost is not expressible in plain SQL
 -- (per-model rates + cache multipliers), so the query helpers below fold these
@@ -596,7 +690,7 @@ export function workflowIdFromPath(file: string | null): string | null {
  * basename — a `/subagents/` path test misses the flat layout entirely.
  *
  * Looser than `agentIdFromPath` (parse.ts) on purpose — see the rundown of the
- * three rules there. This one only classifies a file; it never names an owner,
+ * four rules there. This one only classifies a file; it never names an owner,
  * so it does not need the directory the way scan-time attribution does.
  */
 export const AGENT_FILE_RE = /(^|\/)agent-[^/]+\.jsonl$/;
@@ -604,8 +698,8 @@ export const AGENT_FILE_RE = /(^|\/)agent-[^/]+\.jsonl$/;
 /**
  * The SQL form of `AGENT_FILE_RE`: an aggregate that prefers a subagent's OWN
  * transcript over any other file its rows were seen in. SQLite's LIKE has no
- * regex, so this is the loosest of the three rules (see `agentIdFromPath` in
- * parse.ts) — but the leading `/` is load-bearing: the unanchored
+ * regex, so this is the loosest of the ownership rules (see `agentIdFromPath`
+ * in parse.ts) — but the leading `/` is load-bearing: the unanchored
  * `'%agent-%.jsonl'` also matches 37 real MAIN transcripts whose project
  * directory is named after an agent worktree.
  *
@@ -886,7 +980,8 @@ export class SqliteStore
     AgentLinkStore,
     AgentTypeStore,
     TagStore,
-    SessionMetaStore
+    SessionMetaStore,
+    TextStore
 {
   readonly db: Database;
   readonly host: string;
@@ -908,6 +1003,7 @@ export class SqliteStore
   private readonly upsertAgentTypeStmt;
   private readonly upsertTagStmt;
   private readonly upsertSessionMetaStmt;
+  private readonly upsertTextStmt;
   private readonly getCursorStmt;
   private readonly setCursorStmt;
   private readonly countStmt;
@@ -1024,6 +1120,29 @@ export class SqliteStore
     this.upsertSessionMetaStmt = this.db.query(
       `INSERT OR IGNORE INTO session_meta (session_id, title, created_at)
        VALUES ($session_id, $title, $created_at)`,
+    );
+    // First-seen wins per (uuid, kind) — see the `message_text` schema comment
+    // for the two things that re-offer the same uuid (rescans from 0, and
+    // resumed/forked sessions replaying uuids under a new session id).
+    //
+    // DO NOTHING rather than an ON CONFLICT ... DO UPDATE with a guard, because
+    // the FTS index hangs off triggers: an update that changed nothing would
+    // still fire `message_text_au`, retract the row from the index and re-add
+    // it. A DO NOTHING insert fires no trigger at all, which is what makes a
+    // whole-file re-read cost nothing here.
+    //
+    // ...and TARGETED at (uuid, kind) rather than the blanket `INSERT OR
+    // IGNORE` this started as. `OR IGNORE` suppresses EVERY constraint class,
+    // not just the one being relied on: probed on this schema, a record with a
+    // null `project` inserted zero rows and was silently counted as "already
+    // present", so a bug in the extractor would show up as a smaller corpus and
+    // nothing else. Naming the conflict target keeps the duplicate quiet and
+    // lets a NOT NULL violation throw.
+    this.upsertTextStmt = this.db.query(
+      `INSERT INTO message_text
+         (session_id, uuid, kind, project, host, timestamp, text)
+       VALUES ($session_id, $uuid, $kind, $project, $host, $timestamp, $text)
+       ON CONFLICT (uuid, kind) DO NOTHING`,
     );
     this.getCursorStmt = this.db.query(
       "SELECT offset, size, mtime_ms, open_skills FROM cursors WHERE file = ?",
@@ -1714,6 +1833,35 @@ export class SqliteStore
       $session_id: meta.sessionId,
       $title: meta.title,
       $created_at: meta.createdAt,
+    });
+  }
+
+  // --- TextStore --------------------------------------------------------------
+
+  /**
+   * Store one searchable entry (and, through the triggers, index it).
+   *
+   * The text arrives ALREADY truncated — the cap lives in the extractor
+   * (`truncateMessageText`), not here, so the in-memory and SQLite sinks hold
+   * byte-identical text and the differential test can compare the column
+   * directly. That is the opposite of `upsertLink`'s description, which is
+   * capped at this write; the difference is that a description has one producer
+   * and this text has two (the scanner and the standalone backfill).
+   *
+   * NO host allow-list check, unlike `upsert`. That guard exists because
+   * `messages.host` corruption is invisible in every total and rides into
+   * Prometheus; this table is a derived, rebuildable index that no counter reads
+   * — the honest cost of a wrong label here is a mis-filtered search.
+   */
+  upsertText(rec: MessageTextRecord): void {
+    this.upsertTextStmt.run({
+      $session_id: rec.sessionId,
+      $uuid: rec.uuid,
+      $kind: rec.kind,
+      $project: rec.project,
+      $host: rec.host ?? this.host,
+      $timestamp: rec.timestamp,
+      $text: rec.text,
     });
   }
 

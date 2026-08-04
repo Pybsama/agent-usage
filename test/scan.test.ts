@@ -481,3 +481,60 @@ describe("incremental offset tracking", () => {
     expect(s.rowCount).toBe(4);
   });
 });
+
+describe("the LIVE scan path excludes subagent transcripts from the search corpus", () => {
+  // The file-level exclusion asserted where it actually runs. The backfill's
+  // own suite covers the same rule on the standalone walker, and the two are
+  // different code: `scanFile` decides once per file, before a line is read.
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-scan-text-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const prose = (uuid: string, text: string) =>
+    JSON.stringify({
+      type: "assistant",
+      uuid,
+      sessionId: "s1",
+      cwd: "/Users/rune/source/private/torrent-manager",
+      timestamp: "2026-07-03T10:00:00.000Z",
+      // Deliberately NOT isSidechain: the flag drop is the other half of the
+      // belt-and-braces rule, so leaving it off means only the FILE rule can
+      // keep these two out.
+      message: {
+        id: `im_${uuid}`,
+        role: "assistant",
+        model: "claude-opus-4-8",
+        content: [
+          { type: "text", text },
+          { type: "tool_use", id: "t1", name: "Read", input: { file_path: "/never/indexed.ts" } },
+        ],
+        usage: { input_tokens: 10, output_tokens: 1 },
+      },
+      requestId: `rq_${uuid}`,
+    }) + "\n";
+
+  test("neither layout's agent file contributes a messageText row — but both still bill", () => {
+    const project = join(dir, "-Users-rune-source-private-torrent-manager");
+    const nested = join(project, "s1", "subagents");
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(project, "main.jsonl"), prose("u-main", "main loop prose"));
+    // The FLAT macpro layout, and the nested one.
+    writeFileSync(join(project, "agent-a01.jsonl"), prose("u-flat", "subagent prose"));
+    writeFileSync(join(nested, "chain-1.jsonl"), prose("u-nested", "subagent prose"));
+
+    const s = new UsageScanner(opts);
+    s.scan([dir]);
+
+    expect([...s.messageText.values()].map((t) => `${t.uuid}:${t.kind}`).sort()).toEqual([
+      "u-main:assistant",
+      "u-main:paths",
+    ]);
+    // ...and the exclusion is the SEARCH sink's alone: a subagent's tokens are
+    // exactly as billable as anyone's, so every other sink still read the file.
+    expect(s.rowCount).toBe(3);
+  });
+});

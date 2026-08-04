@@ -120,6 +120,7 @@ once both cover a full day.
 | `src/livestate.ts` | LIVE layer: the pure working / idle / needs-attention state machine |
 | `src/notify.ts` | LIVE layer: optional fire-and-forget forwarding of the two attention-worthy events (`notifyCommand`) |
 | `src/reaper.ts` | LIVE layer: the host-local **pid reaper** — session registry, pid/start-time/boot-generation judging, the >50% safety valve, and the in-process sweep `serve` runs |
+| `scripts/backfill-search.ts` | One-shot backfill of `message_text` + its FTS index from the transcript trees. Walks in ascending mtime and **never touches `cursors`** — see *Searchable transcript text* below |
 | `scripts/capture-ratelimits.sh` | Status-line hook: write a rate-limit snapshot per refresh |
 | `scripts/capture-session-heartbeat.sh` | Status-line hook: POST this session's live heartbeat to `/api/heartbeat` |
 | `scripts/capture-needs-attention.sh` | **Notification** hook: POST a stamp saying this session is waiting for a human, to `/api/attention` |
@@ -171,9 +172,92 @@ migration that touches ingest cursors or host labels**; it is deliberately not
 wired into `make deploy`.
 
 Two limits worth knowing: **nothing prunes `data/backups/`** — each snapshot is a
-full copy (~165 MB here) and deleting old ones is a manual chore, on purpose —
-and the overwrite refusal is **minute-resolution**, so it catches the realistic
-double-tap but not two runs either side of a minute boundary.
+full copy and deleting old ones is a manual chore, on purpose — and the overwrite
+refusal is **minute-resolution**, so it catches the realistic double-tap but not
+two runs either side of a minute boundary.
+
+A snapshot here is **201 MiB** today and **~500 MiB** once the search backfill
+below has run (it adds a measured 298 MB). Budget for the cycle, not the file:
+the documented `make backup` → `make backfill-search` → `make backup` sequence
+leaves **~700 MiB** in `data/backups/` by itself.
+
+#### Searchable transcript text (`message_text` + FTS5)
+
+The ingest writes a seventh sink: `message_text`, one row per **(entry uuid,
+kind)**, with `kind` one of `user` (a typed prompt), `assistant` (the main
+loop's prose) or `paths` (the file paths and shell commands the entry's own
+`Read`/`Edit`/`Write`/`Bash` tool calls named, with `/ . - _` pre-split so a
+snippet is readable). Text is capped at **8 KB per entry** — that keeps 91.4% of
+typed prompts whole (2,612 of 30,428 are cut). Tool *results* never enter: that
+is file content, and it is the bulk of the bytes.
+
+`message_text_fts` is an **external-content** FTS5 index over that column
+(`tokenize='unicode61'`, `prefix='3'`), kept in lockstep by AFTER
+INSERT/UPDATE/DELETE triggers. Not porter: stemming at index time means
+`hardeni*` matches nothing until the word is finished, which is the type-ahead
+the index exists for. No `prefix='2'`: queries below 3 characters are rejected
+before they reach SQLite.
+
+Rows are **first-seen-wins** (`UNIQUE(uuid, kind)` + an `ON CONFLICT (uuid, kind)
+DO NOTHING` insert — targeted rather than a blanket `INSERT OR IGNORE`, which
+would swallow a NOT NULL violation as "already present"). Two
+routine things re-offer the same entry — a file that shrank or whose mtime
+regressed is re-read from byte 0, and resumed/forked sessions replay earlier
+uuids into a new file under a new session id (4.6% of entries in this corpus).
+The consequence to know when reading these rows: **a resumed session has no row
+for the turn it inherited**, by design, and 0.6% of sessions are in that state.
+
+Subagent chatter is excluded twice over: by file (basename `agent-*.jsonl` **or**
+any `/subagents/` path component — both rules are load-bearing, 696 files use the
+flat macpro layout and 42 `subagents/` files are not named `agent-*`) and by
+entry (`isSidechain` / `isMeta`). Verified over the full corpus: of 542,317 uuids
+that appear only in subagent transcripts, **zero** are indexed.
+
+##### Backfilling it
+
+A normal ingest cannot populate this table: `cursors` sits at EOF for every file,
+so it reads zero bytes. Clearing the cursors instead would replay all of history
+through *every* sink — the shape of the 2026-07-07 host-label incident — so the
+backfill is a standalone script that walks the trees itself and **touches no
+cursor**:
+
+```bash
+make backup                # first, always
+make backfill-search       # == scripts/backfill-search.ts --config claude-usage.json
+```
+
+**Run it immediately after deploying the code**, in that order: deploy → backfill.
+Rows the `serve` job writes before the backfill gets there hold the *low* rowids,
+and 265k historical rows landing above them is exactly the ordering the sampling
+below cannot survive. The script refuses to run against a non-empty `message_text`
+without `--force` rather than doing that silently; an overlap in the other
+direction (serve ingesting *while* it runs) is harmless, since whichever path
+writes an entry first wins and the other's write is a no-op.
+
+Roots come from `--config`, which is what labels each one with the host its rows
+belong to. The `--root` form is for scratch databases and **requires `--host`**
+(plus `--remote` for a rsync'd tree): an unlabelled root is stamped with this
+machine's own hostname, and first-seen-wins makes that unrepairable.
+
+It visits files in **ascending mtime**, globally across roots, so `message_text.id`
+comes out roughly chronological (measured: Spearman ρ = 0.998 against `timestamp`,
+mean rank displacement 0.6% of the table). That is a *hint*, not an invariant — a
+resumed session's file carries today's mtime and last month's opening turns — so
+read `timestamp` when you need the truth.
+
+Extraction is the same function the live scanner calls, so the two paths cannot
+disagree about *which* turns are searchable. They can still disagree about who
+owns a **replayed** uuid: the two walks reach a replayed entry's files in
+different orders (mtime here, readdir there), and first-seen-wins then keeps a
+different winner. Measured over the full corpus: 1.7% of macpro rows differ in
+`session_id`, 150 in `project`, 1 in text. Same text, attributed to a different
+one of the transcripts carrying it — the plan's accepted replay-linking risk.
+
+Measured on the full corpus (2026-08-04): 18,615 files → 264,926 rows in **43 s**,
+adding **~298 MB** to a 201 MB database. Exhaustively, from `dbstat`: 183 MB
+table + 87 MB FTS index + 14.8 MB for the `UNIQUE(uuid, kind)` autoindex +
+13.3 MB for `idx_message_text_session`. The two b-trees are 28 MB between them —
+roughly a tenth of the total, and the part a "table + index" summary hides.
 
 ### Web dashboard (B4)
 

@@ -76,6 +76,24 @@ make status             # a live PID, not a non-zero exit code
 make logs               # startup line in the NEW location
 ```
 
+**Deploying the search corpus (`message_text`) is a two-step rollout**, and the
+order is load-bearing:
+
+```bash
+make backup             # ~201 MiB; see Backups below before you run this twice
+make install-serve      # the new code creates the (empty) table
+make backfill-search    # IMMEDIATELY after — see below
+```
+
+The backfill writes ids in mtime order so they come out roughly chronological,
+which is what the search UI's rowid-window sampling rests on. Rows the serve job
+writes in the meantime take the LOW ids and 265k historical rows then sort above
+them, so the window stops meaning anything. The script refuses to run against a
+non-empty `message_text` rather than doing that quietly (`--force` overrides).
+An overlap in the other direction — serve ingesting *while* the backfill runs —
+is harmless: whichever path writes an entry first wins, and the other's write is
+a no-op.
+
 **Mac Pro — push (and reap, if installed there).** The plist has to travel to
 that machine, and it has to travel **outward from the mini**: there is no sshd
 on the Mac Pro (MDM forbids it — that is the entire reason this host pushes),
@@ -165,10 +183,13 @@ reason it exists. It is deliberately not wired into `make deploy`.
 
 Two things to know about the guardrails:
 
-- **There is no retention or pruning.** Every run leaves a full copy of the DB
-  (~165 MB on this deployment) in `data/backups/` forever. Deleting old ones is
-  a manual chore, deliberately: an automatic pruner is a thing that can delete
-  the backup you were about to need.
+- **There is no retention or pruning.** Every run leaves a full copy of the DB in
+  `data/backups/` forever — **201 MiB** today, **~500 MiB** once the search
+  backfill has run (it adds a measured 298 MB). The `make backup` →
+  `make backfill-search` → `make backup` sequence therefore costs **~700 MiB** of
+  that directory on its own. Deleting old ones is a manual chore, deliberately:
+  an automatic pruner is a thing that can delete the backup you were about to
+  need.
 - **The overwrite refusal is minute-resolution.** It stops the realistic
   accident — running `make backup` twice in a row — but two runs either side of
   a minute boundary get different filenames and both succeed. It is a
