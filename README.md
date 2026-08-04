@@ -396,9 +396,18 @@ privacy note below.
 Each subagent bar carries the task it was given, after its cost label (or before
 the bar, when a bar late in the session leaves no room after it) — see
 `/api/session-agent-previews`. Clicking a bar opens that agent in a full-screen
-**sheet** over the page: a header stating what the run cost, how long it took and
-which model it ran at, then the report first and the delegation prompt second
-(each clamped, with the hidden character count in its caption). A **reasoning-
+**sheet** over the page: a header stating what the run cost, how long it took,
+which model it ran at and what it did — `180 messages · 226 steps · 198 tool
+calls · 27 files · 24 min · $16.29`, with a red `4 tool errors` pill when any
+tool result came back flagged — then the report first and the delegation prompt
+second (each clamped, with the hidden character count in its caption), then the
+step list. The step and file counts are stated only when the feed was actually
+readable: an agent whose steps could not be recovered gets no count rather than a
+`0`, though its tool-call total survives (that one is read from the *parent's*
+transcript). Tool use is summarised as one pill per tool above the report, plus a
+single `⋯ thought ×N` pill counting the run's thinking blocks — one pill and
+never a row per block, since this route serves no thinking prose to put on one. A
+**reasoning-
 effort pill** joins that header once `/api/session-extras` has landed and has
 something to say about *that* agent — it is fetched after first paint, so a
 sheet opened from a deep link routinely opens without one and gains it a beat
@@ -409,11 +418,36 @@ waterfall's width, and the inline panel it replaced pushed the rest of the page
 down by hundreds of pixels on every click. The page behind it does not move or
 scroll while it is open.
 
+**The ribbon** is the strip under that header: one tick per step across the
+sheet's full width, coloured by what KIND of work it was (narration, bash,
+read/search, edit/write, other — an error overriding all of them) and as tall as
+the step took, `sqrt`-scaled so one four-minute step does not flatten the rest.
+It is deliberately not the model palette the waterfall uses: two charts on one
+page must not mean different things by the same colour. Clicking a tick reveals
+that step where it lives in the list below. `T` re-spaces the same ticks by REAL
+TIME, which is where the idle gaps show. When there are more steps than the strip
+has pixels the ticks BUCKET rather than clip — the caption says `1 tick = 3
+steps` (`up to 3` when the last bucket is short of that), and the tick heights
+scale to whatever height the strip actually has, so the phone layout's shorter
+strip encodes the same durations rather than clipping them. A bucket takes the
+colour of its error, or failing that of its
+longest step; in time mode the ticks are merged until no two overlap instead,
+because clock positions cluster wherever index buckets would not. An agent that
+called no tools keeps its ticks and loses its legend to `this agent called no
+tools`; an agent with no steps at all — or one whose steps are on screen only as
+a "no steps to show" sentence — gets no strip, rather than a strip of ticks that
+have no row to reveal. The spacing choice persists across sheets and reloads;
+`T`, like `J` and `K`, is the bare key only, so `Cmd`/`Ctrl`/`Alt` combinations
+still belong to the browser.
+
 `Esc` or the scrim closes it. `J` and `K` walk to the next and previous agent in
-start order, wrapping; each step fetches that agent's detail (an agent that
-filed a report is cached for the life of the page, one that is still running or
-whose transcript could not be read is re-asked every time you open it, because
-either answer can change). The **arrow keys are not** those bindings — with
+start order, wrapping; each step fetches that agent's detail and its step feed on
+ONE request (`/api/session-agent?…&steps=1` — an agent that
+filed a report is cached, the 30 most recently fetched of them, oldest evicted
+first; one that is still running or whose transcript could not be read is
+re-asked every time you open it, because either answer can change). The bound is
+not decoration: a merged response now carries the step feed too, and the largest
+on this box is 271 KB. The **arrow keys are not** those bindings — with
 focus in the report, `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End` and `Space`
 scroll it, which is the only way to read a 25,000-character report from the
 keyboard; the sheet body is the one scroll container in the overlay. The

@@ -39,7 +39,20 @@ import {
 } from "./format";
 import { el } from "./liveview";
 import { LOCAL_SIGNAL_LAG_MS, WORKING_WINDOW_MS } from "./livestate";
+import { readPref, writePref } from "./pref";
+import {
+  RIBBON_H,
+  RIBBON_H_NARROW,
+  RIBBON_LEGEND,
+  RIBBON_NARROW_MAX,
+  ribbonLabel,
+  ribbonPlan,
+  stepKind,
+  stepOffsetLabel,
+  TIME_TICK_W,
+} from "./ribbon";
 import type { TimelineSpan } from "./store";
+import type { AgentFileOps, AgentStep } from "./transcripts";
 import {
   errorText,
   getJSON,
@@ -68,6 +81,34 @@ export interface AgentDetail {
   reason?: string;
   promptTruncated: boolean;
   resultTruncated: boolean;
+
+  // --- the `?steps=1` half (routes.ts merges it field by field) -------------
+  //
+  // All optional, and every reader here treats "absent" as "no feed" rather than
+  // as an error: the same envelope is what the route returns WITHOUT `steps=1`,
+  // and a response that lost its feed half must degrade to the sheet this one
+  // was before the feed existed, not to a broken one.
+
+  steps?: AgentStep[];
+  files?: AgentFileOps[];
+  filesPrefix?: string;
+  /** Tool results that came back flagged `is_error`. */
+  errors?: number;
+  /** THINKING BLOCKS, not turns — `AgentSteps.thinkTurns` in transcripts.ts is
+   *  the canonical definition. Rendered as one `⋯ thought ×N` pill, never per
+   *  step: a thinking block has no content on the wire to put on a row. */
+  thinkTurns?: number;
+  textOmitted?: true;
+  /**
+   * The STEPS half's reason, which is NOT `reason`.
+   *
+   * Kept apart on the wire precisely because one key cannot answer both "why is
+   * there no prompt" and "why is there no feed" — a fallback agent whose prompt
+   * was recovered from its launching `Task` call carries a real prompt AND
+   * `stepsReason: "no-agent-lines-in-transcript"`. Row 5 keys on THIS field and
+   * never on `reason`.
+   */
+  stepsReason?: string;
 }
 
 // --- The host seam -----------------------------------------------------------
@@ -116,11 +157,23 @@ export function setAgentSheetHost(h: AgentSheetHost | null): void {
 const agentDetailCache = new Map<string, AgentDetail>();
 /**
  * Most agent details kept. A long browsing session across many drill-downs
- * would otherwise grow the map without bound, and each entry holds up to 200k
- * chars of prose. FIFO on Map insertion order — recency of USE is not tracked,
- * because a re-read costs one small file read.
+ * would otherwise grow the map without bound. FIFO on Map insertion order —
+ * recency of USE is not tracked, because a re-read costs one small file read.
+ *
+ * WAS 100, sized against "each entry holds up to 200k chars of prose" — the
+ * prompt and report caps, so ~400 KB per entry and a ~40 MB ceiling. `?steps=1`
+ * broke that argument rather than stretching it: an entry now also carries the
+ * feed, whose own cap is `STEP_TEXT_BUDGET` (1 MiB of preview CHARS, so ~2 MB
+ * more per entry) — six times the ceiling the old number was chosen for, and
+ * the comment asserting it would have been the only thing left saying otherwise.
+ *
+ * 30 puts the worst case back under that same ~40 MB with the feed aboard.
+ * Measured 2026-08-04 over a random 250-agent sample on this box, the merged
+ * response is 33 KB on average, 105 KB at p99 and 170 KB at its largest — and
+ * the largest feed here at all (the 892-step agent) is 271 KB — so 30 entries is
+ * about 1 MB in practice and no real browsing session gets near the bound.
  */
-const AGENT_CACHE_MAX = 100;
+const AGENT_CACHE_MAX = 30;
 
 /**
  * Requests already out for a `<sessionId>:<agentId>` key. Opening a sheet,
@@ -171,6 +224,26 @@ function uncachedDetailsOf(sessionId: string): Map<string, AgentDetail> {
   return uncachedDetails;
 }
 
+/**
+ * Remember a non-final response, under the SAME bound as the final cache.
+ *
+ * "It is dropped on a session change" was the whole argument for leaving this
+ * one unbounded, and `?steps=1` retired it: entries now carry the feed (271 KB
+ * for the 892-step agent), and a J/K walk of a long live session — where
+ * `cacheAgentDetail` declines every still-running answer, so EVERY agent lands
+ * here — grows it one fat entry per press without ever changing session. The
+ * 30-entry reasoning in `AGENT_CACHE_MAX` was about entry size, not about which
+ * map the entry sits in, so it applies here unchanged.
+ */
+function rememberUncached(map: Map<string, AgentDetail>, key: string, d: AgentDetail): void {
+  map.set(key, d);
+  while (map.size > AGENT_CACHE_MAX) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
+}
+
 // --- Content constants (moved verbatim with the blocks they govern) ----------
 
 /**
@@ -204,6 +277,30 @@ function agentReasonText(reason: string | undefined): string {
   return reason && Object.hasOwn(AGENT_REASONS, reason)
     ? AGENT_REASONS[reason]!
     : "No prompt recorded for this agent.";
+}
+
+/**
+ * Why a response has no STEPS — the same reason KEYS, in the feed's words.
+ *
+ * A separate table rather than a reuse of `AGENT_REASONS`, and the duplication
+ * is the point: those sentences all end in a claim about the PROMPT ("prompt
+ * unavailable"), which is exactly the wrong thing to say under a report that is
+ * sitting right there. The server keeps the two reasons apart on the wire
+ * (`stepsReason` vs `reason`); saying the same thing twice here would put them
+ * back together.
+ */
+const STEP_REASONS: Record<string, string> = {
+  "no-agent-lines-in-transcript":
+    "This agent's lines are no longer in the transcript this session recorded — no steps to show.",
+  "file-missing": "This agent's transcript is no longer on disk — no steps to show.",
+  "file-too-large":
+    "The transcript this agent's steps would come from is too large to read on demand.",
+};
+
+function stepsReasonText(reason: string | undefined): string {
+  return reason && Object.hasOwn(STEP_REASONS, reason)
+    ? STEP_REASONS[reason]!
+    : "No steps recorded for this agent.";
 }
 
 /**
@@ -277,15 +374,312 @@ function agentTextBlock(
 let agentResultExpanded = false;
 let agentPromptExpanded = false;
 
+// --- The step feed (a PLACEHOLDER; PR 4 replaces it with chapters) ------------
+
+/**
+ * How much of a narration step shows on its row here.
+ *
+ * Deliberately short and with no "show more": these rows exist so the ribbon's
+ * ticks have something to reveal, and the feed proper — chapters, tool cards,
+ * the expand path onto `/api/session-agent-step` — is the next PR's whole
+ * subject. Anything richer built now would be thrown away.
+ */
+const STEP_TEXT_CLAMP = 400;
+
+/**
+ * One step per row: colour dot, offset from the feed's start, and what it was.
+ *
+ * `data-step` is the index into `steps[]`, which is the SAME index a tick
+ * carries and the same index `/api/session-agent-step` takes — one numbering
+ * from the ribbon through to the server.
+ */
+function renderStepFeed(steps: AgentStep[], textOmitted: boolean): HTMLElement {
+  const box = el("div", { class: "agent-block step-feed" });
+  const head = el("div", { class: "agent-block-label" }, "Steps");
+  // The response gave up on previews partway (`STEP_TEXT_BUDGET`). Said once,
+  // here, rather than left as rows that look like they had nothing to show.
+  if (textOmitted)
+    head.append(el("span", { class: "agent-block-more" }, "previews stop partway"));
+  box.append(head);
+  const t0 = Date.parse(steps[0]!.ts);
+  for (const [i, s] of steps.entries()) {
+    const row = el("div", { class: s.err ? "step-row step-err" : "step-row" });
+    row.dataset.step = String(i);
+    row.append(el("span", { class: "step-dot k-" + stepKind(s) }));
+    row.append(el("span", { class: "step-t" }, stepOffsetLabel(s.ts, t0)));
+    const what = el("span", { class: "step-what" });
+    if (s.kind === "tool") {
+      what.append(el("b", {}, s.tool ?? "tool"));
+      // Text node (el appends strings as text) — a tool summary is transcript
+      // prose and never touches innerHTML.
+      if (s.summary) what.append(" " + s.summary);
+    } else if (s.text) {
+      what.append(
+        s.text.length > STEP_TEXT_CLAMP
+          ? s.text.slice(0, STEP_TEXT_CLAMP).replace(LONE_HIGH_SURROGATE_END, "") + "…"
+          : s.text,
+      );
+    } else if (s.textChars) {
+      // A `say` step whose prose the response budget could not afford. It keeps
+      // `textChars`, so this is a fact rather than a blank row.
+      //
+      // KEYED ON `textChars`, NOT on `!s.text`: those are different claims, and
+      // the second one rendered "narration omitted (0 chars)" — an omission
+      // announced about text that was never there. A step with no prose and no
+      // count of prose gets a plain empty row instead, which is what it is.
+      what.append(
+        el("span", { class: "muted" }, `narration omitted (${s.textChars.toLocaleString()} chars)`),
+      );
+    }
+    row.append(what);
+    if (s.err) row.append(el("span", { class: "step-flag" }, "error"));
+    box.append(row);
+  }
+  return box;
+}
+
+// --- The ribbon --------------------------------------------------------------
+
+/** `pref.ts` key for the spacing mode — the only sanctioned localStorage path. */
+const RIBBON_TIME_PREF = "agentRibbonTime";
+/** Even spacing (one tick each) vs real-time spacing. Toggled by `T`. */
+let ribbonTimeMode = readPref(RIBBON_TIME_PREF) === "1";
+/** The strip's slot, so `T` and a resize can repaint it and nothing else. */
+let sheetRibbon: HTMLElement | null = null;
+/** The detail on screen, for those same repaints. */
+let sheetDetail: AgentDetail | null = null;
+/** The step a tick last revealed, so the tick stays marked across repaints. */
+let sheetSelStep = -1;
+
+/** `.ribbon-wrap`'s own padding per side, wide and narrow, and the sheet border. */
+const RIBBON_PAD = 16;
+const RIBBON_PAD_NARROW = 10;
+const SHEET_BORDER = 1;
+/** The smallest strip worth laying ticks in — the floor under every estimate. */
+const RIBBON_MIN_W = 120;
+
+/**
+ * The strip's own box, measured off the node the ticks go into.
+ *
+ * THE STRIP, NOT THE SHEET, and that is the fix rather than an implementation
+ * detail: the sheet-minus-padding version hardcoded a 16px pad while
+ * `.ribbon-wrap` drops to 10px under the stylesheet's 560px media query, so
+ * every phone-width plan was computed against 12px more room than existed and
+ * the comment claiming it was "measured off the live sheet" was measuring
+ * something else. `.ribbon` carries no padding and no border of its own, so its
+ * rect IS the tick canvas, in both themes and at every width, with no arithmetic
+ * to get wrong.
+ *
+ * THE HEIGHT IS MEASURED FOR THE SAME REASON. It is the range the duration
+ * encoding is drawn in (`tickHeight`), the stylesheet gives it two values, and
+ * the strip is `overflow: hidden` — so a plan built for the wrong one does not
+ * error, it silently flattens every step past a third of `maxDur` onto the same
+ * clipped mark.
+ *
+ * The RECT and not `clientWidth`, because the width is a bound and `clientWidth`
+ * ROUNDS: at a 1440px window the strip is 1342.66px and `clientWidth` reports
+ * 1343, so a time-mode tick placed at the far end landed 0.34px past the edge
+ * and was clipped. Floored, always.
+ *
+ * The fallbacks are for a DOM with no layout (happy-dom measures everything as
+ * 0): the sheet is `inset: 2.2vh 2.2vw`, so the viewport gives the same answer
+ * the browser will — and the padding and height it subtracts key on the same
+ * breakpoint the stylesheet does, so the estimate is narrow when the real one is.
+ */
+function ribbonBox(strip: HTMLElement): { width: number; height: number } {
+  const rect = strip.getBoundingClientRect?.();
+  if (rect && rect.width && rect.height)
+    return { width: Math.max(RIBBON_MIN_W, Math.floor(rect.width)), height: Math.floor(rect.height) };
+  const vw = window.innerWidth || 1200;
+  const narrow = vw <= RIBBON_NARROW_MAX;
+  const pad = narrow ? RIBBON_PAD_NARROW : RIBBON_PAD;
+  const outer = Math.round(vw * 0.956) - SHEET_BORDER * 2;
+  return {
+    width: Math.max(RIBBON_MIN_W, outer - pad * 2),
+    height: narrow ? RIBBON_H_NARROW : RIBBON_H,
+  };
+}
+
+/**
+ * Whether the STEP ROWS a tick reveals are on screen for this response.
+ *
+ * The ribbon draws on exactly this predicate, because a tick with no row to
+ * scroll to is a control that does nothing — a pointer cursor, a hover outline
+ * and a click that silently no-ops. Two paths in `renderSheetBody` reach that:
+ * the row-1 early return (no prompt and no report, which returns before the feed
+ * however many steps came back) and `stepsReason` winning while `steps[]` is
+ * non-empty. Both are latent on this corpus and neither is guarded by "are there
+ * steps", which is why the ribbon asks the body's question instead of its own.
+ */
+function stepRowsRender(d: AgentDetail | null): boolean {
+  if (!d || d.stepsReason !== undefined) return false;
+  if (!d.prompt && !d.result) return false;
+  return (d.steps?.length ?? 0) > 0;
+}
+
+/** A tick's tooltip: when, what, and how many steps it stands for. */
+function tickTitle(steps: AgentStep[], index: number, count: number, t0: number): string {
+  const s = steps[index];
+  if (!s) return "";
+  const what = s.kind === "tool" ? `${s.tool ?? "tool"} ${s.summary ?? ""}` : `says ${s.text ?? ""}`;
+  // The same lone-surrogate guard the other two slices in this file use: a cut
+  // at 70 UTF-16 units can land inside a surrogate pair, and half a pair is a
+  // replacement glyph in the tooltip of a step whose summary contains an emoji.
+  const cut = what.trim().slice(0, 70).replace(LONE_HIGH_SURROGATE_END, "");
+  const head = `${stepOffsetLabel(s.ts, t0)} · ${cut}`;
+  return count > 1 ? `${head} (+${count - 1} more steps)` : head;
+}
+
+/**
+ * The strip: one tick per step (or per bucket), colour by work kind, height by
+ * duration.
+ *
+ * THE TICKS ARE NOT CONTROLS, and the `aria-hidden` on their row is deliberate.
+ * They are a graphic shortcut into the feed, and putting 226 buttons in a modal
+ * dialog's tab cycle would mean a keyboard reader Tabs 226 times to reach the
+ * report — while everything the ribbon encodes (kind, order, duration, errors)
+ * is already a row in the feed below, which IS reachable. The caption above them
+ * stays readable, because "1 tick = 3 steps" is a fact about the chart that a
+ * reader who cannot see it still needs.
+ *
+ * BUILT IN TWO PHASES, and it has to be: the plan is computed from the strip's
+ * MEASURED box (see `ribbonBox`), and a detached node has no box. So the shell —
+ * caption slot, legend, empty strip — goes into the document first, and
+ * `fillRibbon` measures it and writes the ticks and the caption text, which is
+ * the one part of the caption that depends on the plan (`1 tick = 3 steps`).
+ *
+ * Nothing flashes in between: both phases run inside the same task, before the
+ * browser paints.
+ */
+function renderRibbonShell(steps: AgentStep[]): {
+  wrap: HTMLElement;
+  caption: HTMLElement;
+  strip: HTMLElement;
+} {
+  const wrap = el("div", { class: "ribbon-wrap" });
+
+  const top = el("div", { class: "ribbon-top" });
+  const caption = el("span", {});
+  top.append(caption);
+  // ROW 4 of the empty-state table: steps, but not one tool call among them (739
+  // agents corpus-wide). The ticks still draw — a narration-only agent has a
+  // shape, and they are still the way into its rows — but the legend would be
+  // six colours for a ribbon that can only ever be one, so it is replaced by the
+  // fact it is hiding.
+  const hasTools = steps.some((s) => s.kind === "tool");
+  if (!hasTools) {
+    top.append(el("span", { class: "ribbon-none" }, "this agent called no tools"));
+  } else {
+    const legend = el("span", { class: "ribbon-legend" });
+    for (const { kind, label } of RIBBON_LEGEND) {
+      const item = el("span", {});
+      item.append(el("i", { class: "k-" + kind }), label);
+      legend.append(item);
+    }
+    top.append(legend);
+  }
+  wrap.append(top);
+
+  const strip = el("div", {
+    class: ribbonTimeMode ? "ribbon ribbon-time" : "ribbon",
+    "aria-hidden": "true",
+  });
+  // One delegated listener for up to ~470 ticks, bound to the strip once.
+  strip.addEventListener("click", (e) => {
+    const hit = (e.target as HTMLElement | null)?.closest?.("[data-step]") as HTMLElement | null;
+    if (!hit) return;
+    const i = Number(hit.dataset.step);
+    if (Number.isInteger(i)) revealStep(i);
+  });
+  wrap.append(strip);
+  return { wrap, caption, strip };
+}
+
+/** Phase two: measure the strip, plan against it, write the ticks and caption. */
+function fillRibbon(steps: AgentStep[], caption: HTMLElement, strip: HTMLElement): void {
+  const box = ribbonBox(strip);
+  const plan = ribbonPlan(steps, box.width, ribbonTimeMode, box.height);
+  caption.textContent = ribbonLabel(plan, steps.length);
+  const t0 = Date.parse(steps[0]!.ts);
+  const ticks: HTMLElement[] = [];
+  for (const t of plan.ticks) {
+    const tick = el("div", { class: "tick k-" + t.kind });
+    tick.dataset.step = String(t.step);
+    tick.style.height = t.height + "px";
+    if (t.left !== undefined) {
+      tick.style.left = t.left + "px";
+      tick.style.width = TIME_TICK_W + "px";
+    }
+    // BY BUCKET RANGE, not by representative. A repaint after a resize re-plans
+    // with a different `perTick`, so every bucket has a new representative and
+    // `t.step === sheetSelStep` matched nothing — the reader's selection just
+    // disappeared mid-drag. The tick whose range CONTAINS the selected step is
+    // the same tick in any plan.
+    if (sheetSelStep >= 0 && t.from <= sheetSelStep && sheetSelStep < t.to)
+      tick.classList.add("sel");
+    tick.title = tickTitle(steps, t.step, t.count, t0);
+    ticks.push(tick);
+  }
+  strip.replaceChildren(...ticks);
+}
+
+/**
+ * Show step `i` where it LIVES — the click a tick answers.
+ *
+ * Not "open a pane": the ribbon's job is to be an index into the feed, and
+ * swapping the reader into a detail view would lose the surroundings that make
+ * the tick they clicked mean anything. A bucketed tick reveals the step that
+ * decided its colour (`representative` in ribbon.ts).
+ */
+function revealStep(i: number): void {
+  sheetSelStep = i;
+  for (const n of sheetRibbon?.querySelectorAll<HTMLElement>(".tick") ?? [])
+    n.classList.toggle("sel", n.dataset.step === String(i));
+  const row = sheetBody?.querySelector<HTMLElement>(`.step-row[data-step="${i}"]`);
+  if (!row) return;
+  for (const n of sheetBody!.querySelectorAll(".step-flash")) n.classList.remove("step-flash");
+  if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "center" });
+  // Reading a layout property between the remove and the add restarts the
+  // animation when the SAME row is revealed twice; without it the second click
+  // does nothing visible.
+  void row.offsetHeight;
+  row.classList.add("step-flash");
+}
+
+/**
+ * Repaint the strip alone — what `T` and a window resize each need.
+ *
+ * The slot is emptied rather than left holding an empty strip when there is
+ * nothing to draw: an empty `.ribbon-wrap` is a bordered zero-height box, which
+ * reads as a chart that failed to render rather than as an absence.
+ */
+function paintRibbon(): void {
+  if (!sheetRibbon) return;
+  const steps = sheetDetail?.steps;
+  if (!stepRowsRender(sheetDetail) || !steps) {
+    sheetRibbon.replaceChildren();
+    return;
+  }
+  const { wrap, caption, strip } = renderRibbonShell(steps);
+  // Into the document BEFORE the plan: `ribbonBox` measures this strip.
+  sheetRibbon.replaceChildren(wrap);
+  fillRibbon(steps, caption, strip);
+}
+
 /**
  * The sheet's BODY for one agent: its report, its delegation prompt, and the
  * five empty states.
  *
- * EMPTY-STATE PRECEDENCE — 5 → 1 → 2 → 3 → 4, first match wins. Rows 4 and 5
- * are about the step list and arrive with `?steps=1` in a later PR; they are
- * checked ABOVE row 1 when they do, which is why this function's first test is
- * row 1 rather than "the first test". The three implemented here:
+ * EMPTY-STATE PRECEDENCE — 5 → 1 → 2 → 3 → 4, first match wins:
  *
+ *  5. `stepsReason` set → the STEPS half's own sentence, never `AGENT_REASONS`'s
+ *     prompt-shaped one. It takes the place of the feed; when there is no prompt
+ *     and no report either it takes the place of row 1 as well, which is the
+ *     order above and is the real fallback agent
+ *     (`aside_question-f369fdb0eea526ca`) exactly. What it must NOT do is
+ *     swallow a report: an agent whose prompt was recovered from its launching
+ *     `Task` call carries both a prompt and this reason, so "first match wins"
+ *     is scoped to the case where row 1 would have been the answer anyway.
  *  1. No prompt AND no report, whatever the cause (`available: false` included)
  *     → the `AGENT_REASONS` line IS the body. That copy is the one place in this
  *     payload that says honestly why there is nothing, so with nothing else on
@@ -297,6 +691,8 @@ let agentPromptExpanded = false;
  *     falsified by the report sitting above it.
  *  3. Genuinely still running → its own line. See `maybeStillRunning` for why
  *     `result === null` is not that predicate.
+ *  4. Steps but no TOOL steps — the ribbon's own labelled state, and the one row
+ *     of the table that is not in this function (see `renderRibbon`).
  */
 function renderSheetBody(
   s: TimelineSpan,
@@ -316,10 +712,23 @@ function renderSheetBody(
   }
 
   const tools = Object.entries(d.toolCounts ?? {}).sort((x, y) => y[1] - x[1]);
-  if (tools.length) {
+  const think = d.thinkTurns ?? 0;
+  if (tools.length || think) {
     const row = el("div", { class: "agent-tools" });
     for (const [name, n] of tools) row.append(el("span", { class: "pill" }, `${name} ×${n}`));
+    // ONE pill for the whole run, never a row per block: `thinkTurns` counts
+    // thinking LINES, and this route deliberately does not serve their prose —
+    // there would be nothing on the row but the word "thought".
+    if (think) row.append(el("span", { class: "pill" }, `⋯ thought ×${think.toLocaleString()}`));
     box.append(row);
+  }
+
+  // ROW 5 as the whole body — above row 1, and only where row 1 would otherwise
+  // have answered. See the precedence note.
+  const stepsGone = d.stepsReason !== undefined;
+  if (stepsGone && !d.prompt && !d.result) {
+    box.append(el("div", { class: "agent-empty step-empty" }, stepsReasonText(d.stepsReason)));
+    return box;
   }
 
   // ROW 1. The tool histogram above still stands (it is a fact about the run,
@@ -377,6 +786,19 @@ function renderSheetBody(
     block.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason)));
     box.append(block);
   }
+
+  // The feed last, under the answer: PR 4 turns these rows into the chaptered
+  // story and moves them, but a tick with no target is a control that does
+  // nothing, so they land here first. Row 5's sentence takes their place when
+  // there are no steps to have.
+  if (stepsGone) {
+    const block = el("div", { class: "agent-block" });
+    block.append(el("div", { class: "agent-block-label" }, "Steps"));
+    block.append(el("div", { class: "agent-empty step-empty" }, stepsReasonText(d.stepsReason)));
+    box.append(block);
+  } else if (d.steps?.length) {
+    box.append(renderStepFeed(d.steps, d.textOmitted === true));
+  }
   return box;
 }
 
@@ -421,8 +843,27 @@ const SHEET_TITLE_ID = "agent-sheet-title";
  */
 let sheetRestoreAgentId: string | null = null;
 let sheetKeyHandler: ((e: KeyboardEvent) => void) | null = null;
+let sheetResizeHandler: (() => void) | null = null;
+/** Coalesce a window drag into one ribbon re-plan per settled size. */
+const RIBBON_RESIZE_MS = 150;
+let ribbonResizeTimer: ReturnType<typeof setTimeout> | undefined;
 let sheetInerted: Element[] = [];
 let savedBodyOverflow: string | null = null;
+/**
+ * THE LIVE REGION, and it is a node of its own rather than the body.
+ *
+ * `aria-live` used to sit on `.sheet-body`, which announced the ENTIRE report on
+ * every change — and J/K changes it per press, so walking ten agents queued ten
+ * reports at a screen reader. A live region has to be small enough to be worth
+ * interrupting for: this one carries the agent's type and its headline counts,
+ * which is what actually changed. The report itself is read on demand, from the
+ * body, which the reader can reach and scroll.
+ *
+ * Visually hidden, and created ONCE in `mountSheet` — a live region that is
+ * replaced rather than rewritten is a new node with content, which assistive
+ * technology is not obliged to announce at all.
+ */
+let sheetStatus: HTMLElement | null = null;
 
 /** Everything inside the sheet that can take focus, in document order. */
 function sheetFocusables(): HTMLElement[] {
@@ -587,11 +1028,16 @@ function mountSheet(): void {
     tabindex: "0",
     role: "region",
     "aria-label": "Agent report",
-    // Loading → content, and one agent's report → the next one's, are both
-    // silent DOM swaps under a dialog that never re-opens. Polite so it waits
-    // for a pause rather than cutting off the title announcement above it.
-    "aria-live": "polite",
+    // NO `aria-live` HERE. Loading → content and one agent → the next are both
+    // silent DOM swaps under a dialog that never re-opens, so something has to
+    // announce them — but announcing them from this node means announcing a
+    // 25,700-char report, and a J/K walk queues one per press. `sheetStatus`
+    // below is that announcement, cut down to what changed.
   });
+  sheetStatus = el("div", { class: "sheet-status", "aria-live": "polite" });
+  // The slot the ribbon paints into. Created empty and kept across paints so
+  // `T`, a resize and a late response all have somewhere to write.
+  sheetRibbon = el("div", { class: "sheet-ribbon" });
 
   mount.append(sheetScrim, sheetRoot);
 
@@ -627,6 +1073,13 @@ function mountSheet(): void {
     const t = e.target as HTMLElement | null;
     const tag = t?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || t?.isContentEditable) return;
+    // NOR WITH A MODIFIER HELD. Every binding below is a bare letter, and a bare
+    // letter is what they mean: Cmd+T / Ctrl+T is "new tab" in every browser on
+    // this page, and it was flipping the ribbon's spacing mode AND persisting
+    // that flip to localStorage on the way out — so the reader came back to a
+    // page whose chart had silently re-spaced itself. Cmd+K, Ctrl+J and Alt+J
+    // are all bound by something (browsers, the OS, extensions) too.
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     // J/K ONLY — the arrows are the reader's, and they scroll the REPORT.
     //
     // They used to walk agents too, `preventDefault`ed on the stated grounds
@@ -646,9 +1099,38 @@ function mountSheet(): void {
     if (e.key === "k" || e.key === "K") {
       e.preventDefault();
       stepAgent(-1);
+      return;
+    }
+    // T: even spacing ↔ real time. The ribbon alone repaints — the report under
+    // it has not changed, and rebuilding it would drop the reader's scroll.
+    if (e.key === "t" || e.key === "T") {
+      e.preventDefault();
+      ribbonTimeMode = !ribbonTimeMode;
+      writePref(RIBBON_TIME_PREF, ribbonTimeMode ? "1" : "0");
+      paintRibbon();
     }
   };
   document.addEventListener("keydown", sheetKeyHandler);
+
+  // A resize changes how many ticks fit, which changes the BUCKETING — and in
+  // time mode the tick positions are px measured against a width that has just
+  // moved. The timeline's own resize rebuild cannot do this for us: the rebuild
+  // rule (see `openAgentSheet`) makes it a deliberate no-op for an open sheet.
+  //
+  // DEBOUNCED, on the same constant and for the same reason the chart's own
+  // resize path is (`observeChartWidth` in webclient.ts): a window drag fires
+  // this dozens of times a second, and each call re-plans 892 steps and rebuilds
+  // up to ~470 nodes. Coalesced into one repaint per settled size. No
+  // leading-edge call — unlike the chart there is no first-measurement
+  // correction to make, because the strip is already drawn at the old width and
+  // stays legible while the drag is in flight.
+  sheetResizeHandler = () => {
+    clearTimeout(ribbonResizeTimer);
+    ribbonResizeTimer = setTimeout(() => {
+      if (sheetRoot?.isConnected) paintRibbon();
+    }, RIBBON_RESIZE_MS);
+  };
+  window.addEventListener("resize", sheetResizeHandler);
 }
 
 /** The Tab half of the focus trap — see `applyInert`. */
@@ -697,7 +1179,12 @@ function trapTab(e: KeyboardEvent): void {
 function paintEffortPill(row: HTMLElement, agentId: string | null): void {
   const existing = row.querySelector<HTMLElement>(".sheet-effort");
   const eff = agentId ? host?.effortFor(agentId) : null;
-  const label = eff && eff.known ? formatRowEffort(eff) + " effort" : "";
+  // The TEXT is tested, not the whole label: `formatRowEffort` returns "" for a
+  // `known: true` effort it has no word for, and `"" + " effort"` is a truthy
+  // string — so that case rendered a pill reading just " effort", which is the
+  // wrong pill rather than no pill.
+  const text = eff && eff.known ? formatRowEffort(eff) : "";
+  const label = text ? text + " effort" : "";
   if (!label) {
     existing?.remove();
     return;
@@ -716,8 +1203,10 @@ function paintEffortPill(row: HTMLElement, agentId: string | null): void {
  */
 export function refreshAgentSheetHeader(): void {
   if (!sheetRoot?.isConnected || !sheetSpan) return;
-  const row = sheetRoot.querySelector<HTMLElement>(".sheet-title-row");
-  if (row) paintEffortPill(row, sheetSpan.agentId);
+  // The <h2>, not its wrapper row: the effort pill is part of the agent's
+  // identity and belongs inside the node `aria-labelledby` names.
+  const heading = sheetRoot.querySelector<HTMLElement>(".sheet-heading");
+  if (heading) paintEffortPill(heading, sheetSpan.agentId);
 }
 
 /** One label/value pair of the header's stat strip. */
@@ -726,32 +1215,58 @@ function stat(k: string, v: string): HTMLElement {
 }
 
 /**
- * The header: who this agent is, the numbers this payload can state, and the
- * controls.
+ * How many tool calls this agent made, from the DETAIL half's histogram.
  *
- * The strip is deliberately short of what the prototype shows — steps, tool
- * calls and files are counted from the step list, which does not exist yet.
- * What is here comes from the timeline span and needs no second fetch, so a
- * deep-linked sheet has it before the detail lands.
+ * `toolCounts` and not `steps.filter(kind === "tool")`, even though the ribbon
+ * is drawn from the steps: the route makes the detail half authoritative for
+ * this key (the two collectors agreed on 297 of 297 real agents, so it is a
+ * tie-break), and it is the only one of the two that still has a number when the
+ * feed is missing — a fallback agent's histogram comes from the parent's
+ * transcript and survives its own lines being gone.
  */
-function renderSheetHead(s: TimelineSpan): HTMLElement {
-  const head = el("div", { class: "sheet-head" });
-  const title = el("div", { class: "sheet-title" });
+function toolCallCount(d: AgentDetail): number {
+  let n = 0;
+  for (const v of Object.values(d.toolCounts ?? {})) if (Number.isFinite(v)) n += v;
+  return n;
+}
 
-  // An <h2>, because it is the dialog's heading and the thing `aria-labelledby`
-  // names — a <div> named the dialog just as well but left the sheet with no
-  // heading at all, so a reader jumping by heading landed nowhere inside it.
-  // Every child of the row sets its own size (.agent-type 15px, .pill 11px), and
-  // the stylesheet's own `.sheet-title-row` rule holds the h2's margin and
-  // weight, so nothing about the look moves.
-  const row = el("h2", { class: "sheet-title-row", id: SHEET_TITLE_ID });
-  row.append(el("span", { class: "agent-type" }, gutterAgentType(s.agentType)));
-  if (s.skill) row.append(el("span", { class: "pill" }, "skill: " + s.skill));
-  if (s.workflowId) row.append(el("span", { class: "pill" }, s.workflowId));
-  row.append(el("span", { class: "pill" }, modelLabel(s.model)));
-  paintEffortPill(row, s.agentId);
-  title.append(row);
+/**
+ * Whether the FEED's counts — steps and files — are facts about this agent.
+ *
+ * `d.steps` alone is not that question, and answering it that way is how the
+ * header came to state "0 steps · 0 files" over a body saying the steps were
+ * unreadable: the route always ships `steps: []`, so an unreadable feed arrives
+ * as an empty array with a `stepsReason` beside it, and an empty array read as
+ * "zero steps" turns "we do not know" into a measurement. The header does not
+ * get to be more confident than the body.
+ */
+function feedCountsKnown(d: AgentDetail): boolean {
+  return d.stepsReason === undefined && Array.isArray(d.steps);
+}
 
+/**
+ * Whether the TOOL-CALL count is a fact, which is a different question again.
+ *
+ * It is sourced from `toolCounts`, and the route makes the DETAIL half
+ * authoritative for that key (see its merge comment) — a histogram read from the
+ * PARENT's transcript, which survives the agent's own lines being gone. So it
+ * outlives the feed, and gating it on the feed would hide a number that is
+ * known. What it cannot survive is having nothing to say: an empty histogram
+ * with no feed to corroborate it is "unknown", not "zero".
+ */
+function toolCallsKnown(d: AgentDetail): boolean {
+  return feedCountsKnown(d) || Object.keys(d.toolCounts ?? {}).length > 0;
+}
+
+/**
+ * The stat strip. The span's own numbers always; the feed's three — steps, tool
+ * calls, files — only once the response is in hand.
+ *
+ * Rebuilt rather than patched when the detail lands, because those three arrive
+ * in the MIDDLE of the strip (messages · steps · tool calls · files · duration ·
+ * cost · …) and appending them would have put the feed's counts after the clock.
+ */
+function statStrip(s: TimelineSpan, d: AgentDetail | null): HTMLElement {
   const a = Date.parse(s.startIso);
   const b = Date.parse(s.endIso);
   // One duration formatter across the app: the session list said "2 h" where
@@ -759,8 +1274,11 @@ function renderSheetHead(s: TimelineSpan): HTMLElement {
   // zero-length agent run is a fact about the run, not a rounded duration.
   const dur = b <= a ? "instant" : formatDurationMinutes(spanMinutes(s.startIso, s.endIso));
   const stats = el("div", { class: "sheet-stats" });
+  stats.append(stat("messages", s.messages.toLocaleString()));
+  if (d && feedCountsKnown(d)) stats.append(stat("steps", d.steps!.length.toLocaleString()));
+  if (d && toolCallsKnown(d)) stats.append(stat("tool calls", toolCallCount(d).toLocaleString()));
+  if (d && feedCountsKnown(d)) stats.append(stat("files", (d.files?.length ?? 0).toLocaleString()));
   stats.append(
-    stat("messages", s.messages.toLocaleString()),
     stat("duration", dur),
     stat("cost", formatUsd(s.costUSD)),
     stat("tokens", formatTokens(s.totalTokens)),
@@ -769,7 +1287,96 @@ function renderSheetHead(s: TimelineSpan): HTMLElement {
       `${timelineTimeLabel(new Date(a), true)}–${timelineTimeLabel(new Date(b), true)}`,
     ),
   );
-  title.append(stats);
+  return stats;
+}
+
+/**
+ * The error pill: how many tool results came back flagged, in red, on the title
+ * row.
+ *
+ * A pill and not a stat, because it is not a measure of the run — it is the one
+ * thing in this header a reader might act on, and four errors among 198 tool
+ * calls is invisible as the fourth number in a strip of eight. Idempotent and
+ * removable, like the effort pill beside it, since it is written again whenever
+ * the detail is repainted.
+ *
+ * `row` is the WRAPPER, never the <h2> — see `renderSheetHead`. This pill lands
+ * after the dialog has opened, and inside the labelled node that is a rename.
+ */
+function paintErrorPill(row: HTMLElement, d: AgentDetail | null): void {
+  const existing = row.querySelector<HTMLElement>(".sheet-errs");
+  const n = d?.errors ?? 0;
+  if (!n) {
+    existing?.remove();
+    return;
+  }
+  const label = `${n.toLocaleString()} tool error${n === 1 ? "" : "s"}`;
+  if (existing) existing.textContent = label;
+  else row.append(el("span", { class: "pill pill-err sheet-errs" }, label));
+}
+
+/**
+ * What the live region says. Small on purpose — see `sheetStatus`.
+ *
+ * It names the agent as well as the counts because J/K swaps agents without
+ * re-opening the dialog, so "226 steps" alone would be a number with no subject.
+ */
+function statusText(s: TimelineSpan, d: AgentDetail | null, error: unknown): string {
+  const who = gutterAgentType(s.agentType);
+  if (error !== null) return `${who} — report failed to load.`;
+  if (!d) return `${who} — loading.`;
+  const parts = [who];
+  // The same two predicates the stat strip uses, and for a stronger reason: this
+  // is SPOKEN. "0 steps, 0 tool calls" announced over an agent whose feed could
+  // not be read is a claim a screen-reader user has no way to check against the
+  // body they have not reached yet.
+  if (feedCountsKnown(d)) parts.push(`${d.steps!.length.toLocaleString()} steps`);
+  if (toolCallsKnown(d)) parts.push(`${toolCallCount(d).toLocaleString()} tool calls`);
+  const errs = d.errors ?? 0;
+  if (errs) parts.push(`${errs.toLocaleString()} tool error${errs === 1 ? "" : "s"}`);
+  return parts.join(" · ");
+}
+
+/**
+ * The header: who this agent is, the numbers this payload can state, and the
+ * controls.
+ *
+ * Painted twice per agent — once at open from the timeline span alone (so a
+ * deep-linked sheet has messages, duration and cost before its own fetch lands)
+ * and once from `paintDetail` when the feed arrives with the other three.
+ */
+function renderSheetHead(s: TimelineSpan, d: AgentDetail | null): HTMLElement {
+  const head = el("div", { class: "sheet-head" });
+  const title = el("div", { class: "sheet-title" });
+
+  // ONE VISUAL ROW, TWO NODES, and the split is what keeps the dialog's name
+  // still. The <h2> is the dialog's heading and the thing `aria-labelledby`
+  // names — a <div> named the dialog just as well but left the sheet with no
+  // heading at all, so a reader jumping by heading landed nowhere inside it. It
+  // holds the agent's IDENTITY and only that, in a fixed order that does not
+  // depend on which payload landed first: type, skill, workflow, model, effort.
+  //
+  // The ERROR PILL is a sibling of it rather than a child. It arrives with the
+  // detail fetch, and appending it into the labelled node RENAMED the dialog
+  // half a second after it opened — announcing "…4 tool errors" a second time,
+  // right after the live region had just said it. It is a fact about the run,
+  // not part of who this agent is.
+  //
+  // Every child sets its own size (.agent-type 15px, .pill 11px); the
+  // stylesheet's `.sheet-title-row, .sheet-heading` rule holds the h2's margin
+  // and weight, so nothing about the look moves.
+  const row = el("div", { class: "sheet-title-row" });
+  const heading = el("h2", { class: "sheet-heading", id: SHEET_TITLE_ID });
+  heading.append(el("span", { class: "agent-type" }, gutterAgentType(s.agentType)));
+  if (s.skill) heading.append(el("span", { class: "pill" }, "skill: " + s.skill));
+  if (s.workflowId) heading.append(el("span", { class: "pill" }, s.workflowId));
+  heading.append(el("span", { class: "pill" }, modelLabel(s.model)));
+  paintEffortPill(heading, s.agentId);
+  row.append(heading);
+  paintErrorPill(row, d);
+  title.append(row);
+
+  title.append(statStrip(s, d));
   head.append(title);
 
   const actions = el("div", { class: "sheet-actions" });
@@ -840,6 +1447,33 @@ function paintBody(d: AgentDetail | null, error: unknown): void {
   sheetBodyKey = sheetOpenKey;
 }
 
+/**
+ * Paint EVERYTHING the response drives: the header's three feed counts and its
+ * error pill, the ribbon, the live region, and the body.
+ *
+ * The clamp toggles inside the body call `paintBody` alone, which is the whole
+ * reason these are two functions: a "show more" has not changed a single number
+ * in the header, and repainting the ribbon under it would drop the tick the
+ * reader had just clicked.
+ */
+function paintDetail(d: AgentDetail | null, error: unknown): void {
+  const s = sheetSpan;
+  if (!s) return;
+  sheetDetail = d;
+  // A different agent's ribbon, so the previous one's selection is not carried
+  // onto a tick that now means something else.
+  sheetSelStep = -1;
+  const head = sheetRoot?.querySelector<HTMLElement>(".sheet-head");
+  if (head) {
+    const row = head.querySelector<HTMLElement>(".sheet-title-row");
+    if (row) paintErrorPill(row, d);
+    head.querySelector(".sheet-stats")?.replaceWith(statStrip(s, d));
+  }
+  paintRibbon();
+  if (sheetStatus) sheetStatus.textContent = statusText(s, d, error);
+  paintBody(d, error);
+}
+
 /** Fetch (or reuse) this agent's detail and paint it behind the staleness guard. */
 function loadDetail(sessionId: string, s: TimelineSpan): void {
   const key = sessionId + ":" + s.agentId;
@@ -849,7 +1483,7 @@ function loadDetail(sessionId: string, s: TimelineSpan): void {
   // re-asking the server for one would be a request whose answer is known.
   const cached = agentDetailCache.get(key);
   if (cached) {
-    paintBody(cached, null);
+    paintDetail(cached, null);
     return;
   }
   // Everything else REFETCHES on every open, which is what the panel this sheet
@@ -859,13 +1493,17 @@ function loadDetail(sessionId: string, s: TimelineSpan): void {
   // report since, and consulting this map instead of the network told them
   // "Still running" for the rest of the page's life. `null` here is the
   // skeleton — never a flash of empty sheet.
-  paintBody(uncached.get(key) ?? null, null);
+  paintDetail(uncached.get(key) ?? null, null);
 
   let req = agentDetailInFlight.get(key);
   if (!req) {
+    // ONE fetch for both halves, on the SAME finality predicate the detail half
+    // already decided (`cacheAgentDetail`): the merged response cannot be cached
+    // on a rule of its own, and a second endpoint for the feed would have needed
+    // one. See the route's own comment in routes.ts.
     req = getJSON<AgentDetail>(
       "/api/session-agent?id=" + encodeURIComponent(sessionId) +
-        "&agent=" + encodeURIComponent(s.agentId!),
+        "&agent=" + encodeURIComponent(s.agentId!) + "&steps=1",
     );
     agentDetailInFlight.set(key, req);
     // Clear the slot on settle whoever else is awaiting it, so a failed fetch
@@ -879,13 +1517,13 @@ function loadDetail(sessionId: string, s: TimelineSpan): void {
   req
     .then((d) => {
       cacheAgentDetail(key, d);
-      if (!agentDetailCache.has(key)) uncached.set(key, d);
+      if (!agentDetailCache.has(key)) rememberUncached(uncached, key, d);
       if (!stillOurs()) return;
-      paintBody(d, null);
+      paintDetail(d, null);
     })
     .catch((err) => {
       if (!stillOurs()) return;
-      paintBody(null, err);
+      paintDetail(null, err);
     });
 }
 
@@ -938,7 +1576,10 @@ export function openAgentSheet(
   // on a switch between agents too, since the chart behind may have been rebuilt
   // to get here (a J step onto a row the 40-row cap was hiding).
   applyInert();
-  sheetRoot!.replaceChildren(renderSheetHead(s), sheetBody!);
+  // `sheetStatus` first and out of flow (it is `position: absolute`), so the
+  // grid still lays out head / ribbon / body as three rows. The header is built
+  // from the SPAN alone here; `paintDetail` fills in the feed's counts.
+  sheetRoot!.replaceChildren(sheetStatus!, renderSheetHead(s, null), sheetRibbon!, sheetBody!);
   sheetRoot!.focus();
   loadDetail(sessionId, s);
 
@@ -981,11 +1622,24 @@ export function closeAgentSheet(opts: { restoreFocus?: boolean } = {}): void {
   // one does.
   agentResultExpanded = false;
   agentPromptExpanded = false;
+  // The response the ribbon was drawn from, and the tick the reader had picked
+  // out of it. Both belong to the sheet that is going away — the SPACING MODE
+  // does not, which is why `ribbonTimeMode` is untouched here and persisted.
+  sheetDetail = null;
+  sheetSelStep = -1;
 
   if (sheetKeyHandler) {
     document.removeEventListener("keydown", sheetKeyHandler);
     sheetKeyHandler = null;
   }
+  if (sheetResizeHandler) {
+    window.removeEventListener("resize", sheetResizeHandler);
+    sheetResizeHandler = null;
+  }
+  // A debounced repaint outlives its sheet: resize, then close inside the
+  // window, and this would fire against a torn-down slot.
+  clearTimeout(ribbonResizeTimer);
+  ribbonResizeTimer = undefined;
   clearInert();
   if (savedBodyOverflow !== null) {
     document.body.style.overflow = savedBodyOverflow;
@@ -996,6 +1650,8 @@ export function closeAgentSheet(opts: { restoreFocus?: boolean } = {}): void {
   sheetScrim = null;
   sheetRoot = null;
   sheetBody = null;
+  sheetRibbon = null;
+  sheetStatus = null;
 
   if (wasOpen && opts.restoreFocus !== false && restoreId) focusOriginatingBar(restoreId);
 }

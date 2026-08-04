@@ -2675,7 +2675,11 @@ describe("the subagent sheet", () => {
     await tick();
     const node = sheetNode()!;
     const stats = [...node.querySelectorAll(".sheet-stat .k")].map((n) => n.textContent);
-    expect(stats).toEqual(["messages", "duration", "cost", "tokens", "clock"]);
+    // No `steps` and no `files` — this response carries no feed, and the header
+    // does not get to state a count it has not been given. "tool calls" IS
+    // there: it comes from `toolCounts`, which the route sources from the DETAIL
+    // half (read from the PARENT's transcript) and which is non-empty here.
+    expect(stats).toEqual(["messages", "tool calls", "duration", "cost", "tokens", "clock"]);
     expect(node.querySelector(".sheet-stats")!.textContent).toContain("7");
     const pills = [...node.querySelectorAll(".pill")].map((n) => n.textContent);
     expect(pills).toContain("skill: fable-orchestrate");
@@ -2889,8 +2893,14 @@ describe("the subagent sheet", () => {
     expect(byText("Story").getAttribute("aria-pressed")).toBe("true");
     expect(byText("Log").getAttribute("aria-pressed")).toBe("false");
 
-    // Loading → content and agent → agent are silent DOM swaps otherwise.
-    expect(node.querySelector(".sheet-body")!.getAttribute("aria-live")).toBe("polite");
+    // Loading → content and agent → agent are silent DOM swaps otherwise — but
+    // the live region is a SMALL status node, not the body: `aria-live` on the
+    // body announced the entire report, and J/K queues one report per press.
+    expect(node.querySelector(".sheet-body")!.hasAttribute("aria-live")).toBe(false);
+    const status = node.querySelector<HTMLElement>(".sheet-status")!;
+    expect(status.getAttribute("aria-live")).toBe("polite");
+    expect(status.textContent).toContain("general-purpose");
+    expect(status.textContent!.length).toBeLessThan(120);
 
     // The bar says what it DOES (opens a dialog) rather than claiming a
     // disclosure state it has not had since the panel became a modal.
@@ -2961,5 +2971,617 @@ describe("the subagent sheet", () => {
     await tick();
     // The LAST of the set, not the first and not the second.
     expect(location.hash).toContain(id(3));
+  });
+
+  // --- the step ribbon ------------------------------------------------------
+  //
+  // The GEOMETRY is tested where it lives, in `test/ribbon.test.ts`, which needs
+  // no DOM. What is here is the half that only a document can answer: how many
+  // tick NODES the strip ends up with, what a click on one does to the feed, and
+  // that the strip is absent rather than empty when there is nothing to draw.
+  //
+  // happy-dom reports `clientWidth: 0`, so `ribbonWidth()` falls through to the
+  // viewport — 1024px, which is a stable width to assert exact counts against.
+
+  const RIBBON_W = Math.round(1024 * 0.956) - 32; // 947, the strip's inner width
+
+  function ticks(): HTMLElement[] {
+    return [...(sheetNode()?.querySelectorAll<HTMLElement>(".ribbon .tick") ?? [])];
+  }
+  function ribbonTop(): string {
+    return sheetNode()?.querySelector(".ribbon-top")?.textContent ?? "";
+  }
+  /** Put the strip in one spacing mode, whatever the persisted preference was. */
+  function setSpacing(mode: "even" | "time"): void {
+    if (ribbonTop().includes("real time") !== (mode === "time")) press("t");
+  }
+  /** N tool steps, one every `everyMs`, `Bash` unless told otherwise. */
+  function steps(n: number, over: (i: number) => Record<string, unknown> = () => ({})) {
+    return Array.from({ length: n }, (_, i) => ({
+      kind: "tool",
+      ts: new Date(T0 + i * 1000).toISOString(),
+      tool: "Bash",
+      summary: "step " + i,
+      input: "{}",
+      durMs: 100,
+      ...over(i),
+    }));
+  }
+  /** A merged `?steps=1` response. */
+  function withSteps(s: unknown[], over: Record<string, unknown> = {}) {
+    return detail({
+      steps: s,
+      files: [],
+      errors: 0,
+      thinkTurns: 0,
+      ...over,
+    });
+  }
+
+  test("the sheet asks for the feed on the SAME fetch — ?steps=1, once", async () => {
+    let url = "";
+    const realGet = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      url = String(input);
+      return realGet(input, init);
+    }) as typeof globalThis.fetch;
+    try {
+      details = { [id(1)]: withSteps(steps(4)) };
+      paintTimeline([span(id(1))]);
+      click(barFor(id(1)));
+      await tick();
+    } finally {
+      globalThis.fetch = realGet;
+    }
+    expect(url).toContain("/api/session-agent?id=");
+    expect(url).toContain("&steps=1");
+    // One response, one cache key, no second round trip for the feed.
+    expect(fetches[id(1)]).toBe(1);
+  });
+
+  test("tick count: 4 steps → 4 ticks, in BOTH spacing modes", async () => {
+    details = { [id(1)]: withSteps(steps(4)) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+
+    setSpacing("even");
+    expect(ticks().length).toBe(4);
+    expect(ribbonTop()).toContain("4 steps");
+    expect(ribbonTop()).toContain("one tick each");
+    expect(ticks().map((t) => t.dataset.step)).toEqual(["0", "1", "2", "3"]);
+
+    press("t");
+    expect(ribbonTop()).toContain("spaced by real time");
+    expect(ticks().length).toBe(4);
+    setSpacing("even");
+  });
+
+  test("tick count: the 892-step agent BUCKETS instead of clipping", async () => {
+    // The agent the clipping rule exists for (session 0080d3b9…, agent a28c747):
+    // 892 ticks need 1,783px and the strip has 947.
+    details = { [id(1)]: withSteps(steps(892)) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+
+    setSpacing("even");
+    // The strip SAYS its resolution, and the DOM matches what it said. "up to"
+    // is optional in the pattern because 892 does not divide by the bucket size
+    // — the last tick stands for fewer steps, and the caption hedges when it
+    // does (see `ribbonLabel`).
+    const said = /1 tick = (?:up to )?(\d+) steps/.exec(ribbonTop());
+    expect(said).not.toBeNull();
+    const perTick = Number(said![1]);
+    expect(perTick).toBeGreaterThan(1);
+    expect(ticks().length).toBe(Math.ceil(892 / perTick));
+    // …and it fits: a tick is 2px plus a 1px gap.
+    expect(ticks().length * 3).toBeLessThanOrEqual(RIBBON_W + 1);
+
+    // T mode: positioned by clock, and NO TWO TICKS OVERLAP. This is the
+    // assertion index bucketing cannot make — the ticks are placed by time.
+    press("t");
+    const timed = ticks();
+    expect(timed.length).toBeGreaterThan(0);
+    expect(timed.length).toBeLessThanOrEqual(892);
+    const lefts = timed.map((t) => Number.parseFloat(t.style.left));
+    for (const l of lefts) expect(Number.isFinite(l)).toBe(true);
+    for (let i = 1; i < lefts.length; i++) {
+      // [left, left+3) intervals, in order, disjoint.
+      expect(lefts[i]!).toBeGreaterThanOrEqual(lefts[i - 1]! + 3);
+    }
+    expect(lefts[lefts.length - 1]! + 3).toBeLessThanOrEqual(RIBBON_W);
+    setSpacing("even");
+  });
+
+  test("0 steps draws no strip at all — not a zero-height one", async () => {
+    // An empty ribbon is a bordered box with nothing in it, which reads as a
+    // chart that failed rather than as an agent with no steps.
+    details = { [id(1)]: withSteps([]) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.querySelector(".ribbon-wrap")).toBeNull();
+    expect(ticks().length).toBe(0);
+    // The slot itself stays — `T` and a resize need somewhere to write.
+    expect(sheetNode()!.querySelector(".sheet-ribbon")).not.toBeNull();
+    expect(sheetNode()!.querySelector(".sheet-ribbon")!.childNodes.length).toBe(0);
+  });
+
+  test("row 4: a zero-tool agent gets a LABELLED ribbon, not a legend", async () => {
+    // 739 agents corpus-wide are narration only. Their ticks still draw (they
+    // are the way into the rows), but six legend swatches would be six colours
+    // the ribbon can never show.
+    details = {
+      [id(1)]: withSteps(
+        [0, 1].map((i) => ({
+          kind: "say",
+          ts: new Date(T0 + i * 4000).toISOString(),
+          text: "thinking about it",
+          textChars: 17,
+        })),
+        { toolCounts: {} },
+      ),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    setSpacing("even");
+    expect(sheetNode()!.querySelector(".ribbon-none")!.textContent).toBe(
+      "this agent called no tools",
+    );
+    expect(sheetNode()!.querySelector(".ribbon-legend")).toBeNull();
+    // Two narration ticks, both on the base height — the 1,000ms denominator
+    // floor, which is what a feed with no durations lands on.
+    expect(ticks().length).toBe(2);
+    for (const t of ticks()) {
+      expect(t.style.height).toBe("6px");
+      expect(t.classList.contains("k-say")).toBe(true);
+    }
+  });
+
+  test("clicking a tick reveals that step's row in the feed", async () => {
+    details = {
+      [id(1)]: withSteps(steps(6, (i) => (i === 3 ? { tool: "Edit", summary: "store.ts" } : {}))),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    setSpacing("even");
+
+    const rows = [...sheetNode()!.querySelectorAll<HTMLElement>(".step-row")];
+    expect(rows.length).toBe(6);
+    expect(rows[3]!.textContent).toContain("store.ts");
+    expect(rows[3]!.querySelector(".step-dot")!.classList.contains("k-edit")).toBe(true);
+
+    click(ticks()[3]!);
+    expect(rows[3]!.classList.contains("step-flash")).toBe(true);
+    expect(ticks()[3]!.classList.contains("sel")).toBe(true);
+    // …and only that one.
+    expect(sheetNode()!.querySelectorAll(".step-flash").length).toBe(1);
+    expect(sheetNode()!.querySelectorAll(".tick.sel").length).toBe(1);
+  });
+
+  test("the ticks are a graphic, not 892 tab stops", async () => {
+    // Everything the ribbon encodes is a row in the feed, which IS reachable;
+    // putting a button per tick in a modal's tab cycle would mean Tabbing 226
+    // times to reach the report.
+    details = { [id(1)]: withSteps(steps(20)) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.querySelector(".ribbon")!.getAttribute("aria-hidden")).toBe("true");
+    expect(sheetNode()!.querySelectorAll(".ribbon button").length).toBe(0);
+    const focusable = [
+      ...sheetNode()!.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    expect(focusable.some((n) => n.classList.contains("tick"))).toBe(false);
+  });
+
+  // --- the header the feed completes ----------------------------------------
+
+  test("the header states steps, tool calls, files and a red error pill", async () => {
+    // The acceptance agent (6ef8ee8e… / a90d49e22f80caafe): 226 steps, 198 tool
+    // calls, 27 files, 4 tool errors.
+    details = {
+      [id(1)]: withSteps(steps(226), {
+        toolCounts: { Bash: 120, Read: 78 },
+        files: Array.from({ length: 27 }, (_, i) => ({ path: "f" + i, reads: 1, edits: 0, writes: 0 })),
+        errors: 4,
+        thinkTurns: 46,
+      }),
+    };
+    paintTimeline([span(id(1), { messages: 180 })]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    const strip = [...node.querySelectorAll(".sheet-stat")].map((n) => [
+      n.querySelector(".k")!.textContent,
+      n.querySelector(".v")!.textContent,
+    ]);
+    expect(strip).toEqual([
+      ["messages", "180"],
+      ["steps", "226"],
+      ["tool calls", "198"],
+      ["files", "27"],
+      ["duration", strip[4]![1]!],
+      ["cost", "$1.25"],
+      ["tokens", strip[6]![1]!],
+      ["clock", strip[7]![1]!],
+    ]);
+    const errs = node.querySelector<HTMLElement>(".sheet-errs")!;
+    expect(errs.textContent).toBe("4 tool errors");
+    expect(errs.classList.contains("pill-err")).toBe(true);
+    // Thinking is ONE pill for the run — the route serves no per-block prose.
+    expect([...node.querySelectorAll(".agent-tools .pill")].map((n) => n.textContent)).toContain(
+      "⋯ thought ×46",
+    );
+    // The live region says the same thing, short enough to be worth announcing.
+    expect(node.querySelector(".sheet-status")!.textContent).toBe(
+      "general-purpose · 226 steps · 198 tool calls · 4 tool errors",
+    );
+  });
+
+  test("one error is singular, and no errors is no pill", async () => {
+    details = {
+      [id(1)]: withSteps(steps(2), { errors: 1 }),
+      [id(2)]: withSteps(steps(2), { errors: 0 }),
+    };
+    paintTimeline([span(id(1)), span(id(2))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.querySelector(".sheet-errs")!.textContent).toBe("1 tool error");
+    click(barFor(id(2)));
+    await tick();
+    expect(sheetNode()!.querySelector(".sheet-errs")).toBeNull();
+  });
+
+  test("a budget-starved narration row states its size instead of being blank", async () => {
+    details = {
+      [id(1)]: withSteps(
+        [{ kind: "say", ts: new Date(T0).toISOString(), textChars: 4211 }],
+        { textOmitted: true },
+      ),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.querySelector(".step-row")!.textContent).toContain(
+      "narration omitted (4,211 chars)",
+    );
+    // …and the feed says once, at its head, that the previews stopped.
+    expect(sheetNode()!.querySelector(".step-feed .agent-block-more")!.textContent).toBe(
+      "previews stop partway",
+    );
+  });
+
+  // --- empty-state row 5 ----------------------------------------------------
+
+  test("row 5: stepsReason gets the STEPS sentence, never the prompt one", async () => {
+    // The real fallback agent: session f9278761…, agent
+    // aside_question-f369fdb0eea526ca — `available: true`, no prompt, no report,
+    // no steps, and the SAME reason key on both halves of the response.
+    details = {
+      [id(1)]: withSteps([], {
+        prompt: null,
+        result: null,
+        toolCounts: {},
+        reason: "no-agent-lines-in-transcript",
+        stepsReason: "no-agent-lines-in-transcript",
+      }),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    expect(node.querySelector(".agent-empty")!.textContent).toBe(
+      "This agent's lines are no longer in the transcript this session recorded — no steps to show.",
+    );
+    // Row 5 beats row 1: the prompt-shaped copy for the same key must not appear.
+    expect(node.textContent).not.toContain("prompt unavailable");
+    expect(node.querySelectorAll(".agent-empty").length).toBe(1);
+  });
+
+  test("row 5 does NOT swallow a report the detail half recovered", async () => {
+    // A fallback agent whose prompt came from its launching Task call carries a
+    // real prompt AND `stepsReason` — one key cannot answer both questions,
+    // which is why the server keeps them apart.
+    details = {
+      [id(1)]: withSteps([], {
+        prompt: "go and look",
+        result: "here is what I found",
+        stepsReason: "no-agent-lines-in-transcript",
+      }),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    expect(node.textContent).toContain("here is what I found");
+    expect(node.textContent).toContain("go and look");
+    // …and the steps sentence is scoped to a labelled Steps block of its own.
+    const empty = node.querySelector<HTMLElement>(".step-empty")!;
+    expect(empty.closest(".agent-block")!.querySelector(".agent-block-label")!.textContent).toBe(
+      "Steps",
+    );
+    expect(empty.textContent).toContain("no steps to show");
+  });
+
+  // --- the cache, with the feed aboard --------------------------------------
+
+  test("a FINAL steps response is cached: re-opening costs no second fetch", async () => {
+    details = { [id(1)]: withSteps(steps(4)) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(ticks().length).toBe(4);
+    expect(fetches[id(1)]).toBe(1);
+
+    client.openAgentFromRoute(null);
+    click(barFor(id(1)));
+    await tick();
+    // Same predicate as before the feed existed (`available` AND a non-null
+    // `result`) — the merged response needed no rule of its own.
+    expect(fetches[id(1)]).toBe(1);
+    expect(ticks().length).toBe(4);
+  });
+
+  test("a still-running agent re-fetches, and its feed grows with it", async () => {
+    const now = Date.now();
+    details = { [id(1)]: withSteps(steps(2), { result: null }) };
+    paintTimeline([
+      span(id(1), {
+        startIso: new Date(now - 30_000).toISOString(),
+        endIso: new Date(now - 5_000).toISOString(),
+      }),
+    ]);
+    click(barFor(id(1)));
+    await tick();
+    setSpacing("even");
+    expect(ticks().length).toBe(2);
+    expect(fetches[id(1)]).toBe(1);
+
+    client.openAgentFromRoute(null);
+    details[id(1)] = withSteps(steps(9), { result: "done at last" });
+    click(barFor(id(1)));
+    await tick();
+    expect(fetches[id(1)]).toBe(2);
+    expect(ticks().length).toBe(9);
+    expect(sheetNode()!.textContent).toContain("done at last");
+  });
+
+  // --- what the review round added ------------------------------------------
+
+  test("an unreadable feed states NO counts — not zero ones", async () => {
+    // The real row-5 agent (session f9278761…, agent
+    // aside_question-f369fdb0eea526ca): the route always ships `steps: []`, so
+    // an unreadable feed arrives as an empty array with a `stepsReason` beside
+    // it — and `if (d.steps)` is true for that. The header said "0 steps · 0
+    // files" over a body saying the steps were unreadable, and the live region
+    // SPOKE it.
+    details = {
+      [id(1)]: withSteps([], {
+        prompt: "go and look",
+        result: "here is what I found",
+        toolCounts: { Bash: 4, Read: 2 },
+        stepsReason: "no-agent-lines-in-transcript",
+      }),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    const keys = [...node.querySelectorAll(".sheet-stat .k")].map((n) => n.textContent);
+    expect(keys).not.toContain("steps");
+    expect(keys).not.toContain("files");
+    // …but the tool-call count IS there: `toolCounts` comes from the DETAIL
+    // half, read from the parent's transcript, and survives the agent's own
+    // lines being gone. Gating it on the feed would hide a number that is known.
+    expect(keys).toContain("tool calls");
+    expect(node.querySelector(".sheet-stats")!.textContent).toContain("6");
+    const said = node.querySelector(".sheet-status")!.textContent!;
+    expect(said).not.toContain("0 steps");
+    expect(said).toContain("6 tool calls");
+  });
+
+  test("an unreadable feed with an empty histogram states nothing at all", async () => {
+    details = {
+      [id(1)]: withSteps([], {
+        prompt: "go and look",
+        result: "here is what I found",
+        toolCounts: {},
+        stepsReason: "file-missing",
+      }),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const keys = [...sheetNode()!.querySelectorAll(".sheet-stat .k")].map((n) => n.textContent);
+    expect(keys).toEqual(["messages", "duration", "cost", "tokens", "clock"]);
+    expect(sheetNode()!.querySelector(".sheet-status")!.textContent).toBe("general-purpose");
+  });
+
+  test("T with a modifier held is not T — and does not persist a flip", async () => {
+    // Cmd+T is "new tab" in every browser this page runs in, and it was flipping
+    // the ribbon's spacing AND writing the flip to localStorage on the way past.
+    details = { [id(1)]: withSteps(steps(4)) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    setSpacing("even");
+
+    // A storage of our own, because an earlier block in this file deletes the
+    // global one in its teardown. The WRITE is half the defect: the flip was
+    // persisted, so a stray Cmd+T followed the reader across reloads.
+    const store: Record<string, string> = {};
+    const had = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store[k] ?? null,
+        setItem: (k: string, v: string) => {
+          store[k] = String(v);
+        },
+      },
+    });
+    try {
+      for (const mod of [{ metaKey: true }, { ctrlKey: true }, { altKey: true }]) {
+        press("t", mod);
+        expect(ribbonTop()).toContain("one tick each");
+        expect(store.agentRibbonTime).toBeUndefined();
+      }
+      // The bare key still works, which is the point of the guard being narrow.
+      press("t");
+      expect(ribbonTop()).toContain("spaced by real time");
+      expect(store.agentRibbonTime).toBe("1");
+      setSpacing("even");
+    } finally {
+      if (had) Object.defineProperty(globalThis, "localStorage", had);
+      else Reflect.deleteProperty(globalThis, "localStorage");
+    }
+  });
+
+  test("J and K with a modifier held do not walk agents", async () => {
+    for (const n of [1, 2]) details[id(n)] = detail();
+    paintTimeline([span(id(1)), span(id(2))]);
+    setHash("#/session/" + SESSION);
+    click(barFor(id(1)));
+    await tick();
+    press("j", { metaKey: true });
+    press("k", { ctrlKey: true });
+    press("j", { altKey: true });
+    await tick();
+    expect(location.hash).not.toContain(id(2));
+    press("j");
+    await tick();
+    expect(location.hash).toContain(id(2));
+  });
+
+  test("a say step with no text and no size is a blank row, not an omission claim", async () => {
+    // `narration omitted (0 chars)` announced a loss that never happened. The
+    // omission claim keys on `textChars`, which is the evidence there was prose.
+    details = {
+      [id(1)]: withSteps([
+        { kind: "say", ts: new Date(T0).toISOString() },
+        { kind: "say", ts: new Date(T0 + 1000).toISOString(), textChars: 0 },
+      ]),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const rows = [...sheetNode()!.querySelectorAll<HTMLElement>(".step-row")];
+    expect(rows.length).toBe(2);
+    for (const r of rows) {
+      expect(r.textContent).not.toContain("narration omitted");
+      expect(r.querySelector(".step-what")!.textContent).toBe("");
+    }
+  });
+
+  test("no ribbon where the feed's ROWS do not render — a tick with no target", async () => {
+    // Row 1's early return: no prompt and no report, so `renderSheetBody`
+    // returns the reason line and never reaches the feed — however many steps
+    // came back. The ticks drew anyway, each one a pointer cursor over a click
+    // that silently did nothing.
+    details = {
+      [id(1)]: withSteps(steps(6), {
+        prompt: null,
+        result: null,
+        reason: "no-prompt-in-agent-file",
+      }),
+      // …and `stepsReason` winning while `steps[]` is non-empty: the body prints
+      // the Steps sentence in place of the rows.
+      [id(2)]: withSteps(steps(6), { stepsReason: "file-too-large" }),
+    };
+    paintTimeline([span(id(1)), span(id(2))]);
+    for (const n of [1, 2]) {
+      click(barFor(id(n)));
+      await tick();
+      expect(sheetNode()!.querySelectorAll(".step-row").length).toBe(0);
+      expect(sheetNode()!.querySelector(".ribbon-wrap")).toBeNull();
+      expect(ticks().length).toBe(0);
+    }
+  });
+
+  test("the error pill is NOT inside the node that names the dialog", async () => {
+    // It arrives with the detail fetch, and appending it into the labelled <h2>
+    // renamed the dialog half a second after it opened — a second announcement
+    // of the count the live region had just made.
+    details = { [id(1)]: withSteps(steps(4), { errors: 4 }) };
+    paintTimeline([span(id(1), { skill: "fable-orchestrate", workflowId: "wf-1" })]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    const heading = node.querySelector<HTMLElement>("#" + node.getAttribute("aria-labelledby")!)!;
+    expect(heading.tagName).toBe("H2");
+    expect(heading.textContent).not.toContain("tool error");
+    const errs = node.querySelector<HTMLElement>(".sheet-errs")!;
+    expect(errs.textContent).toBe("4 tool errors");
+    expect(heading.contains(errs)).toBe(false);
+    // …and it is still the same visual row.
+    expect(errs.parentElement!.classList.contains("sheet-title-row")).toBe(true);
+    // The identity pills keep a fixed order whatever landed first.
+    expect([...heading.querySelectorAll(".pill")].map((n) => n.textContent)).toEqual([
+      "skill: fable-orchestrate",
+      "wf-1",
+      "opus-5",
+    ]);
+  });
+
+  test("an effort read with a known level but no WORD renders no pill", async () => {
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1))]);
+    sheet.setAgentSheetHost({
+      openAgent: (a) => client.openAgentFromRoute(a),
+      pushHash: () => {},
+      agentOrder: () => [id(1)],
+      // `known: true` with nothing to say — `formatRowEffort` returns "", and
+      // `"" + " effort"` is a truthy string, so this used to render a pill
+      // reading just " effort".
+      effortFor: (): RowEffort => ({ known: true, levels: [] }),
+      flashPrompt: () => {},
+    });
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.querySelector(".sheet-effort")).toBeNull();
+  });
+
+  test("a resize is debounced, and the SELECTION survives the re-bucketing", async () => {
+    details = { [id(1)]: withSteps(steps(300)) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    setSpacing("even");
+    const wide = ticks().length;
+    expect(wide).toBe(300);
+
+    click(ticks()[137]!);
+    expect(sheetNode()!.querySelectorAll(".tick.sel").length).toBe(1);
+
+    const viewport = (w: number) =>
+      (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM
+        .setViewport({ width: w });
+    try {
+      viewport(400);
+      // A drag is dozens of events; a full re-plan per event rebuilds ~470 nodes
+      // each time. NOTHING happens until the drag settles.
+      for (let i = 0; i < 20; i++) window.dispatchEvent(new Event("resize"));
+      expect(ticks().length).toBe(wide);
+
+      await new Promise((r) => setTimeout(r, 220));
+      const narrow = ticks().length;
+      expect(narrow).toBeLessThan(wide);
+      // Re-bucketed, so no tick's representative is step 137 any more — and the
+      // mark used to vanish with it. It is the tick whose RANGE contains 137.
+      const sel = [...sheetNode()!.querySelectorAll<HTMLElement>(".tick.sel")];
+      expect(sel.length).toBe(1);
+      expect(Number(sel[0]!.dataset.step)).not.toBe(137);
+      const at = [...ticks()].indexOf(sel[0]!);
+      expect(at).toBe(Math.floor(137 / Math.ceil(300 / narrow)));
+    } finally {
+      viewport(1024);
+      await new Promise((r) => setTimeout(r, 220));
+    }
   });
 });

@@ -833,6 +833,23 @@ const INDEX_HTML = `<!doctype html>
     --fg: #e6edf3; --muted: #8b949e; --accent: #4c9aff; --accent2: #7ee787;
     --warn: #f0a35e; --danger: #f85149;
     --warn-bg: #3a2a12; --warn-fg: #ffcf99;
+    /* STEP-KIND palette (the agent sheet's ribbon and step rows). Deliberately
+       NOT the model palette the timeline draws bars with: this one answers "what
+       kind of work", and one page where the same hue means "opus" in one chart
+       and "bash" in another is worse than either chart being wrong alone.
+       Ported from proto/agent-detail.html.tmpl.
+
+       CONTRAST IS PART OF THE PALETTE, not a review note on it: a tick's colour
+       is the only encoding of "what kind of work" it carries, so a swatch a
+       reader cannot separate from the strip behind it is a chart with a missing
+       category. Measured against --panel on 2026-08-04 (dark #171b22, light
+       #f6f8fa): say 6.06/4.88, bash 6.85/4.74, read 9.75/4.63, edit 11.24/4.77,
+       err 5.15/5.03 — and --k-other, the one exception in BOTH themes at 3.80
+       dark and 2.85 light, which is the only value that moved. Light takes the
+       theme's own --muted (#656d76, 4.93); dark is lifted to #7d868f (4.67),
+       short of its --muted so "other" still reads as the quietest kind. */
+    --k-say: #4c9aff; --k-bash: #bc8cff; --k-read: #56d4dd;
+    --k-edit: #7ee787; --k-other: #7d868f; --k-err: #f85149;
   }
   @media (prefers-color-scheme: light) {
     :root {
@@ -840,6 +857,8 @@ const INDEX_HTML = `<!doctype html>
       --fg: #1f2328; --muted: #656d76; --accent: #0969da; --accent2: #1a7f37;
       --warn: #9a6700; --danger: #cf222e;
       --warn-bg: #fff8c5; --warn-fg: #7d4e00;
+      --k-say: #0969da; --k-bash: #8250df; --k-read: #1b7c83;
+      --k-edit: #1a7f37; --k-other: #656d76; --k-err: #cf222e;
     }
   }
   * { box-sizing: border-box; }
@@ -1147,10 +1166,18 @@ const INDEX_HTML = `<!doctype html>
      not move and a route change disposes them with everything else. */
   .agent-scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, .62);
     z-index: 200; }
+  /* Three rows: head, ribbon, body. The ribbon's row is auto-sized and its slot is
+     EMPTY for an agent with no steps, which collapses it to nothing — no border,
+     no gap, nothing that reads as a chart that failed to draw. */
   .agent-sheet { position: fixed; inset: 2.2vh 2.2vw; z-index: 201;
-    display: grid; grid-template-rows: auto minmax(0, 1fr);
+    display: grid; grid-template-rows: auto auto minmax(0, 1fr);
     background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
     overflow: hidden; box-shadow: 0 24px 70px rgba(0, 0, 0, .55); }
+  /* The live region (agentsheet.ts sheetStatus). Absolutely positioned so it
+     takes no grid row, and clipped rather than display:none — a hidden live
+     region is not announced at all, which is the one thing it exists to do. */
+  .sheet-status { position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap; }
   /* The dialog takes focus on open (tabindex="-1"); a focus ring around the
      whole viewport-sized box says nothing and looks like a rendering fault. */
   .agent-sheet:focus { outline: none; }
@@ -1158,12 +1185,17 @@ const INDEX_HTML = `<!doctype html>
     padding: 12px 16px 10px; border-bottom: 1px solid var(--border);
     background: var(--panel); }
   .sheet-title { flex: 1; min-width: 0; }
-  /* An <h2> (it is the dialog's heading, and what aria-labelledby names), so the
-     margin, weight and size the UA would give one are restated here — every
-     CHILD sets its own size, and an h2's 0.83em margins would push the stat
-     strip down for nothing. */
-  .sheet-title-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
-    margin: 0; font-size: 13px; font-weight: 400; }
+  /* One visual row, TWO nodes: an <h2> holding the agent's identity (the dialog's
+     heading and what aria-labelledby names) and, beside it, anything that must
+     NOT be part of the dialog's accessible name — today the error pill, which
+     arrives with the detail and would otherwise rename the dialog mid-read,
+     duplicating what the live region has just announced. Both are flex children
+     of the same wrapper, so nothing about the look moves.
+     The h2's own margin, weight and size are restated because every CHILD sets
+     its own size and an h2's 0.83em margins would push the stat strip down for
+     nothing. */
+  .sheet-title-row, .sheet-heading { display: flex; align-items: baseline; gap: 8px;
+    flex-wrap: wrap; margin: 0; font-size: 13px; font-weight: 400; }
   .sheet-title-row .agent-type { font-size: 15px; }
   /* Facts the timeline span already carries, so a deep-linked sheet has them
      before its own fetch lands. Wraps rather than scrolls: a narrow window gets
@@ -1190,6 +1222,82 @@ const INDEX_HTML = `<!doctype html>
      reads as a choice that exists, and clearly dead so it is not a broken one. */
   .sheet-btn:disabled { opacity: .45; cursor: default; }
   .sheet-x { font-size: 15px; padding: 4px 9px; }
+  /* Errors, as the one thing in this header a reader might act on. Not a stat:
+     four errors among 198 tool calls is invisible as the fourth number in a
+     strip of eight. The border is mixed toward --border so the pill does not
+     read as a solid red block at 10.5px in either theme. */
+  .pill-err { color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+  /* --- The step RIBBON (src/ribbon.ts does the geometry) -------------------
+     One tick per step across the sheet's full width: the whole answer to "226
+     steps and I can see no trace of them". Colour is work kind, height is
+     duration (sqrt-scaled), and T re-spaces the same ticks by real time so the
+     idle gaps show. */
+  .ribbon-wrap { padding: 8px 16px 9px; border-bottom: 1px solid var(--border);
+    background: var(--panel); }
+  .ribbon-top { display: flex; align-items: center; gap: 10px; margin-bottom: 5px;
+    font-size: 11px; color: var(--muted); flex-wrap: wrap; }
+  .ribbon-legend { display: flex; gap: 12px; font-size: 10.5px; margin-left: auto; }
+  .ribbon-legend i { display: inline-block; width: 8px; height: 8px;
+    border-radius: 2px; margin-right: 4px; }
+  /* Row 4 of the empty-state table, in the legend's place: a narration-only
+     agent's ribbon can only ever be one colour, so six swatches would be six
+     promises it cannot keep. */
+  .ribbon-none { margin-left: auto; font-style: italic; }
+  .ribbon { position: relative; height: 34px; display: flex; align-items: flex-end;
+    gap: 1px; overflow: hidden; }
+  /* Time mode positions every tick absolutely, so the flex row goes away. */
+  .ribbon.ribbon-time { display: block; }
+  /* max-width keeps a 12-step agent from rendering as a row of 100px slabs, and
+     keeps ribbon LENGTH comparable between agents — a short agent's ribbon
+     visibly stops short of a long one's instead of both filling the width.
+     min-width is the floor the bucketing in ribbon.ts is computed against. */
+  .tick { flex: 1 1 0; min-width: 2px; max-width: 12px; border-radius: 1px 1px 0 0;
+    opacity: .82; cursor: pointer; }
+  .ribbon.ribbon-time .tick { position: absolute; bottom: 0; }
+  .tick:hover, .tick.sel { opacity: 1; outline: 1px solid var(--fg); }
+  /* The step-kind palette, shared by the ticks, the legend swatches and the
+     dots on the step rows — one class, so a tick and its row cannot disagree. */
+  .k-say { background: var(--k-say); }
+  .k-bash { background: var(--k-bash); }
+  .k-read { background: var(--k-read); }
+  .k-edit { background: var(--k-edit); }
+  .k-other { background: var(--k-other); }
+  .k-err { background: var(--k-err); }
+  /* --- The step feed. A PLACEHOLDER: PR 4 replaces these rows with chapters;
+     they exist now so the ribbon's ticks have something to reveal. */
+  .step-feed { margin-top: 14px; }
+  .step-row { display: flex; align-items: baseline; gap: 8px; padding: 3px 6px;
+    border-radius: 5px; font-size: 12.5px; line-height: 1.45; }
+  .step-dot { width: 7px; height: 7px; border-radius: 2px; flex-shrink: 0;
+    align-self: center; }
+  .step-t { color: var(--muted); font-size: 11px; flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  /* anywhere and not break-word: a step summary is often one unbroken path
+     or command, which otherwise pushes the sheet's only scroll container
+     sideways. */
+  .step-what { min-width: 0; overflow-wrap: anywhere; }
+  .step-row.step-err { background: color-mix(in srgb, var(--danger) 9%, transparent); }
+  .step-flag { color: var(--danger); font-size: 10px; text-transform: uppercase;
+    letter-spacing: .04em; margin-left: auto; flex-shrink: 0; }
+  /* Tick → row. The page does not scroll for this (the body does), so the flash
+     lands on a row the reader is being taken to. */
+  .step-row.step-flash { animation: step-flash 1.2s ease-out 1; }
+  @keyframes step-flash {
+    from { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+    to { background: transparent; }
+  }
+  /* Directly below the rule it cancels — equal specificity, so source order is
+     what decides (the prompt-row flash learned this the hard way).
+     The highlight it leaves behind is PERMANENT on purpose: with no animation to
+     say "this one", a reader who asked for no motion still needs a durable "you
+     are here" on the row the tick took them to. It clears when the next tick is
+     clicked (revealStep drops .step-flash from every other row). */
+  @media (prefers-reduced-motion: reduce) {
+    .step-row.step-flash { animation: none;
+      background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  }
   /* The ONLY scroll container in the sheet — the head stays put above it, and
      the body's own scrollTop is what a "show more" restores. Focusable
      (tabindex="0" in agentsheet.ts) because a scroll container that is not
@@ -1244,6 +1352,12 @@ const INDEX_HTML = `<!doctype html>
     .sheet-stats { gap: 3px 14px; margin-top: 4px; }
     .sheet-stat { display: flex; align-items: baseline; gap: 5px; }
     .sheet-stat .v { font-size: 12.5px; }
+    /* The ribbon gives up height too, and the legend goes: six swatches at
+       390px wrap to three rows of chrome above a 24px chart. The caption stays
+       — it is the line that says whether a tick is one step or three. */
+    .ribbon-wrap { padding: 6px 10px 7px; }
+    .ribbon { height: 22px; }
+    .ribbon-legend { display: none; }
   }
   .show-more { background: none; border: 1px solid var(--border); color: var(--muted);
     border-radius: 6px; padding: 2px 9px; font: inherit; font-size: 11px; cursor: pointer;
