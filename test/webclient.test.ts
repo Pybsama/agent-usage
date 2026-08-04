@@ -36,6 +36,8 @@ import {
   type LiveAgentRow,
   type LiveSession,
 } from "../src/liveview";
+import type { RowEffort } from "../src/format";
+import type { TimelineSpan } from "../src/store";
 
 beforeAll(() => {
   // A real origin, not `about:blank`: the assertions are all about `location.hash`.
@@ -2095,5 +2097,869 @@ describe("weeklyWhenChart edge geometry", () => {
       expect(Number(r.getAttribute("x"))).toBeGreaterThanOrEqual(0);
       expect(Number(r.getAttribute("width"))).toBeGreaterThan(0);
     }
+  });
+});
+
+// --- the subagent drill-down SHEET (agent-sheet PR 2) ------------------------
+//
+// Everything this block guards is invisible in a screenshot and obvious in a key
+// press: an overlay that survives navigation, a body scroll lock that is never
+// released, a focus trap that lets Tab escape onto the bars behind the scrim, a
+// staleness guard that goes stale on a window drag and strands a cold agent on
+// its skeleton forever.
+//
+// It drives the REAL render (`renderSessionTimeline`) rather than the sheet in
+// isolation, because most of what can break lives in the seam between them — the
+// rebuild rule, the two teardown paths, the traversal set. `mount()` is
+// deliberately NOT used: it belongs to the entry-seam block above, it is
+// idempotent (so only one block in this file can own it), and its polling timers
+// have no business in a test about a dialog.
+describe("the subagent sheet", () => {
+  let client: typeof import("../src/webclient");
+  let sheet: typeof import("../src/agentsheet");
+
+  const SESSION = "sess-sheet";
+  const T0 = Date.parse("2026-07-31T09:00:00.000Z");
+
+  /**
+   * EVERY TEST GETS ITS OWN AGENT IDS. The response cache in `agentsheet.ts` is
+   * module-level, keyed `<session>:<agent>`, and deliberately has no reset — it
+   * mirrors immutable transcript history, so nothing in the app ever needs to
+   * clear it. Reusing `a1` across tests therefore served the FIRST test's report
+   * to all the others, which is how this counter came to exist.
+   */
+  let idn = 0;
+  const id = (n: number): string => `a${idn}-${n}`;
+
+  /** What `/api/session-agent` answers, per agent id. Set per test. */
+  let details: Record<string, unknown> = {};
+  /** Agent ids whose response is HELD until the test releases it — the cold path. */
+  let held: Record<string, ((v: unknown) => void) | null> = {};
+  /** How many `/api/session-agent` requests the stub has answered, per agent id. */
+  let fetches: Record<string, number> = {};
+  /**
+   * The real `fetch`, captured in `beforeAll` and NOT at describe-collection
+   * time. Bun collects every `describe` body in this file before a single test
+   * runs, and `test/happydom.ts` registers happy-dom's globals somewhere in
+   * there — a `const realFetch = globalThis.fetch` at this level can therefore
+   * capture whichever `fetch` happened to be installed at collection, and
+   * `afterAll` would then restore that one over the registrar's. Captured where
+   * it is used, one line above the stub that replaces it, the pair cannot drift.
+   */
+  let realFetch: typeof globalThis.fetch;
+  /**
+   * THE ROUTER FROM THE BLOCK ABOVE, HELD OFF.
+   *
+   * `mount()` is once per process and the entry-seam block owns it, so its
+   * `hashchange` → `renderRoute` listener is still on `window` here. Two facts
+   * make that fatal for this block: happy-dom fires `hashchange` for
+   * `history.pushState` as well as for a hash assignment (browsers do not), and
+   * it fires it a TICK LATE — so every `pushSessionHash` this block provokes
+   * lands a route render in the middle of the very next `await`, which
+   * `resetAgentSelection`s the open sheet away and paints a 404 error box over
+   * the page. A capture-phase listener registered later still runs FIRST on the
+   * target itself, which is what makes this suppression possible at all.
+   *
+   * What it does NOT hide: the route transitions this block cares about are
+   * driven directly, through the exported `openAgentFromRoute` (the same-session
+   * fast path's whole body) and `resetAgentSelection` (the route teardown).
+   */
+  const holdOffRouter = (e: Event): void => e.stopImmediatePropagation();
+
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+    sheet = await import("../src/agentsheet");
+    window.addEventListener("hashchange", holdOffRouter, true);
+    realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost:8787/");
+      const agent = url.searchParams.get("agent") ?? "";
+      fetches[agent] = (fetches[agent] ?? 0) + 1;
+      const body = details[agent];
+      if (body === undefined) return new Response("not found", { status: 404 });
+      if (Object.hasOwn(held, agent)) {
+        await new Promise<void>((r) => {
+          held[agent] = r as unknown as (v: unknown) => void;
+        });
+      }
+      return new Response(JSON.stringify(body), {
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof globalThis.fetch;
+  });
+  afterAll(() => {
+    globalThis.fetch = realFetch;
+    window.removeEventListener("hashchange", holdOffRouter, true);
+    sheet.closeAgentSheet({ restoreFocus: false });
+    client.resetAgentSelection();
+  });
+
+  /** One timeline span; `agentId: null` is a main-loop or unlinked row. */
+  function span(agentId: string | null, over: Partial<TimelineSpan> = {}): TimelineSpan {
+    return {
+      agentId,
+      agentType: "general-purpose",
+      skill: null,
+      model: "claude-opus-5",
+      // Long stopped, so `maybeStillRunning` is false unless a test says otherwise.
+      startIso: new Date(T0).toISOString(),
+      endIso: new Date(T0 + 60_000).toISOString(),
+      costUSD: 1.25,
+      totalTokens: 1000,
+      messages: 7,
+      workflowId: null,
+      ...over,
+    };
+  }
+
+  function timeline(agents: TimelineSpan[]): import("../src/webclient").SessionTimeline {
+    return {
+      sessionId: SESSION,
+      generatedAt: new Date(T0).toISOString(),
+      main: span(null, { agentType: null }),
+      agents,
+    };
+  }
+
+  function detail(over: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      agentId: "x",
+      prompt: "do the thing",
+      result: "did the thing",
+      toolCounts: { Bash: 2 },
+      available: true,
+      promptTruncated: false,
+      resultTruncated: false,
+      ...over,
+    };
+  }
+
+  /** Let the microtask queue and the fetch stub settle. */
+  async function tick(): Promise<void> {
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 1));
+  }
+
+  /**
+   * A session page with `agents` on its chart, painted into `#app` the way
+   * `renderSessionDetail` paints it — the sheet mounts as a CHILD of that node,
+   * so the test document has to have one.
+   */
+  function paintTimeline(agents: TimelineSpan[]): HTMLElement {
+    const app = document.createElement("main");
+    app.id = "app";
+    document.body.append(app);
+    app.append(client.renderSessionTimeline(timeline(agents), 900));
+    return app;
+  }
+
+  function bars(): SVGElement[] {
+    return [...document.querySelectorAll<SVGElement>("rect[data-agent-bar]")];
+  }
+  function barFor(agentId: string): SVGElement {
+    const n = bars().find((b) => b.getAttribute("data-agent-bar") === agentId);
+    expect(n).toBeDefined();
+    return n!;
+  }
+  function press(key: string, over: KeyboardEventInit = {}): void {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, ...over }));
+  }
+  function sheetNode(): HTMLElement | null {
+    return document.querySelector<HTMLElement>(".agent-sheet");
+  }
+  function panelInert(): boolean {
+    return document.getElementById("app")!.querySelector(".panel")!.hasAttribute("inert");
+  }
+  /**
+   * Put the URL somewhere without spending a history entry — `replaceState`, not
+   * `location.hash =`, so the `history.length` assertions below are measuring
+   * what the app did and not what the setup did.
+   */
+  function setHash(h: string): void {
+    history.replaceState(null, "", h);
+  }
+
+  beforeEach(() => {
+    idn++;
+    details = {};
+    held = {};
+    fetches = {};
+    setHash("#");
+    // Every test leaves through this door, so a failure mid-test cannot leak a
+    // scroll lock or a document key binding into the next one.
+    sheet.closeAgentSheet({ restoreFocus: false });
+    client.resetAgentSelection();
+    document.body.replaceChildren();
+  });
+
+  // --- the traversal set ----------------------------------------------------
+
+  test("the J/K set is every agent WITH an id, in start order — no main loop", () => {
+    // The main-loop span is not in `agents` at all (it is `t.main`), and a
+    // subagent row with no id has no transcript, no URL and nothing to open.
+    // Both must be absent, and the server's start order must survive.
+    const t = timeline([span(id(1)), span(null), span(id(2)), span(id(3))]);
+    expect(client.timelineAgentOrder(t)).toEqual([id(1), id(2), id(3)]);
+  });
+
+  test("the main-loop row is not a control at all", () => {
+    paintTimeline([span(id(1))]);
+    // Two rows are drawn (main + one agent); exactly one is clickable.
+    expect(bars().length).toBe(1);
+    expect(document.querySelectorAll("rect.tl-click").length).toBe(1);
+  });
+
+  // --- opening, closing, and where focus goes -------------------------------
+
+  test("clicking a bar opens the sheet; Escape closes it and focus returns to that bar", async () => {
+    details = { [id(2)]: detail() };
+    paintTimeline([span(id(1)), span(id(2))]);
+    const bar = barFor(id(2));
+    (bar as unknown as HTMLElement).focus();
+    click(bar);
+    await tick();
+
+    const node = sheetNode();
+    expect(node).not.toBeNull();
+    expect(node!.getAttribute("role")).toBe("dialog");
+    expect(node!.getAttribute("aria-modal")).toBe("true");
+    expect(node!.textContent).toContain("did the thing");
+    // Focus is INSIDE the dialog, not left on the bar behind the scrim.
+    expect(node!.contains(document.activeElement)).toBe(true);
+    expect(document.body.style.overflow).toBe("hidden");
+
+    press("Escape");
+    expect(sheetNode()).toBeNull();
+    // …and back on the bar that opened it — re-queried by id, never held.
+    expect(document.activeElement).toBe(barFor(id(2)) as unknown as Element);
+  });
+
+  test("the scrim closes it too, and the close rewrites the hash without a second entry", async () => {
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1)), span(id(2))]);
+    setHash("#/session/" + SESSION);
+    const before = history.length;
+    click(barFor(id(1)));
+    await tick();
+    expect(location.hash).toBe("#/session/" + SESSION + "/agent/" + id(1));
+    // Entering the drill-down PUSHES once.
+    expect(history.length).toBe(before + 1);
+
+    click(document.querySelector(".agent-scrim")!);
+    expect(sheetNode()).toBeNull();
+    expect(location.hash).toBe("#/session/" + SESSION);
+    // Leaving it REPLACES: a whole drill-down costs one press of Back.
+    expect(history.length).toBe(before + 1);
+  });
+
+  test("J walks the agents in start order and wraps, on ONE history entry", async () => {
+    for (const n of [1, 2, 3]) details[id(n)] = detail();
+    paintTimeline([span(id(1)), span(id(2)), span(id(3))]);
+    setHash("#/session/" + SESSION);
+    click(barFor(id(1)));
+    await tick();
+    const afterOpen = history.length;
+    const at = (n: number) => "#/session/" + SESSION + "/agent/" + id(n);
+
+    press("j");
+    await tick();
+    expect(location.hash).toBe(at(2));
+    press("j");
+    await tick();
+    expect(location.hash).toBe(at(3));
+    // …and round the end.
+    press("j");
+    await tick();
+    expect(location.hash).toBe(at(1));
+    press("k");
+    await tick();
+    expect(location.hash).toBe(at(3));
+    press("k");
+    await tick();
+    expect(location.hash).toBe(at(2));
+
+    // Five moves, zero new entries.
+    expect(history.length).toBe(afterOpen);
+    expect(sheetNode()!.textContent).toContain("did the thing");
+    expect(barFor(id(2)).classList.contains("tl-selected")).toBe(true);
+    expect(barFor(id(1)).classList.contains("tl-selected")).toBe(false);
+  });
+
+  test("the ARROWS are the reader's — they scroll the report, they do not walk agents", async () => {
+    // They used to do both, `preventDefault`ed on the false premise that
+    // ArrowDown would scroll the page behind the scrim (`body { overflow:
+    // hidden }` already prevents that). The cost was the only keyboard way to
+    // read a long report: the sheet body is the scroll container, and Arrow /
+    // Page / Space are how a keyboard drives one.
+    for (const n of [1, 2]) details[id(n)] = detail();
+    paintTimeline([span(id(1)), span(id(2))]);
+    setHash("#/session/" + SESSION);
+    click(barFor(id(1)));
+    await tick();
+    const at1 = "#/session/" + SESSION + "/agent/" + id(1);
+    expect(location.hash).toBe(at1);
+
+    for (const key of ["ArrowDown", "ArrowUp", "PageDown", " "]) {
+      press(key);
+      await tick();
+      // Neither the agent nor the URL moved…
+      expect(location.hash).toBe(at1);
+    }
+    expect(sheetNode()!.textContent).toContain("did the thing");
+
+    // …and the body is a control the keyboard can actually land on and drive.
+    const body = sheetNode()!.querySelector<HTMLElement>(".sheet-body")!;
+    expect(body.getAttribute("tabindex")).toBe("0");
+    expect(body.getAttribute("role")).toBe("region");
+    expect(body.getAttribute("aria-label")).toBeTruthy();
+    // It is in the sheet's Tab cycle, so Tab reaches it without leaving the
+    // dialog (the trap only knows about focusable descendants).
+    const focusables = [
+      ...sheetNode()!.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    expect(focusables).toContain(body);
+  });
+
+  test("J/K starts the next agent's report at the TOP, a show-more keeps the reader's place", async () => {
+    // One node is reused for every agent's body, and its scroll restore was
+    // unconditional — so stepping to the next agent dropped the reader wherever
+    // they had been in the previous one's report.
+    for (const n of [1, 2]) details[id(n)] = detail({ result: "L".repeat(5000) });
+    paintTimeline([span(id(1)), span(id(2))]);
+    click(barFor(id(1)));
+    await tick();
+    const body = sheetNode()!.querySelector<HTMLElement>(".sheet-body")!;
+
+    // A same-agent repaint (the clamp toggle) RESTORES.
+    body.scrollTop = 240;
+    click(sheetNode()!.querySelector<HTMLElement>('.show-more[data-block="result"]')!);
+    expect(body.scrollTop).toBe(240);
+
+    // A different agent is an arrival, not a return.
+    body.scrollTop = 240;
+    press("j");
+    await tick();
+    expect(location.hash).toContain(id(2));
+    expect(sheetNode()!.querySelector<HTMLElement>(".sheet-body")!.scrollTop).toBe(0);
+  });
+
+  test("Tab from the last control in the sheet returns to the first", async () => {
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+
+    const node = sheetNode()!;
+    // The same set the trap walks — which is not "the buttons": the scroll
+    // container is a tab stop too (it is how a keyboard scrolls the report), and
+    // it is the LAST one, so a cycle asserted over buttons alone would be
+    // asserting against a trap that no longer exists.
+    const focusable = [
+      ...node.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ];
+    expect(focusable.length).toBeGreaterThan(1);
+    expect(focusable[focusable.length - 1]!.classList.contains("sheet-body")).toBe(true);
+    focusable[focusable.length - 1]!.focus();
+    press("Tab");
+    expect(document.activeElement).toBe(focusable[0]!);
+    // …and backwards off the first.
+    press("Tab", { shiftKey: true });
+    expect(document.activeElement).toBe(focusable[focusable.length - 1]!);
+    // The page behind the scrim is inert while it is up — `aria-modal` alone is
+    // an announcement, not an enforcement.
+    expect(panelInert()).toBe(true);
+  });
+
+  // --- the two teardown paths ----------------------------------------------
+
+  test("a route change takes the overlay, the scroll lock AND the key bindings", async () => {
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()).not.toBeNull();
+
+    // What every route change runs on its way out.
+    client.resetAgentSelection();
+
+    expect(sheetNode()).toBeNull();
+    expect(document.querySelector(".agent-scrim")).toBeNull();
+    expect(document.body.style.overflow).toBe("");
+    expect(panelInert()).toBe(false);
+    // The bindings are gone: J on a page with no sheet must not touch the hash.
+    setHash("#/nowhere");
+    press("j");
+    await tick();
+    expect(location.hash).toBe("#/nowhere");
+  });
+
+  test("browser Back within a session — the path that never reaches the route reset", async () => {
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()).not.toBeNull();
+
+    // `renderRoute`'s same-session fast path, verbatim: it calls the open hook
+    // with whatever the URL says (here, no agent) and RETURNS —
+    // `resetAgentSelection` never runs, so this is the only thing that can close
+    // the sheet.
+    client.openAgentFromRoute(null);
+
+    expect(sheetNode()).toBeNull();
+    expect(document.querySelector(".agent-scrim")).toBeNull();
+    expect(document.body.style.overflow).toBe("");
+    expect(panelInert()).toBe(false);
+    setHash("#/nowhere");
+    press("j");
+    await tick();
+    expect(location.hash).toBe("#/nowhere");
+  });
+
+  test("a deep link opens the sheet without a click", async () => {
+    details = { [id(2)]: detail() };
+    paintTimeline([span(id(1)), span(id(2))]);
+    // What the session route does at the bottom of its first paint.
+    client.openAgentFromRoute(id(2));
+    await tick();
+    expect(sheetNode()!.textContent).toContain("did the thing");
+    expect(barFor(id(2)).classList.contains("tl-selected")).toBe(true);
+  });
+
+  // --- the rebuild rule -----------------------------------------------------
+
+  test("a rebuild with the sheet open leaves it alone — node, expansion and scroll", async () => {
+    details = { [id(1)]: detail({ result: "L".repeat(5000) }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+
+    const node = sheetNode()!;
+    // Expand the clamped report, then scroll the body.
+    click(node.querySelector<HTMLElement>('.show-more[data-block="result"]')!);
+    expect(node.textContent).toContain("show less");
+    const body = node.querySelector<HTMLElement>(".sheet-body")!;
+    body.scrollTop = 120;
+
+    // The real late-payload rebuild. It re-issues `applyAgent` for the open
+    // agent against a chart of brand-new nodes.
+    client.rebuildOpenTimeline();
+    await tick();
+
+    // Same node, same expansion, same place — and the bar highlight followed the
+    // rebuild onto the NEW bar.
+    expect(sheetNode()).toBe(node);
+    expect(node.textContent).toContain("show less");
+    expect(body.scrollTop).toBe(120);
+    expect(barFor(id(1)).classList.contains("tl-selected")).toBe(true);
+    // …and the focus trap survived it. "Do nothing to the sheet" has exactly one
+    // exception: the panel behind the scrim is a NEW node, and the `inert` that
+    // was on the old one went out of the document with it.
+    expect(panelInert()).toBe(true);
+  });
+
+  test("a cold agent's response still lands after a rebuild — the moved staleness guard", async () => {
+    // The exact deep-link + extras race. The old guard hung off the per-render
+    // detail slot, which the rebuild destroyed; it only self-healed because the
+    // rebuild re-issued the fetch. Under the rebuild rule it cannot, so a guard
+    // that went stale here would strand this sheet on its skeleton forever.
+    details = { [id(1)]: detail({ result: "the late answer" }) };
+    held = { [id(1)]: null };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.textContent).toContain("Loading prompt…");
+
+    client.rebuildOpenTimeline();
+    await tick();
+    expect(sheetNode()!.textContent).toContain("Loading prompt…");
+
+    held[id(1)]!(null); // the response lands, on a chart that has been replaced
+    await tick();
+    expect(sheetNode()!.textContent).toContain("the late answer");
+  });
+
+  // --- the empty states -----------------------------------------------------
+
+  test("row 1: no prompt and no report — the reason IS the body", async () => {
+    details = {
+      [id(1)]: detail({
+        prompt: null,
+        result: null,
+        available: false,
+        reason: "file-missing",
+        toolCounts: {},
+      }),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    expect(node.querySelector(".agent-empty")!.textContent).toBe(
+      "This agent's transcript is no longer on disk.",
+    );
+    // …and nothing else competing with it: no report line, no Prompt block.
+    expect(node.querySelectorAll(".agent-empty").length).toBe(1);
+    expect(node.querySelector(".agent-block")).toBeNull();
+    expect(node.textContent).not.toContain("No final report recorded");
+  });
+
+  test("row 1 tolerates a response with NO reason at all", async () => {
+    // The third `available: false` path in transcripts.ts (an unresolvable
+    // relative key) sets no `reason`, and a bare `AGENT_REASONS[reason]` lookup
+    // would put `undefined` on screen.
+    details = {
+      [id(1)]: detail({ prompt: null, result: null, available: false, toolCounts: {} }),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.querySelector(".agent-empty")!.textContent).toBe(
+      "No prompt recorded for this agent.",
+    );
+  });
+
+  test("row 2: a reason WITH a report — the report renders, the reason is scoped to the prompt", async () => {
+    details = {
+      [id(1)]: detail({ prompt: null, result: "the finding", reason: "no-prompt-in-agent-file" }),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    expect(node.textContent).toContain("the finding");
+    // The "pre-warmed and never given a task" copy would be falsified by the
+    // report above it — so it belongs to the Prompt block and nowhere else.
+    const empty = node.querySelector<HTMLElement>(".agent-empty")!;
+    const block = empty.closest(".agent-block");
+    expect(block).not.toBeNull();
+    expect(block!.querySelector(".agent-block-label")!.textContent).toBe("Prompt");
+    expect(empty.textContent).toContain("pre-warmed");
+  });
+
+  test("row 3: still running reads differently from finished-with-no-report", async () => {
+    details = { [id(1)]: detail({ result: null }), [id(2)]: detail({ result: null }) };
+    const now = Date.now();
+    paintTimeline([
+      // Last message a moment ago: inside the window where silence is
+      // indistinguishable from ingest lag.
+      span(id(1), {
+        startIso: new Date(now - 30_000).toISOString(),
+        endIso: new Date(now - 5_000).toISOString(),
+      }),
+      span(id(2)), // 2026-07-31, long stopped
+    ]);
+
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.querySelector(".agent-empty")!.textContent).toBe(
+      "Still running — no final report yet.",
+    );
+
+    click(barFor(id(2)));
+    await tick();
+    expect(sheetNode()!.querySelector(".agent-empty")!.textContent).toContain(
+      "No final report recorded",
+    );
+  });
+
+  // --- the header -----------------------------------------------------------
+
+  test("the header states what the span knows, and renders no effort pill it cannot back", async () => {
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1), { skill: "fable-orchestrate" })]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    const stats = [...node.querySelectorAll(".sheet-stat .k")].map((n) => n.textContent);
+    expect(stats).toEqual(["messages", "duration", "cost", "tokens", "clock"]);
+    expect(node.querySelector(".sheet-stats")!.textContent).toContain("7");
+    const pills = [...node.querySelectorAll(".pill")].map((n) => n.textContent);
+    expect(pills).toContain("skill: fable-orchestrate");
+    // `/api/session-extras` has not landed, so the effort read is `pending` —
+    // and a pending read gets NO pill rather than a wrong one.
+    expect(pills.some((p) => p!.includes("effort"))).toBe(false);
+    // Both layouts are offered; only the built one is live.
+    const buttons = [...node.querySelectorAll<HTMLButtonElement>(".sheet-actions button")];
+    expect(buttons.map((b) => b.textContent)).toEqual(["Story", "Log", "↑", "↓", "✕"]);
+    expect(buttons[1]!.disabled).toBe(true);
+  });
+
+  test("the effort pill arrives with a LATE /api/session-extras, on an already-open sheet", async () => {
+    // The deep-link case, which is every cold open: the sheet reads effort at
+    // open, `/api/session-extras` lands after first paint, and the rebuild it
+    // triggers is (correctly) a no-op for an open sheet — so without a seam of
+    // its own this sheet could never show the pill the README promises.
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const pills = () => [...sheetNode()!.querySelectorAll(".pill")].map((n) => n.textContent);
+    expect(pills().some((p) => p!.includes("effort"))).toBe(false);
+
+    // The payload lands: the seam's `effortFor` now has an answer where a
+    // moment ago it had `known: false`. (Re-registering the host is what the
+    // real rebuild does too — see `renderSessionTimeline`.)
+    let effortKnown = false;
+    sheet.setAgentSheetHost({
+      openAgent: (a) => client.openAgentFromRoute(a),
+      pushHash: () => {},
+      agentOrder: () => [id(1)],
+      effortFor: (): RowEffort => ({
+        known: effortKnown,
+        levels: [{ level: "high", count: 4 }],
+      }),
+      flashPrompt: () => {},
+    });
+    effortKnown = true;
+
+    // …and the route asks the open sheet to re-read that ONE field.
+    sheet.refreshAgentSheetHeader();
+    expect(pills().some((p) => p!.includes("effort"))).toBe(true);
+    // Idempotent: a second landing must not stack a second pill.
+    sheet.refreshAgentSheetHeader();
+    expect(pills().filter((p) => p!.includes("effort")).length).toBe(1);
+    // …and it drops again if the answer goes away, rather than going stale.
+    effortKnown = false;
+    sheet.refreshAgentSheetHeader();
+    expect(pills().some((p) => p!.includes("effort"))).toBe(false);
+  });
+
+  // --- what a NON-final answer is worth ------------------------------------
+
+  test("a still-running agent is re-asked on every open — the answer is not pinned", async () => {
+    // `available: false` and a null `result` are deliberately NOT cached (see
+    // `cacheAgentDetail`), and the paint buffer that holds them for the page's
+    // life must not stand in for the fetch: consulting it instead told the
+    // reader "Still running — no final report yet" for as long as the tab was
+    // open, however long ago the agent actually filed its report.
+    const now = Date.now();
+    details = { [id(1)]: detail({ result: null }) };
+    paintTimeline([
+      span(id(1), {
+        startIso: new Date(now - 30_000).toISOString(),
+        endIso: new Date(now - 5_000).toISOString(),
+      }),
+    ]);
+
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.querySelector(".agent-empty")!.textContent).toBe(
+      "Still running — no final report yet.",
+    );
+    expect(fetches[id(1)]).toBe(1);
+
+    client.openAgentFromRoute(null);
+    expect(sheetNode()).toBeNull();
+
+    // The agent finished while the sheet was shut.
+    details[id(1)] = detail({ result: "the report, at last" });
+    click(barFor(id(1)));
+    await tick();
+    expect(fetches[id(1)]).toBe(2);
+    expect(sheetNode()!.textContent).toContain("the report, at last");
+    expect(sheetNode()!.querySelector(".agent-empty")).toBeNull();
+
+    // …and now that the answer IS final, it is cached: a third open costs
+    // nothing, which is what makes the refetch above a policy and not a leak.
+    client.openAgentFromRoute(null);
+    click(barFor(id(1)));
+    await tick();
+    expect(fetches[id(1)]).toBe(2);
+  });
+
+  // --- an agent id that names nothing ---------------------------------------
+
+  test("routing to an unknown agent id closes the sheet instead of stranding it", async () => {
+    for (const n of [1, 2]) details[id(n)] = detail({ result: "report " + n });
+    paintTimeline([span(id(1)), span(id(2))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()!.textContent).toContain("report 1");
+
+    // Back/Forward onto an entry whose agent this session no longer carries.
+    client.openAgentFromRoute("no-such-agent");
+    await tick();
+
+    // NOT "still showing agent 1 under a URL naming another one".
+    expect(sheetNode()).toBeNull();
+    expect(barFor(id(1)).classList.contains("tl-selected")).toBe(false);
+    expect(document.body.style.overflow).toBe("");
+    expect(panelInert()).toBe(false);
+  });
+
+  test("a COLD deep link to an unknown agent rewrites the dead hash away", async () => {
+    // Nothing was open to close, so the page renders correctly and the address
+    // bar is the only thing left claiming an agent that does not exist — which a
+    // refresh or a share reproduces, and which makes the next `pushSessionHash`
+    // REPLACE (it sees a drilled-in hash) instead of pushing.
+    details = { [id(1)]: detail() };
+    setHash("#/session/" + SESSION + "/agent/bogus");
+    const before = history.length;
+    const app = paintTimeline([span(id(1))]);
+    // What the session route runs at the bottom of its first paint.
+    client.openAgentDeepLink(SESSION, "bogus");
+
+    expect(sheetNode()).toBeNull();
+    expect(location.hash).toBe("#/session/" + SESSION);
+    // A correction, not a navigation: no new entry to press Back through.
+    expect(history.length).toBe(before);
+    expect(app.querySelector(".panel")).not.toBeNull(); // the page itself is fine
+  });
+
+  // --- the seam's own teardown ----------------------------------------------
+
+  test("a route change drops the host seam, so J cannot reach the departed session", async () => {
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1)), span(id(2))]);
+    click(barFor(id(1)));
+    await tick();
+
+    client.resetAgentSelection();
+    // The whole page goes, exactly as `app.replaceChildren` takes it.
+    document.body.replaceChildren();
+
+    // Nothing must be able to open a sheet or write that session's id into the
+    // URL from here — the seam captured the departed `SessionTimeline` and every
+    // closure over it.
+    setHash("#/nowhere");
+    client.openAgentFromRoute(id(1));
+    await tick();
+    expect(sheetNode()).toBeNull();
+    expect(location.hash).toBe("#/nowhere");
+  });
+
+  test("a session with nothing to draw installs no host of its own", async () => {
+    // The "No timeline data." early return sits ABOVE the registration, so
+    // without an explicit null this page inherited the PREVIOUS session's seam.
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    expect(sheetNode()).not.toBeNull();
+    sheet.closeAgentSheet({ restoreFocus: false });
+
+    // An agent-less session's panel, rendered over the top.
+    const app = document.getElementById("app")!;
+    app.replaceChildren(
+      client.renderSessionTimeline(
+        { sessionId: "other", generatedAt: new Date(T0).toISOString(), main: null, agents: [] },
+        900,
+      ),
+    );
+    expect(app.textContent).toContain("No timeline data.");
+
+    // J on a page with no bars must not step the old session's agents.
+    setHash("#/session/other");
+    press("j");
+    await tick();
+    expect(location.hash).toBe("#/session/other");
+  });
+
+  // --- what a screen reader is told -----------------------------------------
+
+  test("the dialog, its controls and its body are all named", async () => {
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+
+    // Named by the TITLE ROW, so J/K re-announces the agent rather than
+    // repeating one constant string for every agent walked through.
+    const labelledBy = node.getAttribute("aria-labelledby");
+    expect(labelledBy).toBeTruthy();
+    const title = document.getElementById(labelledBy!);
+    expect(title).not.toBeNull();
+    expect(title!.tagName).toBe("H2");
+    expect(title!.textContent).toContain("general-purpose");
+
+    // Glyph buttons announce their job, not their glyph.
+    const byText = (t: string) =>
+      [...node.querySelectorAll<HTMLButtonElement>(".sheet-actions button")].find(
+        (b) => b.textContent === t,
+      )!;
+    expect(byText("↑").getAttribute("aria-label")).toBe("Previous agent");
+    expect(byText("↓").getAttribute("aria-label")).toBe("Next agent");
+    expect(byText("✕").getAttribute("aria-label")).toBe("Close");
+    // A pressed toggle needs an unpressed partner, or it reads as stuck.
+    expect(byText("Story").getAttribute("aria-pressed")).toBe("true");
+    expect(byText("Log").getAttribute("aria-pressed")).toBe("false");
+
+    // Loading → content and agent → agent are silent DOM swaps otherwise.
+    expect(node.querySelector(".sheet-body")!.getAttribute("aria-live")).toBe("polite");
+
+    // The bar says what it DOES (opens a dialog) rather than claiming a
+    // disclosure state it has not had since the panel became a modal.
+    expect(barFor(id(1)).getAttribute("aria-haspopup")).toBe("dialog");
+    expect(barFor(id(1)).hasAttribute("aria-expanded")).toBe(false);
+  });
+
+  test("a detached sheet root refuses keys and cleans up after itself", async () => {
+    details = { [id(1)]: detail() };
+    paintTimeline([span(id(1)), span(id(2))]);
+    setHash("#/session/" + SESSION);
+    click(barFor(id(1)));
+    await tick();
+    expect(document.body.style.overflow).toBe("hidden");
+
+    // A route that replaced `#app` some other way: the NODE goes, the scroll
+    // lock and this document listener do not.
+    document.getElementById("app")!.remove();
+    const hash = location.hash;
+
+    press("j");
+    await tick();
+    // No step onto a foreign page…
+    expect(location.hash).toBe(hash);
+    // …and the document-level leftovers are gone rather than waiting for the
+    // next open to notice them.
+    expect(document.body.style.overflow).toBe("");
+    press("j");
+    await tick();
+    expect(location.hash).toBe(hash);
+  });
+
+  test("closing falls back to the chart when the originating bar is gone", async () => {
+    details = { [id(1)]: detail() };
+    const app = paintTimeline([span(id(1)), span(id(2))]);
+    click(barFor(id(1)));
+    await tick();
+
+    // The bar that opened this is replaced by a chart that does not carry it —
+    // focus would otherwise drop to <body> and a keyboard reader would restart
+    // from the top of the document.
+    app.replaceChildren(client.renderSessionTimeline(timeline([span(id(3))]), 900));
+    sheet.closeAgentSheet();
+    expect(document.activeElement).not.toBe(document.body);
+    expect((document.activeElement as Element).classList.contains("tl-click")).toBe(true);
+  });
+
+  test("K with the open agent missing from the traversal set goes BACKWARDS", async () => {
+    // A missing index used to read as 0, which sent K forwards to the second
+    // agent — the one thing "previous agent" cannot mean.
+    for (const n of [1, 2, 3]) details[id(n)] = detail();
+    paintTimeline([span(id(1)), span(id(2)), span(id(3))]);
+    setHash("#/session/" + SESSION);
+    click(barFor(id(1)));
+    await tick();
+
+    // Re-register a seam whose order does not contain the open agent — what a
+    // payload that dropped the row leaves behind.
+    sheet.setAgentSheetHost({
+      openAgent: (a) => client.openAgentFromRoute(a),
+      pushHash: (a) => setHash("#/session/" + SESSION + (a ? "/agent/" + a : "")),
+      agentOrder: () => [id(2), id(3)],
+      effortFor: () => ({ known: false, levels: [] }),
+      flashPrompt: () => {},
+    });
+
+    press("k");
+    await tick();
+    // The LAST of the set, not the first and not the second.
+    expect(location.hash).toContain(id(3));
   });
 });

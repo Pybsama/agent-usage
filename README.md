@@ -395,14 +395,42 @@ privacy note below.
 
 Each subagent bar carries the task it was given, after its cost label (or before
 the bar, when a bar late in the session leaves no room after it) — see
-`/api/session-agent-previews`. Clicking a bar opens that agent's panel under the
-chart, report first and delegation prompt second (each clamped, with the hidden
-character count in its caption), and records the agent in the URL:
-`#/session/<sessionId>/agent/<agentId>` is a shareable link straight to one
-agent's report, and Back/Forward within a session moves the selection instead of
-rebuilding the page. A whole drill-down costs ONE history entry, not one per bar.
-Charts cap at 40 agent rows (the costliest kept) with a `show all N agents`
-button for the rest; a deep link to a capped-out agent drops the cap by itself.
+`/api/session-agent-previews`. Clicking a bar opens that agent in a full-screen
+**sheet** over the page: a header stating what the run cost, how long it took and
+which model it ran at, then the report first and the delegation prompt second
+(each clamped, with the hidden character count in its caption). A **reasoning-
+effort pill** joins that header once `/api/session-extras` has landed and has
+something to say about *that* agent — it is fetched after first paint, so a
+sheet opened from a deep link routinely opens without one and gains it a beat
+later; an agent the payload cannot account for never gets one at all, which is
+deliberate (no pill beats a wrong pill). It is an overlay rather than a panel
+under the chart because a 200-message agent's report has nothing to do with the
+waterfall's width, and the inline panel it replaced pushed the rest of the page
+down by hundreds of pixels on every click. The page behind it does not move or
+scroll while it is open.
+
+`Esc` or the scrim closes it. `J` and `K` walk to the next and previous agent in
+start order, wrapping; each step fetches that agent's detail (an agent that
+filed a report is cached for the life of the page, one that is still running or
+whose transcript could not be read is re-asked every time you open it, because
+either answer can change). The **arrow keys are not** those bindings — with
+focus in the report, `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End` and `Space`
+scroll it, which is the only way to read a 25,000-character report from the
+keyboard; the sheet body is the one scroll container in the overlay. The
+traversal set is every subagent of the session that HAS an agent id: a subagent
+row can carry a null one (no transcript, no URL, nothing to open) and is
+dropped, and the main-loop row is not in the set to begin with — it lives in
+`main`, not `agents`, and its bar has never been clickable.
+
+The open agent is recorded in the URL: `#/session/<sessionId>/agent/<agentId>` is
+a shareable link straight to one agent's report, and Back/Forward within a
+session moves the selection instead of rebuilding the page. A whole drill-down
+costs ONE history entry, not one per bar, however many agents you walk through.
+An id that names no agent of the session closes the sheet and drops the
+`/agent/<id>` tail from the URL rather than leaving a link that reproduces the
+dead end. Charts cap at 40 agent rows (the costliest kept) with a
+`show all N agents` button for the rest; a deep link — or a `J` step — to a
+capped-out agent drops the cap by itself.
 
 **Timeline gutter.** Each row's label reads `gp · opus-5 · med` — the abbreviated
 agent type in foreground ink, the model and (when it is worth printing) the row's

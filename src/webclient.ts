@@ -68,6 +68,19 @@ import {
   type BucketComponents,
 } from "./series";
 import { countAxis } from "./concurrency";
+// The subagent DRILL-DOWN SHEET lives in its own module for the same reason the
+// live panel below does, and the dependency runs the same way: `agentsheet.ts`
+// imports nothing from here, and everything it needs from this file (the hash
+// writer, the open hook, the session's agent order, its effort and its prompt
+// rows) goes in through `setAgentSheetHost` the way the live panel's repaint
+// goes in through `setLiveRepaint`. The `AgentDetail` payload type went with the
+// sheet and does not come back: this file no longer fetches one.
+import {
+  closeAgentSheet,
+  openAgentSheet,
+  refreshAgentSheetHeader,
+  setAgentSheetHost,
+} from "./agentsheet";
 // The LIVE panel lives in its own module (live-nesting PR 2) so it can be
 // DOM-tested: importing THIS file used to run a route render and install two
 // polling timers, which a test process cannot survive. (That boot now lives in
@@ -116,6 +129,15 @@ import type {
   TimelineSpan,
 } from "./store";
 import { promptBucketBounds, promptBucketForSpan, spanOverlapsBucket } from "./timeline-util";
+// The four helpers this file and `agentsheet.ts` BOTH need. They live in a
+// module of their own rather than moving with the sheet because every one of
+// them has live callers on the parts of the page that stay put — see that file.
+import {
+  errorText,
+  getJSON,
+  gutterAgentType,
+  LONE_HIGH_SURROGATE_END,
+} from "./webshared";
 
 // KEEP IN SYNC WITH store.ts / aggregate.ts — the five interfaces flagged below
 // are still hand-copies. They are the CONSTITUENTS of the shapes imported above:
@@ -264,26 +286,18 @@ interface Delegation {
   parents: DelegationParent[];
 }
 // The server's `/api/session-timeline` envelope: store.ts's `SessionTimeline`
-// (whose spans are imported above) plus the ids it wraps them in.
-interface SessionTimeline {
+// (whose spans are imported above) plus the ids it wraps them in. Exported for
+// the DOM tests that drive `renderSessionTimeline` — it stays HERE rather than
+// moving to `agentsheet.ts` with the drill-down, because the chart that reads it
+// is not moving anywhere.
+export interface SessionTimeline {
   sessionId: string;
   generatedAt: string;
   main: TimelineSpan | null;
   agents: TimelineSpan[];
 }
-// Mirrors the /api/session-agent envelope (server.ts). `available: false` means
-// only one thing: the agent's transcript is gone. A readable file with no real
-// delegation prompt is `available: true` + `prompt: null` + a `reason`.
-interface AgentDetail {
-  agentId: string;
-  prompt: string | null;
-  result: string | null;
-  toolCounts: Record<string, number>;
-  available: boolean;
-  reason?: string;
-  promptTruncated: boolean;
-  resultTruncated: boolean;
-}
+// (`AgentDetail`, the /api/session-agent envelope, moved to `agentsheet.ts` with
+// the fetch that asks for it — nothing on this side of the split reads one.)
 // Mirrors /api/session-agent-previews: one collapsed line of each subagent's
 // delegation prompt, keyed by agent id. Agents whose prompt could not be read
 // are simply absent — the timeline treats a missing entry as "no label".
@@ -429,12 +443,6 @@ function setRefreshing(active: boolean): void {
   refreshDot.classList.toggle("active", refreshCount > 0);
 }
 
-async function getJSON<T>(url: string): Promise<T> {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`${url}: ${r.status}`);
-  return (await r.json()) as T;
-}
-
 /** True when a project path is an ephemeral session scratchpad. */
 function isScratchpad(p: string): boolean {
   return classifyProject(p).group === SCRATCHPAD_GROUP;
@@ -442,7 +450,10 @@ function isScratchpad(p: string): boolean {
 
 // `el` and `projectLabel` moved to `liveview.ts` with the panel that needed
 // them there (live-nesting PR 2) and are imported back above — one definition,
-// and the extracted module stays free of any import from this file.
+// and the extracted module stays free of any import from this file. `getJSON`,
+// `errorText` and `gutterAgentType` went to `webshared.ts` for the same reason
+// when the drill-down sheet was lifted out, except that those three are shared
+// rather than moved: they have callers on both sides of that split.
 
 function svgEl(tag: string, attrs: Record<string, string> = {}): SVGElement {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
@@ -597,8 +608,9 @@ function observeChartWidth(
     const wasFirst = firstMeasurement;
     firstMeasurement = false;
     const next = chartWidth(raw);
-    // Height changes fire this observer too (the timeline's detail panel opens
-    // below the chart), and they are none of its business.
+    // Height changes fire this observer too (the chart grows a row when "show
+    // all" drops the cap, the prompts panel opens a row above it), and they are
+    // none of its business. This observer watches WIDTH.
     if (Math.abs(next - laidOutFor) <= CHART_WIDTH_EPSILON) {
       // Back at the width we are already drawn for — and a relayout an earlier
       // callback queued is now a relayout to a width that is no longer true.
@@ -3669,7 +3681,7 @@ async function renderRoute(): Promise<void> {
   // histogram if the reader has opened it), and a bump would make them discard
   // their own responses.
   if (sessionId !== null && sessionId === currentSessionId && openAgentHook) {
-    openAgentHook(agentId);
+    openAgentFromRoute(agentId);
     return;
   }
   const token = ++routeReq;
@@ -4182,20 +4194,6 @@ function truncLabel(s: string, max: number): string {
 }
 
 /**
- * What a subagent row is called when the store has no type for it — one spelling
- * shared by the gutter, the legend, the head summary and the tooltip, so the
- * abbreviation the chart prints always has something in the legend to match.
- *
- * Empty and whitespace-only types normalise here too, not just null: 77 rows of
- * this corpus carry `agent_type = ''`, which a `?? "unknown agent"` misses and
- * which used to render as a blank gutter label.
- */
-const UNKNOWN_AGENT_TYPE = "unknown agent";
-function gutterAgentType(agentType: string | null): string {
-  return agentType && agentType.trim() ? agentType : UNKNOWN_AGENT_TYPE;
-}
-
-/**
  * The rows whose effort the chart will ask about: `null` for the main loop, one
  * id per subagent. Over the WHOLE session, not the 40-row rendered subset — the
  * cap hides rows, it does not shrink the session.
@@ -4212,96 +4210,62 @@ function timelineEffortRowIds(t: SessionTimeline): (string | null)[] {
 }
 
 /**
- * `/api/session-agent` responses, keyed `<sessionId>:<agentId>` — an agent id is
- * NOT unique on its own (4 real ids recur across sessions). Module-scope so
- * re-opening a bar (or coming back to the page) is instant; it is a pure
- * response cache, and the transcript it mirrors is immutable history.
+ * The agents J/K walks, in start order — every agent that HAS something to open.
  *
- * The SELECTION state below is the opposite: renderSessionDetail rebuilds the
- * whole DOM on every call, so a remembered selection would point at nodes that
- * no longer exist. It is reset there unconditionally.
+ * Three things it deliberately is not:
+ *  - not the DRAWN rows. The 40-row cap hides rows without shrinking the
+ *    session, so a set built from what is on screen would make J skip agents
+ *    that a deep link can reach. Stepping onto a hidden one drops the cap.
+ *  - not `t.agents`. A subagent row can carry a null `agentId` — the same case
+ *    `timelineEffortRowIds` above filters for — and there is no URL, no fetch
+ *    and no sheet for one of those.
+ *  - not "every row". `t.main` is not in `t.agents` at all, which is why no
+ *    `isMain` test appears here: the main loop has no transcript of its own to
+ *    open, and clicking its bar has always done nothing.
+ *
+ * `t.agents` arrives start-sorted from the server, so this preserves that order
+ * rather than imposing one — the chart draws the same sequence.
+ *
+ * Exported for the DOM tests: the traversal set is a rule about which rows J/K
+ * can reach, and a test that rebuilt the filter itself would only assert its own
+ * copy. The app reaches it through the sheet's host seam (`agentOrder`).
  */
-const agentDetailCache = new Map<string, AgentDetail>();
-/**
- * Most agent details kept. A long browsing session across many drill-downs
- * would otherwise grow the map without bound, and each entry holds up to 200k
- * chars of prose. FIFO on Map insertion order — recency of USE is not tracked,
- * because a re-read costs one small file read.
- */
-const AGENT_CACHE_MAX = 100;
-
-/**
- * Requests already out for a `<sessionId>:<agentId>` key. Clicking a bar, closing
- * it and clicking it again (or two bars racing) must not fire the same fetch
- * twice — the cache only fills once a response lands, so it cannot dedup the
- * window in between.
- */
-const agentDetailInFlight = new Map<string, Promise<AgentDetail>>();
-
-/**
- * Cache a response only if it is FINAL. `available: false` is a transient
- * file-level failure as often as not, and `result === null` usually just means
- * the agent is still running — caching either would make a "no report" answer
- * permanent for the rest of the page's life.
- */
-function cacheAgentDetail(key: string, d: AgentDetail): void {
-  if (!d.available || d.result === null) return;
-  agentDetailCache.set(key, d);
-  while (agentDetailCache.size > AGENT_CACHE_MAX) {
-    const oldest = agentDetailCache.keys().next();
-    if (oldest.done) break;
-    agentDetailCache.delete(oldest.value);
-  }
+export function timelineAgentOrder(t: SessionTimeline): string[] {
+  return t.agents.filter((a) => a.agentId !== null).map((a) => a.agentId!);
 }
 
-/** The subagent whose detail panel is open, or null for none. */
+/**
+ * The subagent whose sheet is open, or null for none.
+ *
+ * Stays HERE while the sheet's own state went to `agentsheet.ts`, because this
+ * is the timeline's state and not the sheet's: it is what the bar highlight is
+ * drawn from, and `renderSessionDetail` rebuilds the whole DOM on every call, so
+ * a remembered selection would point at nodes that no longer exist. It is reset
+ * there unconditionally. (The response cache moved with the sheet, along with
+ * the rule about which of its answers may be kept — see `cacheAgentDetail`.)
+ *
+ * Also the page's answer to "did that agent id name anything?": the cold
+ * deep-link path reads it right after `openAgentFromRoute` to decide whether the
+ * hash it was handed was real.
+ */
 let selectedAgentId: string | null = null;
-/** Whether that panel's result block is showing past the clamp. */
-let agentResultExpanded = false;
-/** …and the same for its prompt block, which has its own (tighter) clamp. */
-let agentPromptExpanded = false;
 /** Whether the timeline is showing every agent row past its MAX_ROWS cap. */
 let timelineShowAll = false;
 
 /**
- * Responses the cache policy declined to KEEP (a still-running agent, an
- * unreadable file — see `cacheAgentDetail`), held only for as long as the page
- * is showing that session.
- *
- * Module-level and keyed by session, the same shape as `agentPreviewsFor`
- * below, so a timeline REBUILD (a resize) re-opens the agent from memory
- * instead of blanking its panel and refetching. Still deliberately outside
- * `agentDetailCache`: these are exactly the entries whose content is not final,
- * and a page that browsed many drill-downs would accumulate them without the
- * FIFO bound that map has. One session's worth is the whole exposure.
- */
-let uncachedDetailsFor: string | null = null;
-let uncachedDetails = new Map<string, AgentDetail>();
-
-/** That map for `sessionId`, dropping another session's on the way. */
-function uncachedDetailsOf(sessionId: string): Map<string, AgentDetail> {
-  if (uncachedDetailsFor !== sessionId) {
-    uncachedDetailsFor = sessionId;
-    uncachedDetails = new Map();
-  }
-  return uncachedDetails;
-}
-
-/**
- * Open/close one agent's detail panel from OUTSIDE the timeline — the hash
- * router's half of the deep link (`#/session/<id>/agent/<agentId>`). Absolute,
- * never a toggle: the bar's own click handler decides what "clicking the open
- * bar" means and calls this with the answer.
+ * Open/close one agent's SHEET from OUTSIDE the timeline — the hash router's
+ * half of the deep link (`#/session/<id>/agent/<agentId>`). Absolute, never a
+ * toggle: the bar's own click handler decides what "clicking the open bar" means
+ * and calls this with the answer.
  *
  * `preserveExpanded` / `flash` are for the REBUILD path, where this is not a
  * user opening anything: see the re-application block in the timeline's
- * `rebuild`.
+ * `rebuild`. (A `scroll` option lived here while the detail was an inline panel
+ * under the chart and there was a panel to scroll down to; every implementation
+ * dropped it when the sheet became an overlay.)
  */
 let openAgentHook:
-  | ((
-      agentId: string | null,
-      opts?: { scroll?: boolean; preserveExpanded?: boolean; flash?: boolean },
-    ) => void)
+  | ((agentId: string | null, opts?: { preserveExpanded?: boolean; flash?: boolean }) => void)
   | null = null;
 
 /**
@@ -4424,24 +4388,95 @@ const EFFORT_DISPLAY_CYCLE: EffortDisplay[] = ["auto", "always", "off"];
 let rebuildTimeline: ((opts?: { width?: number }) => void) | null = null;
 
 /**
- * Forget WHICH agent is open, without touching the hooks — closing a panel on
+ * Forget WHICH agent is open, without touching the hooks — closing the sheet on
  * a page that is staying put. The hooks point at live nodes of that same page.
+ *
+ * The clamp flags it used to reset moved to `agentsheet.ts` with the blocks they
+ * govern, and `closeAgentSheet` resets them there. Every caller of this one
+ * calls that one too.
  */
 function resetAgentSelectionOnly(): void {
   selectedAgentId = null;
-  agentResultExpanded = false;
-  agentPromptExpanded = false;
 }
 
-/** Reset the timeline's per-page selection state (see the cache note above). */
-function resetAgentSelection(): void {
+/**
+ * Reset the timeline's per-page selection state (see the cache note above).
+ *
+ * TEARDOWN PATH ONE OF TWO for the sheet. The `#app` mount means a route's
+ * `app.replaceChildren` disposes the sheet's NODE by itself, but its scroll
+ * lock, its `inert` marks and its document keydown listener are not in that
+ * node and would outlive the page — hence the explicit close. No focus restore:
+ * the bar it would go back to is being replaced along with everything else.
+ *
+ * This does NOT cover every close. `renderRoute`'s same-session fast path
+ * returns before this function is reached, so Back from
+ * `#/session/X/agent/Y` to `#/session/X` never runs it — that is what teardown
+ * path two, `applyAgent`'s null branch, is for.
+ */
+export function resetAgentSelection(): void {
   resetAgentSelectionOnly();
+  closeAgentSheet({ restoreFocus: false });
   timelineShowAll = false;
-  // All three hooks close over the nodes of the page being replaced, exactly
+  // All four hooks close over the nodes of the page being replaced, exactly
   // like the prompt-link hooks below.
   openAgentHook = null;
   paintAgentPreviews = null;
   rebuildTimeline = null;
+  // The SHEET'S HOST SEAM is one of them, and the omission was not free: every
+  // closure in it captures `t`, so a departed session's WHOLE `SessionTimeline`
+  // — up to 363 agent spans — stayed reachable from module scope for as long as
+  // the tab lived, and a `pushHash` left installed could still write that dead
+  // session's id into the URL. `agentsheet.ts` is built to hold no host at all
+  // (every call site is `host?.`), which is what makes this safe to null rather
+  // than merely tidy.
+  setAgentSheetHost(null);
+}
+
+/**
+ * The same-session fast path's whole body: a Back/Forward between two agents of
+ * one session (or between an agent and the bare session) is a SELECTION change,
+ * not a navigation.
+ *
+ * A named function rather than the bare `openAgentHook?.(agentId)` it replaced,
+ * because this is the one route transition that never runs `resetAgentSelection`
+ * — the sheet's second teardown path hangs off it (see `closeAgentSheet`), and a
+ * test that drives it has to drive THIS and not a look-alike.
+ */
+export function openAgentFromRoute(agentId: string | null): void {
+  openAgentHook?.(agentId);
+}
+
+/**
+ * The COLD deep link: `#/session/<id>/agent/<agentId>` opened on a page that has
+ * just finished its first paint, plus the correction for an id that names
+ * nothing.
+ *
+ * `applyAgent` already closes the sheet for an unknown id, which settles the
+ * WARM case (Back/Forward onto a dead entry) on its own. A cold link has nothing
+ * open to close, so the page renders perfectly and the address bar is left as
+ * the only thing still claiming an agent that does not exist — reproduced by
+ * every refresh, carried into every share of that URL, and enough to make the
+ * next `pushSessionHash` REPLACE rather than push, because it sees a drilled-in
+ * hash. `replaceState`, not `pushState`: this is a correction to an entry that
+ * already exists, and the Back that got here must still go where it went.
+ *
+ * Its own exported function rather than three lines in `renderSessionDetail`
+ * for the same reason `openAgentFromRoute` above is one: it is a route
+ * transition with a rule in it, and a test has to be able to drive THAT rule and
+ * not a look-alike.
+ */
+export function openAgentDeepLink(sessionId: string, agentId: string): void {
+  openAgentFromRoute(agentId);
+  if (selectedAgentId === null) history.replaceState(null, "", sessionHash(sessionId, null));
+}
+
+/**
+ * Redraw the timeline panel from outside it: what a late `/api/session-extras`
+ * asks for once it can change what the chart DRAWS. The other rebuild trigger,
+ * a resize, goes through the panel's own width observer.
+ */
+export function rebuildOpenTimeline(): void {
+  rebuildTimeline?.();
 }
 
 /** `#/session/<id>` or, with an agent open, `#/session/<id>/agent/<agentId>`. */
@@ -4464,6 +4499,9 @@ function sessionHash(sessionId: string, agentId: string | null): string {
  * from the bare session pushes, and every move from there (another agent, or
  * back to none) REPLACES. Inspecting ten agents otherwise cost ten presses of
  * Back to leave a page you visited once — which is what Back is for here.
+ *
+ * Module-private: the sheet reaches it through the host seam's `pushHash`, which
+ * binds the session id, and nothing outside this file imports it.
  */
 function pushSessionHash(sessionId: string, agentId: string | null): void {
   const next = sessionHash(sessionId, agentId);
@@ -4482,9 +4520,9 @@ function pushSessionHash(sessionId: string, agentId: string | null): void {
  * repaint hooks each panel registers as it renders.
  *
  * Hooks rather than a re-render, deliberately: re-rendering the timeline panel
- * on every selection change would throw away the open subagent detail panel
- * below it (its content is fetched, and its slot is rebuilt empty), which is
- * exactly what the bar → prompt path must NOT do. Both panels already paint
+ * on every selection change would drop the reader's place in the chart (focus,
+ * the "show all" state, every measured task label) to move one highlight, and
+ * the prompts panel would lose every row it had open. Both panels already paint
  * selection imperatively (`applySelection`); this is the same contract.
  *
  * All of it is per-page state pointing at live nodes, so renderSessionDetail
@@ -4499,7 +4537,11 @@ let paintTimelineBand: ((idx: number) => void) | null = null;
 let paintPromptRows: ((idx: number) => void) | null = null;
 /**
  * Briefly light up (and open) one prompt row. `-1` is the synthetic "before
- * first prompt" row. Deliberately does NOT scroll — see `applyAgent`.
+ * first prompt" row.
+ *
+ * Deliberately does NOT scroll and does not move focus. The sheet is an overlay
+ * with the page locked behind it, so there is nothing for a scroll to reveal
+ * while it is up; the flash is a mark waiting for the reader when they close it.
  */
 let flashPromptRow: ((idx: number) => void) | null = null;
 
@@ -4560,173 +4602,12 @@ function promptBoundaryList(p: SessionPrompts | null): string[] {
  */
 const MAIN_SESSION_AGENT = "(main session)";
 
-/**
- * How much of an agent's PROMPT and REPORT show before "show more".
- *
- * The prompt is clamped hard and the report is not, which is the opposite of
- * what the first version did. A delegation prompt is boilerplate you wrote —
- * rubric, safety rules, file lists, often 3000 chars of it — and burying the
- * report under a screenful of it means the one thing you opened the bar to read
- * (what the agent came back with) starts below the fold every time.
- */
-const AGENT_PROMPT_CLAMP = 320;
-const AGENT_RESULT_CLAMP = 2000;
-
-/** Why a `/api/session-agent` response has no prompt, in the user's words. */
-const AGENT_REASONS: Record<string, string> = {
-  "file-missing": "This agent's transcript is no longer on disk.",
-  // ONLY this one means "pre-warmed": it is the agent's own file, read in full,
-  // with no task in it. The two below are the file failing us, not the agent
-  // having done nothing — several of them are long, expensive agents.
-  "no-prompt-in-agent-file":
-    "This agent was pre-warmed and never given a task — no prompt was recorded.",
-  "no-agent-lines-in-transcript":
-    "This agent's lines are no longer present in the session transcript — prompt unavailable.",
-  "file-too-large":
-    "The transcript this agent's messages came from is too large to read on demand.",
-};
-
-/** Own-property lookup (server-supplied key), with a generic fallback. */
-function agentReasonText(reason: string | undefined): string {
-  return reason && Object.hasOwn(AGENT_REASONS, reason)
-    ? AGENT_REASONS[reason]!
-    : "No prompt recorded for this agent.";
-}
-
-/**
- * A `pre-wrap` block of untrusted transcript prose under a small caption,
- * clamped to `clamp` chars with a "show more" that toggles the caller's state.
- *
- * `expanded`/`onToggle` are optional: a short block (or one the caller wants
- * whole) passes neither and gets no button.
- */
-function agentTextBlock(
-  label: string,
-  text: string,
-  opts: { clamp?: number; expanded?: boolean; onToggle?: () => void; cut?: boolean } = {},
-): HTMLElement {
-  const box = el("div", { class: "agent-block" });
-  const clamp = opts.clamp ?? Infinity;
-  const long = text.length > clamp;
-  const shown =
-    long && !opts.expanded
-      ? text.slice(0, clamp).replace(LONE_HIGH_SURROGATE_END, "") + "…"
-      : text;
-  const head = el("div", { class: "agent-block-label" }, label);
-  // How much is hidden, in the caption — "show more" alone doesn't say whether
-  // it is two more lines or forty.
-  if (long && !opts.expanded)
-    head.append(
-      el("span", { class: "agent-block-more" }, `${(text.length - clamp).toLocaleString()} more chars`),
-    );
-  box.append(head);
-  // Text node only (el() appends strings as text) — transcript prose is
-  // untrusted and never touches innerHTML.
-  box.append(el("div", { class: "prompt-body" }, shown));
-  // The 100k-char server cap is only worth mentioning once the whole (capped)
-  // text is actually on screen — under the clamp it says nothing.
-  if (opts.cut && (!long || opts.expanded))
-    box.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
-  if (long && opts.onToggle) {
-    const btn = el("button", { class: "show-more" }, opts.expanded ? "show less" : "show more");
-    btn.dataset.block = label.toLowerCase();
-    btn.onclick = opts.onToggle;
-    box.append(btn);
-  }
-  return box;
-}
-
-/**
- * The detail panel for one clicked subagent bar: what the timeline already
- * knows (type, skill, model, times, cost) painted immediately, plus the lazily
- * fetched prompt and report. `d === null` is the in-flight skeleton — the span
- * data alone, so the panel never flashes empty.
- */
-function renderAgentDetail(
-  s: TimelineSpan,
-  d: AgentDetail | null,
-  error: unknown,
-  onToggle: (which: "prompt" | "result") => void,
-): HTMLElement {
-  const box = el("div", { class: "agent-detail" });
-
-  const head = el("div", { class: "agent-head" });
-  // The same normalisation the gutter and the legend use — `?? "unknown agent"`
-  // missed the 77 rows of this corpus whose `agent_type` is `''`, so the chart
-  // said `ua` and the panel it opened headed itself with a blank.
-  head.append(el("span", { class: "agent-type" }, gutterAgentType(s.agentType)));
-  if (s.skill) head.append(el("span", { class: "pill" }, "skill: " + s.skill));
-  if (s.workflowId) head.append(el("span", { class: "pill" }, s.workflowId));
-  head.append(el("span", { class: "pill" }, modelLabel(s.model)));
-  box.append(head);
-
-  const a = Date.parse(s.startIso);
-  const b = Date.parse(s.endIso);
-  // One duration formatter across the app: the session list said "2 h" where
-  // this said "2.0 h" for the same span. "instant" stays a special case — a
-  // zero-length agent run is a fact about the run, not a rounded duration.
-  const dur = b <= a ? "instant" : formatDurationMinutes(spanMinutes(s.startIso, s.endIso));
-  box.append(
-    el(
-      "div",
-      { class: "sub" },
-      [
-        `${timelineTimeLabel(new Date(a), true)}–${timelineTimeLabel(new Date(b), true)} (${dur})`,
-        formatUsd(s.costUSD),
-        `${formatTokens(s.totalTokens)} tokens`,
-        `${s.messages} messages`,
-      ].join(" · "),
-    ),
-  );
-
-  if (error !== null) {
-    box.append(el("div", { class: "warn" }, `Error: ${errorText(error)}`));
-    return box;
-  }
-  if (!d) {
-    box.append(el("div", { class: "muted" }, "Loading prompt…"));
-    return box;
-  }
-
-  const tools = Object.entries(d.toolCounts ?? {}).sort((x, y) => y[1] - x[1]);
-  if (tools.length) {
-    const row = el("div", { class: "agent-tools" });
-    for (const [name, n] of tools) row.append(el("span", { class: "pill" }, `${name} ×${n}`));
-    box.append(row);
-  }
-
-  // Result FIRST: it is the answer, the prompt is the question you already
-  // asked. (The blocks were the other way round in v1, which put a 3000-char
-  // rubric between the click and the finding.)
-  if (d.result) {
-    box.append(
-      agentTextBlock("Result", d.result, {
-        clamp: AGENT_RESULT_CLAMP,
-        expanded: agentResultExpanded,
-        onToggle: () => onToggle("result"),
-        cut: d.resultTruncated,
-      }),
-    );
-  } else if (d.available) {
-    box.append(
-      el("div", { class: "muted" }, "No final report recorded (async agents sometimes have none)."),
-    );
-  }
-
-  if (d.prompt) {
-    box.append(
-      agentTextBlock("Prompt", d.prompt, {
-        clamp: AGENT_PROMPT_CLAMP,
-        expanded: agentPromptExpanded,
-        onToggle: () => onToggle("prompt"),
-        cut: d.promptTruncated,
-      }),
-    );
-  } else {
-    box.append(el("div", { class: "muted" }, agentReasonText(d.reason)));
-  }
-  return box;
-}
+// The clamp constants, `AGENT_REASONS`, `agentTextBlock` and the whole of the
+// old `renderAgentDetail` moved to `agentsheet.ts` (agent-sheet PR 2): the
+// detail no longer renders into a slot under the chart, so its content, its
+// clamp state and its fetch all live with the overlay that shows them. What is
+// left here is the CHART — which that PR does not touch — plus the seam that
+// hands the sheet the three things only this file knows.
 
 /**
  * Per-session waterfall (PLAN-right-rail-charts PR 4): the main loop as one bar
@@ -4736,11 +4617,16 @@ function renderAgentDetail(
  * with a muted "+N more" note so nothing is silently dropped.
  *
  * Clicking a subagent bar (or its gutter label) opens that agent's delegation
- * prompt and final report in a panel below the chart, fetched lazily one agent
- * per click — the whole reason the SVG tooltip stays a summary and never
- * carries prompt text.
+ * prompt and final report in the full-screen SHEET (`agentsheet.ts`), fetched
+ * lazily one agent per click — the whole reason the SVG tooltip stays a summary
+ * and never carries prompt text.
+ *
+ * Exported for the DOM tests as well as for the route: most of what the sheet
+ * can get wrong lives in the SEAM between it and this chart (the rebuild rule,
+ * the two teardown paths, the traversal set), so the sheet's tests drive the
+ * real render rather than the sheet in isolation.
  */
-function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement {
+export function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement {
   const panel = el("div", { class: "panel" });
   // A flex head rather than a bare <h2>: the summary line ("29 agents · all
   // general-purpose · all medium effort") and the effort toggle live up here
@@ -4755,6 +4641,12 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
   const agents = t.agents; // already start-sorted by the server
   if (!t.main && agents.length === 0) {
     panel.append(el("div", { class: "muted" }, "No timeline data."));
+    // This return sits ABOVE the `setAgentSheetHost` below, so a session with
+    // nothing to draw would otherwise inherit whatever the last one registered —
+    // a J press with no chart on screen stepping the PREVIOUS session's agents,
+    // and its `pushHash` writing that session's id into this page's URL. A page
+    // with no bars has no host, said explicitly.
+    setAgentSheetHost(null);
     return panel;
   }
 
@@ -4901,9 +4793,10 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
     barX: number;
   }[] = [];
 
-  // The lazily-filled detail panel below the chart, plus the per-agent handles
-  // the selection highlight is toggled on.
-  const detail = el("div", { class: "agent-detail-slot" });
+  // The per-agent handles the selection highlight is toggled on. (The detail
+  // itself is no longer here: it opens in the sheet, which is not in this
+  // panel's DOM and survives every rebuild of it.)
+  //
   // Keyed by ROW INDEX, not agent id: nothing guarantees a session's rows carry
   // distinct agent ids, and a duplicate would leave one row's highlight orphaned
   // (or lit forever) since a Map can hold only one entry per key.
@@ -4911,41 +4804,43 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
     number,
     { agentId: string; span: TimelineSpan; nodes: SVGElement[] }
   >();
+  /**
+   * Paint the open agent's bar (and its gutter label) as selected.
+   *
+   * A CLASS AND NOTHING ELSE, since the detail became a modal sheet. The bar
+   * used to carry `aria-expanded`, toggled here — the right word for the inline
+   * panel that grew underneath it, and the wrong one for a dialog: nothing on
+   * this bar expands, and `aria-expanded` on a control that opens a modal is a
+   * claim about a disclosure that does not exist. What replaced it is a STATIC
+   * `aria-haspopup="dialog"` at build time (below), which needs no toggling —
+   * and while the sheet is up the whole chart is `inert` anyway, so there is no
+   * assistive-technology reader who could observe an "expanded" state to begin
+   * with.
+   */
   const applySelection = () => {
     for (const { agentId, nodes } of clickable.values()) {
       const on = agentId === selectedAgentId;
-      for (const n of nodes) {
-        n.classList.toggle("tl-selected", on);
-        // The bar is the row's focusable control (it is the one seeded with
-        // aria-expanded below), so it is the one that reports the panel state.
-        if (n.hasAttribute("aria-expanded")) n.setAttribute("aria-expanded", on ? "true" : "false");
-      }
+      for (const n of nodes) n.classList.toggle("tl-selected", on);
     }
   };
 
-  // Responses this page has seen but the cache policy declined to keep (a still
-  // running agent, an unreadable file). Keyed by session at module scope rather
-  // than per panel, so a REBUILD of this panel (a resize) re-opens the agent
-  // from what is already in hand instead of blanking its detail and refetching.
-  const uncached = uncachedDetailsOf(t.sessionId);
-
-  const show = (s: TimelineSpan, error: unknown = null, refocus?: "prompt" | "result") => {
-    const key = t.sessionId + ":" + s.agentId;
-    const cached = agentDetailCache.get(key) ?? uncached.get(key) ?? null;
-    detail.replaceChildren(
-      renderAgentDetail(s, cached, error, (which) => {
-        if (which === "result") agentResultExpanded = !agentResultExpanded;
-        else agentPromptExpanded = !agentPromptExpanded;
-        // The toggle rebuilds the panel, destroying the button that was pressed:
-        // without this, keyboard focus falls to <body> and the user cannot
-        // collapse what they just expanded. Two blocks now carry a button, so
-        // the one to restore focus to is named rather than "the first one".
-        show(s, null, which);
-      }),
-    );
-    if (refocus)
-      detail.querySelector<HTMLElement>(`.show-more[data-block="${refocus}"]`)?.focus();
-  };
+  /**
+   * What the SHEET needs from this page, injected rather than imported (see
+   * `agentsheet.ts`'s header for why the dependency runs this way).
+   *
+   * Registered on every build, including a rebuild's, so the seam is never
+   * older than the panel — and `openAgent` deliberately goes through the
+   * MODULE-LEVEL hook rather than this closure's `applyAgent`, for the same
+   * reason the rebuild's re-application does: after a rebuild this closure
+   * belongs to a panel that has left the document.
+   */
+  setAgentSheetHost({
+    openAgent: (agentId, opts) => openAgentHook?.(agentId, opts),
+    pushHash: (agentId) => pushSessionHash(t.sessionId, agentId),
+    agentOrder: () => timelineAgentOrder(t),
+    effortFor: (agentId) => rowEffort(agentId, effortSourceFor(t.sessionId)),
+    flashPrompt: (startIso) => flashPromptRow?.(promptBucketForSpan(promptTimestamps, startIso)),
+  });
 
   /**
    * Redraw this panel, keeping what was open. Published as the module-level
@@ -4973,20 +4868,22 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
     // Everything the new panel paints imperatively has to be re-applied, because
     // its nodes are new and every piece of that state is module-level and
     // SURVIVED the rebuild:
-    //  - the open agent's detail (from cache, so no second fetch), INCLUDING
-    //    whether its result and prompt blocks were expanded past their clamps —
-    //    a rebuild is not a click, and re-collapsing what the user opened is a
-    //    visible loss of their place,
+    //  - the open agent's BAR HIGHLIGHT (and, on the way, the sheet's host seam,
+    //    which this closure re-registers on the way in),
     //  - the prompt snippets (they need live layout as well as new nodes),
     //  - the selected prompt's band and in-window rings — the prompts panel is
     //    NOT rebuilt, so its row stays tinted and its ◎ stays pressed; without
     //    this the row would claim to own a band that is no longer drawn.
-    // …and one thing that must NOT be re-applied: the launching prompt row's
-    // flash. It answers "which prompt started this agent", and nobody asked the
-    // question again — a row blinking on every window drag is just noise.
+    // …and two things that must NOT be re-applied. The launching prompt row's
+    // flash: it answers "which prompt started this agent", nobody asked the
+    // question again, and a row blinking on every window drag is just noise —
+    // hence `flash: false`. And THE SHEET ITSELF: it is not in this panel's DOM,
+    // nothing about it was thrown away, and re-rendering it would collapse the
+    // reader's clamp toggles, jump their scroll position and, on a cold agent,
+    // re-enter the fetch. `preserveExpanded` says so out loud; the rule that
+    // enforces it lives on `openAgentSheet`.
     if (selectedAgentId)
       openAgentHook?.(selectedAgentId, {
-        scroll: false,
         preserveExpanded: true,
         flash: false,
       });
@@ -5014,124 +4911,78 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
   };
 
   /**
-   * Bring the detail panel into view when the click that filled it left it
-   * off-screen — a 40-row chart is taller than the viewport, so a bar near the
-   * top can open a panel nobody can see. `block: "nearest"` is a NO-OP when the
-   * panel is already visible, which is the common case and the whole point:
-   * the page must not move for a click whose result is already in front of you.
-   */
-  const revealDetail = () => {
-    if (detail.isConnected && detail.firstChild) detail.scrollIntoView({ block: "nearest" });
-  };
-
-  /**
-   * Open (or close, with `null`) one agent's panel. ABSOLUTE, not a toggle —
+   * Open (or close, with `null`) one agent's SHEET. ABSOLUTE, not a toggle —
    * the click handler works out what a second click on the open bar means, and
    * the hash router calls this with whatever the URL says.
    *
    * `preserveExpanded` and `flash: false` are what separate a REBUILD's
-   * re-application from a real open: the rebuild is re-painting a panel the user
-   * already had open, so the clamp toggles they had set must survive and the
-   * launching prompt row must not flash again.
+   * re-application from a real open, and the sheet reads both: see the rebuild
+   * rule on `openAgentSheet`, which is what keeps a resize from re-entering the
+   * fetch path or collapsing a clamp the reader had opened.
    */
   const applyAgent = (
     agentId: string | null,
-    opts: { scroll?: boolean; preserveExpanded?: boolean; flash?: boolean } = {},
+    opts: { preserveExpanded?: boolean; flash?: boolean } = {},
   ) => {
     if (agentId === null) {
       resetAgentSelectionOnly();
-      detail.replaceChildren();
       applySelection();
+      // TEARDOWN PATH TWO OF TWO (see `resetAgentSelection` for the other).
+      // This is the ONLY one that fires on browser Back from
+      // `#/session/X/agent/Y` to `#/session/X`: `renderRoute`'s same-session
+      // fast path calls `openAgentHook(null)` and returns, so the route-level
+      // reset never runs. Clicking the already-open bar arrives here too.
+      // Without this line the overlay, the scroll lock and the document key
+      // bindings would all survive a close.
+      closeAgentSheet();
       return;
     }
     const row = [...clickable.values()].find((c) => c.agentId === agentId);
     if (!row) {
-      // A deep link to an agent the MAX_ROWS cap left out: drop the cap and try
-      // again on the redrawn chart, rather than answering a shared URL with a
-      // page that quietly does nothing. An id that isn't in this session at all
-      // (a stale link, another session's agent) falls through to no-op.
-      if (!timelineShowAll && agents.some((a) => a.agentId === agentId))
+      // A deep link (or a J/K step) to an agent the MAX_ROWS cap left out: drop
+      // the cap and try again on the redrawn chart, rather than answering a
+      // shared URL with a page that quietly does nothing.
+      //
+      // The rebuild inside there re-applies whichever agent is open RIGHT NOW,
+      // which on a J/K step is still the PREVIOUS one — harmless only because of
+      // the rebuild rule, which makes that re-application a no-op for the sheet.
+      if (!timelineShowAll && agents.some((a) => a.agentId === agentId)) {
         expandAllRows({}, () => openAgentHook?.(agentId, opts));
+        return;
+      }
+      // An id that is not in this session AT ALL — a stale link, another
+      // session's agent, a hand-edited hash. This used to fall through to a
+      // silent no-op, which is only harmless when nothing is open: with a sheet
+      // up (Back/Forward onto a dead entry, a J step after the payload dropped
+      // the row) the reader was left looking at the PREVIOUS agent's report
+      // under a URL naming a different one, and every J from there stepped from
+      // a selection the chart no longer had. Close, exactly as `null` closes.
+      resetAgentSelectionOnly();
+      applySelection();
+      closeAgentSheet();
       return;
     }
-    const s = row.span;
     selectedAgentId = agentId;
-    // Opening an agent starts it collapsed — but a rebuild is not an opening.
-    if (!opts.preserveExpanded) {
-      agentResultExpanded = false;
-      agentPromptExpanded = false;
-    }
     applySelection();
-    show(s);
-    // Bar → prompt: open and light up the prompt row this agent was LAUNCHED
-    // from (start-of-span ownership — not the overlap rule the band's ring uses;
-    // see paintTimelineBand). A flash, not a selection — the band stays wherever
-    // the user last put it, and the row is never scrolled to or focused: it sits
-    // in the panel BELOW this one, and scrolling down to it was the single most
-    // disorienting thing this page did (you clicked a bar, and the answer that
-    // appeared right under it scrolled off the top). -1 is the synthetic
-    // "before first prompt" row, which the prompts panel registers under that
-    // index precisely so it can flash too.
-    const owner = promptBucketForSpan(promptTimestamps, s.startIso);
-    const settle = () => {
-      if (opts.flash !== false) flashPromptRow?.(owner);
-      if (opts.scroll !== false) revealDetail();
-    };
-    const key = t.sessionId + ":" + s.agentId;
-    // Uncached: the panel is about to grow by hundreds of px once the fetch
-    // lands, so both the flash and the reveal wait for it (behind the same
-    // staleness guard as the render). Cached renders synchronously.
-    if (agentDetailCache.has(key)) {
-      settle();
-      return;
-    }
-    // A response is only ever rendered into THIS panel while it is still the
-    // selected agent AND still in the document: agent ids recur across sessions,
-    // so id equality alone would let a slow response for session A paint into
-    // the freshly-rendered timeline of session B.
-    const stillOurs = () => selectedAgentId === s.agentId && detail.isConnected;
-    let req = agentDetailInFlight.get(key);
-    if (!req) {
-      req = getJSON<AgentDetail>(
-        "/api/session-agent?id=" + encodeURIComponent(t.sessionId) +
-          "&agent=" + encodeURIComponent(agentId),
-      );
-      agentDetailInFlight.set(key, req);
-      // Clear the slot on settle whoever else is awaiting it, so a failed fetch
-      // can be retried by clicking again.
-      void req.then(
-        () => agentDetailInFlight.delete(key),
-        () => agentDetailInFlight.delete(key),
-      );
-    }
-    req
-      .then((d) => {
-        cacheAgentDetail(key, d);
-        if (!agentDetailCache.has(key)) uncached.set(key, d);
-        if (!stillOurs()) return;
-        show(s);
-        settle();
-      })
-      .catch((err) => {
-        if (!stillOurs()) return;
-        show(s, err);
-        settle();
-      });
+    // Everything else — the clamp state, the fetch, its staleness guard and the
+    // launching-prompt flash (through the host's `flashPrompt`) — belongs to the
+    // sheet now. What is left here is the bar highlight.
+    openAgentSheet(t.sessionId, row.span, opts);
   };
 
   /**
    * A bar's own click: the toggle rule ("clicking the open bar closes it")
    * lives here and nowhere else, and the result goes into the URL so a
    * drill-down survives a refresh and can be pasted to someone.
+   *
+   * No keyboard/mouse distinction any more: it existed to suppress the scroll
+   * that pulled the page down to the detail panel, and an overlay has nothing
+   * to scroll to.
    */
-  const open = (s: TimelineSpan, viaKeyboard = false) => {
+  const open = (s: TimelineSpan) => {
     if (s.agentId === null) return;
     const target = selectedAgentId === s.agentId ? null : s.agentId;
-    // viaKeyboard: the bar KEEPS focus, so scrolling the detail panel into view
-    // would scroll the focused bar off screen and strand the keyboard user
-    // looking at something they can no longer tab away from sensibly. They get
-    // the panel; they just don't get moved to it.
-    applyAgent(target, viaKeyboard ? { scroll: false } : {});
+    applyAgent(target);
     pushSessionHash(t.sessionId, target);
   };
 
@@ -5250,8 +5101,8 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
       previewSlots.push({ agentId: s.agentId, node: slbl, cost: clbl, title, baseTitle, barX: x });
     }
 
-    // A subagent row is a control: its bar AND its gutter label open the detail
-    // panel, by click or by Enter/Space (same keyboard contract as the session
+    // A subagent row is a control: its bar AND its gutter label open the sheet,
+    // by click or by Enter/Space (same keyboard contract as the session
     // H1 below — a mouse-only control is not reachable at all by keyboard).
     if (!isMain && s.agentId !== null) {
       const nodes = [rect, glabel];
@@ -5262,7 +5113,22 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
         // focusable by script without doubling the keyboard path through the row.
         n.setAttribute("tabindex", n === rect ? "0" : "-1");
         n.setAttribute("role", "button");
-        if (n === rect) n.setAttribute("aria-expanded", "false");
+        if (n === rect) {
+          // What this control DOES, stated once and never toggled: it opens a
+          // modal dialog. See `applySelection` for why the `aria-expanded` this
+          // replaced was the wrong word for it.
+          n.setAttribute("aria-haspopup", "dialog");
+          // Where the sheet puts focus BACK on close. It re-queries this
+          // attribute rather than being handed the node, because a rebuild
+          // replaces every bar in the chart and a held reference would restore
+          // focus into a detached SVG. On the bar only — the gutter label is
+          // the same control's second hit area, not a second tab stop.
+          //
+          // `data-agent-bar`, not `data-agent`: the LIVE panel already marks its
+          // subagent rows with the latter (`liveview.ts`), and a document-wide
+          // query for a bar to focus must not be able to land on one of those.
+          n.setAttribute("data-agent-bar", s.agentId);
+        }
         n.addEventListener("click", () => open(s));
         n.addEventListener("keydown", (e) => {
           const ev = e as KeyboardEvent;
@@ -5270,7 +5136,7 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
           if (ev.repeat) return;
           if (ev.key !== "Enter" && ev.key !== " ") return;
           e.preventDefault(); // Space would scroll the page
-          open(s, true);
+          open(s);
         });
       }
       clickable.set(i, { agentId: s.agentId, span: s, nodes });
@@ -5419,7 +5285,6 @@ function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLElement 
     // flows onto its last line and lands halfway across the panel.
     panel.append(el("div", {}, more));
   }
-  panel.append(detail);
   // Re-lay the chart out at the container's REAL width once it has one, and on
   // every resize after that. Through `rebuild`, NOT `expandAllRows`: dragging a
   // window edge must not drop the 40-row cap. The replacement panel registers
@@ -5499,9 +5364,6 @@ function promptGapNote(p: SessionPrompts): string | null {
     parts.push(`${missing} transcript file${missing === 1 ? "" : "s"} missing`);
   return parts.length ? `Incomplete list: ${parts.join("; ")}.` : null;
 }
-
-/** A lone high surrogate at the very end — the half of an emoji a slice can leave. */
-const LONE_HIGH_SURROGATE_END = /[\uD800-\uDBFF]$/;
 
 /**
  * The ~100-char one-line summary of a prompt.
@@ -6020,14 +5882,6 @@ function renderSessionToolsPanel(t: SessionTools): HTMLElement {
 }
 
 /**
- * A rejection's text without the doubled prefix `String(err)` puts on an Error
- * ("Error: Error: fetch failed"). Shared by every panel-scoped error box.
- */
-function errorText(reason: unknown): string {
-  return reason instanceof Error ? reason.message : String(reason);
-}
-
-/**
  * Copy `text` to the clipboard, resolving to whether it worked.
  *
  * The dashboard is normally browsed over plain http on a Tailscale IP, which is
@@ -6513,10 +6367,13 @@ async function renderSessionDetail(
   // Snippets already fetched for this session (a revisit within the page's
   // life) can be painted straight away — the chart is in the document now.
   paintAgentPreviews?.();
-  // A deep link (`#/session/<id>/agent/<x>`) opens that bar as if it had been
-  // clicked, including the scroll down to it — here the user asked for that
-  // agent by URL, so landing on the chart alone would be the wrong answer.
-  if (openAgentId) openAgentHook?.(openAgentId);
+  // A deep link (`#/session/<id>/agent/<x>`) opens that agent's SHEET as if the
+  // bar had been clicked — the user asked for that agent by URL, so landing on
+  // the chart alone would be the wrong answer — and drops the id from the URL if
+  // it names nothing. Both halves live in `openAgentDeepLink`; this used to call
+  // the raw hook, which was a second spelling of `openAgentFromRoute` with no
+  // correction in it.
+  if (openAgentId) openAgentDeepLink(sessionId, openAgentId);
 
   // After first paint: same staleness contract as the lazy agent-detail fetch —
   // the response is only ever written into a panel that is still the current
@@ -6569,7 +6426,7 @@ async function renderSessionDetail(
   const extrasFailed = () => {
     if (token !== routeReq || !h1.isConnected) return;
     sessionExtrasFailedFor = sessionId;
-    rebuildTimeline?.();
+    rebuildOpenTimeline();
   };
   // The rows the chart drew, which is what makes "an agent is missing from
   // `agents`" a fact rather than a shape — see `effortChangesTimeline`. A
@@ -6593,6 +6450,13 @@ async function renderSessionDetail(
       sessionExtrasFor = sessionId;
       sessionExtras = x;
       sessionExtrasFailedFor = null;
+      // THE ONE THING THAT REACHES INTO AN OPEN SHEET. The rebuild below is
+      // correctly a no-op for it (see the rebuild rule on `openAgentSheet`), and
+      // that left a deep-linked sheet — which opens BEFORE this payload lands,
+      // every time — as the one sheet that could never show the effort pill the
+      // README promises. This refreshes that pill and nothing else: no re-render,
+      // no re-fetch, no clamp or scroll touched.
+      refreshAgentSheetHeader();
       // Upgrade the headline in place, and drop the "from first prompt" pill
       // with it — the reader is no longer looking at a prompt fragment.
       const arrived = x.aiTitle?.trim() ? headline(x.aiTitle) : null;
@@ -6602,7 +6466,7 @@ async function renderSessionDetail(
       // say so. A session whose transcript predates the effort field re-renders
       // byte-identical SVG, and would pay for it by yanking focus to the first
       // bar. See `effortChangesTimeline`, which owns that predicate.
-      if (effortChangesTimeline(x, extrasRowIds)) rebuildTimeline?.();
+      if (effortChangesTimeline(x, extrasRowIds)) rebuildOpenTimeline();
     },
     // The REJECTION handler, passed as `then`'s second argument rather than
     // chained as a `.catch`: chained, it also catches whatever the success

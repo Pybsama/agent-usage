@@ -843,6 +843,15 @@ const INDEX_HTML = `<!doctype html>
     }
   }
   * { box-sizing: border-box; }
+  /* Reserve the scrollbar's column whether or not one is showing. The drill-down
+     sheet locks the page with overflow:hidden on the body while it is up, which
+     takes the vertical scrollbar away — on a classic-scrollbar platform (any
+     mouse on macOS, and Windows/Linux always) that hands ~15px back to the
+     layout, so the whole page behind the scrim jumps sideways on every open and
+     back on every close. "stable" costs the same gutter at all times and nothing
+     moves. Overlay-scrollbar setups (a trackpad Mac) never had the shift and are
+     unaffected: their scrollbar takes no layout space to reserve. */
+  html { scrollbar-gutter: stable; }
   body {
     margin: 0; background: var(--bg); color: var(--fg);
     font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -1130,10 +1139,76 @@ const INDEX_HTML = `<!doctype html>
        specificity, so they won every time. The override now lives directly
        below them — see the end of the live-panel block. */
   }
-  /* Clicked-subagent detail panel, directly under the waterfall inside the same
-     panel — a divider row, not nested panel chrome (same call as .prompt-row). */
-  .agent-detail { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
-  .agent-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  /* --- The subagent drill-down SHEET (src/agentsheet.ts) -------------------
+     A full-screen overlay, not a panel under the chart: a 200-message agent's
+     report has nothing to do with the waterfall's width, and the inline slot it
+     replaced pushed the rest of the page down by hundreds of px on every click.
+     Both halves are FIXED and mounted inside #app, so the page behind them does
+     not move and a route change disposes them with everything else. */
+  .agent-scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, .62);
+    z-index: 200; }
+  .agent-sheet { position: fixed; inset: 2.2vh 2.2vw; z-index: 201;
+    display: grid; grid-template-rows: auto minmax(0, 1fr);
+    background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; box-shadow: 0 24px 70px rgba(0, 0, 0, .55); }
+  /* The dialog takes focus on open (tabindex="-1"); a focus ring around the
+     whole viewport-sized box says nothing and looks like a rendering fault. */
+  .agent-sheet:focus { outline: none; }
+  .sheet-head { display: flex; align-items: flex-start; gap: 14px;
+    padding: 12px 16px 10px; border-bottom: 1px solid var(--border);
+    background: var(--panel); }
+  .sheet-title { flex: 1; min-width: 0; }
+  /* An <h2> (it is the dialog's heading, and what aria-labelledby names), so the
+     margin, weight and size the UA would give one are restated here — every
+     CHILD sets its own size, and an h2's 0.83em margins would push the stat
+     strip down for nothing. */
+  .sheet-title-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    margin: 0; font-size: 13px; font-weight: 400; }
+  .sheet-title-row .agent-type { font-size: 15px; }
+  /* Facts the timeline span already carries, so a deep-linked sheet has them
+     before its own fetch lands. Wraps rather than scrolls: a narrow window gets
+     two rows of stats, not a clipped one. */
+  .sheet-stats { display: flex; gap: 20px; flex-wrap: wrap; margin-top: 7px; }
+  .sheet-stat .k { font-size: 9.5px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); }
+  .sheet-stat .v { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .sheet-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .sheet-btn { font: inherit; font-size: 11.5px; line-height: 1; padding: 6px 10px;
+    border-radius: 6px; cursor: pointer; background: var(--panel2);
+    border: 1px solid var(--border); color: var(--fg); }
+  /* :hover folded into the shared small-button rule further down, with
+     .show-more, .copy-btn and .expand-btn — this one lit border-color alone
+     while every other small outline button on the page also lifts its text to
+     --fg, so the sheet's buttons were the only ones that half-responded. */
+  /* The selected layout. Same treatment as .tab.active — a filled --border chip
+     in foreground ink — and NOT the accent fill it replaced: white-on-accent was
+     the one hardcoded colour left in the sheet, and in the dark theme it
+     measured 2.85:1 against #4c9aff, under the 4.5:1 floor for 11.5px text. */
+  .sheet-btn.on { background: var(--border); border-color: var(--border);
+    color: var(--fg); font-weight: 600; }
+  /* The layout that is not built yet. Rendered rather than hidden so the pair
+     reads as a choice that exists, and clearly dead so it is not a broken one. */
+  .sheet-btn:disabled { opacity: .45; cursor: default; }
+  .sheet-x { font-size: 15px; padding: 4px 9px; }
+  /* The ONLY scroll container in the sheet — the head stays put above it, and
+     the body's own scrollTop is what a "show more" restores. Focusable
+     (tabindex="0" in agentsheet.ts) because a scroll container that is not
+     focused is a scroll container the keyboard cannot drive. */
+  .sheet-body { overflow-y: auto; padding: 16px 22px 40px; }
+  /* …which means the blocks inside it must NOT scroll on their own. .prompt-body
+     caps at 60vh with its own scrollbar for the prompts panel, where it is one
+     row among many in a scrolling page; in here that made a 25,700-char report a
+     540px porthole inside a 770px box that had nothing to scroll, and every
+     "show more" reset the INNER scroller, losing the reader's place. One
+     scroller, and it is the body. */
+  .sheet-body .prompt-body { max-height: none; overflow: visible; }
+  /* Centred, not left-pinned: the sheet is 95vw, so at 1500px the 900px column
+     sat against the left edge under 511px of dead margin. */
+  .agent-detail { max-width: 900px; margin-inline: auto; }
+  /* Nothing-to-show copy: the reason a prompt or a report is missing. Sits at
+     body font size rather than in fine print — when it is all there is, it is
+     the answer, not a footnote. */
+  .agent-empty { color: var(--muted); margin-top: 8px; }
   .agent-type { color: var(--fg); font-weight: 650; }
   .agent-tools { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   .agent-block { margin-top: 8px; }
@@ -1150,6 +1225,26 @@ const INDEX_HTML = `<!doctype html>
   /* Same story for the "N more chars" note: its 18px indent is the prompt-row
      twisty's, and there is no twisty in this panel. */
   .agent-detail .prompt-cut { margin-left: 0; }
+  /* NARROW WINDOWS: give the head back to the body. The stat strip wraps (see
+     .sheet-stats), and on a phone-width viewport five stats at a 20px gap wrap
+     to five stacked rows — measured at 390px, a 382px head inside a 765px sheet,
+     so HALF the overlay was chrome and the report the reader opened got the
+     rest. Tighter gaps and label/value on one line put it back to ~200px without
+     dropping a single number. */
+  @media (max-width: 560px) {
+    .sheet-head { padding: 10px 12px 8px; gap: 6px; flex-wrap: wrap; }
+    /* The five buttons are 213px wide and never shrink, so at 390px they left
+       the title column 126px: the title wrapped to three lines and every stat
+       took a row of its own. On their own row (and above, where a sheet's close
+       control belongs on a phone) the title and stats get the full width. */
+    .sheet-actions { order: -1; width: 100%; justify-content: flex-end; }
+    /* Label and value on one line rather than stacked, at a tighter gap: five
+       stats then fit two rows instead of five. Nothing is dropped — every
+       number the wide layout states is still stated. */
+    .sheet-stats { gap: 3px 14px; margin-top: 4px; }
+    .sheet-stat { display: flex; align-items: baseline; gap: 5px; }
+    .sheet-stat .v { font-size: 12.5px; }
+  }
   .show-more { background: none; border: 1px solid var(--border); color: var(--muted);
     border-radius: 6px; padding: 2px 9px; font: inherit; font-size: 11px; cursor: pointer;
     margin-top: 6px; }
@@ -1161,7 +1256,8 @@ const INDEX_HTML = `<!doctype html>
   /* One hover treatment for every small outline button. Must stay ABOVE
      .copy-btn.copied: equal specificity, so source order decides whether
      hovering a just-copied button drops it back out of the accent colour. */
-  .expand-btn:hover, .show-more:hover, .copy-btn:hover, .tl-effort-toggle:hover {
+  .expand-btn:hover, .show-more:hover, .copy-btn:hover, .tl-effort-toggle:hover,
+  .sheet-btn:hover:not(:disabled) {
     color: var(--fg); border-color: var(--accent); }
   .copy-btn.copied { color: var(--accent); border-color: var(--accent); }
   .split-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
