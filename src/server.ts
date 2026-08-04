@@ -82,13 +82,18 @@ export {
   collectAgentDetail,
   collectAgentPromptPreview,
   collectAgentPromptPreviews,
+  collectAgentSteps,
   collectSessionEfforts,
   collectSessionPrompts,
   collectSessionTools,
   headScan,
+  type AgentFileOps,
+  type AgentStep,
+  type AgentSteps,
   type PromptCost,
   type PromptCostBuckets,
   resolveSourceFile,
+  toolSummary,
 } from "./transcripts";
 export { newestFileMtimeMs } from "./routes";
 

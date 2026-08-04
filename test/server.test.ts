@@ -19,6 +19,7 @@ import {
   collectAgentDetail,
   collectAgentPromptPreview,
   collectAgentPromptPreviews,
+  collectAgentSteps,
   collectSessionEfforts,
   collectSessionPrompts,
   collectSessionTools,
@@ -27,9 +28,11 @@ import {
   resolveSourceFile,
   newestFileMtimeMs,
   startServer,
+  toolSummary,
   type RunningServer,
 } from "../src/server";
 import type { UsageRow } from "../src/parse";
+import { costForTokens } from "../src/pricing";
 import { applyHookEvent, IN_TOOL_MAX_AGE_MS, TOLD_WORKING_TRUST_MS } from "../src/livestate";
 import { HeartbeatStore } from "../src/heartbeat";
 import { parseHookEvent } from "../src/events";
@@ -2766,6 +2769,1160 @@ describe("GET /api/session-agent", () => {
     expect(Object.hasOwn(previews, "__proto__")).toBe(true);
     expect(JSON.parse(JSON.stringify(previews)).__proto__).toBe("Odd id, real prompt.");
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});
+
+describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
+  // Own store + server for the same reason the suite above has one: these rows
+  // point at hand-written transcripts under a temp dir.
+  let sdir: string;
+  let sstore: SqliteStore;
+  let srunning: RunningServer;
+  let sbase: string;
+
+  const srow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+    dedupKey: `${over.messageId} req`,
+    requestId: "req",
+    timestamp: "2026-08-01T10:00:00.000Z",
+    model: "claude-opus-4-8",
+    project: "/Users/rune/source/private/torrent-manager",
+    sessionId: "st1",
+    sourceFile: "/nowhere.jsonl",
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId: null,
+    ...over,
+  });
+
+  const sget = async (path: string) => {
+    const r = await fetch(sbase + path);
+    return { status: r.status, body: await r.json() };
+  };
+
+  const jline = (o: Record<string, unknown>) => JSON.stringify(o) + "\n";
+  /** Base + n seconds, so `durMs` is a fact the fixture states rather than luck. */
+  const at = (n: number) => new Date(Date.UTC(2026, 7, 1, 10, 0, 0) + n * 1000).toISOString();
+  const txt = (text: string) => ({ type: "text", text });
+  /**
+   * A content-free thinking block — the shape all but 237 of the 39,193 real ones
+   * on this box have (measured 2026-08-04), the rest carrying prose this route
+   * does not serve. See `AgentSteps.thinkTurns` for what counting them means.
+   */
+  const think = () => ({ type: "thinking", thinking: "", signature: "sig" });
+  const use = (id: string, name: string, input: Record<string, unknown> = {}) => ({
+    type: "tool_use",
+    id,
+    name,
+    input,
+  });
+  const res = (id: string, content: unknown, isError = false) => ({
+    type: "tool_result",
+    tool_use_id: id,
+    content,
+    ...(isError ? { is_error: true } : {}),
+  });
+  const sUser = (sessionId: string, content: unknown, ts: string, extra = {}) =>
+    jline({
+      type: "user",
+      isSidechain: true,
+      sessionId,
+      timestamp: ts,
+      message: { role: "user", content },
+      ...extra,
+    });
+  /**
+   * ONE assistant turn, written the way the real writer writes it: one JSONL
+   * LINE PER CONTENT BLOCK, every line repeating the turn's `message.id` and its
+   * identical input/cache usage, and `output_tokens` a STUB on all but the last
+   * line, where the turn's real output count lands.
+   *
+   * This is the shape the fixtures have to be in, and the reason is that the
+   * obvious alternative — one line holding the turn's blocks in an array — is
+   * not what the corpus contains. Measured 2026-08-04 on the acceptance agent
+   * (a90d49e22f80caafe, 475 lines): 272 assistant lines carry 180 distinct
+   * `message.id`s, 77 of those turns span more than one line, and a turn's
+   * non-final lines report `output_tokens: 1` or `5` against a real 306 or 318.
+   * A fixture that puts a turn on one line therefore exercises neither the
+   * grouping nor the stub, and the per-line cost bug this suite now pins was
+   * invisible to it — it summed to 1.21× the truth on that agent, 1.81× across
+   * all 8,442 agent feeds on this box, and 33× on the worst one.
+   */
+  let turnSeq = 0;
+  const sAsst = (
+    sessionId: string,
+    blocks: unknown[],
+    ts: string,
+    extra: Record<string, unknown> = {},
+    outTok = 100,
+  ) => {
+    const id = `msg_${++turnSeq}`;
+    return blocks
+      .map((b, i) =>
+        jline({
+          type: "assistant",
+          isSidechain: true,
+          sessionId,
+          timestamp: ts,
+          message: {
+            id,
+            role: "assistant",
+            model: "claude-opus-4-8",
+            content: [b],
+            // The stub, then the truth: only the LAST line of a turn reports it.
+            usage: {
+              input_tokens: 10,
+              output_tokens: i === blocks.length - 1 ? outTok : 1,
+            },
+          },
+          ...extra,
+        }),
+      )
+      .join("");
+  };
+
+  /**
+   * The same turn on ONE line, blocks in an array.
+   *
+   * A real but vanishingly rare shape — 1 line of 29,086 in the corpus — kept as
+   * a case because the collector must not depend on the split, not because it is
+   * what fixtures should be written in.
+   */
+  const sAsstOneLine = (sessionId: string, blocks: unknown[], ts: string, extra = {}) =>
+    jline({
+      type: "assistant",
+      isSidechain: true,
+      sessionId,
+      timestamp: ts,
+      message: {
+        id: `msg_${++turnSeq}`,
+        role: "assistant",
+        model: "claude-opus-4-8",
+        content: blocks,
+        usage: { input_tokens: 10, output_tokens: 100 },
+      },
+      ...extra,
+    });
+
+  /** The worktree root the real corpus puts an agent's private checkout under. */
+  const WT = "/Users/rune/source/private/claude-usage/.claude/worktrees/agent-b1";
+
+  beforeAll(async () => {
+    sdir = mkdtempSync(join(tmpdir(), "claude-usage-steps-"));
+    sstore = new SqliteStore(join(sdir, "s.db"), { host: "test-host" });
+
+    // The numbering below is SHARED with the `/api/session-agent` suite above and
+    // deliberately has gaps: fixture N here is fixture N there, so a claim about
+    // both halves of the merged response can name one number. 4 (pre-warmed), 5
+    // (no final report) and 8 (both texts past the 100k cap) are prompt/report
+    // fixtures with nothing to say about a feed and are simply not rebuilt here;
+    // 10 and 11 are this suite's own, and have no counterpart above.
+
+    // 1. Session-nested layout, and the suite's main fixture: narration, tool
+    //    calls with results, an error, a call whose result never comes back, a
+    //    thinking-only turn, and file paths under a worktree.
+    const nested = join(sdir, "st1", "subagents");
+    mkdirSync(nested, { recursive: true });
+    const nestedFile = join(nested, "agent-b1.jsonl");
+    writeFileSync(
+      nestedFile,
+      sUser("st1", "Fix the server route.", at(0)) +
+        sAsst("st1", [txt("I'll read the route first.")], at(1)) +
+        sAsst("st1", [use("t1", "Read", { file_path: `${WT}/src/server.ts` })], at(2)) +
+        sUser("st1", [res("t1", "export function startServer() {}")], at(3)) +
+        // A thinking-only turn: no step at all, but it must still be counted.
+        sAsst("st1", [think()], at(4)) +
+        sAsst(
+          "st1",
+          [
+            txt("Now the edit."),
+            use("t2", "Edit", { file_path: `${WT}/src/server.ts` }),
+            use("t3", "Bash", { description: "Run the tests", command: "bun test" }),
+          ],
+          at(5),
+        ) +
+        sUser("st1", [res("t2", "ok"), res("t3", "1 fail", true)], at(9)) +
+        // A tool call whose result NEVER arrives (the agent was interrupted).
+        sAsst("st1", [use("t4", "Grep", { pattern: "TODO", path: `${WT}/src` })], at(10)) +
+        sAsst("st1", [txt("Done — one test still fails.")], at(11)),
+    );
+    sstore.upsert(srow({ messageId: "b1", sessionId: "st1", agentId: "b1", sourceFile: nestedFile }));
+    sstore.upsert(srow({ messageId: "b0", sessionId: "st1", sourceFile: join(sdir, "st1.jsonl") }));
+
+    // 2. Workflow-nested layout.
+    const wfDir = join(sdir, "st2", "subagents", "workflows", "wf_abc123");
+    mkdirSync(wfDir, { recursive: true });
+    const wfFile = join(wfDir, "agent-b2.jsonl");
+    writeFileSync(
+      wfFile,
+      sUser("st2", "Workflow step two.", at(0)) +
+        sAsst("st2", [use("w1", "Glob", { pattern: "**/*.ts" })], at(1)) +
+        sUser("st2", [res("w1", "src/a.ts")], at(2)) +
+        sAsst("st2", [txt("step two done")], at(3)),
+    );
+    sstore.upsert(srow({ messageId: "b2", sessionId: "st2", agentId: "b2", sourceFile: wfFile }));
+
+    // 3. Flat project-level layout.
+    const flatFile = join(sdir, "agent-b3.jsonl");
+    writeFileSync(
+      flatFile,
+      sUser("st3", "Search the repo", at(0)) +
+        sAsst("st3", [use("f1", "Grep", { pattern: "parse", path: "/repo/src" })], at(1)) +
+        sUser("st3", [res("f1", "src/parse.ts:1")], at(2)) +
+        sAsst("st3", [txt("Found it at src/parse.ts")], at(3)),
+    );
+    sstore.upsert(srow({ messageId: "b3", sessionId: "st3", agentId: "b3", sourceFile: flatFile }));
+
+    // 6. Main-transcript FALLBACK with the agent's lines still in it: filtered by
+    //    `agentId`, and a replayed line of another session dropped by sessionId.
+    const mainFile = join(sdir, "st6.jsonl");
+    writeFileSync(
+      mainFile,
+      jline({
+        type: "assistant",
+        sessionId: "st6",
+        timestamp: at(0),
+        message: { role: "assistant", content: [txt("parent narration")] },
+      }) +
+        jline({
+          type: "assistant",
+          sessionId: "st6",
+          agentId: "b6",
+          timestamp: at(1),
+          message: {
+            role: "assistant",
+            model: "claude-opus-4-8",
+            content: [use("m1", "Read", { file_path: "/repo/src/store.ts" })],
+            usage: { input_tokens: 5, output_tokens: 50 },
+          },
+        }) +
+        jline({
+          type: "user",
+          sessionId: "st6",
+          agentId: "b6",
+          timestamp: at(3),
+          message: { role: "user", content: [res("m1", "class SqliteStore {}")] },
+        }) +
+        jline({
+          type: "assistant",
+          sessionId: "st6",
+          agentId: "b6",
+          timestamp: at(4),
+          message: { role: "assistant", content: [txt("agent report in main file")] },
+        }) +
+        jline({
+          type: "assistant",
+          sessionId: "other",
+          agentId: "b6",
+          timestamp: at(5),
+          message: { role: "assistant", content: [txt("NOT this session")] },
+        }),
+    );
+    sstore.upsert(srow({ messageId: "b6", sessionId: "st6", agentId: "b6", sourceFile: mainFile }));
+
+    // 7. Indexed agent file that is gone from disk.
+    sstore.upsert(
+      srow({ messageId: "b7", sessionId: "st7", agentId: "b7", sourceFile: join(sdir, "agent-gone.jsonl") }),
+    );
+
+    // 9. The real, clickable fallback shape: a main transcript that no longer
+    //    holds a single line of the agent (agent `aside_question-f369fdb0eea526ca`
+    //    of session f9278761 resolves to a 6.3 MB transcript where 0 of 972 lines
+    //    carry a defined agentId). Synthetic, because a fixture must not be 6 MB.
+    const goneFile = join(sdir, "st9.jsonl");
+    writeFileSync(
+      goneFile,
+      jline({
+        type: "user",
+        sessionId: "st9",
+        timestamp: at(0),
+        message: { role: "user", content: "parent typed this" },
+      }) +
+        jline({
+          type: "assistant",
+          sessionId: "st9",
+          timestamp: at(1),
+          message: { role: "assistant", content: [txt("parent reply"), use("p1", "Read", { file_path: "/repo/x.ts" })] },
+        }),
+    );
+    sstore.upsert(srow({ messageId: "b9", sessionId: "st9", agentId: "b9", sourceFile: goneFile }));
+
+    // 10. The merge collision, half one: a fallback transcript holding no line of
+    //     the agent, but holding the parent's `toolUseResult` for the Task call
+    //     that launched it — so the DETAIL half recovers a real prompt while the
+    //     STEPS half has nothing and says `no-agent-lines-in-transcript`. Spread
+    //     together, the steps half's reason landed next to a present prompt and
+    //     read as "there is nothing here".
+    const recoveredFile = join(sdir, "st10.jsonl");
+    writeFileSync(
+      recoveredFile,
+      jline({
+        type: "user",
+        sessionId: "st10",
+        timestamp: at(0),
+        message: { role: "user", content: [res("L1", "launched")] },
+        toolUseResult: { agentId: "b10", prompt: "Audit the pricing table." },
+      }),
+    );
+    sstore.upsert(
+      srow({ messageId: "b10", sessionId: "st10", agentId: "b10", sourceFile: recoveredFile }),
+    );
+
+    // 11. The merge collision, half two: an agent file with a full feed and NO
+    //     substantive prompt line (a pre-warmed agent that was later given work
+    //     through some other path). The detail half says
+    //     `no-prompt-in-agent-file`; the steps half has 3 steps and no reason at
+    //     all. Spread together, the detail reason survived next to a full feed.
+    const noPromptFile = join(sdir, "st11", "subagents");
+    mkdirSync(noPromptFile, { recursive: true });
+    const npFile = join(noPromptFile, "agent-b11.jsonl");
+    writeFileSync(
+      npFile,
+      sUser("st11", "Warmup", at(0)) +
+        sAsst("st11", [txt("Working anyway.")], at(1)) +
+        sAsst("st11", [use("n1", "Read", { file_path: "/repo/src/a.ts" })], at(2)) +
+        sAsst("st11", [txt("Done.")], at(3)),
+    );
+    sstore.upsert(srow({ messageId: "b11", sessionId: "st11", agentId: "b11", sourceFile: npFile }));
+
+    srunning = await startServer({
+      heartbeatPath: null,
+      store: sstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(sdir, "no-ratelimits"),
+    });
+    sbase = `http://127.0.0.1:${srunning.port}`;
+  });
+
+  afterAll(() => {
+    srunning.stop();
+    sstore.close();
+    rmSync(sdir, { recursive: true, force: true });
+  });
+
+  test("no ?steps param: the response is exactly what it has always been", async () => {
+    const { status, body } = await sget("/api/session-agent?id=st1&agent=b1");
+    expect(status).toBe(200);
+    // The additive parameter must not have leaked ANY of its keys into the
+    // shape every existing client already parses.
+    expect(Object.keys(body).sort()).toEqual(
+      ["agentId", "available", "prompt", "promptTruncated", "result", "resultTruncated", "toolCounts"].sort(),
+    );
+    // Anything other than the literal "1" is the old shape too.
+    for (const q of ["steps=0", "steps=true", "steps=", "steps=11"]) {
+      const other = await sget(`/api/session-agent?id=st1&agent=b1&${q}`);
+      expect(other.body.steps).toBeUndefined();
+    }
+  });
+
+  test("?steps=1 merges the feed onto the detail response", async () => {
+    const { status, body } = await sget("/api/session-agent?id=st1&agent=b1&steps=1");
+    expect(status).toBe(200);
+    expect(body.agentId).toBe("b1");
+    expect(body.available).toBe(true);
+    expect(body.reason).toBeUndefined();
+    // Both halves are present: the detail half unchanged…
+    expect(body.prompt).toBe("Fix the server route.");
+    expect(body.result).toBe("Done — one test still fails.");
+    expect(body.promptTruncated).toBe(false);
+    // …and the feed half beside it.
+    expect(body.steps.map((s: any) => [s.kind, s.tool ?? s.text])).toEqual([
+      ["say", "I'll read the route first."],
+      ["tool", "Read"],
+      ["say", "Now the edit."],
+      ["tool", "Edit"],
+      ["tool", "Bash"],
+      ["tool", "Grep"],
+      ["say", "Done — one test still fails."],
+    ]);
+    expect(body.toolCounts).toEqual({ Read: 1, Edit: 1, Bash: 1, Grep: 1 });
+    expect(body.errors).toBe(1);
+    expect(body.thinkTurns).toBe(1);
+    expect(body.textOmitted).toBeUndefined();
+    // The client caches a response only when `available && result !== null`
+    // (`cacheAgentDetail` in webclient.ts). A merged response that dropped
+    // `result` would be cached as a permanent "no report" for that agent.
+    expect(body.available && body.result !== null).toBe(true);
+    // The merge is field by field, so the steps half contributes exactly these
+    // and nothing else — no second opinion on `available`, `reason`, `prompt`,
+    // `result` or `toolCounts`.
+    expect(Object.keys(body).sort()).toEqual(
+      [
+        "agentId",
+        "available",
+        "errors",
+        "files",
+        "filesPrefix",
+        "prompt",
+        "promptTruncated",
+        "result",
+        "resultTruncated",
+        "steps",
+        "thinkTurns",
+        "toolCounts",
+      ].sort(),
+    );
+    // Both collectors count tools, and the DETAIL half's answer is the one
+    // shipped. They agreed on 297 of 297 real agents, so this is a tie-break
+    // rule rather than a correction — but it has to be a rule, not a spread
+    // order nobody wrote down.
+    expect(body.toolCounts).toEqual({ Read: 1, Edit: 1, Bash: 1, Grep: 1 });
+    // No feed-level reason to give, so the key is absent entirely.
+    expect("stepsReason" in body).toBe(false);
+  });
+
+  test("the two halves' reasons never overwrite each other", async () => {
+    // Half one: the detail collector RECOVERED a prompt from the launching Task
+    // call, while the steps collector found no line of the agent at all. Under
+    // the old `{...detail, ...steps}` spread the steps half's reason landed on
+    // `reason` next to that recovered prompt, so the response simultaneously
+    // carried a real delegation prompt and said the transcript held no trace of
+    // the agent.
+    const rec = await sget("/api/session-agent?id=st10&agent=b10&steps=1");
+    expect(rec.body.prompt).toBe("Audit the pricing table.");
+    expect(rec.body.reason).toBeUndefined(); // the detail half had no complaint
+    expect(rec.body.stepsReason).toBe("no-agent-lines-in-transcript");
+    expect(rec.body.steps).toEqual([]);
+
+    // Half two, the mirror image: a full 3-step feed whose agent file records no
+    // prompt. The DETAIL half's `no-prompt-in-agent-file` is about the prompt and
+    // must survive; the steps half has no complaint and adds no key.
+    const np = await sget("/api/session-agent?id=st11&agent=b11&steps=1");
+    expect(np.body.prompt).toBeNull();
+    expect(np.body.reason).toBe("no-prompt-in-agent-file");
+    expect(np.body.steps.length).toBe(3);
+    expect("stepsReason" in np.body).toBe(false);
+    // The two vocabularies are NOT the same set: `no-prompt-in-agent-file` is a
+    // question about the prompt, and `stepsReason` can never say it.
+    expect(np.body.stepsReason).toBeUndefined();
+
+    // The client's "no steps to show" state keys on `stepsReason`, which is the
+    // only field that answers "why is the feed empty" — `reason` cannot, since
+    // it is answering a different question in both fixtures above.
+    expect(rec.body.stepsReason !== undefined && rec.body.steps.length === 0).toBe(true);
+  });
+
+  test("?steps=1 reads the workflow-nested and flat layouts the same way", async () => {
+    const wf = await sget("/api/session-agent?id=st2&agent=b2&steps=1");
+    expect(wf.body.available).toBe(true);
+    expect(wf.body.result).toBe("step two done");
+    expect(wf.body.steps.map((s: any) => s.kind)).toEqual(["tool", "say"]);
+    expect(wf.body.steps[0].summary).toBe("**/*.ts");
+
+    const flat = await sget("/api/session-agent?id=st3&agent=b3&steps=1");
+    expect(flat.body.available).toBe(true);
+    expect(flat.body.steps.map((s: any) => s.kind)).toEqual(["tool", "say"]);
+    expect(flat.body.steps[0].summary).toBe("/parse/ src");
+    expect(flat.body.steps[0].out).toBe("src/parse.ts:1");
+  });
+
+  test("main-transcript fallback: lines filtered by agentId, other sessions dropped", async () => {
+    const { body } = await sget("/api/session-agent?id=st6&agent=b6&steps=1");
+    expect(body.available).toBe(true);
+    expect(body.steps.map((s: any) => s.kind)).toEqual(["tool", "say"]);
+    expect(body.steps[0].tool).toBe("Read");
+    expect(body.steps[0].durMs).toBe(2000);
+    expect(body.steps[1].text).toBe("agent report in main file");
+    // Neither the parent's own narration nor the replayed other-session line.
+    expect(JSON.stringify(body.steps)).not.toContain("parent narration");
+    expect(JSON.stringify(body.steps)).not.toContain("NOT this session");
+  });
+
+  test("fallback file with no lines of the agent: empty feed, its own reason", async () => {
+    const { status, body } = await sget("/api/session-agent?id=st9&agent=b9&steps=1");
+    expect(status).toBe(200);
+    expect(body.available).toBe(true);
+    expect(body.steps).toEqual([]);
+    expect(body.files).toEqual([]);
+    expect(body.toolCounts).toEqual({});
+    // The SAME key `collectAgentDetail` uses — one reason vocabulary, not two.
+    expect(body.reason).toBe("no-agent-lines-in-transcript");
+    // The parent's own tool call must not be counted as this agent's work.
+    expect(body.thinkTurns).toBe(0);
+  });
+
+  test("a missing transcript is available:false, and the feed is empty not absent", async () => {
+    const { status, body } = await sget("/api/session-agent?id=st7&agent=b7&steps=1");
+    expect(status).toBe(200);
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("file-missing");
+    expect(body.steps).toEqual([]);
+    expect(body.errors).toBe(0);
+  });
+
+  test("400/404 semantics match /api/session-agent exactly", async () => {
+    expect((await sget("/api/session-agent?agent=b1&steps=1")).status).toBe(400);
+    expect((await sget("/api/session-agent?id=st1&steps=1")).status).toBe(400);
+    expect((await sget("/api/session-agent?id=st2&agent=b1&steps=1")).status).toBe(404);
+    expect((await sget("/api/session-agent?id=st1&agent=nope&steps=1")).status).toBe(404);
+  });
+
+  test("a tool call whose result never arrives keeps its step", async () => {
+    const { body } = await sget("/api/session-agent?id=st1&agent=b1&steps=1");
+    const grep = body.steps.find((s: any) => s.tool === "Grep");
+    // The step is the CALL; the result is a later, separate fact about it. An
+    // agent killed mid-Grep still did the Grep, and dropping the step would
+    // silently shorten the story it tells.
+    expect(grep).toBeDefined();
+    expect(grep.summary).toBe("/TODO/ src");
+    expect(grep.out).toBeUndefined();
+    expect(grep.outChars).toBeUndefined();
+    expect(grep.durMs).toBeUndefined();
+    expect(grep.err).toBeUndefined();
+    // …while the calls that DID get a result carry all four.
+    const read = body.steps.find((s: any) => s.tool === "Read");
+    expect(read.out).toBe("export function startServer() {}");
+    expect(read.outChars).toBe(32);
+    expect(read.durMs).toBe(1000);
+    const bash = body.steps.find((s: any) => s.tool === "Bash");
+    expect(bash.err).toBe(true);
+    expect(bash.durMs).toBe(4000);
+  });
+
+  test("output tokens and cost land on the turn's FIRST step only", async () => {
+    const { body } = await sget("/api/session-agent?id=st1&agent=b1&steps=1");
+    // The three-block turn: say + Edit + Bash, written as the real writer writes
+    // it — three LINES sharing one message.id. The API bills the TURN.
+    const turn = body.steps.slice(2, 5);
+    expect(turn.map((s: any) => s.outTok)).toEqual([100, undefined, undefined]);
+    expect(turn[0].costUSD).toBeGreaterThan(0);
+    expect(turn[1].costUSD).toBeUndefined();
+    expect(turn[2].costUSD).toBeUndefined();
+  });
+
+  test("a turn SPLIT across lines is billed once, at its final output count", async () => {
+    // The regression this pins, and the shape 43% of a real agent's turns are
+    // in: one `message.id`, one line per block, the SAME input/cache usage
+    // repeated on every line, and `output_tokens` a stub until the last.
+    //
+    // Attributing per line — which is what `let first = true` inside the
+    // line handler did — charged the turn's cached input once per block and took
+    // the STUB as the output count. On the acceptance agent that summed to
+    // $19.63 against a true $16.29 (1.21×), 1.81× across the whole corpus and
+    // 33× on the worst agent in it. The turn is one billed response; it gets one charge.
+    const f = join(sdir, "agent-b24.jsonl");
+    const id = "msg_split";
+    const line = (block: unknown, outTok: number) =>
+      jline({
+        type: "assistant",
+        isSidechain: true,
+        sessionId: "st24",
+        timestamp: at(1),
+        message: {
+          id,
+          role: "assistant",
+          model: "claude-opus-4-8",
+          content: [block],
+          usage: {
+            input_tokens: 7,
+            output_tokens: outTok,
+            cache_read_input_tokens: 50_000,
+            cache_creation: { ephemeral_5m_input_tokens: 900 },
+          },
+        },
+      });
+    writeFileSync(
+      f,
+      sUser("st24", "Split turn.", at(0)) +
+        line(txt("Reading it now."), 1) +
+        line(use("s1", "Read", { file_path: "/r/a.ts" }), 412),
+    );
+    const d = await collectAgentSteps(f, "st24", "b24");
+    expect(d.steps.map((s) => s.kind)).toEqual(["say", "tool"]);
+    // Once, on the first step of the turn — not once per line.
+    expect(d.steps[1]!.outTok).toBeUndefined();
+    expect(d.steps[1]!.costUSD).toBeUndefined();
+    // …and the count is the LAST line's 412, never the leading stub 1.
+    expect(d.steps[0]!.outTok).toBe(412);
+    // The whole turn's cost, computed from the usage the lines repeat, charged
+    // exactly once. Anchored to `costForTokens` rather than to a literal so the
+    // assertion is about attribution and does not move when prices do.
+    const expected = costForTokens("claude-opus-4-8", {
+      input: 7,
+      output: 412,
+      cacheRead: 50_000,
+      cacheWrite5m: 900,
+      cacheWrite1h: 0,
+    });
+    expect(d.steps[0]!.costUSD).toBeCloseTo(expected, 10);
+    const total = d.steps.reduce((a, s) => a + (s.costUSD ?? 0), 0);
+    expect(total).toBeCloseTo(expected, 10);
+    // The pre-fix behaviour, stated so the regression is unmistakable: two lines
+    // each charging the full 50k cached read came to nearly twice the truth.
+    expect(total).toBeLessThan(expected * 1.5);
+  });
+
+  test("a whole turn on ONE line is billed once too", async () => {
+    // The other real shape — 1 line of 29,086 in the corpus — where the blocks
+    // sit in one array. The grouping key is `message.id` either way, so this
+    // must come out the same as the split case above.
+    const f = join(sdir, "agent-b25.jsonl");
+    writeFileSync(
+      f,
+      sUser("st25", "One line.", at(0)) +
+        sAsstOneLine(
+          "st25",
+          [txt("Doing it."), use("o1", "Read", { file_path: "/r/a.ts" })],
+          at(1),
+        ),
+    );
+    const d = await collectAgentSteps(f, "st25", "b25");
+    expect(d.steps.map((s) => s.outTok)).toEqual([100, undefined]);
+    expect(d.steps[1]!.costUSD).toBeUndefined();
+    expect(d.steps[0]!.costUSD).toBeGreaterThan(0);
+  });
+
+  test("consecutive turns are separate charges; an id-less line is its own turn", async () => {
+    // Two DIFFERENT message.ids must not merge, and a line with no id at all
+    // (older writers, and every line of the main-transcript fallback fixture)
+    // must not merge with the next id-less line either — `null === null` would
+    // have folded a whole file into one turn and billed it once.
+    const f = join(sdir, "agent-b26.jsonl");
+    const idless = (block: unknown) =>
+      jline({
+        type: "assistant",
+        isSidechain: true,
+        sessionId: "st26",
+        timestamp: at(1),
+        message: {
+          role: "assistant",
+          model: "claude-opus-4-8",
+          content: [block],
+          usage: { input_tokens: 3, output_tokens: 9 },
+        },
+      });
+    writeFileSync(
+      f,
+      sUser("st26", "Two turns.", at(0)) +
+        sAsst("st26", [txt("first turn")], at(1), {}, 11) +
+        sAsst("st26", [txt("second turn")], at(2), {}, 22) +
+        idless(txt("no id A")) +
+        idless(txt("no id B")),
+    );
+    const d = await collectAgentSteps(f, "st26", "b26");
+    expect(d.steps.map((s) => s.outTok)).toEqual([11, 22, 9, 9]);
+    expect(d.steps.every((s) => (s.costUSD ?? 0) > 0)).toBe(true);
+  });
+
+  test("thinking is a response-level COUNT, never a per-step flag", async () => {
+    // Shaped like the acceptance agent (a90d49e22f80caafe of session 6ef8ee8e),
+    // whose 46 is the number pinned here. What that 46 counts is defined once,
+    // on `AgentSteps.thinkTurns` — thinking BLOCKS, one per transcript line —
+    // and is deliberately not restated here or in the README.
+    //
+    // The design point this test holds is the other one: it is a response-level
+    // count and never a per-step flag. The prototype ships a per-step `thought`
+    // marker; nothing in this payload does.
+    const f = join(sdir, "agent-b13.jsonl");
+    let body = sUser("st13", "Think hard about this.", at(0));
+    for (let i = 0; i < 46; i++) body += sAsst("st13", [think()], at(i + 1));
+    body += sAsst("st13", [txt("Thought about it.")], at(60));
+    writeFileSync(f, body);
+
+    const d = await collectAgentSteps(f, "st13", "b13");
+    expect(d.thinkTurns).toBe(46);
+    expect(d.steps.length).toBe(1);
+    expect(d.steps[0]!.kind).toBe("say");
+    // Nothing anywhere in the payload carries a per-step thinking marker.
+    expect(JSON.stringify(d)).not.toContain("thought");
+    expect(JSON.stringify(d)).not.toContain("thinking");
+  });
+
+  test("a tool named __proto__ lands as a plain own key", async () => {
+    const f = join(sdir, "agent-b14.jsonl");
+    writeFileSync(
+      f,
+      sUser("st14", "Call the odd tool.", at(0)) +
+        sAsst("st14", [use("x1", "__proto__"), use("x2", "constructor"), use("x3", "Read", { file_path: "/r/a.ts" })], at(1)) +
+        sAsst("st14", [txt("done")], at(2)),
+    );
+    const d = await collectAgentSteps(f, "st14", "b14");
+    expect(d.toolCounts["__proto__"]).toBe(1);
+    expect(d.toolCounts["constructor"]).toBe(1);
+    expect(Object.keys(d.toolCounts).sort()).toEqual(["Read", "__proto__", "constructor"]);
+    expect(JSON.parse(JSON.stringify(d.toolCounts)).__proto__).toBe(1);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  test("previews are capped at 600 chars and the response budget is enforced", async () => {
+    const f = join(sdir, "agent-b15.jsonl");
+    writeFileSync(
+      f,
+      sUser("st15", "Read the big file.", at(0)) +
+        sAsst("st15", [use("g1", "Bash", { description: "cat it", command: "c".repeat(5_000) })], at(1)) +
+        sUser("st15", [res("g1", "o".repeat(9_000))], at(2)),
+    );
+    const d = await collectAgentSteps(f, "st15", "b15");
+    const s = d.steps[0]!;
+    expect(s.out!.startsWith("o".repeat(600))).toBe(true);
+    expect(s.out).toContain("8,400 more chars");
+    // `outChars` is the TRUE size, so the cap is a visible fact rather than a
+    // silent one — the client can say "showing 600 of 9,000".
+    expect(s.outChars).toBe(9_000);
+    expect(s.input!.length).toBeLessThan(700);
+    // The one-line summary is never capped: it is already one line.
+    expect(s.summary).toBe("cat it");
+
+    // Budget spent: later previews go, skeletons stay, and the response says so.
+    // Sized off the input's own length so the test states WHERE the budget runs
+    // out (between this step's input and its output) rather than guessing.
+    const tight = await collectAgentSteps(f, "st15", "b15", { textBudget: s.input!.length + 1 });
+    expect(tight.textOmitted).toBe(true);
+    expect(tight.steps[0]!.input).toBeDefined(); // first preview fit
+    expect(tight.steps[0]!.out).toBeUndefined(); // second did not
+    expect(tight.steps[0]!.outChars).toBe(9_000); // …but the skeleton survives
+    expect(tight.steps[0]!.summary).toBe("cat it");
+    expect(tight.steps[0]!.durMs).toBe(1000);
+  });
+
+  test("the text budget LATCHES: previews never reappear further down the feed", async () => {
+    // Tested per step, the budget is non-monotonic: a 4,000-char narration is
+    // refused and the 12-char one right after it fits, so a feed that already
+    // said it had run out starts showing previews again — and the reader cannot
+    // tell a step that had nothing to say from one that could not afford to.
+    const f = join(sdir, "agent-b27.jsonl");
+    writeFileSync(
+      f,
+      sUser("st27", "Say things.", at(0)) +
+        sAsst("st27", [txt("x".repeat(200))], at(1)) +
+        sAsst("st27", [txt("y".repeat(4_000))], at(2)) +
+        sAsst("st27", [txt("tiny")], at(3)),
+    );
+    // Room for the first narration and nothing after it.
+    const d = await collectAgentSteps(f, "st27", "b27", { textBudget: 300 });
+    expect(d.textOmitted).toBe(true);
+    expect(d.steps.map((s) => s.text)).toEqual(["x".repeat(200), undefined, undefined]);
+    // The short one WOULD have fit in what was left — that is the bug.
+    expect("tiny".length).toBeLessThan(300 - 200);
+  });
+
+  test("a budget-starved say step keeps textChars, so the row still says something", async () => {
+    // Without this the step degrades to a bare `{ kind, ts }`: a blank line in
+    // the feed with nothing to render and nothing to explain itself with. The
+    // narration counterpart of `outChars` — the client says "narration omitted
+    // (4,000 chars)" instead of drawing an empty row.
+    const f = join(sdir, "agent-b28.jsonl");
+    writeFileSync(
+      f,
+      sUser("st28", "Say things.", at(0)) + sAsst("st28", [txt("z".repeat(4_000))], at(1)),
+    );
+    const d = await collectAgentSteps(f, "st28", "b28", { textBudget: 10 });
+    const s = d.steps[0]!;
+    expect(d.textOmitted).toBe(true);
+    expect(s.text).toBeUndefined();
+    expect(s.textChars).toBe(4_000);
+    // And it is present when the text is too, so the client has one rule.
+    const full = await collectAgentSteps(f, "st28", "b28");
+    expect(full.steps[0]!.text).toBe("z".repeat(4_000));
+    expect(full.steps[0]!.textChars).toBe(4_000);
+  });
+
+  test("the truncation banner counts what was actually cut, and reads the same everywhere", async () => {
+    // Two bugs in one line of arithmetic. The banner used to report `s.length - n`
+    // while `capPromptText` may keep only `n - 1` chars, because a cut landing
+    // between the halves of a surrogate pair steps back one to avoid emitting a
+    // lone high surrogate — so an emoji-heavy result under-reported by one.
+    const f = join(sdir, "agent-b29.jsonl");
+    // 601 chars: 599 filler + one astral emoji (2 UTF-16 units) straddling 600.
+    const emoji = "a".repeat(599) + "😀" + "b".repeat(400);
+    writeFileSync(
+      f,
+      sUser("st29", "Emoji.", at(0)) +
+        sAsst("st29", [use("e1", "Bash", { description: "d" })], at(1)) +
+        sUser("st29", [res("e1", emoji)], at(2)),
+    );
+    const d = await collectAgentSteps(f, "st29", "b29");
+    const out = d.steps[0]!.out!;
+    const [kept, banner] = [out.slice(0, out.indexOf("\n… [")), out.slice(out.indexOf("\n… ["))];
+    // The cut stepped back off the surrogate, so 599 chars were kept, not 600…
+    expect(kept.length).toBe(599);
+    // …and the banner names the 402 that went, not the 401 a `length - n` would.
+    expect(banner).toBe(`\n… [${emoji.length - kept.length} more chars]`);
+    expect(banner).toContain("402 more chars");
+    // Thousands grouping is fixed, not `toLocaleString()`: the same transcript
+    // must not ship "8,400" here and "8.400" on a box started under a European
+    // locale, since this string is inside a payload field clients parse.
+    expect(d.steps[0]!.outChars).toBe(1_001);
+  });
+
+  // --- Path shortening --------------------------------------------------------
+
+  const pathFixture = (name: string, session: string, agent: string, paths: string[]) => {
+    const f = join(sdir, `agent-${name}.jsonl`);
+    let body = sUser(session, "Touch some files.", at(0));
+    paths.forEach((p, i) => {
+      body += sAsst(session, [use(`p${i}`, "Read", { file_path: p })], at(i + 1));
+    });
+    writeFileSync(f, body);
+    return collectAgentSteps(f, session, agent);
+  };
+
+  test("worktree roots are cut off every path, in files[] AND in a step", async () => {
+    const d = await pathFixture("b16", "st16", "b16", [
+      `${WT}/src/store.ts`,
+      "/Users/rune/source/private/muninn/.claude/worktrees/agent-zz/README.md",
+    ]);
+    // Two different worktrees, so the common-directory pass finds nothing to cut
+    // and what is left is exactly what the strip produced.
+    expect(d.filesPrefix).toBeUndefined();
+    expect(d.files.map((x) => x.path).sort()).toEqual(["README.md", "src/store.ts"]);
+    expect(d.steps.map((s) => s.path).sort()).toEqual(["README.md", "src/store.ts"]);
+    expect(JSON.stringify(d.files)).not.toContain(".claude/worktrees");
+    expect(d.steps.every((s) => !s.path!.includes(".claude/worktrees"))).toBe(true);
+  });
+
+  test("the common cut is a DIRECTORY prefix, never a character prefix", async () => {
+    const d = await pathFixture("b17", "st17", "b17", [
+      "/repo/src/server.ts",
+      "/repo/src/store.ts",
+      "/repo/src/scan.ts",
+    ]);
+    expect(d.filesPrefix).toBe("/repo/src/");
+    // The bug this pins: a character-wise longest common prefix is `/repo/src/s`,
+    // which renders these three as `erver.ts`, `tore.ts` and `can.ts`.
+    expect(d.files.map((x) => x.path).sort()).toEqual(["scan.ts", "server.ts", "store.ts"]);
+    expect(d.steps.map((s) => s.path).sort()).toEqual(["scan.ts", "server.ts", "store.ts"]);
+  });
+
+  test("one file: the prefix is its whole directory, and the name survives", async () => {
+    const d = await pathFixture("b18", "st18", "b18", ["/repo/src/server.ts"]);
+    expect(d.filesPrefix).toBe("/repo/src/");
+    expect(d.files.map((x) => x.path)).toEqual(["server.ts"]);
+    // The basename is excluded from the comparison, so no path can ever be cut
+    // down to nothing however few of them there are.
+    expect(d.files[0]!.path).not.toBe("");
+  });
+
+  test("files at different depths cut only to their shared directory", async () => {
+    const d = await pathFixture("b19", "st19", "b19", [
+      "/repo/src/server.ts",
+      "/repo/test/server.test.ts",
+      "/repo/Makefile",
+    ]);
+    expect(d.filesPrefix).toBe("/repo/");
+    expect(d.files.map((x) => x.path).sort()).toEqual([
+      "Makefile",
+      "src/server.ts",
+      "test/server.test.ts",
+    ]);
+  });
+
+  test("the acceptance agent's shape: 21 worktree paths + 6 outside it, no prefix", async () => {
+    // Agent a90d49e22f80caafe of session 6ef8ee8e touched exactly this mix, and
+    // the answer is deliberate: after the worktree strip its 21 repo files are
+    // RELATIVE and the 6 scratchpad/task files are still ABSOLUTE, so they share
+    // no directory at all and 6 of 27 ship as full paths. That is the design, not
+    // a miss — and it is why the privacy note names these routes.
+    const worktree = [
+      "Makefile",
+      "README.md",
+      "deploy/README.md",
+      "deploy/ROLLOUT-metrics.md",
+      "deploy/com.rune.claude-usage-push.plist",
+      "deploy/com.rune.claude-usage-reap.plist",
+      "deploy/com.rune.claude-usage-serve.plist",
+      "deploy/com.rune.claude-usage-sync.plist",
+      "scripts/backup-db.ts",
+      "src/calibrate.ts",
+      "src/main.ts",
+      "src/metrics.ts",
+      "src/server.ts",
+      "src/store.ts",
+      "test/backup.test.ts",
+      "test/calibrate.test.ts",
+      "test/limits.test.ts",
+      "test/main.test.ts",
+      "test/metrics.test.ts",
+      "test/server.test.ts",
+      "test/store.test.ts",
+    ].map((p) => `${WT}/${p}`);
+    const outside = [
+      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/mkdb.ts",
+      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/mt.sh",
+      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/quiet-run.sh",
+      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/scrape.ts",
+      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/walk.ts",
+      "/private/tmp/claude-501/-x/6ef8ee8e/tasks/byr5prf2d.output",
+    ];
+    const d = await pathFixture("b20", "st20", "b20", [...worktree, ...outside]);
+    expect(d.files.length).toBe(27);
+    expect(d.filesPrefix).toBeUndefined();
+    expect(d.files.filter((x) => x.path.startsWith("/")).length).toBe(6);
+    expect(d.files.filter((x) => x.path === "Makefile").length).toBe(1);
+    // Whatever else is true, no worktree root reaches the client through a
+    // rolled-up path or a step's own — the two fields that are SHORTENED.
+    expect(JSON.stringify(d.files)).not.toContain(".claude/worktrees");
+    expect(d.steps.every((s) => !s.path!.includes(".claude/worktrees"))).toBe(true);
+    // A step's `input` is a different promise: it is the tool call verbatim, so
+    // it does carry the absolute path the agent actually used. That is why the
+    // README's privacy note names these routes rather than claiming the shortening
+    // hides anything.
+    expect(d.steps[0]!.input).toContain(".claude/worktrees");
+  });
+
+  test("files[] rolls up reads/edits/writes and sorts by what CHANGED", async () => {
+    const f = join(sdir, "agent-b21.jsonl");
+    writeFileSync(
+      f,
+      sUser("st21", "Work.", at(0)) +
+        sAsst("st21", [use("q1", "Read", { file_path: "/r/a.ts" }), use("q2", "Read", { file_path: "/r/a.ts" })], at(1)) +
+        sAsst("st21", [use("q3", "Edit", { file_path: "/r/b.ts" }), use("q4", "Write", { file_path: "/r/b.ts" })], at(2)) +
+        sAsst("st21", [use("q5", "Read", { file_path: "/r/c.ts" })], at(3)),
+    );
+    const d = await collectAgentSteps(f, "st21", "b21");
+    expect(d.filesPrefix).toBe("/r/");
+    expect(d.files).toEqual([
+      { path: "b.ts", reads: 0, edits: 1, writes: 1 },
+      { path: "a.ts", reads: 2, edits: 0, writes: 0 },
+      { path: "c.ts", reads: 1, edits: 0, writes: 0 },
+    ]);
+  });
+
+  test("absolute paths sharing no directory keep their leading slash", async () => {
+    // 19% of the real agents on this box (measured 2026-08-04) touch absolute
+    // paths under two unrelated roots. Splitting those on "/" gives a shared
+    // leading EMPTY segment, which the prefix pass read as a common directory
+    // and returned as `"/"` — cutting the leading slash off every path and
+    // turning `/etc/hosts` into `etc/hosts`, a relative path naming a different
+    // file. The root is not a directory anyone shares.
+    const d = await pathFixture("b30", "st30", "b30", [
+      "/Users/rune/source/private/claude-usage/src/store.ts",
+      "/private/tmp/claude-501/scratchpad/walk.ts",
+    ]);
+    expect(d.filesPrefix).toBeUndefined();
+    expect(d.files.map((x) => x.path).sort()).toEqual([
+      "/Users/rune/source/private/claude-usage/src/store.ts",
+      "/private/tmp/claude-501/scratchpad/walk.ts",
+    ]);
+    expect(d.files.every((x) => x.path.startsWith("/"))).toBe(true);
+    expect(d.steps.every((s) => s.path!.startsWith("/"))).toBe(true);
+  });
+
+  test("a trailing slash never shortens a path to nothing", async () => {
+    // A `file_path` ending in "/" has an empty BASENAME, so the prefix pass read
+    // the whole thing as a directory and `basename()` rendered it as "" — a blank
+    // row in files[] and a blank `path` on the step. Trailing slashes carry no
+    // information here and go before anything looks at the path.
+    const d = await pathFixture("b31", "st31", "b31", [
+      "/repo/src/store.ts",
+      "/repo/src/deep/",
+    ]);
+    expect(d.filesPrefix).toBe("/repo/src/");
+    expect(d.files.map((x) => x.path).sort()).toEqual(["deep", "store.ts"]);
+    expect(d.files.every((x) => x.path !== "")).toBe(true);
+    expect(d.steps.every((s) => s.path !== "")).toBe(true);
+  });
+
+  test("a file_path that IS the worktree root becomes '.', and costs nobody their prefix", async () => {
+    // Two failures in one path. The strip only matched a worktree root WITH a
+    // trailing slash and fell back to the original otherwise, so the exact
+    // `.claude/worktrees/<name>` string the strip exists to remove survived into
+    // `files[]` — and then, entering the prefix computation as a ~70-char
+    // absolute path, shared no directory with the stripped ones and silently
+    // cost every OTHER file its shortening.
+    const d = await pathFixture("b32", "st32", "b32", [
+      WT,
+      `${WT}/`,
+      `${WT}/src/store.ts`,
+      `${WT}/src/server.ts`,
+    ]);
+    // The root itself is the directory it names, and nothing else.
+    expect(d.files.map((x) => x.path).sort()).toEqual([".", "server.ts", "store.ts"]);
+    // With and without the trailing slash are the SAME file, so one row.
+    expect(d.files.filter((x) => x.path === ".").length).toBe(1);
+    // …and the two real files still get their prefix cut, which is the part the
+    // un-strippable root used to take away.
+    expect(d.filesPrefix).toBe("src/");
+    // The two invariants that matter to the client, over both shortened fields.
+    expect(JSON.stringify(d.files)).not.toContain(".claude/worktrees");
+    expect(JSON.stringify(d.steps.map((s) => s.path))).not.toContain(".claude/worktrees");
+    expect(d.steps.every((s) => s.path !== "")).toBe(true);
+  });
+
+  test("only Read/Edit/Write make a files[] row; every tool keeps its step path", async () => {
+    // A `NotebookEdit`, an MCP call or a Bash input carrying a `file_path` used
+    // to create a `0/0/0` row — a file the agent is claimed to have touched in no
+    // way at all. `files[]` answers "what did it do to this file"; a step's
+    // `path` answers "which file was this call about", and those are different
+    // questions.
+    const f = join(sdir, "agent-b33.jsonl");
+    writeFileSync(
+      f,
+      sUser("st33", "Mixed tools.", at(0)) +
+        sAsst("st33", [use("m1", "Read", { file_path: "/r/a.ts" })], at(1)) +
+        sAsst("st33", [use("m2", "NotebookEdit", { file_path: "/r/nb.ipynb" })], at(2)) +
+        sAsst("st33", [use("m3", "mcp__fs__stat", { file_path: "/r/c.ts" })], at(3)),
+    );
+    const d = await collectAgentSteps(f, "st33", "b33");
+    expect(d.files).toEqual([{ path: "a.ts", reads: 1, edits: 0, writes: 0 }]);
+    expect(d.files.some((x) => x.reads + x.edits + x.writes === 0)).toBe(false);
+    // All three steps still say which file they were about.
+    expect(d.steps.map((s) => s.path)).toEqual(["a.ts", "nb.ipynb", "c.ts"]);
+    // …and the prefix is common to every path SHIPPED, not only to files[] rows.
+    expect(d.filesPrefix).toBe("/r/");
+  });
+
+  test("two worktree roots holding the same file collapse to one row", async () => {
+    // `fileOps` is keyed on the STRIPPED path. Keyed raw, two checkouts of the
+    // same repo emitted two rows that both render as `src/store.ts` — the same
+    // file, listed twice, with its counts split between the rows.
+    const d = await pathFixture("b34", "st34", "b34", [
+      "/Users/rune/source/private/claude-usage/.claude/worktrees/agent-aa/src/store.ts",
+      "/Users/rune/source/private/claude-usage/.claude/worktrees/agent-bb/src/store.ts",
+    ]);
+    expect(d.files).toEqual([{ path: "store.ts", reads: 2, edits: 0, writes: 0 }]);
+    expect(d.filesPrefix).toBe("src/");
+  });
+
+  // --- The single-step route --------------------------------------------------
+
+  test("/api/session-agent-step returns ONE step at full length", async () => {
+    const f = join(sdir, "st22", "subagents");
+    mkdirSync(f, { recursive: true });
+    const file = join(f, "agent-b22.jsonl");
+    writeFileSync(
+      file,
+      sUser("st22", "Read the big file.", at(0)) +
+        sAsst("st22", [txt("Reading.")], at(1)) +
+        sAsst("st22", [use("z1", "Bash", { description: "dump", command: "d".repeat(4_000) })], at(2)) +
+        sUser("st22", [res("z1", "r".repeat(20_000))], at(3)),
+    );
+    sstore.upsert(srow({ messageId: "b22", sessionId: "st22", agentId: "b22", sourceFile: file }));
+
+    const list = await sget("/api/session-agent?id=st22&agent=b22&steps=1");
+    expect(list.body.steps[1].out!.length).toBeLessThan(700);
+
+    const { status, body } = await sget("/api/session-agent-step?id=st22&agent=b22&step=1");
+    expect(status).toBe(200);
+    expect(body.agentId).toBe("b22");
+    expect(body.index).toBe(1);
+    expect(body.available).toBe(true);
+    expect(body.step.tool).toBe("Bash");
+    // Uncapped by the list's 600, capped by PROMPT_TEXT_MAX instead.
+    expect(body.step.out).toBe("r".repeat(20_000));
+    expect(body.step.outChars).toBe(20_000);
+    expect(body.step.input).toContain("d".repeat(4_000));
+    // The step's own index is what the list handed out — same feed, same order.
+    expect(body.step.ts).toBe(list.body.steps[1].ts);
+    // Its neighbours are NOT in the response.
+    expect(body.steps).toBeUndefined();
+    // …and neither are their previews: in single-step mode every other step is
+    // still built, so the indexes line up, but capping and budgeting text the
+    // route then throws away is work with no output.
+    expect(body.step.input).toBeDefined();
+
+    // An index past the end is an ordinary answer, not a 404: the file is still
+    // being written and a snapshot can be shorter than the list a client holds.
+    const past = await sget("/api/session-agent-step?id=st22&agent=b22&step=99");
+    expect(past.status).toBe(200);
+    expect(past.body.step).toBeNull();
+    expect(past.body.available).toBe(true);
+  });
+
+  test("/api/session-agent-step carries the filesPrefix its step's path was cut by", async () => {
+    // The list computes the prefix and the step's `path` is shortened by it, so a
+    // single-step response without it says `server.ts` with nothing anywhere in
+    // the payload saying WHICH `server.ts`. Same field, same value, both routes.
+    const list = await sget("/api/session-agent?id=st1&agent=b1&steps=1");
+    expect(list.body.filesPrefix).toBe("src/");
+    const readIndex = list.body.steps.findIndex((s: any) => s.tool === "Read");
+    const one = await sget(`/api/session-agent-step?id=st1&agent=b1&step=${readIndex}`);
+    expect(one.body.filesPrefix).toBe(list.body.filesPrefix);
+    expect(one.body.step.path).toBe(list.body.steps[readIndex].path);
+    expect(one.body.step.path).toBe("server.ts");
+    // Absent, not null, when there is no prefix to report — the same rule the
+    // list follows, so a client has one check rather than two.
+    const flat = await sget("/api/session-agent-step?id=st9&agent=b9&step=0");
+    expect("filesPrefix" in flat.body).toBe(false);
+  });
+
+  test("/api/session-agent-step: params, 400s and the membership check", async () => {
+    expect((await sget("/api/session-agent-step?agent=b1&step=0")).status).toBe(400);
+    expect((await sget("/api/session-agent-step?id=st1&step=0")).status).toBe(400);
+    expect((await sget("/api/session-agent-step?id=st1&agent=b1")).status).toBe(400);
+    expect((await sget("/api/session-agent-step?id=st1&agent=b1&step=")).status).toBe(400);
+    // A non-integer index is a client bug, not step 0 or step 2. Matched on the
+    // RAW STRING: `Number()` alone reads `0x10` as 16, `1e3` as 1000, `+5` and
+    // `" 5 "` as 5 and `-0` as a valid non-negative integer, so every one of
+    // these used to return SOME step instead of saying the request was wrong.
+    for (const bad of [
+      "abc",
+      "2.5",
+      "-1",
+      "-0",
+      "+5",
+      "0x10",
+      "1e3",
+      " 5",
+      "5 ",
+      "1_0",
+      "Infinity",
+      "NaN",
+      // Parses to a float, so `Number.isInteger` was happy with it.
+      "99999999999999999999",
+    ])
+      expect(
+        (await sget(`/api/session-agent-step?id=st1&agent=b1&step=${encodeURIComponent(bad)}`))
+          .status,
+      ).toBe(400);
+    // …while plain digits, including a padded-looking but legal "007", are fine.
+    for (const ok of ["0", "1", "007"])
+      expect((await sget(`/api/session-agent-step?id=st1&agent=b1&step=${ok}`)).status).toBe(200);
+    // Same membership check as /api/session-agent: agent ids recur across sessions.
+    expect((await sget("/api/session-agent-step?id=st2&agent=b1&step=0")).status).toBe(404);
+    expect((await sget("/api/session-agent-step?id=st1&agent=nope&step=0")).status).toBe(404);
+    // Never cached: the point of the route is a fresh read of a live file.
+    const r = await fetch(sbase + "/api/session-agent-step?id=st1&agent=b1&step=0");
+    expect(r.headers.get("cache-control")).toBe("no-store");
+    await r.json();
+  });
+
+  test("an unresolvable relative source key is available:false with NO reason", async () => {
+    // The third `available: false` path, and the only one that carries no
+    // `reason` at all — every consumer must tolerate `reason === undefined`.
+    const d = await collectAgentSteps("some/relative/agent-b23.jsonl", "st23", "b23");
+    expect(d.available).toBe(false);
+    expect(d.reason).toBeUndefined();
+    expect(d.steps).toEqual([]);
+    expect(d.files).toEqual([]);
+    expect(d.thinkTurns).toBe(0);
+  });
+
+  test("an oversized FALLBACK file is refused; an agent's own file never is", async () => {
+    const goneFile = join(sdir, "st9.jsonl");
+    const big = await collectAgentSteps(goneFile, "st9", "b9", { byteBudget: 10 });
+    expect(big.available).toBe(false);
+    expect(big.reason).toBe("file-too-large");
+    const own = await collectAgentSteps(join(sdir, "st1", "subagents", "agent-b1.jsonl"), "st1", "b1", {
+      byteBudget: 10,
+    });
+    expect(own.available).toBe(true);
+    expect(own.steps.length).toBe(7);
+  });
+
+  test("toolSummary is the prototype's rule, tool by tool", async () => {
+    // Ported verbatim from scripts/proto-agent-activity.ts — these are the lines
+    // the design was read against on real transcripts, so they are pinned here
+    // rather than re-derived.
+    expect(toolSummary("Bash", { description: "Run tests", command: "bun test" })).toBe("Run tests");
+    expect(toolSummary("Bash", { command: "ls -la\ncd /tmp" })).toBe("ls -la");
+    expect(toolSummary("Read", { file_path: "/a/b/c.ts" })).toBe("c.ts");
+    expect(toolSummary("Read", { file_path: "/a/b/c.ts", offset: 40 })).toBe("c.ts @40");
+    expect(toolSummary("Edit", { file_path: "/a/b/c.ts" })).toBe("c.ts");
+    expect(toolSummary("Grep", { pattern: "TODO" })).toBe("/TODO/");
+    expect(toolSummary("Glob", { pattern: "**/*.ts" })).toBe("**/*.ts");
+    expect(toolSummary("Skill", { skill: "commit" })).toBe("commit");
+    expect(toolSummary("Task", { description: "Review PR" })).toBe("Review PR");
+    expect(toolSummary("WebSearch", { query: "bun sqlite" })).toBe("bun sqlite");
+    expect(toolSummary("TodoWrite", { todos: [1, 2, 3] })).toBe("3 items");
+    // An unknown (MCP) tool falls back to its JSON, itself bounded.
+    expect(toolSummary("mcp__x__y", { a: 1 })).toBe('{"a":1}');
+    expect(toolSummary("mcp__x__y", { a: "z".repeat(200) }).length).toBe(91);
+    expect(toolSummary("Bash", undefined)).toBe("");
   });
 });
 

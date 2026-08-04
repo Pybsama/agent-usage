@@ -11,7 +11,7 @@
 // Lifted out of `server.ts` whole. Nothing here takes a `Request` or returns a
 // `Response`; `routes.ts` is the only caller and it hands in the file list.
 
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import {
   assistantTextFromEntry,
   parseEntry,
@@ -811,6 +811,71 @@ function agentPromptText(entry: any): string | null {
 }
 
 /**
+ * What a `readTranscriptLines` pass could do with the file it was pointed at.
+ *
+ * `"ok"` covers a PARTIAL read too: a file that failed part-way through (decode
+ * error, rotated under us) has already handed every line it managed to decode to
+ * `onLine`, and both agent collectors' contract is to keep that rather than
+ * throw it away. Only "never got a single byte" is `"file-missing"`.
+ */
+type TranscriptRead = "ok" | "file-missing" | "file-too-large";
+
+/**
+ * Stream ONE transcript file to `onLine`, one decoded line at a time.
+ *
+ * The shared body of the two per-agent collectors below, which read the same
+ * file under the same rules and differ only in what they fold out of it. Written
+ * out twice verbatim before this existed, and the copies had already started to
+ * drift.
+ *
+ * `isAgentFile` selects the size rule, not the parse: an `agent-<id>.jsonl` is
+ * small and always read, while the main-transcript FALLBACK path can point at a
+ * ~100 MB session file that is not worth streaming for one agent's slice, so it
+ * is refused above `byteBudget`.
+ *
+ * Deliberately NOT `streamTranscriptFiles`: that one spends a budget across a
+ * LIST of files newest-first and reports per-file counts, which is the session
+ * readers' problem and not this one's.
+ */
+async function readTranscriptLines(
+  path: string,
+  isAgentFile: boolean,
+  byteBudget: number,
+  onLine: (line: string) => void,
+): Promise<TranscriptRead> {
+  let opened = false;
+  try {
+    const handle = Bun.file(path);
+    if (!(await handle.exists())) return "file-missing";
+    if (!isAgentFile && handle.size > byteBudget) return "file-too-large";
+    opened = true;
+    const reader = handle.stream().getReader();
+    const decoder = new TextDecoder();
+    let rest = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        rest += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = rest.indexOf("\n")) >= 0) {
+          onLine(rest.slice(0, nl));
+          rest = rest.slice(nl + 1);
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    if (rest) onLine(rest); // trailing line of a file with no final newline
+  } catch {
+    // Failed part-way through: the caller keeps what `onLine` already saw.
+    // Never got a byte => the file is unreadable, same answer as absent.
+    if (!opened) return "file-missing";
+  }
+  return "ok";
+}
+
+/**
  * Read ONE subagent's delegation prompt, final report and tool histogram out of
  * the transcript the store resolved for it. Streamed line by line like
  * `collectSessionPrompts` (agent files are small, but a main-transcript
@@ -902,39 +967,16 @@ export async function collectAgentDetail(
     if (text && text.trim()) lastAssistant = text.trim();
   };
 
-  let opened = false;
-  try {
-    const handle = Bun.file(path);
-    if (!(await handle.exists())) return { ...out, reason: "file-missing" };
-    // Only the fallback path can point at a main transcript, which reaches
-    // ~100 MB — streaming that per click, for one agent's prompt, is not worth
-    // it. Agent files are small and always read.
-    if (!isAgentFile && handle.size > (opts.byteBudget ?? PROMPT_BYTE_BUDGET))
-      return { ...out, reason: "file-too-large" };
-    opened = true;
-    const reader = handle.stream().getReader();
-    const decoder = new TextDecoder();
-    let rest = "";
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done || !value) break;
-        rest += decoder.decode(value, { stream: true });
-        let nl: number;
-        while ((nl = rest.indexOf("\n")) >= 0) {
-          handleLine(rest.slice(0, nl));
-          rest = rest.slice(nl + 1);
-        }
-      }
-    } finally {
-      await reader.cancel().catch(() => {});
-    }
-    if (rest) handleLine(rest); // trailing line of a file with no final newline
-  } catch {
-    // Failed part-way through: keep what was parsed (same call as
-    // collectSessionPrompts makes). Never got a byte => the file is unreadable.
-    if (!opened) return { ...out, reason: "file-missing" };
-  }
+  // Only the fallback path can point at a main transcript, which reaches
+  // ~100 MB — streaming that per click, for one agent's prompt, is not worth
+  // it. Agent files are small and always read.
+  const read = await readTranscriptLines(
+    path,
+    isAgentFile,
+    opts.byteBudget ?? PROMPT_BYTE_BUDGET,
+    handleLine,
+  );
+  if (read !== "ok") return { ...out, reason: read };
 
   out.available = true;
   // Prompt and result are capped INDEPENDENTLY (either can be the long one), and
@@ -955,6 +997,647 @@ export async function collectAgentDetail(
           // agent (it may well have been a long, expensive one).
           "no-agent-lines-in-transcript"
         : "no-prompt-in-agent-file";
+  return out;
+}
+
+// --- One agent's ACTIVITY FEED ------------------------------------------------
+//
+// `collectAgentDetail` above answers "what was this agent asked, and what did it
+// report". Everything from here to `collectAgentSteps` answers the next
+// question: what did it actually DO in between — the ordered feed of narration
+// lines and tool calls the agent sheet renders. Same file, same two modes, same
+// fail-soft contract; a second pass rather than an extension of the first,
+// because the prompt/report read runs on every bar click and this one only when
+// the sheet is opened.
+
+/**
+ * Longest tool `input` / result preview one step of the LIST carries.
+ *
+ * Small on purpose: a step is a line in a feed, and the feed's job is to be
+ * skimmable. The full text of any one step is a click away on
+ * `/api/session-agent-step`, which re-reads the file and caps at
+ * `PROMPT_TEXT_MAX` instead — so nothing is lost, it is just not all shipped at
+ * once for an 892-step agent.
+ */
+const STEP_PREVIEW_MAX = 600;
+
+/**
+ * Longest assistant-prose step. The list caps this far looser than a tool
+ * preview because narration IS the story the feed tells, and the prototype's
+ * full-fidelity profile (`scripts/proto-agent-activity.ts`, `CAP_SAY`) is what
+ * the design was read against.
+ */
+const STEP_SAY_MAX = 4_000;
+
+/**
+ * Total preview text one steps response will ship, across every step: 1M CHARS,
+ * not 1 MB — this counts UTF-16 code units, so a feed full of non-ASCII output
+ * is a larger response than the number suggests. Counting characters is the
+ * point (it is what the caps it bounds are in); the name is the only thing that
+ * ever claimed bytes.
+ *
+ * The per-step caps alone do not bound the response: 892 steps × 600 chars of
+ * input × 600 of output is already megabytes before the prose. Once this is
+ * spent, later steps keep their SKELETON (kind, timestamp, tool, summary,
+ * duration, sizes, error flag) and lose only their previews, and the response
+ * says so with `textOmitted: true` — a feed that is still complete as a
+ * sequence, with the text it could not afford named rather than silently
+ * missing.
+ *
+ * The spend LATCHES: the first preview that does not fit turns previews off for
+ * every later step, rather than each step being tested on its own. Testing per
+ * step is non-monotonic — a 4,000-char narration is refused and then a 40-char
+ * one right after it fits, so previews reappear further down a feed that already
+ * said it had run out, and the reader cannot tell a step that had nothing to
+ * show from one that could not afford to.
+ */
+const STEP_TEXT_BUDGET = 1024 * 1024;
+
+/**
+ * `12345` as `12,345` — thousands-grouped, and the SAME string on every host.
+ *
+ * `toLocaleString()` reads the server process's locale, so the identical
+ * transcript would ship `12,345` here and `12.345` (or `12 345`, with a
+ * non-breaking space) on a box started under a European locale. This text goes
+ * INSIDE a payload field that tests pin and clients parse, so it must not depend
+ * on how launchd happened to set LANG.
+ */
+function groupDigits(n: number): string {
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+/**
+ * Cut `s` at `n`, naming what was dropped inline.
+ *
+ * The count rides in the text rather than only in a sibling field because a
+ * preview is read as prose: "… [4,211 more chars]" at the end of a Bash result
+ * is the difference between a truncated output and one that looks like it
+ * genuinely ended there. (`outChars` still carries the machine-readable size.)
+ * Ported from the prototype, whose rendering this feed reproduces.
+ *
+ * The count is computed from the string actually KEPT, not from `n`:
+ * `capPromptText` gives back `n - 1` chars when the cut would have split a
+ * surrogate pair, and a banner saying one fewer char was dropped than really was
+ * is the kind of off-by-one that only ever shows up on an emoji-heavy result.
+ */
+function capStepText(s: string, n: number): string {
+  if (s.length <= n) return s;
+  const cut = capPromptText(s, n);
+  return cut + `\n… [${groupDigits(s.length - cut.length)} more chars]`;
+}
+
+/**
+ * The one line a tool call gets in the collapsed feed. Hand-written per tool
+ * because the generic answer (JSON of the input) is unreadable exactly where it
+ * matters most — a Bash step's story is its `description`, an Edit's is which
+ * file moved, and neither survives being stringified.
+ *
+ * Ported VERBATIM from `scripts/proto-agent-activity.ts`, which is the artifact
+ * the summaries were read against on real transcripts. Changing a case here
+ * changes what thousands of already-reviewed prototype lines would have said.
+ */
+export function toolSummary(name: string, input: any): string {
+  const i = input ?? {};
+  const f = (p: unknown) => (typeof p === "string" ? basename(p) : "");
+  switch (name) {
+    case "Bash":
+      return String(i.description || i.command || "").split("\n")[0]!;
+    case "Read":
+      return f(i.file_path) + (i.offset ? ` @${i.offset}` : "");
+    case "Edit":
+      return f(i.file_path);
+    case "Write":
+      return f(i.file_path);
+    case "Grep":
+      return `/${i.pattern}/ ${i.path ? f(i.path) : ""}`.trim();
+    case "Glob":
+      return String(i.pattern ?? "");
+    case "Skill":
+      return String(i.skill ?? "");
+    case "Task":
+    case "Agent":
+      return String(i.description ?? "");
+    case "WebFetch":
+    case "WebSearch":
+      return String(i.url ?? i.query ?? "");
+    case "TodoWrite":
+      return Array.isArray(i.todos) ? `${i.todos.length} items` : "";
+    default: {
+      const s = JSON.stringify(i);
+      return s.length > 90 ? s.slice(0, 90) + "…" : s;
+    }
+  }
+}
+
+/**
+ * A path under an agent's own git worktree, as `…/.claude/worktrees/<name>/` —
+ * or that root itself, with or without its trailing slash.
+ *
+ * Worktree agents do all their work inside a private checkout, so EVERY file
+ * they touched shares a ~70-character prefix that says nothing except "this ran
+ * in a worktree" — and, worse, one that differs per agent, so the same
+ * `src/store.ts` reads as a different file in two agents' sheets. Cut wherever
+ * it appears (greedy, so a nested checkout resolves to the innermost one).
+ */
+const WORKTREE_PREFIX_RE = /.*\/\.claude\/worktrees\/[^/]+(?:\/|$)/;
+
+/**
+ * `WORKTREE_PREFIX_RE` applied, with the worktree ROOT itself mapped to `"."`.
+ *
+ * A `file_path` that is the root and nothing else (a `Read` of the checkout
+ * directory) strips to the empty string, and the two obvious answers are both
+ * wrong: an empty `path` is not a file name a client can render, and keeping the
+ * original leaks the exact `.claude/worktrees/<name>` string the strip exists to
+ * remove — and drags it into the common-prefix computation, where a single such
+ * path shares no directory with anything and silently costs every OTHER path its
+ * shortening. `"."` is the directory it actually names.
+ */
+function stripWorktree(path: string): string {
+  const cut = path.replace(WORKTREE_PREFIX_RE, "");
+  return cut === "" ? "." : cut;
+}
+
+/**
+ * A raw `file_path` with trailing slashes removed, so a directory-shaped path
+ * cannot shorten to nothing.
+ *
+ * `"/repo/src/"` has an empty BASENAME, which `commonDirPrefix` reads as "the
+ * whole thing is a directory" and `basename()` renders as the empty string — a
+ * blank row in `files[]` and a blank `path` on a step. Trailing slashes carry no
+ * information here, so they go before anything else looks at the path. A bare
+ * `"/"` is kept as `"/"`, being the one path that is all slash.
+ */
+function normalizeRawPath(p: string): string {
+  const s = p.replace(/\/+$/, "");
+  return s === "" ? "/" : s;
+}
+
+/**
+ * The longest DIRECTORY prefix every path shares, with its trailing slash, or
+ * `""` when they share none.
+ *
+ * Directory, never character: a character-wise common prefix of
+ * `src/server.ts` and `src/store.ts` is `src/s`, which renders the two files as
+ * `erver.ts` and `tore.ts` — a shortening that has silently corrupted file names
+ * in every hand-rolled version of this. Segments, and only whole ones.
+ *
+ * The basename is excluded from the comparison, so what is cut is always a
+ * directory and every path keeps at least its own name. A single file therefore
+ * yields its whole directory as the prefix, which is the consistent answer (and
+ * the one the tests pin).
+ *
+ * A shared leading `""` — which is what "every path is absolute" splits to — is
+ * NOT a common directory. Left alone it yields the prefix `"/"`, cutting the
+ * leading slash off every path and turning `/etc/hosts` into `etc/hosts`: a
+ * relative-looking path that is a different file. That hit 757 of the 8,442
+ * agents with a feed on this box, 9.0% (measured 2026-08-04): absolute paths
+ * under `/Users/…` and `/private/tmp/…` in the same feed share exactly that
+ * empty first segment and nothing else.
+ */
+function commonDirPrefix(paths: readonly string[]): string {
+  // Seeded from the first path rather than a null sentinel: "no paths" is the
+  // only empty answer, and it is already handled.
+  if (paths.length === 0) return "";
+  let common = paths[0]!.split("/").slice(0, -1);
+  for (const p of paths.slice(1)) {
+    const dirs = p.split("/").slice(0, -1);
+    let i = 0;
+    while (i < common.length && i < dirs.length && common[i] === dirs[i]) i++;
+    common = common.slice(0, i);
+    if (common.length === 0) break;
+  }
+  // `[""]` is the root, not a directory anyone shares — see above.
+  if (common.length === 0 || (common.length === 1 && common[0] === "")) return "";
+  return common.join("/") + "/";
+}
+
+/** One step of an agent's activity feed. */
+export interface AgentStep {
+  /** An assistant text block, or one `tool_use`. */
+  kind: "say" | "tool";
+  /** Wall-clock of the transcript line this step came from. */
+  ts: string;
+  /**
+   * `say` only: the prose, capped at `STEP_SAY_MAX`. Absent when the response
+   * text budget was already spent — `textChars` still says how much there was.
+   */
+  text?: string;
+  /**
+   * `say` only: the prose's FULL length in chars, always present.
+   *
+   * The narration counterpart of `outChars`, and it exists for the budget-starved
+   * case: a `say` step that lost its `text` would otherwise degrade to a bare
+   * `{ kind, ts }` — a blank row in the feed with nothing to say about itself.
+   * With this the client renders "narration omitted (4,211 chars)", which is a
+   * fact rather than a gap.
+   */
+  textChars?: number;
+  /** `tool` only: the tool's name, verbatim (MCP tools name themselves). */
+  tool?: string;
+  /** `tool` only: `toolSummary`'s one line. */
+  summary?: string;
+  /** `tool` only: the input, pretty-printed JSON, capped. */
+  input?: string;
+  /** `tool` only: head of the result. Absent when no result ever arrived. */
+  out?: string;
+  /** `tool` only: the result's FULL length in chars, so a cap is a visible fact. */
+  outChars?: number;
+  /** `tool` only, and only when the result was an error. */
+  err?: true;
+  /** `tool` only: ms from the call to its result landing. */
+  durMs?: number;
+  /** `tool` only: the tool's `file_path`, shortened exactly like `files[]`. */
+  path?: string;
+  /**
+   * Output tokens billed on this step's API TURN — on the turn's first step only.
+   *
+   * A turn is one `message.id`, which is NOT one transcript line: the writer
+   * emits one line per content block, all repeating the turn's input/cache usage,
+   * with `output_tokens` a stub (usually 1) on every line but the last. 101,901
+   * of the 140,449 agent turns on this box span more than one line — 72.6% —
+   * so attributing per line re-charges the turn's cached input per block.
+   * Measured 2026-08-04 over every agent transcript here: the per-line sum came
+   * to 1.81× the true total. This is the turn's FINAL output count, charged once.
+   */
+  outTok?: number;
+  /** …and that whole turn's cost, charged to the same single step. */
+  costUSD?: number;
+}
+
+/** One file the agent touched, with what it did to it. */
+export interface AgentFileOps {
+  path: string;
+  reads: number;
+  edits: number;
+  writes: number;
+}
+
+/** One agent's activity feed, as `/api/session-agent?steps=1` returns it. */
+export interface AgentSteps {
+  /** False when the transcript file is missing, unreadable or too large to read. */
+  available: boolean;
+  /**
+   * Why there is nothing to show. Callers must tolerate `undefined` even when
+   * `available` is false: an unresolvable relative source key is a fourth
+   * outcome with no reason to give (see `resolveSourceFile`).
+   */
+  reason?: string;
+  steps: AgentStep[];
+  /**
+   * Files the agent READ, EDITED or WROTE, rolled up and shortened; most-written
+   * first. A tool that merely carries a `file_path` (a `NotebookEdit`, an MCP
+   * call) is not one of those three and gets no row here — it would be a `0/0/0`
+   * one — though its step still carries its `path`.
+   */
+  files: AgentFileOps[];
+  /**
+   * The directory cut off every `files[].path` and `steps[].path`, if any.
+   * Never `"/"`: the root is not a shared directory, and cutting it would turn
+   * every absolute path into a relative-looking one naming a different file.
+   */
+  filesPrefix?: string;
+  toolCounts: Record<string, number>;
+  /** Tool results that came back flagged `is_error`. */
+  errors: number;
+  /**
+   * How many THINKING BLOCKS the agent produced. The canonical definition of
+   * this field — the README and the tests point here rather than restating it.
+   *
+   * A response-level count, and a count of blocks rather than of steps, because
+   * a thinking block is not a step: it has no rendered content here (this route
+   * deliberately does not serve thinking prose, which only 237 blocks carry
+   * anyway). The client renders the total as the `thought ×N` pill on the
+   * sheet's header, next to the tool histogram.
+   *
+   * Every thinking block sits on its own transcript line, so "blocks" and
+   * "thinking lines" are the same number. What it is NOT is a count of API TURNS
+   * that involved thinking, which is what the name suggests and what an earlier
+   * version of this comment claimed: turns are `message.id` and one turn spans
+   * several lines, so thinking shares its turn with text or a tool call almost
+   * always — not almost never.
+   *
+   * One snapshot, 2026-08-04, over all 8,584 agent transcripts on this box:
+   * 39,193 thinking blocks on 39,193 lines (0 lines carrying two), 237 of them
+   * with prose, and of the 38,733 TURNS containing thinking, 38,705 also
+   * contained text or a tool call. The name is kept for the field's wire
+   * compatibility; the meaning is the one written here.
+   */
+  thinkTurns: number;
+  /**
+   * Set when the response text budget ran out: from that point on every step
+   * keeps its skeleton and loses its previews. Latched — see `STEP_TEXT_BUDGET`.
+   */
+  textOmitted?: true;
+}
+
+/**
+ * Read ONE subagent's activity feed — every narration line and tool call, in
+ * order — out of the transcript the store resolved for it.
+ *
+ * Streams the file ONCE, and shares everything structural with
+ * `collectAgentDetail` above: the same `resolveSourceFile` two-mode resolution
+ * (agent file vs. main-transcript fallback, decided by `AGENT_FILE_RE` on the
+ * basename), the same `sessionId` guard against replayed parent lines, the same
+ * `PROMPT_BYTE_BUDGET` size guard on the fallback path, and the same fail-soft
+ * contract — an unreadable file is `available: false`, never a throw.
+ *
+ * `opts.fullStep` is the single-step mode behind `/api/session-agent-step`: the
+ * step at that index gets its input and result at `PROMPT_TEXT_MAX` and is
+ * exempt from the response text budget, because it is the only thing being
+ * returned. Every other step is still BUILT — the index a client read off the
+ * list has to be the index it can ask for — but skips its previews entirely,
+ * since the route returns one step and capping the other 891 produces nothing
+ * but garbage.
+ */
+export async function collectAgentSteps(
+  file: string,
+  sessionId: string,
+  agentId: string,
+  // `byteBudget` is overridable only so tests can exercise the fallback size
+  // guard without writing 256 MB of fixtures; the endpoints use the constant.
+  opts: {
+    byteBudget?: number;
+    sourceBase?: string;
+    textBudget?: number;
+    fullStep?: number;
+  } = {},
+): Promise<AgentSteps> {
+  const out: AgentSteps = {
+    available: false,
+    steps: [],
+    files: [],
+    // Prototype-less for the same reason `collectAgentDetail`'s histogram is:
+    // tool names are third-party strings, and one literally called `__proto__`
+    // must land as a plain own key rather than mutate Object.prototype.
+    toolCounts: Object.create(null),
+    errors: 0,
+    thinkTurns: 0,
+  };
+  const path = resolveSourceFile(opts.sourceBase, file);
+  // Unresolvable relative key: `available: false` with NO reason, exactly as
+  // `collectAgentDetail` answers it. Never a throw — see `resolveSourceFile`.
+  if (path === null) return out;
+  const isAgentFile = AGENT_FILE_RE.test(file);
+
+  const textBudget = opts.textBudget ?? STEP_TEXT_BUDGET;
+  let textUsed = 0;
+  /**
+   * Charge a preview to the response budget, or give it up and say so.
+   *
+   * Latched: the first refusal turns previews off for good. See
+   * `STEP_TEXT_BUDGET` for why a per-step test is the wrong shape.
+   */
+  const budgeted = (s: string): string | undefined => {
+    if (!s) return undefined;
+    if (out.textOmitted || textUsed + s.length > textBudget) {
+      out.textOmitted = true;
+      return undefined;
+    }
+    textUsed += s.length;
+    return s;
+  };
+  /** Single-step mode: one step is being asked for, at full length. */
+  const singleStep = opts.fullStep !== undefined;
+  const isFull = (index: number) => singleStep && index === opts.fullStep;
+  /**
+   * The preview a step ships, or `undefined` for none.
+   *
+   * Three modes in one place: the asked-for step of a single-step read gets
+   * `PROMPT_TEXT_MAX` and no budget, every OTHER step of that read gets nothing
+   * at all (the route returns one step, so capping and budgeting the other 891 is
+   * work whose only output is discarded), and a list read gets `listMax` charged
+   * to the response budget.
+   */
+  const preview = (index: number, s: string, listMax: number): string | undefined => {
+    if (isFull(index)) return capStepText(s, PROMPT_TEXT_MAX) || undefined;
+    if (singleStep) return undefined;
+    return budgeted(capStepText(s, listMax));
+  };
+
+  // WORKTREE-STRIPPED `file_path` per file, in first-touch order — the common
+  // prefix needs the WHOLE list, so that second cut cannot happen until the
+  // stream is done. Keyed on the stripped path, not the raw one: two worktree
+  // roots holding the same `src/store.ts` are one file in this rollup, and
+  // keying raw would emit the same shortened path on two rows.
+  const fileOps = new Map<string, { reads: number; edits: number; writes: number }>();
+  /** Steps carrying a path, already stripped, so the same cut can be applied. */
+  const pathSteps: { step: AgentStep; path: string }[] = [];
+  // tool_use id -> the step still waiting for its result, so a result can fill
+  // in the duration and output preview of the call that made it. A repeated
+  // tool_use id overwrites (0 occurrences in this corpus); the older call then
+  // keeps its skeleton and loses only its result, which is the same answer a
+  // never-answered call already gets.
+  const pending = new Map<string, { step: AgentStep; index: number; at: number }>();
+  // Fallback path only: did ANY line of this file belong to the agent?
+  let sawAgentLine = false;
+
+  /**
+   * The API turn currently being read, as `message.id`, and the one step its
+   * whole cost is charged to.
+   *
+   * A turn is NOT a transcript line. The writer emits one line per content
+   * block, every line of the turn repeating the SAME `input_tokens` /
+   * `cache_read_input_tokens` and carrying `output_tokens` as a stub (typically
+   * 1 or 5) on all but the last, where the real count lands. Charging per line
+   * therefore bills the turn's cached input once per block: measured on the
+   * acceptance agent (a90d49e22f80caafe, 475 lines) 77 of its 180 turns span
+   * more than one line and the per-line sum is $19.63 against a true $16.29,
+   * 1.21×. Across all 8,442 agent feeds on this box the per-line sum is
+   * 1.81× ($17,817 against $9,869), 7,546 of them overcharged, worst 33×.
+   *
+   * So: one attribution per `message.id`, onto the FIRST step that turn emitted,
+   * recomputed as later lines of the same turn arrive (the real `output_tokens`
+   * only shows up on the last of them, and the steps array is in memory, so a
+   * retroactive update is just an assignment). A turn that emitted NO step —
+   * thinking only, 46 of the acceptance agent's — carries no attribution at all:
+   * there is nothing to hang it on, and the session totals come from the store,
+   * never from this feed.
+   */
+  let turnId: string | null = null;
+  let turnStep: AgentStep | null = null;
+  let turnModel = "";
+  const turnTokens = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+  };
+  /** Write the turn-so-far onto the step carrying it, if one has been emitted. */
+  const chargeTurn = () => {
+    if (!turnStep) return;
+    turnStep.outTok = turnTokens.output;
+    turnStep.costUSD = costForTokens(turnModel, turnTokens);
+  };
+
+  const handleLine = (line: string) => {
+    const entry = parseEntry(line) as any;
+    if (!entry) return;
+    // Replayed parent-session lines (and sessionId-less meta lines) belong elsewhere.
+    if (entry.sessionId !== sessionId) return;
+    if (!isAgentFile && entry.agentId !== agentId) return;
+    sawAgentLine = true;
+
+    if (entry.type === "user") {
+      const content = entry.message?.content;
+      if (!Array.isArray(content)) return;
+      for (const b of content as any[]) {
+        if (b?.type !== "tool_result") continue;
+        const p = pending.get(b.tool_use_id);
+        if (!p) continue;
+        pending.delete(b.tool_use_id);
+        const text = messageText(b.content, false) ?? "";
+        p.step.outChars = text.length;
+        p.step.out = preview(p.index, text, STEP_PREVIEW_MAX);
+        if (b.is_error) {
+          p.step.err = true;
+          out.errors++;
+        }
+        const at = Date.parse(entry.timestamp);
+        // Clamped at 0: a transcript's timestamps are wall-clock and a result
+        // line has been seen stamped a millisecond BEFORE its own call.
+        if (Number.isFinite(at) && Number.isFinite(p.at))
+          p.step.durMs = Math.max(0, at - p.at);
+      }
+      return;
+    }
+    if (entry.type !== "assistant") return;
+    const content = entry.message?.content;
+    if (!Array.isArray(content)) return;
+
+    if ((content as any[]).some((b) => b?.type === "thinking")) out.thinkTurns++;
+
+    // Which API turn this line belongs to. A line with no `message.id` is its
+    // OWN turn (`null` would merge every such line into one): the id is what
+    // makes two lines the same billed response, and without it there is no
+    // evidence they are.
+    const id = entry.message?.id;
+    const lineTurn = typeof id === "string" && id ? id : null;
+    if (lineTurn === null || lineTurn !== turnId) {
+      turnId = lineTurn;
+      turnStep = null;
+      turnModel = entry.message?.model ?? "";
+      turnTokens.input = 0;
+      turnTokens.output = 0;
+      turnTokens.cacheRead = 0;
+      turnTokens.cacheWrite5m = 0;
+      turnTokens.cacheWrite1h = 0;
+    }
+    // Folded with `max` rather than overwritten or summed: the input/cache
+    // figures REPEAT identically on every line of a turn (so max is that value,
+    // and summing would multiply it by the block count), while `output_tokens`
+    // is a stub on all but the last line (so max is the real total, which on
+    // this corpus is always the last line's).
+    const u = entry.message?.usage ?? {};
+    turnTokens.input = Math.max(turnTokens.input, u.input_tokens ?? 0);
+    turnTokens.output = Math.max(turnTokens.output, u.output_tokens ?? 0);
+    turnTokens.cacheRead = Math.max(turnTokens.cacheRead, u.cache_read_input_tokens ?? 0);
+    turnTokens.cacheWrite5m = Math.max(
+      turnTokens.cacheWrite5m,
+      u.cache_creation?.ephemeral_5m_input_tokens ?? 0,
+    );
+    turnTokens.cacheWrite1h = Math.max(
+      turnTokens.cacheWrite1h,
+      u.cache_creation?.ephemeral_1h_input_tokens ?? 0,
+    );
+
+    for (const b of content as any[]) {
+      const index = out.steps.length;
+      let step: AgentStep | null = null;
+      if (b?.type === "text" && typeof b.text === "string" && b.text.trim()) {
+        const say = b.text.trim();
+        step = {
+          kind: "say",
+          ts: entry.timestamp,
+          text: preview(index, say, STEP_SAY_MAX),
+          // Skeleton, so a step whose prose the budget refused is still a row
+          // that says how much prose there was.
+          textChars: say.length,
+        };
+      } else if (b?.type === "tool_use" && typeof b.name === "string" && b.name) {
+        out.toolCounts[b.name] = (out.toolCounts[b.name] ?? 0) + 1;
+        step = {
+          kind: "tool",
+          ts: entry.timestamp,
+          tool: b.name,
+          summary: toolSummary(b.name, b.input),
+          input: preview(index, JSON.stringify(b.input ?? {}, null, 1), STEP_PREVIEW_MAX),
+        };
+        const raw = b.input?.file_path;
+        if (typeof raw === "string" && raw) {
+          // Stripped once, here, and used for both the rollup key and the step:
+          // the strip is per-path and unconditional, so doing it twice later is
+          // the same answer for twice the regex.
+          const p = stripWorktree(normalizeRawPath(raw));
+          pathSteps.push({ step, path: p });
+          // …but only the three tools that OPEN a file get a `files[]` row. A
+          // NotebookEdit, an MCP call or a Bash input that happens to carry a
+          // `file_path` would otherwise land as a dead `0/0/0` row — a file the
+          // agent is claimed to have touched in no way at all. The step keeps its
+          // `path` regardless: that one is "which file this call was about".
+          if (b.name === "Read" || b.name === "Edit" || b.name === "Write") {
+            const rec = fileOps.get(p) ?? { reads: 0, edits: 0, writes: 0 };
+            if (b.name === "Read") rec.reads++;
+            else if (b.name === "Edit") rec.edits++;
+            else rec.writes++;
+            fileOps.set(p, rec);
+          }
+        }
+        if (typeof b.id === "string")
+          pending.set(b.id, { step, index, at: Date.parse(entry.timestamp) });
+      }
+      if (!step) continue;
+      out.steps.push(step);
+      if (!turnStep) turnStep = step;
+    }
+    // After the loop, so a turn whose first step arrives on THIS line is charged
+    // now, and one whose first step arrived earlier is re-charged with the
+    // output count this line just contributed.
+    chargeTurn();
+  };
+
+  // Only the fallback path can point at a main transcript, which reaches
+  // ~100 MB. Agent files are small and always read.
+  const read = await readTranscriptLines(
+    path,
+    isAgentFile,
+    opts.byteBudget ?? PROMPT_BYTE_BUDGET,
+    handleLine,
+  );
+  if (read !== "ok") return { ...out, reason: read };
+
+  out.available = true;
+
+  // Shortening, in two independent passes and in this order: the worktree strip
+  // first (done per path as it was read), then the common-directory cut over
+  // what the strip left. Doing it the other way round would compute the prefix
+  // over paths that all share a worktree root and cut nothing useful.
+  //
+  // The prefix is computed over every path the response will SHIP — `files[]`
+  // keys and each step's own — because it is cut off all of them, and a step
+  // path outside it (a `NotebookEdit`, which gets no `files[]` row) would
+  // otherwise be shortened by a prefix it never voted on. `"."` is left out: it
+  // is a worktree root, shares no directory with anything, and including it
+  // would cost every other path its shortening.
+  const shipped = [
+    ...new Set([...fileOps.keys(), ...pathSteps.map((p) => p.path)]),
+  ].filter((p) => p !== ".");
+  const prefix = commonDirPrefix(shipped);
+  // The `startsWith` guard is live, and only for `"."` — the one shipped path
+  // deliberately excluded from the computation above.
+  const short = (s: string) =>
+    prefix && s.startsWith(prefix) ? s.slice(prefix.length) : s;
+  if (prefix) out.filesPrefix = prefix;
+  for (const { step, path: p } of pathSteps) step.path = short(p);
+  out.files = [...fileOps.entries()]
+    .map(([raw, v]) => ({ path: short(raw), ...v }))
+    // Most-changed first: what an agent WROTE is the story, what it read is
+    // context. Reads break the tie so a read-only agent still sorts sensibly.
+    .sort((a, b) => b.edits + b.writes - (a.edits + a.writes) || b.reads - a.reads);
+
+  // Same reason key `collectAgentDetail` uses, and only in the same situation:
+  // the rows say the agent ran here, but the file no longer holds a line of it.
+  if (!isAgentFile && !sawAgentLine) out.reason = "no-agent-lines-in-transcript";
   return out;
 }
 

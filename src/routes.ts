@@ -42,6 +42,7 @@ import {
   collectAgentDescriptions,
   collectAgentDetail,
   collectAgentPromptPreviews,
+  collectAgentSteps,
   collectSessionEfforts,
   collectSessionPrompts,
   collectSessionTools,
@@ -720,14 +721,105 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // when the session has no rows for the agent (which is also the
       // session-membership check: a few agent ids recur across sessions).
       // Everything else is a fail-soft 200 with `available` + `reason`.
+      //
+      // `?steps=1` ADDS the agent sheet's activity feed to the same response;
+      // without it the payload is byte-identical to what it has always been.
+      // One route rather than two because the sheet needs both halves at once
+      // and the client caches the pair on one predicate (`available` AND a
+      // non-null `result` — a merged response that dropped `result` would be
+      // cached forever as "no report"), so splitting them would buy a second
+      // round trip and a cross-response finality rule nobody wants to own.
       const id = q.get("id");
       const agentId = q.get("agent");
       if (!id) return json({ error: "id is required" }, 400);
       if (!agentId) return json({ error: "agent is required" }, 400);
       const file = store.sessionAgentSourceFile(id, agentId);
       if (!file) return json({ error: "agent not found in session" }, 404);
-      const detail = await collectAgentDetail(file, id, agentId, { sourceBase });
-      return json({ agentId, ...detail });
+      if (q.get("steps") !== "1") {
+        const detail = await collectAgentDetail(file, id, agentId, { sourceBase });
+        return json({ agentId, ...detail });
+      }
+      // Two passes over one file, run together: the prompt/report read is what
+      // every bar click already costs, and the feed read is a different fold of
+      // the same lines. Merging them into one collector would make the cheap,
+      // always-fired half pay for the expensive, rarely-opened one.
+      const [detail, steps] = await Promise.all([
+        collectAgentDetail(file, id, agentId, { sourceBase }),
+        collectAgentSteps(file, id, agentId, { sourceBase }),
+      ]);
+      // Merged FIELD BY FIELD, never `{...detail, ...steps}`: the two collectors
+      // share four key names and mean different things by them, so a spread let
+      // the second half silently answer the first half's question. Both failures
+      // are real and reproduced — a fallback agent whose prompt was recovered
+      // from its launching Task call got the steps half's
+      // `reason: "no-agent-lines-in-transcript"` stamped next to that prompt, and
+      // an agent-file agent with 892 steps kept the detail half's
+      // `reason: "no-prompt-in-agent-file"` next to a full feed. One `reason` key
+      // cannot serve "why is there no prompt" and "why is there no feed".
+      //
+      // So the DETAIL half is authoritative for everything it owns, including
+      // `toolCounts` (the two collectors' histograms agreed on 297 of 297 real
+      // agents, so this is a tie-break, not a correction), and the steps half's
+      // own reason rides separately as `stepsReason` — set only when it HAS one,
+      // which is the "no steps to show" state the client keys on.
+      return json({
+        agentId,
+        ...detail,
+        steps: steps.steps,
+        files: steps.files,
+        ...(steps.filesPrefix === undefined ? {} : { filesPrefix: steps.filesPrefix }),
+        errors: steps.errors,
+        thinkTurns: steps.thinkTurns,
+        ...(steps.textOmitted ? { textOmitted: steps.textOmitted } : {}),
+        ...(steps.reason === undefined ? {} : { stepsReason: steps.reason }),
+      });
+    },
+  });
+  table.set("/api/session-agent-step", {
+    GET: async (req, q) => {
+      // ONE step of the feed above, at full length — what the sheet fetches when
+      // the reader expands a truncated tool input or result. Deliberately a
+      // fresh read of the transcript every time rather than a fatter list
+      // payload: the list ships 600-char previews for hundreds of steps, and the
+      // handful a reader actually opens are not worth carrying in all of them.
+      // Same param contract, same 400/404 semantics and same
+      // `sessionAgentSourceFile` membership check as `/api/session-agent`.
+      const id = q.get("id");
+      const agentId = q.get("agent");
+      const rawStep = q.get("step");
+      if (!id) return json({ error: "id is required" }, 400);
+      if (!agentId) return json({ error: "agent is required" }, 400);
+      if (rawStep === null || rawStep.trim() === "")
+        return json({ error: "step is required" }, 400);
+      // Matched on the RAW STRING, not on what `Number()` makes of it: a client
+      // bug must not become a silent answer about a different step. `Number`
+      // alone accepts `0x10` as 16, `1e3` as 1000, `+5` and `" 5 "` as 5 and
+      // `-0` as a valid non-negative integer, so every one of those would return
+      // some step rather than the 400 it is. Digits only, then the safe-integer
+      // check for a 40-digit index that parses to a float.
+      const index = Number(rawStep);
+      if (!/^\d+$/.test(rawStep) || !Number.isSafeInteger(index))
+        return json({ error: "step must be a non-negative integer" }, 400);
+      const file = store.sessionAgentSourceFile(id, agentId);
+      if (!file) return json({ error: "agent not found in session" }, 404);
+      const read = await collectAgentSteps(file, id, agentId, {
+        sourceBase,
+        fullStep: index,
+      });
+      // An index past the end is `step: null`, not a 404: the list it came from
+      // is a snapshot of a file that is still being written, so "that step is
+      // not there (yet)" is an ordinary answer and not a wrong request.
+      return json({
+        agentId,
+        index,
+        available: read.available,
+        ...(read.reason === undefined ? {} : { reason: read.reason }),
+        // The same prefix the list computed, because the step's `path` was
+        // shortened by it — without this a deep-linked step says `store.ts` and
+        // there is nothing in the response that says which `store.ts`.
+        ...(read.filesPrefix === undefined ? {} : { filesPrefix: read.filesPrefix }),
+        step: read.steps[index] ?? null,
+      });
     },
   });
   table.set("/api/session-agent-previews", {

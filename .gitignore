@@ -7,3 +7,11 @@ data/
 
 # Real sync config (secrets/paths); commit claude-usage.example.json instead.
 claude-usage.json
+
+# The agent-sheet prototype's BUILT page: `proto/agent-detail.html.tmpl` with a
+# real session's transcripts inlined into it (~2.3 MB of verbatim prompts, tool
+# inputs and file contents). The template and the two scripts that fill it are
+# committed; the filled result never is. The rebuild command lives in the header
+# of `scripts/proto-agent-build.ts` — one copy, next to the flags it has to stay
+# in step with.
+proto/agent-detail.html
