@@ -399,14 +399,16 @@ the bar, when a bar late in the session leaves no room after it) — see
 **sheet** over the page: a header stating what the run cost, how long it took,
 which model it ran at and what it did — `180 messages · 226 steps · 198 tool
 calls · 27 files · 24 min · $16.29`, with a red `4 tool errors` pill when any
-tool result came back flagged — then the report first and the delegation prompt
-second (each clamped, with the hidden character count in its caption), then the
-step list. The step and file counts are stated only when the feed was actually
+tool result came back flagged — then the **Story**: the agent's run as chapters,
+between an outline on the left and its standing facts on the right. The Story is
+NOT unconditional: it is the body of an agent that has a readable feed, and an
+agent without one (its steps unrecoverable, or none in the file) gets the plain
+**Result / Prompt pair** instead — the report first and the delegation prompt
+second, each clamped with the hidden character count in its caption, with the
+tool histogram above them and whichever of the five empty-state sentences
+applies. The step and file counts are stated only when the feed was actually
 readable: an agent whose steps could not be recovered gets no count rather than a
-`0`, though its tool-call total survives (that one is read from the *parent's*
-transcript). Tool use is summarised as one pill per tool above the report, plus a
-single `⋯ thought ×N` pill counting the run's thinking blocks — one pill and
-never a row per block, since this route serves no thinking prose to put on one. A
+`0`, though its tool-call total survives (read from the *parent's* transcript). A
 **reasoning-
 effort pill** joins that header once `/api/session-extras` has landed and has
 something to say about *that* agent — it is fetched after first paint, so a
@@ -418,13 +420,76 @@ waterfall's width, and the inline panel it replaced pushed the rest of the page
 down by hundreds of pixels on every click. The page behind it does not move or
 scroll while it is open.
 
+**The Story** is that body. The **report card** is pinned at the top, clamped to
+300px with a fade and an `expand` — clamped by HEIGHT and not by characters,
+because cutting rendered markdown at N source characters cuts inside fenced
+blocks (a report short enough to fit loses the clamp and the button entirely,
+measured after paint). Under it, **one chapter per narration line**: what the
+agent said, then the tool calls it made next folded into a single chip —
+`28 calls · Bash×21, Read×6, Write×1 · 9.9s · 2 errors` (the duration is summed
+TOOL time, titled as such so it cannot be read as the wall-clock offset beside
+it), with a swatch strip in the ribbon's palette so a folded run still shows
+whether it was eight reads or eight failures. Past 60 calls those marks BUCKET on
+the ribbon's own rule — an error wins its bucket — rather than stopping at 60,
+because a clipped strip hid the 100th call's failure in the chip built to show
+it. Opening a run lists its calls; opening a call fetches it at full length
+(`/api/session-agent-step`) and shows the verbatim input and result. A collapsed
+run holds no nodes at all, so a 226-step agent is never 226 tab stops.
+Two chapter rules, both measured: an agent that calls a tool BEFORE it says
+anything opens with a headless `opening moves` chapter (1,299 of the 8,471 agents
+on this box do — 15.3%, censused 2026-08-04), and the trailing chapter is
+DROPPED when it *is* the final report — compared on a 200-character prefix
+because the two fields are capped independently, and dropped on sight when the
+response budget kept only its character count (97% of long agents end in
+narration, so that ghost chapter was the common case, not the corner). Printing
+both made a two-chapter reviewer read as if it had repeated itself. An agent
+whose ONLY narration is its report therefore folds to zero chapters, and renders
+with neither an outline nor a "What it did" heading. The **left rail** is the
+chapter outline (click to scroll), capped at 40 entries with a `+N more below`
+for the same reason the runs collapse — a 78-chapter agent must not be 78 tab
+stops; the **right rail** carries the tool histogram, the single `⋯ thought ×N`
+pill counting the run's thinking blocks — one pill and never a row per block,
+since this route serves no thinking prose to put on one — and the files touched
+with their `w/e/r` counts, the first 40 with a `+N more` for the rest, under an
+`all under src/` subheading when the server cut a common directory off them
+(`filesPrefix`). Paths are cut from the FRONT (the file name is what tells two of
+them apart) to a width measured against the rail *and* its ops column. Both rail
+blocks are LABELLED when empty (`this agent called no tools`, `no files touched`)
+rather than dropped, since a rail that disappears reads as one that broke. Under
+1100px the layout is one column, the outline goes (27 chapter links above the
+report would bury the thing the sheet was opened for) and the rail moves under
+the feed.
+
+Narration lines and the report card are rendered **markdown** — headings (four
+levels, four sizes), bold and italics (with markdown's tight-flanking rule, so
+`2 ** 3 ** 4` is arithmetic), inline code, fenced code with its info string kept,
+bullet and numbered lists that count from their own first number, links, pipe
+tables held preformatted so their columns still line up, and `---` rules. Single
+newlines inside a paragraph are KEPT as line breaks rather than folded into
+spaces, because a bare list of file paths is the commonest shape in this corpus
+and markdown's own rule collapses it onto one line. There is no markdown-to-HTML
+step anywhere in this app and there must not be: transcript prose is untrusted,
+and the standing invariant is that it never touches `innerHTML`. The parser
+(`parseMarkdown` in `src/format.ts`, DOM-free and unit-tested) turns prose into a
+token array whose payload is always literal text; the renderer (`renderMarkdown`
+in `src/agentsheet.ts`) turns tokens into elements and TEXT NODES. `<script>` in
+a report therefore arrives on screen as the eight characters someone typed. Only
+`http:`/`https:` are ever recognised as links, so a `javascript:` URL in prose
+stays prose. Every arm of the inline scanner is LINEAR — the link arm's class
+excluding `[` is what took a 100k-bracket report from a 5.4-second frozen tab to
+2.9 ms — and past 20,000 characters the renderer stops parsing and prints the
+tail verbatim, so a 100k report is bounded work on the main thread and still
+loses not one character.
+
 **The ribbon** is the strip under that header: one tick per step across the
 sheet's full width, coloured by what KIND of work it was (narration, bash,
 read/search, edit/write, other — an error overriding all of them) and as tall as
 the step took, `sqrt`-scaled so one four-minute step does not flatten the rest.
 It is deliberately not the model palette the waterfall uses: two charts on one
 page must not mean different things by the same colour. Clicking a tick reveals
-that step where it lives in the list below. `T` re-spaces the same ticks by REAL
+that step where it lives in the Story below — opening the run it is folded into
+when it is a tool call, landing on the chapter itself when it is a narration
+line, and on the report card for the one narration the fold drops. `T` re-spaces the same ticks by REAL
 TIME, which is where the idle gaps show. When there are more steps than the strip
 has pixels the ticks BUCKET rather than clip — the caption says `1 tick = 3
 steps` (`up to 3` when the last bucket is short of that), and the tick heights
@@ -434,9 +499,9 @@ colour of its error, or failing that of its
 longest step; in time mode the ticks are merged until no two overlap instead,
 because clock positions cluster wherever index buckets would not. An agent that
 called no tools keeps its ticks and loses its legend to `this agent called no
-tools`; an agent with no steps at all — or one whose steps are on screen only as
-a "no steps to show" sentence — gets no strip, rather than a strip of ticks that
-have no row to reveal. The spacing choice persists across sheets and reloads;
+tools` (its right rail says the same thing); an agent with no steps at all — or
+one whose steps are on screen only as a "no steps to show" sentence — gets no
+strip, rather than a strip of ticks that have nothing to reveal. The spacing choice persists across sheets and reloads;
 `T`, like `J` and `K`, is the bare key only, so `Cmd`/`Ctrl`/`Alt` combinations
 still belong to the browser.
 

@@ -3,6 +3,16 @@
 // Bun's bundler, so there is a single tested source of truth). Everything here
 // is deterministic given its arguments — no `Date.now()`, no DOM — so it is
 // exercised directly by `bun test`.
+//
+// TYPE-ONLY import, exactly as `ribbon.ts` does it: the story fold at the end of
+// this file describes `AgentStep`s, and a value import would drag the server's
+// transcript reader into the browser bundle.
+import type { AgentStep } from "./transcripts";
+// A VALUE import, and the only one here: two regexes and nothing else. Every
+// place this file cuts a string it can cut an emoji in half, and the guards for
+// that already existed one module over — a second copy of the same two character
+// ranges is how the two would drift.
+import { LONE_HIGH_SURROGATE_END, LONE_LOW_SURROGATE_START } from "./webshared";
 
 /**
  * Compact token count: 1234 -> "1.2k", 1_200_000 -> "1.2M". Values below 1000
@@ -1103,11 +1113,18 @@ export const GUTTER_MAX_CHARS = 33;
  */
 const GUTTER_MODEL_MAX_CHARS = 14;
 
-/** `s` cut to `max` characters with a trailing ellipsis when it had to cut. */
+/**
+ * `s` cut to `max` characters with a trailing ellipsis when it had to cut.
+ *
+ * The cut is by UTF-16 code unit, so it can land between the two halves of an
+ * emoji; the orphaned high surrogate is dropped rather than rendered as the
+ * replacement glyph. Same guard the sheet's own clamps use — a chapter title
+ * ending on an emoji is not a hypothetical, agent prose is full of them.
+ */
 function clipChars(s: string, max: number): string {
   if (max <= 0) return "";
   if (s.length <= max) return s;
-  return max === 1 ? "…" : s.slice(0, max - 1) + "…";
+  return max === 1 ? "…" : s.slice(0, max - 1).replace(LONE_HIGH_SURROGATE_END, "") + "…";
 }
 
 /**
@@ -1133,4 +1150,591 @@ export function gutterTail(input: {
   const model = clipChars(input.model.trim(), Math.min(room, GUTTER_MODEL_MAX_CHARS));
   const parts = [model, effort].filter((p) => p !== "");
   return parts.length === 0 ? "" : sep + parts.join(sep);
+}
+
+// --- The agent sheet's STORY fold (src/agentsheet.ts renders it) -------------
+//
+// Everything below is the SHAPE of the story layout with no DOM in it: which
+// steps belong to which chapter, what a folded run of tool calls says about
+// itself, and what markdown prose decomposes into. The renderer turns the last
+// of those into nodes; this file must never turn any of it into a string of
+// HTML, because it is imported by the server (routes.ts) and because the token
+// array is the whole reason the sheet can render untrusted prose at all.
+
+/** One step of an agent's feed, with the index every other surface knows it by. */
+export interface ChapterStep {
+  step: AgentStep;
+  /** Index into `steps[]` — the SAME number a ribbon tick and
+   *  `/api/session-agent-step` use. */
+  index: number;
+}
+
+/** A narration line and the tool calls it led to. */
+export interface Chapter {
+  /** The narration that opens it — `null` only for a LEADING chapter. */
+  say: AgentStep | null;
+  /** `steps[]` index of that narration, or `null` for a leading chapter. */
+  sayIndex: number | null;
+  /** The run: every tool step between this narration and the next one. */
+  steps: ChapterStep[];
+}
+
+/**
+ * How much of the trailing narration is compared against the report.
+ *
+ * A prefix and not the whole string because the two fields are capped
+ * INDEPENDENTLY on the wire (`STEP_SAY_MAX` for a step's prose,
+ * `PROMPT_TEXT_MAX` for the report), so the same paragraph arrives at two
+ * lengths and an equality test on the full text would never fire.
+ */
+export const REPORT_ECHO_PREFIX = 200;
+
+/**
+ * Fold a feed into chapters: each narration line opens one, the tool calls under
+ * it are its run.
+ *
+ * TWO RULES, and both were measured rather than assumed:
+ *
+ * A LEADING CHAPTER when the feed opens with a tool call. 1,299 of the 8,471
+ * agents on this box start working before they say anything — 15.3%, censused
+ * 2026-08-04 — so "the first step opens the first chapter" would have silently
+ * dropped every one of those calls out of the story. Its `say` is `null`, which
+ * is the renderer's cue to give it a preamble heading rather than prose.
+ *
+ * THE TRAILING CHAPTER IS DROPPED WHEN IT *IS* THE REPORT. An agent's last
+ * assistant text is both the last thing it said and the report card pinned at
+ * the top of the sheet, and printing both read as the agent repeating itself
+ * (caught in the prototype screenshot review). Scoped hard: only a trailing
+ * chapter that did NO work after speaking can be the report — a narration
+ * followed by tool calls is a chapter whatever its prose says.
+ */
+function isReportEcho(say: AgentStep, result: string): boolean {
+  // THE BUDGET-DROPPED CASE, and it is the dominant one: 97% of long agents end
+  // in narration, and a feed long enough to run out of `STEP_TEXT_BUDGET` is
+  // exactly a feed that long. Such a step keeps `textChars` and loses `text`, so
+  // there is nothing to compare — and the old `text !== undefined` guard let it
+  // through as a ghost chapter reading "narration omitted (4,211 chars)",
+  // directly underneath the card holding those very characters. With a report in
+  // hand the card IS the content, so the chapter goes.
+  if (say.text === undefined) return (say.textChars ?? 0) > 0;
+  return say.text.slice(0, REPORT_ECHO_PREFIX) === result.slice(0, REPORT_ECHO_PREFIX);
+}
+
+export function foldChapters(
+  steps: readonly AgentStep[],
+  result?: string | null,
+): Chapter[] {
+  const out: Chapter[] = [];
+  let cur: Chapter | null = null;
+  for (const [index, step] of steps.entries()) {
+    if (step.kind === "say") {
+      cur = { say: step, sayIndex: index, steps: [] };
+      out.push(cur);
+      continue;
+    }
+    if (!cur) {
+      cur = { say: null, sayIndex: null, steps: [] };
+      out.push(cur);
+    }
+    cur.steps.push({ step, index });
+  }
+  const last = out[out.length - 1];
+  if (last && last.say && last.steps.length === 0 && result && isReportEcho(last.say, result))
+    out.pop();
+  return out;
+}
+
+/** What a folded run says about itself before it is opened. */
+export interface RunSummary {
+  calls: number;
+  /** `[tool, count]`, commonest first; ties broken by name so it is stable. */
+  tools: [string, number][];
+  /** Summed `durMs` over the run — time spent IN tools, not wall clock. */
+  durMs: number;
+  errors: number;
+}
+
+export function summarizeRun(steps: readonly ChapterStep[]): RunSummary {
+  // Prototype-less: a tool named `__proto__` is a third-party string landing in
+  // a key, exactly as in `collectAgentSteps`'s histogram.
+  const counts: Record<string, number> = Object.create(null);
+  let durMs = 0;
+  let errors = 0;
+  for (const { step } of steps) {
+    const name = step.tool ?? "tool";
+    counts[name] = (counts[name] ?? 0) + 1;
+    if (Number.isFinite(step.durMs)) durMs += step.durMs!;
+    if (step.err) errors++;
+  }
+  const tools = Object.entries(counts).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  return { calls: steps.length, tools, durMs, errors };
+}
+
+/**
+ * Compact duration from MILLISECONDS: `740ms`, `9.9s`, `3.4m`, `1h 20m`.
+ *
+ * Not `formatDurationMinutes`, which starts at minutes: a tool call is a
+ * sub-second event most of the time (the median on this box is 63 ms), and
+ * rounding the acceptance agent's second chapter to "0 min" would be the whole
+ * number gone.
+ *
+ * EVERY UNIT TEST IS AGAINST THE ROUNDED VALUE, not the raw one. Testing the raw
+ * value and rounding afterwards is how a formatter prints the next unit's floor
+ * in this one's clothes: 59,999 ms rendered "60s", 3,599,999 ms rendered "60m"
+ * and 999.6 ms rendered "1000ms" — three numbers that do not exist.
+ */
+export function formatMillis(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0ms";
+  if (Math.round(ms) < 1000) return `${Math.round(ms)}ms`;
+  const s = ms / 1000;
+  if (Number(s.toFixed(1)) < 60) return `${trimZero(s.toFixed(1))}s`;
+  const m = s / 60;
+  const digits = m < 10 ? 1 : 0;
+  if (Number(m.toFixed(digits)) < 60) return `${trimZero(m.toFixed(digits))}m`;
+  // From the ROUNDED minute count, so 3,599,999 ms is `1h 0m` and not `0h 60m`.
+  const total = Math.round(m);
+  const h = Math.floor(total / 60);
+  return `${h}h ${total - h * 60}m`;
+}
+
+/**
+ * The run chip's three parts — `"28 calls · Bash×21, Read×6, Write×1"`, `"9.9s"`
+ * and `"2 errors"`, which the renderer joins with ` · ` back into
+ * `28 calls · Bash×21, Read×6, Write×1 · 9.9s · 2 errors`.
+ *
+ * Split rather than one string because each part gets its own treatment and the
+ * renderer must not have to re-derive (or re-parse) what this function decided:
+ * the error count is the piece rendered in the danger colour, and the DURATION
+ * is the piece that needs saying out loud. It is summed tool time, and it sits
+ * inches from the run's wall-clock offset in the same muted grey — so the
+ * renderer hangs `DUR_TITLE` on it rather than letting a reader assume the two
+ * numbers measure the same thing.
+ */
+export const RUN_DUR_TITLE = "time spent inside tools, summed — not wall clock";
+
+export function runChipText(sum: RunSummary): {
+  head: string;
+  dur: string | null;
+  errors: string | null;
+} {
+  const parts = [`${sum.calls.toLocaleString()} call${sum.calls === 1 ? "" : "s"}`];
+  if (sum.tools.length) parts.push(sum.tools.map(([t, n]) => `${t}×${n}`).join(", "));
+  return {
+    head: parts.join(" · "),
+    dur: sum.durMs > 0 ? formatMillis(sum.durMs) : null,
+    errors: sum.errors ? `${sum.errors.toLocaleString()} error${sum.errors === 1 ? "" : "s"}` : null,
+  };
+}
+
+/** How much of a narration line the left rail's outline entry shows. */
+export const CHAPTER_TITLE_MAX = 46;
+
+/** What a chapter is called in the outline — its first line, markdown stripped. */
+export function chapterTitle(ch: Chapter): string {
+  const say = ch.say;
+  if (!say) return "(opening moves)";
+  // Through the parser rather than a second stripping regex: the outline and the
+  // prose must agree about what the text SAYS, and `**Branch:** x` reading as
+  // `**Branch:** x` in the rail and as bold in the feed is the drift that costs.
+  const text = say.text;
+  if (text === undefined || text.trim() === "")
+    // THE SAME RULE `renderChapterSay` USES, which is the whole point of writing
+    // it twice: `textChars` is the evidence there was prose to lose. Without it
+    // nothing was omitted, and titling the entry "(narration omitted)" is an
+    // omission claimed about text that never existed — the exact sentence the
+    // renderer stopped printing, still being printed by the rail.
+    return say.textChars ? "(narration omitted)" : "—";
+  const first = parseMarkdown(text)[0];
+  // The FIRST LINE and not the first block: a paragraph keeps its own line
+  // breaks now (see `parseMarkdown`), and an outline entry is one row tall.
+  const flat = first === undefined ? "" : blockText(first).split("\n")[0]!.trim();
+  return flat === "" ? "(untitled)" : clipChars(flat, CHAPTER_TITLE_MAX);
+}
+
+/** `w1 e11 r8`, zero counts left out — the right rail's per-file tally. */
+export function fileOpsLabel(f: { reads: number; edits: number; writes: number }): string {
+  const parts: string[] = [];
+  if (f.writes) parts.push(`w${f.writes}`);
+  if (f.edits) parts.push(`e${f.edits}`);
+  if (f.reads) parts.push(`r${f.reads}`);
+  return parts.join(" ");
+}
+
+// --- Markdown, as TOKENS ------------------------------------------------------
+//
+// THE SECURITY-CRITICAL PART OF THIS FILE, and the reason it is a parser rather
+// than the two-line `replace()` chain the prototype used. Agent prose is
+// untrusted transcript text: it contains whatever the model wrote and whatever
+// a tool result put in front of it, and this repo's standing invariant is that
+// it NEVER touches innerHTML. A markdown renderer that emits HTML strings breaks
+// that invariant by construction, however carefully it escapes — one missed
+// branch and a report renders an <img onerror>.
+//
+// So the split is: this function decides what the prose MEANS, and knows nothing
+// about HTML; `renderMarkdown` in agentsheet.ts turns the tokens into element
+// and text nodes. Neither half can be talked into emitting markup, because
+// neither half ever handles markup.
+
+/**
+ * One run of inline prose. `v` is ALWAYS the literal text the run reads as —
+ * never markup, and never the source's markers. `strong` and `em` additionally
+ * carry their parsed insides, so `**see `x`**` is bold with code in it rather
+ * than bold with two backticks in it.
+ */
+export type MdSpan =
+  | { t: "text"; v: string }
+  | { t: "code"; v: string }
+  | { t: "strong"; v: string; spans: MdSpan[] }
+  | { t: "em"; v: string; spans: MdSpan[] }
+  /** A single newline INSIDE a paragraph. `v` is `"\n"`, so `blockText` reads right. */
+  | { t: "br"; v: string }
+  | { t: "link"; v: string; href: string };
+
+/**
+ * One block. `pre` and `table` hold their lines verbatim; the rest hold spans.
+ *
+ * `h.level` is the SOURCE's level (1–6, `####+` clamped to 6) and not a tag —
+ * the renderer maps it down, because how many `#` a report used is a fact about
+ * the report and where it lands in the sheet's own outline is a fact about the
+ * sheet.
+ */
+export type MdBlock =
+  | { t: "p"; spans: MdSpan[] }
+  | { t: "h"; level: 1 | 2 | 3 | 4 | 5 | 6; spans: MdSpan[] }
+  /** `start` is the first item's own number, so `3.` renders as 3. */
+  | { t: "list"; ordered: boolean; start: number; items: MdSpan[][] }
+  /** A fenced block. `lang` is its info string when it had one. */
+  | { t: "pre"; v: string; lang?: string }
+  /** A run of `|`-prefixed lines — preformatted, so the columns still line up. */
+  | { t: "table"; v: string }
+  | { t: "hr" };
+
+/**
+ * A URL, balancing ONE level of parentheses.
+ *
+ * For `https://en.wikipedia.org/wiki/Fold_(higher-order_function)`, which a flat
+ * `[^)\s]+` cut at the first inner `)` and left the rest as prose. One level and
+ * not a counter, because the two alternatives have disjoint first characters —
+ * a `(` can only start the second — so the scan has no choice to backtrack over
+ * and stays linear. That property is the reason this is written out rather than
+ * nested: see `MD_INLINE`.
+ */
+const MD_URL_SRC = "https?:\\/\\/(?:[^\\s<>()]|\\([^\\s<>()]*\\))+";
+
+/**
+ * The inside of a `*`/`**` pair, with markdown's tight-flanking rule.
+ *
+ * It must not START or END on whitespace, which is the whole guard: without it
+ * `2 ** 3 ** 4` is a bolded `3` and every power expression in a report is a
+ * typographic accident. Either two-or-more characters that begin and end tight,
+ * or exactly one character (`**a**`).
+ */
+const MD_TIGHT_SRC = "[^\\s*][^*\\n]*?[^\\s*]|[^\\s*]";
+
+/**
+ * Inline markers, in priority order at any given position.
+ *
+ * Code first, so `` `**not bold**` `` stays literal. `**` before `*`, so bold is
+ * never read as two italics. The bare-URL arm last, and it cannot swallow a
+ * `[text](url)` link: the scan takes the EARLIEST match, and at that index the
+ * link arm is tried first.
+ *
+ * Only `http:` and `https:` are ever recognised as links — the one place a
+ * scheme reaches an `href` — so `javascript:` prose stays prose.
+ *
+ * EVERY ARM IS LINEAR, and that is a security property rather than a nicety. The
+ * link arm used to read `\[([^\]\n]+)\]` — a class that admits `[` — so on a
+ * report full of unmatched brackets each one started a scan to the end of the
+ * string: 100k of them froze the tab for 5.4 seconds (measured 2026-08-04, and
+ * agent prose does contain such reports — a TODO list, a stack trace). Excluding
+ * `[` from the class makes each attempt die at the next bracket: the same input
+ * now parses in 2.9 ms, and doubling it to 200k doubles that to 5.9 ms rather
+ * than quadrupling it, which is the linearity itself. The `*` arms exclude `*`, the code arm
+ * excludes a backtick, and the URL arm is the disjoint alternation above; none
+ * of them can be made to re-scan the same span twice.
+ */
+const MD_INLINE = new RegExp(
+  "`([^`\\n]+)`" +
+    `|\\*\\*(${MD_TIGHT_SRC})\\*\\*` +
+    `|\\*(${MD_TIGHT_SRC})\\*` +
+    `|\\[([^\\[\\]\\n]+)\\]\\((${MD_URL_SRC})\\)` +
+    `|(${MD_URL_SRC})`,
+  "g",
+);
+
+/**
+ * `text` as spans. `depth` stops the recursion into bold/italic at one level,
+ * which is already one more than the grammar can produce (the inside of a `**`
+ * pair cannot contain a `*`) — belt and braces on the one function here that
+ * calls itself.
+ */
+function parseInline(text: string, depth = 0): MdSpan[] {
+  // MATCHED FIRST, BUILT SECOND. `MD_INLINE` is a module-level `/g` regex with
+  // one `lastIndex`, and the span-building loop below RE-ENTERS this function
+  // for the inside of a bold run — which would reset that index out from under
+  // an outer scan still in progress. Collecting the matches before any recursion
+  // is what keeps one shared regex safe here.
+  const hits: RegExpExecArray[] = [];
+  MD_INLINE.lastIndex = 0;
+  for (let m = MD_INLINE.exec(text); m !== null; m = MD_INLINE.exec(text)) hits.push(m);
+  const spans: MdSpan[] = [];
+  let at = 0;
+  for (const m of hits) {
+    if (m.index > at) spans.push({ t: "text", v: text.slice(at, m.index) });
+    const inner = m[2] ?? m[3];
+    if (m[1] !== undefined) spans.push({ t: "code", v: m[1] });
+    else if (inner !== undefined) {
+      const kids = depth === 0 ? parseInline(inner, depth + 1) : [{ t: "text" as const, v: inner }];
+      // `v` is the RESOLVED text of the insides, not the raw source between the
+      // markers — the type says every span's `v` is what the run reads as, and
+      // with nesting the two stopped being the same string (`**see `x`**` reads
+      // "see x" and its source says "see `x`").
+      spans.push({ t: m[2] !== undefined ? "strong" : "em", v: spansText(kids), spans: kids });
+    } else if (m[4] !== undefined) spans.push({ t: "link", v: m[4], href: m[5]! });
+    else spans.push({ t: "link", v: m[6]!, href: m[6]! });
+    at = m.index + m[0].length;
+  }
+  if (at < text.length) spans.push({ t: "text", v: text.slice(at) });
+  return spans;
+}
+
+/** The literal text of a span run — every `v` is already marker-free by type. */
+function spansText(spans: readonly MdSpan[]): string {
+  return spans.map((s) => s.v).join("");
+}
+
+/** The literal text of a block — what it reads as with every marker resolved. */
+export function blockText(b: MdBlock): string {
+  if (b.t === "hr") return "";
+  if (b.t === "pre" || b.t === "table") return b.v;
+  if (b.t === "list") return b.items.map(spansText).join("\n");
+  return spansText(b.spans);
+}
+
+const MD_FENCE = /^\s*```(.*)$/;
+const MD_HEADING = /^(#{1,6})\s+(.*)$/;
+const MD_BULLET = /^\s*[-*+]\s+(.*)$/;
+const MD_ORDERED = /^\s*(\d+)[.)]\s+(.*)$/;
+/** A thematic break: a line that is nothing but three or more `-`, `*` or `_`. */
+const MD_HR = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
+/** A table row, recognised by the leading pipe agent tables are always written with. */
+const MD_TABLE = /^\s*\|/;
+
+/**
+ * Agent prose (a narration line, a final report) as a flat block list.
+ *
+ * A SUBSET on purpose — headings, bold, italics, inline code, fenced code,
+ * lists, links, tables, rules — because that is what agent reports in this
+ * corpus are made of, and every construct added here is one more thing the
+ * renderer has to be able to draw safely. Anything unrecognised stays literal
+ * text, which is the failure mode that cannot hurt: a blockquote renders as its
+ * own `>` rather than as nothing.
+ *
+ * CRLF IS STRIPPED PER LINE, before anything looks at it. Transcript prose comes
+ * from wherever the model read it, and a report pasted out of a Windows tool
+ * arrives with `\r` at the end of every line — which `(.*)$` happily captures,
+ * so the `\r` ended up inside heading text, list items and fenced code, and a
+ * closing fence never matched its opener.
+ */
+export function parseMarkdown(src: string): MdBlock[] {
+  const out: MdBlock[] = [];
+  let para: string[] = [];
+  let fence: string[] | null = null;
+  let fenceLang = "";
+  let list: { ordered: boolean; start: number; items: MdSpan[][] } | null = null;
+  let table: string[] | null = null;
+  const flushPara = (): void => {
+    if (!para.length) return;
+    // LINE BREAKS ARE KEPT, one `br` span per newline. Markdown's own rule is
+    // that a single newline is a space, but agent prose is not prose written for
+    // markdown: `Files:` followed by eleven bare paths is the commonest shape in
+    // this corpus, and joining it with spaces collapsed eleven rows onto one
+    // unreadable line — a regression against the plain `pre-wrap` rendering this
+    // parser replaced. Each line is parsed on its OWN, which also bounds every
+    // inline scan to one line.
+    const spans: MdSpan[] = [];
+    for (const [i, line] of para.entries()) {
+      if (i) spans.push({ t: "br", v: "\n" });
+      spans.push(...parseInline(line));
+    }
+    out.push({ t: "p", spans });
+    para = [];
+  };
+  const flushList = (): void => {
+    if (!list) return;
+    out.push({ t: "list", ordered: list.ordered, start: list.start, items: list.items });
+    list = null;
+  };
+  const flushTable = (): void => {
+    if (!table) return;
+    out.push({ t: "table", v: table.join("\n") });
+    table = null;
+  };
+  for (const raw of src.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (fence !== null) {
+      if (MD_FENCE.test(line)) {
+        out.push(fenceLang ? { t: "pre", v: fence.join("\n"), lang: fenceLang } : { t: "pre", v: fence.join("\n") });
+        fence = null;
+        fenceLang = "";
+      } else fence.push(line);
+      continue;
+    }
+    const f = MD_FENCE.exec(line);
+    if (f) {
+      flushPara();
+      flushList();
+      flushTable();
+      fence = [];
+      // The info string, KEPT. Dropping it silently is the one thing this parser
+      // is not allowed to do: every other character of the source survives to
+      // the screen, and `ts` is the difference between a code block and a code
+      // block someone can tell the language of.
+      fenceLang = f[1]!.trim();
+      continue;
+    }
+    if (MD_TABLE.test(line)) {
+      // A `|`-prefixed run, held as ONE preformatted block. Not parsed into a
+      // <table>: the header/alignment row is a grammar of its own and the sheet
+      // has no use for the cells. Rendered monospace and line-preserving it at
+      // least still lines up, where a joined paragraph made the zero-tool
+      // acceptance agent's table an unreadable run-on.
+      flushPara();
+      flushList();
+      (table ??= []).push(line);
+      continue;
+    }
+    flushTable();
+    if (MD_HR.test(line)) {
+      flushPara();
+      flushList();
+      out.push({ t: "hr" });
+      continue;
+    }
+    const h = MD_HEADING.exec(line);
+    if (h) {
+      flushPara();
+      flushList();
+      const level = Math.min(6, h[1]!.length) as 1 | 2 | 3 | 4 | 5 | 6;
+      out.push({ t: "h", level, spans: parseInline(h[2]!) });
+      continue;
+    }
+    const bullet = MD_BULLET.exec(line);
+    const ordered = bullet ? null : MD_ORDERED.exec(line);
+    if (bullet || ordered) {
+      flushPara();
+      const isOrdered = bullet === null;
+      if (list && list.ordered !== isOrdered) flushList();
+      if (!list) {
+        // The list's OWN first number, so `3.` renders as 3 and an interrupted
+        // list resumes at 2 instead of starting a second list back at 1. A count
+        // that will not fit a safe integer is a typo, not a start.
+        const n = ordered ? Number(ordered[1]) : 1;
+        list = { ordered: isOrdered, start: Number.isSafeInteger(n) ? n : 1, items: [] };
+      }
+      list.items.push(parseInline(bullet ? bullet[1]! : ordered![2]!));
+      continue;
+    }
+    if (line.trim() === "") {
+      flushPara();
+      flushList();
+      continue;
+    }
+    // A non-blank line under a list is that list's continuation in markdown, but
+    // treating it so would need lookahead the sheet has no use for: it closes
+    // the list and starts a paragraph, which is what it looks like on screen.
+    flushList();
+    para.push(line.trim());
+  }
+  if (fence)
+    out.push(fenceLang ? { t: "pre", v: fence.join("\n"), lang: fenceLang } : { t: "pre", v: fence.join("\n") });
+  flushPara();
+  flushList();
+  flushTable();
+  return out;
+}
+
+/**
+ * The most prose the sheet parses as markdown before it prints the rest verbatim.
+ *
+ * A BUDGET THE OLD CODE HAD BY ACCIDENT AND THE STORY REMOVED. The flat feed
+ * clamped a report at ~2,000 characters before it rendered anything; the story's
+ * report card clamps by CSS height instead (so a fence is never cut mid-block),
+ * and with that clamp went the only thing bounding how much text the parser saw.
+ * A 100k-character report is now parsed in full on open, on the main thread,
+ * before first paint of the sheet.
+ *
+ * 20,000 is measured on this box (2026-08-04, Bun 1.x, M-series): the worst
+ * pathological input found for the hardened `MD_INLINE` — `"a*"` repeated, every
+ * other character opening an emphasis scan — parses in 1.4 ms at 20k and 6.6 ms
+ * at 100k, and a realistic 20k report in 0.5 ms. So the cap is not there to fix
+ * a slow parser; it is there so that a future arm added to `MD_INLINE` with a
+ * subtler cost cannot turn a 100k report into a frozen tab, and it costs a
+ * reader nothing they can see (the tail is still on screen, just plain).
+ */
+export const MD_PARSE_MAX = 20_000;
+
+/**
+ * `src` split into the part that gets parsed and the tail that is printed as-is.
+ *
+ * The tail is not DROPPED — every character still reaches the screen, just
+ * unstyled and line-preserving, which is the same failure mode as an
+ * unrecognised construct. Cut on a line boundary when one is near, so the tail
+ * begins at the start of a line rather than mid-word, and never between the two
+ * halves of an astral character.
+ */
+export function boundMarkdown(src: string): { head: string; tail: string } {
+  if (src.length <= MD_PARSE_MAX) return { head: src, tail: "" };
+  let cut = MD_PARSE_MAX;
+  const nl = src.lastIndexOf("\n", cut);
+  if (nl > cut - 500) cut = nl + 1;
+  if (LONE_HIGH_SURROGATE_END.test(src.slice(0, cut))) cut -= 1;
+  return { head: src.slice(0, cut), tail: src.slice(cut) };
+}
+
+/**
+ * How wide a file path may read in the right rail before it is cut.
+ *
+ * MEASURED IN THE BROWSER, and against the OPS COLUMN as well as the rail —
+ * which is what the previous 34 missed. The rail is 270px and a character is
+ * 6.92px at 11.5px monospace, but `.file-p` does not get all 270: it shares the
+ * row with the `w/e/r` tally and an 8px gap. What fits, per tally (Chromium,
+ * 1440px, both themes, 2026-08-04):
+ *
+ *     r1            14px  →  35 chars
+ *     e11 r8        43px  →  31
+ *     w1 e11 r8     66px  →  28
+ *     w9 e99 r99    75px  →  27
+ *
+ * At 34 the four `deploy/com.rune.claude-usage-*.plist` rows of the acceptance
+ * agent overflowed by 2px and CSS added its own tail ellipsis — so a path cut
+ * from the FRONT to save its file name lost that file name anyway, which is the
+ * one thing this cut exists to prevent. 28 is the budget for the tally in this
+ * function's own worked example (`w1 e11 r8`); a rarer four-digit tally can
+ * still push CSS over, and that is the case the ellipsis is a safety net for
+ * rather than the common one it had become.
+ */
+export const RAIL_PATH_MAX = 28;
+
+/**
+ * A rail path, cut from the FRONT when it is too long.
+ *
+ * The end of a path is the part that tells two of them apart: this agent's file
+ * list contains seven paths under one 46-char scratch directory, and cutting
+ * them from the right rendered seven rows reading `/private/tmp/claude-501/-Us…`
+ * — identical, and identically useless. Cut from the front they are their own
+ * file names.
+ *
+ * Done here and not with `direction: rtl` + `text-overflow`, which is the CSS
+ * trick for this: the bidi algorithm moves a trailing separator to the visual
+ * end, so a path ending in `.sh` renders as `.sh/`. The full path stays on the
+ * row's `title` either way.
+ */
+export function railFilePath(path: string, max = RAIL_PATH_MAX): string {
+  if (max <= 1 || path.length <= max) return path;
+  // The mirror of `clipChars`'s guard, for a cut at the other end: slicing from
+  // the front can leave the LOW half of an emoji as the first character, which
+  // renders as the replacement glyph. Both ends of a pair get orphaned; both
+  // ends need a guard.
+  return "…" + path.slice(path.length - (max - 1)).replace(LONE_LOW_SURROGATE_START, "");
 }

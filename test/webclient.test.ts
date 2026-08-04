@@ -2137,6 +2137,8 @@ describe("the subagent sheet", () => {
   let held: Record<string, ((v: unknown) => void) | null> = {};
   /** How many `/api/session-agent` requests the stub has answered, per agent id. */
   let fetches: Record<string, number> = {};
+  /** …and how many `/api/session-agent-step` ones, which are a different event. */
+  let stepFetches: Record<string, number> = {};
   /**
    * The real `fetch`, captured in `beforeAll` and NOT at describe-collection
    * time. Bun collects every `describe` body in this file before a single test
@@ -2174,6 +2176,26 @@ describe("the subagent sheet", () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost:8787/");
       const agent = url.searchParams.get("agent") ?? "";
+      // `/api/session-agent-step` — one step at full length, served out of the
+      // same `details` the list came from, exactly as the real route re-reads
+      // the same file. Counted apart: a test about how many times the SHEET
+      // fetched must not be moved by a reader opening a call.
+      if (url.pathname.endsWith("/session-agent-step")) {
+        stepFetches[agent] = (stepFetches[agent] ?? 0) + 1;
+        const list = details[agent] as { steps?: unknown[]; filesPrefix?: string } | undefined;
+        if (list === undefined) return new Response("not found", { status: 404 });
+        const index = Number(url.searchParams.get("step"));
+        return new Response(
+          JSON.stringify({
+            agentId: agent,
+            index,
+            available: true,
+            step: list.steps?.[index] ?? null,
+            ...(list.filesPrefix === undefined ? {} : { filesPrefix: list.filesPrefix }),
+          }),
+          { headers: { "content-type": "application/json" } },
+        );
+      }
       fetches[agent] = (fetches[agent] ?? 0) + 1;
       const body = details[agent];
       if (body === undefined) return new Response("not found", { status: 404 });
@@ -2283,6 +2305,7 @@ describe("the subagent sheet", () => {
     details = {};
     held = {};
     fetches = {};
+    stepFetches = {};
     setHash("#");
     // Every test leaves through this door, so a failure mid-test cannot leak a
     // scroll lock or a document key binding into the next one.
@@ -3140,7 +3163,7 @@ describe("the subagent sheet", () => {
     }
   });
 
-  test("clicking a tick reveals that step's row in the feed", async () => {
+  test("clicking a tick reveals that step's row, opening the run it is folded into", async () => {
     details = {
       [id(1)]: withSteps(steps(6, (i) => (i === 3 ? { tool: "Edit", summary: "store.ts" } : {}))),
     };
@@ -3149,17 +3172,66 @@ describe("the subagent sheet", () => {
     await tick();
     setSpacing("even");
 
+    // Folded: six calls, one run chip, and NO step rows until something opens it.
+    expect(sheetNode()!.querySelectorAll(".step-row").length).toBe(0);
+    expect(sheetNode()!.querySelector(".run-chip")!.textContent).toContain("6 calls");
+
+    click(ticks()[3]!);
     const rows = [...sheetNode()!.querySelectorAll<HTMLElement>(".step-row")];
     expect(rows.length).toBe(6);
     expect(rows[3]!.textContent).toContain("store.ts");
     expect(rows[3]!.querySelector(".step-dot")!.classList.contains("k-edit")).toBe(true);
-
-    click(ticks()[3]!);
     expect(rows[3]!.classList.contains("step-flash")).toBe(true);
     expect(ticks()[3]!.classList.contains("sel")).toBe(true);
     // …and only that one.
     expect(sheetNode()!.querySelectorAll(".step-flash").length).toBe(1);
     expect(sheetNode()!.querySelectorAll(".tick.sel").length).toBe(1);
+    // The run STAYS open — the reveal is a way in, not a peek.
+    expect(sheetNode()!.querySelector(".run-head")!.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  test("a tick on a NARRATION step lands on the chapter it opens", async () => {
+    // A narration line is not a row in the story — it is the chapter's heading —
+    // so its tick has to reveal the chapter, and the chapter carries the same
+    // `data-step` the tick does.
+    details = {
+      [id(1)]: withSteps([
+        { kind: "say", ts: new Date(T0).toISOString(), text: "first", textChars: 5 },
+        { kind: "tool", ts: new Date(T0 + 1000).toISOString(), tool: "Bash", summary: "ls", durMs: 5 },
+        { kind: "say", ts: new Date(T0 + 2000).toISOString(), text: "second", textChars: 6 },
+      ]),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    setSpacing("even");
+    click(ticks()[2]!);
+    const flashed = sheetNode()!.querySelector<HTMLElement>(".step-flash")!;
+    expect(flashed.classList.contains("chapter")).toBe(true);
+    expect(flashed.dataset.step).toBe("2");
+    expect(flashed.textContent).toContain("second");
+  });
+
+  test("a tick on the narration the fold DROPPED lands on the report card", async () => {
+    // The trailing chapter that IS the report has no chapter to scroll to, and
+    // the ribbon still draws its tick — so it goes to where that text lives.
+    const report = "All done: the suite is green.";
+    details = {
+      [id(1)]: withSteps(
+        [
+          { kind: "tool", ts: new Date(T0).toISOString(), tool: "Bash", summary: "bun test", durMs: 9 },
+          { kind: "say", ts: new Date(T0 + 1000).toISOString(), text: report, textChars: report.length },
+        ],
+        { result: report },
+      ),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    setSpacing("even");
+    click(ticks()[1]!);
+    const flashed = sheetNode()!.querySelector<HTMLElement>(".step-flash")!;
+    expect(flashed.classList.contains("report-card")).toBe(true);
   });
 
   test("the ticks are a graphic, not 892 tab stops", async () => {
@@ -3241,20 +3313,76 @@ describe("the subagent sheet", () => {
   test("a budget-starved narration row states its size instead of being blank", async () => {
     details = {
       [id(1)]: withSteps(
-        [{ kind: "say", ts: new Date(T0).toISOString(), textChars: 4211 }],
+        [
+          { kind: "say", ts: new Date(T0).toISOString(), textChars: 4211 },
+          { kind: "tool", ts: new Date(T0 + 900).toISOString(), tool: "Bash", summary: "ls", durMs: 6 },
+        ],
         { textOmitted: true },
       ),
     };
     paintTimeline([span(id(1))]);
     click(barFor(id(1)));
     await tick();
-    expect(sheetNode()!.querySelector(".step-row")!.textContent).toContain(
+    expect(sheetNode()!.querySelector(".chapter-say")!.textContent).toContain(
       "narration omitted (4,211 chars)",
     );
     // …and the feed says once, at its head, that the previews stopped.
-    expect(sheetNode()!.querySelector(".step-feed .agent-block-more")!.textContent).toBe(
+    expect(sheetNode()!.querySelector(".story-lbl .agent-block-more")!.textContent).toBe(
       "previews stop partway",
     );
+    // The RAIL says the same thing the feed does, on the same evidence.
+    expect(sheetNode()!.querySelector(".out-item")!.textContent).toContain("(narration omitted)");
+  });
+
+  test("a budget-starved TRAILING narration is not a ghost chapter under the card", async () => {
+    // The dominant long-agent shape: the last thing an agent says is its report,
+    // and when the response budget drops that prose the step keeps only its
+    // count. Printed, it was a second "narration omitted (4,211 chars)" chapter
+    // sitting directly under the card holding those very characters.
+    details = {
+      [id(1)]: withSteps(
+        [
+          { kind: "tool", ts: new Date(T0).toISOString(), tool: "Bash", summary: "bun test", durMs: 8 },
+          { kind: "say", ts: new Date(T0 + 900).toISOString(), textChars: 4211 },
+        ],
+        { result: "**Done.** The suite is green.", textOmitted: true },
+      ),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    expect(node.textContent).not.toContain("narration omitted");
+    // One chapter left — the leading run — so the outline is still drawn.
+    expect(node.querySelectorAll(".chapter").length).toBe(1);
+    expect(node.querySelector(".story-outline .agent-block-label")!.textContent).toBe("1 chapter");
+  });
+
+  test("an agent whose ONLY narration is its report gets no outline and no empty heading", async () => {
+    // Four agents in this corpus have exactly this shape. Every step folds into
+    // the report card, so "0 chapters" over an empty list under an empty "What
+    // it did" heading was three pieces of furniture for a story with none.
+    const report = "All 12 tests pass.";
+    details = {
+      [id(1)]: withSteps(
+        [{ kind: "say", ts: new Date(T0).toISOString(), text: report, textChars: report.length }],
+        { result: report },
+      ),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    expect(node.querySelectorAll(".chapter").length).toBe(0);
+    expect(node.querySelector(".story-outline")).toBeNull();
+    expect(node.querySelector(".story-lbl")).toBeNull();
+    expect(node.textContent).not.toContain("0 chapters");
+    // The grid loses the column the outline would have sat in, or the feed
+    // starts 214px in from nothing.
+    expect(node.querySelector(".story")!.classList.contains("story-solo")).toBe(true);
+    // …and the report and the right rail are both still there.
+    expect(node.querySelector(".report-card .card-body")!.textContent).toContain(report);
+    expect(node.querySelector(".story-rail")).not.toBeNull();
   });
 
   // --- empty-state row 5 ----------------------------------------------------
@@ -3459,7 +3587,7 @@ describe("the subagent sheet", () => {
     expect(location.hash).toContain(id(2));
   });
 
-  test("a say step with no text and no size is a blank row, not an omission claim", async () => {
+  test("a say step with no text and no size is a blank chapter, not an omission claim", async () => {
     // `narration omitted (0 chars)` announced a loss that never happened. The
     // omission claim keys on `textChars`, which is the evidence there was prose.
     details = {
@@ -3471,11 +3599,11 @@ describe("the subagent sheet", () => {
     paintTimeline([span(id(1))]);
     click(barFor(id(1)));
     await tick();
-    const rows = [...sheetNode()!.querySelectorAll<HTMLElement>(".step-row")];
-    expect(rows.length).toBe(2);
-    for (const r of rows) {
-      expect(r.textContent).not.toContain("narration omitted");
-      expect(r.querySelector(".step-what")!.textContent).toBe("");
+    const says = [...sheetNode()!.querySelectorAll<HTMLElement>(".chapter-say")];
+    expect(says.length).toBe(2);
+    for (const s of says) {
+      expect(s.textContent).not.toContain("narration omitted");
+      expect(s.textContent).toBe("");
     }
   });
 
@@ -3583,5 +3711,449 @@ describe("the subagent sheet", () => {
       viewport(1024);
       await new Promise((r) => setTimeout(r, 220));
     }
+  });
+  // --- the STORY: chapters, folded runs, the rails and the report card -------
+
+  /**
+   * A feed shaped like the acceptance agent's (session 6ef8ee8e… / agent
+   * a90d49e22f80caafe): 226 steps, 28 narration lines, the second chapter's run
+   * 28 calls long, and a last narration that IS the report.
+   */
+  function storyFeed(report: string) {
+    const out: Record<string, unknown>[] = [];
+    let at = 0;
+    const push = (s: Record<string, unknown>) => out.push({ ts: new Date(T0 + at++ * 500).toISOString(), ...s });
+    for (let ch = 0; ch < 27; ch++) {
+      push({ kind: "say", text: `## Chapter ${ch + 1}\n\nnow the **plists**.`, textChars: 30 });
+      const calls = ch === 1 ? 28 : 2;
+      for (let i = 0; i < calls; i++) {
+        const tool = ch === 1 ? (i < 21 ? "Bash" : i < 27 ? "Read" : "Write") : "Bash";
+        push({
+          kind: "tool",
+          tool,
+          summary: `${tool.toLowerCase()} call ${i}`,
+          // 21×400 + 6×200 + 283 = 9,883 ms — the real second chapter's total.
+          durMs: ch === 1 ? (i === 27 ? 283 : i < 21 ? 400 : 200) : 10,
+          outChars: 120,
+          ...(ch === 1 && (i === 3 || i === 9) ? { err: true } : {}),
+        });
+      }
+    }
+    push({ kind: "say", text: report, textChars: report.length });
+    return out;
+  }
+
+  test("the fold: 28 narration lines, 27 chapters, and the report not said twice", async () => {
+    const report = "**Branch:** `ops-floor` · **PR:** #72 — everything landed.";
+    details = { [id(1)]: withSteps(storyFeed(report), { result: report }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    const says = node.querySelectorAll(".chapter").length;
+    expect(says).toBe(27);
+    expect(node.querySelectorAll(".out-item").length).toBe(27);
+    expect(node.querySelector(".story-outline .agent-block-label")!.textContent).toBe("27 chapters");
+    // The report is on screen ONCE — in the card, not also as a chapter.
+    expect(node.querySelectorAll(".report-card").length).toBe(1);
+    expect([...node.querySelectorAll(".chapter-say")].some((n) => n.textContent!.includes("ops-floor")))
+      .toBe(false);
+  });
+
+  test("the second chapter's chip says what the run did, errors in their own span", async () => {
+    const report = "done";
+    details = { [id(1)]: withSteps(storyFeed(report), { result: report }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const chip = [...sheetNode()!.querySelectorAll<HTMLElement>(".run-chip")][1]!;
+    expect(chip.textContent).toBe("28 calls · Bash×21, Read×6, Write×1 · 9.9s · 2 errors");
+    expect(chip.querySelector(".run-errs")!.textContent).toBe("2 errors");
+    // 28 swatches, in the ribbon's own palette, so a folded run still has texture.
+    const run = chip.closest(".run")!;
+    expect(run.querySelectorAll(".swatches i").length).toBe(28);
+    expect(run.querySelectorAll(".swatches i.k-err").length).toBe(2);
+  });
+
+  test("opening a run lists its calls; opening a call fetches it in full", async () => {
+    const report = "done";
+    details = { [id(1)]: withSteps(storyFeed(report), { result: report }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    const head = [...node.querySelectorAll<HTMLElement>(".run-head")][1]!;
+    expect(node.querySelectorAll(".step-row").length).toBe(0);
+    click(head);
+    const rows = [...node.querySelectorAll<HTMLElement>(".run[data-run='1'] .step-row")];
+    expect(rows.length).toBe(28);
+    expect(rows[0]!.textContent).toContain("bash call 0");
+
+    click(rows[0]!);
+    expect(rows[0]!.getAttribute("aria-expanded")).toBe("true");
+    await tick();
+    const panel = node.querySelector<HTMLElement>(".step-expand")!;
+    expect(panel.textContent).toContain("input");
+    expect(panel.textContent).toContain("result");
+    expect(stepFetches[id(1)]).toBe(1);
+    // A second open of the SAME call is served from the cache, not the network.
+    click(rows[0]!);
+    click(rows[0]!);
+    await tick();
+    expect(stepFetches[id(1)]).toBe(1);
+    // Closing the run takes the rows with it — a collapsed run holds no nodes,
+    // so 226 steps never become 226 tab stops.
+    click(head);
+    expect(node.querySelectorAll(".run[data-run='1'] .step-row").length).toBe(0);
+  });
+
+  test("the outline entry names the chapter with its prose, not its markers", async () => {
+    details = { [id(1)]: withSteps(storyFeed("done"), { result: "done" }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const first = sheetNode()!.querySelector<HTMLElement>(".out-item")!;
+    expect(first.textContent).toBe("1Chapter 1 · 2");
+  });
+
+  test("the report card is clamped, and the toggle expands it in place", async () => {
+    const report = "# Result\n\nIt **worked**.";
+    details = { [id(1)]: withSteps(storyFeed(report), { result: report }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    const body = node.querySelector<HTMLElement>(".report-card .card-body")!;
+    expect(body.classList.contains("clamped")).toBe(true);
+    // Rendered as NODES: a heading element and a <strong>, never markup text.
+    expect(body.querySelector("h3")!.textContent).toBe("Result");
+    expect(body.querySelector("strong")!.textContent).toBe("worked");
+    click(node.querySelector<HTMLElement>(".report-card .show-more")!);
+    expect(node.querySelector(".report-card .card-body")!.classList.contains("clamped")).toBe(false);
+    expect(node.querySelector(".report-card .show-more")!.textContent).toBe("collapse");
+  });
+
+  test("the right rail: the histogram, the thought pill and the files with their counts", async () => {
+    details = {
+      [id(1)]: withSteps(storyFeed("done"), {
+        result: "done",
+        toolCounts: { Bash: 175, Read: 22, Write: 1 },
+        thinkTurns: 46,
+        files: [
+          { path: "server.ts", reads: 8, edits: 11, writes: 0 },
+          { path: "store.ts", reads: 2, edits: 0, writes: 0 },
+        ],
+        filesPrefix: "src/",
+      }),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const rail = sheetNode()!.querySelector<HTMLElement>(".story-rail")!;
+    const pills = [...rail.querySelectorAll(".pill")].map((n) => n.textContent);
+    expect(pills).toEqual(["Bash ×175", "Read ×22", "Write ×1", "⋯ thought ×46"]);
+    // `filesPrefix`'s one consumer: said ONCE, as the rail's subheading.
+    expect(rail.querySelector(".rail-sub")!.textContent).toBe("all under src/");
+    const rows = [...rail.querySelectorAll<HTMLElement>(".file-row")].map((n) => [
+      n.querySelector(".file-p")!.textContent,
+      n.querySelector(".file-c")!.textContent,
+    ]);
+    expect(rows).toEqual([["server.ts", "e11 r8"], ["store.ts", "r2"]]);
+    // The full path is still recoverable, on the row's title.
+    expect(rail.querySelector<HTMLElement>(".file-p")!.title).toBe("src/server.ts");
+    // The histogram is in the RAIL now, not doubled at the top of the body.
+    expect(sheetNode()!.querySelectorAll(".agent-tools").length).toBe(1);
+  });
+
+  test("row 4 on the rails: a zero-tool agent is labelled empty, and still reports", async () => {
+    // 739 agents corpus-wide are narration only. Their rails are the facts they
+    // do not have, and a rail that simply disappears reads as one that broke.
+    const report = "Nothing to change — the file already said it.";
+    details = {
+      [id(1)]: withSteps(
+        [0, 1].map((i) => ({
+          kind: "say",
+          ts: new Date(T0 + i * 4000).toISOString(),
+          text: "reading it back",
+          textChars: 15,
+        })),
+        // …with a thinking block, which is the real shape of this case (the
+        // narration-only agent 35e231 has exactly one) and the one that used to
+        // hide the statement behind a lone thought pill.
+        { result: report, toolCounts: {}, files: [], thinkTurns: 1 },
+      ),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const rail = sheetNode()!.querySelector<HTMLElement>(".story-rail")!;
+    const empties = [...rail.querySelectorAll(".rail-none")].map((n) => n.textContent);
+    expect(empties).toEqual(["this agent called no tools", "no files touched"]);
+    // The thought pill stays — it is a different fact, not a substitute.
+    expect([...rail.querySelectorAll(".pill")].map((n) => n.textContent)).toEqual(["⋯ thought ×1"]);
+    // …and the report renders normally above it.
+    expect(sheetNode()!.querySelector(".report-card .card-body")!.textContent).toContain(report);
+  });
+
+  // --- the markdown renderer: NODES, never markup ---------------------------
+  //
+  // WHAT THE THREE TESTS BELOW ACTUALLY COVER, because an earlier version of
+  // this note claimed more than they do:
+  //
+  //  (a) and (b) are BEHAVIOURAL. They prove the payload reaches the screen as
+  //      text and spawns no element — which is the invariant a reader cares
+  //      about. They do NOT distinguish this implementation from one that
+  //      escaped the same string and assigned it to innerHTML: correct escaping
+  //      produces exactly these DOM assertions. That was the overclaim.
+  //  (c) is the one that pins the IMPLEMENTATION, by reading the source for an
+  //      innerHTML assignment. It is a TRIPWIRE and not an adversary: a
+  //      determined `node["inner" + "HTML"] = …`, a `Range.createContextualFragment`
+  //      or a `DOMParser` walks straight past its two regexes. It catches the
+  //      realistic failure — someone reaching for the fast path in a hurry —
+  //      which is the failure that has actually happened in this codebase.
+  //
+  // Together they are a floor, not a proof. The proof is structural: the parse
+  // half emits tokens whose payload is literal text and the render half only
+  // ever calls createElement/append.
+
+  test("a payload in a report renders as TEXT, and creates no elements", async () => {
+    // (a) Behavioural. See the note above for what this does and does not rule out.
+    const payload = 'pwn <img src=x onerror=alert(1)> and <script>alert(1)</script> end';
+    details = { [id(1)]: withSteps(storyFeed(payload), { result: payload }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const body = sheetNode()!.querySelector<HTMLElement>(".report-card .card-body")!;
+    expect(body.textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(body.textContent).toContain("<script>alert(1)</script>");
+    expect(body.querySelectorAll("script, img").length).toBe(0);
+    // Nothing anywhere in the sheet was talked into an element by that text.
+    expect(sheetNode()!.querySelectorAll("script, img, iframe, object, embed").length).toBe(0);
+  });
+
+  test("the same payload in a NARRATION line is the same non-event", async () => {
+    const payload = '<img src=x onerror=alert(1)><script>alert(1)</script>';
+    details = {
+      [id(1)]: withSteps([
+        { kind: "say", ts: new Date(T0).toISOString(), text: payload, textChars: payload.length },
+        { kind: "tool", ts: new Date(T0 + 1000).toISOString(), tool: "Bash", summary: payload, durMs: 4 },
+      ]),
+    };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    expect(node.querySelector(".chapter-say")!.textContent).toBe(payload);
+    expect(node.querySelectorAll("script, img").length).toBe(0);
+    // …including the tool summary on the row inside the run.
+    click(node.querySelector<HTMLElement>(".run-head")!);
+    expect(node.querySelector(".step-what")!.textContent).toBe(payload);
+    expect(node.querySelectorAll("script, img").length).toBe(0);
+  });
+
+  test("(b, behavioural) the renderer returns a DocumentFragment", () => {
+    const frag = sheet.renderMarkdown("# hi\n\n<script>alert(1)</script>");
+    expect(frag).toBeInstanceOf(DocumentFragment);
+    // A fragment of ELEMENTS: the payload is one of them, as text.
+    const host = document.createElement("div");
+    host.append(frag);
+    expect(host.querySelectorAll("script").length).toBe(0);
+    expect(host.textContent).toContain("<script>alert(1)</script>");
+    // A link's href can only ever be http(s) — the parser emits no other scheme.
+    const links = document.createElement("div");
+    links.append(sheet.renderMarkdown("[x](javascript:alert(1)) and https://ok.test/y"));
+    expect([...links.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
+      "https://ok.test/y",
+    ]);
+  });
+
+  test("(c, the tripwire) agentsheet.ts assigns innerHTML nowhere", async () => {
+    // The one test above that pins the IMPLEMENTATION rather than the behaviour,
+    // because (a) and (b) pass for an escape-then-innerHTML renderer too. A
+    // tripwire, not an adversary — see the note at the head of this section.
+    const src = await Bun.file(new URL("../src/agentsheet.ts", import.meta.url)).text();
+    expect(src).not.toMatch(/\binnerHTML\s*[+]?=/);
+    expect(src).not.toMatch(/insertAdjacentHTML|outerHTML\s*=|document\.write/);
+  });
+
+  // --- what the parser fixes look like on screen ----------------------------
+
+  test("markdown that used to render wrong: breaks, italics, tables, rules, depths", () => {
+    const host = document.createElement("div");
+    // P3 — a bare file list keeps its lines instead of collapsing onto one.
+    host.append(sheet.renderMarkdown("Files:\nsrc/format.ts\nsrc/agentsheet.ts"));
+    expect(host.querySelectorAll("p br").length).toBe(2);
+
+    // P4 — bold is a wrapper; the power operator is not emphasis.
+    host.replaceChildren(sheet.renderMarkdown("**see `x` and [p](https://e.test/p)** vs 2 ** 3 ** 4"));
+    expect(host.querySelector("strong code")!.textContent).toBe("x");
+    expect(host.querySelector("strong a")!.getAttribute("href")).toBe("https://e.test/p");
+    expect(host.textContent).toContain("2 ** 3 ** 4");
+    host.replaceChildren(sheet.renderMarkdown("an *emphatic* word"));
+    expect(host.querySelector("em")!.textContent).toBe("emphatic");
+
+    // P5 — an interrupted numbered list resumes at 2, not back at 1.
+    host.replaceChildren(sheet.renderMarkdown("1. a\nplain\n2. b"));
+    const ols = [...host.querySelectorAll("ol")];
+    expect(ols.map((o) => o.getAttribute("start"))).toEqual([null, "2"]);
+
+    // P6 — a pipe table is preformatted, and `---` is a rule.
+    host.replaceChildren(sheet.renderMarkdown("| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n\ntail"));
+    expect(host.querySelector("pre.md-table")!.textContent).toBe("| a | b |\n|---|---|\n| 1 | 2 |");
+    expect(host.querySelectorAll("hr.md-hr").length).toBe(1);
+
+    // P7 — four levels are four tags, and a fence's info string survives.
+    host.replaceChildren(sheet.renderMarkdown("# a\n\n## b\n\n### c\n\n#### d\n\n```ts\nx\n```"));
+    expect([...host.querySelectorAll(".md-h")].map((n) => n.tagName.toLowerCase())).toEqual([
+      "h3", "h4", "h5", "h6",
+    ]);
+    expect(host.querySelector<HTMLElement>("pre.md-pre")!.dataset.lang).toBe("ts");
+
+    // P2 — CRLF prose renders exactly as LF prose does.
+    const lf = document.createElement("div");
+    lf.append(sheet.renderMarkdown("## Head\n\n- one\n- two"));
+    host.replaceChildren(sheet.renderMarkdown("## Head\r\n\r\n- one\r\n- two"));
+    expect(host.innerHTML).toBe(lf.innerHTML);
+  });
+
+  test("P1: a huge report is parsed to a bound and its tail printed verbatim", () => {
+    const host = document.createElement("div");
+    const long = "a line of a very long report\n".repeat(4_000); // ~116k chars
+    const t = performance.now();
+    host.append(sheet.renderMarkdown(long));
+    // Rendering, not just parsing — the whole path a report card takes on open.
+    expect(performance.now() - t).toBeLessThan(400);
+    const tail = host.querySelector<HTMLElement>("pre.md-tail")!;
+    expect(tail).not.toBeNull();
+    // NOTHING IS LOST. The parsed head puts its line breaks in <br> elements
+    // rather than in text, so the comparison is on the non-whitespace
+    // characters — every one of which is still on screen, the tail's included.
+    const bare = (s: string) => s.replace(/\s+/g, "");
+    expect(bare(host.textContent!)).toBe(bare(long));
+    expect(tail.textContent!.endsWith("a line of a very long report\n")).toBe(true);
+  });
+
+  // --- the run chip: bucketed swatches, and a duration that says what it is ---
+
+  test("a long run buckets its swatches instead of clipping the error out of view", async () => {
+    // 100 calls with the ONLY error at call 90 — past the 60-mark budget, so a
+    // clipping strip drew sixty clean marks in the chip built to show exactly
+    // that failure.
+    const feed = Array.from({ length: 100 }, (_, i) => ({
+      kind: "tool",
+      ts: new Date(T0 + i * 100).toISOString(),
+      tool: "Bash",
+      summary: `call ${i}`,
+      durMs: 5,
+      ...(i === 90 ? { err: true } : {}),
+    }));
+    details = { [id(1)]: withSteps(feed, { result: "done" }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const marks = [...sheetNode()!.querySelectorAll(".swatches i")];
+    expect(marks.length).toBeLessThanOrEqual(60);
+    // The error won its bucket (ribbon.ts's `representative`), so it is on screen.
+    expect(marks.filter((n) => n.classList.contains("k-err")).length).toBe(1);
+    expect(sheetNode()!.querySelector<HTMLElement>(".swatches")!.title).toBe("1 mark = 2 calls");
+  });
+
+  test("the run chip's duration is labelled tool time, apart from the wall clock", async () => {
+    details = { [id(1)]: withSteps(storyFeed("done"), { result: "done" }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const chip = [...sheetNode()!.querySelectorAll<HTMLElement>(".run-chip")][1]!;
+    const dur = chip.querySelector<HTMLElement>(".run-dur")!;
+    expect(dur.textContent).toBe("9.9s");
+    expect(dur.title).toContain("not wall clock");
+    // The chip still READS as one line — the split is for the title, not the copy.
+    expect(chip.textContent).toBe("28 calls · Bash×21, Read×6, Write×1 · 9.9s · 2 errors");
+  });
+
+  // --- the outline is capped like the rails are ------------------------------
+
+  test("a 78-chapter agent does not put 78 buttons in the dialog's tab cycle", async () => {
+    const feed: Record<string, unknown>[] = [];
+    for (let ch = 0; ch < 78; ch++) {
+      feed.push({ kind: "say", ts: new Date(T0 + ch * 2000).toISOString(), text: `Chapter ${ch + 1}`, textChars: 9 });
+      feed.push({ kind: "tool", ts: new Date(T0 + ch * 2000 + 500).toISOString(), tool: "Bash", summary: "x", durMs: 3 });
+    }
+    details = { [id(1)]: withSteps(feed, { result: "done" }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    expect(node.querySelectorAll(".chapter").length).toBe(78);
+    expect(node.querySelectorAll(".out-item").length).toBe(40);
+    expect(node.querySelector(".out-more")!.textContent).toBe("+38 more below");
+    // The count in the heading is still the TRUTH about the agent, not about
+    // how many entries the rail chose to draw.
+    expect(node.querySelector(".story-outline .agent-block-label")!.textContent).toBe("78 chapters");
+  });
+
+  // --- the single-step fetch: dedupe, no null caching, a usable error --------
+
+  test("rapid toggles of one step make ONE request, not three", async () => {
+    details = { [id(1)]: withSteps(storyFeed("done"), { result: "done" }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    click([...node.querySelectorAll<HTMLElement>(".run-head")][1]!);
+    const row = node.querySelector<HTMLElement>(".run[data-run='1'] .step-row")!;
+    // Open, close, open — before a single response has landed.
+    click(row);
+    click(row);
+    click(row);
+    await tick();
+    expect(stepFetches[id(1)]).toBe(1);
+  });
+
+  test("a step the transcript does not have yet is NOT cached as an answer", async () => {
+    // The route's `step: null` means "not there — the file may still be being
+    // written", which is a fact about this moment. Cached, it became permanent.
+    details = { [id(1)]: withSteps(storyFeed("done"), { result: "done" }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    click([...node.querySelectorAll<HTMLElement>(".run-head")][1]!);
+    const row = node.querySelector<HTMLElement>(".run[data-run='1'] .step-row")!;
+    // Make the stub answer `step: null` for THIS row's index, as the route can.
+    const at = Number(row.dataset.step);
+    const list = details[id(1)] as { steps: unknown[] };
+    const held = list.steps[at];
+    list.steps[at] = null;
+    click(row);
+    await tick();
+    expect(stepFetches[id(1)]).toBe(1);
+    // The step lands on disk. Reopening asks AGAIN rather than repeating itself.
+    list.steps[at] = held;
+    click(row);
+    click(row);
+    await tick();
+    expect(stepFetches[id(1)]).toBe(2);
+    expect(node.querySelector(".step-expand")!.textContent).toContain("input");
+  });
+
+  test("a failed step fetch says what to do, not what the URL was", async () => {
+    details = { [id(1)]: withSteps(storyFeed("done"), { result: "done" }) };
+    paintTimeline([span(id(1))]);
+    click(barFor(id(1)));
+    await tick();
+    const node = sheetNode()!;
+    click([...node.querySelectorAll<HTMLElement>(".run-head")][1]!);
+    // The stub 404s any agent it has no `details` entry for; drop this one.
+    const list = details[id(1)];
+    delete details[id(1)];
+    click(node.querySelector<HTMLElement>(".run[data-run='1'] .step-row")!);
+    await tick();
+    details[id(1)] = list;
+    const warn = node.querySelector(".step-expand .warn")!;
+    expect(warn.textContent).toBe(
+      "Couldn't load this step — close it and open it again to retry. (HTTP 404)",
+    );
+    expect(warn.textContent).not.toContain("/api/");
   });
 });

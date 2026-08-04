@@ -28,13 +28,26 @@
 // export and why both teardown paths in `webclient.ts` call it.
 
 import {
+  boundMarkdown,
+  chapterTitle,
+  fileOpsLabel,
+  foldChapters,
   formatDurationMinutes,
+  formatMillis,
   formatRowEffort,
   formatTokens,
   formatUsd,
   modelLabel,
+  parseMarkdown,
+  railFilePath,
+  runChipText,
+  RUN_DUR_TITLE,
   spanMinutes,
+  summarizeRun,
   timelineTimeLabel,
+  type Chapter,
+  type ChapterStep,
+  type MdSpan,
   type RowEffort,
 } from "./format";
 import { el } from "./liveview";
@@ -45,6 +58,7 @@ import {
   RIBBON_H_NARROW,
   RIBBON_LEGEND,
   RIBBON_NARROW_MAX,
+  representative,
   ribbonLabel,
   ribbonPlan,
   stepKind,
@@ -374,68 +388,646 @@ function agentTextBlock(
 let agentResultExpanded = false;
 let agentPromptExpanded = false;
 
-// --- The step feed (a PLACEHOLDER; PR 4 replaces it with chapters) ------------
+// --- Markdown, rendered as NODES ---------------------------------------------
 
 /**
- * How much of a narration step shows on its row here.
+ * Agent prose as a `DocumentFragment` — the only markdown renderer in this app.
  *
- * Deliberately short and with no "show more": these rows exist so the ribbon's
- * ticks have something to reveal, and the feed proper — chapters, tool cards,
- * the expand path onto `/api/session-agent-step` — is the next PR's whole
- * subject. Anything richer built now would be thrown away.
- */
-const STEP_TEXT_CLAMP = 400;
-
-/**
- * One step per row: colour dot, offset from the feed's start, and what it was.
+ * IT RETURNS NODES, AND IT COULD NOT RETURN A STRING IF IT WANTED TO. Transcript
+ * prose is untrusted (see the invariant restated all over this file and
+ * webclient.ts) and the prototype's `md()` — which built HTML strings and handed
+ * them to innerHTML — was never portable here for that reason. The parse half
+ * lives in format.ts and yields plain tokens whose payload is always literal
+ * text; this half turns those tokens into elements and TEXT NODES. `<script>` in
+ * a report therefore arrives on screen as the eight characters a reader typed,
+ * and there is no code path in either half that could make it anything else.
  *
- * `data-step` is the index into `steps[]`, which is the SAME index a tick
- * carries and the same index `/api/session-agent-step` takes — one numbering
- * from the ribbon through to the server.
+ * BOUNDED (`boundMarkdown`): past `MD_PARSE_MAX` the tail is printed verbatim
+ * instead of parsed, so a 100k report cannot become a long parse on the main
+ * thread before first paint. Nothing is dropped — the tail is on screen, plain.
  */
-function renderStepFeed(steps: AgentStep[], textOmitted: boolean): HTMLElement {
-  const box = el("div", { class: "agent-block step-feed" });
-  const head = el("div", { class: "agent-block-label" }, "Steps");
-  // The response gave up on previews partway (`STEP_TEXT_BUDGET`). Said once,
-  // here, rather than left as rows that look like they had nothing to show.
-  if (textOmitted)
-    head.append(el("span", { class: "agent-block-more" }, "previews stop partway"));
-  box.append(head);
-  const t0 = Date.parse(steps[0]!.ts);
-  for (const [i, s] of steps.entries()) {
-    const row = el("div", { class: s.err ? "step-row step-err" : "step-row" });
-    row.dataset.step = String(i);
-    row.append(el("span", { class: "step-dot k-" + stepKind(s) }));
-    row.append(el("span", { class: "step-t" }, stepOffsetLabel(s.ts, t0)));
-    const what = el("span", { class: "step-what" });
-    if (s.kind === "tool") {
-      what.append(el("b", {}, s.tool ?? "tool"));
-      // Text node (el appends strings as text) — a tool summary is transcript
-      // prose and never touches innerHTML.
-      if (s.summary) what.append(" " + s.summary);
-    } else if (s.text) {
-      what.append(
-        s.text.length > STEP_TEXT_CLAMP
-          ? s.text.slice(0, STEP_TEXT_CLAMP).replace(LONE_HIGH_SURROGATE_END, "") + "…"
-          : s.text,
-      );
-    } else if (s.textChars) {
-      // A `say` step whose prose the response budget could not afford. It keeps
-      // `textChars`, so this is a fact rather than a blank row.
-      //
-      // KEYED ON `textChars`, NOT on `!s.text`: those are different claims, and
-      // the second one rendered "narration omitted (0 chars)" — an omission
-      // announced about text that was never there. A step with no prose and no
-      // count of prose gets a plain empty row instead, which is what it is.
-      what.append(
-        el("span", { class: "muted" }, `narration omitted (${s.textChars.toLocaleString()} chars)`),
-      );
+export function renderMarkdown(src: string): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  const { head, tail } = boundMarkdown(src);
+  for (const b of parseMarkdown(head)) {
+    if (b.t === "hr") {
+      frag.append(el("hr", { class: "md-hr" }));
+      continue;
     }
-    row.append(what);
-    if (s.err) row.append(el("span", { class: "step-flag" }, "error"));
-    box.append(row);
+    if (b.t === "pre" || b.t === "table") {
+      const pre = el("pre", { class: b.t === "table" ? "md-pre md-table" : "md-pre" }, b.v);
+      // The fence's info string, as an ATTRIBUTE the stylesheet prints in the
+      // corner (`content: attr(data-lang)`). An attribute rather than a node so
+      // it cannot be selected into a copy of the code, and CSS `content` renders
+      // text — it has no markup to be talked into, same as everything else here.
+      if (b.t === "pre" && b.lang) pre.dataset.lang = b.lang;
+      frag.append(pre);
+      continue;
+    }
+    if (b.t === "list") {
+      const list = el(b.ordered ? "ol" : "ul", { class: "md-list" });
+      // The list's OWN first number. An interrupted `1. / prose / 2.` is two
+      // lists here, and without this the second one restarted at 1 — two items
+      // both labelled 1, which is worse than not parsing the list at all.
+      if (b.ordered && b.start !== 1) list.setAttribute("start", String(b.start));
+      for (const item of b.items) {
+        const li = el("li", {});
+        appendSpans(li, item);
+        list.append(li);
+      }
+      frag.append(list);
+      continue;
+    }
+    // #–###### land as h3–h6: the sheet's own <h2> is the dialog's heading, and a
+    // report that opens with `# Result` must not outrank the agent's name. The
+    // four tags carry four SIZES (see the stylesheet) — every level below ##
+    // used to render as the same h5, so a report's whole structure below its
+    // top two levels was flat.
+    const node = b.t === "h" ? el(MD_HEADING_TAG[b.level], { class: "md-h" }) : el("p", {});
+    appendSpans(node, b.spans);
+    frag.append(node);
+  }
+  if (tail) frag.append(el("pre", { class: "md-pre md-tail" }, tail));
+  return frag;
+}
+
+const MD_HEADING_TAG = { 1: "h3", 2: "h4", 3: "h5", 4: "h6", 5: "h6", 6: "h6" } as const;
+
+/** One block's inline runs, appended in order. Text arrives as text nodes. */
+function appendSpans(node: HTMLElement, spans: readonly MdSpan[]): void {
+  for (const s of spans) {
+    if (s.t === "text") node.append(s.v);
+    else if (s.t === "br") node.append(el("br", {}));
+    else if (s.t === "code") node.append(el("code", {}, s.v));
+    else if (s.t === "strong" || s.t === "em") {
+      // RECURSIVE, because bold is a wrapper and not a leaf: `**see `x`**` used
+      // to print its own backticks and `**[x](url)**` used to lose the link
+      // entirely — both visible on the acceptance agent's own report.
+      const wrap = el(s.t === "strong" ? "strong" : "em", {});
+      appendSpans(wrap, s.spans);
+      node.append(wrap);
+    }
+    // `href` is safe by CONSTRUCTION, not by inspection here: the parser only
+    // ever emits a link token when the source matched `https?://…`, so no other
+    // scheme can reach this attribute.
+    else node.append(el("a", { href: s.href, target: "_blank", rel: "noopener noreferrer" }, s.v));
+  }
+}
+
+// --- The STORY: chapters, folded runs, and the two rails ---------------------
+//
+// The layout the campaign is for. A narration line opens a chapter; the tool
+// calls beneath it collapse into ONE chip that says what the run did (how many
+// calls, of which tools, how long, how many errors) with a swatch strip
+// previewing its texture. Opening a run lists its steps; opening a step fetches
+// the call in full. The left rail is the outline, the right rail the run's
+// standing facts, and the report card sits above all of it.
+//
+// The step INDEX contract is untouched from the flat feed this replaces: every
+// row still carries `data-step` = its index into `steps[]`, which is the same
+// number the ribbon's ticks and `/api/session-agent-step` use. What is new is
+// that a step can be inside a COLLAPSED run, so `revealStep` opens the run on
+// its way in.
+
+/**
+ * How many swatches a run chip's strip has.
+ *
+ * A BUDGET AND NOT A CUT: past this the marks BUCKET, `ribbon.ts`'s own
+ * `representative` picking each bucket's colour so an error still wins its mark.
+ * Clipping at 60 was the alternative and it was worse than useless on the shape
+ * that matters — a run of 198 calls whose one failure was call 100 drew sixty
+ * clean marks and said nothing, in the chip built to show exactly that.
+ */
+const RUN_SWATCH_MAX = 60;
+/** How many file rows the right rail lists before "+N more". */
+const RAIL_FILES_MAX = 40;
+/**
+ * How many chapters the outline lists before "+N more".
+ *
+ * The rails' rule applied to the left one. Every entry is a BUTTON, and this
+ * PR's own principle is that a dialog does not hold hundreds of tab stops (it is
+ * why a collapsed run builds no rows at all); the longest agent in this corpus
+ * has 78 chapters, which would be 78 of them. 40 mirrors `RAIL_FILES_MAX` and
+ * covers the 27-chapter acceptance agent whole.
+ */
+const OUTLINE_MAX = 40;
+
+/** The chapters on screen, for the outline and for `revealStep`'s run-opening. */
+let sheetChapters: Chapter[] = [];
+/** `steps[0].ts` of the feed on screen — every offset label is against it. */
+let sheetStepT0 = 0;
+/** Runs the reader has opened, by chapter index; steps, by step index. */
+const openRuns = new Set<number>();
+const openSteps = new Set<number>();
+
+/** The single-step route's envelope (`/api/session-agent-step`, routes.ts). */
+interface AgentStepFull {
+  agentId: string;
+  index: number;
+  available: boolean;
+  reason?: string;
+  step: AgentStep | null;
+  filesPrefix?: string;
+}
+
+/**
+ * Full steps already fetched, keyed `<sessionId>:<agentId>:<index>`.
+ *
+ * BOUNDED AT 20, and the arithmetic is the reason. An entry holds one call's
+ * input AND its result, each capped at `PROMPT_TEXT_MAX` = 100k characters, so
+ * one worst-case entry is 200k UTF-16 code units ≈ 400 kB and twenty of them ≈
+ * 8 MB. (The old comment claimed 40 was "the same order as the 30 merged
+ * responses beside it"; 40 is ~16 MB, which is not that order, and nothing was
+ * measured to say it was.) Typical entries are a few kB — this is the ceiling a
+ * reader who opens twenty greps in a row can reach, not the normal size.
+ *
+ * A transcript is immutable history, so a hit is always current — but only
+ * ANSWERS are stored: see `loadStepFull`.
+ */
+const stepFullCache = new Map<string, AgentStepFull>();
+const STEP_FULL_CACHE_MAX = 20;
+
+function rememberStepFull(key: string, full: AgentStepFull): void {
+  stepFullCache.set(key, full);
+  while (stepFullCache.size > STEP_FULL_CACHE_MAX) {
+    const oldest = stepFullCache.keys().next();
+    if (oldest.done) break;
+    stepFullCache.delete(oldest.value);
+  }
+}
+
+/** The chapter index whose RUN holds step `i`, or null (a narration, or gone). */
+function chapterOfStep(i: number): number | null {
+  for (const [ci, ch] of sheetChapters.entries())
+    if (ch.steps.some((s) => s.index === i)) return ci;
+  return null;
+}
+
+/** One narration line: the agent's own prose, as markdown. */
+function renderChapterSay(say: AgentStep): HTMLElement {
+  const box = el("div", { class: "chapter-say md" });
+  if (say.text !== undefined && say.text.trim() !== "") box.append(renderMarkdown(say.text));
+  else if (say.textChars)
+    // KEYED ON `textChars`, NOT on `!text`: a step with no prose and no count of
+    // prose never had any, and "narration omitted (0 chars)" is an omission
+    // announced about text that was never there.
+    box.append(
+      el("div", { class: "muted" }, `narration omitted (${say.textChars.toLocaleString()} chars)`),
+    );
+  return box;
+}
+
+/** One tool call as a row, and its expansion panel when it is open. */
+function renderStepRow(cs: ChapterStep, t0: number): HTMLElement {
+  const s = cs.step;
+  const line = el("div", { class: "step-line" });
+  const row = el("button", {
+    class: s.err ? "step-row step-err" : "step-row",
+    type: "button",
+    "aria-expanded": String(openSteps.has(cs.index)),
+  });
+  row.dataset.step = String(cs.index);
+  row.append(el("span", { class: "step-dot k-" + stepKind(s) }));
+  row.append(el("span", { class: "step-t" }, stepOffsetLabel(s.ts, t0)));
+  row.append(el("b", { class: "step-tool" }, s.tool ?? "tool"));
+  // Text node (el() appends strings as text) — a tool summary is transcript
+  // prose and never touches innerHTML.
+  row.append(el("span", { class: "step-what" }, s.summary ?? ""));
+  const right: string[] = [];
+  if (s.durMs !== undefined) right.push(formatMillis(s.durMs));
+  if (s.outChars !== undefined) right.push(`${s.outChars.toLocaleString()} ch`);
+  if (right.length) row.append(el("span", { class: "step-r" }, right.join(" · ")));
+  if (s.err) row.append(el("span", { class: "step-flag" }, "error"));
+  row.addEventListener("click", () => toggleStep(cs.index));
+  line.append(row);
+  if (openSteps.has(cs.index)) line.append(renderStepExpand(cs.index));
+  return line;
+}
+
+/** Open/close one step's full call, in place — no repaint of anything else. */
+function toggleStep(i: number): void {
+  const row = sheetBody?.querySelector<HTMLElement>(`.step-row[data-step="${i}"]`);
+  const line = row?.parentElement;
+  if (!row || !line) return;
+  if (openSteps.delete(i)) {
+    line.querySelector(".step-expand")?.remove();
+    row.setAttribute("aria-expanded", "false");
+    return;
+  }
+  openSteps.add(i);
+  row.setAttribute("aria-expanded", "true");
+  line.append(renderStepExpand(i));
+}
+
+/**
+ * The panel under an open step: its input and its result, at full length.
+ *
+ * Fetched per step rather than carried in the list payload, which is the whole
+ * point of the single-step route: the list ships 600-char previews for hundreds
+ * of steps, and the two or three a reader opens are the only ones worth 100k
+ * chars apiece.
+ */
+function renderStepExpand(i: number): HTMLElement {
+  const box = el("div", { class: "step-expand" });
+  const cached = sheetOpenKey === null ? undefined : stepFullCache.get(`${sheetOpenKey}:${i}`);
+  if (cached) fillStepExpand(box, cached);
+  else {
+    box.append(el("div", { class: "muted" }, "loading the full call…"));
+    void loadStepFull(i, box);
   }
   return box;
+}
+
+function fillStepExpand(box: HTMLElement, full: AgentStepFull): void {
+  const s = full.step;
+  if (!s) {
+    // An index past the end is an ordinary answer, not an error: the list came
+    // from a file that may still be being written. See the route's comment.
+    box.append(
+      el(
+        "div",
+        { class: "muted" },
+        full.available
+          ? "This step is not in the transcript any more."
+          : stepsReasonText(full.reason),
+      ),
+    );
+    return;
+  }
+  box.append(el("div", { class: "step-lbl" }, "input"));
+  box.append(el("pre", { class: "md-pre" }, s.input ?? "(no input recorded)"));
+  if (s.out !== undefined) {
+    const label = el("div", { class: s.err ? "step-lbl step-lbl-err" : "step-lbl" });
+    label.append(s.err ? "result — error" : "result");
+    if (s.outChars !== undefined)
+      label.append(el("span", { class: "step-lbl-n" }, `${s.outChars.toLocaleString()} chars`));
+    box.append(label);
+    box.append(el("pre", { class: "md-pre" }, s.out));
+  } else {
+    box.append(el("div", { class: "muted" }, "No result was recorded for this call."));
+  }
+  // The path this step's `path` was shortened against — without it a deep-linked
+  // step says `store.ts` and nothing says which `store.ts`.
+  if (s.path && full.filesPrefix)
+    box.append(el("div", { class: "muted step-path" }, full.filesPrefix + s.path));
+}
+
+/**
+ * Step fetches already out on the wire, keyed exactly as the cache is.
+ *
+ * The same guard `loadDetail` puts on `/api/session-agent`, for the same reason:
+ * a reader who toggles a step open/closed/open fires three identical requests
+ * for one immutable answer, and only the last of them can win. Cleared on settle
+ * so a failure can be retried by reopening the step.
+ */
+const stepFullInFlight = new Map<string, Promise<AgentStepFull>>();
+
+/** Fetch one step and paint it into `box`, behind the sheet's staleness guard. */
+async function loadStepFull(i: number, box: HTMLElement): Promise<void> {
+  const key = sheetOpenKey;
+  const sessionId = sheetSessionId;
+  const agentId = sheetSpan?.agentId;
+  if (!key || !sessionId || !agentId) return;
+  const cacheKey = `${key}:${i}`;
+  let req = stepFullInFlight.get(cacheKey);
+  if (!req) {
+    req = getJSON<AgentStepFull>(
+      "/api/session-agent-step?id=" + encodeURIComponent(sessionId) +
+        "&agent=" + encodeURIComponent(agentId) + "&step=" + i,
+    );
+    stepFullInFlight.set(cacheKey, req);
+    void req.then(
+      () => stepFullInFlight.delete(cacheKey),
+      () => stepFullInFlight.delete(cacheKey),
+    );
+  }
+  try {
+    const full = await req;
+    // ONLY AN ANSWER IS CACHED. `step: null` is the route's way of saying "not
+    // there — the list is a snapshot of a file that may still be being written"
+    // (its own comment), which is a fact about this MOMENT and not about the
+    // transcript. Cached, it became permanent: the step landed on disk a second
+    // later and the sheet went on saying it was missing for the rest of the
+    // page's life. Every other answer is immutable history and keeps.
+    if (full.step !== null) rememberStepFull(cacheKey, full);
+    if (sheetOpenKey !== key || !box.isConnected) return;
+    box.replaceChildren();
+    fillStepExpand(box, full);
+  } catch (err) {
+    if (sheetOpenKey !== key || !box.isConnected) return;
+    // NOT the raw URL. `getJSON` rejects with `<url>: <status>`, and a reader
+    // shown `/api/session-agent-step?id=…&agent=…&step=7: 500` has been handed
+    // the app's plumbing instead of a next move. The status stays — it is the
+    // one part worth quoting back — and the sentence says what to do.
+    const status = /:\s*(\d{3})$/.exec(errorText(err))?.[1];
+    box.replaceChildren(
+      el(
+        "div",
+        { class: "warn" },
+        "Couldn't load this step — close it and open it again to retry." +
+          (status ? ` (HTTP ${status})` : ""),
+      ),
+    );
+  }
+}
+
+/** One chapter's folded run: the chip, and its steps when it is open. */
+function renderRun(ci: number, ch: Chapter, t0: number): HTMLElement {
+  const box = el("div", { class: "run" });
+  box.dataset.run = String(ci);
+  const open = openRuns.has(ci);
+  const head = el("button", { class: "run-head", type: "button", "aria-expanded": String(open) });
+  head.append(el("span", { class: "chev" }, open ? "▾" : "▸"));
+  // The run's TEXTURE, in the ribbon's own palette, so a folded run still shows
+  // whether it was eight reads or eight failures. BUCKETED past RUN_SWATCH_MAX
+  // on the ribbon's own rule (`representative`: an error wins its bucket, then
+  // the longest step) — the strip used to stop at 60 marks with nothing saying
+  // so, which hid the 100th call's error inside the very chip meant to show it.
+  const raw = ch.steps.map((cs) => cs.step);
+  const per = Math.max(1, Math.ceil(raw.length / RUN_SWATCH_MAX));
+  const swatches = el("span", { class: "swatches", "aria-hidden": "true" });
+  for (let from = 0; from < raw.length; from += per) {
+    const to = Math.min(raw.length, from + per);
+    swatches.append(el("i", { class: "k-" + stepKind(raw[representative(raw, from, to)]!) }));
+  }
+  if (per > 1) swatches.title = `1 mark = ${per.toLocaleString()} calls`;
+  head.append(swatches);
+  const chip = runChipText(summarizeRun(ch.steps));
+  const label = el("span", { class: "run-chip" }, chip.head);
+  // The duration in its own titled span, because it is TOOL TIME and it sits a
+  // few pixels from `.run-t`, which is a wall-clock offset, in the same grey.
+  if (chip.dur) {
+    label.append(" · ");
+    label.append(el("span", { class: "run-dur", title: RUN_DUR_TITLE }, chip.dur));
+  }
+  if (chip.errors) {
+    label.append(" · ");
+    label.append(el("span", { class: "run-errs" }, chip.errors));
+  }
+  head.append(label);
+  const at = el("span", { class: "run-t" }, stepOffsetLabel(ch.steps[0]!.step.ts, t0));
+  at.title = "when this run started, from the agent's first step";
+  head.append(at);
+  head.addEventListener("click", () => toggleRun(ci));
+  box.append(head);
+  const list = el("div", { class: "run-steps" });
+  // The steps are BUILT ONLY WHEN OPEN, not built and hidden: a hidden button is
+  // still a `button:not([disabled])` to the focus trap, and an agent with 226
+  // steps would put 226 of them in a dialog's Tab cycle for nothing.
+  if (open) for (const cs of ch.steps) list.append(renderStepRow(cs, t0));
+  box.append(list);
+  return box;
+}
+
+/** Repaint one run in place — what a toggle and a tick's reveal each need. */
+function paintRun(ci: number): void {
+  const ch = sheetChapters[ci];
+  const box = sheetBody?.querySelector<HTMLElement>(`.run[data-run="${ci}"]`);
+  if (!ch || !box) return;
+  box.replaceWith(renderRun(ci, ch, sheetStepT0));
+}
+
+function toggleRun(ci: number): void {
+  if (!openRuns.delete(ci)) openRuns.add(ci);
+  paintRun(ci);
+  // The head that was clicked has just been replaced; without this a keyboard
+  // reader who opened a run lands on <body>, outside the dialog.
+  sheetBody?.querySelector<HTMLElement>(`.run[data-run="${ci}"] .run-head`)?.focus();
+}
+
+/** One chapter: its narration, then its folded run. */
+function renderChapter(ci: number, ch: Chapter, t0: number): HTMLElement {
+  const box = el("div", { class: "chapter" });
+  box.dataset.chapter = String(ci);
+  // A tick for the NARRATION step reveals the chapter itself — the narration is
+  // not a row in the feed any more, it is the chapter's own heading.
+  if (ch.sayIndex !== null) box.dataset.step = String(ch.sayIndex);
+  if (ch.say) box.append(renderChapterSay(ch.say));
+  // The 15.3% of agents that work before they speak. Labelled rather than left
+  // headless, so the run underneath does not read as belonging to the chapter
+  // above it (there isn't one).
+  else box.append(el("div", { class: "chapter-lead" }, "opening moves"));
+  if (ch.steps.length) box.append(renderRun(ci, ch, t0));
+  return box;
+}
+
+/** The left rail: the outline, one entry per chapter, click to scroll. */
+function renderOutline(chapters: Chapter[]): HTMLElement {
+  const nav = el("nav", { class: "story-outline", "aria-label": "Chapters" });
+  nav.append(
+    el(
+      "div",
+      { class: "agent-block-label" },
+      `${chapters.length.toLocaleString()} chapter${chapters.length === 1 ? "" : "s"}`,
+    ),
+  );
+  for (const [ci, ch] of chapters.slice(0, OUTLINE_MAX).entries()) {
+    const item = el("button", { class: "out-item", type: "button" });
+    item.dataset.ch = String(ci);
+    item.append(el("span", { class: "n" }, String(ci + 1)));
+    item.append(chapterTitle(ch));
+    if (ch.steps.length) item.append(el("span", { class: "muted" }, ` · ${ch.steps.length}`));
+    item.addEventListener("click", () => {
+      // The `.on` mark is a "you clicked this" and NOT a scroll spy: nothing
+      // watches the feed's position, so it goes stale the moment the reader
+      // scrolls past the chapter it points at. It also does not survive a
+      // repaint — `paintBody` rebuilds this nav from scratch on every show-more
+      // toggle — which is the honest behaviour for a mark that means "the last
+      // entry you pressed", and is why the ribbon's own `.step-flash` (which
+      // DOES persist, deliberately) is restored there and this is not.
+      for (const n of nav.querySelectorAll(".out-item.on")) n.classList.remove("on");
+      item.classList.add("on");
+      sheetBody
+        ?.querySelector<HTMLElement>(`.chapter[data-chapter="${ci}"]`)
+        ?.scrollIntoView?.({ block: "start" });
+    });
+    nav.append(item);
+  }
+  // The rails' rule, on the left one: 78 chapters would be 78 buttons in the
+  // dialog's Tab cycle, against this sheet's own no-226-tab-stops principle.
+  // The chapters themselves are all still in the feed, and scrollable to.
+  if (chapters.length > OUTLINE_MAX)
+    nav.append(
+      el(
+        "div",
+        { class: "muted out-more" },
+        `+${(chapters.length - OUTLINE_MAX).toLocaleString()} more below`,
+      ),
+    );
+  return nav;
+}
+
+/** One labelled rail block — a heading and whatever it has to say under it. */
+function railBlock(label: string, body: (Node | string)[]): HTMLElement {
+  const box = el("div", { class: "rail-block" });
+  box.append(el("div", { class: "agent-block-label" }, label));
+  for (const n of body) box.append(n);
+  return box;
+}
+
+/**
+ * The right rail: what this agent used, thought and touched.
+ *
+ * BOTH BLOCKS ARE LABELLED WHEN EMPTY rather than dropped — row 4 of the
+ * empty-state table, on the rails rather than on the ribbon. A rail that simply
+ * disappears for a narration-only agent reads as a rail that failed to render;
+ * "this agent called no tools" is the finding.
+ */
+function renderRail(d: AgentDetail): HTMLElement {
+  const rail = el("aside", { class: "story-rail" });
+  const tools = Object.entries(d.toolCounts ?? {}).sort((x, y) => y[1] - x[1]);
+  const think = d.thinkTurns ?? 0;
+  const pills = el("div", { class: "agent-tools" });
+  for (const [name, n] of tools) pills.append(el("span", { class: "pill" }, `${name} ×${n}`));
+  // ONE pill for the whole run, never a row per block — this route does not
+  // serve thinking prose, so there would be nothing on the row but the word.
+  if (think) pills.append(el("span", { class: "pill" }, `⋯ thought ×${think.toLocaleString()}`));
+  // The labelled empty keys on the HISTOGRAM alone, and the thought pill rides
+  // alongside it rather than instead of it: an agent that only thought and spoke
+  // still called no tools, and a lone `⋯ thought ×1` under a "Tools" heading is
+  // the one arrangement that states neither fact.
+  const toolBody: (Node | string)[] = [];
+  if (!tools.length)
+    toolBody.push(el("div", { class: "agent-empty rail-none" }, "this agent called no tools"));
+  if (tools.length || think) toolBody.push(pills);
+  rail.append(railBlock("Tools", toolBody));
+
+  const files = d.files ?? [];
+  const body: (Node | string)[] = [];
+  if (!files.length) {
+    body.push(el("div", { class: "agent-empty rail-none" }, "no files touched"));
+  } else {
+    // `filesPrefix`'s ONE consumer: the directory the server cut off every path
+    // below, said once here instead of repeated on 27 rows.
+    if (d.filesPrefix)
+      body.push(el("div", { class: "rail-sub" }, "all under ", el("code", {}, d.filesPrefix)));
+    const list = el("div", { class: "rail-files" });
+    for (const f of files.slice(0, RAIL_FILES_MAX)) {
+      const row = el("div", { class: "file-row" });
+      const path = el("span", { class: "file-p" }, railFilePath(f.path));
+      path.title = (d.filesPrefix ?? "") + f.path;
+      row.append(path);
+      row.append(el("span", { class: "file-c" }, fileOpsLabel(f)));
+      list.append(row);
+    }
+    body.push(list);
+    if (files.length > RAIL_FILES_MAX)
+      body.push(
+        el("div", { class: "muted" }, `+${(files.length - RAIL_FILES_MAX).toLocaleString()} more`),
+      );
+  }
+  rail.append(
+    railBlock(
+      `Files touched${files.length ? " · " + files.length.toLocaleString() : ""}`,
+      body,
+    ),
+  );
+  return rail;
+}
+
+/**
+ * The report card, pinned at the top of the feed: markdown, clamped, expandable.
+ *
+ * CLAMPED IN CSS AND NOT BY CHARACTERS, unlike the prompt block below it: the
+ * report is rendered markdown, and cutting the SOURCE at 2,000 chars routinely
+ * cut inside a fenced block, so the clamped view showed a code fence that never
+ * closed. A max-height with a fade cuts the picture instead of the document.
+ *
+ * The toggle keeps `data-block="result"` and `.show-more`, because `paintBody`
+ * restores focus onto exactly that selector after the repaint destroys it.
+ */
+function renderReportCard(result: string, cut: boolean, onToggle: () => void): HTMLElement {
+  const card = el("div", { class: "card report-card" });
+  const head = el("div", { class: "card-head" });
+  head.append(el("span", { class: "agent-block-label" }, "Final report"));
+  const btn = el("button", { class: "show-more", type: "button" }, agentResultExpanded ? "collapse" : "expand");
+  btn.dataset.block = "result";
+  btn.addEventListener("click", onToggle);
+  head.append(btn);
+  card.append(head);
+  const body = el("div", { class: agentResultExpanded ? "card-body md" : "card-body md clamped" });
+  body.append(renderMarkdown(result));
+  if (cut) body.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
+  card.append(body);
+  return card;
+}
+
+/**
+ * The whole story for one agent: report card, chapters, prompt, and the rails.
+ *
+ * The chapter list is kept in module scope on the way out, because `revealStep`
+ * has to be able to find the run a tick's step lives in without re-folding.
+ *
+ * ROWS 2 AND 3 OF THE EMPTY-STATE TABLE ARE WRITTEN TWICE — once here and once
+ * in `renderSheetBody`, which is the body an agent with no feed gets. Both
+ * copies are load-bearing (a feedless agent never reaches this function) and
+ * both are the same sentences on purpose, so an edit to either wording has to be
+ * an edit to both. `renderSheetBody`'s copy carries the matching note.
+ */
+function renderStory(
+  d: AgentDetail,
+  s: TimelineSpan,
+  onToggle: (which: "prompt" | "result") => void,
+): HTMLElement {
+  const steps = d.steps!;
+  sheetStepT0 = Date.parse(steps[0]!.ts);
+  sheetChapters = foldChapters(steps, d.result);
+  const wrap = el("div", { class: "story" });
+  // NO OUTLINE COLUMN AT ALL when the fold produced nothing — which is a real
+  // shape, not a degenerate one: four agents in this corpus are a single
+  // narration line that IS their report, so every step they have is folded away
+  // into the card. "0 chapters" over an empty list, under an empty "What it did"
+  // heading, was three pieces of furniture for a story with no chapters in it.
+  const chaptered = sheetChapters.length > 0;
+  if (chaptered) wrap.append(renderOutline(sheetChapters));
+  else wrap.classList.add("story-solo");
+
+  const feed = el("div", { class: "story-feed" });
+  if (d.result) {
+    feed.append(renderReportCard(d.result, d.resultTruncated, () => onToggle("result")));
+  } else if (d.available) {
+    // ROW 3, or the ~2% that simply never wrote a report.
+    feed.append(
+      el(
+        "div",
+        { class: "agent-empty" },
+        maybeStillRunning(s)
+          ? "Still running — no final report yet."
+          : "No final report recorded (async agents sometimes have none).",
+      ),
+    );
+  }
+  if (chaptered) {
+    const what = el("div", { class: "agent-block-label story-lbl" }, "What it did");
+    // The response gave up on previews partway (`STEP_TEXT_BUDGET`). Said once,
+    // here, rather than left as chapters that look like they had nothing to say.
+    if (d.textOmitted === true)
+      what.append(el("span", { class: "agent-block-more" }, "previews stop partway"));
+    feed.append(what);
+    for (const [ci, ch] of sheetChapters.entries())
+      feed.append(renderChapter(ci, ch, sheetStepT0));
+  }
+
+  if (d.prompt) {
+    feed.append(
+      agentTextBlock("Prompt", d.prompt, {
+        clamp: AGENT_PROMPT_CLAMP,
+        expanded: agentPromptExpanded,
+        onToggle: () => onToggle("prompt"),
+        cut: d.promptTruncated,
+      }),
+    );
+  } else {
+    // ROW 2, inside a labelled Prompt block so the sentence is visibly ABOUT the
+    // prompt and not about the agent.
+    const block = el("div", { class: "agent-block" });
+    block.append(el("div", { class: "agent-block-label" }, "Prompt"));
+    block.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason)));
+    feed.append(block);
+  }
+  wrap.append(feed);
+  wrap.append(renderRail(d));
+  return wrap;
 }
 
 // --- The ribbon --------------------------------------------------------------
@@ -501,10 +1093,11 @@ function ribbonBox(strip: HTMLElement): { width: number; height: number } {
 }
 
 /**
- * Whether the STEP ROWS a tick reveals are on screen for this response.
+ * Whether the STORY a tick reveals into is on screen for this response.
  *
- * The ribbon draws on exactly this predicate, because a tick with no row to
- * scroll to is a control that does nothing — a pointer cursor, a hover outline
+ * `renderSheetBody` branches on this same call, so the two cannot disagree: the
+ * ribbon draws exactly when there are chapters to scroll to, because a tick with
+ * nothing to reveal is a control that does nothing — a pointer cursor, a hover outline
  * and a click that silently no-ops. Two paths in `renderSheetBody` reach that:
  * the row-1 early return (no prompt and no report, which returns before the feed
  * however many steps came back) and `stepsReason` winning while `steps[]` is
@@ -630,12 +1223,28 @@ function fillRibbon(steps: AgentStep[], caption: HTMLElement, strip: HTMLElement
  * swapping the reader into a detail view would lose the surroundings that make
  * the tick they clicked mean anything. A bucketed tick reveals the step that
  * decided its colour (`representative` in ribbon.ts).
+ *
+ * THE STORY FOLDS ITS TARGET AWAY, which is what the two lookups below are for.
+ * A tool step lives inside a run that is collapsed by default, so the run is
+ * opened first — a tick whose step has no node is a control that does nothing. A
+ * NARRATION step is not a row at all any more: it is the chapter's own heading,
+ * which carries the same `data-step`. And the one narration the fold drops (the
+ * trailing chapter that IS the report) still has a tick, so it lands on the
+ * report card, where its text is.
  */
 function revealStep(i: number): void {
   sheetSelStep = i;
   for (const n of sheetRibbon?.querySelectorAll<HTMLElement>(".tick") ?? [])
     n.classList.toggle("sel", n.dataset.step === String(i));
-  const row = sheetBody?.querySelector<HTMLElement>(`.step-row[data-step="${i}"]`);
+  const ci = chapterOfStep(i);
+  if (ci !== null && !openRuns.has(ci)) {
+    openRuns.add(ci);
+    paintRun(ci);
+  }
+  const row =
+    sheetBody?.querySelector<HTMLElement>(
+      `.step-row[data-step="${i}"], .chapter[data-step="${i}"]`,
+    ) ?? sheetBody?.querySelector<HTMLElement>(".report-card");
   if (!row) return;
   for (const n of sheetBody!.querySelectorAll(".step-flash")) n.classList.remove("step-flash");
   if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "center" });
@@ -701,6 +1310,10 @@ function renderSheetBody(
   onToggle: (which: "prompt" | "result") => void,
 ): HTMLElement {
   const box = el("div", { class: "agent-detail" });
+  // A body that is not the story owns no chapters — left set, a tick clicked
+  // after a J step onto a feedless agent would open a run in a list that is no
+  // longer on screen.
+  sheetChapters = [];
 
   if (error !== null) {
     box.append(el("div", { class: "warn" }, `Error: ${errorText(error)}`));
@@ -711,6 +1324,22 @@ function renderSheetBody(
     return box;
   }
 
+  // THE STORY, on exactly the predicate the ribbon draws on (`stepRowsRender`):
+  // the two must agree, or a tick is a control that scrolls to nothing.
+  if (stepRowsRender(d)) {
+    box.classList.add("story-layout");
+    box.append(renderStory(d, s, onToggle));
+    return box;
+  }
+
+  // Everything below is the sheet WITHOUT a feed — the four remaining rows of
+  // the empty-state table, plus the plain report/prompt pair they sit around.
+  //
+  // ROWS 2 AND 3 ARE WRITTEN TWICE, here and in `renderStory`, and neither copy
+  // can be deleted: an agent WITH a feed never reaches this code and an agent
+  // without one never reaches that. Same sentences on purpose — change one
+  // wording and you have to change the other, or the same absence gets two
+  // different names depending on whether the agent happened to call a tool.
   const tools = Object.entries(d.toolCounts ?? {}).sort((x, y) => y[1] - x[1]);
   const think = d.thinkTurns ?? 0;
   if (tools.length || think) {
@@ -787,17 +1416,13 @@ function renderSheetBody(
     box.append(block);
   }
 
-  // The feed last, under the answer: PR 4 turns these rows into the chaptered
-  // story and moves them, but a tick with no target is a control that does
-  // nothing, so they land here first. Row 5's sentence takes their place when
-  // there are no steps to have.
+  // Row 5's sentence in the story's place. There is no third case here: a
+  // response that HAS steps took the story path at the top of this function.
   if (stepsGone) {
     const block = el("div", { class: "agent-block" });
     block.append(el("div", { class: "agent-block-label" }, "Steps"));
     block.append(el("div", { class: "agent-empty step-empty" }, stepsReasonText(d.stepsReason)));
     box.append(block);
-  } else if (d.steps?.length) {
-    box.append(renderStepFeed(d.steps, d.textOmitted === true));
   }
   return box;
 }
@@ -819,6 +1444,14 @@ function renderSheetBody(
  * extras race, and it is what acceptance test 6 drives.
  */
 let sheetOpenKey: string | null = null;
+/**
+ * The session half of that key on its own — what the single-step fetch needs.
+ *
+ * Split out rather than parsed back off `sheetOpenKey`: a session id is a
+ * server-supplied string and splitting on `:` is the kind of thing that works
+ * until one contains a colon.
+ */
+let sheetSessionId: string | null = null;
 let sheetRoot: HTMLElement | null = null;
 let sheetScrim: HTMLElement | null = null;
 let sheetBody: HTMLElement | null = null;
@@ -1127,7 +1760,12 @@ function mountSheet(): void {
   sheetResizeHandler = () => {
     clearTimeout(ribbonResizeTimer);
     ribbonResizeTimer = setTimeout(() => {
-      if (sheetRoot?.isConnected) paintRibbon();
+      if (!sheetRoot?.isConnected) return;
+      paintRibbon();
+      // The report card's clamp is measured, so a resize can change the answer.
+      // Re-asked here rather than left at whatever the width at open time said —
+      // in the one direction it can still answer. See `fitReportClamp`.
+      fitReportClamp();
     }, RIBBON_RESIZE_MS);
   };
   window.addEventListener("resize", sheetResizeHandler);
@@ -1445,6 +2083,35 @@ function paintBody(d: AgentDetail | null, error: unknown): void {
   );
   sheetBody.scrollTop = top;
   sheetBodyKey = sheetOpenKey;
+  fitReportClamp();
+}
+
+/**
+ * Drop the report card's clamp when there is nothing under it.
+ *
+ * MEASURED, because CSS cannot ask this question: `max-height` with a fade is
+ * how the card clamps, and a two-line report renders under a 56px gradient that
+ * washes the only sentence it has — with an "expand" button that expands
+ * nothing. Run after the body is in the document, which is the first moment
+ * `scrollHeight` means anything.
+ *
+ * A zero height is "no layout" (happy-dom measures everything as 0), not "it
+ * fits": treated as unknown, so the clamp stays, which is the safe side.
+ *
+ * ONE-WAY, AND THAT ASYMMETRY IS DELIBERATE. It can drop a clamp and it can
+ * never put one back, because dropping it also removes the `expand` button that
+ * would be needed to undo it. So the debounced resize below re-runs this — a
+ * window WIDENED after open re-flows the report shorter and the clamp goes — but
+ * a window NARROWED after open leaves an already-unclamped report rendering at
+ * its full length. That is the safe direction to be wrong in: the alternative is
+ * a repaint that would reset the body's scroll position and collapse whatever
+ * the reader had opened, on every drag of a window edge.
+ */
+function fitReportClamp(): void {
+  const body = sheetBody?.querySelector<HTMLElement>(".report-card .card-body.clamped");
+  if (!body || !body.scrollHeight || body.scrollHeight > body.clientHeight + 2) return;
+  body.classList.remove("clamped");
+  sheetBody?.querySelector(".report-card .show-more")?.remove();
 }
 
 /**
@@ -1567,7 +2234,15 @@ export function openAgentSheet(
     agentResultExpanded = false;
     agentPromptExpanded = false;
   }
+  // The story's folds are per-AGENT and never preserved across one, rebuild or
+  // not: they are sets of INDICES, and index 7 in the next agent's feed is a
+  // different call entirely. (The rebuild rule means a rebuild does not get here
+  // for the agent already open, so nothing collapses under the reader.)
+  openRuns.clear();
+  openSteps.clear();
+  sheetChapters = [];
   sheetOpenKey = key;
+  sheetSessionId = sessionId;
   sheetSpan = s;
   sheetRestoreAgentId = s.agentId;
 
@@ -1611,8 +2286,15 @@ export function closeAgentSheet(opts: { restoreFocus?: boolean } = {}): void {
   const restoreId = sheetRestoreAgentId;
 
   sheetOpenKey = null;
+  sheetSessionId = null;
   sheetSpan = null;
   sheetRestoreAgentId = null;
+  // The story's folds belong to the sheet that is going away, exactly as the
+  // clamp toggles below do. The step CACHE does not: it mirrors immutable
+  // transcript history and a re-open should not re-fetch what it already has.
+  openRuns.clear();
+  openSteps.clear();
+  sheetChapters = [];
   // The body node goes with the sheet, so the key it was painted for has to go
   // too — left set, the next open of that same agent would "restore" a scroll
   // position belonging to a node that no longer exists.

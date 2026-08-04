@@ -45,3 +45,11 @@ export function gutterAgentType(agentType: string | null): string {
 
 /** A lone high surrogate at the very end — the half of an emoji a slice can leave. */
 export const LONE_HIGH_SURROGATE_END = /[\uD800-\uDBFF]$/;
+
+/**
+ * Its mirror, for a cut at the OTHER end: the LOW half an emoji is left with
+ * when a string is sliced from the front (`railFilePath` in format.ts cuts paths
+ * that way, so the file name at the end survives). Both halves of the pair need
+ * a guard, because both halves of the pair get orphaned.
+ */
+export const LONE_LOW_SURROGATE_START = /^[\uDC00-\uDFFF]/;

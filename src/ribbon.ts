@@ -182,8 +182,12 @@ export interface RibbonPlan {
  * has one, then the longest. Both halves matter — the error is what the reader
  * is scanning for, and among steps that are all fine (or all errors) the longest
  * is the one worth landing on.
+ *
+ * EXPORTED because the sheet's run chips bucket their swatch strips on exactly
+ * this rule (`renderRun` in agentsheet.ts). Two graphics of the same feed that
+ * disagreed about which call a mark stands for would be two graphics.
  */
-function representative(steps: readonly AgentStep[], from: number, to: number): number {
+export function representative(steps: readonly AgentStep[], from: number, to: number): number {
   let best = from;
   for (let i = from + 1; i < to; i++) {
     const a = steps[best]!;

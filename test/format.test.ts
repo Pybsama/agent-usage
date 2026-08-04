@@ -46,9 +46,27 @@ import {
   effortChangesTimeline,
   gutterTail,
   GUTTER_MAX_CHARS,
+  foldChapters,
+  summarizeRun,
+  runChipText,
+  chapterTitle,
+  fileOpsLabel,
+  formatMillis,
+  railFilePath,
+  RAIL_PATH_MAX,
+  parseMarkdown,
+  blockText,
+  boundMarkdown,
+  MD_PARSE_MAX,
+  CHAPTER_TITLE_MAX,
+  REPORT_ECHO_PREFIX,
   type EffortExtras,
   type EffortSource,
+  type MdBlock,
+  type MdSpan,
 } from "../src/format";
+import type { AgentStep } from "../src/transcripts";
+import { leadToolSteps, LEAD_TOOL_RESULT, LEAD_TOOL_SAY } from "./fixtures/agent-lead-tool-steps";
 
 // The colours currently in production, one per family. Every model id in the
 // corpus is either the newest version of its family (rank 0 -> one of these,
@@ -1337,5 +1355,496 @@ describe("effortChangesTimeline", () => {
         );
       expect(effortChangesTimeline(extras, rowIds)).toBe(drawsSomething);
     }
+  });
+});
+
+// --- The story fold ----------------------------------------------------------
+
+const FT0 = Date.parse("2026-08-01T09:00:00.000Z");
+const fat = (ms: number): string => new Date(FT0 + ms).toISOString();
+function fsay(text: string, ms = 0): AgentStep {
+  return { kind: "say", ts: fat(ms), text, textChars: text.length };
+}
+function ftool(tool: string, over: Partial<AgentStep> = {}): AgentStep {
+  return { kind: "tool", ts: fat(0), tool, summary: "", ...over };
+}
+
+describe("foldChapters", () => {
+  test("a narration opens a chapter and the tools under it are its run", () => {
+    const steps = [fsay("first"), ftool("Bash"), ftool("Read"), fsay("second"), ftool("Edit")];
+    const chs = foldChapters(steps, null);
+    expect(chs.length).toBe(2);
+    expect(chs[0]!.sayIndex).toBe(0);
+    expect(chs[0]!.steps.map((s) => s.index)).toEqual([1, 2]);
+    expect(chs[1]!.sayIndex).toBe(3);
+    expect(chs[1]!.steps.map((s) => s.index)).toEqual([4]);
+  });
+
+  test("an agent that works before it speaks gets a LEADING chapter", () => {
+    // The 15.3% case, on the real agent it was measured from: 16 searches land
+    // before its one narration line. Without the leading chapter every one of
+    // them has nowhere to be rendered.
+    const steps = leadToolSteps();
+    expect(steps[0]!.kind).toBe("tool");
+    const chs = foldChapters(steps, LEAD_TOOL_RESULT);
+    expect(chs.length).toBe(2);
+    expect(chs[0]!.say).toBe(null);
+    expect(chs[0]!.sayIndex).toBe(null);
+    expect(chs[0]!.steps.map((s) => s.index)).toEqual([...Array(16).keys()]);
+    // Every step is accounted for exactly once — the property that actually
+    // matters, and the one a missing leading chapter breaks silently.
+    const seen = chs.flatMap((c) => c.steps.map((s) => s.index)).concat(
+      chs.flatMap((c) => (c.sayIndex === null ? [] : [c.sayIndex])),
+    );
+    expect(seen.sort((a, b) => a - b)).toEqual([...Array(steps.length).keys()]);
+  });
+
+  test("the leading chapter's outline entry names itself without prose", () => {
+    const chs = foldChapters(leadToolSteps(), LEAD_TOOL_RESULT);
+    expect(chapterTitle(chs[0]!)).toBe("(opening moves)");
+  });
+
+  test("the trailing chapter is dropped when it IS the report", () => {
+    const report = "**Done.** Everything landed and the suite is green.";
+    const steps = [fsay("working"), ftool("Bash"), fsay(report, 10)];
+    expect(foldChapters(steps, report).length).toBe(1);
+    // …and stays when there is no report to be.
+    expect(foldChapters(steps, null).length).toBe(2);
+  });
+
+  test("the two texts are compared on a prefix — they are capped separately", () => {
+    const long = "x".repeat(REPORT_ECHO_PREFIX) + "…cut here";
+    const steps = [fsay("hi"), fsay(long, 5)];
+    // Same first 200 chars, different tails: still the report.
+    expect(foldChapters(steps, "x".repeat(REPORT_ECHO_PREFIX) + " and 40k more chars").length).toBe(1);
+    // Differing INSIDE the prefix is a different paragraph, and stays a chapter.
+    expect(foldChapters(steps, "y".repeat(REPORT_ECHO_PREFIX + 20)).length).toBe(2);
+  });
+
+  test("a trailing narration that then did work is never the report", () => {
+    // The lead-tool fixture from its other side: its last narration reads
+    // exactly like its report, but a StructuredOutput call follows it.
+    const chs = foldChapters(leadToolSteps(), LEAD_TOOL_RESULT);
+    const last = chs[chs.length - 1]!;
+    expect(last.say?.text).toBe(LEAD_TOOL_SAY);
+    expect(last.steps.length).toBe(1);
+  });
+
+  test("no narration at all is one leading chapter; no steps at all is nothing", () => {
+    const chs = foldChapters([ftool("Bash"), ftool("Bash")], "report");
+    expect(chs.length).toBe(1);
+    expect(chs[0]!.say).toBe(null);
+    expect(chs[0]!.steps.length).toBe(2);
+    expect(foldChapters([], "report")).toEqual([]);
+  });
+
+  test("the only narration line IS the report: no chapters, and no crash", () => {
+    const report = "All 12 tests pass.";
+    expect(foldChapters([fsay(report)], report)).toEqual([]);
+  });
+
+  test("a budget-dropped TRAILING narration goes too, report card or ghost", () => {
+    // The dominant long-agent shape: 97% of them end in narration, and a feed
+    // long enough to exhaust STEP_TEXT_BUDGET arrives with the last say holding
+    // `textChars` and no `text`. Kept, it rendered a second chapter reading
+    // "narration omitted (4,211 chars)" directly under the card holding those
+    // characters. There is a report; the report card is where that text is.
+    const bare: AgentStep = { kind: "say", ts: fat(0), textChars: 4211 };
+    expect(foldChapters([fsay("working"), ftool("Bash"), bare], "the report")).toEqual([
+      { say: expect.objectContaining({ text: "working" }), sayIndex: 0, steps: [{ step: expect.anything(), index: 1 }] },
+    ]);
+    expect(foldChapters([bare], "the report")).toEqual([]);
+    // With NO report there is nothing for it to be, so it stays a chapter.
+    expect(foldChapters([bare], null).length).toBe(1);
+    // …and a say with no text and no COUNT of text never had prose to be the
+    // report: nothing was omitted, so nothing is claimed either way.
+    const empty: AgentStep = { kind: "say", ts: fat(0) };
+    expect(foldChapters([empty], "the report").length).toBe(1);
+  });
+
+  test("a trailing narration that DID work after speaking is never dropped", () => {
+    const bare: AgentStep = { kind: "say", ts: fat(0), textChars: 4211 };
+    expect(foldChapters([bare, ftool("Bash")], "the report").length).toBe(1);
+    expect(foldChapters([bare, ftool("Bash")], "the report")[0]!.steps.length).toBe(1);
+  });
+});
+
+describe("summarizeRun / runChipText", () => {
+  test("the acceptance agent's second chapter, verbatim", () => {
+    // Measured against the real feed of session 6ef8ee8e / agent a90d49e2 on
+    // 2026-08-04: 28 calls, 9,883 ms of tool time, 2 errors.
+    const steps = [
+      ...Array.from({ length: 21 }, () => ftool("Bash", { durMs: 400 })),
+      ...Array.from({ length: 6 }, () => ftool("Read", { durMs: 200 })),
+      ftool("Write", { durMs: 283 }),
+    ].map((step, index) => ({ step, index }));
+    steps[3]!.step.err = true;
+    steps[9]!.step.err = true;
+    const sum = summarizeRun(steps);
+    expect(sum.calls).toBe(28);
+    expect(sum.tools).toEqual([["Bash", 21], ["Read", 6], ["Write", 1]]);
+    expect(sum.errors).toBe(2);
+    const chip = runChipText({ ...sum, durMs: 9883 });
+    // Three parts, joined by the renderer with the same ` · ` — the duration is
+    // split out so it can carry the "this is TOOL TIME" title on its own span,
+    // inches from the wall-clock offset it must not be mistaken for.
+    expect(chip.head).toBe("28 calls · Bash×21, Read×6, Write×1");
+    expect(chip.dur).toBe("9.9s");
+    expect(chip.errors).toBe("2 errors");
+    expect([chip.head, chip.dur, chip.errors].join(" · ")).toBe(
+      "28 calls · Bash×21, Read×6, Write×1 · 9.9s · 2 errors",
+    );
+  });
+
+  test("singulars, an untimed run, and a clean one", () => {
+    const one = summarizeRun([{ step: ftool("Grep"), index: 0 }]);
+    expect(runChipText(one)).toEqual({ head: "1 call · Grep×1", dur: null, errors: null });
+    const err = summarizeRun([{ step: ftool("Bash", { err: true, durMs: 20 }), index: 0 }]);
+    expect(runChipText(err).errors).toBe("1 error");
+  });
+
+  test("ties break by name, so the chip does not reshuffle between paints", () => {
+    const sum = summarizeRun(
+      ["Write", "Read", "Bash"].map((t, index) => ({ step: ftool(t), index })),
+    );
+    expect(sum.tools).toEqual([["Bash", 1], ["Read", 1], ["Write", 1]]);
+  });
+});
+
+describe("formatMillis", () => {
+  test("sub-second, seconds, minutes, hours", () => {
+    expect(formatMillis(7)).toBe("7ms");
+    expect(formatMillis(9883)).toBe("9.9s");
+    expect(formatMillis(60_000)).toBe("1m");
+    expect(formatMillis(204_000)).toBe("3.4m");
+    expect(formatMillis(4_800_000)).toBe("1h 20m");
+    expect(formatMillis(0)).toBe("0ms");
+    expect(formatMillis(Number.NaN)).toBe("0ms");
+  });
+
+  test("the boundaries, where a unit test against the RAW value invents numbers", () => {
+    // Each of these three printed the next unit's floor in this unit's clothes
+    // before the rounding moved ahead of the comparison.
+    expect(formatMillis(999.6)).toBe("1s"); // was "1000ms"
+    expect(formatMillis(59_999)).toBe("1m"); // was "60s"
+    expect(formatMillis(3_599_999)).toBe("1h 0m"); // was "60m"
+    // …and the values just BELOW each boundary still round down into their own
+    // unit, which is what makes the three above a fix and not an off-by-one.
+    expect(formatMillis(999.4)).toBe("999ms");
+    expect(formatMillis(59_940)).toBe("59.9s");
+    expect(formatMillis(3_569_999)).toBe("59m");
+    expect(formatMillis(1)).toBe("1ms");
+  });
+});
+
+describe("chapterTitle / fileOpsLabel", () => {
+  test("the outline shows what the prose SAYS, not its markers", () => {
+    const [ch] = foldChapters([fsay("## **Branch:** `ops-floor` is ready")], null);
+    expect(chapterTitle(ch!)).toBe("Branch: ops-floor is ready");
+  });
+
+  test("a long first line is clipped with an ellipsis", () => {
+    const [ch] = foldChapters([fsay("z".repeat(120))], null);
+    expect(chapterTitle(ch!).length).toBe(CHAPTER_TITLE_MAX);
+    expect(chapterTitle(ch!).endsWith("…")).toBe(true);
+  });
+
+  test("a say step with no prose left says so instead of rendering blank", () => {
+    const [ch] = foldChapters([{ kind: "say", ts: fat(0), textChars: 900 }], null);
+    expect(chapterTitle(ch!)).toBe("(narration omitted)");
+  });
+
+  test("…but only when there WAS prose — the rail keys on textChars like the feed", () => {
+    // The rail used to claim "(narration omitted)" for any say with no text,
+    // including one that never had any: an omission announced about text that
+    // never existed, and the exact sentence `renderChapterSay` stopped printing.
+    const [ch] = foldChapters([{ kind: "say", ts: fat(0) }], null);
+    expect(chapterTitle(ch!)).toBe("—");
+  });
+
+  test("the outline entry is the first LINE, now that a paragraph keeps its breaks", () => {
+    const [ch] = foldChapters([fsay("Files changed:\nsrc/format.ts\nsrc/agentsheet.ts")], null);
+    expect(chapterTitle(ch!)).toBe("Files changed:");
+  });
+
+  test("file tallies drop their zeros", () => {
+    expect(fileOpsLabel({ reads: 8, edits: 11, writes: 0 })).toBe("e11 r8");
+    expect(fileOpsLabel({ reads: 0, edits: 0, writes: 1 })).toBe("w1");
+    expect(fileOpsLabel({ reads: 0, edits: 0, writes: 0 })).toBe("");
+  });
+});
+
+describe("parseMarkdown", () => {
+  test("headings, paragraphs, bold, inline code and links", () => {
+    const blocks = parseMarkdown(
+      "# Title\n\nRan **21** commands in `src/server.ts`.\nSee [the PR](https://example.com/pr/1).",
+    );
+    expect(blocks.map((b) => b.t)).toEqual(["h", "p"]);
+    expect((blocks[0] as Extract<MdBlock, { t: "h" }>).level).toBe(1);
+    // The single newline is KEPT as a break — see the file-list test below.
+    expect(blockText(blocks[1]!)).toBe(
+      "Ran 21 commands in src/server.ts.\nSee the PR.",
+    );
+    const spans = (blocks[1] as Extract<MdBlock, { t: "p" }>).spans;
+    expect(spans.find((s) => s.t === "strong")?.v).toBe("21");
+    expect(spans.find((s) => s.t === "code")?.v).toBe("src/server.ts");
+    expect(spans.find((s) => s.t === "link")).toEqual({
+      t: "link",
+      v: "the PR",
+      href: "https://example.com/pr/1",
+    });
+  });
+
+  test("fenced code keeps its lines verbatim, markers and all", () => {
+    const blocks = parseMarkdown("before\n\n```ts\nconst a = **1**;\n  indented\n```\nafter");
+    expect(blocks.map((b) => b.t)).toEqual(["p", "pre", "p"]);
+    expect((blocks[1] as Extract<MdBlock, { t: "pre" }>).v).toBe("const a = **1**;\n  indented");
+    // An unterminated fence still closes — a report cut at 100k chars ends
+    // mid-block often enough that dropping the tail would be a real loss.
+    const cut = parseMarkdown("```\nhalf a block");
+    expect(cut.map((b) => b.t)).toEqual(["pre"]);
+  });
+
+  test("bullet and numbered lists, and the switch between them", () => {
+    const blocks = parseMarkdown("- one\n- two\n\n1. first\n2. second");
+    expect(blocks.map((b) => b.t)).toEqual(["list", "list"]);
+    const [ul, ol] = blocks as Extract<MdBlock, { t: "list" }>[];
+    expect(ul!.ordered).toBe(false);
+    expect(ul!.items.map((i) => i.map((s) => s.v).join(""))).toEqual(["one", "two"]);
+    expect(ol!.ordered).toBe(true);
+    expect(ol!.items.length).toBe(2);
+  });
+
+  test("inline code wins over the markers inside it", () => {
+    const [p] = parseMarkdown("`**not bold**` and `[not a link](https://x.test)`");
+    const spans = (p as Extract<MdBlock, { t: "p" }>).spans;
+    expect(spans[0]).toEqual({ t: "code", v: "**not bold**" });
+    expect(spans.some((s) => s.t === "link")).toBe(false);
+  });
+
+  test("a bare URL becomes a link; a non-http scheme never does", () => {
+    const [p] = parseMarkdown("see https://example.com/x and javascript:alert(1) and [x](javascript:alert(1))");
+    const spans = (p as Extract<MdBlock, { t: "p" }>).spans;
+    expect(spans.filter((s) => s.t === "link")).toEqual([
+      { t: "link", v: "https://example.com/x", href: "https://example.com/x" },
+    ]);
+    // The javascript: text is still THERE — it is prose, and prose is kept.
+    expect(blockText(p!)).toContain("javascript:alert(1)");
+  });
+
+  test("markup in the source stays literal text — the parser knows no HTML", () => {
+    const src = '<img src=x onerror=alert(1)> <script>alert(1)</script>';
+    const [p] = parseMarkdown(src);
+    expect(blockText(p!)).toBe(src);
+    // No token type can carry markup: every span's `v` is the literal source.
+    const spans = (p as Extract<MdBlock, { t: "p" }>).spans;
+    expect(spans.every((s) => s.t === "text")).toBe(true);
+  });
+
+  test("empty and whitespace-only prose parse to nothing", () => {
+    expect(parseMarkdown("")).toEqual([]);
+    expect(parseMarkdown("\n\n   \n")).toEqual([]);
+  });
+
+  // --- P3: a report's line structure is content, not the writer's wrapping ----
+
+  test("single newlines inside a paragraph survive as breaks", () => {
+    // The commonest shape in this corpus, and the one markdown's own rule gets
+    // wrong for it: a label and a bare list of paths, with no bullets. Joined
+    // with spaces (which is what markdown says a single newline means) it
+    // collapsed to one unreadable line — a regression against the plain
+    // `pre-wrap` rendering this parser replaced.
+    const [p] = parseMarkdown("Files:\nsrc/format.ts\nsrc/agentsheet.ts\ntest/format.test.ts");
+    const spans = (p as Extract<MdBlock, { t: "p" }>).spans;
+    expect(spans.filter((s) => s.t === "br").length).toBe(3);
+    expect(blockText(p!)).toBe("Files:\nsrc/format.ts\nsrc/agentsheet.ts\ntest/format.test.ts");
+    // A BLANK line is still a paragraph break, not a run of three <br>s.
+    expect(parseMarkdown("a\n\nb").map((b) => b.t)).toEqual(["p", "p"]);
+    expect(parseMarkdown("a\n\nb").flatMap((b) => blockText(b))).toEqual(["a", "b"]);
+  });
+
+  // --- P2: CRLF ---------------------------------------------------------------
+
+  test("CRLF prose parses exactly as LF prose does", () => {
+    const lf = "# Head\n\n- one\n- two\n\n```ts\ncode()\n```\n\ntail **bold**";
+    expect(parseMarkdown(lf.replace(/\n/g, "\r\n"))).toEqual(parseMarkdown(lf));
+    // …and the `\r` is not smuggled into any payload, which is what a naive
+    // `(.*)$` capture did: heading text, list items and fence lines all kept it.
+    for (const b of parseMarkdown(lf.replace(/\n/g, "\r\n")))
+      expect(blockText(b)).not.toContain("\r");
+  });
+
+  // --- P4: nesting inside bold, italics, and the power operator ---------------
+
+  test("bold is a wrapper, not a leaf: code and links survive inside it", () => {
+    const [p] = parseMarkdown("**see `x` and [the PR](https://example.com/p)**");
+    const spans = (p as Extract<MdBlock, { t: "p" }>).spans;
+    expect(spans.length).toBe(1);
+    const strong = spans[0] as Extract<MdSpan, { t: "strong" }>;
+    expect(strong.t).toBe("strong");
+    expect(strong.spans.map((s) => s.t)).toEqual(["text", "code", "text", "link"]);
+    expect(strong.spans.find((s) => s.t === "link")).toEqual({
+      t: "link",
+      v: "the PR",
+      href: "https://example.com/p",
+    });
+    // `blockText` still reads what the line SAYS, markers resolved.
+    expect(blockText(p!)).toBe("see x and the PR");
+  });
+
+  test("italics, and the power operator that must not become one", () => {
+    const [p] = parseMarkdown("an *emphatic* word");
+    expect((p as Extract<MdBlock, { t: "p" }>).spans.find((s) => s.t === "em")?.v).toBe("emphatic");
+    // THE GUARD. Tight flanking: a `*` run that opens on whitespace opens
+    // nothing, so an arithmetic expression is arithmetic.
+    for (const src of ["2 ** 3 ** 4", "a * b * c", "x ** y"]) {
+      const [q] = parseMarkdown(src);
+      expect((q as Extract<MdBlock, { t: "p" }>).spans.every((s) => s.t === "text")).toBe(true);
+      expect(blockText(q!)).toBe(src);
+    }
+    // `**` still wins over `*` where both could match, so bold is never two italics.
+    const [b] = parseMarkdown("**bold**");
+    expect((b as Extract<MdBlock, { t: "p" }>).spans[0]!.t).toBe("strong");
+  });
+
+  // --- P5: ordered lists count from where they say they do --------------------
+
+  test("an ordered list honours its own first number", () => {
+    const [ol] = parseMarkdown("3. third\n4. fourth") as Extract<MdBlock, { t: "list" }>[];
+    expect(ol!.start).toBe(3);
+    // An INTERRUPTED list is two lists — and the second must not restart at 1,
+    // which rendered two items both labelled "1".
+    const parts = parseMarkdown("1. a\nplain prose\n2. b") as MdBlock[];
+    expect(parts.map((b) => b.t)).toEqual(["list", "p", "list"]);
+    expect((parts[0] as Extract<MdBlock, { t: "list" }>).start).toBe(1);
+    expect((parts[2] as Extract<MdBlock, { t: "list" }>).start).toBe(2);
+  });
+
+  // --- P6: tables and rules ---------------------------------------------------
+
+  test("a run of pipe rows is ONE preformatted block, line structure intact", () => {
+    const src = "| Fil | Endring |\n|---|---|\n| format.ts | parser |\n| server.ts | css |";
+    const blocks = parseMarkdown("before\n\n" + src + "\n\nafter");
+    expect(blocks.map((b) => b.t)).toEqual(["p", "table", "p"]);
+    // Verbatim, so the columns still line up — where joining them into a
+    // paragraph made the zero-tool acceptance agent's table a run-on.
+    expect(blockText(blocks[1]!)).toBe(src);
+  });
+
+  test("--- alone on a line is a rule, not a heading underline or a bullet", () => {
+    const blocks = parseMarkdown("above\n\n---\n\nbelow");
+    expect(blocks.map((b) => b.t)).toEqual(["p", "hr", "p"]);
+    expect(blockText(blocks[1]!)).toBe("");
+    // A bullet still needs whitespace after its marker, so `- x` is unaffected.
+    expect(parseMarkdown("- x").map((b) => b.t)).toEqual(["list"]);
+  });
+
+  test("a blockquote stays literal — and keeps its lines now that breaks survive", () => {
+    const [p] = parseMarkdown("> quoted one\n> quoted two");
+    expect(blockText(p!)).toBe("> quoted one\n> quoted two");
+  });
+
+  // --- P7: heading depth, fence info strings, parenthesised URLs ---------------
+
+  test("every heading depth is its own level, ####+ clamped to 6", () => {
+    const levels = parseMarkdown("# a\n\n## b\n\n### c\n\n#### d\n\n##### e\n\n###### f").map(
+      (b) => (b as Extract<MdBlock, { t: "h" }>).level,
+    );
+    expect(levels).toEqual([1, 2, 3, 4, 5, 6]);
+    // Seven hashes is not a heading at all in markdown, and stays prose here.
+    expect(parseMarkdown("####### g").map((b) => b.t)).toEqual(["p"]);
+  });
+
+  test("a fence's info string is kept — every character survives to the screen", () => {
+    const [pre] = parseMarkdown("```ts\nconst a = 1;\n```") as Extract<MdBlock, { t: "pre" }>[];
+    expect(pre!.lang).toBe("ts");
+    expect(pre!.v).toBe("const a = 1;");
+    // No info string, no key — so the renderer has nothing to label.
+    expect((parseMarkdown("```\nx\n```")[0] as Extract<MdBlock, { t: "pre" }>).lang).toBe(undefined);
+  });
+
+  test("a URL may carry one level of balanced parentheses", () => {
+    const wiki = "https://en.wikipedia.org/wiki/Fold_(higher-order_function)";
+    const [p] = parseMarkdown(`see [fold](${wiki}) and ${wiki} bare`);
+    const links = (p as Extract<MdBlock, { t: "p" }>).spans.filter((s) => s.t === "link");
+    expect(links.map((l) => (l as Extract<MdSpan, { t: "link" }>).href)).toEqual([wiki, wiki]);
+    // The markdown link's own closing paren is still the link's end, not the URL's.
+    expect(blockText(p!)).toBe(`see fold and ${wiki} bare`);
+  });
+
+  // --- P1: the parse is LINEAR, and bounded ------------------------------------
+
+  test("a report of 100k unmatched brackets parses in milliseconds, not seconds", () => {
+    // THE REGRESSION TEST for the quadratic link arm. `[^\]\n]+` admitted `[`,
+    // so every bracket started a scan to the end of the string: this exact
+    // input took 5,424 ms and froze the tab (measured 2026-08-04, before the
+    // fix; 2.9 ms after). 50 ms is ~17x the fixed cost and ~1/100th of the
+    // broken one — wide enough not to flake on a loaded box, narrow enough that
+    // a return to quadratic cannot pass.
+    const t = performance.now();
+    parseMarkdown("[".repeat(100_000));
+    expect(performance.now() - t).toBeLessThan(50);
+    // The other arms, on their own worst inputs, on the same budget.
+    for (const src of ["*".repeat(100_000), "a*".repeat(50_000), "https://a.test/(".repeat(6_250)]) {
+      const t2 = performance.now();
+      parseMarkdown(src);
+      expect(performance.now() - t2).toBeLessThan(50);
+    }
+  });
+
+  test("boundMarkdown parses a head and keeps the tail verbatim", () => {
+    const short = "# small\n\nnothing to bound";
+    expect(boundMarkdown(short)).toEqual({ head: short, tail: "" });
+    const long = "line\n".repeat(6_000); // 30,000 chars
+    const { head, tail } = boundMarkdown(long);
+    expect(head.length).toBeLessThanOrEqual(MD_PARSE_MAX);
+    // Cut on a LINE boundary, so the tail starts at the start of a line.
+    expect(head.endsWith("\n")).toBe(true);
+    // NOTHING IS LOST — the tail is printed rather than parsed, not dropped.
+    expect(head + tail).toBe(long);
+  });
+
+  test("boundMarkdown never cuts an astral character in half", () => {
+    // An emoji straddling the cut: the head must not end on a lone high
+    // surrogate, and the tail must not begin on the low half of the same pair.
+    const filler = "x".repeat(MD_PARSE_MAX - 1);
+    const { head, tail } = boundMarkdown(filler + "🙂" + "y".repeat(10));
+    expect(/[\uD800-\uDBFF]$/.test(head)).toBe(false);
+    expect(/^[\uDC00-\uDFFF]/.test(tail)).toBe(false);
+    expect(head + tail).toBe(filler + "🙂" + "y".repeat(10));
+  });
+});
+
+describe("railFilePath", () => {
+  test("a short path is untouched; a long one is cut from the FRONT", () => {
+    expect(railFilePath("src/server.ts")).toBe("src/server.ts");
+    const long = "/private/tmp/claude-501/-Users-rune-source/scratch/backup-db.ts";
+    const cut = railFilePath(long);
+    expect(cut.length).toBe(RAIL_PATH_MAX);
+    expect(cut.startsWith("…")).toBe(true);
+    // The part that tells two rows apart survives — that is the whole point.
+    expect(cut.endsWith("backup-db.ts")).toBe(true);
+  });
+
+  test("two paths under the same long directory stay distinguishable", () => {
+    const a = railFilePath("/private/tmp/claude-501/-Users-rune-x/scripts/one.ts");
+    const b = railFilePath("/private/tmp/claude-501/-Users-rune-x/scripts/two.ts");
+    expect(a).not.toBe(b);
+  });
+
+  test("the front cut never leaves the LOW half of an emoji", () => {
+    // The mirror of the guard `clipChars` has. A path is sliced from the END,
+    // so the character it can orphan is the low surrogate at the START.
+    const cut = railFilePath("/a/very/long/directory/name/that/must/be/cut/🙂ok.ts", 12);
+    expect(/^…?[\uDC00-\uDFFF]/.test(cut)).toBe(false);
+    expect(cut.endsWith("ok.ts")).toBe(true);
+  });
+
+  test("clipChars (via chapterTitle) never leaves the HIGH half of an emoji", () => {
+    // 45 filler chars puts the 46-char clip exactly on the emoji's high half.
+    const [ch] = foldChapters([fsay("z".repeat(45) + "🙂 and more text after it")], null);
+    const title = chapterTitle(ch!);
+    expect(/[\uD800-\uDBFF]…$/.test(title)).toBe(false);
+    expect(title.endsWith("…")).toBe(true);
   });
 });

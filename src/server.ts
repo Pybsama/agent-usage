@@ -1264,26 +1264,189 @@ const INDEX_HTML = `<!doctype html>
   .k-edit { background: var(--k-edit); }
   .k-other { background: var(--k-other); }
   .k-err { background: var(--k-err); }
-  /* --- The step feed. A PLACEHOLDER: PR 4 replaces these rows with chapters;
-     they exist now so the ribbon's ticks have something to reveal. */
-  .step-feed { margin-top: 14px; }
-  .step-row { display: flex; align-items: baseline; gap: 8px; padding: 3px 6px;
-    border-radius: 5px; font-size: 12.5px; line-height: 1.45; }
+  /* --- The STORY: chapters, folded runs, two rails (src/agentsheet.ts) -----
+     Three columns inside the sheet's one BODY scroll container. The rails are
+     STICKY, and they are also scrollers in their own right: sticky +
+     align-self:start pins them while the feed travels, and a 78-chapter outline
+     or a 40-file list is taller than the viewport, so each gets its own
+     max-height + overflow-y rather than being clipped by the sticky box. Two
+     bounded rail scrollers beside the body's, and no third: nothing INSIDE the
+     feed scrolls (the one exception is a fetched call's output, .step-expand
+     .md-pre, which can be 100k characters on its own). */
+  .agent-detail.story-layout { max-width: 1500px; }
+  .story { display: grid; grid-template-columns: 190px minmax(0, 1fr) 270px;
+    gap: 0 24px; }
+  /* An agent whose only narration IS its report folds to zero chapters and gets
+     no outline node at all — so the column it would have sat in must go too, or
+     the feed starts 214px in from nothing. */
+  .story.story-solo { grid-template-columns: minmax(0, 1fr) 270px; }
+  .story-outline, .story-rail { position: sticky; top: 0; align-self: start;
+    max-height: calc(100vh - 240px); overflow-y: auto; }
+  .story-outline { border-right: 1px solid var(--border); padding-right: 8px; }
+  .out-more { font-size: 11px; padding: 5px 8px; }
+  .story-feed { min-width: 0; }
+  .story-lbl { margin-top: 20px; }
+  .out-item { display: block; width: 100%; text-align: left; padding: 4px 8px 4px 7px;
+    font: inherit; font-size: 11.5px; line-height: 1.35; color: var(--muted);
+    background: none; border: 0; border-left: 2px solid transparent; cursor: pointer; }
+  .out-item:hover { color: var(--fg); background: var(--panel); }
+  .out-item.on { color: var(--fg); background: var(--panel);
+    border-left-color: var(--accent); }
+  .out-item .n { font-variant-numeric: tabular-nums; margin-right: 6px; }
+  /* scroll-margin, because the outline scrolls INTO the body's scrollport and
+     a chapter landing flush against the top edge reads as clipped. */
+  .chapter { margin-bottom: 20px; scroll-margin-top: 8px; }
+  .chapter-say { border-left: 2px solid var(--k-say); padding-left: 12px; }
+  /* The 15.3% of agents that call a tool before they say anything: the run below
+     belongs to no narration, and an unlabelled run under the previous chapter's
+     prose would read as if it did. */
+  .chapter-lead { border-left: 2px solid var(--border); padding-left: 12px;
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); }
+  .run { border: 1px solid var(--border); border-radius: 8px; background: var(--panel);
+    margin-top: 9px; overflow: hidden; }
+  .run-head { display: flex; align-items: center; gap: 9px; width: 100%;
+    padding: 6px 10px; background: none; border: 0; color: var(--fg); font: inherit;
+    font-size: 12px; text-align: left; cursor: pointer; }
+  .run-head:hover { background: var(--panel2); }
+  .run-head .chev { color: var(--muted); width: 9px; flex-shrink: 0; }
+  .run-chip { flex: 1; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+  .run-errs { color: var(--danger); }
+  /* Tool time, and it carries a title saying so: it sits inches from .run-t,
+     which is a WALL-CLOCK offset, and nothing else on the row distinguishes
+     them. A dotted underline is the affordance that there is something to hover. */
+  .run-dur { text-decoration: underline dotted; text-underline-offset: 3px;
+    text-decoration-color: var(--border); }
+  .run-t { color: var(--muted); font-size: 11px; flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  /* The run's texture at a glance, in the ribbon's palette — so a folded run
+     still shows whether it was eight reads or eight failures. Past 60 calls the
+     marks BUCKET (agentsheet.ts, on ribbon.ts's 'representative'), so the strip
+     is the same width for a 2-call run and a 198-call one. */
+  .swatches { display: flex; gap: 2px; flex-shrink: 0; }
+  .swatches i { width: 4px; height: 13px; border-radius: 1px; }
+  .run-steps:not(:empty) { border-top: 1px solid var(--border); }
+  /* A step row is a BUTTON (it opens the call), so every inherited button look
+     has to be undone before it can look like a row. */
+  .step-row { display: flex; align-items: baseline; gap: 8px; width: 100%;
+    padding: 3px 10px; background: none; border: 0; color: var(--fg); font: inherit;
+    font-size: 12.5px; line-height: 1.45; text-align: left; cursor: pointer; }
+  .step-row:hover { background: var(--panel2); }
   .step-dot { width: 7px; height: 7px; border-radius: 2px; flex-shrink: 0;
     align-self: center; }
   .step-t { color: var(--muted); font-size: 11px; flex-shrink: 0;
     font-variant-numeric: tabular-nums;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  /* anywhere and not break-word: a step summary is often one unbroken path
-     or command, which otherwise pushes the sheet's only scroll container
-     sideways. */
-  .step-what { min-width: 0; overflow-wrap: anywhere; }
+  .step-tool { font-size: 11px; flex-shrink: 0; }
+  /* ONE LINE, clipped: a tool summary is often a whole shell command, and a run
+     of 28 wrapped ones is a wall. The full text is one click away. */
+  .step-what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .step-r { color: var(--muted); font-size: 10.5px; flex-shrink: 0;
+    font-variant-numeric: tabular-nums; }
   .step-row.step-err { background: color-mix(in srgb, var(--danger) 9%, transparent); }
   .step-flag { color: var(--danger); font-size: 10px; text-transform: uppercase;
-    letter-spacing: .04em; margin-left: auto; flex-shrink: 0; }
-  /* Tick → row. The page does not scroll for this (the body does), so the flash
-     lands on a row the reader is being taken to. */
-  .step-row.step-flash { animation: step-flash 1.2s ease-out 1; }
+    letter-spacing: .04em; flex-shrink: 0; }
+  /* The open call: input and result at full length, indented under their row. */
+  .step-expand { padding: 4px 12px 12px 34px; background: var(--panel2); }
+  .step-lbl { font-size: 9.5px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); margin: 8px 0 4px; }
+  .step-lbl-err { color: var(--danger); }
+  .step-lbl-n::before { content: " · "; }
+  .step-path { font-size: 10.5px; margin-top: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  /* The ONE exception to "the body is the only scroller": a fetched call carries
+     up to 100k chars of input and 100k of result, and letting a single grep dump
+     push 30 screens between two step rows loses the run entirely. Bounded here
+     and nowhere else — the report card's own fences flow with the body. */
+  .step-expand .md-pre { max-height: 320px; overflow-y: auto; }
+  /* The report card: pinned at the top of the feed, clamped by HEIGHT rather
+     than by characters — cutting rendered markdown at 2,000 source chars cuts
+     inside fenced blocks, and a fence that never closes swallows the rest. */
+  .card { border: 1px solid var(--border); border-radius: 9px; background: var(--panel);
+    overflow: hidden; }
+  .card-head { display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--border);
+    background: var(--panel2); }
+  .card-head .agent-block-label { margin-bottom: 0; }
+  .card-head .show-more { margin-top: 0; }
+  .card-body { padding: 11px 14px; }
+  .card-body.clamped { max-height: 300px; overflow: hidden; position: relative; }
+  .card-body.clamped::after { content: ""; position: absolute; left: 0; right: 0;
+    bottom: 0; height: 56px; pointer-events: none;
+    background: linear-gradient(transparent, var(--panel)); }
+  /* --- Rendered markdown (agentsheet.ts renderMarkdown — NODES, never HTML) */
+  /* 'anywhere' and not 'break-word', the same choice .step-what makes: agent
+     prose is full of unbroken absolute paths, and a 228-char one inside a code
+     span (the real report of agent a5e50c2c) drew a 1358px line in a 789px card
+     whose .card overflow is hidden — so the tail was not scrollable, it was
+     GONE. 'anywhere' also shrinks min-content, which is what keeps the grid
+     column from being pushed wide by a single path. */
+  .md { font-size: 13.5px; line-height: 1.6; overflow-wrap: anywhere; }
+  .md p { margin: 0 0 9px; }
+  .md p:last-child, .md .md-list:last-child, .md .md-pre:last-child { margin-bottom: 0; }
+  /* #-###### land as h3-h6 (the sheet's own h2 is the dialog's heading), so the
+     sizes are restated here rather than inherited from the document's scale.
+     FOUR DISTINCT SIZES: every level below ## used to render as one h5, which
+     flattened a report's whole structure into a single weight. */
+  .md .md-h { font-weight: 650; margin: 13px 0 5px; }
+  .md h3.md-h { font-size: 15px; }
+  .md h4.md-h { font-size: 13.5px; }
+  .md h5.md-h { font-size: 12.5px; }
+  .md h6.md-h { font-size: 11.5px; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .05em; }
+  .md .md-h:first-child { margin-top: 0; }
+  .md .md-list { margin: 0 0 9px; padding-left: 20px; }
+  .md li { margin: 2px 0; }
+  .md em { font-style: italic; }
+  /* A thematic break inside a card that is already bordered — a hairline and a
+     lot of air, not a second border. */
+  .md .md-hr { border: 0; border-top: 1px solid var(--border); margin: 14px 0; }
+  .md code, .step-expand code { background: var(--panel2); padding: 1px 4px;
+    border-radius: 3px; font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .md a { color: var(--accent); }
+  .md-pre { position: relative; margin: 0 0 9px; padding: 9px 11px; background: var(--bg);
+    border: 1px solid var(--border); border-radius: 6px; white-space: pre-wrap;
+    overflow-wrap: anywhere; font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo,
+    Consolas, monospace; }
+  /* The fence's info string, printed from the attribute the renderer set. CSS
+     'content' renders TEXT — there is no markup path here either — and this is
+     what keeps a fence's info string from being the one character run in a report that
+     silently disappears. */
+  .md-pre[data-lang]::before { content: attr(data-lang); position: absolute;
+    top: 0; right: 0; padding: 1px 7px; font-size: 9.5px; letter-spacing: .04em;
+    color: var(--muted); background: var(--panel2);
+    border-radius: 0 5px 0 5px; pointer-events: none; }
+  .md-pre[data-lang] { padding-top: 15px; }
+  /* A pipe table, held preformatted so its columns still line up. Not a code
+     block: no fence, no background, just the monospace and the line breaks that
+     make it readable at all. */
+  .md-table { background: none; border-style: dashed; overflow-x: auto;
+    white-space: pre; overflow-wrap: normal; }
+  /* Past MD_PARSE_MAX the tail is printed rather than parsed. Same treatment as
+     the table: the text is all there, it simply has no markup applied. */
+  .md-tail { background: none; border-style: dashed; }
+  .md pre code, .md-pre code { background: none; padding: 0; }
+  /* --- The right rail's standing facts ------------------------------------ */
+  .rail-block { margin-bottom: 18px; }
+  .rail-block .agent-tools { margin-top: 0; }
+  .rail-none { font-style: italic; margin-top: 0; font-size: 12px; }
+  .rail-sub { color: var(--muted); font-size: 11px; margin-bottom: 5px; }
+  .rail-files { font-size: 11.5px; }
+  .file-row { display: flex; gap: 8px; align-items: baseline; padding: 1px 0; }
+  .file-p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .file-c { color: var(--muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  /* Tick → the story. The page does not scroll for this (the body does), so the
+     flash lands on what the reader is being taken to: a step row, the chapter a
+     narration tick belongs to, or the report card for the one narration the fold
+     drops (the trailing chapter that IS the report). */
+  .step-row.step-flash, .chapter.step-flash, .report-card.step-flash {
+    animation: step-flash 1.2s ease-out 1; }
   @keyframes step-flash {
     from { background: color-mix(in srgb, var(--accent) 30%, transparent); }
     to { background: transparent; }
@@ -1292,11 +1455,22 @@ const INDEX_HTML = `<!doctype html>
      what decides (the prompt-row flash learned this the hard way).
      The highlight it leaves behind is PERMANENT on purpose: with no animation to
      say "this one", a reader who asked for no motion still needs a durable "you
-     are here" on the row the tick took them to. It clears when the next tick is
-     clicked (revealStep drops .step-flash from every other row). */
+     are here" on what the tick took them to. It clears when the next tick is
+     clicked (revealStep drops .step-flash from everything else). */
   @media (prefers-reduced-motion: reduce) {
-    .step-row.step-flash { animation: none;
-      background: color-mix(in srgb, var(--accent) 14%, transparent); }
+    .step-row.step-flash, .chapter.step-flash, .report-card.step-flash {
+      animation: none; background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  }
+  /* ONE COLUMN under 1100px, where 190 + 270 of rail leaves the feed 500px and a
+     28-call chip wraps to three lines. The outline goes rather than stacking: 27
+     chapter links above the report would bury the thing the sheet opened for,
+     and every one of them is a heading the reader can simply scroll to. The
+     RAIL stays, under the feed, because its counts are findable nowhere else. */
+  @media (max-width: 1100px) {
+    .story { grid-template-columns: minmax(0, 1fr); }
+    .story-outline { display: none; }
+    .story-rail { position: static; max-height: none; overflow: visible;
+      border-top: 1px solid var(--border); padding-top: 14px; margin-top: 18px; }
   }
   /* The ONLY scroll container in the sheet — the head stays put above it, and
      the body's own scrollTop is what a "show more" restores. Focusable
@@ -1358,6 +1532,11 @@ const INDEX_HTML = `<!doctype html>
     .ribbon-wrap { padding: 6px 10px 7px; }
     .ribbon { height: 22px; }
     .ribbon-legend { display: none; }
+    /* The body's 22px side padding is 11% of a 390px sheet. The story needs it
+       back: a step row is a five-column flex line and the expansion under it is
+       already indented 34px. */
+    .sheet-body { padding: 12px 10px 30px; }
+    .step-expand { padding-left: 14px; }
   }
   .show-more { background: none; border: 1px solid var(--border); color: var(--muted);
     border-radius: 6px; padding: 2px 9px; font: inherit; font-size: 11px; cursor: pointer;
