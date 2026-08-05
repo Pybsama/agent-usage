@@ -1,8 +1,8 @@
 # Rollout checklist — `/metrics` Prometheus endpoint
 
-Deploy steps for the Track B `/metrics` endpoint (the `src/metrics.ts` render +
-`/metrics` route on the serve process). This is the claude-usage half of the
-Track B → Grafana plan (`PLAN-trackB-grafana.md`); the Prometheus scrape job and
+Deploy steps for this repo's `/metrics` endpoint (the `src/metrics.ts` render +
+`/metrics` route on the serve process). This is the claude-usage half of
+feeding this repo's SQLite store into Grafana; the Prometheus scrape job and
 Grafana dashboard live in the netgate-monitoring repo and are gated on this.
 
 **Runs on:** the Mac mini `example-mini` (100.64.0.10) — the host running the

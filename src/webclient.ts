@@ -1,4 +1,4 @@
-// Browser entry for the dashboard (PLAN.md B4). Bundled to /app.js by Bun's
+// Browser entry for the dashboard. Bundled to /app.js by Bun's
 // bundler (see server.ts), so it shares the tested `format.ts` helpers rather
 // than duplicating token/cost formatting and chart scaling. No framework, no
 // CDN — plain DOM + hand-rolled SVG bar charts.
@@ -4624,7 +4624,7 @@ const MAIN_SESSION_AGENT = "(main session)";
 // hands the sheet the three things only this file knows.
 
 /**
- * Per-session waterfall (PLAN-right-rail-charts PR 4): the main loop as one bar
+ * Per-session waterfall: the main loop as one bar
  * spanning first→last message, with one bar per subagent beneath at its real
  * times. Color = dominant model, width = duration, hover = full detail. A time
  * axis runs along the top. Long sessions cap at MAX_ROWS agents (costliest kept)

@@ -42,7 +42,7 @@ import {
 
 /**
  * A transcript root to scan, with the machine it belongs to. Plain strings are
- * still accepted by `scan` (the pre-B3 single-host path): they get the store's
+ * still accepted by `scan` (the older single-host path): they get the store's
  * default host and the default `.git` project-root detection.
  */
 export interface RootConfig {
@@ -179,7 +179,7 @@ export interface ScannerOptions {
 
 const NEWLINE = 0x0a;
 
-/** In-memory cursor backend (default) — the pre-B2 behavior. */
+/** In-memory cursor backend (default) — the behavior before cursor persistence. */
 class MapCursorStore implements CursorStore {
   constructor(private readonly map: Map<string, FileCursor>) {}
   get(file: string) {

@@ -5,8 +5,10 @@ into per-message usage rows in SQLite, and serves a dashboard as a launchd Launc
 
 Full spec: `docs/` — one page per area (`ingest`, `dashboard`, `session-drilldown`,
 `live-sessions`, `live-hooks`, `rate-limits`, `cross-machine`, `api`, `architecture`,
-`testing`, `track-a`), indexed by `README.md`. Several are 200-600 lines: **grep
-`docs/*.md`, don't read a page whole**. `PLAN*.md` are historical.
+`testing`, `otel-grafana`), indexed by `README.md`. Several are 200-600 lines: **grep
+`docs/*.md`, don't read a page whole**. The design documents this was built from were
+retired to a private wiki outside this repo on 2026-08-05; nothing here depends
+on them.
 
 ## Commands
 
@@ -36,8 +38,8 @@ launchd job (`com.rune.claude-usage-serve`), and a hand-started process is not i
 - `deploy/` — four LaunchAgent plists, rendered from `__BUN__`/`__REPO__` templates.
 - `data/` — **gitignored, live**: `usage.db` is the production database.
 
-Track B = this repo (history from JSONL). Track A = live OTel → Grafana, lives in
-the `netgate-monitoring` repo. Don't add OTel plumbing here.
+This repo reconstructs history from JSONL. The live OTel → Grafana view is a
+separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
 
 ## Gotchas
 

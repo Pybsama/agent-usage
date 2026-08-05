@@ -1,14 +1,13 @@
 # claude-usage
 
 Track Claude Code token usage and cost per project by parsing the local
-transcripts under `~/.claude/projects/**/*.jsonl`. This is **Track B, steps
-B1–B4** of [PLAN.md](./PLAN.md): a dependency-free Bun + TypeScript core
-library that turns raw JSONL into de-duplicated per-message usage rows and
-derived day/project/model aggregates, a SQLite store, an
-`ingest`/`report`/`serve` CLI + web dashboard, and **cross-machine collection
-(B3)**: one dashboard host gathers other machines' transcripts over Tailscale
-(rsync-pull, or push from sources that can't run sshd) and attributes every row
-to the machine it came from.
+transcripts under `~/.claude/projects/**/*.jsonl`. A dependency-free Bun +
+TypeScript core library turns raw JSONL into de-duplicated per-message usage
+rows and derived day/project/model aggregates, over a SQLite store, with an
+`ingest`/`report`/`serve` CLI and a web dashboard. It also collects
+**across machines**: one dashboard host gathers the others' transcripts over
+Tailscale (rsync-pull, or push from sources that can't run sshd) and attributes
+every row to the machine it came from.
 
 No runtime dependencies, no framework — just Bun and the standard library.
 
@@ -56,7 +55,7 @@ not it.
   full-text search over transcript text.
 
 Reproduces `ccusage`'s per-day totals to the token on every settled day — see
-[Validation against ccusage](./docs/ingest.md#validation-against-ccusage-b2b).
+[Validation against ccusage](./docs/ingest.md#validation-against-ccusage).
 
 ## Documentation
 
@@ -70,15 +69,12 @@ The detail lives under [`docs/`](./docs); this README is the map.
 | [docs/live-sessions.md](./docs/live-sessions.md) | The LIVE panel: hook-event signal, working/idle state machine, money rail, subagent tree, needs-attention |
 | [docs/live-hooks.md](./docs/live-hooks.md) | **Setting the live panel up** — the ordered per-machine checklist, the capture hooks, `notifyCommand` forwarding, the pid reaper |
 | [docs/rate-limits.md](./docs/rate-limits.md) | 5-hour / weekly / Fable-5 gauges, estimated limits, pacing, burn-up chart, out-of-band resets |
-| [docs/cross-machine.md](./docs/cross-machine.md) | B3: `claude-usage.json`, rsync pull and push mode, per-host attribution, launchd job layout |
+| [docs/cross-machine.md](./docs/cross-machine.md) | Collecting from other machines: `claude-usage.json`, rsync pull and push mode, per-host attribution, launchd job layout |
 | [docs/api.md](./docs/api.md) | The JSON API — every route, its envelope, and the privacy note |
 | [docs/architecture.md](./docs/architecture.md) | File-by-file table: what each `src/`, `scripts/` and `deploy/` file is for |
 | [docs/testing.md](./docs/testing.md) | `make test`, the suite's shape, CI, and the gates around a restart |
-| [docs/track-a.md](./docs/track-a.md) | The companion OTel → Grafana track (lives in `netgate-monitoring`) |
+| [docs/otel-grafana.md](./docs/otel-grafana.md) | The companion live-metrics setup: Claude Code's own OpenTelemetry export → Grafana |
 | [docs/frozen-ratelimit-blobs.md](./docs/frozen-ratelimit-blobs.md) | Incident note (2026-07-07): why the weekly gauge flapped, and the fix |
-
-Historical: [PLAN.md](./PLAN.md) and the other `PLAN-*.md` files are the
-original design notes, kept for provenance.
 
 ## Layout
 

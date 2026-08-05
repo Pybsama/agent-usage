@@ -208,9 +208,8 @@ install-serve: ## Render the serve plist into ~/Library/LaunchAgents and load it
 	@launchctl bootstrap $(DOMAIN) $(PLIST_DST)
 	@echo "Loaded $(LABEL)."
 
-# Kept as the old spelling: README, PLAN-recent-by-model.md and
-# deploy/ROLLOUT-metrics.md all say `make install`, and the muscle memory on both
-# hosts is older than any of them.
+# Kept as the old spelling: the README and deploy/ROLLOUT-metrics.md both say
+# `make install`, and the muscle memory on both hosts is older than either.
 .PHONY: install
 install: install-serve ## Alias for install-serve (the dashboard job)
 

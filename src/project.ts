@@ -1,6 +1,6 @@
 // Project attribution: turn a per-entry `cwd` into a canonical project root.
 //
-// Per PLAN.md B1, the dash-encoded transcript directory name is lossy and
+// The dash-encoded transcript directory name is lossy and
 // provably misattributes, so we group by `cwd` instead. But raw `cwd` values
 // are noisy: git worktrees live under `<root>/.claude/worktrees/<agent-id>`,
 // and subdirectories (e.g. `<root>/deploy/mac-mini`) would each become a bogus

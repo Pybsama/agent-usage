@@ -1,10 +1,10 @@
-// Prometheus text-format exporter for the Track B store (PLAN-trackB-grafana).
+// Prometheus text-format exporter for this store.
 //
-// Why this exists: Track A (Claude Code's native OTel) can't carry a `project`
+// Why this exists: Claude Code's native OTel export can't carry a `project`
 // dimension and needs a fragile delta/deltatocumulative pipeline to produce
 // correct totals. Here a SINGLE producer (the serve process) reads cumulative
 // token/cost totals straight from SQLite, so the emitted counters are monotonic
-// in practice (modulo rare row reattribution/rescan — see PLAN Q3) and native
+// in practice (modulo rare row reattribution/rescan) and native
 // `increase()`/`rate()` just work. The counter value at any instant equals the
 // store's own aggregates, so Grafana and `:8787` can't disagree on totals.
 //

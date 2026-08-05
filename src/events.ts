@@ -101,9 +101,9 @@ const HOOK_EVENT_SET = new Set<string>([...HOOK_EVENTS, REAPER_EVENT]);
  * a session pinned `working` until an age bound expires, which is the exact
  * failure the whole told-state design exists to remove.
  *
- * `PostToolUseFailure` is on this list even though the plan's text named only
- * four: it removes its `toolUseId` from the set on precisely the same footing as
- * `PostToolUse`, and shedding it leaks an arm identically. See the PR notes.
+ * `PostToolUseFailure` is on this list even though the original design named
+ * only four: it removes its `toolUseId` from the set on precisely the same
+ * footing as `PostToolUse`, and shedding it leaks an arm identically.
  *
  * `UserPromptSubmit` is on it for a stronger reason still. It is the ONLY
  * reliable clear for the two miss classes PR 0h measured — a denied tool call
@@ -146,7 +146,7 @@ export const EVENT_SHED_EXEMPT: ReadonlySet<string> = new Set<string>([
  * resume|bypass_permissions_disabled`), pinned by PR 0h on both hosts — there is
  * no `exit` and no `close`.
  *
- * `clear` is here on measured evidence and against the plan's original text:
+ * `clear` is here on measured evidence, against the original design:
  * `/clear` ends the session AND MINTS A NEW SESSION ID (confirmed on both
  * hosts), so the old id never emits again. Routing it to "not gone" left the
  * dead id on the panel beside its live successor — observed on the mini today,

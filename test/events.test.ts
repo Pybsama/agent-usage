@@ -393,7 +393,7 @@ describe("the in-tool set", () => {
   });
 
   test("A FAKE 20-MINUTE BASH CALL STAYS WORKING THROUGHOUT — the named acceptance test", () => {
-    // The plan's acceptance test, clock-injected: submit a prompt, run a
+    // The named acceptance test, clock-injected: submit a prompt, run a
     // three-minute (here twenty-minute) Bash call, and assert the session is
     // still working at every instant in between, with NO events arriving. This
     // is the whole reason the set suspends the decay: the CLI emits nothing at

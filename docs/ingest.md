@@ -3,7 +3,7 @@
 > Part of the [claude-usage docs](../README.md#documentation). What reads the
 > result: [dashboard](./dashboard.md), [JSON API](./api.md).
 
-## What it does (B1)
+## What it does
 
 - **Recursive scan** of `~/.claude/projects` (`**/*.jsonl`). ~78% of transcripts
   are subagent files nested under `<session>/subagents/…` — a single-level scan
@@ -55,7 +55,7 @@
   grand total. Attribution is a turn-shaped heuristic, the same one the
   built-in `/usage` insights use, not an exact meter.
 
-## Ingest and report (B2)
+## Ingest and report
 
 ```bash
 bun install            # dev types only (no runtime deps)
@@ -66,7 +66,8 @@ bun install            # dev types only (no runtime deps)
 into a SQLite DB (default `data/usage.db`, override with `--db`). It is
 idempotent — cursors (file offset/size/mtime) are persisted in the DB, so a
 re-run reads only appended bytes and inserts 0 new rows when nothing changed.
-Rows whose source file has aged out (step 0 cleanup) are **never** deleted.
+Rows whose source file has since aged off disk — Claude Code deletes
+transcripts after `cleanupPeriodDays` — are **never** deleted from the DB.
 
 ```bash
 # Scan ~/.claude/projects into data/usage.db
@@ -90,7 +91,7 @@ Per-message rows are keyed on `(message_id, request_id)` with `timestamp`,
 `model`, `host` (this machine's short hostname by default), `project`,
 `source_file` and the split token fields. On a key conflict the newer-timestamp
 row wins (latest-occurrence dedup — see
-[Deviation from PLAN.md B1](#deviation-from-planmd-b1)). Day/project aggregates
+[Why dedup keeps the latest occurrence](#why-dedup-keeps-the-latest-occurrence)). Day/project aggregates
 are derived on read (SQL views + pricing-aware query helpers), bucketing days in
 **local time** to match ccusage.
 
@@ -185,7 +186,7 @@ owns a **replayed** uuid: the two walks reach a replayed entry's files in
 different orders (mtime here, readdir there), and first-seen-wins then keeps a
 different winner. Measured over the full corpus: 1.7% of macpro rows differ in
 `session_id`, 150 in `project`, 1 in text. Same text, attributed to a different
-one of the transcripts carrying it — the plan's accepted replay-linking risk.
+one of the transcripts carrying it — the accepted replay-linking risk.
 
 Measured on the full corpus (2026-08-04): 18,615 files → 264,926 rows in **43 s**,
 adding **~298 MB** to a 201 MB database. Exhaustively, from `dbstat`: 183 MB
@@ -193,7 +194,7 @@ table + 87 MB FTS index + 14.8 MB for the `UNIQUE(uuid, kind)` autoindex +
 13.3 MB for `idx_message_text_session`. The two b-trees are 28 MB between them —
 roughly a tenth of the total, and the part a "table + index" summary hides.
 
-## Validation against ccusage (B2b)
+## Validation against ccusage
 
 `scripts/verify-ccusage.ts` ingests the real `~/.claude/projects`, checks that a
 second ingest inserts 0 new rows, then compares per-day grand token totals
@@ -208,14 +209,15 @@ On the reference machine this reproduces ccusage **to the token** on every
 settled day (35/35 at time of writing; only the live current day drifts, since
 the two tools snapshot at different moments). Per-project splits differ from
 ccusage `--instances` where cwd correction reattributes worktree/subdir
-sessions — expected per PLAN.md B2b.
+sessions — which is the intended difference, not a defect.
 
-### Deviation from PLAN.md B1
+### Why dedup keeps the latest occurrence
 
-PLAN.md B1 specifies **first-occurrence-wins** dedup, stating it "matches
-ccusage." On the real data this is not true: the repeated streaming writes are
-consecutive lines where the *later* line carries the complete (larger) usage,
-and ccusage keeps that one. First-wins mismatches 22/36 days (systematic
+The intuitive dedup policy is **first-occurrence-wins**: keep the first line
+that carried a given `(message.id, requestId)`, ignore the rest, and assume that
+is what ccusage does. On the real data it is not. The repeated streaming writes
+are consecutive lines where the *later* line carries the complete (larger)
+usage, and ccusage keeps that one. First-wins mismatches 22/36 days (systematic
 undercount); **latest-occurrence-wins matches ccusage on 36/36 days to the
 token**. This library therefore keeps the latest occurrence (by timestamp),
 which is also idempotent across incremental rescans-from-0.

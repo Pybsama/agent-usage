@@ -5,9 +5,9 @@
 // table is the only source of cost — keep it here so prices are trivially
 // editable in one place.
 //
-// Cache tokens are derived from the base input rate via multipliers (below),
-// per PLAN.md B1: 5-minute cache writes cost 1.25x base input, 1-hour cache
-// writes cost 2x base input, and cache reads cost 0.1x base input.
+// Cache tokens are derived from the base input rate via multipliers (below):
+// 5-minute cache writes cost 1.25x base input, 1-hour cache writes cost 2x base
+// input, and cache reads cost 0.1x base input.
 
 export interface ModelPrice {
   /** USD per 1M base input tokens. */

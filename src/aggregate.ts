@@ -1,5 +1,5 @@
 // Aggregation views over the de-duplicated usage rows. Aggregates are derived
-// on demand (PLAN.md B2: day/project/model rollups are views, not stored
+// on demand (day/project/model rollups are views, not stored
 // state). Unknown-model tokens are tracked in an explicit bucket so unpriced
 // usage is visible, never silently $0.
 

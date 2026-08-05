@@ -1,4 +1,4 @@
-// Web dashboard server (PLAN.md B4): a dependency-free `Bun.serve` HTTP server
+// Web dashboard server (docs/dashboard.md): a dependency-free `Bun.serve` HTTP server
 // exposing a small JSON API over the SQLite store plus a single self-contained
 // HTML page (inline CSS; the JS is bundled from `webclient.ts` by Bun's own
 // bundler, so the browser code shares the tested `format.ts` module).
@@ -106,7 +106,7 @@ export interface StartServerOptions {
   /**
    * Transcript roots to incrementally ingest. Bare strings use the store's
    * default host; `RootConfig`s pin a per-host label (and remote detection) for
-   * multi-machine dashboards (B3). Empty disables ingest entirely (used by the
+   * multi-machine dashboards. Empty disables ingest entirely (used by the
    * tests, which pre-populate the store).
    */
   roots?: Array<string | RootConfig>;

@@ -127,7 +127,8 @@ window-scoped Fable-5 consumption, and the per-window pacing block.
 `test/pace.test.ts` covers the pacing math directly: allowance vs. measured
 rate, the recent-vs-average basis switch (including the too-short-slice and
 no-budget fallbacks), the ok/tight/over verdict boundaries, and the degenerate
-windows (idle, already full, freshly reset, skewed reset). For B3, `test/config.test.ts` covers
+windows (idle, already full, freshly reset, skewed reset). For cross-machine collection,
+`test/config.test.ts` covers
 sync-config parsing (valid/invalid, duplicate hosts, root resolution, rsync argv),
 `test/project.test.ts` covers the remote data-derived project-root heuristic,
 and `test/sync.test.ts` covers multi-root ingest with distinct host labels

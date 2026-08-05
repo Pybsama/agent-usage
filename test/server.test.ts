@@ -4973,7 +4973,8 @@ describe("POST /api/event", () => {
     expect((await post("/api/event", { host: "h", sessionId: "a b", event: "Stop" })).status).toBe(400);
     // An unknown event name: this server would have no idea what it meant.
     expect((await post("/api/event", evBody({ event: "SessionSuspend" }))).status).toBe(400);
-    // ...including the one the plan expected and PR 0h proved does not exist.
+    // ...including the one the design expected and measurement proved does not
+    // exist.
     expect((await post("/api/event", evBody({ event: "PermissionDenied" }))).status).toBe(400);
   });
 

@@ -1,4 +1,4 @@
-# Cross-machine collection (B3)
+# Cross-machine collection
 
 > Part of the [claude-usage docs](../README.md#documentation).
 
@@ -160,7 +160,7 @@ needs neither bun nor a repo checkout on the source — just `/usr/bin/rsync`.
 ## Remote project attribution
 
 Project attribution normally uses each entry's `cwd` mapped up to the nearest
-`.git` project root (see B1). That **can't** work for a rsync'd remote tree: its
+`.git` project root (see [ingest](./ingest.md#what-it-does)). That **can't** work for a rsync'd remote tree: its
 `cwd`s point at the *remote* machine's filesystem, which doesn't exist on the
 dashboard host, so the `.git` check would answer "no root" for every path and
 each subdirectory cwd would become a bogus separate project. For `remote: true`
@@ -247,7 +247,8 @@ The Mac Pro is MDM-managed, so it **pushes** (it can't accept the pull). On
 the **Mac Pro**:
 
 1. **Stop history loss** — set `cleanupPeriodDays` in `~/.claude/settings.json`
-   so transcripts aren't deleted after ~30 days (PLAN.md step 0):
+   so transcripts aren't deleted after ~30 days (do this on every machine, before
+   anything else — nothing here can recover a transcript Claude Code has removed):
    ```json
    { "cleanupPeriodDays": 3650 }
    ```

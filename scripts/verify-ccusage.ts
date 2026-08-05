@@ -1,4 +1,4 @@
-// B2b acceptance check (run manually):
+// ccusage cross-check (run manually):
 //
 //   bun run scripts/verify-ccusage.ts
 //
@@ -85,7 +85,7 @@ async function main() {
   rmSync(dir, { recursive: true, force: true });
 
   if (!idempotent || mismatches > 0) process.exit(1);
-  console.log("\nB2b: PASS");
+  console.log("\nccusage cross-check: PASS");
 }
 
 main();

@@ -135,7 +135,7 @@ line.
 
 ## Pipeline health on `/metrics`
 
-Alongside the usage counters (`PLAN-trackB-grafana.md`), the serve process
+Alongside the usage counters, the serve process
 exports its own health. All of it is additive — no pre-existing series changed.
 
 | series | type | meaning |

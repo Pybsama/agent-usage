@@ -62,7 +62,7 @@
 // scanner's is readdir order), and first-seen-wins then keeps a different
 // winner. Measured over the full corpus, 2026-08-04: 1.7% of macpro rows come
 // out with a different `session_id`, 150 with a different `project`, 1 with
-// different text. That is the plan's accepted risk 3 (replay linking), not a
+// different text. That is the accepted replay-linking risk, not a
 // drift bug — the text of a given uuid is the same text, attributed to a
 // different one of the transcripts that carry it.
 

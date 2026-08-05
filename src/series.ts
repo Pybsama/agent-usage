@@ -1,5 +1,5 @@
-// Pure, DOM-free math behind the right-rail burn-rate overlay + stat row
-// (PLAN-right-rail-charts PR 2). Kept out of webclient.ts — which is DOM-bound
+// Pure, DOM-free math behind the right-rail burn-rate overlay + stat row.
+// Kept out of webclient.ts — which is DOM-bound
 // and never imported by the suite — so `bun test` can pin the smoothing,
 // settled-set selection, and stat reducers directly. Deterministic given its
 // arguments (no Date.now(), no DOM); zero dependencies.

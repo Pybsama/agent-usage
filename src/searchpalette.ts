@@ -66,7 +66,7 @@ export interface SearchResponse extends SearchResult {
 /**
  * How long the field sits still before the request goes out.
  *
- * 100 ms is the plan's number and it is a HUMAN one, not a server one: it is
+ * 100 ms is a HUMAN number, not a server one: it is
  * below the ~150 ms at which a type-ahead stops feeling attached to the
  * keyboard, and above the ~50 ms inter-keystroke gap of ordinary typing, so a
  * word typed at speed costs one request instead of eight. The cost of being

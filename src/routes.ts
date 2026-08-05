@@ -130,7 +130,7 @@ import {
  * TTL for the cached `/metrics` render. Rendering is a full-table `GROUP BY`
  * with no time bound, and ingest only ticks every few minutes, so a sub-minute
  * scrape re-aggregating every hit buys nothing — size the cache to the intended
- * 60s scrape interval instead (PLAN-trackB-grafana Q2).
+ * 60s scrape interval instead.
  */
 const METRICS_CACHE_MS = 60_000;
 /**
@@ -672,8 +672,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   });
   table.set("/api/session-timeline", {
     GET: async (req, q) => {
-      // Per-session waterfall for the session-detail timeline panel
-      // (PLAN-right-rail-charts PR 4): the main-loop span + one span per subagent.
+      // Per-session waterfall for the session-detail timeline panel: the
+      // main-loop span + one span per subagent.
       // 400 on a missing id, 404 when the session has no messages. `agents` are
       // already start-sorted by the store, so the client lays them out top-down
       // without re-sorting.
@@ -1980,7 +1980,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // Newest INGESTED message per host — end-to-end freshness, read FRESH on
       // every scrape. It carried a 60 s TTL until this PR, an explicitly-labelled
       // stopgap for a missing index; `idx_messages_host_timestamp` (store.ts
-      // SCHEMA, where the plan and the measurement are) made the cache cost
+      // SCHEMA, where the reasoning and the measurement are) made the cache cost
       // resolution on a freshness gauge to save nothing.
       const lastMessage = store.lastMessageByHost().flatMap(({ host, iso }) => {
         // A row whose timestamp will not parse is DROPPED, not emitted: a NaN
@@ -2035,8 +2035,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   });
   table.set("/api/delegation", {
     GET: async (req, q) => {
-      // Parent-model → child-model delegation breakdown over a rolling window
-      // (PLAN-right-rail-charts PR 3). `window` uses the same vocabulary as
+      // Parent-model → child-model delegation breakdown over a rolling window.
+      // `window` uses the same vocabulary as
       // /api/recent (60 | 1440 | 10080 minutes, or the literal `weekly`). The
       // flat store rows are grouped into per-parent stacks here: each parent
       // carries its child slices (cost-desc, the "kept for itself" slice marked
@@ -2144,8 +2144,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   });
   table.set("/api/recent-series", {
     GET: async (req, q) => {
-      // By-model time series for the stacked chart (PLAN-right-rail-charts
-      // PR 1). `window` speaks the same vocabulary as /api/recent and
+      // By-model time series for the stacked chart. `window` speaks the same
+      // vocabulary as /api/recent and
       // /api/delegation: minutes (60 | 180 | 360 | 720 | 1440 | 10080 | 43200
       // | 129600 | 259200 | 525600) or the literal `weekly` — usage since the
       // last weekly limit reset. The bucket size is server-chosen from the
@@ -2186,8 +2186,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   });
   table.set("/api/concurrency", {
     GET: async (req, q) => {
-      // How many agents were working AT ONCE over time (PLAN-right-rail-charts
-      // PR 5), derived entirely from `messages` timestamps — no new collection,
+      // How many agents were working AT ONCE over time, derived entirely from
+      // `messages` timestamps — no new collection,
       // so it backfills over the whole corpus. `window` speaks the same
       // vocabulary as /api/recent, /api/delegation and /api/recent-series, and
       // the bucket ladder is literally the same function, so this chart's

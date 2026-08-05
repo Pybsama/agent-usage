@@ -442,8 +442,8 @@ export function parseRegistryEntry(
 
 /**
  * Read the registry directory, dropping entries that are malformed or older than
- * `maxAgeMs` (which are also DELETED — the age sweep the plan calls the leak
- * backstop, done here because this is the only pass that walks the dir).
+ * `maxAgeMs` (which are also DELETED — the age sweep that backstops registry
+ * leaks, done here because this is the only pass that walks the dir).
  *
  * A missing directory is not an error: it is what a host looks like before the
  * hooks are pasted, and the reaper's correct behaviour there is a clean pass

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   launchd job: pull each configured remote's transcripts and re-ingest, every
-  10 minutes, on the DASHBOARD host (PLAN.md B3).
+  10 minutes, on the DASHBOARD host (see docs/cross-machine.md).
 
   NOTE: this PULL requires Remote Login (sshd) on every source machine. For a
   source that can't run sshd (e.g. a MDM-managed laptop), use the inverse

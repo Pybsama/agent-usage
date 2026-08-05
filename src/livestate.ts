@@ -434,7 +434,7 @@ export const TOLD_WORKING_TRUST_MS = TOLD_DECAY_MS / 2;
 /**
  * Age bound on ONE outstanding in-tool arm.
  *
- * Measured evidence that this matters more than the plan assumed: an ESC
+ * Measured evidence that this matters more than the design assumed: an ESC
  * interrupt mid-tool emits NOTHING — no `Stop`, no `PostToolUse`, no
  * `PostToolUseFailure` (both hosts) — so the arm is left dangling with no
  * clearing event. The overwhelmingly common recovery is the next

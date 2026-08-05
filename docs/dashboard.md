@@ -1,4 +1,4 @@
-# Web dashboard (B4)
+# Web dashboard
 
 > Part of the [claude-usage docs](../README.md#documentation). Deeper pages:
 > [session drill-down](./session-drilldown.md), [live sessions](./live-sessions.md),
@@ -195,8 +195,9 @@ leave it alone.
 near-realtime panel shows *which project* is burning tokens/cost right now and
 *on which model* — one stacked bar per project (bar length ∝ the project's total,
 segments colored by model), sorted biggest-first, click-through to the project
-detail. This is the project dimension Grafana/OTel lacks, so it complements
-rather than duplicates the Track A time-series. A window toggle (**Since reset**
+detail. This is the project dimension the OpenTelemetry
+metrics lack, so it complements rather than duplicates
+[the live time-series view](./otel-grafana.md). A window toggle (**Since reset**
 default / **1h** / **24h** / **7d**) and a Cost/Tokens toggle sit in the header; a
 shared color legend maps segments to models (how each color is picked: below).
 **Since reset** spans usage since the last weekly limit reset — the same window as the *Weekly · all models* gauge (the

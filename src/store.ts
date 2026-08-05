@@ -1,4 +1,4 @@
-// SQLite storage for per-message usage rows (PLAN.md B2), via `bun:sqlite`
+// SQLite storage for per-message usage rows, via `bun:sqlite`
 // (built in, zero runtime deps).
 //
 // One row per de-duplicated message keyed on `(message_id, request_id)`.
@@ -394,7 +394,7 @@ function addGroupRow(t: Totals, r: Omit<GroupRow, "k">): void {
   t.messages += r.messages;
 }
 
-/** Per-project overview row (PLAN.md B4, projects view). */
+/** Per-project overview row (the dashboard's projects view). */
 export interface ProjectSummary extends ProjectTotals {
   /** ISO timestamp of the most recent message in the project. */
   lastActivity: string;
@@ -406,7 +406,7 @@ export interface ProjectSummary extends ProjectTotals {
   costThisWeek: number;
 }
 
-/** A recent session with folded totals (PLAN.md B4, detail view). */
+/** A recent session with folded totals (the dashboard's detail view). */
 export interface SessionSummary extends Totals {
   sessionId: string;
   project: string;
@@ -485,9 +485,9 @@ export interface ModelUsage {
 }
 
 /**
- * One `(project, model, host)` rollup row for the Prometheus exporter
- * (PLAN-trackB-grafana): per-type token sums plus the pricing-folded cost for
- * that model. Cumulative-from-SQLite; the sum of these equals `grandTotals`.
+ * One `(project, model, host)` rollup row for the Prometheus exporter: per-type
+ * token sums plus the pricing-folded cost for that model.
+ * Cumulative-from-SQLite; the sum of these equals `grandTotals`.
  */
 export interface MetricsRow {
   project: string;
@@ -508,7 +508,7 @@ export const MAIN_SESSION_AGENT = "(main session)";
 export const UNLINKED_AGENT = "(unknown agent)";
 /**
  * Sentinel "parent model" for delegation rows that cannot be attributed to a
- * real parent (PLAN-right-rail-charts PR 3): rows whose session has no main-loop
+ * real parent: rows whose session has no main-loop
  * row to derive a parent model from (orphaned agent transcripts, older data),
  * and rows with a NULL `session_id`. Kept as an explicit bucket so unattributed
  * spend is always visible, never silently folded into a real parent.
@@ -544,7 +544,7 @@ export interface TagTotals extends Totals {
   name: string;
 }
 
-/** One project's recent usage, split by model (PLAN-recent-by-model). */
+/** One project's recent usage, split by model. */
 export interface ProjectModelUsage {
   project: string;
   tokens: number;
@@ -579,8 +579,8 @@ export interface ModelSeriesBucket {
   /** Per-model token/cost sums for rows in `[start, start + bucketMinutes)`. */
   models: Record<string, BucketModelUsage>;
   /**
-   * Bucket-level aggregates across all models, for the PR 2 stat row
-   * (PLAN-right-rail-charts): message count and the three token components the
+   * Bucket-level aggregates across all models, for the burn-rate stat row:
+   * message count and the three token components the
    * cache-hit / output-share stats need. Per-bucket (not window-level) so the
    * client can drop the trailing still-filling buckets before rate-averaging.
    * `input`/`output`/`cacheRead` use the same names as `TokenCounts`; the full
@@ -595,9 +595,9 @@ export interface ModelSeriesBucket {
 
 /**
  * A dense, oldest→newest by-model time series over `[sinceIso, untilIso]`,
- * bucketed by `bucketMinutes` (PLAN-right-rail-charts PR 1). Empty buckets are
- * emitted (`models = {}`) so the stacked-column chart draws uniform columns with
- * visible idle gaps, not a compressed axis.
+ * bucketed by `bucketMinutes`. Empty buckets are emitted (`models = {}`) so the
+ * stacked-column chart draws uniform columns with visible idle gaps, not a
+ * compressed axis.
  */
 export interface RecentModelSeries {
   bucketMinutes: number;
@@ -623,8 +623,8 @@ export interface ActivityRowRecord {
 }
 
 /**
- * One `parentModel → childModel` attribution of usage (PLAN-right-rail-charts
- * PR 3). Extends `Totals` so it carries the full per-type token sums, the folded
+ * One `parentModel → childModel` attribution of usage. Extends `Totals` so it
+ * carries the full per-type token sums, the folded
  * cost, and the message count. `isSelf` (not `childModel === parentModel`) marks
  * the "kept for itself" slice — the parent's own main-loop spend. Everything
  * else is a delegation to `childModel`, INCLUDING a same-model subagent
@@ -643,7 +643,7 @@ export interface DelegationRow extends Totals {
 }
 
 /**
- * One horizontal bar of the per-session waterfall (PLAN-right-rail-charts PR 4):
+ * One horizontal bar of the per-session waterfall:
  * the main loop, or one subagent, folded across every model it used within the
  * session. `model` is the span's DOMINANT model (max cost, same convention as
  * `delegationByModel`) — enough color for v1 without a per-model sub-split.
@@ -1029,7 +1029,7 @@ export class SqliteStore
     // older streaming write clobber the final complete usage; idempotent when
     // the same row is re-ingested (equal timestamp -> harmless self-update).
     //
-    // Host precedence (B3): `host` follows the same rule — the newer-timestamp
+    // Host precedence: `host` follows the same rule — the newer-timestamp
     // row's host wins, an older one never clobbers. Re-ingesting the same key
     // from the SAME host keeps that host (self-update to the identical value).
     // The same (message_id, request_id) can only appear under two DIFFERENT
@@ -1433,7 +1433,7 @@ export class SqliteStore
    *
    * NO CURSOR RESET, deliberately — the one migration shape that has caused
    * real damage here (the 2026-07-07 incident: a full re-read rewrote
-   * `messages.host` on historical rows and corrupted the Track B counters).
+   * `messages.host` on historical rows and corrupted the per-host counters).
    * Nothing needs one: the column is forward-only, the live panel only ever
    * shows agents that wrote a row in the last few minutes, and the session
    * page's full history still comes from `collectAgentDescriptions` reading the
@@ -1487,7 +1487,7 @@ export class SqliteStore
    * over every historical row, so any host label that shifts between ingests is
    * silently rewritten. That is the exact mechanism behind the 2026-07-07
    * incident where a cursor-reset migration relabelled hosts and corrupted the
-   * Prometheus (Track B) counters. Before shipping ANY cursor-reset migration,
+   * Prometheus counters. Before shipping ANY cursor-reset migration,
    * run `SELECT host, COUNT(*) FROM messages GROUP BY host` against the live DB
    * and confirm there are no stale/non-canonical labels waiting to be rewritten.
    */
@@ -1743,7 +1743,7 @@ export class SqliteStore
   // --- RowStore --------------------------------------------------------------
 
   upsert(row: UsageRow): void {
-    // Per-root host (B3 multi-host ingest) if the scanner stamped one; otherwise
+    // Per-root host (multi-host ingest) if the scanner stamped one; otherwise
     // this store's default host (the single-host path).
     const host = row.host ?? this.host;
     // THE HOST GUARD (see `SqliteStoreOptions.knownHosts`). A wrong label is the
@@ -2076,15 +2076,15 @@ export class SqliteStore
   }
 
   /**
-   * Per-`(project, model, host)` cumulative rollup for the Prometheus exporter
-   * (PLAN-trackB-grafana). Grouping by model is required so cost can be folded
+   * Per-`(project, model, host)` cumulative rollup for the Prometheus exporter.
+   * Grouping by model is required so cost can be folded
    * (per-model rates + cache multipliers aren't expressible in SQL); `host` is
    * carried so a single exporter on the mini covers every synced machine. The
    * summed token/cost series equal `grandTotals()` — the invariant Grafana and
    * `:8787` share (tokens exactly; cost within float tolerance).
    *
    * Cost is folded from the live pricing table on each call, so — like the row
-   * reattribution in the upsert (see the class header / PLAN Q3) — a cost series
+   * reattribution in the upsert (see the class header) — a cost series
    * is "monotonic in practice", not strictly: a downward pricing correction can
    * step it down, which Prometheus reads as a counter reset. Rare and tolerated.
    */
@@ -2119,13 +2119,13 @@ export class SqliteStore
    */
   lastMessageByHost(): Array<{ host: string; iso: string }> {
     // Answered off `idx_messages_host_timestamp` — see its definition in SCHEMA
-    // for the plan, the measurement and the /metrics TTL it retired.
+    // for the measurement and the /metrics TTL it retired.
     return this.db
       .query(`SELECT host, MAX(timestamp) AS iso FROM messages GROUP BY host`)
       .all() as Array<{ host: string; iso: string }>;
   }
 
-  // --- Web dashboard query helpers (PLAN.md B4) ------------------------------
+  // --- Web dashboard query helpers ------------------------------------------
 
   /**
    * Fold per-model token sums matching a WHERE clause into one Totals. The base
@@ -2186,7 +2186,7 @@ export class SqliteStore
 
   /**
    * Recent usage over `[sinceIso, nowIso]`, grouped by project and — within each
-   * project — by model (PLAN-recent-by-model). `sinceIso`/`nowIso` are passed in
+   * project — by model. `sinceIso`/`nowIso` are passed in
    * (never read via `Date.now()` here) so results are deterministic and testable
    * against fixed row timestamps, mirroring `usageSince`.
    *
@@ -2259,8 +2259,8 @@ export class SqliteStore
 
   /**
    * By-model usage over `[sinceIso, untilIso]` bucketed into `bucketMinutes`
-   * slots, for the right-rail stacked time-series chart (PLAN-right-rail-charts
-   * PR 1). Like `recentByProjectModel`, `sinceIso`/`untilIso` are passed in (no
+   * slots, for the right-rail stacked time-series chart. Like
+   * `recentByProjectModel`, `sinceIso`/`untilIso` are passed in (no
    * `Date.now()` here) so buckets are deterministic against fixed row timestamps.
    *
    * One GROUP BY does the folding: the bucket key is
@@ -2397,11 +2397,11 @@ export class SqliteStore
   }
 
   /**
-   * Parent-model → child-model delegation attribution over `[sinceIso, untilIso]`
-   * (PLAN-right-rail-charts PR 3). Answers "when model X runs a session's main
-   * loop, where does that session's spend actually go?".
+   * Parent-model → child-model delegation attribution over `[sinceIso, untilIso]`.
+   * Answers "when model X runs a session's main loop, where does that session's
+   * spend actually go?".
    *
-   * Semantics (implemented exactly as the plan specifies):
+   * Semantics:
    * - A session's PARENT model is the max-cost model among its main-loop rows
    *   (`agent_id IS NULL`) inside the window. A mid-session model switch resolves
    *   to whichever model cost the most — cost, not row count, so this can't be
@@ -3191,7 +3191,7 @@ export class SqliteStore
   }
 
   /**
-   * Per-session waterfall (PLAN-right-rail-charts PR 4): one span for the main
+   * Per-session waterfall: one span for the main
    * loop (`agent_id IS NULL`) plus one per distinct subagent `agent_id`, each
    * folded across every model it used. Returns null for an empty/missing session
    * (server → 404); `main` is null when the session is 100% subagent rows.

@@ -3,7 +3,7 @@
 
 import { normalizeProject, type IsProjectRoot } from "./project";
 
-/** A single de-duplicated usage record — the per-message row of PLAN.md B2. */
+/** A single de-duplicated usage record — one row per de-duplicated message. */
 export interface UsageRow {
   /** Dedup key: `${messageId} ${requestId ?? ""}`. Latest occurrence wins. */
   dedupKey: string;
@@ -16,7 +16,7 @@ export interface UsageRow {
   /**
    * Host label this row is attributed to (which machine's transcript tree it
    * came from). Undefined when the scanner didn't set a per-root host — the
-   * SQLite store then falls back to its own default host. See PLAN.md B3.
+   * SQLite store then falls back to its own default host. See docs/cross-machine.md.
    */
   host?: string;
   sessionId: string | null;
@@ -99,7 +99,7 @@ export const DEFAULT_AGENT_TYPE = "general-purpose";
 export const SESSION_TITLE_MAX = 120;
 
 // The synthetic model marks entries with no real inference (e.g. injected
-// errors); PLAN.md B1 says skip them.
+// errors); they are skipped.
 const SYNTHETIC_MODEL = "<synthetic>";
 
 function num(v: unknown): number {
@@ -114,7 +114,7 @@ export interface ParseContext {
    * from their parent session, and a missing cwd falls back to the dir name).
    */
   fallbackProject: string;
-  /** Host label to stamp on every row from this root (PLAN.md B3). */
+  /** Host label to stamp on every row from this root (docs/cross-machine.md). */
   host?: string;
 }
 

@@ -1,4 +1,4 @@
-// CLI entrypoint (PLAN.md B2, B4, B3):
+// CLI entrypoint:
 //
 //   bun run src/main.ts ingest [--db <path>] [--config <path>] [--relink] [roots...]
 //   bun run src/main.ts report [--db <path>]
@@ -9,7 +9,7 @@
 // `ingest` scans the given roots (default ~/.claude/projects) and upserts
 // per-message rows into a SQLite DB (default data/usage.db); it is idempotent
 // and reports how many new rows landed. With `--config` it ingests the local
-// tree plus each configured remote tree, attributing rows per host (B3).
+// tree plus each configured remote tree, attributing rows per host.
 // `report` prints per-project and per-day totals straight from the DB. `serve`
 // starts the web dashboard, running an incremental ingest on startup and every
 // --interval minutes so it stays current. `sync` rsync-pulls each configured
@@ -461,10 +461,10 @@ async function serve(argv: string[]): Promise<void> {
 }
 
 /**
- * `sync` (PLAN.md B3): rsync-pull each configured remote's transcript tree over
- * Tailscale SSH into data/remote/<host>/, then run a multi-host ingest across
- * the local + remote trees. Pulling from the dashboard host means only the
- * source machines need Remote Login/SSH enabled. rsync replaces files via
+ * `sync` (docs/cross-machine.md): rsync-pull each configured remote's transcript
+ * tree over Tailscale SSH into data/remote/<host>/, then run a multi-host
+ * ingest across the local + remote trees. Pulling from the dashboard host means
+ * only the source machines need Remote Login/SSH enabled. rsync replaces files via
  * temp+rename, which the scanner's offset-invalidation rule already tolerates.
  */
 function sync(argv: string[]): void {

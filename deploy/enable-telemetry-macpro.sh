@@ -24,7 +24,7 @@
 #      Because that snippet is the one thing here that needs a human, this
 #      script re-prints where to find it as its LAST line — see the epilogue.
 # Idempotent — safe to re-run. Backs up settings.json and statusline.sh first. Env
-# values mirror the mini exactly except host.name (see PLAN.md Track A / TRACK-A-PROMPT.md).
+# values mirror the mini exactly except host.name (see docs/otel-grafana.md).
 #
 # RUN IT (on the Mac Pro, from a claude-usage checkout):
 #   bash deploy/enable-telemetry-macpro.sh

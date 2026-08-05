@@ -129,8 +129,8 @@ entrypoint="${CLAUDE_CODE_ENTRYPOINT:-}"
 # THE CLAUDE PID (PR 7) — what the reaper needs in order to notice a crash.
 #
 # `$CLAUDE_PID` is exported into every hook process and equals the claude pid on
-# both machines (measured in PR 0h (d); the plan's presumption that `$PPID` is a
-# wrapper shell turned out to be wrong on this hardware — the wrapping shell
+# both machines (measured; the presumption that `$PPID` is a wrapper shell
+# turned out to be wrong on this hardware — the wrapping shell
 # EXECs the script rather than forking). So: trust `$CLAUDE_PID`, but VERIFY
 # `comm` before recording it, and keep an ancestor walk as the fallback. The
 # verification is not ceremony — a future registration with a pipe or a trailing

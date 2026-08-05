@@ -23,7 +23,7 @@
 | `src/webclient.ts` | Browser client (bundled to `/app.js` by Bun); SVG charts. Boots through `mount()`, called by a `#app` guard at the bottom of the file — so importing it in a test paints nothing and installs no timer |
 | `src/pref.ts` | Every `localStorage` read/write, behind a try/catch — a blocked origin loses the preference, not the page. Both directions: an unguarded READ at module scope blanked the client outright, and an unguarded WRITE inside a click handler abandoned the repaint after it (safe to swallow only because every caller sets its in-memory state first) |
 | `src/liveview.ts` | LIVE panel rendering (rows, the subagent tree, the click contract, the 10 s swap) — split out of `webclient.ts` so it can be DOM-tested; imports nothing from it |
-| `src/config.ts` | Sync config parse + root resolution + rsync argv (B3) |
+| `src/config.ts` | Sync config parse + root resolution + rsync argv (cross-machine collection) |
 | `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI |
 | `src/heartbeat.ts` | LIVE layer: heartbeat + attention-stamp validation, the bounded in-memory session store, host-alias resolution |
 | `src/livestate.ts` | LIVE layer: the pure working / idle / needs-attention state machine |
@@ -37,5 +37,5 @@
 | `scripts/live-attach.sh` | **Attach server**: one `ttyd` on the tailnet IP serving `zmx attach <name>` via `?arg=`, which is what the live panel's per-row **attach** link opens. Basic auth from `TTYD_CREDENTIAL` (`user:pass`) is **required** — it serves a writable shell that will attach to any session named in the URL, so with no credential it **refuses to start** (exit 1); `TTYD_ALLOW_NOAUTH=1` is the explicit, typed opt-out |
 | `scripts/reap-sessions.sh` | **Pid reaper** (every 60 s under launchd on a push-only host): read the session registry, ask the OS which claude pids are still alive, POST `gone` for the dead and a pass report to `/api/reaper`. The dashboard host runs the same sweep in-process |
 | `deploy/install-capture-scripts.sh` | Host-agnostic installer for the status-line captures; **prints** the Notification hook snippet (run it on every machine) |
-| `deploy/*.plist` | launchd templates for the sync + serve + push jobs (B3), and the **reaper** job for a push-only host |
+| `deploy/*.plist` | launchd templates for the sync + serve + push jobs, and the **reaper** job for a push-only host |
 

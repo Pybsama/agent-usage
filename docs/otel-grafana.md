@@ -1,12 +1,14 @@
-# Track A: OTel → Grafana (companion track, lives in `netgate-monitoring`)
+# The companion live-metrics setup (OpenTelemetry → Grafana)
 
-> Part of the [claude-usage docs](../README.md#documentation). This repo is
-> Track B; nothing here is built or deployed from it.
+> Part of the [claude-usage docs](../README.md#documentation). Nothing on this
+> page is built or deployed from this repo — it is the other half of the
+> picture, recorded here because the two are read together.
 
-Track B (this repo) reconstructs history from JSONL. **Track A** is the live
-time-series view, built on Claude Code's *native* OpenTelemetry export and the
-existing Grafana/Prometheus stack in the `netgate-monitoring` repo — see PLAN.md
-"Track A" for the full write-up. In short:
+This repo reconstructs history by parsing transcripts, which is exact but always
+a few minutes behind. Claude Code *also* exports **OpenTelemetry** metrics
+natively, and pointing those at a Grafana/Prometheus stack gives the live
+time-series view this dashboard deliberately does not try to be. That stack
+lives in a separate repo (`netgate-monitoring` here); the setup, in short:
 
 - **Receiver:** the stack's existing Grafana **Alloy** container takes OTLP/HTTP
   metrics on `:4318` and remote-writes them to Prometheus over the internal docker
@@ -25,7 +27,8 @@ existing Grafana/Prometheus stack in the `netgate-monitoring` repo — see PLAN.
   **on the Mac Pro** — it merges the same env block (host.name=example-laptop-otel)
   and checks receiver reachability first.
 
-Track A only counts from the moment it's enabled; Track B remains the source of
-truth for history and per-project detail. Expect the two daily totals to converge
-once both cover a full day.
+The OTel side only counts from the moment it is enabled, and it carries no
+`project` dimension; this repo remains the source of truth for history and
+per-project detail. Expect the two daily totals to converge once both have
+covered a full day.
 

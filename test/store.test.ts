@@ -789,7 +789,7 @@ describe("self-declared agent types (agent_types)", () => {
     const dbPath = join(dir, "existing.db");
     // A DB from before this PR: full current schema minus agent_types, plus a
     // cursor and rows that must survive untouched (the 2026-07-07 incident —
-    // a cursor reset here rewrites host labels and corrupts Track B counters).
+    // a cursor reset here rewrites host labels and corrupts the per-host counters).
     const store = new SqliteStore(dbPath, { host: "h" });
     store.upsert(row({ messageId: "m1" }));
     store.set("/tree/p/main.jsonl", { offset: 10, size: 10, mtimeMs: 1 });
@@ -1715,7 +1715,7 @@ describe("agent_links.description migration (an ALTER, and nothing else)", () =>
     ).toBeNull();
     // NO CURSOR RESET. A re-read of every transcript re-runs `host =
     // excluded.host` over all history, which is the exact mechanism that
-    // corrupted the Track B counters on 2026-07-07.
+    // corrupted the per-host counters on 2026-07-07.
     expect(store.get("/tree/p/main.jsonl")).toBeDefined();
     expect(store.count()).toBe(1);
     store.close();

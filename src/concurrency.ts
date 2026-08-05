@@ -1,5 +1,5 @@
-// Pure, DOM-free span + concurrency math behind the "Concurrent agents" panel
-// (PLAN-right-rail-charts PR 5). Kept out of both store.ts (which owns SQL) and
+// Pure, DOM-free span + concurrency math behind the "Concurrent agents" panel.
+// Kept out of both store.ts (which owns SQL) and
 // webclient.ts (which is DOM-bound) so `bun test` can pin the span rule directly
 // without standing up a DOM at all. Deterministic given its arguments (no
 // Date.now(), no DOM); zero dependencies.

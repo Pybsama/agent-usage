@@ -1,6 +1,7 @@
-// Sync configuration (PLAN.md B3): the dashboard host pulls one or more remote
-// machines' `~/.claude/projects` trees over Tailscale SSH with rsync, then
-// ingests local + remote trees into one DB, attributing rows per host.
+// Sync configuration (docs/cross-machine.md): the dashboard host pulls one or
+// more REMOTE machines' `~/.claude/projects` trees over Tailscale SSH with
+// rsync, then ingests local + remote trees into one DB, attributing rows per
+// host.
 //
 // The config is a small JSON file (default `claude-usage.json` at the repo
 // root; `claude-usage.example.json` is committed, the real one is gitignored).

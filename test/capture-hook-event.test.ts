@@ -10,7 +10,7 @@
 // So the contract this script has to keep is not "usually works": it is ALWAYS
 // EXIT 0, and NEVER WRITE A BYTE to stdout or stderr (a hook that prints on
 // `PreToolUse` is a hook that talks to the model). These tests drive the three
-// failure modes the plan named — a malformed payload, a missing `jq`, an
+// failure modes that matter — a malformed payload, a missing `jq`, an
 // unreachable server — plus the empty and binary-garbage cases, and assert both
 // halves of the contract each time.
 
