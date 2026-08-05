@@ -1,0 +1,225 @@
+# Live-session rollout: hooks, forwarding and the pid reaper
+
+> Part of the [claude-usage docs](../README.md#documentation). What the panel
+> does with these events is [live-sessions.md](./live-sessions.md).
+
+Install this on **every machine** whose sessions should appear in the LIVE
+panel — the capture scripts are what produce the signal.
+
+## Forwarding the two events (`notifyCommand`)
+
+The panel is a page you have to be looking at. The two states above are worth
+knowing about when you are *not*, so an optional config field forwards them:
+
+```json
+"notifyCommand": ["/opt/homebrew/bin/terminal-notifier", "-title", "Claude", "-message", "check the dashboard"]
+```
+
+```json
+"notifyCommand": ["/usr/bin/curl", "-sS", "-X", "POST", "-d@-", "https://ntfy.sh/my-private-topic"]
+```
+
+**Absent by default — nothing is forwarded unless you set it.** When set, the
+server runs the command on two transitions (a stamp being set, and a done-hint
+being armed) with a one-line JSON payload on **stdin**:
+
+```json
+{"event":"needs-attention","host":"macpro","sessionId":"7f1c…","project":"/Users/rune/source/private/claude-usage","title":"live agents pr4","message":"Claude needs your permission to use Bash","at":"2026-07-28T18:22:04.881Z"}
+```
+
+Four properties, each a way this could otherwise hurt the thing it observes:
+
+- **An argv array, run with no shell.** The payload goes in on stdin, so there is
+  no string for a session title to be interpolated into — a session named
+  `; rm -rf ~` is a seven-character title and nothing else. A string field would
+  need `sh -c` to be useful, and `sh -c` would make every session name on the
+  machine a command injection. This is why the config validates the field
+  eagerly at load rather than at the first prompt at 2 am.
+- **Never on the request path.** The child is spawned and forgotten; nothing
+  awaits it, and a missing binary or a non-zero exit is logged and swallowed
+  (and a spawn that never happened costs no rate-limit slot, so a transient
+  failure doesn't also suppress the next event). A wedged child gets SIGTERM at
+  10 s and SIGKILL a second later — a kill the child can decline is not a bound.
+- **Rate-limited per session per event** (one every 3 minutes,
+  `NOTIFY_MIN_INTERVAL_MS`), on top of the state machine only firing on
+  transitions. The failure mode it prevents is a phone that buzzes twelve times
+  in a minute, which is how a useful notification becomes one you turn off.
+- **Fired from every fold path**, not just the poll — a notification you only get
+  while looking at the page is not a notification.
+
+The `ntfy` example above is the whole integration: `-d@-` posts stdin as the
+message body. For a friendlier phone notification, pipe it through `jq` in a
+two-line wrapper script and point `notifyCommand` at that.
+
+## Rollout: registering the Notification hook
+
+The hook is **not** installed automatically. `~/.claude/settings.json` is
+user-owned and shared with every other tool that writes it, so
+`deploy/install-capture-scripts.sh` symlinks the capture script and then
+**prints** the snippet — with this machine's absolute path and URL already
+filled in — for you to paste:
+
+```json
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "permission_prompt|idle_prompt|agent_needs_input|worker_permission_prompt|elicitation_dialog|elicitation_url_dialog",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "CLAUDE_USAGE_ATTENTION_URL=\"http://100.64.0.10:8787/api/attention\" \"/Users/rune/source/private/claude-usage/scripts/capture-needs-attention.sh\""
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Merge it into an existing `"hooks"` block rather than replacing one — and keep
+the matcher as printed (see above; `"*"` also subscribes to `agent_completed`).
+The script path is single-quoted inside the command string, because Claude Code
+runs a hook command through a shell and a checkout path containing `$` or a
+backtick would otherwise expand there. On the dashboard host the URL is
+`http://localhost:8787/api/attention`.
+
+Claude Code re-reads `settings.json` per session, so **open a new session** to
+arm it. Then trigger a permission prompt **and leave it unanswered for at least
+6 seconds** — the CLI does not raise the notification until then, so a tester
+who approves immediately sees nothing and concludes the wiring is broken.
+Confirm with:
+
+```bash
+curl -s localhost:8787/api/live | jq '.hosts[].sessions[] | select(.state=="needs-attention") | {sessionId, attentionMessage}'
+```
+
+Unlike the status-line captures, this one is *not* backgrounded and does not need
+to be: a hook does not run in the prompt's render path, and by definition it
+fires at a moment when the CLI is already waiting for a human. `--max-time 1` is
+the entire latency budget.
+
+## Rollout: registering the ten hook events
+
+Same rule, same reason: the installer symlinks `scripts/capture-hook-event.sh`
+and **prints** the block, with this machine's absolute path and URL substituted,
+for you to merge into `"hooks"` yourself. It registers ten events —
+`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+`PostToolUseFailure`, `Stop`, `SubagentStop`, `SessionEnd`, `PreCompact`,
+`PostCompact` — each with an empty `"matcher"` (only the tool hooks take one at
+all, and `""` there means *every* tool, which the in-tool set requires: a set
+that misses one tool's arms never empties).
+
+`PermissionDenied` is deliberately **not** registered: it was registered on both
+machines during the probe and fired zero times on either, across two deliberate
+denials. It does not exist in Claude Code 2.1.220. A denied tool call's dangling
+arm is cleared by the next `UserPromptSubmit` — a denied turn was measured ending
+with no `Stop` at all — or by the ten-minute decay.
+
+> **The capture script always exits 0, and never writes a byte to stdout or
+> stderr.** This is not hygiene. A `PreToolUse` hook that exits 2 *blocks the
+> user's tool call*, and during the probe a hook that exited non-zero blocked
+> every tool in every session on the machine — including the tool call needed to
+> remove it. `trap 'exit 0' EXIT`, `exec >/dev/null 2>&1`, and a test file whose
+> only job is to assert both halves under a malformed payload, a missing `jq`,
+> and an unreachable server.
+
+Claude Code **hot-reloads** `settings.json` into running sessions (measured: a
+session started eight minutes before the paste began emitting immediately), so
+this arms sessions that are already open as well as future ones. An unpasted host
+is not broken — its sessions fall back to the inference layer and the panel marks
+them `· no hooks` — but its idle sessions still vanish at 15 minutes. Confirm:
+
+```bash
+curl -s localhost:8787/api/live | jq '.hosts[].sessions[] | {sessionId, state, hooksFirstSeenIso, inferred}'
+```
+
+## The pid reaper: sessions that die without saying so
+
+Told state has one hole, and the probe measured it on both machines: **`kill -9`
+emits no `SessionEnd` at all**, and Ctrl-C twice emits nothing either (the
+process survives it). Without something watching, a crashed session sits on the
+LIVE panel as a healthy idle row for the whole told-idle bound — which is why
+that bound was held at 90 minutes until this landed, and why it is 24 hours now
+**on a host whose sweep is actually reporting**. Reaper coverage is per machine,
+so the bound is too: a host with no reaper report in the last ~10 minutes keeps
+the 90-minute bound, and the panel reports the bound each host is living under
+(`hosts[].toldIdleAfterSeconds`). Reports are held in memory and not mirrored, so
+for the first ~10 minutes after a restart every host is *lent* the covered bound:
+otherwise the first `/api/live` poll — which runs milliseconds after the mirror
+is reloaded and long before any sweep has reported — would evict on the
+90-minute bound exactly the long-idle rows the mirror exists to preserve, on
+every `make restart`.
+
+Every hook event writes a tiny file naming the claude pid that owns the session:
+
+```
+~/.local/state/claude-usage/sessions/<sessionId>
+  pid=43437                          $CLAUDE_PID, verified `comm == claude`
+  start=Fri Jul  3 22:26:02 2026     ps -o lstart= — the pid-reuse guard
+  boot=1783110258                    kern.boottime's sec — the reboot guard
+```
+
+`SessionEnd` deletes the entry, a successful reap deletes it, and an age sweep at
+36 h backstops the leaks. It is deliberately **not** under `$TMPDIR`: macOS
+clears per-user temp dirs on reboot, so a registry there would be empty exactly
+when it matters most — the sweep would examine nothing, report a clean pass, and
+leave a screenful of pre-reboot sessions on the panel. It is keyed by **session
+id, never by pid**: `/clear` mints a new session id on the same claude process
+(both ids measured on pid 43437), so a pid names no single session.
+
+Every 60 s — in-process on the dashboard host, under launchd
+(`deploy/com.rune.claude-usage-reap.plist`) on a push-only one — the sweep judges
+each entry and POSTs `gone` for the dead — **one batched `ps` and one `pgrep`
+per pass**, off the event loop, never one probe per entry. A pid is dead if its
+boot generation is stale (after a reboot every recorded pid is a coincidence —
+though a stale-boot verdict is cross-checked against the pid first, because
+`kern.boottime` is derived and a clock correction across sleep/wake can look like
+a reboot), if no such process exists, or if the process that *does* exist is not
+`claude` or is a claude with a **different start time** — the same number, a
+different process. A probe that could not be *run* answers **unknown**, which is
+never dead: those entries are kept and counted, so a host whose `ps` is broken
+reaps nothing rather than everything.
+
+> **The >50% safety valve.** A pass that would mark more than half of this host's
+> current-boot sessions gone is refused outright. Its one exemption is a
+> *verified* empty `pgrep -x claude` — it ran and exited 1 (terminal app quit,
+> `kill -9` sweep, neither of which changes `kern.boottime`); a `pgrep` that
+> could not be run exempts nothing. The reboot cohort is **not** an exemption
+> from this test: those entries reap unconditionally on their own evidence, and
+> the current-boot ratio test runs regardless, so one leftover pre-reboot entry
+> can no longer disable the valve for the rest of the day. The denominator is
+> **current-boot registry entries, not live pids**: the pid-alive reading would
+> give an all-dead pass — the one most worth refusing — an empty denominator that
+> no ratio test can catch. Logout is not a valve case; it arrives as
+> `SessionEnd{reason: "logout"}` on the ordinary event path.
+>
+> **The server has its own bound**, because the valve above runs on the *sender*
+> and is therefore advisory: `Reaped` is refused (200, `outcome: "refused"`) once
+> a host has tombstoned more than about half its live rows inside a 60 s window,
+> a `Reaped` whose host does not match the record's is refused outright, and a
+> `Reaped` for an already-tombstoned record is a no-op that does **not** re-stamp
+> the tombstone. That window is a **rate** limit, not a ceiling: a sender that
+> keeps retrying still converges on a full wipe over two or three windows (half
+> the rows, then half the rest). What *stops* a wrong wipe is the sender's valve,
+> the host match, the never-creates/never-arms rules and the 15 s revival grace
+> that lets a wrongly reaped live session return on its own next heartbeat; the
+> window's job is to keep one broken sweep from blanking a panel between two
+> polls, and to leave a `refused` line in the log while it does.
+
+A `gone` for a session the dashboard has never heard of is a 200 no-op. The
+registry entry is deleted only when the response says the session was actually
+**tombstoned** — a 200 alone is not enough, since `stale` (a later event
+outranked the reap) and `refused` are also 200s and leaving on those would throw
+away the only thing that could ever notice the session again. So a dashboard
+that was asleep for one tick, or a reap the server declined, is simply retried on
+the next pass. Check that the sweep is alive at all:
+
+```bash
+curl -s localhost:8787/api/live | jq '.hosts[] | {host, lastReaperIso, reaperExamined, reaperReaped, reaperRefused}'
+```
+
+`lastReaperIso: null` means no pass has ever reported — on a push-only host, that
+is the launchd job not installed or not running. A pass that examined sessions
+and reaped none is the healthy steady state, and it looks different.
+

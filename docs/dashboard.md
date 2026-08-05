@@ -1,0 +1,275 @@
+# Web dashboard (B4)
+
+> Part of the [claude-usage docs](../README.md#documentation). Deeper pages:
+> [session drill-down](./session-drilldown.md), [live sessions](./live-sessions.md),
+> [rate limits](./rate-limits.md), [JSON API](./api.md).
+
+`serve` starts a dependency-free `Bun.serve` HTTP server: a small JSON API over
+the SQLite store plus a single self-contained page (inline CSS; the browser JS
+is bundled from `src/webclient.ts` by Bun's own bundler, so it shares the tested
+`src/format.ts` helpers). On startup and every `--interval` minutes it runs an
+incremental ingest against the same DB, so the dashboard stays current without a
+separate cron.
+
+```bash
+# Serve data/usage.db on 0.0.0.0:8787, re-ingesting ~/.claude/projects every 5 min
+bun run src/main.ts serve
+
+# Custom db / port / host / interval and explicit roots
+bun run src/main.ts serve --db /path/to/usage.db --port 9000 \
+  --host 0.0.0.0 --interval 10 /path/to/projects
+```
+
+Defaults: `--port 8787`, `--host 0.0.0.0` (reachable over Tailscale from the
+other machine), `--interval 5` minutes (`0` = ingest once, no loop — the *scan*
+loop; the buffered agent-finish queue keeps a minimal drain timer of its own, or
+a `SubagentStop` taken after startup would wait for shutdown to be written).
+
+## Auto-start with the first Claude session (SessionStart hook)
+
+For a machine that doesn't want a resident launchd/systemd job,
+[`scripts/ensure-serve.sh`](../scripts/ensure-serve.sh) starts the dashboard
+lazily: register it as a Claude Code `SessionStart` hook and the server comes up
+with the first session of the day. If the port already answers — the launchd
+job, a manual run, a previous invocation — the script is a ~10ms probe and
+nothing else, so it is safe to register on every machine, including hosts that
+also run the launchd job.
+
+**Append it to the `SessionStart` array — do not paste the array whole.** If you
+followed the [capture-hook rollout](./live-hooks.md#rollout-registering-the-ten-hook-events), `SessionStart` already holds
+`capture-hook-event.sh`, and replacing the array silently ends event capture on
+that machine. Both entries live side by side:
+
+```jsonc
+// ~/.claude/settings.json — inside the existing "hooks" object
+"SessionStart": [
+  // ... whatever is already here, e.g. the capture hook:
+  { "hooks": [ { "type": "command",
+      "command": "CLAUDE_USAGE_EVENT_URL=\"http://localhost:8787/api/event\" '<CHECKOUT>/scripts/capture-hook-event.sh'" } ] },
+  // ... plus the auto-starter:
+  { "hooks": [ { "type": "command",
+      "command": "<ABSOLUTE PATH TO THIS CHECKOUT>/scripts/ensure-serve.sh" } ] }
+]
+```
+
+It keeps the same exit-code invariant as `capture-hook-event.sh` (always exit 0,
+never a byte on stdout/stderr — a `SessionStart` hook's stdout is injected into
+the model's context), passes `--config claude-usage.json` iff the file exists,
+and never *stops* the server — sessions ending is not a signal the dashboard
+should go away. Several sessions starting at once produce one *server*, but not
+necessarily one spawn: the pidfile collapses them and the port bind decides,
+since a redundant `serve` loses the bind and exits. No exact spawn count is
+promised in either direction — see the note in the script for what was measured
+and what four attempts to make it exact cost. Logs land outside the repo:
+`~/Library/Logs/claude-usage/ensure-serve.{out,err}.log` on macOS,
+`${XDG_STATE_HOME:-~/.local/state}/claude-usage/` elsewhere.
+
+The probe is `curl` where there is one (with `--noproxy` and `-q`, or an
+`http_proxy` in the environment answers for the loopback, or a `fail` line in
+`~/.curlrc` makes a warming-up dashboard look dead — either way the hook stops
+working and says nothing) and bash's own `/dev/tcp` where there is not, so a
+slim Linux image without curl still auto-starts. It follows `CLAUDE_USAGE_HOST`,
+so the address probed and the address bound cannot disagree. The spawn goes
+through `setsid` on Linux so the server survives its session's process group
+being torn down (macOS has no `setsid`, and `nohup` covers the terminal-close
+case there). Tunables via env: `CLAUDE_USAGE_PORT`, `CLAUDE_USAGE_INTERVAL`,
+`CLAUDE_USAGE_BUN`, and `CLAUDE_USAGE_HOST` (unset = serve's own `0.0.0.0`; set
+`127.0.0.1` to keep a lazily-started dashboard off the LAN; `*` is accepted and
+normalised to `0.0.0.0`, which is what `Bun.serve` will take).
+
+The script resolves symlinks to itself, so registering
+`~/bin/something -> <checkout>/scripts/ensure-serve.sh` works; if it still ends
+up somewhere that is not the checkout it writes one timestamped line to
+`ensure-serve.guard.log` and does nothing, rather than failing invisibly. That
+third log is truncated on each write and so cannot grow; nothing rotates
+`ensure-serve.out.log` or `ensure-serve.err.log`, and a `serve` that loses the
+port bind writes about 19 lines of stack trace to the latter.
+
+
+**Views.** Projects overview (default): a sortable, grouped tree of every
+project — last activity (with a green live dot for activity in the last 10
+min), cost this week, total cost, a share-of-spend bar, and the host as a pill
+on the project name (full path, tokens and session count sit in the row
+tooltip). Click any row that is a project for its detail: two tabs, its recent
+sessions and a **Stats** tab scoped to the shared activity window (see **Project
+page** below).
+
+*Grouping* (`src/group.ts`) is presentation-only — attribution in the DB is
+untouched, and every concrete project keeps its own row, path and detail page.
+Precise attribution produces ~195 rows, most of them subdirectories of a handful
+of repos (and several labelled just `jarvis`), so the table folds them:
+
+1. **Repo root** — a path is charged to the first directory below its containing
+   folder, and that folder becomes the top-level group. So
+   `~/source/private/muninn/benchmarks/scratch/…` sits under `muninn`, which
+   sits under `source/private`. Sub-rows are labelled relative to their repo
+   (`bots/jarvis`, `(root)`) so same-named leaves stay distinguishable.
+2. **Name buckets** — repos in the same group whose names match a bucket pattern
+   (`NAME_BUCKETS`, currently just `jarvis`/`javrvis`) merge into one node, so
+   `javrvis`, `javrvis-users-table`, `jarvis-search-dashboard` and
+   `presentation-jarvis` read as one `jarvis` line. A bucket that catches only
+   one repo is dropped rather than left as a pointless level.
+
+Ephemeral session scratchpads (`/private/tmp/claude-<uid>/…`, the throwaway
+worktree/bot dirs a session spins up) are pulled into their own top-level
+`scratchpad` group (marked *ephemeral*) ahead of both rules, each row labelled by
+its owning repo plus the meaningful tail (`mimir/main-wt/bots/jarvis`) so they
+stop scattering as bare `jarvis` leaves. Other paths outside a home dir,
+dot-directories and the bare home dir land in an `other` group. Top-level groups
+open on first render;
+`Expand all` / `Collapse all` toggles the rest (it reads `Collapse all` only when
+*every* expandable node is open, not merely when one group is).
+
+A repo row is usually a project in its own right *and* a parent of its
+subdirectory projects — `~/source/private/muninn` is both the $8.7k project and
+the parent of ~77 benchmark scratch dirs. Such rows do both: the **twisty**
+expands, the **rest of the row** opens that project's detail page. Rows with
+nothing of their own to link to (groups, name buckets, repos whose root was
+never a cwd) toggle wherever you click. Totals on every group row are the
+sum of the subtree, and the whole tree reconciles to the flat total. The header bar carries compact today / week /
+month / all-time cost stats (tokens in the tooltip), with a visible warning
+banner when the unknown-model (unpriced) bucket is non-empty. Above the tabs, a
+**realtime usage-limits** card row shows the 5-hour limit gauge and a Fable-5
+weekly card with reset countdowns, over a full-width weekly (7-day) card whose
+gauge is a [burn-up chart](./rate-limits.md#when-during-the-week-did-i-spend-it). An **Agents** tab
+ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
+real dollars — like the built-in `/usage` insights' subagent list, but priced,
+all-time, and cross-machine; `(main session)` is the non-subagent remainder.
+
+**Search (⌘K).** A type-ahead palette over the `GET /api/search` route below —
+`src/searchpalette.ts`, its own module for the same reason `agentsheet.ts` and
+`liveview.ts` are — opened from the header button, from **⌘K/Ctrl-K**, or from a
+bare **`/`** anywhere the reader is not already typing. Results are **one row per
+session**: project, host pill, when it last matched, the server's `snippet()` of
+the best-ranked line and that session's hit count, ordered by bm25. **Chips**
+narrow by `kind` (typed prompts / model prose / tool paths), by project and by
+host, and are derived from the results rather than from a full project list —
+this dashboard knows ~90 projects and a given search concerns four of them. The
+field debounces **100 ms** and refuses to send anything under the API's 3-character
+floor, so a request whose only answer is `reason` is never made. Measured in
+headless Chrome against the live corpus (521 MB DB, 265k indexed rows): last
+keystroke to painted rows **115–143 ms**, of which the debounce is 100.
+
+Three behaviours are contract, not polish, and are covered in
+`test/searchpalette.test.ts` because none of them shows up in a screenshot:
+
+* **The rows never blank mid-word.** A request in flight touches nothing on
+  screen; the list is replaced only by an answer. The obvious "clear, then fetch"
+  spelling flashes empty for every keystroke, which on this corpus is 8–35 ms —
+  long enough to read as *no results* and stop typing.
+* **An answer is accepted only if it is still wanted.** Request identity is the
+  request URL, compared against what the field and the chips ask for *at the
+  moment the response arrives* — not a sequence number, which answers "is this
+  newer?" when the question is "is this what we are waiting for?". A 3-character
+  prefix answers in ~8 ms and a long two-word query in ~35, so answers really do
+  arrive out of order; and a reader who deletes a character or toggles a chip
+  back off has gone *back* to a state whose answer a newer response would
+  silently overwrite (field reading `har` over rows reading `hard`, or a project
+  filter applied with every chip reading `aria-pressed="false"`).
+* **Snippets are text, never markup.** The `\u0002`/`\u0003` marks are split
+  client-side into text nodes and `<mark>` elements. Transcript text is copied
+  verbatim into the index and contains `<script>`, so nothing on this path may
+  reach `innerHTML`.
+
+A session with **`exists: false`** — in the text index, no rows in `messages` —
+renders as a non-navigable row carrying a *no usage data* pill instead of a link
+into a drill-down that would have nothing to show; clicking one says so in the
+status line rather than doing nothing. The chips follow the query even while one
+of them is narrowing (the pool is refreshed from an unfiltered request of its
+own), the selected chip stays on the row when the new query's pool has never
+heard of it, and an empty answer under a filter says *with the active filters*
+and offers a **Clear filters** button — "no sessions match X" is a false
+statement when a project chip is hiding forty of them.
+
+The palette is the **top layer** of the page and its keys are bound on
+`document` in the **capture** phase. Both are about the two dialogs it can open
+over: an expanded panel (`z-index` 100) and the agent sheet (200/201, its Escape
+and Tab on `document` in the *bubble* phase, registered first). Without capture,
+one **Esc** closed the palette *and* the thing underneath it, and two focus traps
+fought over **Tab**; the palette claims only the keys it handles, so ⌘K still
+reaches the window binding that re-focuses the field. Only a **navigation**
+closes the palette — background rerenders (the 60 s refresh, a window toggle)
+leave it alone.
+
+**Recent usage by project & model.** Directly under the usage-limits card, a
+near-realtime panel shows *which project* is burning tokens/cost right now and
+*on which model* — one stacked bar per project (bar length ∝ the project's total,
+segments colored by model), sorted biggest-first, click-through to the project
+detail. This is the project dimension Grafana/OTel lacks, so it complements
+rather than duplicates the Track A time-series. A window toggle (**Since reset**
+default / **1h** / **24h** / **7d**) and a Cost/Tokens toggle sit in the header; a
+shared color legend maps segments to models (how each color is picked: below).
+**Since reset** spans usage since the last weekly limit reset — the same window as the *Weekly · all models* gauge (the
+server resolves the reset instant from the rate-limit snapshot, falling back to a
+trailing 7 days when none is available), so the panel lines up with what the gauge
+is measuring. The ephemeral session scratchpads (see the Projects tree) fold into a
+single **scratchpad** bar here rather than scattering as many near-identical rows.
+Freshness is bounded by ingest cadence: the dashboard's
+`serve` job re-ingests every **1 minute** (`--interval 1` in
+`deploy/com.rune.claude-usage-serve.plist`), so local-host activity lags ~1 min;
+remote-host (Mac Pro) rows arrive only via the ~10-min push/sync job, so remote
+activity can lag up to ~10 min. The panel labels this honestly. Changing the
+interval takes effect only after `make install` (re-renders the LaunchAgent), not
+`make restart`.
+
+**Project page.** Clicking a project opens two tabs, and which one you were on
+is remembered: **Sessions** (default) and **Stats**. Sessions is a filter box
+over day-grouped rows, one row per session: a
+two-line title, a meta line (`11:10–14:33 · 23h ago · mini · 239.1M tokens` —
+carrying the date on both ends when the session crossed midnight, so `22:05–12:58`
+beside `62.9 h` isn't a riddle), then cost, duration and messages as a value plus
+a bar. The two encodings answer two different questions on purpose. The **bar is
+relative** — this session's share of the list, scaled to the 95th percentile and
+pinned above it, because one resumed session spanning 213 h against a 23 h
+runner-up would otherwise squash every other duration bar to a stub. Where p95
+*collapses onto the bottom of the list* the bar falls back to the maximum
+instead: a bot project whose sessions are 95% one-message pings has a p95 of 1,
+and scaling to that painted all 200 bars full. The **colour and weight are
+absolute** — ≥$50 / ≥4 h / ≥500 messages is the emphasis tier, ≥$10 / ≥90 min /
+≥150 messages is normal ink, below that muted — so a 900-message session does not
+stop looking big because a bigger one happens to be listed beside it.
+
+Every number on the tab is scoped to what it actually describes, because the page
+loads only the newest 200 sessions of a project that may have thousands: the tab
+badge is the project's **real** session count, the toolbar says how much of it is
+loaded, day headings say `matching` when a filter is narrowing them, and the
+oldest heading is marked `(partial day)` when the list runs out mid-day rather
+than reporting a truncated slice as that day's total. The filter is remembered
+across tab flips but cleared when you open a different project. Each row's title
+is upgraded in place from `/api/session-titles` a beat after first paint — once
+per project, into height the row has already reserved, so the list doesn't reflow
+under the cursor. Rows are focusable and open on Enter.
+
+**Stats** is the front page's own window and Cost/Tokens selection, applied to
+one project: the same `Since reset · 1h · 3h · 6h · 12h · 24h · 7d · 30d · 3m ·
+6m · 1y` bar stays in the header, driving three panels that are all about the
+same span — **Activity** (the window's cost and tokens, the models that ran, and
+their split as one stacked bar), the front page's stacked **by model over time**
+chart scoped to this project (server-chosen bucket size, stated under it), and a
+**Model split** ranked by whichever metric is selected. A window picked here is
+the window on the front page and vice versa (one `overviewWindow` key), but a
+click here only refetches this project — the overview's four all-projects panels
+are not on screen, and the Sessions tab keeps its filter text and scroll position
+through it. The all-time daily cost and token charts are **gone**: under a
+6-hour window a bar per day of the project's whole history answered a question
+the control above it wasn't asking. That also retires the page's
+`/api/usage?project=` fetch, which had no other client. The model split now
+comes from the same window-scoped `/api/recent` response as the panels above it
+rather than from `/api/models` — `store.modelSplit()` has no time bound at all,
+so that route could not honour a window. Two of its columns don't survive the
+move: `messages` (which nothing rendered) and `priced` (inferred here — tokens
+in the window with no cost at all means no pricing entry, still flagged
+`(unpriced)`).
+
+**Model colors** (this legend, the waterfall and every model swatch). A model's
+*family* fixes the hue (opus blue, sonnet green, haiku purple, fable orange,
+mythos pink) and its *version* fixes the lightness, so the newest version of a
+family keeps that family's color and superseded ones step darker (`opus-4-6` is
+a darker blue than `opus-5`). A date suffix or a context-variant bracket never changes the color —
+`claude-opus-5[1m]` and `claude-opus-5` are the same blue. A version the table
+doesn't know yet renders as a washed-out member of its family rather than
+borrowing a neighbour's shade: **a washed-out swatch means that version is
+missing from its family's ladder in `src/format.ts` — add it there** (newest
+first). All un-laddered versions of one family share that single washout shade,
+so until they are added two unknown versions of a family look identical.
+

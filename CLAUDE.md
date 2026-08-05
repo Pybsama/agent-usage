@@ -3,7 +3,10 @@
 Bun + TypeScript, **zero runtime dependencies**. Parses `~/.claude/projects/**/*.jsonl`
 into per-message usage rows in SQLite, and serves a dashboard as a launchd LaunchAgent.
 
-Full spec: `README.md` (2500 lines — grep it, don't read it). `PLAN*.md` are historical.
+Full spec: `docs/` — one page per area (`ingest`, `dashboard`, `session-drilldown`,
+`live-sessions`, `live-hooks`, `rate-limits`, `cross-machine`, `api`, `architecture`,
+`testing`, `track-a`), indexed by `README.md`. Several are 200-600 lines: **grep
+`docs/*.md`, don't read a page whole**. `PLAN*.md` are historical.
 
 ## Commands
 

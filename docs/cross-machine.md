@@ -1,0 +1,329 @@
+# Cross-machine collection (B3)
+
+> Part of the [claude-usage docs](../README.md#documentation).
+
+The dashboard runs on one host (the "dashboard host") and gathers every other
+machine's transcripts with rsync over Tailscale. The default is a **pull** (the
+dashboard host pulls, so only the *source* machines need Remote Login enabled);
+for a source that can't run sshd, invert it to a **push** (see
+["Push mode"](#push-mode-when-the-source-cant-run-sshd-eg-mdm) below). Either
+way each transcript tree is ingested into the one DB and tagged with the machine
+it came from (the `host` column); the projects overview shows a project's
+`hosts[]` and the totals are combined, never double counted.
+
+## Config
+
+Copy the example and edit it (the real file is gitignored):
+
+```bash
+cp claude-usage.example.json claude-usage.json
+```
+
+```json
+{
+  "db": "data/usage.db",
+  "localRoot": "/Users/rune/.claude/projects",
+  "localHost": "mac",
+  "fableWeeklyBudgetUSD": 1434,
+  "fableWeeklyOffsetUSD": 1098,
+  "hostAliases": { "example-mini": "mini", "example-laptop": "macpro" },
+  "liveAttach": { "mini": "http://example-mini:7681" },
+  "remotes": [
+    { "host": "macpro", "sshTarget": "macpro:.claude/projects/", "root": "data/remote/macpro" }
+  ]
+}
+```
+
+- `localRoot` / `localHost` — this machine's tree and its host label (default:
+  `~/.claude/projects` and this machine's short hostname).
+- `fableWeeklyBudgetUSD` (optional) — calibration for the **estimated Fable
+  weekly gauge** (see [rate limits](./rate-limits.md#the-separate-fable-weekly-limit)): `$` at Anthropic's 100%. Omit to hide that gauge.
+- `fableWeeklyOffsetUSD` (optional) — two-point calibration offset: `$` our model
+  shows at Anthropic's 0%. Requires `fableWeeklyBudgetUSD`; must be `< budget`.
+  Omit (or `0`) for the single-point origin model.
+- `hostAliases` (optional) — `hostname -s` → host label, for the **live**
+  heartbeat layer only (see [Live sessions](./live-sessions.md)). Each machine's
+  capture script can only report its real hostname (`example-mini`), while every
+  panel groups by the labels above (`mini`), so without an entry a machine's live
+  sessions appear as an *extra* host in the live panel instead of merging into
+  the one they belong to. Set it **on the dashboard host** and list every machine
+  that heartbeats, including the dashboard host itself.
+- `liveAttach` (optional) — host label → that machine's `ttyd` base URL
+  (`{ "mini": "http://example-mini:7681" }`), for the live panel's per-row
+  **attach** link. A row gets one only when its host has a base here *and* its
+  heartbeat carried a `zmxSession`; the link opens `<base>/?arg=<session>` in a
+  new tab, served by `scripts/live-attach.sh` on that machine. Values must parse
+  as `http(s)` URLs with **no query and no fragment** (the value becomes an
+  `href` and the client appends `?arg=`, so a base that already has a `?` would
+  produce a dead link on every row of that host); the scheme may be any case,
+  and a trailing slash is trimmed. The **key** is a dashboard host label — the
+  right-hand side of `hostAliases`, not a raw hostname — and it is the one half
+  the config parser cannot check, so a key naming no known host is **warned
+  about at startup** rather than silently rendering nothing. The dashboard never
+  proxies the terminal: auth is ttyd's (`TTYD_CREDENTIAL`) and the tailnet is
+  the boundary.
+- `notifyCommand` (optional) — argv array, run with **no shell**, that the two
+  attention-worthy live events are forwarded to (see
+  [Forwarding the two events](./live-hooks.md#forwarding-the-two-events-notifycommand)). Absent
+  means no forwarding at all, which is the default, and
+  `claude-usage.example.json` deliberately does **not** ship the key: copying the
+  example must never turn a monitoring tool into one that starts posting your
+  project paths, session titles and permission-prompt text somewhere. If you add
+  it, note that an `ntfy.sh` topic name *is* the credential — anyone who knows it
+  is subscribed — so pick your own private one:
+
+  ```json
+  "notifyCommand": ["/usr/bin/curl", "-sS", "-X", "POST", "-d@-", "https://ntfy.sh/my-private-topic"]
+  ```
+- `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
+  rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
+  `root` is where the pulled copy lands (default `data/remote/<host>`).
+
+**Every relative path in this file — `db`, `localRoot`, `remotes[].root`, and the
+`data/remote/<host>` default — resolves against the config file's own directory,
+never the process working directory.** The stored ingest cursors and
+`messages.source_file` keys are derived from those roots, so their meaning has to
+be a property of the deployment rather than of whichever shell last ran an
+ingest: run the ingest from the wrong directory under the old cwd rule and every
+cursor missed, the whole corpus was re-read, and that re-read rewrote
+`messages.host` on historical rows (the 2026-07-07 incident). Three guards
+enforce it now:
+
+- the store refuses a row whose `host` is not `localHost` or a `remotes[].host`;
+- a one-time migration (`PRAGMA user_version = 5`) rewrites the existing relative
+  keys to absolute against that same base, declining rather than guessing if it
+  is not given one — it runs at the first open of a store that has a base, and
+  until it does the DB stays stamped at 4 and retries;
+- and once it has run, the store refuses to *write* a relative key at all, so an
+  `ingest --config X <relative-root>` cannot re-introduce what the migration just
+  removed.
+
+Two consequences worth knowing before you run it:
+
+- **Absolutizing pins the keys to this checkout's path.** Move or rename the repo
+  and every stored cursor stops matching, so the next ingest re-reads the whole
+  corpus (minutes, and — since a re-read re-applies `host`— it is the one moment
+  a wrong `localHost` would be applied to all of history). Fix the config and
+  re-run in place rather than moving the directory under a live DB.
+- **The DB grows by about a quarter** — measured 173 MB → 216 MB on the
+  2026-08-03 snapshot: the absolute prefix added to ~278k `source_file` values
+  and ~26k cursor keys, plus ~19 MB for the two indexes `SCHEMA` adds in the same
+  release (`idx_messages_local_date`, `idx_messages_host_timestamp`). `VACUUM`
+  afterwards if that matters.
+- If a remote root's directory has been retired while its rows are still in the
+  DB, the migration will decline permanently (it checks each key prefix is on
+  disk, which is how it tells the right base from a plausible wrong one). Restore
+  the directory or delete those rows.
+
+## Sync
+
+```bash
+bun run src/main.ts sync                       # uses ./claude-usage.json
+bun run src/main.ts sync --config /path/to.json --db data/usage.db
+```
+
+`sync` runs `rsync -az --delete <sshTarget> data/remote/<host>/` for each remote
+(a is archive so mtimes are preserved for the scanner's cursor; `--delete`
+mirrors the source), then runs one multi-host ingest over the local + remote
+trees. rsync replaces files via temp+rename, which the scanner's
+offset-invalidation rule already tolerates (a file whose size/mtime regressed is
+re-read from 0; dedup makes that idempotent). If a remote's rsync fails, sync
+logs it and still ingests whatever is already on disk.
+
+`ingest` and `serve` also accept `--config`, so the always-on dashboard can
+ingest the already-synced trees itself:
+
+```bash
+bun run src/main.ts serve --config claude-usage.json   # local + remotes, per-host
+```
+
+## Push mode (when the source can't run sshd, e.g. MDM)
+
+The pull above needs **Remote Login on the source machine**. Some machines can't
+allow that — e.g. a MDM-managed laptop where compliance forbids an open SSH
+server. In that case invert the transport: the source machine acts as an
+*outbound-only* rsync/ssh **client** and pushes its tree into the dashboard
+host's `data/remote/<host>/`, and the **dashboard host** runs sshd instead. No
+code changes — the dashboard's `serve` job already ingests `data/remote/<host>/`
+on its `--interval`, so once the pushed files land they're picked up
+automatically. Retire the pull job (`com.rune.claude-usage-sync`) on the
+dashboard host; its `sshTarget` in the config becomes unused (only the `root` is
+read for ingest).
+
+The push is the exact mirror of the pull — `rsync -az --delete
+~/.claude/projects/ <dashUser>@<dashIP>:<repo>/data/remote/<host>/` — installed
+as a LaunchAgent **on the source machine**:
+`deploy/com.rune.claude-usage-push.plist` (its header has the full one-time key +
+Remote-Login setup). This keeps the byte-for-byte mirror (deletions included) and
+needs neither bun nor a repo checkout on the source — just `/usr/bin/rsync`.
+
+## Remote project attribution
+
+Project attribution normally uses each entry's `cwd` mapped up to the nearest
+`.git` project root (see B1). That **can't** work for a rsync'd remote tree: its
+`cwd`s point at the *remote* machine's filesystem, which doesn't exist on the
+dashboard host, so the `.git` check would answer "no root" for every path and
+each subdirectory cwd would become a bogus separate project. For `remote: true`
+roots we therefore derive project roots **from the data**: a cheap pre-pass
+reads the head of each transcript file and collects its session **start** `cwd`
+(worktree-stripped) — the same identity Claude Code itself groups transcripts
+by. Every start cwd is a project root; mid-session `cd` cwds fold up onto the
+*nearest* enclosing start cwd. A stray session launched from a shallow
+directory (say, the home dir) therefore claims only its own entries instead of
+swallowing every project beneath it, and a session deliberately started in a
+repo subdirectory stays its own bucket, mirroring Claude Code's transcript
+layout.
+
+## Same project on two machines / no double counting
+
+A project you worked on from both machines appears as **one** project row
+listing both hosts *iff its cwd path is identical on both* (same username and
+layout, e.g. `/Users/rune/...`); otherwise the two machines' paths are honestly
+distinct projects. Rows are keyed on `(message_id, request_id)`, and each
+machine mints its own message ids, so the honest rsync case **never** collides —
+the local tree and a remote copy hold disjoint ids. The only way the same key
+lands under two hosts is if transcript files were *manually* copied between
+machines; in that case the newer-timestamp row's host wins (ties resolve to the
+last writer) and we don't merge hosts. Re-ingesting the same key from the same
+host keeps that host.
+
+## launchd — which jobs run where
+
+Four LaunchAgent plists live in `deploy/`. Two are **templates** — fill in
+`__BUN__` (from `which bun`), `__REPO__` (this checkout's absolute path) and
+`__LOGDIR__` (`~/Library/Logs/claude-usage`); the other two hardcode their paths
+because they are installed by hand on a machine this checkout's Makefile never
+runs on, so nothing here could render them. (Only the **push** job genuinely
+needs no checkout on that machine — the **reap** job runs
+`scripts/reap-sessions.sh` out of one and needs the repo present, just not bun.)
+Which ones you install depends on the machine's role and whether the source can
+run sshd — [`deploy/README.md`](../deploy/README.md) is the table.
+
+**Dashboard host (always-on hub, e.g. the mini) — always:**
+
+```bash
+# Keep the dashboard up (bound to 0.0.0.0 -> reachable over Tailscale). It also
+# ingests the local tree + every data/remote/<host>/ dir every --interval min,
+# so pushed/pulled files are picked up with no separate job.
+make install-serve      # renders all three placeholders, mkdirs, bootstraps
+
+# ...or the same thing by hand:
+mkdir -p ~/Library/Logs/claude-usage
+cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
+#    edit __BUN__ / __REPO__ / __LOGDIR__ in the copy
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
+```
+
+**Then pick a transport per source machine:**
+
+- *Source can run sshd* → install the **pull** job on the dashboard host
+  (`com.rune.claude-usage-sync.plist`) and enable Remote Login on the source.
+  See ["Config"](#config) / ["Sync"](#sync) above.
+- *Source can't run sshd* (e.g. a MDM-managed laptop) → install the **push**
+  job on the *source* (`com.rune.claude-usage-push.plist`) and run sshd on the
+  dashboard host instead. See ["Push mode"](#push-mode-when-the-source-cant-run-sshd-eg-mdm).
+
+> **This deployment (2026-07):** the Mac Pro is MDM-managed and cannot run
+> sshd, so it uses **push**. The pull job on the mini is retired (booted out,
+> its LaunchAgent renamed `.plist.disabled`). The mini runs only `serve` + sshd;
+> the Mac Pro runs `com.rune.claude-usage-push`.
+
+Logs go to `~/Library/Logs/claude-usage/claude-usage-{serve,sync,push,reap}.{out,err}.log`
+(`make logs` tails the dashboard's pair). launchd **does** create that directory
+if it is missing (verified on Darwin 25.5.0), so a `mkdir -p` is belt-and-braces
+— worth doing for the `0755` rather than launchd's `0744`, but never the reason
+a log is missing. `make install-serve` does it for you. Remove a job with
+`launchctl bootout gui/$(id -u)/<label>`.
+
+A **changed plist** needs bootout + bootstrap, not `make restart` (which only
+kickstarts the loaded job): `make install-serve` on the dashboard host, and on
+the Mac Pro an `scp` **from** the mini (there is no sshd there to copy *into*)
+plus three `launchctl` lines, run locally on it. See
+[`deploy/README.md`](../deploy/README.md) for the per-host sheet.
+
+## Mac Pro (source machine) setup, end to end — push transport
+
+The Mac Pro is MDM-managed, so it **pushes** (it can't accept the pull). On
+the **Mac Pro**:
+
+1. **Stop history loss** — set `cleanupPeriodDays` in `~/.claude/settings.json`
+   so transcripts aren't deleted after ~30 days (PLAN.md step 0):
+   ```json
+   { "cleanupPeriodDays": 3650 }
+   ```
+2. **Create a push key** (no passphrase, so launchd can use it unattended) and
+   print its public half:
+   ```bash
+   ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519_claude_usage_push
+   cat ~/.ssh/id_ed25519_claude_usage_push.pub
+   ```
+3. **On the dashboard host (mini):** enable Remote Login
+   (`sudo systemsetup -setremotelogin on`) and append that public key to
+   `~/.ssh/authorized_keys`. Confirm both machines are on the same tailnet.
+4. **Back on the Mac Pro:** seed the mini's host key and prove auth works, then
+   install + start the pusher:
+   ```bash
+   ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@100.64.0.10 true
+   mkdir -p ~/Library/Logs/claude-usage       # belt-and-braces; launchd creates it too
+
+   # Fetch the plist FROM the mini. There is no checkout on this machine to
+   # `cp` from, and no sshd here for the mini to push it into — macpro -> mini
+   # is the only direction that works, and it is the one the transport uses.
+   scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.claude-usage-push.plist \
+       ~/Library/LaunchAgents/
+
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push.plist
+   launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push   # run once now
+   tail -f ~/Library/Logs/claude-usage/claude-usage-push.err.log    # watch it
+   ```
+
+The push job needs neither bun nor a repo checkout on the Mac Pro — just
+`/usr/bin/rsync` and that one plist (which is why it has to be fetched rather
+than copied out of a clone). If the mini's Tailscale IP / username / home
+path differ from `rune@100.64.0.10:/Users/rune/...`, edit the plist target.
+The dashboard host still needs the same `cleanupPeriodDays` for its own local
+tree and the `serve` job — that's it. Every 10 minutes the Mac Pro pushes into
+`data/remote/macpro/` and the mini's `serve` ingests it within `--interval`.
+
+## Tailscale auth — stop the recurring "log in with web" prompts
+
+The sync dies silently whenever Tailscale demands a browser re-authentication.
+There are **two independent** timers that cause this, and both must be turned
+off (fixed 2026-07-07):
+
+1. **Node key expiry** — by default every device's node key expires after
+   ~180 days; the machine drops off the tailnet until you re-auth in a browser.
+   Fix: [admin console → Machines](https://login.tailscale.com/admin/machines)
+   → **⋯** on each always-on machine → **Disable key expiry**. Verify with
+   `tailscale status --json`: the `KeyExpiry` field disappears entirely when
+   expiry is disabled.
+
+2. **Tailscale SSH check mode** — the push transport is plain ssh, and if the
+   tailnet ACL's `"ssh"` rule uses `"action": "check"`, every SSH session past
+   the check period (default 12 h) demands a fresh browser auth, independent of
+   node keys. The symptom in `~/Library/Logs/claude-usage/claude-usage-push.err.log`:
+   ```
+   # Tailscale SSH requires an additional check.
+   # To authenticate, visit: https://login.tailscale.com/a/...
+   ```
+   Fix: [admin console → Access Controls](https://login.tailscale.com/admin/acls),
+   change the ssh rule to `"action": "accept"`:
+   ```json
+   "ssh": [
+       {
+           "action": "accept",
+           "src":    ["autogroup:member"],
+           "dst":    ["autogroup:self"],
+           "users":  ["autogroup:nonroot", "root"]
+       }
+   ]
+   ```
+   `accept` still requires the device to be authenticated on the tailnet; it
+   only drops the per-session browser check, which is the right trade for
+   unattended machine-to-machine jobs. Takes effect immediately, nothing to
+   restart. Verify: `ssh rune@100.64.0.10 'echo ok'` prints just `ok` with
+   no `# Authentication checked with Tailscale SSH` banner.
+
+Disabling key expiry alone is **not** enough — the SSH check prompt comes back
+on its own 12-hour cycle even with non-expiring keys.
+

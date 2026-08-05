@@ -1,0 +1,340 @@
+# Session drill-down and the agent sheet
+
+> Part of the [claude-usage docs](../README.md#documentation). Reached from the
+> [web dashboard](./dashboard.md); the routes behind it are in [api.md](./api.md).
+
+Clicking a session opens its detail page: a
+cost/tokens/duration stat row (the cost card splits main loop vs delegated
+agents), the per-session waterfall, then a **Prompts** panel with every typed
+prompt of that session — one collapsible row each, summary line = timestamp + the
+first ~100 characters, expanded body = the full text with its newlines intact
+(slash-command turns read as typed, `/commit and push`).
+
+Everything else the page knows — **model split**, **hourly cost**, the main
+loop's **tool histogram**, and usage **by agent type / during skill turns / by
+MCP server** — sits at the foot of the page behind one collapsed **Session
+stats** fold: reference material you look up once you already know which session
+you are in, kept out from between the reader and the end of the page. Its summary
+line names what is inside (`model split · hourly cost · tools · …`) so you can
+tell whether it is worth opening. It is collapsed on every entry and the state is
+not remembered across visits. Why a fold rather than a tab strip, and why it is
+not a `details.panel`, is argued once in the block comment above the Session
+stats section in `renderSessionDetail` (`src/webclient.ts`) — that comment is the
+home for the reasoning; this paragraph only says what you get.
+
+The fold also pays for itself: the tool histogram is its own streaming pass over
+the ~100 MB transcripts, and it is fetched **only when the fold is first
+opened** — a session whose stats nobody looks at never pays for that read at all.
+A fetch that fails is not terminal: the Tools panel shows the error with a
+**Retry** button rather than staying dead until a page reload. Success is still
+once per page view (reopening the fold does not refetch).
+
+Of the six panels only the two tag ones actually drop out — a session with no
+skill turns has no *Usage during skill turns* panel, and one with no MCP calls
+has no *Usage by MCP server*. The other four are always there: any session the
+page will render at all has at least one message, hence at least one hour bucket
+for **Hourly cost** and at least the `(main session)` bucket for **Usage by agent
+type**. The trade-off of hiding all six: content inside a closed `<details>` is
+not printed, and — outside Chrome's find-in-page auto-expansion — is not
+reachable with Ctrl+F.
+
+The page title is a **headline**, in this order: Claude Code's own `aiTitle` for
+the session (from `/api/session-extras`, fetched a beat after first paint and
+swapped in place — the ~100 MB read must not delay the page); else the first
+non-empty line of the opening prompt, marked with a `from first prompt` pill so
+you know which of the two you are reading; else the 120-char stored title; else
+the session id. That prompt-path headline is the first non-empty line of the RAW
+text of the very prompt the card below renders — the SAME object, so the pill is
+literally true rather than approximately so, and a session that opens with a
+slash command says so up here with the same `/command` pill its Prompts row
+carries. A cut headline keeps the whole line in its `title`. The opening prompt
+itself sits under the H1 in its own card — three mono lines, Show all / Collapse
+(shown only once the clamp is actually hiding something, measured after layout),
+its character count and the cost of the work that followed it — instead of being
+the H1, which used to be a three-line wall of text. That card is only shown when
+the payload can honestly say WHICH prompt opened the session: an incomplete list
+(`byBytes`, `byCount`, `filesMissing`) makes `prompts[0]` merely the oldest
+surviving prompt, so the card is dropped and the title falls back. The Prompts panel's first row opens by default UNLESS that
+card is already showing it — otherwise the same paragraph appeared twice on one
+screen. Nothing is ever cut silently: a prompt cut at 100k chars says so under
+its body (and in the card's own character count), and a list that is
+incomplete (transcript over the byte budget, more than 500 prompts, missing
+transcript files) carries a banner at the top of the panel saying which. When the
+transcript has aged out or the session only ever had machine-injected turns, the
+panel says exactly that and the page falls back to the stored title. The prompt
+fetch is panel-scoped — its failure never takes the detail page down. Note that
+this puts raw prompt prose on screen, not only in the API response — see the
+[privacy note](./api.md#privacy-note).
+
+Each subagent bar carries the task it was given, after its cost label (or before
+the bar, when a bar late in the session leaves no room after it) — see
+`/api/session-agent-previews`. Clicking a bar opens that agent in a full-screen
+**sheet** over the page: a header stating what the run cost, how long it took,
+which model it ran at and what it did — `180 messages · 226 steps · 198 tool
+calls · 27 files · 24 min · $16.29`, with a red `4 tool errors` pill when any
+tool result came back flagged — then the run itself, in one of **two layouts**:
+the **Story** (the agent's run as chapters, between an outline on the left and
+its standing facts on the right) or the **Log** (every step as one flat,
+filterable list with the report pinned beside it). The header's `Story` / `Log`
+pair switches between them and the choice is remembered — see **The layout
+choice** below. Neither is unconditional: they are the body of an agent that has
+a readable feed, and an agent without one (its steps unrecoverable, or none in
+the file) gets the plain
+**Result / Prompt pair** instead — the report first and the delegation prompt
+second, each clamped with the hidden character count in its caption, with the
+tool histogram above them and whichever of the five empty-state sentences
+applies. The step and file counts are stated only when the feed was actually
+readable: an agent whose steps could not be recovered gets no count rather than a
+`0`, though its tool-call total survives (read from the *parent's* transcript). A
+**reasoning-
+effort pill** joins that header once `/api/session-extras` has landed and has
+something to say about *that* agent — it is fetched after first paint, so a
+sheet opened from a deep link routinely opens without one and gains it a beat
+later; an agent the payload cannot account for never gets one at all, which is
+deliberate (no pill beats a wrong pill). It is an overlay rather than a panel
+under the chart because a 200-message agent's report has nothing to do with the
+waterfall's width, and the inline panel it replaced pushed the rest of the page
+down by hundreds of pixels on every click. The page behind it does not move or
+scroll while it is open.
+
+**The Story** is that body. The **report card** is pinned at the top, clamped to
+300px with a fade and an `expand` — clamped by HEIGHT and not by characters,
+because cutting rendered markdown at N source characters cuts inside fenced
+blocks (a report short enough to fit loses the clamp and the button entirely,
+measured after paint). Under it, **one chapter per narration line**: what the
+agent said, then the tool calls it made next folded into a single chip —
+`28 calls · Bash×21, Read×6, Write×1 · 9.9s · 2 errors` (the duration is summed
+TOOL time, titled as such so it cannot be read as the wall-clock offset beside
+it), with a swatch strip in the ribbon's palette so a folded run still shows
+whether it was eight reads or eight failures. Past 60 calls those marks BUCKET on
+the ribbon's own rule — an error wins its bucket — rather than stopping at 60,
+because a clipped strip hid the 100th call's failure in the chip built to show
+it. Opening a run lists its calls; opening a call fetches it at full length
+(`/api/session-agent-step`) and shows the verbatim input and result. A collapsed
+run holds no nodes at all, so a 226-step agent is never 226 tab stops.
+Two chapter rules, both measured: an agent that calls a tool BEFORE it says
+anything opens with a headless `opening moves` chapter (1,299 of the 8,471 agents
+on this box do — 15.3%, censused 2026-08-04), and the trailing chapter is
+DROPPED when it *is* the final report — compared on a 200-character prefix
+because the two fields are capped independently, and dropped on sight when the
+response budget kept only its character count (97% of long agents end in
+narration, so that ghost chapter was the common case, not the corner). Printing
+both made a two-chapter reviewer read as if it had repeated itself. An agent
+whose ONLY narration is its report therefore folds to zero chapters, and renders
+with neither an outline nor a "What it did" heading. The **left rail** is the
+chapter outline (click to scroll), capped at 40 entries with a `+N more below`
+for the same reason the runs collapse — a 78-chapter agent must not be 78 tab
+stops; the **right rail** carries the tool histogram, the single `⋯ thought ×N`
+pill counting the run's thinking blocks — one pill and never a row per block,
+since this route serves no thinking prose to put on one — and the files touched
+with their `w/e/r` counts, the first 40 with a `+N more` for the rest, under an
+`all under src/` subheading when the server cut a common directory off them
+(`filesPrefix`). Paths are cut from the FRONT (the file name is what tells two of
+them apart) to a width measured against the rail *and* its ops column. Both rail
+blocks are LABELLED when empty (`this agent called no tools`, `no files touched`)
+rather than dropped, since a rail that disappears reads as one that broke. Under
+1100px the layout is one column, the outline goes (27 chapter links above the
+report would bury the thing the sheet was opened for) and the rail moves under
+the feed.
+
+**The Log** is the other layout, and it answers the other question: not "what was
+this run about" but "what exactly did it do, in order". Every step is a row —
+offset into the run, tool, summary, duration, output size — with the 28 things
+the agent *said* as rows too, in the ribbon's narration colour and in the body
+font (in the Story those are chapter headings, and the last of them is folded
+into the report card). Nothing is collapsed: a 226-step agent is 226 rows.
+Clicking one opens the same expansion the Story's rows do — the full input and
+result from `/api/session-agent-step`, or the narration at full length rendered
+as markdown — and it is literally the same node, carrying the same `data-step`
+index, so the ribbon's ticks reach both layouts. **Filter chips** sit above the
+list with live counts over the whole feed: `everything`, `narration`, one per
+TOOL (`Bash 102`, `Read 30`, `Skill 2` — the verbatim name the right rail's
+histogram uses), a combined `edit/write` (Edit and Write are one question, "where
+did this change the tree", so they get no chips of their own — `NotebookEdit`
+counts there *and* keeps its own chip, because the ribbon paints it in the edit
+colour and a chip that meant something narrower than the colour it names sent a
+reader clicking three edit-coloured ticks to two rows) and `errors`. **A
+chip that would match nothing is not rendered at all** — a dead `errors 0` on the
+96% of agents that had none would make its presence meaningless on the ones that
+did. They are not capped either: censused over all 8,613 agent transcripts on
+this box, the median agent produces 2 tool chips, p99 is 6 and the widest in the
+corpus is 14, which wraps rather than walls — under 560px it stops wrapping and
+becomes a one-line strip that scrolls sideways, since a sticky row costs its
+height on every screen of the list and a 14-tool agent was spending 36% of a
+390px scrollport on it. Each chip announces as `Bash, 73 steps` rather than the
+run-on `Bash73` its two text nodes computed to, the row itself is a named group,
+and a press is spoken (`4 of 226 steps · errors`) — including the involuntary
+drop back to `everything` a ribbon tick causes. The chip row is sticky, because
+which filter is in force is the whole explanation for a list that is four rows
+long; the rows carry a `scroll-margin-top` sized to it, so a row Shift+Tabbed
+back to is never underneath it. Clicking a ribbon tick while a filter is hiding
+its step **drops the filter back to `everything`** and reveals the row: a tick is
+the reader pointing at that step, which outranks a chip they pressed earlier, and
+it is the one move that cannot fail whatever the step is. The **report card** is
+in the sticky right column rather than at the top of the list — the list is the
+thing being scrolled here, and a report that left the screen after the first row
+would leave every later row with nothing to be read against — with the tool
+histogram, the files touched and the delegation prompt under it. That column is
+FIRST in the document and moved right by CSS, so reading and focus order put the
+report before the 226 rows in every layout (it used to be focus stop 233 of 236);
+under 1100px the CSS override goes and it simply stacks on top. It is the sheet's
+one nested scroller — sticky content taller than the viewport cannot be scrolled
+by the body — so it is a tab stop of its own, and its scroll position survives a
+"show more" the way the body's does. The filter resets per agent (the chips are
+built from that agent's own steps); the layout does not.
+
+**The layout choice** persists through `pref.ts` — the app's only sanctioned
+`localStorage` path — and deliberately **not** through the URL. The hash carries
+which AGENT is open, because that is what a shared link is about; how you like to
+read one is about you, so a link a colleague pastes opens on *your* layout rather
+than re-deciding it for you. A reader with no stored preference, and a reader
+whose browser refuses storage entirely, both get the Story: `readPref` answers
+`null` for a miss and for a blocked origin alike, and `null` is not `log`. A
+blocked origin costs the memory of the choice across a reload and nothing else —
+the switch still works and the page honours it for its own lifetime. Both buttons
+go dead for an agent with no readable feed, on the same predicate the ribbon
+draws on: there is nothing to lay out either way, and a control that visibly does
+nothing when pressed is worse than one that says why. Dead means `aria-disabled`
+and not `disabled` — the reason is in the tooltip, and a `disabled` button cannot
+be focused to read one — and while they are dead neither claims to be pressed,
+since neither layout is what is on screen. The reason is the honest one for the
+case: *loading the feed…* before the response lands, *couldn't load this agent's
+feed* when the fetch failed, and only *no steps to lay out for this agent* once
+the transcript has actually said so.
+
+Narration lines and the report card are rendered **markdown** — headings (four
+levels, four sizes), bold and italics (with markdown's tight-flanking rule, so
+`2 ** 3 ** 4` is arithmetic), inline code, fenced code with its info string kept,
+bullet and numbered lists that count from their own first number, links, pipe
+tables held preformatted so their columns still line up, and `---` rules. Single
+newlines inside a paragraph are KEPT as line breaks rather than folded into
+spaces, because a bare list of file paths is the commonest shape in this corpus
+and markdown's own rule collapses it onto one line. There is no markdown-to-HTML
+step anywhere in this app and there must not be: transcript prose is untrusted,
+and the standing invariant is that it never touches `innerHTML`. The parser
+(`parseMarkdown` in `src/format.ts`, DOM-free and unit-tested) turns prose into a
+token array whose payload is always literal text; the renderer (`renderMarkdown`
+in `src/agentsheet.ts`) turns tokens into elements and TEXT NODES. `<script>` in
+a report therefore arrives on screen as the eight characters someone typed. Only
+`http:`/`https:` are ever recognised as links, so a `javascript:` URL in prose
+stays prose. Every arm of the inline scanner is LINEAR — the link arm's class
+excluding `[` is what took a 100k-bracket report from a 5.4-second frozen tab to
+2.9 ms — and past 20,000 characters the renderer stops parsing and prints the
+tail verbatim, so a 100k report is bounded work on the main thread and still
+loses not one character.
+
+**The ribbon** is the strip under that header: one tick per step across the
+sheet's full width, coloured by what KIND of work it was (narration, bash,
+read/search, edit/write, other — an error overriding all of them) and as tall as
+the step took, `sqrt`-scaled so one four-minute step does not flatten the rest.
+It is deliberately not the model palette the waterfall uses: two charts on one
+page must not mean different things by the same colour. Clicking a tick reveals
+that step where it lives in the layout below — in the Story, opening the run it
+is folded into when it is a tool call, landing on the chapter itself when it is a
+narration line, and on the report card for the one narration the fold drops; in
+the Log, on its own row, dropping a filter that would have hidden it. `T` re-spaces the same ticks by REAL
+TIME, which is where the idle gaps show. When there are more steps than the strip
+has pixels the ticks BUCKET rather than clip — the caption says `1 tick = 3
+steps` (`up to 3` when the last bucket is short of that), and the tick heights
+scale to whatever height the strip actually has, so the phone layout's shorter
+strip encodes the same durations rather than clipping them. A bucket takes the
+colour of its error, or failing that of its
+longest step; in time mode the ticks are merged until no two overlap instead,
+because clock positions cluster wherever index buckets would not. An agent that
+called no tools keeps its ticks and loses its legend to `this agent called no
+tools` (its right rail says the same thing); an agent with no steps at all — or
+one whose steps are on screen only as a "no steps to show" sentence — gets no
+strip, rather than a strip of ticks that have nothing to reveal. The spacing choice persists across sheets and reloads;
+`T`, like `J` and `K`, is the bare key only, so `Cmd`/`Ctrl`/`Alt` combinations
+still belong to the browser.
+
+`Esc` or the scrim closes it. `J` and `K` walk to the next and previous agent in
+start order, wrapping; each step fetches that agent's detail and its step feed on
+ONE request (`/api/session-agent?…&steps=1` — an agent that
+filed a report is cached, the 30 most recently fetched of them, oldest evicted
+first; one that is still running or whose transcript could not be read is
+re-asked every time you open it, because either answer can change). The bound is
+not decoration: a merged response now carries the step feed too, and the largest
+on this box is 271 KB. The **arrow keys are not** those bindings — with
+focus in the report, `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End` and `Space`
+scroll it, which is the only way to read a 25,000-character report from the
+keyboard; the sheet body is the one scroll container in the overlay. The
+traversal set is every subagent of the session that HAS an agent id: a subagent
+row can carry a null one (no transcript, no URL, nothing to open) and is
+dropped, and the main-loop row is not in the set to begin with — it lives in
+`main`, not `agents`, and its bar has never been clickable.
+
+The open agent is recorded in the URL: `#/session/<sessionId>/agent/<agentId>` is
+a shareable link straight to one agent's report, and Back/Forward within a
+session moves the selection instead of rebuilding the page. A whole drill-down
+costs ONE history entry, not one per bar, however many agents you walk through.
+An id that names no agent of the session closes the sheet and drops the
+`/agent/<id>` tail from the URL rather than leaving a link that reproduces the
+dead end. Charts cap at 40 agent rows (the costliest kept) with a
+`show all N agents` button for the rest; a deep link — or a `J` step — to a
+capped-out agent drops the cap by itself.
+
+**Timeline gutter.** Each row's label reads `gp · opus-5 · med` — the abbreviated
+agent type in foreground ink, the model and (when it is worth printing) the row's
+reasoning effort muted beside it. Abbreviations are **derived per session**, not
+tabled: initials of a multi-word name (`general-purpose` → `gp`,
+`claude-code-guide` → `ccg`), the first three letters of a single word (`Explore`
+→ `exp`), a `/` kept as structure with each side abbreviated (`plugin/reviewer` →
+`plu/rev`), a numeric suffix on collision (`git-push` → `gp2` in a session that
+also ran `general-purpose`), and a hard 8-character cap, since a twelve-word
+agent type would otherwise initial to a label wider than the gutter. Only a
+session that **mixes** types gets the `gp = general-purpose` legend under the
+chart; one that does not gets the statement once in the panel head instead:
+`29 agents · all general-purpose · all medium effort`. Effort follows the same
+rule — printed per row only when the head cannot state it once (the session
+mixes levels, or part of the read failed), otherwise stated once up there — with
+an `auto | always | off` toggle **beside the summary when there is something for
+it to reveal**: a level on some row, or a row that will print `—`. A session
+whose payload has not landed, whose read failed outright, or where every row read
+through naming no effort has no toggle, because no mode would change what is on
+screen. The choice persists in `localStorage`, and the whole line is capped to
+what the 190px gutter can print (the model gives up characters first — the effort
+segment is the honesty contract and never gets cut).
+
+**A failed effort read says so, and there are four ways it fails** — silence in
+any of them would be indistinguishable from "this session ran at no effort",
+which is what silence MEANS here. Session-wide, in the panel head: an incomplete
+main read (`effortUnavailable`, `main` omitted) says `effort unknown — transcript
+only partly read`; `available: false` or a **rejected fetch** says `effort unknown
+— no transcript read`. Per row: an agent absent from the payload's `agents` map
+(its own transcript was unreadable) renders `gp · opus-5 · —` and says why in its
+tooltip, and it **does not vote** on whether the session mixes levels — one
+aged-out `agent-<id>.jsonl` out of 363 must not be able to turn a uniform session
+into a mixed one. It does, though, make the session's read `partial`: a row the
+payload cannot account for is an incomplete read whatever the envelope said about
+itself, so the head stops claiming `all medium effort` and the `—` shows in
+`auto` without the reader having to ask for it. (In `off` it is hidden like any
+other segment, and under a session-wide `no transcript read` the head carries the
+loss instead of forty identical dashes.) Every one of those decisions is a pure
+function of the payload **and the rows the chart is drawing** in `src/format.ts`
+(`effortVerdict`, `timelineHeadSummary`, `showEffortToggle`, `agentTypeAbbrevs`,
+…) rather than in the renderer, because `webclient.ts` is DOM-bound and never
+imported by the test suite. Before the payload lands the gutter simply has no
+effort segment and no tooltip line — a request still in flight is not a failure;
+the rebuild its arrival triggers is a full rebuild, never a patch into a
+laid-out SVG.
+
+**Chart geometry.** The page has no max-width, so every chart is *laid out* at
+the width it actually has rather than drawn at a fixed size and stretched:
+`chartWidth()` (`src/webclient.ts`) is the one source of that width, the viewBox
+and the SVG's px width are the same number, and 10px axis text therefore renders
+at 10px at every window size. Panels are built detached (a single
+`app.replaceChildren` inserts them), where `clientWidth` is 0, so the first paint
+estimates from the viewport minus the page's known chrome — halved, for a panel
+that sits in one of the 50/50 rows — and a per-panel `ResizeObserver` re-lays the
+chart out at the real measurement, immediately for that first correction and
+debounced ~150ms for real resizes. Below 720px of usable width the older
+behaviour still applies: the chart is drawn at 720 and scaled down to fit, rather
+than laid out into a plot too narrow to hold its own gutters. A relayout REPLACES
+the panel, so the timeline's rebuild path re-applies everything it paints
+imperatively (the open agent and which of its blocks were expanded, the prompt
+band, the in-window rings, the task snippets) and deliberately does not touch the
+40-row cap. The daily/hourly bar chart caps its per-bucket *step* as well as its
+bar width, so a 90-day chart fills the page while a short one stays at its 320px
+floor instead of spreading four bars across the window.
+

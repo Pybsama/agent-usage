@@ -1,0 +1,241 @@
+# Tests and CI
+
+> Part of the [claude-usage docs](../README.md#documentation).
+
+```bash
+make test      # type-check, then run the suite
+bun test       # the suite alone
+make lint      # shellcheck scripts/ + deploy/, plutil -lint deploy/ — CI's job 2
+```
+
+`make test` depends on `make typecheck`, which runs `bun install
+--frozen-lockfile` and then the **pinned** `tsc --noEmit` from `node_modules`
+over `src/` and `test/`. `bun test` transpiles without checking types, so
+without that step a missing interface field or a wrong type only ever showed up
+at runtime. The binary is called from `node_modules/.bin` (named off the
+Makefile's own `$(REPO)`, not a bare `./`) rather than through `bunx`, so
+neither `make test` nor `make deploy` type-checks with whatever major version
+`tsc` resolves to that day — `bunx` re-resolves the package on every run, and
+TypeScript is 7 today. What that buys is **pinning, not offline**: the target's
+own `bun install --frozen-lockfile` installs the exact version in `bun.lock`,
+and on a host with a cold bun cache that first install still reaches the
+registry. Pinned means it is always the same `tsc`, not that nothing is
+fetched.
+
+## CI, and the gates around a restart
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request,
+on **`macos-latest`** — this repo is macOS-*coupled*, not merely
+macOS-developed. `plutil` has no Linux equivalent, and `scripts/reap-sessions.sh`
+reads `stat -f %m` and `ps -o lstart=` (BSD spellings GNU coreutils rejects)
+from tests that spawn the real script. A Linux runner would not be a cheaper
+version of this job, it would be a green one that proves less; the suite is
+~26 s, so the macOS minute multiplier costs nothing worth optimising. Both jobs
+carry a 15-minute timeout (the default is 360) and the workflow cancels
+superseded runs on the same ref. Job 1 is `bun install --frozen-lockfile` → a
+`jq` assertion → `tsc --noEmit` → `bun test`; the assertion is there because the
+capture-script suites spawn the real scripts, which exit 0 *in silence* without
+jq, so their happy paths would pass on a bodyless POST. Job 2 is a single
+**`make lint LINT_STRICT=1`**.
+
+`scripts/live-attach.sh` is the one file excluded from shellcheck: it is
+`#!/bin/zsh`, which shellcheck refuses outright with SC1071 (an error, not a
+finding) rather than checking. That exclusion, and the file set it applies to
+(`scripts/*.sh` plus `deploy/*.sh`), are spelled **once** — in the Makefile's
+`SHELL_SRC`, which CI calls rather than re-globbing. Every path in it is
+anchored on `$(REPO)`, so `make -f /path/to/Makefile lint` from another
+directory checks the same files instead of silently checking none.
+
+`make lint` therefore *is* job 2, run locally. shellcheck is not installed on
+either host, so the target fetches it through `bunx` — pinned to
+`shellcheck@4.1.0` (binary 0.11.0), so local and CI agree on what a finding is.
+That fetch is retried once, and when even the retry fails (offline) the target
+warns and carries on: right on a laptop, wrong in CI, where `LINT_STRICT=1`
+turns that skip into an error — printing what the fetch actually said — and the
+workflow sets it.
+
+**CI does not take that path.** The `bunx` fetch pulls the binary
+*anonymously* from GitHub releases, over an egress IP shared with the whole
+macOS runner fleet and routinely rate-limited there: 11 of this repo's 13 CI
+failures in the four days to 2026-08-04 were that one `403 rate limit
+exceeded`, on diffs that were fine, and the lint has never yet been red for an
+actual finding ([#83](https://github.com/RuneLind/claude-usage/issues/83)). So
+the workflow installs the pinned binary itself first, with an authenticated
+`gh release download` — the limit that bites is the anonymous one — and
+`make lint` then finds it via `command -v shellcheck` and never reaches `bunx`.
+The `bunx` branch remains the *local* path, for laptops, which have no token.
+
+The version the workflow installs is read out of the Makefile
+(`make -s print-shellcheck-bin`) rather than spelled again in the workflow.
+That still leaves two numbers that have to agree — the npm package and the
+binary it fetches are versioned separately upstream, so no single value can
+express both — and `make lint` therefore **asserts** it: whichever shellcheck
+it ended up with must report `SHELLCHECK_BIN`, or it says so and, under
+`LINT_STRICT=1`, refuses. That is what catches a `SHELLCHECK_PKG` bump that
+forgot to bump `SHELLCHECK_BIN`, and a `brew install shellcheck` on a laptop
+quietly disagreeing with CI about what a finding is.
+
+Two targets guard the running service:
+
+```bash
+make restart   # type-check, relaunch the launchd job, then smoke it
+make smoke     # curl http://127.0.0.1:8787/api/summary until it answers
+```
+
+`restart` depends on **`typecheck-only`** — the same `tsc --noEmit` as
+`typecheck`, minus the `bun install`. `bun test` transpiles and launchd's job
+does too, so before this existed the fastest way to put a type error into the
+running service was `make restart`: the job came back up and failed at whichever
+request first touched the bad code. Refusing costs a few seconds and leaves the
+old, working process serving. The install is dropped because a restart **must
+never reach the network** — it is what you run when the dashboard is already
+misbehaving, and a cold bun cache would turn "put the service back" into a hang.
+That costs the version pin here, which is why `typecheck` and CI keep the frozen
+install: they remain the two enforcing sites for it. A missing `node_modules`
+answers with a directed message rather than a raw exec failure:
+
+```
+No pinned tsc at <repo>/node_modules/.bin/tsc — run `make typecheck` once to install it.
+```
+
+`smoke` **polls for 30 seconds** — bounded on the wall clock (`$SECONDS`), not
+on an attempt count, so the label is true whether each attempt fails fast
+(connection refused, ~0 s) or slowly (`--max-time 2`). `launchctl kickstart -k`
+returns once the job is *spawned*, not once its listener is *bound*, so a single
+curl fails intermittently on a perfectly healthy deploy; measured on the
+reference host, the first attempt is refused and the second answers, and a total
+failure takes ~27 s to report. Every attempt but the last is `-fs` (an expected
+refusal on the way to a green restart is not worth printing); the last is
+`-fsS`, so the one failure you do see says *why* — refused, timed out, or a 500.
+`restart` and `deploy` both end in it.
+
+Fixtures under `test/fixtures/` cover duplicate `(message.id, requestId)` with
+differing usage, missing `requestId`, subagent nested paths, worktree cwd
+normalization, subdir→root mapping, the unknown-model bucket, 5m vs 1h cache
+pricing, and offset invalidation on file shrink/replace. `test/store.test.ts`
+covers the SQLite store: upsert conflict with older/newer timestamps, cursor
+persistence across scanner instances, aged-out file rows surviving re-ingest,
+the `host` column default, and local-time day bucketing across a UTC/local day
+boundary. `test/format.test.ts` covers the shared formatting/date/chart-scaling
+helpers (including the limit reset `formatCountdown`), and `test/server.test.ts`
+starts the dashboard on an ephemeral port against a fixture-populated temp DB and
+exercises every JSON route plus the HTML/`app.js` static assets.
+`test/ratelimits.test.ts` covers snapshot parsing (malformed, window-less,
+freshest-wins) and `test/limits.test.ts` starts a server over a seeded store +
+temp snapshots dir to check `/api/limits` gauges, reset countdowns,
+window-scoped Fable-5 consumption, and the per-window pacing block.
+`test/pace.test.ts` covers the pacing math directly: allowance vs. measured
+rate, the recent-vs-average basis switch (including the too-short-slice and
+no-budget fallbacks), the ok/tight/over verdict boundaries, and the degenerate
+windows (idle, already full, freshly reset, skewed reset). For B3, `test/config.test.ts` covers
+sync-config parsing (valid/invalid, duplicate hosts, root resolution, rsync argv),
+`test/project.test.ts` covers the remote data-derived project-root heuristic,
+and `test/sync.test.ts` covers multi-root ingest with distinct host labels
+(same project from two hosts → both hosts, no double count), remote project-root
+derivation end to end, and cross-host upsert precedence. `test/group.test.ts`
+covers the dashboard grouping: folder/repo classification (including
+`~/private` vs `~/source/private`, group dirs used as a cwd, and the `other`
+fallback), the jarvis name bucket and its single-repo unwrap, recursive sorting,
+and the invariant that every project lands in exactly one leaf with group totals
+summing to the flat total. For the live layer, `test/heartbeat.test.ts` covers
+heartbeat shape validation (accepting a torn write that still has an identity,
+rejecting one that doesn't), the bounded store (latest-wins, per-session
+throttle, per-host ceiling, 15-minute eviction judged on the server clock so a
+skewed sender can't pin a dead session alive) and host-alias resolution
+(alias → DB fallback → raw passthrough, with the negative-lookup TTL that lets a
+brand-new session resolve once its rows are ingested); `test/livestate.test.ts`
+covers the working/idle state machine — counter advance and its 90 s window, the
+extend-only DB signals with their per-host lag, the ingest-time fold (110 s of
+beats with no poll leaves the session idle with a **backdated** `sinceMs`, and
+the first poll after that adds no freshness), cold "never observed moving" state
+and the fold it drives, future-dated transcript rows rejected as clock skew, the
+`signalLagByHost` mapping (bare string roots are local, duplicate host
+declarations warn) and a mirror reload resuming the machine rather than
+restarting every clock, plus the **needs-attention** half — precedence over
+working and idle, the clearing rules (a counter advance after its grace, a
+transcript row stamped past the skew margin, a remote clear landing minutes
+late, and *neither* time alone nor remote silence until the 30-minute stale
+bound), the guarantee that a waiting session is never folded, and the
+probably-finished hint's arming floor, backdated window and expiry;
+`test/notify.test.ts` covers the optional forwarder against a mocked spawn
+(disabled unless configured, argv verbatim with JSON on stdin, the per-session
+per-event rate limit, and a spawn that throws being logged rather than raised);
+`test/live-format.test.ts` pins the panel's own
+arithmetic (duration formatting, the quiet/never-observed distinction, the fold
+predicate, the reset projection and the context-chip rounding boundary);
+`test/webclient.test.ts` drives the panel's **DOM** against a happy-dom
+registered inside that one file (never a repo-wide preload — registration
+replaces `globalThis.fetch`, and four test files here drive real Bun servers
+over it): parent- and child-row routing across a swap, the grow-from-flat case
+the single-handler rule exists for, stable child order over shuffled input, and
+the `+N more` cap's expansion surviving a swap and being pruned against the
+payload (including while the block is collapsed and its rows unreachable), and
+the per-session twisty's tri-state (a hand-collapsed block with a running agent
+surviving two poll swaps, both defaults, a toggle that never navigates, the
+collapsed chip's count, a pruned id not resurrecting, an exact undo restoring
+*untouched* while a toggle against the default is kept, the default being read
+off the current render rather than the block's birth payload, and an
+agentless interval resetting the choice at the wave boundary), and the
+twisty's column being on every parent row (both row kinds carrying it in the
+same position, the slot holding no `data-twisty`/glyph/title so it cannot pass
+for a control, a click in it routing to the row and toggling nothing, folded
+ghosts and between-waves sessions keeping it, and slot↔control swapping both
+ways across a poll with exactly one element either way). `test/server.test.ts`
+separately guards the inline stylesheet itself: it strips the comments, counts
+the blocks the source declares and requires the parser to have produced exactly
+that many rules — the sheet lives in a template literal, so a comment that
+closes early leaks prose into the CSS, and the prose is then parsed as a
+selector that swallows the rule after it. That failure is invisible to `tsc` and
+to every other test here, and it has shipped once. Most of that file reaches for
+`src/liveview.ts` rather than `webclient.ts`, because that is where the panel
+lives — but the entry point is importable now too, and its last describe says
+so: importing `webclient.ts` used to paint a route and install two polling
+timers (the test process would never exit), and that work moved into `mount()`.
+What the block pins is the import being inert (nothing painted, no timer
+installed, and a warning saying the dashboard did not boot), `mount()` being
+idempotent, and `mount()` booting the whole dashboard on an origin where
+`localStorage` throws on every touch — the overview and a session route, the
+live panel with its repaint wired through `mount()`, the preferences that could
+not be read falling back to their defaults, and the two preference WRITES
+(the calibration fold, the timeline's effort toggle) not aborting the handlers
+they sit in. And
+`test/server.test.ts` adds the routes end to end — `example-laptop` → `macpro`,
+the 411/413 size caps checked before the body is read, `/api/live`'s grouping and
+DB attribution, the burn chip's three null cases plus its lag-shifted slice, and
+`POST /api/attention` end to end (a stamp turning a live row red with its message
+excerpt, transcript growth clearing it, and the `unknown-session` / throttled /
+411 / 413 / 400 outcomes).
+
+**The capture scripts are tested by spawning them**, end to end, against a
+one-shot `Bun.serve` on an ephemeral port: `test/capture-ratelimits.test.ts`,
+`test/capture-needs-attention.test.ts` and `test/capture-session-heartbeat.test.ts`
+share the rig in `test/capture-env.ts` (not a `*.test.ts`, so importing it from
+three files does not re-register anyone's tests); `test/capture-hook-event.test.ts`
+covers the same ground for the hook-event script — the always-exit-0 invariant
+and the host-local registry — but predates the rig and stands alone. What they
+mostly assert is **refusals**, since that is where these scripts earn their
+keep: a frozen or regressing rate-limit blob that would clobber a live snapshot,
+an *informational* `Notification` (`agent_completed`, `auth_success`) that would
+paint a working session red, a hostile session id about to become a path
+component, a numeric field that is missing rather than zero, and an oversize
+`$ZMX_SESSION` dropped whole so one runaway env var costs the attach link
+instead of the row. The two POSTing scripts also pin the **verb and content
+type** (`POST` + `application/json`, both of which the server gates on, and
+neither of which this rig's permissive server would otherwise notice) and their
+`--max-time` bound, against a server that accepts the connection and never
+answers.
+
+Every one of them is **hermetic**: the URL and stamp/snapshot-dir env seams are
+overridden on every spawn. For the two that POST, `run()` seeds the URL with a
+refused loopback address *before* spreading the caller's overrides, because
+their defaults point at the live dashboard
+(`http://100.64.0.10:8787/api/…`) — a test that forgot to override one would
+not fail, it would quietly write to production. `capture-ratelimits.sh` makes no
+network call at all; its hazard is the snapshot *directory*, whose default is
+`<repo>/data/ratelimits` — the very dir the running server reads — so `run()`
+there always points it at a fresh temp dir instead.
+
+The installer is not unit-tested — there is no harness
+for a script that rewrites `~/.claude/statusline.sh`, and its idempotence is per
+wire-line `grep` guards exercised by re-running it on a real machine.
+
