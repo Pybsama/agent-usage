@@ -282,6 +282,56 @@ other machine), `--interval 5` minutes (`0` = ingest once, no loop — the *scan
 loop; the buffered agent-finish queue keeps a minimal drain timer of its own, or
 a `SubagentStop` taken after startup would wait for shutdown to be written).
 
+#### Auto-start with the first Claude session (SessionStart hook)
+
+For a machine that doesn't want a resident launchd/systemd job,
+[`scripts/ensure-serve.sh`](./scripts/ensure-serve.sh) starts the dashboard
+lazily: register it as a Claude Code `SessionStart` hook and the server comes up
+with the first session of the day. If the port already answers — the launchd
+job, a manual run, a previous invocation — the script is a ~10ms probe and
+nothing else, so it is safe to register on every machine, including hosts that
+also run the launchd job.
+
+**Append it to the `SessionStart` array — do not paste the array whole.** If you
+followed the capture-hook section above, `SessionStart` already holds
+`capture-hook-event.sh`, and replacing the array silently ends event capture on
+that machine. Both entries live side by side:
+
+```jsonc
+// ~/.claude/settings.json — inside the existing "hooks" object
+"SessionStart": [
+  // ... whatever is already here, e.g. the capture hook:
+  { "hooks": [ { "type": "command",
+      "command": "CLAUDE_USAGE_EVENT_URL=\"http://localhost:8787/api/event\" '<CHECKOUT>/scripts/capture-hook-event.sh'" } ] },
+  // ... plus the auto-starter:
+  { "hooks": [ { "type": "command",
+      "command": "<ABSOLUTE PATH TO THIS CHECKOUT>/scripts/ensure-serve.sh" } ] }
+]
+```
+
+It keeps the same exit-code invariant as `capture-hook-event.sh` (always exit 0,
+never a byte on stdout/stderr — a `SessionStart` hook's stdout is injected into
+the model's context), passes `--config claude-usage.json` iff the file exists,
+and never *stops* the server — sessions ending is not a signal the dashboard
+should go away. Several sessions starting at once produce one server: the
+pidfile's `noclobber` claim settles it, and where it does not — a *stale*
+pidfile raced by several sessions — the port bind does, since `serve` binds
+before it ingests and the redundant process exits at that point. Logs land
+outside the repo:
+`~/Library/Logs/claude-usage/ensure-serve.{out,err}.log` on macOS,
+`${XDG_STATE_HOME:-~/.local/state}/claude-usage/` elsewhere.
+
+The probe is `curl` where there is one (with `--noproxy`, or an `http_proxy` in
+the environment answers for the loopback and the dashboard never starts) and
+bash's own `/dev/tcp` where there is not, so a slim Linux image without curl
+still auto-starts. It follows `CLAUDE_USAGE_HOST`, so the address probed and the
+address bound cannot disagree. The spawn goes
+through `setsid` on Linux so the server survives its session's process group
+being torn down (macOS has no `setsid`, and `nohup` covers the terminal-close
+case there). Tunables via env: `CLAUDE_USAGE_PORT`, `CLAUDE_USAGE_INTERVAL`,
+`CLAUDE_USAGE_BUN`, and `CLAUDE_USAGE_HOST` (unset = serve's own `0.0.0.0`; set
+`127.0.0.1` to keep a lazily-started dashboard off the LAN).
+
 **Views.** Projects overview (default): a sortable, grouped tree of every
 project — last activity (with a green live dot for activity in the last 10
 min), cost this week, total cost, a share-of-spend bar, and the host as a pill
