@@ -3,13 +3,67 @@
 > Part of the [claude-usage docs](../README.md#documentation). What the panel
 > does with these events is [live-sessions.md](./live-sessions.md).
 
-Install this on **every machine** whose sessions should appear in the LIVE
-panel — the capture scripts are what produce the signal.
+Do this on **every machine** whose sessions should appear in the LIVE panel,
+including the dashboard host — the capture scripts are what produce the signal.
+
+## Setup, in order
+
+1. **Run the installer** (host-agnostic; it picks `localhost` on the dashboard
+   host and the dashboard's Tailscale IP elsewhere):
+
+   ```bash
+   bash deploy/install-capture-scripts.sh
+   ```
+
+   It wires the two **status-line** captures — `capture-session-heartbeat.sh`
+   (the money rail and context %) and `capture-ratelimits.sh` (the 5h/weekly
+   gauges) — and symlinks `capture-needs-attention.sh` without registering it.
+   The `~/.claude/*.sh` captures are always symlinks into this checkout, so it
+   has to outlive the install. Details of what it touches:
+   [live-sessions.md](./live-sessions.md#live-sessions) step 2.
+
+2. **Paste the two hook blocks** it prints into `~/.claude/settings.json` —
+   [the Notification hook](#rollout-registering-the-notification-hook) (the red
+   dot) and [the ten hook events](#rollout-registering-the-ten-hook-events)
+   (working/idle, the tool tail, tombstones). **Merge into an existing `"hooks"`
+   object; never replace one** — the same array usually also holds
+   [the dashboard auto-starter](./dashboard.md#auto-start-with-the-first-claude-session-sessionstart-hook).
+
+3. **Alias the host** on the dashboard host: add its `hostname -s` to
+   `hostAliases` in `claude-usage.json` and restart, or its sessions group under
+   a raw hostname of their own (`/api/live`'s `unaliasedHosts`, plus a startup
+   warning). See [cross-machine.md](./cross-machine.md#config).
+
+4. **On a push-only host only**, install the reaper job
+   (`deploy/com.rune.claude-usage-reap.plist`) — the dashboard host sweeps
+   in-process and needs nothing. See
+   [The pid reaper](#the-pid-reaper-sessions-that-die-without-saying-so) for
+   what it does and [`deploy/README.md`](../deploy/README.md) for the per-host
+   table.
+
+5. **Verify**, from the dashboard host:
+
+   ```bash
+   # armed sessions: hooksFirstSeenIso non-null, inferred false
+   curl -s localhost:8787/api/live | jq '.hosts[].sessions[] | {sessionId, state, hooksFirstSeenIso, inferred}'
+   # the sweep is reporting: lastReaperIso non-null
+   curl -s localhost:8787/api/live | jq '.hosts[] | {host, lastReaperIso, reaperExamined, reaperReaped}'
+   ```
+
+   A host that never got step 2 is not broken — its sessions fall back to the
+   inference layer and the panel marks them `· no hooks` — but its idle sessions
+   vanish after 15 minutes.
+
+Step 6 is optional: [forwarding the two attention-worthy events](#forwarding-the-two-events-notifycommand)
+off the page.
 
 ## Forwarding the two events (`notifyCommand`)
 
-The panel is a page you have to be looking at. The two states above are worth
-knowing about when you are *not*, so an optional config field forwards them:
+The panel is a page you have to be looking at. The two attention-worthy states —
+a session [waiting for a human](./live-sessions.md#needs-attention-the-red-dot)
+and one that has [probably finished](./live-sessions.md#probably-finished) — are
+worth knowing about when you are *not*, so an optional config field forwards
+them:
 
 ```json
 "notifyCommand": ["/opt/homebrew/bin/terminal-notifier", "-title", "Claude", "-message", "check the dashboard"]

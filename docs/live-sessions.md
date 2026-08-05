@@ -509,8 +509,8 @@ finished" push is not.
 
 Installing the hooks that produce all of the above, forwarding the two
 attention-worthy events off the page, and the pid reaper that removes sessions
-which died without saying so, are in
-[live-hooks.md](./live-hooks.md).
+which died without saying so, are in [live-hooks.md](./live-hooks.md) — start
+with its [Setup, in order](./live-hooks.md#setup-in-order) checklist.
 
 ## Live subagents (`agents[]`)
 
