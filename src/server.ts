@@ -847,7 +847,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
 
 // Single self-contained page. Inline CSS, dark-friendly; the JS is served from
 // /app.js (bundled from webclient.ts). No CDN, no external assets.
-const INDEX_HTML = `<!doctype html>
+// EXPORTED for test/stylesheet.test.ts and nothing else. The sheet inside this
+// string has no compiler — `tsc` sees a string, the browser sees CSS — so the
+// only way to assert anything about it in the suite is to hand it over.
+export const INDEX_HTML = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -2623,6 +2626,222 @@ const INDEX_HTML = `<!doctype html>
   @media (max-width: 560px) {
     .sp-palette { top: 0; width: 100vw; max-height: 100vh; height: 100%; border-radius: 0; }
     .search-open-kbd { display: none; }
+  }
+
+  /* ========================================================================
+     THE PHONE LAYOUT (portrait). One block rather than a rule tucked beside
+     each subject, because unlike the three other 560px blocks in this sheet
+     (.sheet-stats, .row-top .limit-cards, .sp-palette above — each a local
+     tweak to one component) this one is a different ARRANGEMENT of the live
+     panel, and it is only legible read end to end.
+
+     IT SITS LAST ON PURPOSE. Everything here overrides a base rule declared
+     above it at equal specificity, so source order is what makes it win. The
+     only thing after it is the reduced-motion block, which must stay last for
+     its own documented reason.
+
+     WHAT IT IS FOR, measured in headless Chrome at 393x852 (iPhone 15,
+     portrait) against the real dashboard on 2026-08-05:
+
+       * The document was 748px wide in a 393px viewport — the page scrolled
+         sideways and every panel was half off-screen.
+       * On a live row, .live-rail alone measured 329px inside a row whose
+         content box is 311px. Both other cells were therefore squeezed to
+         WIDTH 0: .live-main (twisty, dot, project, title, model, age — which
+         session this is) and .live-marks (what it is doing). The row rendered
+         as four money columns and nothing else.
+
+     The rail is not at fault. Its four fixed tracks are what let the money be
+     read straight down the panel, and that is worth more than it costs at
+     every width this panel was designed for. 12ch + 11ch + 13ch + 8ch is
+     simply more than a 393px phone has, so on a phone the row stops being one
+     line.
+
+     LANDSCAPE IS NOT FIXED BY THIS BLOCK, AND IS NOT FINE. 560px was chosen as
+     the portrait breakpoint the sheet already had, which leaves iPhone 15
+     landscape (852px) on the desktop layout. Measured there against this same
+     corpus: .live-main is 178px, and after the twisty (12), the dot (8), the
+     title's 12ch floor (90.7) and the age, .live-proj is squeezed to
+     WIDTH 0 on two rows of three and 11.2px on the third — the project name is
+     gone entirely, and the title is cut to its floor. That is the same defect
+     as portrait's, one step less severe: portrait loses the whole identity
+     cell, landscape loses only the project half of it.
+     It is left alone on purpose, not because it works: the reader asked for
+     portrait first and reported landscape as usable, and widening this block to
+     cover 852 would put the stacked layout on any desktop window under 900px
+     too. See "Known gap" in docs/dashboard.md — the fix is a decision about
+     breakpoints, not a missing rule. The 561-747px band has the ORIGINAL bug in
+     full (at 700px the document is 747px wide and .live-main is 73px).
+
+     THIS SHEET HAS NO COMPILER (see the repo CLAUDE.md, and test/stylesheet.
+     test.ts, which exists because an orphaned comment tail in this block's
+     prototype silently deleted a whole rule while tsc and 1600 tests stayed
+     green). After touching anything below, load the page on a phone and look.
+     ======================================================================== */
+  @media (max-width: 560px) {
+    /* 24px of side padding on a 393px screen is 12% of the viewport spent on
+       nothing. The clip is a guard, not a fix: with everything below in place
+       the document measures exactly 393px with no uncontained overflow, and
+       this only catches a future row whose content is wider than anything in
+       the corpus today. */
+    body { overflow-x: hidden; }
+    header { padding: 10px 12px; gap: 8px 14px; }
+    main { padding: 12px 12px 48px; }
+    .panel { padding: 12px; overflow-x: auto; }
+
+    /* THE HEADER IS WHAT STANDS BETWEEN THE READER AND THE LIVE PANEL, and on
+       a phone that is most of the complaint: with only the padding fixed, the
+       first live row began 690px down an 852px screen. So the header keeps
+       what a glance needs (who, when, the four totals) and sheds what only a
+       sit-down session uses — the "activity window" caption above a control
+       whose own buttons say what it is. */
+    .header-right { gap: 10px 14px; width: 100%; }
+    .window-bar-label { display: none; }
+    .window-bar-total { margin-left: auto; }
+    /* Four totals as a 4-up grid, not a wrapping flex row: at 28px of gap they
+       wrapped 3 + 1, spending a whole line on ALL TIME. */
+    .hstats {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 4px 8px; width: 100%;
+    }
+    .hstat .val { font-size: 13px; }
+    .hstat .label { font-size: 9px; }
+    .search-open { order: 2; }
+
+    /* THE ORDERED SCALES SCROLL IN THEIR OWN BOX rather than wrapping. The
+       activity window measured 723px and the tab strip 423px; both are peers
+       in a fixed order (1h 3h 6h 12h 24h 7d 30d — Projects … MCP), and an
+       ordered scale broken over rows reads as several groups.
+       The tab strip needs "width: auto" as well as the overflow, because its
+       base rule is "width: fit-content": such a box sizes to its children and
+       never notices the parent it is overflowing, so it has to be told to take
+       the width it is given before it can be told to scroll inside it. */
+    .hwindow { width: 100%; }
+    .window-bar { width: 100%; flex-wrap: wrap; gap: 6px 10px; }
+    .seg { overflow-x: auto; max-width: 100%; }
+    .seg button { flex: 0 0 auto; }
+    .tabs { width: auto; max-width: 100%; overflow-x: auto; }
+    .tab { flex: 0 0 auto; }
+    .seg, .tabs { scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+    .seg::-webkit-scrollbar, .tabs::-webkit-scrollbar { display: none; }
+    /* AND A FADE AT THE RIGHT EDGE, because a scroll box with no scrollbar and
+       no half-visible item is indistinguishable from a complete one. Measured
+       at 393px: the window scale is 475px of content in a 367px box (3m, 6m and
+       1y entirely off, with 30d ending 7px before the edge so nothing peeks)
+       and the tab strip is 421px (MCP entirely off). Overlay scrollbars on iOS
+       appear only DURING a scroll, so without this the only way to discover
+       either is a blind sideways swipe on something that looks finished.
+
+       ONLY ON THE TWO THAT ACTUALLY OVERFLOW. CSS cannot ask "are you
+       scrollable", and the first version of this masked every ".seg" — which
+       put a fade over the word "Tokens" in the two-button Cost/Tokens control
+       beside it (112px of content in a 112px box). A fade there is a worse bug
+       than the one it fixes: it promises content that does not exist.
+       ":first-of-type" is the window scale because ".window-bar" holds exactly
+       two divs, the scale then Cost/Tokens, and only the first can overflow —
+       eleven options against two. If a third is ever added here, this selector
+       is the thing to revisit. */
+    .window-bar .seg:first-of-type, .tabs {
+      -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+      mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+    }
+
+    /* ------------------------------------------------- the live panel's row --
+       Four lines, in the order the questions get asked:
+         line 1   which session is this, and how long has it been like that
+         line 2   what is it called
+         line 3   what is it doing
+         line 4   the four figures
+       .live-parent already lays its three cells out with flex, so giving it
+       "flex-wrap: wrap" and each cell a 100% basis is the whole mechanism.
+       (A row can be three lines when it has nothing to say on line 3 — an idle
+       session with no tool tail and no markers. Measured heights for the four
+       rows of the acceptance corpus: 130, 96, 100 and 80px.)
+
+       THE PADDING IS SPLIT because these two rows are not the same size of
+       thing. A parent gets 8px, which is what puts the shortest row (80px)
+       comfortably past a 44px touch target without a min-height — an earlier
+       cut of this block carried "min-height: 44px" and it was INERT, since the
+       shortest row this layout can produce is already 80px. A subagent row
+       keeps a tighter 4px: its base is 2px (see .live-krow above), and sharing
+       the parent's selector silently gave it 8px — 12px taller per row, which
+       across the twelve subagents a fanned-out session can draw is ~144px of
+       scroll spent on padding, on the most vertically constrained device there
+       is. 4px is still double the base, which the wrapped rows need. */
+    .live-parent, .live-krow { flex-wrap: wrap; row-gap: 2px; }
+    .live-parent { padding: 8px 6px; }
+    .live-krow { padding: 4px 6px; }
+
+    /* .live-main WRAPS TOO, and stacking the three cells was not enough
+       without it: the identity cell still had to fit the project AND the title
+       on one 331px line. The title is elastic and the project shrinks to
+       nothing — deliberately, see the .live-proj note above, because on a
+       desktop the TITLE is the scarce one. On a phone that inverts, and rows
+       rendered as "claud…" and "claude-…": two different sessions,
+       indistinguishable, on the one panel whose job is to tell them apart.
+       The project is the identity here — it is short, it is the folder you
+       would attach to, and there are rarely more than a handful on screen. The
+       title is prose, and prose can have a line of its own. */
+    .live-main { flex: 1 1 100%; min-width: 0; flex-wrap: wrap; row-gap: 1px; }
+    .live-main .live-proj { flex: 0 1 auto; max-width: 100%; }
+    .live-main .live-title { flex: 1 1 100%; min-width: 0; order: 2; padding-left: 20px; }
+    /* Everything that is not the project or the title stays on line 1. */
+    .live-main .live-attach, .live-main .live-age { order: 1; }
+    .live-main .live-age { margin-left: auto; }
+    /* The model is a fact the drill-down carries, and on a phone it costs a
+       fifth of the identity line to say the same thing on every row. */
+    .live-main .live-model { display: none; }
+
+    /* The 20px indents below clear the TWISTY COLUMN — its 12px box plus the
+       row's 8px gap, the same 20px the panel's own left edge arithmetic counts
+       (see the .live-main note above). Measured at 393px: the twisty sits at
+       x=31, the dot at x=51, and every indented line starts at x=51 — level
+       with the dot, and 16px short of the project name at x=67.
+       Level with the DOT and not with the project on purpose: the project is
+       the only variable-width thing on line 1, so indenting to it would give
+       the panel a left edge that moved from row to row. */
+    .live-marks { flex: 1 1 100%; max-width: 100%; min-width: 0; order: 3;
+      padding-left: 20px; flex-wrap: wrap; row-gap: 1px; }
+    .live-tool { max-width: 100%; }
+
+    /* THE RAIL keeps being a grid — the money still reads straight down the
+       panel, which is the whole point of it — but its tracks become fractions
+       of the phone's width instead of character counts that add up to more
+       than the screen. Cost stays first and stays emphatic. */
+    .live-rail {
+      order: 4; flex: 1 1 100%; width: 100%;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, .6fr);
+      gap: 6px; padding-left: 20px; font-size: 11px;
+    }
+    .live-rail > * { overflow: hidden; text-overflow: ellipsis; }
+    .live-rail .live-cost { font-size: 13px; }
+
+    /* THE ATTENTION MESSAGE IS THE REASON TO READ THIS PANEL ON A PHONE, so it
+       is the one string here allowed to WRAP rather than ellipsise. It is the
+       hook's own words — "Claude needs your permission to use Bash (rm -rf
+       node_modules)" — and it shares .live-marks with the compacting chip and
+       the honesty markers, which on a 331px line left it as "Claude needs your
+       permission…": the half that says something is wrong, without the half
+       that says what. A clipped tool tail costs a detail; a clipped permission
+       prompt costs the trip to the laptop the phone was meant to save. */
+    .live-attn-msg {
+      flex: 1 1 100%; max-width: 100%;
+      white-space: normal; overflow: visible; text-overflow: clip;
+    }
+
+    /* The subagent rows, one size down. Their desktop indent is 36px, which is
+       11% of a 331px row spent before the first character; 20px is the same
+       column the other indents here use, so the tree lines up with them.
+       The elbow narrows with it, and 12px is MEASURED CLEARANCE rather than a
+       proportion: .live-kid::before draws the vertical at left:13px, so the
+       elbow ends at 13 + 12 = 25px and the child row's text begins at 26px.
+       One pixel of margin — tightening either number further makes them touch,
+       which is why this pair is stated rather than derived. */
+    .live-kid { padding-left: 20px; }
+    .live-kid::after { width: 12px; }
+    .live-kdesc { flex: 1 1 100%; order: 2; padding-left: 14px; }
+    .live-krow .live-tool { flex: 1 1 100%; order: 3; padding-left: 14px; }
+    .live-krow .live-rail { order: 4; flex: 1 1 100%; width: 100%; padding-left: 14px; }
   }
   /* REDUCED MOTION, and it has to be HERE — after every rule above that starts
      an animation. The sheet's other reduced-motion block sits ~350 lines up,

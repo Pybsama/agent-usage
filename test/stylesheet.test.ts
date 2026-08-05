@@ -1,0 +1,174 @@
+import { describe, expect, test } from "bun:test";
+import { INDEX_HTML } from "../src/server";
+
+/**
+ * THE STYLESHEET HAS NO COMPILER. It is a ~1800-line template literal inside
+ * `src/server.ts`: `tsc` sees a string and the full suite never renders it, so a
+ * malformed rule ships green. That is not hypothetical — the repo's CLAUDE.md
+ * records a stylesheet break on 2026-07-31 that `tsc` and 1115 tests could not
+ * see, and the phone-layout block below was written twice because an orphaned
+ * comment tail silently deleted an entire rule while the suite stayed green.
+ *
+ * These are structural guards, deliberately cheap and deliberately not a
+ * substitute for loading the page. They check the two things that have actually
+ * gone wrong here: comment delimiters that do not balance (which swallows
+ * whatever rule follows), and braces that do not balance (which swallows the
+ * rest of the sheet).
+ *
+ * WHAT THEY DO NOT CATCH, established by mutating the sheet and re-running:
+ * a dropped semicolon (which kills the two declarations either side of it) and
+ * a misspelled property (`flex-warp`) both pass all of these. CSS ignores a bad
+ * declaration silently and so, necessarily, does any guard that is not a full
+ * parser plus a renderer. Loading the page is what covers those.
+ */
+const STYLE = (() => {
+  const open = INDEX_HTML.indexOf("<style>");
+  const close = INDEX_HTML.indexOf("</style>", open);
+  if (open < 0 || close < 0) throw new Error("no <style> block in INDEX_HTML");
+  return INDEX_HTML.slice(open + "<style>".length, close);
+})();
+
+/** The sheet with comments stripped the way a CSS parser strips them. */
+const RULES = STYLE.replace(/\/\*[\s\S]*?\*\//g, "");
+
+function lineOf(index: number): number {
+  return STYLE.slice(0, index).split("\n").length;
+}
+
+describe("the dashboard stylesheet", () => {
+  test("comment delimiters balance, so no rule is swallowed", () => {
+    // Walked rather than counted: `/*` inside an open comment is not a nested
+    // open, and a stray `*/` outside one is the exact failure this guards.
+    let i = 0;
+    let open = -1;
+    const strays: number[] = [];
+    while (i < STYLE.length - 1) {
+      const two = STYLE.slice(i, i + 2);
+      if (open < 0 && two === "/*") {
+        open = i;
+        i += 2;
+        continue;
+      }
+      if (open < 0 && two === "*/") strays.push(i);
+      if (open >= 0 && two === "*/") {
+        open = -1;
+        i += 2;
+        continue;
+      }
+      i++;
+    }
+    expect(strays.map(lineOf)).toEqual([]);
+    expect(open >= 0 ? `unclosed comment opened at line ${lineOf(open)}` : "balanced").toBe(
+      "balanced",
+    );
+  });
+
+  test("braces balance, so no block runs past its end", () => {
+    let depth = 0;
+    let firstNegative = -1;
+    for (let i = 0; i < RULES.length; i++) {
+      if (RULES[i] === "{") depth++;
+      else if (RULES[i] === "}") {
+        depth--;
+        if (depth < 0 && firstNegative < 0) firstNegative = i;
+      }
+    }
+    expect(firstNegative < 0 ? "no unmatched close" : `unmatched } near ${firstNegative}`).toBe(
+      "no unmatched close",
+    );
+    expect(depth).toBe(0);
+  });
+
+  test("no backticks — the whole sheet is one template literal", () => {
+    // A backtick here terminates the literal and turns the rest of the page
+    // into a syntax error, which IS caught by tsc; the point of asserting it
+    // is that the fix is "rewrite the comment", not "escape it".
+    expect(STYLE).not.toContain("`");
+  });
+});
+
+describe("the phone layout (portrait, <= 560px)", () => {
+  /** Every `@media (max-width: 560px)` block body, in source order. */
+  const phoneBlocks = (() => {
+    const out: string[] = [];
+    const marker = "@media (max-width: 560px)";
+    let from = 0;
+    for (;;) {
+      const at = RULES.indexOf(marker, from);
+      if (at < 0) break;
+      let i = RULES.indexOf("{", at);
+      let depth = 0;
+      const start = i;
+      for (; i < RULES.length; i++) {
+        if (RULES[i] === "{") depth++;
+        else if (RULES[i] === "}" && --depth === 0) break;
+      }
+      out.push(RULES.slice(start + 1, i));
+      from = i;
+    }
+    return out;
+  })();
+
+  test("the live-panel rules exist, as rules and not as prose", () => {
+    // The block is what stops a live row rendering as four money columns and
+    // no session identity — .live-rail measured 329px inside a 311px row, and
+    // squeezed .live-main and .live-marks to width 0. Each selector must be
+    // followed by a real declaration block; matching the raw text would have
+    // passed while the rules were commented into oblivion.
+    const body = phoneBlocks.join("\n");
+    const required = [
+      ".live-parent, .live-krow", // the row stops being one flex line
+      ".live-main", // identity gets its width back
+      ".live-main .live-title", // the title gets a line of its own
+      ".live-marks",
+      ".live-rail", // fractional tracks instead of 44ch of fixed ones
+      ".live-attn-msg", // the permission prompt wraps instead of clipping
+      ".tabs", // the page fits the viewport at all
+      ".hstats",
+    ];
+    const missing = required.filter((sel) => {
+      const esc = sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      // The selector must START a selector — after a brace, a comma or the top
+      // of the block — and not merely appear inside one. Allowing whitespace
+      // before it let ".live-krow .live-rail" satisfy the ".live-rail"
+      // requirement, so deleting the rail's own rule passed this guard.
+      return !new RegExp("(^|[,{}])\\s*" + esc + "\\s*(?:,[^{}]*)?\\{").test(body);
+    });
+    expect(missing).toEqual([]);
+  });
+
+  test("no nested @media widens the block back out", () => {
+    // NOT a general "nothing escapes to desktop" check, which this cannot be:
+    // a rule moved from inside the block to just after its closing brace is
+    // balanced, parses fine, and passes every guard in this file. Only the
+    // UNBALANCED variant is caught, by the brace test above. What is checked
+    // here is narrower and real — that no nested @media re-widens the
+    // condition from within.
+    // The property this test is named for is established by measurement, not
+    // here: at 852px and 1440px a live row is 178/235/329 and 594/408/329 with
+    // flex-wrap: nowrap and the rail's four fixed tracks. See docs/dashboard.md.
+    for (const body of phoneBlocks) expect(body).not.toContain("@media");
+  });
+
+  test("560px is the one phone breakpoint, not a drifting family of them", () => {
+    // Four blocks share it today (.sheet-stats, .row-top .limit-cards,
+    // .sp-palette, and the layout above). A fifth written at 600 or 480 would
+    // put two phone layouts in play at widths between them, which is the kind
+    // of thing only a real device catches.
+    const widths = [...RULES.matchAll(/@media\s*\(max-width:\s*(\d+)px\)/g)].map((m) => m[1]);
+    expect([...new Set(widths)].sort()).toEqual(["1100", "560", "820"]);
+    expect(phoneBlocks.length).toBe(4);
+  });
+
+  test("the rail keeps all four money columns", () => {
+    // The alignment invariant survives the restack: every row of the panel —
+    // a session's line and each of its subagents' — still draws four tracks,
+    // so the figures read straight down the panel. Narrowing them is allowed;
+    // dropping one is the thing that would quietly break the invariant.
+    const rail = phoneBlocks
+      .join("\n")
+      .match(/\.live-rail\s*\{[^}]*grid-template-columns:([^;]*);/);
+    expect(rail).not.toBeNull();
+    expect(rail![1].match(/minmax\(/g)?.length).toBe(4);
+  });
+});

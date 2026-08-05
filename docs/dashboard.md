@@ -274,3 +274,113 @@ missing from its family's ladder in `src/format.ts` — add it there** (newest
 first). All un-laddered versions of one family share that single washout shade,
 so until they are added two unknown versions of a family look identical.
 
+
+## Phone layout (portrait, ≤ 560px)
+
+The dashboard is built for a laptop and has one phone-shaped reader: an iPhone in
+portrait, 393 CSS px. Measured there in headless Chrome before any of this:
+
+| | `/` at 393px, before |
+|---|---|
+| document width | **748px** in a 393px viewport — the page scrolled sideways |
+| `.live-rail` | **329px**, in a row whose content box is **311px** |
+| `.live-main` (twisty, dot, project, title, model, age) | **width 0** |
+| `.live-marks` (what the session is doing) | **width 0** |
+
+That is the whole bug: the rail's four fixed tracks (`12ch 11ch 13ch 8ch`) are
+wider than a phone, so flexbox paid them first and crushed both other cells to
+nothing. A live row rendered as four money columns and no session identity. The
+sideways scroll was the same arithmetic elsewhere — `.tabs`
+(`width: fit-content`, 423px), the activity-window scale (723px), the four
+header totals.
+
+The fix is one `@media (max-width: 560px)` block at the end of the sheet in
+`src/server.ts`. On a phone the live row stops being one flex line and becomes
+four: **identity** (dot, project, age) / **title** / **what it is doing** /
+**the four figures**. The rail stays a four-track grid — the money still reads
+straight down the panel, which is the whole point of it — but its tracks become
+fractions of the phone's width instead of character counts.
+
+Two decisions worth knowing:
+
+- **The project name stops shrinking and the title gets its own line.** On the
+  desktop sheet `.live-proj` deliberately has no floor, because there the *title*
+  is the scarce one. On a phone that inverts: rows rendered as `claud…` and
+  `claude-…`, two sessions indistinguishable on the one panel whose job is to
+  tell them apart.
+- **The attention message wraps instead of ellipsising** — the only string on
+  this panel allowed to. It is the hook's own words about what a session is
+  blocked on, and clipped to `Claude needs your permission…` it costs the trip to
+  the laptop the phone was meant to save.
+
+**Landscape (852px) and every desktop width are untouched**, and that is verified
+rather than asserted: at 852px and 1440px a live row measures cells
+`178/235/329` and `594/408/329` with `flex-wrap: nowrap` and the rail's four
+fixed tracks — the same as the sheet without this block. At 393px the same row
+measures `331/331/331`, `wrap`, and four fractional tracks.
+
+### Known gap: landscape and the 561–747px band
+
+Untouched is not the same as fine. **iPhone 15 landscape is 852px, and there the
+project name is gone.** Measured against the acceptance corpus at 852px:
+`.live-proj` is **width 0** on two rows of three and 11.2px on the third, and
+`.live-title` is cut to its 12ch floor (90.7px). `.live-main` gets 178px, and the
+twisty (12) + dot (8) + title floor (90.7) + age + four 8px gaps already exceed
+it — so the project, which alone has no floor, absorbs the whole squeeze. It is
+the same defect as portrait's, one step less severe: portrait loses the entire
+identity cell, landscape loses the project half of it.
+
+**561–747px has the original bug in full.** At 700px the document is 747px wide
+in a 700px viewport (so it scrolls sideways) and `.live-main` is 73px; at 561px
+`.live-main` is 0. A half-width laptop window or an iPhone SE in landscape (667)
+lands in that band.
+
+Neither is a missing rule — both are a decision about where the breakpoint goes.
+Raising it from 560 to ~900 would cover portrait, landscape and the band in one
+move, at the cost of putting the stacked layout on any desktop window under
+900px. That is a real trade (the panel documents 1100px as its designed floor,
+so 900–1100 is already tight but functional), and it was left for the reader
+rather than taken silently: portrait was the stated priority and landscape was
+reported as usable.
+
+### Working on this sheet
+
+**It has no compiler.** The whole stylesheet is a template literal; `tsc` sees a
+string and the suite never renders it, so a malformed rule ships green. This
+block was written twice because an orphaned comment tail silently deleted an
+entire rule while `tsc` and 1600 tests stayed green — the symptom looked like a
+flexbox subtlety and was debugged as one.
+
+`test/stylesheet.test.ts` guards the structural half: comment delimiters and
+braces balance, the load-bearing selectors resolve to real rules, no nested
+`@media` widens the block back out, and the rail still declares four tracks. It
+is a guard, not acceptance.
+
+Acceptance is loading the page and looking. The awkward part is that the row
+worth looking at — one blocked on a permission prompt, with a long project name
+and a long title — is rarely in the live corpus when you want it, and live state
+is in-memory, so a second server on another port starts with an empty panel.
+`scripts/seed-live-fixture.ts` posts it through the real ingresses:
+
+```bash
+# --host 127.0.0.1 matters: the serve default is 0.0.0.0, which would put a
+# scratch server full of fake sessions on the tailnet (cf. the wildcard-host
+# bug fixed in #92).
+bun run src/main.ts serve --db /tmp/scratch.db --port 8788 --interval 0 \
+  --host 127.0.0.1
+bun run scripts/seed-live-fixture.ts --base http://127.0.0.1:8788
+```
+
+The script **refuses** any non-loopback host, port 8787, or a bare port — a
+mistyped port would not just add fake rows to the real dashboard, it would take
+the `/api/attention` → `applyDerived` → `notifyCommand` path and could push a
+real notification about a session that does not exist.
+
+It **cannot seed subagents**: the panel reads a session's agents from the DB
+(`store.liveSessionAgents`), not from any ingress. To look at a nested row, wrap
+`fetch` in the browser and edit the `/api/live` response — `renderLivePanel`
+builds the tree from whatever it is handed.
+
+When measuring, **assert the page is ready before trusting a number**: against a
+500MB DB the first paint takes ~14s, and a page still showing "Loading…" reports
+zero overflow very convincingly.
