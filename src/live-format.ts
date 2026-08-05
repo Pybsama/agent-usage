@@ -302,9 +302,9 @@ export function reaperNote(
   if (refused) {
     why.push(
       "The >50% safety valve REFUSED a mass reap: the sweep believed more than " +
-        "half this host's registered sessions were dead. Either its `ps` check is " +
-        "broken or the machine really did empty — until it is resolved, rows the " +
-        "sweep believes are dead are still on this panel.",
+        "half the claude processes this host has registered were dead. Its `ps` " +
+        "check may be broken, or the machine really did empty — until it is " +
+        "resolved, rows the sweep believes are dead are still on this panel.",
     );
   }
   if (exemption) {

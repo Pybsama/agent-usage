@@ -32,16 +32,31 @@
 #      start time — the number was recycled, the session was not.
 #
 # THE SAFETY VALVE. A pass that would mark MORE THAN HALF of this host's
-# current-boot sessions gone is refused outright. Its ONE exemption is a
+# current-boot claude PROCESSES gone is refused outright. Its ONE exemption is a
 # VERIFIED empty `pgrep -x claude` (terminal app quit, kill -9 sweep — neither
 # changes kern.boottime): `pgrep` must have RUN and exited 1, because "no pgrep
 # on PATH" is not the same statement as "no claude on this host" and must not
 # unlock a wipe. The stale-boot cohort is NOT an exemption from that test — it
 # reaps unconditionally on its own evidence, and the current-boot ratio test runs
-# regardless. The denominator is CURRENT-BOOT REGISTRY ENTRIES, not live pids:
-# the pid-alive reading would give an all-dead pass — the one most worth refusing
-# — an empty denominator that no ratio test can catch. Logout is not a valve
-# case; it arrives as `SessionEnd{reason:logout}` on the ordinary event path.
+# regardless. Logout is not a valve case; it arrives as
+# `SessionEnd{reason:logout}` on the ordinary event path.
+#
+# THE DENOMINATOR IS THE DISTINCT PIDS OF CURRENT-BOOT ENTRIES — not live pids,
+# and not entries. Live pids would give an all-dead pass, the one most worth
+# refusing, an empty denominator no ratio test can catch. ENTRIES are session
+# ids, and `/clear` mints a new id on the SAME process (see point 2 of
+# src/reaper.ts's header), so one terminal closing retires every id that process
+# accumulated: measured on the mini 2026-08-05, pid 6966 held 3 of the host's 4
+# entries and its ordinary exit scored 75%, was refused, and then re-refused
+# every later pass because the corpses stayed in the denominator. A pid that
+# also has a LIVE entry is kept out of the numerator for the same reason — a
+# recycled number is not a death.
+#
+# THIS SCRIPT AND src/reaper.ts ARE THE SAME ALGORITHM, and this host may be
+# running ONLY this copy. `test/reap-sessions.test.ts` drives the real script
+# against a stubbed `ps`/`pgrep`/`sysctl` for exactly the cases below; a change
+# to the valve in one file that is not made in the other is a divergence that
+# only shows up as a wedged panel on a push-only machine.
 #
 # EVERY PROBE FAILS CLOSED. One batched `ps` names every live pid in the
 # registry; a pid missing from its output is dead, but a `ps` that could not be
@@ -92,6 +107,26 @@ MAX_ENTRIES="${CLAUDE_USAGE_REGISTRY_MAX_ENTRIES:-512}"
 
 command -v curl >/dev/null 2>&1 || exit 0
 
+# Add $2 to the space-framed pid list named by $1, if it is not already there.
+# No forks: this runs once per registry entry, and the per-entry `sed` this file
+# already deleted once is the reason that matters.
+pid_add() {
+  case "${!1}" in
+    *" $2 "*) ;;
+    *) eval "$1=\"\${$1}\$2 \"" ;;
+  esac
+}
+
+# How many pids are in the space-framed list $1 but not in the list $2.
+pid_count_excluding() {
+  _n=0
+  for _p in $1; do
+    case "$2" in *" $_p "*) continue ;; esac
+    _n=$((_n + 1))
+  done
+  printf '%s' "$_n"
+}
+
 now_ms="$(perl -MTime::HiRes -e 'printf("%.0f", Time::HiRes::time()*1000)' 2>/dev/null || true)"
 case "$now_ms" in ''|*[!0-9]*) now_ms="$(( $(date +%s) * 1000 ))" ;; esac
 
@@ -99,8 +134,15 @@ boot_now="$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*[^a-z]sec *= *\([0
 case "$boot_now" in ''|*[!0-9]*) boot_now="" ;; esac
 
 examined=0
-current=0        # the valve's denominator: entries from the CURRENT boot
+current=0        # current-boot ENTRIES — reported, but NOT the valve's ratio
 dead_current=0
+# The valve's actual unit, as distinct-pid lists (space-delimited, ` ` framed on
+# both sides so a `case` glob cannot match a substring of a longer pid). Entries
+# are session ids and `/clear` mints a new one on the SAME process, so counting
+# entries made one terminal closing look like a mass reap — see the header.
+cur_pids=" "
+dead_pids=" "
+live_pids=" "
 stale_boot=0
 unknown=0        # entries whose pid could not be probed — never reaped
 skipped=0        # entries past MAX_ENTRIES
@@ -269,6 +311,8 @@ while [ "$i" -lt "$examined" ]; do
     # whose comm happens to be claude is what the boot check exists to catch.
     if [ "$same_proc" = 1 ] && [ -n "$start" ]; then
       current=$((current + 1))
+      pid_add cur_pids "$pid"
+      pid_add live_pids "$pid"
     elif [ "$ps_ok" = 0 ]; then
       # A cross-check the probe could not answer is not a cross-check. The
       # stale-boot verdict reaps unconditionally, outside the valve, on a
@@ -276,6 +320,7 @@ while [ "$i" -lt "$examined" ]; do
       # asked. A broken `ps` degrades every other verdict to `unknown`; this
       # one must degrade with them rather than escalate to a host-wide wipe.
       current=$((current + 1))
+      pid_add cur_pids "$pid"
       unknown=$((unknown + 1))
     else
       stale_boot=$((stale_boot + 1))
@@ -285,12 +330,16 @@ while [ "$i" -lt "$examined" ]; do
   fi
 
   current=$((current + 1))
+  pid_add cur_pids "$pid"
   if [ "$ps_ok" = 0 ]; then
     # Probe failure is not a death certificate.
     unknown=$((unknown + 1))
   elif [ "$same_proc" = 0 ]; then
     dead_current=$((dead_current + 1))
     dead_ids="${dead_ids}${sid} "
+    pid_add dead_pids "$pid"
+  else
+    pid_add live_pids "$pid"
   fi
 done
 
@@ -298,7 +347,13 @@ done
 # The valve. Scoped to the CURRENT-BOOT cohort: the stale-boot entries reap on
 # their own evidence and are not what the ratio test is about.
 # ---------------------------------------------------------------------------
-if [ "$current" -gt 0 ] && [ $((dead_current * 2)) -gt "$current" ]; then
+# Counted in PROCESSES, not entries, and a pid that also has a live current-boot
+# entry is left out of the numerator — it demonstrably has a running claude on
+# it, so a recycled number does not read as a death. Both rules mirror
+# `planReap` in src/reaper.ts exactly; the two must not drift.
+cur_procs="$(pid_count_excluding "$cur_pids" " ")"
+dead_procs="$(pid_count_excluding "$dead_pids" "$live_pids")"
+if [ "$cur_procs" -gt 0 ] && [ $((dead_procs * 2)) -gt "$cur_procs" ]; then
   # RC-CHECKED, not `if ! pgrep`. Exit 1 is "ran, matched nothing" — the one
   # answer that exempts a mass reap. Exit 127 (no pgrep on PATH), a fork failure
   # or any other status is NOT that answer, and treating it as one would let the

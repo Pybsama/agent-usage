@@ -186,6 +186,46 @@ describe("reap-sessions.sh and the safety valve", () => {
     expect(got.reports[0]).toMatchObject({ refused: true, reaped: 0, exemption: null });
   });
 
+  test("PARITY: one process's session ids count once — the mini, 2026-08-05", async () => {
+    // The shell copy is the ONLY reaper on a push-only host, so the pid-counting
+    // fix in src/reaper.ts's planReap is worthless here unless it is made twice.
+    // Same scenario as the TypeScript test of the same name: `/clear` gave pid
+    // 6966 three session ids, so its ordinary exit was scored 75% dead and
+    // refused, and the corpses then re-refused every later pass. By process it
+    // is 1 dead of 2.
+    const d = registry({
+      "928ccc97": entry(6966),
+      "d797c1ce": entry(6966),
+      "14ba3141": entry(6966),
+      "4a85f365": entry(3286),
+    });
+    const got = await pass(d, { alive: [3286], pgrepStatus: 0 });
+    expect(got.reaped.sort()).toEqual(["14ba3141", "928ccc97", "d797c1ce"]);
+    expect(got.reports[0]).toMatchObject({ refused: false, reaped: 3 });
+    expect(readdirSync(d)).toEqual(["4a85f365"]);
+  });
+
+  test("PARITY: the same count of entries on DISTINCT pids is still refused", async () => {
+    // The other half of the pair — the threshold did not move, only the unit.
+    const d = registry({ a: entry(6966), b: entry(6967), c: entry(6968), e: entry(3286) });
+    const got = await pass(d, { alive: [3286], pgrepStatus: 0 });
+    expect(got.reaped).toEqual([]);
+    expect(got.reports[0]).toMatchObject({ refused: true, reaped: 0 });
+  });
+
+  test("PARITY: a RECYCLED pid with a live entry is not counted dead", async () => {
+    // `ps` reports one fixed start time, so the entry recording a different one
+    // is the dead predecessor of the pid and the other is its live occupant.
+    // Counting pid 2 as dead would score 1/1 and refuse forever.
+    const d = registry({
+      old: entry(2, { start: "Sat Jul 5 09:00:00 2026" }),
+      now: entry(2),
+    });
+    const got = await pass(d, { alive: [2], pgrepStatus: 0 });
+    expect(got.reaped).toEqual(["old"]);
+    expect(got.reports[0]).toMatchObject({ refused: false });
+  });
+
   test("EXEMPT: pgrep exit 1 — it RAN and matched nothing — lets an all-dead pass through", async () => {
     const d = registry({ a: entry(1), b: entry(2) });
     const got = await pass(d, { alive: [], pgrepStatus: 1 });

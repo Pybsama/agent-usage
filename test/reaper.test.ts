@@ -271,14 +271,14 @@ describe("the >50% safety valve", () => {
     expect(plan.dead.map((e) => e.sessionId)).toEqual(["a", "b"]);
   });
 
-  test("the DENOMINATOR is current-boot ENTRIES, not live pids", () => {
+  test("the DENOMINATOR is drawn from REGISTERED entries, not live pids", () => {
     // The subtle one. If the denominator were "entries whose pid is alive", an
     // all-dead pass would be 2/0 — no ratio, no refusal, and the valve would be
     // silently disabled on the exact pass it exists for. Here, with a claude
     // still running (so no exemption), an all-dead pass must be REFUSED.
     const entries = [entry("a", { pid: 1 }), entry("b", { pid: 2 })];
     const plan = planReap(entries, ctx({ 9: CLAUDE }));
-    expect(plan.currentBootEntries).toBe(2);
+    expect(plan.currentBootProcesses).toBe(2);
     expect(plan.refused).toBe(true);
     expect(plan.dead).toEqual([]);
   });
@@ -300,6 +300,66 @@ describe("the >50% safety valve", () => {
     // 2 of 2 current-boot entries dead, with a claude running: refused, and the
     // four corpses did not dilute it into looking like 2 of 6.
     expect(plan.refused).toBe(true);
+  });
+
+  test("ONE PROCESS'S SESSION IDS COUNT ONCE — the mini, 2026-08-05", () => {
+    // The measured regression. `/clear` mints a new session id on the SAME
+    // claude process, so pid 6966 owned three of this host's four entries. When
+    // that one terminal closed, the entry-counting valve scored 3/4 = 75% and
+    // refused — and the three corpses then stayed in the denominator and
+    // re-refused every subsequent pass until the 36 h registry backstop.
+    // By process it is 1 dead of 2, which is not a mass reap at all.
+    const entries = [
+      entry("928ccc97", { pid: 6966 }),
+      entry("d797c1ce", { pid: 6966 }),
+      entry("14ba3141", { pid: 6966 }),
+      entry("4a85f365", { pid: 3286 }),
+    ];
+    const plan = planReap(entries, ctx({ 3286: CLAUDE }));
+    expect(plan.currentBootEntries).toBe(4);
+    expect(plan.currentBootProcesses).toBe(2);
+    expect(plan.deadProcesses).toBe(1);
+    expect(plan.refused).toBe(false);
+    expect(plan.dead.map((e) => e.sessionId)).toEqual(["928ccc97", "d797c1ce", "14ba3141"]);
+  });
+
+  test("...but the SAME COUNT of entries on DISTINCT pids is still refused", () => {
+    // The other half of the pair, and the reason the valve is worth keeping:
+    // three dead processes out of four is the pass this test exists to block,
+    // and it must score identically to how it always did. Only the grouping
+    // changed, not the threshold.
+    const entries = [
+      entry("a", { pid: 6966 }),
+      entry("b", { pid: 6967 }),
+      entry("c", { pid: 6968 }),
+      entry("d", { pid: 3286 }),
+    ];
+    const plan = planReap(entries, ctx({ 3286: CLAUDE }));
+    expect(plan.currentBootProcesses).toBe(4);
+    expect(plan.deadProcesses).toBe(3);
+    expect(plan.refused).toBe(true);
+    expect(plan.dead).toEqual([]);
+  });
+
+  test("a RECYCLED pid with a LIVE entry is NOT counted dead", () => {
+    // Entry a recorded pid 1; that process exited and a new claude was given the
+    // same number, which entry b recorded. Counting pid 1 in the numerator
+    // because SOME entry for it is dead would score 1/1 = 100% and refuse — and
+    // since both verdicts are stable across passes it would refuse identically
+    // forever, stranding a's row for the full 36 h registry backstop. The very
+    // wedge this change exists to remove, so the live reading wins: pid 1 has a
+    // running claude on it and is not evidence of a death.
+    const OTHER = "Sat Jul 4 09:00:00 2026";
+    const entries = [
+      entry("a", { pid: 1, startedAt: START }),
+      entry("b", { pid: 1, startedAt: OTHER }),
+    ];
+    const plan = planReap(entries, ctx({ 1: { comm: "claude", startedAt: OTHER } }));
+    expect(plan.currentBootProcesses).toBe(1);
+    expect(plan.deadProcesses).toBe(0);
+    expect(plan.refused).toBe(false);
+    // ...and a's row, which really is gone, is reaped rather than stranded.
+    expect(plan.dead.map((e) => e.sessionId)).toEqual(["a"]);
   });
 
   test("FAIL CLOSED: a pgrep that could not be RUN exempts nothing", () => {

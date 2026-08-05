@@ -37,11 +37,16 @@
 //      is not `claude`, or whose start time no longer matches, is a DIFFERENT
 //      process wearing a dead session's number — the session is gone.
 //   4. A MASS REAP IS ALMOST ALWAYS A BUG. The valve refuses any pass that would
-//      mark more than half this host's CURRENT-BOOT sessions gone, and the only
-//      thing that exempts it is a VERIFIED "no `claude` process exists on this
-//      machine at all". The reboot cohort is not an exemption from that test at
-//      all — it is a separate, unconditional reap of the entries whose boot
-//      generation is stale; see `planReap`.
+//      mark more than half this host's CURRENT-BOOT claude PROCESSES gone, and
+//      the only thing that exempts it is a VERIFIED "no `claude` process exists
+//      on this machine at all". The reboot cohort is not an exemption from that
+//      test at all — it is a separate, unconditional reap of the entries whose
+//      boot generation is stale; see `planReap`.
+//      PROCESSES, not entries, because of point 2: one process that has been
+//      `/clear`ed twice owns three session ids, so counting entries made ONE
+//      terminal closing read as a 75% mass reap. Measured on the mini
+//      2026-08-05 — pid 6966 held 3 of 4 entries, the valve refused, and the
+//      three corpses then sat on the panel refusing every subsequent pass.
 //   5. EVERY PROBE FAILS CLOSED. `ps` that could not be run, `pgrep` that is
 //      missing, a timeout — none of them are answers, and the whole module is
 //      built so that "unknown" never reads as "dead" and never as "no claude on
@@ -218,13 +223,29 @@ export interface ReaperPlan {
    */
   unknown: number;
   /**
-   * The valve's denominator: entries whose boot generation is the current one.
+   * The same, counted in the valve's own unit. Held alongside `unknown` rather
+   * than replacing it: with this, `currentBootProcesses` and `deadProcesses`
+   * account for the whole denominator, which the entry count cannot do once one
+   * pid owns several unprobeable entries.
+   */
+  unknownProcesses: number;
+  /**
+   * Entries whose boot generation is the current one.
    *
    * Reported because it is the number that makes a refusal explicable, and
    * because getting it wrong is the subtle failure mode this design names
    * explicitly — see `planReap`.
    */
   currentBootEntries: number;
+  /**
+   * The valve's denominator: DISTINCT PIDS among those entries.
+   *
+   * Below `currentBootEntries` exactly when some process owns more than one
+   * session id, which `/clear` makes routine — see `planReap`.
+   */
+  currentBootProcesses: number;
+  /** The valve's numerator: distinct pids among the current-boot dead. */
+  deadProcesses: number;
 }
 
 /**
@@ -328,13 +349,27 @@ export function judgeEntry(
 /**
  * Decide which entries this pass would reap, and whether the valve allows it.
  *
- * THE VALVE'S DENOMINATOR IS CURRENT-BOOT ENTRIES, NOT LIVE PIDS. It is the
- * distinction the whole valve hangs on: "live" here means "a registry entry from
- * this boot that has not been reaped yet", because the pid-alive reading would
- * make an all-dead pass — the exact pass most worth refusing — a division with
- * an empty denominator, which no ratio test can catch. Pre-reboot entries are
- * excluded from the denominator too, or a stack of corpses from three boots ago
- * would make every future mass reap look like a small fraction of a large host.
+ * THE VALVE'S DENOMINATOR IS THE DISTINCT PIDS OF CURRENT-BOOT ENTRIES — not
+ * live pids, and (since 2026-08-05) not entries. Two separate mistakes are
+ * being avoided, and the fix for each is what makes the other tempting:
+ *
+ *   * NOT LIVE PIDS. "Live" cannot mean "pid still running", because then an
+ *     all-dead pass — the exact pass most worth refusing — is a division with
+ *     an empty denominator, which no ratio test can catch. So the denominator
+ *     is drawn from REGISTERED entries, dead ones included. Pre-reboot entries
+ *     are excluded, or a stack of corpses from three boots ago would make every
+ *     future mass reap look like a small fraction of a large host.
+ *   * NOT ENTRIES. Entries are session ids, and pid → sessionId is many-to-one
+ *     (point 2 in the file header: `/clear` mints a new id on the same
+ *     process). Deaths arrive per PROCESS, so one terminal closing retires
+ *     every id that process accumulated — and the entry count read that as a
+ *     mass reap. Measured on the mini 2026-08-05: pid 6966 held 3 of the host's
+ *     4 entries, so its ordinary exit scored 75% and was refused, whereupon the
+ *     three corpses stayed in the denominator and re-refused every later pass
+ *     until the 36 h `REGISTRY_MAX_AGE_MS` backstop. By pid it is 1 of 2, which
+ *     passes. The refusal this test exists for — something really did kill most
+ *     of the host's claudes — still scores the same, because those are distinct
+ *     processes.
  *
  * THE REBOOT COHORT IS NOT AN EXEMPTION, since PR 45's review round. It used to
  * be: one stale-boot entry anywhere in the registry set `exemption = "reboot"`
@@ -375,13 +410,27 @@ export function planReap(entries: RegistryEntry[], ctx: ReaperContext): ReaperPl
   const staleBoot = verdicts.filter(([, v]) => v === "stale-boot").map(([e]) => e);
   const deadCurrent = currentBoot.filter(([, v]) => v === "dead").map(([e]) => e);
 
+  // THE RATIO IS OVER PIDS, and a pid with a LIVE current-boot entry is not in
+  // the numerator even when another entry recorded that same number before it
+  // was recycled. That pid demonstrably has a running claude on it, so it is
+  // not evidence of a death — and counting it as one was its own wedge: the
+  // recycled entry's verdicts are stable across passes, so the pass refused
+  // identically forever, which is the shape this whole change is removing.
+  const currentBootPids = new Set(currentBoot.map(([e]) => e.pid));
+  const livePids = new Set(
+    currentBoot.filter(([, v]) => v === "alive").map(([e]) => e.pid),
+  );
+  const deadPids = new Set(
+    deadCurrent.map((e) => e.pid).filter((pid) => !livePids.has(pid)),
+  );
+
   let refused = false;
   let exemption: ValveExemption | null = null;
   // Strictly MORE than half. A host with one session, whose one session died, is
   // 100% and must still be reapable — which is why the exemption exists and why
   // `no-claude` is the one that covers it: one dead session on an otherwise
   // claude-less machine passes on the exemption, not on the ratio.
-  if (currentBoot.length > 0 && deadCurrent.length * 2 > currentBoot.length) {
+  if (currentBootPids.size > 0 && deadPids.size * 2 > currentBootPids.size) {
     if (ctx.claudePresence() === "none") exemption = "no-claude";
     else refused = true;
   }
@@ -397,7 +446,12 @@ export function planReap(entries: RegistryEntry[], ctx: ReaperContext): ReaperPl
     refused,
     exemption,
     currentBootEntries: currentBoot.length,
+    currentBootProcesses: currentBootPids.size,
+    deadProcesses: deadPids.size,
     unknown: currentBoot.filter(([, v]) => v === "unknown").length,
+    unknownProcesses: new Set(
+      currentBoot.filter(([, v]) => v === "unknown").map(([e]) => e.pid),
+    ).size,
   };
 }
 

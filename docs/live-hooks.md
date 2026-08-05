@@ -236,17 +236,34 @@ never dead: those entries are kept and counted, so a host whose `ps` is broken
 reaps nothing rather than everything.
 
 > **The >50% safety valve.** A pass that would mark more than half of this host's
-> current-boot sessions gone is refused outright. Its one exemption is a
-> *verified* empty `pgrep -x claude` — it ran and exited 1 (terminal app quit,
+> current-boot claude **processes** gone is refused outright. Its one exemption is
+> a *verified* empty `pgrep -x claude` — it ran and exited 1 (terminal app quit,
 > `kill -9` sweep, neither of which changes `kern.boottime`); a `pgrep` that
 > could not be run exempts nothing. The reboot cohort is **not** an exemption
 > from this test: those entries reap unconditionally on their own evidence, and
 > the current-boot ratio test runs regardless, so one leftover pre-reboot entry
-> can no longer disable the valve for the rest of the day. The denominator is
-> **current-boot registry entries, not live pids**: the pid-alive reading would
-> give an all-dead pass — the one most worth refusing — an empty denominator that
-> no ratio test can catch. Logout is not a valve case; it arrives as
-> `SessionEnd{reason: "logout"}` on the ordinary event path.
+> can no longer disable the valve for the rest of the day.
+>
+> The denominator is **the distinct pids of current-boot registry entries** — not
+> live pids, and (since 2026-08-05) not entries. Live pids would give an all-dead
+> pass, the one most worth refusing, an empty denominator that no ratio test can
+> catch. Entries would count *session ids*, and pid → session id is many-to-one:
+> `/clear` mints a new id on the same process, so one terminal closing retires
+> every id that process accumulated. Measured on the mini: pid 6966 held 3 of the
+> host's 4 entries, so its ordinary exit scored 75%, was refused, and the three
+> corpses then sat in the denominator re-refusing every later pass until the 36 h
+> registry backstop. By pid it is 1 of 2, which passes — while a *real* wipe,
+> being distinct processes, still scores exactly as it did. A pid that has a
+> **live** current-boot entry is kept out of the numerator even when an older
+> entry recorded the same number before it was recycled: that pid demonstrably
+> has a running `claude` on it, so it is not evidence of a death, and counting it
+> as one wedged the pass forever exactly as the entry count did. Logout is not a
+> valve case; it arrives as `SessionEnd{reason: "logout"}` on the ordinary event
+> path.
+>
+> `scripts/reap-sessions.sh` implements the **same** valve for push-only hosts,
+> where it is the only reaper there is; `test/reap-sessions.test.ts` drives the
+> real script against these cases so the two copies cannot drift.
 >
 > **The server has its own bound**, because the valve above runs on the *sender*
 > and is therefore advisory: `Reaped` is refused (200, `outcome: "refused"`) once
