@@ -6,7 +6,8 @@
 // INJECTED INTO THE MODEL'S CONTEXT, so a chatty success is as much a bug as
 // a noisy failure. The second is idempotence: a port that already answers
 // must mean "probe and stop" (no spawn, no pidfile), and a quiet port must
-// mean exactly one spawn even from the stale-pidfile state.
+// mean a spawn — one, in the ordinary case; see the concurrency tests for why
+// no exact count is promised.
 //
 // The spawn tests never start the real server: CLAUDE_USAGE_BUN points at a
 // stub that records its argv and sleeps, which is enough to assert both what
@@ -24,7 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const SCRIPT = join(import.meta.dir, "..", "scripts", "ensure-serve.sh");
 const REPO_ROOT = join(import.meta.dir, "..");
@@ -95,16 +96,19 @@ function baseEnv(home: string, port: string): Record<string, string> {
  * does not look like the server to `ps`, and a concurrent session would then
  * judge the pidfile stale and start a second one.
  *
- * `exec` so the pid the script recorded is the pid that is actually blocking,
- * and reaping the pidfile takes the whole stub with it.
+ * `exec` so the pid the script recorded is the pid that is actually blocking.
+ * The trailing marker is per-test-home and exists only so `reapStubs` can find
+ * every stub a test started, including the extras the concurrency cases spawn.
  */
-const STUB_TAIL = `exec /bin/sh -c 'while :; do sleep 1; done' "$2"\n`;
+const stubMarker = (home: string): string => `ensure-serve-stub-${basename(home)}`;
+const stubTail = (home: string): string =>
+  `exec /bin/sh -c 'while :; do sleep 1; done' "$2" '${stubMarker(home)}'\n`;
 
 /** A fake bun that records its argv (one arg per line) and stays alive. */
 function makeStubBun(home: string): { bin: string; argvFile: string } {
   const bin = join(home, "stub-bun");
   const argvFile = join(home, "stub-bun.argv");
-  writeFileSync(bin, `#!/bin/bash\nprintf '%s\\n' "$@" > "${argvFile}"\n${STUB_TAIL}`);
+  writeFileSync(bin, `#!/bin/bash\nprintf '%s\\n' "$@" > "${argvFile}"\n${stubTail(home)}`);
   chmodSync(bin, 0o755);
   return { bin, argvFile };
 }
@@ -163,18 +167,48 @@ async function waitFor(pred: () => boolean, ms = 3000): Promise<boolean> {
   return pred();
 }
 
-/** Kill whatever pid the script recorded, so no stub outlives its test. */
-function reapPidfile(home: string): void {
-  const pidfile = join(stateDir(home), "ensure-serve.pid");
-  if (!existsSync(pidfile)) return;
-  const pid = Number(readFileSync(pidfile, "utf8").trim());
-  if (Number.isInteger(pid) && pid > 1) {
+/**
+ * Kill every stub this test started, not just the one in the pidfile.
+ *
+ * The pidfile records ONE pid, and the concurrency cases deliberately spawn
+ * more than one — so reaping by pidfile left 2-3 immortal `while :; do sleep 1`
+ * processes behind per suite run, forever. They carry `<repo>/src/main.ts` in
+ * their argv, which is exactly the shape the script's `alive()` accepts as a
+ * running dashboard: leftover test processes could convince a real hook that
+ * the server was already starting. Match on the stub's own marker instead.
+ */
+function reapStubs(home: string): void {
+  const marker = stubMarker(home);
+  const out = Bun.spawnSync({ cmd: [Bun.which("pgrep") ?? "/usr/bin/pgrep", "-f", marker] }).stdout.toString();
+  for (const line of out.trim().split("\n")) {
+    const pid = Number(line.trim());
+    if (!Number.isInteger(pid) || pid <= 1) continue;
     try {
       process.kill(pid, "SIGKILL");
     } catch {
       // already gone
     }
   }
+}
+
+/**
+ * The stub's argv, once it is completely written.
+ *
+ * `> file` truncates at open, so waiting only for the file to EXIST read it in
+ * the empty window before the stub's `printf` lands: an intermittent
+ * `argv[indexOf("--port") + 1]` of undefined. Waiting for "serve" closes that
+ * window because the stub writes every argument in ONE printf — it is not a
+ * general guarantee that the line is whole, and would stop guarding if the stub
+ * ever split its write.
+ */
+async function argvOf(stub: { argvFile: string }): Promise<string[]> {
+  const read = () =>
+    existsSync(stub.argvFile)
+      ? readFileSync(stub.argvFile, "utf8").trim().split("\n").filter(Boolean)
+      : [];
+  const ok = await waitFor(() => read().includes("serve"));
+  expect(ok).toBe(true);
+  return read();
 }
 
 describe("ensure-serve.sh", () => {
@@ -206,8 +240,7 @@ describe("ensure-serve.sh", () => {
       expect(r.code).toBe(0);
       expect(r.stdout).toBe("");
       expect(r.stderr).toBe("");
-      expect(await waitFor(() => existsSync(stub.argvFile))).toBe(true);
-      const argv = readFileSync(stub.argvFile, "utf8").trim().split("\n");
+      const argv = await argvOf(stub);
       expect(argv[0]).toBe("run");
       // The FULL path, not a suffix: `//src/main.ts` also ends with
       // "/src/main.ts", and that is exactly what a mis-derived REPO produces.
@@ -219,7 +252,7 @@ describe("ensure-serve.sh", () => {
       expect(existsSync(pidfile)).toBe(true);
       expect(readFileSync(pidfile, "utf8").trim()).toMatch(/^\d+$/);
     } finally {
-      reapPidfile(home);
+      reapStubs(home);
     }
   });
 
@@ -237,9 +270,9 @@ describe("ensure-serve.sh", () => {
     try {
       const r = await run({ ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin });
       expect(r.code).toBe(0);
-      expect(await waitFor(() => existsSync(stub.argvFile))).toBe(true);
+      expect((await argvOf(stub)).length).toBeGreaterThan(0);
     } finally {
-      reapPidfile(home);
+      reapStubs(home);
     }
   });
 
@@ -290,7 +323,7 @@ describe("ensure-serve.sh", () => {
       expect(r.code).toBe(0);
       expect(r.stdout).toBe("");
       expect(r.stderr).toBe("");
-      expect(await waitFor(() => existsSync(stub.argvFile))).toBe(true);
+      expect((await argvOf(stub)).length).toBeGreaterThan(0);
       // Asserting the ARGV, not merely that something spawned: `dirname` is not
       // on this PATH, and the version of this test that only checked "a spawn
       // happened" was green while the script was spawning `bun run //src/main.ts`
@@ -298,7 +331,7 @@ describe("ensure-serve.sh", () => {
       const argv = readFileSync(stub.argvFile, "utf8").trim().split("\n");
       expect(argv[1]).toBe(join(REPO_ROOT, "src", "main.ts"));
     } finally {
-      reapPidfile(home);
+      reapStubs(home);
     }
   });
 
@@ -359,12 +392,11 @@ describe("ensure-serve.sh", () => {
     const script = fakeRepo(home, { config: true });
     try {
       await run({ ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin }, script);
-      expect(await waitFor(() => existsSync(stub.argvFile))).toBe(true);
-      const argv = readFileSync(stub.argvFile, "utf8").trim().split("\n");
+      const argv = await argvOf(stub);
       expect(argv).toContain("--config");
       expect(argv[argv.indexOf("--config") + 1]).toBe(join(home, "repo", "claude-usage.json"));
     } finally {
-      reapPidfile(home);
+      reapStubs(home);
     }
   });
 
@@ -374,14 +406,13 @@ describe("ensure-serve.sh", () => {
     const script = fakeRepo(home);
     try {
       await run({ ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin }, script);
-      expect(await waitFor(() => existsSync(stub.argvFile))).toBe(true);
-      const argv = readFileSync(stub.argvFile, "utf8").trim().split("\n");
+      const argv = await argvOf(stub);
       expect(argv).not.toContain("--config");
       // Nor a --host: absent means serve's own default, the same bind the
       // launchd plist gets. CLAUDE_USAGE_HOST is the only way this path moves it.
       expect(argv).not.toContain("--host");
     } finally {
-      reapPidfile(home);
+      reapStubs(home);
     }
   });
 
@@ -402,9 +433,9 @@ describe("ensure-serve.sh", () => {
         all_proxy: `http://127.0.0.1:${proxy.port}`,
       });
       expect(r.code).toBe(0);
-      expect(await waitFor(() => existsSync(stub.argvFile))).toBe(true);
+      expect((await argvOf(stub)).length).toBeGreaterThan(0);
     } finally {
-      reapPidfile(home);
+      reapStubs(home);
       proxy.stop(true);
     }
   });
@@ -423,37 +454,49 @@ describe("ensure-serve.sh", () => {
     try {
       const r = await run({ ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin });
       expect(r.code).toBe(0);
-      expect(await waitFor(() => existsSync(stub.argvFile))).toBe(true);
+      expect((await argvOf(stub)).length).toBeGreaterThan(0);
     } finally {
-      reapPidfile(home);
+      reapStubs(home);
     }
   });
 
   /**
-   * The concurrency contract, which is deliberately not "exactly one" in both
-   * states — see the long note in the script. Clean state is exact and is what
-   * runs on a machine whose sessions start together. From a stale pidfile the
-   * `ps` that judges staleness costs ~10ms, and a session finishing it late
-   * drops a file the earlier one re-created; the port bind is the real mutual
-   * exclusion, so an extra bun loses it and exits. What must hold is that the
-   * pidfile still collapses eight sessions to a small number, and never to
-   * zero — a stale file must not wedge the hook.
+   * The concurrency contract: the pidfile COLLAPSES concurrent sessions, it does
+   * not serialise them. Sessions read it at the same moment and then diverge
+   * across tens of milliseconds of external forks, so more than one can conclude
+   * that nothing is running; the port bind is the real mutual exclusion and the
+   * extra bun exits there. What must hold is that eight sessions do not become
+   * eight servers, and never become zero.
    */
-  for (const [label, seed, exact] of [
-    ["from a clean state", false, true],
-    ["from a stale pidfile", true, false],
-  ] as Array<[string, boolean, boolean]>) {
-    test(`concurrent sessions ${label}: ${exact ? "exactly one spawn" : "collapses, never wedges"}`, async () => {
+  for (const [label, seed, ceiling] of [
+    ["from a clean state", false, 2],
+    ["from a stale pidfile", true, 8],
+  ] as Array<[string, boolean, number]>) {
+    test(`concurrent sessions ${label}: collapses, never wedges`, async () => {
       // The regression underneath this: the old unconditional `rm -f "$PIDFILE"`
       // also ran when the file did not exist yet, so a loser deleted the
-      // winner's fresh claim and both spawned. Measured before the fix at 10x25:
-      // 80 spawns where 25 were expected; the clean-state case below is 0/40
-      // deviations after it.
+      // winner's fresh claim and both spawned — 80 spawns from an expected 25 at
+      // 10x25.
+      //
+      // The ceilings are measured, not guessed. 10 rounds of 8 sessions, spawn
+      // counts with the fix and with that `rm -f` restored:
+      //
+      //   clean state    fixed 1,1,1,1,1,1,1,1,1,1   regressed 2,3,3,3,4,4,4,5,5,2
+      //   stale pidfile  fixed 1,2,2,2,2,2,3,4,4     regressed 1,2,3,3,3,3,3,4,4
+      //
+      // So the clean state gets a real bound at 2 — one above the single 2 CI
+      // has produced with the fix in, and below most of the regressed range. The
+      // stale distributions overlap completely, so any number there would encode
+      // the runner's timing rather than the contract; that arm only asserts the
+      // two things that are always true. An earlier version of this asserted
+      // `exactly 1` (CI refuted it) and then `< 8` for both, which a fully
+      // regressed script passed 8 times out of 8 — a bound that cannot fail is
+      // not a test.
       const home = tempHome();
       const marker = join(home, "spawns");
       // Appends one line per spawn; a single short write is atomic enough to count.
       const bin = join(home, "counting-bun");
-      writeFileSync(bin, `#!/bin/bash\necho spawn >>"${marker}"\n${STUB_TAIL}`);
+      writeFileSync(bin, `#!/bin/bash\necho spawn >>"${marker}"\n${stubTail(home)}`);
       chmodSync(bin, 0o755);
       const dir = stateDir(home);
       mkdirSync(dir, { recursive: true });
@@ -465,21 +508,30 @@ describe("ensure-serve.sh", () => {
       try {
         const env = { ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: bin };
         await Promise.all(Array.from({ length: 8 }, () => run(env)));
-        await waitFor(() => existsSync(marker));
-        const spawns = existsSync(marker)
-          ? readFileSync(marker, "utf8").trim().split("\n").filter(Boolean).length
-          : 0;
-        if (exact) {
-          expect(spawns).toBe(1);
-        } else {
-          // No upper bound asserted on purpose: the script does not promise one
-          // from this state and a number here would only encode today's timing.
-          // What must never happen is zero — a stale pidfile wedging the hook is
-          // the silent-forever failure this whole file exists to prevent.
-          expect(spawns).toBeGreaterThanOrEqual(1);
+        // Wait for a 300 ms quiet window rather than returning on the first
+        // spawn line, which is what `waitFor(exists)` did — a second spawn still
+        // in flight was invisible and the exactly-one assertion could pass while
+        // the invariant was broken. Not a proof of quiescence; a spawn arriving
+        // later than the window would still be missed. Bounded: the eight script
+        // processes are all awaited first, so at most eight lines can appear.
+        const count = () =>
+          existsSync(marker)
+            ? readFileSync(marker, "utf8").trim().split("\n").filter(Boolean).length
+            : 0;
+        await waitFor(() => count() > 0);
+        let settled = count();
+        for (;;) {
+          await Bun.sleep(300);
+          const now = count();
+          if (now === settled) break;
+          settled = now;
         }
+        // Never zero: a pidfile that wedges the hook is the silent-forever
+        // failure this whole file exists to prevent.
+        expect(settled).toBeGreaterThanOrEqual(1);
+        expect(settled).toBeLessThanOrEqual(ceiling);
       } finally {
-        reapPidfile(home);
+        reapStubs(home);
       }
     });
   }
@@ -493,11 +545,165 @@ describe("ensure-serve.sh", () => {
         { ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin, CLAUDE_USAGE_HOST: "127.0.0.1" },
         script,
       );
-      expect(await waitFor(() => existsSync(stub.argvFile))).toBe(true);
-      const argv = readFileSync(stub.argvFile, "utf8").trim().split("\n");
+      const argv = await argvOf(stub);
       expect(argv[argv.indexOf("--host") + 1]).toBe("127.0.0.1");
     } finally {
-      reapPidfile(home);
+      reapStubs(home);
+    }
+  });
+
+  test("a ~/.curlrc with 'fail' does not put -f back", async () => {
+    // curl reads $HOME/.curlrc unless told not to, so a user's `fail` line
+    // reintroduced the exact bug the 500 test above guards: a live server
+    // answering 500 exited 22, "port is down", and the hook spawned a doomed
+    // second bun every session. `-q` is the fix.
+    const home = tempHome();
+    const stub = makeStubBun(home);
+    writeFileSync(join(home, ".curlrc"), "fail\n");
+    const server = Bun.serve({ port: 0, fetch: () => new Response("nope", { status: 500 }) });
+    try {
+      const r = await run({ ...baseEnv(home, String(server.port)), CLAUDE_USAGE_BUN: stub.bin });
+      expect(r.code).toBe(0);
+      expect(existsSync(stub.argvFile)).toBe(false);
+      expect(existsSync(join(stateDir(home), "ensure-serve.pid"))).toBe(false);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("CLAUDE_USAGE_HOST='*': normalised to 0.0.0.0, which Bun.serve accepts", async () => {
+    // `*` used to be treated as a wildcard by the probe and passed through
+    // verbatim to serve — but `Bun.serve({hostname:"*"})` throws, so it meant
+    // spawning a bun that dies, once per session, forever, with the pidfile
+    // left on the corpse. The assertion below is the fix; the one above it is
+    // why the fix has to be a translation and not a pass-through.
+    expect(() => Bun.serve({ hostname: "*", port: 0, fetch: () => new Response("x") })).toThrow();
+    const home = tempHome();
+    const stub = makeStubBun(home);
+    const script = fakeRepo(home);
+    try {
+      await run(
+        { ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin, CLAUDE_USAGE_HOST: "*" },
+        script,
+      );
+      const argv = await argvOf(stub);
+      expect(argv[argv.indexOf("--host") + 1]).toBe("0.0.0.0");
+    } finally {
+      reapStubs(home);
+    }
+  });
+
+  test("a directory that is not the checkout: no spawn, and it says why", async () => {
+    // The `[ -f "$REPO/src/main.ts" ]` guard. Exiting silently here would be the
+    // same shape as the bugs it was added to catch, so it must leave a line.
+    const home = tempHome();
+    const stub = makeStubBun(home);
+    const notARepo = join(home, "not-a-repo");
+    mkdirSync(join(notARepo, "scripts"), { recursive: true });
+    const script = join(notARepo, "scripts", "ensure-serve.sh");
+    writeFileSync(script, readFileSync(SCRIPT, "utf8"));
+    chmodSync(script, 0o755);
+    const r = await run({ ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin }, script);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toBe("");
+    expect(existsSync(stub.argvFile)).toBe(false);
+    expect(existsSync(join(stateDir(home), "ensure-serve.pid"))).toBe(false);
+    const log = join(stateDir(home), "ensure-serve.guard.log");
+    expect(existsSync(log)).toBe(true);
+    expect(readFileSync(log, "utf8")).toContain("does not look like the checkout");
+  });
+
+  test("a symlinked script still resolves to the real checkout", async () => {
+    // Registering ~/bin/x.sh -> <checkout>/scripts/ensure-serve.sh is an obvious
+    // thing to do, and BASH_SOURCE is the path as invoked: without resolving the
+    // link, REPO lands in ~/bin, the guard fires and the hook never runs again.
+    const home = tempHome();
+    const stub = makeStubBun(home);
+    const link = join(home, "linked-ensure-serve.sh");
+    symlinkSync(SCRIPT, link);
+    try {
+      await run({ ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin }, link);
+      const argv = await argvOf(stub);
+      expect(argv[1]).toBe(join(REPO_ROOT, "src", "main.ts"));
+    } finally {
+      reapStubs(home);
+    }
+  });
+
+  test("a claim made through a symlink is recognised, not broken", async () => {
+    // Between winning the pidfile and writing the child's pid, the file holds
+    // the HOOK's own pid — and `ps` reports argv, so under the symlinked
+    // registration the README advertises, a sibling's claim reads as
+    // `/bin/bash <link>` while the script's resolved `$_self` is the real path
+    // in the checkout. Matching only `$_self` judges that claim foreign, breaks
+    // it, and both sessions spawn.
+    //
+    // ASSERT ON THE PIDFILE, not on the spawn. The spawn is backgrounded and the
+    // hook exits before the stub runs, so reading the stub's marker straight
+    // after `run()` returns reports "no spawn" whether or not the bug is present
+    // — which is how an earlier attempt at this test came back green against
+    // both variants and got this defect written off as unreproducible. The
+    // pidfile is written by the hook itself, synchronously, before it exits.
+    const home = tempHome();
+    const stub = makeStubBun(home);
+    const link = join(home, "linked-ensure-serve.sh");
+    symlinkSync(SCRIPT, link);
+    const dir = stateDir(home);
+    mkdirSync(dir, { recursive: true });
+    const pidfile = join(dir, "ensure-serve.pid");
+    // A live process whose command line is what a sibling hook looks like mid-claim.
+    const claimer = Bun.spawn({
+      cmd: ["/bin/sh", "-c", "while :; do sleep 1; done", `/bin/bash ${link} ${stubMarker(home)}`],
+    });
+    cleanupProcs.push(() => claimer.kill("SIGKILL"));
+    expect(
+      await waitFor(() =>
+        Bun.spawnSync({ cmd: ["/bin/ps", "-o", "command=", "-p", String(claimer.pid)] })
+          .stdout.toString()
+          .includes(link),
+      ),
+    ).toBe(true);
+    writeFileSync(pidfile, `${claimer.pid}\n`);
+    try {
+      const r = await run({ ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin }, link);
+      expect(r.code).toBe(0);
+      expect(r.stdout).toBe("");
+      expect(r.stderr).toBe("");
+      // Untouched: the hook deferred. Any other value means it broke the claim
+      // and issued a spawn.
+      expect(readFileSync(pidfile, "utf8").trim()).toBe(String(claimer.pid));
+    } finally {
+      reapStubs(home);
+    }
+  });
+
+  test("setsid where it exists: the spawn goes through it and $! is still the child", async () => {
+    // The Linux arm, which macOS never executes and macOS-only CI therefore
+    // never covers. A shim on PATH stands in for util-linux setsid (which execs
+    // rather than forks when the caller is not a process-group leader, so the
+    // recorded pid is the server's either way).
+    const home = tempHome();
+    const stub = makeStubBun(home);
+    const bin = join(home, "setsid-bin");
+    mkdirSync(bin, { recursive: true });
+    const witness = join(home, "setsid.used");
+    writeFileSync(join(bin, "setsid"), `#!/bin/sh\necho used >"${witness}"\nexec "$@"\n`);
+    chmodSync(join(bin, "setsid"), 0o755);
+    try {
+      await run({
+        ...baseEnv(home, DEAD_PORT),
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        CLAUDE_USAGE_BUN: stub.bin,
+      });
+      expect((await argvOf(stub)).length).toBeGreaterThan(0);
+      expect(existsSync(witness)).toBe(true);
+      const pid = Number(readFileSync(join(stateDir(home), "ensure-serve.pid"), "utf8").trim());
+      const cmd = Bun.spawnSync({ cmd: ["/bin/ps", "-o", "command=", "-p", String(pid)] })
+        .stdout.toString();
+      expect(cmd).toContain(join(REPO_ROOT, "src", "main.ts"));
+    } finally {
+      reapStubs(home);
     }
   });
 

@@ -52,27 +52,33 @@ exec >/dev/null 2>&1
 # `cd "/.."` SUCCEEDED, and `|| exit 0` never fired — every session then spawned
 # `bun run //src/main.ts`, which cannot start, leaving a pidfile pointing at a
 # corpse. Silent, permanent, and invisible behind the exit-code invariant.
-_dir="${BASH_SOURCE[0]%/*}"
-[ "$_dir" = "${BASH_SOURCE[0]}" ] && _dir="."
-REPO="$(cd "$_dir/.." && pwd)" || exit 0
-# If this does not look like the checkout, we have guessed wrong; do nothing.
-[ -f "$REPO/src/main.ts" ] || exit 0
-
-PORT="${CLAUDE_USAGE_PORT:-8787}"
-
-# What to probe. The bind address and the probe address must be the same place,
-# or the script starts a server it then cannot see and does it again next
-# session: CLAUDE_USAGE_HOST=::1 bound v6-only while the probe asked v4. A
-# wildcard bind is reachable on loopback, so that case probes 127.0.0.1.
-PROBE_HOST="${CLAUDE_USAGE_HOST:-127.0.0.1}"
-case "$PROBE_HOST" in
-  0.0.0.0 | "::" | "*") PROBE_HOST="127.0.0.1" ;;
-esac
-# curl needs a bracketed literal for IPv6; /dev/tcp takes it bare.
-case "$PROBE_HOST" in
-  *:*) URL_HOST="[$PROBE_HOST]" ;;
-  *) URL_HOST="$PROBE_HOST" ;;
-esac
+# Follow symlinks first: registering `~/bin/claude-usage-serve -> <checkout>` is
+# an obvious thing to do, and BASH_SOURCE is the path as invoked, so without
+# this the guard below fires and the hook is a silent no-op forever.
+_self="${BASH_SOURCE[0]}"
+# Bounded: a slashless self-referential link (`x -> x`) resolves to itself and
+# would spin here forever, and a hook that HANGS is worse than one that no-ops.
+_hops=0
+while [ -L "$_self" ] && [ "$_hops" -lt 40 ]; do
+  _hops=$((_hops + 1))
+  _link="$(readlink "$_self")" || break
+  case "$_link" in
+    /*) _self="$_link" ;;
+    # Relative target: resolve against the link's own directory — but only if it
+    # has one. `${_self%/*}` returns the whole string when there is no slash in
+    # it, which would have built `ensure-serve.sh/<target>`.
+    *) case "$_self" in
+      */*) _self="${_self%/*}/$_link" ;;
+      *) _self="$_link" ;;
+    esac ;;
+  esac
+done
+_dir="${_self%/*}"
+[ "$_dir" = "$_self" ] && _dir="."
+# `CDPATH=`: the argument is relative and does not start with `./`, so an
+# exported CDPATH — and hooks inherit the user's shell env — makes `cd` land in
+# a decoy directory instead. Measured: a decoy containing `scripts/` won.
+REPO="$(CDPATH='' cd "$_dir/.." && pwd)" || exit 0
 
 # State + logs live OUTSIDE the repo (same reasoning as the Makefile's LOGDIR:
 # a `git clean` or a moved checkout must not eat them): the platform's per-user
@@ -82,6 +88,44 @@ case "$(uname -s)" in
   *) STATE="${XDG_STATE_HOME:-$HOME/.local/state}/claude-usage" ;;
 esac
 mkdir -p "$STATE" || exit 0
+
+# If this does not look like the checkout, we have guessed wrong; do nothing —
+# but SAY SO in the log first. Exiting silently here is the same shape as every
+# other bug this script has had: correct behaviour, permanently invisible.
+#
+# Truncating write to a file of its own, not an append to the error log: this
+# fires on EVERY SessionStart for as long as the misconfiguration lasts, so
+# appending would trade silent-forever for grow-forever. One line, always the
+# current one.
+if [ ! -f "$REPO/src/main.ts" ]; then
+  # Timestamped, because a truncating log is indistinguishable from a stale one
+  # without it: a line left over from a misconfiguration fixed last month reads
+  # exactly like a live complaint from this session.
+  echo "$(date '+%Y-%m-%d %H:%M:%S') ensure-serve: $REPO does not look like the checkout (no src/main.ts); doing nothing" \
+    >"$STATE/ensure-serve.guard.log"
+  exit 0
+fi
+
+PORT="${CLAUDE_USAGE_PORT:-8787}"
+
+# The bind address, and where to probe for it. These must be the same place, or
+# the script starts a server it then cannot see and starts another next session
+# (CLAUDE_USAGE_HOST=::1 bound v6-only while the probe asked v4).
+#
+# `*` is normalised to 0.0.0.0 rather than passed through: the probe accepted it
+# as a wildcard but `Bun.serve({hostname:"*"})` THROWS, so it used to mean spawn
+# a bun that dies, every session, forever — with the pidfile left on the corpse.
+BIND_HOST="${CLAUDE_USAGE_HOST:-}"
+[ "$BIND_HOST" = "*" ] && BIND_HOST="0.0.0.0"
+PROBE_HOST="${BIND_HOST:-127.0.0.1}"
+case "$PROBE_HOST" in
+  0.0.0.0 | "::") PROBE_HOST="127.0.0.1" ;;
+esac
+# curl needs a bracketed literal for IPv6; /dev/tcp takes it bare.
+case "$PROBE_HOST" in
+  *:*) URL_HOST="[$PROBE_HOST]" ;;
+  *) URL_HOST="$PROBE_HOST" ;;
+esac
 
 # Fast path: something already answers on the port — the launchd job, a manual
 # `make run`, or a previous invocation of this script. Done.
@@ -100,9 +144,12 @@ mkdir -p "$STATE" || exit 0
 # proxy, and a proxy's own 502 for the dead port reads as exit 0 — "port is up",
 # forever, on a machine where the dashboard never starts. `-f` used to mask that
 # by accident. Ask the loopback address, always.
+#
+# `-q`: ignore ~/.curlrc. A user's `fail` line there puts `-f` back and restores
+# that bug — measured, a live server answering 500 read as exit 22, "down".
 probe() {
   if command -v curl >/dev/null; then
-    curl -s -m 2 --noproxy '*' -o /dev/null "http://$URL_HOST:$PORT/"
+    curl -q -s -m 2 --noproxy '*' -o /dev/null "http://$URL_HOST:$PORT/"
   else
     (exec 3<>"/dev/tcp/$PROBE_HOST/$PORT")
   fi
@@ -112,24 +159,49 @@ probe && exit 0
 # A start from a moment ago may not have reached its bind yet. The pidfile
 # covers that window; a dead pid means a stale file to drop.
 #
-# BEST-EFFORT, NOT A MUTEX — and the original claim here that it was one was
-# built on a premise that does not hold: `serve` does NOT ingest for minutes
-# before binding. `startServer` calls `Bun.serve` first and only then arms the
-# ingest timer (src/server.ts), so the port is claimed within milliseconds of
-# process start and the OS is the real mutual exclusion. A session that slips
-# through this check spawns a bun that loses the bind, writes one line to the
-# error log and exits. That is why what follows is deliberately simple.
+# BEST-EFFORT, NOT A MUTEX. What makes that acceptable is NOT what the first two
+# versions of this comment claimed, both of which were wrong:
 #
-# Measured, 8 concurrent sessions x 40 rounds: from a clean state, exactly one
-# spawn every round. From a *stale* pidfile, several — the sessions read the
+#  - "serve ingests for minutes before binding" — no. The ingest timer is armed
+#    after `Bun.serve` (src/server.ts).
+#  - "so the port is claimed within milliseconds of process start" — also no.
+#    `serve()` calls `openStore()` BEFORE `startServer()` (src/main.ts), and
+#    openStore runs the migrations. Measured on a 534 MB copy of the production
+#    DB: 841 ms to bind with five migrations pending, ~20 ms with none. The
+#    pending case is the state right after a deploy — exactly when the port is
+#    most likely to be quiet and several sessions to race.
+#
+# What actually holds the line is one level down: every migration in store.ts
+# runs in `BEGIN IMMEDIATE` and re-checks user_version under the write lock,
+# with `busy_timeout = 60000`. Verified by running eight concurrent `serve`
+# processes against a copy of the production DB with all five migrations
+# pending: all eight reported migrating, one won the bind and seven died
+# EADDRINUSE, and afterwards integrity_check was ok, user_version 5, row counts
+# and the host histogram unchanged. A losing process is not inert, though — it
+# can win the write lock and run a cursor-reset migration before it dies at
+# bind, so this is safe given today's migration list rather than structurally.
+# A migration that ever holds the lock past busy_timeout would take the WINNER
+# down too, not just the losers.
+#
+# So: keep the redundant spawns rare (the re-probe below does most of that
+# work), and do not pretend shell can make them impossible.
+#
+# Measured, 8 concurrent sessions x 40 rounds: from a clean state, one spawn
+# every round locally — and then 2 on the first CI run, which is the honest
+# answer. A session can read the pidfile while it holds the winner's own $$, and
+# if the winner's shell exits before that read is judged, the claim looks stale.
+# From a *stale* pidfile, 1-4 — the sessions read the
 # dead pid at the same moment, then diverge across the ~10ms external forks it
 # takes to replace it, and each concludes on its own that nothing is running.
 # Three shapes were tried and measured (rename-and-verify 15/40 rounds
 # over-spawning, atomic-replace 36/40, claim-read-back 31/40, plain 32/40);
 # none of them is a compare-and-swap, which is what would actually be needed.
-# So this stays the simple one. The redundant bun loses the bind and exits, the
-# state a real machine is in when two sessions start together is the clean one,
-# and that path is exact.
+# A fourth — probe AGAIN after winning the claim, on the theory that the session
+# ahead of us has bound by then — was built and measured too: 34 spawns vs 36
+# over 15 rounds of 8, against a stub that really binds. It does not work,
+# because the racers arrive within ~10 ms of each other and bun needs tens of ms
+# (hundreds, with migrations pending) to reach its bind. Do not try it again.
+# So this stays the simple one.
 #
 # `read`, not `cat`, only because it cannot fail for want of a binary. Note it
 # returns non-zero on a final line with no newline while still assigning, hence
@@ -146,10 +218,20 @@ probe && exit 0
 # session read the claim, judge it foreign, break the lock and spawn a second
 # server (2 spawns from 8 sessions, in the concurrency tests below).
 alive() {
+  # pid 0 is the process group, which `kill -0` happily accepts; the ps lookup
+  # then returns nothing and saves us by accident. Reject it on purpose.
+  [ "$1" -gt 1 ] || return 1
   kill -0 "$1" || return 1
   command -v ps >/dev/null || return 0
+  # Both the resolved path and the path as invoked. `ps` reports argv, which
+  # holds whatever was handed to bash, so under the symlinked registration the
+  # README advertises the two DIFFER: a sibling session's claim shows up as
+  # `/bin/bash ~/bin/claude-usage-serve` while $_self is the resolved path in the
+  # checkout. Without BASH_SOURCE here that claim reads as foreign, gets broken,
+  # and BOTH sessions spawn — measured 5/5 claim-broken against 5/5 deferred, and
+  # 2 servers against 1 in the concurrent form. Do not remove it.
   case "$(ps -o command= -p "$1")" in
-    *"$REPO/src/main.ts"* | *"${BASH_SOURCE[0]}"*) return 0 ;;
+    *"$REPO/src/main.ts"* | *"$_self"* | *"${BASH_SOURCE[0]}"*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -181,7 +263,7 @@ args=(run "$REPO/src/main.ts" serve --port "$PORT" --interval "${CLAUDE_USAGE_IN
 [ -f "$REPO/claude-usage.json" ] && args+=(--config "$REPO/claude-usage.json")
 # Unset by default, so the bind address stays serve's own (0.0.0.0, the same one
 # the launchd plist gets) rather than this path quietly disagreeing with it.
-[ -n "${CLAUDE_USAGE_HOST:-}" ] && args+=(--host "$CLAUDE_USAGE_HOST")
+[ -n "$BIND_HOST" ] && args+=(--host "$BIND_HOST")
 
 # The server must outlive this hook process and the terminal the session runs
 # in. `nohup` buys SIGHUP immunity but NOT its own process group — measured: the

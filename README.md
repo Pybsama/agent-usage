@@ -313,24 +313,34 @@ It keeps the same exit-code invariant as `capture-hook-event.sh` (always exit 0,
 never a byte on stdout/stderr — a `SessionStart` hook's stdout is injected into
 the model's context), passes `--config claude-usage.json` iff the file exists,
 and never *stops* the server — sessions ending is not a signal the dashboard
-should go away. Several sessions starting at once produce one server: the
-pidfile's `noclobber` claim settles it, and where it does not — a *stale*
-pidfile raced by several sessions — the port bind does, since `serve` binds
-before it ingests and the redundant process exits at that point. Logs land
-outside the repo:
+should go away. Several sessions starting at once produce one *server*, but not
+necessarily one spawn: the pidfile collapses them and the port bind decides,
+since a redundant `serve` loses the bind and exits. No exact spawn count is
+promised in either direction — see the note in the script for what was measured
+and what four attempts to make it exact cost. Logs land outside the repo:
 `~/Library/Logs/claude-usage/ensure-serve.{out,err}.log` on macOS,
 `${XDG_STATE_HOME:-~/.local/state}/claude-usage/` elsewhere.
 
-The probe is `curl` where there is one (with `--noproxy`, or an `http_proxy` in
-the environment answers for the loopback and the dashboard never starts) and
-bash's own `/dev/tcp` where there is not, so a slim Linux image without curl
-still auto-starts. It follows `CLAUDE_USAGE_HOST`, so the address probed and the
-address bound cannot disagree. The spawn goes
+The probe is `curl` where there is one (with `--noproxy` and `-q`, or an
+`http_proxy` in the environment answers for the loopback, or a `fail` line in
+`~/.curlrc` makes a warming-up dashboard look dead — either way the hook stops
+working and says nothing) and bash's own `/dev/tcp` where there is not, so a
+slim Linux image without curl still auto-starts. It follows `CLAUDE_USAGE_HOST`,
+so the address probed and the address bound cannot disagree. The spawn goes
 through `setsid` on Linux so the server survives its session's process group
 being torn down (macOS has no `setsid`, and `nohup` covers the terminal-close
 case there). Tunables via env: `CLAUDE_USAGE_PORT`, `CLAUDE_USAGE_INTERVAL`,
 `CLAUDE_USAGE_BUN`, and `CLAUDE_USAGE_HOST` (unset = serve's own `0.0.0.0`; set
-`127.0.0.1` to keep a lazily-started dashboard off the LAN).
+`127.0.0.1` to keep a lazily-started dashboard off the LAN; `*` is accepted and
+normalised to `0.0.0.0`, which is what `Bun.serve` will take).
+
+The script resolves symlinks to itself, so registering
+`~/bin/something -> <checkout>/scripts/ensure-serve.sh` works; if it still ends
+up somewhere that is not the checkout it writes one timestamped line to
+`ensure-serve.guard.log` and does nothing, rather than failing invisibly. That
+third log is truncated on each write and so cannot grow; nothing rotates
+`ensure-serve.out.log` or `ensure-serve.err.log`, and a `serve` that loses the
+port bind writes about 19 lines of stack trace to the latter.
 
 **Views.** Projects overview (default): a sortable, grouped tree of every
 project — last activity (with a green live dot for activity in the last 10
