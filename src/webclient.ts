@@ -13,6 +13,7 @@ import {
   effortChangesTimeline,
   effortTooltipLine,
   effortVerdict,
+  firstLine,
   formatCountdown,
   formatDurationMinutes,
   formatRelative,
@@ -20,6 +21,7 @@ import {
   formatTokens,
   formatUsd,
   gutterTail,
+  headline,
   localHm,
   magnitudeTier,
   modelColor,
@@ -142,6 +144,8 @@ import {
   getJSON,
   gutterAgentType,
   LONE_HIGH_SURROGATE_END,
+  MAIN_AGENT,
+  MAIN_LOOP_LABEL,
 } from "./webshared";
 
 // KEEP IN SYNC WITH store.ts / aggregate.ts — the five interfaces flagged below
@@ -4224,18 +4228,22 @@ function timelineEffortRowIds(t: SessionTimeline): (string | null)[] {
 }
 
 /**
- * The agents J/K walks, in start order — every agent that HAS something to open.
+ * The rows J/K walks, in chart order — every row that HAS something to open.
  *
- * Three things it deliberately is not:
+ * THE MAIN LOOP LEADS IT, as `MAIN_AGENT`. It is not in `t.agents` at all
+ * (it is `t.main`), so it is prepended here on the same `t.main !== null` gate
+ * `timelineEffortRowIds` above uses — and it is prepended rather than appended
+ * because it is the first row the chart draws. It has a transcript of its own
+ * now (`/api/session-agent?agent=main`), which is what makes it a destination
+ * instead of the dead row this comment used to describe.
+ *
+ * Two things it deliberately is not:
  *  - not the DRAWN rows. The 40-row cap hides rows without shrinking the
  *    session, so a set built from what is on screen would make J skip agents
  *    that a deep link can reach. Stepping onto a hidden one drops the cap.
- *  - not `t.agents`. A subagent row can carry a null `agentId` — the same case
- *    `timelineEffortRowIds` above filters for — and there is no URL, no fetch
- *    and no sheet for one of those.
- *  - not "every row". `t.main` is not in `t.agents` at all, which is why no
- *    `isMain` test appears here: the main loop has no transcript of its own to
- *    open, and clicking its bar has always done nothing.
+ *  - not `t.agents` plus main. A subagent row can carry a null `agentId` — the
+ *    same case `timelineEffortRowIds` filters for — and there is no URL, no
+ *    fetch and no sheet for one of those.
  *
  * `t.agents` arrives start-sorted from the server, so this preserves that order
  * rather than imposing one — the chart draws the same sequence.
@@ -4245,7 +4253,10 @@ function timelineEffortRowIds(t: SessionTimeline): (string | null)[] {
  * copy. The app reaches it through the sheet's host seam (`agentOrder`).
  */
 export function timelineAgentOrder(t: SessionTimeline): string[] {
-  return t.agents.filter((a) => a.agentId !== null).map((a) => a.agentId!);
+  return [
+    ...(t.main ? [MAIN_AGENT] : []),
+    ...t.agents.filter((a) => a.agentId !== null).map((a) => a.agentId!),
+  ];
 }
 
 /**
@@ -4545,6 +4556,19 @@ function pushSessionHash(sessionId: string, agentId: string | null): void {
 let selectedPromptIdx = -1;
 /** The rendered prompt rows' timestamps, in row order ("" = undated prompt). */
 let promptTimestamps: string[] = [];
+/**
+ * The prompt OBJECTS behind those timestamps — what the main loop's drill-down
+ * chapters its story by, handed to the sheet through the host seam.
+ *
+ * Retained at module scope for the same reason `promptTimestamps` beside it is:
+ * the payload is a local in `renderSessionDetail`, the sheet is opened long
+ * after that function returns, and a timeline REBUILD re-registers the host from
+ * module state rather than from that closure.
+ *
+ * `null` is "do not chapter by prompt" — see `promptChapterList`, which is the
+ * only thing that sets it.
+ */
+let promptChapters: SessionPrompt[] | null = null;
 /** Move/hide the timeline band and the in-bucket bar strokes. */
 let paintTimelineBand: ((idx: number) => void) | null = null;
 /** Mark which prompt row owns the band. */
@@ -4577,6 +4601,7 @@ function clearFlashTimer(row: Element): void {
 function resetPromptLink(): void {
   selectedPromptIdx = -1;
   promptTimestamps = [];
+  promptChapters = null;
   paintTimelineBand = null;
   paintPromptRows = null;
   flashPromptRow = null;
@@ -4604,6 +4629,37 @@ function promptBoundaryList(p: SessionPrompts | null): string[] {
   return p.prompts.map((prompt) =>
     typeof prompt?.timestamp === "string" ? prompt.timestamp : "",
   );
+}
+
+/**
+ * The same payload as a CHAPTERING of the main loop, or `null` when it is not
+ * one — a much stricter question than `promptBoundaryList`'s.
+ *
+ * A band that points at roughly the right stretch of chart is still useful when
+ * a prompt or two is missing. A chaptering is not: a missing prompt does not
+ * drop its chapter, it MERGES that chapter into the one before it, and every
+ * step inside then reads as work the previous prompt asked for. So any signal
+ * that the list is short refuses the layer outright and the sheet falls back to
+ * the narration fold, saying so on screen.
+ *
+ * `costUnavailable` counts as one: the route sets it precisely when the list is
+ * too incomplete to bucket costs against, which is the same incompleteness.
+ *
+ * AN EMPTY LIST IS NOT A REFUSAL, and that distinction is the whole reason this
+ * returns two different empties. `reason: "no-prompts"` is 4.9% of this corpus —
+ * bot-driven sessions whose every turn was machine-injected — and the read
+ * SUCCEEDED for them: there is genuinely nothing to cut the story at. They get
+ * `[]`, which the sheet folds by narration in silence. `null` is reserved for a
+ * list that cannot be trusted, and is the only thing that earns the apology line
+ * telling the reader the chaptering was withheld.
+ */
+function promptChapterList(p: SessionPrompts | null): SessionPrompt[] | null {
+  if (!p) return null;
+  if (!p.available) return p.reason === "no-prompts" ? [] : null;
+  if (!Array.isArray(p.prompts)) return null;
+  if (p.truncation?.byBytes || p.truncation?.byCount || p.costUnavailable) return null;
+  if ((p.filesMissing ?? 0) > 0) return null;
+  return p.prompts;
 }
 
 /**
@@ -4814,6 +4870,9 @@ export function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLE
   // Keyed by ROW INDEX, not agent id: nothing guarantees a session's rows carry
   // distinct agent ids, and a duplicate would leave one row's highlight orphaned
   // (or lit forever) since a Map can hold only one entry per key.
+  // `agentId` here is the row's KEY, not its span's id: the main-loop row is
+  // `MAIN_AGENT`, and its span goes on carrying `agentId: null`. Everything that
+  // reads this map — the highlight, the hash, the sheet — wants the key.
   const clickable = new Map<
     number,
     { agentId: string; span: TimelineSpan; nodes: SVGElement[] }
@@ -4852,8 +4911,15 @@ export function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLE
     openAgent: (agentId, opts) => openAgentHook?.(agentId, opts),
     pushHash: (agentId) => pushSessionHash(t.sessionId, agentId),
     agentOrder: () => timelineAgentOrder(t),
-    effortFor: (agentId) => rowEffort(agentId, effortSourceFor(t.sessionId)),
+    // The SENTINEL COMES BACK OFF here: `/api/session-extras` keys the main
+    // loop's effort as `main` at the top of its envelope, not as an entry in
+    // `agents`, and `rowEffort` reads that one through a `null` agent id. Passing
+    // "main" straight in would look up `agents["main"]`, find nothing, and drop
+    // the pill on the one row whose effort the payload always carries.
+    effortFor: (agentId) =>
+      rowEffort(agentId === MAIN_AGENT ? null : agentId, effortSourceFor(t.sessionId)),
     flashPrompt: (startIso) => flashPromptRow?.(promptBucketForSpan(promptTimestamps, startIso)),
+    sessionPrompts: () => promptChapters,
   });
 
   /**
@@ -4981,7 +5047,10 @@ export function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLE
     // Everything else — the clamp state, the fetch, its staleness guard and the
     // launching-prompt flash (through the host's `flashPrompt`) — belongs to the
     // sheet now. What is left here is the bar highlight.
-    openAgentSheet(t.sessionId, row.span, opts);
+    //
+    // `agent` carries the row's KEY across, because the span cannot: the main
+    // loop's is `null` there and must stay `null` (see `clickable`).
+    openAgentSheet(t.sessionId, row.span, { ...opts, agent: agentId });
   };
 
   /**
@@ -4993,9 +5062,8 @@ export function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLE
    * that pulled the page down to the detail panel, and an overlay has nothing
    * to scroll to.
    */
-  const open = (s: TimelineSpan) => {
-    if (s.agentId === null) return;
-    const target = selectedAgentId === s.agentId ? null : s.agentId;
+  const open = (key: string) => {
+    const target = selectedAgentId === key ? null : key;
     applyAgent(target);
     pushSessionHash(t.sessionId, target);
   };
@@ -5009,8 +5077,21 @@ export function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLE
     const x = xOf(a);
     const w = Math.max(MIN_BAR, xOf(b) - x);
 
-    const isMain = s.agentId === null;
-    const typeLabel = isMain ? "main loop" : gutterAgentType(s.agentType);
+    /**
+     * IDENTITY AGAINST `t.main`, never `s.agentId === null`: a SUBAGENT row the
+     * payload could not link carries a null id too, and the null test called it
+     * the main loop — gutter label "main loop", the `tl-main` ink, the 0.92
+     * opacity and no task preview, on a row that is a subagent. `rows` is built
+     * as `[t.main?, ...visibleAgents]`, so this comparison is exact.
+     */
+    const isMain = s === t.main;
+    const typeLabel = isMain ? MAIN_LOOP_LABEL : gutterAgentType(s.agentType);
+    /**
+     * This row's KEY for the sheet, the hash and the J/K set — `MAIN_AGENT` for
+     * the main loop, the agent's own id for a subagent, and `null` for that
+     * unlinked row, which has no URL, no fetch and so is not a control at all.
+     */
+    const rowKey = isMain ? MAIN_AGENT : s.agentId;
 
     // Faint full-width track so an idle row still reads as a lane.
     svg.append(
@@ -5115,10 +5196,13 @@ export function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLE
       previewSlots.push({ agentId: s.agentId, node: slbl, cost: clbl, title, baseTitle, barX: x });
     }
 
-    // A subagent row is a control: its bar AND its gutter label open the sheet,
-    // by click or by Enter/Space (same keyboard contract as the session
-    // H1 below — a mouse-only control is not reachable at all by keyboard).
-    if (!isMain && s.agentId !== null) {
+    // EVERY LINKED ROW is a control — the main loop's included, since PR 1 gave
+    // it a transcript of its own to open. Its bar AND its gutter label open the
+    // sheet, by click or by Enter/Space (same keyboard contract as the session
+    // H1 below — a mouse-only control is not reachable at all by keyboard). The
+    // one row that is not a control is a subagent the payload could not link:
+    // `rowKey` is null there, and there is nothing to fetch.
+    if (rowKey !== null) {
       const nodes = [rect, glabel];
       for (const n of nodes) {
         n.classList.add("tl-click");
@@ -5141,19 +5225,19 @@ export function renderSessionTimeline(t: SessionTimeline, width?: number): HTMLE
           // `data-agent-bar`, not `data-agent`: the LIVE panel already marks its
           // subagent rows with the latter (`liveview.ts`), and a document-wide
           // query for a bar to focus must not be able to land on one of those.
-          n.setAttribute("data-agent-bar", s.agentId);
+          n.setAttribute("data-agent-bar", rowKey);
         }
-        n.addEventListener("click", () => open(s));
+        n.addEventListener("click", () => open(rowKey));
         n.addEventListener("keydown", (e) => {
           const ev = e as KeyboardEvent;
           // A held key would otherwise fire open/close dozens of times a second.
           if (ev.repeat) return;
           if (ev.key !== "Enter" && ev.key !== " ") return;
           e.preventDefault(); // Space would scroll the page
-          open(s);
+          open(rowKey);
         });
       }
-      clickable.set(i, { agentId: s.agentId, span: s, nodes });
+      clickable.set(i, { agentId: rowKey, span: s, nodes });
     }
   });
 
@@ -5688,31 +5772,6 @@ function renderPromptsPanel(
 }
 
 /**
- * How much of a headline the H1 shows before it is cut. An ai-title is a dozen
- * words; a prompt's first line can be a whole paragraph that never hit a
- * newline, and an H1 that wraps four times is not a headline.
- */
-const HEADLINE_MAX = 150;
-
-/**
- * The first non-empty LINE of `text`, whitespace collapsed — uncut.
- *
- * The split runs on the RAW text and has to: `collapseWs` turns every newline
- * into a space, so a caller that collapsed first and split afterwards found no
- * line breaks left at all and got the whole prompt back as one "line". That was
- * this file's bug — the H1 showed 150 characters of run-together prompt.
- */
-function firstLine(text: string): string {
-  return collapseWs(text.split("\n").find((l) => l.trim()) ?? text);
-}
-
-/** `firstLine`, cut at `HEADLINE_MAX` — an H1, not a body. */
-function headline(text: string): string {
-  const one = firstLine(text);
-  return one.length > HEADLINE_MAX ? one.slice(0, HEADLINE_MAX) + "…" : one;
-}
-
-/**
  * The session's OPENING prompt — row 0 — for the card under the H1, or null when
  * the payload cannot honestly say which prompt that is.
  *
@@ -6098,6 +6157,9 @@ async function renderSessionDetail(
   // The bucket boundaries both panels link through, in place before either is
   // built (the timeline renders first and its band reads this list).
   promptTimestamps = promptBoundaryList(prompts);
+  // …and the objects themselves, for the main-loop sheet's prompt chapters. A
+  // second, stricter read of the same payload — see `promptChapterList`.
+  promptChapters = promptChapterList(prompts);
   // The opening prompt gets its own card below the H1 — see `openingPromptCard`
   // and the dedup contract it owns in `renderPromptsPanel`. It is also the H1's
   // prompt-path source, so the "from first prompt" pill names this exact object.

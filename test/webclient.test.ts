@@ -2383,19 +2383,30 @@ describe("the subagent sheet", () => {
 
   // --- the traversal set ----------------------------------------------------
 
-  test("the J/K set is every agent WITH an id, in start order — no main loop", () => {
-    // The main-loop span is not in `agents` at all (it is `t.main`), and a
-    // subagent row with no id has no transcript, no URL and nothing to open.
-    // Both must be absent, and the server's start order must survive.
+  test("the J/K set leads with the main loop, then every agent WITH an id", () => {
+    // The main-loop span is not in `agents` at all (it is `t.main`), so it is
+    // prepended under the sentinel — it is the first row the chart draws and it
+    // has a transcript of its own to open. A subagent row with no id has none:
+    // no URL, no fetch, nothing to open, so it stays out. The server's start
+    // order must survive.
     const t = timeline([span(id(1)), span(null), span(id(2)), span(id(3))]);
-    expect(client.timelineAgentOrder(t)).toEqual([id(1), id(2), id(3)]);
+    expect(client.timelineAgentOrder(t)).toEqual(["main", id(1), id(2), id(3)]);
   });
 
-  test("the main-loop row is not a control at all", () => {
+  test("a session with no main-loop row does not put the sentinel in the set", () => {
+    // `t.main` is null when the payload has no main span, and a traversal set
+    // that named it anyway would step J onto a row that is not drawn.
+    const t = { ...timeline([span(id(1))]), main: null };
+    expect(client.timelineAgentOrder(t)).toEqual([id(1)]);
+  });
+
+  test("the main-loop row is a control, keyed by the sentinel", () => {
     paintTimeline([span(id(1))]);
-    // Two rows are drawn (main + one agent); exactly one is clickable.
-    expect(bars().length).toBe(1);
-    expect(document.querySelectorAll("rect.tl-click").length).toBe(1);
+    // Two rows are drawn (main + one agent); BOTH are clickable now, and the
+    // main one carries the sentinel rather than a null it could not put in an
+    // attribute at all.
+    expect(bars().map((b) => b.getAttribute("data-agent-bar"))).toEqual(["main", id(1)]);
+    expect(document.querySelectorAll("rect.tl-click").length).toBe(2);
   });
 
   // --- opening, closing, and where focus goes -------------------------------
@@ -2441,14 +2452,18 @@ describe("the subagent sheet", () => {
     expect(history.length).toBe(before + 1);
   });
 
-  test("J walks the agents in start order and wraps, on ONE history entry", async () => {
+  test("J walks the rows in start order and wraps through the main loop, on ONE history entry", async () => {
     for (const n of [1, 2, 3]) details[id(n)] = detail();
+    // The main loop is a destination now, and it LEADS the set — so the wrap
+    // past the last agent lands on it rather than back on the first agent.
+    details["main"] = detail({ agentId: "main", prompt: null });
     paintTimeline([span(id(1)), span(id(2)), span(id(3))]);
     setHash("#/session/" + SESSION);
     click(barFor(id(1)));
     await tick();
     const afterOpen = history.length;
     const at = (n: number) => "#/session/" + SESSION + "/agent/" + id(n);
+    const atMain = "#/session/" + SESSION + "/agent/main";
 
     press("j");
     await tick();
@@ -2456,18 +2471,24 @@ describe("the subagent sheet", () => {
     press("j");
     await tick();
     expect(location.hash).toBe(at(3));
-    // …and round the end.
+    // …and round the end, onto the main loop and then back to the first agent.
+    press("j");
+    await tick();
+    expect(location.hash).toBe(atMain);
     press("j");
     await tick();
     expect(location.hash).toBe(at(1));
     press("k");
     await tick();
+    expect(location.hash).toBe(atMain);
+    press("k");
+    await tick();
     expect(location.hash).toBe(at(3));
     press("k");
     await tick();
     expect(location.hash).toBe(at(2));
 
-    // Five moves, zero new entries.
+    // Seven moves, zero new entries.
     expect(history.length).toBe(afterOpen);
     expect(sheetNode()!.textContent).toContain("did the thing");
     expect(barFor(id(2)).classList.contains("tl-selected")).toBe(true);
@@ -2855,6 +2876,7 @@ describe("the subagent sheet", () => {
         levels: [{ level: "high", count: 4 }],
       }),
       flashPrompt: () => {},
+      sessionPrompts: () => null,
     });
     effortKnown = true;
 
@@ -3109,6 +3131,7 @@ describe("the subagent sheet", () => {
       agentOrder: () => [id(2), id(3)],
       effortFor: () => ({ known: false, levels: [] }),
       flashPrompt: () => {},
+      sessionPrompts: () => null,
     });
 
     press("k");
@@ -3792,6 +3815,7 @@ describe("the subagent sheet", () => {
       // reading just " effort".
       effortFor: (): RowEffort => ({ known: true, levels: [] }),
       flashPrompt: () => {},
+      sessionPrompts: () => null,
     });
     click(barFor(id(1)));
     await tick();
@@ -4280,6 +4304,286 @@ describe("the subagent sheet", () => {
     expect(warn.textContent).not.toContain("/api/");
   });
 
+  // --- the MAIN LOOP's story, chaptered by typed prompt ---------------------
+  //
+  // Everything here is `agent=main`. The prompt list reaches the sheet through
+  // the host seam and nowhere else, so each test re-registers the host over the
+  // one `renderSessionTimeline` installed — which is what a rebuild does too.
+
+  describe("prompt chapters", () => {
+    const ts = (ms: number): string => new Date(T0 + ms).toISOString();
+    /** One typed prompt, with everything the heading can render. */
+    function prompt(over: Record<string, unknown> = {}): Record<string, unknown> {
+      return {
+        timestamp: ts(1000),
+        text: "fix the failing test",
+        kind: "prompt",
+        truncated: false,
+        reply: null,
+        replyTruncated: false,
+        cost: null,
+        ...over,
+      };
+    }
+    /** Paint the chart, hand the sheet `prompts`, and open the MAIN row. */
+    async function openMain(
+      feed: unknown[],
+      prompts: unknown[] | null,
+      over: Record<string, unknown> = {},
+    ): Promise<HTMLElement> {
+      details = { main: withSteps(feed, { agentId: "main", prompt: null, ...over }) };
+      paintTimeline([span(id(1))]);
+      sheet.setAgentSheetHost({
+        openAgent: (a) => client.openAgentFromRoute(a),
+        pushHash: () => {},
+        agentOrder: () => ["main", id(1)],
+        effortFor: (): RowEffort => ({ known: false, levels: [] }),
+        flashPrompt: () => {},
+        sessionPrompts: () => prompts as never,
+      });
+      click(barFor("main"));
+      await tick();
+      return sheetNode()!;
+    }
+    /**
+     * The shape every test below leans on: three prompts, one of which did
+     * nothing at all, over a feed that lands in two of them.
+     *
+     * Prompt 0's reply IS its closing narration, byte for byte — the ordinary
+     * case, and the one the duplicated-prose fix is about. Prompt 2's is not.
+     */
+    const FEED = [
+      { kind: "say", ts: ts(2000), text: "Starting the work", textChars: 17 },
+      { kind: "tool", ts: ts(3000), tool: "Bash", summary: "bun test", durMs: 12 },
+      { kind: "say", ts: ts(4000), text: "All green.", textChars: 10 },
+      { kind: "tool", ts: ts(21000), tool: "Read", summary: "docs.md", durMs: 4 },
+      { kind: "say", ts: ts(22000), text: "Halfway there", textChars: 13 },
+    ];
+    const PROMPTS = [
+      prompt({ reply: "All green.", cost: { mainUSD: 1.5 } }),
+      prompt({ timestamp: ts(10000), text: "/reload-skills", kind: "command", cost: { mainUSD: 0 } }),
+      prompt({ timestamp: ts(20000), text: "now write it up", reply: "Wrote it up in docs/." }),
+    ];
+
+    test("one heading per typed prompt: number, clock, cost, and the prompt itself", async () => {
+      const node = await openMain(FEED, PROMPTS);
+      const heads = [...node.querySelectorAll<HTMLElement>(".prompt-chapter")];
+      expect(heads.map((h) => h.dataset.prompt)).toEqual(["0", "1", "2"]);
+      expect(heads[0]!.querySelector(".pc-n")!.textContent).toBe("1");
+      expect(heads[0]!.querySelector(".pc-text")!.textContent).toBe("fix the failing test");
+      // A slash command says so, and the clock carries its DATE — the stat strip
+      // above it does, and two chapters a day apart both reading "11:00" is the
+      // shape that made this necessary.
+      expect(heads[1]!.querySelector(".pill")!.textContent).toBe("/command");
+      expect(heads[0]!.querySelector(".pc-t")!.textContent).toMatch(/^\d\d-\d\d \d\d:\d\d$/);
+      // The window's own chip, summed over its sub-chapters — and ABSENT, not
+      // "0 calls", for the prompt that did no work.
+      expect(heads[0]!.querySelector(".pc-chip")!.textContent).toContain("1 call · Bash×1");
+      expect(heads[1]!.querySelector(".pc-chip")).toBeNull();
+    });
+
+    test("money only where it was measured, and it says which money it is", async () => {
+      const node = await openMain(FEED, PROMPTS);
+      const heads = [...node.querySelectorAll<HTMLElement>(".prompt-chapter")];
+      expect(heads[0]!.querySelector(".pc-cost")!.textContent).toBe("$1.50");
+      // A genuinely free window IS measured and prints `$0.00`…
+      expect(heads[1]!.querySelector(".pc-cost")!.textContent).toBe("$0.00");
+      // …but `cost: null` is "nobody could attribute this", and a zero there
+      // would state a fact nobody measured.
+      expect(heads[2]!.querySelector(".pc-cost")).toBeNull();
+      // The Prompts panel's chip for the same prompt is `totalUSD` and includes
+      // the subagents; this one cannot. Said on the number, not left to be
+      // discovered by comparing two panels.
+      expect(heads[0]!.querySelector(".pc-cost")!.getAttribute("title")).toContain(
+        "subagent runs it launched are not included",
+      );
+    });
+
+    test("the heading counts what it HID, and discloses the server's 100k cut too", async () => {
+      // The rendered slice is surrogate-stripped and `trimEnd`ed after the clamp,
+      // so a remainder computed as `length - 400` claims fewer characters are
+      // hidden than really are. And `truncated` is a second, larger cut that this
+      // heading was the only place in the app unable to mention.
+      const text = "x".repeat(400) + "   \n\n" + "y".repeat(50);
+      const node = await openMain(FEED, [prompt({ text, truncated: true, reply: "All green." })]);
+      const more = node.querySelector(".pc-more")!.textContent!;
+      expect(more).toBe("55 more chars, and the prompt itself was cut at 100k chars");
+      // 400 shown + 55 hidden = every character of the payload accounted for.
+      expect(node.querySelector(".pc-text")!.textContent!.length).toBe(401); // 400 + "…"
+    });
+
+    test("the reply card is DROPPED when the closing narration already says it", async () => {
+      const node = await openMain(FEED, PROMPTS);
+      // Prompt 0's reply is its last narration, byte for byte. One copy on
+      // screen, not two — the whole point.
+      expect(node.textContent!.match(/All green\./g)!.length).toBe(1);
+      const cards = [...node.querySelectorAll<HTMLElement>(".reply-card")];
+      expect(cards.length).toBe(1);
+      expect(cards[0]!.textContent).toContain("Wrote it up in docs/.");
+      // …and that chapter carries the affordance instead, so the reading "each
+      // chapter ends with the model's sign-off" survives without the prose.
+      const marked = [...node.querySelectorAll<HTMLElement>(".chapter-reply")];
+      expect(marked.length).toBe(1);
+      expect(marked[0]!.querySelector(".chapter-say")!.textContent).toContain("All green.");
+      expect(marked[0]!.querySelector(".pc-reply-lbl")!.textContent).toBe("Reply");
+      // The prompt that produced no prose at all gets neither — an empty card
+      // under `/reload-skills` reads as a card that failed to render.
+      expect(node.querySelectorAll(".prompt-chapter")[1]!.nextElementSibling!.className).toContain(
+        "prompt-chapter",
+      );
+    });
+
+    test("a CAPPED reply is a prefix of the same prose — the fuller narration stays", async () => {
+      // `replyTruncated` means the wire reply is the first 4k of the message the
+      // feed's narration also holds. Printing the card would show LESS of the
+      // same text, twice.
+      const said = "All green, and here is the long version of why.";
+      const feed = [
+        { kind: "tool", ts: ts(3000), tool: "Bash", summary: "bun test", durMs: 12 },
+        { kind: "say", ts: ts(4000), text: said, textChars: said.length },
+      ];
+      const node = await openMain(feed, [
+        prompt({ reply: "All green, and here is", replyTruncated: true }),
+      ]);
+      expect(node.querySelector(".reply-card")).toBeNull();
+      expect(node.querySelector(".chapter-reply .chapter-say")!.textContent).toBe(said);
+      expect(node.textContent).not.toContain("cut at 4k chars");
+    });
+
+    test("a narration the budget dropped is not an echo — the card renders", async () => {
+      // `textOmitted`: the step arrives with a COUNT of prose and none of it, so
+      // the card is the only place the reply exists on screen.
+      const feed = [
+        { kind: "tool", ts: ts(3000), tool: "Bash", summary: "bun test", durMs: 12 },
+        { kind: "say", ts: ts(4000), textChars: 4211 },
+      ];
+      const node = await openMain(feed, [prompt({ reply: "All green." })], { textOmitted: true });
+      expect(node.querySelector(".reply-card .card-body")!.textContent).toContain("All green.");
+      // The label rides in the report card's own `.card-head` bar — one set of
+      // rules for both cards, rather than a second copy under a `.reply-card >`.
+      expect(node.querySelector(".reply-card .card-head .agent-block-label")!.textContent).toBe(
+        "Reply",
+      );
+      expect(node.querySelector(".chapter-reply")).toBeNull();
+    });
+
+    test("the outline is the PROMPT layer: one entry each, anchored on data-prompt", async () => {
+      const node = await openMain(FEED, PROMPTS);
+      // Four narration chapters underneath; the rail counts the three things the
+      // reader typed, which is what they think in.
+      expect(node.querySelectorAll(".chapter").length).toBe(4);
+      expect(node.querySelector(".story-outline .agent-block-label")!.textContent).toBe(
+        "3 chapters",
+      );
+      const items = [...node.querySelectorAll<HTMLElement>(".out-item")];
+      expect(items.map((n) => n.dataset.prompt)).toEqual(["0", "1", "2"]);
+      // `data-ch` is a CHAPTER index on the narration rail. Carrying a prompt
+      // index under that name is how a future scroll-spy reads the wrong number.
+      expect(items.some((n) => n.hasAttribute("data-ch"))).toBe(false);
+      expect(items.map((n) => n.textContent)).toEqual([
+        "1fix the failing test · 1",
+        "2/reload-skills",
+        "3now write it up · 1",
+      ]);
+      // The EMPTY window still gets an entry — the reader typed it — and it
+      // scrolls to the prompt HEADING, which is the only node it has.
+      expect(node.querySelector('.prompt-chapter[data-prompt="1"]')).not.toBeNull();
+    });
+
+    test("main mode suppresses the delegation prompt and the report card", async () => {
+      const node = await openMain(FEED, PROMPTS, { result: "Halfway there" });
+      // It was not delegated — `prompt: null` is the design, and a "Prompt"
+      // block answering it with a reason line reports a failure about a thing
+      // that never existed.
+      expect([...node.querySelectorAll(".agent-block-label")].map((n) => n.textContent)).not
+        .toContain("Prompt");
+      // …and `d.result` is the last chapter's own prose, so a card pinned at the
+      // top of the feed would be a third copy of it.
+      expect(node.querySelector(".report-card")).toBeNull();
+    });
+
+    test("a session with NO typed prompts is not told its list is incomplete", async () => {
+      // 4.9% of the corpus: bot-driven sessions whose every turn was machine-
+      // injected. The read SUCCEEDED — there is simply nothing to cut the story
+      // at — so it folds by narration in silence.
+      const node = await openMain(FEED, [], { result: "Halfway there" });
+      expect(node.querySelector(".prompt-chapter")).toBeNull();
+      expect(node.textContent).not.toContain("the prompt list is incomplete");
+      expect(node.querySelectorAll(".chapter").length).toBeGreaterThan(0);
+    });
+
+    test("a REFUSED list is the one case that says the chaptering was withheld", async () => {
+      // `null` from the host means the list cannot be trusted to chapter
+      // anything — a chaptering missing one prompt does not lose that chapter,
+      // it merges it into the one before. Said out loud, because the difference
+      // is otherwise invisible: the same feed, chaptered a different way.
+      const node = await openMain(FEED, null, { result: "Halfway there" });
+      expect(node.querySelector(".prompt-chapter")).toBeNull();
+      expect(node.textContent).toContain("the prompt list is incomplete");
+    });
+
+    test("a subagent is untouched by any of it, whatever the host is holding", async () => {
+      // The differential the sheet's whole design rests on: the prompt layer is
+      // main-mode only, so a subagent opened with the same host registered gets
+      // the narration fold, its delegation prompt and its report card.
+      details = {
+        main: withSteps(FEED, { agentId: "main", prompt: null }),
+        [id(1)]: withSteps(FEED, { result: "did the thing" }),
+      };
+      paintTimeline([span(id(1))]);
+      sheet.setAgentSheetHost({
+        openAgent: (a) => client.openAgentFromRoute(a),
+        pushHash: () => {},
+        agentOrder: () => ["main", id(1)],
+        effortFor: (): RowEffort => ({ known: false, levels: [] }),
+        flashPrompt: () => {},
+        sessionPrompts: () => PROMPTS as never,
+      });
+      click(barFor(id(1)));
+      await tick();
+      const node = sheetNode()!;
+      expect(node.querySelector(".prompt-chapter")).toBeNull();
+      expect(node.querySelector(".reply-card")).toBeNull();
+      expect(node.querySelector(".chapter-reply")).toBeNull();
+      expect(node.querySelector(".report-card .agent-block-label")!.textContent).toBe(
+        "Final report",
+      );
+      expect([...node.querySelectorAll(".agent-block-label")].map((n) => n.textContent)).toContain(
+        "Prompt",
+      );
+      // The narration rail, keyed the way it always was.
+      expect([...node.querySelectorAll<HTMLElement>(".out-item")][0]!.dataset.ch).toBe("0");
+    });
+
+    test("the scrolling body announces itself as the main loop, not as a report", async () => {
+      const node = await openMain(FEED, PROMPTS);
+      expect(node.querySelector(".sheet-body")!.getAttribute("aria-label")).toBe("Main loop");
+      // …and steps back to the agent's name on the very next row, since the node
+      // is mounted once and lives across every J/K step.
+      details[id(1)] = withSteps(FEED, { result: "did the thing" });
+      click(barFor(id(1)));
+      await tick();
+      expect(sheetNode()!.querySelector(".sheet-body")!.getAttribute("aria-label")).toBe(
+        "Agent report",
+      );
+    });
+
+    test("a live main loop is NOT cached as final — reopening re-asks", async () => {
+      // `available && result !== null` means immutable history for a subagent,
+      // whose file stops being written when it returns. `agent=main` reads the
+      // session's own transcript, which for the session you are working in is
+      // still growing: cached, the counts froze and every prompt typed after the
+      // first open rendered as a chapter with no steps in it.
+      await openMain(FEED, PROMPTS, { result: "Halfway there" });
+      expect(fetches["main"]).toBe(1);
+      client.openAgentFromRoute(null);
+      expect(sheetNode()).toBeNull();
+      click(barFor("main"));
+      await tick();
+      expect(fetches["main"]).toBe(2);
+    });
+  });
+
   // --- the LOG: the flat list, its chips, and the layout choice -------------
   //
   // DECLARED LAST IN THIS BLOCK, and that is not tidiness. `sheetLayout` is a
@@ -4365,6 +4669,42 @@ describe("the subagent sheet", () => {
         "edit/write1",
         "errors2",
       ]);
+    });
+
+    test("the main loop's last message is a REPLY here, never a FINAL REPORT", async () => {
+      // The Log keeps the block — this layout has no prompt chapters and so no
+      // reply chapter for it to repeat, and it is the question every row is
+      // being read against. What it does not keep is the delegation vocabulary:
+      // the main loop filed no report for anyone, it answered the reader.
+      details = {
+        main: withSteps(storyFeed("done"), { agentId: "main", prompt: null, result: "**Done.**" }),
+      };
+      paintTimeline([span(id(1))]);
+      click(barFor("main"));
+      await tick();
+      click(layoutBtn("log")!);
+      const node = sheetNode()!;
+      expect(node.querySelector(".report-card .agent-block-label")!.textContent).toBe("Final reply");
+      expect(node.querySelector(".log-side")!.getAttribute("aria-label")).toBe(
+        "Final reply and standing facts",
+      );
+      // Suppressed in BOTH layouts, on the same argument.
+      expect([...node.querySelectorAll(".agent-block-label")].map((n) => n.textContent)).not
+        .toContain("Prompt");
+    });
+
+    test("a subagent's Log is unchanged — the report, its label and its prompt", async () => {
+      details = { [id(1)]: withSteps(storyFeed("done"), { result: "**Done.**" }) };
+      const node = await openLog(id(1));
+      expect(node.querySelector(".report-card .agent-block-label")!.textContent).toBe(
+        "Final report",
+      );
+      expect(node.querySelector(".log-side")!.getAttribute("aria-label")).toBe(
+        "Final report and standing facts",
+      );
+      expect([...node.querySelectorAll(".agent-block-label")].map((n) => n.textContent)).toContain(
+        "Prompt",
+      );
     });
 
     test("the chips name themselves, and a press is spoken", async () => {

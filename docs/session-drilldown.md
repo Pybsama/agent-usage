@@ -68,7 +68,9 @@ this puts raw prompt prose on screen, not only in the API response — see the
 
 Each subagent bar carries the task it was given, after its cost label (or before
 the bar, when a bar late in the session leaves no room after it) — see
-`/api/session-agent-previews`. Clicking a bar opens that agent in a full-screen
+`/api/session-agent-previews`. The **main-loop bar carries none** — it was not
+delegated, so there is no task line to preview. Clicking a bar opens that agent
+in a full-screen
 **sheet** over the page: a header stating what the run cost, how long it took,
 which model it ran at and what it did — `180 messages · 226 steps · 198 tool
 calls · 27 files · 24 min · $16.29`, with a red `4 tool errors` pill when any
@@ -96,6 +98,85 @@ under the chart because a 200-message agent's report has nothing to do with the
 waterfall's width, and the inline panel it replaced pushed the rest of the page
 down by hundreds of pixels on every click. The page behind it does not move or
 scroll while it is open.
+
+**The MAIN-LOOP row opens the same sheet.** It is the biggest row on most charts
+and used to be the only one that did nothing when clicked; it now opens on
+`/api/session-agent?agent=main`, which reads the session's own transcripts rather
+than an `agent-<id>.jsonl`. The header is headed `main loop` (never
+`unknown agent` — it has no agent type and never will), takes its effort pill
+from `main` in `/api/session-extras` rather than from `agents`, and carries the
+same eight stats. Four things are deliberately different from a subagent's:
+there is **no delegation prompt block** (it was not delegated, so `prompt: null`
+is the design and not a failure to report), **no report card** while the story is
+prompt-chaptered (the last chapter's reply *is* that text, and printing both read
+as the session repeating itself), the Log's block is headed **`Final reply`**
+rather than `Final report` (it answered you; it filed nothing for anyone), and
+clicking it does not flash a prompt row — its span starts when the session starts,
+so every open would have pointed at prompt 1. Its URL tail is the sentinel:
+`#/session/<id>/agent/main`. Its response is also **never cached as final**: a
+subagent's `agent-<id>.jsonl` stops being written when it returns, but
+`agent=main` reads a transcript that is still growing for the session you are
+working in, so it is re-asked on every open like a still-running agent.
+
+**Its story is chaptered by TYPED PROMPT.** Every prompt `/api/session-prompts`
+returns opens a chapter — slash commands included, since `/checkpoint-handoff` is
+as much a thing you asked for as a sentence is. A chapter heading states its
+number, the clock time (with its date, the same way the stat strip above it spells
+one — two prompts a day apart both reading `14:07` were the reason), the prompt as
+you typed it (monospace, clamped, with the hidden character count under it —
+counted against what is actually on screen, and naming the server's own 100k cut
+too when there was one) and what the **main loop** spent on the work that followed.
+That last number is `mainUSD` and excludes the subagents the prompt launched,
+which is why it is smaller than the Prompts panel's chip for the same prompt; the
+number says so on hover. Under the heading come that window's ordinary narration
+chapters and folded runs, closed by the main loop's sign-off.
+
+**The sign-off is normally the last chapter, not a card.** `reply` on the wire is
+the last assistant prose before the next prompt — which is the same message the
+fold already made that window's closing narration chapter out of, byte for byte
+on every session this was measured over. So the chapter carries a small `Reply`
+label and an accent edge, and no card is printed: one copy of the prose, marked as
+the answer. A **reply card** appears only when it adds something — when the
+closing narration was dropped by the response's text budget, or when the reply
+genuinely differs from it. A reply the wire cut at 4k is a *prefix* of the same
+prose, so the fuller narration is what stays. Every half is conditional on the
+payload rather than assumed: a window whose cost could not be attributed shows
+**no money at all** (never `$0.00`, which would state a fact nobody measured), and
+a prompt that produced no prose gets neither card nor label. An **empty chapter is
+a real shape** — a bare
+`/reload-skills` emits no step at all and renders as its heading and nothing
+else, keeping its outline entry. The chapters themselves are the same narration
+fold every subagent gets; the prompt layer groups them, and the left rail is
+built over that layer, so it reads `11 chapters` for eleven prompts rather than
+`70 chapters` for the narration underneath. Each entry scrolls to the prompt
+heading itself, not to a chapter index — an empty window has no chapter of its
+own to scroll to.
+
+The fold runs **per prompt window and is concatenated**, which is not an
+implementation detail: a turn ends with the main loop speaking and the next
+prompt arrives after that, so one fold over the whole feed gives the previous
+chapter the *next* prompt's opening tool calls (measured on session 92757cdc:
+five calls between 12:47:36 and 12:48:14 belong to `/checkpoint-handoff` and land
+under the sign-off above it). A slash command emits no step, so nothing in the
+feed marks the seam by itself. Step indices are unaffected — every chapter
+carries its index into the whole `steps[]`, which is still the number the ribbon
+ticks and `/api/session-agent-step` use. When the prompt list **cannot be
+trusted** (unavailable, more than 500 prompts, a byte-cut list, a missing
+transcript file, costs the route refused to bucket) the sheet falls back to the
+plain narration fold — report card and all — with one line above the feed saying
+so, because a chaptering that is missing a prompt does not lose that chapter, it
+merges it into the one before and mis-attributes every step inside. A main-loop
+read that hit its byte budget says so in the same slot: what is on screen is a
+chronological prefix of the session.
+
+Two shapes that look like that fallback and are **not** it. A session with no
+typed prompt at all (`reason: "no-prompts"` — 4.9% of this corpus, bot-driven work
+whose every turn was machine-injected) had a read that *succeeded*; there is
+simply nothing to cut a story at, so it folds by narration and says nothing.
+And a prompt with **no usable timestamp** takes the empty window rather than its
+predecessor's steps: the dated prompt before it keeps the work that ran while it
+was the only prompt anyone could date, which is exactly how the server buckets
+the same stretch of cost.
 
 **The Story** is that body. The **report card** is pinned at the top, clamped to
 300px with a fade and an `expand` — clamped by HEIGHT and not by characters,
@@ -259,10 +340,15 @@ on this box is 271 KB. The **arrow keys are not** those bindings — with
 focus in the report, `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End` and `Space`
 scroll it, which is the only way to read a 25,000-character report from the
 keyboard; the sheet body is the one scroll container in the overlay. The
-traversal set is every subagent of the session that HAS an agent id: a subagent
-row can carry a null one (no transcript, no URL, nothing to open) and is
-dropped, and the main-loop row is not in the set to begin with — it lives in
-`main`, not `agents`, and its bar has never been clickable.
+traversal set **leads with the main loop** (as `main`, the same sentinel the URL
+carries) and continues with every subagent that HAS an agent id, in start order —
+the order the chart draws them. A subagent row can carry a null id (no
+transcript, no URL, nothing to open) and is dropped from the set. Two consequences
+of the main loop joining the set are intended rather than incidental: `J`/`K` are
+**live on a session with a single subagent** (there are two destinations now, not
+one), and the main loop is the **first tab stop** among the bars. Both say the
+same thing — the main loop leads the set, because it is the first row the chart
+draws and the one holding most of the session's spend.
 
 The open agent is recorded in the URL: `#/session/<sessionId>/agent/<agentId>` is
 a shareable link straight to one agent's report, and Back/Forward within a
@@ -270,7 +356,8 @@ session moves the selection instead of rebuilding the page. A whole drill-down
 costs ONE history entry, not one per bar, however many agents you walk through.
 An id that names no agent of the session closes the sheet and drops the
 `/agent/<id>` tail from the URL rather than leaving a link that reproduces the
-dead end. Charts cap at 40 agent rows (the costliest kept) with a
+dead end. `agent/main` is the main-loop row and is never capped out. Charts cap
+at 40 agent rows (the costliest kept) with a
 `show all N agents` button for the rest; a deep link — or a `J` step — to a
 capped-out agent drops the cap by itself.
 

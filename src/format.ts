@@ -411,6 +411,35 @@ export function collapseWs(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+/**
+ * The first non-empty LINE of `text`, whitespace collapsed — uncut.
+ *
+ * The split runs on the RAW text and has to: `collapseWs` turns every newline
+ * into a space, so a caller that collapsed first and split afterwards found no
+ * line breaks left at all and got the whole prompt back as one "line". That was
+ * the session H1's bug — it showed 150 characters of run-together prompt.
+ *
+ * Lives here rather than in `webclient.ts` because the drill-down's prompt
+ * chapters need the same first line, cut to a rail's width instead of an H1's
+ * (`promptChapterTitle`), and a second hand-rolled copy of it rendered tabs raw.
+ */
+export function firstLine(text: string): string {
+  return collapseWs(text.split("\n").find((l) => l.trim()) ?? text);
+}
+
+/**
+ * How much of a headline the session H1 shows before it is cut. An ai-title is a
+ * dozen words; a prompt's first line can be a whole paragraph that never hit a
+ * newline, and an H1 that wraps four times is not a headline.
+ */
+export const HEADLINE_MAX = 150;
+
+/** `firstLine`, cut at `HEADLINE_MAX` — an H1, not a body. */
+export function headline(text: string): string {
+  const one = firstLine(text);
+  return one.length > HEADLINE_MAX ? one.slice(0, HEADLINE_MAX) + "…" : one;
+}
+
 /** A timeline instant as "HH:MM", or "MM-DD HH:MM" when dates are needed. */
 export function timelineTimeLabel(d: Date, withDate: boolean): string {
   return withDate ? `${ymd(d).slice(5)} ${localHm(d)}` : localHm(d);
@@ -1223,10 +1252,17 @@ function isReportEcho(say: AgentStep, result: string): boolean {
 export function foldChapters(
   steps: readonly AgentStep[],
   result?: string | null,
+  startIndex = 0,
 ): Chapter[] {
   const out: Chapter[] = [];
   let cur: Chapter | null = null;
-  for (const [index, step] of steps.entries()) {
+  for (const [offset, step] of steps.entries()) {
+    // `startIndex` is what lets a SLICE of a feed be folded and still address
+    // the feed: every index this emits is an index into the whole `steps[]`,
+    // which is the number `data-step`, the ribbon's ticks, `chapterOfStep` and
+    // `/api/session-agent-step` all agree on. Folding a slice without it
+    // restarted at 0 and misaddressed every chapter past the first window.
+    const index = startIndex + offset;
     if (step.kind === "say") {
       cur = { say: step, sayIndex: index, steps: [] };
       out.push(cur);
@@ -1242,6 +1278,104 @@ export function foldChapters(
   if (last && last.say && last.steps.length === 0 && result && isReportEcho(last.say, result))
     out.pop();
   return out;
+}
+
+/**
+ * One typed prompt's slice of a MAIN-LOOP feed — the grouping layer the session
+ * drill-down's main row reads its story through.
+ *
+ * A LAYER OVER `Chapter[]`, NOT A REPLACEMENT FOR IT, and that is the whole
+ * design: every piece of the sheet's state (the open-run set, `data-run`,
+ * `data-chapter`, `chapterOfStep`, `revealStep`) keys on a flat index into one
+ * chapter list, and the main loop's 62 narration lines are chapters in exactly
+ * the sense a subagent's are. So the narration fold keeps its shape and this
+ * says which RUN of it each prompt owns.
+ */
+export interface PromptWindow {
+  /** Index into the prompts array — `null` for the steps before the first one. */
+  prompt: number | null;
+  /** Half-open range into the chapter list: `[fromCi, toCi)`. Equal when the
+   *  window folded to nothing, which is a real shape (a bare `/reload-skills`
+   *  emits no step at all). */
+  fromCi: number;
+  toCi: number;
+}
+
+/**
+ * Fold a main-loop feed into narration chapters, CUT AT EVERY TYPED PROMPT.
+ *
+ * FOLDED PER WINDOW AND CONCATENATED, never folded whole and sliced afterwards.
+ * A main-loop turn ends with a narration and the next prompt arrives after it,
+ * so one fold over everything gives the last chapter of window N the opening
+ * tool calls of window N+1 — measured on session 92757cdc at the 7→8 boundary,
+ * where five calls between 12:47:36 and 12:48:14 belong to `/checkpoint-handoff`
+ * and land under the previous window's sign-off. A slash command emits no step
+ * of its own, so nothing in the feed itself marks the seam.
+ *
+ * The cuts come from ONE FORWARD SCAN — `si` never moves backwards — which makes
+ * the windows contiguous by construction rather than by trusting the two lists
+ * to be sorted. Plain string compare on ISO timestamps, the same one
+ * `collectMainLoopFeed` sorts the merged feed with.
+ *
+ * The prompts arrive STRUCTURALLY (`{ timestamp }`), because this file is
+ * imported by the server and must not learn the browser's prompt type.
+ */
+export function foldPromptChapters(
+  steps: readonly AgentStep[],
+  prompts: readonly { timestamp: string }[],
+): { chapters: Chapter[]; windows: PromptWindow[] } {
+  const cuts: number[] = [];
+  let si = 0;
+  for (const p of prompts) {
+    const at = typeof p.timestamp === "string" ? p.timestamp : "";
+    // Marked, not cut. An undated prompt cannot open a window of its own, and
+    // the two ways of not opening one are not equivalent: see the backfill.
+    if (at === "") {
+      cuts.push(-1);
+      continue;
+    }
+    while (si < steps.length && steps[si]!.ts < at) si++;
+    cuts.push(si);
+  }
+  // AN UNDATED PROMPT OWNS THE EMPTY WINDOW — its cut is the NEXT dated one, so
+  // the dated prompt BEFORE it keeps the steps that ran while it was the only
+  // prompt anyone could date. Taking `si` as it stood instead handed those steps
+  // to the undated prompt and left the dated one empty, which inverts both the
+  // reading ("the steps ran after the prompt you can see") and the server:
+  // `bucketPromptCosts` charges that stretch to the preceding dated prompt and
+  // reports its cost as null (poisoned), never to the undated one.
+  let nextCut = steps.length;
+  for (let pi = cuts.length - 1; pi >= 0; pi--) {
+    if (cuts[pi]! < 0) cuts[pi] = nextCut;
+    else nextCut = cuts[pi]!;
+  }
+  const chapters: Chapter[] = [];
+  const windows: PromptWindow[] = [];
+  const add = (prompt: number | null, from: number, to: number): void => {
+    const fromCi = chapters.length;
+    // `null` and never a report: the trailing-narration pop exists to stop the
+    // report card repeating itself, and a prompt-chaptered story has no report
+    // card — the last window's reply IS that text. Popping here would delete a
+    // `data-step` node the ribbon still has a tick for.
+    chapters.push(...foldChapters(steps.slice(from, to), null, from));
+    windows.push({ prompt, fromCi, toCi: chapters.length });
+  };
+  add(null, 0, cuts[0] ?? steps.length);
+  for (let pi = 0; pi < prompts.length; pi++) add(pi, cuts[pi]!, cuts[pi + 1] ?? steps.length);
+  return { chapters, windows };
+}
+
+/**
+ * What a prompt chapter is called in the outline — its first non-empty line.
+ *
+ * `firstLine` and not `chapterTitle`'s markdown parse: this is what the reader
+ * typed, and a prompt opening with `/checkpoint-handoff` or a `#` must read back
+ * as itself. It COLLAPSES whitespace, which the hand-rolled `trim()` this used
+ * to do did not — an indented first line arrived in the rail with its tabs.
+ */
+export function promptChapterTitle(text: string): string {
+  const one = firstLine(text);
+  return one === "" ? "(empty prompt)" : clipChars(one, CHAPTER_TITLE_MAX);
 }
 
 /** What a folded run says about itself before it is opened. */
@@ -1329,7 +1463,13 @@ export function runChipText(sum: RunSummary): {
 /** How much of a narration line the left rail's outline entry shows. */
 export const CHAPTER_TITLE_MAX = 46;
 
-/** What a chapter is called in the outline — its first line, markdown stripped. */
+/**
+ * What a chapter is called in the outline — its first line, markdown stripped.
+ *
+ * "(opening moves)" is the LEADING chapter's title and stays unconditional here:
+ * inside a prompt window the renderer suppresses that heading (the prompt's own
+ * is directly above it), which is a rendering decision and not a naming one.
+ */
 export function chapterTitle(ch: Chapter): string {
   const say = ch.say;
   if (!say) return "(opening moves)";

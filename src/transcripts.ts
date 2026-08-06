@@ -1111,8 +1111,13 @@ const STEP_TEXT_BUDGET = 1024 * 1024;
  * labels (`aprompt_suggestion-8dee02`, `aside_question-e25e9bfc1a632730`;
  * 1,627 rows), so the id space holds prose-looking ids and a shape rule would
  * be resting on a coincidence. The COUNT is what makes this safe.
+ *
+ * ONE DEFINITION, in `webshared.ts` — the client needs the same string and that
+ * file has no imports of its own, so the value crosses without dragging
+ * `node:fs` into the browser bundle. Re-exported here under the name the routes
+ * already read it by.
  */
-export const MAIN_LOOP_AGENT = "main";
+export { MAIN_AGENT as MAIN_LOOP_AGENT } from "./webshared";
 
 /**
  * Bytes one main-loop feed request may read, SHARED across the session's files

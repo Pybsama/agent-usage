@@ -32,6 +32,7 @@ import {
   chapterTitle,
   fileOpsLabel,
   foldChapters,
+  foldPromptChapters,
   formatDurationMinutes,
   formatMillis,
   formatRowEffort,
@@ -39,6 +40,7 @@ import {
   formatUsd,
   modelLabel,
   parseMarkdown,
+  promptChapterTitle,
   railFilePath,
   runChipText,
   RUN_DUR_TITLE,
@@ -48,6 +50,7 @@ import {
   type Chapter,
   type ChapterStep,
   type MdSpan,
+  type PromptWindow,
   type RowEffort,
 } from "./format";
 import { el } from "./liveview";
@@ -72,6 +75,8 @@ import {
   getJSON,
   gutterAgentType,
   LONE_HIGH_SURROGATE_END,
+  MAIN_AGENT,
+  MAIN_LOOP_LABEL,
 } from "./webshared";
 
 // --- The payload -------------------------------------------------------------
@@ -123,6 +128,58 @@ export interface AgentDetail {
    * never on `reason`.
    */
   stepsReason?: string;
+
+  // --- MAIN MODE ONLY (`agent=main`) ----------------------------------------
+  //
+  // A subagent envelope is byte-identical to what it always was and carries NONE
+  // of these, so every reader here has to tolerate their absence rather than
+  // treating it as a fact.
+
+  /**
+   * The main-loop read hit its byte budget partway.
+   *
+   * A squeezed read always leaves a chronological PREFIX of the session (reading
+   * stops at the first over-budget file), so `true` means "what is here is real,
+   * and it stops early" — `available` stays true and no `stepsReason` is set,
+   * which is exactly why the client must not read a full-looking feed as whole.
+   */
+  truncation?: { byBytes: boolean };
+  /** Main transcripts on the session's file list that were not there. */
+  filesMissing?: number;
+  /** …and how many were read through. */
+  filesRead?: number;
+}
+
+/**
+ * One typed prompt of the session, as the main loop's story chapters by it.
+ *
+ * STRUCTURAL, and deliberately a subset of `webclient.ts`'s own `SessionPrompt`:
+ * that type is not exported and this module may not import the entry point
+ * anyway (the one-way rule in the header), so the seam names only the fields the
+ * sheet renders.
+ */
+export interface SheetPrompt {
+  timestamp: string;
+  text: string;
+  kind: "prompt" | "command";
+  /**
+   * `text` is already the SERVER'S cut at 100k chars.
+   *
+   * Carried because the heading's own "N more chars" is a remainder of `text`,
+   * and without this the reader is told how much of the prompt the HEADING hid
+   * while the 100k the wire hid goes unmentioned — the smaller of the two cuts
+   * standing in for both. Same fact the Prompts panel prints as "cut at 100k
+   * chars"; a `SheetPrompt` that dropped it made this heading the one place in
+   * the app that could not say it.
+   */
+  truncated?: boolean;
+  /** The main loop's last prose before the NEXT prompt. Null on an interrupted
+   *  turn, and on a slash command that produced no prose at all. */
+  reply?: string | null;
+  replyTruncated?: boolean;
+  /** Cost of the work that followed. Null/absent when it could not be
+   *  attributed — the heading then shows no money at all, never `$0.00`. */
+  cost?: { mainUSD: number } | null;
 }
 
 // --- The host seam -----------------------------------------------------------
@@ -132,9 +189,10 @@ export interface AgentDetail {
  * imported (see the one-way rule in the header).
  *
  * Registered by `renderSessionTimeline`, which is the only thing that knows all
- * five: the session's id, its agents in start order, the module-level open hook,
- * and the prompt-bucket list the launching-row flash keys on. A rebuild
- * re-registers it, so the seam is never stale for longer than the panel is.
+ * six: the session's id, its agents in start order, the module-level open hook,
+ * the prompt-bucket list the launching-row flash keys on, and the typed prompts
+ * the MAIN LOOP's story is chaptered by. A rebuild re-registers it, so the seam
+ * is never stale for longer than the panel is.
  */
 export interface AgentSheetHost {
   /** `openAgentHook` — absolute, `null` closes. Drops the 40-row cap by itself. */
@@ -142,17 +200,31 @@ export interface AgentSheetHost {
   /** `pushSessionHash` for this session: entering pushes, moving REPLACES. */
   pushHash(agentId: string | null): void;
   /**
-   * Every agent that can be opened, in start order — the J/K traversal set.
+   * Every row that can be opened, in start order — the J/K traversal set.
    *
-   * Deliberately NOT "the rows on screen" (the 40-row cap hides rows without
-   * shrinking the session) and NOT "all agents" (the main-loop row has no
-   * transcript to open, and a subagent row can carry a null id).
+   * Deliberately NOT "the rows on screen": the 40-row cap hides rows without
+   * shrinking the session, and stepping onto a hidden one drops the cap. It also
+   * is not `t.agents` — the MAIN LOOP leads the set as `MAIN_AGENT`, and a
+   * subagent row carrying a null id has no URL, no fetch and nothing to open.
    */
   agentOrder(): string[];
-  /** This agent's reasoning effort, or `known: false` while extras are pending. */
+  /** This row's reasoning effort, or `known: false` while extras are pending.
+   *  Takes the SENTINEL for the main loop and maps it back itself. */
   effortFor(agentId: string): RowEffort;
   /** Flash the prompt row this agent was LAUNCHED from (start-of-span ownership). */
   flashPrompt(startIso: string): void;
+  /**
+   * The session's typed prompts, in order — what the main loop's story is
+   * chaptered by.
+   *
+   * `null` means the list cannot be trusted to chapter anything (the read
+   * failed, more than 500 prompts shed the oldest, a byte budget cut it short),
+   * and the sheet falls back to the narration fold with a line saying so. A
+   * chaptering built over a list missing one prompt does not lose that chapter —
+   * it silently merges it into the one before, which is worse than not offering
+   * the layer at all.
+   */
+  sessionPrompts(): readonly SheetPrompt[] | null;
 }
 
 let host: AgentSheetHost | null = null;
@@ -202,8 +274,18 @@ const agentDetailInFlight = new Map<string, Promise<AgentDetail>>();
  * file-level failure as often as not, and `result === null` usually just means
  * the agent is still running — caching either would make a "no report" answer
  * permanent for the rest of the page's life.
+ *
+ * NOTHING ABOUT THE MAIN LOOP IS EVER FINAL, and the predicate below cannot see
+ * it: "available with a report" means immutable history for a SUBAGENT, whose
+ * `agent-<id>.jsonl` stops being written when it returns. `agent=main` reads the
+ * session's OWN transcript, which for the session you are working in is being
+ * appended to while the sheet is open — so a cached answer froze the counts, and
+ * every prompt typed after that first open rendered as a chapter with no steps
+ * in it. Excluded here, it takes the refetch-on-every-open path a still-running
+ * agent takes (`loadDetail`), paint buffer and all.
  */
 function cacheAgentDetail(key: string, d: AgentDetail): void {
+  if (d.agentId === MAIN_AGENT) return;
   if (!d.available || d.result === null) return;
   agentDetailCache.set(key, d);
   while (agentDetailCache.size > AGENT_CACHE_MAX) {
@@ -286,10 +368,41 @@ const AGENT_REASONS: Record<string, string> = {
     "The transcript this agent's messages came from is too large to read on demand.",
 };
 
-/** Own-property lookup (server-supplied key), with a generic fallback. */
-function agentReasonText(reason: string | undefined): string {
-  return reason && Object.hasOwn(AGENT_REASONS, reason)
-    ? AGENT_REASONS[reason]!
+/**
+ * The same question about the MAIN LOOP. Its own table because the KEYS OVERLAP
+ * and mean different files — `file-missing` is an `agent-<id>.jsonl` above and
+ * the session's own transcripts here — so one entry cannot serve both.
+ *
+ * The keys are the four `agent=main` can emit: `file-missing`, `file-too-large`
+ * and `no-transcript` from the route's file-list and budget branches, and
+ * `no-main-loop-lines-in-transcript` from a read that succeeded over a
+ * transcript holding only delegated agents' lines.
+ */
+const MAIN_REASONS: Record<string, string> = {
+  "file-missing": "This session's transcript is no longer on disk.",
+  "file-too-large": "This session's transcript is too large to read on demand.",
+  "no-transcript": "No transcript file was found for this session's main loop.",
+  "no-main-loop-lines-in-transcript":
+    "Every line of this session's transcript belongs to a delegated agent — the main loop recorded none of its own.",
+};
+
+/**
+ * Own-property lookup (server-supplied key), with a generic fallback.
+ *
+ * THE FALLBACK IS HALF THE SURFACE, which is why it branches too: a table edit
+ * reaches neither of the two hard-coded sentences here and in `stepsReasonText`,
+ * and the likeliest main-loop empty state (a reason key nothing recognises)
+ * renders through exactly them.
+ *
+ * `isMain` is a PARAMETER and not `sheetIsMain`: every caller has the answer in
+ * hand, and reading the module global from inside a pure string function made it
+ * untestable without opening a sheet first.
+ */
+function agentReasonText(reason: string | undefined, isMain: boolean): string {
+  const table = isMain ? MAIN_REASONS : AGENT_REASONS;
+  if (reason && Object.hasOwn(table, reason)) return table[reason]!;
+  return isMain
+    ? "Nothing was recorded for this session's main loop."
     : "No prompt recorded for this agent.";
 }
 
@@ -311,9 +424,23 @@ const STEP_REASONS: Record<string, string> = {
     "The transcript this agent's steps would come from is too large to read on demand.",
 };
 
-function stepsReasonText(reason: string | undefined): string {
-  return reason && Object.hasOwn(STEP_REASONS, reason)
-    ? STEP_REASONS[reason]!
+/** …and the main loop's, on the same argument `MAIN_REASONS` carries. */
+const MAIN_STEP_REASONS: Record<string, string> = {
+  "file-missing": "This session's transcript is no longer on disk — no steps to show.",
+  "file-too-large":
+    "This session's transcript is too large to read on demand — no steps to show.",
+  "no-transcript":
+    "No transcript file was found for this session's main loop — no steps to show.",
+  "no-main-loop-lines-in-transcript":
+    "Every line of this session's transcript belongs to a delegated agent — the main loop took no steps of its own.",
+};
+
+/** …with `isMain` a parameter for the reason `agentReasonText` takes one. */
+function stepsReasonText(reason: string | undefined, isMain: boolean): string {
+  const table = isMain ? MAIN_STEP_REASONS : STEP_REASONS;
+  if (reason && Object.hasOwn(table, reason)) return table[reason]!;
+  return isMain
+    ? "No main-loop steps recorded for this session."
     : "No steps recorded for this agent.";
 }
 
@@ -601,9 +728,41 @@ const LAYOUT_TITLE: Record<SheetLayout, string> = {
  */
 const PREVIEWS_CUT = "step previews stop partway down";
 
+/**
+ * The MAIN LOOP's two admissions, in the same slot and the same voice as the one
+ * above — one line, muted, directly under the head of the feed.
+ *
+ * `FEED_CUT` is `truncation.byBytes`: the read stopped at the first over-budget
+ * file, so what is on screen is a chronological PREFIX of the session and the
+ * counts beside it are the prefix's. It is deliberately NOT a `stepsReason` on
+ * the wire — the response stays `available` and ships what it read — so this
+ * sentence is the only thing that can say so.
+ *
+ * `PROMPTS_UNCHAPTERED` is the fallback: `/api/session-prompts` could not give a
+ * list worth cutting the story at, so the story is the narration fold every
+ * subagent gets. Said out loud because the difference is otherwise invisible —
+ * the same feed, chaptered a different way.
+ */
+const FEED_CUT = "this session's transcript was too large to read whole — the feed stops partway";
+const PROMPTS_UNCHAPTERED =
+  "the prompt list is incomplete — showing the main loop's own narration instead of prompt chapters";
+
 /** That sentence as the node both layouts append, or null when it does not apply. */
 function previewsCutNote(d: AgentDetail): HTMLElement | null {
   return d.textOmitted === true ? el("div", { class: "muted previews-cut" }, PREVIEWS_CUT) : null;
+}
+
+/**
+ * …and the byte-squeeze one, decided from the PAYLOAD alone: `truncation` is a
+ * main-mode-only field (a subagent envelope has never carried it), so the flag
+ * being true is already the statement that this is a main-loop response. Asking
+ * `sheetIsMain` as well answered a question about the payload with a fact about
+ * which sheet happened to be open.
+ */
+function feedCutNote(d: AgentDetail): HTMLElement | null {
+  return d.truncation?.byBytes === true
+    ? el("div", { class: "muted previews-cut" }, FEED_CUT)
+    : null;
 }
 
 /**
@@ -628,6 +787,40 @@ const RAIL_FILES_MAX = 40;
  * covers the 27-chapter acceptance agent whole.
  */
 const OUTLINE_MAX = 40;
+
+/**
+ * What the response's last message is CALLED, and it is not one name.
+ *
+ * `d.result` is a subagent's report BACK to whoever delegated it; on the main
+ * loop it is the last thing the model said to the reader. Same field, two
+ * different acts — and "Final report" heading the main loop's sign-off is
+ * delegation vocabulary about the one row that was never delegated.
+ */
+const REPORT_LABEL = "Final report";
+const MAIN_REPORT_LABEL = "Final reply";
+function reportLabel(isMain: boolean): string {
+  return isMain ? MAIN_REPORT_LABEL : REPORT_LABEL;
+}
+
+/**
+ * How the scrolling body announces itself (see `mountSheet`, which explains why
+ * it has a name at all). Substituted at OPEN, like `statusText`'s subject: the
+ * node is created once and lives across every J/K step.
+ */
+const SHEET_BODY_LABEL = "Agent report";
+const MAIN_SHEET_BODY_LABEL = "Main loop";
+
+/**
+ * Whether a clock in this sheet carries its date.
+ *
+ * ONE DECISION for the header's stat strip and the prompt chapter headings under
+ * it, because they are read together: on a session spanning two days, prompt 12
+ * and prompt 31 both said "14:07" while the strip above them showed the dates
+ * that made those two different instants. The strip has printed the date
+ * unconditionally since it shipped and goes on doing so; what changed is that
+ * the headings now agree with it instead of deciding separately.
+ */
+const SHEET_CLOCK_WITH_DATE = true;
 
 /** The chapters on screen, for the outline and for `revealStep`'s run-opening. */
 let sheetChapters: Chapter[] = [];
@@ -778,7 +971,7 @@ function fillStepExpand(box: HTMLElement, full: AgentStepFull): void {
         { class: "muted" },
         full.available
           ? "This step is not in the transcript any more."
-          : stepsReasonText(full.reason),
+          : stepsReasonText(full.reason, sheetIsMain),
       ),
     );
     return;
@@ -827,7 +1020,9 @@ const stepFullInFlight = new Map<string, Promise<AgentStepFull>>();
 async function loadStepFull(i: number, box: HTMLElement): Promise<void> {
   const key = sheetOpenKey;
   const sessionId = sheetSessionId;
-  const agentId = sheetSpan?.agentId;
+  // The sentinel, so `?agent=main&step=N` selects the step the main-loop LIST
+  // showed at N — the route reads the same file list through the same collector.
+  const agentId = sheetAgentKey;
   if (!key || !sessionId || !agentId) return;
   const cacheKey = `${key}:${i}`;
   let req = stepFullInFlight.get(cacheKey);
@@ -872,6 +1067,31 @@ async function loadStepFull(i: number, box: HTMLElement): Promise<void> {
   }
 }
 
+/**
+ * What a run says about itself in one node — the head, then its TITLED duration
+ * and its error count, each in the span that gives it its own treatment.
+ *
+ * `cls` is the only thing that differs between the two callers: a chapter's own
+ * run wears `.run-chip`, and the prompt layer's summary of a whole window wears
+ * `.pc-chip` one level up. `.run-dur` and `.run-errs` inside are the same either
+ * way, which is the reason this is worth having once.
+ */
+function runChipLabel(cls: string, steps: readonly ChapterStep[]): HTMLElement {
+  const chip = runChipText(summarizeRun(steps));
+  const label = el("span", { class: cls }, chip.head);
+  // The duration in its own titled span, because it is TOOL TIME and it sits a
+  // few pixels from `.run-t`, which is a wall-clock offset, in the same grey.
+  if (chip.dur) {
+    label.append(" · ");
+    label.append(el("span", { class: "run-dur", title: RUN_DUR_TITLE }, chip.dur));
+  }
+  if (chip.errors) {
+    label.append(" · ");
+    label.append(el("span", { class: "run-errs" }, chip.errors));
+  }
+  return label;
+}
+
 /** One chapter's folded run: the chip, and its steps when it is open. */
 function renderRun(ci: number, ch: Chapter, t0: number): HTMLElement {
   const box = el("div", { class: "run" });
@@ -893,19 +1113,7 @@ function renderRun(ci: number, ch: Chapter, t0: number): HTMLElement {
   }
   if (per > 1) swatches.title = `1 mark = ${per.toLocaleString()} calls`;
   head.append(swatches);
-  const chip = runChipText(summarizeRun(ch.steps));
-  const label = el("span", { class: "run-chip" }, chip.head);
-  // The duration in its own titled span, because it is TOOL TIME and it sits a
-  // few pixels from `.run-t`, which is a wall-clock offset, in the same grey.
-  if (chip.dur) {
-    label.append(" · ");
-    label.append(el("span", { class: "run-dur", title: RUN_DUR_TITLE }, chip.dur));
-  }
-  if (chip.errors) {
-    label.append(" · ");
-    label.append(el("span", { class: "run-errs" }, chip.errors));
-  }
-  head.append(label);
+  head.append(runChipLabel("run-chip", ch.steps));
   const at = el("span", { class: "run-t" }, stepOffsetLabel(ch.steps[0]!.step.ts, t0));
   at.title = "when this run started, from the agent's first step";
   head.append(at);
@@ -936,38 +1144,233 @@ function toggleRun(ci: number): void {
   sheetBody?.querySelector<HTMLElement>(`.run[data-run="${ci}"] .run-head`)?.focus();
 }
 
-/** One chapter: its narration, then its folded run. */
-function renderChapter(ci: number, ch: Chapter, t0: number): HTMLElement {
-  const box = el("div", { class: "chapter" });
+/**
+ * One chapter: its narration, then its folded run.
+ *
+ * `lead: false` drops the headless chapter's "opening moves" label — what the
+ * FIRST sub-chapter of a prompt window gets, because the prompt's own heading is
+ * the thing directly above it and two headings for one boundary is one too many.
+ * Per-window folding opens such a chapter whenever a turn starts by working
+ * rather than talking, which is most of them.
+ *
+ * `reply: true` marks this chapter as the window's SIGN-OFF — see
+ * `replyEchoesTail`, which is the only thing that ever passes it. It is an
+ * affordance and not a second copy: the prose is already here, and the label
+ * says what it is so that a reader scanning the feed still sees each prompt
+ * window ending in the model's answer.
+ */
+function renderChapter(
+  ci: number,
+  ch: Chapter,
+  t0: number,
+  opts: { lead?: boolean; reply?: boolean } = {},
+): HTMLElement {
+  const box = el("div", { class: opts.reply ? "chapter chapter-reply" : "chapter" });
   box.dataset.chapter = String(ci);
   // A tick for the NARRATION step reveals the chapter itself — the narration is
   // not a row in the feed any more, it is the chapter's own heading.
   if (ch.sayIndex !== null) box.dataset.step = String(ch.sayIndex);
-  if (ch.say) box.append(renderChapterSay(ch.say));
+  if (ch.say) {
+    if (opts.reply) box.append(el("div", { class: "agent-block-label pc-reply-lbl" }, "Reply"));
+    box.append(renderChapterSay(ch.say));
+  }
   // The 15.3% of agents that work before they speak. Labelled rather than left
   // headless, so the run underneath does not read as belonging to the chapter
   // above it (there isn't one).
-  else box.append(el("div", { class: "chapter-lead" }, "opening moves"));
+  else if (opts.lead !== false) box.append(el("div", { class: "chapter-lead" }, "opening moves"));
   if (ch.steps.length) box.append(renderRun(ci, ch, t0));
   return box;
 }
 
-/** The left rail: the outline, one entry per chapter, click to scroll. */
-function renderOutline(chapters: Chapter[]): HTMLElement {
+/** How much of a typed prompt its chapter heading shows. */
+const PROMPT_CHAPTER_CLAMP = 400;
+
+/**
+ * ONE typed prompt as a chapter heading: when it was sent, what it cost the main
+ * loop, the prompt itself, and one chip summing the window under it.
+ *
+ * IT IS THE SCROLL TARGET. `data-prompt` is what the outline scrolls to, and it
+ * has to be this node rather than a chapter index: an EMPTY window (a bare
+ * `/reload-skills` folds to zero sub-chapters) has `fromCi === toCi`, which
+ * points at the NEXT prompt's first chapter.
+ *
+ * NO MONEY AT ALL when the cost is absent, which is not the same as `$0.00`:
+ * `/api/session-prompts` withholds the costs wholesale when the list is too
+ * incomplete to bucket, and a zero printed there would state a fact nobody
+ * measured. (A genuinely free window — `/reload-skills` — does print `$0.00`,
+ * because that one IS measured.)
+ */
+/**
+ * What the chapter chip's money is, spelled out — the `.run-dur` treatment,
+ * applied to the one number on this heading that names a different total than
+ * the panel behind the sheet does.
+ *
+ * The Prompts panel's chip for the same prompt is `totalUSD`, which INCLUDES the
+ * subagents that prompt launched; this one is `mainUSD` and cannot include them,
+ * because this sheet is the main loop's own feed. On prompt 7 of the acceptance
+ * session that is $19.22 here against $36.86 there, and nothing on either said
+ * they were answering different questions.
+ */
+const PC_COST_TITLE =
+  "what the MAIN LOOP spent on this prompt — subagent runs it launched are not included";
+
+function renderPromptHead(pi: number, p: SheetPrompt, run: ChapterStep[]): HTMLElement {
+  const box = el("div", { class: "prompt-chapter" });
+  box.dataset.prompt = String(pi);
+  const meta = el("div", { class: "pc-meta" });
+  meta.append(el("span", { class: "pc-n" }, String(pi + 1)));
+  if (p.kind === "command") meta.append(el("span", { class: "pill" }, "/command"));
+  const at = Date.parse(p.timestamp);
+  if (Number.isFinite(at))
+    meta.append(
+      el("span", { class: "pc-t" }, timelineTimeLabel(new Date(at), SHEET_CLOCK_WITH_DATE)),
+    );
+  const cost = p.cost;
+  if (cost && Number.isFinite(cost.mainUSD))
+    meta.append(
+      el("span", { class: "pc-cost", title: PC_COST_TITLE }, formatUsd(cost.mainUSD)),
+    );
+  box.append(meta);
+
+  // Text node (el() appends strings as text) — a typed prompt is untrusted
+  // transcript prose, exactly like everything else this file renders.
+  const long = p.text.length > PROMPT_CHAPTER_CLAMP;
+  // `trimEnd` and the surrogate strip before the ellipsis, and neither is
+  // cosmetic: this block is `pre-wrap`, so a cut landing inside a run of blank
+  // lines rendered the "…" floating alone half a screen to the right of the last
+  // word, and a cut between the halves of an emoji renders the replacement glyph.
+  const kept = long
+    ? p.text.slice(0, PROMPT_CHAPTER_CLAMP).replace(LONE_HIGH_SURROGATE_END, "").trimEnd()
+    : p.text;
+  box.append(el("div", { class: "pc-text" }, long ? kept + "…" : kept));
+  // How much is hidden, the same fact `agentTextBlock`'s caption states — but on
+  // a line of its own rather than inline, for the `pre-wrap` reason above. No
+  // "show more" button: this is a HEADING, and the whole prompt is on the page
+  // behind the sheet in the Prompts panel that owns it. Eleven expanders in a
+  // dialog's Tab cycle would buy a second copy of text the reader can reach.
+  //
+  // COUNTED AGAINST WHAT IS ACTUALLY ON SCREEN (`kept`), not against the clamp:
+  // the strip and the trim take back characters the clamp had allowed, and
+  // `length - CLAMP` under-reported the remainder by every one of them. And
+  // `truncated` is the 100k cut the SERVER already made, so the count is a
+  // remainder of the text we were given and not of what the reader typed —
+  // which is a different sentence and gets one.
+  if (long || p.truncated)
+    box.append(
+      el(
+        "div",
+        { class: "muted pc-more" },
+        `${(p.text.length - kept.length).toLocaleString()} more chars` +
+          (p.truncated ? ", and the prompt itself was cut at 100k chars" : ""),
+      ),
+    );
+
+  // The window's own chip, summed over its sub-chapters — the prompt-layer
+  // equivalent of a run chip, and absent (not `0 calls`) for a window that did
+  // no work at all.
+  if (run.length) box.append(runChipLabel("pc-chip", run));
+  return box;
+}
+
+/**
+ * Does this window's closing narration ALREADY say what the reply card would?
+ *
+ * It nearly always does, and by construction: `p.reply` is the last assistant
+ * prose before the next prompt, which is the same message the fold made the
+ * window's last narration chapter out of. Main mode folds with a `null` echo on
+ * purpose (popping it would delete a `data-step` node the ribbon still ticks),
+ * so the card printed that prose a second time — byte-identical on the 10/11,
+ * 46/47 and 24-chapter sessions this was measured over.
+ *
+ * PREFIX COUNTS AS DUPLICATE. `replyTruncated` means the wire reply is a capped
+ * prefix (4k) of the same prose, so the narration is the FULLER of the two — it
+ * stays, and the card that would have shown less goes.
+ *
+ * NOT duplicate, and the card renders as before: a budget-omitted narration
+ * (`text` absent, only `textChars`), and a reply that genuinely differs —
+ * several text blocks in one message fold to several chapters, and the reply is
+ * their join, so it says more than the last one alone.
+ */
+function replyEchoesTail(p: SheetPrompt, tail: Chapter | undefined): boolean {
+  const reply = p.reply;
+  const said = tail?.say?.text;
+  if (!reply || said === undefined) return false;
+  const a = said.trim();
+  const b = reply.trim();
+  return p.replyTruncated === true ? b !== "" && a.startsWith(b) : a === b;
+}
+
+/**
+ * The main loop's reply to one prompt, closing that chapter.
+ *
+ * CONDITIONAL, because `reply: null` is a real answer and not a gap: a bare
+ * slash command routinely produces no prose at all (`/reload-skills` on the
+ * acceptance session), and an empty card under it would read as a card that
+ * failed to render. It is conditional a second way now — see `replyEchoesTail`,
+ * which is where a card that would only repeat the chapter above it is dropped.
+ */
+function renderReplyCard(p: SheetPrompt): HTMLElement | null {
+  const reply = p.reply;
+  if (!reply) return null;
+  const card = el("div", { class: "card reply-card" });
+  // The same `.card-head` bar the report card uses, minus its expand button:
+  // there is nothing to expand (the reply is capped at 4k on the wire), but the
+  // bar is the same bar and restating its rules in a `.reply-card >` selector
+  // was three CSS declarations claiming to be a different thing.
+  const head = el("div", { class: "card-head" });
+  head.append(el("span", { class: "agent-block-label" }, "Reply"));
+  card.append(head);
+  const body = el("div", { class: "card-body md" });
+  body.append(renderMarkdown(reply));
+  if (p.replyTruncated) body.append(el("div", { class: "muted pc-cut" }, "cut at 4k chars"));
+  card.append(body);
+  return card;
+}
+
+/** One entry of the left rail, whichever layer the story was chaptered by. */
+interface OutlineEntry {
+  /** The 1-based number the entry prints. */
+  n: number;
+  /** Its one line of title, already cut to the rail's width. */
+  title: string;
+  /** Tool calls under it — not printed when 0. */
+  calls: number;
+  /** `data-<name>="<n - 1>"` on the button, and the feed node it scrolls to. */
+  anchor: { name: string; selector: string };
+}
+
+/**
+ * THE left rail, fed by an entry-mapper.
+ *
+ * The two layers differ in three lines each — what an entry is called, how many
+ * calls it covers, and which feed node it scrolls to — and in nothing else: the
+ * count heading, the `OUTLINE_MAX` cut, the "+N more below" tail, the `.on`
+ * mark and its non-scroll-spy contract are one copy for both.
+ *
+ * `entry` is called ONLY for the entries that survive the cut, not for all
+ * `count` of them: `chapterTitle` runs a markdown parse per entry, and a
+ * 1,185-step agent has ~78 chapters of which 40 are ever rendered.
+ */
+function renderOutlineNav(
+  count: number,
+  entry: (i: number) => OutlineEntry | null,
+): HTMLElement {
   const nav = el("nav", { class: "story-outline", "aria-label": "Chapters" });
   nav.append(
     el(
       "div",
       { class: "agent-block-label" },
-      `${chapters.length.toLocaleString()} chapter${chapters.length === 1 ? "" : "s"}`,
+      `${count.toLocaleString()} chapter${count === 1 ? "" : "s"}`,
     ),
   );
-  for (const [ci, ch] of chapters.slice(0, OUTLINE_MAX).entries()) {
+  for (let i = 0; i < Math.min(count, OUTLINE_MAX); i++) {
+    const e = entry(i);
+    if (!e) continue;
     const item = el("button", { class: "out-item", type: "button" });
-    item.dataset.ch = String(ci);
-    item.append(el("span", { class: "n" }, String(ci + 1)));
-    item.append(chapterTitle(ch));
-    if (ch.steps.length) item.append(el("span", { class: "muted" }, ` · ${ch.steps.length}`));
+    item.setAttribute(`data-${e.anchor.name}`, String(e.n - 1));
+    item.append(el("span", { class: "n" }, String(e.n)));
+    item.append(e.title);
+    if (e.calls) item.append(el("span", { class: "muted" }, ` · ${e.calls}`));
     item.addEventListener("click", () => {
       // The `.on` mark is a "you clicked this" and NOT a scroll spy: nothing
       // watches the feed's position, so it goes stale the moment the reader
@@ -978,24 +1381,74 @@ function renderOutline(chapters: Chapter[]): HTMLElement {
       // DOES persist, deliberately) is restored there and this is not.
       for (const n of nav.querySelectorAll(".out-item.on")) n.classList.remove("on");
       item.classList.add("on");
-      sheetBody
-        ?.querySelector<HTMLElement>(`.chapter[data-chapter="${ci}"]`)
-        ?.scrollIntoView?.({ block: "start" });
+      sheetBody?.querySelector<HTMLElement>(e.anchor.selector)?.scrollIntoView?.({ block: "start" });
     });
     nav.append(item);
   }
   // The rails' rule, on the left one: 78 chapters would be 78 buttons in the
   // dialog's Tab cycle, against this sheet's own no-226-tab-stops principle.
   // The chapters themselves are all still in the feed, and scrollable to.
-  if (chapters.length > OUTLINE_MAX)
+  if (count > OUTLINE_MAX)
     nav.append(
       el(
         "div",
         { class: "muted out-more" },
-        `+${(chapters.length - OUTLINE_MAX).toLocaleString()} more below`,
+        `+${(count - OUTLINE_MAX).toLocaleString()} more below`,
       ),
     );
   return nav;
+}
+
+/** The narration layer's entries: one per chapter, scrolling to that chapter. */
+function renderOutline(chapters: Chapter[]): HTMLElement {
+  return renderOutlineNav(chapters.length, (ci) => {
+    const ch = chapters[ci];
+    if (!ch) return null;
+    return {
+      n: ci + 1,
+      title: chapterTitle(ch),
+      calls: ch.steps.length,
+      anchor: { name: "ch", selector: `.chapter[data-chapter="${ci}"]` },
+    };
+  });
+}
+
+/**
+ * The PROMPT layer's entries — the main loop's outline.
+ *
+ * Its own mapper rather than a reuse of the one above, because on this feed the
+ * chapter list is the narration fold: 70 entries on the acceptance session,
+ * headed "70 chapters … +30 more below", for a story whose reader thinks in the
+ * 11 things they typed.
+ *
+ * THE SCROLL TARGET IS THE PROMPT HEADING, by `data-prompt` — see
+ * `renderPromptHead`. `fromCi`/`toCi` are here only to sum the entry's count,
+ * and an EMPTY window has `fromCi === toCi`, which as a chapter index would
+ * point at the next prompt's first chapter.
+ *
+ * The LEADING window gets no entry: it has no prompt and therefore no heading to
+ * scroll to, and it is the top of the feed anyway.
+ */
+function renderPromptOutline(
+  windows: readonly PromptWindow[],
+  prompts: readonly SheetPrompt[],
+  chapters: readonly Chapter[],
+): HTMLElement {
+  const entries = windows.filter((w) => w.prompt !== null);
+  return renderOutlineNav(entries.length, (i) => {
+    const w = entries[i];
+    const pi = w?.prompt;
+    const p = pi === null || pi === undefined ? undefined : prompts[pi];
+    if (!w || pi === null || pi === undefined || !p) return null;
+    let calls = 0;
+    for (let ci = w.fromCi; ci < w.toCi; ci++) calls += chapters[ci]?.steps.length ?? 0;
+    return {
+      n: pi + 1,
+      title: promptChapterTitle(p.text),
+      calls,
+      anchor: { name: "prompt", selector: `.prompt-chapter[data-prompt="${pi}"]` },
+    };
+  });
 }
 
 /** One labelled rail block — a heading and whatever it has to say under it. */
@@ -1085,7 +1538,7 @@ function renderRail(d: AgentDetail, cls = "story-rail"): HTMLElement {
 function renderReportCard(result: string, cut: boolean, onToggle: () => void): HTMLElement {
   const card = el("div", { class: "card report-card" });
   const head = el("div", { class: "card-head" });
-  head.append(el("span", { class: "agent-block-label" }, "Final report"));
+  head.append(el("span", { class: "agent-block-label" }, reportLabel(sheetIsMain)));
   const btn = el("button", { class: "show-more", type: "button" }, agentResultExpanded ? "collapse" : "expand");
   btn.dataset.block = "result";
   btn.addEventListener("click", onToggle);
@@ -1143,7 +1596,7 @@ function renderPromptBlock(
   // prompt and not about the agent.
   const block = el("div", { class: "agent-block" });
   block.append(el("div", { class: "agent-block-label" }, "Prompt"));
-  block.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason)));
+  block.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason, sheetIsMain)));
   return block;
 }
 
@@ -1166,7 +1619,34 @@ function renderStory(
 ): HTMLElement {
   const steps = d.steps!;
   sheetStepT0 = Date.parse(steps[0]!.ts);
-  sheetChapters = foldChapters(steps, d.result);
+  // THE MAIN LOOP'S STORY IS CUT AT EVERY TYPED PROMPT, and only the main
+  // loop's: a subagent got one delegation prompt and its narration IS its
+  // structure. `null` from the host is the fallback — the list could not be
+  // trusted — and lands on exactly the fold that shipped before this existed.
+  //
+  // NO HOST IS NOT A REFUSED LIST. `host` is null only before
+  // `renderSessionTimeline` has registered the seam; there is no list for it to
+  // be incomplete, so it takes the empty path (fold by narration, say nothing)
+  // rather than the apology that names an incompleteness nobody measured.
+  const offered = !sheetIsMain || !host ? [] : host.sessionPrompts();
+  // AN EMPTY LIST IS NOT A REFUSAL EITHER. A session with no typed prompt at all
+  // — only machine-injected turns, 4.9% of this corpus — has nothing to cut the
+  // story at, and the narration fold is the right answer for it; the refusal
+  // note below must not fire, since nothing about that list is incomplete.
+  // `null` is the refusal, and only `promptChapterList` produces one.
+  const prompts = offered && offered.length ? offered : null;
+  // LOCALS, not module state. Nothing outside this function has ever read them —
+  // `revealStep` and the tick handlers key on the flat chapter list, which is
+  // what `sheetChapters` is for — and holding them at module scope bought four
+  // teardown sites that had to remember to clear two more things.
+  let windows: readonly PromptWindow[] = [];
+  if (prompts) {
+    const folded = foldPromptChapters(steps, prompts);
+    sheetChapters = folded.chapters;
+    windows = folded.windows;
+  } else {
+    sheetChapters = foldChapters(steps, d.result);
+  }
   const wrap = el("div", { class: "story" });
   // NO OUTLINE COLUMN AT ALL when the fold produced nothing — which is a real
   // shape, not a degenerate one: four agents in this corpus are a single
@@ -1174,25 +1654,67 @@ function renderStory(
   // into the card. "0 chapters" over an empty list, under an empty "What it did"
   // heading, was three pieces of furniture for a story with no chapters in it.
   const chaptered = sheetChapters.length > 0;
-  if (chaptered) wrap.append(renderOutline(sheetChapters));
+  if (prompts) wrap.append(renderPromptOutline(windows, prompts, sheetChapters));
+  else if (chaptered) wrap.append(renderOutline(sheetChapters));
   else wrap.classList.add("story-solo");
 
   const feed = el("div", { class: "story-feed" });
-  const report = renderReportBlock(d, s, onToggle);
+  // NO REPORT CARD IN PROMPT-CHAPTERED MODE. `d.result` is the main loop's last
+  // assistant text, which is also the LAST prompt chapter's reply — pinning it
+  // at the top prints the same prose twice, once with no question above it. It
+  // stays on the wire and in use: the live region, the Log's side column and the
+  // narration fallback all still read it.
+  const report = prompts ? null : renderReportBlock(d, s, onToggle);
   if (report) feed.append(report);
   // Under the report and above the chapters, which is the same slot the Log puts
   // it in — see `PREVIEWS_CUT`. It used to ride inside the "What it did" heading
   // in different words, and only when there were chapters to head.
-  const cut = previewsCutNote(d);
-  if (cut) feed.append(cut);
-  if (chaptered) {
+  for (const note of [previewsCutNote(d), feedCutNote(d)]) if (note) feed.append(note);
+  // …and the fallback's own line, in the same slot and the same voice: main
+  // mode with a REFUSED list, which is the only case that has anything to admit.
+  if (sheetIsMain && offered === null)
+    feed.append(el("div", { class: "muted previews-cut" }, PROMPTS_UNCHAPTERED));
+
+  if (prompts) {
+    for (const w of windows) {
+      const p = w.prompt === null ? undefined : prompts[w.prompt];
+      if (w.prompt !== null && p) {
+        const run: ChapterStep[] = [];
+        for (let ci = w.fromCi; ci < w.toCi; ci++) run.push(...(sheetChapters[ci]?.steps ?? []));
+        feed.append(renderPromptHead(w.prompt, p, run));
+      }
+      // THE SIGN-OFF IS THE CHAPTER, NOT A CARD, whenever the two hold the same
+      // prose — which is the ordinary case. See `replyEchoesTail`.
+      const tail = w.toCi > w.fromCi ? sheetChapters[w.toCi - 1] : undefined;
+      const echoed = p !== undefined && replyEchoesTail(p, tail);
+      for (let ci = w.fromCi; ci < w.toCi; ci++) {
+        const ch = sheetChapters[ci];
+        // The window's FIRST sub-chapter gives up its "opening moves" label to
+        // the prompt heading directly above it — but only inside a window that
+        // has one. The pre-first-prompt chapters keep theirs.
+        if (ch)
+          feed.append(
+            renderChapter(ci, ch, sheetStepT0, {
+              lead: w.prompt === null || ci !== w.fromCi,
+              reply: echoed && ci === w.toCi - 1,
+            }),
+          );
+      }
+      const reply = p && !echoed ? renderReplyCard(p) : null;
+      if (reply) feed.append(reply);
+    }
+  } else if (chaptered) {
     const what = el("div", { class: "agent-block-label story-lbl" }, "What it did");
     feed.append(what);
     for (const [ci, ch] of sheetChapters.entries())
       feed.append(renderChapter(ci, ch, sheetStepT0));
   }
 
-  feed.append(renderPromptBlock(d, onToggle));
+  // NO PROMPT BLOCK FOR THE MAIN LOOP, in either layout: it was not delegated,
+  // so `prompt: null` is the design and `renderPromptBlock` would answer it with
+  // `agentReasonText`'s "nothing recorded" — a failure reported about a thing
+  // that was never supposed to exist.
+  if (!sheetIsMain) feed.append(renderPromptBlock(d, onToggle));
   wrap.append(feed);
   wrap.append(renderRail(d));
   return wrap;
@@ -1497,16 +2019,21 @@ function renderLog(
     // pointer alone.
     tabindex: "0",
     role: "region",
-    "aria-label": "Final report and standing facts",
+    // Named after what is IN it, so the main loop's column is not announced as
+    // holding a report it never filed — same substitution `statusText` makes.
+    "aria-label": `${reportLabel(sheetIsMain)} and standing facts`,
   });
+  // The report card STAYS in the Log: this layout has no prompt chapters and so
+  // no reply card for it to repeat, and it is the question every row here is
+  // being read against.
   const report = renderReportBlock(d, s, onToggle);
   if (report) side.append(report);
-  // The same note the Story puts under its report, in the same words — see
+  // The same notes the Story puts under its report, in the same words — see
   // `PREVIEWS_CUT`.
-  const cut = previewsCutNote(d);
-  if (cut) side.append(cut);
+  for (const note of [previewsCutNote(d), feedCutNote(d)]) if (note) side.append(note);
   side.append(renderRail(d, "log-rail"));
-  side.append(renderPromptBlock(d, onToggle));
+  // Suppressed for the main loop in BOTH layouts — see `renderStory`.
+  if (!sheetIsMain) side.append(renderPromptBlock(d, onToggle));
   wrap.append(side);
 
   const list = el("div", { class: "log-list" });
@@ -1610,7 +2137,18 @@ function ribbonBox(strip: HTMLElement): { width: number; height: number } {
  */
 function stepRowsRender(d: AgentDetail | null): boolean {
   if (!d || d.stepsReason !== undefined) return false;
-  if (!d.prompt && !d.result) return false;
+  // THE PROMPT/REPORT TEST DOES NOT APPLY TO THE MAIN LOOP, which is the one
+  // relaxation this predicate takes. Main mode is `prompt: null` BY DESIGN (it
+  // was not delegated) and a session whose last turn ended on a tool call has no
+  // `result` either — so the row-1 early return would refuse a 387-step feed on
+  // the grounds that a delegation prompt it can never have is missing.
+  //
+  // Keyed on the RESPONSE's `agentId`, which the route echoes, so the answer is
+  // a fact about the payload rather than about which sheet is open. The
+  // `stepsReason` clause above is untouched on purpose: a read that failed still
+  // has no story, and relaxing that one would paint a Story over a partial feed
+  // instead of the empty state that explains it.
+  if (d.agentId !== MAIN_AGENT && !d.prompt && !d.result) return false;
   return (d.steps?.length ?? 0) > 0;
 }
 
@@ -1884,7 +2422,9 @@ function renderSheetBody(
   // have answered. See the precedence note.
   const stepsGone = d.stepsReason !== undefined;
   if (stepsGone && !d.prompt && !d.result) {
-    box.append(el("div", { class: "agent-empty step-empty" }, stepsReasonText(d.stepsReason)));
+    box.append(
+      el("div", { class: "agent-empty step-empty" }, stepsReasonText(d.stepsReason, sheetIsMain)),
+    );
     return box;
   }
 
@@ -1893,16 +2433,19 @@ function renderSheetBody(
   // gone) — but nothing else is said, so the reason is not competing with a
   // "no final report" line for the reader's attention.
   if (!d.prompt && !d.result) {
-    box.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason)));
+    box.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason, sheetIsMain)));
     return box;
   }
 
   // Result FIRST: it is the answer, the prompt is the question you already
   // asked. (The blocks were the other way round in v1, which put a 3000-char
   // rubric between the click and the finding.)
+  //
+  // …and the main loop's is a REPLY, not a result filed for anyone — the same
+  // substitution `renderReportCard` makes one layout over.
   if (d.result) {
     box.append(
-      agentTextBlock("Result", d.result, {
+      agentTextBlock(sheetIsMain ? MAIN_REPORT_LABEL : "Result", d.result, {
         clamp: AGENT_RESULT_CLAMP,
         expanded: agentResultExpanded,
         onToggle: () => onToggle("result"),
@@ -1935,12 +2478,19 @@ function renderSheetBody(
         cut: d.promptTruncated,
       }),
     );
-  } else {
+  } else if (!sheetIsMain) {
     // ROW 2. Inside a labelled Prompt block, so the sentence is visibly ABOUT
     // the prompt and not about the agent.
+    //
+    // SUPPRESSED FOR THE MAIN LOOP, on the argument `renderStory` makes for both
+    // its layouts: it was not delegated, so `prompt: null` is the design and a
+    // "Prompt" heading over a reason line is a failure reported about a thing
+    // that was never supposed to exist. Latent today — the route nulls `result`
+    // in every branch that sets a `reason` — but this is the one seam that would
+    // print it, and it is a main response with a reply and no feed away.
     const block = el("div", { class: "agent-block" });
     block.append(el("div", { class: "agent-block-label" }, "Prompt"));
-    block.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason)));
+    block.append(el("div", { class: "agent-empty" }, agentReasonText(d.reason, sheetIsMain)));
     box.append(block);
   }
 
@@ -1949,7 +2499,9 @@ function renderSheetBody(
   if (stepsGone) {
     const block = el("div", { class: "agent-block" });
     block.append(el("div", { class: "agent-block-label" }, "Steps"));
-    block.append(el("div", { class: "agent-empty step-empty" }, stepsReasonText(d.stepsReason)));
+    block.append(
+      el("div", { class: "agent-empty step-empty" }, stepsReasonText(d.stepsReason, sheetIsMain)),
+    );
     box.append(block);
   }
   return box;
@@ -1972,6 +2524,19 @@ function renderSheetBody(
  * extras race, and it is what acceptance test 6 drives.
  */
 let sheetOpenKey: string | null = null;
+/**
+ * The agent half of that key, as a STRING — `MAIN_AGENT` for the main loop.
+ *
+ * `sheetSpan.agentId` is not it, and the difference is the seam this whole
+ * feature turns on: the span's id stays `null` for the main loop (the chart's
+ * `isMain` test and `rowEffort`'s main-row lookup are both that null), while
+ * every place that needs a KEY — the two fetch URLs, the detail and step caches,
+ * the hash, `data-agent-bar`, the effort pill, the J/K order — needs a string.
+ * Derived once here, at open, so no call site has to remember to derive it.
+ */
+let sheetAgentKey: string | null = null;
+/** Whether the sheet on screen is the MAIN LOOP rather than a subagent. */
+let sheetIsMain = false;
 /**
  * The session half of that key on its own — what the single-step fetch needs.
  *
@@ -2126,7 +2691,10 @@ function focusOriginatingBar(agentId: string): void {
  * so inspecting ten agents still costs one press of Back.
  */
 function stepAgent(delta: number): void {
-  const current = sheetSpan?.agentId;
+  // The KEY and not the span's id, or J/K would refuse to move off the main loop
+  // — whose `agentId` is null — while the traversal set that leads with it says
+  // otherwise.
+  const current = sheetAgentKey;
   if (!current || !host) return;
   const order = host.agentOrder();
   if (order.length < 2) return;
@@ -2197,7 +2765,9 @@ function mountSheet(): void {
     // announced as an unlabelled group.
     tabindex: "0",
     role: "region",
-    "aria-label": "Agent report",
+    // Re-stated at every open (see `openAgentSheet`), because the main loop and
+    // a subagent are not announced the same way and this node outlives both.
+    "aria-label": SHEET_BODY_LABEL,
     // NO `aria-live` HERE. Loading → content and one agent → the next are both
     // silent DOM swaps under a dialog that never re-opens, so something has to
     // announce them — but announcing them from this node means announcing a
@@ -2381,7 +2951,10 @@ export function refreshAgentSheetHeader(): void {
   // The <h2>, not its wrapper row: the effort pill is part of the agent's
   // identity and belongs inside the node `aria-labelledby` names.
   const heading = sheetRoot.querySelector<HTMLElement>(".sheet-heading");
-  if (heading) paintEffortPill(heading, sheetSpan.agentId);
+  // The SENTINEL, not `sheetSpan.agentId`: the span's id is null for the main
+  // loop, and `null` here means "no pill at all" rather than "the main row's
+  // effort" — which `/api/session-extras` does carry, as `main`.
+  if (heading) paintEffortPill(heading, sheetAgentKey);
 }
 
 /** One label/value pair of the header's stat strip. */
@@ -2459,7 +3032,8 @@ function statStrip(s: TimelineSpan, d: AgentDetail | null): HTMLElement {
     stat("tokens", formatTokens(s.totalTokens)),
     stat(
       "clock",
-      `${timelineTimeLabel(new Date(a), true)}–${timelineTimeLabel(new Date(b), true)}`,
+      `${timelineTimeLabel(new Date(a), SHEET_CLOCK_WITH_DATE)}–` +
+        `${timelineTimeLabel(new Date(b), SHEET_CLOCK_WITH_DATE)}`,
     ),
   );
   return stats;
@@ -2497,7 +3071,9 @@ function paintErrorPill(row: HTMLElement, d: AgentDetail | null): void {
  * re-opening the dialog, so "226 steps" alone would be a number with no subject.
  */
 function statusText(s: TimelineSpan, d: AgentDetail | null, error: unknown): string {
-  const who = gutterAgentType(s.agentType);
+  // Spelled out for the main loop rather than run through `gutterAgentType`,
+  // which would announce the session's biggest row as "unknown agent".
+  const who = sheetIsMain ? MAIN_LOOP_LABEL : gutterAgentType(s.agentType);
   if (error !== null) return `${who} — report failed to load.`;
   if (!d) return `${who} — loading.`;
   const parts = [who];
@@ -2542,11 +3118,22 @@ function renderSheetHead(s: TimelineSpan, d: AgentDetail | null): HTMLElement {
   // and weight, so nothing about the look moves.
   const row = el("div", { class: "sheet-title-row" });
   const heading = el("h2", { class: "sheet-heading", id: SHEET_TITLE_ID });
-  heading.append(el("span", { class: "agent-type" }, gutterAgentType(s.agentType)));
+  // The main loop is named, never typed: it has no `agent_type` and
+  // `gutterAgentType(null)` answers "unknown agent" — the wrong name for the one
+  // row on the chart whose identity is never in doubt. Same words the gutter
+  // label uses.
+  heading.append(
+    el(
+      "span",
+      { class: "agent-type" },
+      sheetIsMain ? MAIN_LOOP_LABEL : gutterAgentType(s.agentType),
+    ),
+  );
   if (s.skill) heading.append(el("span", { class: "pill" }, "skill: " + s.skill));
   if (s.workflowId) heading.append(el("span", { class: "pill" }, s.workflowId));
   heading.append(el("span", { class: "pill" }, modelLabel(s.model)));
-  paintEffortPill(heading, s.agentId);
+  // The SENTINEL — see `refreshAgentSheetHeader`, which paints the same pill.
+  paintEffortPill(heading, sheetAgentKey);
   row.append(heading);
   paintErrorPill(row, d);
   title.append(row);
@@ -2716,8 +3303,8 @@ function paintDetail(d: AgentDetail | null, error: unknown): void {
 }
 
 /** Fetch (or reuse) this agent's detail and paint it behind the staleness guard. */
-function loadDetail(sessionId: string, s: TimelineSpan): void {
-  const key = sessionId + ":" + s.agentId;
+function loadDetail(sessionId: string, agentKey: string): void {
+  const key = sessionId + ":" + agentKey;
   const uncached = uncachedDetailsOf(sessionId);
   // ONLY the FINAL cache short-circuits the fetch. It holds answers that cannot
   // change (an available agent with a report — immutable transcript history), so
@@ -2744,7 +3331,7 @@ function loadDetail(sessionId: string, s: TimelineSpan): void {
     // one. See the route's own comment in routes.ts.
     req = getJSON<AgentDetail>(
       "/api/session-agent?id=" + encodeURIComponent(sessionId) +
-        "&agent=" + encodeURIComponent(s.agentId!) + "&steps=1",
+        "&agent=" + encodeURIComponent(agentKey) + "&steps=1",
     );
     agentDetailInFlight.set(key, req);
     // Clear the slot on settle whoever else is awaiting it, so a failed fetch
@@ -2785,10 +3372,20 @@ function loadDetail(sessionId: string, s: TimelineSpan): void {
 export function openAgentSheet(
   sessionId: string,
   s: TimelineSpan,
-  opts: { preserveExpanded?: boolean; flash?: boolean } = {},
+  opts: { preserveExpanded?: boolean; flash?: boolean; agent?: string } = {},
 ): void {
-  if (s.agentId === null) return;
-  const key = sessionId + ":" + s.agentId;
+  // THE SENTINEL ENTERS HERE AND NOWHERE ELSE. `opts.agent` is what the chart
+  // passes for the MAIN-LOOP row, whose span carries `agentId: null` and must go
+  // on carrying it (`rowEffort` and the chart's own `isMain` both key on that
+  // null). Everything downstream — the cache keys, the two fetch URLs, the hash,
+  // `data-agent-bar`, the effort pill — uses the string derived once here.
+  //
+  // A span with no id and no `opts.agent` is a subagent row the payload could
+  // not link: there is no transcript to fetch and nothing to open, which is what
+  // this guard has always said.
+  const agentKey = opts.agent ?? s.agentId;
+  if (agentKey === null) return;
+  const key = sessionId + ":" + agentKey;
   if (sheetOpenKey === key && sheetRoot !== null && sheetRoot.isConnected) {
     // The one thing a rebuild-driven re-open still has to do: the panel behind
     // the scrim is a NEW node, and the `inert` this put on the old one went with
@@ -2824,9 +3421,15 @@ export function openAgentSheet(
   sheetOpenKey = key;
   sheetSessionId = sessionId;
   sheetSpan = s;
-  sheetRestoreAgentId = s.agentId;
+  sheetAgentKey = agentKey;
+  sheetIsMain = agentKey === MAIN_AGENT;
+  sheetRestoreAgentId = agentKey;
 
   if (!sheetRoot) mountSheet();
+  // The body node is mounted once and lives across every J/K step, so the name
+  // it is announced under is re-stated here rather than at mount — the same
+  // reason `statusText` re-derives its subject on every paint.
+  sheetBody!.setAttribute("aria-label", sheetIsMain ? MAIN_SHEET_BODY_LABEL : SHEET_BODY_LABEL);
   // After the mount, so the sheet's own node is in the tree to be skipped — and
   // on a switch between agents too, since the chart behind may have been rebuilt
   // to get here (a J step onto a row the 40-row cap was hiding).
@@ -2836,14 +3439,19 @@ export function openAgentSheet(
   // from the SPAN alone here; `paintDetail` fills in the feed's counts.
   sheetRoot!.replaceChildren(sheetStatus!, renderSheetHead(s, null), sheetRibbon!, sheetBody!);
   sheetRoot!.focus();
-  loadDetail(sessionId, s);
+  loadDetail(sessionId, agentKey);
 
   // Bar → prompt: light up the prompt row this agent was LAUNCHED from. It fires
   // at OPEN now rather than when the fetch lands: the reason it used to wait was
   // that the inline panel grew by hundreds of px under the chart when the
   // response arrived, and a flash before that growth pointed at a row about to
   // move. The sheet is an overlay and the page underneath it does not move.
-  if (opts.flash !== false) host?.flashPrompt(s.startIso);
+  //
+  // NOT FOR THE MAIN LOOP: its span starts when the SESSION starts, so
+  // `promptBucketForSpan` would answer "prompt 1" on every open — a row flashing
+  // to say the main loop was launched by the first thing you typed, which is
+  // true of nothing and points at nothing.
+  if (opts.flash !== false && !sheetIsMain) host?.flashPrompt(s.startIso);
 }
 
 /**
@@ -2868,6 +3476,8 @@ export function closeAgentSheet(opts: { restoreFocus?: boolean } = {}): void {
   sheetOpenKey = null;
   sheetSessionId = null;
   sheetSpan = null;
+  sheetAgentKey = null;
+  sheetIsMain = false;
   sheetRestoreAgentId = null;
   // The story's folds belong to the sheet that is going away, exactly as the
   // clamp toggles below do. The step CACHE does not: it mirrors immutable

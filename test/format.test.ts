@@ -47,6 +47,8 @@ import {
   gutterTail,
   GUTTER_MAX_CHARS,
   foldChapters,
+  foldPromptChapters,
+  promptChapterTitle,
   summarizeRun,
   runChipText,
   chapterTitle,
@@ -1466,6 +1468,204 @@ describe("foldChapters", () => {
     const bare: AgentStep = { kind: "say", ts: fat(0), textChars: 4211 };
     expect(foldChapters([bare, ftool("Bash")], "the report").length).toBe(1);
     expect(foldChapters([bare, ftool("Bash")], "the report")[0]!.steps.length).toBe(1);
+  });
+});
+
+// --- The MAIN LOOP's fold: the same chapters, cut at every typed prompt -------
+//
+// The shapes here are the acceptance session's (92757cdc), measured 2026-08-06
+// off `/api/session-agent?agent=main&steps=1` and `/api/session-prompts` for the
+// same id — 387 steps, 11 prompts, 70 chapters.
+
+describe("foldPromptChapters", () => {
+  /**
+   * The fixtures below are about a CLOCK — where a prompt lands among the steps
+   * — so they are written in minutes, over the same `fat`/`fsay`/`ftool` the
+   * plain fold's tests use. A second pair of step builders here drifted from
+   * those the moment `AgentStep` grew a field.
+   */
+  const MIN = 60_000;
+  const at = (mins: number): string => fat(mins * MIN);
+  const say = (text: string, mins: number): AgentStep => fsay(text, mins * MIN);
+  const tool = (name: string, mins: number): AgentStep => ftool(name, { ts: at(mins) });
+  /** Every index the fold emitted, in the order it emitted them. */
+  function walk(chapters: ReturnType<typeof foldPromptChapters>["chapters"]): number[] {
+    const out: number[] = [];
+    for (const ch of chapters) {
+      if (ch.sayIndex !== null) out.push(ch.sayIndex);
+      for (const s of ch.steps) out.push(s.index);
+    }
+    return out;
+  }
+
+  test("no chapter spans two prompt windows — the 7→8 boundary, verbatim", () => {
+    // The shape ONE fold over everything gets wrong, taken from the session at
+    // 12:47: the main loop signs off, the reader types `/checkpoint-handoff`,
+    // and five tool calls follow before it speaks again. Folded whole, those
+    // five land under the sign-off — work attributed to the prompt before the
+    // one that asked for it. A slash command emits no step, so nothing in the
+    // feed marks the seam by itself.
+    const steps = [
+      tool("Bash", 0),
+      say("## Outcome: CAPPED", 1),
+      tool("Bash", 3),
+      tool("Read", 4),
+      tool("Edit", 5),
+      tool("Write", 6),
+      tool("Bash", 7),
+      say("Now the resume prompt", 8),
+    ];
+    const prompts = [{ timestamp: at(-1) }, { timestamp: at(2) }];
+    const { chapters, windows } = foldPromptChapters(steps, prompts);
+
+    // Window 0 keeps its sign-off chapter and NOTHING after it.
+    expect(windows.map((w) => w.prompt)).toEqual([null, 0, 1]);
+    const w0 = windows[1]!;
+    expect(chapters.slice(w0.fromCi, w0.toCi).map((c) => c.steps.map((s) => s.index))).toEqual([
+      [0],
+      [],
+    ]);
+    // …and window 1 owns all five, in a LEADING chapter of its own.
+    const w1 = windows[2]!;
+    const own = chapters.slice(w1.fromCi, w1.toCi);
+    expect(own[0]!.say).toBe(null);
+    expect(own[0]!.steps.map((s) => s.index)).toEqual([2, 3, 4, 5, 6]);
+    expect(own[1]!.sayIndex).toBe(7);
+    // The invariant stated as itself: no chapter holds indices from both sides
+    // of the cut.
+    for (const ch of chapters) {
+      const idx = [...(ch.sayIndex === null ? [] : [ch.sayIndex]), ...ch.steps.map((s) => s.index)];
+      expect(idx.every((i) => i < 2) || idx.every((i) => i >= 2)).toBe(true);
+    }
+  });
+
+  test("the concatenated indices are exactly 0…N-1, in order", () => {
+    // THE INVARIANT `startIndex` EXISTS FOR. `foldChapters` derives its indices
+    // from the slice it is handed, so folding window 2 without an offset
+    // restarts at 0 — and every `data-step`, ribbon tick, `chapterOfStep` and
+    // `?step=N` from there on addresses a different call than the one on screen.
+    const steps: AgentStep[] = [];
+    for (let i = 0; i < 40; i++)
+      steps.push(i % 4 === 0 ? say(`turn ${i}`, i) : tool("Bash", i));
+    const prompts = [3, 9, 9, 17, 31].map((m) => ({ timestamp: at(m) }));
+    const { chapters, windows } = foldPromptChapters(steps, prompts);
+    expect(walk(chapters)).toEqual([...Array(steps.length).keys()]);
+    // …and the windows tile the chapter list with no gap and no overlap.
+    expect(windows[0]!.fromCi).toBe(0);
+    for (let i = 1; i < windows.length; i++)
+      expect(windows[i]!.fromCi).toBe(windows[i - 1]!.toCi);
+    expect(windows[windows.length - 1]!.toCi).toBe(chapters.length);
+  });
+
+  test("a prompt that did nothing is an EMPTY window, not a missing one", () => {
+    // `/reload-skills` at 10:31 on the acceptance session: 0 steps, no reply,
+    // $0.00. It still opens a chapter — the reader typed it — and its window
+    // folds to nothing, so `fromCi === toCi` and the range points at the NEXT
+    // prompt's first chapter. Which is exactly why the outline scrolls to the
+    // prompt HEADING and never to a chapter index.
+    const steps = [say("before", 0), tool("Bash", 1), say("after", 20), tool("Read", 21)];
+    const prompts = [{ timestamp: at(10) }, { timestamp: at(11) }, { timestamp: at(15) }];
+    const { chapters, windows } = foldPromptChapters(steps, prompts);
+    expect(windows.map((w) => [w.prompt, w.fromCi, w.toCi])).toEqual([
+      [null, 0, 1],
+      [0, 1, 1],
+      [1, 1, 1],
+      [2, 1, 2],
+    ]);
+    expect(walk(chapters)).toEqual([0, 1, 2, 3]);
+  });
+
+  test("steps before the first prompt are the LEADING window, not prompt 1's", () => {
+    const steps = [tool("Bash", 0), say("hello", 1), tool("Read", 9)];
+    const { windows } = foldPromptChapters(steps, [{ timestamp: at(5) }]);
+    expect(windows[0]!.prompt).toBe(null);
+    expect(windows[0]!.toCi).toBe(2);
+    expect(windows[1]!.prompt).toBe(0);
+  });
+
+  test("no prompts at all folds exactly as the plain fold does", () => {
+    // The fallback path's shape: one leading window over everything, and the
+    // report echo is NOT popped (that pop belongs to the report card, which a
+    // prompt-chaptered story does not have).
+    const steps = [say("working", 0), tool("Bash", 1), say("all done", 2)];
+    const { chapters, windows } = foldPromptChapters(steps, []);
+    expect(windows).toEqual([{ prompt: null, fromCi: 0, toCi: 2 }]);
+    expect(chapters).toEqual(foldChapters(steps, null));
+  });
+
+  test("an undated prompt takes the EMPTY window; its dated predecessor keeps the steps", () => {
+    // THE HAZARD, and the reason the old fixture could not see it: its dated
+    // window had no steps either way, so both the right and the wrong answer
+    // printed the same windows. Here prompt 0 is dated and the work that
+    // followed it is real — steps 2, 3 and 4 — and prompt 1 carries `""`, which
+    // is what the collector writes when a user line has no timestamp.
+    //
+    // Taking the scan cursor as it stood gave prompt 1 the range [2,5) and left
+    // the DATED prompt 0 empty, which is backwards twice over: the steps ran
+    // after the prompt the reader can see, and the server buckets them that way
+    // too (`bucketPromptCosts` charges them to prompt 0 and reports its cost as
+    // null, never to the undated one).
+    const steps = [say("a", 0), tool("Bash", 1), say("b", 12), tool("Read", 13), say("c", 20)];
+    const { chapters, windows } = foldPromptChapters(steps, [
+      { timestamp: at(10) },
+      { timestamp: "" },
+      { timestamp: at(25) },
+    ]);
+    expect(windows.map((w) => [w.prompt, w.fromCi, w.toCi])).toEqual([
+      [null, 0, 1], // steps 0-1, before the first prompt
+      [0, 1, 3], // the dated prompt owns "b" + Read + "c"
+      [1, 3, 3], // …and the undated one owns nothing
+      [2, 3, 3],
+    ]);
+    // Stated as the fact it is about, not only as coordinates: every step after
+    // the first prompt belongs to that prompt's window.
+    const owned = chapters.slice(1, 3).flatMap((c) => [
+      ...(c.sayIndex === null ? [] : [c.sayIndex]),
+      ...c.steps.map((s) => s.index),
+    ]);
+    expect(owned.sort((x, y) => x - y)).toEqual([2, 3, 4]);
+    expect(walk(chapters)).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  test("a leading undated prompt leaves the steps in the pre-first-prompt window", () => {
+    // The server's own edge: "when the undated prompt is the very first, the
+    // swallowing bucket is `preFirstPrompt`" — which the UI already labels as
+    // unattributed history. Backfilling to the next DATED cut is what makes the
+    // two agree.
+    const steps = [say("a", 0), tool("Bash", 1), say("b", 20)];
+    const { windows } = foldPromptChapters(steps, [{ timestamp: "" }, { timestamp: at(15) }]);
+    expect(windows.map((w) => [w.prompt, w.fromCi, w.toCi])).toEqual([
+      [null, 0, 1],
+      [0, 1, 1],
+      [1, 1, 2],
+    ]);
+  });
+
+  test("foldChapters' startIndex offsets every index it emits", () => {
+    const chs = foldChapters([say("x", 0), tool("Bash", 1), tool("Read", 2)], null, 94);
+    expect(chs[0]!.sayIndex).toBe(94);
+    expect(chs[0]!.steps.map((s) => s.index)).toEqual([95, 96]);
+  });
+});
+
+describe("promptChapterTitle", () => {
+  test("the first non-empty line, clipped", () => {
+    expect(promptChapterTitle("\n\n  yes, run plan-review-loop first\nand then  ")).toBe(
+      "yes, run plan-review-loop first",
+    );
+    // A slash command is a fine title exactly as typed — no markdown parse, so
+    // nothing strips or re-reads it.
+    expect(promptChapterTitle("/reload-skills")).toBe("/reload-skills");
+    expect(promptChapterTitle("# not a heading here")).toBe("# not a heading here");
+    expect(promptChapterTitle("y".repeat(80)).length).toBe(CHAPTER_TITLE_MAX);
+    expect(promptChapterTitle("   \n  ")).toBe("(empty prompt)");
+  });
+
+  test("whitespace INSIDE the line is collapsed — the rail is one line of text", () => {
+    // `firstLine`'s doing, and the reason this shares it: the hand-rolled
+    // `trim()` this used to do left tabs and double spaces in the middle of the
+    // line, which the rail renders raw.
+    expect(promptChapterTitle("go\tfix\t\tthe   thing")).toBe("go fix the thing");
   });
 });
 

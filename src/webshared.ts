@@ -43,6 +43,31 @@ export function gutterAgentType(agentType: string | null): string {
   return agentType && agentType.trim() ? agentType : UNKNOWN_AGENT_TYPE;
 }
 
+/**
+ * What the MAIN LOOP is called wherever a row or a sheet has to name it — the
+ * timeline's gutter, the sheet's heading and the live region it speaks into.
+ *
+ * Never `gutterAgentType(null)`: the main loop has no `agent_type` and never
+ * will, so that call answers "unknown agent" about the one row on the chart
+ * whose identity is never in doubt.
+ */
+export const MAIN_LOOP_LABEL = "main loop";
+
+/**
+ * The main loop's stand-in agent id — THE one definition, on both sides of the
+ * wire. `transcripts.ts` re-exports it as `MAIN_LOOP_AGENT` (the name the routes
+ * read it under) rather than spelling it again: this file has zero imports, so a
+ * server module can take the value without the browser bundle taking `node:fs`
+ * back the other way.
+ *
+ * A SENTINEL AT THE SEAMS ONLY. `TimelineSpan.agentId` stays `null` for the main
+ * loop — `rowEffort` keys the main row on null and the chart's `isMain` test is
+ * identity against `t.main` — so this is derived exactly where a STRING KEY is
+ * needed: the sheet's cache keys, its two fetch URLs, the
+ * `#/session/<id>/agent/<agentId>` hash, `data-agent-bar`, and the J/K order.
+ */
+export const MAIN_AGENT = "main";
+
 /** A lone high surrogate at the very end — the half of an emoji a slice can leave. */
 export const LONE_HIGH_SURROGATE_END = /[\uD800-\uDBFF]$/;
 

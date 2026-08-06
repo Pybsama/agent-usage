@@ -1430,6 +1430,53 @@ export const INDEX_HTML = `<!doctype html>
   .card-head .agent-block-label { margin-bottom: 0; }
   .card-head .show-more { margin-top: 0; }
   .card-body { padding: 11px 14px; }
+  /* --- The MAIN LOOP's prompt chapters (agentsheet.ts renderPromptHead) ------
+     The main row's story is cut at every typed prompt, and a prompt boundary
+     outranks the narration boundaries under it: a chapter heading is a 2px
+     --k-say rule beside prose, and a whole run of those can sit inside ONE
+     prompt window. So this is the only thing in the feed with a filled box and
+     an accent edge. */
+  .prompt-chapter { margin: 26px 0 4px; padding: 9px 12px; border-radius: 9px;
+    border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    background: var(--panel2); scroll-margin-top: 8px; }
+  .story-feed > .prompt-chapter:first-child { margin-top: 0; }
+  .pc-meta { display: flex; align-items: center; gap: 8px; font-size: 11px;
+    color: var(--muted); margin-bottom: 6px; }
+  .pc-meta .pill { margin: 0; }
+  .pc-n { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--fg); }
+  .pc-t { font-variant-numeric: tabular-nums;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  /* Pushed to the far end, where the stat strip and the prompts panel both put
+     money — and absent entirely when the cost could not be attributed. */
+  .pc-cost { margin-left: auto; font-variant-numeric: tabular-nums; }
+  /* The prompt AS TYPED: monospace and pre-wrap, because it is the reader's own
+     text and its line breaks are part of what they wrote. */
+  .pc-text { font-size: 12.5px; line-height: 1.5; white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .pc-more { font-size: 11px; margin-top: 4px; }
+  /* The window's whole run, summed — same words a .run-chip uses, one level up,
+     so .run-errs and .run-dur inside it keep their treatment. */
+  .pc-chip { display: block; margin-top: 7px; font-size: 11.5px; color: var(--muted);
+    overflow-wrap: anywhere; }
+  /* The main loop's answer, closing the chapter — a .card with the report card's
+     own .card-head bar and no expand button in it (the reply is capped at 4k on
+     the wire, so there is nothing to expand to). */
+  .reply-card { margin: 10px 0 6px; }
+  /* The reply's own 4k cut. NOT .prompt-cut: that one carries the Prompts
+     panel's 18px twisty indent, which inside the sheet pushed this line out
+     from under the prose it is about. */
+  .pc-cut { font-size: 11px; margin-top: 4px; }
+  /* THE USUAL CASE, and the reason the card above is usually absent: the reply
+     IS the window's last narration chapter, so that chapter wears the label
+     instead of the prose being printed twice.
+     WEIGHT AND NOT COLOUR, which was the first attempt: --k-say and --accent are
+     the same hex in BOTH themes (#0969da light, #4c9aff dark), so recolouring
+     this edge was a rule that rendered nothing while claiming the chapter looked
+     different. The label above it is the affordance; the heavier rule is what
+     makes a window's closing beat findable while scrolling past it. */
+  .chapter-reply > .chapter-say { border-left-width: 4px; padding-left: 10px; }
+  .pc-reply-lbl { margin-bottom: 4px; padding-left: 14px; }
   .card-body.clamped { max-height: 300px; overflow: hidden; position: relative; }
   .card-body.clamped::after { content: ""; position: absolute; left: 0; right: 0;
     bottom: 0; height: 56px; pointer-events: none;
