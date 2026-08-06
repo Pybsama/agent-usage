@@ -2360,6 +2360,23 @@ export const INDEX_HTML = `<!doctype html>
      and disappearing first child shifted every agent row under it), so what
      varies is this one cell — and it varies quietly. */
   .live-tool.idle { opacity: .5; }
+  /* THE MAIN LOOP'S OWN SENTENCE, in the same cell as the tool tail — a
+     MODIFIER on ".live-tool" rather than a ".live-said" twin, so it inherits
+     the FOUR rules that size and clip the tail for free: the base cell above,
+     the ".live-krow .live-tool" shrink priority below, and the two inside the
+     560px block that give it its own line and cap its width. (Not the ".idle"
+     rule one line up — that is a sibling modifier on the same cell and the two
+     are never co-applied.) A twin would have had to restate all four, and the
+     one that gets forgotten is the phone one, where the cell moves to its own
+     line.
+     The single declaration it adds is BRIGHTNESS. A tool tail is 120 characters
+     of someone else's shell and is muted on purpose; this is the model's own
+     words and is the one thing on the row a reader is meant to read. Not full
+     --fg: it sits one line under a session title in --fg, and matching it made
+     the child row compete with its own parent. The ".idle" dimming above never
+     reaches it — deliberately, since an idle loop showing what it signed off
+     with is worth reading. */
+  .live-tool.said { color: var(--fg); opacity: .92; }
   /* "probably finished" is a HINT and is styled like one: no colour of its own,
      no weight, and gone from the row after a few minutes. */
   /* The honesty markers (live-agents v2 PR 6): "inferred" and "no hooks".
@@ -2556,6 +2573,28 @@ export const INDEX_HTML = `<!doctype html>
     border: 1px solid var(--accent2); border-radius: 999px; padding: 0 8px;
     color: var(--accent2); }
   .live-agents-sum.idle { border-color: var(--border); color: var(--muted); }
+  /* HOW STALE THE MAIN LOOP'S SENTENCE IS, as that row's one chip: "+12 tools",
+     or "waiting on 4" when the ring watched and the loop did nothing. It is
+     filed HERE, in the ".live-krow" section, and not up beside ".live-tool.said"
+     whose cell it qualifies — the sentence's cell is shared with every row on
+     the panel, but this chip is emitted only on a ".live-krow.main", which is
+     the convention the rules around it follow.
+     Same pill as ".live-agents-sum" directly above — same 11px, same 0 8px, same
+     999px radius — because the two are the only chips on this panel and two
+     rhythms on one row would read as two kinds of thing. The POLARITY IS
+     INVERTED between them and that is not an oversight: agents-sum is
+     accent-by-default and muted by ".idle", because a fan-out chip that is
+     usually history should go quiet when nothing is running; this one is
+     muted-by-default and accented by ".wait", because a count of tool calls is
+     bookkeeping and only the claim "it is waiting on live subagents" earns the
+     working dot's green.
+     "flex: 0 0 auto" for the reason every nowrap cell on this row is: a nowrap
+     chip allowed to shrink does not get shorter, it overflows, and the sentence
+     beside it is what is meant to give way. */
+  .live-since { flex: 0 0 auto; font-size: 11px; white-space: nowrap;
+    border: 1px solid var(--border); border-radius: 999px; padding: 0 8px;
+    color: var(--muted); }
+  .live-since.wait { border-color: var(--accent2); color: var(--accent2); }
   /* Context nearly full — compaction is imminent, which changes what the
      session will cost and how it behaves. Same palette as the warn banner. */
   .warn-pill { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }
@@ -2910,6 +2949,34 @@ export const INDEX_HTML = `<!doctype html>
     .live-kid { padding-left: 20px; }
     .live-kid::after { width: 12px; }
     .live-kdesc { flex: 1 1 100%; order: 2; padding-left: 14px; }
+    /* THE MODEL IS WHAT GIVES WAY ON LINE 1, and without this cap nothing
+       does. The main-loop row's first line is three order-0 cells — the type,
+       the model and the ".live-since" chip — and all three inherit
+       "flex: 0 0 auto" with nowrap, so line 1 has no elastic member at all.
+       Measured at 393px: "main loop" + "Opus 5 (1M context)" + "waiting on 12"
+       ends at x=332 against a content edge at 363, and a model name ~30px
+       longer wraps the chip onto a line of its own (row 47px -> 67px). The chip
+       sharing line 1 with the identity is what the DOM order beside it was
+       arranged for.
+       IT IS A MAX-WIDTH AND NOT A SHRINK FACTOR, which is the whole reason this
+       rule looks the way it does: a wrapping flex container WRAPS BEFORE IT
+       SHRINKS — line breaking uses each item's hypothetical size, so
+       "flex-shrink: 1" on the model is inert here (measured: chip still on
+       line 2 at 393). "flex: 1 1 0" does put the chip on line 1, by making the
+       model's hypothetical size zero, but then flex-grow inflates the cell to
+       fill the line and the chip detaches to the right edge on EVERY row,
+       including the short-model ones that never had a problem (measured: model
+       box 107px -> 399px at 560). A max-width binds only on the rows that
+       overflow: measured, "Opus 5 (1M context)" renders whole and untouched at
+       both widths, and only the longer name ellipsises, at 124px on a 393
+       screen and not at all on a 560 one. The percentage resolves against the
+       row's own content box, so the cap loosens exactly as the screen widens.
+       The model is the right cell to cut: the type names the row, the chip is
+       13 characters and is this row's news, and the model is the one of the
+       three the drill-down also carries. Scoped to ".live-krow" because the
+       parent row's model is hidden outright at this width. */
+    .live-krow .live-kmodel { min-width: 0; max-width: 40%;
+      overflow: hidden; text-overflow: ellipsis; }
     .live-krow .live-tool { flex: 1 1 100%; order: 3; padding-left: 14px; }
     .live-krow .live-rail { order: 4; flex: 1 1 100%; width: 100%; padding-left: 14px; }
   }

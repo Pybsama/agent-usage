@@ -32,7 +32,11 @@ import {
   liveStateLabel,
   reaperNote,
 } from "./live-format";
-import { IDLE_FOLD_MS as LIVE_IDLE_FOLD_MS } from "./livestate";
+import {
+  IDLE_FOLD_MS as LIVE_IDLE_FOLD_MS,
+  MAX_SIGNAL_SKEW_MS,
+  MAX_TOOL_RING,
+} from "./livestate";
 
 // --- Payload types (mirrors of the server's JSON) ----------------------------
 
@@ -708,6 +712,129 @@ function liveAgentsSummary(agents: LiveAgentRow[]): HTMLElement {
 }
 
 /**
+ * THE MAIN LOOP'S OWN SENTENCE, as the main-loop row's tail.
+ *
+ * `class="live-tool said"` is a MODIFIER on the shipped tail cell rather than a
+ * `.live-said` twin, so it inherits every rule that sizes and clips the tail —
+ * including the phone one, which is the rule a twin always forgets. Which rules
+ * those are, and the one declaration the modifier adds, is the stylesheet's own
+ * business: see the `.live-tool.said` comment in `server.ts`.
+ *
+ * The text is appended as a TEXT NODE: it is model-authored prose arriving over
+ * an unauthenticated route from another machine. The server sanitizes it and
+ * caps it at 240 chars; this end renders it as characters and never as markup.
+ *
+ * THE TOOLTIP IS THE CELL'S OTHER HALF and lives only here, carrying three
+ * things the row itself cannot: the sentence's own CLOCK (a quotation with no
+ * timestamp is a claim about now, and this one can be twenty tool calls old),
+ * the full text the ellipsis took, and THE LIVE TOOL NAME the sentence
+ * displaced — carrying that name on the row instead cost the sentence ~90px of
+ * clip at 1100px, measured against the prototype, to repeat the word "Bash"
+ * down four rows of five.
+ *
+ * NEITHER THE CLOCK NOR THE TOOL CLAUSE GUESSES. A stamp this server cannot
+ * verify — unparseable, or further ahead of its clock than `MAX_SIGNAL_SKEW_MS`
+ * explains — is DROPPED rather than clamped, because `liveDuration` floors at
+ * zero and a fast-clocked sender would otherwise read a permanent "0s ago" on a
+ * sentence `toolsSince` has already declared unknown for that same reason. And
+ * "between tool calls" is only said of a loop that is between them: a blocked
+ * or idle row with no live tool gets no tool clause at all, since its parent
+ * line already says it is stopped at a prompt.
+ */
+function saidTail(
+  said: { text: string; atIso: string },
+  s: LiveSession,
+  waiting: number,
+  nowMs: number,
+): HTMLElement {
+  const cell = el("span", { class: "live-tool said" }, said.text);
+  const clauses: string[] = [];
+  const atMs = Date.parse(said.atIso);
+  const datable = Number.isFinite(atMs) && atMs <= nowMs + MAX_SIGNAL_SKEW_MS;
+  clauses.push(
+    datable
+      ? `the last thing this session's own loop said, ${liveDuration(nowMs - atMs)} ago`
+      : "the last thing this session's own loop said",
+  );
+  // The counter is spelled out here even when the chip beside it says the same
+  // number, because a chip is four characters and this is where the reader who
+  // does not know what "+12" counts finds out. NULL says nothing at all: the
+  // ring cannot vouch for this sentence's aftermath, and a tooltip that guessed
+  // would be the one thing this field exists to prevent.
+  const n = s.toolsSince;
+  if (n !== null && n !== undefined) {
+    clauses.push(
+      n === 0
+        ? "no tool call since"
+        : `${n >= MAX_TOOL_RING ? `${MAX_TOOL_RING} or more` : n} tool call${n === 1 ? "" : "s"} since`,
+    );
+  }
+  if (s.toolName) {
+    clauses.push(s.state === "working" ? `now on ${s.toolName}` : `last tool call ${s.toolName}`);
+  } else if (waiting > 0) {
+    clauses.push(`between tool calls, ${waiting} subagent${waiting === 1 ? "" : "s"} still running`);
+  } else if (s.state === "working") {
+    clauses.push("between tool calls");
+  }
+  cell.title = `${clauses.join(" — ")}: “${said.text}”`;
+  return cell;
+}
+
+/**
+ * The one chip beside the sentence: `+12 tools`, or `waiting on 4`.
+ *
+ * A SENTENCE GOES STALE THE MOMENT IT IS WRITTEN — that is the point of holding
+ * it — so the row states how far past it the loop has got. "Verification done,
+ * now implementing" said one second ago and said twenty tool calls ago read
+ * identically, and only one of them means the loop is still on that thought.
+ *
+ * AT MOST ONE, and `toolsSince` picks:
+ *  - `> 0` — the loop has moved on, by this much. Capped at the ring's own size,
+ *    drawn `64+`: the counter is a LOWER BOUND (hook POSTs are fire-and-forget)
+ *    and a flat "64" would be the only number here pretending to be exact.
+ *  - `0` AND the loop is working with agents running — the ring was watching and
+ *    the loop did nothing, which is the reading that justifies naming the wait.
+ *    Same words and same gate as the dash-replacement below, one ladder rung up.
+ *  - anything else, INCLUDING NULL — no chip. Null is UNKNOWN, not zero, and the
+ *    case it exists for is the minutes after a restart: the ring is memory-only
+ *    while the tail beside it is restored from disk, so a null read as a zero
+ *    would draw a confident `waiting on 4` on every delegating session on the
+ *    panel seconds after a deploy. The counter's whole value is that it does not
+ *    do that.
+ */
+function liveSinceChip(n: number | null | undefined, waiting: number): HTMLElement | null {
+  if (n === null || n === undefined) return null;
+  if (n > 0) {
+    const capped = n >= MAX_TOOL_RING;
+    const chip = el(
+      "span",
+      { class: "live-since" },
+      capped ? `${MAX_TOOL_RING}+ tools` : `+${n} tool${n === 1 ? "" : "s"}`,
+    );
+    chip.title = capped
+      ? `this session's own loop has made at least ${MAX_TOOL_RING} tool calls since it ` +
+        `last said anything — the ring behind this counter holds ${MAX_TOOL_RING}`
+      : `this session's own loop has made ${n} tool call${n === 1 ? "" : "s"} since it ` +
+        "last said anything — at least, since a hook POST can be lost";
+    return chip;
+  }
+  // `=== 0`, not "not > 0". The contract is that a zero is a CLAIM the ring
+  // made, and a negative is not one: nothing here manufactures one, but the
+  // field crosses a network boundary as a plain JSON number, and a `-1` under
+  // an `else` would have drawn `waiting on 4` beside a tooltip reading "-1 tool
+  // calls since".
+  if (n === 0 && waiting > 0) {
+    const chip = el("span", { class: "live-since wait" }, `waiting on ${waiting}`);
+    chip.title =
+      `this session's own loop has made no tool call since it last said anything, while ` +
+      `${waiting} of its subagents ${waiting === 1 ? "runs" : "run"} — the rows below are ` +
+      "what is working";
+    return chip;
+  }
+  return null;
+}
+
+/**
  * The session's own main loop, as the first child row of its block.
  *
  * It carries `data-parent-row`, not `data-agent`: clicking "what the session
@@ -721,7 +848,7 @@ function liveAgentsSummary(agents: LiveAgentRow[]): HTMLElement {
  * N−1 — the exact misroute the whole swap machinery exists to prevent. A quiet
  * main loop says so, in the same muted voice the parent row uses for idle.
  */
-function liveMainRow(s: LiveSession, agents: LiveAgentRow[]): HTMLElement {
+function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTMLElement {
   const kid = el("div", { class: "live-kid" });
   const row = el("div", { class: "live-krow main" });
   row.dataset.parentRow = "";
@@ -745,7 +872,54 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[]): HTMLElement {
     model.title = `this session's main loop is running ${s.model}`;
     row.append(model);
   }
-  if (s.toolName) {
+  // THE WAIT, computed once for all three rungs below and for the tooltip.
+  //
+  // ONLY while the session is working, and the two other states are why. A
+  // `needs-attention` row is stopped at a permission prompt: its parent line
+  // says "waiting for you", and this row claiming a wait on the fan-out one
+  // line below it would be two contradictory accounts of the same blocked
+  // loop. An `idle` row is not waiting on anything either — a background
+  // agent may still be running under a session whose turn has ended. Neither
+  // gets a wait, in the tail or in a chip.
+  //
+  // THE GATE IS ON THE WAIT, NOT ON THE SENTENCE. A blocked session that has
+  // said something still says it: the sentence is a quotation carrying its own
+  // clock, and an idle loop showing what it signed off with is right rather
+  // than stale. Only the claim "it is waiting on these agents" needs the loop
+  // to actually be running.
+  //
+  // Counted over EVERY agent the payload carries, not over the ones this
+  // block happens to draw: the `+N more` cap is a rendering limit, and a main
+  // loop waiting on 9 agents with 6 rows shown is still waiting on 9.
+  const waiting = s.state === "working" ? agents.filter((a) => a.state === "running").length : 0;
+  // THE TAIL LADDER, first match wins:
+  //   1. a sentence is known                     -> the sentence  (+ one chip)
+  //   2. no sentence, a live tool tail           -> the tool tail, as before
+  //   3. neither, working, agents running        -> `waiting on N subagents`
+  //   4. otherwise                               -> `—`
+  //
+  // RUNG 2 IS THE INGEST WINDOW and is why the tool tail keeps its place rather
+  // than being replaced. `said` is read from ingested transcript rows, which
+  // arrive on a ~1-minute tick; a session younger than that tick has said
+  // plenty and this dashboard has read none of it. A live tool call is a worse
+  // answer than prose and a much better one than a blank.
+  //
+  // A BLANK SENTENCE IS NOT A SENTENCE, and the guard trims because a truthiness
+  // test does not: `"   "` is truthy, and it would take rung 1 — a bright empty
+  // cell where a live tool name was available, with a `+12 tools` chip hung on
+  // nothing. The server's `sanitizeOneLine` nulls whitespace-only text today, so
+  // this is a latent coupling rather than a live bug; the ladder should not
+  // depend on a sanitizer two modules away to know what it is rendering.
+  const said = s.said && s.said.text.trim() ? s.said : null;
+  if (said) {
+    row.append(saidTail(said, s, waiting, nowMs));
+    // The chip goes AFTER the sentence in the DOM: on a desktop row it reads in
+    // that order, and at ≤560px it lands on the row's first line rather than
+    // its own, because the sentence takes `order: 3` from the tail rule there
+    // and this chip stays in the default group with the type and the model.
+    const chip = liveSinceChip(s.toolsSince, waiting);
+    if (chip) row.append(chip);
+  } else if (s.toolName) {
     row.append(
       toolTail(
         s.toolName,
@@ -756,24 +930,10 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[]): HTMLElement {
       ),
     );
   } else {
-    // NO TOOL TAIL, and the row says WHY rather than drawing a dash. A null
-    // tail on a WORKING session that has fanned out is the ordinary shape of
-    // delegation — the loop dispatched its agents and is waiting on them, which
-    // is a fact worth reading, not an absence.
-    //
-    // ONLY while the session is working, and the two other states are why. A
-    // `needs-attention` row is stopped at a permission prompt: its parent line
-    // says "waiting for you", and this row claiming a wait on the fan-out one
-    // line below it would be two contradictory accounts of the same blocked
-    // loop. An `idle` row is not waiting on anything either — a background
-    // agent may still be running under a session whose turn has ended. Both
-    // keep the dash, which claims nothing.
-    //
-    // Counted over EVERY agent the payload carries, not over the ones this
-    // block happens to draw: the `+N more` cap is a rendering limit, and a main
-    // loop waiting on 9 agents with 6 rows shown is still waiting on 9.
-    const waiting =
-      s.state === "working" ? agents.filter((a) => a.state === "running").length : 0;
+    // NO TOOL TAIL AND NO SENTENCE, and the row says WHY rather than drawing a
+    // dash. A null tail on a WORKING session that has fanned out is the
+    // ordinary shape of delegation — the loop dispatched its agents and is
+    // waiting on them, which is a fact worth reading, not an absence.
     const many = waiting !== 1;
     const idle = el(
       "span",
@@ -1353,7 +1513,7 @@ export function liveRow(
   if (!tree) return block;
 
   const kids = el("div", { class: "live-kids" });
-  kids.append(liveMainRow(s, agents));
+  kids.append(liveMainRow(s, agents, nowMs));
   // Sticky expansion was already dropped up by the tree decision, where it runs
   // for a collapsed block too (`pruneLiveExpansion` only covers sessions that
   // left the payload entirely; that one is the same session, merely smaller).

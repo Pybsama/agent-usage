@@ -304,14 +304,33 @@ tooltip at every width.
 3. **`.live-rail`** — the four money columns above.
 
 The `main loop` row is **unconditional** once the tree renders — it is drawn
-even when the session's own tail is null. A null tail on a **working** session
-that has fanned out is the ordinary shape of delegation, so the cell names what
-the loop is waiting for (`waiting on 4 subagents`, counted over **every** agent
-in the payload rather than the ones the `+N more` cap draws). It falls back to
-the em dash when nothing is running **and** whenever the session is not
-working — a `needs-attention` row is blocked on the reader, not on its fan-out,
-and its parent line already says so; an `idle` row's turn has ended, whatever
-outlives it. The row also carries the **session's model**, so the tier split of
+even when the session's own tail is null. Its one tail cell is a **ladder**,
+first match wins:
+
+| # | condition | tail |
+|---|---|---|
+| 1 | a sentence is known (`said`) | **the sentence**, `.live-tool.said` |
+| 2 | no sentence, a live tool tail | the tool tail, `Bash bun test` |
+| 3 | neither, **working**, ≥1 agent running | `waiting on 4 subagents` |
+| 4 | otherwise | `—` |
+
+Row 1 is the point of the row: a tool name is true and unreadable, and one line
+up in the same transcript the model wrote what it was doing. Row 2 is the
+**ingest window** and is why the tool tail keeps its place rather than being
+replaced — prose arrives on the ingest tick (~1 min), so a session younger than
+that tick has said plenty and this dashboard has read none of it; a live tool
+call is a worse answer than prose and a much better one than a blank. Row 3 is
+delegation's ordinary shape (counted over **every** agent in the payload rather
+than the ones the `+N more` cap draws). Row 4 claims nothing.
+
+**The gate is on the wait, not on the sentence.** Row 3 turns on
+`state === "working"` — a `needs-attention` row is blocked on the reader, not on
+its fan-out, and its parent line already says so; an `idle` row's turn has
+ended, whatever outlives it. Row 4 is not gated on anything: it is the
+unconditional fallback the ladder ends in, and a non-working row with no
+sentence and no tool tail simply falls through to it. A sentence is not a claim
+about now, it is a quotation carrying its own clock, so a blocked or idle
+session still shows what it last said. The row also carries the **session's model**, so the tier split of
 a delegating session (a Fable main loop over four Opus finders) reads inside the
 block instead of off the pill at the far right of the line above. Near its
 children's labels, not aligned with them — these rows are flex, with no shared
@@ -321,21 +340,54 @@ Gating the row on the tail made it blink in and out on the parent's turn boundar
 (the tail is null between tool calls), which shifted every agent row under it up
 one line mid-poll and sent a click aimed at row N to row N−1.
 
-The payload for this row now carries two fields no client renders yet. `said` is
-what the loop last **said** in its own prose, and `toolsSince` is how many
-main-loop tool calls this server has seen since it said it — because a sentence
-is not a timestamp a reader can weigh. "Rebuilt the index and re-ran the suite"
-reads identically whether it was written a second ago or forty tool calls ago,
-and those are opposite situations: one is a loop narrating itself, the other is
-a loop that stopped narrating and kept working. `toolsSince` is a **lower
-bound** and saturates at 64 (the size of the ring behind it), which is meant to
-be drawn as `64+` — the label is the ring, so the number and the chip cannot
-disagree.
+The sentence in row 1 is `said` on the payload, and it is **brighter** than a
+tool tail (`.live-tool.said` — a modifier on the shipped cell, so it inherits
+the four rules that size and clip the tail, including the two 560px ones that
+move it to its own line on a phone). A tool tail is 120 characters of someone
+else's shell and is muted on purpose; this is the one thing on the row a reader
+is meant to read. It **clips with an ellipsis** exactly as the tool tail does —
+same cell, same `flex: 1 1000 auto`, same right boundary at the money rail. It
+is the one tail cell **exempt from the `.idle` dimming**: an idle loop showing
+what it signed off with is deliberate, so the sentence stays at opacity `.92`
+where a quiet tool cell drops to `.5`.
+
+**The sentence's tooltip is the cell's other half.** Three things live only
+there: the sentence's own clock (`3m ago`), the full text the ellipsis took, and
+**the live tool name the sentence displaced** (`now on Bash` while working,
+`last tool call Bash` otherwise). The alternative was a trailing `· Bash` on the
+row itself; measured against the prototype at 1100px it cost the sentence ~90px
+of clip on every row to repeat the word "Bash" down four rows of five.
+
+Neither clause guesses. A stamp this server cannot verify — unparseable, or
+further ahead of its own clock than the 30 s skew allowance explains — is
+**dropped**, not clamped: the duration helper floors at zero, so a fast-clocked
+sender would otherwise read a permanent `0s ago` on a sentence `toolsSince` has
+already called `null` for that same reason. And `between tool calls` is only
+said of a loop that is between them — a blocked or idle row with no live tool
+gets no tool clause at all.
+
+Beside it, **at most one chip**, and `toolsSince` picks it — how many main-loop
+tool calls this server has seen since the sentence, because a sentence is not a
+timestamp a reader can weigh. "Rebuilt the index and re-ran the suite" reads
+identically whether it was written a second ago or forty tool calls ago, and
+those are opposite situations: one is a loop narrating itself, the other is a
+loop that stopped narrating and kept working.
+
+| `toolsSince` | chip |
+|---|---|
+| `> 0` | `+12 tools`, and `64+ tools` at the cap |
+| `0` **and** working **and** ≥1 agent running | `waiting on 4` |
+| anything else, **including `null`** | none |
+
+`toolsSince` is a **lower bound** and saturates at 64 (the size of the ring
+behind it), drawn as `64+` — the label is the ring, so the number and the chip
+cannot disagree. The chip is drawn only on ladder row 1: it qualifies a
+sentence, and there is nothing to qualify without one.
 
 The counter is deliberately allowed to say **"I don't know"**, and `null` is
 that answer, distinct from `0`. A zero is a claim — the ring was watching and
-the loop did nothing — and a claim of that shape is what will route this row to
-a `waiting on N` reading. The ring lives only in memory (it is stripped from the
+the loop did nothing — and a claim of that shape is what routes this row to its
+`waiting on N` chip. The ring lives only in memory (it is stripped from the
 disk mirror, while the tool tail beside it is restored), so for the first
 minutes after a `make restart` a session that has made twenty calls since it
 last spoke has an empty ring; each record therefore remembers when its ring
@@ -352,7 +404,7 @@ its tool events are clamped to `now + 30 s` on arrival, which would sort every
 call below every sentence and read `0` forever, so a sentence further ahead of
 this server than skew explains is `null` as well.
 
-One **transient** is inherent, and PR 3's rendering has to expect it. `said`
+One **transient** is inherent, and the row is drawn expecting it. `said`
 comes from the database and therefore lags the transcript by the ingest tick
 (**~48–70 s, measured on production**), while the ring is real-time. So in the
 window after the loop writes a new sentence S2 and before ingest sees it, the

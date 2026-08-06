@@ -422,8 +422,363 @@ describe("the subagent tree", () => {
     );
   });
 
+  test("the tail is the sentence when there is one, and the tool tail when there is not", () => {
+    // LADDER ROWS 1 AND 2. The sentence outranks the tool tail — a tool name is
+    // true and unreadable, and one line up in the same transcript the model
+    // said what it was doing. But the tool tail KEEPS ITS PLACE below it, and
+    // the reason is the ingest window: prose arrives on a ~1-minute tick, so a
+    // session younger than that tick has said plenty and this dashboard has
+    // read none of it. A live tool call beats a blank.
+    const withSaid = (said: { text: string; atIso: string } | null) =>
+      live([
+        session({
+          sessionId: "s1",
+          said,
+          toolsSince: said ? 0 : null,
+          toolName: "Bash",
+          toolSummary: "bun test",
+          // Running, because a fan-out that has entirely returned defaults
+          // COLLAPSED and this test is about the row inside the tree.
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]);
+
+    const first = paint(withSaid({ text: "Verification done. Now implementing.", atIso: NOW_ISO }));
+    const said = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!;
+    expect(said.textContent).toBe("Verification done. Now implementing.");
+    // One tail cell, not two: the sentence REPLACES the tool tail, it does not
+    // sit beside it. The tool name is not lost — it rides in the tooltip.
+    expect(block("s1").querySelectorAll(".live-krow.main .live-tool").length).toBe(1);
+
+    // Same session, no ingested prose yet: the shipped tool tail, unchanged.
+    poll(first, withSaid(null));
+    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(tail.classList.contains("said")).toBe(false);
+    expect(tail.textContent).toBe("Bashbun test");
+  });
+
+  test("the sentence's tooltip carries its own clock and the tool name that left the row", () => {
+    // The tooltip is the cell's other half, not decoration on it. A quotation
+    // with no timestamp is a claim about NOW, and this one can be twenty tool
+    // calls old; and the live tool name is the thing the sentence displaced, so
+    // it has to be somewhere. Both are asserted because both were deliberate.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "Now implementing.", atIso: new Date(NOW_MS - 180_000).toISOString() },
+          toolsSince: 12,
+          toolName: "Bash",
+          toolSummary: "bun test",
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    const said = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!;
+    expect(said.title).toContain("3m ago");
+    expect(said.title).toContain("now on Bash");
+    // The counter is spelled out for a reader who does not know what "+12" counts.
+    expect(said.title).toContain("12 tool calls since");
+    // And the ellipsis's other half: the full text, whatever the cell clipped.
+    expect(said.title).toContain("Now implementing.");
+  });
+
+  test("the chip counts tools since the sentence, and caps at the ring it is read from", () => {
+    const chip = (toolsSince: number | null) => {
+      document.body.replaceChildren();
+      paint(
+        live([
+          session({
+            sessionId: "s1",
+            said: { text: "Dispatching the finders.", atIso: NOW_ISO },
+            toolsSince,
+            toolName: null,
+            agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
+          }),
+        ]),
+      );
+      return block("s1").querySelector<HTMLElement>(".live-krow.main .live-since");
+    };
+
+    expect(chip(12)!.textContent).toBe("+12 tools");
+    expect(chip(1)!.textContent).toBe("+1 tool");
+    // A LOWER BOUND at the cap: hook POSTs are fire-and-forget and the ring
+    // holds 64, so a flat "64" would be the one number here pretending to be
+    // exact.
+    expect(chip(64)!.textContent).toBe("64+ tools");
+    expect(chip(64)!.title).toContain("at least 64");
+  });
+
+  test("a zero counter names the wait; an unknown one claims nothing at all", () => {
+    // THE WHOLE POINT OF THE NULL. `0` is a claim — the ring was watching and
+    // the loop did nothing — and it is the reading that justifies calling the
+    // row blocked on its agents. `null` is UNKNOWN, and the case it exists for
+    // is the minutes after a restart: the ring is memory-only while the tail
+    // beside it is restored from disk. Read as a zero it would draw a confident
+    // "waiting on 2" on every delegating session seconds after a deploy.
+    const withSince = (toolsSince: number | null) =>
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "Dispatching the finders.", atIso: NOW_ISO },
+          toolsSince,
+          toolName: null,
+          agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
+        }),
+      ]);
+
+    const first = paint(withSince(0));
+    const chip = block("s1").querySelector<HTMLElement>(".live-krow.main .live-since")!;
+    expect(chip.textContent).toBe("waiting on 2");
+    expect(chip.title).toContain("no tool call since");
+
+    poll(first, withSince(null));
+    expect(block("s1").querySelector(".live-krow.main .live-since")).toBeNull();
+    // The sentence is unaffected: unknown staleness is not unknown prose.
+    expect(block("s1").querySelector(".live-krow.main .live-tool.said")!.textContent).toBe(
+      "Dispatching the finders.",
+    );
+  });
+
+  test("a blocked session shows what it said and never claims a wait", () => {
+    // The gate #99 put on the WAIT stays on the wait. A `needs-attention` row
+    // is stopped at a permission prompt: its parent line says "waiting for
+    // you", and a chip claiming it is waiting on the fan-out would be two
+    // contradictory accounts of one blocked loop. The sentence is not a claim
+    // about now — it is a quotation carrying its own clock — so it still shows.
+    for (const state of ["needs-attention", "idle"] as const) {
+      document.body.replaceChildren();
+      paint(
+        live([
+          session({
+            sessionId: "s1",
+            state,
+            said: { text: "Waiting for your call on the migration.", atIso: NOW_ISO },
+            toolsSince: 0,
+            toolName: null,
+            agents: [agent({ agentId: "ag-1" })],
+          }),
+        ]),
+      );
+      expect(block("s1").querySelector(".live-krow.main .live-tool.said")!.textContent).toBe(
+        "Waiting for your call on the migration.",
+      );
+      expect(block("s1").querySelector(".live-krow.main .live-since")).toBeNull();
+    }
+  });
+
+  test("AT MOST ONE chip, even when both rungs' inputs are satisfied at once", () => {
+    // The two chip conditions are not disjoint in their INPUTS: a session can
+    // have moved on by twelve tool calls AND have two subagents running, which
+    // is the ordinary shape of a delegating loop that is also doing its own
+    // work. `toolsSince` alone decides, and the count wins. If a refactor ever
+    // turns this ladder into two independent `if`s the row grows a second pill
+    // and the two disagree about what the loop is doing.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "Finders dispatched; reading the schema meanwhile.", atIso: NOW_ISO },
+          toolsSince: 12,
+          toolName: "Read",
+          agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
+        }),
+      ]),
+    );
+    const chips = block("s1").querySelectorAll<HTMLElement>(".live-krow.main .live-since");
+    expect(chips.length).toBe(1);
+    expect(chips[0]!.textContent).toBe("+12 tools");
+    // And the count chip is the QUIET voice: `.wait` is the accent one, and it
+    // belongs only to the claim about live subagents.
+    expect(chips[0]!.classList.contains("wait")).toBe(false);
+  });
+
+  test("the waiting chip carries `.wait` and the counting chip does not", () => {
+    // The class is the whole visual difference between the panel's two chip
+    // voices — muted border/muted text by default, the working dot's accent
+    // under `.wait` — and nothing else in the DOM distinguishes them, so a
+    // dropped class is a silent regression to one voice.
+    const chip = (toolsSince: number) => {
+      document.body.replaceChildren();
+      paint(
+        live([
+          session({
+            sessionId: "s1",
+            said: { text: "Dispatching the finders.", atIso: NOW_ISO },
+            toolsSince,
+            toolName: null,
+            agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
+          }),
+        ]),
+      );
+      return block("s1").querySelector<HTMLElement>(".live-krow.main .live-since")!;
+    };
+    expect(chip(0).classList.contains("wait")).toBe(true);
+    expect(chip(0).textContent).toBe("waiting on 2");
+    expect(chip(3).classList.contains("wait")).toBe(false);
+  });
+
+  test("a NEGATIVE counter is not a zero, and draws no chip at all", () => {
+    // The rung-2 condition is `=== 0`, not "everything that is not > 0". Nothing
+    // on this machine manufactures a negative, but the field crosses a network
+    // boundary as a plain JSON number, and under an `else` a `-1` drew a
+    // confident `waiting on 2` beside a tooltip reading "-1 tool calls since".
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "Dispatching the finders.", atIso: NOW_ISO },
+          toolsSince: -1,
+          toolName: null,
+          agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
+        }),
+      ]),
+    );
+    expect(block("s1").querySelector(".live-krow.main .live-since")).toBeNull();
+    // The sentence is unaffected — a broken counter is not broken prose.
+    expect(block("s1").querySelector(".live-krow.main .live-tool.said")!.textContent).toBe(
+      "Dispatching the finders.",
+    );
+  });
+
+  test("a whitespace-only sentence is not a sentence, and the tool tail keeps the cell", () => {
+    // `s.said.text` is TRUTHY for "   ". Taking rung 1 on it draws a bright
+    // empty cell, suppresses a perfectly good live tool tail and can hang a
+    // `+N tools` chip on nothing at all. The server's sanitizer nulls
+    // whitespace-only text today, so this is latent coupling rather than a live
+    // bug — and the ladder should not need a sanitizer two modules away to know
+    // what it is rendering.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "   ", atIso: NOW_ISO },
+          toolsSince: 4,
+          toolName: "Bash",
+          toolSummary: "bun test",
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(tail.classList.contains("said")).toBe(false);
+    expect(tail.textContent).toBe("Bashbun test");
+    // No sentence means no chip: the chip qualifies a sentence.
+    expect(block("s1").querySelector(".live-krow.main .live-since")).toBeNull();
+  });
+
+  test("rung 2 keeps the tool tail's own two spans, not a flattened string", () => {
+    // The tool tail is a NAME plus a quieter summary, and the stylesheet styles
+    // them separately (`.live-tool-name` is 600 weight, `.live-tool-arg` is
+    // opacity .8 with its own left margin). Every other assertion about rung 2
+    // reads `textContent`, which is identical for one span and for two — so a
+    // refactor that flattened the cell would pass the whole suite and ship a
+    // tool name that no longer reads as one. #99's title comes with it.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: null,
+          toolsSince: null,
+          toolName: "Bash",
+          toolSummary: "bun test",
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(tail.querySelector(".live-tool-name")!.textContent).toBe("Bash");
+    expect(tail.querySelector(".live-tool-arg")!.textContent).toBe("bun test");
+    expect(tail.title).toBe("the tool call this session's own loop is on, from its hook events");
+  });
+
+  test("the tooltip's tool clause reads `last tool call` on a session that is not working", () => {
+    // The working side of this branch was tested and the other was not, and the
+    // two say opposite things about the same field: `now on Bash` is a claim
+    // about a live loop, `last tool call Bash` is a fact about a finished turn.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          state: "idle",
+          said: { text: "All green — handing back.", atIso: NOW_ISO },
+          toolsSince: 2,
+          toolName: "Bash",
+          toolSummary: "make test",
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    const said = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!;
+    expect(said.title).toContain("last tool call Bash");
+    expect(said.title).not.toContain("now on Bash");
+  });
+
+  test("a blocked row's tooltip does not claim the loop is between tool calls", () => {
+    // "between tool calls" describes a loop that is BETWEEN them. A
+    // `needs-attention` session is stopped at a permission prompt — its parent
+    // line says "waiting for you" — so the same tooltip asserting it is midway
+    // through a turn is the row contradicting the line above it. A non-working
+    // row with no live tool gets no tool clause at all.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          state: "needs-attention",
+          said: { text: "Waiting for your call on the migration.", atIso: NOW_ISO },
+          toolsSince: 0,
+          toolName: null,
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    const said = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!;
+    expect(said.title).not.toContain("between tool calls");
+    // The clauses it DOES keep are intact — this is a removal, not a blanking.
+    expect(said.title).toContain("the last thing this session's own loop said");
+    expect(said.title).toContain("no tool call since");
+  });
+
+  test("a sentence this server cannot date drops the clock rather than reading `0s ago`", () => {
+    // `liveDuration` floors at zero, so a stamp AHEAD of `generatedAt` renders
+    // "0s ago" — permanently, on a host whose clock runs fast, which is exactly
+    // the case `toolsSince` already refuses to score (livestate's future-sentence
+    // guard). The tooltip gets the counter's treatment: past the skew allowance,
+    // the clock clause is dropped rather than clamped. An unparseable stamp is
+    // the same answer by a different route, and had no test at all.
+    const dated = (atIso: string) => {
+      document.body.replaceChildren();
+      paint(
+        live([
+          session({
+            sessionId: "s1",
+            said: { text: "Now implementing.", atIso },
+            toolsSince: null,
+            toolName: null,
+            agents: [agent({ agentId: "ag-1" })],
+          }),
+        ]),
+      );
+      return block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!.title;
+    };
+
+    // A minute into the future: past the 30s allowance, so undatable.
+    expect(dated(new Date(NOW_MS + 60_000).toISOString())).not.toContain(" ago");
+    expect(dated(new Date(NOW_MS + 60_000).toISOString())).toContain(
+      "the last thing this session's own loop said",
+    );
+    // Not parseable at all — same answer.
+    expect(dated("not a date")).not.toContain(" ago");
+    // Inside the allowance the clock still renders: ordinary NTP drift must not
+    // cost the reader the one number that says how stale the quotation is.
+    expect(dated(new Date(NOW_MS + 5_000).toISOString())).toContain("0s ago");
+    // And the ordinary past case is untouched.
+    expect(dated(new Date(NOW_MS - 180_000).toISOString())).toContain("3m ago");
+  });
+
   test("a quiet main loop names what it is waiting on instead of drawing a dash", () => {
-    // A null tail on a session that has fanned out is the ORDINARY shape of
+    // LADDER ROW 3, shipped in #99 and unchanged by the sentence above it. A
+    // null tail on a session that has fanned out is the ORDINARY shape of
     // delegation, not an absence: the loop dispatched and is waiting. The dash
     // it used to draw made the one row that explains the block the only row on
     // it with nothing to read.
@@ -446,6 +801,8 @@ describe("the subagent tree", () => {
     // what the row's own dots say one line down.
     expect(tail.textContent).toBe("waiting on 2 subagents");
     expect(tail.title).toContain("2 of its");
+    // No sentence, so no chip either: the chip belongs to ladder row 1.
+    expect(block("s1").querySelector(".live-krow.main .live-since")).toBeNull();
   });
 
   test("one running subagent is singular, and a returned fan-out is back to the dash", () => {
