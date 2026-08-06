@@ -28,6 +28,11 @@ import {
   liveAgentsExpanded,
   liveAttachUrl,
   liveFoldOpen,
+  liveProseFailed,
+  liveProseFetchedFor,
+  liveProseFetching,
+  liveProseLines,
+  liveProseOpen,
   liveTreeOpen,
   renderLivePanel,
   setLiveRepaint,
@@ -35,6 +40,7 @@ import {
   type Live,
   type LiveAgentRow,
   type LiveSession,
+  type ProseLine,
 } from "../src/liveview";
 import type { RowEffort } from "../src/format";
 import type { TimelineSpan } from "../src/store";
@@ -145,6 +151,16 @@ beforeEach(() => {
   liveAgentsExpanded.clear();
   liveFoldOpen.clear();
   liveTreeOpen.clear();
+  // The narration log's five: open-set, row cache, failure flag, re-fetch
+  // marker and in-flight set. All five are module scope and all five leak
+  // across cases if any one is missed — a stale cache entry in particular makes
+  // a later test's log render rows it never fetched, and a stale marker
+  // SUPPRESSES a fetch a later test is asserting on.
+  liveProseOpen.clear();
+  liveProseLines.clear();
+  liveProseFailed.clear();
+  liveProseFetchedFor.clear();
+  liveProseFetching.clear();
   setLiveRepaint(() => {});
   location.hash = "";
   document.body.replaceChildren();
@@ -1782,6 +1798,448 @@ describe("the twisty's column is on every parent row", () => {
     expect(gutter("s1")!.classList.contains("empty")).toBe(true);
     // Nothing left anywhere claiming to be a control.
     expect(document.querySelectorAll("[data-twisty]").length).toBe(0);
+  });
+});
+
+describe("the narration log", () => {
+  // THE ▸ ON THE `main loop` ROW: the session's own sentences, newest first,
+  // fetched on expand from `/api/session-prose` and cached in module state
+  // because the poll swap replaces every child of the block it draws into.
+  //
+  // The fetch is stubbed at `globalThis.fetch` rather than at a seam of our own
+  // (there isn't one — `liveview.ts` calls the global directly, which is what
+  // keeps it importable without dragging `webclient.ts` in). Each test drives
+  // the resolution itself, so the assertions are about ordering rather than
+  // about a timer.
+  const realFetch = globalThis.fetch;
+  /** Every prose URL asked for, in order. */
+  let asked: string[] = [];
+  /** What the next fetch resolves with, keyed by session id. */
+  let served = new Map<string, ProseLine[]>();
+  /** HTTP status per session id, for the routes that answer badly. */
+  let status = new Map<string, number>();
+  /** Resolvers for the in-flight fetches, so a test can hold one open. */
+  let pending: (() => void)[] = [];
+
+  beforeEach(() => {
+    asked = [];
+    served = new Map();
+    status = new Map();
+    pending = [];
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost:8787/");
+      asked.push(url.pathname + url.search);
+      const id = url.searchParams.get("id") ?? "";
+      return new Promise((resolve) => {
+        pending.push(() =>
+          resolve(
+            new Response(JSON.stringify({ sessionId: id, lines: served.get(id) ?? [] }), {
+              status: status.get(id) ?? 200,
+              headers: { "content-type": "application/json" },
+            }),
+          ),
+        );
+      });
+    }) as typeof globalThis.fetch;
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    liveProseOpen.clear();
+    liveProseLines.clear();
+    liveProseFailed.clear();
+    liveProseFetchedFor.clear();
+    liveProseFetching.clear();
+  });
+
+  /** Let every held fetch resolve, and let its `.then` chain run. */
+  async function deliver(): Promise<void> {
+    for (const r of pending.splice(0)) r();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  const line = (text: string, minute: number): ProseLine => ({
+    text,
+    atIso: new Date(NOW_MS - minute * 60_000).toISOString(),
+  });
+
+  /** A delegating session whose main loop said `head`. */
+  function payload(head: ProseLine): Live {
+    return live([
+      session({
+        sessionId: "s1",
+        said: head,
+        toolsSince: 3,
+        agents: [agent({ agentId: "ag-1" })],
+      }),
+    ]);
+  }
+
+  /**
+   * Paint, and wire `liveRepaint` the way `webclient.ts` does — a real
+   * re-render and swap off the payload in hand. Half of what this suite is
+   * about is what survives that swap, so a no-op repaint would test nothing.
+   */
+  function mountPanel(l: Live): { setPayload: (l: Live) => void } {
+    let current = paint(l);
+    let held = l;
+    setLiveRepaint(() => {
+      current = poll(current, held);
+    });
+    return {
+      setPayload: (next: Live) => {
+        held = next;
+        current = poll(current, next);
+      },
+    };
+  }
+
+  const twistyOf = (id: string) =>
+    block(id).querySelector<HTMLElement>("[data-prose-twisty]");
+  const logLines = (id: string) =>
+    [...block(id).querySelectorAll<HTMLElement>(".live-prose-line")].map(
+      (n) => n.querySelector(".live-prose-text")?.textContent ?? n.textContent,
+    );
+
+  test("the control is drawn only where there is a sentence to have a history of", () => {
+    // A `said` is proof the session has at least one ingested assistant line,
+    // so a twisty beside one always opens onto something. On the ladder's other
+    // rungs there is no prose at all and the control would be one whose only
+    // answer is "nothing written yet".
+    paint(payload(line("Dispatching the finders.", 2)));
+    expect(twistyOf("s1")).not.toBeNull();
+    expect(twistyOf("s1")!.textContent).toBe("▸");
+
+    document.body.replaceChildren();
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: null,
+          toolName: "Bash",
+          toolSummary: "bun test",
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    expect(twistyOf("s1")).toBeNull();
+  });
+
+  test("it takes its own branch, above the row's navigation and clear of the tree's", async () => {
+    // THE ROUTING CONTRACT. The control sits inside the `main loop` row, which
+    // carries `data-parent-row`, so an unrecognised control there falls through
+    // to the drill-down. And it must NOT carry `data-twisty`: `closest()`
+    // matches the element itself, so the tree branch would fire and collapse
+    // the block — deleting the row the control is drawn on.
+    const l = payload(line("Now implementing.", 1));
+    served.set("s1", [line("Now implementing.", 1)]);
+    mountPanel(l);
+
+    // The tree twisty is still exactly one node, and it is the PARENT's.
+    expect(block("s1").querySelectorAll("[data-twisty]").length).toBe(1);
+    expect(twistyOf("s1")!.hasAttribute("data-twisty")).toBe(false);
+
+    click(twistyOf("s1")!);
+    // No navigation…
+    expect(location.hash).toBe("");
+    // …and the block did not collapse: its subagent row is still there.
+    expect(block("s1").querySelectorAll("[data-agent]").length).toBe(1);
+    expect(liveProseOpen.has("s1")).toBe(true);
+    expect(twistyOf("s1")!.textContent).toBe("▾");
+
+    await deliver();
+    expect(logLines("s1")).toEqual(["Now implementing."]);
+
+    // Closing is the same gesture, and it leaves nothing on screen.
+    click(twistyOf("s1")!);
+    expect(liveProseOpen.has("s1")).toBe(false);
+    expect(block("s1").querySelector(".live-prose")).toBeNull();
+    // Still never a navigation, at either end of the toggle.
+    expect(location.hash).toBe("");
+  });
+
+  test("an open log survives the swap with its rows still on screen", async () => {
+    // THE REASON THE CACHE EXISTS. `swapLivePanel` replaces every child of the
+    // block, so rows fetched into the DOM would be deleted by the next 10s
+    // tick — while the reader is still reading them.
+    const head = line("Ran the suite.", 1);
+    served.set("s1", [head, line("Wrote the route.", 5)]);
+    const panel = mountPanel(payload(head));
+    click(twistyOf("s1")!);
+    await deliver();
+    expect(logLines("s1")).toEqual(["Ran the suite.", "Wrote the route."]);
+    const fetchesAfterOpen = asked.length;
+
+    // Three polls with an unchanged head — the ordinary quiet minute.
+    for (let i = 0; i < 3; i++) panel.setPayload(payload(head));
+    expect(liveProseOpen.has("s1")).toBe(true);
+    expect(logLines("s1")).toEqual(["Ran the suite.", "Wrote the route."]);
+    // ONE FETCH PER EXPAND: an open log that is not behind its row costs
+    // nothing at all, however long it is left open.
+    expect(asked.length).toBe(fetchesAfterOpen);
+    expect(asked).toEqual(["/api/session-prose?id=s1"]);
+  });
+
+  test("a closed log stays closed across polls, and a fresh panel opens closed", () => {
+    const head = line("Signing off.", 1);
+    const panel = mountPanel(payload(head));
+    expect(block("s1").querySelector(".live-prose")).toBeNull();
+    for (let i = 0; i < 3; i++) panel.setPayload(payload(head));
+    expect(block("s1").querySelector(".live-prose")).toBeNull();
+    expect(asked).toEqual([]);
+  });
+
+  test("a tick that adds TWO sentences re-reads the log rather than prepending one", async () => {
+    // THE WHOLE ARGUMENT FOR A RE-FETCH. `/api/live` carries only the head
+    // sentence while ingest runs on a ~1-minute tick, so a tick routinely lands
+    // several sentences at once (measured over the corpus: 63.5% of consecutive
+    // main-loop sentences are less than one tick apart). A prepend of the head
+    // would silently drop S2, and the log would have a hole in it that nothing
+    // on screen could reveal.
+    const s1 = line("First.", 9);
+    const s2 = line("Second.", 5);
+    const s3 = line("Third.", 1);
+    served.set("s1", [s1]);
+    const panel = mountPanel(payload(s1));
+    click(twistyOf("s1")!);
+    await deliver();
+    expect(logLines("s1")).toEqual(["First."]);
+
+    // One tick later the row shows S3 — and S2 landed in the same tick.
+    served.set("s1", [s3, s2, s1]);
+    panel.setPayload(payload(s3));
+    await deliver();
+    // COMPLETENESS, not "a second fetch happened": the assertion is that the
+    // sentence between the two heads is on screen.
+    expect(logLines("s1")).toEqual(["Third.", "Second.", "First."]);
+    expect(asked.length).toBe(2);
+
+    // And it settles: a paint whose head the log already has asks for nothing.
+    panel.setPayload(payload(s3));
+    expect(asked.length).toBe(2);
+  });
+
+  test("the head line is marked as the one the row above it is showing", async () => {
+    const head = line("Third.", 1);
+    served.set("s1", [head, line("Second.", 5)]);
+    mountPanel(payload(head));
+    click(twistyOf("s1")!);
+    await deliver();
+    const rows = [...block("s1").querySelectorAll<HTMLElement>(".live-prose-line")];
+    expect(rows[0]!.classList.contains("now")).toBe(true);
+    expect(rows[1]!.classList.contains("now")).toBe(false);
+    // Every row carries its own clock, which is the log's reason to exist as a
+    // column rather than as one more tail.
+    expect(rows[0]!.querySelector(".live-prose-at")?.textContent).toBeTruthy();
+  });
+
+  test("the log says it is reading before it says there is nothing", async () => {
+    // A WAIT AND AN ANSWER ARE DIFFERENT THINGS. Rendering an unresolved fetch
+    // as an empty log is how a reader learns to distrust the panel.
+    served.set("s1", []);
+    mountPanel(payload(line("Something.", 1)));
+    click(twistyOf("s1")!);
+    expect(logLines("s1")).toEqual(["reading this session's lines…"]);
+    await deliver();
+    expect(logLines("s1")).toEqual(["nothing written yet"]);
+  });
+
+  test("the log's observable state is pruned when the session leaves the payload", async () => {
+    const head = line("Done.", 1);
+    served.set("s1", [head]);
+    const panel = mountPanel(payload(head));
+    click(twistyOf("s1")!);
+    await deliver();
+    expect(liveProseOpen.has("s1")).toBe(true);
+    expect(liveProseLines.has("s1")).toBe(true);
+    expect(liveProseFetchedFor.has("s1")).toBe(true);
+
+    // A payload that still has A session, so `renderLivePanel` gets past its
+    // own "nothing is beating" guard and reaches the prune.
+    panel.setPayload(
+      live([session({ sessionId: "s2", said: head, agents: [agent({ agentId: "ag-2" })] })]),
+    );
+    // The CACHE is the one that would show: it holds a departed session's model
+    // prose for the life of the tab, and a recycled id would open onto it.
+    expect(liveProseOpen.has("s1")).toBe(false);
+    expect(liveProseLines.has("s1")).toBe(false);
+    expect(liveProseFailed.has("s1")).toBe(false);
+    expect(liveProseFetchedFor.has("s1")).toBe(false);
+  });
+
+  test("a session that leaves and returns MID-FETCH still fetches only once", async () => {
+    // THE IN-FLIGHT SET IS NOT PRUNED, and this is why. It is not a record of
+    // anything on screen — it is a live claim that a request is outstanding,
+    // owned by that request and cleared by its own `finally`. Pruning it while
+    // the request was still running let a session that blinked out of the
+    // payload and back (a fold, a reap that undoes itself, a host that misses a
+    // beat) clear the guard and fire a SECOND concurrent fetch, with the two
+    // landing in whichever order the network chose.
+    const head = line("Still going.", 1);
+    served.set("s1", [head, line("Earlier.", 6)]);
+    const panel = mountPanel(payload(head));
+    click(twistyOf("s1")!);
+    // Deliberately NOT delivered: the fetch is held open across everything
+    // below, which is the whole point of the case.
+    expect(asked.length).toBe(1);
+    expect(liveProseFetching.has("s1")).toBe(true);
+
+    // Gone for one poll…
+    panel.setPayload(
+      live([session({ sessionId: "s2", said: head, agents: [agent({ agentId: "ag-2" })] })]),
+    );
+    expect(liveProseFetching.has("s1")).toBe(true);
+    // …and back on the next, with the reader re-opening it.
+    panel.setPayload(payload(head));
+    click(twistyOf("s1")!);
+    expect(asked.length).toBe(1);
+
+    await deliver();
+    expect(asked.length).toBe(1);
+    expect(logLines("s1")).toEqual(["Still going.", "Earlier."]);
+  });
+
+  test("a route whose head never catches up is asked ONCE, not once per paint", async () => {
+    // THE UNBOUNDED LOOP. `fetchProse`'s `finally` releases the in-flight guard
+    // and then repaints; the paint re-runs the staleness test; if the route's
+    // answer never catches up to the payload's `said` — a query divergence, a
+    // cursor reset, a row this server cannot date — the condition is still true
+    // and it goes round again as fast as the network answers. Measured on the
+    // real page before the marker landed: 1,768 requests in 35 s from one tab.
+    const stale = line("What the log has.", 20);
+    const newer = line("What the row shows.", 1);
+    // The route is stuck: it keeps answering with the OLD head, whatever the
+    // payload says.
+    served.set("s1", [stale]);
+    const panel = mountPanel(payload(newer));
+    click(twistyOf("s1")!);
+    await deliver();
+    // One request, and the log is drawn from what the route actually gave.
+    expect(asked.length).toBe(1);
+    expect(logLines("s1")).toEqual(["What the log has."]);
+
+    // Ten more polls with the same divergence, each one a fresh paint that
+    // re-evaluates the trigger. Before the marker this was ten more fetches,
+    // each of which repainted and fetched again.
+    for (let i = 0; i < 10; i++) {
+      panel.setPayload(payload(newer));
+      await deliver();
+    }
+    expect(asked.length).toBe(1);
+
+    // AND IT IS A BUDGET, NOT A LATCH: a genuinely new sentence on the row
+    // above re-arms the trigger, because that is the case the re-fetch exists
+    // for. (The route is still stuck, so this too costs exactly one.)
+    const newest = line("Something else again.", 0);
+    panel.setPayload(payload(newest));
+    await deliver();
+    expect(asked.length).toBe(2);
+    for (let i = 0; i < 5; i++) {
+      panel.setPayload(payload(newest));
+      await deliver();
+    }
+    expect(asked.length).toBe(2);
+  });
+
+  test("open, close, open is exactly two fetches — the click is never gated", async () => {
+    // The marker bounds the STALE path only. An expand is the reader's own
+    // refresh and the only gesture that recovers a log whose fetch failed, so
+    // gating it on the marker would have taken that away.
+    const head = line("Once more.", 1);
+    served.set("s1", [head]);
+    const panel = mountPanel(payload(head));
+
+    click(twistyOf("s1")!);
+    await deliver();
+    expect(asked.length).toBe(1);
+    click(twistyOf("s1")!);
+    expect(block("s1").querySelector(".live-prose")).toBeNull();
+    click(twistyOf("s1")!);
+    await deliver();
+    expect(asked.length).toBe(2);
+    expect(logLines("s1")).toEqual(["Once more."]);
+
+    // And the polls that follow add nothing.
+    for (let i = 0; i < 3; i++) panel.setPayload(payload(head));
+    expect(asked.length).toBe(2);
+  });
+
+  test("a 500 says it could not read, not that nothing was written", async () => {
+    // A FAILED READ IS NOT AN EMPTY ONE. Both are cached as `[]` — a missing
+    // entry would make the staleness test true forever — but "nothing written
+    // yet" printed under a row that is visibly showing a sentence is the panel
+    // contradicting itself in the space of two lines.
+    status.set("s1", 500);
+    const head = line("The row still shows this.", 1);
+    const panel = mountPanel(payload(head));
+    click(twistyOf("s1")!);
+    await deliver();
+    expect(logLines("s1")).toEqual(["couldn't read this session's lines"]);
+    expect(liveProseFailed.has("s1")).toBe(true);
+
+    // NO REFETCH STORM behind the message: the empty cache is never stale, and
+    // the marker is armed either way.
+    for (let i = 0; i < 5; i++) {
+      panel.setPayload(payload(head));
+      await deliver();
+    }
+    expect(asked.length).toBe(1);
+    expect(logLines("s1")).toEqual(["couldn't read this session's lines"]);
+
+    // Re-opening is the retry, and a route that has recovered clears the flag.
+    click(twistyOf("s1")!);
+    status.delete("s1");
+    served.set("s1", [head]);
+    click(twistyOf("s1")!);
+    await deliver();
+    expect(asked.length).toBe(2);
+    expect(liveProseFailed.has("s1")).toBe(false);
+    expect(logLines("s1")).toEqual(["The row still shows this."]);
+  });
+
+  test("duplicate stamps mark exactly one head line, and it is the first", async () => {
+    // Matching `line.atIso === said.atIso` marked EVERY line sharing the stamp,
+    // and the real corpus has main loops emitting four sentences inside one
+    // second. The list is the same query `said` comes off, newest first, so the
+    // head is a position — which also removes the one-poll window where the
+    // payload's `said` was newer than the log and nothing matched at all.
+    const at = new Date(NOW_MS - 60_000).toISOString();
+    const head = { text: "Third in the same second.", atIso: at };
+    served.set("s1", [head, { text: "Second.", atIso: at }, { text: "First.", atIso: at }]);
+    mountPanel(payload(head));
+    click(twistyOf("s1")!);
+    await deliver();
+    const rows = [...block("s1").querySelectorAll<HTMLElement>(".live-prose-line")];
+    expect(rows.length).toBe(3);
+    expect(rows.filter((r) => r.classList.contains("now")).length).toBe(1);
+    expect(rows[0]!.classList.contains("now")).toBe(true);
+  });
+
+  test("the clock is the app's fixed-width HH:MM, and dates itself across days", async () => {
+    // `toLocaleTimeString` was the only such call in `src/`: locale-dependent,
+    // seconds included, width changing from row to row. A log is a column, and
+    // it can span months — 2.5% of 50-line windows cross a calendar day, the
+    // worst by 122 of them — so a line from another day carries its date.
+    const head = line("Today.", 1);
+    const yesterday = {
+      text: "A while back.",
+      atIso: new Date(NOW_MS - 36 * 60 * 60_000).toISOString(),
+    };
+    served.set("s1", [head, yesterday]);
+    mountPanel(payload(head));
+    click(twistyOf("s1")!);
+    await deliver();
+    const clocks = [...block("s1").querySelectorAll<HTMLElement>(".live-prose-at")].map(
+      (n) => n.textContent ?? "",
+    );
+    // Same day as the newest line: a bare, zero-padded, second-less HH:MM.
+    expect(clocks[0]).toMatch(/^\d{2}:\d{2}$/);
+    // A different calendar day: MM-DD HH:MM, so the time has a day attached.
+    expect(clocks[1]).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
+    // The full instant stays available without taking column width for it.
+    expect(
+      block("s1").querySelector<HTMLElement>(".live-prose-at")!.title.length,
+    ).toBeGreaterThan(0);
   });
 });
 

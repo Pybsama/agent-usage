@@ -22,7 +22,7 @@
 // and stays with the poll loop in `webclient.ts`, which reaches back in through
 // `setLiveRepaint`.
 
-import { formatUsd, modelLabel } from "./format";
+import { formatUsd, modelLabel, timelineTimeLabel, ymd } from "./format";
 import {
   liveContextLeftPct,
   liveDuration,
@@ -455,6 +455,173 @@ export const liveAgentsExpanded = new Set<string>();
  */
 export const liveTreeOpen = new Map<string, boolean>();
 
+/** One line of a session's narration log — a row of `GET /api/session-prose`. */
+export interface ProseLine {
+  text: string;
+  atIso: string;
+}
+
+/**
+ * Which sessions have their NARRATION LOG open (live-prose PR 4). Closed is the
+ * default and a Set is therefore enough, exactly as `liveFoldOpen`'s is and
+ * unlike `liveTreeOpen`'s three-valued map: nothing here ever opens by itself,
+ * so absent and closed mean the same thing.
+ */
+export const liveProseOpen = new Set<string>();
+
+/**
+ * THE LOG'S ROWS, cached per session — and a cache is not an optimisation here,
+ * it is the only way rows survive at all.
+ *
+ * The panel is a PURE FUNCTION of the payload plus this module's state, and the
+ * poll swap replaces every child of every block (`swapLivePanel`:
+ * `existing.replaceChildren(...fresh.childNodes)`). Rows fetched straight into
+ * the DOM would therefore be deleted by the next tick — within 10 s, while the
+ * reader is still reading them. So the fetch fills this map, every paint
+ * renders from it, and the rows outlive the nodes that showed them.
+ *
+ * NEWEST FIRST, the route's own order, and the head row is what the staleness
+ * test compares against `said.atIso`.
+ *
+ * An EMPTY array is a real answer ("this session has said nothing this log can
+ * show") and is also what a failed fetch leaves behind — deliberately, since a
+ * missing entry would make the staleness test below true forever and turn a
+ * broken route into one fetch per paint, six a minute per open log. The cost of
+ * conflating them is that a transient failure shows an empty log until the
+ * reader closes and re-opens it, which is a gesture they already have.
+ */
+export const liveProseLines = new Map<string, ProseLine[]>();
+
+/** Sessions with a prose fetch in flight — the "one fetch per expand" guard. */
+export const liveProseFetching = new Set<string>();
+
+/**
+ * THE STALE-REFETCH BUDGET: the `said.atIso` each session has already been
+ * asked about, so the same sentence is never asked about twice.
+ *
+ * `liveProseFetching` alone does NOT bound the stale path, and the gap is a
+ * loop rather than a leak. `fetchProse`'s `finally` releases the in-flight
+ * guard and then repaints; the paint re-runs `proseStale`; if the route's
+ * answer never catches up to the payload's `said` — a query divergence, a
+ * cursor reset, a session whose newest row this server cannot date — the
+ * condition is still true and the whole thing goes round again, as fast as the
+ * network answers. Measured on the real page against a deliberately lagging
+ * route: **1,768 requests in 35 s from one tab.**
+ *
+ * So the trigger is armed by the SENTENCE, not by the outcome: a fetch issued
+ * for a given `said.atIso` disarms it for that value forever, and only a NEW
+ * sentence on the row above re-arms it. That keeps the useful case whole (every
+ * new head is still re-read in full, which is the point of the re-fetch) while
+ * a route that cannot satisfy the condition costs exactly one request per
+ * sentence instead of one per paint.
+ *
+ * The reader's own click is NOT gated on this — see the click branch in
+ * `liveRow`. An expand is the gesture that recovers a log whose fetch failed,
+ * and a marker left behind by a failure must not take that away.
+ */
+export const liveProseFetchedFor = new Map<string, string>();
+
+/**
+ * Sessions whose last prose fetch FAILED, as opposed to came back empty.
+ *
+ * Both land as `[]` in `liveProseLines` — deliberately, since a missing entry
+ * would make the staleness test true forever (see `liveProseFetchedFor` for
+ * what that cost). But they are not the same thing to a READER: "nothing
+ * written yet" under a row that is visibly showing a sentence is the panel
+ * calling itself a liar. This set is the one bit that tells the empty state
+ * which sentence to use, and nothing else keys on it.
+ */
+export const liveProseFailed = new Set<string>();
+
+/**
+ * Fetch one session's narration log into the cache, then repaint.
+ *
+ * FIRED FROM TWO PLACES and no others: the twisty's own click (one fetch per
+ * expand) and the paint that notices the payload's `said` is newer than the
+ * cached head. Never from the poll — an open log costs nothing until the loop
+ * says something new.
+ *
+ * A WHOLE RE-READ rather than a prepend of the newest line, and that is the
+ * decision this function exists to record. `/api/live` carries only the head
+ * sentence while the ingest tick is about a minute, so a tick routinely lands
+ * SEVERAL sentences at once — measured over the corpus's main-loop prose, 63.5 %
+ * of consecutive sentences are less than one tick apart. Prepending the head
+ * would silently drop every sentence in between, and the reader would have no
+ * way to know the log had holes in it. The re-read is a single indexed seek and
+ * a sort of one session's rows — 338 at the corpus's worst, 1 ms — see
+ * `SqliteStore.sessionProse`.
+ *
+ * `forAtIso` is the sentence this fetch is being issued FOR, recorded in
+ * `liveProseFetchedFor` so the stale path can never re-issue for the same one.
+ *
+ * FAILURES ARE CACHED AS EMPTY plus a flag in `liveProseFailed`. A non-2xx is
+ * thrown into the same `catch` as the offline tab and the malformed body: this
+ * end validates the shape rather than trusting it, because the rows are
+ * model-authored prose arriving over an unauthenticated route and are rendered
+ * as text nodes on that basis.
+ */
+function fetchProse(sessionId: string, forAtIso: string | null): void {
+  if (liveProseFetching.has(sessionId)) return;
+  liveProseFetching.add(sessionId);
+  // Armed before the request rather than after it, so an answer that never
+  // satisfies the condition still spends its one budgeted request.
+  if (forAtIso) liveProseFetchedFor.set(sessionId, forAtIso);
+  fetch(`/api/session-prose?id=${encodeURIComponent(sessionId)}`)
+    .then((r) => {
+      // A 500 used to resolve to `{ lines: [] }`, which rendered as "nothing
+      // written yet" under a row showing a sentence. A failed read is a failed
+      // read whichever layer noticed it.
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json();
+    })
+    .then((d: unknown) => {
+      const raw = (d as { lines?: unknown } | null)?.lines;
+      const lines = Array.isArray(raw)
+        ? raw.flatMap((l: unknown) => {
+            const line = l as { text?: unknown; atIso?: unknown } | null;
+            return typeof line?.text === "string" && typeof line?.atIso === "string"
+              ? [{ text: line.text, atIso: line.atIso }]
+              : [];
+          })
+        : [];
+      liveProseFailed.delete(sessionId);
+      liveProseLines.set(sessionId, lines);
+    })
+    .catch(() => {
+      liveProseFailed.add(sessionId);
+      liveProseLines.set(sessionId, []);
+    })
+    .finally(() => {
+      liveProseFetching.delete(sessionId);
+      liveRepaint();
+    });
+}
+
+/**
+ * Is this session's cached log missing the sentence the payload is showing —
+ * and has that sentence not already been asked about?
+ *
+ * The re-fetch trigger, in two comparisons. The row above the log draws `said`,
+ * the log's head is the same query's newest row, so a head OLDER than `said`
+ * means the log is behind the row it hangs under — which a reader can see, and
+ * which is the only state that justifies going back to the server while the log
+ * is open. The second comparison is what makes it a trigger rather than a loop:
+ * this runs on every paint, and the paint that follows a fetch is one of them,
+ * so a route whose answer never catches up would otherwise spin (see
+ * `liveProseFetchedFor` — 1,768 requests in 35 s, measured).
+ *
+ * An EMPTY cache is never stale: it is either a genuinely empty log or a failed
+ * fetch, and neither is fixed by asking again on a 10 s timer.
+ */
+function proseStale(sessionId: string, said: { atIso: string } | null): boolean {
+  const lines = liveProseLines.get(sessionId);
+  if (!lines || !lines.length || !said) return false;
+  if (liveProseFetchedFor.get(sessionId) === said.atIso) return false;
+  const head = Date.parse(lines[0]!.atIso);
+  const now = Date.parse(said.atIso);
+  return Number.isFinite(head) && Number.isFinite(now) && now > head;
+}
+
 /**
  * Is this session's tree drawn open?
  *
@@ -543,6 +710,28 @@ export function pruneLiveExpansion(l: Live): void {
   for (const h of l.hosts) for (const s of h.sessions) present.add(s.sessionId);
   for (const id of liveAgentsExpanded) if (!present.has(id)) liveAgentsExpanded.delete(id);
   for (const id of [...liveTreeOpen.keys()]) if (!present.has(id)) liveTreeOpen.delete(id);
+  // ...and the narration log's OBSERVABLE state, on the same pass. The cache is
+  // the one that would show: it holds a departed session's model prose for the
+  // life of the tab, and a recycled id would open its twisty onto someone
+  // else's sentences before the fetch replaced them. The failure flag and the
+  // re-fetch marker are the cache's own annotations and go with it.
+  for (const id of liveProseOpen) if (!present.has(id)) liveProseOpen.delete(id);
+  for (const id of [...liveProseLines.keys()]) if (!present.has(id)) liveProseLines.delete(id);
+  for (const id of liveProseFailed) if (!present.has(id)) liveProseFailed.delete(id);
+  for (const id of [...liveProseFetchedFor.keys()])
+    if (!present.has(id)) liveProseFetchedFor.delete(id);
+  // `liveProseFetching` is DELIBERATELY NOT PRUNED, and it is the one piece of
+  // this state that must not be. It is not a record of anything on screen — it
+  // is a live claim that a request is outstanding, owned by the request itself
+  // and cleared by its own `finally`. Dropping the id while the request is
+  // still running re-opens the very window the guard exists to close: a session
+  // that leaves the payload and comes back one poll later (a fold, a reap that
+  // undoes itself, a host that misses a beat) would clear the guard, let the
+  // re-open fire a SECOND concurrent fetch, and the two would land in whichever
+  // order the network chose — measured, with the older answer overwriting the
+  // newer. There is nothing to reclaim by pruning it: an entry lives for the
+  // life of one request, and its late write into the cache is harmless because
+  // nothing renders a block the payload has dropped.
 }
 
 // --- Rows --------------------------------------------------------------------
@@ -912,6 +1101,21 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
   // depend on a sanitizer two modules away to know what it is rendering.
   const said = s.said && s.said.text.trim() ? s.said : null;
   if (said) {
+    // THE LOG'S CONTROL, before the sentence it opens the history of.
+    //
+    // GATED ON THE SENTENCE, not on the row: a `said` is proof this session has
+    // at least one ingested assistant line, so a twisty drawn beside one always
+    // opens onto something. On rungs 2-4 there is no sentence — no ingested
+    // prose at all, or none this server could date — and a control there would
+    // be one whose only possible answer is "nothing written yet".
+    //
+    // BEFORE the sentence and after the model, which is where the prototype put
+    // it (variant C) and the only place on this row that stays put: the
+    // sentence is the elastic cell and the rail is a fixed grid, so a control
+    // appended after either would move under the reader as the sentence grows.
+    // It also keeps the control in the default flex group at ≤560px, so the
+    // twisty stays on the row's first line while the sentence takes its own.
+    row.append(liveProseTwisty(s.sessionId));
     row.append(saidTail(said, s, waiting, nowMs));
     // The chip goes AFTER the sentence in the DOM: on a desktop row it reads in
     // that order, and at ≤560px it lands on the row's first line rather than
@@ -958,7 +1162,123 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
   // of that session rather than a second one), so every cell stays empty.
   row.append(liveRail());
   kid.append(row);
+  // THE LOG, under the row and INSIDE the same `.live-kid` — so it inherits the
+  // child column's indent (36px, 20px on a phone) instead of restating it, and
+  // the tree's own elbow at `left: 13px` runs down past it to the agent rows
+  // below rather than stopping at a gap. A second indent here would be a second
+  // level of nesting on the one axis this panel uses to mean containment, and
+  // the log is not a child of the row — it is the same row's history.
+  if (said && liveProseOpen.has(s.sessionId)) kid.append(liveProseLog(s.sessionId, said));
   return kid;
+}
+
+/**
+ * The narration log's twisty: `▸` on the main-loop row, beside the sentence.
+ *
+ * `data-prose-twisty`, NOT `data-twisty`, and the distinction is the whole
+ * routing argument. The block's click handler matches with `closest()`, which
+ * matches the element itself — so a control carrying `data-twisty` inside a
+ * child row would take the TREE's branch, collapse the whole block, and delete
+ * the row the control sits on. Its own attribute gets its own branch, ordered
+ * above `[data-parent-row]` (which this row carries, and which would otherwise
+ * swallow the click and navigate away from a control that toggles).
+ *
+ * The state is read from the module, not from the DOM: unlike the tree twisty
+ * there is no default to undo — closed is closed — so there is nothing to carry
+ * on the element.
+ */
+function liveProseTwisty(sessionId: string): HTMLElement {
+  const open = liveProseOpen.has(sessionId);
+  const tw = el("span", { class: "live-ptwisty" }, open ? "▾" : "▸");
+  tw.dataset.proseTwisty = "";
+  tw.title = open
+    ? "hide what this session's loop has been saying"
+    : "show what this session's loop has been saying, newest first";
+  return tw;
+}
+
+/**
+ * The log itself: one line per sentence, newest first, each with its clock.
+ *
+ * RENDERED FROM THE CACHE, never from the DOM it drew last time — see
+ * `liveProseLines`. Three states, and they are told apart on purpose: no cache
+ * entry with a fetch in flight is a wait, an empty list is an answer, and a
+ * list is the log. A wait rendered as an empty log is how a reader learns to
+ * distrust the panel.
+ *
+ * THE FETCH IS KICKED FROM HERE for the stale case only. The expand's own fetch
+ * is fired by the click handler, because "the reader asked" is an event and not
+ * a state; this one is a state — the row's sentence is newer than the log's
+ * head — and it has to be re-checked on every paint, since the payload that
+ * makes it true arrives on the poll.
+ *
+ * CLOCKS, not ages. The rows on the panel are all "3m ago" because they are
+ * about now; a log is a column of moments, and relative ages down a column are
+ * unreadable (five rows of "12m ago" that were minutes apart). The absolute
+ * time is also what a reader compares against the transcript.
+ */
+function liveProseLog(sessionId: string, said: { text: string; atIso: string }): HTMLElement {
+  if (proseStale(sessionId, said)) fetchProse(sessionId, said.atIso);
+  const log = el("div", { class: "live-prose" });
+  const lines = liveProseLines.get(sessionId);
+  if (!lines) {
+    log.append(el("div", { class: "live-prose-line muted" }, "reading this session's lines…"));
+    return log;
+  }
+  if (!lines.length) {
+    // AN EMPTY LOG AND A BROKEN ONE READ DIFFERENTLY, though both are cached as
+    // `[]`. "nothing written yet" under a row that is visibly showing a
+    // sentence is the panel contradicting itself in the space of two lines, and
+    // a reader who sees that once stops believing the empty state anywhere.
+    // Closing and re-opening is the retry, and it is a gesture they already
+    // have — so the message names the failure rather than offering a button.
+    const why = liveProseFailed.has(sessionId)
+      ? "couldn't read this session's lines"
+      : "nothing written yet";
+    log.append(el("div", { class: "live-prose-line muted" }, why));
+    return log;
+  }
+  // THE NEWEST LINE'S DAY, which decides whether the whole column carries
+  // dates. A log is 50 lines of one session and sessions are resumed: 2.5 % of
+  // the corpus's 50-line windows span more than a calendar day, the worst 122
+  // of them, and a bare "12:35" in that column is a time with no day attached.
+  const headDay = dayKey(lines[0]!.atIso);
+  for (const [i, line] of lines.entries()) {
+    // THE HEAD LINE IS MARKED BY POSITION, not by stamp. The list is the same
+    // query `said` came off, newest first, so its first row IS the row above
+    // the log — matching `line.atIso === said.atIso` instead marked every line
+    // that happened to share the stamp (the real corpus has 4-way duplicate
+    // stamps inside a served 50, a loop emitting several sentences in the same
+    // second), and marked NOTHING for the one poll where the payload's `said`
+    // was newer than a log that had not re-fetched yet.
+    const div = el("div", { class: i === 0 ? "live-prose-line now" : "live-prose-line" });
+    const at = Date.parse(line.atIso);
+    const stamp = new Date(at);
+    const clock = el(
+      "span",
+      { class: "live-prose-at" },
+      // `timelineTimeLabel`, the app's own instant label, rather than
+      // `toLocaleTimeString`: that was the only such call in `src/`, and it
+      // rendered seconds, at the visitor's locale, at a width that changed from
+      // row to row — three things a column of clocks cannot afford. The route
+      // drops undatable rows, so the fallback is the client refusing to trust a
+      // route it did not write rather than a case it expects.
+      Number.isFinite(at) ? timelineTimeLabel(stamp, dayKey(line.atIso) !== headDay) : "—",
+    );
+    if (Number.isFinite(at)) clock.title = stamp.toLocaleString();
+    div.append(clock);
+    // A TEXT NODE, exactly as the row's sentence is: model-authored prose off
+    // an unauthenticated route, rendered as characters and never as markup.
+    div.append(el("span", { class: "live-prose-text" }, line.text));
+    log.append(div);
+  }
+  return log;
+}
+
+/** A line's LOCAL calendar day, for "does this column need dates on it". */
+function dayKey(atIso: string): string {
+  const t = Date.parse(atIso);
+  return Number.isFinite(t) ? ymd(new Date(t)) : "";
 }
 
 /**
@@ -1127,6 +1447,32 @@ export function liveRow(
     // testing `[data-agent]` first would navigate away from a button whose only
     // job is to toggle. A control must never be a link, at any nesting depth.
     //
+    // THE NARRATION LOG'S TWISTY, and it is FIRST because it is the deepest
+    // control on the block: it sits inside the `main loop` row, which carries
+    // `[data-parent-row]`, so every branch below would match it. Its own
+    // attribute is what keeps it out of the TREE twisty's branch — `closest()`
+    // matches the element itself, so re-using `data-twisty` here would collapse
+    // the whole block and delete the row the control is drawn on.
+    //
+    // THE FETCH IS FIRED ON THE OPENING CLICK, not on the paint that follows
+    // it: "the reader asked" is an event, and a state-driven fetch would have
+    // to invent a condition that is true exactly once. It runs even when the
+    // session is already cached — an expand is also the reader's own refresh,
+    // and it is the only gesture that recovers a log whose fetch failed.
+    const proseTwisty = t.closest("[data-prose-twisty]");
+    if (proseTwisty) {
+      if (liveProseOpen.has(s.sessionId)) liveProseOpen.delete(s.sessionId);
+      else {
+        liveProseOpen.add(s.sessionId);
+        // Armed for the sentence the row is showing, so the paint that follows
+        // this fetch does not fire a second one for the same head — and so a
+        // route that answers with something older than `said` costs one
+        // request here rather than one per paint forever (`proseStale`).
+        fetchProse(s.sessionId, s.said?.atIso ?? null);
+      }
+      liveRepaint();
+      return;
+    }
     // THE PER-SESSION TWISTY (PR 4). It reads the state it is toggling off the
     // ELEMENT rather than recomputing it from `s`: this closure holds the
     // payload the block was born with, which the 10s swap does not refresh, so
@@ -1196,7 +1542,21 @@ export function liveRow(
   // ever drawn in between to say why. Same argument the `+N more` state has
   // made since it shipped: state whose subject is gone is a state the reader
   // never asked for and cannot see the cause of.
-  if (agents.length === 0) liveTreeOpen.delete(s.sessionId);
+  if (agents.length === 0) {
+    liveTreeOpen.delete(s.sessionId);
+    // THE NARRATION LOG GOES WITH THEM, for the same reason and at the same
+    // moment. Its twisty only exists on the `main loop` row, which only exists
+    // inside a tree — so between waves the log has no control on screen, and an
+    // open one left in the set springs back hours later with a cache of what
+    // the loop was saying before the last fan-out ended. That stale column gets
+    // one paint before the re-fetch replaces it, which is one paint of a
+    // confident wrong answer. The marker goes too: the sentence it was armed
+    // for belongs to the wave that just ended.
+    liveProseOpen.delete(s.sessionId);
+    liveProseLines.delete(s.sessionId);
+    liveProseFailed.delete(s.sessionId);
+    liveProseFetchedFor.delete(s.sessionId);
+  }
   // STICKY EXPANSION, dropped here — ABOVE the `!tree` return below and not
   // inside the tree, which is where it sat when the twisty landed. A session
   // expanded at 8 agents that shrinks back under the cap has no `+N more` row

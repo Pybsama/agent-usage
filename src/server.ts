@@ -2595,6 +2595,77 @@ export const INDEX_HTML = `<!doctype html>
     border: 1px solid var(--border); border-radius: 999px; padding: 0 8px;
     color: var(--muted); }
   .live-since.wait { border-color: var(--accent2); color: var(--accent2); }
+  /* THE NARRATION LOG (live-prose PR 4): the twisty on the "main loop" row and
+     the column of sentences it opens.
+
+     THE TWISTY IS ITS OWN CLASS, not ".live-twisty", and the split is
+     deliberate rather than tidy. That one is a 12px COLUMN — a fixed-width slot
+     at the head of every parent line, whose whole job is that a row's left edge
+     cannot depend on the row's contents. This one is a control sitting mid-row
+     between the model and the sentence, where a fixed 12px box would be a hole
+     in a flex line. Same glyphs, same muted-to-fg hover, different geometry.
+
+     THE LOG'S LEFT RULE DOES NOT ADD AN INDENT. ".live-kid" already pays the
+     child column's 36px (20px under the phone query) and ".live-kid::before"
+     draws the tree's vertical at left:13px straight down through this block to
+     the agent rows below. So the log's own margin is the ROW's 6px padding and
+     nothing more: its rule lands at x=42 on the desktop sheet, under the left
+     edge of the main-loop row's dot, and the two verticals sit 29px apart as
+     two different things (the tree's spine, and this log's own left edge)
+     rather than as one doubled indent. A margin of 34px here — which is what
+     the prototype carried, where ".live-kid" had no indent of its own — would
+     have put the log a whole nesting level right of the row it belongs to.
+
+     THE LINES WRAP, and that is the one place this feature departs from the
+     row above it. Every tail on this panel is one clipped line because it
+     shares its row with the money rail; a log line owns its width, and the
+     reason to open the log at all is to read the sentences the row ellipsised.
+     Wrapping needs BOTH properties and the sheet has learned this repeatedly:
+     "min-width:0" lets the flex item shrink below its content, and
+     "overflow-wrap:anywhere" lets a token that is itself wider than the column
+     break — 2.8% of the corpus's prose lines carry one, and with only the
+     first the page grew a horizontal scrollbar at 1400 and clipped in silence
+     at 393. Same pair as ".prompt-body", ".pc-text", ".md", ".run-chip",
+     ".opening-body" and ".sp-empty".
+
+     THE CLOCK IS A COLUMN, so it is nowrap and tabular-nums — the app's own
+     "HH:MM" (localHm, via timelineTimeLabel), not a monospace FACE, which is
+     what this comment used to claim while the rule set a monospace family that
+     still shipped proportional digits in the fallbacks. Tabular figures in the
+     UI face are how the other eleven numeric sites in this sheet line up, and
+     with a fixed-width HH:MM the text column really does start at one x down
+     the whole log. Lines from another calendar day widen to "MM-DD HH:MM"
+     rather than dropping the date: 2.5% of 50-line windows span more than a
+     day (the worst, 122 days), and a bare clock there is a time with no day.
+
+     THE LOG SCROLLS AT 380px. PROSE_MAX_LINES serves 50, whose own argument is
+     that a twisty must not "push every other host off the page" — and 50 lines
+     measured 992px unwrapped at 1400 and 1829px at 393, which is exactly what
+     it says it will not do. So the cap that keeps the route's promise lives
+     here rather than in the route: 380px shows 19 lines at 1400 and 10 at 393
+     (measured, with a full 50 served), and the rest scrolls. The border-left is
+     on the scroll container, so the rule still runs the log's full height. */
+  /* A REAL HIT BOX. The glyph is 4.8x15px; measured on the page, a tap 4px off
+     centre missed the control and hit the row, which carries [data-parent-row]
+     and replaces the whole panel with the drill-down. Padding takes it to a
+     measured 24.8x24px, and the equal negative margins hand every pixel of that
+     back to the layout — measured on the page, the main-loop row is 22px high
+     with the control and 22px without it at 1400, and 46.5px either way at
+     393. */
+  .live-ptwisty { flex: 0 0 auto; font-size: 10px; line-height: 1; color: var(--muted);
+    cursor: pointer; user-select: none; padding: 7px 10px; margin: -7px -10px; }
+  .live-ptwisty:hover { color: var(--fg); }
+  .live-prose { margin: 2px 0 4px 6px; padding: 2px 0 2px 10px;
+    border-left: 1px solid var(--border); max-height: 380px; overflow-y: auto; }
+  .live-prose-line { display: flex; gap: 10px; align-items: baseline; padding: 1px 0;
+    font-size: 11.5px; }
+  .live-prose-at { flex: 0 0 auto; font-size: 10.5px; color: var(--muted);
+    font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .live-prose-text { color: var(--fg); opacity: .92; min-width: 0;
+    overflow-wrap: anywhere; }
+  /* The line the row above the log is currently showing — marked so the newest
+     entry reads as the row's source rather than as a duplicate of it. */
+  .live-prose-line.now .live-prose-text { color: var(--accent); }
   /* Context nearly full — compaction is imminent, which changes what the
      session will cost and how it behaves. Same palette as the warn banner. */
   .warn-pill { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }

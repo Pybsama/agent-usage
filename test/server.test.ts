@@ -1951,6 +1951,116 @@ describe("GET /api/session-tools", () => {
   });
 });
 
+describe("GET /api/session-prose", () => {
+  // The narration log's route: `said` on /api/live widened from the head
+  // sentence to the head 50, for the twisty on the `main loop` row. Unlike its
+  // siblings above it reads the CORPUS and never a transcript, so it shares the
+  // suite's own store and server — there is no temp-dir JSONL to hand it.
+  const rget = async (path: string) => {
+    const r = await fetch(base + path);
+    return { status: r.status, body: await r.json() };
+  };
+  const say = (sessionId: string, uuid: string, text: string, timestamp: string) =>
+    store.upsertText({
+      sessionId,
+      uuid,
+      kind: "assistant" as const,
+      project: "/Users/rune/source/private/torrent-manager",
+      host: "test-host",
+      timestamp,
+      text,
+    });
+  const at = (n: number) => `2026-08-06T10:${String(n).padStart(2, "0")}:00.000Z`;
+
+  test("newest first, with the clock each line was written at", async () => {
+    say("prose-order", "po-1", "First I read the plan.", at(1));
+    say("prose-order", "po-3", "Then I ran the suite.", at(3));
+    say("prose-order", "po-2", "Then I wrote the route.", at(2));
+
+    const { status, body } = await rget("/api/session-prose?id=prose-order");
+    expect(status).toBe(200);
+    expect(body.sessionId).toBe("prose-order");
+    // NEWEST FIRST is the log's whole reading order — the row above it shows
+    // the head, and the reader scrolls backwards in time from there.
+    expect(body.lines).toEqual([
+      { text: "Then I ran the suite.", atIso: at(3) },
+      { text: "Then I wrote the route.", atIso: at(2) },
+      { text: "First I read the plan.", atIso: at(1) },
+    ]);
+  });
+
+  test("only this session's own loop — never a neighbour's, never a user's line", async () => {
+    say("prose-mine", "pm-1", "Mine.", at(10));
+    say("prose-theirs", "pt-1", "Theirs.", at(11));
+    // `kind: 'user'` is the reader's own prompts. The log is what the MODEL
+    // said; a route that mixed the two would put prompt text on the live panel,
+    // which is a different privacy claim than the one this route documents.
+    store.upsertText({
+      sessionId: "prose-mine",
+      uuid: "pm-user",
+      kind: "user",
+      project: "/Users/rune/source/private/torrent-manager",
+      host: "test-host",
+      timestamp: at(12),
+      text: "A prompt I typed.",
+    });
+
+    const { body } = await rget("/api/session-prose?id=prose-mine");
+    expect(body.lines.map((l: any) => l.text)).toEqual(["Mine."]);
+    expect(JSON.stringify(body)).not.toContain("Theirs.");
+    expect(JSON.stringify(body)).not.toContain("A prompt I typed.");
+  });
+
+  test("sanitized and capped exactly like `said`, and blank lines are dropped", async () => {
+    // Byte-identical to the row above the log, or the reader is comparing two
+    // renderings of one sentence: same `sanitizeOneLine`, same 240 cap with the
+    // ellipsis inside it, same whitespace collapse and BIDI strip.
+    say("prose-clean", "pc-dirty", "Line one.\n\n\tLine two ‮reversed‬  after.", at(21));
+    say("prose-clean", "pc-long", "x".repeat(900), at(22));
+    // Prose that sanitizes to nothing is DROPPED rather than served as "": a
+    // blank row in a log is a line the reader cannot account for.
+    say("prose-clean", "pc-blank", "  \n\t‪  ", at(23));
+
+    const { body } = await rget("/api/session-prose?id=prose-clean");
+    expect(body.lines.length).toBe(2);
+    expect(body.lines[1].text).toBe("Line one. Line two reversed after.");
+    expect(body.lines[0].text.length).toBe(240);
+    expect(body.lines[0].text.endsWith("…")).toBe(true);
+  });
+
+  test("an undatable line is dropped — the log is a column of clocks", async () => {
+    // `message_text.timestamp` is NOT NULL but ingest copies the JSONL stamp
+    // verbatim and defaults it to "", so this is a real corpus shape and not a
+    // hypothetical. `said` drops it for the same reason one rung up.
+    say("prose-nots", "pn-ok", "Datable.", at(31));
+    say("prose-nots", "pn-bad", "Said at no time at all, in the log.", "");
+
+    const { body } = await rget("/api/session-prose?id=prose-nots");
+    expect(body.lines.map((l: any) => l.text)).toEqual(["Datable."]);
+  });
+
+  test("capped at 50 lines — a twisty may not unroll a whole session", async () => {
+    // The heaviest sessions in the corpus hold 228-338 assistant rows, and this
+    // log opens under a live row: 338 lines would push every other host off the
+    // page. The cap keeps the newest 50, which is the end a reader reads from.
+    for (let i = 0; i < 60; i++) {
+      const ts = `2026-08-06T12:00:${String(i).padStart(2, "0")}.000Z`;
+      say("prose-cap", `pcap-${i}`, `line ${i}`, ts);
+    }
+    const { body } = await rget("/api/session-prose?id=prose-cap");
+    expect(body.lines.length).toBe(50);
+    expect(body.lines[0].text).toBe("line 59");
+    expect(body.lines[49].text).toBe("line 10");
+  });
+
+  test("400 without an id, 404 for a session with no prose at all", async () => {
+    expect((await rget("/api/session-prose")).status).toBe(400);
+    const unknown = await rget("/api/session-prose?id=nope");
+    expect(unknown.status).toBe(404);
+    expect(unknown.body.error).toBe("session not found");
+  });
+});
+
 describe("GET /api/session-extras", () => {
   // Own store + server, same reason as the suites around it: these rows point
   // at hand-written transcripts under a temp dir.

@@ -158,6 +158,39 @@ const CALIBRATE_MAX_BYTES = 1024;
  */
 const SAID_MAX_CHARS = 240;
 /**
+ * How many lines `GET /api/session-prose` serves — the narration log's depth.
+ *
+ * FIFTY, and the number is a reading limit rather than a storage one. The log
+ * opens under a live row that is already on a 10 s poll, so its job is "what
+ * has this loop been saying", not "everything it ever said": the heaviest
+ * sessions in the corpus hold 228-338 assistant rows, and a twisty that
+ * unrolled 338 lines under one session would push every other host off the
+ * page — the same argument `LIVE_AGENT_EXPANDED_MAX` makes about subagent rows.
+ * Fifty lines of a delegating loop is several hours of narration. (The reading
+ * limit is only half of that promise. Measured with a full 50 served, the log
+ * itself is 992px at 1400 and 1829px at 393 — so the panel also SCROLLS it, at
+ * 380px, which is 19 lines and 10 lines respectively. See `.live-prose` in the
+ * sheet: this cap bounds what is served, that one bounds what is shown.)
+ *
+ * It is also the re-fetch's budget: an open log re-reads all 50 whenever a
+ * newer sentence lands, because the panel's own tick usually carries several
+ * sentences at once and a prepend of the newest would silently drop the ones
+ * between (measured over the corpus's main-loop prose: 63.5 % of consecutive
+ * sentences are less than one ingest tick apart).
+ *
+ * WHAT THE RE-READ ACTUALLY COSTS, since this cap does not bound it: the
+ * `LIMIT` is applied last, not walked off an index. `EXPLAIN QUERY PLAN` on the
+ * production database is `SEARCH message_text USING INDEX
+ * idx_message_text_session (session_id=?)` plus `USE TEMP B-TREE FOR ORDER BY`
+ * — the index has only `session_id` in it, so every one of that session's
+ * assistant rows is read and sorted and the 50 are taken off the top. That is
+ * cheap because a SESSION is small, not because the limit is: 338 rows at the
+ * corpus's worst, 1 ms measured. It is the session's row count that would have
+ * to grow by orders of magnitude before "read it again" stopped beating
+ * "reconcile it", and this cap would not move that at all.
+ */
+const PROSE_MAX_LINES = 50;
+/**
  * Server-chosen bucket size (minutes) for a RESOLVED window span, so each
  * window toggle lands on a readable column count: ≤1h → 2-min buckets (30
  * cols), ≤3h → 5-min (36), ≤6h → 10-min (36), ≤12h → 15-min (48), ≤24h → 30-min
@@ -836,6 +869,51 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           : { mainToolCounts: read.mainToolCounts }),
         truncation: { byBytes: read.byBytes },
         filesMissing: read.filesMissing,
+      });
+    },
+  });
+  table.set("/api/session-prose", {
+    GET: (req, q) => {
+      // ONE session's NARRATION LOG: what its main loop said, newest first,
+      // capped at `PROSE_MAX_LINES`. The live panel's `main loop` row shows the
+      // head of this list as its tail (`said` on `/api/live`); the row's own
+      // twisty opens the rest, fetched on expand and never in bulk — no poll
+      // touches this route, and a panel nobody expands never calls it.
+      //
+      // A READ OF THE CORPUS, not of a transcript, and that is what makes it
+      // cheap enough to hang off a twisty: its siblings on this table
+      // (`/api/session-prompts`, `/api/session-tools`, `/api/session-agent`)
+      // all re-read JSONL off disk, which is why they are async and fail-soft
+      // with `available` + `reason`. This one is a single indexed SELECT, so it
+      // has no partial answer to describe and no shape to apologise with.
+      //
+      // 404 ON A SESSION WITH NO ROWS, the same 404 every other session route
+      // answers — and here it doubles as the membership check, since there is
+      // no separate probe: a session id with no assistant prose is either not a
+      // session or not one this dashboard has ingested, and both are "nothing
+      // to open".
+      //
+      // SANITIZED EXACTLY LIKE `said`, line for line: one `sanitizeOneLine`
+      // pass at `SAID_MAX_CHARS`, so a line in the log and the same line on the
+      // row above it are byte-identical rather than merely similar. Lines that
+      // sanitize to nothing are DROPPED rather than served as empty strings —
+      // a blank row in a log is a line the reader cannot account for.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const rows = store.sessionProse(id, PROSE_MAX_LINES);
+      if (!rows.length) return json({ error: "session not found" }, 404);
+      return json({
+        sessionId: id,
+        generatedAt: new Date().toISOString(),
+        // `atIso` is copied verbatim from the JSONL by ingest and defaults to
+        // `""` there, so a line this server cannot date is dropped too: the log
+        // is a column of clocks, and a row with no clock in it is the one thing
+        // the column cannot show.
+        lines: rows.flatMap((r) => {
+          const text = sanitizeOneLine(r.text, SAID_MAX_CHARS);
+          if (text === null || !Number.isFinite(Date.parse(r.atIso))) return [];
+          return [{ text, atIso: r.atIso }];
+        }),
       });
     },
   });

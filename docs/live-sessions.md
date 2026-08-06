@@ -524,6 +524,115 @@ does not author — a **duplicated** `data-session` drops out of the keep map
 entirely, so both rows render fresh and the worst case is a lost node identity
 rather than a row deleted from the page.
 
+### The narration log
+
+The sentence on the `main loop` row is the head of a list, and the row's own
+**`▸` twisty** opens the rest: that session's sentences, **newest first, each
+with the clock it was written at**, from `GET /api/session-prose?id=`. **Closed
+by default**, fetched on expand, capped at **50 lines** — the heaviest sessions
+in the corpus hold 228-338 assistant rows, and a twisty that unrolled 338 lines
+under one live row would push every other host off the page (the same argument
+`LIVE_AGENT_EXPANDED_MAX` makes about subagent rows one level up). It is
+**session-scoped**: a compacted session's prose either side of the compaction is
+one list, undistinguished.
+
+A full 50 lines measures **992px** at 1400 and **1829px** at 393, so the log
+itself **scrolls at 380px** (`max-height` on `.live-prose`) — 19 lines and 10
+lines respectively — rather than pushing the rest of the page away. The cap in
+the route bounds what is *served*; this one bounds what is *shown*. Each line's clock is the app's own `HH:MM`, tabular-figured so the text
+column starts at one x all the way down; a line from a different calendar day
+than the newest one widens to `MM-DD HH:MM`, because **2.5 %** of 50-line
+windows span more than a day (the worst, 122 days) and a bare clock there is a
+time with no day attached. The **first** line is marked as the one the row above
+is showing — by position, since the corpus has sessions emitting four sentences
+inside one second and matching on the stamp marked them all.
+
+The control is drawn **only on ladder row 1** — beside a sentence. A `said` is
+proof the session has at least one ingested assistant line, so a twisty next to
+one always opens onto something; on rungs 2-4 there is no ingested prose at all
+and the control's only possible answer would be "nothing written yet".
+
+**The rows live in module state, not in the DOM, and that is not an
+optimisation.** The panel is a pure function of the payload plus this module's
+state, and the poll swap replaces every child of every block — so rows fetched
+straight into the page would be deleted by the next tick, within 10 s, while the
+reader was still reading them. The log therefore has **five** pieces of state
+beside the tree's: the open-set, a per-session **row cache**, a failed-fetch
+flag, the **re-fetch marker** (which `said.atIso` each session has already been
+asked about), and an in-flight set.
+
+The first four are **pruned** against every payload, like the expansion state
+above them, and **reset at the wave boundary** — where `liveTreeOpen` is
+dropped for a session reporting no agents. The cache is the one that would
+show, since it otherwise holds a departed session's prose for the life of the
+tab and a recycled id would open onto it; and since the twisty only exists on
+the `main loop` row, an open log left across a gap between fan-outs springs
+back hours later showing the previous wave's sentences for one paint.
+
+**The in-flight set is deliberately not pruned.** It is not a record of
+anything on screen — it is a live claim that a request is outstanding, owned by
+that request and cleared by its own `finally`. Dropping the id mid-flight
+re-opens the window the guard exists to close: a session that leaves the
+payload and returns one poll later (a fold, a reap that undoes itself, a host
+that misses a beat) would clear it, let the re-open fire a second concurrent
+fetch, and the two would land in whichever order the network chose — measured,
+with the older answer overwriting the newer.
+
+**An open log re-reads when the row's sentence is newer than its head — it does
+not prepend.** `/api/live` carries only the head sentence while ingest runs on a
+~1-minute tick, so a tick routinely lands **several** sentences at once:
+measured over the corpus's main-loop prose, **63.5 %** of consecutive sentences
+are less than one tick apart. Prepending the head would silently drop every
+sentence in between, and nothing on screen would reveal the hole.
+
+A re-read is **not** 50 rows walked off an index: `idx_message_text_session`
+indexes `session_id` alone, so the plan is an index seek plus a `TEMP B-TREE`
+sort over *all* of that session's assistant rows, with the 50 taken off the top
+(338 rows at the corpus's worst, **1 ms** measured). It is cheap because a
+session is small, not because the limit is.
+
+So: **one fetch per expand, plus one per newer head while open**, and an open
+log on a quiet session costs nothing at all however long it is left open. That
+bound is enforced by the re-fetch marker, not merely implied by it — the
+staleness test runs on every paint including the one that *follows* a fetch, so
+a route whose answer never catches up to `said` (a query divergence, a cursor
+reset) once spun at a measured **1,768 requests in 35 s** from a single tab. A
+fetch issued for a given `said.atIso` disarms the trigger for that value; only a
+new sentence on the row above re-arms it. The reader's own click is not gated on
+the marker, so re-opening is still the retry.
+
+Three empty-ish states are drawn differently, because collapsing them is how a
+reader learns to distrust the panel: `reading this session's lines…` for an
+unresolved fetch, `nothing written yet` for a genuinely empty answer, and
+`couldn't read this session's lines` for a failure. A failed fetch is still
+cached **as empty** — a missing entry would make the staleness test true forever
+— with a flag beside it carrying the difference, since "nothing written yet"
+under a row that is visibly showing a sentence is the panel contradicting itself
+in the space of two lines. Closing and re-opening is the retry.
+
+**The control is `data-prose-twisty`, with its own branch ordered above
+`[data-parent-row]`.** It sits inside the `main loop` row, which carries
+`data-parent-row`, so an unrecognised control there falls straight through to
+the drill-down navigation. Re-using `data-twisty` would be worse than useless:
+`closest()` matches the element itself, so the **tree's** branch would fire and
+collapse the block — deleting the very row the control is drawn on.
+
+**The log draws inside `.live-kid`** and adds no indent of its own. That element
+already pays the child column (36px; 20px under the phone query) and its
+`::before` draws the tree's vertical at `left: 13px` straight down past the log
+to the agent rows below. The log's own margin is therefore the row's 6px padding
+and nothing more, so its left rule lands under the main-loop row's dot and the
+two verticals read as two different things — the tree's spine and the log's left
+edge — rather than as one doubled indent. Its lines **wrap**, the one place this
+feature departs from the row above it: every tail on this panel is one clipped
+line because it shares its row with the money rail, and the reason to open the
+log at all is to read the sentences the row ellipsised. Times are **clocks, not
+ages** — the rows on the panel are all "3m ago" because they are about now,
+while a log is a column of moments and five relative ages down a column are
+unreadable. The head line is marked in the accent, because the row directly
+above the log is showing it and it would otherwise read as a duplicate of that
+row rather than as its source.
+
 ## Needs attention: the red dot
 
 The state machine above can tell a *busy* session from a *quiet* one. It cannot
