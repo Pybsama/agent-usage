@@ -132,6 +132,113 @@ Fable paces the same way, on the **same weekly reset** as the all-models window
 instant: with no snapshot at all there's nothing to pace against and the block
 is omitted.
 
+## Where the week is actually going
+
+Everything above is a **rate**, and a rate is a straight line: it spreads the
+last 24 hours evenly over every hour that is left, including the eight you spend
+asleep. That is why the card can say `empty in 22h` at 23:00 and mean 03:00.
+
+So the weekly all-models window also carries a second, hour-by-hour answer —
+`snapshot.sevenDay.pace.projection`, computed in `src/projection.ts` — which
+predicts *which hours burn* rather than smearing one average across all of them.
+The model is a **two-state Markov chain over hours**: an hour is either burning
+(≥ $1 of priced spend) or idle, and the thing the data actually knows is that a
+burst in progress tends to continue. Over the checked-in backtest fixture
+(`test/fixtures/projection-hourly.ts`, 1176 hours) `P(next hour burns | burning
+now)` is **81 %** against **19 %** from idle — whether something is running right
+now is a 4× stronger signal than what o'clock it is. The clock is still a hard
+veto, though (from idle, between 00:00 and 06:00, the measured probability is
+**0 %** across 285 observations), so the transitions are learned per local hour
+of day: persistence makes the positive prediction, the clock vetoes it. Expected
+spend for a future hour is then `P(active) × $ per RUNNING hour this window` — a
+rate whose denominator is hours you were actually working, so it is not diluted
+by the night.
+
+**It wins the backtest.** `test/projection.test.ts` replays 81 past instants
+through recorded weeks and scores the landing error (`|projected − actual|`, in
+percentage points of the cap) against the shipped 24 h rate as the baseline:
+
+| | median | P90 |
+| --- | --- | --- |
+| burst persistence (this model) | **8.6** | **25.0** |
+| 24 h-rate baseline (the `pace` block) | 15.0 | 43.1 |
+
+**And it is purely additive.** `pace.status`, `pace.projectedEndPercentage`,
+`pace.exhaustsInSeconds` and `pace.averageProjectedEndPercentage` keep their
+straight-line values whether or not a projection is present — the ghost segment
+and its colour, the `lands ~45% at reset` verdict, the `empty in …` branch and
+the average hover all still read those. The projection carries its **own**
+`landing` / `emptyAt` / `status` (same 85 % "tight" threshold) plus
+`ratePerRunningHour` and `sparePerRunningHour`, and a card adopts it by reading
+those instead.
+
+Three windows, one of them wired: **weekly all-models only.** Five hours is too
+short a horizon for a chain over hours — that card keeps its 1-hour rate — and
+the Fable gauge is wired beside its own chart. `projection` is also `null`
+whenever the window has no back-extrapolated budget, since the model needs
+`$ per percentage point` = `costBudgetUSD / 100`: that is every weekly window
+from its reset until the status line first reports 1 % (~$33 of spend), which is
+routine rather than an error, and the card falls back to the straight line.
+
+**The five weeks behind it are cached, and that is part of the feature.** The
+chain learns from the four local weeks *before* the window opened, and seeds
+itself on the window so far — one hourly `GROUP BY` over that span is **493 ms**
+measured on the 330 k-row production DB, against an `/api/limits` that rides in
+the first paint's 12-request `Promise.all` and a 60 s refresh. So `limits.ts`
+keeps an **append-only** hourly map (`windowHourly`), warm **~1-2 ms**:
+
+* the **pre-window prefix** is built once and then only when something lands in
+  it, and never on the request path: the build rides on the serve job's **ingest
+  tick**, whose first run is synchronous between the listener binding and the
+  first request being served. That placement is what keeps the 412 ms cold build
+  out of the first paint — a `setTimeout(0)` warm-up loses that race, and the
+  first `/api/limits` after a boot measured **~710 ms** against **~205 ms** here
+  (three interleaved rounds against a copy of the production DB, full week
+  in-window) — and it is also what absorbs the **weekly rollover**, which happens
+  mid-process once a week and changes the cache key for all five weeks at once;
+* the **in-window span** grows an hour at a time and is appended to, never
+  re-scanned. An hour is frozen only once it ends before
+  `now − REMOTE_SIGNAL_LAG_MS` — ingest ticks every minute and a pushed remote's
+  last ~2.5 min are structurally absent from this DB — so the one or two hours
+  inside that boundary are re-read live every request;
+* the series is clamped to the corpus's **first row** (`MIN(timestamp)`, ~15 µs).
+  Hours before it are *unknown*, not idle. Read as idleness they are all
+  (idle → idle) observations, they crush the chain's `ia` transition, and the
+  model concludes you will not start again — measured on a 12-day corpus with a
+  rigid daily habit, a landing of **20.5** with the clamp against **16.3**
+  without it, on identical rows.
+
+**Rows still arrive into hours the cache thinks are settled** — the Mac Pro is a
+laptop, and a weekend away puts its backlog not just behind the freeze boundary
+but inside the *prefix* of a window that is already open. Three checks catch
+that, cheapest first, and the first of them is what keeps the cache from
+thrashing on ordinary live ingest:
+
+1. the store's **write mark** (`takeMessagesWriteMark`, 10-25 µs including the
+   pragma below) — the oldest row timestamp *this process* has written since the
+   last check. It says how far back the write reached, so a minute of live rows
+   at `now` invalidates nothing while a late arrival drops exactly the spans that
+   contain it. It is also exact for an upsert that rewrites an existing row's
+   tokens in place, which a row `COUNT(*)` cannot see at all;
+2. **`PRAGMA data_version`** (part of the same mark) — SQLite's flag for
+   "another *connection* committed". The serve job is not the only writer: the
+   `sync` LaunchAgent ingests into the same file every 600 s, and delivering that
+   backlog is its whole purpose;
+3. only when (2) fired, **`messageCountBetween`** over exactly the hours each
+   span holds — because `data_version` says only *that* something committed,
+   never where. Not free: 3-5 ms over the window and ~11 ms over the prefix's
+   four weeks, which is precisely why it hides behind (2) instead of running on
+   every request.
+
+Any of them firing rebuilds the affected span on the next **ingest tick**, off
+the request path.
+
+The map is kept per **store**, not per module (`bun test` builds several servers
+over different temp DBs in one process), holds the **last two** window keys so
+that two hosts disagreeing about `resets_at` across an hour boundary cannot
+alternate the key and pay a cold rebuild per flip, and keeps the per-model split
+the `(hour, model)` grouping returns for free.
+
 ## When during the week did I spend it?
 
 A flat bar answers *how much* and *am I on pace*, but it cannot answer *when*: a

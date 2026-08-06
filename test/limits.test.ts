@@ -4,6 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
 import { startServer, type RunningServer } from "../src/server";
+import {
+  buildLimits,
+  SEVEN_DAY_SECONDS,
+  warmWindowHourly,
+  windowHourly,
+} from "../src/limits";
+import { computePace } from "../src/pace";
+import { PROFILE_DAYS } from "../src/projection";
 import type { UsageRow } from "../src/parse";
 
 // A minimal usage row: only the fields the pricing fold and window filter read
@@ -723,5 +731,481 @@ describe("weeklyWindowStartISO (out-of-band reset override)", () => {
     r.stop();
     store2.close();
     rmSync(dir2, { recursive: true, force: true });
+  });
+});
+
+// --- The hour-by-hour projection in the payload ------------------------------
+
+/**
+ * A fixed instant, so every figure below is arithmetic rather than a race.
+ * 12:01 UTC is deliberately just past the hour: `REMOTE_SIGNAL_LAG_MS` is 150 s,
+ * so `now - lag` is 11:58:30 and the 11:00 hour has NOT ended before it — the
+ * freeze boundary sits at 11:00 and the last two hours are live. Moving this to
+ * 12:30 would freeze 11:00 and quietly change what the cache tests assert.
+ */
+const PROJ_NOW = new Date("2026-07-15T12:01:00.000Z");
+const PROJ_NOW_MS = PROJ_NOW.getTime();
+const PROJ_NOW_SEC = Math.floor(PROJ_NOW_MS / 1000);
+const HOUR = 3_600_000;
+
+/** $5 of Opus output (200k tokens at $25/1M) — well over the $1 "burning" bar. */
+function burnRow(id: string, at: string): UsageRow {
+  return row("claude-opus-4-8", id, 200_000, at);
+}
+
+function projStore(dir: string, name: string): SqliteStore {
+  const s = new SqliteStore(join(dir, name), { host: "test" });
+  // 33 local days of a rigid 09:00-11:00 habit, ending a full day before
+  // PROJ_NOW. Two things come out of it: four weeks of prefix for the burst
+  // chain to learn "09:00 follows 08:00 idle, 10:00 follows 09:00 burning"
+  // from, and a 24 h trailing slice that is EMPTY — so the straight-line rate
+  // says "stopped, lands where it is" while the model says "you always work at
+  // 09:00, and there are two more mornings before the reset". The two answers
+  // have to be far apart or "the old fields were not overwritten" proves
+  // nothing.
+  for (let d = 33; d >= 1; d--) {
+    const day = new Date(PROJ_NOW_MS - d * 24 * HOUR);
+    const ymdUtc = day.toISOString().slice(0, 10);
+    for (const h of ["09", "10", "11"]) {
+      s.upsert(burnRow(`p-${ymdUtc}-${h}`, `${ymdUtc}T${h}:00:00.000Z`));
+    }
+  }
+  return s;
+}
+
+function projSnapshotDir(parent: string, sevenDayPct: number): string {
+  const d = mkdtempSync(join(parent, "snap-"));
+  writeFileSync(
+    join(d, "mini.json"),
+    JSON.stringify({
+      ts: PROJ_NOW_SEC - 60,
+      host: "mini",
+      model_id: "claude-opus-4-8",
+      model_display: "Opus 4.8",
+      five_hour: { used_percentage: 12, resets_at: PROJ_NOW_SEC + 3 * 3600 },
+      seven_day: {
+        used_percentage: sevenDayPct,
+        resets_at: PROJ_NOW_SEC + 2 * 86400,
+      },
+    }),
+  );
+  return d;
+}
+
+describe("the weekly window's hour-by-hour projection", () => {
+  let d: string;
+  let s: SqliteStore;
+
+  beforeAll(() => {
+    d = mkdtempSync(join(tmpdir(), "claude-usage-proj-"));
+    s = projStore(d, "proj.db");
+  });
+  afterAll(() => {
+    s.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("rides on sevenDay.pace and leaves the straight-line fields alone", () => {
+    const body = buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW, 0.1);
+    const pace = body.snapshot!.sevenDay!.pace!;
+    const proj = pace.projection!;
+    expect(proj).not.toBeNull();
+
+    // The window opened at reset - 7d = 07-10T12:01, so it holds the 09-11
+    // habit of the 11th through the 14th: 12 running hours, $60, $5 an hour.
+    expect(proj.ratePerRunningHour).toBeCloseTo(5, 6);
+    // Nothing at all in the trailing 24 h, so the shipped rate projects a flat
+    // line and the model still sees two more mornings before the reset. All
+    // THREE answers are distinct here, which is the point of the fixture.
+    expect(pace.recentUSDPerHour).toBe(0);
+    expect(pace.projectedEndPercentage).toBeCloseTo(40, 6);
+    expect(proj.landing).toBeCloseTo(59.3, 1);
+
+    // THE CONTRACT: four renderings read the fields below and none of them has
+    // been taught the model yet, so all four keep the 24 h-rate's answer.
+    expect(pace.status).toBe("ok");
+    expect(pace.exhaustsInSeconds).toBeNull();
+    // The hover's whole-window-average line is its own third answer, and it is
+    // untouched too: 40% over the 5 elapsed days is 0.333%/h over 48 more.
+    expect(pace.averageProjectedEndPercentage).toBeCloseTo(56, 6);
+    // ... while the projection carries its own verdict, off its own landing.
+    expect(proj.status).toBe("ok");
+    expect(proj.emptyAt).toBeNull();
+    expect(proj.sparePerRunningHour).toBeGreaterThan(0);
+    // points[0] is `now` at the MEASURED percentage — the curve is offset onto
+    // the gauge rather than re-derived from spend/usdPerPct.
+    expect(proj.points[0]![0]).toBe(PROJ_NOW_MS);
+    expect(proj.points[0]![1]).toBeCloseTo(40, 6);
+    expect(proj.points[proj.points.length - 1]![1]).toBeCloseTo(proj.landing, 6);
+    // No band: P10/P90 belong to the PR that draws them.
+    expect(proj).not.toHaveProperty("p10");
+    expect(proj).not.toHaveProperty("p90");
+  });
+
+  test("a landing past the cap reads 'over' on the projection, not on the pace", () => {
+    // The same habit against a gauge already at 88%: the flat 24 h rate still
+    // lands at 88 ("tight"), the model's two mornings carry it over 100.
+    const body = buildLimits(s, [projSnapshotDir(d, 88)], PROJ_NOW, 0.1);
+    const pace = body.snapshot!.sevenDay!.pace!;
+    expect(pace.projectedEndPercentage).toBeCloseTo(88, 6);
+    expect(pace.status).toBe("tight");
+    expect(pace.exhaustsInSeconds).toBeNull();
+    expect(pace.projection!.landing).toBeGreaterThan(100);
+    expect(pace.projection!.status).toBe("over");
+    expect(pace.projection!.emptyAt).not.toBeNull();
+    expect(pace.projection!.emptyAt!).toBeGreaterThan(PROJ_NOW_MS);
+    // A WHOLE millisecond: the crossing is interpolated inside an hour-wide
+    // grid, and unrounded it serialises as `…68102.9646` — four decimal places
+    // on an instant, which reads as a bug to anyone who opens the JSON.
+    expect(Number.isInteger(pace.projection!.emptyAt!)).toBe(true);
+  });
+
+  test("the 5-hour and Fable gauges carry no projection", () => {
+    const body = buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW, 0.1);
+    // Five hours is too short a horizon for a persistence chain over HOURS.
+    expect(body.snapshot!.fiveHour!.pace!.projection).toBeNull();
+    // Fable is wired in the PR that draws it, beside its own chart.
+    expect(body.fable.estimate!.pace!.projection).toBeNull();
+  });
+
+  test("no projection before the status line reports a percentage to anchor on", () => {
+    // `estimateLimit` returns null at 0% — there is no budget to back-
+    // extrapolate, so no `$ per percentage point`, so no curve. This is the
+    // ROUTINE case, not an error one: every weekly window is here from its
+    // reset until the first reported 1%.
+    const body = buildLimits(s, [projSnapshotDir(d, 0)], PROJ_NOW, 0.1);
+    const win = body.snapshot!.sevenDay!;
+    expect(win.estimate).toBeNull();
+    expect(win.pace).not.toBeNull();
+    // The pace block still renders — only the projection is absent.
+    expect(win.pace!.projection).toBeNull();
+    expect(win.pace!.avgPctPerHour).toBe(0);
+  });
+
+  test("computePace passes the projection through and changes nothing else", () => {
+    // The literal additivity claim, on the one function that builds a Pace:
+    // same input twice, once carrying a projection, and every other field is
+    // byte-identical.
+    const input = {
+      usedPercentage: 62,
+      windowSeconds: SEVEN_DAY_SECONDS,
+      remainingSeconds: 2 * 86400,
+      budgetUSD: 200,
+      tokenBudget: 4_000_000,
+      recent: { costUSD: 40, totalTokens: 800_000, seconds: 24 * 3600 },
+    };
+    const without = computePace(input)!;
+    const passStore = projStore(d, "pass.db");
+    const projection = buildLimits(
+      passStore,
+      [projSnapshotDir(d, 40)],
+      PROJ_NOW,
+    ).snapshot!.sevenDay!.pace!.projection!;
+    passStore.close();
+    const with_ = computePace({ ...input, projection })!;
+    expect(with_.projection).toBe(projection);
+    expect(without.projection).toBeNull();
+    const strip = (p: typeof with_) => ({ ...p, projection: null });
+    expect(strip(with_)).toEqual(strip(without));
+  });
+});
+
+describe("the /api/limits hourly cache", () => {
+  let d: string;
+
+  beforeAll(() => {
+    d = mkdtempSync(join(tmpdir(), "claude-usage-hourly-"));
+  });
+  afterAll(() => rmSync(d, { recursive: true, force: true }));
+
+  /** Record every hourly scan a store is asked for, and its range. */
+  function spyScans(s: SqliteStore): Array<{ from: number; until: number }> {
+    const seen: Array<{ from: number; until: number }> = [];
+    const orig = s.recentByModelBuckets.bind(s);
+    s.recentByModelBuckets = ((since, until, bucket, project) => {
+      seen.push({ from: Date.parse(since), until: Date.parse(until) });
+      return orig(since, until, bucket, project);
+    }) as SqliteStore["recentByModelBuckets"];
+    return seen;
+  }
+
+  const WINDOW_START = Date.parse("2026-07-10T12:01:00.000Z");
+  /** `floorHour(now - REMOTE_SIGNAL_LAG_MS)` for PROJ_NOW — see the note there. */
+  const FROZEN_THROUGH = Date.parse("2026-07-15T11:00:00.000Z");
+
+  test("appends only the hours since the last call, and never freezes the tail", () => {
+    const s = projStore(d, "append.db");
+    const seen = spyScans(s);
+    windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    // Cold: the four-week prefix, the frozen in-window span, and the live tail.
+    expect(seen.length).toBe(3);
+    expect(seen[0]!.until).toBe(Date.parse("2026-07-10T12:00:00.000Z"));
+    expect(seen[1]!.from).toBe(Date.parse("2026-07-10T12:00:00.000Z"));
+    expect(seen[1]!.until).toBe(FROZEN_THROUGH);
+    // The freeze boundary is `now - REMOTE_SIGNAL_LAG_MS` floored to the hour,
+    // NOT the last hour that ended: the 11:00 hour closed 61 s ago and a pushed
+    // remote's last ~2.5 min are structurally missing from this DB.
+    expect(seen[2]!).toEqual({ from: FROZEN_THROUGH, until: PROJ_NOW_MS });
+
+    seen.length = 0;
+    windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    // Warm, same instant: nothing to append, so only the live tail is re-read.
+    expect(seen).toEqual([{ from: FROZEN_THROUGH, until: PROJ_NOW_MS }]);
+
+    // An hour later, exactly one hour is appended — the prefix is not re-scanned.
+    seen.length = 0;
+    windowHourly(s, WINDOW_START, PROJ_NOW_MS + HOUR);
+    expect(seen).toEqual([
+      { from: FROZEN_THROUGH, until: FROZEN_THROUGH + HOUR },
+      { from: FROZEN_THROUGH + HOUR, until: PROJ_NOW_MS + HOUR },
+    ]);
+    s.close();
+  });
+
+  test("a row landing in the live tail is picked up without an invalidation", () => {
+    const s = projStore(d, "tail.db");
+    const before = windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    expect(before.hourly.byHour.get(Date.parse("2026-07-15T11:00:00.000Z"))).toBeUndefined();
+    // 11:00 is inside the lag boundary, so it was never cached in the first place.
+    s.upsert(burnRow("tail-1", "2026-07-15T11:40:00.000Z"));
+    const after = windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    expect(after.hourly.byHour.get(Date.parse("2026-07-15T11:00:00.000Z"))).toBeCloseTo(5, 6);
+    s.close();
+  });
+
+  test("a late row inside a FROZEN hour drops the frozen span and rebuilds it", () => {
+    // The Mac Pro is a laptop: asleep or off the tailnet, its rows land an hour
+    // or more after the fact, inside hours this cache has already settled.
+    const s = projStore(d, "late.db");
+    const hour = Date.parse("2026-07-13T09:00:00.000Z");
+    const before = windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    expect(before.hourly.byHour.get(hour)).toBeCloseTo(5, 6);
+
+    const seen = spyScans(s);
+    s.upsert(burnRow("late-1", "2026-07-13T09:30:00.000Z"));
+    const after = windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    expect(after.hourly.byHour.get(hour)).toBeCloseTo(10, 6);
+    // The generation key changed, so the whole in-window span was re-read —
+    // and the four-week prefix, which nothing arriving now can reach, was not.
+    expect(seen).toEqual([
+      { from: Date.parse("2026-07-10T12:00:00.000Z"), until: FROZEN_THROUGH },
+      { from: FROZEN_THROUGH, until: PROJ_NOW_MS },
+    ]);
+    s.close();
+  });
+
+  test("two stores in one process keep separate tables for the same window", () => {
+    // `bun test` builds several servers over different temp DBs in one process.
+    // Keyed per module rather than per store, the first store's five weeks of
+    // history would be served to the second one for the whole shared window.
+    const a = projStore(d, "two-a.db");
+    const b = new SqliteStore(join(d, "two-b.db"), { host: "test" });
+    b.upsert(burnRow("b-1", "2026-07-13T09:00:00.000Z"));
+
+    const ra = windowHourly(a, WINDOW_START, PROJ_NOW_MS);
+    const rb = windowHourly(b, WINDOW_START, PROJ_NOW_MS);
+    expect(ra.hourly.byHour.size).toBeGreaterThan(50);
+    expect(rb.hourly.byHour.size).toBe(1);
+    // ...and re-reading the first one does not now see the second one's rows.
+    expect(windowHourly(a, WINDOW_START, PROJ_NOW_MS).hourly.byHour.size).toBe(
+      ra.hourly.byHour.size,
+    );
+    a.close();
+    b.close();
+  });
+
+  test("the per-model split survives caching", () => {
+    // Free from the `(hour, model)` GROUP BY, and kept because the Fable card
+    // needs a Fable-only rate off this cache rather than a second five-week scan.
+    const s = projStore(d, "models.db");
+    s.upsert(row("claude-fable-5", "mix-1", 100_000, "2026-07-13T09:20:00.000Z"));
+    const hour = Date.parse("2026-07-13T09:00:00.000Z");
+    for (const r of [
+      windowHourly(s, WINDOW_START, PROJ_NOW_MS),
+      windowHourly(s, WINDOW_START, PROJ_NOW_MS),
+    ]) {
+      const models = r.byModel.get(hour)!;
+      expect(models.get("claude-opus-4-8")).toBeCloseTo(5, 6);
+      expect(models.get("claude-fable-5")).toBeCloseTo(5, 6);
+      expect(r.hourly.byHour.get(hour)).toBeCloseTo(10, 6);
+    }
+    s.close();
+  });
+
+  test("the series starts exactly where the transition learner's lookback does", () => {
+    // `learnTransitions` clamps to `max(hourly.startMs, windowStart - 28 local
+    // days)`. A series that began later would silently shorten the chain's
+    // training set instead of failing.
+    const s = projStore(d, "start.db");
+    const r = windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    const expected = new Date(WINDOW_START);
+    expected.setDate(expected.getDate() - PROFILE_DAYS);
+    expect(r.hourly.startMs).toBe(
+      Math.floor(expected.getTime() / HOUR) * HOUR,
+    );
+    s.close();
+  });
+
+  test("a young corpus starts the series at its first row, not four weeks back", () => {
+    // `HourlyCost.startMs` is "the boundary before which this series has nothing
+    // to say" — NOT "nothing happened here". Handing back `prefixStartMs`
+    // unconditionally made that clamp a no-op and let `learnTransitions` read
+    // every hour before the first ingested row as MEASURED IDLE, which on a
+    // young database is most of the four weeks.
+    const s = new SqliteStore(join(d, "young.db"), { host: "test" });
+    const firstIso = "2026-07-13T09:00:00.000Z";
+    s.upsert(burnRow("young-1", firstIso));
+    s.upsert(burnRow("young-2", "2026-07-14T09:00:00.000Z"));
+    const r = windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    expect(r.hourly.startMs).toBe(Date.parse(firstIso));
+    // ...and the prefix's own start is still four weeks back — the clamp is on
+    // what the series CLAIMS, not on which hours were scanned.
+    expect(r.hourly.startMs).toBeGreaterThan(WINDOW_START);
+    s.close();
+
+    // An empty corpus has nothing to say about any hour at all.
+    const e = new SqliteStore(join(d, "empty.db"), { host: "test" });
+    expect(windowHourly(e, WINDOW_START, PROJ_NOW_MS).hourly.startMs).toBe(
+      Math.floor(PROJ_NOW_MS / HOUR) * HOUR,
+    );
+    e.close();
+  });
+
+  test("an upsert that rewrites a frozen hour's tokens invalidates it", () => {
+    // The case a `COUNT(*)` generation key is structurally blind to: same key,
+    // same row count, different tokens. Ingest does this routinely — a streaming
+    // row is re-emitted with its final usage — and the store's write mark
+    // catches it because it keys on WHEN the write reached, not how many.
+    const s = projStore(d, "mutate.db");
+    const hour = Date.parse("2026-07-13T09:00:00.000Z");
+    expect(windowHourly(s, WINDOW_START, PROJ_NOW_MS).hourly.byHour.get(hour)).toBeCloseTo(
+      5,
+      6,
+    );
+    // Same (message_id, request_id) as the fixture's row for that hour, twice
+    // the tokens, and a timestamp that is >= the stored one so the upsert's
+    // latest-wins guard lets it through.
+    s.upsert(row("claude-opus-4-8", "p-2026-07-13-09", 400_000, "2026-07-13T09:00:00.000Z"));
+    expect(windowHourly(s, WINDOW_START, PROJ_NOW_MS).hourly.byHour.get(hour)).toBeCloseTo(
+      10,
+      6,
+    );
+    s.close();
+  });
+
+  test("a row landing in the PRE-WINDOW prefix rebuilds the prefix", () => {
+    // A weekend away puts the Mac Pro's backlog not merely behind the freeze
+    // boundary but before the window opened — inside the four weeks the chain
+    // learns from. Keyed only on the in-window span, that row stayed invisible
+    // for the rest of the week: measured on this fixture with two days of
+    // afternoon backlog landing in the prefix, 17.79 against a freshly built
+    // 18.24 — 0.45 pp of landing divergence from rows already on disk.
+    const s = projStore(d, "prefix.db");
+    const hour = Date.parse("2026-07-08T14:00:00.000Z");
+    expect(windowHourly(s, WINDOW_START, PROJ_NOW_MS).hourly.byHour.get(hour)).toBeUndefined();
+    s.upsert(burnRow("prefix-late", "2026-07-08T14:20:00.000Z"));
+    expect(windowHourly(s, WINDOW_START, PROJ_NOW_MS).hourly.byHour.get(hour)).toBeCloseTo(
+      5,
+      6,
+    );
+    s.close();
+  });
+
+  test("another connection's late row is caught, and does not wedge the cache", () => {
+    // The serve job is NOT the only writer to this file — the `sync` LaunchAgent
+    // runs `main.ts sync` in its own process every 600 s. Its writes never touch
+    // this store's in-process write mark, so `PRAGMA data_version` is what
+    // notices them and `messageCountBetween` is what says where.
+    //
+    // The second half is the wedge: the row below carries a timestamp SQLite's
+    // `unixepoch` cannot parse (minute 99), so the bucket query drops it while a
+    // lexical `COUNT(*)` over the same range keeps it. A generation key folded
+    // out of the bucket rows would disagree with that count forever — rebuilding
+    // the whole in-window span on EVERY request, silently. Taking both sides of
+    // the comparison from `messageCountBetween` makes that impossible.
+    const s = projStore(d, "external.db");
+    const hour = Date.parse("2026-07-13T09:00:00.000Z");
+    expect(windowHourly(s, WINDOW_START, PROJ_NOW_MS).hourly.byHour.get(hour)).toBeCloseTo(
+      5,
+      6,
+    );
+
+    const other = new SqliteStore(join(d, "external.db"), { host: "test" });
+    other.upsert(burnRow("ext-1", "2026-07-13T09:40:00.000Z"));
+    other.upsert(row("claude-opus-4-8", "ext-bad", 200_000, "2026-07-13T09:99:00.000Z"));
+    other.close();
+
+    const seen = spyScans(s);
+    expect(windowHourly(s, WINDOW_START, PROJ_NOW_MS).hourly.byHour.get(hour)).toBeCloseTo(
+      10,
+      6,
+    );
+    // One rebuild of the in-window span (plus the live tail), and the prefix
+    // untouched — the count over its four weeks did not move.
+    expect(seen).toEqual([
+      { from: Date.parse("2026-07-10T12:00:00.000Z"), until: FROZEN_THROUGH },
+      { from: FROZEN_THROUGH, until: PROJ_NOW_MS },
+    ]);
+
+    // ...and it SETTLES. Two more reads, only the live tail each time.
+    seen.length = 0;
+    windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    expect(seen).toEqual([
+      { from: FROZEN_THROUGH, until: PROJ_NOW_MS },
+      { from: FROZEN_THROUGH, until: PROJ_NOW_MS },
+    ]);
+    s.close();
+  });
+
+  test("two window keys alternating cost one build each, not one per flip", () => {
+    // The key floors `weeklyStart` to the hour, and `weeklyStart` follows
+    // whichever host's snapshot is currently freshest; two hosts reporting
+    // `resets_at` minutes apart across an hour boundary make it alternate. With
+    // one entry every flip is a full five-week rebuild.
+    const s = projStore(d, "jitter.db");
+    windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    windowHourly(s, WINDOW_START + HOUR, PROJ_NOW_MS);
+    const seen = spyScans(s);
+    for (let i = 0; i < 3; i++) {
+      windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+      windowHourly(s, WINDOW_START + HOUR, PROJ_NOW_MS);
+    }
+    // Six calls, six live-tail reads, and nothing else: both windows stayed warm.
+    expect(seen.length).toBe(6);
+    expect(seen.every((r) => r.from === FROZEN_THROUGH)).toBe(true);
+    s.close();
+  });
+
+  test("the per-model maps handed out are copies, not the cache's own", () => {
+    // `ReadonlyMap` erases at runtime. A consumer that reached in and `set` one
+    // of these would rewrite the cached five weeks for every later request in
+    // the process.
+    const s = projStore(d, "copies.db");
+    const hour = Date.parse("2026-07-13T09:00:00.000Z");
+    const first = windowHourly(s, WINDOW_START, PROJ_NOW_MS);
+    (first.byModel.get(hour) as Map<string, number>).set("claude-opus-4-8", 999);
+    expect(
+      windowHourly(s, WINDOW_START, PROJ_NOW_MS).byModel.get(hour)!.get("claude-opus-4-8"),
+    ).toBeCloseTo(5, 6);
+    s.close();
+  });
+
+  test("no weekly snapshot, no warm-up", () => {
+    // Without `seven_day` there is no reported reset, so `weeklyWindowFor` falls
+    // back to a TRAILING seven days — a start that moves with the clock, and
+    // therefore a different cache key every hour. Warming it builds five weeks
+    // nothing will ask for again, on every ingest tick of every test server in
+    // the suite; and `buildLimits` cannot serve a projection in that state
+    // anyway.
+    const s = projStore(d, "nowarm.db");
+    const empty = mkdtempSync(join(d, "nosnap-"));
+    const seen = spyScans(s);
+    warmWindowHourly(s, [empty], PROJ_NOW);
+    expect(seen).toEqual([]);
+    // With one, it builds.
+    warmWindowHourly(s, [projSnapshotDir(d, 40)], PROJ_NOW);
+    expect(seen.length).toBe(3);
+    s.close();
   });
 });

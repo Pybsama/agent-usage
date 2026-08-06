@@ -46,6 +46,38 @@ interface LimitEstimate {
   tokenBudget: number;
   tokenRemaining: number;
 }
+/**
+ * The hour-by-hour model's answer for one window (mirror of `Projection` in
+ * `projection.ts`), or null on `Pace.projection` when none was run.
+ *
+ * A FAITHFUL mirror: `p10`/`p90` are absent because the SERVER TYPE HAS NEVER
+ * HAD THEM. The band is a separate `Band` return in `projection.ts`, computed by
+ * a different function, and no payload carries it — so there is nothing here to
+ * omit, and adding the fields would be inventing them.
+ *
+ * TWO SHAPES A RENDERER MUST HANDLE, both documented on the server type and
+ * neither one an error case:
+ *
+ *   * `landing` is UNBOUNDED ABOVE — measured at 176 and 349 against the real
+ *     corpus on a window two hours old, and rising without bound as the budget
+ *     `usdPerPct` was back-extrapolated from shrinks. Cap the BAR, print the
+ *     NUMBER; the payload is deliberately not clamped.
+ *   * `points` has a SINGLE entry when the window's reset has already passed —
+ *     the anchor at `now` and nothing to draw a segment with.
+ */
+export interface Projection {
+  /** Cumulative percent by instant, `[epochMs, percent]`. `[0]` is `now`. */
+  points: Array<[number, number]>;
+  /** Cumulative percent at the reset. Not clamped — may exceed 100 by a lot. */
+  landing: number;
+  /** Whole epoch ms the curve crosses 100%, or null if it never does. */
+  emptyAt: number | null;
+  status: "ok" | "tight" | "over";
+  /** $/h over the hours that actually burned this window. */
+  ratePerRunningHour: number;
+  /** $/h you may spend per RUNNING hour for the rest of the window. */
+  sparePerRunningHour: number;
+}
 /** Burn-rate pacing for one window (see `pace.ts`); null when it can't be projected. */
 export interface Pace {
   elapsedSeconds: number;
@@ -65,6 +97,16 @@ export interface Pace {
   recentUSDPerHour: number | null;
   allowanceTokensPerHour: number | null;
   recentTokensPerHour: number | null;
+  /**
+   * The hour-by-hour model for this window — weekly all-models only today, and
+   * null everywhere else (5-hour, Fable) plus on any weekly window whose budget
+   * could not be back-extrapolated yet.
+   *
+   * ADDITIVE. Every field above keeps its straight-line-rate value whether or
+   * not this is populated, so a card reads it to adopt the model and ignores it
+   * to keep drawing what it draws today.
+   */
+  projection: Projection | null;
 }
 export interface LimitWindow {
   usedPercentage: number;

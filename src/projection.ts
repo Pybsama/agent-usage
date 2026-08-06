@@ -56,6 +56,12 @@ export const ACTIVE_USD_PER_HOUR = 1;
 const PROFILE_WEEKS = 4;
 
 /**
+ * The same four weeks in local days — the exact lookback both learners clamp
+ * to, and what `limits.ts` has to materialise into `HourlyCost` for them.
+ */
+export const PROFILE_DAYS = PROFILE_WEEKS * 7;
+
+/**
  * Pseudo-observations pulling each hour's transition probability toward the
  * pooled rate. Four weeks is ~28 samples per hour of day BEFORE splitting them
  * by state, so the thin cells need the shrinkage or a single 04:00 outlier
@@ -108,11 +114,28 @@ export interface ProjectionContext {
 }
 
 export interface Projection {
-  /** Cumulative percent by instant. `points[0]` is the measured percentage. */
+  /**
+   * Cumulative percent by instant. `points[0]` is the measured percentage, and
+   * on a window whose `resetMs` has already passed it is the ONLY point — the
+   * hour loop below never runs. Renderers must handle a single-point path
+   * (nothing to draw but the anchor), not assume a segment.
+   */
   points: Array<[number, number]>;
-  /** Cumulative percent at the reset. */
+  /**
+   * Cumulative percent at the reset. UNBOUNDED ABOVE, and deliberately not
+   * clamped to 100: it is `usedPercentage + projected spend / usdPerPct`, and
+   * `usdPerPct` is the back-extrapolated `costBudgetUSD / 100` — so a window
+   * that has just opened divides a nearly-full week of projected spend by a
+   * budget extrapolated from two hours of it. Measured against the production
+   * corpus at a window two hours old: **176** at a $21/point budget and **349**
+   * at $6.91, rising without bound as the budget shrinks. Clamping here would
+   * erase the difference between "you will finish the week just over" and "you
+   * are burning at three times the cap", which is exactly what a reader needs to
+   * see — so the CLAMP BELONGS TO THE RENDERER (cap the bar, keep the number),
+   * never to the payload.
+   */
   landing: number;
-  /** Instant the curve crosses 100%, or null if it never does. */
+  /** Whole epoch ms the curve crosses 100%, or null if it never does. */
   emptyAt: number | null;
   status: "ok" | "tight" | "over";
   /**
@@ -160,8 +183,16 @@ const endOfLocalDay = (ms: number) => {
   return d.getTime();
 };
 
-/** `days` local days before `ms`, keeping the wall clock across a DST shift. */
-const localDaysBefore = (ms: number, days: number) => {
+/**
+ * `days` local days before `ms`, keeping the wall clock across a DST shift.
+ *
+ * Exported for the cache in `limits.ts`, which has to materialise EXACTLY the
+ * span the learners below will read (`PROFILE_DAYS`) and would otherwise
+ * re-derive it as a fixed 672 h — the one arithmetic this module's header says
+ * is wrong, and a mismatch that would silently starve `learnTransitions` of its
+ * oldest hour on the two DST weekends a year.
+ */
+export const localDaysBefore = (ms: number, days: number) => {
   const d = new Date(ms);
   d.setDate(d.getDate() - days);
   return d.getTime();
@@ -240,7 +271,7 @@ export function hourProfile(hourly: HourlyCost, anchorMs: number): number[] {
   const sum = new Array<number>(168).fill(0);
   const count = new Array<number>(168).fill(0);
   const end = floorHour(anchorMs);
-  const from = Math.max(hourly.startMs, localDaysBefore(anchorMs, PROFILE_WEEKS * 7));
+  const from = Math.max(hourly.startMs, localDaysBefore(anchorMs, PROFILE_DAYS));
   for (let t = floorHour(from); t < end; t += HOUR_MS) {
     const slot = slotOfWeek(t);
     sum[slot]! += hourly.byHour.get(t) ?? 0;
@@ -280,7 +311,7 @@ export function learnTransitions(hourly: HourlyCost, anchorMs: number): Transiti
   const iaN = new Array<number>(24).fill(0);
   const iaK = new Array<number>(24).fill(0);
   const end = floorHour(anchorMs);
-  const from = floorHour(Math.max(hourly.startMs, localDaysBefore(anchorMs, PROFILE_WEEKS * 7)));
+  const from = floorHour(Math.max(hourly.startMs, localDaysBefore(anchorMs, PROFILE_DAYS)));
   // `t < end - HOUR_MS` because the pair is (t, t + 1h) and both have to lie
   // entirely before the anchor.
   for (let t = from; t < end - HOUR_MS; t += HOUR_MS) {
@@ -432,7 +463,12 @@ export function project(ctx: ProjectionContext): Projection | null {
       const [t0, y0] = points[i - 1]!;
       const [t1, y1] = points[i]!;
       if (y1 >= 100) {
-        emptyAt = t0 + ((100 - y0) / (y1 - y0)) * (t1 - t0);
+        // Rounded: this is an INSTANT, and the interpolation lands on a
+        // fractional millisecond that serialises into the payload as
+        // `1754...102.9646` — a timestamp with four decimal places, which reads
+        // as a bug to anyone who opens the JSON and is sub-millisecond precision
+        // on a curve whose grid is one hour wide.
+        emptyAt = Math.round(t0 + ((100 - y0) / (y1 - y0)) * (t1 - t0));
         break;
       }
     }

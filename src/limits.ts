@@ -19,6 +19,14 @@ import {
 import type { SqliteStore } from "./store";
 import type { RateLimitGaugeInput } from "./metrics";
 import { computePace, MIN_RECENT_SECONDS, type RecentUsageSlice } from "./pace";
+import {
+  localDaysBefore,
+  PROFILE_DAYS,
+  project,
+  type HourlyCost,
+  type Projection,
+} from "./projection";
+import { REMOTE_SIGNAL_LAG_MS } from "./livestate";
 import { findWeek, type CalibrationHistory } from "./calibrate";
 import { clampInt } from "./http";
 
@@ -161,6 +169,407 @@ function estimateLimit(costUsed: number, tokensUsed: number, usedPct: number) {
     tokenBudget: Math.round(tokenBudget),
     tokenRemaining: Math.max(0, Math.round(tokenBudget - tokensUsed)),
   };
+}
+
+// --- The hourly cost series behind the weekly projection ---------------------
+//
+// `project()` (projection.ts) needs an `HourlyCost` covering FIVE weeks: the
+// four local weeks before the window opened, which is what `learnTransitions`
+// learns the burst chain from, plus the window itself, which seeds the chain and
+// sets `ratePerRunningHour`. Measured on the 330k-row production DB, one hourly
+// `GROUP BY` over that span is **493 ms** — against a `/api/limits` that is
+// 16 ms today and rides in the first paint's 12-request `Promise.all` AND a 60 s
+// refresh. Recomputing it per request is not an option, so the cache below is
+// part of the feature rather than a tuning pass on it.
+//
+// It is APPEND-ONLY, because the five weeks are not one thing but two with very
+// different stability:
+//
+//   * the PRE-WINDOW PREFIX ([windowStart − 28 local days, windowStart)) does
+//     not change while the window is open UNLESS a row lands in it late (below).
+//     359 ms to build, so it is built off the request path.
+//   * the IN-WINDOW SPAN grows an hour at a time. A full week of it is 96-132 ms
+//     of `GROUP BY`, so it is read once per hour and kept, not re-scanned.
+//
+// AN HOUR IS NOT SAFE TO FREEZE THE MOMENT IT ENDS. Ingest ticks every minute
+// and a pushed remote's last ~2.5 min are structurally absent from this DB
+// (`REMOTE_SIGNAL_LAG_MS`, and see `sessionBurnPerHour` for the same allowance
+// applied to a different figure), so an hour is frozen only once it ends before
+// `now − REMOTE_SIGNAL_LAG_MS`. The one or two hours inside that boundary are
+// re-read live on every request — 0.8 ms, and the only way the current hour is
+// ever right.
+//
+// AND ROWS STILL ARRIVE BEHIND THAT, INTO BOTH SPANS. The Mac Pro is a laptop:
+// asleep or off the tailnet, its rows land an hour — or, over a weekend away, a
+// week — after the fact, inside hours this cache believes are settled, and a
+// stretch of leave is exactly how a row lands in the PREFIX of a window that is
+// already open. So a span is only as good as the answer to "did `messages` move
+// under it", and this cache asks that question THREE ways, cheapest first:
+//
+//   1. `store.takeMessagesWriteMark().oldestWriteMs` — the oldest row timestamp
+//      THIS PROCESS has written since the last check. Free, exact, and it covers
+//      the cases a row COUNT cannot: an upsert that rewrites an existing row's
+//      tokens in place, and any future delete. Crucially it also says HOW FAR
+//      BACK the write reached, which is what keeps the cache from thrashing —
+//      live ingest writes rows at `now` every minute and invalidates nothing,
+//      while a re-ingest or a late arrival names an old hour and drops exactly
+//      the spans that contain it.
+//   2. `PRAGMA data_version` (same mark) — SQLite's own flag for "another
+//      CONNECTION committed". The serve job is NOT the only writer to this file:
+//      `deploy/com.rune.claude-usage-sync.plist` runs `main.ts sync` in its own
+//      process every 600 s, and delivering the sleeping Mac Pro's backlog is its
+//      entire purpose. The whole mark costs 10-25 µs, and in the steady state
+//      this number never moves.
+//   3. only when (2) fired, `store.messageCountBetween` over exactly the hours
+//      each span holds — because `data_version` says only THAT something
+//      committed, never where. A changed count drops that span alone. THIS one
+//      is not free: 3-5 ms over the window, ~11 ms over the prefix's four weeks,
+//      ~14 ms for both against an endpoint that is 16 ms in production. Gating
+//      it behind (2) is what keeps it off the steady-state request path, and is
+//      why (2) is worth having at all.
+//
+// The residual gap is an OUT-OF-PROCESS in-place rewrite of a row inside an
+// already-frozen hour, which (3) cannot see. That needs a transcript line for a
+// message to change more than `REMOTE_SIGNAL_LAG_MS` after it was written, which
+// is not a thing the ingest does: streaming rewrites land within seconds of the
+// row, and everything the sync job brings from another host is an INSERT here.
+// The same rewrite from THIS process is caught exactly, by (1).
+//
+// The counts in (3) are taken from `messageCountBetween` at build time and
+// compared against `messageCountBetween` later — never against a row count
+// folded out of the bucket query. Those two count over the same range but not
+// necessarily the same rows: the buckets group on `unixepoch(timestamp)` and
+// drop anything that expression cannot parse, while the COUNT compares the
+// column lexically and keeps it. On today's corpus the two agree exactly
+// (probed: 19 188 vs 19 188 over five days, and 0 of 330 428 rows have a
+// timestamp `unixepoch` cannot read), but a key that can disagree with itself
+// wedges the cache into rebuilding on EVERY request, silently — so it is built
+// so that it cannot.
+//
+// Per STORE, not per module. `buildLimits` takes its store as an argument and
+// `bun test` builds several servers over different temp DBs in one process; a
+// module-level `Map` would serve one test's history to another whenever the two
+// shared a window start. A `WeakMap` keyed on the store also means a closed
+// store's series is collectable with it.
+
+const HOUR_MS = 3_600_000;
+const floorHour = (ms: number) => Math.floor(ms / HOUR_MS) * HOUR_MS;
+const isoAt = (ms: number) => new Date(ms).toISOString();
+
+/**
+ * One contiguous stretch of the hourly series: priced $ per hour, and the same
+ * hours split by model.
+ *
+ * The per-model split rides along because `recentByModelBuckets` returns it for
+ * free — the query is grouped `(hour, model)` either way — and PR 5 needs a
+ * Fable-filtered rate off this exact cache rather than a second five-week scan.
+ */
+interface HourSpan {
+  total: Map<number, number>;
+  byModel: Map<number, Map<string, number>>;
+}
+
+const emptySpan = (): HourSpan => ({ total: new Map(), byModel: new Map() });
+
+interface HourlyCacheEntry {
+  prefixStartMs: number;
+  /** `floorHour(windowStart)` — the boundary between the two spans. */
+  windowHourMs: number;
+  /** [prefixStartMs, windowHourMs). */
+  prefix: HourSpan;
+  /** `messageCountBetween` over the prefix when it was read; −1 = never built. */
+  prefixCount: number;
+  /** [windowHourMs, frozenThroughMs). Appended to; dropped on a late arrival. */
+  inWindow: HourSpan;
+  frozenThroughMs: number;
+  /** `messageCountBetween` over [windowHourMs, frozenThroughMs) when last read. */
+  inWindowCount: number;
+  /** `PRAGMA data_version` when the two counts above were taken; −1 = never. */
+  dataVersion: number;
+  /**
+   * The oldest instant an in-process write has reached since this entry's spans
+   * were last rebuilt (`+Infinity` for none). Accumulated per ENTRY rather than
+   * acted on immediately because the write mark is drained once per call and
+   * shared by every window being held — the entry not being served still has to
+   * remember that it was dirtied.
+   */
+  dirtyFromMs: number;
+}
+
+/**
+ * How many windows one store keeps series for.
+ *
+ * TWO, not one, and the second is pure jitter damping. The cache key floors
+ * `weeklyStart` to the hour, and `weeklyStart` comes from whichever host's
+ * snapshot `bestSnapshot` currently likes best; two hosts reporting `resets_at`
+ * a few minutes apart across an hour boundary make that floor alternate, and
+ * with a single entry every flip is a full 412 ms cold rebuild — repeatedly,
+ * for as long as the disagreement lasts. Holding the loser costs one more
+ * five-week map (~840 hours) and makes a flip free. Three would buy nothing:
+ * the alternation is between two adjacent hours, not a walk.
+ */
+const CACHED_WINDOWS = 2;
+
+interface StoreCache {
+  /** Most recently served first. */
+  entries: HourlyCacheEntry[];
+}
+
+const hourlyCaches = new WeakMap<SqliteStore, StoreCache>();
+
+/**
+ * Hourly buckets over `[fromMs, untilMs]`, keeping only whole hours starting
+ * below `keepBelowMs`.
+ *
+ * The upper bound of `recentByModelBuckets` is INCLUSIVE, so the caller names
+ * the half-open boundary it actually wants separately: at a frozen edge that
+ * drops the bucket exactly at `untilMs` (whose rows belong to the live tail, and
+ * which would otherwise be counted twice), and for the live tail itself
+ * `keepBelowMs` is infinite so a row landing exactly on `now` is kept.
+ */
+function readHourSpan(
+  store: SqliteStore,
+  fromMs: number,
+  untilMs: number,
+  keepBelowMs: number,
+): HourSpan {
+  const span = emptySpan();
+  if (!(untilMs > fromMs)) return span;
+  const series = store.recentByModelBuckets(isoAt(fromMs), isoAt(untilMs), 60);
+  for (const b of series.buckets) {
+    const startMs = Date.parse(b.start);
+    if (startMs < fromMs || startMs >= keepBelowMs) continue;
+    const models = new Map<string, number>();
+    let total = 0;
+    for (const [model, u] of Object.entries(b.models)) {
+      models.set(model, u.costUSD);
+      total += u.costUSD;
+    }
+    // Left OUT rather than stored as zero: `HourlyCost` documents a missing key
+    // as "an hour that cost nothing", and a sparse map is what the learners walk.
+    if (models.size === 0) continue;
+    span.total.set(startMs, total);
+    span.byModel.set(startMs, models);
+  }
+  return span;
+}
+
+function mergeSpan(into: HourSpan, from: HourSpan): void {
+  for (const [k, v] of from.total) into.total.set(k, v);
+  for (const [k, v] of from.byModel) into.byModel.set(k, v);
+}
+
+/** The hourly series for one window, plus the per-model split of the same hours. */
+export interface WindowHourly {
+  hourly: HourlyCost;
+  /**
+   * A COPY per call, not the cache's own maps. `ReadonlyMap` is a compile-time
+   * claim and nothing else — it erases entirely at runtime, so a consumer (PR 5
+   * is the first) that reached in and `set` one of these would silently rewrite
+   * the cached five weeks for every later request in the process. The copy is
+   * ~840 hours of 1-3 entry maps, and it disappears into the warm read it
+   * protects, which measures 0.9-2.3 ms with the copying in place.
+   * `Object.freeze` is not an option: it does not touch `Map.set`.
+   */
+  byModel: ReadonlyMap<number, ReadonlyMap<string, number>>;
+}
+
+/**
+ * The five-week hourly series `project()` reads, served from the append-only
+ * cache described above. Pure with respect to the numbers it returns — the same
+ * `(store, windowStartMs, nowMs)` gives the same answer cached or cold; all the
+ * cache changes is how much of it was just read from SQLite.
+ */
+export function windowHourly(
+  store: SqliteStore,
+  windowStartMs: number,
+  nowMs: number,
+): WindowHourly {
+  const windowHourMs = floorHour(windowStartMs);
+  // EXACTLY the span the learners clamp to — `PROFILE_DAYS` local days, stepped
+  // as local days rather than 672 h so a DST weekend does not shorten it.
+  const prefixStartMs = floorHour(localDaysBefore(windowStartMs, PROFILE_DAYS));
+  const frozenThroughMs = Math.max(
+    windowHourMs,
+    floorHour(nowMs - REMOTE_SIGNAL_LAG_MS),
+  );
+
+  let cache = hourlyCaches.get(store);
+  if (!cache) hourlyCaches.set(store, (cache = { entries: [] }));
+
+  // Drain this process's write log ONCE per call — it is read-and-arm (see
+  // `takeMessagesWriteMark`), so it must be taken exactly once and spread over
+  // every window being held, not consumed by whichever entry is being served.
+  const mark = store.takeMessagesWriteMark();
+  for (const e of cache.entries) {
+    if (mark.oldestWriteMs < e.dirtyFromMs) e.dirtyFromMs = mark.oldestWriteMs;
+  }
+
+  let entry = cache.entries.find(
+    (e) => e.windowHourMs === windowHourMs && e.prefixStartMs === prefixStartMs,
+  );
+  if (!entry) {
+    entry = {
+      prefixStartMs,
+      windowHourMs,
+      prefix: emptySpan(),
+      prefixCount: -1,
+      inWindow: emptySpan(),
+      frozenThroughMs: windowHourMs,
+      inWindowCount: 0,
+      dataVersion: -1,
+      dirtyFromMs: Number.POSITIVE_INFINITY,
+    };
+  }
+  // Most-recently-served first, bounded — see `CACHED_WINDOWS`.
+  cache.entries = [entry, ...cache.entries.filter((e) => e !== entry)].slice(
+    0,
+    CACHED_WINDOWS,
+  );
+
+  // Another CONNECTION committed since we last looked (the `sync` job, a manual
+  // `ingest`). It says nothing about where, so ask each span whether its own
+  // hours still hold the same number of rows.
+  if (mark.dataVersion !== entry.dataVersion) {
+    if (
+      entry.prefixCount >= 0 &&
+      store.messageCountBetween(isoAt(prefixStartMs), isoAt(windowHourMs)) !==
+        entry.prefixCount
+    ) {
+      entry.dirtyFromMs = Math.min(entry.dirtyFromMs, prefixStartMs);
+    }
+    if (
+      entry.frozenThroughMs > windowHourMs &&
+      store.messageCountBetween(isoAt(windowHourMs), isoAt(entry.frozenThroughMs)) !==
+        entry.inWindowCount
+    ) {
+      entry.dirtyFromMs = Math.min(entry.dirtyFromMs, windowHourMs);
+    }
+    entry.dataVersion = mark.dataVersion;
+  }
+
+  if (entry.prefixCount < 0 || entry.dirtyFromMs < windowHourMs) {
+    entry.prefix = readHourSpan(store, prefixStartMs, windowHourMs, windowHourMs);
+    // Taken from the same function the check above uses, deliberately — see the
+    // header note on why the key may not be folded out of the bucket query.
+    entry.prefixCount = store.messageCountBetween(isoAt(prefixStartMs), isoAt(windowHourMs));
+  }
+  // Something landed inside the frozen hours (or the clock moved backwards past
+  // them): drop the in-window span and let the append below rebuild it.
+  if (entry.dirtyFromMs < entry.frozenThroughMs || entry.frozenThroughMs > frozenThroughMs) {
+    entry.inWindow = emptySpan();
+    entry.frozenThroughMs = windowHourMs;
+    entry.inWindowCount = 0;
+  }
+  entry.dirtyFromMs = Number.POSITIVE_INFINITY;
+
+  if (frozenThroughMs > entry.frozenThroughMs) {
+    mergeSpan(
+      entry.inWindow,
+      readHourSpan(store, entry.frozenThroughMs, frozenThroughMs, frozenThroughMs),
+    );
+    entry.frozenThroughMs = frozenThroughMs;
+    entry.inWindowCount = store.messageCountBetween(
+      isoAt(windowHourMs),
+      isoAt(frozenThroughMs),
+    );
+  }
+
+  // The tail inside the lag boundary — never cached, always this request's.
+  const live = readHourSpan(store, frozenThroughMs, nowMs, Number.POSITIVE_INFINITY);
+
+  const byHour = new Map<number, number>();
+  const byModel = new Map<number, ReadonlyMap<string, number>>();
+  for (const span of [entry.prefix, entry.inWindow, live]) {
+    for (const [k, v] of span.total) byHour.set(k, v);
+    for (const [k, v] of span.byModel) byModel.set(k, new Map(v));
+  }
+  return { hourly: { byHour, startMs: seriesStartMs(store, prefixStartMs, nowMs) }, byModel };
+}
+
+/**
+ * `HourlyCost.startMs` — the boundary before which this series has NOTHING TO
+ * SAY, which is not the same claim as "these hours cost nothing" and is why the
+ * learners clamp their lookback to it instead of averaging in phantom zeros.
+ *
+ * So it is the later of the span we asked for and the corpus's own first row.
+ * Returning `prefixStartMs` unconditionally made the clamp a no-op and handed
+ * `learnTransitions` every hour before the first ingested row as MEASURED IDLE
+ * — which is the majority of the four weeks on a young database. Those phantom
+ * hours are all (idle -> idle), so they crush the `ia` transition and the model
+ * concludes you will not start again. Measured on a 12-day corpus with a rigid
+ * daily habit, window five days in, seeded from an idle hour: landing 20.5 with
+ * the clamp against 16.3 without it, on identical rows.
+ *
+ * `MIN(timestamp)` is ~15 µs off the index (see `firstMessageIso`), so this is
+ * asked per call rather than cached — it can only ever move EARLIER, when an
+ * older transcript is ingested, and a cached copy would then be wrong in the
+ * direction that suppresses history.
+ */
+function seriesStartMs(store: SqliteStore, prefixStartMs: number, nowMs: number): number {
+  const firstIso = store.firstMessageIso();
+  // No rows at all: the series has nothing to say about ANY hour, so it starts
+  // at the present and every learner's lookback collapses to empty.
+  if (firstIso === null) return floorHour(nowMs);
+  const firstMs = Date.parse(firstIso);
+  if (!Number.isFinite(firstMs)) return prefixStartMs;
+  return Math.max(prefixStartMs, floorHour(firstMs));
+}
+
+/**
+ * Build the hourly series for the current weekly window OFF THE REQUEST PATH.
+ *
+ * Called from the serve job's ingest tick (`startServer`), which runs once
+ * synchronously between the listener binding and the first request being
+ * served, and then every `--interval` minutes. That placement does three jobs
+ * at once:
+ *
+ *   * the cold five-week build (412 ms) is paid before any request can see it,
+ *     rather than by whichever request loses the race with a `setTimeout(0)`
+ *     warm-up. Measured end to end against a copy of the production DB, three
+ *     interleaved rounds: the first `/api/limits` after a boot costs ~710 ms on
+ *     the timer and ~205 ms here, and the SessionStart auto-starter arrives in
+ *     exactly that window. This works because `tick()` is called synchronously
+ *     from `startServer`, so no request can be handled until it returns;
+ *   * THE WEEKLY ROLLOVER is picked up by a tick rather than by a request. The
+ *     reset happens in-process, mid-life, once a week: the cache key changes and
+ *     the whole five weeks has to be rebuilt, and without this the first request
+ *     after every reset pays that inside the first paint;
+ *   * an invalidation from a late arrival (see the header) is likewise absorbed
+ *     by the tick that ingested it.
+ *
+ * It runs AFTER the ingest in that tick, so the rows just written are in the
+ * series it builds. Swallows its own errors — a failed warm-up costs the next
+ * request the cold path, which is exactly what happens today, and is no reason
+ * to fail a boot or an ingest.
+ *
+ * Under `--interval 0` there is only the startup tick, and that is consistent:
+ * that mode ingests once and never again, so the one thing left that can go
+ * stale is the weekly rollover, once a week, paid by one request.
+ */
+export function warmWindowHourly(
+  store: SqliteStore,
+  dirs: string[],
+  now: Date,
+  weeklyWindowStartISO?: string,
+): void {
+  try {
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const snap = bestSnapshot(readSnapshotsFrom(dirs), nowSec);
+    // NO SNAPSHOT, NO WARM-UP. Without `seven_day` there is no reported reset,
+    // so `weeklyWindowFor` falls back to a TRAILING seven days — a window start
+    // that moves with the clock, whose floored hour is therefore a different
+    // cache key every hour. Warming that builds five weeks nothing will ever ask
+    // for again, and `buildLimits` cannot serve a projection in that state
+    // anyway (no `snap`, no `sevenDay`, no `pace`). It is also every test server
+    // in the suite, each of which would otherwise scan five weeks of its temp DB
+    // on the startup tick.
+    if (!snap?.sevenDay) return;
+    const { weeklyStartSec } = weeklyWindowFor(snap, nowSec, weeklyWindowStartISO);
+    windowHourly(store, weeklyStartSec * 1000, now.getTime());
+  } catch (err) {
+    console.error("limits hourly warm-up failed:", err);
+  }
 }
 
 /**
@@ -411,6 +820,19 @@ export function buildLimits(
     // that reached back into the discarded pre-reset spend would read hotter
     // than the gauge it's pacing. The Fable path caps the same way.
     accountingStartSec?: number,
+    /**
+     * The hour-by-hour model for this window, given the back-extrapolated
+     * budget. Only `sevenDay` passes one (see the call site); a window without
+     * it gets `pace.projection === null` and renders exactly as it does today.
+     *
+     * It takes the BUDGET rather than being computed at the call site because
+     * the model's `$ per percentage point` is `costBudgetUSD / 100` and
+     * `estimate` is born here — which also puts the null rule in one place:
+     * `estimateLimit` returns null whenever `usedPercentage` is 0, so every
+     * weekly window from its reset until the status line first reports 1%
+     * (~$33 of spend) has no budget, and therefore no projection.
+     */
+    projectionFor?: (w: RateWindow, costBudgetUSD: number) => Projection | null,
   ) => {
     if (!w || w.resetsAt <= nowSec) return null;
     const estimate = usage
@@ -433,6 +855,8 @@ export function buildLimits(
         budgetUSD: estimate?.costBudgetUSD ?? null,
         tokenBudget: estimate?.tokenBudget ?? null,
         recent: recentBurn(store, nowSec, nowIso, elapsedForBurn, burnLookbackSeconds),
+        projection:
+          projectionFor && estimate ? projectionFor(w, estimate.costBudgetUSD) : null,
       }),
     };
   };
@@ -456,12 +880,40 @@ export function buildLimits(
           FIVE_HOUR_SECONDS,
           RECENT_BURN_FIVE_HOUR_SECONDS,
         ),
+        /**
+         * The ONLY window carrying an hour-by-hour projection, and the other
+         * two are left out on purpose rather than by omission:
+         *
+         *   * the 5-hour window is too short for a persistence chain — the
+         *     model predicts which HOURS burn, and five of them is not a shape.
+         *     That card keeps pacing off its own 1-hour rate.
+         *   * the Fable gauge is wired in the PR that draws it, beside its
+         *     chart, so the payload and the rendering land together.
+         */
         sevenDay: win(
           snap.sevenDay,
           total,
           SEVEN_DAY_SECONDS,
           RECENT_BURN_WEEKLY_SECONDS,
           weeklyStartSec,
+          (w, costBudgetUSD) =>
+            project({
+              hourly: windowHourly(store, weeklyStartSec * 1000, now.getTime()).hourly,
+              nowMs: now.getTime(),
+              windowStartMs: weeklyStartSec * 1000,
+              resetMs: w.resetsAt * 1000,
+              usdPerPct: costBudgetUSD / 100,
+              // Both from the SAME `total` read that `estimate` was
+              // back-extrapolated from, so `spentUSD / usdPerPct` and
+              // `usedPercentage` agree here by construction. They are passed
+              // separately because `project` needs them for different things —
+              // the percentage is the offset the whole curve is pinned onto, the
+              // dollars are the numerator of `ratePerRunningHour` — and
+              // re-deriving either from the other would make that identity
+              // something a future edit could quietly break.
+              usedPercentage: w.usedPercentage,
+              spentUSD: total.costUSD,
+            }),
         ),
       }
     : null;

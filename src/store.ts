@@ -611,6 +611,17 @@ export interface RecentModelSeries {
 }
 
 /**
+ * What `takeMessagesWriteMark` reports about writes to `messages` — see that
+ * method for the contract. `oldestWriteMs` is `+Infinity` when this process has
+ * written nothing since the previous mark.
+ */
+export interface MessagesWriteMark {
+  seq: number;
+  oldestWriteMs: number;
+  dataVersion: number;
+}
+
+/**
  * One usage row as the concurrency span rule sees it (`activityRows`): who was
  * working (`actor`), whether that actor is a subagent (`isAgent`, 0/1 as SQLite
  * returns it — there is no BOOLEAN), and when. Nothing else — no tokens, no
@@ -1009,6 +1020,20 @@ export class SqliteStore
   private readonly getCursorStmt;
   private readonly setCursorStmt;
   private readonly countStmt;
+
+  /**
+   * The `messages` write log, as two numbers. Read (and armed) through
+   * `takeMessagesWriteMark`, whose doc comment carries the full contract.
+   *
+   * EVERY write to `messages` must bump these. Today there is exactly one —
+   * `upsert` — and no delete path at all; a future one (a purge, a re-key, a
+   * host relabel) that forgets to bump would leave the `/api/limits` hourly
+   * cache serving hours it no longer has the rows for. The migrations are the
+   * one exemption, and only because they run inside this constructor, before
+   * any cache can exist.
+   */
+  private msgWriteSeq = 0;
+  private msgOldestWriteMs = Number.POSITIVE_INFINITY;
 
   constructor(path: string, opts: SqliteStoreOptions = {}) {
     this.host = opts.host ?? shortHostname();
@@ -1766,6 +1791,15 @@ export class SqliteStore
     // shape, same refuse-rather-than-half-apply reasoning. See
     // `assertStorableKey`.
     this.assertStorableKey("messages.source_file", row.sourceFile);
+    // THE WRITE MARK (see `takeMessagesWriteMark`), bumped before the statement
+    // rather than after it: a throw from the write must not leave a reader
+    // believing nothing was attempted, and over-reporting a write is free.
+    // An unparseable timestamp counts as reaching back to the epoch — a row this
+    // store cannot place in time must invalidate every cached span, not none.
+    this.msgWriteSeq++;
+    const writtenMs = Date.parse(row.timestamp);
+    const reachesTo = Number.isFinite(writtenMs) ? writtenMs : 0;
+    if (reachesTo < this.msgOldestWriteMs) this.msgOldestWriteMs = reachesTo;
     this.upsertStmt.run({
       $message_id: row.messageId,
       $request_id: row.requestId ?? "",
@@ -2182,6 +2216,103 @@ export class SqliteStore
           modelLike,
         ])
       : this.totalsWhere("timestamp >= ? AND timestamp < ?", [fromIso, toIso]);
+  }
+
+  /**
+   * How many rows fall in `[fromIso, toIso)`. No token columns, no cost fold —
+   * `EXPLAIN QUERY PLAN` confirms a COVERING INDEX search on
+   * `idx_messages_timestamp`, so the table is never touched: measured warm on
+   * the 330k-row corpus, a week costs **3-5 ms** and four weeks **~11 ms** here,
+   * against **95 ms** for the same range through `usageBetween`, which has to
+   * fetch five token columns per row to sum them.
+   *
+   * Its caller is the `/api/limits` hourly cache (`limits.ts`), which uses it to
+   * decide whether an OUT-OF-PROCESS writer changed a span it has already built
+   * — the `sync` launchd job ingests into this same file every 600 s, and its
+   * whole reason for existing is delivering the sleeping Mac Pro's rows an hour
+   * or more after the fact, INSIDE hours the cache thinks are settled. Cheap
+   * only relative to a rebuild, NOT free: 14 ms to check both of that cache's
+   * spans is real money on a 16 ms endpoint, which is why it is asked only once
+   * `PRAGMA data_version` reports that some other connection committed.
+   *
+   * NO `modelLike` PARAMETER, unlike its neighbours: the series this keys is
+   * all-models (the per-model split is a fold of the same rows), so a filtered
+   * count would answer a question no caller asks and would MISS a late row in a
+   * model outside the filter — the exact staleness it exists to catch.
+   */
+  messageCountBetween(fromIso: string, toIso: string): number {
+    const r = this.db
+      .query("SELECT COUNT(*) AS n FROM messages WHERE timestamp >= ? AND timestamp < ?")
+      .get(fromIso, toIso) as { n: number } | null;
+    return r?.n ?? 0;
+  }
+
+  /**
+   * The oldest row's timestamp, or null on an empty table — `MIN` straight off
+   * `idx_messages_timestamp`, measured at **~15 µs**, so callers need not cache
+   * it.
+   *
+   * It is the boundary before which this corpus has NOTHING TO SAY, which is a
+   * different claim from "nothing happened" and is why `limits.ts` clamps
+   * `HourlyCost.startMs` to it: a database three days old must not let the
+   * projection's learners read four weeks of absent history as four weeks of
+   * measured idleness.
+   */
+  firstMessageIso(): string | null {
+    const r = this.db.query("SELECT MIN(timestamp) AS t FROM messages").get() as {
+      t: string | null;
+    } | null;
+    return r?.t ?? null;
+  }
+
+  /**
+   * THE WRITE MARK: everything a cache needs to know about whether `messages`
+   * moved under it, in one call and without touching the table.
+   *
+   * Read-AND-ARM, not a pure getter — `oldestWriteMs` describes only the writes
+   * since the previous call, and taking it resets the watermark. That is what
+   * makes it usable at all: a watermark that were never reset would sit at the
+   * oldest row ever written by this process and every subsequent live-tail row
+   * would then look like a four-week-old arrival. It is therefore SINGLE
+   * CONSUMER by contract, and its consumer is the `/api/limits` hourly cache
+   * (`windowHourly` in limits.ts), which drains it once per call and spreads the
+   * result over every window it is holding. A second consumer would silently
+   * steal the first one's invalidations.
+   *
+   * The three fields answer three different writers:
+   *
+   *   * `seq` — how many rows this process has written. Cheap proof that nothing
+   *     happened at all.
+   *   * `oldestWriteMs` — the OLDEST row timestamp among them, which is what
+   *     separates the routine case from the interesting one. Live ingest writes
+   *     rows at `now` all day and must invalidate nothing; a re-ingest, a
+   *     `--relink` pass or a late arrival writes something old, and only that
+   *     needs to reach a frozen span. Exact for in-place upserts and for any
+   *     future delete path too, which a `COUNT(*)` generation key is not: an
+   *     upsert that rewrites an existing row's tokens leaves the count alone.
+   *   * `dataVersion` — SQLite's own `PRAGMA data_version`, which changes when
+   *     ANOTHER CONNECTION commits and never for our own writes (verified on the
+   *     production file: own-connection commit 2 -> 2, other-connection commit
+   *     1 -> 2). That is the `sync` launchd job and any `bun run … ingest` from
+   *     a terminal — writers `seq` cannot see. It says only THAT something
+   *     committed, never where, so a caller that cares about a range still has
+   *     to check it (see `messageCountBetween`).
+   *
+   * The whole mark, pragma included, measures **10-25 µs** — cheap enough to
+   * take on every request, which is the point: the expensive range checks then
+   * run only when it says something actually happened.
+   */
+  takeMessagesWriteMark(): MessagesWriteMark {
+    const oldestWriteMs = this.msgOldestWriteMs;
+    this.msgOldestWriteMs = Number.POSITIVE_INFINITY;
+    const dv = this.db.query("PRAGMA data_version").get() as {
+      data_version: number;
+    } | null;
+    return {
+      seq: this.msgWriteSeq,
+      oldestWriteMs,
+      dataVersion: dv?.data_version ?? 0,
+    };
   }
 
   /**

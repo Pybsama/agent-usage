@@ -20,6 +20,13 @@
 //
 // Everything here is pure: `now` enters only as `remainingSeconds`, so the
 // projections are deterministic and directly testable.
+//
+// Since the projection PR this block also CARRIES a second, richer answer to the
+// same question — `projection`, the hour-by-hour model in `projection.ts` — but
+// it does not compute it and never lets it touch the fields above. See the
+// `Pace.projection` note below for why the straight-line numbers stay put.
+
+import type { Projection } from "./projection";
 
 /** Recent measured consumption over a slice of the window, from the store. */
 export interface RecentUsageSlice {
@@ -46,6 +53,15 @@ export interface PaceInput {
   tokenBudget?: number | null;
   /** Measured spend over the tail of the window; null when too short to trust. */
   recent?: RecentUsageSlice | null;
+  /**
+   * The hour-by-hour projection for this window, when the caller computed one.
+   * Passed THROUGH untouched — no figure below is derived from it, and none of
+   * them changes when it is present. It rides here rather than being stapled on
+   * by the caller so that every `Pace` in the payload has the field (null where
+   * no model was run), which is what lets the client mirror declare it
+   * non-optional instead of guessing per window.
+   */
+  projection?: Projection | null;
 }
 
 export interface Pace {
@@ -83,6 +99,24 @@ export interface Pace {
   allowanceTokensPerHour: number | null;
   /** tokens/h measured over `recent`; null without a slice. */
   recentTokensPerHour: number | null;
+  /**
+   * The hour-by-hour model's answer for the same window (`projection.ts`), or
+   * null when it wasn't run or couldn't be: today only the weekly all-models
+   * window carries one, and only once the status line has reported a percentage
+   * to back-extrapolate a budget from.
+   *
+   * IT IS A SECOND OPINION, NOT A REPLACEMENT. `status`,
+   * `projectedEndPercentage`, `exhaustsInSeconds` and
+   * `averageProjectedEndPercentage` are the straight-line rate's numbers and
+   * keep their values exactly whether or not this field is populated — four
+   * renderings read them (the ghost segment and its colour, the
+   * `lands ~N% at reset` verdict, the `empty in …` branch, and the
+   * whole-window-average hover), and the cards that have not been taught the
+   * model yet must keep drawing what they draw today. A card adopts the
+   * projection by reading THIS field; nothing is taken away from one that
+   * doesn't.
+   */
+  projection: Projection | null;
 }
 
 /**
@@ -168,5 +202,6 @@ export function computePace(input: PaceInput): Pace | null {
     allowanceTokensPerHour:
       tokenBudget !== null ? allowancePctPerHour * (tokenBudget / 100) : null,
     recentTokensPerHour,
+    projection: input.projection ?? null,
   };
 }

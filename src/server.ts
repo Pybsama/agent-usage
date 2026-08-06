@@ -36,6 +36,7 @@ import {
   DEFAULT_RATELIMITS_DIR,
   STALE_SNAPSHOT_SECONDS,
   SYNCED_RATELIMITS_SUBDIR,
+  warmWindowHourly,
 } from "./limits";
 import { handleRequest, makeRoutes, type ServerContext } from "./routes";
 import {
@@ -756,6 +757,18 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // `agent_types`, and letting it go first means the greatest-wins column
     // resolves against rows that are already current.
     flushAgentFinishes();
+    // ...and the /api/limits hourly series last of all, on the rows this tick
+    // just wrote (see `warmWindowHourly`). It rides HERE, and not on a timer of
+    // its own, for the property this call site has and a timer does not: the
+    // first tick runs synchronously between `Bun.serve` binding and the first
+    // request being handled, so the cold five-week build cannot be raced into a
+    // request's first paint. Every later tick is what keeps the weekly rollover
+    // and any late-arrival invalidation off the request path too.
+    //
+    // OUTSIDE the `roots.length` guard above: a pure remote receiver ingests
+    // nothing itself, which makes it the host most dependent on the sync job's
+    // out-of-process writes — exactly the case that most needs a re-warm.
+    warmWindowHourly(store, rateLimitsDirs, new Date(), weeklyWindowStartISO);
   };
   tick();
   if (intervalMinutes > 0) {
