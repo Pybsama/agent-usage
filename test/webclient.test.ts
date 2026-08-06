@@ -422,6 +422,113 @@ describe("the subagent tree", () => {
     );
   });
 
+  test("a quiet main loop names what it is waiting on instead of drawing a dash", () => {
+    // A null tail on a session that has fanned out is the ORDINARY shape of
+    // delegation, not an absence: the loop dispatched and is waiting. The dash
+    // it used to draw made the one row that explains the block the only row on
+    // it with nothing to read.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          toolName: null,
+          toolSummary: null,
+          agents: [
+            agent({ agentId: "ag-1" }),
+            agent({ agentId: "ag-2" }),
+            agent({ agentId: "ag-3", state: "just-finished" }),
+          ],
+        }),
+      ]),
+    );
+    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    // Two running, one returned — the count is of what is still going, which is
+    // what the row's own dots say one line down.
+    expect(tail.textContent).toBe("waiting on 2 subagents");
+    expect(tail.title).toContain("2 of its");
+  });
+
+  test("one running subagent is singular, and a returned fan-out is back to the dash", () => {
+    const one = paint(
+      live([session({ sessionId: "s1", toolName: null, agents: [agent({ agentId: "ag-1" })] })]),
+    );
+    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(tail.textContent).toBe("waiting on 1 subagent");
+    // The tooltip is singularized with the label, not left saying "1 … run".
+    expect(tail.title).toContain("1 of its subagents runs");
+    // Nothing running: there is genuinely nothing to name, and claiming a wait
+    // on an empty set would be the panel inventing work. A returned fan-out
+    // defaults COLLAPSED, so the row has to be asked for before it can be read.
+    const done = live([
+      session({
+        sessionId: "s1",
+        toolName: null,
+        agents: [agent({ agentId: "ag-1", state: "just-finished" })],
+      }),
+    ]);
+    const second = poll(one, done);
+    click(block("s1").querySelector("[data-twisty]")!);
+    poll(second, done);
+    expect(block("s1").querySelector(".live-krow.main .live-tool")!.textContent).toBe("—");
+  });
+
+  test("a blocked or idle session claims no wait, whatever is running under it", () => {
+    // Two accounts of one loop must not contradict each other. A row stopped at
+    // a permission prompt says "waiting for you" on its parent line; the loop
+    // is blocked on the reader, not on the fan-out. An idle session's turn has
+    // ended — a background agent outliving it is not something the loop waits
+    // on either. Both keep the dash, which claims nothing.
+    for (const state of ["needs-attention", "idle"] as const) {
+      document.body.replaceChildren();
+      paint(
+        live([
+          session({
+            sessionId: "s1",
+            state,
+            toolName: null,
+            agents: [agent({ agentId: "ag-1" })],
+          }),
+        ]),
+      );
+      expect(block("s1").querySelector(".live-krow.main .live-tool")!.textContent).toBe("—");
+    }
+  });
+
+  test("the wait counts every agent, not the ones the +N cap happens to draw", () => {
+    // The cap is a rendering limit. A loop waiting on nine agents with six rows
+    // shown is still waiting on nine, and a count taken off the drawn rows
+    // would quietly shrink to the cap.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          toolName: null,
+          agents: Array.from({ length: 9 }, (_, i) => agent({ agentId: `ag-${i}` })),
+        }),
+      ]),
+    );
+    expect(block("s1").querySelectorAll("[data-agent]").length).toBe(6);
+    expect(block("s1").querySelector(".live-krow.main .live-tool")!.textContent).toBe(
+      "waiting on 9 subagents",
+    );
+  });
+
+  test("the main-loop row carries the session's model, in its children's column", () => {
+    // The tier split of a delegating session, readable in one glance: the pill
+    // that says so on the parent line sits columns away, at the far right of
+    // the row above.
+    paint(
+      live([
+        session({ sessionId: "s1", model: "Fable 5", agents: [agent({ agentId: "ag-1" })] }),
+      ]),
+    );
+    const b = block("s1");
+    expect(b.querySelector(".live-krow.main .live-kmodel")!.textContent).toBe("Fable 5");
+    expect(b.querySelector<HTMLElement>('[data-agent="ag-1"] .live-kmodel')!.textContent).toBe(
+      "opus-5",
+    );
+  });
+
   test("an UNTYPED agent's tooltip still carries its last tool call", () => {
     // The ternary this replaced branched the whole tooltip on `agentType`, so
     // an untyped row lost the one line that could identify it at all.
@@ -773,6 +880,44 @@ describe("the project name is capped, and says so in its tooltip", () => {
     expect(p.classList.contains("muted")).toBe(true);
     expect(p.title).toContain("not ingested yet");
     expect(p.title).toContain("/tmp/scratch");
+  });
+
+  test("an untitled session prints the project name ONCE", () => {
+    // `/api/live`'s title precedence ends in the basename of the cwd, which is
+    // the label the cell beside it already carries — so `claude-usage
+    // claude-usage` was one word, twice, saying nothing the second time.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          project: "/Users/rune/source/private/claude-usage",
+          title: "claude-usage",
+        }),
+      ]),
+    );
+    const b = block("s1");
+    expect(b.querySelector(".live-proj")!.textContent).toBe("claude-usage");
+    // The cell stays and goes EMPTY: it is the only growing child of
+    // `.live-main`, so dropping it slid the model pill and the age left against
+    // the project name — an untitled row's `working 2m` at a different x than
+    // every titled row around it. (The phone sheet hides it at `:empty`.)
+    const t = b.querySelector<HTMLElement>(".live-title")!;
+    expect(t.textContent).toBe("");
+  });
+
+  test("a session with a real title of its own keeps it", () => {
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          project: "/Users/rune/source/private/claude-usage",
+          title: "Investigate Claude usage display information",
+        }),
+      ]),
+    );
+    expect(block("s1").querySelector(".live-title")!.textContent).toBe(
+      "Investigate Claude usage display information",
+    );
   });
 });
 

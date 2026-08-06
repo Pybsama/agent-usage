@@ -2850,6 +2850,11 @@ export const INDEX_HTML = `<!doctype html>
     .live-main { flex: 1 1 100%; min-width: 0; flex-wrap: wrap; row-gap: 1px; }
     .live-main .live-proj { flex: 0 1 auto; max-width: 100%; }
     .live-main .live-title { flex: 1 1 100%; min-width: 0; order: 2; padding-left: 20px; }
+    /* An UNTITLED session's title cell is emitted empty, to hold the desktop's
+       trailing column (see liveRow). Here that cell is a whole line, so an
+       empty one is a blank line per row on the panel with the least vertical
+       room there is. */
+    .live-main .live-title:empty { display: none; }
     /* Everything that is not the project or the title stays on line 1. */
     .live-main .live-attach, .live-main .live-age { order: 1; }
     .live-main .live-age { margin-left: auto; }

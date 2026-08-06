@@ -682,12 +682,30 @@ function liveAgentsSummary(agents: LiveAgentRow[]): HTMLElement {
  * N−1 — the exact misroute the whole swap machinery exists to prevent. A quiet
  * main loop says so, in the same muted voice the parent row uses for idle.
  */
-function liveMainRow(s: LiveSession): HTMLElement {
+function liveMainRow(s: LiveSession, agents: LiveAgentRow[]): HTMLElement {
   const kid = el("div", { class: "live-kid" });
   const row = el("div", { class: "live-krow main" });
   row.dataset.parentRow = "";
   row.append(el("span", { class: "live-kdot main" }));
   row.append(el("span", { class: "live-ktype" }, "main loop"));
+  // THE MODEL, so the tier split of a delegating session (a Fable main loop
+  // over four Opus finders) is legible inside the block rather than off the
+  // pill at the far right of the row above. It is NOT a column and must not be
+  // described as one: these rows are flex, with no shared track, so this label
+  // sits at whatever x `main loop` leaves it and a child's sits after a type
+  // and an optional launch label. Near its children's, not aligned with them.
+  //
+  // TWO VOCABULARIES meet here and neither is wrong. This value is
+  // the status line's display name ("Fable 5", "Opus 5 (1M context)"), the only
+  // form a heartbeat carries; a child's is a raw model id with `claude-`
+  // stripped ("opus-5"), the only form its usage rows carry. Normalizing either
+  // way would mean inventing a name for a model this dashboard was told about
+  // rather than one it read.
+  if (s.model) {
+    const model = el("span", { class: "live-kmodel" }, s.model);
+    model.title = `this session's main loop is running ${s.model}`;
+    row.append(model);
+  }
   if (s.toolName) {
     row.append(
       toolTail(
@@ -699,10 +717,36 @@ function liveMainRow(s: LiveSession): HTMLElement {
       ),
     );
   } else {
-    const idle = el("span", { class: "live-tool idle" }, "—");
+    // NO TOOL TAIL, and the row says WHY rather than drawing a dash. A null
+    // tail on a WORKING session that has fanned out is the ordinary shape of
+    // delegation — the loop dispatched its agents and is waiting on them, which
+    // is a fact worth reading, not an absence.
+    //
+    // ONLY while the session is working, and the two other states are why. A
+    // `needs-attention` row is stopped at a permission prompt: its parent line
+    // says "waiting for you", and this row claiming a wait on the fan-out one
+    // line below it would be two contradictory accounts of the same blocked
+    // loop. An `idle` row is not waiting on anything either — a background
+    // agent may still be running under a session whose turn has ended. Both
+    // keep the dash, which claims nothing.
+    //
+    // Counted over EVERY agent the payload carries, not over the ones this
+    // block happens to draw: the `+N more` cap is a rendering limit, and a main
+    // loop waiting on 9 agents with 6 rows shown is still waiting on 9.
+    const waiting =
+      s.state === "working" ? agents.filter((a) => a.state === "running").length : 0;
+    const many = waiting !== 1;
+    const idle = el(
+      "span",
+      { class: "live-tool idle" },
+      waiting > 0 ? `waiting on ${waiting} subagent${many ? "s" : ""}` : "—",
+    );
     idle.title =
-      "this session's own loop is between tool calls — its subagents below are " +
-      "what is running";
+      waiting > 0
+        ? `this session's own loop is between tool calls while ${waiting} of its ` +
+          `subagents ${many ? "run" : "runs"} — the rows below are what is working`
+        : "this session's own loop is between tool calls — its subagents below are " +
+          "what is running";
     row.append(idle);
   }
   // AN EMPTY RAIL, and it is not decoration. `liveRail`'s invariant is that
@@ -1004,7 +1048,32 @@ export function liveRow(
     projEl.title = `${s.project ?? proj} — project not ingested yet, showing the session's working dir`;
   }
   main.append(projEl);
-  main.append(el("span", { class: "live-title" }, s.title ?? s.sessionId.slice(0, 8)));
+  // THE TITLE, unless it would print the project name a second time.
+  //
+  // `/api/live`'s title precedence ends in the basename of the session's cwd
+  // (routes.ts), which is the string `projectLabel` just rendered one cell to
+  // the left — so an UNTITLED session drew `claude-usage  claude-usage` and
+  // told the reader nothing twice. Untitled is not a rare state: 1018 of the
+  // 17.7k sessions in the corpus have no harvested title, because
+  // `firstUserTextFromEntry` skips a `<command-name>` line and a session
+  // launched as `/fable-orchestrate …` never types a prose prompt for the
+  // scanner to keep.
+  //
+  // Blanked rather than substituted: this panel has no second name for a
+  // session, and the row is still identified by the project, the model and the
+  // attach chip.
+  //
+  // But the CELL STAYS, empty, and that is the part worth stating. `.live-title`
+  // is the only growing child of `.live-main`, so removing it entirely let the
+  // model pill and the age slide left against the project name — untitled rows
+  // then carried their `working 2m` at a different x than every titled row
+  // above and below them, on a panel whose whole layout argument is that a
+  // reader scans one column. An empty elastic cell holds the column.
+  // (On a phone that cell is a LINE of its own — `.live-main .live-title` is
+  // `flex: 1 1 100%` there — so the stylesheet hides it at `:empty`, where an
+  // empty line would be pure scroll.)
+  const title = s.title ?? s.sessionId.slice(0, 8);
+  main.append(el("span", { class: "live-title" }, title === proj ? "" : title));
   // THE ATTACH LINK (live-attach Tier 1): this session's terminal, one click
   // away, served by the host's own ttyd. Drawn only when the host has a ttyd
   // base AND the session reported a zmx name; neither half is guessable, so a
@@ -1245,7 +1314,7 @@ export function liveRow(
   if (!tree) return block;
 
   const kids = el("div", { class: "live-kids" });
-  kids.append(liveMainRow(s));
+  kids.append(liveMainRow(s, agents));
   // Sticky expansion was already dropped up by the tree decision, where it runs
   // for a collapsed block too (`pruneLiveExpansion` only covers sessions that
   // left the payload entirely; that one is the same session, merely smaller).

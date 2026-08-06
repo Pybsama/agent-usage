@@ -267,7 +267,14 @@ tooltip at every width.
 
 1. **`.live-main`** — who the row is: state dot, project, title, model pill,
    age. It takes the leftover width (`flex: 1 1 0%`), and the **title** is the
-   one thing in it that ellipsises. Everything beside the title has a ceiling so
+   one thing in it that ellipsises. The title cell is emitted **empty** when the
+   title equals the project label beside it — the end of `/api/live`'s title
+   precedence is the basename of the session's cwd, so an untitled session
+   (1018 of 17.7k in the corpus: no `session_name`, and no first prose prompt to
+   harvest from a `/slash`-launched run) printed one word twice. Empty rather
+   than absent, because it is the cell that grows: dropping it slid the pill and
+   the age left against the project name. The phone sheet hides it at `:empty`,
+   where it is a line of its own. Everything beside the title has a ceiling so
    there is leftover to take: the **model pill** is capped at `20ch` (`Opus 5
    (1M context)` fits in full; anything longer ellipsises with the whole label
    in its tooltip) and may not wrap — an `Opus 5 (1M context)` breaking over two
@@ -297,8 +304,20 @@ tooltip at every width.
 3. **`.live-rail`** — the four money columns above.
 
 The `main loop` row is **unconditional** once the tree renders — it is drawn
-even when the session's own tail is null, with an em dash in the tail cell.
-Gating it on the tail made it blink in and out on the parent's turn boundary
+even when the session's own tail is null. A null tail on a **working** session
+that has fanned out is the ordinary shape of delegation, so the cell names what
+the loop is waiting for (`waiting on 4 subagents`, counted over **every** agent
+in the payload rather than the ones the `+N more` cap draws). It falls back to
+the em dash when nothing is running **and** whenever the session is not
+working — a `needs-attention` row is blocked on the reader, not on its fan-out,
+and its parent line already says so; an `idle` row's turn has ended, whatever
+outlives it. The row also carries the **session's model**, so the tier split of
+a delegating session (a Fable main loop over four Opus finders) reads inside the
+block instead of off the pill at the far right of the line above. Near its
+children's labels, not aligned with them — these rows are flex, with no shared
+track. The two labels stay in different vocabularies on purpose: this one is the
+heartbeat's display name, a child's is its raw model id.
+Gating the row on the tail made it blink in and out on the parent's turn boundary
 (the tail is null between tool calls), which shifted every agent row under it up
 one line mid-poll and sent a click aimed at row N to row N−1.
 
