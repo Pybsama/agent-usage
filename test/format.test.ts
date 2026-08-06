@@ -1978,17 +1978,26 @@ describe("parseMarkdown", () => {
     // THE REGRESSION TEST for the quadratic link arm. `[^\]\n]+` admitted `[`,
     // so every bracket started a scan to the end of the string: this exact
     // input took 5,424 ms and froze the tab (measured 2026-08-04, before the
-    // fix; 2.9 ms after). 50 ms is ~17x the fixed cost and ~1/100th of the
-    // broken one — wide enough not to flake on a loaded box, narrow enough that
-    // a return to quadratic cannot pass.
+    // fix; 2.9 ms after).
+    //
+    // The budget was 50 ms and was NOT wide enough — not merely under load. The
+    // bracket arm costs ~5 ms, but `a*`×50,000 costs 51-131 ms and the URL arm
+    // 13-72 ms on an IDLE mini (7 runs each, measured 2026-08-06); the loop
+    // below failed 3/3 there. Those two are linear and always were — they are
+    // simply the dearer arms, and the one budget was set from the cheapest.
+    //
+    // 500 ms: ~4x the dearest arm's idle worst case, so ordinary box load
+    // cannot reach it, and still ~1/10th of the quadratic 5,424 ms. A return to
+    // quadratic is seconds on a 100k-char input, so it cannot hide under this.
+    const BUDGET_MS = 500;
     const t = performance.now();
     parseMarkdown("[".repeat(100_000));
-    expect(performance.now() - t).toBeLessThan(50);
+    expect(performance.now() - t).toBeLessThan(BUDGET_MS);
     // The other arms, on their own worst inputs, on the same budget.
     for (const src of ["*".repeat(100_000), "a*".repeat(50_000), "https://a.test/(".repeat(6_250)]) {
       const t2 = performance.now();
       parseMarkdown(src);
-      expect(performance.now() - t2).toBeLessThan(50);
+      expect(performance.now() - t2).toBeLessThan(BUDGET_MS);
     }
   });
 

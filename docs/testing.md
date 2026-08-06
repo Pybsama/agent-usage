@@ -24,6 +24,15 @@ fetched.
 
 ## CI, and the gates around a restart
 
+> **CI is PAUSED as of 2026-08-06.** The repo is private, private-repo Actions
+> minutes are billed, and the account's billing is rejected — so every macOS job
+> failed at scheduling, a red X on every PR that said nothing about the diff.
+> `ci.yml`'s triggers are commented out and replaced by `workflow_dispatch`; the
+> jobs themselves are untouched. Restore the `push`/`pull_request` block when the
+> repo goes public (public repos get Actions free) or when billing is fixed.
+> **Until then the gate is local:** run `make test` and `make lint` on the exact
+> commit being merged — the same two jobs, the same commands.
+
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request,
 on **`macos-latest`** — this repo is macOS-*coupled*, not merely
 macOS-developed. `plutil` has no Linux equivalent, and `scripts/reap-sessions.sh`
