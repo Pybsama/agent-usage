@@ -14,6 +14,7 @@ import {
   REAPER_FRESH_MS,
   reaperFreshWithStartupGrace,
   sanitizeAttentionMessage,
+  sanitizeOneLine,
   TOLD_IDLE_MAX_MS,
   TOLD_IDLE_NO_REAPER_MS,
   TOMBSTONE_REVIVAL_GRACE_MS,
@@ -519,6 +520,32 @@ describe("sanitizeAttentionMessage", () => {
     expect(sanitizeAttentionMessage("y".repeat(ATTENTION_MESSAGE_MAX_CHARS))).toBe(
       "y".repeat(ATTENTION_MESSAGE_MAX_CHARS),
     );
+  });
+
+  test("strips the bare direction marks and ZWSP too", () => {
+    // LRM/RLM/ALM reorder without the paired-override ceremony above, and all
+    // three survived the first spelling of this filter verbatim.
+    for (const c of ["\u200e", "\u200f", "\u061c"]) {
+      expect(sanitizeAttentionMessage(`a${c}b`)).toBe("a b");
+    }
+    // ZWSP is invisible AND is not whitespace to `\s`, so before it was in the
+    // class a ZWSP-only line came back as a non-null, visibly-empty string —
+    // contradicting the null-on-blank contract this function states.
+    expect(sanitizeAttentionMessage("a\u200bb")).toBe("a b");
+    expect(sanitizeAttentionMessage("\u200b\u200b")).toBeNull();
+  });
+
+  test("the cap never cuts an astral pair in half", () => {
+    // Emoji are routine in model prose (`said` on /api/live), and `slice`
+    // counts UTF-16 units: cutting between the surrogates would ship a lone
+    // high half that renders as U+FFFD right before the ellipsis.
+    const out = sanitizeOneLine("x".repeat(239) + "\u{1f44d}", 240)!;
+    expect(out).toBe("x".repeat(239) + "…");
+    expect(/[\ud800-\udbff]/.test(out)).toBe(false);
+    // A pair that ends BEFORE the cut is untouched.
+    const kept = sanitizeOneLine("\u{1f44d}" + "x".repeat(300), 240)!;
+    expect(kept.length).toBe(240);
+    expect(kept.startsWith("\u{1f44d}")).toBe(true);
   });
 
   test("anything that isn't a usable string is null", () => {

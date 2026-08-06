@@ -618,12 +618,28 @@ export function sanitizeOneLine(raw: unknown, max: number): string | null {
   if (typeof raw !== "string") return null;
   // Control characters as ESCAPES, never literally: a literal NUL in a source
   // file makes git treat it as binary and makes grep stop finding this line.
-  const oneLine = raw.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim();
+  //
+  // The invisible-direction set is the overrides and isolates AND the three
+  // bare marks - LRM, RLM, ALM - which reorder just as silently and survived
+  // this filter verbatim. ZWSP joins them because it is invisible AND not
+  // whitespace to `\s`: without it a ZWSP-only line returned a blank-looking
+  // string rather than the null this function promises.
+  const oneLine = raw
+    .replace(/[\u0000-\u001f\u007f\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!oneLine) return null;
   // The ellipsis is part of the contract rather than decoration: a command cut
   // mid-token must not read as the whole command. It costs one of the `max`
   // characters, so the result is never longer than `max`.
-  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine;
+  if (oneLine.length <= max) return oneLine;
+  let cut = oneLine.slice(0, max - 1);
+  // `slice` counts UTF-16 units, so a cut landing inside an astral pair (emoji
+  // are routine in model prose) leaves a lone high surrogate that renders as
+  // U+FFFD. Drop the half instead of shipping it.
+  const lead = cut.charCodeAt(cut.length - 1);
+  if (lead >= 0xd800 && lead <= 0xdbff) cut = cut.slice(0, -1);
+  return `${cut}…`;
 }
 
 /** `sanitizeOneLine` at the needs-attention cap — the PR 4 spelling, kept. */

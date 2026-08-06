@@ -175,6 +175,26 @@ export interface LiveSession {
    */
   toolName?: string | null;
   toolSummary?: string | null;
+  /**
+   * The last thing this session's main loop SAID — the model's own words, one
+   * line, server-sanitized and capped at 240 chars — with the instant it wrote
+   * them.
+   *
+   * Served ONLY for a block the SERVER judges to nest (`!folded &&
+   * agents.length > 0`), since that is the only one with a `main loop` row to
+   * put it on, and prose over an unauthenticated route is not shipped to rows
+   * that cannot render it. Same rule as `nests` here, not the same verdict —
+   * the two `folded`s run on different clocks and can disagree at the fold
+   * boundary — so a nesting block with `said: null` is ordinary.
+   *
+   * NULL is the honest and ordinary answer, not an error: a session with no
+   * ingested prose yet, one whose last line survived sanitizing as nothing at
+   * all, one whose stored timestamp is unparseable, and any row the server did
+   * not judge to nest. A null narration falls down the ladder to the tool tail.
+   *
+   * Optional: absent entirely from a payload that predates this field.
+   */
+  said?: { text: string; atIso: string } | null;
   state: "needs-attention" | "working" | "idle";
   /** When the CURRENT state began — what "working 4m" counts from. */
   stateSinceIso: string;

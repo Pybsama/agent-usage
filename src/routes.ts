@@ -77,6 +77,7 @@ import {
   type HostResolver,
   parseAttention,
   parseHeartbeat,
+  sanitizeOneLine,
 } from "./heartbeat";
 import {
   EVENT_MAX_BYTES,
@@ -143,6 +144,18 @@ const METRICS_CACHE_MS = 60_000;
  * at it. Local-GUI-only, unlike the live ingresses, but the same door.
  */
 const CALIBRATE_MAX_BYTES = 1024;
+/**
+ * Cap for `said.text` on `/api/live` — the main loop's own last line, which
+ * replaces the tool tail as that row's narration.
+ *
+ * Twice the tool tail's 120 (`TOOL_SUMMARY_MAX_CHARS`, `events.ts`) because the
+ * two are different kinds of string: a tail is one scalar out of `tool_input`
+ * and is already a fragment, while this is prose that has to survive being cut
+ * and still read as a sentence. Held here rather than in `heartbeat.ts` since
+ * nothing on the ingress side produces it — it is a display contract of the
+ * panel, applied on the way out.
+ */
+const SAID_MAX_CHARS = 240;
 /**
  * Server-chosen bucket size (minutes) for a RESOLVED window span, so each
  * window toggle lands on a readable column count: ≤1h → 2-min buckets (30
@@ -1841,6 +1854,35 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         live.map((r) => r.sessionId),
         new Date(nowMs - agentWindowMs(maxLagMs)).toISOString(),
       );
+      // ...and ONE more for what each DELEGATING session's main loop last SAID,
+      // on the same budget rule. This is the `main loop` row's narration.
+      //
+      // FILTERED to the sessions that have agents, which is the only block that
+      // draws a main-loop row at all (`nests = !folded && agents.length > 0`,
+      // `liveview.ts`). Two reasons, and the second is the load-bearing one:
+      //
+      //  1. It cuts the query set to a small minority of live rows — 1 of 8 on
+      //     this machine right now — and this query costs ~1 ms per HEAVY
+      //     session (300+ assistant rows), every 10s per open browser.
+      //  2. It stops shipping MODEL PROSE over an unauthenticated route for
+      //     rows that provably cannot render it. `/api/live` was, until this
+      //     field, the one live route serving no verbatim transcript content;
+      //     the narrowest set that still works is the right one to join on.
+      //
+      // Deliberately NOT the `folded`-only skip `burnPerHour` uses: `folded` is
+      // computed per session ~90 lines below, long after this batch is issued,
+      // so it cannot narrow the QUERY. It narrows the EMISSION instead — see
+      // `said` in the row literal.
+      //
+      // NON-GOAL, RECORDED: the treeless-row follow-up (a main-loop line for a
+      // session with no subagents) must lift BOTH gates when it lands — this
+      // query filter and the `agents.length === 0` half of the `said` emission
+      // gate below. Lifting either alone still sends those rows `said: null`.
+      const proseBySession = store.sessionsLastProse(
+        live
+          .filter((r) => (agentsBySession.get(r.sessionId) ?? []).length > 0)
+          .map((r) => r.sessionId),
+      );
       const byHost = new Map<string, Record<string, unknown>[]>();
       // A HOST WITH A REAPER BUT NO LIVE SESSIONS IS STILL A HOST. The groups
       // below are built from live records, so a machine whose sessions have all
@@ -1980,6 +2022,39 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // stale tool name reads exactly like a live one.
           toolName: derived.lastToolName,
           toolSummary: derived.lastToolSummary,
+          // What this session's main loop last SAID, as the model wrote it —
+          // the narration the `main loop` row uses instead of the tool tail
+          // above, which names what is being touched and never what for.
+          //
+          // Gated on the client's `nests` (`!folded && agents.length > 0`,
+          // `liveview.ts`) restated, not shared: the two `folded`s run on
+          // different clocks (`isFoldedIdle` here, `liveFolds` there) and can
+          // disagree at the `IDLE_FOLD_MS` boundary, so this is the same RULE,
+          // not the same verdict. `agents.length` is the load-bearing half —
+          // the batch above is filtered on the wider pre-fold `agentsBySession`,
+          // since `folded` does not exist yet at that point. `folded ||` is
+          // unreachable today (folding needs 30 min quiet, `agents` needs
+          // activity inside `agentWindowMs`, ~5.5 min) and kept because those
+          // two bounds are tuned separately.
+          //
+          // SANITIZED, not merely escaped, in exactly ONE call: a text node
+          // covers HTML (which is why `toolSummary` is raw) but not the C0
+          // controls and BIDI overrides that let a line forge the rows around
+          // it, and ingest strips only the two snippet markers. A second
+          // `sanitizeOneLine` would re-cap and eat the ellipsis. Null for an
+          // all-whitespace result is the no-prose null: fall to the tool tail.
+          //
+          // `atIso` is the one field here with no ingress validation —
+          // `message_text.timestamp` is NOT NULL but copied verbatim from the
+          // JSONL, defaulting to `""` (`parse.ts`). Unparseable drops the whole
+          // field: a consumer doing `Date.parse(said.atIso)` never gets NaN.
+          said: (() => {
+            if (folded || agents.length === 0) return null;
+            const prose = proseBySession.get(rec.sessionId);
+            if (!prose || !Number.isFinite(Date.parse(prose.atIso))) return null;
+            const text = sanitizeOneLine(prose.text, SAID_MAX_CHARS);
+            return text === null ? null : { text, atIso: prose.atIso };
+          })(),
           state: derived.state,
           stateSinceIso: new Date(derived.sinceMs).toISOString(),
           // The hook's own words, sanitized and capped ("Claude needs your

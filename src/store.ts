@@ -2947,6 +2947,97 @@ export class SqliteStore
   }
 
   /**
+   * The LAST thing each of these sessions' main loops SAID, in ONE query — the
+   * newest `message_text` row of kind `assistant` per session, raw.
+   *
+   * The live panel's `main loop` row narrated itself with the last PreToolUse
+   * tail (`Bash cat > …/scratchpad/pr`), which says what the loop is touching
+   * and never what it is doing. The model's own last line is already ingested
+   * here, so this is a read, not a new collection.
+   *
+   * `kind = 'assistant'` is the MAIN LOOP's prose specifically, and needs no
+   * agent filter: a subagent's transcript is excluded from this table at FILE
+   * level by the text sink (`isSubagentTranscript`), so an `assistant` row
+   * under a session id is that session's own loop talking. `session_id` is
+   * nullable in the schema; `IN (?…)` never matches a null, so those rows are
+   * out by construction.
+   *
+   * ORDERED `timestamp DESC, id DESC`, and the tiebreak is not decoration:
+   * `id` is insertion order and only NEAR-chronological (see the table's own
+   * header — resumed sessions replay uuids, and a re-read walks files by
+   * mtime), so neither column alone is a total order. Measured over the live
+   * corpus on 2026-08-06: the two orderings pick the same row for all 17547
+   * sessions that have prose, so the tiebreak buys determinism rather than a
+   * different answer — which is exactly why it is cheap to keep.
+   *
+   * BATCHED, on the `/api/live` handler's rule that nothing per-session is
+   * queried in a loop (`sessionActivitySpans`, `liveSessionAgents`). The shape
+   * is a MAX over a sort KEY rather than a `ROW_NUMBER()` window: the key is a
+   * short string, so the grouping never sorts a candidate's `text` (up to 8 KB,
+   * `MESSAGE_TEXT_MAX_BYTES`) at all, where the window form orders whole rows
+   * through a temp B-tree. Measured against the eight heaviest sessions in the
+   * real corpus (228-338 assistant rows each, 2026-08-06): window form 3.14
+   * ms/session, this form 1.00 ms/session. Both return the identical row for
+   * all 400 heaviest sessions.
+   *
+   * Only the WINNERS' text is fetched, by rowid, and CLIPPED to 4096 BYTES:
+   * unclipped, this join materialized 470 KB-1.17 MB per request at panel scale
+   * to deliver ≤240 chars of survivors. The clip goes through BLOB rather than
+   * `substr(text, …)` because SQLite's TEXT string functions stop at the first
+   * NUL, which would truncate a NUL-bearing line instead of leaving that NUL
+   * for the caller's sanitizer to turn into a space (no corpus row holds one;
+   * this keeps a contract, it does not chase a case). 4096 bytes is ≥1024 chars
+   * at UTF-8's worst, so a sequence cut in half is always past the 240 cap.
+   *
+   * The key is `timestamp ! zero-padded id`, and the id is read back off the
+   * END of the string (`substr(…, -19)`), so the decode depends on neither the
+   * timestamp's width nor the separator. 19 digits is a decade of headroom over
+   * the corpus (max id 267736) and stays inside a 64-bit integer.
+   *
+   * The separator is `!` (0x21) because it must sort BELOW every character an
+   * ISO stamp can hold (`+`, 0x2B, is the lowest): with a higher one a
+   * strict-prefix stamp (`…T10:00:00`) beats the longer, later
+   * `…T10:00:00.500Z`. INVARIANT, stated plainly: this key — and the
+   * `timestamp DESC` it mirrors — is chronological only while the stamps share
+   * one format. Ingest writes `message_text.timestamp` verbatim from the JSONL
+   * (`parse.ts`); all 17547 corpus stamps are 24 chars today, and nothing
+   * enforces that.
+   *
+   * Text is returned RAW — clipped as above, stripped of the two snippet-marker
+   * controls on ingest (`truncateMessageText`), and nothing else.
+   * Sanitizing for a one-line row is the CALLER's job, because "one line, 240
+   * chars, no BIDI" is a display contract of the panel and not a property of
+   * the corpus. Sessions with no prose row are simply ABSENT from the map.
+   */
+  sessionsLastProse(sessionIds: string[]): Map<string, { text: string; atIso: string }> {
+    const out = new Map<string, { text: string; atIso: string }>();
+    if (!sessionIds.length) return out;
+    // Placeholders, not interpolation: these ids arrive from an unauthenticated
+    // ingress. Bounded by the heartbeat store's global session cap, well under
+    // SQLite's parameter limit — the same argument `sessionActivitySpans` makes.
+    const holes = sessionIds.map(() => "?").join(",");
+    const rows = this.db
+      .query(
+        `SELECT m.session_id AS sessionId, m.timestamp AS atIso,
+                CAST(substr(CAST(m.text AS BLOB), 1, 4096) AS TEXT) AS text
+         FROM message_text m
+         JOIN (
+           SELECT CAST(substr(MAX(printf('%s!%019d', timestamp, id)), -19) AS INTEGER) AS id
+           FROM message_text
+           WHERE session_id IN (${holes}) AND kind = 'assistant'
+           GROUP BY session_id
+         ) w ON w.id = m.id`,
+      )
+      .all(...(sessionIds as never[])) as {
+      sessionId: string;
+      atIso: string;
+      text: string;
+    }[];
+    for (const r of rows) out.set(r.sessionId, { text: r.text, atIso: r.atIso });
+    return out;
+  }
+
+  /**
    * Totals for ONE session over `[fromIso, toIso)` — `usageBetween` narrowed to
    * a session, for the live panel's per-session $/h chip.
    *

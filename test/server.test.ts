@@ -4983,6 +4983,114 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(s.lastAdvancedAtMs).toBeNull();
   });
 
+  test("/api/live carries `said` — the main loop's own last line, sanitized", async () => {
+    const nowMs = Date.now();
+    const arow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+      dedupKey: `${over.messageId} req`,
+      requestId: "req",
+      timestamp: new Date(nowMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "said-yes",
+      sourceFile: "/nowhere/agent.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...over,
+    });
+    const prose = (sessionId: string, uuid: string, text: string, tsMs = nowMs - 20_000) => {
+      store.upsertText({
+        sessionId,
+        uuid,
+        kind: "assistant" as const,
+        project: "/Users/rune/source/private/torrent-manager",
+        host: "test-host",
+        timestamp: new Date(tsMs).toISOString(),
+        text,
+      });
+      return new Date(tsMs).toISOString();
+    };
+
+    // Six delegating sessions — each has a RUNNING agent, so each draws a
+    // `main loop` row and is therefore in the query set. The folded-WITH-agents
+    // case is not covered because it is unreachable through this route: folding
+    // needs 30 min of quiet (`IDLE_FOLD_MS`) and an agent needs activity inside
+    // `agentWindowMs` (~5.5 min), so the `folded ||` half of the emission gate
+    // is defensive rather than load-bearing (see the gate's own comment).
+    for (const sid of [
+      "said-yes",
+      "said-dirty",
+      "said-long",
+      "said-blank",
+      "said-none",
+      "said-nots",
+    ]) {
+      store.upsert(arow({ messageId: `${sid}-run`, sessionId: sid, agentId: `ag-${sid}` }));
+      store.upsertAgentType({ agentId: `ag-${sid}`, agentType: "opus-finder" });
+      expect((await beat(hbBody({ sessionId: sid }))).status).toBe(200);
+    }
+    // ...and one with NO agents at all, which has prose and must still send null.
+    store.upsert(arow({ messageId: "said-solo-main", sessionId: "said-solo", agentId: null }));
+    expect((await beat(hbBody({ sessionId: "said-solo" }))).status).toBe(200);
+
+    // The newest assistant line wins; the older one is not the narration.
+    prose("said-yes", "p-old", "An older thing I said.", nowMs - 60 * 60_000);
+    const atIso = prose("said-yes", "p-new", "Rebuilt the index and re-ran the suite.");
+    // Control characters and BIDI overrides are STRIPPED, not escaped: a text
+    // node covers HTML, and neither of these has a rendering that is honest on
+    // a one-line row. Whitespace collapses in the same pass.
+    prose("said-dirty", "p-dirty", "Line one.\n\n\tLine two ‮reversed‬  after.");
+    // The cap is 240 with the ellipsis INSIDE it, so a cut line is never longer
+    // than the contract and never reads as a whole one.
+    prose("said-long", "p-long", "x".repeat(900));
+    // Prose that sanitizes to NOTHING is the same null as no prose at all —
+    // both mean "nothing was said", and the panel falls to the tool tail.
+    prose("said-blank", "p-blank", "  \n\t‪  ");
+    prose("said-solo", "p-solo", "This session has no subagents.");
+    // `atIso` is the one field on the wire with no ingress validation: the
+    // column is NOT NULL but ingest copies the JSONL stamp verbatim and
+    // defaults it to "" (`parse.ts`). Unparseable drops the WHOLE field — a
+    // consumer doing `Date.parse(said.atIso)` must never be handed a NaN.
+    store.upsertText({
+      sessionId: "said-nots",
+      uuid: "p-nots",
+      kind: "assistant" as const,
+      project: "/Users/rune/source/private/torrent-manager",
+      host: "test-host",
+      timestamp: "",
+      text: "Said at no time at all.",
+    });
+
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const byId = new Map<string, any>(
+      body.hosts.flatMap((h: any) => h.sessions).map((s: any) => [s.sessionId, s]),
+    );
+
+    expect(byId.get("said-yes").said).toEqual({
+      text: "Rebuilt the index and re-ran the suite.",
+      atIso,
+    });
+    expect(byId.get("said-dirty").said.text).toBe("Line one. Line two reversed after.");
+    const long = byId.get("said-long").said.text;
+    expect(long.length).toBe(240);
+    expect(long.endsWith("…")).toBe(true);
+    // Explicit null, never a missing key or an empty string: a client reading
+    // `said?.text` and one reading `said === null` must agree.
+    expect(byId.get("said-blank").said).toBeNull();
+    expect(byId.get("said-none").said).toBeNull();
+    expect(byId.get("said-nots").said).toBeNull();
+    expect(JSON.stringify(body)).not.toContain("Said at no time at all.");
+    // The privacy half of the filter. This session HAS prose in the DB and is
+    // live — it is null because a block with no agents draws no `main loop`
+    // row, so its prose has nowhere to go and does not go on the wire.
+    expect(byId.get("said-solo").agents).toEqual([]);
+    expect(byId.get("said-solo").said).toBeNull();
+    expect(JSON.stringify(body)).not.toContain("This session has no subagents.");
+  });
+
   test("a delegation-only session reaches working through signal 3 alone", async () => {
     // The acceptance case, with signal 2 provably out of the way: this session
     // has NO main-loop rows in the window at all (its only recent rows are its

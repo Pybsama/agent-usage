@@ -1082,6 +1082,113 @@ describe("sessionActivitySpans", () => {
   });
 });
 
+describe("sessionsLastProse", () => {
+  const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
+  const text = (
+    over: Partial<MessageTextRecord> & Pick<MessageTextRecord, "uuid" | "text">,
+  ): MessageTextRecord => ({
+    sessionId: "s1",
+    kind: "assistant",
+    project: "/Users/rune/source/private/torrent-manager",
+    host: "h",
+    timestamp: iso(0),
+    ...over,
+  });
+
+  test("ONE query returns each session's newest assistant line, raw", () => {
+    const store = new SqliteStore(join(dir, "prose.db"), { host: "h" });
+    const oldIso = iso(60 * 60_000);
+    const newIso = iso(30_000);
+    store.upsertText(text({ uuid: "u1", timestamp: oldIso, text: "First thing I said." }));
+    store.upsertText(text({ uuid: "u2", timestamp: newIso, text: "Last thing I said." }));
+    // A typed prompt and the paths sink are NOT the main loop talking, even
+    // when they are the session's newest rows.
+    store.upsertText(text({ uuid: "u3", kind: "user", timestamp: iso(1_000), text: "do the thing" }));
+    store.upsertText(text({ uuid: "u4", kind: "paths", timestamp: iso(1_000), text: "src/store.ts" }));
+    store.upsertText(text({ uuid: "u5", sessionId: "s2", timestamp: iso(10_000), text: "Other session." }));
+
+    const map = store.sessionsLastProse(["s1", "s2"]);
+    expect(map.get("s1")).toEqual({ text: "Last thing I said.", atIso: newIso });
+    expect(map.get("s2")!.text).toBe("Other session.");
+    // Returned RAW: capping and one-lining are the panel's contract, not this
+    // method's — `/api/live` is where `sanitizeOneLine` runs.
+    store.upsertText(text({ uuid: "u6", sessionId: "s3", timestamp: iso(1), text: "  a\nb  " }));
+    expect(store.sessionsLastProse(["s3"]).get("s3")!.text).toBe("  a\nb  ");
+    store.close();
+  });
+
+  test("a session with no prose is ABSENT, and an empty batch queries nothing", () => {
+    const store = new SqliteStore(join(dir, "prose-none.db"), { host: "h" });
+    // Rows of every OTHER kind — the "no ingested prose yet" case the panel
+    // renders as null, which must not be confused with an empty string.
+    store.upsertText(text({ uuid: "u1", kind: "user", text: "hello" }));
+    store.upsertText(text({ uuid: "u2", kind: "paths", text: "src/a.ts" }));
+    expect(store.sessionsLastProse(["s1"]).has("s1")).toBe(false);
+    expect(store.sessionsLastProse(["never-seen"]).size).toBe(0);
+    expect(store.sessionsLastProse([]).size).toBe(0);
+    store.close();
+  });
+
+  test("ties on timestamp break on id DESC — insertion order, not text order", () => {
+    // `id` is only NEAR-chronological, so neither column alone is a total
+    // order. Same-instant rows are the case where the tiebreak is the whole
+    // answer: without it SQLite may return either row, and the panel would
+    // flip its narration between two 10s polls.
+    const store = new SqliteStore(join(dir, "prose-tie.db"), { host: "h" });
+    const at = iso(5_000);
+    store.upsertText(text({ uuid: "t1", timestamp: at, text: "written first" }));
+    store.upsertText(text({ uuid: "t2", timestamp: at, text: "written second" }));
+    store.upsertText(text({ uuid: "t3", timestamp: at, text: "written third" }));
+    for (let i = 0; i < 5; i++) {
+      expect(store.sessionsLastProse(["s1"]).get("s1")!.text).toBe("written third");
+    }
+    store.close();
+  });
+
+  test("a strict-prefix timestamp does not out-sort the longer, later one", () => {
+    // The sort key is `timestamp <sep> id` compared as TEXT, so the separator
+    // has to rank BELOW every character an ISO stamp can hold (`+`, 0x2B) —
+    // otherwise `…T10:00:00` beats `…T10:00:00.500Z` on the separator alone.
+    // Ingest writes the stamp verbatim from the JSONL, so mixed widths are a
+    // corpus property, not an impossibility.
+    const store = new SqliteStore(join(dir, "prose-prefix.db"), { host: "h" });
+    store.upsertText(text({ uuid: "p1", timestamp: "2026-08-06T10:00:00", text: "earlier, shorter" }));
+    store.upsertText(text({ uuid: "p2", timestamp: "2026-08-06T10:00:00.500Z", text: "later, longer" }));
+    expect(store.sessionsLastProse(["s1"]).get("s1")!.text).toBe("later, longer");
+    store.close();
+  });
+
+  test("the winner's text is clipped in SQLite, well past the caller's cap", () => {
+    // Only the caller's 240 chars survive, so carrying a full 8 KB row per
+    // session through the join was 470 KB-1.17 MB of text per request at panel
+    // scale. The clip is 4096 BYTES = at least 1024 chars, four caps deep.
+    const store = new SqliteStore(join(dir, "prose-clip.db"), { host: "h" });
+    store.upsertText(text({ uuid: "c1", text: "z".repeat(6000) }));
+    expect(store.sessionsLastProse(["s1"]).get("s1")!.text.length).toBe(4096);
+    // Clipped through BLOB on purpose: SQLite's TEXT string functions stop at
+    // the first NUL, so a plain `substr(text, …)` would cut the line there
+    // instead of leaving the NUL for the caller's sanitizer to turn into a
+    // space — which is the contract /api/live's dirty-prose case asserts.
+    const nul = String.fromCharCode(0);
+    store.upsertText(text({ uuid: "c2", sessionId: "s2", text: `head${nul}tail` }));
+    expect(store.sessionsLastProse(["s2"]).get("s2")!.text).toBe(`head${nul}tail`);
+    store.close();
+  });
+
+  test("session ids go in as PARAMETERS, and a null session_id never matches", () => {
+    const store = new SqliteStore(join(dir, "prose-inj.db"), { host: "h" });
+    store.upsertText(text({ uuid: "u1", text: "mine" }));
+    // `session_id` is nullable in the schema; `IN (?…)` matches no null.
+    store.upsertText(text({ uuid: "u2", sessionId: null, text: "orphan" }));
+    expect(store.sessionsLastProse([null as unknown as string]).size).toBe(0);
+    // An id shaped like SQL is an id, not syntax — it simply matches nothing.
+    const hostile = "s1' OR '1'='1";
+    expect(store.sessionsLastProse([hostile]).size).toBe(0);
+    expect(store.sessionsLastProse([hostile, "s1"]).get("s1")!.text).toBe("mine");
+    store.close();
+  });
+});
+
 describe("pre-agent-attribution DB migration", () => {
   test("adds agent_id, backfills from subagent paths, resets main cursors", () => {
     const dbPath = join(dir, "old.db");
