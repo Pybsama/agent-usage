@@ -19,13 +19,14 @@ import {
   MAX_SIGNAL_SKEW_MS,
   REMOTE_SIGNAL_LAG_MS,
   signalLagByHost,
+  toolsSinceProse,
   WORKING_WINDOW_MS,
   type AgentToolTail,
   type LiveSessionState,
   type LiveSignals,
 } from "../src/livestate";
 import { HeartbeatStore, parseHeartbeat, type Heartbeat } from "../src/heartbeat";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -72,6 +73,10 @@ const NO_ATTENTION = {
   lastToolSummary: null,
   agentSeen: {},
   agentTool: {},
+  // No main-loop tool call observed, and the ring has been watching since T0 —
+  // these cases predate the counter and none of them asserts on it.
+  toolRing: [],
+  proseRingSinceMs: T0,
 } satisfies Partial<LiveSessionState>;
 
 /** No DB signals, local host — counters alone decide. */
@@ -866,12 +871,65 @@ describe("derived state across a mirror reload", () => {
       // A deploy restarts the process; the store reloads from the mirror.
       const b = new HeartbeatStore({ path });
       const reloaded = b.entries(nowMs)[0]!;
-      expect(reloaded.derived).toEqual(working);
+      // Every field survives the round trip EXCEPT `proseRingSinceMs`, which is
+      // re-dated to the load's own clock on purpose — it is a statement about
+      // what THIS process has observed, and the ring it vouches for is not
+      // restored at all. Asserted separately in the ring's own test below;
+      // pinned to the mirrored value here so the rest can be compared whole.
+      expect(reloaded.derived!.proseRingSinceMs).toBeGreaterThanOrEqual(nowMs);
+      expect({ ...reloaded.derived!, proseRingSinceMs: working.proseRingSinceMs }).toEqual(working);
       // ...so the very next beat is compared against real counters (rather than
       // reading idle for one beat) and "working 4m" keeps counting.
       const next = liveState(reloaded.derived, hb({ sessionCostUSD: 9 }) , QUIET, nowMs + 10_000);
       expect(next.state).toBe("working");
       expect(next.sinceMs).toBe(nowMs - 240_000);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the tool ring never reaches the FILE, and a reload re-dates its window", () => {
+    // `mirror()` stringifies WHOLE records, so every field of LiveSessionState
+    // is a field of heartbeats.json unless it is taken out on the way. This one
+    // is: 64 numbers per session in a file rewritten on a timer and re-read by
+    // every deploy, holding observations a new process cannot vouch for.
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-toolring-"));
+    const path = join(dir, "heartbeats.json");
+    try {
+      const nowMs = Date.now();
+      const a = new HeartbeatStore({ path, mirrorIntervalMs: 0 });
+      const beat = parseHeartbeat(hb() as unknown)!;
+      a.record(beat, { host: "macpro", via: "alias" }, nowMs);
+      const rec = a.entries(nowMs)[0]!;
+      // A FULL ring of distinctive instants, so a leak is findable in the bytes
+      // rather than merely in a parsed field.
+      const ring = Array.from({ length: 64 }, (_, i) => 1_777_000_000_000 + i);
+      a.setDerived(
+        rec,
+        { ...liveState(null, beat, QUIET, nowMs), toolRing: ring, proseRingSinceMs: nowMs - 600_000 },
+        nowMs,
+      );
+      a.mirror(nowMs, true);
+
+      const bytes = readFileSync(path, "utf8");
+      expect(bytes).not.toContain("toolRing");
+      for (const at of ring) expect(bytes).not.toContain(String(at));
+
+      // On the way back: no ring, and the observation window re-dated to the
+      // LOAD's clock. A restored `proseRingSinceMs` would vouch for a window
+      // this process never watched, and the resulting `toolsSince: 0` on a busy
+      // delegating session is the false idle-blocked reading the whole guard
+      // exists to prevent.
+      const b = new HeartbeatStore({ path });
+      const reloaded = b.entries(Date.now())[0]!.derived!;
+      expect(reloaded.toolRing).toEqual([]);
+      expect(reloaded.proseRingSinceMs).not.toBe(nowMs - 600_000);
+      expect(reloaded.proseRingSinceMs).toBeGreaterThanOrEqual(nowMs);
+      // ...so the sentence that predates the restart reads UNKNOWN, not zero —
+      // and so does one written in the minutes right after it, since the window
+      // only starts vouching a skew allowance in.
+      expect(toolsSinceProse(reloaded, nowMs - 300_000, nowMs)).toBeNull();
+      expect(toolsSinceProse(reloaded, nowMs + 10_000, nowMs + 10_000)).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

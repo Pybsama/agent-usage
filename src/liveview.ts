@@ -195,6 +195,25 @@ export interface LiveSession {
    * Optional: absent entirely from a payload that predates this field.
    */
   said?: { text: string; atIso: string } | null;
+  /**
+   * How many MAIN-LOOP tool calls the server has seen at or after `said.atIso`
+   * — the honesty counter beside the narration, since a sentence said a second
+   * ago and one said twenty tool calls ago read identically.
+   *
+   * NULL is UNKNOWN and nothing else: no sentence to count from (`said` null,
+   * same gate), a ring that cannot vouch for the sentence's aftermath (the
+   * minutes after a restart — the ring is memory-only, the tail beside it is
+   * restored from disk), or a sender clock too far from the server's to
+   * compare. **A null is not a zero**: `0` is a claim — the ring was watching
+   * and the loop did nothing — and it is the reading that would justify calling
+   * the row blocked. Render the two differently or the field is pointless.
+   *
+   * A LOWER BOUND by construction (hook POSTs are fire-and-forget) and capped
+   * at 64, the size of the ring behind it — draw a 64 as `64+`.
+   *
+   * Optional: absent entirely from a payload that predates this field.
+   */
+  toolsSince?: number | null;
   state: "needs-attention" | "working" | "idle";
   /** When the CURRENT state began — what "working 4m" counts from. */
   stateSinceIso: string;

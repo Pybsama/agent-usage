@@ -594,6 +594,79 @@ export function liveAgentTools(
 const MAX_IN_TOOL = 64;
 
 /**
+ * Ceiling on the main loop's tool-call ring — the `toolsSince` honesty counter.
+ *
+ * The ring is a WINDOW, not a history, and this number is the whole contract:
+ * the count it feeds saturates here, so a session that has made 200 calls since
+ * its last sentence reports 64, which renders as `64+` once a row lands that
+ * draws it (no client does yet). The cap is therefore a rendering fact and not
+ * merely an internal bound — the count and the label cannot disagree if there
+ * is only one number behind them.
+ *
+ * 64 is `MAX_IN_TOOL`'s reasoning applied to a different quantity: the ring is
+ * fed by the same unauthenticated ingress, and while it is stripped from the
+ * mirror (see `mirror()` in heartbeat.ts) it still lives in a per-session map
+ * with a per-host ceiling. Anything past 64 is the same sentence to a reader —
+ * "it has been busy and has not said anything since" — so a bigger ring would
+ * buy memory and no information.
+ */
+export const MAX_TOOL_RING = 64;
+
+/**
+ * How many main-loop tool calls this server has seen at-or-after `saidAtMs` —
+ * the `toolsSince` counter — or NULL when the ring cannot honestly answer.
+ *
+ * `saidAtMs` is `Date.parse(said.atIso)`: a transcript timestamp, written by
+ * the same machine whose `capturedAt` fills the ring. That is why the count is
+ * EXACT — no skew window in either direction. A grace period was tried and
+ * measured: 30 s of it counted work done BEFORE the sentence on 78% of lines,
+ * which turns the honesty counter into the thing it exists to detect.
+ *
+ * TWO ways to get a NULL, and they are one statement: the sentence sits outside
+ * the stretch of time this ring can vouch for, so the answer is "unknown"
+ * rather than a zero — see `proseRingSinceMs` for what a false zero costs.
+ *
+ *  - COLD RING, the restart case: `saidAtMs` is not provably at-or-after
+ *    `proseRingSinceMs`. The skew allowance is ADDED to the window's start, not
+ *    subtracted, and that direction is the whole guard — these are two
+ *    machines' clocks, so only a sentence a full `MAX_SIGNAL_SKEW_MS` inside
+ *    the window certainly had its aftermath watched. Subtracting admitted a
+ *    sentence up to 30 s OLDER than the ring's start, which then scored 0
+ *    against an empty ring: precisely the false idle-blocked reading this
+ *    exists to prevent. The cost is the safe one — a sentence within 30 s of a
+ *    ring's birth reads `null` for that window.
+ *  - FUTURE SENTENCE: `saidAtMs` is more than `MAX_SIGNAL_SKEW_MS` past this
+ *    server's own clock. Ring entries are clamped to `nowMs +
+ *    MAX_SIGNAL_SKEW_MS` on the way in and `saidAtMs` is not clamped at all, so
+ *    a sender running minutes fast parks every entry below every sentence and a
+ *    busy loop reads a PERMANENT 0 — which the cold-ring test cannot catch,
+ *    since a future sentence is trivially inside the window. A sentence
+ *    claiming a future this server cannot verify is unknown.
+ *
+ * The allowance is in both guards and in NEITHER direction of the count, which
+ * is not an inconsistency: the guards are cross-CLOCK "is this sentence inside
+ * our window" tests, where a hard edge flips on ordinary NTP drift; the count
+ * is a same-clock comparison, where a window can only manufacture calls.
+ *
+ * The result is a LOWER BOUND by construction — events can be shed by a
+ * fire-and-forget POST, and the ring saturates at `MAX_TOOL_RING`. That is the
+ * right direction to be wrong in for a counter whose job is to say "it has been
+ * busy since it spoke".
+ */
+export function toolsSinceProse(
+  s: LiveSessionState,
+  saidAtMs: number,
+  nowMs: number,
+): number | null {
+  if (!Number.isFinite(saidAtMs)) return null;
+  if (saidAtMs < s.proseRingSinceMs + MAX_SIGNAL_SKEW_MS) return null;
+  if (saidAtMs > nowMs + MAX_SIGNAL_SKEW_MS) return null;
+  let n = 0;
+  for (const atMs of s.toolRing) if (atMs >= saidAtMs) n++;
+  return n;
+}
+
+/**
  * Ceiling on remembered subagent ids per session (PR 8).
  *
  * The set exists to answer one question — "did this session ever launch the
@@ -631,6 +704,12 @@ export function emptyLiveState(nowMs: number): LiveSessionState {
     lastToolSummary: null,
     agentSeen: {},
     agentTool: {},
+    toolRing: [],
+    // This record's ring starts observing NOW — which is the honest statement
+    // for a record created by an event just as much as for one restored from
+    // the mirror, and is what makes a sentence older than this instant read as
+    // "outside our window" rather than as "nothing has happened since".
+    proseRingSinceMs: nowMs,
   };
 }
 
@@ -941,6 +1020,38 @@ export function applyHookEvent(
       if (!ev.agentId && ev.toolUseId && Object.keys(next.inTool).length < MAX_IN_TOOL) {
         next.inTool = { ...next.inTool, [ev.toolUseId]: nowMs };
       }
+      // The `toolsSince` ring, appended HERE AND ONLY HERE — see `toolRing`.
+      // This branch IS the dedupe against the Pre/Post pair the tool tail is
+      // written from twice: appending beside that tail counted +14 for a run of
+      // 7 calls. `!ev.agentId` is the same subagent guard `setToolTail` applies
+      // two lines up.
+      //
+      // Gated on `ev.toolUseId` the way `next.inTool` is — an event with no
+      // tool id is not a tool call this server can account for. NOT the same
+      // population past that: the arm set above is capacity-gated at
+      // `MAX_IN_TOOL` and this append is not, so beyond 64 concurrent arms the
+      // ring keeps counting calls the set has stopped tracking. That is the
+      // right split — the set is "what is outstanding", the ring is "what
+      // happened".
+      //
+      // Deliberately NOT gated on `outOfOrder`. The ring is a multiset of
+      // instants, not a claim about the latest thing, so a straggler
+      // `PreToolUse` is a call that really happened and belongs in the count —
+      // the same argument that makes in-tool membership ungated, and here it is
+      // stronger, since the entry carries its own instant and is compared
+      // against the sentence rather than against the ring's own order.
+      if (!ev.agentId && ev.toolUseId) {
+        const atMs = Math.min(ev.capturedAtMs ?? nowMs, nowMs + MAX_SIGNAL_SKEW_MS);
+        // Drop from the FRONT at the cap: the count saturates at
+        // `MAX_TOOL_RING` either way, and keeping the most recently ARRIVED
+        // entries is what lets the ring stay right about a fresher sentence
+        // after a long silent burst. Arrival order, not timestamp order — an
+        // out-of-order straggler can evict an entry newer than itself, which
+        // costs one from the count and never adds one. Undercount only, on a
+        // number that is already a lower bound.
+        const ring = [...next.toolRing, atMs];
+        next.toolRing = ring.length > MAX_TOOL_RING ? ring.slice(ring.length - MAX_TOOL_RING) : ring;
+      }
       break;
     case "PostToolUse":
     case "PostToolUseFailure":
@@ -1239,6 +1350,68 @@ export interface LiveSessionState {
    * on the events that carry a `tool_name`.
    */
   agentTool: Record<string, AgentToolTail>;
+  /**
+   * Sender-clock instants of this session's MAIN-LOOP tool calls, oldest first,
+   * capped at `MAX_TOOL_RING` — the evidence behind `toolsSince` on `/api/live`.
+   *
+   * The question it answers is the one the tool tail cannot: the main-loop row
+   * narrates what the model last SAID, and a sentence twenty tool calls old
+   * reads exactly like a sentence said a second ago. Counting the calls made
+   * at-or-after that sentence is what tells those two apart.
+   *
+   * THREE properties, each load-bearing and each measured:
+   *
+   *  1. APPENDED FROM `PreToolUse` ONLY. The tool tail is written from
+   *     `PreToolUse` and both `PostToolUse` variants, and is idempotent under
+   *     that (it overwrites); a ring is not — see the append site for the
+   *     double-count that measured. The branch IS the dedupe — dedupe against
+   *     Pre/Post, not against a RE-DELIVERED `PreToolUse` for the same
+   *     `tool_use_id`. That was priced and declined: entries would have to
+   *     become `{toolUseId, atMs}` and dedupe on the id, for a miscount nothing
+   *     has been observed producing on a counter that is already a lower bound.
+   *  2. MAIN LOOP ONLY, the `setToolTail` guard restated and for the same
+   *     measured reason: a subagent's tool hooks carry the PARENT's
+   *     `session_id`, so without the `agentId` test a delegating session's
+   *     count would take its finders' `Read` calls as the loop's own — which is
+   *     precisely backwards, since the counter exists to say the LOOP has been
+   *     busy since it last spoke.
+   *  3. THE SENDER'S CLOCK, clamped exactly as `subagentFinish` clamps its
+   *     `capturedAt`. The comparison downstream is against a transcript
+   *     timestamp, which is that same sender's clock — so holding the server's
+   *     receive time here would compare two different machines' clocks and
+   *     count the sync lag as work. A `capturedAt`-less event falls back to the
+   *     receipt clock, the same trade `subagentFinish` makes.
+   *
+   * NOT CLEARED BY TURN BOUNDARIES, unlike the tool tail. Entries older than
+   * the sentence are already ignored by the comparison, so clearing buys
+   * nothing and loses the calls made between the last sentence and the turn's
+   * end — the exact interval a reader is asking about.
+   *
+   * STRIPPED FROM THE MIRROR and not restored (see `mirror()`/`parseDerived` in
+   * heartbeat.ts): this is liveness, not history. `proseRingSinceMs` is what
+   * keeps the resulting cold ring from being read as a truthful zero.
+   */
+  toolRing: number[];
+  /**
+   * SERVER-clock ms from which `toolRing` has actually been observing, set on
+   * record creation and re-dated to the load's clock on every mirror restore.
+   *
+   * The cold-ring guard, and it exists because the two halves of the main-loop
+   * row survive a restart DIFFERENTLY: the tool tail is restored from the mirror
+   * and the ring is not. Without this, a working delegating session with twenty
+   * calls behind its last sentence would score `toolsSince: 0` for the first
+   * minutes after every `make restart` — and a zero is not a neutral answer
+   * downstream, it is what will route the row to the "waiting on N" reading. A
+   * false claim of idle-blocked on a session that is in fact busy is the one
+   * failure this counter must never produce, since being trusted about that is
+   * the entire point of it. `toolsSinceProse` therefore requires a sentence to
+   * be a full `MAX_SIGNAL_SKEW_MS` INSIDE this window before it will count at
+   * all: erring toward `null` is free, and erring toward `0` is the failure.
+   *
+   * Re-dating on load is therefore CORRECTNESS, not tidiness: a restored
+   * `proseRingSinceMs` would vouch for a window this process never watched.
+   */
+  proseRingSinceMs: number;
   /** The counter values the last decision was made against. */
   lastCounters: Record<string, number>;
   /** Server-clock ms when a counter last moved; null if never observed. */
@@ -1604,6 +1777,14 @@ export function liveState(
     // null — the failure looks like "the feature does not work" rather than
     // like a bug. The read-side age-out is `liveAgentTools`, at the endpoint.
     agentTool: prev?.agentTool ?? {},
+    // Told-only and carried verbatim, for the reason the line above spells out:
+    // this literal IS the record, so an omission here is a CLEAR, and
+    // `/api/live` persists what it returns on every poll — a dropped ring would
+    // empty itself every ~10 s and the chip would read zero forever.
+    toolRing: prev?.toolRing ?? [],
+    // A record this fold is seeing for the first time gets `nowMs`: there is no
+    // earlier instant this ring could honestly claim to have been watching from.
+    proseRingSinceMs: prev?.proseRingSinceMs ?? nowMs,
   };
 }
 

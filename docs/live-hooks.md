@@ -164,6 +164,17 @@ for you to merge into `"hooks"` yourself. It registers ten events —
 all, and `""` there means *every* tool, which the in-tool set requires: a set
 that misses one tool's arms never empties).
 
+**`PreToolUse` now has a second consumer**, and the split matters when reading
+the transition table. The **tool tail** and the **in-tool set** are written from
+`PreToolUse` *and* both `PostToolUse` variants — the tail overwrites and the set
+is keyed by `tool_use_id`, so both are idempotent under that pair. The
+`toolsSince` **ring** (see [the subagent tree](./live-sessions.md#the-subagent-tree))
+is not: it appends, so it is fed from the `PreToolUse` branch **alone**, and the
+branch is the whole dedupe. Appending it beside the tail counted +14 for a run
+of 7 calls. The same `""` matcher is what the ring needs too — a count that
+misses one tool's calls is a lower bound that drifts by tool type rather than by
+loss.
+
 `PermissionDenied` is deliberately **not** registered: it was registered on both
 machines during the probe and fired zero times on either, across two deliberate
 denials. It does not exist in Claude Code 2.1.220. A denied tool call's dangling

@@ -105,6 +105,7 @@ import {
   subagentFinish,
   toldIdleAuthoritative,
   toldWorkingCorroborated,
+  toolsSinceProse,
 } from "./livestate";
 import {
   ACTIVITY_GAP_MS,
@@ -1963,6 +1964,18 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // days-idle tabs that the panel folds away unread.
         const sessionDurationMs = rec.latest?.sessionDurationMs ?? null;
         const folded = isFoldedIdle(derived, sessionDurationMs, nowMs);
+        // What this session's main loop last SAID, and how many tool calls it
+        // has made since — computed together, ABOVE the row literal, because
+        // the second is meaningless without the first and both must answer to
+        // one gate. Restating the gate twice inside the literal is how the two
+        // fields would eventually disagree about which rows get narration.
+        const said = (() => {
+          if (folded || agents.length === 0) return null;
+          const prose = proseBySession.get(rec.sessionId);
+          if (!prose || !Number.isFinite(Date.parse(prose.atIso))) return null;
+          const text = sanitizeOneLine(prose.text, SAID_MAX_CHARS);
+          return text === null ? null : { text, atIso: prose.atIso };
+        })();
         byHost.set(rec.host, byHost.get(rec.host) ?? []);
         byHost.get(rec.host)!.push({
           sessionId: rec.sessionId,
@@ -2048,13 +2061,35 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // `message_text.timestamp` is NOT NULL but copied verbatim from the
           // JSONL, defaulting to `""` (`parse.ts`). Unparseable drops the whole
           // field: a consumer doing `Date.parse(said.atIso)` never gets NaN.
-          said: (() => {
-            if (folded || agents.length === 0) return null;
-            const prose = proseBySession.get(rec.sessionId);
-            if (!prose || !Number.isFinite(Date.parse(prose.atIso))) return null;
-            const text = sanitizeOneLine(prose.text, SAID_MAX_CHARS);
-            return text === null ? null : { text, atIso: prose.atIso };
-          })(),
+          said,
+          // How many MAIN-LOOP tool calls this server has seen at or after the
+          // instant of `said` — the honesty counter beside the narration. A
+          // sentence twenty tool calls old reads exactly like a fresh one, and
+          // this is the only field that tells a reader which they are looking
+          // at.
+          //
+          // NULL means UNKNOWN, and it is the only thing null means. Three
+          // ways to get one, and they are the same statement: there is no
+          // sentence to count from (`said` is null, same gate — the count is
+          // meaningless without it), or the sentence falls outside the stretch
+          // the ring can vouch for — older than its observation window (the
+          // restart case) or further ahead of this server's clock than skew
+          // explains (a fast sender, whose entries would otherwise all sort
+          // below every sentence and read a permanent zero). Both window tests
+          // live in `toolsSinceProse`, which is why `nowMs` is threaded in.
+          //
+          // A genuine ZERO — ring warm, nothing done since it spoke — is a `0`,
+          // distinct from all three, because downstream a zero is not neutral:
+          // it is what will route the row to the "waiting on N" reading, and
+          // claiming that about a busy session is the one error this counter
+          // must not make.
+          //
+          // A LOWER BOUND, always: fire-and-forget POSTs can be shed, and the
+          // ring saturates at `MAX_TOOL_RING` (64), which is meant to be drawn
+          // as `64+`. The cap is the ring's own size on purpose — one number
+          // behind count and label, so the two cannot disagree.
+          toolsSince:
+            said === null ? null : toolsSinceProse(derived, Date.parse(said.atIso), nowMs),
           state: derived.state,
           stateSinceIso: new Date(derived.sinceMs).toISOString(),
           // The hook's own words, sanitized and capped ("Claude needs your

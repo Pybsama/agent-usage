@@ -35,7 +35,12 @@ import {
 } from "../src/server";
 import type { UsageRow } from "../src/parse";
 import { costForTokens } from "../src/pricing";
-import { applyHookEvent, IN_TOOL_MAX_AGE_MS, TOLD_WORKING_TRUST_MS } from "../src/livestate";
+import {
+  applyHookEvent,
+  IN_TOOL_MAX_AGE_MS,
+  MAX_SIGNAL_SKEW_MS,
+  TOLD_WORKING_TRUST_MS,
+} from "../src/livestate";
 import { HeartbeatStore } from "../src/heartbeat";
 import { parseHookEvent } from "../src/events";
 
@@ -5089,6 +5094,188 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(byId.get("said-solo").agents).toEqual([]);
     expect(byId.get("said-solo").said).toBeNull();
     expect(JSON.stringify(body)).not.toContain("This session has no subagents.");
+    // The honesty counter rides the same gate: meaningless without a sentence
+    // to count from, so every null `said` above carries a null `toolsSince`.
+    // (Its own cases are the next test.)
+    for (const sid of ["said-blank", "said-none", "said-nots", "said-solo"]) {
+      expect(byId.get(sid).toolsSince).toBeNull();
+    }
+    // `said-yes` HAS a sentence and still reads null, which is the conservative
+    // guard and not a bug: these records were created milliseconds ago, so
+    // their rings have observed nothing, and a sentence from 20 s before that
+    // birth is exactly the one a zero would misreport as idle-blocked.
+    expect(byId.get("said-yes").toolsSince).toBeNull();
+  });
+
+  test("/api/live carries `toolsSince` — warm counts, cold and fast say UNKNOWN", async () => {
+    const nowMs = Date.now();
+    const arow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+      dedupKey: `${over.messageId} req`,
+      requestId: "req",
+      timestamp: new Date(nowMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "since-warm",
+      sourceFile: "/nowhere/agent.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...over,
+    });
+    const prose = (sessionId: string, uuid: string, text: string, tsMs: number) => {
+      store.upsertText({
+        sessionId,
+        uuid,
+        kind: "assistant" as const,
+        project: "/Users/rune/source/private/torrent-manager",
+        host: "test-host",
+        timestamp: new Date(tsMs).toISOString(),
+        text,
+      });
+      return new Date(tsMs).toISOString();
+    };
+
+    // Three delegating sessions, so each draws a `main loop` row and clears the
+    // `said` gate.
+    for (const sid of ["since-warm", "since-cold", "since-fast"]) {
+      store.upsert(arow({ messageId: `${sid}-run`, sessionId: sid, agentId: `ag-${sid}` }));
+      store.upsertAgentType({ agentId: `ag-${sid}`, agentType: "opus-finder" });
+      expect((await beat(hbBody({ sessionId: sid }))).status).toBe(200);
+    }
+    // ONE POLL FIRST, purely to OPEN the rings: `/api/live` is where a record's
+    // derived state is folded into existence, and that is where
+    // `proseRingSinceMs` — the instant this ring began observing — is stamped.
+    expect((await fetch(lbase + "/api/live")).status).toBe(200);
+    const opened = Date.now(); // >= every window stamped by the poll above
+
+    // This test's clock is compressed in a way a deployed one never is. A real
+    // ring has been watching since the last `make restart`, so a sentence from
+    // a minute ago sits deep inside its window; here the windows opened
+    // milliseconds ago, and the guard will not count a sentence until it is a
+    // full MAX_SIGNAL_SKEW_MS inside. So the fixture shifts the WARM sentence
+    // forward by exactly that rather than sleeping 30 s — `opened + skew` is
+    // at-or-after (window start + skew) because `opened` was read after the
+    // poll, and at-or-before (the final poll's clock + skew) because that poll
+    // has not happened yet. Those two are the field's two guards.
+    const warmIso = prose(
+      "since-warm",
+      "since-p1",
+      "Starting the backfill.",
+      opened + MAX_SIGNAL_SKEW_MS,
+    );
+    // COLD: a sentence from well before this record existed. This is the
+    // RESTART case — the tool tail comes back from the mirror and the ring does
+    // not, so an honest server must say "unknown" rather than "zero", which
+    // downstream is what would draw a `waiting on N` chip on a busy session.
+    const coldIso = prose("since-cold", "since-p2", "Delegating to six finders.", nowMs - 600_000);
+    // FAST SENDER: a machine whose clock runs five minutes ahead writes its
+    // transcript five minutes ahead too, while every tool event it POSTs is
+    // clamped to `now + skew` on arrival. Every entry would then sort below
+    // every sentence and this busy session would read a permanent 0 — the cold
+    // -ring guard cannot catch it, because a future sentence is trivially
+    // inside the window.
+    const fastIso = prose("since-fast", "since-p3", "Running the suite.", opened + 300_000);
+
+    const ev = (sessionId: string, body: Record<string, unknown>) =>
+      fetch(lbase + "/api/event", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          host: "example-laptop",
+          sessionId,
+          cwd: "/Users/rune/source/private/torrent-manager",
+          entrypoint: "cli",
+          ...body,
+        }),
+      });
+
+    // Three main-loop calls AT-OR-AFTER the sentence. The later two arrive with
+    // a `capturedAt` past this server's own skew ceiling and are CLAMPED down to
+    // it on the way into the ring — which still leaves them at-or-after the
+    // sentence, since the ceiling moves with the receipt clock and the sentence
+    // does not.
+    const said = opened + MAX_SIGNAL_SKEW_MS;
+    for (const [i, at] of [said, said + 1_000, said + 2_000].entries()) {
+      expect(
+        (await ev("since-warm", {
+          event: "PreToolUse",
+          toolName: "Bash",
+          toolUseId: `toolu_since${i}`,
+          capturedAt: at,
+        })).status,
+      ).toBe(200);
+    }
+    // ...and the Post half of one of them, which must NOT count again: the tool
+    // tail is written from both, and appending beside it double-counted.
+    expect(
+      (await ev("since-warm", {
+        event: "PostToolUse",
+        toolName: "Bash",
+        toolUseId: "toolu_since0",
+        capturedAt: said + 500,
+      })).status,
+    ).toBe(200);
+    // A SUBAGENT's call, carrying the parent's session_id as they really do —
+    // the loop's own counter may not claim its finders' work.
+    expect(
+      (await ev("since-warm", {
+        event: "PreToolUse",
+        toolName: "Read",
+        toolUseId: "toolu_sincesub",
+        capturedAt: said + 1_500,
+        agentId: "abf234d98bcd6336b",
+        agentType: "opus-finder",
+      })).status,
+    ).toBe(200);
+    // A call from BEFORE the sentence: in the ring, out of the count.
+    expect(
+      (await ev("since-warm", {
+        event: "PreToolUse",
+        toolName: "Grep",
+        toolUseId: "toolu_sinceold",
+        capturedAt: said - 20_000,
+      })).status,
+    ).toBe(200);
+    // The fast sender's own calls — really made, really after its sentence on
+    // its own clock, and still unusable to this server.
+    for (const i of [0, 1, 2, 3, 4, 5, 6]) {
+      expect(
+        (await ev("since-fast", {
+          event: "PreToolUse",
+          toolName: "Bash",
+          toolUseId: `toolu_fast${i}`,
+          capturedAt: opened + 300_000 + i * 1_000,
+        })).status,
+      ).toBe(200);
+    }
+
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const byId = new Map<string, any>(
+      body.hosts.flatMap((h: any) => h.sessions).map((s: any) => [s.sessionId, s]),
+    );
+    expect(byId.get("since-warm").said.atIso).toBe(warmIso);
+    expect(byId.get("since-warm").toolsSince).toBe(3);
+    // The sentence is real; only the COUNT is unknown. A client must be able to
+    // render the narration and suppress the chip, which needs both fields.
+    expect(byId.get("since-cold").said.atIso).toBe(coldIso);
+    expect(byId.get("since-cold").toolsSince).toBeNull();
+    // Seven calls in the ring and the answer is still UNKNOWN — a 0 here would
+    // be permanent for as long as that machine's clock stays fast, and is the
+    // one reading this field must never produce.
+    expect(byId.get("since-fast").said.atIso).toBe(fastIso);
+    expect(byId.get("since-fast").toolsSince).toBeNull();
+
+    // A SECOND poll must return the same count. `/api/live` re-folds through
+    // `liveState` and persists what it returns, so a ring dropped from that
+    // rebuild would read 3 once and 0 forever after.
+    const again = await (await fetch(lbase + "/api/live")).json();
+    const warmAgain = again.hosts
+      .flatMap((h: any) => h.sessions)
+      .find((s: any) => s.sessionId === "since-warm");
+    expect(warmAgain.toolsSince).toBe(3);
   });
 
   test("a delegation-only session reaches working through signal 3 alone", async () => {

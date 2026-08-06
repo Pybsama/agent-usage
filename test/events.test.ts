@@ -26,7 +26,9 @@ import {
   isGone,
   liveState,
   MAX_SIGNAL_SKEW_MS,
+  MAX_TOOL_RING,
   subagentFinish,
+  toolsSinceProse,
   TOLD_DECAY_MS,
   type LiveSessionState,
 } from "../src/livestate";
@@ -844,6 +846,222 @@ describe("the tool tail", () => {
     expect(payload.toolName).not.toContain("\t");
     const s = applyHookEvent(null, payload, T0).next;
     expect(s.lastToolName).toBe(payload.toolName);
+  });
+});
+
+// --- the MAIN-LOOP TOOL RING (the `toolsSince` counter) -------------------
+//
+// The tail says WHAT the loop last touched; the ring says HOW MUCH it has done
+// since it last SPOKE. The two are written from overlapping events and the
+// overlap is the whole hazard: the tail is idempotent under the Pre/Post pair
+// and a ring is not.
+
+describe("the main-loop tool ring", () => {
+  const pre = (id: string, at: number, over: Partial<HookEvent> = {}) =>
+    ev({ event: "PreToolUse", toolName: "Bash", toolUseId: id, capturedAtMs: at, ...over });
+  const post = (id: string, at: number, over: Partial<HookEvent> = {}) =>
+    ev({ event: "PostToolUse", toolName: "Bash", toolUseId: id, capturedAtMs: at, ...over });
+
+  test("a Pre/Post PAIR counts ONCE — the branch is the dedupe", () => {
+    // The double-count this exists for — see the append site in `livestate.ts`.
+    const s = run(null, [
+      [pre("tu-a", T0 + 1_000), T0 + 1_000],
+      [post("tu-a", T0 + 2_000), T0 + 2_000],
+    ]);
+    expect(s.toolRing).toEqual([T0 + 1_000]);
+
+    // ...and it holds over a RUN of calls, which is where the doubling showed.
+    let many: LiveSessionState | null = null;
+    for (let i = 0; i < 7; i++) {
+      many = applyHookEvent(many, pre(`tu-${i}`, T0 + i * 1_000), T0 + i * 1_000).next;
+      many = applyHookEvent(many, post(`tu-${i}`, T0 + i * 1_000 + 500), T0 + i * 1_000 + 500).next;
+    }
+    expect(many!.toolRing).toHaveLength(7);
+  });
+
+  test("a PostToolUseFailure does not add one either", () => {
+    const s = run(null, [
+      [pre("tu-a", T0 + 1_000), T0 + 1_000],
+      [ev({ event: "PostToolUseFailure", toolName: "Bash", toolUseId: "tu-a", capturedAtMs: T0 + 2_000 }), T0 + 2_000],
+    ]);
+    expect(s.toolRing).toEqual([T0 + 1_000]);
+  });
+
+  test("a SUBAGENT's PreToolUse leaves the ring EMPTY", () => {
+    // The load-bearing guard: a subagent's tool hooks carry the PARENT's
+    // session_id, so without `!ev.agentId` a delegating session's chip would
+    // count its finders' Read calls as the loop's own — the precise inversion
+    // of what the counter is for.
+    const s = run(null, [
+      [pre("tu-sub", T0 + 1_000, { agentId: "abf234d98bcd6336b", agentType: "Explore", toolName: "Read" }), T0 + 1_000],
+      [pre("tu-sub2", T0 + 2_000, { agentId: "abf234d98bcd6336b", agentType: "Explore", toolName: "Read" }), T0 + 2_000],
+    ]);
+    expect(s.toolRing).toEqual([]);
+    // The parent's own call still lands, on the same session id.
+    const both = applyHookEvent(s, pre("tu-own", T0 + 3_000), T0 + 3_000).next;
+    expect(both.toolRing).toEqual([T0 + 3_000]);
+  });
+
+  test("the ring holds the SENDER's clock, clamped to the skew allowance", () => {
+    // The comparison downstream is against a transcript timestamp — the same
+    // sender's clock — so holding the receipt time here would count sync lag as
+    // work.
+    const s = run(null, [[pre("tu-a", T0 - 120_000), T0]]);
+    expect(s.toolRing).toEqual([T0 - 120_000]);
+
+    // A sender whose clock reads 2096 is clamped exactly as subagentFinish
+    // clamps its capturedAt. What the clamp buys is a BOUNDED ring: without it
+    // one absurd stamp survives eviction by nothing (eviction is by arrival, so
+    // it does not survive by being large — but it does sit above every sentence
+    // this server will ever see, and the entry is then permanent evidence of a
+    // call in the future). What the clamp does NOT buy is protection from a
+    // merely-fast sender: clamping every entry down to `now + skew` while
+    // `said.atIso` stays unclamped is exactly how a 5-minute-fast clock reads a
+    // permanent zero, which is the future guard's job in `toolsSinceProse`.
+    const skewed = applyHookEvent(s, pre("tu-b", T0 + 4e11), T0 + 1_000).next;
+    expect(skewed.toolRing[1]).toBe(T0 + 1_000 + MAX_SIGNAL_SKEW_MS);
+
+    // No capturedAt at all (a `perl`-less host) falls back to the receipt clock.
+    const noStamp = applyHookEvent(
+      skewed,
+      ev({ event: "PreToolUse", toolName: "Bash", toolUseId: "tu-c", capturedAtMs: null }),
+      T0 + 2_000,
+    ).next;
+    expect(noStamp.toolRing[2]).toBe(T0 + 2_000);
+  });
+
+  test("turn boundaries clear the TAIL but never the ring", () => {
+    // Entries older than the sentence are already ignored by the comparison, so
+    // clearing buys nothing — and loses the calls made between the last
+    // sentence and the turn's end, which is the interval being asked about.
+    let s = run(null, [
+      [pre("tu-a", T0 + 1_000), T0 + 1_000],
+      [pre("tu-b", T0 + 2_000), T0 + 2_000],
+    ]);
+    for (const e of [
+      ev({ event: "Stop", capturedAtMs: T0 + 3_000 }),
+      ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 4_000 }),
+      ev({ event: "SessionEnd", reason: "resume", capturedAtMs: T0 + 5_000 }),
+    ]) {
+      s = applyHookEvent(s, e, T0 + 6_000).next;
+    }
+    expect(s.lastToolName).toBeNull();
+    expect(s.toolRing).toEqual([T0 + 1_000, T0 + 2_000]);
+  });
+
+  test("the ring saturates at MAX_TOOL_RING, dropping the OLDEST", () => {
+    let s: LiveSessionState | null = null;
+    for (let i = 0; i < MAX_TOOL_RING + 20; i++) {
+      s = applyHookEvent(s, pre(`tu-${i}`, T0 + i * 1_000), T0 + i * 1_000).next;
+    }
+    expect(s!.toolRing).toHaveLength(MAX_TOOL_RING);
+    // Newest kept: what makes the ring still right about a FRESH sentence after
+    // a long silent burst.
+    expect(s!.toolRing[MAX_TOOL_RING - 1]).toBe(T0 + (MAX_TOOL_RING + 19) * 1_000);
+    expect(s!.toolRing[0]).toBe(T0 + 20 * 1_000);
+  });
+
+  test("the ring SURVIVES a liveState fold — /api/live persists what it returns", () => {
+    // `liveState` rebuilds the record FIELD BY FIELD, so a field left off that
+    // literal is a field CLEARED — and `/api/live` writes the result back on
+    // every poll. An omission here would empty the ring every ~10 s and the
+    // count would read zero forever, which looks like "the feature does not
+    // work" rather than like a bug.
+    //
+    // The record is opened by a SessionStart so the ring's window starts at T0
+    // with nothing in it: the calls have to land a skew allowance later than
+    // that for a sentence between them to be countable at all.
+    let s = run(null, [
+      [ev({ event: "SessionStart", capturedAtMs: T0 }), T0],
+      [pre("tu-a", T0 + 60_000), T0 + 60_000],
+      [pre("tu-b", T0 + 70_000), T0 + 70_000],
+    ]);
+    for (let m = 2; m <= 6; m++) {
+      s = liveState(s, null, null, T0 + m * 60_000);
+    }
+    expect(s.toolRing).toEqual([T0 + 60_000, T0 + 70_000]);
+    // ...and so does the window the ring has been watching from: re-dating it
+    // on every poll would make every sentence look younger than the ring, which
+    // is now the direction that reports UNKNOWN.
+    expect(s.proseRingSinceMs).toBe(T0);
+    expect(toolsSinceProse(s, T0 + 65_000, T0 + 360_000)).toBe(1);
+  });
+
+  test("a fold on a record with no history dates the window to NOW", () => {
+    // There is no earlier instant a fresh ring could honestly claim.
+    const s = liveState(null, null, null, T0 + 500);
+    expect(s.toolRing).toEqual([]);
+    expect(s.proseRingSinceMs).toBe(T0 + 500);
+  });
+});
+
+describe("toolsSinceProse", () => {
+  // A ring that has been watching since well before T0 — which is what "warm"
+  // has to mean now: a sentence only counts once it is a full skew allowance
+  // inside the window, so a window that opened AT T0 vouches for nothing said
+  // in the first 30 s after it.
+  const warm = (ring: number[], sinceMs = T0 - 600_000): LiveSessionState => ({
+    ...emptyLiveState(sinceMs),
+    toolRing: ring,
+    proseRingSinceMs: sinceMs,
+  });
+  /** The server's own clock, far enough ahead that no sentence below is future. */
+  const NOW = T0 + 600_000;
+
+  test("counts at-or-after the sentence, EXACTLY — no skew window either way", () => {
+    const s = warm([T0 + 1_000, T0 + 5_000, T0 + 9_000]);
+    expect(toolsSinceProse(s, T0 + 5_000, NOW)).toBe(2); // at-or-after: the tie counts
+    expect(toolsSinceProse(s, T0 + 5_001, NOW)).toBe(1);
+    expect(toolsSinceProse(s, T0 + 10_000, NOW)).toBe(0);
+    // A 30s grace was measured to count work done BEFORE the sentence on 78% of
+    // lines — which is the counter reporting the exact thing it exists to
+    // detect. Neither direction gets one.
+    expect(toolsSinceProse(s, T0 + 9_001, NOW)).toBe(0);
+  });
+
+  test("a genuine ZERO is a 0, not a null — the two are different claims", () => {
+    // Warm ring, nothing done since it spoke: that is a fact, and downstream it
+    // means something specific. Only "unknown" is null.
+    expect(toolsSinceProse(warm([]), T0 + 1_000, NOW)).toBe(0);
+  });
+
+  test("a COLD ring answers UNKNOWN for a sentence it cannot have watched", () => {
+    // The restart case: the tool tail is restored from the mirror and the ring
+    // is not, so a working delegating session with 20 calls behind its sentence
+    // would score 0 — and a 0 is what will route the row to the "waiting on N"
+    // reading, a false claim of idle-blocked on a busy session.
+    const cold = warm([], T0 + 600_000);
+    const now = T0 + 900_000;
+    expect(toolsSinceProse(cold, T0, now)).toBeNull();
+    // The allowance is ADDED to the window's start, not subtracted: the two
+    // stamps are different machines' clocks, so only a sentence a full 30 s
+    // inside the window is one whose aftermath this process certainly watched.
+    // Subtracted, a sentence up to 30 s OLDER than the window's start passed and
+    // scored 0 against this empty ring — a busy loop reported idle-blocked.
+    expect(toolsSinceProse(cold, T0 + 600_000 + MAX_SIGNAL_SKEW_MS, now)).toBe(0);
+    expect(toolsSinceProse(cold, T0 + 600_000 + MAX_SIGNAL_SKEW_MS - 1, now)).toBeNull();
+    expect(toolsSinceProse(cold, T0 + 600_000 - MAX_SIGNAL_SKEW_MS + 1, now)).toBeNull();
+  });
+
+  test("a sentence from the FUTURE is unknown, however busy the ring", () => {
+    // The other clock failure, and the one the cold-ring test cannot see: a
+    // sender running five minutes fast stamps its transcript five minutes
+    // ahead, while every entry it POSTs is clamped to `now + skew` on the way
+    // into the ring. Seven real calls made AFTER the sentence therefore all sort
+    // below it and the loop reads 0 — forever, since a future sentence is
+    // trivially inside the observation window.
+    const now = T0;
+    const clamped = now + MAX_SIGNAL_SKEW_MS;
+    const busy = warm(Array.from({ length: 7 }, () => clamped));
+    expect(toolsSinceProse(busy, T0 + 300_000, now)).toBeNull();
+    // The boundary: a lead this server's own skew allowance explains is still
+    // counted, because that is ordinary NTP drift rather than a broken clock.
+    expect(toolsSinceProse(busy, clamped, now)).toBe(7);
+    expect(toolsSinceProse(busy, clamped + 1, now)).toBeNull();
+  });
+
+  test("an unparseable sentence timestamp is unknown, never NaN-counted", () => {
+    expect(toolsSinceProse(warm([T0]), Number.NaN, NOW)).toBeNull();
   });
 });
 

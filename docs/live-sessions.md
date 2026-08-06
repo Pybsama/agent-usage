@@ -321,6 +321,48 @@ Gating the row on the tail made it blink in and out on the parent's turn boundar
 (the tail is null between tool calls), which shifted every agent row under it up
 one line mid-poll and sent a click aimed at row N to row N−1.
 
+The payload for this row now carries two fields no client renders yet. `said` is
+what the loop last **said** in its own prose, and `toolsSince` is how many
+main-loop tool calls this server has seen since it said it — because a sentence
+is not a timestamp a reader can weigh. "Rebuilt the index and re-ran the suite"
+reads identically whether it was written a second ago or forty tool calls ago,
+and those are opposite situations: one is a loop narrating itself, the other is
+a loop that stopped narrating and kept working. `toolsSince` is a **lower
+bound** and saturates at 64 (the size of the ring behind it), which is meant to
+be drawn as `64+` — the label is the ring, so the number and the chip cannot
+disagree.
+
+The counter is deliberately allowed to say **"I don't know"**, and `null` is
+that answer, distinct from `0`. A zero is a claim — the ring was watching and
+the loop did nothing — and a claim of that shape is what will route this row to
+a `waiting on N` reading. The ring lives only in memory (it is stripped from the
+disk mirror, while the tool tail beside it is restored), so for the first
+minutes after a `make restart` a session that has made twenty calls since it
+last spoke has an empty ring; each record therefore remembers when its ring
+started watching, and a sentence reports `null` unless it lands a full 30 s
+**inside** that window. The allowance is added rather than subtracted on
+purpose: the sentence's stamp and the window's are different machines' clocks,
+so anything closer to the edge might have had its aftermath missed, and a
+sentence written in the first 30 s of a ring's life reading `null` is the cheap
+error. The expensive one is a zero on a session that is busy, which is the one
+error the counter must not make: it exists to be trusted about whether a
+quiet-looking loop is working. The mirror image is guarded too — a sender whose
+clock runs minutes ahead of the dashboard's stamps its transcript ahead while
+its tool events are clamped to `now + 30 s` on arrival, which would sort every
+call below every sentence and read `0` forever, so a sentence further ahead of
+this server than skew explains is `null` as well.
+
+One **transient** is inherent, and PR 3's rendering has to expect it. `said`
+comes from the database and therefore lags the transcript by the ingest tick
+(**~48–70 s, measured on production**), while the ring is real-time. So in the
+window after the loop writes a new sentence S2 and before ingest sees it, the
+row serves the *previous* sentence S1 alongside a count of the calls made since
+S1 — every one of them true, and together an invitation to read "it stopped
+narrating and kept working" about a loop that is narrating fine. It clears
+itself on the next tick. It is not a bug to fix here: the sentence is
+DB-derived by design (that is what makes it the same prose the drill-down
+shows), and pairing a real-time count with a DB-derived instant is the trade.
+
 **The whole tree folds, per session**, behind a ▸/▾ **twisty** at the head of the
 parent line — the same glyphs the idle fold uses one level up. Its default is
 the state of the session's agents, not a constant: a fan-out with **anything

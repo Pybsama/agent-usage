@@ -374,6 +374,43 @@ export interface HeartbeatRecord {
   derived: LiveSessionState | null;
 }
 
+/**
+ * One record on its way to the mirror file, with `derived.toolRing` REMOVED.
+ *
+ * `mirror()` stringifies whole records, so every field of `LiveSessionState` is
+ * a field of `data/heartbeats.json` by default — which is the wrong default for
+ * this one. The ring is up to 64 numbers per session, on a file rewritten on a
+ * timer and re-read by every deploy, holding data that is worthless the moment
+ * the process ends: `parseDerived` refuses to restore a ring precisely because
+ * a previous process's observations cannot vouch for this one's window.
+ *
+ * The field is DELETED rather than nulled: absent is what a mirror written
+ * before the field existed looks like, and `parseDerived` already returns `[]`
+ * for both. `proseRingSinceMs` is left in — it is one number, it makes the
+ * dumped record legible, and the loader re-dates it on the way back anyway.
+ */
+function forMirror(rec: HeartbeatRecord): MirroredRecord {
+  if (!rec.derived) return rec;
+  const { toolRing: _ring, ...derived } = rec.derived;
+  return { ...rec, derived };
+}
+
+/**
+ * What a record looks like ON DISK — the live record minus the one field the
+ * mirror deliberately does not carry.
+ *
+ * The type NAMES the omission, and that is all it does. It does not enforce it:
+ * `LiveSessionState` is structurally assignable to `Omit<…, "toolRing">`, so
+ * `forMirror` returning the record untouched still typechecks, and a field
+ * added to `LiveSessionState` tomorrow round-trips to disk silently — which is
+ * the rest-spread working as intended, since most fields SHOULD be mirrored.
+ * The real guard is the byte assertion in `test/livestate.test.ts`: a full ring
+ * of distinctive instants written, then the mirror file searched for them.
+ */
+type MirroredRecord = Omit<HeartbeatRecord, "derived"> & {
+  derived: Omit<LiveSessionState, "toolRing"> | null;
+};
+
 /** A finite number off a mirrored record, or null. */
 function mirroredMs(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
@@ -461,6 +498,21 @@ function parseDerived(raw: unknown, nowMs: number): LiveSessionState | null {
     // Absent in a mirror written before this field existed, which reads
     // correctly as "no agent tail known" and refills on the next tool event.
     agentTool: parseAgentTool(o.agentTool, nowMs),
+    // THE RING IS NOT RESTORED, and the mirror does not carry one to restore
+    // (`mirror()` strips it on the way out). Liveness, not history: 64
+    // timestamps per session, times a per-host session ceiling, in a file every
+    // deploy rewrites — for a counter whose whole subject is what has happened
+    // since the last sentence, which a previous process's window cannot speak
+    // to anyway.
+    toolRing: [],
+    // ...and THIS is what stops that empty ring from lying. Re-dated to the
+    // LOAD's clock rather than read from the file: the field is the instant
+    // this ring began observing, a restored one would vouch for a window this
+    // process never watched, and the resulting `toolsSince: 0` on a busy
+    // delegating session is the exact false "idle-blocked" reading the counter
+    // exists to prevent. `toolsSinceProse` returns null until the sentence is
+    // a full skew allowance INSIDE this window.
+    proseRingSinceMs: nowMs,
   };
 }
 
@@ -1389,7 +1441,10 @@ export class HeartbeatStore {
         // to gate anything.
         version: 2,
         writtenAtMs: nowMs,
-        records: [...this.map.values()],
+        // `forMirror`, not the raw records: this call stringifies whole records,
+        // so a field added to `LiveSessionState` reaches the disk unless it is
+        // taken out here. `toolRing` is taken out — see `forMirror`.
+        records: [...this.map.values()].map(forMirror),
       });
       // Write-then-rename: a reader (or the next startup) never sees a partial
       // file, even if the process dies mid-write.
