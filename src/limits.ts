@@ -50,45 +50,94 @@ export const STALE_SNAPSHOT_SECONDS = 15 * 60;
  */
 const RECENT_BURN_FIVE_HOUR_SECONDS = 3600;
 const RECENT_BURN_WEEKLY_SECONDS = 24 * 3600;
-// Upper bound for the `window` query param (minutes): 365 days. Shared by
-// `resolveWindowSince`/`resolveWindowLabel` so a bogus/huge value clamps to
-// the same ceiling the overview's "1y" toggle actually requests.
+// Upper bound for the `window` query param (minutes): 365 days. Used by
+// `resolveWindow` so a bogus/huge value clamps to the same ceiling the
+// overview's "1y" toggle actually requests.
 const WINDOW_MAX_MINUTES = 525_600;
 
+/** The `fivehour` token's fallback span, in minutes — a rolling 5 hours. */
+const FIVE_HOUR_MINUTES = FIVE_HOUR_SECONDS / 60;
+
+/** A plain rolling window of `minutes`, labelled with its own minutes count. */
+function rollingWindow(now: Date, minutes: number): ResolvedWindow {
+  return {
+    sinceIso: new Date(now.getTime() - minutes * 60_000).toISOString(),
+    label: String(minutes),
+  };
+}
+
+/** A resolved `?window=` — the span's start, and the label to echo back. */
+export interface ResolvedWindow {
+  sinceIso: string;
+  label: string;
+}
+
 /**
- * Resolve a `window` query param to a rolling-window start ISO, shared by
- * `/api/recent` and `/api/delegation` so they speak the exact same vocabulary:
- * a minutes count (default 60, clamped to [5, 525600]) OR the literal `weekly`
- * — usage since the last weekly limit reset, resolved from the same snapshot
- * the "Weekly · all models" gauge uses (falls back to a trailing 7 days when
- * no snapshot is available). `now` is passed in so both endpoints share one
- * clock.
+ * Whether the `fivehour` token may anchor to the snapshot's real window rather
+ * than degrade to a rolling five hours. Two conditions, and both exist so the
+ * series cannot claim an alignment the 5-hour card is not showing:
+ *
+ *   * the RAW `resets_at` is still in the future. `buildLimits`' `win()` drops
+ *     a window whose reset has passed ("no ghost data"), so anchoring through
+ *     `currentResetAt` here would answer `window: "fivehour"` on a request
+ *     whose `/api/limits` sibling is serving `fiveHour: null`.
+ *   * the snapshot is fresher than `STALE_SNAPSHOT_SECONDS` — the same
+ *     threshold `/api/limits` reports as `stale`. The card renders a stale
+ *     snapshot but renders it FLAGGED; a window label is a single token with
+ *     nowhere to carry that flag, so it degrades instead. `currentResetAt`'s
+ *     back-to-back assumption is only credible a hop or so out anyway: a
+ *     five-hour window starts at the first message after the previous one
+ *     expired, not on a fixed grid.
  */
-export function resolveWindowSince(
+function fiveHourIsLive(snap: RateLimitSnapshot | null, nowSec: number): boolean {
+  if (!snap?.fiveHour) return false;
+  return (
+    snap.fiveHour.resetsAt > nowSec && nowSec - snap.ts <= STALE_SNAPSHOT_SECONDS
+  );
+}
+
+/**
+ * Resolve a `window` query param to BOTH the window start and the label to echo
+ * back, shared by `/api/recent`, `/api/delegation`, `/api/recent-series` and
+ * `/api/concurrency` so they speak the exact same vocabulary: a minutes count
+ * (default 60, clamped to [5, 525600]) OR one of two limit tokens — `weekly`
+ * (usage since the last weekly limit reset, resolved from the same snapshot the
+ * "Weekly · all models" gauge uses) and `fivehour` (the same for the 5-hour
+ * window). Both fall back to a rolling span of the window's own length when no
+ * snapshot carries that window, and the label then says so: `fivehour` echoes
+ * `"300"`, which is also exactly the minutes value a client could re-request to
+ * get the same data.
+ *
+ * ONE function returning both, rather than a since-resolver and a
+ * label-resolver: the label is a claim ABOUT the span, and two resolvers each
+ * doing their own snapshot read — with the route's DB work between them — could
+ * read two different snapshots and echo a label describing a window the data
+ * does not come from. It also halves the snapshot reads, and it removes an
+ * optional-argument trap: the label resolver's `rateLimitsDirs` was optional,
+ * and omitting it silently returned `"300"` for a perfectly anchored window.
+ * `now` is passed in so every endpoint shares one clock.
+ */
+export function resolveWindow(
   windowParam: string | null,
   now: Date,
   rateLimitsDirs: string[],
   weeklyWindowStartISO?: string,
-): string {
+): ResolvedWindow {
+  const nowSec = Math.floor(now.getTime() / 1000);
   if (windowParam === "weekly") {
-    const nowSec = Math.floor(now.getTime() / 1000);
     const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
-    return weeklyWindowFor(snap, nowSec, weeklyWindowStartISO).weeklyStartIso;
+    return {
+      sinceIso: weeklyWindowFor(snap, nowSec, weeklyWindowStartISO).weeklyStartIso,
+      label: "weekly",
+    };
   }
-  const window = clampInt(windowParam, 60, 5, WINDOW_MAX_MINUTES);
-  return new Date(now.getTime() - window * 60_000).toISOString();
-}
-
-/**
- * The RESOLVED window label to echo back — the counterpart to
- * `resolveWindowSince` for the response envelope. `weekly` stays `weekly`; any
- * minutes value is clamped exactly as the since-resolver clamps it, so a bogus
- * `?window=abc` echoes the default `"60"` rather than the raw junk.
- */
-export function resolveWindowLabel(windowParam: string | null): string {
-  return windowParam === "weekly"
-    ? "weekly"
-    : String(clampInt(windowParam, 60, 5, WINDOW_MAX_MINUTES));
+  if (windowParam === "fivehour") {
+    const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
+    return fiveHourIsLive(snap, nowSec)
+      ? { sinceIso: fiveHourWindowFor(snap, nowSec).startIso, label: "fivehour" }
+      : rollingWindow(now, FIVE_HOUR_MINUTES);
+  }
+  return rollingWindow(now, clampInt(windowParam, 60, 5, WINDOW_MAX_MINUTES));
 }
 /**
  * Linear back-extrapolation of a limit from measured consumption and the
@@ -178,6 +227,40 @@ export function weeklyWindowFor(
     weeklyStartSec,
     weeklyStartIso: new Date(weeklyStartSec * 1000).toISOString(),
   };
+}
+
+interface FiveHourWindow {
+  /** Symmetry: `weeklyWindowFor` returns its start both ways too. */
+  startSec: number;
+  startIso: string;
+}
+
+/**
+ * The 5-hour cost window: `resets_at − 5h` when the snapshot carries a
+ * five-hour window, else a trailing 5 hours. The sibling of `weeklyWindowFor`,
+ * and rolled forward through `currentResetAt` for the same reason — a snapshot
+ * captured just before a rollover reports a `resets_at` that has already
+ * passed, and subtracting five hours from THAT names the PREVIOUS window.
+ *
+ * Whether a window is worth anchoring to at all is NOT decided here: that is
+ * `fiveHourIsLive`, which both the `fivehour` token and (through `win()`'s own
+ * "no ghost data" rule) the 5-hour card gate on. In the paths that survive that
+ * gate the roll-forward is a no-op, and it stays for the one caller that runs
+ * without it — `buildLimits` computes this window's usage before `win()` has
+ * decided whether to publish it.
+ *
+ * There is no `weeklyWindowStartISO`-style override here: that clamp exists for
+ * out-of-band weekly resets, which are a weekly-quota event.
+ */
+export function fiveHourWindowFor(
+  snap: RateLimitSnapshot | null,
+  nowSec: number,
+): FiveHourWindow {
+  const startSec = snap?.fiveHour
+    ? currentResetAt(snap.fiveHour.resetsAt, FIVE_HOUR_SECONDS, nowSec) -
+      FIVE_HOUR_SECONDS
+    : nowSec - FIVE_HOUR_SECONDS;
+  return { startSec, startIso: new Date(startSec * 1000).toISOString() };
 }
 
 /**
@@ -301,15 +384,11 @@ export function buildLimits(
   const total = store.usageSince(weeklyStartIso);
   const fable = store.usageSince(weeklyStartIso, FABLE_MODEL_LIKE);
 
-  // The 5-hour window's own consumption (a different, shorter span than weekly).
+  // The 5-hour window's own consumption (a different, shorter span than
+  // weekly). Through `fiveHourWindowFor` so this figure and the `?window=
+  // fivehour` series are anchored by one piece of arithmetic, not two.
   const fiveHourUsage = snap?.fiveHour
-    ? store.usageSince(
-        new Date(
-          (currentResetAt(snap.fiveHour.resetsAt, FIVE_HOUR_SECONDS, nowSec) -
-            FIVE_HOUR_SECONDS) *
-            1000,
-        ).toISOString(),
-      )
+    ? store.usageSince(fiveHourWindowFor(snap, nowSec).startIso)
     : null;
 
   // A window whose reset has passed describes the PREVIOUS window — its

@@ -511,6 +511,206 @@ describe("GET /api/recent-series", () => {
     expect((await get("/api/recent-series?window=1")).body.window).toBe("5");
     expect((await get("/api/recent-series?window=abc")).body.window).toBe("60");
   });
+
+  test("an opt-in bucket overrides the ladder", async () => {
+    // Same window as the ladder test above, which chose 30-min buckets.
+    const { status, body } = await get("/api/recent-series?window=1440&bucket=5");
+    expect(status).toBe(200);
+    expect(body.bucketMinutes).toBe(5);
+    expect(body.buckets.length).toBeGreaterThanOrEqual(288); // 1440 / 5
+    // Omitting it changes nothing: the ladder is still what every existing
+    // caller gets.
+    expect((await get("/api/recent-series?window=1440")).body.bucketMinutes).toBe(30);
+  });
+
+  test("bucket is bounded by SPAN and by COLUMN COUNT, not just by value", async () => {
+    // Why a value bound alone is not enough: see SERIES_BUCKET_MAX_SPAN_MINUTES.
+    const wide = await get("/api/recent-series?window=525600&bucket=2");
+    expect(wide.status).toBe(400);
+    expect(wide.body.error).toContain("10080");
+    expect(wide.body.buckets).toBeUndefined();
+    // In-span but far too fine: a week of 1-minute columns is 10080 of them.
+    const fine = await get("/api/recent-series?window=10080&bucket=1");
+    expect(fine.status).toBe(400);
+    expect(fine.body.error).toContain("1000");
+    // 7d at 60-min buckets is 169 columns — the widest ask a caller has, and
+    // comfortably inside both bounds.
+    const ok = await get("/api/recent-series?window=10080&bucket=60");
+    expect(ok.status).toBe(200);
+    expect(ok.body.bucketMinutes).toBe(60);
+    expect(ok.body.buckets.length).toBeGreaterThanOrEqual(168);
+    // Not a positive integer => 400, rather than parseInt's best guess. `""` is
+    // in that list on purpose: `bucket=` is an EXPLICIT param, so it is refused
+    // rather than treated as absent the way `clampInt` treats an empty window.
+    for (const bad of ["0", "abc", "-5", "1.5", "60px", ""]) {
+      const r = await get(`/api/recent-series?window=1440&bucket=${bad}`);
+      expect(r.status).toBe(400);
+    }
+  });
+
+  test("the column bound counts the grid's real columns, not ceil(span/bucket)", async () => {
+    // `recentByModelBuckets` floors BOTH ends onto the global grid and emits
+    // the slots inclusively, so a span of exactly N buckets covers N+1 columns.
+    // A `ceil(span / bucket)` guard was off by that one and passed 1001 columns
+    // through a 1000 limit; at the boundary the answer must be a 400 or a grid
+    // that really is within the cap — never a 1001-column 200.
+    const edge = await get("/api/recent-series?window=10000&bucket=10");
+    expect(edge.status).toBe(400);
+    expect(edge.body.error).toContain("1000");
+    // The widest request the bounds accept: a full 7 days at 11-minute columns.
+    const widest = await get("/api/recent-series?window=10080&bucket=11");
+    expect(widest.status).toBe(200);
+    expect(widest.body.buckets.length).toBeLessThanOrEqual(1000);
+    expect(widest.body.buckets.length).toBeGreaterThanOrEqual(900);
+  });
+
+  test("a huge bucket is a 400, not an Invalid Date", async () => {
+    // `Number("9".repeat(307))` is ~1e307; multiplying that into bucket seconds
+    // overflowed to Infinity, and `new Date(Infinity).toISOString()` threw —
+    // a 500 with a stack trace on an unauthenticated endpoint.
+    const huge = await get(`/api/recent-series?window=1440&bucket=${"9".repeat(307)}`);
+    expect(huge.status).toBe(400);
+    expect(huge.body.error).toContain("positive integer");
+    // And a bucket merely WIDER than the window is refused too: it would be a
+    // single column starting long before `sinceIso` (at the extreme, one
+    // 1970-epoch column holding the entire corpus).
+    const over = await get("/api/recent-series?window=10080&bucket=20000");
+    expect(over.status).toBe(400);
+    expect(over.body.error).toContain("span");
+    // One bucket exactly as wide as the window is still a grid, and allowed.
+    const exact = await get("/api/recent-series?window=60&bucket=60");
+    expect(exact.status).toBe(200);
+    expect(exact.body.bucketMinutes).toBe(60);
+  });
+
+  test("the fivehour token degrades to a rolling 300 minutes with no snapshot", async () => {
+    // This server points at an empty rate-limits dir, so there is no five-hour
+    // window to anchor to. The ECHOED LABEL is the contract: it must not claim
+    // `fivehour` (an alignment it doesn't have) — it says `300`, which is also
+    // the minutes value that reproduces the same span.
+    const { status, body } = await get("/api/recent-series?window=fivehour");
+    expect(status).toBe(200);
+    expect(body.window).toBe("300");
+    expect(body.windowMinutes).toBe(300);
+    expect(body.bucketMinutes).toBe(10); // 300 min → the ≤6h tier
+    // Same vocabulary on the sibling routes, same fallback label.
+    expect((await get("/api/concurrency?window=fivehour")).body.window).toBe("300");
+    expect((await get("/api/delegation?window=fivehour")).body.window).toBe("300");
+  });
+});
+
+describe("GET /api/recent-series?window=fivehour with a snapshot", () => {
+  // Its own servers: these need a rate-limit snapshot on disk, and the shared
+  // server deliberately has none. The contract under test is a single rule —
+  // the token claims `fivehour` EXACTLY when the 5-hour card would render that
+  // window. Anything else and the two halves of one page disagree: a series
+  // anchored to a window `/api/limits` is serving as `null`, or one claiming a
+  // precise alignment off a snapshot the card is flagging stale.
+  const nowSec = Math.floor(Date.now() / 1000);
+  const dirs: string[] = [];
+  const stores: SqliteStore[] = [];
+  const servers: RunningServer[] = [];
+
+  /** A server whose rate-limit dir holds exactly one five-hour snapshot. */
+  const serverWith = async (
+    tag: string,
+    resetsAt: number,
+    capturedAgoSec: number,
+  ): Promise<string> => {
+    const dir = mkdtempSync(join(tmpdir(), `claude-usage-5h-${tag}-`));
+    dirs.push(dir);
+    const st = new SqliteStore(join(dir, "f.db"), { host: "test-host" });
+    stores.push(st);
+    const snapDir = join(dir, "ratelimits");
+    mkdirSync(snapDir, { recursive: true });
+    writeFileSync(
+      join(snapDir, "mini.json"),
+      JSON.stringify({
+        ts: nowSec - capturedAgoSec,
+        host: "mini",
+        model_id: "claude-opus-5",
+        model_display: "Opus 5",
+        five_hour: { used_percentage: 12, resets_at: resetsAt },
+      }),
+    );
+    const r = await startServer({
+      heartbeatPath: null,
+      store: st,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: snapDir,
+    });
+    servers.push(r);
+    return `http://127.0.0.1:${r.port}`;
+  };
+
+  afterAll(() => {
+    for (const s of servers) s.stop();
+    for (const s of stores) s.close();
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a fresh snapshot with its reset still ahead anchors to the window", async () => {
+    // 20 minutes into a live window (reset 4h40m out), captured 30 s ago.
+    const base = await serverWith("live", nowSec + 4 * 3600 + 2400, 30);
+    const r = await fetch(base + "/api/recent-series?window=fivehour");
+    const body = await r.json();
+    expect(r.status).toBe(200);
+    expect(body.window).toBe("fivehour");
+    expect(body.windowMinutes).toBeGreaterThanOrEqual(19);
+    expect(body.windowMinutes).toBeLessThanOrEqual(22);
+    const sinceSec = Date.parse(body.sinceIso) / 1000;
+    expect(Math.abs(sinceSec - (nowSec - 1200))).toBeLessThan(120);
+    // The card is drawing that same window, which is the point of the rule.
+    const limits = await (await fetch(base + "/api/limits")).json();
+    expect(limits.snapshot.fiveHour).not.toBeNull();
+    expect(limits.snapshot.stale).toBe(false);
+  });
+
+  test("a reset that has already passed degrades to a rolling 300", async () => {
+    // Captured just before a rollover: `resets_at` is 10 minutes in the past.
+    // `buildLimits` refuses to publish that window at all ("no ghost data"), so
+    // rolling it forward here would have anchored the series — and echoed
+    // `fivehour` — beside a card showing nothing.
+    const base = await serverWith("past", nowSec - 600, 30);
+    const body = await (await fetch(base + "/api/recent-series?window=fivehour")).json();
+    expect(body.window).toBe("300");
+    expect(body.windowMinutes).toBe(300);
+    const limits = await (await fetch(base + "/api/limits")).json();
+    expect(limits.snapshot.fiveHour).toBeNull();
+  });
+
+  test("a stale snapshot degrades too, reset still ahead or not", async () => {
+    // 40 minutes with no capture: past STALE_SNAPSHOT_SECONDS, so /api/limits
+    // renders the window FLAGGED. A window label is one token with nowhere to
+    // carry that flag, so it degrades instead of claiming the alignment.
+    const base = await serverWith("stale", nowSec + 3600, 40 * 60);
+    const body = await (await fetch(base + "/api/recent-series?window=fivehour")).json();
+    expect(body.window).toBe("300");
+    expect(body.windowMinutes).toBe(300);
+    const limits = await (await fetch(base + "/api/limits")).json();
+    expect(limits.snapshot.stale).toBe(true);
+    // Same degraded label on both sibling routes — one resolver, one answer.
+    for (const path of ["/api/concurrency", "/api/delegation"]) {
+      const sib = await (await fetch(base + path + "?window=fivehour")).json();
+      expect(sib.window).toBe("300");
+    }
+  });
+
+  test("a bucket over a BACKWARDS resolved window is a 400", async () => {
+    // A snapshot whose `resets_at` is far in the future (a clock skew, a
+    // fabricated file) resolves a window START that is after `now`, so
+    // `windowMinutes` is negative — and every bound on `bucket` is a no-op on a
+    // negative span. Without this check the route served an empty series with a
+    // negative `windowMinutes` and a grid running backwards.
+    const base = await serverWith("future", nowSec + 30 * 86400, 30);
+    const body = await (await fetch(base + "/api/recent-series?window=fivehour")).json();
+    expect(body.windowMinutes).toBeLessThan(0);
+    const r = await fetch(base + "/api/recent-series?window=fivehour&bucket=60");
+    expect(r.status).toBe(400);
+    expect((await r.json()).error).toContain("1 minute");
+  });
 });
 
 describe("GET /api/concurrency", () => {

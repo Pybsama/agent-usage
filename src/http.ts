@@ -115,6 +115,26 @@ export function json(body: unknown, status = 200): Response {
   });
 }
 
+/**
+ * Parse an EXPLICIT integer query param — digits only, at least `min`, and
+ * inside the safe-integer range — or null for anything else.
+ *
+ * The counterpart to `clampInt` below, and deliberately not the same shape:
+ * that one is a lenient default-and-clamp for the window toggles, this one is
+ * for params where a wrong value must be a 400 rather than a silent answer
+ * about something else. Matched on the RAW STRING because `Number` alone reads
+ * `0x10` as 16, `1e3` as 1000, `+5` and `" 5 "` as 5 and `-0` as 0 — every one
+ * of which would be some other step, or some other grid, than the client asked
+ * for. `Number.isSafeInteger` then catches the long digit string that parses to
+ * a float: `Number("9".repeat(307))` is ~1e307, and a bucket that size
+ * overflowed into an `Invalid Date` and a 500 before this helper existed.
+ */
+export function positiveIntParam(raw: string, min = 0): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= min ? n : null;
+}
+
 /** Parse a query param to an int, falling back to `def`, clamped to [min, max]. */
 export function clampInt(raw: string | null, def: number, min: number, max: number): number {
   if (raw === null || raw.trim() === "") return def; // Number(null/""/" ") is 0/NaN

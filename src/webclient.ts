@@ -216,7 +216,11 @@ interface RecentModelSeries {
   buckets: ModelSeriesBucket[];
   /** Window totals per model, cost-desc — the server owns model ordering. */
   models: ModelUsage[];
-  /** Resolved window label: minutes as a string (e.g. "60") or "weekly". */
+  /**
+   * Resolved window label: minutes as a string (e.g. "60"), "weekly", or
+   * "fivehour" — the limit tokens only when a live snapshot anchored the span,
+   * so `fivehour` without one comes back as "300".
+   */
   window: string;
   /** Resolved window span in minutes (weekly resolves to the elapsed span). */
   windowMinutes: number;
@@ -1052,9 +1056,11 @@ export function weeklyWhenChart(series: RecentModelSeries | null, w: LimitWindow
     // Clipped to the left edge, because the first bucket can START BEFORE the
     // window does: `recentByModelBuckets` floors bucket starts onto the global
     // bucket grid, so `buckets[0].start` precedes `sinceIso` by up to one
-    // bucket (an hour of the live weekly window, whose reset is not on a 3h
-    // boundary). Unclipped that column lands at a negative x and — again,
-    // overflow:visible — paints outside the chart, over the card.
+    // bucket — a live overhang, not a theoretical one: `weeklyWindowStartISO`
+    // narrows the start to an arbitrary instant, and the five-hour card this
+    // chart is being generalised toward resets on a 5/10-minute grid (live
+    // snapshot: `resets_at % 3600 = 600`). Unclipped that column lands at a
+    // negative x and — again, overflow:visible — paints outside the chart.
     const cx = x(Date.parse(b.start));
     const left = Math.max(0, cx);
     const w = colW - (left - cx);
@@ -1467,8 +1473,11 @@ function renderLimits(l: Limits): HTMLElement {
   const cards = el("div", { class: "limit-cards" });
   // Weekly goes LAST because the last card is the one the row-top grid gives
   // the full width to (`.row-top .limit-cards > :last-child`, server.ts) — and
-  // the weekly card is now the one that needs it: 56 three-hour buckets in the
-  // ~300px half-slot is five pixels a bucket. 5h and Fable pair off above it,
+  // the weekly card is now the one that needs it: a full week's buckets in the
+  // ~300px half-slot is a few pixels each (the chart asks for 60-min buckets —
+  // up to 169 of them at the end of a week, fewer mid-week; it was 56 three-hour
+  // ones when this order was chosen, and the finer grid only sharpens the
+  // argument). 5h and Fable pair off above it,
   // both of which are a number and a bar and neither of which reads worse
   // narrow. So the layout change is an APPEND ORDER, not a CSS rewrite.
   cards.append(
@@ -3478,9 +3487,13 @@ async function loadOverview(token: number): Promise<void> {
   // Same bargain as the live payload: the weekly gauge's chart is an extra on
   // top of a gauge that has always worked without it, so its failure degrades
   // to the flat bar instead of taking the whole overview down with it.
-  const weeklyPromise = getJSON<RecentModelSeries>("/api/recent-series?window=weekly").catch(
-    () => null,
-  );
+  // `bucket=60` pins the grid instead of taking the route's ladder, which would
+  // hand a full week 3-hour columns: 56 of them across a chart this wide is a
+  // staircase where the curve should read as a shape. 169 columns / ~38 KB on a
+  // complete week, measured — against 57 / 15 KB at the ladder's 180.
+  const weeklyPromise = getJSON<RecentModelSeries>(
+    "/api/recent-series?window=weekly&bucket=60",
+  ).catch(() => null);
   const [s, p, m, a, sk, mc, l, c, r, sr, dg, cc] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),

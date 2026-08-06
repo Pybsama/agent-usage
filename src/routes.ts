@@ -24,13 +24,12 @@
 
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { clampInt, json, readBoundedJson } from "./http";
+import { clampInt, json, positiveIntParam, readBoundedJson } from "./http";
 import {
   buildLimits,
   FABLE_MODEL_LIKE,
   limitsGauges,
-  resolveWindowLabel,
-  resolveWindowSince,
+  resolveWindow,
   SEVEN_DAY_SECONDS,
   sessionBurnPerHour,
   weeklyWindowFor,
@@ -202,6 +201,12 @@ const PROSE_MAX_LINES = 50;
  * the same window toggle have columns that line up instant for instant — their
  * grids also share one floor origin (`floor(t / bucket)`), so column i of one is
  * column i of the other.
+ *
+ * `/api/recent-series` also takes an opt-in `bucket=` OVERRIDE (see the route),
+ * which is why this ladder is what the two overview charts get and not
+ * necessarily what every caller gets. The invariant above is unaffected: the
+ * caller that overrides is the weekly gauge's own chart, which is pinned to the
+ * reset window and was never one of the pair.
  */
 function seriesBucketMinutes(windowMinutes: number): number {
   return windowMinutes <= 60
@@ -220,6 +225,28 @@ function seriesBucketMinutes(windowMinutes: number): number {
     ? 1440
     : 10080;
 }
+
+/**
+ * Bounds on `/api/recent-series?bucket=` — the opt-in override of the ladder
+ * above. BOTH are load-bearing, and neither alone is enough.
+ *
+ * The grid this feeds is DENSE (`store.recentByModelBuckets`: idle slots are
+ * emitted, not skipped), so the column count is materialised and serialised
+ * whatever the data looks like. A whitelist of bucket VALUES would still admit
+ * `?window=525600&bucket=2` — 262,800 empty columns off one unauthenticated
+ * request, on an endpoint the dashboard serves on `0.0.0.0` by default
+ * (`DEFAULT_HOST` in main.ts). So the span is capped first (the override is
+ * only ever needed for the reset-window charts, all of which are ≤7 d), and the
+ * resulting COLUMN COUNT is capped after that — the quantity that actually
+ * costs memory and bytes. 1000 leaves comfortable room above the widest real
+ * ask (a 7-day window at 60-min buckets is 169 columns / 38 KB measured) and
+ * bounds the worst ACCEPTED request — a full 7 days at `bucket=11`, since
+ * `bucket=10` comes to 1009 columns and is refused — at 918 columns / 146 KB,
+ * measured against the production DB (330k rows). Nearly 4× the real ask's
+ * bytes, which is the price of a single bound no caller has to think about.
+ */
+const SERIES_BUCKET_MAX_SPAN_MINUTES = 10080; // 7 days
+const SERIES_MAX_COLUMNS = 1000;
 
 /** Serialize a Map<string, number> as [{ model, tokens }] for JSON. */
 function unknownBucket(m: Map<string, number>): { model: string; tokens: number }[] {
@@ -1128,13 +1155,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (rawStep === null || rawStep.trim() === "")
         return json({ error: "step is required" }, 400);
       // Matched on the RAW STRING, not on what `Number()` makes of it: a client
-      // bug must not become a silent answer about a different step. `Number`
-      // alone accepts `0x10` as 16, `1e3` as 1000, `+5` and `" 5 "` as 5 and
-      // `-0` as a valid non-negative integer, so every one of those would return
-      // some step rather than the 400 it is. Digits only, then the safe-integer
-      // check for a 40-digit index that parses to a float.
-      const index = Number(rawStep);
-      if (!/^\d+$/.test(rawStep) || !Number.isSafeInteger(index))
+      // bug must not become a silent answer about a different step. The rule
+      // (and why each rejected form matters) lives on `positiveIntParam`, which
+      // `/api/recent-series?bucket=` shares.
+      const index = positiveIntParam(rawStep);
+      if (index === null)
         return json({ error: "step must be a non-negative integer" }, 400);
       if (agentId === MAIN_LOOP_AGENT) {
         // Same sentinel, same file list, same collector as `/api/session-agent`
@@ -2370,14 +2395,17 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // `window` is minutes (default 60 = last hour; the client's shared
       // activity bar — one control, driving the overview and the project page's
       // Stats tab alike — offers 60/180/360/720/1440/10080/43200/129600/259200/
-      // 525600), OR the literal string
-      // `weekly` — usage since the last weekly limit reset, resolved from the
-      // same snapshot the "Weekly · all models" gauge uses (falls back to a
-      // trailing 7 days when no snapshot is available). An optional `project`
-      // restricts the fold to a single project.
+      // 525600), OR one of the two limit
+      // tokens: `weekly` — usage since the last weekly limit reset, resolved
+      // from the same snapshot the "Weekly · all models" gauge uses — and
+      // `fivehour`, the same thing for the 5-hour window. Each falls back to a
+      // rolling span of its own length when no snapshot carries that window. An
+      // optional `project` restricts the fold to a single project.
       const project = q.get("project") ?? undefined;
       const now = new Date();
-      const sinceIso = resolveWindowSince(
+      // Only the span here: this response carries its own `{ sinceIso, nowIso,
+      // windowMinutes }` window object from the store and never echoes a label.
+      const { sinceIso } = resolveWindow(
         q.get("window"),
         now,
         rateLimitsDirs,
@@ -2389,8 +2417,10 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   table.set("/api/delegation", {
     GET: async (req, q) => {
       // Parent-model → child-model delegation breakdown over a rolling window.
-      // `window` uses the same vocabulary as
-      // /api/recent (60 | 1440 | 10080 minutes, or the literal `weekly`). The
+      // `window` uses the same vocabulary as /api/recent — minutes, or one of
+      // the limit tokens `weekly` / `fivehour` — and the RESOLVED label is
+      // echoed back, so a `fivehour` that had no live window to anchor to says
+      // `300` rather than claim the alignment. The
       // flat store rows are grouped into per-parent stacks here: each parent
       // carries its child slices (cost-desc, the "kept for itself" slice marked
       // `isSelf`), its own vs delegated split, and window totals. Parents are
@@ -2399,7 +2429,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // parent's totals equals /api/recent's window total (same rows, different
       // grouping) — the reconciliation invariant.
       const now = new Date();
-      const sinceIso = resolveWindowSince(
+      const { sinceIso, label: windowLabel } = resolveWindow(
         q.get("window"),
         now,
         rateLimitsDirs,
@@ -2489,7 +2519,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
             b.totalTokens - a.totalTokens,
         );
       return json({
-        window: resolveWindowLabel(q.get("window")),
+        window: windowLabel,
         generatedAt: now.toISOString(),
         parents,
       });
@@ -2500,17 +2530,25 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // By-model time series for the stacked chart. `window` speaks the same
       // vocabulary as /api/recent and
       // /api/delegation: minutes (60 | 180 | 360 | 720 | 1440 | 10080 | 43200
-      // | 129600 | 259200 | 525600) or the literal `weekly` — usage since the
-      // last weekly limit reset. The bucket size is server-chosen from the
-      // RESOLVED span by `seriesBucketMinutes` (shared with /api/concurrency)
-      // so each toggle lands on a readable column count. Full-screen (see
-      // `addExpandToggle` in webclient.ts) reuses this SAME bucket size — it
-      // just gives the existing columns more room, not more of them.
-      // `generatedAt`, `sinceIso`, and the window/bucket sizes ride along so
-      // the client can shade the trailing "still filling in" region and
+      // | 129600 | 259200 | 525600) or the limit tokens `weekly` / `fivehour`
+      // — usage since the last weekly / 5-hour limit reset. The bucket size is
+      // server-chosen from the RESOLVED span by `seriesBucketMinutes` (shared
+      // with /api/concurrency) so each toggle lands on a readable column count.
+      // Full-screen (see `addExpandToggle` in webclient.ts) reuses this SAME
+      // bucket size — it just gives the existing columns more room, not more of
+      // them. `generatedAt`, `sinceIso`, and the window/bucket sizes ride along
+      // so the client can shade the trailing "still filling in" region and
       // detect a partial first bucket.
+      //
+      // `bucket=<minutes>` OVERRIDES the ladder, for a caller whose chart is
+      // not one of the two the ladder exists to align: the limit gauges' own
+      // burn-up charts, which are pinned to a reset window regardless of the
+      // overview toggle and want a finer grid than a full week's 3-hour
+      // columns. Opt-in — omitted, nothing about this route changes — and
+      // bounded on the span, on the bucket-vs-span relation and on the
+      // resulting column count (see SERIES_BUCKET_MAX_SPAN_MINUTES above).
       const now = new Date();
-      const sinceIso = resolveWindowSince(
+      const { sinceIso, label: windowLabel } = resolveWindow(
         q.get("window"),
         now,
         rateLimitsDirs,
@@ -2519,7 +2557,66 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const windowMinutes = Math.round(
         (now.getTime() - Date.parse(sinceIso)) / 60_000,
       );
-      const bucketMinutes = seriesBucketMinutes(windowMinutes);
+      const bucketParam = q.get("bucket");
+      let bucketMinutes = seriesBucketMinutes(windowMinutes);
+      if (bucketParam !== null) {
+        // Digits, safe-integer, ≥ 1 — `positiveIntParam`, the same check
+        // `/api/session-agent-step` puts on its index. A PRESENT-BUT-EMPTY
+        // `bucket=` is a 400 here, unlike `clampInt`'s empty-means-absent: this
+        // is an explicit param on an unauthenticated endpoint, so explicit
+        // garbage is refused rather than quietly defaulted to the ladder.
+        const requested = positiveIntParam(bucketParam, 1);
+        if (requested === null) {
+          return json(
+            { error: "bucket must be a positive integer (minutes)" },
+            400,
+          );
+        }
+        // A resolved span can be zero or NEGATIVE — a snapshot whose
+        // `resets_at` is far in the future puts the window start after `now` —
+        // and every bound below is a no-op on one (a negative span "fits" any
+        // bucket in any column count). A backwards grid is not a grid.
+        if (windowMinutes < 1) {
+          return json(
+            { error: "bucket needs a resolved window of at least 1 minute" },
+            400,
+          );
+        }
+        if (windowMinutes > SERIES_BUCKET_MAX_SPAN_MINUTES) {
+          return json(
+            {
+              error: `bucket is only accepted for windows of ${SERIES_BUCKET_MAX_SPAN_MINUTES} minutes or less`,
+            },
+            400,
+          );
+        }
+        // A bucket wider than the span is one column starting before the window
+        // — at `bucket=1e15`, one 1970-epoch column holding the whole corpus.
+        if (requested > windowMinutes) {
+          return json(
+            { error: "bucket must not exceed the resolved window span" },
+            400,
+          );
+        }
+        // The EXACT column count `recentByModelBuckets` will materialise, by its
+        // own arithmetic (`floor(t / bucketSeconds)` at both ends, inclusive) —
+        // not an estimate. `ceil(span / bucket)` is short by one: the grid spans
+        // whole slots, so a span of exactly 1000 buckets covers 1001 of them,
+        // which is how `?window=10000&bucket=10` measured 1001 columns against a
+        // guard that thought it was asking for 1000.
+        const bucketSeconds = requested * 60;
+        const columns =
+          Math.floor(Math.floor(now.getTime() / 1000) / bucketSeconds) -
+          Math.floor(Math.floor(Date.parse(sinceIso) / 1000) / bucketSeconds) +
+          1;
+        if (columns > SERIES_MAX_COLUMNS) {
+          return json(
+            { error: `bucket too small: over ${SERIES_MAX_COLUMNS} columns` },
+            400,
+          );
+        }
+        bucketMinutes = requested;
+      }
       // An optional `project` scopes the whole series to one project, like
       // /api/recent's — that is what the project drill-down asks for.
       const series = store.recentByModelBuckets(
@@ -2530,7 +2627,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       );
       return json({
         ...series,
-        window: resolveWindowLabel(q.get("window")),
+        window: windowLabel,
         windowMinutes,
         sinceIso,
         generatedAt: now.toISOString(),
@@ -2544,7 +2641,10 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // so it backfills over the whole corpus. `window` speaks the same
       // vocabulary as /api/recent, /api/delegation and /api/recent-series, and
       // the bucket ladder is literally the same function, so this chart's
-      // columns line up with the by-model chart's.
+      // columns line up with the by-model chart's — as long as that one is on
+      // the ladder too. There is deliberately no `bucket=` override here (a
+      // `bucket=` in the query string is ignored): the override exists for the
+      // gauge charts, which have no concurrency counterpart to line up with.
       //
       // Two steps, both in the pure `concurrency.ts` module: rows → per-actor
       // working SPANS (closing a span on a quiet gap over ACTIVITY_GAP_MS —
@@ -2560,7 +2660,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // fetched a minute earlier. The extra rows only affect span boundaries —
       // the grid still starts at `sinceIso`, and the sweep clips to it.
       const now = new Date();
-      const sinceIso = resolveWindowSince(
+      const { sinceIso, label: windowLabel } = resolveWindow(
         q.get("window"),
         now,
         rateLimitsDirs,
@@ -2598,7 +2698,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         }
       }
       return json({
-        window: resolveWindowLabel(q.get("window")),
+        window: windowLabel,
         windowMinutes,
         sinceIso,
         generatedAt: nowIso,

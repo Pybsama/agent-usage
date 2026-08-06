@@ -142,10 +142,12 @@ reset-to-reset window, y is 0–100 % of the limit, and the curve is cumulative
 spend. A flat stretch is a pause; a steep one is a burst.
 
 It reuses the existing series route, so **nothing new is collected**:
-`GET /api/recent-series?window=weekly` already returns ~56 three-hour buckets
+`GET /api/recent-series?window=weekly&bucket=60` returns ~169 hourly buckets
 aligned to the actual reset (`resolveWindowSince` → `weeklyWindowFor`, not a
-calendar week). The chart carries the same three readings the bar does, over
-time rather than at a point:
+calendar week). `bucket=` is the client pinning the grid: the route's own ladder
+gives a week 3-hour columns (~56 of them), which draws the curve as a staircase
+— see the bounds on that param in [the API page](./api.md). The chart carries
+the same three readings the bar does, over time rather than at a point:
 
 | bar | chart |
 | --- | --- |
