@@ -1,0 +1,578 @@
+// Where the weekly window is going to land — a forward projection over an
+// hourly cost series, plus the spread around it.
+//
+// `pace.ts` answers "at the rate I'm going", and a rate is a straight line: it
+// spreads the last 24 hours evenly over every hour that is left, including the
+// eight you spend asleep. That is why the shipped card can say "empty in 22 h"
+// at 23:00 and mean 03:00. The projection here answers a different question —
+// WHEN the money leaves — by predicting each remaining hour separately.
+//
+// The model is a two-state Markov chain over hours: an hour is either burning
+// (at least $1 of priced spend) or idle, and what the data actually knows is
+// that a burst in progress tends to continue. Measured over the checked-in
+// backtest fixture (`test/fixtures/projection-hourly.ts`, 1176 hours):
+// P(next hour burns | burning now) = 81%, P(next hour burns | idle now) = 19%.
+// Whether something is running RIGHT NOW is a 4x stronger signal than what
+// o'clock it is. But the clock is still a hard veto — between 00:00 and 06:00,
+// from idle, the measured probability of the next hour burning is 0% across 285
+// observations. So the transitions are learned per local hour of day:
+// persistence makes the positive prediction, the clock vetoes.
+//
+// Expected spend for a future hour is then `P(active at that hour) x $ per
+// RUNNING hour this window` — a rate whose denominator is hours you were
+// actually working, not wall-clock hours, so it does not get diluted by the
+// night the way a 24 h trailing average does.
+//
+// Everything here is pure and takes its instant as an argument (`nowMs` on the
+// context, `anchorMs` on the learners). Nothing reads the clock, opens the
+// store, or imports `limits.ts`. That is what lets `test/projection.test.ts`
+// re-run the whole model at 81 past instants through recorded weeks without a
+// second code path — the backtest IS the acceptance test.
+//
+// LOCAL TIME IS THE UNIT, and a local day is 23, 24 or 25 hours long. Every day
+// walk below steps through `setHours(24, 0, 0, 0)` and every lookback steps whole
+// local days — never a fixed 24 h or 672 h of milliseconds. Twenty-four buckets
+// laid over Oslo's 2026-03-29 under-bill that day's shape by 4.2%, and a fixed
+// 672 h lookback from the Sunday after it reaches an hour past its own boundary,
+// giving the slot at that edge a fifth sample where every other slot has four.
+// `test/projection.test.ts` measures both against a synthetic Oslo March.
+
+import { TIGHT_END_PCT } from "./pace";
+
+const HOUR_MS = 3_600_000;
+
+/**
+ * An hour counts as "burning" at or above this many dollars. Low enough that a
+ * single real turn clears it, high enough that a stray background heartbeat or
+ * a status-line poll does not make 03:00 look like work.
+ */
+export const ACTIVE_USD_PER_HOUR = 1;
+
+/**
+ * How much history the profile and the transitions are learned from. Module
+ * constant rather than a parameter: every call site wants the same four weeks,
+ * and a per-call override would be a second unmeasured model.
+ */
+const PROFILE_WEEKS = 4;
+
+/**
+ * Pseudo-observations pulling each hour's transition probability toward the
+ * pooled rate. Four weeks is ~28 samples per hour of day BEFORE splitting them
+ * by state, so the thin cells need the shrinkage or a single 04:00 outlier
+ * becomes a 100% probability.
+ */
+const SMOOTHING_ALPHA = 3;
+
+/** Resampled paths behind the band, and the PRNG seed that makes them repeat. */
+const BAND_DRAWS = 500;
+const BAND_SEED = 1337;
+/** Local days of history the band resamples whole days from (4 weeks, as above). */
+const BAND_DAYS = 28;
+
+/**
+ * Priced cost per hour, keyed by the epoch ms of the hour's start. A missing key
+ * means an hour that cost nothing; `startMs` is the boundary before which the
+ * series has nothing to say at all, which is a different claim and is why the
+ * learners clamp their lookback to it rather than averaging in phantom zeros.
+ */
+export interface HourlyCost {
+  byHour: ReadonlyMap<number, number>;
+  startMs: number;
+}
+
+export interface Transitions {
+  /** P(next hour burns | this hour burns), by local hour of day. 24 entries. */
+  aa: number[];
+  /** P(next hour burns | this hour is idle), by local hour of day. 24 entries. */
+  ia: number[];
+}
+
+/** Everything the projection is allowed to know at one instant. */
+export interface ProjectionContext {
+  hourly: HourlyCost;
+  /** The instant being projected from. */
+  nowMs: number;
+  /**
+   * Accounting start of the window. May be later than `resetMs - 7d` when the
+   * window has been narrowed, in which case it lands mid-hour and the hourly
+   * grid's first bucket straddles it — every loop below prorates that edge.
+   */
+  windowStartMs: number;
+  resetMs: number;
+  /** Dollars that map to one percentage point of the cap. */
+  usdPerPct: number;
+  /** The measured percentage (status line). The whole curve is offset onto it. */
+  usedPercentage: number;
+  /** Priced dollars spent in [windowStartMs, nowMs). */
+  spentUSD: number;
+}
+
+export interface Projection {
+  /** Cumulative percent by instant. `points[0]` is the measured percentage. */
+  points: Array<[number, number]>;
+  /** Cumulative percent at the reset. */
+  landing: number;
+  /** Instant the curve crosses 100%, or null if it never does. */
+  emptyAt: number | null;
+  status: "ok" | "tight" | "over";
+  /**
+   * Dollars per hour that actually burned, this window. The numerator is ALL
+   * priced spend in the window; the denominator counts only the hours at or
+   * above the $1 threshold — so the drips that land in a sub-$1 hour are billed
+   * to the hours that were working. That asymmetry is the prototype's
+   * construction and is kept deliberately: the question is "what does an hour of
+   * work cost me", and the background trickle around a session is part of the
+   * cost of working. Putting the sub-$1 hours into the denominator too would
+   * dilute the rate back toward the wall-clock average this model exists to
+   * replace.
+   */
+  ratePerRunningHour: number;
+  /**
+   * Dollars you may spend per RUNNING hour for the rest of the window. Shares a
+   * denominator with `ratePerRunningHour`, so "what I burn" and "what I may
+   * burn" are finally the same kind of number.
+   */
+  sparePerRunningHour: number;
+}
+
+export interface Band {
+  /** P10 path, [instant, percent]. */
+  lo: Array<[number, number]>;
+  /** P90 path, [instant, percent]. */
+  hi: Array<[number, number]>;
+}
+
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+const floorHour = (t: number) => Math.floor(t / HOUR_MS) * HOUR_MS;
+const ceilHour = (t: number) => Math.ceil(t / HOUR_MS) * HOUR_MS;
+
+/** Local midnight at or before `ms`. */
+const startOfLocalDay = (ms: number) => {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+};
+
+/** The local midnight that ends the local day containing `ms` (23, 24 or 25 h on). */
+const endOfLocalDay = (ms: number) => {
+  const d = new Date(ms);
+  d.setHours(24, 0, 0, 0);
+  return d.getTime();
+};
+
+/** `days` local days before `ms`, keeping the wall clock across a DST shift. */
+const localDaysBefore = (ms: number, days: number) => {
+  const d = new Date(ms);
+  d.setDate(d.getDate() - days);
+  return d.getTime();
+};
+
+/** Hour-of-week slot 0-167 for an instant, in local time (Sunday 00:00 = 0). */
+export function slotOfWeek(ms: number): number {
+  const d = new Date(ms);
+  return d.getDay() * 24 + d.getHours();
+}
+
+/** Priced dollars in [fromMs, toMs), prorating the partial buckets at both ends. */
+export function sumHourly(hourly: HourlyCost, fromMs: number, toMs: number): number {
+  if (!(toMs > fromMs)) return 0;
+  let sum = 0;
+  for (let t = floorHour(fromMs); t < toMs; t += HOUR_MS) {
+    const v = hourly.byHour.get(t);
+    if (!v) continue;
+    const lo = Math.max(t, fromMs);
+    const hi = Math.min(t + HOUR_MS, toMs);
+    sum += v * ((hi - lo) / HOUR_MS);
+  }
+  return sum;
+}
+
+/** Linear read of a [instant, percent] path at an arbitrary instant. */
+export function percentAt(points: Array<[number, number]>, t: number): number {
+  if (points.length === 0) return 0;
+  if (t <= points[0]![0]) return points[0]![1];
+  for (let i = 1; i < points.length; i++) {
+    const [t1, y1] = points[i]!;
+    if (t1 >= t) {
+      const [t0, y0] = points[i - 1]!;
+      return t1 === t0 ? y1 : y0 + ((t - t0) / (t1 - t0)) * (y1 - y0);
+    }
+  }
+  return points[points.length - 1]![1];
+}
+
+/**
+ * Linear-interpolated quantile, symmetric by construction: p = 0 and p = 1 land
+ * on the extremes and everything between sits at index `(n - 1) * p`.
+ *
+ * `sorted[floor(p * n)]` is not symmetric. At n = 500 it returns the 51st value
+ * for p = 0.10 and the 451st for p = 0.90 — 50 draws below the low edge but only
+ * 49 above the high one, both edges biased up by half an order statistic. This is
+ * also the helper behind the band's re-centring median, so that bias moved the
+ * whole band and not just its width.
+ */
+export function quantile(values: readonly number[], p: number): number {
+  if (values.length === 0) return 0;
+  const s = [...values].sort((x, y) => x - y);
+  const idx = clamp(p, 0, 1) * (s.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  return s[lo]! + (s[hi]! - s[lo]!) * (idx - lo);
+}
+
+/**
+ * Mean spend for each of the 168 hour-of-week slots over the four local weeks
+ * before `anchorMs` — "when in the week do I normally work?".
+ *
+ * Anchored at the window start rather than at `now`, deliberately: see
+ * `learnTransitions`. Bounded at `floorHour(anchorMs)`, so a mid-hour anchor
+ * does not pull in the whole bucket that straddles it — "before `anchorMs`" has
+ * to mean what it says or the profile is reading the future at every narrowed
+ * window.
+ *
+ * This loses the landing backtest to the chain below and is kept anyway: the
+ * band reads a day's internal SHAPE off it (what fraction of a Thursday falls
+ * after 14:00) and its level factor off it, and the dark-hour shading derives
+ * its slot set from it. None of those three is answerable from a chain that
+ * only knows the hour of day.
+ */
+export function hourProfile(hourly: HourlyCost, anchorMs: number): number[] {
+  const sum = new Array<number>(168).fill(0);
+  const count = new Array<number>(168).fill(0);
+  const end = floorHour(anchorMs);
+  const from = Math.max(hourly.startMs, localDaysBefore(anchorMs, PROFILE_WEEKS * 7));
+  for (let t = floorHour(from); t < end; t += HOUR_MS) {
+    const slot = slotOfWeek(t);
+    sum[slot]! += hourly.byHour.get(t) ?? 0;
+    count[slot]! += 1;
+  }
+  const out = new Array<number>(168).fill(0);
+  for (let i = 0; i < 168; i++) out[i] = count[i]! > 0 ? sum[i]! / count[i]! : 0;
+  return out;
+}
+
+/**
+ * The two-state chain: P(next hour burns | burning) and P(next hour burns |
+ * idle) for each local hour of day, over the four local weeks before `anchorMs`,
+ * each cell smoothed toward the pooled UNCONDITIONAL active fraction by
+ * `SMOOTHING_ALPHA` observations.
+ *
+ * Unconditional, not per-state pooled: with a history that happens to contain no
+ * active-to-active transition at all, the pooled `aa` rate is 0 and every cell
+ * shrinks toward "a burst in progress always stops next hour" — the exact
+ * opposite of the claim the model is built on. The marginal "what fraction of
+ * hours burn" is the honest know-nothing prior for both directions, and alpha = 3
+ * against ~28 samples per hour keeps it a nudge rather than a vote.
+ *
+ * ANCHORED AT THE WINDOW START, NOT AT `now`, and that is deliberate rather than
+ * an oversight. This four-week prefix is the half of the model's input that
+ * cannot change inside a window, so PR 3's cache computes it once per weekly
+ * reset and appends only the in-window hours. A learner anchored on `now` would
+ * have to be rebuilt on every request and there would be nothing left to cache.
+ *
+ * Both bounds are `floorHour(anchorMs)`: the pair loop reads `t + HOUR_MS`, so an
+ * unclamped end let the transition INTO the straddling bucket be learned from a
+ * bucket that extends past the anchor.
+ */
+export function learnTransitions(hourly: HourlyCost, anchorMs: number): Transitions {
+  const aaN = new Array<number>(24).fill(0);
+  const aaK = new Array<number>(24).fill(0);
+  const iaN = new Array<number>(24).fill(0);
+  const iaK = new Array<number>(24).fill(0);
+  const end = floorHour(anchorMs);
+  const from = floorHour(Math.max(hourly.startMs, localDaysBefore(anchorMs, PROFILE_WEEKS * 7)));
+  // `t < end - HOUR_MS` because the pair is (t, t + 1h) and both have to lie
+  // entirely before the anchor.
+  for (let t = from; t < end - HOUR_MS; t += HOUR_MS) {
+    const h = new Date(t).getHours();
+    const active = (hourly.byHour.get(t) ?? 0) >= ACTIVE_USD_PER_HOUR;
+    const next = (hourly.byHour.get(t + HOUR_MS) ?? 0) >= ACTIVE_USD_PER_HOUR;
+    if (active) {
+      aaN[h]! += 1;
+      if (next) aaK[h]! += 1;
+    } else {
+      iaN[h]! += 1;
+      if (next) iaK[h]! += 1;
+    }
+  }
+  let hours = 0;
+  let activeHours = 0;
+  for (let t = from; t < end; t += HOUR_MS) {
+    hours += 1;
+    if ((hourly.byHour.get(t) ?? 0) >= ACTIVE_USD_PER_HOUR) activeHours += 1;
+  }
+  const pActive = hours > 0 ? activeHours / hours : 0;
+  const out: Transitions = { aa: new Array<number>(24).fill(0), ia: new Array<number>(24).fill(0) };
+  for (let h = 0; h < 24; h++) {
+    out.aa[h] = (aaK[h]! + SMOOTHING_ALPHA * pActive) / (aaN[h]! + SMOOTHING_ALPHA);
+    out.ia[h] = (iaK[h]! + SMOOTHING_ALPHA * pActive) / (iaN[h]! + SMOOTHING_ALPHA);
+  }
+  return out;
+}
+
+/**
+ * The hour-of-week slots that normally cost nothing — 168 flags, one per slot,
+ * set where the profile's mean spend is under the threshold. This is what the
+ * chart shades: "you have never worked here, so the flat stretch is your rhythm,
+ * not a stalled projection".
+ *
+ * Deliberately NOT read off the chain's `ia[h]`. Twenty-four flags cannot say
+ * "Saturday afternoon is dark but Tuesday afternoon is not", and `ia[h]` is a
+ * probability where the shading needs a dollars-per-hour threshold.
+ */
+export function darkHours(
+  profile: number[],
+  usdThreshold: number = ACTIVE_USD_PER_HOUR,
+): boolean[] {
+  const out = new Array<boolean>(168).fill(false);
+  for (let slot = 0; slot < 168; slot++) out[slot] = (profile[slot] ?? 0) < usdThreshold;
+  return out;
+}
+
+/**
+ * Hours this window that burned, up to `nowMs`. An hour's activity is a property
+ * of the whole bucket (did tokens move in it), but only the part of the bucket
+ * inside the window counts toward the total — which matters at a narrowed
+ * window start, where the first bucket straddles the accounting boundary.
+ */
+function runningHoursSoFar(
+  hourly: HourlyCost,
+  windowStartMs: number,
+  nowMs: number,
+  threshold: number,
+): number {
+  let hours = 0;
+  for (let t = floorHour(windowStartMs); t < nowMs; t += HOUR_MS) {
+    const lo = Math.max(t, windowStartMs);
+    const hi = Math.min(t + HOUR_MS, nowMs);
+    if (hi <= lo) continue;
+    if ((hourly.byHour.get(t) ?? 0) >= threshold) hours += (hi - lo) / HOUR_MS;
+  }
+  return hours;
+}
+
+/**
+ * The projection: expected spend for every remaining hour, from the chain seeded
+ * on whether the last COMPLETE hour was burning.
+ *
+ * The curve is `usedPercentage + (spend since now) / usdPerPct` — one offset
+ * applied to the WHOLE curve, so `points[0]` is the measured percentage by
+ * construction. Pinning only `points[0]` would move the discontinuity to
+ * `points[1]` and let a cumulative-spend chart draw a refund.
+ *
+ * The learners anchor at `windowStartMs`, not `nowMs` — see `learnTransitions`
+ * for why that is the cache's requirement and not an oversight.
+ *
+ * Returns null on a context the model cannot answer for, the way `computePace`
+ * does: without a finite positive `usdPerPct` every point, the landing and both
+ * rates would be Infinity or NaN, and a payload of NaNs is worse than no field.
+ */
+export function project(ctx: ProjectionContext): Projection | null {
+  const { hourly, nowMs, windowStartMs, resetMs, usdPerPct, usedPercentage, spentUSD } = ctx;
+  if (!Number.isFinite(usdPerPct) || usdPerPct <= 0) return null;
+  if (!Number.isFinite(usedPercentage) || !Number.isFinite(spentUSD)) return null;
+
+  const T = learnTransitions(hourly, windowStartMs);
+  const activeH = runningHoursSoFar(hourly, windowStartMs, nowMs, ACTIVE_USD_PER_HOUR);
+  // max(1, ...) keeps a window that has barely started from turning one $40 hour
+  // into a $2000/h rate.
+  const ratePerRunningHour = spentUSD / Math.max(1, activeH);
+
+  // Seeded from the last COMPLETE hour and then advanced one transition to reach
+  // the hour in progress. Seeding from `floorHour(nowMs)` reads a bucket that is
+  // partly (production) or entirely (an hour-aligned backtest instant) in the
+  // future: all 81 backtest seeds were future-only and 36 of them read "burning"
+  // off spend that had not happened yet. Live, the same bucket reads idle until
+  // the hour in progress clears $1, so the first minutes of every burst project
+  // as if it had already stopped.
+  let cursor = floorHour(nowMs) - HOUR_MS;
+  let pA = (hourly.byHour.get(cursor) ?? 0) >= ACTIVE_USD_PER_HOUR ? 1 : 0;
+  const advanceTo = (t: number): number => {
+    while (cursor < t) {
+      const h = new Date(cursor).getHours();
+      pA = pA * T.aa[h]! + (1 - pA) * T.ia[h]!;
+      cursor += HOUR_MS;
+    }
+    return pA;
+  };
+
+  const points: Array<[number, number]> = [[nowMs, usedPercentage]];
+  let sinceUSD = 0;
+  let runningHours = 0;
+  const pushAt = (t: number) => points.push([t, usedPercentage + sinceUSD / usdPerPct]);
+
+  if (resetMs > nowMs) {
+    // The stub of the hour in progress, if `now` is not on an hour boundary.
+    const firstEdge = Math.min(ceilHour(nowMs), resetMs);
+    if (firstEdge > nowMs) {
+      const frac = (firstEdge - nowMs) / HOUR_MS;
+      const p = advanceTo(floorHour(nowMs));
+      sinceUSD += p * ratePerRunningHour * frac;
+      runningHours += p * frac;
+      pushAt(firstEdge);
+    }
+    for (let t = ceilHour(nowMs); t < resetMs; t += HOUR_MS) {
+      const edge = Math.min(t + HOUR_MS, resetMs);
+      const frac = (edge - t) / HOUR_MS;
+      const p = advanceTo(t);
+      sinceUSD += p * ratePerRunningHour * frac;
+      runningHours += p * frac;
+      pushAt(edge);
+    }
+  }
+
+  const landing = points[points.length - 1]![1];
+  // Already at or past the cap: the window emptied at or before `now`, whether or
+  // not there is any curve left to walk. The loop below reports exactly that for
+  // a mid-window context, and an over-cap window whose reset has passed used to
+  // disagree with it by returning null.
+  let emptyAt: number | null = usedPercentage >= 100 ? nowMs : null;
+  if (emptyAt === null) {
+    for (let i = 1; i < points.length; i++) {
+      const [t0, y0] = points[i - 1]!;
+      const [t1, y1] = points[i]!;
+      if (y1 >= 100) {
+        emptyAt = t0 + ((100 - y0) / (y1 - y0)) * (t1 - t0);
+        break;
+      }
+    }
+  }
+
+  const remainingUSD = usdPerPct * Math.max(0, 100 - usedPercentage);
+  return {
+    points,
+    landing,
+    emptyAt,
+    status: landing >= 100 ? "over" : landing >= TIGHT_END_PCT ? "tight" : "ok",
+    ratePerRunningHour,
+    // max(0.5, ...) so a window with almost no expected running time left reports
+    // a large-but-finite allowance instead of Infinity.
+    sparePerRunningHour: remainingUSD / Math.max(0.5, runningHours),
+  };
+}
+
+/**
+ * mulberry32: a correct 32-bit PRNG, seeded so the band repeats exactly (a band
+ * that shimmers between renders is a bug, not texture).
+ *
+ * The textbook LCG this replaces (`seed * 1103515245 + 12345`) is broken under
+ * float64 — the product exceeds 2^53, so the low bits it then masks off are
+ * rounding artefacts rather than state. Measured from this seed: it walks a
+ * 4,871-value tail and then cycles with a period of 10,466, against the 2^31 the
+ * construction is supposed to give. One band call already draws 500 x up-to-8 =
+ * 4,000 values, so it was running at the edge of that cycle rather than inside a
+ * long stream — a wider window or more draws walks straight into it.
+ */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+/**
+ * P10/P90 of where the window finishes: whole local days resampled from the same
+ * weekday over the last four weeks, `BAND_DRAWS` draws from a seeded PRNG, scaled
+ * by how heavy this window is running against the same four-week shape.
+ *
+ * The resampler contributes only the WIDTH. Its median is shifted onto the
+ * projection at every point, because the two are different models — the
+ * resampler knows how much week-to-week variation there is, the projection knows
+ * what is happening right now — and left alone they argue: on the prototype's
+ * Fable card the line landed at 29% inside a band of 16-27%. Clamped below by
+ * the measured percentage, since cumulative spend cannot go backwards.
+ */
+export function band(ctx: ProjectionContext, projection: Projection | null): Band {
+  const { hourly, nowMs, windowStartMs, resetMs, usdPerPct, usedPercentage, spentUSD } = ctx;
+  if (!(resetMs > nowMs)) return { lo: [], hi: [] };
+  // Same precondition as `project`, same reason.
+  if (!Number.isFinite(usdPerPct) || usdPerPct <= 0) return { lo: [], hi: [] };
+  if (!Number.isFinite(usedPercentage) || !Number.isFinite(spentUSD)) return { lo: [], hi: [] };
+  const profile = hourProfile(hourly, windowStartMs);
+
+  // Whole-day totals by weekday, over the four local weeks before the window
+  // opened.
+  const byDow: number[][] = Array.from({ length: 7 }, () => []);
+  {
+    const d = new Date(Math.max(hourly.startMs, localDaysBefore(windowStartMs, BAND_DAYS)));
+    d.setHours(0, 0, 0, 0);
+    for (; d.getTime() < windowStartMs; d.setDate(d.getDate() + 1)) {
+      const t0 = d.getTime();
+      const t1 = endOfLocalDay(t0);
+      if (t1 > windowStartMs) break;
+      // Flooring to local midnight can reach before the series exists, and a
+      // half-observed day is not a sample of that weekday: the fixture's first
+      // Tuesday entered the Tuesday pool at $129 against siblings of $307-801.
+      if (t0 < hourly.startMs) continue;
+      byDow[d.getDay()]!.push(sumHourly(hourly, t0, t1));
+    }
+  }
+
+  // How heavy this window is running against the same shape so far.
+  let predictedElapsed = 0;
+  for (let t = floorHour(windowStartMs); t < nowMs; t += HOUR_MS) {
+    const lo = Math.max(t, windowStartMs);
+    const hi = Math.min(t + HOUR_MS, nowMs);
+    if (hi <= lo) continue;
+    predictedElapsed += profile[slotOfWeek(t)]! * ((hi - lo) / HOUR_MS);
+  }
+  const level = predictedElapsed > 0 ? clamp(spentUSD / predictedElapsed, 0.15, 6) : 1;
+
+  // Day edges from now to the reset, and for each the fraction of that weekday's
+  // typical spend that falls inside the remaining slice — so a Thursday that
+  // starts at 09:00 is not billed for its morning twice.
+  const edges = [nowMs];
+  {
+    const d = new Date(nowMs);
+    d.setHours(24, 0, 0, 0);
+    for (; d.getTime() < resetMs; d.setDate(d.getDate() + 1)) edges.push(d.getTime());
+  }
+  edges.push(resetMs);
+  const segments: Array<{ frac: number; pool: number[] }> = [];
+  for (let i = 0; i < edges.length - 1; i++) {
+    const a = edges[i]!;
+    const b = edges[i + 1]!;
+    const dayStart = startOfLocalDay(a);
+    const dayEnd = endOfLocalDay(dayStart);
+    let inSeg = 0;
+    let inDay = 0;
+    for (let t = dayStart; t < dayEnd; t += HOUR_MS) {
+      const v = profile[slotOfWeek(t)]!;
+      inDay += v;
+      if (t + HOUR_MS > a && t < b) {
+        inSeg += v * ((Math.min(t + HOUR_MS, b) - Math.max(t, a)) / HOUR_MS);
+      }
+    }
+    segments.push({
+      frac: inDay > 0 ? inSeg / inDay : (b - a) / (dayEnd - dayStart),
+      pool: byDow[new Date(a).getDay()]!,
+    });
+  }
+
+  const rnd = mulberry32(BAND_SEED);
+  const paths: number[][] = [];
+  for (let k = 0; k < BAND_DRAWS; k++) {
+    let since = 0;
+    const path = [usedPercentage];
+    for (const s of segments) {
+      const pool = s.pool.length ? s.pool : [0];
+      since += pool[Math.floor(rnd() * pool.length)]! * s.frac * level;
+      path.push(usedPercentage + since / usdPerPct);
+    }
+    paths.push(path);
+  }
+
+  const lo: Array<[number, number]> = [];
+  const hi: Array<[number, number]> = [];
+  for (let i = 0; i < edges.length; i++) {
+    const col = paths.map((p) => p[i]!);
+    const shift = projection ? percentAt(projection.points, edges[i]!) - quantile(col, 0.5) : 0;
+    lo.push([edges[i]!, Math.max(usedPercentage, quantile(col, 0.1) + shift)]);
+    hi.push([edges[i]!, quantile(col, 0.9) + shift]);
+  }
+  return { lo, hi };
+}

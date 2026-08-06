@@ -90,7 +90,7 @@ export interface Pace {
  * the cap that a normal burst tips you over, even though the straight-line
  * projection lands under it.
  */
-const TIGHT_END_PCT = 85;
+export const TIGHT_END_PCT = 85;
 
 /**
  * Shortest measured slice that yields a usable recent rate. Below this a single
