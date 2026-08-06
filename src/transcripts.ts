@@ -101,17 +101,28 @@ export function resolveSourceFile(
 }
 
 /**
- * Stream a session's transcript files line by line, newest file first, under a
- * shared byte budget — the read half of both on-demand collectors
- * (`collectSessionPrompts`, `collectSessionTools`), which differ only in what
- * they do with a line.
+ * Stream a session's transcript files line by line, in list order, under a
+ * shared byte budget — the read half of every on-demand collector here
+ * (`collectSessionPrompts`, `collectSessionTools`, `collectSessionEfforts`,
+ * `collectFeed`), which differ only in what they do with a line.
  *
- * `files` must be newest-activity first: the budget is spent in that order, so
- * exhausting it drops the OLDEST history and never the newest lines.
+ * The ORDER of `files` is the CALLER'S choice, and it decides what a squeeze
+ * costs: the budget is spent in list order, so a newest-activity-first list
+ * (the prompt/tools/effort readers) drops the OLDEST history, and an
+ * earliest-first one (the main-loop feed) drops the NEWEST. Neither is the
+ * "right" order — a prompt list wants its newest entries, a feed has to start
+ * at the beginning to be readable at all.
  *
  * The budget has WHOLE-FILE granularity: a file either fits and is read in
  * full, or is skipped entirely and flagged `byBytes`. Nothing is ever cut
- * mid-stream, so what a budget costs is always whole older files.
+ * mid-stream, so what a budget costs is always whole files.
+ *
+ * `stopAtOversize` is the second half of that choice, and only the feed sets
+ * it: a squeeze must leave the read a PREFIX of the history, so the first file
+ * that does not fit ends the read instead of being stepped over. Off by
+ * default, because a histogram or a prompt list is happy to step over one big
+ * file and keep collecting from the smaller ones behind it — where a feed
+ * stepping over one would open mid-session or carry a silent hole.
  *
  * `onFileEnd` (optional) runs after every file, including the ones skipped or
  * failed, so a collector holding per-file state can flush it exactly once per
@@ -123,6 +134,7 @@ async function streamTranscriptFiles(
   onLine: (line: string) => void,
   onFileEnd?: () => void,
   sourceBase?: string,
+  stopAtOversize = false,
 ): Promise<StreamedFiles> {
   const out: StreamedFiles = { byBytes: false, filesMissing: 0, filesRead: 0 };
   let budget = byteBudget;
@@ -145,9 +157,13 @@ async function streamTranscriptFiles(
         continue;
       }
       if (handle.size > budget) {
-        // Doesn't fit: skip it whole and keep going — an older, smaller file
-        // may still fit inside what is left.
         out.byBytes = true;
+        // Doesn't fit. Skip it whole and keep going — an older, smaller file
+        // may still fit inside what is left — unless the caller needs a
+        // PREFIX, in which case this is where the history it can vouch for
+        // ends. (`break` still runs the `finally` below, so `onFileEnd` fires
+        // for this file exactly as the `continue` would have.)
+        if (stopAtOversize) break;
         continue;
       }
       budget -= handle.size;
@@ -189,6 +205,29 @@ async function streamTranscriptFiles(
     }
   }
   return out;
+}
+
+/**
+ * Has this entry already been folded? — the uuid dedup every multi-file reader
+ * of a MAIN transcript needs, spelled once.
+ *
+ * A fork/resume replays its parent's lines verbatim, uuids included, so a line
+ * read out of the second file may be one the first file already contributed.
+ * `seen` is null when there is nothing to dedup (a single file: a replay happens
+ * at whole-file granularity, so within one file no line repeats), and a line
+ * with no uuid at all is never suppressed — there is no evidence it is a copy.
+ *
+ * Three collectors count on the same rule (`collectSessionTools`,
+ * `collectSessionEfforts`, `collectFeed`); the shape was written out three times
+ * before this existed.
+ */
+function alreadyFolded(seen: Set<string> | null, entry: any): boolean {
+  if (!seen) return false;
+  const uuid = typeof entry.uuid === "string" ? entry.uuid : null;
+  if (!uuid) return false;
+  if (seen.has(uuid)) return true;
+  seen.add(uuid);
+  return false;
 }
 
 /** One typed prompt as the endpoint returns it. */
@@ -425,13 +464,7 @@ export async function collectSessionTools(
     // A turn carrying an agentId is a delegated agent's work, not the main
     // loop's — the per-agent panel counts it (see the doc comment above).
     if (entry.agentId) return;
-    if (seen) {
-      const uuid = typeof entry.uuid === "string" ? entry.uuid : null;
-      if (uuid) {
-        if (seen.has(uuid)) return;
-        seen.add(uuid);
-      }
-    }
+    if (alreadyFolded(seen, entry)) return;
     const content = entry.message?.content;
     if (!Array.isArray(content)) return;
     for (const b of content as any[])
@@ -605,13 +638,7 @@ export async function collectSessionEfforts(
         if (o.sessionId !== sessionId) return;
         if (o.agentId) return;
       }
-      if (seen) {
-        const uuid = typeof o.uuid === "string" ? o.uuid : null;
-        if (uuid) {
-          if (seen.has(uuid)) return;
-          seen.add(uuid);
-        }
-      }
+      if (alreadyFolded(seen, o)) return;
       out.efforts[effort] = (out.efforts[effort] ?? 0) + 1;
     },
     () => {
@@ -1030,6 +1057,21 @@ const STEP_PREVIEW_MAX = 600;
  */
 const STEP_SAY_MAX = 4_000;
 
+/** The three step fields that carry a preview, and nothing else. */
+type PreviewField = "text" | "input" | "out";
+
+/**
+ * The LIST cap each preview field is cut to — the one place the pairing is
+ * spelled, so the eager (per-agent) and deferred (main-loop) paths cannot drift
+ * into capping the same field differently. Single-step mode ignores it and caps
+ * at `PROMPT_TEXT_MAX`, the one step being the whole response.
+ */
+const PREVIEW_CAP: Record<PreviewField, number> = {
+  text: STEP_SAY_MAX,
+  input: STEP_PREVIEW_MAX,
+  out: STEP_PREVIEW_MAX,
+};
+
 /**
  * Total preview text one steps response will ship, across every step: 1M CHARS,
  * not 1 MB — this counts UTF-16 code units, so a feed full of non-ASCII output
@@ -1053,6 +1095,49 @@ const STEP_SAY_MAX = 4_000;
  * show from one that could not afford to.
  */
 const STEP_TEXT_BUDGET = 1024 * 1024;
+
+/**
+ * The `agent=` value that asks the two agent routes for the MAIN LOOP's own
+ * feed instead of one subagent's.
+ *
+ * A sentinel rather than a second pair of routes, so the sheet the client
+ * already has can open on the main loop without a second fetch path.
+ *
+ * Safe as a value because the store says so, not because of the id SHAPE: on
+ * this box `SELECT COUNT(*) FROM messages WHERE agent_id = 'main'` is 0, so the
+ * sentinel resolves to no agent. The shape argument an earlier version of this
+ * comment made ("ids are 7-31 hex chars") is simply false — of the 8,527
+ * distinct ids here, 8,220 are hex (7-17 chars) and 307 are `<kind>-<hex>`
+ * labels (`aprompt_suggestion-8dee02`, `aside_question-e25e9bfc1a632730`;
+ * 1,627 rows), so the id space holds prose-looking ids and a shape rule would
+ * be resting on a coincidence. The COUNT is what makes this safe.
+ */
+export const MAIN_LOOP_AGENT = "main";
+
+/**
+ * Bytes one main-loop feed request may read, SHARED across the session's files
+ * (`streamTranscriptFiles` spends it in list order; a file that does not fit is
+ * skipped whole and costs nothing).
+ *
+ * Its own constant and far below `PROMPT_BYTE_BUDGET`'s 256 MB, because this
+ * read is on the click path: the sheet opens on it. Measured on this box
+ * 2026-08-06, one fused pass per file: 12.4 MiB / 1,185 steps in 190-304 ms,
+ * 27.1 MiB in 217-260 ms, 31.4 MiB in 503-548 ms, 98.5 MiB in 1.65-1.79 s. At
+ * 256 MB the biggest transcripts here would put a multi-second stall behind a
+ * click; at 16 MiB the slowest session that still fits answers, over the wire
+ * and from a fresh process, in **350-373 ms p95** for `?steps=1` and
+ * **284-321 ms p95** for a step expand (4 batches of 21 runs each, session
+ * 62326f9a), inside the 400 ms the sheet budgets. Re-measured after the
+ * single-step read stopped materializing previews it does not ship: the same
+ * box, after a soak of 400 distinct sessions and ~1,200 requests in one
+ * process, answers 318 ms p95 / 285 ms p95 at 359 MiB RSS — a browsing session
+ * does not degrade the next click.
+ *
+ * What it costs: 6 of the 17,599 main transcripts on disk (0.034%, the smallest
+ * of them 19.0 MiB) get no feed at all and answer `file-too-large`. The
+ * corpus's p99 is 3.2 MiB, so the cap is nowhere near the ordinary session.
+ */
+export const MAIN_LOOP_BYTE_BUDGET = 16 * 1024 * 1024;
 
 /**
  * `12345` as `12,345` — thousands-grouped, and the SAME string on every host.
@@ -1330,6 +1415,74 @@ export interface AgentSteps {
    * keeps its skeleton and loses its previews. Latched — see `STEP_TEXT_BUDGET`.
    */
   textOmitted?: true;
+  /**
+   * MAIN-LOOP MODE ONLY (`collectMainLoopFeed`), where they are always set —
+   * `MainLoopFeed` below is the same shape with them required. Optional here so
+   * a per-agent feed, which has no file LIST and no shared budget to report on,
+   * stays byte-identical to what it has always been.
+   */
+  result?: string | null;
+  resultTruncated?: boolean;
+  truncation?: { byBytes: boolean };
+  filesMissing?: number;
+  filesRead?: number;
+}
+
+/**
+ * The main loop's feed: one session's whole `agent_id IS NULL` history, folded
+ * out of a LIST of transcript files in a single pass.
+ *
+ * Fused rather than the agent path's two concurrent collectors: on a main
+ * transcript `collectAgentDetail` + `collectAgentSteps` is two whole-file reads
+ * of the same ~10 MB, and everything the detail half owns except the delegation
+ * prompt (which the main loop does not have — `prompt` is null by design) falls
+ * out of the steps read anyway.
+ *
+ * `truncation`/`filesMissing`/`filesRead` are the same three facts
+ * `/api/session-tools` and `/api/session-prompts` already publish about a
+ * multi-file read, and mean the same things here. There is deliberately no
+ * "files skipped" count: `streamTranscriptFiles` does not report one, and it
+ * cannot be derived — a file that failed PART-WAY through sets `byBytes` and
+ * counts as READ, so `files - read - missing` would be 0 with lines missing.
+ */
+export interface MainLoopFeed extends AgentSteps {
+  /** The main loop's last prose message, capped — the agent route's `result`. */
+  result: string | null;
+  resultTruncated: boolean;
+  /** Some of the history was never read: a file was skipped or failed part-way. */
+  truncation: { byBytes: boolean };
+  filesMissing: number;
+  /** 0 with files present means total loss — the feed is `available: false`. */
+  filesRead: number;
+}
+
+/** Which history a feed read is folding, and out of what. */
+type FeedSource =
+  | { kind: "agent"; file: string; agentId: string }
+  | { kind: "main"; files: string[] };
+
+/** What both feed entry points below accept. */
+interface FeedOpts {
+  /**
+   * Overridable only so tests can exercise a size guard without writing a
+   * 256 MB (or 16 MB) fixture; the endpoints use the constants.
+   */
+  byteBudget?: number;
+  sourceBase?: string;
+  textBudget?: number;
+  fullStep?: number;
+  /**
+   * MAIN MODE: this caller ships no `steps[]` at all, so no preview is ever
+   * capped, serialized or held. The skeletons are still built — `toolCounts`,
+   * `result`, `errors` and the reason all fall out of the same walk — but the
+   * preview machinery is skipped whole.
+   *
+   * The `agent=main` detail call (`/api/session-agent` WITHOUT `?steps=1`) is
+   * the only caller: it keeps `result` + `toolCounts` and discards the feed,
+   * and before this it paid a `JSON.stringify` per tool call to build previews
+   * it then threw away.
+   */
+  skipPreviews?: boolean;
 }
 
 /**
@@ -1355,14 +1508,55 @@ export async function collectAgentSteps(
   file: string,
   sessionId: string,
   agentId: string,
-  // `byteBudget` is overridable only so tests can exercise the fallback size
-  // guard without writing 256 MB of fixtures; the endpoints use the constant.
-  opts: {
-    byteBudget?: number;
-    sourceBase?: string;
-    textBudget?: number;
-    fullStep?: number;
-  } = {},
+  opts: FeedOpts = {},
+): Promise<AgentSteps> {
+  return collectFeed({ kind: "agent", file, agentId }, sessionId, opts);
+}
+
+/**
+ * The MAIN LOOP's own activity feed, over the session's whole file list.
+ *
+ * Same fold as `collectAgentSteps` — one shared body, so a step's index means
+ * exactly the same thing to `/api/session-agent` and `/api/session-agent-step`
+ * — with three differences, each of which is why this is a list read and not a
+ * filter change:
+ *
+ *  - **Which lines count.** A main-loop line is one with NO `agentId`. An
+ *    `isSidechain` line without one stays IN: `parse.ts` bills its usage row to
+ *    the main loop (it falls back to `agentIdFromPath`, null for a main
+ *    transcript), so dropping its tools here would put one line's cost and its
+ *    tool calls in two different panels. Same rule `collectSessionTools` counts
+ *    by.
+ *  - **A LIST under a shared budget** (`streamTranscriptFiles`), deduped by
+ *    entry uuid, because a fork/resume replays its parent's lines verbatim into
+ *    the second file. Not a theoretical case: every one of session 2d222481's
+ *    363 first-file lines and every one of 77e08c31's 671 reappears in the
+ *    second file, so an undeduped read of 77e08c31 would ship 871 steps for the
+ *    537 that happened.
+ *  - **`files` are passed EARLIEST-STARTING first**, the opposite of the order
+ *    the prompt/tools readers pass, with `stopAtOversize` so a squeeze leaves a
+ *    PREFIX of the session rather than a feed with a hole in it. See the call
+ *    site.
+ *
+ * `prompt` has no counterpart for the main loop and is the caller's `null`; the
+ * `result` and `toolCounts` the agent route gets from `collectAgentDetail` fall
+ * out of this pass instead, so the main loop's sheet costs ONE read of a file
+ * that reaches 16 MiB rather than two.
+ */
+export async function collectMainLoopFeed(
+  files: string[],
+  sessionId: string,
+  opts: FeedOpts = {},
+): Promise<MainLoopFeed> {
+  // Every field `MainLoopFeed` adds is written on every main-mode path below,
+  // including the early `filesRead === 0` return.
+  return (await collectFeed({ kind: "main", files }, sessionId, opts)) as MainLoopFeed;
+}
+
+async function collectFeed(
+  source: FeedSource,
+  sessionId: string,
+  opts: FeedOpts = {},
 ): Promise<AgentSteps> {
   const out: AgentSteps = {
     available: false,
@@ -1375,11 +1569,22 @@ export async function collectAgentSteps(
     errors: 0,
     thinkTurns: 0,
   };
-  const path = resolveSourceFile(opts.sourceBase, file);
-  // Unresolvable relative key: `available: false` with NO reason, exactly as
-  // `collectAgentDetail` answers it. Never a throw — see `resolveSourceFile`.
-  if (path === null) return out;
-  const isAgentFile = AGENT_FILE_RE.test(file);
+  const mainLoop = source.kind === "main";
+  let path: string | null = null;
+  let isAgentFile = false;
+  if (source.kind === "agent") {
+    path = resolveSourceFile(opts.sourceBase, source.file);
+    // Unresolvable relative key: `available: false` with NO reason, exactly as
+    // `collectAgentDetail` answers it. Never a throw — see `resolveSourceFile`.
+    if (path === null) return out;
+    isAgentFile = AGENT_FILE_RE.test(source.file);
+  } else {
+    out.result = null;
+    out.resultTruncated = false;
+    out.truncation = { byBytes: false };
+    out.filesMissing = 0;
+    out.filesRead = 0;
+  }
 
   const textBudget = opts.textBudget ?? STEP_TEXT_BUDGET;
   let textUsed = 0;
@@ -1402,18 +1607,75 @@ export async function collectAgentSteps(
   const singleStep = opts.fullStep !== undefined;
   const isFull = (index: number) => singleStep && index === opts.fullStep;
   /**
-   * The preview a step ships, or `undefined` for none.
+   * A held preview's raw value as the text it ships as. `input` is the only
+   * field that is not already a string, and serializing it is the expensive
+   * half of a preview — which is why the raw object is what main mode holds.
+   */
+  const render = (field: PreviewField, raw: unknown): string =>
+    field === "input" ? JSON.stringify(raw ?? {}, null, 1) : ((raw as string) ?? "");
+  /**
+   * The preview a step ships, or `undefined` for none — the AGENT path, where a
+   * step's build index is already its final index.
    *
    * Three modes in one place: the asked-for step of a single-step read gets
    * `PROMPT_TEXT_MAX` and no budget, every OTHER step of that read gets nothing
    * at all (the route returns one step, so capping and budgeting the other 891 is
-   * work whose only output is discarded), and a list read gets `listMax` charged
-   * to the response budget.
+   * work whose only output is discarded), and a list read gets `PREVIEW_CAP`
+   * charged to the response budget.
    */
-  const preview = (index: number, s: string, listMax: number): string | undefined => {
-    if (isFull(index)) return capStepText(s, PROMPT_TEXT_MAX) || undefined;
+  const preview = (index: number, field: PreviewField, raw: unknown): string | undefined => {
+    if (isFull(index)) return capStepText(render(field, raw), PROMPT_TEXT_MAX) || undefined;
     if (singleStep) return undefined;
-    return budgeted(capStepText(s, listMax));
+    return budgeted(capStepText(render(field, raw), PREVIEW_CAP[field]));
+  };
+  /**
+   * MAIN MODE: each BUILD index's previews, held until the ts sort below has
+   * fixed the final order. Parallel to `out.steps` as it is built, so the sort's
+   * own `order` array is the lookup — no per-step Map entry, and no identity key
+   * on an object that is about to be moved.
+   *
+   * Both things `preview` decides — which step is `fullStep`, and which steps
+   * the latched text budget can still afford — are decided BY INDEX, and in
+   * main mode a step's build index is not its final index (files are merged and
+   * re-sorted). Charging during the stream would hand the full text to whatever
+   * step happened to be built at that index and spend the budget in file order
+   * rather than in reading order, so both are deferred to `settle` instead.
+   *
+   * Empty and untouched in agent mode, where nothing is deferred at all.
+   */
+  const deferred: Partial<Record<PreviewField, unknown>>[] = [];
+  const setPreview = (
+    step: AgentStep,
+    field: PreviewField,
+    index: number,
+    raw: unknown,
+  ): void => {
+    if (!mainLoop) {
+      step[field] = preview(index, field, raw);
+      return;
+    }
+    if (opts.skipPreviews) return;
+    // What is HELD differs by mode, and that is the point:
+    //  - a LIST read holds the capped text (≤600 chars a field, cheap to keep
+    //    for thousands of steps, and the serialization has to happen anyway);
+    //  - a SINGLE-STEP read holds the RAW value, because all but one of these
+    //    records is about to be dropped unread. Capping and `JSON.stringify`-ing
+    //    the other 1,184 allocated a second copy of the whole transcript per
+    //    expand click — which is what a long-lived server browsing hundreds of
+    //    large sessions was paying in GC.
+    (deferred[index] ??= {})[field] = singleStep
+      ? raw
+      : capStepText(render(field, raw), PREVIEW_CAP[field]);
+  };
+  /**
+   * MAIN MODE: `preview`'s tail, run once the FINAL index is known. In
+   * single-step mode this is reached for the asked step alone — every other
+   * record is skipped where it lies, unrendered.
+   */
+  const settle = (step: AgentStep, field: PreviewField, index: number, held: unknown): void => {
+    const s = singleStep ? capStepText(render(field, held), PROMPT_TEXT_MAX) : (held as string);
+    if (isFull(index)) step[field] = s || undefined;
+    else if (!singleStep) step[field] = budgeted(s);
   };
 
   // WORKTREE-STRIPPED `file_path` per file, in first-touch order — the common
@@ -1432,6 +1694,25 @@ export async function collectAgentSteps(
   const pending = new Map<string, { step: AgentStep; index: number; at: number }>();
   // Fallback path only: did ANY line of this file belong to the agent?
   let sawAgentLine = false;
+  /**
+   * MAIN MODE: uuids already folded, so a fork's replayed prefix is not read
+   * twice. Only when there is more than one file — a replay happens at
+   * whole-file granularity, so within one file no line repeats — which is the
+   * same rule and the same cost `collectSessionTools` documents.
+   */
+  const seen: Set<string> | null =
+    mainLoop && source.files.length > 1 ? new Set() : null;
+  /**
+   * MAIN MODE: the main loop's last prose, with the TIMESTAMP that makes it the
+   * last. Not simply "the last one read": across a fork boundary the older file
+   * can still be holding lines stamped after the newer file's first ones (see
+   * the sort below), and the closing message is the chronologically last, not
+   * the last in file order.
+   */
+  // A holder rather than a bare `let`: it is written only from inside
+  // `handleLine`, which control-flow analysis cannot see, so a nullable local
+  // would narrow to its `null` initializer at the read below.
+  const lastSaid: { ts: string; text: string | null } = { ts: "", text: null };
 
   /**
    * The API turn currently being read, as `message.id`, and the one step its
@@ -1477,8 +1758,23 @@ export async function collectAgentSteps(
     if (!entry) return;
     // Replayed parent-session lines (and sessionId-less meta lines) belong elsewhere.
     if (entry.sessionId !== sessionId) return;
-    if (!isAgentFile && entry.agentId !== agentId) return;
-    sawAgentLine = true;
+    if (mainLoop) {
+      // A line carrying an agentId is a delegated agent's turn, which the
+      // per-agent panel owns. `isSidechain` WITHOUT an agentId is the main
+      // loop's — see the doc comment on `collectMainLoopFeed`.
+      //
+      // TRUTHINESS, not `!= null`: an `agentId: ""` line is the main loop's
+      // everywhere else. `parse.ts` takes a falsy `agentId` as no id at all and
+      // falls back to `agentIdFromPath` (null for a main transcript), so its
+      // usage row is the main loop's, and `collectSessionTools` counts its
+      // tools in the main histogram on the same truthiness test. Testing for
+      // null here would hide steps the session's own tool panel counts.
+      if (entry.agentId) return;
+      if (alreadyFolded(seen, entry)) return;
+    } else {
+      if (!isAgentFile && entry.agentId !== source.agentId) return;
+      sawAgentLine = true;
+    }
 
     if (entry.type === "user") {
       const content = entry.message?.content;
@@ -1490,7 +1786,12 @@ export async function collectAgentSteps(
         pending.delete(b.tool_use_id);
         const text = messageText(b.content, false) ?? "";
         p.step.outChars = text.length;
-        p.step.out = preview(p.index, text, STEP_PREVIEW_MAX);
+        // Placeholder, for the same reason `text`/`input` have one below: main
+        // mode ships this preview after the sort, and without the key being
+        // created here the field would serialize AFTER `err`/`durMs` and a
+        // main-mode step would not match an agent-mode one key for key.
+        p.step.out = undefined;
+        setPreview(p.step, "out", p.index, text);
         if (b.is_error) {
           p.step.err = true;
           out.errors++;
@@ -1504,6 +1805,28 @@ export async function collectAgentSteps(
       return;
     }
     if (entry.type !== "assistant") return;
+    if (mainLoop) {
+      // The `result` half of the fused read: the main loop's LAST prose, same
+      // "last assistant message with text wins" rule `collectAgentDetail` uses,
+      // resolved on the timestamp rather than on read order. Taken from the raw
+      // content (like `collectAgentDetail`), so a string-content line counts
+      // even though it emits no step.
+      const said = messageText(entry.message?.content, false)?.trim();
+      if (said) {
+        // A line with NO timestamp inherits the one currently winning, so it
+        // wins on READ ORDER — which is what `collectAgentDetail`
+        // (last-read-wins) would have answered, and the only sane reading of an
+        // undated closing message. Comparing a bare "" against a real stamp
+        // would have made a final, unstamped assistant line unable to beat any
+        // predecessor, and the report would silently be the previous one.
+        const stamp = typeof entry.timestamp === "string" ? entry.timestamp : "";
+        const ts = stamp || lastSaid.ts;
+        if (lastSaid.text === null || ts >= lastSaid.ts) {
+          lastSaid.ts = ts;
+          lastSaid.text = said;
+        }
+      }
+    }
     const content = entry.message?.content;
     if (!Array.isArray(content)) return;
 
@@ -1551,11 +1874,14 @@ export async function collectAgentSteps(
         step = {
           kind: "say",
           ts: entry.timestamp,
-          text: preview(index, say, STEP_SAY_MAX),
+          // Placeholder, so the key order of the shipped step does not depend on
+          // whether the preview was charged now or after the sort.
+          text: undefined,
           // Skeleton, so a step whose prose the budget refused is still a row
           // that says how much prose there was.
           textChars: say.length,
         };
+        setPreview(step, "text", index, say);
       } else if (b?.type === "tool_use" && typeof b.name === "string" && b.name) {
         out.toolCounts[b.name] = (out.toolCounts[b.name] ?? 0) + 1;
         step = {
@@ -1563,8 +1889,12 @@ export async function collectAgentSteps(
           ts: entry.timestamp,
           tool: b.name,
           summary: toolSummary(b.name, b.input),
-          input: preview(index, JSON.stringify(b.input ?? {}, null, 1), STEP_PREVIEW_MAX),
+          input: undefined,
         };
+        // The RAW input, not its JSON: serializing it is `render`'s job, and in
+        // single-step main mode that job is done for one step instead of all of
+        // them.
+        setPreview(step, "input", index, b.input ?? {});
         const raw = b.input?.file_path;
         if (typeof raw === "string" && raw) {
           // Stripped once, here, and used for both the rollup key and the step:
@@ -1598,17 +1928,110 @@ export async function collectAgentSteps(
     chargeTurn();
   };
 
-  // Only the fallback path can point at a main transcript, which reaches
-  // ~100 MB. Agent files are small and always read.
-  const read = await readTranscriptLines(
-    path,
-    isAgentFile,
-    opts.byteBudget ?? PROMPT_BYTE_BUDGET,
-    handleLine,
-  );
-  if (read !== "ok") return { ...out, reason: read };
+  if (mainLoop) {
+    // EARLIEST-STARTING first, the opposite of what the prompt/tools readers
+    // pass: the budget is spent in list order, so newest-first is what makes a
+    // squeeze drop the OLDEST history, and a feed has to read forwards. Ordered
+    // this way, a squeeze drops the NEWEST part of a session — deliberate, since
+    // a feed that starts in the middle of a session is unreadable.
+    //
+    // `stopAtOversize` is the other half of that, and it is what keeps the
+    // dropped part a TAIL. Without it the helper steps over the file that did
+    // not fit and reads the ones behind it, which on an earliest-first list is
+    // either a feed that opens mid-session (first file skipped) or one with a
+    // silent hole in it (a middle file skipped) — both shipped `available: true`
+    // with nothing in the payload saying so. With it, whatever came back is a
+    // PREFIX of the session: an over-budget first file leaves `filesRead === 0`
+    // and answers `file-too-large` below, and a later one leaves a truncated
+    // tail flagged `truncation.byBytes`.
+    //
+    // No `onFileEnd`: the per-file state a collector would flush there
+    // (`pending`, the turn accumulator) must SURVIVE a file boundary here. A
+    // resumed session's `tool_result` routinely lands in the next file from its
+    // `tool_use`, and the uuid dedup means only one copy of each is read, so
+    // clearing at the boundary would strip those calls of their results.
+    const read = await streamTranscriptFiles(
+      source.files,
+      opts.byteBudget ?? MAIN_LOOP_BYTE_BUDGET,
+      handleLine,
+      undefined,
+      opts.sourceBase,
+      true,
+    );
+    out.truncation = { byBytes: read.byBytes };
+    out.filesMissing = read.filesMissing;
+    out.filesRead = read.filesRead;
+    if (read.filesRead === 0) {
+      // Nothing was read at all. Over the cap and gone are different stories:
+      // one is a session too big for the click path, the other a transcript that
+      // aged off disk. A PARTIAL read is neither — it stays `available` and says
+      // so with `truncation.byBytes`.
+      out.reason = read.byBytes ? "file-too-large" : "file-missing";
+      return out;
+    }
+    out.available = true;
+  } else {
+    // Only the fallback path can point at a main transcript, which reaches
+    // ~100 MB. Agent files are small and always read.
+    const read = await readTranscriptLines(
+      path as string,
+      isAgentFile,
+      opts.byteBudget ?? PROMPT_BYTE_BUDGET,
+      handleLine,
+    );
+    if (read !== "ok") return { ...out, reason: read };
+    out.available = true;
+  }
 
-  out.available = true;
+  if (mainLoop) {
+    // FILE ORDER IS NOT TIME ORDER. The files are read earliest-starting first
+    // and each one is written in append order, but a fork's second file replays
+    // the parent's prefix and then continues from BEFORE where the parent's own
+    // file stops: measured 2026-08-06 over the 13 readable multi-file main
+    // sessions on this box, 9 of them step backwards at the file boundary — by
+    // 30 s at best and by 26 h on session 77e08c31.
+    //
+    // A single-file session does not move: every intra-file inversion in that
+    // corpus is on a `user` line, and a user line emits no step.
+    //
+    // Plain string compare on ISO timestamps (locale collation would reorder
+    // them), with the build index as an explicit tiebreak so equal timestamps
+    // keep the order they were read in, and a step with no timestamp of its own
+    // inherits the previous one rather than being flung to the front.
+    //
+    // What this ACCEPTS: two fork branches whose spans overlap come out
+    // interleaved, a chronology of the session rather than two separate
+    // stories. That is the trade for a feed that reads forward in time, and it
+    // is the intended one — file order, the alternative, puts a resumed
+    // segment's opening 26 h before the line above it.
+    let carried = "";
+    const keys = out.steps.map(
+      (s) => (carried = typeof s.ts === "string" && s.ts ? s.ts : carried),
+    );
+    const order = out.steps.map((_, i) => i);
+    order.sort((a, b) => (keys[a] < keys[b] ? -1 : keys[a] > keys[b] ? 1 : a - b));
+    const sorted = order.map((i) => out.steps[i]);
+    out.steps = sorted;
+    // …and only now is a step's index final, so only now can the single-step
+    // pick and the response text budget be settled. See `deferred`, which is
+    // indexed by BUILD index — `order[i]` is exactly that.
+    //
+    // Ascending, because the text budget latches in the order it is charged,
+    // and that order is the reader's. In single-step mode all but one iteration
+    // is a `continue`: the other records are dropped without ever being capped
+    // or serialized.
+    for (let i = 0; i < sorted.length; i++) {
+      if (singleStep && !isFull(i)) continue;
+      const rec = deferred[order[i]!];
+      if (!rec) continue;
+      const step = sorted[i]!;
+      for (const field of ["text", "input", "out"] as const)
+        if (rec[field] !== undefined) settle(step, field, i, rec[field]);
+    }
+    const result = capField(lastSaid.text);
+    out.result = result.text;
+    out.resultTruncated = result.truncated;
+  }
 
   // Shortening, in two independent passes and in this order: the worktree strip
   // first (done per path as it was read), then the common-directory cut over
@@ -1639,7 +2062,18 @@ export async function collectAgentSteps(
 
   // Same reason key `collectAgentDetail` uses, and only in the same situation:
   // the rows say the agent ran here, but the file no longer holds a line of it.
-  if (!isAgentFile && !sawAgentLine) out.reason = "no-agent-lines-in-transcript";
+  if (!mainLoop && !isAgentFile && !sawAgentLine)
+    out.reason = "no-agent-lines-in-transcript";
+  // The main-loop parallel of that key, and the reason it has its own spelling:
+  // the read SUCCEEDED and the transcript simply holds no main-loop line — a
+  // session whose every line is a delegated agent's (`isSidechain` with an
+  // `agentId`), which real sessions are (0080d3b9's 9 lines are all of them).
+  // Without it the route answers `available: true` with no steps, no result and
+  // nothing to say why, and the sheet paints an empty panel that reads as a bug.
+  // Gated on the WHOLE feed being empty, so it can never contradict a step or a
+  // report that was found.
+  if (mainLoop && out.available && out.steps.length === 0 && lastSaid.text === null)
+    out.reason = "no-main-loop-lines-in-transcript";
   return out;
 }
 

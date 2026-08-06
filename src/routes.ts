@@ -43,12 +43,15 @@ import {
   collectAgentDetail,
   collectAgentPromptPreviews,
   collectAgentSteps,
+  collectMainLoopFeed,
   collectSessionEfforts,
   collectSessionPrompts,
   collectSessionTools,
   effortReadComplete,
   findSessionTranscript,
   headScan,
+  MAIN_LOOP_AGENT,
+  type MainLoopFeed,
   mapPool,
   PREVIEW_CONCURRENCY,
 } from "./transcripts";
@@ -276,6 +279,8 @@ export interface ServerContext {
   store: SqliteStore;
   /** See `StartServerOptions.sourceBase` — the base a relative source key resolves against. */
   readonly sourceBase?: string;
+  /** See `StartServerOptions.mainLoopByteBudget` — test-only, `MAIN_LOOP_BYTE_BUDGET` otherwise. */
+  readonly mainLoopByteBudget?: number;
   /** Snapshot dirs folded into the most-advanced-wins pool (local + synced remotes). */
   rateLimitsDirs: string[];
   readonly fableWeeklyBudgetUSD?: number;
@@ -421,6 +426,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   const {
     store,
     sourceBase,
+    mainLoopByteBudget,
     rateLimitsDirs,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
@@ -819,6 +825,73 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       });
     },
   });
+  /**
+   * The ordered transcript file list a MAIN-LOOP feed is read from — the one
+   * definition, called by both `/api/session-agent` and
+   * `/api/session-agent-step`.
+   *
+   * Shared rather than spelled twice because the two routes must derive the
+   * IDENTICAL line sequence: a step index is only meaningful if the list it was
+   * read off and the expand that resolves it are folding the same lines in the
+   * same order. A second copy of these three rules would be a silent
+   * off-by-N in the sheet the day one of them drifted.
+   *
+   * EARLIEST-STARTING first (`sessionTranscriptFilesByStart`): a feed reads
+   * forwards, so it wants the file the session opened with, and NOT
+   * `sessionTranscriptFiles`, whose newest-activity order is what makes a byte
+   * budget drop the oldest prompts.
+   *
+   * An empty list is NOT an unknown session, and the reason is not the one an
+   * earlier version of this comment gave: `messages.source_file` is `NOT NULL`
+   * (0 null rows on this box), so no row is filtered out for predating the
+   * column. The real empty case is a session with no `agent_id IS NULL` rows at
+   * all — every row belongs to a subagent, so a main-loop file list is empty
+   * while `<sessionId>.jsonl` may be sitting on disk (123 real sessions, and
+   * fixtures `k3`/`k5`). So: ask for the ordered list first, and only when it
+   * comes back empty pay for the membership probe and the disk fallback — one
+   * query on the ordinary path, and the caller answers a fail-soft 200 rather
+   * than a 404 when the probe says the session is real but nothing was found.
+   *
+   * `exists` is that membership check and the only 404 in main mode — the same
+   * probe `/api/session-prompts` and `/api/session-tools` 404 on.
+   */
+  const mainLoopFiles = async (
+    sessionId: string,
+  ): Promise<{ exists: boolean; files: string[] }> => {
+    const files = store.sessionTranscriptFilesByStart(sessionId);
+    // Files means rows, and rows mean the session exists — no probe needed.
+    if (files.length) return { exists: true, files };
+    const { exists, anySourceFile } = store.sessionTranscriptFiles(sessionId);
+    if (!exists) return { exists: false, files: [] };
+    const found = await findSessionTranscript(anySourceFile, sessionId, sourceBase);
+    return { exists: true, files: found ? [found] : [] };
+  };
+  /**
+   * The main-loop envelope for a read that never happened: `mainLoopFiles` found
+   * nothing to open, so there is no `MainLoopFeed` to take the fields off.
+   *
+   * Written once, and as a `MainLoopFeed`, because both routes need it and the
+   * alternative — a hand-spelled `?? default` per field at each of them — is nine
+   * copies of "the zero of this envelope" that the compiler cannot check against
+   * the type they are standing in for.
+   */
+  const emptyMainLoopFeed = (reason: string): MainLoopFeed => ({
+    available: false,
+    reason,
+    steps: [],
+    files: [],
+    // Prototype-less like every tool histogram here — this one is empty, but the
+    // shape a client gets must not depend on which branch produced it.
+    toolCounts: Object.create(null),
+    errors: 0,
+    thinkTurns: 0,
+    result: null,
+    resultTruncated: false,
+    truncation: { byBytes: false },
+    filesMissing: 0,
+    filesRead: 0,
+  });
+
   table.set("/api/session-agent", {
     GET: async (req, q) => {
       // ONE subagent's delegation prompt + final report + tool histogram, read
@@ -835,13 +908,78 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // non-null `result` — a merged response that dropped `result` would be
       // cached forever as "no report"), so splitting them would buy a second
       // round trip and a cross-response finality rule nobody wants to own.
+      //
+      // `agent=main` asks the same two questions about the MAIN LOOP instead of
+      // a subagent, so the sheet can open on it without a second fetch path.
+      // Answered in ONE fused pass (`collectMainLoopFeed`) rather than by the
+      // two concurrent collectors below: on a main transcript those are two
+      // whole-file reads of the same megabytes, and the only thing the detail
+      // half owns that the steps read does not produce is the delegation
+      // prompt, which the main loop does not have.
       const id = q.get("id");
       const agentId = q.get("agent");
       if (!id) return json({ error: "id is required" }, 400);
       if (!agentId) return json({ error: "agent is required" }, 400);
+      const wantSteps = q.get("steps") === "1";
+      if (agentId === MAIN_LOOP_AGENT) {
+        const { exists, files } = await mainLoopFiles(id);
+        // The sentinel changes WHICH history is read, not the status contract:
+        // an unknown session is still a 404, the same one every other session
+        // route answers. Everything past this point is a fail-soft 200.
+        if (!exists) return json({ error: "session not found" }, 404);
+        const read = files.length
+          ? await collectMainLoopFeed(files, id, {
+              sourceBase,
+              byteBudget: mainLoopByteBudget,
+              // Without `?steps=1` this response ships no feed, so the collector
+              // skips the preview machinery entirely rather than capping and
+              // serializing text nothing will read.
+              skipPreviews: !wantSteps,
+            })
+          : // No file to read at all — the store has main-loop rows whose files
+            // are all subagents' and nothing matching on disk. Same
+            // `no-transcript` reason `/api/session-prompts` and
+            // `/api/session-tools` give.
+            emptyMainLoopFeed("no-transcript");
+        const reason = read.reason;
+        const detail = {
+          agentId,
+          // No delegation prompt exists for the main loop: it was not
+          // delegated. Null rather than absent, so the field means the same
+          // thing it does for an agent whose prompt could not be recovered.
+          prompt: null,
+          result: read.result,
+          toolCounts: read.toolCounts,
+          available: read.available,
+          ...(reason === undefined ? {} : { reason }),
+          promptTruncated: false,
+          resultTruncated: read.resultTruncated,
+          truncation: read.truncation,
+          filesMissing: read.filesMissing,
+          filesRead: read.filesRead,
+        };
+        if (!wantSteps) return json(detail);
+        return json({
+          ...detail,
+          steps: read.steps,
+          files: read.files,
+          ...(read.filesPrefix === undefined ? {} : { filesPrefix: read.filesPrefix }),
+          errors: read.errors,
+          thinkTurns: read.thinkTurns,
+          ...(read.textOmitted ? { textOmitted: read.textOmitted } : {}),
+          // Mirrors `reason` rather than carrying a second story: with one fused
+          // collector there is only one read, so "why is there no feed" and
+          // "why is there no report" have the same answer. Set ONLY when there
+          // is no feed at all — a partial read stays silent here and says so
+          // with `truncation.byBytes`, because the client reads a present
+          // `stepsReason` as "these counts are not knowable" and would drop the
+          // steps and files it does have.
+          ...(reason === undefined ? {} : { stepsReason: reason }),
+        });
+      }
       const file = store.sessionAgentSourceFile(id, agentId);
       if (!file) return json({ error: "agent not found in session" }, 404);
-      if (q.get("steps") !== "1") {
+      if (!wantSteps) {
         const detail = await collectAgentDetail(file, id, agentId, { sourceBase });
         return json({ agentId, ...detail });
       }
@@ -906,6 +1044,33 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const index = Number(rawStep);
       if (!/^\d+$/.test(rawStep) || !Number.isSafeInteger(index))
         return json({ error: "step must be a non-negative integer" }, 400);
+      if (agentId === MAIN_LOOP_AGENT) {
+        // Same sentinel, same file list, same collector as `/api/session-agent`
+        // above — which is the whole point of `mainLoopFiles` being one
+        // function: `index` here has to select the step the LIST at that index
+        // showed.
+        const { exists, files } = await mainLoopFiles(id);
+        if (!exists) return json({ error: "session not found" }, 404);
+        const read = files.length
+          ? await collectMainLoopFeed(files, id, {
+              sourceBase,
+              fullStep: index,
+              byteBudget: mainLoopByteBudget,
+            })
+          : emptyMainLoopFeed("no-transcript");
+        const reason = read.reason;
+        return json({
+          agentId,
+          index,
+          available: read.available,
+          ...(reason === undefined ? {} : { reason }),
+          ...(read.filesPrefix === undefined ? {} : { filesPrefix: read.filesPrefix }),
+          truncation: read.truncation,
+          filesMissing: read.filesMissing,
+          filesRead: read.filesRead,
+          step: read.steps[index] ?? null,
+        });
+      }
       const file = store.sessionAgentSourceFile(id, agentId);
       if (!file) return json({ error: "agent not found in session" }, 404);
       const read = await collectAgentSteps(file, id, agentId, {

@@ -20,11 +20,13 @@ import {
   collectAgentPromptPreview,
   collectAgentPromptPreviews,
   collectAgentSteps,
+  collectMainLoopFeed,
   collectSessionEfforts,
   collectSessionPrompts,
   collectSessionTools,
   drainAtMost,
   headScan,
+  MAIN_LOOP_AGENT,
   resolveSourceFile,
   newestFileMtimeMs,
   startServer,
@@ -3924,6 +3926,524 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     expect(toolSummary("mcp__x__y", { a: 1 })).toBe('{"a":1}');
     expect(toolSummary("mcp__x__y", { a: "z".repeat(200) }).length).toBe(91);
     expect(toolSummary("Bash", undefined)).toBe("");
+  });
+});
+
+describe("GET /api/session-agent?agent=main", () => {
+  // Own store + server, same reason as the two suites above: the rows point at
+  // hand-written transcripts under a temp dir.
+  let mdir: string;
+  let mstore: SqliteStore;
+  let mrunning: RunningServer;
+  let mbase: string;
+  // A second server over the SAME store with the byte cap lowered — the only
+  // way to reach the truncated envelope, since no real session is both
+  // multi-file and over 16 MiB.
+  let tinyRunning: RunningServer;
+  let tinyBase: string;
+
+  const mrow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+    dedupKey: `${over.messageId} req`,
+    requestId: "req",
+    timestamp: "2026-07-20T10:00:00.000Z",
+    model: "claude-opus-4-8",
+    project: "/Users/rune/source/private/torrent-manager",
+    sessionId: "k1",
+    sourceFile: "/nowhere.jsonl",
+    input: 1,
+    output: 1,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId: null,
+    ...over,
+  });
+
+  const mget = async (path: string, base = mbase) => {
+    const r = await fetch(base + path);
+    return { status: r.status, body: await r.json() };
+  };
+
+  const jl = (o: Record<string, unknown>) => JSON.stringify(o) + "\n";
+  /** A main-transcript assistant line: content blocks, an entry uuid, a stamp. */
+  const asst = (
+    sessionId: string,
+    uuid: string,
+    ts: string,
+    blocks: unknown[],
+    over: Record<string, unknown> = {},
+  ) =>
+    jl({
+      type: "assistant",
+      sessionId,
+      uuid,
+      timestamp: ts,
+      message: { role: "assistant", id: `msg_${uuid}`, content: blocks },
+      ...over,
+    });
+  const usr = (
+    sessionId: string,
+    uuid: string,
+    ts: string,
+    content: unknown,
+    over: Record<string, unknown> = {},
+  ) =>
+    jl({ type: "user", sessionId, uuid, timestamp: ts, message: { role: "user", content }, ...over });
+  const txt = (text: string) => ({ type: "text", text });
+  const tool = (id: string, name: string, input: unknown = {}) => ({
+    type: "tool_use",
+    id,
+    name,
+    input,
+  });
+  const res = (id: string, content: string, isError = false) => [
+    { type: "tool_result", tool_use_id: id, content, is_error: isError },
+  ];
+
+  beforeAll(async () => {
+    mdir = mkdtempSync(join(tmpdir(), "claude-usage-mainloop-"));
+    mstore = new SqliteStore(join(mdir, "m.db"), { host: "test-host" });
+
+    // 1. `k1` — one file. Everything the main-loop filter has to decide is in
+    //    it: an ordinary turn, an isSidechain line WITHOUT an agentId (the main
+    //    loop's, same rule `collectSessionTools` counts by), a line WITH an
+    //    agentId (a delegated agent's, not the main loop's), and a replayed
+    //    line from another session.
+    const k1 = join(mdir, "k1.jsonl");
+    writeFileSync(
+      k1,
+      usr("k1", "u1", "2026-07-20T10:00:00.000Z", "do the thing") +
+        asst("k1", "a1", "2026-07-20T10:00:01.000Z", [
+          { type: "thinking", thinking: "hmm" },
+          txt("Reading it."),
+          tool("t1", "Read", { file_path: "/repo/src/store.ts" }),
+        ]) +
+        usr("k1", "u2", "2026-07-20T10:00:03.000Z", res("t1", "file body")) +
+        // isSidechain, no agentId: the parser bills this to the main loop, so
+        // the feed must keep it.
+        asst("k1", "a2", "2026-07-20T10:00:04.000Z", [tool("t2", "Bash")], {
+          isSidechain: true,
+        }) +
+        usr("k1", "u3", "2026-07-20T10:00:05.000Z", res("t2", "boom", true)) +
+        // Carries an agentId: a delegated agent's turn, the per-agent panel's.
+        asst("k1", "a3", "2026-07-20T10:00:06.000Z", [tool("t3", "Grep"), txt("agent prose")], {
+          agentId: "deadbeef1234",
+        }) +
+        // Another session replayed into this file: the sessionId guard drops it.
+        asst("other", "a4", "2026-07-20T10:00:07.000Z", [txt("NOT this session")]) +
+        asst("k1", "a5", "2026-07-20T10:00:08.000Z", [txt("All done.")]),
+    );
+    mstore.upsert(mrow({ messageId: "k1a", sessionId: "k1", sourceFile: k1 }));
+    // A subagent row of the same session: main mode must not read its file.
+    mstore.upsert(
+      mrow({
+        messageId: "k1b",
+        sessionId: "k1",
+        agentId: "deadbeef1234",
+        sourceFile: join(mdir, "agent-deadbeef1234.jsonl"),
+      }),
+    );
+
+    // 2. `k2` — a FORK, reproducing the shape measured on sessions 77e08c31 and
+    //    2d222481: the second file replays every line of the first verbatim
+    //    (uuids included) and then continues from BEFORE where the first file
+    //    stops, so file order is not time order and the boundary steps
+    //    backwards.
+    const k2a = join(mdir, "k2-parent.jsonl");
+    const k2b = join(mdir, "k2.jsonl");
+    const replayed =
+      usr("k2", "p1", "2026-07-21T09:00:00.000Z", "start here") +
+      asst("k2", "p2", "2026-07-21T09:00:01.000Z", [txt("one")]) +
+      asst("k2", "p3", "2026-07-21T12:00:00.000Z", [tool("t9", "Write", { file_path: "/repo/a.ts" })]);
+    writeFileSync(k2a, replayed);
+    writeFileSync(
+      k2b,
+      replayed +
+        // Earlier than the parent file's last line — the backwards jump.
+        asst("k2", "n1", "2026-07-21T10:00:00.000Z", [txt("two")]) +
+        // …and the parent's dangling tool_use answered in THIS file.
+        usr("k2", "n2", "2026-07-21T12:00:05.000Z", res("t9", "written")) +
+        asst("k2", "n3", "2026-07-21T13:00:00.000Z", [txt("three, the closing word")]),
+    );
+    // Ingested newest-first, deliberately: the route must order the files by
+    // MIN(timestamp), not by how the rows arrived.
+    mstore.upsert(
+      mrow({ messageId: "k2b", sessionId: "k2", sourceFile: k2b, timestamp: "2026-07-21T09:00:01.000Z" }),
+    );
+    mstore.upsert(
+      mrow({ messageId: "k2a", sessionId: "k2", sourceFile: k2a, timestamp: "2026-07-21T09:00:00.000Z" }),
+    );
+
+    // 3. `k3` — a real session with no main-loop rows AT ALL: every usage row
+    //    in it belongs to a subagent, so `sessionTranscriptFilesByStart`
+    //    (`agent_id IS NULL`) returns nothing. 123 real sessions look like this.
+    //    Here the probe for `<id>.jsonl` comes up empty too, so there is
+    //    genuinely nothing to read — and that is a 200, not a 404.
+    const subDir = join(mdir, "k3", "subagents");
+    mkdirSync(subDir, { recursive: true });
+    const k3agent = join(subDir, "agent-c0ffee.jsonl");
+    writeFileSync(k3agent, asst("k3", "s1", "2026-07-22T10:00:00.000Z", [txt("agent work")]));
+    mstore.upsert(
+      mrow({ messageId: "k3a", sessionId: "k3", agentId: "c0ffee", sourceFile: k3agent }),
+    );
+
+    // 3b. `k5` — the same shape, except `<id>.jsonl` IS still on disk. The probe
+    //     finds it and the feed reads normally.
+    const k5main = join(mdir, "k5.jsonl");
+    writeFileSync(
+      k5main,
+      asst("k5", "q1", "2026-07-23T10:00:00.000Z", [txt("recovered by the probe")]),
+    );
+    mstore.upsert(
+      mrow({
+        messageId: "k5a",
+        sessionId: "k5",
+        agentId: "beadfeed",
+        sourceFile: join(mdir, "agent-beadfeed.jsonl"),
+      }),
+    );
+
+    // 4. `k4` — indexed main transcript that has aged off disk.
+    mstore.upsert(
+      mrow({ messageId: "k4a", sessionId: "k4", sourceFile: join(mdir, "k4-gone.jsonl") }),
+    );
+
+    // 5. `k6` — an `agentId: ""` line. Empty is NOT an agent id: `parse.ts`
+    //    bills such a line's usage to the main loop and `/api/session-tools`
+    //    counts its tools in the main histogram, so the feed has to agree.
+    const k6 = join(mdir, "k6.jsonl");
+    writeFileSync(
+      k6,
+      asst("k6", "e1", "2026-07-24T10:00:00.000Z", [tool("t6", "Bash", { description: "ls" })], {
+        agentId: "",
+        isSidechain: true,
+      }) + asst("k6", "e2", "2026-07-24T10:00:01.000Z", [txt("empty-id prose")]),
+    );
+    mstore.upsert(mrow({ messageId: "k6a", sessionId: "k6", sourceFile: k6 }));
+
+    // 6. `k7` — three files, small/BIG/small, for the byte-squeeze order rules.
+    //    The lines are distinct (no replay), so anything missing from the feed
+    //    was dropped by the budget and not by the dedup.
+    writeFileSync(
+      join(mdir, "k7-a.jsonl"),
+      asst("k7", "g1", "2026-07-25T10:00:00.000Z", [txt("first file")]),
+    );
+    writeFileSync(
+      join(mdir, "k7-big.jsonl"),
+      asst("k7", "g2", "2026-07-25T11:00:00.000Z", [txt("x".repeat(4000))]),
+    );
+    writeFileSync(
+      join(mdir, "k7-c.jsonl"),
+      asst("k7", "g3", "2026-07-25T12:00:00.000Z", [txt("third file")]),
+    );
+
+    // 7. `k8` — a closing assistant line with NO timestamp at all.
+    const k8 = join(mdir, "k8.jsonl");
+    writeFileSync(
+      k8,
+      asst("k8", "h1", "2026-07-26T10:00:00.000Z", [txt("A1")]) +
+        jl({
+          type: "assistant",
+          sessionId: "k8",
+          uuid: "h2",
+          message: { role: "assistant", id: "msg_h2", content: [txt("A2")] },
+        }),
+    );
+    mstore.upsert(mrow({ messageId: "k8a", sessionId: "k8", sourceFile: k8 }));
+
+    // 8. `k9` — a real, readable main transcript with no main-loop line in it:
+    //    every line is a delegated agent's (`isSidechain` WITH an `agentId`),
+    //    which is the shape of session 0080d3b9 on the live corpus.
+    const k9 = join(mdir, "k9.jsonl");
+    writeFileSync(
+      k9,
+      asst("k9", "i1", "2026-07-27T10:00:00.000Z", [txt("agent prose"), tool("t9b", "Read")], {
+        isSidechain: true,
+        agentId: "feedface99",
+      }),
+    );
+    mstore.upsert(mrow({ messageId: "k9a", sessionId: "k9", sourceFile: k9 }));
+
+    mrunning = await startServer({
+      heartbeatPath: null,
+      store: mstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(mdir, "no-ratelimits"),
+    });
+    mbase = `http://127.0.0.1:${mrunning.port}`;
+
+    tinyRunning = await startServer({
+      heartbeatPath: null,
+      store: mstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(mdir, "no-ratelimits"),
+      // Bigger than `k2`'s second file, smaller than the two together: the
+      // budget is SHARED across the list, so the first file is read and the
+      // second is skipped whole.
+      mainLoopByteBudget: statSync(k2a).size + 1,
+    });
+    tinyBase = `http://127.0.0.1:${tinyRunning.port}`;
+  });
+
+  afterAll(() => {
+    mrunning.stop();
+    tinyRunning.stop();
+    mstore.close();
+    rmSync(mdir, { recursive: true, force: true });
+  });
+
+  test("the sentinel serves the main loop's own feed, prompt null", async () => {
+    const { status, body } = await mget("/api/session-agent?id=k1&agent=main&steps=1");
+    expect(status).toBe(200);
+    expect(body.agentId).toBe("main");
+    expect(body.available).toBe(true);
+    expect(body.reason).toBeUndefined();
+    expect(body.stepsReason).toBeUndefined();
+    // The main loop was not delegated, so there is no delegation prompt — and
+    // that is a fact about the loop, not a failure to read one.
+    expect(body.prompt).toBeNull();
+    expect(body.promptTruncated).toBe(false);
+    expect(body.result).toBe("All done.");
+    // `Grep` belongs to the delegated turn, so it is NOT in the main loop's
+    // histogram; `Bash` came off an isSidechain line with no agentId, so it is.
+    expect(body.toolCounts).toEqual({ Read: 1, Bash: 1 });
+    expect(body.steps.map((s: { kind: string }) => s.kind)).toEqual([
+      "say",
+      "tool",
+      "tool",
+      "say",
+    ]);
+    expect(body.steps[0].text).toBe("Reading it.");
+    expect(body.steps[3].text).toBe("All done.");
+    expect(body.errors).toBe(1);
+    expect(body.thinkTurns).toBe(1);
+    expect(body.filesPrefix).toBe("/repo/src/");
+    expect(body.files).toEqual([{ path: "store.ts", reads: 1, edits: 0, writes: 0 }]);
+    expect(body.truncation).toEqual({ byBytes: false });
+    expect(body.filesRead).toBe(1);
+    expect(body.filesMissing).toBe(0);
+  });
+
+  test("without steps=1 the sentinel answers the detail half only", async () => {
+    const { body } = await mget(`/api/session-agent?id=k1&agent=${MAIN_LOOP_AGENT}`);
+    // The one fact this case owns — plus the two fields the no-feed read still
+    // has to produce while it skips the preview machinery entirely
+    // (`skipPreviews`): `result` and `toolCounts` come off the same walk.
+    expect(body.steps).toBeUndefined();
+    expect(body.result).toBe("All done.");
+    expect(body.toolCounts).toEqual({ Read: 1, Bash: 1 });
+  });
+
+  test("an `agentId: \"\"` line is the MAIN loop's, in the feed and the counts", async () => {
+    // Empty is not an id. The rest of the codebase reads it as "no agent" —
+    // `parse.ts` falls back to the file path, so the usage row is the main
+    // loop's — and a feed that dropped the line would show fewer steps than the
+    // session's own tool panel counts tools.
+    const { body } = await mget("/api/session-agent?id=k6&agent=main&steps=1");
+    expect(body.available).toBe(true);
+    expect(body.toolCounts).toEqual({ Bash: 1 });
+    expect(body.steps.map((s: { summary?: string; text?: string }) => s.summary ?? s.text)).toEqual([
+      "ls",
+      "empty-id prose",
+    ]);
+    expect(body.result).toBe("empty-id prose");
+    // …and that is exactly what /api/session-tools says about the same file.
+    const tools = await mget("/api/session-tools?id=k6");
+    expect(tools.body.mainToolCounts).toEqual({ Bash: 1 });
+  });
+
+  test("a tool step's keys serialize in the same order as an agent's", async () => {
+    // The previews are shipped after the ts sort in main mode, so every field
+    // that settles late needs a placeholder written where the agent path writes
+    // it — otherwise `out` lands after `durMs` and two feeds the sheet renders
+    // with one component disagree about their own shape.
+    const { body } = await mget("/api/session-agent?id=k1&agent=main&steps=1");
+    const bash = body.steps.find((s: { tool?: string }) => s.tool === "Bash");
+    const keys: string[] = Object.keys(bash);
+    expect(keys.indexOf("out")).toBeGreaterThan(keys.indexOf("outChars"));
+    expect(keys.indexOf("out")).toBeLessThan(keys.indexOf("err"));
+    expect(keys.indexOf("err")).toBeLessThan(keys.indexOf("durMs"));
+  });
+
+  test("a closing message with NO timestamp still wins the result race", async () => {
+    // The race is resolved on the timestamp so that a fork's older file cannot
+    // claim the last word — but an undated line has no stamp to win with, and
+    // comparing its "" against a real one made it lose to every predecessor.
+    // Read order is the tiebreak, which is what last-read-wins would have said.
+    const { body } = await mget("/api/session-agent?id=k8&agent=main&steps=1");
+    expect(body.available).toBe(true);
+    expect(body.result).toBe("A2");
+  });
+
+  test("a transcript with no main-loop line says so, rather than going quiet", async () => {
+    // Read fine, nothing in it belongs to the main loop (every line is a
+    // delegated agent's). `available: true` with an empty feed and no reason
+    // would paint an unexplained blank panel.
+    const { status, body } = await mget("/api/session-agent?id=k9&agent=main&steps=1");
+    expect(status).toBe(200);
+    expect(body.available).toBe(true);
+    expect(body.filesRead).toBe(1);
+    expect(body.steps).toEqual([]);
+    expect(body.result).toBeNull();
+    expect(body.reason).toBe("no-main-loop-lines-in-transcript");
+    expect(body.stepsReason).toBe("no-main-loop-lines-in-transcript");
+  });
+
+  test("a fork is deduped by uuid and served in TIME order, not file order", async () => {
+    const { body } = await mget("/api/session-agent?id=k2&agent=main&steps=1");
+    expect(body.available).toBe(true);
+    expect(body.filesRead).toBe(2);
+    // Two steps in the parent file, both replayed verbatim into the second: an
+    // undeduped read would ship six steps for the four that happened.
+    expect(body.steps.length).toBe(4);
+    const stamps = body.steps.map((s: { ts: string }) => s.ts);
+    expect(stamps).toEqual([...stamps].sort());
+    // …and the sort is doing real work: `n1` ("two") is READ after the parent
+    // file's 12:00 Write and is served before it.
+    expect(body.steps.map((s: { text?: string }) => s.text)).toEqual([
+      "one",
+      "two",
+      undefined, // the Write tool step
+      "three, the closing word",
+    ]);
+    // The closing word is the chronologically last prose, not the last read.
+    expect(body.result).toBe("three, the closing word");
+    // A `tool_use` in the first file answered by a `tool_result` in the second
+    // still gets its result: per-file state must survive the boundary.
+    const write = body.steps.find((s: { tool?: string }) => s.tool === "Write");
+    expect(write.out).toBe("written");
+    expect(write.durMs).toBe(5000);
+  });
+
+  test("the step expand resolves the same index the list showed", async () => {
+    const list = await mget("/api/session-agent?id=k2&agent=main&steps=1");
+    for (let i = 0; i < list.body.steps.length; i++) {
+      const { status, body } = await mget(`/api/session-agent-step?id=k2&agent=main&step=${i}`);
+      expect(status).toBe(200);
+      expect(body.available).toBe(true);
+      expect(body.step.ts).toBe(list.body.steps[i].ts);
+      expect(body.step.kind).toBe(list.body.steps[i].kind);
+      expect(body.step.tool ?? null).toBe(list.body.steps[i].tool ?? null);
+    }
+    // Past the end is `step: null`, not a 404 — the file is still being written.
+    const off = await mget("/api/session-agent-step?id=k2&agent=main&step=99");
+    expect(off.status).toBe(200);
+    expect(off.body.step).toBeNull();
+  });
+
+  test("an unknown session is still a 404 — the sentinel does not skip it", async () => {
+    expect((await mget("/api/session-agent?id=nope&agent=main&steps=1")).status).toBe(404);
+    expect((await mget("/api/session-agent-step?id=nope&agent=main&step=0")).status).toBe(404);
+    // Real session, real sentinel, no transcript to read: a fail-soft 200.
+    const { status, body } = await mget("/api/session-agent?id=k3&agent=main&steps=1");
+    expect(status).toBe(200);
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("no-transcript");
+    expect(body.stepsReason).toBe("no-transcript");
+    expect(body.steps).toEqual([]);
+    expect(body.result).toBeNull();
+    const step = await mget("/api/session-agent-step?id=k3&agent=main&step=0");
+    expect(step.status).toBe(200);
+    expect(step.body.reason).toBe("no-transcript");
+    expect(step.body.step).toBeNull();
+  });
+
+  test("a session with no main-loop ROWS still reads its transcript off disk", async () => {
+    // The store's file list is empty (every row is a subagent's), but the main
+    // transcript is right there — the same probe `/api/session-prompts` does.
+    const { status, body } = await mget("/api/session-agent?id=k5&agent=main&steps=1");
+    expect(status).toBe(200);
+    expect(body.available).toBe(true);
+    expect(body.result).toBe("recovered by the probe");
+    expect(body.steps.length).toBe(1);
+  });
+
+  test("an indexed transcript that aged off disk is file-missing", async () => {
+    const { status, body } = await mget("/api/session-agent?id=k4&agent=main&steps=1");
+    expect(status).toBe(200);
+    expect(body.available).toBe(false);
+    expect(body.reason).toBe("file-missing");
+    expect(body.stepsReason).toBe("file-missing");
+    expect(body.truncation).toEqual({ byBytes: false });
+    expect(body.filesMissing).toBe(1);
+    expect(body.filesRead).toBe(0);
+  });
+
+  test("SOME files over the cap: available, with the truncation flag", async () => {
+    const { status, body } = await mget(
+      "/api/session-agent?id=k2&agent=main&steps=1",
+      tinyBase,
+    );
+    expect(status).toBe(200);
+    // A partial read is REAL history, just not all of it — so it stays
+    // available and says so with the flag, rather than throwing the feed away.
+    expect(body.available).toBe(true);
+    expect(body.truncation).toEqual({ byBytes: true });
+    expect(body.filesRead).toBe(1);
+    expect(body.filesMissing).toBe(0);
+    // A partial read must NOT set `stepsReason`: the client reads that as "the
+    // counts are unknowable" and would drop the steps it does have.
+    expect(body.reason).toBeUndefined();
+    expect(body.stepsReason).toBeUndefined();
+    expect(body.steps.length).toBe(2);
+    // Earliest-first means a squeeze drops the NEWEST history — the closing
+    // word is what went missing, not the opening one.
+    expect(body.steps[0].text).toBe("one");
+    expect(body.result).not.toBe("three, the closing word");
+    // The step route reports the same envelope over the same list.
+    const step = await mget("/api/session-agent-step?id=k2&agent=main&step=0", tinyBase);
+    expect(step.body.truncation).toEqual({ byBytes: true });
+    expect(step.body.filesRead).toBe(1);
+    expect(step.body.step.text).toBe("one");
+  });
+
+  test("EVERY file over the cap: file-too-large, not an empty success", async () => {
+    // Directly on the collector, so the cap can be put below the smallest file
+    // without a server per budget.
+    const read = await collectMainLoopFeed([join(mdir, "k1.jsonl")], "k1", { byteBudget: 10 });
+    expect(read.available).toBe(false);
+    expect(read.reason).toBe("file-too-large");
+    expect(read.truncation).toEqual({ byBytes: true });
+    expect(read.filesRead).toBe(0);
+    expect(read.filesMissing).toBe(0);
+    expect(read.steps).toEqual([]);
+    expect(read.result).toBeNull();
+    // `filesRead === 0` with no `byBytes` is the OTHER story, and they must not
+    // collapse into one reason.
+    const gone = await collectMainLoopFeed([join(mdir, "k4-gone.jsonl")], "k4");
+    expect(gone.reason).toBe("file-missing");
+    expect(gone.truncation).toEqual({ byBytes: false });
+  });
+
+  test("a squeeze leaves a PREFIX: the read stops at the first file that won't fit", async () => {
+    // Earliest-first order means the budget drops the newest history — but only
+    // if the read STOPS. Stepping over the big file and reading the small one
+    // behind it would ship a feed with a silent hole in the middle of it, and
+    // say `available: true` with nothing to mark the gap.
+    const files = ["k7-a.jsonl", "k7-big.jsonl", "k7-c.jsonl"].map((f) => join(mdir, f));
+    const budget = statSync(files[0]!).size + statSync(files[2]!).size;
+    const read = await collectMainLoopFeed(files, "k7", { byteBudget: budget });
+    expect(read.available).toBe(true);
+    expect(read.filesRead).toBe(1);
+    expect(read.truncation).toEqual({ byBytes: true });
+    // The third file FITS in what is left, and is still not read.
+    expect(read.steps.map((s) => s.text)).toEqual(["first file"]);
+    expect(read.result).toBe("first file");
+  });
+
+  test("the FIRST file over the cap is file-too-large, not a feed that opens late", async () => {
+    const files = ["k7-big.jsonl", "k7-c.jsonl"].map((f) => join(mdir, f));
+    const read = await collectMainLoopFeed(files, "k7", {
+      byteBudget: statSync(files[1]!).size,
+    });
+    expect(read.available).toBe(false);
+    expect(read.reason).toBe("file-too-large");
+    expect(read.filesRead).toBe(0);
+    expect(read.steps).toEqual([]);
   });
 });
 

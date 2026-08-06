@@ -84,13 +84,19 @@ export {
   collectAgentPromptPreview,
   collectAgentPromptPreviews,
   collectAgentSteps,
+  collectMainLoopFeed,
   collectSessionEfforts,
   collectSessionPrompts,
   collectSessionTools,
   headScan,
+  // The sentinel and its budget travel together: both are part of what
+  // `agent=main` means on the wire, and a test reaching for one wants the other.
+  MAIN_LOOP_AGENT,
+  MAIN_LOOP_BYTE_BUDGET,
   type AgentFileOps,
   type AgentStep,
   type AgentSteps,
+  type MainLoopFeed,
   type PromptCost,
   type PromptCostBuckets,
   resolveSourceFile,
@@ -125,6 +131,17 @@ export interface StartServerOptions {
    * reads them ever starts.
    */
   sourceBase?: string;
+  /**
+   * Bytes one `agent=main` feed request may read, overriding
+   * `MAIN_LOOP_BYTE_BUDGET`.
+   *
+   * TEST-ONLY, and the reason it has to exist at the server rather than at the
+   * collector: no real session is both multi-file and over the 16 MiB cap, so
+   * the only way to exercise the truncated envelope the ROUTES publish
+   * (`truncation.byBytes`, and the `file-too-large` / partial-read mapping) is
+   * to lower the cap under a fixture. Never set in the deployed configuration.
+   */
+  mainLoopByteBudget?: number;
   /** Minutes between incremental ingests. 0 disables the recurring loop. */
   intervalMinutes?: number;
   /** Called after each ingest with the number of new rows (for logging). */
@@ -673,6 +690,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const ctx: ServerContext = {
     store,
     sourceBase,
+    mainLoopByteBudget: opts.mainLoopByteBudget,
     rateLimitsDirs,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
