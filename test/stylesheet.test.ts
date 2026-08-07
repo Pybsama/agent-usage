@@ -151,7 +151,7 @@ describe("the phone layout (portrait, <= 560px)", () => {
   });
 
   test("560px is the one phone breakpoint, not a drifting family of them", () => {
-    // Four blocks share it today (.sheet-stats, .row-top .limit-cards,
+    // Four blocks share it today (.sheet-stats, .limits-panel,
     // .sp-palette, and the layout above). A fifth written at 600 or 480 would
     // put two phone layouts in play at widths between them, which is the kind
     // of thing only a real device catches.

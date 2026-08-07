@@ -2372,8 +2372,28 @@ export function fiveSeriesMatches(
   return Math.abs(five.resetsAt * 1000 - FIVE_HOUR_MS - startMs) < series.bucketMinutes * 60_000;
 }
 
+/**
+ * THE LIMITS BLOCK — one panel, three columns (server.ts `.limits-panel`).
+ *
+ * It used to be three free-standing `.limit-card` panels in a half-row beside
+ * the by-model chart, with the weekly one spanning both columns for its week of
+ * buckets. Once the weekly card grew that chart the block was taller than the
+ * chart it sat beside, so the row was sized by the limits and the chart
+ * stretched to fill. The three now share ONE panel across the full width: one
+ * border, one heading, one "as of …· host · model" line for three readings that
+ * all came out of the same snapshot.
+ *
+ * WHAT DID NOT GET SHARED, and why, because it looks like an oversight: the
+ * key under each chart. `whenChart` colours the "where it is heading" mark with
+ * the card's OWN `gaugeColor(used)` — green under a 7% five-hour window, red
+ * under a 44% week — and `WhenMark.color` is documented as the exact stroke the
+ * chart carries. One key over three columns could therefore only be right about
+ * one of them. The keys that ARE identical (`var(--fg)`: even burn, shading,
+ * the underlay) are one row of the three, so hoisting just those buys a line
+ * and costs a rule about which marks are hoistable. Each column keeps its own.
+ */
 function renderLimits(l: Limits): HTMLElement {
-  const wrap = el("div", {});
+  const wrap = el("div", { class: "panel limits-panel" });
   const head = el("div", { class: "limits-head" });
   head.append(el("h2", {}, "Usage limits"));
 
@@ -2398,7 +2418,9 @@ function renderLimits(l: Limits): HTMLElement {
   wrap.append(head);
 
   if (!s) {
-    const panel = el("div", { class: "panel", style: "margin-top:0" });
+    // A plain div, not a `.panel`: `wrap` IS the panel now, and nesting one
+    // inside it drew a second border around the sentence.
+    const panel = el("div", {});
     panel.append(
       el(
         "div",
@@ -2413,15 +2435,14 @@ function renderLimits(l: Limits): HTMLElement {
   }
 
   const cards = el("div", { class: "limit-cards" });
-  // Weekly goes LAST because the last card is the one the row-top grid gives
-  // the full width to (`.row-top .limit-cards > :last-child`, server.ts) — and
-  // the weekly card is now the one that needs it: a full week's buckets in the
-  // ~300px half-slot is a few pixels each (the chart asks for 60-min buckets —
-  // up to 169 of them at the end of a week, fewer mid-week; it was 56 three-hour
-  // ones when this order was chosen, and the finer grid only sharpens the
-  // argument). 5h and Fable pair off above it,
-  // both of which are a number and a bar and neither of which reads worse
-  // narrow. So the layout change is an APPEND ORDER, not a CSS rewrite.
+  // Weekly still goes LAST, for the same reason under a different rule: the
+  // third column is the wide one (`1fr 1fr 1.35fr`, server.ts) and weekly is
+  // the card that needs it — a full week's buckets in an even third is a few
+  // pixels each (the chart asks for 60-min buckets — up to 169 of them at the
+  // end of a week, fewer mid-week). 5h and Fable take the two narrow columns;
+  // 5h draws ~20 fifteen-minute columns and Fable draws no underlay at all,
+  // so neither reads worse narrow. The layout change is still an APPEND ORDER,
+  // not a CSS rewrite.
   // The weekly window's chart, and the key to the marks IT SAYS it drew — so a
   // card that fell back to its flat bar cannot ship a key to a chart that is not
   // there, and a key row cannot name a mark the chart skipped.
@@ -2498,6 +2519,76 @@ function renderLimits(l: Limits): HTMLElement {
       weeklyChart ? whenLegend(weeklyChart.marks) : null,
     ),
   );
+  // THE PHONE STRIP. Under 560px the three columns become three rows, and a
+  // full card each is ~350px of a 393pt screen — the live panel, which is what
+  // the phone is actually opened for, ends up a screen and a half down. So each
+  // row collapses to its number, its chart squashed to a 34px spark, and its
+  // verdict; the rest opens on tap. All of that is CSS inside the media query
+  // (`.limits-panel` in server.ts) — the only thing that cannot be is the tap,
+  // so it lives here, as ONE delegated listener rather than three.
+  //
+  // Deliberately not gated on `matchMedia`: toggling `open` on a wide screen
+  // changes nothing (no rule outside the query reads it), and a gate would need
+  // re-arming on every rotation and every resize across the breakpoint. The
+  // chevron is drawn by the same query, so on a desktop there is nothing that
+  // says "tap me" either.
+  //
+  // The weekly card starts open: it is the one with the reset you are actually
+  // pacing against, and an all-collapsed strip reads as three disabled rows.
+  const openable = [...cards.children] as HTMLElement[];
+  for (const card of openable) card.append(el("div", { class: "limit-chev" }, "▾"));
+  openable.at(-1)?.setAttribute("data-open", "");
+  // The strip is a phone affordance, so its SEMANTICS come from the same
+  // breakpoint its CSS does: on a wide screen these cards do not collapse, and
+  // a card that announced itself as a button expanding something already on
+  // screen would be worse than one that says nothing.
+  //
+  // Read once per render rather than through a `change` listener: renderLimits
+  // runs on every 60s overview refresh, and one MediaQueryList listener per
+  // render is a leak that outlives the nodes it captured. The cost is that a
+  // resize across 560px leaves the attributes stale until the next refresh —
+  // the handlers below are viewport-independent, so the control itself keeps
+  // working across the resize either way.
+  const phone = window.matchMedia("(max-width: 560px)").matches;
+  if (phone)
+    for (const card of openable) {
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
+      card.setAttribute("aria-expanded", String(card.hasAttribute("data-open")));
+    }
+  const setOpen = (card: HTMLElement, open: boolean) => {
+    card.toggleAttribute("data-open", open);
+    if (phone) card.setAttribute("aria-expanded", String(open));
+  };
+  /**
+   * The card a UI event should toggle, or null if the event was not for the
+   * card at all.
+   *
+   * NOT EVERY CLICK IN A CARD IS A CLICK ON IT: the Fable column carries the
+   * calibration control — a link that swaps itself for a number input with
+   * Save and Cancel (`calibrateControl`). Toggling on those made calibration
+   * impossible on a phone: the form the link builds lives among the notes the
+   * collapsed state hides, so the same tap that created it collapsed the card
+   * around it, and `input.focus()` landed on a `display: none` element with no
+   * keyboard behind it. Anything interactive keeps its own click.
+   */
+  const cardFor = (target: EventTarget | null): HTMLElement | null => {
+    const node = target as HTMLElement | null;
+    if (node?.closest?.("a,button,input,select,textarea,label")) return null;
+    const card = node?.closest?.(".limit-card") as HTMLElement | null;
+    return card && cards.contains(card) ? card : null;
+  };
+  cards.addEventListener("click", (ev) => {
+    const card = cardFor(ev.target);
+    if (card) setOpen(card, !card.hasAttribute("data-open"));
+  });
+  cards.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const card = cardFor(ev.target);
+    if (!card) return;
+    ev.preventDefault(); // Space scrolls the page otherwise
+    setOpen(card, !card.hasAttribute("data-open"));
+  });
   wrap.append(cards);
   return wrap;
 }
@@ -4842,21 +4933,21 @@ async function renderRoute(): Promise<void> {
       !delegation || !concurrency
     )
       await loadOverview(++overviewReq);
-    // Layout 1C (side-by-side variant) — two equal-height 50/50 rows over a
-    // full-width tabs section: Usage limits beside By-model-over-time up top,
-    // then Recent usage beside Delegation. Each row uses grid
-    // align-items:stretch so the shorter card grows to the taller (the chart and
-    // Recent usage are the height-drivers). This keeps the whole overview
-    // compact enough to read on half a screen; below ~1100px both rows collapse
-    // to a stack. The collapsed calibration history sits last: reference
-    // material, below the fold.
+    // Layout 1D — LIVE beside the by-model chart on top, the limits block full
+    // width under them, then Recent usage beside Delegation. Each row uses grid
+    // align-items:stretch so the shorter panel grows to the taller; below
+    // ~1100px every row collapses to a stack. The collapsed calibration history
+    // sits last: reference material, below the fold.
+    //
+    // Why the chart came up here: the limits block outgrew the half-row it
+    // shared with it (see `renderLimits`), and of the two things that could
+    // take the chart's place beside it, LIVE is the one whose height varies
+    // with what is actually running, so it is the one that benefits from a
+    // neighbour to stretch against. The trade is that a busy moment makes the
+    // row as tall as the live panel; `.row-top .live-panel` caps that (server.ts)
+    // and scrolls inside itself rather than inflating the chart.
     const layout = el("div", { class: "layout" });
     const topRow = el("div", { class: "row-top" });
-    topRow.append(
-      renderLimits(limits!),
-      // Half of `.row-top`, and the overview owns `seriesError`.
-      renderSeriesPanel(series!, limits, { error: seriesError, fraction: 0.5 }),
-    );
     const row2 = el("div", { class: "row2" });
     row2.append(renderRecent(recent!), renderDelegationPanel(delegation!));
     // The live panel sits above everything: it is the only thing on the page
@@ -4866,9 +4957,26 @@ async function renderRoute(): Promise<void> {
     // `liveNode` pointing at a detached panel, so the next refreshLive found
     // nothing connected and prepended a SECOND live panel.
     const livePanel = renderLivePanel(liveData, limits);
-    layout.append(
+    topRow.append(
       ...(livePanel ? [livePanel] : []),
+      // The other half of `.row-top`, and the overview owns `seriesError`.
+      // `fraction` is the chart's FIRST GUESS at its own width, and it has to
+      // match the column it will actually land in: with no live panel the row
+      // collapses to one column (`.row-top:has(> :only-child)`, server.ts) and
+      // the chart is full width. Guessing 0.5 there is not a cosmetic error —
+      // `observeChartWidth`'s first callback is undebounced, so a guess that
+      // disagrees with the measurement rebuilds the panel on every render and
+      // every 60s refresh, which is the rebuild `fraction` exists to prevent.
+      renderSeriesPanel(series!, limits, {
+        error: seriesError,
+        fraction: livePanel ? 0.5 : 1,
+      }),
+    );
+    layout.append(
       topRow,
+      // Full width, under both: three readings out of one snapshot, in one
+      // panel. See `renderLimits`.
+      renderLimits(limits!),
       row2,
       // Full width on its own row: the concurrency chart is a time axis like the
       // by-model chart, and squeezing it into half a row would halve the number
@@ -7836,9 +7944,19 @@ async function refreshLive(): Promise<void> {
 function repaintLive(): void {
   const panel = renderLivePanel(liveData, limits);
   if (liveNode?.isConnected) {
+    // Since the panel became a scroll container in the top row (the 460px cap
+    // in server.ts), the swap has a scroll position to lose: swapLivePanel ends
+    // in replaceWith, and a fresh element starts at scrollTop 0. Ten seconds
+    // after scrolling down to the sixth session, the poll would put you back at
+    // the first — every ten seconds, for as long as the burst lasted. Carry it
+    // across. Zero when the panel is not scrolling (any width below 1100px, or
+    // few enough sessions to fit), where assigning it is a no-op.
+    const scrolled = liveNode.scrollTop;
     // Replacing with nothing (every session went stale) removes the panel.
-    if (panel) swapLivePanel(liveNode, panel);
-    else liveNode.remove();
+    if (panel) {
+      swapLivePanel(liveNode, panel);
+      panel.scrollTop = scrolled;
+    } else liveNode.remove();
     liveNode = panel;
     return;
   }
@@ -7847,9 +7965,16 @@ function repaintLive(): void {
   // actionable, and only when the overview layout is actually mounted. The
   // querySelector guard is belt to `isConnected`'s braces — a stale `liveNode`
   // must never turn into a SECOND panel prepended above the first.
+  //
+  // It goes into `.row-top`, NOT the layout: since layout 1D the live panel is
+  // the left half of the top row, and prepending to the layout would put the
+  // first session of the day in a full-width band ABOVE the row it belongs in —
+  // which then stays wrong until the next full render. Falling back to the
+  // layout keeps the old behaviour for any route that has no `.row-top`.
   const layout = document.querySelector(".layout");
-  if (panel && layout && !layout.querySelector(".live-panel")) {
-    layout.prepend(panel);
+  const host = layout?.querySelector(".row-top") ?? layout;
+  if (panel && layout && host && !layout.querySelector(".live-panel")) {
+    host.prepend(panel);
     liveNode = panel;
   }
 }

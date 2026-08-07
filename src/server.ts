@@ -1876,10 +1876,11 @@ export const INDEX_HTML = `<!doctype html>
     font-size: 11px; border: 1px solid var(--border); color: var(--muted); }
   .badge.stale { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }
   .badge.est { border-style: dashed; }
-  .limit-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-    gap: 16px; margin: 0 0 8px; }
-  .limit-card { background: var(--panel); border: 1px solid var(--border);
-    border-radius: 10px; padding: 14px 16px; }
+  /* The grid itself. There is no free-standing variant to be a base for:
+     limitCard() is reached only from renderLimits, which always renders inside
+     .limits-panel, so the card's own box (background, border, radius) is
+     declared once down there rather than here and overridden there. */
+  .limit-cards { display: grid; margin: 0 0 8px; }
   .limit-top { display: flex; justify-content: space-between; align-items: baseline;
     gap: 8px; }
   .limit-label { font-size: 12px; color: var(--muted); text-transform: uppercase;
@@ -2011,29 +2012,111 @@ export const INDEX_HTML = `<!doctype html>
   .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px;
     align-items: stretch; margin-bottom: 16px; }
   @media (max-width: 1100px) { .row2 { grid-template-columns: 1fr; } }
-  /* Top row (side-by-side variant): Usage limits beside the by-model chart,
-     equal height. The limits wrap becomes a flex column and its card grid fills
-     the leftover height, so the cards grow taller to match the chart instead of
-     sitting short with a gap beneath. Within the block the two measured limits
-     (5-hour, weekly) share the top row and Fable spans the full width beneath —
-     Fable is the extra, estimated gauge, set apart so it's easy to drop once
-     it's a first-class limit like the others. grid-auto-rows:1fr keeps both
-     rows equal so the block fills its half. Same gap/margin-bottom rationale as
-     .row2 above — one 16px rhythm for every gap in the overview, horizontal or
-     vertical, top-of-page or between rows. */
+  /* Top row (layout 1D): LIVE beside the by-model chart, equal height. Same
+     gap/margin-bottom rationale as .row2 above — one 16px rhythm for every gap
+     in the overview, horizontal or vertical, top-of-page or between rows. */
   .row-top { display: grid; grid-template-columns: 1fr 1fr; gap: 16px;
     align-items: stretch; margin-bottom: 16px; }
-  .row-top > div:first-child { display: flex; flex-direction: column; }
-  .row-top .limit-cards { flex: 1; grid-template-columns: 1fr 1fr;
-    grid-template-rows: auto minmax(0, 1fr); }
-  /* The LAST card gets the full width — which is why renderLimits appends the
-     weekly card last (see the comment there). It was equal rows while all
-     three cards were a number and a bar; now the bottom one carries a week-long
-     chart, so the top row sizes to its content and the slack goes to the card
-     that can use it. */
-  .row-top .limit-cards > :last-child { grid-column: 1 / -1; }
-  @media (max-width: 1100px) { .row-top { grid-template-columns: 1fr; } }
-  @media (max-width: 560px) { .row-top .limit-cards { grid-template-columns: 1fr; } }
+  /* A FLOOR, because the row is now sized by the live panel and the live panel
+     is short when nothing much is running: one session and a subagent is
+     ~325px, which left the by-model chart with ~250px of plot against the ~420
+     it had when the limits block set the height. The floor costs the live panel
+     some slack on a quiet afternoon and costs nothing at all on a busy one —
+     it binds from below only. Not applied to the stacked layout, where neither
+     panel is holding the other up. */
+  @media (min-width: 1101px) { .row-top { min-height: 420px; } }
+  /* No live panel (nothing beating, or it hasn't arrived yet — repaintLive
+     prepends into this row): the chart is the ONLY child and takes the whole
+     row rather than sitting in half of one beside a gap. :has() so the row
+     corrects itself the moment the panel is inserted or removed, without a
+     re-render. */
+  .row-top:has(> :only-child) { grid-template-columns: 1fr; }
+  /* The one cost of pairing two variable-height panels: a burst of sessions
+     would otherwise stretch the row — and with it the chart — to whatever LIVE
+     is that minute. It scrolls inside itself instead. The cap is generous
+     enough that the common 2-4 sessions never reach it, and only applies where
+     the pairing exists: on a narrow screen the row is a stack and the panel is
+     free to be as tall as it likes. */
+  .row-top .live-panel { max-height: 460px; overflow-y: auto; }
+  @media (max-width: 1100px) {
+    .row-top { grid-template-columns: 1fr; }
+    .row-top .live-panel { max-height: none; overflow-y: visible; }
+  }
+  /* THE LIMITS BLOCK (layout 1D): one panel, three columns, full width under
+     the top row. Three readings from one snapshot, so one border and one
+     heading — see renderLimits in webclient.ts, which also documents why the
+     three chart KEYS did not merge with them.
+     The third column is wider: 5-hour draws ~20 fifteen-minute columns and
+     Fable draws no underlay, while weekly carries up to 169 hourly buckets of
+     a full week and is the one that reads worse narrow. */
+  .limits-panel .limit-cards { grid-template-columns: 1fr 1fr 1.35fr;
+    gap: 0; margin: 0; }
+  /* A card here is a COLUMN, not a box: no border of its own, no background,
+     just a rule between it and the next. This is the ONLY place a .limit-card
+     is styled — see .limit-cards above for why there is no base variant. */
+  .limits-panel .limit-card { padding: 2px 0 0; }
+  .limits-panel .limit-card + .limit-card { border-left: 1px solid var(--border);
+    padding-left: 18px; margin-left: 18px; }
+  .limits-panel .limit-chev { display: none; }
+  @media (max-width: 1100px) {
+    .limits-panel .limit-cards { grid-template-columns: 1fr 1fr; }
+    /* Two columns: the divider belongs to the second of each PAIR, and the
+       cards on the second row need a rule above them instead. */
+    .limits-panel .limit-card:nth-child(odd) { border-left: 0; padding-left: 0;
+      margin-left: 0; }
+    .limits-panel .limit-card:nth-child(n+3) { border-top: 1px solid var(--border);
+      padding-top: 14px; margin-top: 14px; }
+  }
+  /* THE PHONE STRIP. One column, and each card collapses to the line you came
+     for: its number, its curve as a 34px spark, and its verdict. Everything
+     else — the key, the estimate line, the rate line — opens on tap
+     (the data-open attribute, set by the one delegated listener in
+     renderLimits).
+     Three full cards is ~1050px on a 393pt screen, which puts the third one
+     two screens down; this is ~380px for all three. */
+  @media (max-width: 560px) {
+    .limits-panel .limit-cards { grid-template-columns: 1fr; }
+    /* A FIXED first column, not auto: each card is its own grid, so an auto
+       column is sized by that card's own number and "15% used" / "~17% used" /
+       "45% used" start their sparks at three different x positions. 84px fits
+       the widest of them at the sizes set below. */
+    .limits-panel .limit-card { display: grid;
+      grid-template-columns: 84px 1fr 14px; column-gap: 10px;
+      row-gap: 2px; align-items: center; cursor: pointer; }
+    /* Both halves of the divider swap direction here, and they have to be set
+       on the SAME selector that set them: the sibling-combinator rule above is
+       more specific than a plain .limit-card, so resetting border-left there
+       left the middle card indented under its own vertical rule. */
+    .limits-panel .limit-card + .limit-card { border-left: 0; padding-left: 0;
+      margin-left: 0; border-top: 1px solid var(--border);
+      padding-top: 12px; margin-top: 12px; }
+    .limits-panel .limit-top { grid-column: 1 / -1; }
+    .limits-panel .limit-pct { grid-column: 1; margin: 2px 0; font-size: 20px;
+      white-space: nowrap; }
+    .limits-panel .limit-pct .unit { font-size: 10px; }
+    /* .when-wrap, not .when: whenChart returns the WRAPPER (the svg plus the
+       HTML axis row under it), and that wrapper is the card's child. Placing
+       the svg would have placed nothing and left the wrapper to auto-flow. */
+    .limits-panel .when-wrap, .limits-panel .limit-track { grid-column: 2; }
+    .limits-panel .recent-legend, .limits-panel .limit-note { grid-column: 1 / -1; }
+    .limits-panel .limit-chev { display: block; grid-column: 3; grid-row: 2;
+      color: var(--muted); font-size: 11px; text-align: center;
+      transition: transform .15s ease; }
+    .limits-panel .limit-card[data-open] .limit-chev { transform: rotate(180deg); }
+    /* Collapsed: the verdict line survives (it is the reading), the rest waits.
+       :has() rather than a class on the note, because paceNotes builds that
+       line in two different shapes and the pill is what both of them carry. */
+    .limits-panel .limit-card:not([data-open]) .recent-legend,
+    .limits-panel .limit-card:not([data-open]) .limit-note:not(:has(.pace-pill))
+      { display: none; }
+    /* The spark. .when carries its own height attribute and draws with
+       preserveAspectRatio:none, so a CSS height just squashes the curve — which
+       is what a spark IS. The axis is not inside it (it is the sibling HTML row
+       of the same wrapper), so it does not squash with it: eight day letters
+       under a 34px trace is a chart pretending to be readable, and it goes. */
+    .limits-panel .limit-card:not([data-open]) .when { height: 34px; }
+    .limits-panel .limit-card:not([data-open]) .when-axis { display: none; }
+  }
   /* Grid items' own margins don't collapse with the row or with each other, so
      the .panel default margin (16px 0, meant for standalone block-flow
      stacking elsewhere on the page) would double up with the gap/margin-bottom
@@ -2827,7 +2910,7 @@ export const INDEX_HTML = `<!doctype html>
   /* ========================================================================
      THE PHONE LAYOUT (portrait). One block rather than a rule tucked beside
      each subject, because unlike the three other 560px blocks in this sheet
-     (.sheet-stats, .row-top .limit-cards, .sp-palette above — each a local
+     (.sheet-stats, .limits-panel, .sp-palette above — each a local
      tweak to one component) this one is a different ARRANGEMENT of the live
      panel, and it is only legible read end to end.
 

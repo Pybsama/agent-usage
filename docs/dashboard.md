@@ -129,8 +129,14 @@ never a cwd) toggle wherever you click. Totals on every group row are the
 sum of the subtree, and the whole tree reconciles to the flat total. The header bar carries compact today / week /
 month / all-time cost stats (tokens in the tooltip), with a visible warning
 banner when the unknown-model (unpriced) bucket is non-empty. Above the tabs, a
-**realtime usage-limits** card row shows the 5-hour limit gauge and a Fable-5
-weekly card with reset countdowns, over a full-width weekly (7-day) card. All
+**realtime usage-limits** panel spans the full width under the live/by-model
+row: one panel, three columns — the 5-hour gauge, a Fable-5 weekly card, and
+the weekly (7-day) card, which gets the widest column because it draws a full
+week of buckets. Each keeps its own key (the "where it is heading" mark is
+coloured by that window's own usage, so one shared key could only be right
+about one of them). Under 560px the columns become rows: the weekly one stays open and
+the other two collapse to a number, a 34px spark and a verdict, opening on tap
+(or Enter/Space — they are buttons at that width). All
 three render their gauge as a
 [burn-up chart](./rate-limits.md#when-during-the-week-did-i-spend-it) — the
 weekly one on a day grid with a per-bucket underlay, the 5-hour one on an hour
