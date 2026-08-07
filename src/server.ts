@@ -2041,7 +2041,43 @@ export const INDEX_HTML = `<!doctype html>
   @media (max-width: 1100px) {
     .row-top { grid-template-columns: 1fr; }
     .row-top .live-panel { max-height: none; overflow-y: visible; }
+    /* Stacked: there is no ratio to drag, and the handle would be a 16px sliver
+       between two full-width panels. The custom properties set on the row by
+       split.ts are simply never read down here. */
+    .split-handle { display: none; }
   }
+  /* THE DRAGGABLE SPLIT (split.ts). The divider is a real grid item in a third,
+     fixed-width column, so the row's gap goes to 0 and the handle IS the gap —
+     one 16px rhythm either way. Only inside the desktop query: the fractions are
+     custom properties precisely so the stacked layout above can ignore them,
+     which an inline grid-template-columns could not have allowed. The fallbacks
+     make the rule correct on its own if a class is ever set without them. */
+  @media (min-width: 1101px) {
+    /* The 16px is SPLIT_HANDLE_PX in split.ts and CHART_COLUMN_GAP in
+       webclient.ts — three spellings that must agree, because the handle
+       REPLACES the row's gap (hence gap:0) and the chart's width estimate is
+       only unchanged while it costs exactly what that gap did. The sheet is a
+       template literal but is written as literal CSS, so this one stays a
+       number and the other two carry the pointer back here. */
+    .row-top.is-split { gap: 0;
+      grid-template-columns: var(--split-a, 1fr) 16px var(--split-b, 1fr); }
+  }
+  /* The hit area is the whole 16px column; the visible line is 2px in the middle
+     of it, so the divider reads as the gap it replaced until you approach it. */
+  .split-handle { cursor: col-resize; position: relative; align-self: stretch;
+    touch-action: none; }
+  .split-handle::before { content: ""; position: absolute; top: 0; bottom: 0;
+    left: 50%; width: 2px; transform: translateX(-50%); border-radius: 1px;
+    background: transparent; transition: background .12s ease; }
+  .split-handle:hover::before { background: var(--border); }
+  .split-handle.dragging::before { background: var(--accent); }
+  /* KEYBOARD FOCUS GETS THE ACCENT RING, like every other operable focusable in
+     this sheet (.tl-click, .srow). It cannot be the hover treatment: --border on
+     --bg is 1.46:1, under the 3:1 a focus indicator owes, and it is the same
+     colour as the two panel borders 8px either side — measured, it read as a
+     third decorative line rather than as focus. */
+  .split-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .split-handle:focus-visible::before { background: var(--accent); }
   /* THE LIMITS BLOCK (layout 1D): one panel, three columns, full width under
      the top row. Three readings from one snapshot, so one border and one
      heading — see renderLimits in webclient.ts, which also documents why the

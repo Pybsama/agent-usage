@@ -104,6 +104,13 @@ import {
   type Projection,
 } from "./liveview";
 import { readPref, writePref } from "./pref";
+import {
+  attachSplitter,
+  detachSplitter,
+  isSplitDragging,
+  readSplit,
+  SPLIT_HANDLE_PX,
+} from "./split";
 // The SEARCH PALETTE, on the same terms as the sheet and the live panel: its own
 // module, importing nothing from here. What it needs from the entry point is
 // only that a navigation tears it down (`renderRoute` below) and that the 60s
@@ -486,8 +493,12 @@ function svgEl(tag: string, attrs: Record<string, string> = {}): SVGElement {
 const CHART_MAIN_PADDING = 24 * 2;
 /** `.panel`'s own 16px padding each side plus its 1px border each side. */
 const CHART_PANEL_CHROME = 16 * 2 + 1 * 2;
-/** The gap between the columns of the two 50/50 rows (`.row-top`, `.row2`). */
-const CHART_COLUMN_GAP = 16;
+/**
+ * The gap between the columns of the two 50/50 rows (`.row-top`, `.row2`) — and
+ * the width of the divider that replaces it on a dragged row, which is why this
+ * is `SPLIT_HANDLE_PX` and not another 16.
+ */
+const CHART_COLUMN_GAP = SPLIT_HANDLE_PX;
 /**
  * Below this viewport width both 50/50 rows collapse to a single column (the
  * `max-width: 1100px` media queries), so a nominally half-width panel is in
@@ -538,15 +549,23 @@ const CHART_MIN_WIDTH = 720;
  * the width it was drawn at can never produce a different number, and a
  * relayout can never trigger another relayout at the same size.
  */
-function chartWidth(measured?: number, opts: { fraction?: number } = {}): number {
+function chartWidth(measured?: number, opts: { fraction?: number; gaps?: number } = {}): number {
   // documentElement.clientWidth, not innerWidth: it excludes a classic
   // scrollbar, which innerWidth counts as usable page width.
   const viewport = document.documentElement.clientWidth || window.innerWidth;
-  const fraction = viewport <= CHART_ROW_COLLAPSE ? 1 : (opts.fraction ?? 1);
+  const collapsed = viewport <= CHART_ROW_COLLAPSE;
+  const fraction = collapsed ? 1 : (opts.fraction ?? 1);
   // The page padding and the inter-column gaps come off the width the columns
   // SHARE; the panel's own chrome comes off this column's share of the rest.
-  const columns = Math.round(1 / fraction);
-  const shared = viewport - CHART_MAIN_PADDING - CHART_COLUMN_GAP * (columns - 1);
+  //
+  // Equal columns can be counted from the fraction; a row split by a drag
+  // (split.ts) cannot — 0.4 of a two-column row rounds to 1/0.4 = 3 columns and
+  // subtracts a gap that isn't there, which is 16px of estimate error, four
+  // times CHART_WIDTH_EPSILON, and so a rebuild on every render. Such a caller
+  // states its gap count instead. The divider's own 16px column costs exactly
+  // what the 16px gap it replaced did, so the arithmetic is unchanged.
+  const gaps = collapsed ? 0 : (opts.gaps ?? Math.round(1 / fraction) - 1);
+  const shared = viewport - CHART_MAIN_PADDING - CHART_COLUMN_GAP * gaps;
   const estimate = shared * fraction - CHART_PANEL_CHROME;
   const raw = measured !== undefined && measured > 0 ? measured : estimate;
   return Math.max(CHART_MIN_WIDTH, Math.floor(raw));
@@ -2933,6 +2952,7 @@ function renderSeriesPanel(
     error?: string | null;
     width?: number;
     fraction?: number;
+    gaps?: number;
   } = {},
 ): HTMLElement {
   const panel = el("div", { class: "panel" });
@@ -2997,7 +3017,7 @@ function renderSeriesPanel(
   // estimate needs the fraction hint; without it it guesses ~2x its real box and
   // every render — including the 60s refresh — pays an immediate rebuild. On the
   // project page's Stats tab it is full-width, hence the caller-supplied share.
-  const W = chartWidth(opts.width, { fraction: opts.fraction ?? 0.5 });
+  const W = chartWidth(opts.width, { fraction: opts.fraction ?? 0.5, gaps: opts.gaps });
   const H = 220;
   const padL = 44;
   // Wider than PR 1's 6px: the PR 2 burn-rate overlay hangs its own $/h (or
@@ -4851,6 +4871,13 @@ let routeReq = 0;
  */
 let currentSessionId: string | null = null;
 
+/**
+ * The stored ratio of the overview's top row — LIVE beside the by-model chart.
+ * `attachSplitter` takes the pref key itself, so a second row gets its own key
+ * rather than inheriting this one's ratio.
+ */
+const ROW_TOP_SPLIT_KEY = "splitRowTop";
+
 async function renderRoute(): Promise<void> {
   // NOTHING ABOUT THE SEARCH PALETTE HAPPENS HERE, and that is the fix rather
   // than an omission. This function used to open with `closeSearchPalette()`, on
@@ -4933,7 +4960,8 @@ async function renderRoute(): Promise<void> {
       !delegation || !concurrency
     )
       await loadOverview(++overviewReq);
-    // Layout 1D — LIVE beside the by-model chart on top, the limits block full
+    // Layout 1D — LIVE beside the by-model chart on top (in a ratio the reader
+    // can drag; see `split.ts`), the limits block full
     // width under them, then Recent usage beside Delegation. Each row uses grid
     // align-items:stretch so the shorter panel grows to the taller; below
     // ~1100px every row collapses to a stack. The collapsed calibration history
@@ -4969,9 +4997,16 @@ async function renderRoute(): Promise<void> {
       // every 60s refresh, which is the rebuild `fraction` exists to prevent.
       renderSeriesPanel(series!, limits, {
         error: seriesError,
-        fraction: livePanel ? 0.5 : 1,
+        // The chart is the RIGHT column, so its share is what the divider did
+        // NOT give to LIVE. One gap between the two columns either way — with a
+        // divider it is the handle's own 16px column (see `chartWidth`).
+        fraction: livePanel ? 1 - readSplit(ROW_TOP_SPLIT_KEY) : 1,
+        gaps: livePanel ? 1 : 0,
       }),
     );
+    // Only with both halves present; with one the row is a single column and
+    // there is no ratio to drag (`attachSplitter` enforces that itself).
+    if (livePanel) attachSplitter(topRow, ROW_TOP_SPLIT_KEY);
     layout.append(
       topRow,
       // Full width, under both: three readings out of one snapshot, in one
@@ -7880,8 +7915,15 @@ export function mount(): void {
   // reason: this refresh exists to keep an UNATTENDED page current, and neither
   // a hidden tab nor a reader typing into a dialog over the page is that page.
   // Rebuilding four charts behind a scrim on the minute is work nobody sees.
+  // NOR WHILE A DIVIDER IS BEING DRAGGED, for a stronger reason than the two
+  // above: `renderRoute` builds a NEW row and a new handle, and removing the
+  // captured one from the document releases pointer capture — so a drag still
+  // under the reader's finger at the 60s tick snaps back to the stored ratio and
+  // never reaches `pointerup`, which is where it would have been saved. A drag
+  // takes a second or two; this defers the refresh by one tick at most.
   setInterval(() => {
-    if (!location.hash && !document.hidden && !isSearchPaletteOpen()) void refreshOverview();
+    if (!location.hash && !document.hidden && !isSearchPaletteOpen() && !isSplitDragging())
+      void refreshOverview();
   }, 60_000);
 
   // The live panel polls six times faster than that, so it gets its own timer —
@@ -7956,7 +7998,15 @@ function repaintLive(): void {
     if (panel) {
       swapLivePanel(liveNode, panel);
       panel.scrollTop = scrolled;
-    } else liveNode.remove();
+    } else {
+      // Last session went stale: the row is about to be one panel wide, so the
+      // divider goes with it (`.row-top:has(> :only-child)` would otherwise
+      // never see an only child, and the chart would keep its fraction of a row
+      // it now has to itself).
+      const row = liveNode.closest<HTMLElement>(".row-top");
+      liveNode.remove();
+      if (row) detachSplitter(row);
+    }
     liveNode = panel;
     return;
   }
@@ -7976,6 +8026,9 @@ function repaintLive(): void {
   if (panel && layout && host && !layout.querySelector(".live-panel")) {
     host.prepend(panel);
     liveNode = panel;
+    // The row just became two panels wide again — restore the stored ratio
+    // without waiting for the next full render.
+    if (host.classList.contains("row-top")) attachSplitter(host as HTMLElement, ROW_TOP_SPLIT_KEY);
   }
 }
 

@@ -285,6 +285,46 @@ first). All un-laddered versions of one family share that single washout shade,
 so until they are added two unknown versions of a family look identical.
 
 
+## Draggable column split (`src/split.ts`)
+
+The overview's top row — LIVE beside **By model over time** — has a divider you can
+drag: **drag** to change the ratio, **double-click** to go back to 50/50, or focus it
+and use **← / →** (2% a press). The fraction is stored in `localStorage` under
+`splitRowTop` through `pref.ts`, so it survives a reload and a restart.
+
+- **Stops at 25/75.** Both panels stay usable at either end, and a value stored
+  under wider stops is re-clamped when it is read, not just when it is written.
+- **The row keeps its `1fr 1fr` rule.** The ratio is applied as two custom
+  properties (`--split-a` / `--split-b`) read only by a rule inside the
+  `min-width: 1101px` query, so the stacked phone layout ignores it entirely —
+  an inline `grid-template-columns` would have beaten that media query.
+- **The divider IS the gap:** it is a real 16px grid column and the row's `gap`
+  goes to 0, so the 16px rhythm is unchanged either way. That also keeps the
+  chart's pre-insertion width estimate exact — see `gaps` in `chartWidth`.
+- **One panel, no divider.** When nothing is beating there is no live panel, the
+  row collapses to a single column, and `repaintLive` attaches/detaches the
+  divider as the panel comes and goes.
+- Expect the shrinking side's chart to hit `CHART_MIN_WIDTH` (720) and scale down
+  rather than relayout — the same thing a narrow window has always done. At the
+  0.75 stop on a 1600px window the chart is drawn at 720 and scaled to ~0.49, so
+  its axis labels land around 6px. No stop avoids that (720 + 720 needs a
+  ~1550px page before the split even starts); double-click is what makes a stop
+  you dragged to and did not like recoverable.
+- The 60s overview refresh is **skipped while a divider is being dragged**: it
+  ends in a `renderRoute` that would replace the element holding pointer capture,
+  which snaps the row back mid-drag and loses the gesture (`isSplitDragging`).
+
+The pref key is passed in, so the other 50/50 row (`.row2`, Recent usage beside
+Delegation) can adopt the divider without inheriting this one's ratio — but it
+needs a **CSS rule too**: the three-column template is `.row-top.is-split`, and a
+handle in a row with no matching rule wraps onto an implicit second grid row.
+
+`test/split.test.ts` covers the clamp, a junk or hostile stored value, idempotent
+attach and complete detach — the parts that are invisible on screen. The drag
+itself is checked by driving headless Chrome over CDP; see the PR for what was
+measured.
+
+
 ## Phone layout (portrait, ≤ 560px)
 
 The dashboard is built for a laptop and has one phone-shaped reader: an iPhone in
