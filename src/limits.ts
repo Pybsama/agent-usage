@@ -43,8 +43,16 @@ export const DEFAULT_CALIBRATION_PATH = "data/fable-calibration.json";
  * in `scripts/capture-ratelimits.sh`.
  */
 export const SYNCED_RATELIMITS_SUBDIR = ".claude-usage-ratelimits";
+/**
+ * The prefix every Fable model id carries, dated variants included. Spelled
+ * once and used two ways — the SQL LIKE below and (as its own string literal,
+ * pinned against this one by `test/webclient.test.ts`) the Fable card's
+ * `modelFilter` — so an exact-id compare can never creep into one of them and
+ * silently miss `claude-fable-5-20260812`.
+ */
+export const FABLE_MODEL_PREFIX = "claude-fable";
 /** SQL LIKE pattern matching every Fable model id (dated variants included). */
-export const FABLE_MODEL_LIKE = "claude-fable%";
+export const FABLE_MODEL_LIKE = `${FABLE_MODEL_PREFIX}%`;
 export const SEVEN_DAY_SECONDS = 7 * 24 * 3600;
 export const FIVE_HOUR_SECONDS = 5 * 3600;
 /** A snapshot older than this has no active session refreshing it (=> stale). */
@@ -861,6 +869,26 @@ export function buildLimits(
     };
   };
 
+  /**
+   * The account's five-week hourly series, read at most ONCE per request and
+   * shared by the two projections that want it (the weekly window's and the
+   * Fable gauge's).
+   *
+   * Memoised rather than called twice because `windowHourly` COPIES its cached
+   * five weeks on every call — ~840 hours of per-model maps — and a second copy
+   * is pure cost: both callers pass the same `(weeklyStartSec, now)`, so both
+   * get the same numbers. Measured on a production-size copy, calling it twice
+   * cost +26.4 ms at the paired median on requests where a Fable budget is
+   * configured (and nothing at all where one is not, which is why this was
+   * invisible until the Fable card asked for a projection).
+   *
+   * Lazy because the whole thing is conditional: no snapshot, no budget, no
+   * live weekly window ⇒ no projection ⇒ no read.
+   */
+  let weeklyHourlyMemo: HourlyCost | null = null;
+  const weeklyHourly = (): HourlyCost =>
+    (weeklyHourlyMemo ??= windowHourly(store, weeklyStartSec * 1000, now.getTime()).hourly);
+
   const snapshot = snap
     ? {
         host: snap.host,
@@ -881,14 +909,12 @@ export function buildLimits(
           RECENT_BURN_FIVE_HOUR_SECONDS,
         ),
         /**
-         * The ONLY window carrying an hour-by-hour projection, and the other
-         * two are left out on purpose rather than by omission:
-         *
-         *   * the 5-hour window is too short for a persistence chain — the
-         *     model predicts which HOURS burn, and five of them is not a shape.
-         *     That card keeps pacing off its own 1-hour rate.
-         *   * the Fable gauge is wired in the PR that draws it, beside its
-         *     chart, so the payload and the rendering land together.
+         * The only MEASURED window carrying an hour-by-hour projection (the
+         * Fable gauge below carries one too, on its own estimated budget). The
+         * 5-hour window is left out on purpose rather than by omission: it is
+         * too short for a persistence chain — the model predicts which HOURS
+         * burn, and five of them is not a shape — so that card keeps pacing
+         * off its own 1-hour rate.
          */
         sevenDay: win(
           snap.sevenDay,
@@ -898,7 +924,7 @@ export function buildLimits(
           weeklyStartSec,
           (w, costBudgetUSD) =>
             project({
-              hourly: windowHourly(store, weeklyStartSec * 1000, now.getTime()).hourly,
+              hourly: weeklyHourly(),
               nowMs: now.getTime(),
               windowStartMs: weeklyStartSec * 1000,
               resetMs: w.resetsAt * 1000,
@@ -969,6 +995,49 @@ export function buildLimits(
                   RECENT_BURN_WEEKLY_SECONDS,
                   FABLE_MODEL_LIKE,
                 ),
+                /**
+                 * The same hour-by-hour model as the weekly window, off the
+                 * SAME five-week series (`weeklyHourly`, read once per
+                 * request). Exactly TWO of its inputs differ from that
+                 * window's, and both of them are dollar figures:
+                 *
+                 *   * `usdPerPct` is `(budget − offset) / 100`, NOT
+                 *     `budget / 100`. The calibrated line maps 0→100% over
+                 *     `budget − offset` (see `fableUsedPct` above), which is
+                 *     exactly the `budgetUSD` `computePace` is handed here.
+                 *     The raw budget would misscale the whole curve.
+                 *   * `spentUSD` is Fable's spend, not the account's, so
+                 *     `ratePerRunningHour` reads "Fable dollars per hour the
+                 *     ACCOUNT was running" — the population the chain's
+                 *     `P(active)` is a probability over. Narrowing the
+                 *     denominator to Fable's own hours as well is the one
+                 *     wrong wiring that looks most right, and it lands the
+                 *     curve ~2x hot; see `ProjectionContext.hourly`.
+                 *
+                 * The series itself — the chain, its seed, the `dark` ranges,
+                 * the running hours — is account-level throughout.
+                 *
+                 * Gated on the LIVE weekly window rather than on
+                 * `weeklyResetSec`, which `currentResetAt` rolls forward past
+                 * an expired reset. `snapshot.sevenDay` is null in that state,
+                 * and the card reads the same field to decide whether to draw
+                 * a chart at all — so a projection here would print
+                 * running-hour lines under a flat bar. `project()` itself
+                 * returns null on an unusable context (a non-positive
+                 * `usdPerPct`), and there is no projection at all without an
+                 * estimate to be inside.
+                 */
+                projection: snapshot?.sevenDay
+                  ? project({
+                      hourly: weeklyHourly(),
+                      nowMs: now.getTime(),
+                      windowStartMs: weeklyStartSec * 1000,
+                      resetMs: weeklyResetSec * 1000,
+                      usdPerPct: (budget - offset) / 100,
+                      usedPercentage: fableUsedPct,
+                      spentUSD: fable.costUSD,
+                    })
+                  : null,
               })
             : null,
         }

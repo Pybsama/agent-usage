@@ -84,10 +84,11 @@ model.
 A percentage and a countdown don't answer the question you actually have
 mid-session: *at the rate I'm going, do I run dry before the reset?* So every
 gauge (5-hour, weekly all-models, and the estimated Fable weekly) also carries a
-`pace` block, computed in `src/pace.ts` and rendered under the bar. On the
-weekly all-models card the first two bullets below are drawn into the burn-up
+`pace` block, computed in `src/pace.ts` and rendered under the bar. On **all
+three** cards the first two bullets below are drawn into that card's burn-up
 chart rather than onto a bar — same numbers, same colors, see
-[When during the week did I spend it?](#when-during-the-week-did-i-spend-it):
+[When during the week did I spend it?](#when-during-the-week-did-i-spend-it) —
+and each card falls back to the bar when its series or its window is missing:
 
 * **A projection on the bar** — a ghost segment from the current fill to where
   the burn rate lands at the reset, colored by *that* number (so a bar heading
@@ -117,11 +118,12 @@ chart rather than onto a bar — same numbers, same colors, see
   from being over it.
 
 **Those last two bullets are what a card prints when it has no projection** —
-the 5-hour card, Fable, and any weekly window whose budget could not be
-back-extrapolated yet. The weekly all-models card has one, and says both lines
-differently: `≈ $12.40/h while running · $8.10/h to spare`, and a verdict in
-clock time (`empty ~tomorrow 19:33 · 16h 12m before the reset`). Same two
-questions, two better units — see
+the 5-hour card, any weekly window whose budget could not be back-extrapolated
+yet, and Fable whenever that weekly window is itself absent. The weekly
+all-models card and the Fable card have one, and say both lines differently:
+`≈ $12.40/h while running · $8.10/h to spare`, and a verdict in clock time
+(`empty ~tomorrow 19:33 · 16h 12m before the reset`). Same two questions, two
+better units — see
 [Where the week is actually going](#where-the-week-is-actually-going).
 
 The burn rate is measured from the dashboard's own ingested spend over the tail
@@ -144,9 +146,10 @@ is omitted.
 
 Everything above is a **rate**, and a rate is a straight line: it spreads the
 last 24 hours evenly over every hour that is left, including the eight you spend
-asleep. That is why a card **without a projection** — the 5-hour gauge, Fable —
-says `empty in 22h` at 23:00 and means 03:00. The weekly all-models card used to
-say it too; since the projection landed there, it names the instant instead.
+asleep. That is why a card **without a projection** — the 5-hour gauge — says
+`empty in 22h` at 23:00 and means 03:00. The weekly all-models card and the
+Fable card used to say it too; since the projection landed there, they name the
+instant instead.
 
 So the weekly all-models window also carries a second, hour-by-hour answer —
 `snapshot.sevenDay.pace.projection`, computed in `src/projection.ts` — which
@@ -182,11 +185,11 @@ the average hover all still read those. The projection carries its **own**
 `ratePerRunningHour`, `sparePerRunningHour` and `dark`, and a card adopts
 it by reading those instead.
 
-### What the weekly card says with one
+### What a card says with one
 
-The branch is on `pace.projection`, not on which card is asking, so the 5-hour
-and Fable cards keep the straight-line lines above unchanged and pick the new
-ones up on the PR that gives them a projection.
+The branch is on `pace.projection`, not on which card is asking. The weekly
+all-models card and the Fable card both carry one and print the lines below; the
+5-hour card does not and keeps the straight-line lines above, unchanged.
 
 * **The rate line** becomes `≈ $12.40/h while running · $8.10/h to spare`.
   Today's pair has two different denominators — a 24 h average against a
@@ -244,13 +247,56 @@ the same number everywhere. Merging is the size win that comes with it: 9 ranges
 removed the hairline seams abutting rects leave under `preserveAspectRatio:
 none`.
 
-Three windows, one of them wired: **weekly all-models only.** Five hours is too
-short a horizon for a chain over hours — that card keeps its 1-hour rate — and
-the Fable gauge is wired beside its own chart. `projection` is also `null`
-whenever the window has no back-extrapolated budget, since the model needs
-`$ per percentage point` = `costBudgetUSD / 100`: that is every weekly window
-from its reset until the status line first reports 1 % (~$33 of spend), which is
-routine rather than an error, and the card falls back to the straight line.
+Three windows, two of them wired: **weekly all-models and Fable.** Five hours is
+too short a horizon for a chain over hours — that card keeps its 1-hour rate.
+`projection` is also `null` whenever the window has no back-extrapolated budget,
+since the model needs `$ per percentage point` = `costBudgetUSD / 100`: that is
+every weekly window from its reset until the status line first reports 1 % (~$33
+of spend), which is routine rather than an error, and the card falls back to the
+straight line.
+
+### The Fable projection's two different inputs
+
+Fable runs the same model on the **same** five-week series — one
+`windowHourly()` read per request, shared by both projections — and exactly two
+of its inputs differ from the weekly window's. Both are dollar figures; the
+series itself is account-level throughout:
+
+| input | weekly | Fable |
+| --- | --- | --- |
+| `usdPerPct` | `costBudgetUSD / 100` | **`(budgetUSD − offsetUSD) / 100`** |
+| `spentUSD` (the rate's numerator) | the account's | **Fable's alone** |
+| running hours (the rate's denominator) | the account's | the account's — unchanged |
+| the chain, its seed, `dark` | the account's | the account's — unchanged |
+
+* **`budget − offset`, not `budget`.** The calibrated line maps 0→100 % over
+  `budget − offset` (see the two-point calibration below), which is exactly the
+  `budgetUSD` `computePace` is already handed for Fable. The raw budget
+  misscales the whole projection — with a $1217 budget and a $300 offset it
+  understates the rise from `now` to the reset by a quarter.
+* **Fable dollars per ACCOUNT running hour.** The numerator narrows to Fable;
+  the denominator must not, because the future spend this rate is multiplied
+  into is `P(the account is running this hour) × rate`, and the chain's
+  `P(active)` is a probability over account hours. Fable runs in a strict subset
+  of them, so a Fable-per-Fable-hour rate gets spent in every hour the account
+  runs and the curve lands roughly twice as high as the truth. Measured on the
+  fixture in `test/limits.test.ts` (12 account running hours, 4 of them with
+  Fable in them, $12 of Fable spend, and the habit's own next two mornings
+  worth $6 more): **$1/h lands at 26.0 % against a truth of 26.7 %; $3/h — the
+  Fable-hours denominator — lands at 64.5 %.** On a production-size copy the
+  same swap read $7.35/h and a 23 % landing against the correct $4.56/h and
+  16 %.
+* **`P(active)` stays account-level,** and so do the `dark` ranges: whether you
+  are at the keyboard is a fact about you, not about which model you reached
+  for, and Fable's own history is far too sparse to learn a chain from. The two
+  cards therefore shade byte-identical nights.
+
+Fable's projection is `null` on the same rules as the weekly window's, plus one
+of its own: **no live `sevenDay` window, no projection.** Fable borrows that
+window's reset instant, and `currentResetAt` rolls an expired reset forward — so
+`estimate.pace` survives a passed reset while `snapshot.sevenDay` goes `null`.
+The card reads the same field to decide whether to draw a chart at all, and a
+projection that outlived it would print running-hour lines under a flat bar.
 
 **The five weeks behind it are cached, and that is part of the feature.** The
 chain learns from the four local weeks *before* the window opened, and seeds
@@ -314,11 +360,21 @@ the `(hour, model)` grouping returns for free.
 ## When during the week did I spend it?
 
 A flat bar answers *how much* and *am I on pace*, but it cannot answer *when*: a
-week burned in two days and a week burned evenly draw the identical bar. So the
-**weekly all-models card** renders its gauge as a **burn-up chart** instead of a
-bar (the 5-hour and Fable cards keep theirs) — x is time across the real
-reset-to-reset window, y is 0–100 % of the limit, and the curve is cumulative
-spend. A flat stretch is a pause; a steep one is a burst.
+week burned in two days and a week burned evenly draw the identical bar. So
+**every card** renders its gauge as a **burn-up chart** instead of a bar — x is
+time across the real reset-to-reset window, y is 0–100 % of the limit, and the
+curve is cumulative spend. A flat stretch is a pause; a steep one is a burst.
+
+The weekly card is the full treatment; the other two differ only in the options
+`whenChart()` is handed, never in card-specific drawing or text code:
+
+| | weekly all-models | 5-hour session | Fable 5 weekly |
+| --- | --- | --- | --- |
+| series | `?window=weekly&bucket=60` | `?window=fivehour&bucket=15` | the weekly one, filtered |
+| grid | `axis: "day"` — midnights, `WE` | `axis: "hour"` — hours, `14` | day |
+| night shading | yes | no (`projection` is null) | yes |
+| per-bucket underlay | yes | no | no |
+| continuation past `now` | the model's path | the straight ghost | the model's path |
 
 It reuses the existing series route, so **nothing new is collected**:
 `GET /api/recent-series?window=weekly&bucket=60` returns ~169 hourly buckets
@@ -337,6 +393,76 @@ the same three readings the bar does, over time rather than at a point:
 plus a faint per-bucket spend underlay (intensity, where the curve shows
 effect), midnight gridlines with weekday ticks, and the remaining window shaded
 rather than cropped — the empty space on the right *is* the headroom.
+
+The 5-hour card asks the same route for `?window=fivehour&bucket=15` — ~20
+columns, the readable count a full week gets from its own 169 over a card ten
+times as wide — **except while the window is younger than the bucket**, where
+that request is a guaranteed 400: `?window=fivehour` resolves to the *elapsed*
+part of the window, and the route refuses a bucket wider than the span it
+resolved. For the first quarter-hour after every 5-hour reset the client drops
+the param and takes the route's own ladder, which for any five-hour span picks
+2, 5 or 10 minutes — always finer than 15, so the early-window chart is if
+anything better resolved (`fiveHourSeriesUrl`). It reads the elapsed time off
+the *previous* `/api/limits` payload, which is stale in the safe direction, and
+treats "no payload yet" as not-wide-enough.
+
+Its grid is the **hour** one: a five-hour window drawn on midnight gridlines has
+at most one line and one or two `WE` cells, which is not a grid. Hour boundaries
+are aligned to the local clock but **stepped in epoch milliseconds**, unlike the
+weekday ones (`setDate`): a local day is 23 or 25 hours across a DST transition,
+but an hour is always an hour and what a fall-back changes is that one local
+hour happens *twice* — `setHours(getHours() + 1)` walks straight past the repeat
+and returns one double-width cell under a single label.
+
+Axis cells are sized to their real share of the window exactly as the weekday
+ones are, and a cell under **6.5 %** of the span keeps its width but drops its
+label. `.when-axis span` is `overflow: hidden` with `text-align: center`, a
+5-hour window resets on a 5/10-minute grid (live: `resets_at % 3600 = 600`), and
+a two-digit hour in a box narrower than itself is clipped on *both* sides — the
+middle of `14`. The threshold is a share because the axis has no measuring pass,
+and it is set from the worst case: measured in Chromium, hour labels are
+9.88–12.77 px at two digits, and the 5-hour card's axis is narrowest **not** at
+the narrowest viewport but at 219 px, at a 570 px viewport where the limit row
+reflows (422 px at 1920, 332 px at 390). 6.5 % of 219 px clears the widest label
+by 1.5 px; the previous 4.5 % clipped it by 2.9 px. Only the two partial edge
+cells can ever be under it — the span is always exactly five hours, so a whole
+hour is always exactly 20 %. A cell that loses its label but holds `now` gets a
+2 px rule (`.when-tick`) instead: `.when-today` is a text colour and draws
+nothing at all on an empty cell, which is exactly the last minutes of every
+window.
+
+The card falls back to its flat bar on **two** window mismatches, not one.
+`?window=fivehour` degrades to a rolling 300 minutes on a stale snapshot or a
+passed reset and echoes `"300"` instead of `"fivehour"` — that span drawn
+against this reset would put the curve on the wrong axis. And an *anchored*
+series can still belong to the **previous** window: `/api/limits` and
+`/api/recent-series` are separate requests and the window rolls over every five
+hours, so the client also checks that the series starts at this window's reset
+minus five hours, within one bucket (`fiveSeriesMatches`). Without it a
+rollover between the two fetches draws a curve over a span of up to 10 h,
+squashed into the left half of a chart whose axis claims otherwise.
+
+The Fable card reuses the **same series object** the weekly card fetched — one
+request, two curves — narrowed with `modelFilter: "claude-fable"`. A prefix, like
+the server's `claude-fable%`: an exact-id compare misses dated variants, draws an
+empty curve, and `whenChart()` returns null on the zero total, so the card
+degrades to a flat bar with nothing anywhere saying why. Sharing the series is
+also what rules out a coarser bucket, which is why this card passes
+`underlay: false`: 169 hourly columns in the ~300 px half-slot are ~1.3 px each
+with a 0.45 px gap — a smear, not texture.
+
+It keeps the flat bar in one more case, where the chart would be **worse** than
+the bar: while Fable's spend is still under the calibration offset, the gauge
+clamps to 0 % (`Math.max(0, ...)`), so the curve would be scaled to end on the
+floor — a flat zero line under a projection rising off it, on a card whose big
+number reads `~0%`. Three marks disagreeing about one window; the bar says the
+same `~0%` without drawing the contradiction (`fableChartSuppressed`).
+
+A hand-entered calibration refetches **both** series alongside the new
+`/api/limits`, not just the weekly one: a card draws its measured curve from its
+series and its projection from `limits`, and replacing only one leaves the two
+heads a visible gap apart at the head circle — on the one code path a user
+triggers by hand and then stares at.
 
 **The continuation past `now` is a path, not a segment.** With
 `pace.projection` the chart strokes the model's own hour-by-hour `points` —
@@ -370,12 +496,12 @@ dashed line (even burn) unnamed beside the first. A dashed mark gets a dashed
 swatch carrying its own `stroke-dasharray`.
 
 `whenChart()` takes its window **structurally** — `{ reset, usedPct, pace,
-shading?, underlay?, modelFilter?, axis? }` — rather than a `LimitWindow`, so
-the Fable card (whose gauge is an `estimate` block, not a window) and the 5-hour
-card can adopt it without inventing one. `modelFilter` and `axis` are **declared
-for that PR and not read**: both optional, both a no-op today, and
-`test/webclient.test.ts` pins that the rendered SVG is byte-identical with and
-without them, so the claim cannot quietly stop being true.
+shading?, underlay?, modelFilter?, axis? }` — rather than a `LimitWindow`, and
+that is what lets the Fable card adopt it at all: its gauge is an `estimate`
+block with no `resetsAt` and no `usedPercentage`, so it passes
+`estimatedUsedPercentage` and borrows the weekly window's reset. Every
+difference between the three cards is a value in that object; none of them is a
+branch on which card is asking.
 
 **The anchoring is what makes it honest.** There is no history of the limit
 percentage to plot: the status line reports only the *current* value and

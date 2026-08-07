@@ -112,9 +112,11 @@ export interface Pace {
   allowanceTokensPerHour: number | null;
   recentTokensPerHour: number | null;
   /**
-   * The hour-by-hour model for this window — weekly all-models only today, and
-   * null everywhere else (5-hour, Fable) plus on any weekly window whose budget
-   * could not be back-extrapolated yet.
+   * The hour-by-hour model for this window — the weekly all-models window and
+   * the Fable gauge (which shares its reset), and null on the 5-hour window,
+   * on a weekly window whose budget could not be back-extrapolated yet, and on
+   * the Fable gauge whenever the weekly window it borrows its reset from is
+   * itself absent.
    *
    * ADDITIVE. Every field above keeps its straight-line-rate value whether or
    * not this is populated, so a card reads it to adopt the model and ignores it

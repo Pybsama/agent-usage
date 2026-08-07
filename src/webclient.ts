@@ -739,11 +739,12 @@ function limitCard(opts: {
   /** 0–1 of the window elapsed: the on-track mark (even burn to the reset). */
   tickFraction?: number | null;
   /**
-   * Drawn INSTEAD of the flat bar when present (the weekly card's burn-up
-   * chart — see `whenChart`). It carries the same three readings the bar
-   * does, over time rather than at a point: the fill becomes the curve, the
-   * projection ghost becomes the dashed continuation, the on-track tick becomes
-   * the even-burn diagonal. Passing both would say the same thing twice.
+   * Drawn INSTEAD of the flat bar when present (a card's burn-up chart — see
+   * `whenChart`; all three cards pass one when their series and window allow
+   * it). It carries the same three readings the bar does, over time rather than
+   * at a point: the fill becomes the curve, the projection ghost becomes the
+   * dashed continuation, the on-track tick becomes the even-burn diagonal.
+   * Passing both would say the same thing twice.
    */
   chart?: Node | null;
   notes?: (string | Node)[];
@@ -851,10 +852,11 @@ const PACE_PILL_TEXT: Record<Pace["status"], string> = {
  * TWO SHAPES, selected by `p.projection` and NOT by which card is asking. The
  * hour-by-hour model answers both questions in better units — dollars per hour
  * you are actually running, and an instant rather than a duration — so a window
- * that carries one says it that way. Every window that does not (the 5-hour
- * card, Fable, and any weekly window whose budget could not be back-extrapolated
- * yet, i.e. from the reset until the status line first reports 1%) keeps the
- * straight-line rate lines below, unchanged.
+ * that carries one says it that way. The weekly all-models window and the Fable
+ * gauge both do. Every window that does not (the 5-hour card, any weekly window
+ * whose budget could not be back-extrapolated yet — i.e. from the reset until
+ * the status line first reports 1% — and Fable whenever that weekly window is
+ * itself absent) keeps the straight-line rate lines below, unchanged.
  *
  * Exported for `test/webclient.test.ts` only — three cards share it and the
  * branch is the whole point, so which shape each one gets is worth pinning.
@@ -1105,11 +1107,20 @@ export interface WhenChartOptions {
   /** Drives the projection: the curve when it carries one, else the ghost line. */
   pace: Pace | null;
   /**
-   * Restrict the drawing to one model. **DECLARED FOR PR 5, NOT YET READ** —
-   * the Fable card is the one that needs it and it lands with that card.
-   * Passing it today is a NO-OP: the chart draws the whole series either way,
-   * and `test/webclient.test.ts` pins that the SVG is byte-identical with and
-   * without it, so this comment cannot quietly stop being true.
+   * Restrict the curve to the models whose id STARTS WITH this string; omitted,
+   * every model in the bucket counts.
+   *
+   * A prefix, not an id, mirroring the server's `FABLE_MODEL_LIKE`
+   * (`claude-fable%`): the ids carry dates, so `=== "claude-fable-5"` misses
+   * `claude-fable-5-20260812` and every other dated variant. That failure is
+   * SILENT in the worst way — a zero total takes the `!(total > 0)` bail below,
+   * `whenChart` returns null, and the card degrades to its flat bar with
+   * nothing anywhere saying why.
+   *
+   * Client-side because `/api/recent-series` has no model parameter and does
+   * not need one: every bucket already carries its per-model split, and the
+   * Fable card reads the SAME `weeklySeries` object the weekly card fetched.
+   * One request, two curves.
    */
   modelFilter?: string;
   /** Shade the hours you normally do not work (needs `pace.projection.dark`). */
@@ -1117,12 +1128,14 @@ export interface WhenChartOptions {
   /** Draw the per-bucket spend columns under the curve. */
   underlay?: boolean;
   /**
-   * The time grid. **DECLARED FOR PR 5, NOT YET READ**, and optional for the
-   * same reason `modelFilter` is: a required option nothing reads is a parameter
-   * a caller has to guess a value for. "hour" is the five-hour card's — a
-   * five-hour window drawn on midnight gridlines has no gridlines, and its axis
-   * wants `14`/`15` rather than `WE`. Today the grid is always the day one,
-   * whichever value is passed, and the same test pins that.
+   * The time grid: local midnights (the default, and what a week wants) or
+   * local hours. "hour" is the five-hour card's — a five-hour window drawn on
+   * midnight gridlines has ONE gridline at best and an axis of one or two
+   * `WE` cells, which is not a grid; its axis wants `14`/`15`.
+   *
+   * Gridlines and axis cells come off the same boundaries either way, which is
+   * the property the proportional cell sizing exists to protect (see
+   * `whenAxis`).
    */
   axis?: "day" | "hour";
 }
@@ -1200,8 +1213,12 @@ export function whenChart(
   if (!Number.isFinite(startMs) || !Number.isFinite(nowMs) || !(spanMs > 0)) return null;
 
   const bucketMs = series.bucketMinutes * 60_000;
+  const filter = opts.modelFilter;
   const costs = series.buckets.map((b) =>
-    Object.values(b.models).reduce((a, m) => a + m.costUSD, 0),
+    Object.entries(b.models).reduce(
+      (a, [model, m]) => (filter === undefined || model.startsWith(filter) ? a + m.costUSD : a),
+      0,
+    ),
   );
   const total = costs.reduce((a, c) => a + c, 0);
   const maxCost = Math.max(...costs);
@@ -1311,7 +1328,7 @@ export function whenChart(
       );
     }
   }
-  for (const ms of dayBoundaries(startMs, resetMs)) {
+  for (const ms of gridBoundaries(startMs, resetMs, opts.axis)) {
     const dx = x(ms);
     svg.append(
       svgEl("line", {
@@ -1481,10 +1498,14 @@ export function whenChart(
   const wrap = el("div", { class: "when-wrap" });
   // The even-burn diagonal used to be named here and nowhere else; it is a key
   // row now, so the hover is back to the two things a key cannot carry.
+  // "the gauge's", not "the measured": on the Fable card `usedPct` is
+  // `estimatedUsedPercentage` off a calibrated line, and the card's own badge
+  // already says estimated. One neutral phrasing beats a per-card branch in a
+  // tooltip.
   wrap.title =
     `${formatUsd(total)} spent across this window, oldest to newest; ` +
-    `the curve is scaled to end on the measured ${Math.round(used)}%.`;
-  wrap.append(svg, dayAxis(startMs, resetMs, nowMs));
+    `the curve is scaled to end on the gauge's ${Math.round(used)}%.`;
+  wrap.append(svg, whenAxis(startMs, resetMs, nowMs, opts.axis));
   return { node: wrap, marks };
 }
 
@@ -1507,31 +1528,152 @@ function dayBoundaries(startMs: number, endMs: number): number[] {
   return out;
 }
 
+const HOUR_MS = 3_600_000;
+
 /**
- * Two-letter weekday ticks under the chart, one cell per local day the window
- * touches, each sized to that day's ACTUAL share of the window.
+ * The same thing an hour at a time, for the five-hour card's grid.
+ *
+ * ALIGNED locally (`setMinutes(0, 0, 0)`, so a window opening at 13:47 starts
+ * its grid at 14:00 rather than at 13:47 — Asia/Kolkata runs at UTC+05:30 and
+ * an epoch-aligned grid would sit half past every local hour there) but STEPPED
+ * in epoch milliseconds, which is the opposite of what `dayBoundaries` does and
+ * deliberately so.
+ *
+ * A local day is 23 or 25 hours across a DST transition, so `setDate` is the
+ * only way to stay on midnight. An hour is not like that: every hour is 3600
+ * seconds, and what a fall-back changes is that one local hour number happens
+ * TWICE. `setHours(getHours() + 1)` walks straight past the repeat — at
+ * Europe/Oslo's fall-back it steps 01:00 CEST → 02:00 CEST → 03:00 CET, and the
+ * 02:00 CET hour never gets a boundary, so one cell covers two real hours under
+ * a single "2". Stepping by 3_600_000 emits both, as two adjacent cells both
+ * labelled "2" — which is what the clock did, and each cell's own hover carries
+ * the range that tells them apart.
+ *
+ * The labels are still local (`getHours()` in `whenAxis`); only the walk is
+ * epoch-based.
+ */
+function hourBoundaries(startMs: number, endMs: number): number[] {
+  const out: number[] = [];
+  const d = new Date(startMs);
+  d.setMinutes(0, 0, 0);
+  for (let t = d.getTime() + HOUR_MS; t < endMs; t += HOUR_MS) out.push(t);
+  return out;
+}
+
+/** The gridline/axis boundaries for a chart's grid — see `WhenChartOptions.axis`. */
+function gridBoundaries(startMs: number, endMs: number, axis?: "day" | "hour"): number[] {
+  return axis === "hour" ? hourBoundaries(startMs, endMs) : dayBoundaries(startMs, endMs);
+}
+
+/**
+ * A cell narrower than this fraction of the span gets no LABEL (it keeps its
+ * cell, so the widths still sum to the span and the gridlines stay put).
+ *
+ * `.when-axis span` is `overflow: hidden` with `text-align: center`, and the
+ * hour axis is the grid where that bites: a 5-hour window resets on a 5- or
+ * 10-minute grid (live snapshot: `resets_at % 3600 = 600`), so its first and
+ * last cells are routinely a few minutes wide. A two-digit hour in a box
+ * narrower than itself is clipped on BOTH sides — the middle of `14`, which is
+ * not a legible hour and not obviously a truncation either. Blank says "too
+ * narrow to label", which is true, and the cell's own hover still names it.
+ *
+ * Hour grids only. A clipped weekday (`MO` → the middle of `MO`) still reads as
+ * a truncated two-letter day among six labelled neighbours, so the weekly axis
+ * keeps labelling its partial edge days exactly as it does today.
+ *
+ * The threshold is a share because the axis has no measuring pass, and it is
+ * set from the WORST case rather than from the live page's own width. Measured
+ * in Chromium at the sheet's 9.5px/.04em `.when-axis`, sweeping the viewport
+ * from 390 to 1950 px:
+ *
+ *   * hour labels are 4.94-6.64 px at one digit and 9.88-12.77 px at two;
+ *   * the 5-hour card's axis is NOT widest at the widest viewport — the limit
+ *     row reflows, and the narrowest it ever gets is 219 px, at a 570 px
+ *     viewport (422 px at 1920, 332 px at 390);
+ *   * 6.5% of 219 px is 14.2 px, which clears the widest label by 1.5 px. At
+ *     4.5% it was 9.9 px and clipped it by 2.9 px.
+ *
+ * 6.5% of a 5-hour span is 19.5 minutes, and only the two partial EDGE cells
+ * can ever be under it: the span is always exactly five hours, so a whole hour
+ * is always exactly 20% and clears this by a factor of three. The cost of the
+ * worst-case sizing is therefore that an edge cell of 13.5-19.5 minutes goes
+ * unlabelled on a wide viewport where it would have fitted — against a legible
+ * axis at every width, which is the trade this is making.
+ */
+const AXIS_LABEL_MIN_SHARE = 0.065;
+
+/**
+ * The ticks under the chart: one cell per local day (the weekly grid) or per
+ * local hour (the five-hour grid) the window touches, each sized to that
+ * period's ACTUAL share of the window.
  *
  * The share is the whole point: a limit window runs reset-to-reset, not
- * midnight-to-midnight, so the first and last days are partial (this window
- * opens at noon local). Equal-width cells drift visibly out of step with the
- * midnight gridlines in the SVG beside them — measured on the live page before
- * this was proportional, "WE" sat a full half-cell left of Wednesday's line.
+ * midnight-to-midnight, so the first and last cells are partial (the weekly
+ * window opens at noon local). Equal-width cells drift visibly out of step with
+ * the gridlines in the SVG beside them — measured on the live page before this
+ * was proportional, "WE" sat a full half-cell left of Wednesday's line.
  * Flex-grow off the real durations keeps label and gridline locked together at
  * any card width, which absolutely-positioned labels would also do but only
  * while the viewBox stretch factor stayed put.
+ *
+ * Both grids take their cell edges from `gridBoundaries`, the same function the
+ * gridlines are drawn from, so the two cannot be locked together by one grid and
+ * drift on the other.
  */
-function dayAxis(startMs: number, endMs: number, nowMs: number): HTMLElement {
+function whenAxis(
+  startMs: number,
+  endMs: number,
+  nowMs: number,
+  axis?: "day" | "hour",
+): HTMLElement {
   const ax = el("div", { class: "when-axis" });
-  const today = new Date(nowMs).toDateString();
-  const edges = [startMs, ...dayBoundaries(startMs, endMs), endMs];
+  const hourly = axis === "hour";
+  const edges = [startMs, ...gridBoundaries(startMs, endMs, axis), endMs];
   const span = endMs - startMs;
-  for (let i = 0; i < edges.length - 1; i++) {
-    const from = edges[i]!;
+  /**
+   * Which cell reads as "the one you are in": the cell CONTAINING `nowMs`,
+   * which is the only rule the hour grid can use and the right one for the day
+   * grid too.
+   *
+   * With a fallback the day grid keeps from before it had a second grid to
+   * share this function with. `nowMs` is the series' `generatedAt`, and it is
+   * not guaranteed to land inside [start, reset): a series fetched either side
+   * of a rollover, or simply a stale one, puts it outside, and containment
+   * alone would then bold NOTHING on a weekly axis that has always bolded
+   * today. Matching on the local day restores exactly that cell. The hour grid
+   * gets no fallback — "the same hour number, some other day" is not a cell a
+   * reader would accept as now — and simply bolds nothing, which is honest for
+   * a five-hour window that does not contain the instant.
+   */
+  const cells = edges.slice(0, -1);
+  let currentIdx = cells.findIndex((from, i) => from <= nowMs && nowMs < edges[i + 1]!);
+  if (currentIdx < 0 && !hourly) {
+    const today = new Date(nowMs).toDateString();
+    currentIdx = cells.findIndex((from) => new Date(from).toDateString() === today);
+  }
+  for (let i = 0; i < cells.length; i++) {
+    const from = cells[i]!;
+    const to = edges[i + 1]!;
+    const share = (to - from) / span;
     const d = new Date(from);
-    const label = d.toLocaleDateString(undefined, { weekday: "short" }).slice(0, 2).toUpperCase();
-    const cell = el("span", d.toDateString() === today ? { class: "when-today" } : {}, label);
-    cell.style.flexGrow = String((edges[i + 1]! - from) / span);
-    cell.title = d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
+    const label = hourly
+      ? String(d.getHours())
+      : d.toLocaleDateString(undefined, { weekday: "short" }).slice(0, 2).toUpperCase();
+    const current = i === currentIdx;
+    // A cell too narrow to hold its label without clipping it into a different
+    // hour keeps its width and loses its text — see `AXIS_LABEL_MIN_SHARE`.
+    const blank = hourly && share < AXIS_LABEL_MIN_SHARE;
+    // `.when-today` is a text colour, so on a blank cell it draws nothing at
+    // all: the current-hour highlight would vanish exactly when the current
+    // hour is the sliver at the right-hand edge, which is where it is for the
+    // last minutes of every window. `.when-tick` gives that cell a non-text
+    // marker instead (see the sheet) rather than a label it has no room for.
+    const cls = current ? (blank ? "when-today when-tick" : "when-today") : "";
+    const cell = el("span", cls ? { class: cls } : {}, blank ? "" : label);
+    cell.style.flexGrow = String(share);
+    cell.title = hourly
+      ? `${localHm(d)}–${localHm(new Date(to))}`
+      : d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
     ax.append(cell);
   }
   return ax;
@@ -1639,16 +1781,87 @@ function windowCard(
 }
 
 /**
+ * The prefix every Fable model id starts with — the client half of the server's
+ * `FABLE_MODEL_LIKE` (`claude-fable%`), which is what decides which spend the
+ * Fable gauge above the chart is counting. A LITERAL rather than an import:
+ * `limits.ts` reaches `node:fs` through `ratelimits.ts`, and nothing in this
+ * bundle may. `test/webclient.test.ts` pins the two against each other, since a
+ * silent disagreement here draws a curve for a different set of models than the
+ * number it is scaled to.
+ */
+export const FABLE_MODEL_PREFIX = "claude-fable";
+
+/**
+ * Whether the Fable card must keep its flat bar even with a series and a
+ * reset in hand — the ONE case where the chart is worse than the thing it
+ * replaces.
+ *
+ * While Fable's spend is still under the calibration offset, `fableUsedPct`
+ * clamps the gauge to 0 (`Math.max(0, ...)` in limits.ts). `whenChart` scales
+ * its curve to end on that number, so it draws a flat line along the floor —
+ * under a projection that rises off it, on a card whose big number reads
+ * "~0%". Three marks disagreeing about the same window. The bar says the same
+ * "~0%" without drawing the contradiction, so early in a calibrated window
+ * that is what the card keeps.
+ *
+ * Only with an offset: at `offsetUSD` 0 the gauge is `spent / budget`, which
+ * is 0 only when nothing was spent at all — and `whenChart` already returns
+ * null on a window with no spend.
+ *
+ * Exported for `test/webclient.test.ts`.
+ */
+export function fableChartSuppressed(f: Limits["fable"]): boolean {
+  const est = f.estimate;
+  const offset = est?.offsetUSD ?? 0;
+  return !!est && offset > 0 && f.fableCostUSD <= offset;
+}
+
+/**
  * The Fable card: Fable has a separate weekly cap the status line does NOT
  * expose (only Claude Desktop does). With a calibrated budget it renders as an
  * estimated gauge (dashed "estimated" badge); without one it shows consumption.
  * The operational guidance (recalibrate / set fableWeeklyBudgetUSD) stays a
  * visible note line — tooltips never fire on touch devices.
  */
-function fableCard(f: Limits["fable"]): HTMLElement {
+function fableCard(f: Limits["fable"], weekly: LimitWindow | null): HTMLElement {
   const share = Math.round(f.costShare * 100);
   const est = f.estimate;
   let card: HTMLElement;
+  // The Fable card's burn-up chart. It is the weekly treatment with three
+  // substitutions, every one of them forced by what a Fable estimate IS:
+  //
+  //   * the estimate is not a `LimitWindow` — no `resetsAt`, no
+  //     `usedPercentage`. The percentage is `estimatedUsedPercentage`, and the
+  //     reset comes from the weekly window, which Fable already borrows for its
+  //     pacing (it resets on the same boundary). Hence the parameter: without a
+  //     live weekly window there is no reset instant, so there is no x-axis and
+  //     no chart — which is a different null rule from "no snapshot", because
+  //     `sevenDay` goes null the moment its raw reset has passed while
+  //     `estimate.pace` survives on the rolled-forward one.
+  //   * `modelFilter`, and it is not optional here: the chart sums every model
+  //     in a bucket, so the shared weekly series would draw the ACCOUNT's week
+  //     under a Fable cap — right numbers at the head, wrong shape everywhere
+  //     else. Same series object as the weekly card, one request.
+  //   * no underlay. This card sits in the ~300px half-slot, where the weekly
+  //     series' 169 hourly columns are ~1.3px each with a 0.45px gap — a smear,
+  //     not texture. (Sharing the series is what rules out a coarser bucket.)
+  //     The curve is the reading; the night shading stays, since it is what
+  //     makes a flat stretch read as a night rather than a stall.
+  //
+  // …and one case where the chart is WORSE than the bar it replaces — see
+  // `fableChartSuppressed`.
+  const chart =
+    est && weekly && !fableChartSuppressed(f)
+      ? whenChart(weeklySeries, {
+          reset: weekly.resetsAt * 1000,
+          usedPct: est.estimatedUsedPercentage,
+          pace: est.pace,
+          modelFilter: FABLE_MODEL_PREFIX,
+          shading: true,
+          underlay: false,
+        })
+      : null;
+  const legend = chart ? whenLegend(chart.marks) : null;
   if (est) {
     card = limitCard({
       label: "Fable 5 weekly",
@@ -1661,10 +1874,14 @@ function fableCard(f: Limits["fable"]): HTMLElement {
       approx: true,
       projectedPct: est.pace?.projectedEndPercentage ?? null,
       tickFraction: est.pace?.elapsedFraction ?? null,
+      chart: chart?.node ?? null,
       // With a calibration offset the bar % is not spent/budget (the line
       // doesn't pass through the origin), so avoid the "$X of $Y" fraction
       // framing and state spend, remaining, and the 100% mark plainly.
       notes: [
+        // The key first, immediately under the chart it describes — the order
+        // `windowCard` uses for the same pair.
+        ...(legend ? [legend] : []),
         est.offsetUSD && est.offsetUSD > 0
           ? `${formatUsd(f.fableCostUSD)} spent · ≈ ${formatUsd(est.estimatedRemainingUSD)} ` +
             `left of ~${formatUsd(est.budgetUSD)} at 100%`
@@ -1697,13 +1914,20 @@ function fableCard(f: Limits["fable"]): HTMLElement {
  * rest of the overview caches are untouched (no reason to refetch
  * summary/projects/etc.).
  *
- * THE SERIES HAS TO COME WITH IT. The weekly card draws two things on one set of
- * axes: the measured curve, from `weeklySeries`, and the projection, from
- * `limits`. Replacing only the second on a tab that has been open for a while
- * leaves the projection's head at a fresh `now` and the measured curve's head
- * wherever the last poll left it — a visible gap between two marks that are
- * supposed to meet at the head circle, on the one code path a user triggers by
- * hand and then stares at.
+ * EVERY SERIES HAS TO COME WITH IT. A card draws two things on one set of axes:
+ * the measured curve, from its series, and the projection, from `limits`.
+ * Replacing only the second on a tab that has been open for a while leaves the
+ * projection's head at a fresh `now` and the measured curve's head wherever the
+ * last poll left it — a visible gap between two marks that are supposed to meet
+ * at the head circle, on the one code path a user triggers by hand and then
+ * stares at.
+ *
+ * BOTH series, not just the weekly one. It was the weekly card's alone when the
+ * weekly card was the only one with a chart; the 5-hour card now has its own
+ * series and the same head circle, and refetching one of the two leaves the
+ * other with exactly the gap this exists to close. (The Fable card shares the
+ * weekly series, so it is covered by that fetch.) Issued together — they are
+ * independent requests and the user is waiting on a click.
  */
 async function submitCalibration(pct: number): Promise<void> {
   const r = await fetch("/api/limits/calibrate", {
@@ -1717,8 +1941,12 @@ async function submitCalibration(pct: number): Promise<void> {
   // Same bargain as `loadOverview`: the chart is an extra on a gauge that works
   // without it, so a failed refetch keeps the series we already had rather than
   // failing the calibration the user actually asked for.
-  const wk = await getJSON<RecentModelSeries>(WEEKLY_SERIES_URL).catch(() => null);
+  const [wk, fh] = await Promise.all([
+    getJSON<RecentModelSeries>(WEEKLY_SERIES_URL).catch(() => null),
+    getJSON<RecentModelSeries>(fiveHourSeriesUrl(limits)).catch(() => null),
+  ]);
   if (wk) weeklySeries = wk;
+  if (fh) fiveHourSeries = fh;
   calHistory = (await getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration")).weeks;
   void renderRoute();
 }
@@ -1875,6 +2103,32 @@ function renderFableHistory(weeks: CalWeek[]): HTMLElement | null {
 /** Poll spacing for /api/live, matching the capture script's own cadence. */
 const LIVE_POLL_MS = 10_000;
 
+/** A 5-hour window in ms — the span `?window=fivehour` resolves to. */
+const FIVE_HOUR_MS = 5 * HOUR_MS;
+
+/**
+ * Whether an anchored `?window=fivehour` series describes the SAME window the
+ * card is drawing — i.e. whether its start is this window's reset minus five
+ * hours, the identity `fiveHourWindowFor` in `limits.ts` builds it on.
+ *
+ * The label alone cannot say this. `"fivehour"` means "anchored to a real
+ * 5-hour window", not "anchored to yours": `/api/limits` and
+ * `/api/recent-series` are two requests, the window rolls over every five
+ * hours, and either of them can be the one that crossed it. Tolerance is one
+ * bucket, which is both the resolution the chart draws at and far below the
+ * five-hour error a real rollover produces.
+ *
+ * Exported for `test/webclient.test.ts`.
+ */
+export function fiveSeriesMatches(
+  series: RecentModelSeries,
+  five: { resetsAt: number },
+): boolean {
+  const startMs = Date.parse(series.sinceIso);
+  if (!Number.isFinite(startMs)) return false;
+  return Math.abs(five.resetsAt * 1000 - FIVE_HOUR_MS - startMs) < series.bucketMinutes * 60_000;
+}
+
 function renderLimits(l: Limits): HTMLElement {
   const wrap = el("div", {});
   const head = el("div", { class: "limits-head" });
@@ -1938,9 +2192,56 @@ function renderLimits(l: Limits): HTMLElement {
         underlay: true,
       })
     : null;
+  // The 5-hour card's chart. THREE gates, and none of them is redundant.
+  //
+  //   * the card has a window to draw at all;
+  //   * the series is ANCHORED. `?window=fivehour` degrades to a rolling 300
+  //     minutes whenever the snapshot is stale or its raw reset has passed
+  //     (`fiveHourIsLive` in limits.ts) and says so by echoing `"300"` — a span
+  //     that starts at `now - 5h` rather than at the window's own start, which
+  //     drawn against this reset would put the curve on the wrong axis
+  //     entirely. The echoed label is the server's own claim about what it
+  //     resolved, so it is the thing to read;
+  //   * the series is anchored to THIS window. `/api/limits` and
+  //     `/api/recent-series` are separate requests, and a 5-hour window rolls
+  //     over every five hours: one of the pair can land either side of a reset
+  //     (or one can be a partial refresh — `submitCalibration` replaces
+  //     `limits` and the series independently). The label still says
+  //     `"fivehour"` then, truthfully, about the OTHER window — and drawn
+  //     against this reset the span is up to 10 h and the curve is squashed
+  //     into the left half of a chart whose axis claims otherwise. The two
+  //     agree when the series' start is this window's reset minus five hours;
+  //     one bucket of slack, since that is the resolution anything on this
+  //     chart is drawn at.
+  //
+  // No shading and no model curve: `fiveHour.pace.projection` is null by
+  // design (five hours is too short a horizon for a chain over hours), so the
+  // chart draws the measured curve and the straight ghost, and the note lines
+  // underneath stay `paceNotes`' no-projection pair.
+  const five = s.fiveHour;
+  const fiveChart =
+    five && fiveHourSeries?.window === "fivehour" && fiveSeriesMatches(fiveHourSeries, five)
+      ? whenChart(fiveHourSeries, {
+          reset: five.resetsAt * 1000,
+          usedPct: five.usedPercentage,
+          pace: five.pace,
+          axis: "hour",
+          shading: false,
+          // Explicit, because the default is the same and the reason is not:
+          // the ~20 fifteen-minute columns of a 5-hour window are wide enough
+          // to draw, and were judged noise beside the curve on a card this
+          // size rather than impossible on it.
+          underlay: false,
+        })
+      : null;
   cards.append(
-    windowCard("5-hour session", s.fiveHour),
-    fableCard(l.fable),
+    windowCard(
+      "5-hour session",
+      five,
+      fiveChart?.node ?? null,
+      fiveChart ? whenLegend(fiveChart.marks) : null,
+    ),
+    fableCard(l.fable, weekly),
     windowCard(
       "Weekly · all models",
       weekly,
@@ -3852,6 +4153,8 @@ let series: RecentModelSeries | null = null;
  * moves. Null when the fetch failed — the card falls back to its flat bar.
  */
 let weeklySeries: RecentModelSeries | null = null;
+/** The 5-hour card's own burn-up series — see `FIVE_HOUR_SERIES_URL`. */
+let fiveHourSeries: RecentModelSeries | null = null;
 /**
  * The one request that fills `weeklySeries`, spelled once because two call sites
  * load it — the overview poll and a hand-entered calibration, which has to
@@ -3860,6 +4163,56 @@ let weeklySeries: RecentModelSeries | null = null;
  * `bucket=60` rather than the route's own ladder.
  */
 const WEEKLY_SERIES_URL = "/api/recent-series?window=weekly&bucket=60";
+/**
+ * The same thing for the 5-hour card, and the reason it is a SEPARATE fetch
+ * rather than a slice of the weekly one: the weekly series is bucketed at 60
+ * minutes, and five of those columns is not a curve. `bucket=15` gives the
+ * window ~20 columns — the same column count a week gets from its own 169 over
+ * a card ten times as wide.
+ *
+ * Null when the fetch failed, exactly like `weeklySeries`: the card falls back
+ * to its flat bar. It is ALSO ignored when the server could not anchor the
+ * window (`series.window === "300"` rather than `"fivehour"`) or anchored it to
+ * a DIFFERENT one — see `renderLimits` and `fiveSeriesMatches`.
+ */
+const FIVE_HOUR_SERIES_URL = "/api/recent-series?window=fivehour&bucket=15";
+/** `bucket=` omitted: the route's own ladder — see `fiveHourSeriesUrl`. */
+const FIVE_HOUR_SERIES_LADDER_URL = "/api/recent-series?window=fivehour";
+/** The `bucket=` above, in minutes. */
+const FIVE_HOUR_BUCKET_MINUTES = 15;
+
+/**
+ * Which of the two to ask for, and the reason there are two: **a window younger
+ * than the bucket is a 400.** `/api/recent-series` refuses a bucket wider than
+ * the span it resolved (one column starting before the window — see
+ * `SERIES_BUCKET_MAX_SPAN_MINUTES` in routes.ts), and `?window=fivehour`
+ * resolves to the elapsed part of the window, which is under 15 minutes for the
+ * first quarter-hour after EVERY 5-hour reset. Left alone that is a guaranteed
+ * 400 a minute, swallowed by `getJSON`, with the card silently on its flat bar
+ * exactly when a fresh window is most interesting.
+ *
+ * The ladder is the right fallback rather than a smaller hand-picked bucket:
+ * for any five-hour span it picks 2, 5 or 10 minutes (`seriesBucketMinutes`),
+ * always FINER than 15, so the early-window chart is if anything better
+ * resolved. Nothing about the curve changes visibly when a later poll switches
+ * back — the 5-hour card draws no per-bucket underlay, so the bucket size is
+ * only the sampling grid under a line.
+ *
+ * Elapsed comes from the LAST payload, which is at worst one poll stale — and
+ * stale in the safe direction, since it under-reports elapsed. `null` (the very
+ * first load) takes the ladder for the same reason: unknown is not "wide
+ * enough".
+ *
+ * Exported for `test/webclient.test.ts`.
+ */
+export function fiveHourSeriesUrl(l: Limits | null): string {
+  const five = l?.snapshot?.fiveHour;
+  if (!five) return FIVE_HOUR_SERIES_LADDER_URL;
+  const elapsedMin = (FIVE_HOUR_MS / 60_000) - five.resetsInSeconds / 60;
+  return elapsedMin >= FIVE_HOUR_BUCKET_MINUTES
+    ? FIVE_HOUR_SERIES_URL
+    : FIVE_HOUR_SERIES_LADDER_URL;
+}
 let delegation: Delegation | null = null;
 let concurrency: Concurrency | null = null;
 /**
@@ -3959,6 +4312,12 @@ async function loadOverview(token: number): Promise<void> {
   // staircase where the curve should read as a shape. 169 columns / ~38 KB on a
   // complete week, measured — against 57 / 15 KB at the ladder's 180.
   const weeklyPromise = getJSON<RecentModelSeries>(WEEKLY_SERIES_URL).catch(() => null);
+  // And the 5-hour card's, on exactly the same terms — but off whichever URL
+  // the window it is about is old enough for. See `fiveHourSeriesUrl`: this is
+  // issued before `limits` is refreshed below, so it reads the payload from the
+  // previous poll, which is what makes "one poll stale, in the safe direction"
+  // the accuracy of the decision.
+  const fivePromise = getJSON<RecentModelSeries>(fiveHourSeriesUrl(limits)).catch(() => null);
   const [s, p, m, a, sk, mc, l, c, r, sr, dg, cc] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
@@ -3975,8 +4334,10 @@ async function loadOverview(token: number): Promise<void> {
   ]);
   const lv = await livePromise;
   const wk = await weeklyPromise;
+  const fh = await fivePromise;
   if (token !== overviewReq) return; // a window toggle superseded this batch
   weeklySeries = wk;
+  fiveHourSeries = fh;
   // This request was issued before twelve others were awaited, so it is very
   // often the STALEST live payload in flight — see `acceptLive`.
   acceptLive(lv);

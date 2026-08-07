@@ -6,12 +6,14 @@ import { SqliteStore } from "../src/store";
 import { startServer, type RunningServer } from "../src/server";
 import {
   buildLimits,
+  FABLE_MODEL_PREFIX,
   SEVEN_DAY_SECONDS,
   warmWindowHourly,
   windowHourly,
+  type WindowHourly,
 } from "../src/limits";
 import { computePace } from "../src/pace";
-import { PROFILE_DAYS } from "../src/projection";
+import { PROFILE_DAYS, project, type HourlyCost } from "../src/projection";
 import type { UsageRow } from "../src/parse";
 
 // A minimal usage row: only the fields the pricing fold and window filter read
@@ -747,6 +749,9 @@ const PROJ_NOW = new Date("2026-07-15T12:01:00.000Z");
 const PROJ_NOW_MS = PROJ_NOW.getTime();
 const PROJ_NOW_SEC = Math.floor(PROJ_NOW_MS / 1000);
 const HOUR = 3_600_000;
+/** The window `projSnapshotDir` implies: its reset is two days out, seven back. */
+const RESET_MS = (PROJ_NOW_SEC + 2 * 86400) * 1000;
+const WINDOW_START_MS = RESET_MS - SEVEN_DAY_SECONDS * 1000;
 
 /** $5 of Opus output (200k tokens at $25/1M) — well over the $1 "burning" bar. */
 function burnRow(id: string, at: string): UsageRow {
@@ -860,12 +865,12 @@ describe("the weekly window's hour-by-hour projection", () => {
     expect(Number.isInteger(pace.projection!.emptyAt!)).toBe(true);
   });
 
-  test("the 5-hour and Fable gauges carry no projection", () => {
+  test("the 5-hour gauge carries no projection", () => {
     const body = buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW, 0.1);
-    // Five hours is too short a horizon for a persistence chain over HOURS.
+    // Five hours is too short a horizon for a persistence chain over HOURS —
+    // the model predicts which hours burn, and five of them is not a shape.
+    // (The Fable gauge does carry one; see its own describe below.)
     expect(body.snapshot!.fiveHour!.pace!.projection).toBeNull();
-    // Fable is wired in the PR that draws it, beside its own chart.
-    expect(body.fable.estimate!.pace!.projection).toBeNull();
   });
 
   test("no projection before the status line reports a percentage to anchor on", () => {
@@ -907,6 +912,187 @@ describe("the weekly window's hour-by-hour projection", () => {
     expect(without.projection).toBeNull();
     const strip = (p: typeof with_) => ({ ...p, projection: null });
     expect(strip(with_)).toEqual(strip(without));
+  });
+});
+
+// --- the Fable gauge's own projection ----------------------------------------
+//
+// Two of its inputs differ from the weekly window's — `usdPerPct` and
+// `spentUSD`, both dollar figures — and each is wrong in a way that still
+// produces a plausible-looking curve. The fixture below is built so that every
+// wrong wiring lands on a DIFFERENT number from the right one, and so that the
+// right one can be checked against WHAT THE FIXTURE ACTUALLY GOES ON TO SPEND,
+// because "a projection appeared" proves nothing at all here.
+describe("the Fable gauge's hour-by-hour projection", () => {
+  let d: string;
+  let s: SqliteStore;
+  /** $40 at 100%, minus a $10 calibration offset: $30 maps 0→100%, $0.30/point. */
+  const BUDGET = 40;
+  const OFFSET = 10;
+
+  beforeAll(() => {
+    d = mkdtempSync(join(tmpdir(), "claude-usage-fableproj-"));
+    // The account's rigid 09-11 habit (Opus, $5/h), plus Fable in exactly ONE
+    // of those three hours each day, at $3. So inside the window: 12 account
+    // running hours against 4 Fable ones, and $12 of Fable spend.
+    //
+    // That 3:1 split is the whole point. The chain predicts ACCOUNT hours, so
+    // the rate it multiplies has to be per account hour: $12/12 = $1/h, and the
+    // habit's own next two days then come to $6 more of Fable — which is
+    // exactly what the fixture would write if it kept going (see `TRUTH_PCT`).
+    // Billed against Fable's own 4 hours it is $12/4 = $3/h, spent in every
+    // hour the ACCOUNT runs, and the curve lands ~2.6x too high.
+    s = projStore(d, "fable.db");
+    for (let day = 33; day >= 1; day--) {
+      const ymdUtc = new Date(PROJ_NOW_MS - day * 24 * HOUR).toISOString().slice(0, 10);
+      // 60k Fable output tokens at $50/1M = $3.
+      s.upsert(row("claude-fable-5", `f-${ymdUtc}`, 60_000, `${ymdUtc}T11:00:00.000Z`));
+    }
+  });
+  afterAll(() => {
+    s.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  const build = () =>
+    buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW, BUDGET, OFFSET);
+
+  /**
+   * Where the fixture ACTUALLY ends up, if its own generator keeps running to
+   * the reset: two more 11:00 days at $3 (07-16 and 07-17, both before the
+   * 12:01 reset), so $12 + $6 = $18 of Fable spend, which on the
+   * (offset, 0%)–(budget, 100%) line is (18 − 10) / 30 = 26.67%.
+   *
+   * The one number in this file the projection can be judged AGAINST rather
+   * than compared to another projection. It is not a tolerance the model has to
+   * hit exactly — the chain spreads probability over hours the habit never uses
+   * — but a projection on the right side of it is the difference between a
+   * useful card and one that cries wolf.
+   */
+  const TRUTH_PCT = ((12 + 6 - OFFSET) / (BUDGET - OFFSET)) * 100;
+
+  /** Fable's own hours folded out of the account series — the wrong chain. */
+  function fableOnlyHourly(w: WindowHourly): HourlyCost {
+    const byHour = new Map<number, number>();
+    for (const [hour, models] of w.byModel) {
+      let sum = 0;
+      for (const [m, cost] of models) if (m.startsWith(FABLE_MODEL_PREFIX)) sum += cost;
+      if (sum > 0) byHour.set(hour, sum);
+    }
+    return { byHour, startMs: w.hourly.startMs };
+  }
+
+  /** The projection the payload SHOULD carry, assembled from the parts here. */
+  function reference(over: Partial<Parameters<typeof project>[0]> = {}) {
+    const w = windowHourly(s, WINDOW_START_MS, PROJ_NOW_MS);
+    return project({
+      hourly: w.hourly,
+      nowMs: PROJ_NOW_MS,
+      windowStartMs: WINDOW_START_MS,
+      resetMs: RESET_MS,
+      usdPerPct: (BUDGET - OFFSET) / 100,
+      usedPercentage: ((12 - OFFSET) / (BUDGET - OFFSET)) * 100,
+      spentUSD: 12,
+      ...over,
+    })!;
+  }
+
+  test("it rides on fable.estimate.pace, wired to the estimate's own numbers", () => {
+    const est = build().fable.estimate!;
+    // The gauge itself: $12 of Fable spend on the (offset, 0%)–(budget, 100%)
+    // line is (12 − 10) / 30 = 6.67%.
+    expect(est.estimatedUsedPercentage).toBeCloseTo(6.667, 3);
+    const proj = est.pace!.projection!;
+    expect(proj).not.toBeNull();
+    // points[0] is `now` at the ESTIMATED percentage, not the all-models one.
+    expect(proj.points[0]![0]).toBe(PROJ_NOW_MS);
+    expect(proj.points[0]![1]).toBeCloseTo(est.estimatedUsedPercentage, 6);
+    expect(proj).toEqual(reference());
+  });
+
+  test("the rate is Fable's spend over the ACCOUNT's running hours", () => {
+    const proj = build().fable.estimate!.pace!.projection!;
+    // $12 of Fable over the account's twelve running hours. The numerator is a
+    // subset of the account's spend; the denominator counts the account, the
+    // same population `P(active)` is a probability over.
+    expect(proj.ratePerRunningHour).toBeCloseTo(1, 6);
+    // And it lands where the fixture actually goes: the habit has two mornings
+    // left, they cost $6 of Fable, and $6 is 20 points of a $30 span. 25.96
+    // against a truth of 26.67, measured — the shortfall is the chain hedging
+    // its two mornings, not a wiring error.
+    expect(Math.abs(proj.landing - TRUTH_PCT)).toBeLessThan(1);
+  });
+
+  test("Fable's own running hours as the denominator lands ~2.5x hot", () => {
+    // The wrong wiring that looks most like the right one: $12 over the FOUR
+    // hours Fable ran is $3/h, and the chain then spends $3 in every hour the
+    // ACCOUNT is expected to run — three times as many hours as Fable has ever
+    // used. Reproduced here by tripling the numerator over the same twelve
+    // account hours, which is the same $3/h against the same anchor.
+    const hot = reference({ spentUSD: 36 });
+    expect(hot.ratePerRunningHour).toBeCloseTo(3, 6);
+    const right = build().fable.estimate!.pace!.projection!;
+    // 64.5% against 26.0%, measured.
+    expect(hot.landing / right.landing).toBeGreaterThan(2.4);
+    // Against the TRUTH, not just against each other: the shipped curve lands
+    // within a point of where the fixture ends up, the hot one 38 points over.
+    expect(Math.abs(right.landing - TRUTH_PCT)).toBeLessThan(1);
+    expect(hot.landing - TRUTH_PCT).toBeGreaterThan(35);
+  });
+
+  test("`usdPerPct` is budget MINUS the offset, the same $ the pace line maps", () => {
+    const proj = build().fable.estimate!.pace!.projection!;
+    // The identity the whole curve rests on: the rise from `now` to the reset,
+    // in points, is the projected spend over $ per point. At $0.30/point rather
+    // than the raw budget's $0.40 the same spend is 1/3 more of the cap.
+    const raw = reference({ usdPerPct: BUDGET / 100 });
+    const rise = (p: typeof proj) => p.landing - p.points[0]![1];
+    expect(rise(proj) / rise(raw)).toBeCloseTo(BUDGET / (BUDGET - OFFSET), 6);
+    expect(proj.landing).not.toBeCloseTo(raw.landing, 1);
+  });
+
+  test("the chain and the dark hours are the ACCOUNT's, not Fable's", () => {
+    const body = build();
+    const proj = body.fable.estimate!.pace!.projection!;
+    // Byte-identical dark ranges: whether you are at the keyboard is a fact
+    // about you, and both cards shade the same nights from the same profile.
+    expect(proj.dark).toEqual(body.snapshot!.sevenDay!.pace!.projection!.dark);
+    expect(proj.dark.length).toBeGreaterThan(0);
+    // Learned from Fable's own hours instead, the chain sees one burning hour a
+    // day against 23 idle ones and predicts a far quieter week — a different
+    // path, on identical rows. Read off `sparePerRunningHour`, which is the
+    // same remaining $ over each chain's expected running hours: 5.8 hours left
+    // for the account chain against 2.0 for Fable's, measured.
+    const w = windowHourly(s, WINDOW_START_MS, PROJ_NOW_MS);
+    const fableChain = reference({ hourly: fableOnlyHourly(w) });
+    expect(fableChain.sparePerRunningHour).toBeGreaterThan(2 * proj.sparePerRunningHour);
+    expect(fableChain.dark).not.toEqual(proj.dark);
+  });
+
+  test("no live weekly window ⇒ no projection, even though the pace survives", () => {
+    // `currentResetAt` rolls an expired reset forward, so Fable keeps pacing
+    // against the next boundary — but `win()` drops the weekly window itself,
+    // and the card reads THAT to decide whether to draw a chart. A projection
+    // here would print running-hour lines under a flat bar.
+    const dir = mkdtempSync(join(d, "expired-"));
+    writeFileSync(
+      join(dir, "mini.json"),
+      JSON.stringify({
+        ts: PROJ_NOW_SEC - 60,
+        host: "mini",
+        model_id: "claude-opus-4-8",
+        model_display: "Opus 4.8",
+        seven_day: { used_percentage: 40, resets_at: PROJ_NOW_SEC - 60 },
+      }),
+    );
+    const body = buildLimits(s, [dir], PROJ_NOW, BUDGET, OFFSET);
+    expect(body.snapshot!.sevenDay).toBeNull();
+    expect(body.fable.estimate!.pace).not.toBeNull();
+    expect(body.fable.estimate!.pace!.projection).toBeNull();
+  });
+
+  test("no budget ⇒ no estimate, so nothing to project onto", () => {
+    expect(buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW).fable.estimate).toBeNull();
   });
 });
 

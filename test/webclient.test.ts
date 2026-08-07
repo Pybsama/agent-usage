@@ -18,6 +18,12 @@
 // last describe in this file, which pins that: `webclient.ts` used to paint a
 // route and install two polling timers by the mere act of being imported, and
 // the test process would hang. That work moved into `mount()`.
+//
+// ONE SERVER-SIDE IMPORT, deliberately: `../src/limits` for `FABLE_MODEL_LIKE`.
+// The client may not import that module (it reaches `node:fs` through
+// `ratelimits.ts`, and nothing in the browser bundle may), so the Fable prefix
+// is spelled twice — and this file is the only place the two spellings can be
+// pinned against each other. A test process has no such restriction.
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
@@ -45,6 +51,12 @@ import {
   type ProseLine,
 } from "../src/liveview";
 import { localHm } from "../src/format";
+// The one server-side value this file pins a client constant against: the Fable
+// card filters the shared weekly series by model, and its prefix has to be the
+// same claim as the server's SQL `LIKE`. The client cannot import it (this
+// module ends up in the browser bundle; `limits.ts` reaches `node:fs`), so the
+// test is where the two spellings meet.
+import { FABLE_MODEL_LIKE } from "../src/limits";
 // No `slotOfWeek` import any more, and its absence is the point: the client used
 // to restate the server's hour-of-week indexing and this file pinned the two
 // copies together. The payload ships epoch ranges now, so there is no second
@@ -3125,6 +3137,586 @@ describe("whenChart edge geometry", () => {
   });
 });
 
+// --- the Fable card's model filter -------------------------------------------
+//
+// The Fable card draws its curve from the SAME series object the weekly card
+// fetched, so the filter is the only thing that makes it a Fable curve at all.
+// Every failure mode below is silent: the wrong models are drawn under a Fable
+// cap, or nothing is, and the card falls back to a bar with no error anywhere.
+describe("whenChart's model filter", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const START = Date.parse("2026-07-28T10:00:00.000Z");
+  const RESET = Date.parse("2026-08-04T10:00:00.000Z");
+  const NOW = Date.parse("2026-08-03T18:00:00.000Z");
+  const BUCKET_MIN = 180;
+
+  /** A weekly series whose buckets carry an explicit per-model cost split. */
+  function mixed(buckets: Array<Record<string, number>>): Parameters<typeof client.whenChart>[0] {
+    return {
+      bucketMinutes: BUCKET_MIN,
+      buckets: buckets.map((models, i) => ({
+        start: new Date(START + i * BUCKET_MIN * 60_000).toISOString(),
+        models: Object.fromEntries(
+          Object.entries(models).map(([m, c]) => [m, { tokens: c * 1000, costUSD: c }]),
+        ),
+        messages: 1,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+      })),
+      models: [],
+      window: "weekly",
+      windowMinutes: Math.round((NOW - START) / 60_000),
+      sinceIso: new Date(START).toISOString(),
+      generatedAt: new Date(NOW).toISOString(),
+    } as Parameters<typeof client.whenChart>[0];
+  }
+
+  function curve(
+    series: Parameters<typeof client.whenChart>[0],
+    modelFilter?: string,
+  ): string | null {
+    const drawn = client.whenChart(series, { reset: RESET, usedPct: 50, pace: null, modelFilter });
+    if (!drawn) return null;
+    return (drawn.node as HTMLElement)
+      .querySelector<SVGPathElement>('path[fill="none"]')!
+      .getAttribute("d");
+  }
+
+  // Opus and Fable in the same week, spent at opposite ends of it: the account
+  // curve rises early, the Fable curve rises late. If the filter is missing the
+  // two are identical, which is exactly the defect this exists to catch.
+  const week = [
+    { "claude-opus-5": 40, "claude-fable-5": 1 },
+    { "claude-opus-5": 40, "claude-fable-5": 1 },
+    { "claude-opus-5": 1, "claude-fable-5": 40 },
+    { "claude-opus-5": 1, "claude-fable-5": 40 },
+  ];
+
+  test("the filtered curve has a different SHAPE from the unfiltered one", () => {
+    expect(curve(mixed(week), "claude-fable")).not.toBe(curve(mixed(week)));
+  });
+
+  test("it matches as a PREFIX, so dated variants count as the same model", () => {
+    // `claude-fable-5-20260812` is the shape the ids actually take, and the
+    // server matches the family with `claude-fable%`. A bucket holding both the
+    // bare id and a dated one has to draw as ONE curve summing them — an
+    // equality test against either id would draw half the spend under a gauge
+    // counting all of it.
+    // Same per-bucket Fable totals as `week`, but the family is spelled two ways
+    // and the ids do not overlap in time — so a filter that catches only one of
+    // them draws a visibly different week.
+    const split = week.map((b, i) => ({
+      "claude-opus-5": b["claude-opus-5"]!,
+      [i < 2 ? "claude-fable-5" : "claude-fable-5-20260812"]: b["claude-fable-5"]!,
+    }));
+    expect(curve(mixed(split), "claude-fable")).toBe(curve(mixed(week), "claude-fable"));
+    expect(curve(mixed(split), "claude-fable-5-2")).not.toBe(curve(mixed(split), "claude-fable"));
+  });
+
+  test("a filter that matches nothing draws no chart at all", () => {
+    // The `!(total > 0)` bail. Null is the honest answer — a flat bar beats a
+    // curve scaled to a percentage none of the drawn spend belongs to.
+    expect(curve(mixed(week), "claude-haiku")).toBeNull();
+  });
+
+  test("the filtered curve still ends on the gauge's percentage", () => {
+    // The scaling invariant is per-drawing, not per-account: the Fable curve is
+    // scaled to the FABLE gauge's number, which is the one printed above it.
+    const drawn = client.whenChart(mixed(week), {
+      reset: RESET,
+      usedPct: 37,
+      pace: null,
+      modelFilter: "claude-fable",
+    })!;
+    const d = (drawn.node as HTMLElement)
+      .querySelector<SVGPathElement>('path[fill="none"]')!
+      .getAttribute("d")!;
+    const last = d.split(/[ML]/).filter(Boolean).pop()!.trim().split(/\s+/);
+    const plotH = client.WHEN_H - client.WHEN_TOP_PAD;
+    expect(((client.WHEN_H - Number(last[1])) / plotH) * 100).toBeCloseTo(37, 5);
+  });
+
+  test("the client's Fable prefix is the server's LIKE pattern", () => {
+    // Two spellings of one fact, in two modules that cannot import each other
+    // (`limits.ts` reaches `node:fs`). A drift here scales a curve drawn for one
+    // set of models to a gauge counting another.
+    expect(FABLE_MODEL_LIKE).toBe(client.FABLE_MODEL_PREFIX + "%");
+  });
+});
+
+// --- the five-hour card's hour grid ------------------------------------------
+describe("whenChart's hour grid", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const HOUR = 3_600_000;
+  // A five-hour window that opens ten minutes before a LOCAL hour boundary —
+  // built through the local clock rather than from a UTC literal, so the same
+  // arithmetic holds in a half-hour zone (Asia/Kolkata is UTC+05:30, where
+  // epoch-aligned hours are half past the local hour).
+  const anchor = new Date(Date.parse("2026-08-06T09:00:00.000Z"));
+  anchor.setMinutes(50, 0, 0);
+  const START = anchor.getTime();
+  const RESET = START + 5 * HOUR;
+  const NOW = START + 3 * HOUR;
+
+  function chart(axis: "day" | "hour"): HTMLElement {
+    const series = {
+      bucketMinutes: 15,
+      buckets: Array.from({ length: 12 }, (_, i) => ({
+        start: new Date(START + i * 15 * 60_000).toISOString(),
+        models: { "claude-opus-5": { tokens: 1000, costUSD: 5 } },
+        messages: 1,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+      })),
+      models: [],
+      window: "fivehour",
+      windowMinutes: 300,
+      sinceIso: new Date(START).toISOString(),
+      generatedAt: new Date(NOW).toISOString(),
+    };
+    return client.whenChart(series as Parameters<typeof client.whenChart>[0], {
+      reset: RESET,
+      usedPct: 40,
+      pace: null,
+      axis,
+      shading: false,
+    })!.node as HTMLElement;
+  }
+
+  const cellsOf = (n: HTMLElement) => [...n.querySelectorAll<HTMLElement>(".when-axis span")];
+
+  test("the day grid collapses a five-hour window — which is why this grid exists", () => {
+    // The motivation, pinned rather than asserted in a comment: one cell per
+    // local day means one cell (two if the window crosses midnight) for the
+    // whole card, and no gridline inside it at all.
+    expect(cellsOf(chart("day")).length).toBeLessThanOrEqual(2);
+  });
+
+  test("one cell per local hour, each labelled with its own hour", () => {
+    const cells = cellsOf(chart("hour"));
+    // Opens at :50, so it crosses five local hour boundaries: six cells.
+    expect(cells.length).toBe(6);
+    const grows = cells.map((c) => Number(c.style.flexGrow));
+    expect(grows.reduce((a, b) => a + b, 0)).toBeCloseTo(1, 5);
+    // Labels are the LOCAL hour of each cell's start, in sequence — computed
+    // here the same way the axis computes it, so the assertion holds in any zone
+    // (and across the DST hour, where two cells can share a number).
+    for (let i = 1; i < cells.length; i++) {
+      const at = new Date(START);
+      at.setMinutes(0, 0, 0);
+      at.setHours(at.getHours() + i);
+      expect(cells[i]!.textContent).toBe(String(at.getHours()));
+    }
+    // Exactly one cell is marked current — the one holding `now`.
+    expect(cells.filter((c) => c.className === "when-today").length).toBe(1);
+  });
+
+  test("a sliver cell keeps its width and loses its label", () => {
+    // `.when-axis span` is overflow:hidden, so a 10-minute cell (3.3% of a
+    // 5-hour span) clips `14` to `1` — a DIFFERENT hour, not a missing one.
+    const cells = cellsOf(chart("hour"));
+    expect(cells[0]!.textContent).toBe("");
+    // The cell is still there and still the right width: the labels are what is
+    // suppressed, never the geometry the gridlines are aligned to.
+    expect(Number(cells[0]!.style.flexGrow)).toBeCloseTo(10 / 300, 5);
+    expect(cells[0]!.title).not.toBe("");
+    // …and the neighbouring full hour, at 20% of the span, is labelled.
+    expect(cells[1]!.textContent).not.toBe("");
+    expect(Number(cells[1]!.style.flexGrow)).toBeCloseTo(60 / 300, 5);
+  });
+
+  test("the gridlines are drawn on the same boundaries as the cells", () => {
+    // Label and gridline locked together is the property the proportional sizing
+    // exists for; drawing the cells on hours and the lines on midnights would
+    // give this window five labels and no line.
+    const node = chart("hour");
+    const grid = [...node.querySelectorAll<SVGLineElement>("line")].filter(
+      (l) => l.getAttribute("stroke") === "var(--border)",
+    );
+    expect(grid.length).toBe(cellsOf(node).length - 1);
+    // Each line sits on its cell's right edge: the cumulative grow, as a
+    // fraction of the 400-unit viewBox.
+    const grows = cellsOf(node).map((c) => Number(c.style.flexGrow));
+    let acc = 0;
+    for (let i = 0; i < grid.length; i++) {
+      acc += grows[i]!;
+      expect(Number(grid[i]!.getAttribute("x1"))).toBeCloseTo(acc * 400, 3);
+    }
+  });
+});
+
+// --- the axis across a DST fall-back -----------------------------------------
+//
+// The one hour of the year the hour grid can get wrong, and it gets it wrong
+// SILENTLY: one cell twice as wide as its neighbours under a single label.
+describe("the hour axis across a DST fall-back", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const HOUR = 3_600_000;
+  // Europe/Oslo falls back on 2026-10-25: 03:00 CEST becomes 02:00 CET, so the
+  // local hour "2" happens twice and 00:00Z-01:00Z is the repeat.
+  const START = Date.parse("2026-10-24T22:30:00.000Z");
+  const RESET = START + 5 * HOUR;
+  const NOW = START + 4 * HOUR;
+
+  /**
+   * Run `fn` with the process in `tz`, then put the zone back.
+   *
+   * Restored by NAME rather than by deleting `process.env.TZ`: a delete leaves
+   * Bun on whatever zone was last set, so a test that tidied up that way would
+   * silently move every later test in this file into Los Angeles. The current
+   * zone is read off `Intl` for the same reason — `process.env.TZ` is unset in
+   * a normal run, and unset is not a value that can be restored.
+   */
+  function inZone<T>(tz: string, fn: () => T): T {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = tz;
+    try {
+      return fn();
+    } finally {
+      process.env.TZ = zone;
+    }
+  }
+
+  function axisCells(): Array<{ label: string; grow: number; title: string }> {
+    const series = {
+      bucketMinutes: 15,
+      buckets: Array.from({ length: 16 }, (_, i) => ({
+        start: new Date(START + i * 15 * 60_000).toISOString(),
+        models: { "claude-opus-5": { tokens: 1000, costUSD: 5 } },
+        messages: 1,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+      })),
+      models: [],
+      window: "fivehour",
+      windowMinutes: 300,
+      sinceIso: new Date(START).toISOString(),
+      generatedAt: new Date(NOW).toISOString(),
+    };
+    const node = client.whenChart(series as Parameters<typeof client.whenChart>[0], {
+      reset: RESET,
+      usedPct: 40,
+      pace: null,
+      axis: "hour",
+      shading: false,
+    })!.node as HTMLElement;
+    return [...node.querySelectorAll<HTMLElement>(".when-axis span")].map((c) => ({
+      label: c.textContent ?? "",
+      grow: Number(c.style.flexGrow),
+      title: c.title,
+    }));
+  }
+
+  test("both 02:00 hours get their own cell, and no cell is two hours wide", () => {
+    const cells = inZone("Europe/Oslo", axisCells);
+    // 22:30Z opens at 00:30 CEST; the window runs to 03:30Z = 04:30 CET. Six
+    // cells: the :30 stub, FOUR whole hours, and the closing stub.
+    //
+    // `setHours(getHours() + 1)` produces five, because it steps 01:00 CEST →
+    // 02:00 CEST → 03:00 CET and never lands on 02:00 CET: the two 02:00 hours
+    // come back as one cell of 2/5 under a single "2".
+    expect(cells.length).toBe(6);
+    for (const c of cells.slice(1, -1)) expect(c.grow).toBeCloseTo(1 / 5, 5);
+    // Both 02:00s, adjacent and labelled the same — which is what the clock
+    // did. Their own hover ranges are what tell them apart.
+    expect(cells.map((c) => c.label)).toEqual(["0", "1", "2", "2", "3", "4"]);
+    expect(cells[2]!.title).not.toBe(cells[3]!.title);
+    // …and the two stubs are half an hour each, so the widths still sum to 1.
+    expect(cells.reduce((a, c) => a + c.grow, 0)).toBeCloseTo(1, 5);
+  });
+
+  test("a zone with no transition that day is unaffected", () => {
+    // The control arm: the same instants in a zone that does not shift keep a
+    // strictly increasing set of labels.
+    const cells = inZone("Asia/Kolkata", axisCells);
+    const labelled = cells.filter((c) => c.label !== "").map((c) => Number(c.label));
+    expect(labelled).toEqual([...labelled].sort((a, b) => a - b));
+    expect(new Set(labelled).size).toBe(labelled.length);
+    for (const c of cells.slice(1, -1)) expect(c.grow).toBeCloseTo(1 / 5, 5);
+  });
+});
+
+// --- which axis cell reads as "now" ------------------------------------------
+describe("the axis's current cell", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const HOUR = 3_600_000;
+
+  function cells(opts: {
+    startMs: number;
+    resetMs: number;
+    generatedAt: number;
+    axis: "day" | "hour";
+    bucketMinutes: number;
+  }): Array<{ label: string; cls: string; grow: number }> {
+    const n = Math.max(1, Math.round((opts.generatedAt - opts.startMs) / (opts.bucketMinutes * 60_000)));
+    const series = {
+      bucketMinutes: opts.bucketMinutes,
+      buckets: Array.from({ length: n }, (_, i) => ({
+        start: new Date(opts.startMs + i * opts.bucketMinutes * 60_000).toISOString(),
+        models: { "claude-opus-5": { tokens: 1000, costUSD: 5 } },
+        messages: 1,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+      })),
+      models: [],
+      window: opts.axis === "hour" ? "fivehour" : "weekly",
+      windowMinutes: Math.round((opts.resetMs - opts.startMs) / 60_000),
+      sinceIso: new Date(opts.startMs).toISOString(),
+      generatedAt: new Date(opts.generatedAt).toISOString(),
+    };
+    const node = client.whenChart(series as Parameters<typeof client.whenChart>[0], {
+      reset: opts.resetMs,
+      usedPct: 40,
+      pace: null,
+      axis: opts.axis,
+      shading: false,
+    })!.node as HTMLElement;
+    return [...node.querySelectorAll<HTMLElement>(".when-axis span")].map((c) => ({
+      label: c.textContent ?? "",
+      cls: c.className,
+      grow: Number(c.style.flexGrow),
+    }));
+  }
+
+  test("a blank sliver that holds `now` gets a mark instead of a label", () => {
+    // `.when-today` is a text colour, so on a cell whose label was suppressed
+    // for width it draws NOTHING — and the last cell of every window is exactly
+    // such a sliver, which is where the highlight is needed most. The extra
+    // class is what the sheet hangs a non-text mark on.
+    const reset = new Date();
+    reset.setMinutes(8, 0, 0); // 8 minutes past a local hour
+    const resetMs = reset.getTime();
+    const startMs = resetMs - 5 * HOUR;
+    const got = cells({
+      startMs,
+      resetMs,
+      generatedAt: resetMs - 60_000, // one minute before the reset
+      axis: "hour",
+      bucketMinutes: 15,
+    });
+    const last = got[got.length - 1]!;
+    expect(last.label).toBe("");
+    expect(last.grow).toBeCloseTo(8 / 300, 5); // 8 minutes of a 5-hour span
+    expect(last.cls).toBe("when-today when-tick");
+    // Nothing else is marked, and no labelled cell ever carries the mark.
+    expect(got.filter((c) => c.cls.includes("when-today")).length).toBe(1);
+    expect(got.filter((c) => c.cls.includes("when-tick") && c.label !== "").length).toBe(0);
+  });
+
+  test("a labelled current cell keeps the plain class", () => {
+    const reset = new Date();
+    reset.setMinutes(8, 0, 0);
+    const resetMs = reset.getTime();
+    const startMs = resetMs - 5 * HOUR;
+    const got = cells({
+      startMs,
+      resetMs,
+      generatedAt: startMs + 2.5 * HOUR, // mid-window, inside a whole hour
+      axis: "hour",
+      bucketMinutes: 15,
+    });
+    const current = got.filter((c) => c.cls.includes("when-today"));
+    expect(current.length).toBe(1);
+    expect(current[0]!.cls).toBe("when-today");
+    expect(current[0]!.label).not.toBe("");
+  });
+
+  test("the day grid falls back to the cell for `generatedAt`'s own day", () => {
+    // `nowMs` is the SERIES' generatedAt, and it is not guaranteed to be inside
+    // [start, reset): a series fetched either side of a rollover, or simply a
+    // stale one, puts it outside. Containment alone would then bold NOTHING on
+    // an axis that has always bolded the day-of-`nowMs` cell — a silent
+    // behaviour change, and the rule restored here is the pre-PR one exactly
+    // (`d.toDateString() === new Date(nowMs).toDateString()`).
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    // The window opens at NOON, so its first cell is a half day — and a
+    // generatedAt an hour before that is on the same local day as that cell
+    // while being outside the window.
+    const startMs = midnight.getTime() - 5 * 24 * HOUR + 12 * HOUR;
+    const resetMs = startMs + 7 * 24 * HOUR;
+    const got = cells({ startMs, resetMs, generatedAt: startMs - HOUR, axis: "day", bucketMinutes: 60 });
+    expect(got.filter((c) => c.cls.includes("when-today")).length).toBe(1);
+    expect(got[0]!.cls).toBe("when-today");
+    const day = new Date(startMs - HOUR)
+      .toLocaleDateString(undefined, { weekday: "short" })
+      .slice(0, 2)
+      .toUpperCase();
+    expect(got[0]!.label).toBe(day);
+  });
+
+  test("…and marks nothing when no cell shares that day either", () => {
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    const startMs = midnight.getTime() - 5 * 24 * HOUR + 12 * HOUR;
+    const resetMs = startMs + 7 * 24 * HOUR;
+    // Three weeks before the window: no containment, and no day match.
+    const got = cells({
+      startMs,
+      resetMs,
+      generatedAt: startMs - 21 * 24 * HOUR,
+      axis: "day",
+      bucketMinutes: 60,
+    });
+    expect(got.filter((c) => c.cls.includes("when-today")).length).toBe(0);
+  });
+
+  test("the hour grid gets no such fallback — it marks nothing", () => {
+    // "the same hour number, some other day" is not a cell a reader would
+    // accept as now, so a five-hour window that does not contain the instant
+    // says so by marking nothing.
+    const reset = new Date();
+    reset.setMinutes(8, 0, 0);
+    const resetMs = reset.getTime();
+    const startMs = resetMs - 5 * HOUR;
+    const got = cells({
+      startMs,
+      resetMs,
+      generatedAt: startMs - HOUR,
+      axis: "hour",
+      bucketMinutes: 15,
+    });
+    expect(got.filter((c) => c.cls.includes("when-today")).length).toBe(0);
+  });
+});
+
+// --- the two gates on the five-hour series -----------------------------------
+describe("the five-hour card's series URL and window match", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const HOUR = 3_600_000;
+  const FIVE_HOUR_SEC = 5 * 3600;
+  const BUCKET = "/api/recent-series?window=fivehour&bucket=15";
+  const LADDER = "/api/recent-series?window=fivehour";
+
+  /** A `Limits` stub carrying nothing but the countdown the URL depends on. */
+  const withResetIn = (seconds: number) =>
+    ({ snapshot: { fiveHour: { resetsInSeconds: seconds } } }) as unknown as Parameters<
+      typeof client.fiveHourSeriesUrl
+    >[0];
+
+  test("a window younger than the bucket takes the ladder, not a 400", () => {
+    // `/api/recent-series` refuses a bucket wider than the span it resolved, and
+    // `?window=fivehour` resolves to the ELAPSED part of the window — under 15
+    // minutes for the first quarter-hour after every reset. Measured against a
+    // scratch server on a fresh window: `bucket=15` is a 400, the ladder serves
+    // 2-minute buckets.
+    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC))).toBe(LADDER); // 0 min in
+    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 60))).toBe(LADDER); // 1 min
+    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 14 * 60))).toBe(LADDER);
+  });
+
+  test("from the bucket's own age onward it pins the grid", () => {
+    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 15 * 60))).toBe(BUCKET);
+    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 60 * 60))).toBe(BUCKET);
+    expect(client.fiveHourSeriesUrl(withResetIn(30))).toBe(BUCKET);
+  });
+
+  test("an unknown window takes the ladder — unknown is not `wide enough`", () => {
+    // The very first load, before any `/api/limits` payload has arrived.
+    expect(client.fiveHourSeriesUrl(null)).toBe(LADDER);
+    expect(client.fiveHourSeriesUrl({ snapshot: null } as never)).toBe(LADDER);
+  });
+
+  /** A series claiming to be anchored to the window ending at `resetMs`. */
+  const seriesFor = (startMs: number, bucketMinutes = 15) =>
+    ({
+      bucketMinutes,
+      sinceIso: new Date(startMs).toISOString(),
+    }) as unknown as Parameters<typeof client.fiveSeriesMatches>[0];
+
+  test("a series from the PREVIOUS window is rejected", () => {
+    // The label still says "fivehour", truthfully, about the other window —
+    // and drawn against this reset the span is up to 10 h with the curve
+    // squashed into the left half of a chart whose axis claims otherwise.
+    const resetMs = Date.parse("2026-08-07T15:00:00.000Z");
+    const five = { resetsAt: resetMs / 1000 };
+    expect(client.fiveSeriesMatches(seriesFor(resetMs - 5 * HOUR), five)).toBe(true);
+    expect(client.fiveSeriesMatches(seriesFor(resetMs - 10 * HOUR), five)).toBe(false);
+    expect(client.fiveSeriesMatches(seriesFor(resetMs), five)).toBe(false);
+  });
+
+  test("the tolerance is one bucket, and it is the SERIES' bucket", () => {
+    const resetMs = Date.parse("2026-08-07T15:00:00.000Z");
+    const five = { resetsAt: resetMs / 1000 };
+    const start = resetMs - 5 * HOUR;
+    // Just inside / just outside one 15-minute bucket.
+    expect(client.fiveSeriesMatches(seriesFor(start + 14 * 60_000), five)).toBe(true);
+    expect(client.fiveSeriesMatches(seriesFor(start + 15 * 60_000), five)).toBe(false);
+    // The ladder's 2-minute grid tightens it, rather than keeping 15 minutes of
+    // slack a 2-minute chart never earned.
+    expect(client.fiveSeriesMatches(seriesFor(start + 14 * 60_000, 2), five)).toBe(false);
+    expect(client.fiveSeriesMatches(seriesFor(start + 60_000, 2), five)).toBe(true);
+  });
+
+  test("an unparseable start is a mismatch, not a NaN comparison", () => {
+    const five = { resetsAt: Date.parse("2026-08-07T15:00:00.000Z") / 1000 };
+    expect(
+      client.fiveSeriesMatches({ bucketMinutes: 15, sinceIso: "nonsense" } as never, five),
+    ).toBe(false);
+  });
+});
+
+// --- the Fable card's offset clamp -------------------------------------------
+describe("the Fable card's chart under the calibration offset", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const fable = (fableCostUSD: number, offsetUSD: number | undefined) =>
+    ({
+      fableCostUSD,
+      estimate: offsetUSD === undefined ? null : { offsetUSD, budgetUSD: 1217 },
+    }) as unknown as Parameters<typeof client.fableChartSuppressed>[0];
+
+  test("spend under the offset suppresses the chart", () => {
+    // The gauge clamps to 0 there, so the curve would be a flat line along the
+    // floor under a projection rising off it — three marks disagreeing about
+    // one window. Verified end to end on a scratch server at $337.15 spent
+    // against a $500 offset: `~0% used`, flat bar, no `svg.when`.
+    expect(client.fableChartSuppressed(fable(337.15, 500))).toBe(true);
+    expect(client.fableChartSuppressed(fable(500, 500))).toBe(true);
+  });
+
+  test("spend past the offset draws it", () => {
+    expect(client.fableChartSuppressed(fable(337.15, 300))).toBe(false);
+    expect(client.fableChartSuppressed(fable(500.01, 500))).toBe(false);
+  });
+
+  test("no offset and no estimate are both left alone", () => {
+    // At `offsetUSD` 0 the gauge is `spent / budget`, which is 0 only when
+    // nothing was spent — and `whenChart` already bails on a window with no
+    // spend, so there is nothing here to suppress.
+    expect(client.fableChartSuppressed(fable(0, 0))).toBe(false);
+    expect(client.fableChartSuppressed(fable(337.15, 0))).toBe(false);
+    expect(client.fableChartSuppressed(fable(0, undefined))).toBe(false);
+  });
+});
+
 // --- the hour-by-hour projection on the weekly card --------------------------
 //
 // Everything below guards ONE seam: `pace.projection` is present on the weekly
@@ -3391,25 +3983,6 @@ describe("the projection's chart, verdict and note lines", () => {
       underlay: false,
     })!.node as HTMLElement;
     expect(shaded(noUnderlay, "0.16")).toBe(0);
-  });
-
-  test("the declared-but-unread options are genuinely no-ops", () => {
-    // `modelFilter` and `axis` are PR 5's, documented as declared-not-read. A
-    // doc comment that has quietly stopped being true is worse than no comment,
-    // so pin it on the drawing: same SVG, byte for byte, with and without them.
-    const draw = (extra: Partial<Parameters<typeof client.whenChart>[1]>) =>
-      (
-        client.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5]), {
-          reset: RESET,
-          usedPct: 40,
-          pace: paceOf(projectionOf({ dark: [[NOW + HOUR, NOW + 4 * HOUR]] })),
-          shading: true,
-          underlay: true,
-          ...extra,
-        })!.node as HTMLElement
-      ).innerHTML;
-    expect(draw({ modelFilter: "claude-opus-5" })).toBe(draw({}));
-    expect(draw({ axis: "hour" })).toBe(draw({ axis: "day" }));
   });
 
   test("the key is built from the marks the chart says it drew", () => {

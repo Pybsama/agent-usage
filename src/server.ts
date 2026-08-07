@@ -1905,20 +1905,28 @@ export const INDEX_HTML = `<!doctype html>
   .limit-tick { position: absolute; top: -2px; bottom: -2px; width: 2px;
     margin-left: -1px; background: var(--fg); opacity: .85; border-radius: 1px;
     box-shadow: 0 0 0 1px var(--panel); }
-  /* The weekly card's burn-up chart, which stands in for .limit-track there.
+  /* A card's burn-up chart, which stands in for .limit-track on all three.
      Stretched to the card (preserveAspectRatio: none), so its height is fixed
      here and its width is whatever the grid gives it — no measuring pass. */
   .when { display: block; width: 100%; overflow: visible; }
   .when-wrap { margin-top: 1px; }
-  /* Weekday ticks. Each cell's flex-grow is set inline to that day's real share
-     of the window (dayAxis in webclient.ts) — the window is reset-to-reset, so
-     its first and last days are PARTIAL and equal cells would drift off the
-     midnight gridlines. basis:0 so grow alone decides the widths. */
+  /* Weekday / hour ticks. Each cell's flex-grow is set inline to that period's
+     real share of the window (whenAxis in webclient.ts) — the window is
+     reset-to-reset, so its first and last cells are PARTIAL and equal cells
+     would drift off the gridlines. basis:0 so grow alone decides the widths. */
   .when-axis { display: flex; color: var(--muted); font-size: 9.5px;
     letter-spacing: .04em; margin-top: 1px; }
   .when-axis span { flex-basis: 0; min-width: 0; text-align: center;
     overflow: hidden; }
   .when-axis .when-today { color: var(--fg); }
+  /* The current cell when it is too narrow to carry its label (whenAxis blanks
+     those — a two-digit hour in a box narrower than itself is clipped on both
+     sides). .when-today is a text COLOUR and so draws nothing at all on an
+     empty cell; this gives it a mark instead. align-self keeps it a 2px rule on
+     the labels' baseline rather than a full-height block, which at 17px wide
+     read as a blob beside the letterforms next to it. */
+  .when-axis .when-tick { align-self: flex-end; height: 2px;
+    background: var(--fg); opacity: .75; border-radius: 1px; }
   .pace-pill { display: inline-block; border-radius: 999px; padding: 0 7px;
     border: 1px solid var(--border); font-size: 10px; letter-spacing: .02em; }
   .pace-pill.ok { color: var(--accent2); border-color: var(--accent2); }

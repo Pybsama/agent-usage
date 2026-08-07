@@ -130,8 +130,12 @@ sum of the subtree, and the whole tree reconciles to the flat total. The header 
 month / all-time cost stats (tokens in the tooltip), with a visible warning
 banner when the unknown-model (unpriced) bucket is non-empty. Above the tabs, a
 **realtime usage-limits** card row shows the 5-hour limit gauge and a Fable-5
-weekly card with reset countdowns, over a full-width weekly (7-day) card whose
-gauge is a [burn-up chart](./rate-limits.md#when-during-the-week-did-i-spend-it). An **Agents** tab
+weekly card with reset countdowns, over a full-width weekly (7-day) card. All
+three render their gauge as a
+[burn-up chart](./rate-limits.md#when-during-the-week-did-i-spend-it) — the
+weekly one on a day grid with a per-bucket underlay, the 5-hour one on an hour
+grid, and Fable on the weekly grid narrowed to its own models — and each falls
+back to the flat bar when its series or its window is missing. An **Agents** tab
 ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
 real dollars — like the built-in `/usage` insights' subagent list, but priced,
 all-time, and cross-machine; `(main session)` is the non-subagent remainder.

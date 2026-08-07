@@ -95,6 +95,23 @@ export interface Transitions {
 
 /** Everything the projection is allowed to know at one instant. */
 export interface ProjectionContext {
+  /**
+   * The ACCOUNT's hourly spend, and the only series this model reads. It backs
+   * the transition chain, the seed state, the four-week profile behind `dark`
+   * — and the running hours `spentUSD` is divided by.
+   *
+   * ONE series for all four on purpose, even where `spentUSD` counts a subset
+   * of it (the Fable gauge passes Fable's spend alone). The projection's future
+   * spend is `P(the ACCOUNT is running this hour) × ratePerRunningHour`, so the
+   * rate has to be "per account running hour" or the two factors are quoted in
+   * different populations and the product means nothing: Fable runs in a strict
+   * subset of the hours the account does, so a Fable-per-Fable-hour rate gets
+   * spent in every hour the account runs and the curve lands ~2x hot (measured
+   * on the fixture in `test/limits.test.ts`: 73.5% against a truth of 36.7%).
+   * Numerator subsets the account, denominator counts the account: the rate
+   * then reads "Fable dollars per hour you are at the keyboard", which is
+   * exactly what the chain is predicting hours of.
+   */
   hourly: HourlyCost;
   /** The instant being projected from. */
   nowMs: number;
@@ -464,6 +481,8 @@ export function project(ctx: ProjectionContext): Projection | null {
   if (!Number.isFinite(usedPercentage) || !Number.isFinite(spentUSD)) return null;
 
   const T = learnTransitions(hourly, windowStartMs);
+  // The account's running hours — the same population `pA` below is the
+  // probability of. See `hourly`.
   const activeH = runningHoursSoFar(hourly, windowStartMs, nowMs, ACTIVE_USD_PER_HOUR);
   // max(1, ...) keeps a window that has barely started from turning one $40 hour
   // into a $2000/h rate.
