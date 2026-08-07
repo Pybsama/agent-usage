@@ -613,31 +613,40 @@ const MAX_IN_TOOL = 64;
 export const MAX_TOOL_RING = 64;
 
 /**
- * How many main-loop tool calls this server has seen at-or-after `saidAtMs` —
- * the `toolsSince` counter — or NULL when the ring cannot honestly answer.
+ * How many main-loop tool calls this server has seen at-or-after `anchorMs` —
+ * or NULL when the ring cannot honestly answer.
  *
- * `saidAtMs` is `Date.parse(said.atIso)`: a transcript timestamp, written by
- * the same machine whose `capturedAt` fills the ring. That is why the count is
- * EXACT — no skew window in either direction. A grace period was tried and
- * measured: 30 s of it counted work done BEFORE the sentence on 78% of lines,
- * which turns the honesty counter into the thing it exists to detect.
+ * NAMED FOR ITS ANCHOR, not for prose. It was built for `said.atIso` and called
+ * `toolsSinceProse`, which read as a prose-only facility it never was — see
+ * `toolsThisTurn` below for the sibling that counts from the turn instead. This
+ * one keeps the cross-clock guards, because ITS anchor is cross-clock: a
+ * transcript stamp written by the sending machine, against a ring filled from
+ * this server's receipts.
  *
- * TWO ways to get a NULL, and they are one statement: the sentence sits outside
+ * The count itself is EXACT — no skew window in either direction. A grace
+ * period was tried and measured: 30 s of it counted work done BEFORE the
+ * sentence on 78% of lines, which turns the honesty counter into the thing it
+ * exists to detect.
+ *
+ * TWO ways to get a NULL, and they are one statement: the anchor sits outside
  * the stretch of time this ring can vouch for, so the answer is "unknown"
  * rather than a zero — see `proseRingSinceMs` for what a false zero costs.
+ * (That field is the RING's observation start and serves both anchors; it kept
+ * its name because it is mirrored state, and renaming mirrored state is a
+ * migration rather than a rename.)
  *
- *  - COLD RING, the restart case: `saidAtMs` is not provably at-or-after
+ *  - COLD RING, the restart case: `anchorMs` is not provably at-or-after
  *    `proseRingSinceMs`. The skew allowance is ADDED to the window's start, not
  *    subtracted, and that direction is the whole guard — these are two
  *    machines' clocks, so only a sentence a full `MAX_SIGNAL_SKEW_MS` inside
  *    the window certainly had its aftermath watched. Subtracting admitted a
- *    sentence up to 30 s OLDER than the ring's start, which then scored 0
+ *    anchor up to 30 s OLDER than the ring's start, which then scored 0
  *    against an empty ring: precisely the false idle-blocked reading this
- *    exists to prevent. The cost is the safe one — a sentence within 30 s of a
+ *    exists to prevent. The cost is the safe one — an anchor within 30 s of a
  *    ring's birth reads `null` for that window.
- *  - FUTURE SENTENCE: `saidAtMs` is more than `MAX_SIGNAL_SKEW_MS` past this
+ *  - FUTURE ANCHOR: `anchorMs` is more than `MAX_SIGNAL_SKEW_MS` past this
  *    server's own clock. Ring entries are clamped to `nowMs +
- *    MAX_SIGNAL_SKEW_MS` on the way in and `saidAtMs` is not clamped at all, so
+ *    MAX_SIGNAL_SKEW_MS` on the way in and `anchorMs` is not clamped at all, so
  *    a sender running minutes fast parks every entry below every sentence and a
  *    busy loop reads a PERMANENT 0 — which the cold-ring test cannot catch,
  *    since a future sentence is trivially inside the window. A sentence
@@ -653,16 +662,66 @@ export const MAX_TOOL_RING = 64;
  * right direction to be wrong in for a counter whose job is to say "it has been
  * busy since it spoke".
  */
-export function toolsSinceProse(
+export function toolsSinceAnchor(
   s: LiveSessionState,
-  saidAtMs: number,
+  anchorMs: number,
   nowMs: number,
 ): number | null {
-  if (!Number.isFinite(saidAtMs)) return null;
-  if (saidAtMs < s.proseRingSinceMs + MAX_SIGNAL_SKEW_MS) return null;
-  if (saidAtMs > nowMs + MAX_SIGNAL_SKEW_MS) return null;
+  if (!Number.isFinite(anchorMs)) return null;
+  if (anchorMs < s.proseRingSinceMs + MAX_SIGNAL_SKEW_MS) return null;
+  if (anchorMs > nowMs + MAX_SIGNAL_SKEW_MS) return null;
   let n = 0;
-  for (const atMs of s.toolRing) if (atMs >= saidAtMs) n++;
+  for (const atMs of s.toolRing) if (atMs >= anchorMs) n++;
+  return n;
+}
+
+/**
+ * How many main-loop tool calls this turn has made — the `toolsThisTurn` field,
+ * and the count the live panel's tool tail draws instead of an input summary.
+ *
+ * IT HAS NO COLD-RING GUARD, and that is not an omission — it is what makes the
+ * field correct. `toolsSinceAnchor` above must ask "was the ring watching when
+ * this anchor happened?" because its anchor comes from the database and can
+ * predate the process. This one cannot: `turnStartMs` is set ONLY by an
+ * observed `UserPromptSubmit` and is STRIPPED FROM THE DISK MIRROR alongside
+ * the ring, so a non-null value already proves this process saw the prompt and
+ * has therefore been watching ever since. The nullability IS the guard.
+ *
+ * SPELLING THAT GUARD OUT IN TIME INSTEAD WAS A BUG, and it shipped as far as a
+ * live probe. Comparing `turnStartMs` (the sender's capture instant) against
+ * `proseRingSinceMs` (this server's receive instant) is cross-clock even when
+ * both machines are the same machine — capture necessarily precedes receipt —
+ * so the prompt that CREATES a record always looks a few milliseconds "older
+ * than the ring". Every session's first turn read `null` on the real dashboard
+ * while every unit test passed, because the tests seeded the two stamps equal.
+ *
+ * The FUTURE guard below is DEFENCE IN DEPTH, not a live case, and is labelled
+ * as such because a guard whose doc oversells it is a guard the next reader
+ * trusts for the wrong reason. The anchor is clamped to `now + skew` at set
+ * time and `now` only grows, so no value this code writes can trip it — a
+ * sender running a minute ahead counts correctly rather than returning null
+ * (measured). It costs one comparison and covers a hand-forged state.
+ *
+ * A LOWER BOUND, like its sibling: POSTs are fire-and-forget and the ring
+ * saturates at `MAX_TOOL_RING`, which the panel draws as `64+`.
+ *
+ * AND THE EVICTION ARGUMENT IS WEAKER HERE THAN IT IS THERE, which the ring's
+ * own comment does not say because it was written for the prose anchor. Entries
+ * are dropped from the FRONT, and a turn's surviving entries are a small tail
+ * rather than a slice of a large number: enough late-arriving stragglers from a
+ * previous turn can evict this turn's entirely, and the count then reads a
+ * confident `0` rather than a shrug. Review measured the contrived shape of it
+ * (60 calls, a prompt, 4 calls, then 64 out-of-order stragglers → `0` for a
+ * turn of 4); at realistic straggler counts the error is proportional and
+ * small. Worth knowing before trusting a `0` from a session that has just
+ * saturated the ring.
+ */
+export function toolsThisTurn(s: LiveSessionState, nowMs: number): number | null {
+  const anchorMs = s.turnStartMs;
+  if (anchorMs === null || !Number.isFinite(anchorMs)) return null;
+  if (anchorMs > nowMs + MAX_SIGNAL_SKEW_MS) return null;
+  let n = 0;
+  for (const atMs of s.toolRing) if (atMs >= anchorMs) n++;
   return n;
 }
 
@@ -705,6 +764,7 @@ export function emptyLiveState(nowMs: number): LiveSessionState {
     agentSeen: {},
     agentTool: {},
     toolRing: [],
+    turnStartMs: null,
     // This record's ring starts observing NOW — which is the honest statement
     // for a record created by an event just as much as for one restored from
     // the mirror, and is what makes a sentence older than this instant read as
@@ -955,6 +1015,34 @@ export function applyHookEvent(
     next.lastToolSummary = null;
   };
   /**
+   * END THE TURN — drop the anchor `toolsThisTurn` counts from.
+   *
+   * PAIRED WITH `clearToolTail()`, and for the same reason it exists: a stale
+   * anchor reads exactly like a live one. The anchor moves only on an APPLIED
+   * `UserPromptSubmit`, and that POST is a backgrounded `curl --max-time 1` to
+   * a dashboard this script's own banner says is often asleep — so "the next
+   * prompt will fix it" is not a guarantee, it is a hope.
+   *
+   * WITHOUT THIS THE COUNT INFLATES SILENTLY AND WITHOUT BOUND. Review measured
+   * it: turn one makes 5 calls, its `Stop` lands, turn two's prompt POST is
+   * lost, turn two makes 2 — and the row draws `Bash · 7 tools`. Same shape when
+   * the prompt merely loses the race to its own turn's first tool
+   * (`outOfOrder`, so the anchor does not move), and again after a
+   * `Reaped` → `SessionStart` revival, which restores a record without ever
+   * passing through a prompt. The inflation persists for the rest of the
+   * session and saturates at `64+`.
+   *
+   * That is a CONFIDENT OVERCOUNT, which is the one thing this field's contract
+   * refuses: it may be a lower bound, and it may say `null`, but it may not
+   * make something up. Clearing here converts every one of those cases to the
+   * honest `null` — the row falls back to its input summary, exactly as it does
+   * after a restart.
+   */
+  const endTurn = () => {
+    next.turnStartMs = null;
+  };
+
+  /**
    * Record that this session really did launch the subagent an event names.
    *
    * The discriminator PR 8's finish-marking needs (plan: ignore a
@@ -1007,6 +1095,29 @@ export function applyHookEvent(
       // row that still said `Bash: bun test` under a fresh prompt would be
       // describing the previous turn.
       clearToolTail();
+      // THE TURN ANCHOR, and this is the only place it moves. It follows the
+      // ordering rule for the same reason the set clear does — a late-arriving
+      // prompt event must not re-anchor a turn that has already moved on.
+      //
+      // CLAMPED EXACTLY AS RING ENTRIES ARE, which is the point of the field:
+      // both sides of `atMs >= anchorMs` then live in the same clamped
+      // sender-clock space, so the count is exact rather than a cross-clock
+      // guess. (`sinceMs`, which this replaced, is the server's receive clock —
+      // see `turnStartMs` on the state type for what that cost.)
+      //
+      // NO `?? nowMs` FALLBACK, unlike the ring's append. `perl` is invoked per
+      // hook and can fail per hook, so the absence of a stamp is per EVENT, not
+      // per host — and an anchor that quietly falls back to the server's clock
+      // while the ring stays on the sender's is the cross-clock comparison this
+      // whole field was rebuilt to remove. Review measured it: prompt unstamped
+      // (anchor = receive time), tools stamped by a sender 25 s behind, every
+      // entry sorting below the anchor, `0 tools` on a turn that made two.
+      // Unstamped prompt => no anchor => `null`, and the row keeps its summary.
+      if (!outOfOrder)
+        next.turnStartMs =
+          ev.capturedAtMs === undefined || ev.capturedAtMs === null
+            ? null
+            : Math.min(ev.capturedAtMs, nowMs + MAX_SIGNAL_SKEW_MS);
       told("working");
       clearAttention();
       break;
@@ -1074,6 +1185,29 @@ export function applyHookEvent(
         next.toldTerminalWmMs = wm;
       }
       clearToolTail();
+      // THE RULE, SAID EXACTLY: a `Stop` ends the turn it belongs to, and a
+      // `Stop` belongs to this turn when it is stamped at-or-after this turn's
+      // anchor. Both halves are load-bearing and both were got wrong once:
+      //
+      //  - unguarded (the first draft) let a STALE `Stop` — a re-delivery, or a
+      //    turn-N `Stop` that lost the race to turn N+1's prompt — drop the
+      //    anchor of a turn that had already legitimately started, leaving a
+      //    tool tail with no count for the rest of a live turn.
+      //  - `!outOfOrder` alone (the second) made the turn-end hostage to the
+      //    watermark, which is NOT clamped the way ring entries are. One event
+      //    carrying a jumped clock parks `toldWatermarkMs` in the future and
+      //    every later event is out of order, including the turn's real `Stop`
+      //    AND the next prompt — so the anchor stayed on the previous turn and
+      //    the ring counted straight across the boundary. Measured at 4 for a
+      //    turn of 2, saturating at `64+`, which is the confident overcount
+      //    `endTurn` exists to prevent.
+      //
+      // Comparing against the anchor answers the question the ordering rule was
+      // only approximating. `outOfOrder` still governs everything else in this
+      // case: this is a claim about which TURN the event belongs to, not about
+      // whether the event may move the told state.
+      if (!outOfOrder || (wm !== null && next.turnStartMs !== null && wm >= next.turnStartMs))
+        endTurn();
       told("idle");
       clearAttention();
       break;
@@ -1116,6 +1250,19 @@ export function applyHookEvent(
       if (!outOfOrder) {
         next.inTool = {};
         clearToolTail();
+        // NOT unconditionally, which the first draft of this line was. A
+        // `resume` really is the end of whatever turn this record was carrying
+        // — it immediately precedes a `SessionStart{source:resume}` that reuses
+        // the id, and a prompt follows — so it belongs here. But
+        // `bypass_permissions_disabled` is documented one file over as "a mode
+        // change, not an exit", and the session goes on making tool calls in
+        // the SAME turn: ending the turn there was measured leaving a working
+        // row with a permanent null count until its next prompt. An unknown
+        // reason is treated as the mode change rather than the exit, since that
+        // is the reading that only costs a stale anchor if it is wrong, and
+        // `Stop` or the next prompt will end the turn anyway.
+        if (ev.reason && (SESSION_END_GONE_REASONS.has(ev.reason) || ev.reason === "resume"))
+          endTurn();
         if (ev.reason && SESSION_END_GONE_REASONS.has(ev.reason)) {
           next.toldGoneAtMs = nowMs;
           next.toldTerminalWmMs = wm;
@@ -1141,6 +1288,11 @@ export function applyHookEvent(
       // out of the payload — the same thing `SessionEnd` means by it.
       if (!outOfOrder) {
         next.inTool = {};
+        // ...and the turn, which is why this matters beyond tidiness: a
+        // `Reaped` record REVIVES on a later `SessionStart`, a path that never
+        // passes through `UserPromptSubmit`, so an anchor left here is one the
+        // revived session's first turn would be counted against.
+        endTurn();
         next.toldGoneAtMs = nowMs;
         next.toldTerminalWmMs = wm;
         told("idle");
@@ -1393,6 +1545,36 @@ export interface LiveSessionState {
    */
   toolRing: number[];
   /**
+   * When the CURRENT TURN began, in the SENDER's clock — the anchor behind
+   * `toolsThisTurn`, and a different quantity from `sinceMs` beside it.
+   *
+   * IT IS NOT `sinceMs`, AND THE FIRST VERSION OF THIS FEATURE USED `sinceMs`
+   * AND WAS WRONG THREE WAYS. That field is a STATE-transition stamp on the
+   * SERVER's clock (`told()` sets `toldAtMs = nowMs`), so anchoring a count of
+   * ring entries to it meant:
+   *
+   *  - comparing two different clocks with no allowance. Measured on a branch
+   *    server: a sender 25 s behind reported `0 tools` on a turn that had really
+   *    made ten — the false idle-blocked reading this counter exists to avoid —
+   *    and a sender 25 s ahead leaked the previous turn's calls into the new
+   *    one's count.
+   *  - a permission prompt re-anchoring mid-turn (`needs-attention` is a state),
+   *    so every blocked row read `0 tools` by construction.
+   *  - a decay to idle doing the same, on exactly the rows whose tail is kept
+   *    for diagnosis.
+   *
+   * This anchor is set ONLY by `UserPromptSubmit`, which is the event that
+   * actually starts a turn, and takes the SENDER's `capturedAt` clamped exactly
+   * as ring entries are — so the comparison that produces the number
+   * (`atMs >= anchorMs`) is same-clock and exact.
+   *
+   * NULL until a prompt has been seen, and null after a restart: it is stripped
+   * from the mirror alongside the ring, since an anchor whose ring did not
+   * survive vouches for nothing. Both nulls render the same way — no count, and
+   * the tool tail falls back to its input summary.
+   */
+  turnStartMs: number | null;
+  /**
    * SERVER-clock ms from which `toolRing` has actually been observing, set on
    * record creation and re-dated to the load's clock on every mirror restore.
    *
@@ -1404,7 +1586,7 @@ export interface LiveSessionState {
    * downstream, it is what will route the row to the "waiting on N" reading. A
    * false claim of idle-blocked on a session that is in fact busy is the one
    * failure this counter must never produce, since being trusted about that is
-   * the entire point of it. `toolsSinceProse` therefore requires a sentence to
+   * the entire point of it. `toolsSinceAnchor` therefore requires a sentence to
    * be a full `MAX_SIGNAL_SKEW_MS` INSIDE this window before it will count at
    * all: erring toward `null` is free, and erring toward `0` is the failure.
    *
@@ -1782,6 +1964,7 @@ export function liveState(
     // `/api/live` persists what it returns on every poll — a dropped ring would
     // empty itself every ~10 s and the chip would read zero forever.
     toolRing: prev?.toolRing ?? [],
+    turnStartMs: prev?.turnStartMs ?? null,
     // A record this fold is seeing for the first time gets `nowMs`: there is no
     // earlier instant this ring could honestly claim to have been watching from.
     proseRingSinceMs: prev?.proseRingSinceMs ?? nowMs,

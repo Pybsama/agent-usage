@@ -310,7 +310,7 @@ first match wins:
 | # | condition | tail |
 |---|---|---|
 | 1 | a sentence is known (`said`) | **the sentence**, `.live-tool.said` |
-| 2 | no sentence, a live tool tail | the tool tail, `Bash bun test` |
+| 2 | no sentence, a live tool tail | the tool tail, `Bash · 12 tools` |
 | 3 | neither, **working**, ≥1 agent running | `waiting on 4 subagents` |
 | 4 | otherwise | `—` |
 
@@ -322,6 +322,47 @@ that tick has said plenty and this dashboard has read none of it; a live tool
 call is a worse answer than prose and a much better one than a blank. Row 3 is
 delegation's ordinary shape (counted over **every** agent in the payload rather
 than the ones the `+N more` cap draws). Row 4 claims nothing.
+
+### What the tool tail says, and what it used to
+
+The tail names the call and then says **how much this turn has done**, not which
+call it is:
+
+| `toolsThisTurn` | tail |
+|---|---|
+| a number | `Bash · 12 tools`, saturating at `64+ tools`; `toolSummary` moves to the cell's `title` |
+| `null` (unknown) | `Bash run the suite` — the input summary, exactly as before |
+
+The count is anchored to `stateSinceIso`, the same instant the row's own
+`working 4m` counts from, so `working 4m · 12 tools` is twelve calls in those
+four minutes by construction rather than by agreement.
+
+**It replaced a command line.** The tail used to spend the whole cell on one
+scalar out of `tool_input`, which is right for `Edit /src/server.ts` and wrong
+for `Bash`, whose scalar is the command: an observed row read `Bash curl -s
+"http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht…` — 120
+characters of shell, clipped mid-format-string, to say a session is busy. The
+count says that in eight characters and says something the command never did.
+Two changes together got there; the second matters even where the first does not
+apply:
+
+- the count itself, which needs no query at all (see `toolsThisTurn` in
+  [the API](./api.md)) — unlike the sentence above it, which is why solo rows get
+  a count and never a sentence;
+- **`description` before `command`** in the capture script's precedence list, so
+  the summary that survives into the tooltip (and onto the row whenever the count
+  is unknown) is the model's own one-line summary of the call. **About one Bash
+  call in six still has none** — 5,406 of 6,470 across every transcript modified
+  since 2026-08-05 carry a `description` — so `command` remains the fallback and
+  the raw-shell tail has not disappeared, it has become the minority case. It
+  changes `Bash` alone — `Read`/`Write`/`Edit` have no `description` and still show
+  `file_path`, `Grep`/`Glob` show `pattern`, `WebSearch` `query`, and `Task`
+  already fell through to `description`.
+
+**Subagent rows are unchanged** and keep their input summary: the ring is fed by
+the session's own `PreToolUse`, so there is no honest per-agent count to draw and
+passing the parent's would credit the main loop's work to whichever agent
+happened to be on screen.
 
 **The gate is on the wait, not on the sentence.** Row 3 turns on
 `state === "working"` — a `needs-attention` row is blocked on the reader, not on

@@ -724,7 +724,155 @@ describe("the subagent tree", () => {
     const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
     expect(tail.querySelector(".live-tool-name")!.textContent).toBe("Bash");
     expect(tail.querySelector(".live-tool-arg")!.textContent).toBe("bun test");
-    expect(tail.title).toBe("the tool call this session's own loop is on, from its hook events");
+    // The summary is in the TITLE as well as the cell now, and that is not a
+    // duplication to tidy away: it is the one place it survives when the count
+    // takes the cell (the `toolsThisTurn` case below). One title rule for both
+    // shapes beats a conditional that can disagree with what was drawn.
+    expect(tail.title).toBe(
+      "the tool call this session's own loop is on, from its hook events — bun test",
+    );
+  });
+
+  test("a known `toolsThisTurn` REPLACES the input summary with the count", () => {
+    // The row this was built for read `Bash curl -s
+    // "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht` — 120
+    // characters of shell to say a session is busy. The count says it in eight
+    // and says something the command never did: how much has happened.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: null,
+          toolsSince: null,
+          toolsThisTurn: 12,
+          toolName: "Bash",
+          toolSummary: "run the suite",
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(tail.querySelector(".live-tool-name")!.textContent).toBe("Bash");
+    expect(tail.querySelector(".live-tool-n")!.textContent).toBe("12 tools");
+    // REPLACES, not joins — the whole point is the width the summary was taking.
+    expect(tail.querySelector(".live-tool-arg")).toBeNull();
+    // ...and the summary is not lost, it is one hover away.
+    expect(tail.title).toContain("run the suite");
+    // The separator lives in the stylesheet (`.live-tool-n::before`), so the
+    // text node stays exactly the count — what a copy-paste and a screen reader
+    // get. A "· " baked into the string would defeat that and cannot be tested
+    // through `textContent` once it is there.
+    expect(tail.textContent).toBe("Bash12 tools");
+  });
+
+  test("a ZERO count is drawn, and a NULL one falls back to the summary", () => {
+    // The two cases the field's contract turns on, in one test because they are
+    // the same distinction: `0` is a CLAIM (the ring watched this turn and has
+    // seen nothing yet — the ordinary reading two seconds into a prompt) and
+    // `null` is UNKNOWN (a dashboard restarted mid-turn, whose ring is younger
+    // than the turn it is being asked about). Drawing "0 tools" for the second
+    // would be a confident undercount on the busiest sessions there are.
+    const paintWith = (n: number | null) =>
+      paint(
+        live([
+          session({
+            sessionId: "s1",
+            said: null,
+            toolsSince: null,
+            toolsThisTurn: n,
+            toolName: "Bash",
+            toolSummary: "run the suite",
+            agents: [agent({ agentId: "ag-1" })],
+          }),
+        ]),
+      );
+    paintWith(0);
+    let tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(tail.querySelector(".live-tool-n")!.textContent).toBe("0 tools");
+    expect(tail.querySelector(".live-tool-arg")).toBeNull();
+    paintWith(null);
+    tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(tail.querySelector(".live-tool-n")).toBeNull();
+    expect(tail.querySelector(".live-tool-arg")!.textContent).toBe("run the suite");
+  });
+
+  test("the count saturates at the ring's own size, drawn `64+`", () => {
+    // Same reasoning as the `toolsSince` chip: the ring holds 64, so 64 is a
+    // LOWER BOUND and a flat "64" would be the one number on the row pretending
+    // to be exact. Singular/plural is checked here too — "1 tool", not "1 tools".
+    const drawn = (n: number) => {
+      paint(
+        live([
+          session({
+            sessionId: "s1",
+            said: null,
+            toolsSince: null,
+            toolsThisTurn: n,
+            toolName: "Bash",
+            toolSummary: "run the suite",
+            agents: [agent({ agentId: "ag-1" })],
+          }),
+        ]),
+      );
+      return block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool-n")!.textContent;
+    };
+    expect(drawn(1)).toBe("1 tool");
+    expect(drawn(63)).toBe("63 tools");
+    expect(drawn(64)).toBe("64+ tools");
+    expect(drawn(9999)).toBe("64+ tools");
+  });
+
+  test("THE SCREENSHOT ROW: a treeless session's parent line counts too", () => {
+    // The row that started this — a solo session, no subagents, so no tree, no
+    // `main loop` row, and the tail falls back to the parent line's `.live-marks`
+    // (the most width-starved cell on the panel: capped at 31% of the row and
+    // shared with the compaction chip and the attention message). It read `Bash
+    // curl -s "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht`.
+    //
+    // This is ALSO the row that gets no sentence at all — `said` is gated on
+    // having subagents because it costs a database read. The count is not, which
+    // is the whole reason it exists rather than the prose gate being lifted.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: null,
+          toolsSince: null,
+          toolsThisTurn: 12,
+          toolName: "Bash",
+          toolSummary: "Measure /api/live payload composition",
+          agents: [],
+        }),
+      ]),
+    );
+    expect(block("s1").querySelector(".live-krow.main")).toBeNull(); // no tree
+    const tail = block("s1").querySelector<HTMLElement>(".live-marks .live-tool")!;
+    expect(tail.querySelector(".live-tool-name")!.textContent).toBe("Bash");
+    expect(tail.querySelector(".live-tool-n")!.textContent).toBe("12 tools");
+    expect(tail.querySelector(".live-tool-arg")).toBeNull();
+    expect(tail.title).toContain("Measure /api/live payload composition");
+  });
+
+  test("a subagent row keeps its input summary — the ring does not count agents", () => {
+    // The ring is fed by the SESSION's own PreToolUse, so there is no honest
+    // count to draw on a child row. Passing the parent's would be attributing
+    // the main loop's work to whichever agent happened to be drawn.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: null,
+          toolsSince: null,
+          toolsThisTurn: 12,
+          toolName: "Bash",
+          toolSummary: "run the suite",
+          agents: [agent({ agentId: "ag-1", toolName: "Grep", toolSummary: "toolsThisTurn" })],
+        }),
+      ]),
+    );
+    const kid = block("s1").querySelector<HTMLElement>('.live-krow[data-agent="ag-1"] .live-tool')!;
+    expect(kid.querySelector(".live-tool-arg")!.textContent).toBe("toolsThisTurn");
+    expect(kid.querySelector(".live-tool-n")).toBeNull();
   });
 
   test("the tooltip's tool clause reads `last tool call` on a session that is not working", () => {

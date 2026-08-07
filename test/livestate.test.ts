@@ -19,7 +19,7 @@ import {
   MAX_SIGNAL_SKEW_MS,
   REMOTE_SIGNAL_LAG_MS,
   signalLagByHost,
-  toolsSinceProse,
+  toolsSinceAnchor,
   WORKING_WINDOW_MS,
   type AgentToolTail,
   type LiveSessionState,
@@ -138,6 +138,7 @@ describe("liveState", () => {
     const prev: LiveSessionState = {
       state: "idle",
       sinceMs: T0,
+      turnStartMs: null,
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: T0 - 600_000,
       lastSignalAtMs: null,
@@ -161,6 +162,7 @@ describe("liveState", () => {
     const prev: LiveSessionState = {
       state: "idle",
       sinceMs: T0,
+      turnStartMs: null,
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: null,
       lastSignalAtMs: null,
@@ -216,6 +218,7 @@ describe("liveState", () => {
     const prev: LiveSessionState = {
       state: "idle",
       sinceMs: T0,
+      turnStartMs: null,
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: null,
       lastSignalAtMs: null,
@@ -278,6 +281,7 @@ describe("liveState", () => {
     const prev: LiveSessionState = {
       state: "working",
       sinceMs: T0,
+      turnStartMs: null,
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: T0,
       lastSignalAtMs: null,
@@ -439,6 +443,7 @@ describe("folding at ingest time, not poll time", () => {
     const prev: LiveSessionState = {
       state: "idle",
       sinceMs: T0,
+      turnStartMs: null,
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: T0 - 600_000,
       lastSignalAtMs: null,
@@ -494,6 +499,7 @@ describe("transcript timestamps from a skewed clock", () => {
     const prev: LiveSessionState = {
       state: "idle",
       sinceMs: T0,
+      turnStartMs: null,
       lastCounters: { sessionCostUSD: 1.5, contextTokens: 100_000 },
       lastAdvancedAtMs: null,
       lastSignalAtMs: null,
@@ -928,8 +934,8 @@ describe("derived state across a mirror reload", () => {
       // ...so the sentence that predates the restart reads UNKNOWN, not zero —
       // and so does one written in the minutes right after it, since the window
       // only starts vouching a skew allowance in.
-      expect(toolsSinceProse(reloaded, nowMs - 300_000, nowMs)).toBeNull();
-      expect(toolsSinceProse(reloaded, nowMs + 10_000, nowMs + 10_000)).toBeNull();
+      expect(toolsSinceAnchor(reloaded, nowMs - 300_000, nowMs)).toBeNull();
+      expect(toolsSinceAnchor(reloaded, nowMs + 10_000, nowMs + 10_000)).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

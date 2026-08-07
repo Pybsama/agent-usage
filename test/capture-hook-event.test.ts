@@ -246,10 +246,72 @@ describe("the payload it builds", () => {
       }),
     );
     expect(body!.toolName).toBe("Bash");
+    // `description` beats `command`, REVERSED from the original contract and
+    // this is the test that recorded it. The row was more useful saying what
+    // RAN — until a real one spent its whole cell on `curl -s
+    // "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht`, cut
+    // mid-format-string. The model's own one-line summary is what a reader
+    // glancing at the panel wanted, and the command is still one hover away
+    // (the tail puts the summary in its `title`) and still whole in the agent
+    // sheet.
+    expect(body!.toolSummary).toBe("run the suite");
+    // Still ONE scalar: taking the description must not smuggle the command out
+    // alongside it. The object itself never leaves the machine.
+    expect(JSON.stringify(body)).not.toContain("bun test");
+  });
+
+  test("a Bash call with NO description falls back to the command", async () => {
+    // 157 of 157 Bash calls across the four most recent transcripts carried a
+    // description when this was measured, but nothing in the CLI's contract
+    // promises one — and a tail that vanished on the exception would be worse
+    // than the raw command it replaced. The fallback is the rest of the
+    // precedence list doing its original job.
+    const body = await capture(
+      JSON.stringify({
+        session_id: "abc-123",
+        hook_event_name: "PreToolUse",
+        tool_name: "Bash",
+        tool_input: { command: "bun test", timeout: 120000 },
+      }),
+    );
     expect(body!.toolSummary).toBe("bun test");
-    // `command` beats `description`: the row is more useful saying what RAN
-    // than saying what the model called it.
-    expect(JSON.stringify(body)).not.toContain("run the suite");
+  });
+
+  test("moving description to the front leaves every OTHER tool where it was", async () => {
+    // The reorder was justified as "changes Bash and nothing else", and that
+    // claim is only true while these tools keep having no `description` in
+    // their input. If the CLI ever adds one to Read or Grep, the tail silently
+    // changes meaning on those rows and this test is where that shows up.
+    const paths = await capture(
+      JSON.stringify({
+        session_id: "abc-123",
+        hook_event_name: "PreToolUse",
+        tool_name: "Read",
+        tool_input: { file_path: "/src/server.ts" },
+      }),
+    );
+    expect(paths!.toolSummary).toBe("/src/server.ts");
+    const grep = await capture(
+      JSON.stringify({
+        session_id: "abc-123",
+        hook_event_name: "PreToolUse",
+        tool_name: "Grep",
+        tool_input: { pattern: "toolsThisTurn", path: "src" },
+      }),
+    );
+    expect(grep!.toolSummary).toBe("toolsThisTurn");
+    // Task carried `description` before this change too — it has none of the
+    // other fields, so it reached the end of the list. Unmoved, now first.
+    const task = await capture(
+      JSON.stringify({
+        session_id: "abc-123",
+        hook_event_name: "PreToolUse",
+        tool_name: "Task",
+        tool_input: { description: "review the diff", prompt: "a very long delegation prompt" },
+      }),
+    );
+    expect(task!.toolSummary).toBe("review the diff");
+    expect(JSON.stringify(task)).not.toContain("delegation prompt");
   });
 
   test("the tool summary reads the right field per tool, and is CAPPED at 120", async () => {

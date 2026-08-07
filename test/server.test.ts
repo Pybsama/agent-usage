@@ -5588,6 +5588,119 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(warmAgain.toolsSince).toBe(3);
   });
 
+  test("/api/live carries `toolsThisTurn` for EVERY live session, with no prose join", async () => {
+    // The field the tool tail draws instead of a shell command, and the two
+    // properties that distinguish it from `toolsSince` beside it:
+    //
+    //  1. NO GATE. `said`/`toolsSince` are held to sessions with subagents —
+    //     they cost a grouped MAX over `message_text` per poll. This one reads a
+    //     memory ring against a memory stamp, so a plain solo session (the one
+    //     from the screenshot that started this) gets a count where it gets no
+    //     sentence at all.
+    //  2. ANCHORED TO `stateSinceIso`, not to a transcript row. The row shows
+    //     `working 4m` off the same instant, so the two are one statement and a
+    //     drift between them is a bug this asserts against directly.
+    const lonely = "turn-solo";
+    const ev = (body: Record<string, unknown>) =>
+      fetch(lbase + "/api/event", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          host: "example-laptop",
+          sessionId: lonely,
+          cwd: "/Users/rune/source/private/torrent-manager",
+          entrypoint: "cli",
+          ...body,
+        }),
+      });
+
+    // THE PROMPT THAT CREATES THE RECORD, which is the case the skew argument
+    // turns on: this event both starts the ring and sets the anchor, so
+    // `anchorMs === proseRingSinceMs` exactly. Under the cross-clock allowance
+    // the count would be null here and stay null for the whole turn — every
+    // session's first turn, drawing no count on the one row that motivated the
+    // field. Same-clock anchors take no allowance, and this asserts it.
+    const opened = Date.now();
+    expect((await ev({ event: "UserPromptSubmit", capturedAt: opened })).status).toBe(200);
+    for (let i = 0; i < 4; i++) {
+      expect(
+        (
+          await ev({
+            event: "PreToolUse",
+            toolName: "Bash",
+            toolUseId: `tu-solo-${i}`,
+            capturedAt: opened + 10_000 + i * 1_000,
+          })
+        ).status,
+      ).toBe(200);
+    }
+
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const row = body.hosts
+      .flatMap((h: any) => h.sessions)
+      .find((s: any) => s.sessionId === lonely);
+    expect(row).toBeTruthy();
+    // No subagents, so no sentence — and a count regardless. This pair IS the
+    // feature: the row has something to say about its own busy-ness without the
+    // database being asked anything.
+    expect(row.said ?? null).toBeNull();
+    expect(row.toolsSince).toBeNull();
+    expect(row.toolsThisTurn).toBe(4);
+    // NOT compared against `stateSinceIso` — the trap the first version of this
+    // test fell into. That stamp is the SERVER's receive clock and `opened` is
+    // this process's, so an equality between them passes only when the POST
+    // round-trips inside a millisecond (measured: 5/5 failures in isolation,
+    // 1-11 ms out; it passed only in the warm full-file run, which is exactly
+    // the profile of a rare CI flake). The count's anchor is `turnStartMs`,
+    // which is the SENDER's clock and is not on the payload at all — so what
+    // this asserts is the count, and that the row's own age is merely SANE.
+    expect(Date.parse(row.stateSinceIso)).toBeGreaterThanOrEqual(opened);
+    expect(Date.parse(row.stateSinceIso)).toBeLessThan(opened + 60_000);
+
+    // A tool call landing AFTER the fold is counted on the next poll, and the
+    // anchor does not move: same turn, one more call.
+    expect(
+      (
+        await ev({
+          event: "PreToolUse",
+          toolName: "Read",
+          toolUseId: "tu-solo-4",
+          capturedAt: opened + 20_000,
+        })
+      ).status,
+    ).toBe(200);
+    const again = await (await fetch(lbase + "/api/live")).json();
+    const rowAgain = again.hosts
+      .flatMap((h: any) => h.sessions)
+      .find((s: any) => s.sessionId === lonely);
+    expect(rowAgain.toolsThisTurn).toBe(5);
+
+    // A PERMISSION PROMPT MUST NOT RE-ANCHOR THE TURN, and this is the case
+    // that sent the first version of this feature back. It anchored to
+    // `sinceMs`, a STATE-transition stamp — so `needs-attention` re-dated the
+    // anchor past every ring entry and every blocked row read `0 tools` by
+    // construction, on precisely the rows a reader is looking at to decide
+    // whether to go and approve something.
+    expect(
+      (
+        await fetch(lbase + "/api/attention", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            host: "example-laptop",
+            sessionId: lonely,
+            message: "Claude needs your permission to use Bash",
+          }),
+        })
+      ).status,
+    ).toBe(200);
+    const blocked = (await (await fetch(lbase + "/api/live")).json()).hosts
+      .flatMap((h: any) => h.sessions)
+      .find((s: any) => s.sessionId === lonely);
+    expect(blocked.state).toBe("needs-attention");
+    expect(blocked.toolsThisTurn).toBe(5);
+  });
+
   test("a delegation-only session reaches working through signal 3 alone", async () => {
     // The acceptance case, with signal 2 provably out of the way: this session
     // has NO main-loop rows in the window at all (its only recent rows are its

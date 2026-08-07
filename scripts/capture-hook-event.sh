@@ -274,6 +274,22 @@ body="$(printf '%s' "$input" | jq -c \
     # an oversize one costs a few characters of a label rather than the whole
     # event (see the cap note above).
     #
+    # DESCRIPTION FIRST, and it changes exactly one tool in practice. Bash is
+    # the only input carrying BOTH a command and a description, so it was the
+    # only one reaching the tail as raw shell — an observed row spent its whole
+    # cell on `curl -s "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w
+    # "http %{ht`, clipped mid-format-string. The description is the model own
+    # one-line summary of that call ("Measure /api/live payload composition"),
+    # which is what the reader wanted the cell to say. MEASURED, and the first
+    # measurement was too small to be worth anything: 157 of 157 across four
+    # recent transcripts said "always", while the whole corpus modified since
+    # 2026-08-05 says 5,406 of 6,470 — so about ONE BASH CALL IN SIX still has
+    # no description and still falls back to the command below. The fallback is
+    # not a formality; it is the shape of the tail one row in six.
+    # Every other tool is unmoved — Read/Write/Edit have no description (still
+    # file_path), Grep/Glob use pattern, WebSearch query, and Task already fell
+    # through to description because it has none of the others.
+    #
     # NOTE, and it cost four red tests: this jq program is inside a SINGLE
     # QUOTED shell string, so an apostrophe anywhere in these comments ends the
     # program mid-word and the script silently posts nothing at all.
@@ -289,9 +305,9 @@ body="$(printf '%s' "$input" | jq -c \
     toolSummary: (if $event == "PreToolUse" or $event == "PostToolUse"
                      or $event == "PostToolUseFailure"
                   then (((.tool_input | objects) // {}) as $ti
-                        | [$ti.command, $ti.file_path,
+                        | [$ti.description, $ti.command, $ti.file_path,
                            $ti.pattern, $ti.url,
-                           $ti.query, $ti.description]
+                           $ti.query]
                           | map(select(type == "string")) | first | cap(120))
                   # Gated on the event, not merely on the field being present:
                   # only the three tool hooks are documented to carry

@@ -104,7 +104,8 @@ import {
   subagentFinish,
   toldIdleAuthoritative,
   toldWorkingCorroborated,
-  toolsSinceProse,
+  toolsSinceAnchor,
+  toolsThisTurn as toolsThisTurnCount,
 } from "./livestate";
 import {
   ACTIVITY_GAP_MS,
@@ -2204,7 +2205,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // restart case) or further ahead of this server's clock than skew
           // explains (a fast sender, whose entries would otherwise all sort
           // below every sentence and read a permanent zero). Both window tests
-          // live in `toolsSinceProse`, which is why `nowMs` is threaded in.
+          // live in `toolsSinceAnchor`, which is why `nowMs` is threaded in.
           //
           // A genuine ZERO — ring warm, nothing done since it spoke — is a `0`,
           // distinct from all three, because downstream a zero is not neutral:
@@ -2217,7 +2218,56 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // as `64+`. The cap is the ring's own size on purpose — one number
           // behind count and label, so the two cannot disagree.
           toolsSince:
-            said === null ? null : toolsSinceProse(derived, Date.parse(said.atIso), nowMs),
+            said === null ? null : toolsSinceAnchor(derived, Date.parse(said.atIso), nowMs),
+          // How many tool calls this session's main loop has made SINCE ITS
+          // CURRENT PROMPT — the count the tool tail draws instead of an input
+          // summary.
+          //
+          // READ IT ALONGSIDE `working 4m`, NOT AS THE SAME SPAN. An earlier
+          // version of this comment claimed they shared one anchor and
+          // therefore "cannot disagree"; they do not and they can. `sinceMs`
+          // moves on any told transition (a permission prompt, a decay) and
+          // this anchor moves only on a prompt, so a blocked row can honestly
+          // read `waiting 20s · 12 tools`. That is the fix, not a discrepancy:
+          // the version where the two agreed by construction was the version
+          // that reported `0 tools` on every blocked row.
+          //
+          // THE POINT IS WHAT IT REPLACES. The tail used to spend the row on one
+          // scalar out of `tool_input` — for `Bash` that is the command line
+          // verbatim, so a row read `curl -s "http://127.0.0.1:8787/api/live"
+          // -o /tmp/live.json -w "http %{ht…`: 120 characters of shell to say
+          // the session is busy. The count says that in eight, and the command
+          // moves to the tooltip where a reader who wants it can still get it.
+          //
+          // FREE, WHICH `toolsSince` IS NOT, and that asymmetry is the whole
+          // reason this field exists rather than the prose gate being lifted:
+          // `said` needs a grouped MAX over `message_text` (~1 ms per heavy
+          // session, every 10 s, per open browser), while this reads a
+          // memory-resident ring against a memory-resident stamp. No query, no
+          // ingest window, no join — so unlike `said` it is emitted for EVERY
+          // live session, delegating or not.
+          //
+          // NULL IS UNKNOWN, same contract as `toolsSince`, and here the common
+          // way to get one is a dashboard restarted mid-turn: the ring is
+          // memory-only, so it cannot vouch for a turn that started before it
+          // did. The row draws no count at all rather than a confident
+          // undercount. Saturates at `MAX_TOOL_RING` (64), drawn `64+`.
+          // ANCHORED TO `turnStartMs`, NOT TO `sinceMs`. The first version of
+          // this used `sinceMs` on the reasoning that it is what the row's own
+          // `working 4m` counts from — true, and wrong: that stamp is this
+          // SERVER's receive clock while the ring holds the SENDER's, and it
+          // moves on any state change. Review measured all three consequences
+          // on a branch server (a 25 s-behind sender reporting `0 tools` on ten
+          // real calls; every `needs-attention` row reading zero; a decayed row
+          // the same). `turnStartMs` is set only by `UserPromptSubmit` and
+          // clamped exactly as ring entries are — see its own doc comment.
+          //
+          // Its own function rather than the prose counter with a knob: the
+          // two differ in whether a cold-ring guard is needed at all, which is
+          // a fact about where each anchor comes from and not a setting. See
+          // `toolsThisTurn` in livestate.ts — a live probe caught the version
+          // that spelled the guard out in time.
+          toolsThisTurn: toolsThisTurnCount(derived, nowMs),
           state: derived.state,
           stateSinceIso: new Date(derived.sinceMs).toISOString(),
           // The hook's own words, sanitized and capped ("Claude needs your

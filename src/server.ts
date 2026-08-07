@@ -2495,6 +2495,22 @@ export const INDEX_HTML = `<!doctype html>
   /* The input summary is the least certain thing on the row (one field out of a
      tool's input, cut at 120 chars), so it is the quietest. */
   .live-tool-arg { opacity: .8; margin-left: 4px; }
+  /* THE TURN'S TOOL COUNT, which REPLACES the summary above rather than joining
+     it (see toolTail in liveview.ts) — "Bash · 12 tools". NO BACKTICKS ANYWHERE
+     IN HERE: this comment is inside the stylesheet's template literal, and the
+     first draft of it quoted the function name the way every other comment in
+     the codebase does, which closed the literal and broke the whole sheet.
+     Its own separator, in the rule
+     rather than in the text, because the count is a second CLAUSE about the
+     row and not a continuation of the tool's name the way an argument is: a
+     bare space read as "a tool called Bash 12 tools". The dot is a ::before so
+     the text node stays exactly the count, which is what a copy-paste and a
+     screen reader should get.
+     NOT dimmed like .live-tool-arg. The argument is the least certain thing on
+     the row and whispers accordingly; this is a measurement the server made and
+     it reads at the cell's own weight. */
+  .live-tool-n { margin-left: 4px; }
+  .live-tool-n::before { content: "· "; opacity: .55; }
   /* The main-loop row's placeholder while the session's own loop is between
      tool calls. The row itself is FIXED once a session fans out (an appearing
      and disappearing first child shifted every agent row under it), so what

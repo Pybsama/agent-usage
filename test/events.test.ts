@@ -28,7 +28,8 @@ import {
   MAX_SIGNAL_SKEW_MS,
   MAX_TOOL_RING,
   subagentFinish,
-  toolsSinceProse,
+  toolsSinceAnchor,
+  toolsThisTurn,
   TOLD_DECAY_MS,
   type LiveSessionState,
 } from "../src/livestate";
@@ -857,10 +858,217 @@ describe("the tool tail", () => {
 // and a ring is not.
 
 describe("the main-loop tool ring", () => {
+  /** The server's own clock, far enough ahead that no anchor below is future. */
+  const NOW = T0 + 600_000;
+  /** A record whose ring has been observing since well before T0. */
+  const warmRing = (): LiveSessionState => ({
+    ...emptyLiveState(T0 - 600_000),
+    proseRingSinceMs: T0 - 600_000,
+  });
   const pre = (id: string, at: number, over: Partial<HookEvent> = {}) =>
     ev({ event: "PreToolUse", toolName: "Bash", toolUseId: id, capturedAtMs: at, ...over });
   const post = (id: string, at: number, over: Partial<HookEvent> = {}) =>
     ev({ event: "PostToolUse", toolName: "Bash", toolUseId: id, capturedAtMs: at, ...over });
+
+  test("a LOST prompt event ends the count, it does not inflate it", () => {
+    // The confident OVERCOUNT review measured on a branch server, and the one
+    // thing this field's contract refuses to do. The anchor moves only on an
+    // applied `UserPromptSubmit`, and that POST is a backgrounded
+    // `curl --max-time 1` to a dashboard that is often asleep — so a turn
+    // boundary has to end the turn on its own, without waiting for the next
+    // prompt to arrive and fix things.
+    //
+    // Turn one makes 3 calls and stops. Turn two's prompt never lands and it
+    // makes 2. Before the fix the row drew `5 tools` for a turn of 2, with no
+    // bound on the inflation and no null — it saturated at `64+` and stayed
+    // wrong for the rest of the session.
+    const s = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
+      [pre("tu-1", T0 + 100), T0],
+      [pre("tu-2", T0 + 200), T0],
+      [pre("tu-3", T0 + 300), T0],
+      [ev({ event: "Stop", capturedAtMs: T0 + 400 }), T0 + 400],
+      // ...the prompt that should be here never arrived.
+      [pre("tu-4", T0 + 1_000), T0 + 1_000],
+      [pre("tu-5", T0 + 1_100), T0 + 1_100],
+    ]);
+    // Five entries really are in the ring — the count is not being suppressed
+    // by an empty one.
+    expect(s.toolRing.length).toBe(5);
+    expect(s.turnStartMs).toBeNull();
+    expect(toolsThisTurn(s, NOW)).toBeNull();
+  });
+
+  test("a STALE Stop does not end the turn that is already running", () => {
+    // Round-three regression, and it was introduced BY the round-two fix: the
+    // `endTurn()` added to the `Stop` case sat outside the ordering guard,
+    // while every other statement in that case is inside one and
+    // `clearToolTail` carries its own. A re-delivered turn-N `Stop` — or one
+    // that simply lost the race to turn N+1's prompt, the same race the lost
+    // prompt test above is about — was correctly refused for the state, the
+    // tail and the watermark, and silently took the anchor with it. The row
+    // then drew a tool tail with NO count for the rest of the live turn.
+    //
+    // A stale `Stop` refers by definition to an earlier turn.
+    const s = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
+      [pre("tu-1", T0 + 100), T0],
+      [ev({ event: "Stop", capturedAtMs: T0 + 200 }), T0 + 200],
+      // Turn two, live and counting.
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 300 }), T0 + 300],
+      [pre("tu-2", T0 + 400), T0 + 400],
+      [pre("tu-3", T0 + 500), T0 + 500],
+      // ...and turn one's `Stop`, re-delivered late.
+      [ev({ event: "Stop", capturedAtMs: T0 + 200 }), T0 + 600],
+    ]);
+    expect(s.turnStartMs).toBe(T0 + 300);
+    expect(toolsThisTurn(s, NOW)).toBe(2);
+  });
+
+  test("a POISONED watermark cannot strand the anchor across a turn boundary", () => {
+    // Round four. `toldWatermarkMs` is raw — unlike ring entries it is never
+    // clamped to `now + skew` — so one event carrying a jumped clock (a forward
+    // NTP step between two hooks) parks it in the future and marks every later
+    // event out of order, including the turn's real `Stop` and the next turn's
+    // prompt. Gating the turn-end on `!outOfOrder` alone therefore left the
+    // anchor on the PREVIOUS turn and the ring counted straight across the
+    // boundary: measured 4 for a turn of 2, saturating at `64+`.
+    //
+    // The fix asks the question the ordering rule was approximating — does this
+    // `Stop` belong to the turn currently anchored? — which is answerable
+    // exactly, by comparing its stamp against the anchor.
+    const s = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
+      [pre("tu-1", T0 + 100), T0],
+      [pre("tu-2", T0 + 150), T0],
+      // The jump: a real event stamped hours ahead, which poisons the watermark.
+      [post("tu-2", T0 + 9_000_000), T0 + 160],
+      // Everything after this is `outOfOrder`, the real `Stop` included.
+      [ev({ event: "Stop", capturedAtMs: T0 + 200 }), T0 + 200],
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 300 }), T0 + 300],
+      [pre("tu-3", T0 + 400), T0 + 400],
+      [pre("tu-4", T0 + 450), T0 + 450],
+    ]);
+    // The `Stop` belonged to the anchored turn, so it ended it. The following
+    // prompt is out of order and cannot re-anchor, so the honest answer is
+    // `null` — NOT 4, which is what counting across the boundary produced.
+    expect(s.turnStartMs).toBeNull();
+    const n = toolsThisTurn(s, NOW);
+    expect(n).toBeNull();
+    expect(n).not.toBe(4);
+  });
+
+  test("a SessionEnd that is a mode change, not an exit, leaves the turn alone", () => {
+    // The other half of the same over-correction. `resume` really does end the
+    // turn — it precedes a `SessionStart{source:resume}` that reuses the id —
+    // but `bypass_permissions_disabled` is documented one file over as "a mode
+    // change, not an exit", and the session goes on making tool calls in the
+    // SAME turn. Ending it there left a working row with a permanent null count
+    // until its next prompt.
+    const modeChange = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
+      [pre("tu-1", T0 + 100), T0],
+      [pre("tu-2", T0 + 200), T0],
+      [ev({ event: "SessionEnd", reason: "bypass_permissions_disabled", capturedAtMs: T0 + 300 }), T0 + 300],
+      [pre("tu-3", T0 + 400), T0 + 400],
+    ]);
+    expect(modeChange.turnStartMs).toBe(T0);
+    expect(toolsThisTurn(modeChange, NOW)).toBe(3);
+    // ...while a resume DOES end it.
+    const resumed = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
+      [pre("tu-1", T0 + 100), T0],
+      [ev({ event: "SessionEnd", reason: "resume", capturedAtMs: T0 + 200 }), T0 + 200],
+    ]);
+    expect(resumed.turnStartMs).toBeNull();
+    expect(toolsThisTurn(resumed, NOW)).toBeNull();
+  });
+
+  test("a REVIVED session does not inherit the dead one's anchor", () => {
+    // `Reaped` → `SessionStart` restores a record without ever passing through
+    // a prompt, so an anchor left behind by the reap is one the revived
+    // session's first turn would be counted against.
+    const s = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
+      [pre("tu-1", T0 + 100), T0],
+      [pre("tu-2", T0 + 200), T0],
+      [ev({ event: "Reaped", capturedAtMs: T0 + 300 }), T0 + 300],
+      [ev({ event: "SessionStart", capturedAtMs: T0 + 400 }), T0 + 400],
+      [pre("tu-3", T0 + 500), T0 + 500],
+    ]);
+    expect(s.turnStartMs).toBeNull();
+    expect(toolsThisTurn(s, NOW)).toBeNull();
+  });
+
+  test("an UNSTAMPED prompt takes no anchor rather than the server's clock", () => {
+    // `perl` is invoked per hook and can fail per hook, so a missing
+    // `capturedAt` is a per-EVENT condition. Falling back to `nowMs` here would
+    // put the anchor on the server's clock while the ring stays on the
+    // sender's — the exact cross-clock comparison this field was rebuilt to
+    // remove. Review measured the result: a sender 25 s behind, an unstamped
+    // prompt, and `0 tools` on a turn that made two.
+    const s = run(warmRing(), [
+      // `null`, not `undefined`: `parseHookEvent` runs `capturedAt` through
+      // `num()`, which returns null and never undefined, so null is the branch
+      // the wire actually takes. (The production code handles both.)
+      [ev({ event: "UserPromptSubmit", capturedAtMs: null }), T0],
+      [pre("tu-1", T0 - 25_000), T0],
+      [pre("tu-2", T0 - 24_000), T0],
+    ]);
+    expect(s.turnStartMs).toBeNull();
+    // `null`, NOT `0`. A zero here is a claim the row renders as busy-but-idle.
+    const n = toolsThisTurn(s, NOW);
+    expect(n).toBeNull();
+    expect(n).not.toBe(0);
+  });
+
+  test("the TURN ANCHOR is the sender's clock, and a skewed sender still counts right", () => {
+    // FINDING 1 OF THE REVIEW, at the level the bug actually lives.
+    //
+    // The first version of `toolsThisTurn` anchored to `sinceMs` — a STATE
+    // transition stamped with this SERVER's receive clock (`told()` sets
+    // `toldAtMs = nowMs`) — while every ring entry carries the SENDER's
+    // `capturedAt`. Comparing them is cross-clock with no allowance, and it was
+    // measured failing in both directions inside the module's own 30 s budget:
+    // a sender 25 s behind scored 0 on a turn that had made ten calls, and one
+    // 25 s ahead counted the PREVIOUS turn's calls as well.
+    //
+    // `turnStartMs` is taken from the same `capturedAt` stream and clamped the
+    // same way, so the offset appears on both sides of `atMs >= anchorMs` and
+    // cancels. The receive clock is held FIXED across each run below so that
+    // the only variable is the sender's.
+    // Seeded WARM on purpose: a cold ring answers `null` for its own reasons
+    // (below), and this test is about the clock, not about the window. The
+    // ring's observation start is the SERVER's clock in production, which is
+    // why the two questions are separable at all.
+    const warm = (): LiveSessionState => ({
+      ...emptyLiveState(T0 - 600_000),
+      proseRingSinceMs: T0 - 600_000,
+    });
+    const turn = (offset: number) => {
+      const at = (ms: number) => T0 + offset + ms;
+      return run(warm(), [
+        [ev({ event: "UserPromptSubmit", capturedAtMs: at(0) }), T0],
+        [pre("tu-1", at(100)), T0],
+        [pre("tu-2", at(200)), T0],
+        [pre("tu-3", at(300)), T0],
+        // ...turn one ends and turn two begins. The leak the old anchor showed
+        // is exactly these three surviving into the next turn's count.
+        [ev({ event: "Stop", capturedAtMs: at(1_000) }), T0],
+        [ev({ event: "UserPromptSubmit", capturedAtMs: at(2_000) }), T0],
+        [pre("tu-4", at(2_100)), T0],
+        [pre("tu-5", at(2_200)), T0],
+      ]);
+    };
+    for (const offset of [-25_000, 0, 25_000]) {
+      const s = turn(offset);
+      expect(s.turnStartMs).toBe(T0 + offset + 2_000);
+      // TWO, not five: the anchor moved with the second prompt and the first
+      // turn's three calls are behind it. Same answer at every offset — that is
+      // the property, and the old anchor had none of it.
+      expect(toolsThisTurn(s, T0 + 600_000)).toBe(2);
+    }
+  });
 
   test("a Pre/Post PAIR counts ONCE — the branch is the dedupe", () => {
     // The double-count this exists for — see the append site in `livestate.ts`.
@@ -917,7 +1125,7 @@ describe("the main-loop tool ring", () => {
     // call in the future). What the clamp does NOT buy is protection from a
     // merely-fast sender: clamping every entry down to `now + skew` while
     // `said.atIso` stays unclamped is exactly how a 5-minute-fast clock reads a
-    // permanent zero, which is the future guard's job in `toolsSinceProse`.
+    // permanent zero, which is the future guard's job in `toolsSinceAnchor`.
     const skewed = applyHookEvent(s, pre("tu-b", T0 + 4e11), T0 + 1_000).next;
     expect(skewed.toolRing[1]).toBe(T0 + 1_000 + MAX_SIGNAL_SKEW_MS);
 
@@ -984,7 +1192,7 @@ describe("the main-loop tool ring", () => {
     // on every poll would make every sentence look younger than the ring, which
     // is now the direction that reports UNKNOWN.
     expect(s.proseRingSinceMs).toBe(T0);
-    expect(toolsSinceProse(s, T0 + 65_000, T0 + 360_000)).toBe(1);
+    expect(toolsSinceAnchor(s, T0 + 65_000, T0 + 360_000)).toBe(1);
   });
 
   test("a fold on a record with no history dates the window to NOW", () => {
@@ -995,7 +1203,7 @@ describe("the main-loop tool ring", () => {
   });
 });
 
-describe("toolsSinceProse", () => {
+describe("toolsSinceAnchor", () => {
   // A ring that has been watching since well before T0 — which is what "warm"
   // has to mean now: a sentence only counts once it is a full skew allowance
   // inside the window, so a window that opened AT T0 vouches for nothing said
@@ -1008,21 +1216,52 @@ describe("toolsSinceProse", () => {
   /** The server's own clock, far enough ahead that no sentence below is future. */
   const NOW = T0 + 600_000;
 
+  test("the turn counter has NO cold-ring guard — the first-turn case", () => {
+    // The bug a live probe caught after every unit test passed. Spelling the
+    // guard out in time means comparing `turnStartMs` (the sender's CAPTURE
+    // instant) against `proseRingSinceMs` (this server's RECEIVE instant) — and
+    // capture precedes receipt even when both are the same machine, so the
+    // prompt that CREATES a record always looks marginally older than the ring
+    // it just started. Every session's first turn read null on the real
+    // dashboard; the tests missed it by seeding the two stamps equal.
+    //
+    // `turnStartMs` is stripped from the disk mirror, so a non-null value
+    // already proves this process saw the prompt and has been watching since.
+    // The nullability is the guard, and nothing needs to be compared in time.
+    const born = T0;
+    const s: LiveSessionState = {
+      ...emptyLiveState(born),
+      // The ring's window opens a few ms AFTER the prompt was captured, which
+      // is the real ordering and the one that used to null the count.
+      proseRingSinceMs: born + 3,
+      turnStartMs: born,
+      toolRing: [born + 1_000, born + 2_000, born + 3_000],
+    };
+    expect(toolsThisTurn(s, NOW)).toBe(3);
+    // No prompt seen by this process (a fresh record, or a restart that dropped
+    // ring and anchor together) is the one null.
+    expect(toolsThisTurn({ ...s, turnStartMs: null }, NOW)).toBeNull();
+    // The FUTURE guard survives — a sender this server cannot place.
+    expect(
+      toolsThisTurn({ ...s, turnStartMs: NOW + MAX_SIGNAL_SKEW_MS + 1 }, NOW),
+    ).toBeNull();
+  });
+
   test("counts at-or-after the sentence, EXACTLY — no skew window either way", () => {
     const s = warm([T0 + 1_000, T0 + 5_000, T0 + 9_000]);
-    expect(toolsSinceProse(s, T0 + 5_000, NOW)).toBe(2); // at-or-after: the tie counts
-    expect(toolsSinceProse(s, T0 + 5_001, NOW)).toBe(1);
-    expect(toolsSinceProse(s, T0 + 10_000, NOW)).toBe(0);
+    expect(toolsSinceAnchor(s, T0 + 5_000, NOW)).toBe(2); // at-or-after: the tie counts
+    expect(toolsSinceAnchor(s, T0 + 5_001, NOW)).toBe(1);
+    expect(toolsSinceAnchor(s, T0 + 10_000, NOW)).toBe(0);
     // A 30s grace was measured to count work done BEFORE the sentence on 78% of
     // lines — which is the counter reporting the exact thing it exists to
     // detect. Neither direction gets one.
-    expect(toolsSinceProse(s, T0 + 9_001, NOW)).toBe(0);
+    expect(toolsSinceAnchor(s, T0 + 9_001, NOW)).toBe(0);
   });
 
   test("a genuine ZERO is a 0, not a null — the two are different claims", () => {
     // Warm ring, nothing done since it spoke: that is a fact, and downstream it
     // means something specific. Only "unknown" is null.
-    expect(toolsSinceProse(warm([]), T0 + 1_000, NOW)).toBe(0);
+    expect(toolsSinceAnchor(warm([]), T0 + 1_000, NOW)).toBe(0);
   });
 
   test("a COLD ring answers UNKNOWN for a sentence it cannot have watched", () => {
@@ -1032,15 +1271,15 @@ describe("toolsSinceProse", () => {
     // reading, a false claim of idle-blocked on a busy session.
     const cold = warm([], T0 + 600_000);
     const now = T0 + 900_000;
-    expect(toolsSinceProse(cold, T0, now)).toBeNull();
+    expect(toolsSinceAnchor(cold, T0, now)).toBeNull();
     // The allowance is ADDED to the window's start, not subtracted: the two
     // stamps are different machines' clocks, so only a sentence a full 30 s
     // inside the window is one whose aftermath this process certainly watched.
     // Subtracted, a sentence up to 30 s OLDER than the window's start passed and
     // scored 0 against this empty ring — a busy loop reported idle-blocked.
-    expect(toolsSinceProse(cold, T0 + 600_000 + MAX_SIGNAL_SKEW_MS, now)).toBe(0);
-    expect(toolsSinceProse(cold, T0 + 600_000 + MAX_SIGNAL_SKEW_MS - 1, now)).toBeNull();
-    expect(toolsSinceProse(cold, T0 + 600_000 - MAX_SIGNAL_SKEW_MS + 1, now)).toBeNull();
+    expect(toolsSinceAnchor(cold, T0 + 600_000 + MAX_SIGNAL_SKEW_MS, now)).toBe(0);
+    expect(toolsSinceAnchor(cold, T0 + 600_000 + MAX_SIGNAL_SKEW_MS - 1, now)).toBeNull();
+    expect(toolsSinceAnchor(cold, T0 + 600_000 - MAX_SIGNAL_SKEW_MS + 1, now)).toBeNull();
   });
 
   test("a sentence from the FUTURE is unknown, however busy the ring", () => {
@@ -1053,15 +1292,15 @@ describe("toolsSinceProse", () => {
     const now = T0;
     const clamped = now + MAX_SIGNAL_SKEW_MS;
     const busy = warm(Array.from({ length: 7 }, () => clamped));
-    expect(toolsSinceProse(busy, T0 + 300_000, now)).toBeNull();
+    expect(toolsSinceAnchor(busy, T0 + 300_000, now)).toBeNull();
     // The boundary: a lead this server's own skew allowance explains is still
     // counted, because that is ordinary NTP drift rather than a broken clock.
-    expect(toolsSinceProse(busy, clamped, now)).toBe(7);
-    expect(toolsSinceProse(busy, clamped + 1, now)).toBeNull();
+    expect(toolsSinceAnchor(busy, clamped, now)).toBe(7);
+    expect(toolsSinceAnchor(busy, clamped + 1, now)).toBeNull();
   });
 
   test("an unparseable sentence timestamp is unknown, never NaN-counted", () => {
-    expect(toolsSinceProse(warm([T0]), Number.NaN, NOW)).toBeNull();
+    expect(toolsSinceAnchor(warm([T0]), Number.NaN, NOW)).toBeNull();
   });
 });
 

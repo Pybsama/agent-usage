@@ -293,6 +293,32 @@ export interface LiveSession {
    * Optional: absent entirely from a payload that predates this field.
    */
   toolsSince?: number | null;
+  /**
+   * How many tool calls this session's main loop has made SINCE ITS CURRENT
+   * PROMPT — the count the tool tail draws INSTEAD of the input summary.
+   *
+   * Anchored server-side to the session's last `UserPromptSubmit`, in the
+   * sender's own clock. NOT to `stateSinceIso` beside it, which is what the
+   * first version used and is a state-transition stamp on the server's clock:
+   * a permission prompt or a decay to idle re-anchored it, so blocked and
+   * decayed rows read `0 tools` by construction, and a clock-skewed sender read
+   * a wrong number rather than none. The row's `working 4m` and this count are
+   * therefore near-siblings rather than the same span — close enough to read
+   * together, and not claimed to be identical.
+   *
+   * Unlike `toolsSince` it costs no database read (a memory ring against a
+   * memory stamp), which is why it is present on every live session rather than
+   * only the delegating ones.
+   *
+   * NULL is UNKNOWN, never zero — a dashboard restarted mid-turn (ring and
+   * anchor are both dropped on restart), a session that has not yet been seen
+   * to take a prompt, or a sender whose clock puts its turn before this
+   * server's record of it. The row falls back to the input summary rather than
+   * drawing a count it cannot stand behind. Saturates at 64.
+   *
+   * Optional: absent entirely from a payload that predates this field.
+   */
+  toolsThisTurn?: number | null;
   state: "needs-attention" | "working" | "idle";
   /** When the CURRENT state began — what "working 4m" counts from. */
   stateSinceIso: string;
@@ -853,12 +879,59 @@ function agentAge(a: LiveAgentRow, nowMs: number): string {
  * a `Bash` summary is the command line verbatim, so it is prompt-authored
  * content arriving from another machine. `<script>` in a command has to render
  * as the characters of a command.
+ *
+ * TWO SHAPES, and `n` picks. The tail was built to name the call and then say
+ * WHICH one by spending the rest of the cell on a scalar out of `tool_input`.
+ * That is right for `Edit /src/server.ts` and wrong for `Bash`, whose scalar is
+ * the command line: an observed row read `Bash curl -s
+ * "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht…` — 120
+ * characters of shell, clipped mid-format-string, to say the session is busy.
+ *
+ *  - `n` is a NUMBER — draw `Bash · 12 tools`: how many calls this loop has made
+ *    in the span the row already shows as `working 4m`. Eight characters for the
+ *    same fact, and a better one (it says busy-ness, which a single command
+ *    never did). The summary is not lost, it moves into the tooltip.
+ *  - `n` is null/absent — draw the summary, exactly as before. Two callers land
+ *    here: subagent rows, whose calls this ring does not count (it is fed by the
+ *    session's own `PreToolUse`), and any row whose count came back UNKNOWN,
+ *    which is what a dashboard restarted mid-turn reports. Falling back to the
+ *    old tail beats drawing a bare tool name.
+ *
+ * The count is a LOWER BOUND that saturates at `MAX_TOOL_RING`, drawn `64+` for
+ * the same reason the `toolsSince` chip does it: one number behind the count and
+ * its label, so the two cannot disagree.
  */
-function toolTail(name: string, summary: string | null | undefined, title: string): HTMLElement {
+function toolTail(
+  name: string,
+  summary: string | null | undefined,
+  title: string,
+  n?: number | null,
+): HTMLElement {
   const tool = el("span", { class: "live-tool" });
   tool.append(el("span", { class: "live-tool-name" }, name));
-  if (summary) tool.append(el("span", { class: "live-tool-arg" }, summary));
-  tool.title = title;
+  // `Number.isInteger`, not truthiness and not merely `>= 0`. A zero is a CLAIM
+  // (the ring was watching this turn and has seen nothing yet — the ordinary
+  // reading two seconds into a prompt) and `0 tools` is the honest way to draw
+  // it. A negative is not a claim, and neither is a FRACTION: nothing here
+  // manufactures either, but the field crosses a network boundary as a plain
+  // JSON number and `12.5 tools` is not a thing a ring can report.
+  const counted = Number.isInteger(n) && (n as number) >= 0;
+  if (counted) {
+    const capped = (n as number) >= MAX_TOOL_RING;
+    tool.append(
+      el(
+        "span",
+        { class: "live-tool-n" },
+        capped ? `${MAX_TOOL_RING}+ tools` : `${n} tool${n === 1 ? "" : "s"}`,
+      ),
+    );
+  } else if (summary) {
+    tool.append(el("span", { class: "live-tool-arg" }, summary));
+  }
+  // THE SUMMARY SURVIVES HERE whichever shape drew. It costs nothing — the field
+  // is already on the wire — and it is the answer to "yes, but WHICH bash call",
+  // which the count deliberately stops answering on the row itself.
+  tool.title = summary ? `${title} — ${summary}` : title;
   return tool;
 }
 
@@ -1206,6 +1279,7 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
         s.state === "working"
           ? "the tool call this session's own loop is on, from its hook events"
           : "the last tool call of this session's turn",
+        s.toolsThisTurn,
       ),
     );
   } else {
@@ -1900,6 +1974,13 @@ export function liveRow(
         s.state === "working"
           ? "the tool call this session is on, from its hook events"
           : "the last tool call of this session's turn",
+        // THE ROW THE COUNT WAS BUILT FOR. This is the parent line — the one a
+        // treeless session keeps, and the one the observed `Bash curl -s …` row
+        // was. It is also the most width-starved cell on the panel (`.live-marks`
+        // is capped at 31% of the row and shared with the compaction chip and
+        // the attention message), so trading 120 characters of shell for eight
+        // pays here before it pays anywhere else.
+        s.toolsThisTurn,
       ),
     );
   }

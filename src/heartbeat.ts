@@ -388,16 +388,23 @@ export interface HeartbeatRecord {
  * before the field existed looks like, and `parseDerived` already returns `[]`
  * for both. `proseRingSinceMs` is left in — it is one number, it makes the
  * dumped record legible, and the loader re-dates it on the way back anyway.
+ *
+ * `turnStartMs` GOES WITH THE RING, for the same reason and not a new one: it
+ * is the anchor the ring is counted from, and an anchor that outlived its ring
+ * would let a restarted process count a fresh, nearly-empty ring against a turn
+ * that started before it was watching — reporting `2 tools` about a turn that
+ * has made ninety. Dropping both is what makes the restart answer `null`.
  */
 function forMirror(rec: HeartbeatRecord): MirroredRecord {
   if (!rec.derived) return rec;
-  const { toolRing: _ring, ...derived } = rec.derived;
+  const { toolRing: _ring, turnStartMs: _turn, ...derived } = rec.derived;
   return { ...rec, derived };
 }
 
 /**
- * What a record looks like ON DISK — the live record minus the one field the
- * mirror deliberately does not carry.
+ * What a record looks like ON DISK — the live record minus the two fields the
+ * mirror deliberately does not carry (the ring and the anchor it is counted
+ * from; they are dropped together, see `forMirror`).
  *
  * The type NAMES the omission, and that is all it does. It does not enforce it:
  * `LiveSessionState` is structurally assignable to `Omit<…, "toolRing">`, so
@@ -408,7 +415,7 @@ function forMirror(rec: HeartbeatRecord): MirroredRecord {
  * of distinctive instants written, then the mirror file searched for them.
  */
 type MirroredRecord = Omit<HeartbeatRecord, "derived"> & {
-  derived: Omit<LiveSessionState, "toolRing"> | null;
+  derived: Omit<LiveSessionState, "toolRing" | "turnStartMs"> | null;
 };
 
 /** A finite number off a mirrored record, or null. */
@@ -505,12 +512,13 @@ function parseDerived(raw: unknown, nowMs: number): LiveSessionState | null {
     // since the last sentence, which a previous process's window cannot speak
     // to anyway.
     toolRing: [],
+    turnStartMs: null,
     // ...and THIS is what stops that empty ring from lying. Re-dated to the
     // LOAD's clock rather than read from the file: the field is the instant
     // this ring began observing, a restored one would vouch for a window this
     // process never watched, and the resulting `toolsSince: 0` on a busy
     // delegating session is the exact false "idle-blocked" reading the counter
-    // exists to prevent. `toolsSinceProse` returns null until the sentence is
+    // exists to prevent. `toolsSinceAnchor` returns null until the sentence is
     // a full skew allowance INSIDE this window.
     proseRingSinceMs: nowMs,
   };
