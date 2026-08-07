@@ -77,6 +77,20 @@ export interface Projection {
   ratePerRunningHour: number;
   /** $/h you may spend per RUNNING hour for the rest of the window. */
   sparePerRunningHour: number;
+  /**
+   * The hours that normally cost nothing, as merged `[startMs, endMs)` epoch
+   * ranges across the window. The chart shades them so a flat stretch in the
+   * projection reads as a night rather than as a stalled model. Only the server
+   * can compute it — the profile behind it is four weeks of hourly spend.
+   *
+   * EPOCHS rather than the model's own 168 hour-of-week SLOT flags, so that a
+   * browser in a different zone from the server shades the same instants
+   * instead of the same array indices (a Los Angeles browser against an Oslo
+   * server rotated the slot array by nine and shaded the curve's steepest
+   * segments). May be **absent** on a payload written by an older server: treat
+   * missing or empty as "no shading", never as a reason not to render.
+   */
+  dark?: Array<[number, number]>;
 }
 /** Burn-rate pacing for one window (see `pace.ts`); null when it can't be projected. */
 export interface Pace {

@@ -116,6 +116,14 @@ chart rather than onto a bar — same numbers, same colors, see
   a projected 85%: under the cap on a straight line, but one busy afternoon
   from being over it.
 
+**Those last two bullets are what a card prints when it has no projection** —
+the 5-hour card, Fable, and any weekly window whose budget could not be
+back-extrapolated yet. The weekly all-models card has one, and says both lines
+differently: `≈ $12.40/h while running · $8.10/h to spare`, and a verdict in
+clock time (`empty ~tomorrow 19:33 · 16h 12m before the reset`). Same two
+questions, two better units — see
+[Where the week is actually going](#where-the-week-is-actually-going).
+
 The burn rate is measured from the dashboard's own ingested spend over the tail
 of the window — **the last hour** for the 5-hour gauge (the question there is
 "am I about to lose *this* session"), **the last 24 h** for the weekly ones (a
@@ -136,7 +144,9 @@ is omitted.
 
 Everything above is a **rate**, and a rate is a straight line: it spreads the
 last 24 hours evenly over every hour that is left, including the eight you spend
-asleep. That is why the card can say `empty in 22h` at 23:00 and mean 03:00.
+asleep. That is why a card **without a projection** — the 5-hour gauge, Fable —
+says `empty in 22h` at 23:00 and means 03:00. The weekly all-models card used to
+say it too; since the projection landed there, it names the instant instead.
 
 So the weekly all-models window also carries a second, hour-by-hour answer —
 `snapshot.sevenDay.pace.projection`, computed in `src/projection.ts` — which
@@ -169,8 +179,70 @@ straight-line values whether or not a projection is present — the ghost segmen
 and its colour, the `lands ~45% at reset` verdict, the `empty in …` branch and
 the average hover all still read those. The projection carries its **own**
 `landing` / `emptyAt` / `status` (same 85 % "tight" threshold) plus
-`ratePerRunningHour` and `sparePerRunningHour`, and a card adopts it by reading
-those instead.
+`ratePerRunningHour`, `sparePerRunningHour` and `dark`, and a card adopts
+it by reading those instead.
+
+### What the weekly card says with one
+
+The branch is on `pace.projection`, not on which card is asking, so the 5-hour
+and Fable cards keep the straight-line lines above unchanged and pick the new
+ones up on the PR that gives them a projection.
+
+* **The rate line** becomes `≈ $12.40/h while running · $8.10/h to spare`.
+  Today's pair has two different denominators — a 24 h average against a
+  wall-clock allowance — so comparing them means dividing one horizon by
+  another. Both of these are per hour you are actually *running*
+  (`ratePerRunningHour` / `sparePerRunningHour`), which is why the "directly
+  comparable to the gauge" justification above does not carry over: on this card
+  the two numbers are comparable **to each other**, in dollars, and the gauge
+  comparison is the chart underneath.
+* **The verdict** becomes an instant rather than a duration, in one of four
+  forms:
+  * `lands ~N% at reset` from `landing`, when the curve never reaches the cap.
+  * `empty ~today 15:38 · 3d 20h before the reset` / `empty ~tomorrow 09:12 ·
+    2d 4h before the reset` — the dominant forms, since a weekly window that is
+    going to empty usually empties soon. Two days out and beyond it is the
+    weekday (`empty ~Sun 15:10 · 1d 20h before the reset`), and at the far edge
+    `next Mon` — a window is exactly seven days wide, so its last day carries
+    today's weekday name.
+  * `empty since 15:38` once `usedPercentage` has reached 100: `project()` pins
+    `emptyAt` to `now` there, and the future tense would be a prediction about
+    the past. The trailing clause is dropped inside the last minute for the same
+    reason — `formatCountdown` answers `now` under 30 seconds, and "· now before
+    the reset" is not a sentence.
+
+  The countdown clause is always `formatCountdown`'s two-part form (`16h 12m`,
+  `3d 20h`, `45m`) — there is no bare `16h`.
+
+  `landing` is **not clamped** in the payload (176 and 349 measured on real
+  windows) and the chart caps only the drawing. The **verdict** does not print
+  a figure above 100 in practice, and that is not a compromise: `project()` sets
+  `emptyAt` as soon as any point crosses 100, and `lands ~N%` renders only when
+  `emptyAt` is null — so a window heading for 349% says *when* it empties, which
+  is the more useful half of the same fact. The unclamped number is on the API
+  for a client that wants it.
+* **The hover** on the rate line names the basis: *projected hour by hour from
+  the last 4 weeks' rhythm*, plus what the straight line would have said. The
+  card is stating a habit, not a measurement of the week ahead.
+
+`dark` is the same four-week rhythm as **merged epoch ranges** `[startMs,
+endMs)` across the window — `darkRanges(darkHours(hourProfile()))`, anchored at
+the window start like both learners. It rides on the payload because only the
+server can compute it (the profile behind it is four weeks of hourly spend,
+which no route carries) and because it is what the chart shades: see below.
+
+**Ranges rather than the model's own 168 hour-of-week slot flags**, and that is
+a correctness fix, not a size one. The flags are indexed in LOCAL time, so a
+client re-deriving the index shades the same array positions rather than the
+same instants: measured with a browser in `America/Los_Angeles` against a server
+in `Europe/Oslo`, the set rotated by nine slots and landed on the curve's
+steepest segments (0.536 %/h shaded against 0.310 %/h unshaded — the inversion
+of what the shading claims) with nothing anywhere reporting an error, and a
+half-hour zone drew every band 30 minutes off its own gridlines. An instant is
+the same number everywhere. Merging is the size win that comes with it: 9 ranges
+/ 288 bytes on the live payload, against one rect per dark hour — which also
+removed the hairline seams abutting rects leave under `preserveAspectRatio:
+none`.
 
 Three windows, one of them wired: **weekly all-models only.** Five hours is too
 short a horizon for a chain over hours — that card keeps its 1-hour rate — and
@@ -265,6 +337,45 @@ the same three readings the bar does, over time rather than at a point:
 plus a faint per-bucket spend underlay (intensity, where the curve shows
 effect), midnight gridlines with weekday ticks, and the remaining window shaded
 rather than cropped — the empty space on the right *is* the headroom.
+
+**The continuation past `now` is a path, not a segment.** With
+`pace.projection` the chart strokes the model's own hour-by-hour `points` —
+flat through the hours it does not expect you to work, steep through the ones it
+does — and shades the `dark` ranges behind the whole window, so a plateau in
+the curve reads as a night the model *knows about* rather than as a stalled
+model. It stays dashed: the prototype draws it solid because a P10–P90 band
+carries the uncertainty beside it, and until that band ships the dashes are the
+only mark saying this half is a prediction. `landing` is unbounded above, so the
+path is clamped to the top of the box while the verdict names the instant it
+crosses the cap. Without a projection — every other card — it is the straight
+ghost line to `projectedEndPercentage`, exactly as before. (The same fallback
+covers a projection whose `points` is the single anchor a passed reset returns,
+but defensively only: `win()` in `src/limits.ts` returns null for a window whose
+reset has passed, so that shape never reaches a browser.)
+
+The night bands are **carved out of** the headroom shading rather than drawn
+over it. Two translucent fills stack — 0.04 under 0.05 composites to 0.088,
+which is not the weight the key shows, and the step where the stack began landed
+exactly on the head of the curve. Every painted pixel now carries exactly one of
+the two.
+
+A **key** under the chart names the marks a reader cannot infer from the shape,
+built from the `.recent-legend` / `.recent-swatch` classes the by-model legends
+already use — and built from what `whenChart()` **reports having drawn**, not
+from the flags it was passed. It returns its marks (`{ kind, label, color,
+opacity, dash }`) for exactly that reason: a key assembled beside the chart drew
+solid swatches for dashed lines, a `0.75` block beside a `0.5` stroke, a "hours
+you rarely work" row on a window with no dark hours in it, and left the second
+dashed line (even burn) unnamed beside the first. A dashed mark gets a dashed
+swatch carrying its own `stroke-dasharray`.
+
+`whenChart()` takes its window **structurally** — `{ reset, usedPct, pace,
+shading?, underlay?, modelFilter?, axis? }` — rather than a `LimitWindow`, so
+the Fable card (whose gauge is an `estimate` block, not a window) and the 5-hour
+card can adopt it without inventing one. `modelFilter` and `axis` are **declared
+for that PR and not read**: both optional, both a no-op today, and
+`test/webclient.test.ts` pins that the rendered SVG is byte-identical with and
+without them, so the claim cannot quietly stop being true.
 
 **The anchoring is what makes it honest.** There is no history of the limit
 percentage to plot: the status line reports only the *current* value and

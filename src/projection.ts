@@ -156,6 +156,28 @@ export interface Projection {
    * burn" are finally the same kind of number.
    */
   sparePerRunningHour: number;
+  /**
+   * The hours this window that normally cost nothing, as merged EPOCH ranges
+   * `[startMs, endMs)` covering [windowStartMs, resetMs) — the set the chart
+   * shades so a flat stretch in the curve reads as "a night you never work"
+   * rather than "the projection stalled".
+   *
+   * It rides on the projection because it is the only way a browser can have
+   * it: the profile behind it is four weeks of hourly spend, and no payload
+   * carries that.
+   *
+   * EPOCHS, NOT SLOT INDICES, and that is the whole point of the shape. The
+   * model's own artifact is `darkHours()` — 168 flags indexed by LOCAL
+   * hour-of-week — and shipping those made the renderer re-derive the index in
+   * ITS zone: a browser in America/Los_Angeles against a server in Europe/Oslo
+   * rotated the array by nine slots and shaded the steepest segments of the
+   * curve (measured: 0.536 %/h under the shading against 0.310 %/h outside it,
+   * the inversion of the truth) with nothing anywhere reporting an error. A
+   * range is the same instants in every zone. It also merges a night into one
+   * rect instead of eight abutting ones, which under `preserveAspectRatio:
+   * none` used to leave hairline seams between them.
+   */
+  dark: Array<[number, number]>;
 }
 
 export interface Band {
@@ -350,6 +372,14 @@ export function learnTransitions(hourly: HourlyCost, anchorMs: number): Transiti
  * Deliberately NOT read off the chain's `ia[h]`. Twenty-four flags cannot say
  * "Saturday afternoon is dark but Tuesday afternoon is not", and `ia[h]` is a
  * probability where the shading needs a dollars-per-hour threshold.
+ *
+ * `ACTIVE_USD_PER_HOUR` is reused here against a four-week MEAN, which is a
+ * different statistic from the instantaneous "did this hour burn" test it was
+ * chosen for. Deliberate: a slot whose average across four Tuesdays is under a
+ * dollar is a slot you essentially never work, and giving the shading its own
+ * threshold would be a second unmeasured constant to keep in step with the one
+ * the chain already uses. The mean is the stricter reading of the two — a slot
+ * that burned once in four weeks needs $4 that hour to clear it.
  */
 export function darkHours(
   profile: number[],
@@ -357,6 +387,36 @@ export function darkHours(
 ): boolean[] {
   const out = new Array<boolean>(168).fill(false);
   for (let slot = 0; slot < 168; slot++) out[slot] = (profile[slot] ?? 0) < usdThreshold;
+  return out;
+}
+
+/**
+ * `darkHours`' slot flags projected onto a real span: merged `[startMs, endMs)`
+ * ranges covering every hour bucket in [fromMs, toMs) whose slot is dark.
+ *
+ * This is the payload shape (`Projection.dark`) and `darkHours` is the model
+ * artifact behind it — see that field for why the boolean array must not leave
+ * the server. Walked on the same `floorHour` grid the profile was learned on,
+ * so a range covers exactly the buckets that were measured, and stepped by
+ * `HOUR_MS` in epoch space with `slotOfWeek` doing the local-time lookup — so a
+ * DST weekend shifts the slot, never the arithmetic.
+ *
+ * Contiguous hours are merged, which is not only a size win: eight abutting
+ * rects under `preserveAspectRatio: none` render with hairline seams between
+ * them where one rect does not.
+ */
+export function darkRanges(
+  dark: boolean[],
+  fromMs: number,
+  toMs: number,
+): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  for (let t = floorHour(fromMs); t < toMs; t += HOUR_MS) {
+    if (!dark[slotOfWeek(t)]) continue;
+    const last = out[out.length - 1];
+    if (last && last[1] === t) last[1] = t + HOUR_MS;
+    else out.push([t, t + HOUR_MS]);
+  }
   return out;
 }
 
@@ -475,12 +535,18 @@ export function project(ctx: ProjectionContext): Projection | null {
   }
 
   const remainingUSD = usdPerPct * Math.max(0, 100 - usedPercentage);
+  // Anchored at `windowStartMs` like both learners above, and for the same
+  // reason: it is the half of the input that cannot change inside a window.
+  // Resolved to epoch ranges HERE, in the server's zone, rather than shipping
+  // the slot flags for a browser to re-index in its own — see `Projection.dark`.
+  const dark = darkRanges(darkHours(hourProfile(hourly, windowStartMs)), windowStartMs, resetMs);
   return {
     points,
     landing,
     emptyAt,
     status: landing >= 100 ? "over" : landing >= TIGHT_END_PCT ? "tight" : "ok",
     ratePerRunningHour,
+    dark,
     // max(0.5, ...) so a window with almost no expected running time left reports
     // a large-but-finite allowance instead of Infinity.
     sparePerRunningHour: remainingUSD / Math.max(0.5, runningHours),

@@ -43,6 +43,7 @@ import {
   ACTIVE_USD_PER_HOUR,
   band,
   darkHours,
+  darkRanges,
   hourProfile,
   learnTransitions,
   percentAt,
@@ -245,6 +246,58 @@ describe("hourProfile and darkHours", () => {
     const t = WEEKS[0]!.windowStartMs;
     const d = new Date(t);
     expect(slotOfWeek(t)).toBe(d.getDay() * 24 + d.getHours());
+  });
+
+  test("darkRanges merges contiguous dark hours and keeps the gaps", () => {
+    // Hand-built slot set so the expected ranges can be written down rather than
+    // re-derived by the same loop the function uses. Anchored on a local Sunday
+    // 00:00 (slot 0) so slot arithmetic and epoch arithmetic start together.
+    const sunday = new Date(2026, 6, 26, 0, 0, 0, 0).getTime();
+    expect(slotOfWeek(sunday)).toBe(0);
+    const dark = new Array<boolean>(168).fill(false);
+    for (const slot of [0, 1, 2, 5]) dark[slot] = true;
+    const got = darkRanges(dark, sunday, sunday + 8 * HOUR);
+    // 00:00-03:00 is ONE range, not three: eight abutting rects under
+    // `preserveAspectRatio: none` show hairline seams where one does not.
+    expect(got).toEqual([
+      [sunday, sunday + 3 * HOUR],
+      [sunday + 5 * HOUR, sunday + 6 * HOUR],
+    ]);
+  });
+
+  test("the projection carries the profile's dark set, as epoch ranges", () => {
+    // The chart is a browser and cannot recompute this: four weeks of hourly
+    // spend is not in any payload. So it rides on the projection, and what it
+    // has to be is the profile anchored at the WINDOW START — the same anchor
+    // both learners use, not `now`, or the shading would move under a reader
+    // between two refreshes of the same window.
+    //
+    // Ranges, not the 168 slot flags: a flag array is indexed in whatever zone
+    // the READER is in, and a browser nine hours west of the server shaded the
+    // curve's steepest segments off it. Instants are the same everywhere.
+    for (const w of WEEKS) {
+      const ctx = contextAt(w.windowStartMs, w.resetMs, w.windowStartMs + 60 * HOUR);
+      const got = projected(ctx).dark;
+      expect(got).toEqual(
+        darkRanges(
+          darkHours(hourProfile(ctx.hourly, ctx.windowStartMs)),
+          ctx.windowStartMs,
+          ctx.resetMs,
+        ),
+      );
+      // Inside the window, ordered, non-overlapping, and never zero-width.
+      expect(got.length).toBeGreaterThan(0);
+      let prevEnd = -Infinity;
+      for (const [from, to] of got) {
+        expect(to).toBeGreaterThan(from);
+        expect(from).toBeGreaterThanOrEqual(prevEnd);
+        expect(to).toBeLessThanOrEqual(ctx.resetMs + 3600_000);
+        prevEnd = to;
+      }
+      // Merged: a week of nights is nowhere near one range per dark hour.
+      const hours = got.reduce((a, [from, to]) => a + (to - from) / HOUR, 0);
+      expect(hours).toBeGreaterThan(got.length);
+    }
   });
 });
 

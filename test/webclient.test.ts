@@ -40,8 +40,15 @@ import {
   type Live,
   type LiveAgentRow,
   type LiveSession,
+  type Pace,
+  type Projection,
   type ProseLine,
 } from "../src/liveview";
+import { localHm } from "../src/format";
+// No `slotOfWeek` import any more, and its absence is the point: the client used
+// to restate the server's hour-of-week indexing and this file pinned the two
+// copies together. The payload ships epoch ranges now, so there is no second
+// definition to keep in step — and no zone in which the client can disagree.
 import type { RowEffort } from "../src/format";
 import type { TimelineSpan } from "../src/store";
 
@@ -2909,10 +2916,10 @@ describe("the client's entry seam", () => {
 // is that it cannot contradict the number printed above it. It is drawn from
 // COST (per-message, with timestamps) while the gauge reads a limit PERCENTAGE
 // off the status line — two different currencies — and the only thing keeping
-// them honest is the scaling in `weeklyWhenChart`, which is invisible in a
+// them honest is the scaling in `whenChart`, which is invisible in a
 // screenshot and would stay invisible while drifting. Hence a test that reads
 // the curve's head back out of the path data and compares it to the gauge.
-describe("weeklyWhenChart", () => {
+describe("whenChart", () => {
   let client: typeof import("../src/webclient");
   beforeAll(async () => {
     client = await import("../src/webclient");
@@ -2924,7 +2931,7 @@ describe("weeklyWhenChart", () => {
   const BUCKET_MIN = 180;
 
   /** A weekly series whose per-bucket costs are exactly `costs`, oldest first. */
-  function seriesOf(costs: number[]): Parameters<typeof client.weeklyWhenChart>[0] {
+  function seriesOf(costs: number[]): Parameters<typeof client.whenChart>[0] {
     return {
       bucketMinutes: BUCKET_MIN,
       buckets: costs.map((c, i) => ({
@@ -2940,17 +2947,12 @@ describe("weeklyWhenChart", () => {
       windowMinutes: Math.round((NOW - START) / 60_000),
       sinceIso: new Date(START).toISOString(),
       generatedAt: new Date(NOW).toISOString(),
-    } as Parameters<typeof client.weeklyWhenChart>[0];
+    } as Parameters<typeof client.whenChart>[0];
   }
 
-  function windowOf(usedPercentage: number): Parameters<typeof client.weeklyWhenChart>[1] {
-    return {
-      usedPercentage,
-      resetsAt: Math.floor(RESET / 1000),
-      resetsInSeconds: Math.floor((RESET - NOW) / 1000),
-      estimate: null,
-      pace: null,
-    } as Parameters<typeof client.weeklyWhenChart>[1];
+  /** The weekly card's own options: the day grid, both extras, no projection. */
+  function optsOf(usedPct: number): Parameters<typeof client.whenChart>[1] {
+    return { reset: RESET, usedPct, pace: null, underlay: true, axis: "day" };
   }
 
   /** The curve is the only stroked, unfilled path; read its last point back. */
@@ -2972,9 +2974,9 @@ describe("weeklyWhenChart", () => {
       [0, 0, 0, 0, 0, 0, 0, 7], // everything in the last bucket
     ]) {
       for (const used of [3, 47, 93, 100]) {
-        const node = client.weeklyWhenChart(seriesOf(costs), windowOf(used))!;
-        expect(node).not.toBeNull();
-        expect(headPct(node)).toBeCloseTo(used, 5);
+        const drawn = client.whenChart(seriesOf(costs), optsOf(used))!;
+        expect(drawn).not.toBeNull();
+        expect(headPct(drawn.node)).toBeCloseTo(used, 5);
       }
     }
   });
@@ -2982,13 +2984,13 @@ describe("weeklyWhenChart", () => {
   test("falls back to the bar when there is no shape worth drawing", () => {
     // Each of these is a card that must still render — as the plain bar it has
     // always been. A chart is an extra; a gauge that vanishes is a regression.
-    expect(client.weeklyWhenChart(null, windowOf(50))).toBeNull();
-    expect(client.weeklyWhenChart(seriesOf([]), windowOf(50))).toBeNull();
-    expect(client.weeklyWhenChart(seriesOf([0, 0, 0]), windowOf(0))).toBeNull();
+    expect(client.whenChart(null, optsOf(50))).toBeNull();
+    expect(client.whenChart(seriesOf([]), optsOf(50))).toBeNull();
+    expect(client.whenChart(seriesOf([0, 0, 0]), optsOf(0))).toBeNull();
     // A reset that has already passed (a stale snapshot the roll-forward has not
     // caught) would put the window's right edge left of its left edge.
-    const past = { ...windowOf(50), resetsAt: Math.floor(START / 1000) - 60 };
-    expect(client.weeklyWhenChart(seriesOf([1, 2, 3]), past)).toBeNull();
+    const past = { ...optsOf(50), reset: START - 60_000 };
+    expect(client.whenChart(seriesOf([1, 2, 3]), past)).toBeNull();
   });
 
   test("the weekday cells are sized to each day's real share of the window", () => {
@@ -2996,7 +2998,7 @@ describe("weeklyWhenChart", () => {
     // equal cells drift off the midnight gridlines drawn beside them. The grows
     // are fractions of the window and so must sum to 1, and the two edge days
     // must be strictly smaller than a whole one.
-    const node = client.weeklyWhenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5]), windowOf(60))!;
+    const node = client.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5]), optsOf(60))!.node;
     const cells = [...(node as HTMLElement).querySelectorAll<HTMLElement>(".when-axis span")];
     const grows = cells.map((c) => Number(c.style.flexGrow));
     expect(cells.length).toBeGreaterThanOrEqual(7);
@@ -3015,7 +3017,7 @@ describe("weeklyWhenChart", () => {
 // here would have caught. `.when` is `overflow: visible` on purpose (the cap's
 // stroke and a modest overrun have to survive), so "outside the box" means
 // "over the card", not "clipped".
-describe("weeklyWhenChart edge geometry", () => {
+describe("whenChart edge geometry", () => {
   let client: typeof import("../src/webclient");
   beforeAll(async () => {
     client = await import("../src/webclient");
@@ -3048,20 +3050,16 @@ describe("weeklyWhenChart edge geometry", () => {
       sinceIso: new Date(opts.startMs).toISOString(),
       generatedAt: new Date(opts.nowMs).toISOString(),
     };
-    const w = {
-      usedPercentage: 80,
-      resetsAt: Math.floor(opts.resetMs / 1000),
-      resetsInSeconds: Math.floor((opts.resetMs - opts.nowMs) / 1000),
-      estimate: null,
+    return client.whenChart(series as Parameters<typeof client.whenChart>[0], {
+      reset: opts.resetMs,
+      usedPct: 80,
       pace:
         opts.projected === undefined
           ? null
-          : ({ projectedEndPercentage: opts.projected } as never),
-    };
-    return client.weeklyWhenChart(
-      series as Parameters<typeof client.weeklyWhenChart>[0],
-      w as Parameters<typeof client.weeklyWhenChart>[1],
-    ) as HTMLElement;
+          : ({ projectedEndPercentage: opts.projected, projection: null } as never),
+      underlay: true,
+      axis: "day",
+    })!.node as HTMLElement;
   }
 
   test("weekday cells stay on the weekday across a DST transition", () => {
@@ -3124,6 +3122,437 @@ describe("weeklyWhenChart edge geometry", () => {
       expect(Number(r.getAttribute("x"))).toBeGreaterThanOrEqual(0);
       expect(Number(r.getAttribute("width"))).toBeGreaterThan(0);
     }
+  });
+});
+
+// --- the hour-by-hour projection on the weekly card --------------------------
+//
+// Everything below guards ONE seam: `pace.projection` is present on the weekly
+// window and null on the other two, and the card is supposed to read that field
+// rather than its own label to decide what to draw and what to say. A rewrite
+// that "upgraded" all three cards would pass a screenshot review and print
+// dollars-per-running-hour on a five-hour window that has no such model.
+describe("the projection's chart, verdict and note lines", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const START = Date.parse("2026-07-28T10:00:00.000Z");
+  const RESET = Date.parse("2026-08-04T10:00:00.000Z");
+  const NOW = Date.parse("2026-08-01T12:00:00.000Z");
+  const HOUR = 3_600_000;
+  const BUCKET_MIN = 180;
+
+  function seriesOf(costs: number[]): Parameters<typeof client.whenChart>[0] {
+    return {
+      bucketMinutes: BUCKET_MIN,
+      buckets: costs.map((c, i) => ({
+        start: new Date(START + i * BUCKET_MIN * 60_000).toISOString(),
+        models: c > 0 ? { "claude-opus-5": { tokens: 1000, costUSD: c } } : {},
+        messages: c > 0 ? 1 : 0,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+      })),
+      models: [],
+      window: "weekly",
+      windowMinutes: Math.round((NOW - START) / 60_000),
+      sinceIso: new Date(START).toISOString(),
+      generatedAt: new Date(NOW).toISOString(),
+    } as Parameters<typeof client.whenChart>[0];
+  }
+
+  /**
+   * A projection shaped the way `project()` guarantees: `points[0]` is the
+   * measured percentage at `now`, the path is non-decreasing, and it ends
+   * exactly at the reset.
+   */
+  function projectionOf(over: Partial<Projection> = {}): Projection {
+    const points: Array<[number, number]> = [];
+    const hours = Math.round((RESET - NOW) / HOUR);
+    for (let i = 0; i <= hours; i++) points.push([NOW + i * HOUR, 40 + i * 0.4]);
+    return {
+      points,
+      landing: points[points.length - 1]![1],
+      emptyAt: null,
+      status: "ok",
+      ratePerRunningHour: 12.4,
+      sparePerRunningHour: 8.1,
+      dark: [],
+      ...over,
+    };
+  }
+
+  function paceOf(projection: Projection | null): Pace {
+    return {
+      elapsedSeconds: Math.round((NOW - START) / 1000),
+      elapsedFraction: (NOW - START) / (RESET - START),
+      remainingSeconds: Math.round((RESET - NOW) / 1000),
+      avgPctPerHour: 0.5,
+      allowancePctPerHour: 0.8,
+      recentPctPerHour: 0.7,
+      basis: "recent",
+      projectedEndPercentage: 92,
+      averageProjectedEndPercentage: 71,
+      exhaustsInSeconds: null,
+      status: "tight",
+      allowanceUSDPerHour: 9,
+      recentUSDPerHour: 8,
+      allowanceTokensPerHour: 1_000_000,
+      recentTokensPerHour: 900_000,
+      projection,
+    };
+  }
+
+  function drawnWith(projection: Projection | null, shading = true) {
+    return client.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]), {
+      reset: RESET,
+      usedPct: 40,
+      pace: paceOf(projection),
+      shading,
+      underlay: true,
+    })!;
+  }
+
+  function chartWith(projection: Projection | null, shading = true): HTMLElement {
+    return drawnWith(projection, shading).node as HTMLElement;
+  }
+
+  /** Every path in the SVG, as `[x, y]` point lists. */
+  function paths(node: HTMLElement): Array<{ el: SVGPathElement; pts: Array<[number, number]> }> {
+    return [...node.querySelectorAll<SVGPathElement>("path")].map((el) => ({
+      el,
+      pts: el
+        .getAttribute("d")!
+        .split(/[ML]/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => {
+          const [a, b] = s.split(/\s+/);
+          return [Number(a), Number(b)] as [number, number];
+        }),
+    }));
+  }
+
+  /** The dashed projection path — the only stroked path carrying a dasharray. */
+  function projPath(node: HTMLElement) {
+    return paths(node).find(
+      (p) => p.el.getAttribute("fill") === "none" && p.el.getAttribute("stroke-dasharray"),
+    );
+  }
+
+  test("the projection is drawn as a PATH, anchored on the printed percentage", () => {
+    // The two properties a straight line to `projectedEndPercentage` cannot
+    // have: more than one segment, and a head that is the measured number rather
+    // than an extrapolation of it. `points[0] === usedPercentage` is a server
+    // guarantee (`project()` offsets the WHOLE curve), so a kink at "now" here
+    // would be the renderer inventing one.
+    const node = chartWith(projectionOf());
+    const p = projPath(node)!;
+    expect(p).toBeDefined();
+    expect(p.pts.length).toBeGreaterThan(2);
+    const head = node.querySelector<SVGCircleElement>("circle")!;
+    // Precision 1, because the path rounds to 2dp on the way into the `d`
+    // attribute — a hundredth of a viewBox unit is a hundredth of a pixel.
+    expect(p.pts[0]![1]).toBeCloseTo(Number(head.getAttribute("cy")), 1);
+    expect(p.pts[0]![0]).toBeCloseTo(Number(head.getAttribute("cx")), 1);
+    // Non-decreasing in percent == non-increasing in y: cumulative spend cannot
+    // refund itself, and an inverted y-mapping would draw exactly that.
+    for (let i = 1; i < p.pts.length; i++) {
+      expect(p.pts[i]![1]).toBeLessThanOrEqual(p.pts[i - 1]![1] + 1e-9);
+    }
+  });
+
+  test("a landing past 200% is clamped to the top of the box, not to the number", () => {
+    // `landing` is unbounded above — 176 and 349 measured against the real
+    // corpus on a two-hour-old window. The payload keeps the figure; the
+    // RENDERER caps the drawing, and `.when` does not clip, so an uncapped path
+    // is painted across the "% used" text above the card.
+    const hours = Math.round((RESET - NOW) / HOUR);
+    const steep: Array<[number, number]> = [];
+    for (let i = 0; i <= hours; i++) steep.push([NOW + i * HOUR, 40 + i * 2]);
+    const node = chartWith(projectionOf({ points: steep, landing: 349, status: "over" }));
+    for (const p of paths(node)) {
+      for (const [, y] of p.pts) expect(y).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  test("a single-point projection falls back to the ghost line (defensive)", () => {
+    // `points.length === 1` is what `project()` returns once the reset has
+    // passed: the anchor at `now` and no segment. Drawing a path from it yields
+    // an invisible one-point stroke, so the card keeps the line it always drew.
+    //
+    // UNREACHABLE FROM TODAY'S PAYLOAD, and the test is here anyway: `win()` in
+    // `limits.ts` returns null for a window whose `resetsAt` has passed, so that
+    // window never reaches a browser at all. What this guards is the renderer
+    // surviving the shape, not a live path — an earlier comment claimed it was
+    // the live one, which would have made the next reader wire a card to it.
+    const node = chartWith(projectionOf({ points: [[NOW, 40]] }));
+    expect(projPath(node)).toBeUndefined();
+    const ghost = [...node.querySelectorAll<SVGLineElement>("line")].filter(
+      (l) => l.getAttribute("stroke-dasharray") === "2 3",
+    );
+    expect(ghost.length).toBe(1);
+  });
+
+  test("night shading lands on the payload's own epochs, in any zone", () => {
+    // THE defect this shape exists to kill. The payload used to carry 168
+    // hour-of-week SLOT FLAGS and the client re-derived the index in the
+    // BROWSER's zone: a browser nine hours west of the server rotated the whole
+    // set by nine slots and shaded the curve's steepest segments (0.536 %/h
+    // under the shading against 0.310 %/h outside it — the inversion of the
+    // truth) with nothing anywhere reporting an error.
+    //
+    // Ranges are instants, so the assertion is exact and needs no zone at all:
+    // the rect is at x(from) and ends at x(to), by pure epoch arithmetic. There
+    // is no longer any local-time call on this path to drift.
+    const from = NOW + 30 * HOUR;
+    const to = from + 3 * HOUR;
+    const node = chartWith(projectionOf({ dark: [[from, to]] }));
+    const bands = [...node.querySelectorAll<SVGRectElement>("rect")].filter(
+      (r) => r.getAttribute("opacity") === "0.05",
+    );
+    // ONE rect for three contiguous hours, not three: abutting rects under
+    // `preserveAspectRatio: none` show hairline seams between them.
+    expect(bands.length).toBe(1);
+    const span = RESET - START;
+    expect(Number(bands[0]!.getAttribute("x"))).toBeCloseTo(((from - START) / span) * 400, 6);
+    expect(Number(bands[0]!.getAttribute("width"))).toBeCloseTo(((to - from) / span) * 400, 6);
+  });
+
+  test("a missing `dark` field is no shading, never a broken overview", () => {
+    // Version skew: a cached `app.js` against a rolled-back server. The old code
+    // subscripted the field and threw inside `renderLimits`, which does not cost
+    // you a card — it costs you the whole overview.
+    const stale = { ...projectionOf(), dark: undefined } as unknown as Projection;
+    const node = chartWith(stale);
+    expect(node.querySelectorAll("rect").length).toBeGreaterThan(0);
+    expect(
+      [...node.querySelectorAll<SVGRectElement>("rect")].filter(
+        (r) => r.getAttribute("opacity") === "0.05",
+      ).length,
+    ).toBe(0);
+    // And the note lines still speak, from the same stale payload.
+    expect(client.paceNotes(paceOf(stale))[0]!.textContent).toContain("while running");
+  });
+
+  test("the headroom and the night bands never stack on the same pixels", () => {
+    // 0.04 under 0.05 composites to 0.088 — not the 0.05 the key shows, and the
+    // density step landed exactly on the head circle, so the chart grew an edge
+    // at "now" that meant nothing. The headroom is CARVED around the bands, so
+    // every painted pixel carries exactly one weight.
+    const dark: Array<[number, number]> = [
+      [NOW + 5 * HOUR, NOW + 12 * HOUR],
+      [NOW + 29 * HOUR, NOW + 36 * HOUR],
+    ];
+    const node = chartWith(projectionOf({ dark }));
+    const spans = (opacity: string) =>
+      [...node.querySelectorAll<SVGRectElement>("rect")]
+        .filter((r) => r.getAttribute("opacity") === opacity && r.getAttribute("y") === "0")
+        .map((r) => [Number(r.getAttribute("x")), Number(r.getAttribute("width"))] as const)
+        .map(([x, w]) => [x, x + w] as const);
+    const head = spans("0.04");
+    const bands = spans("0.05");
+    expect(bands.length).toBe(2);
+    // Three headroom pieces: now→first band, between the bands, last band→edge.
+    expect(head.length).toBe(3);
+    for (const [hl, hr] of head) {
+      for (const [bl, br] of bands) {
+        // Disjoint: the headroom piece ends before the band starts, or begins
+        // after it ends. Never both painted over the same pixel.
+        expect(hr <= bl + 1e-9 || hl >= br - 1e-9).toBe(true);
+      }
+    }
+    // And together they still tile the whole future: no unpainted gap appeared.
+    const covered = [...head, ...bands]
+      .filter(([l]) => l >= head[0]![0] - 1e-9)
+      .reduce((a, [l, r]) => a + (r - l), 0);
+    expect(covered).toBeCloseTo(400 - head[0]![0], 4);
+  });
+
+  test("shading and the underlay are per-card options, not always-on", () => {
+    const dark: Array<[number, number]> = [[START, RESET]];
+    const on = chartWith(projectionOf({ dark }));
+    const shaded = (n: HTMLElement, opacity: string) =>
+      [...n.querySelectorAll<SVGRectElement>("rect")].filter(
+        (r) => r.getAttribute("opacity") === opacity,
+      ).length;
+    expect(shaded(on, "0.05")).toBe(1);
+    expect(shaded(chartWith(projectionOf({ dark }), false), "0.05")).toBe(0);
+    // …and with no projection there is no profile to shade from, whatever the
+    // option says.
+    expect(shaded(chartWith(null), "0.05")).toBe(0);
+
+    const noUnderlay = client.whenChart(seriesOf([5, 5, 5, 5]), {
+      reset: RESET,
+      usedPct: 40,
+      pace: paceOf(null),
+      underlay: false,
+    })!.node as HTMLElement;
+    expect(shaded(noUnderlay, "0.16")).toBe(0);
+  });
+
+  test("the declared-but-unread options are genuinely no-ops", () => {
+    // `modelFilter` and `axis` are PR 5's, documented as declared-not-read. A
+    // doc comment that has quietly stopped being true is worse than no comment,
+    // so pin it on the drawing: same SVG, byte for byte, with and without them.
+    const draw = (extra: Partial<Parameters<typeof client.whenChart>[1]>) =>
+      (
+        client.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5]), {
+          reset: RESET,
+          usedPct: 40,
+          pace: paceOf(projectionOf({ dark: [[NOW + HOUR, NOW + 4 * HOUR]] })),
+          shading: true,
+          underlay: true,
+          ...extra,
+        })!.node as HTMLElement
+      ).innerHTML;
+    expect(draw({ modelFilter: "claude-opus-5" })).toBe(draw({}));
+    expect(draw({ axis: "hour" })).toBe(draw({ axis: "day" }));
+  });
+
+  test("the key is built from the marks the chart says it drew", () => {
+    // Every row here used to be re-derived from the payload beside the chart
+    // rather than from the chart, and every way the two can disagree, they did.
+    const drawn = drawnWith(projectionOf({ dark: [[NOW + HOUR, NOW + 4 * HOUR]] }));
+    const kinds = drawn.marks.map((m) => m.kind).sort();
+    expect(kinds).toEqual(["evenburn", "projection", "shading", "underlay"]);
+    // The dashed marks carry the dasharray they were STROKED with, so the key
+    // can draw a dashed swatch rather than a solid block for a dashed line.
+    const proj = drawn.marks.find((m) => m.kind === "projection")!;
+    const path = projPath(drawn.node as HTMLElement)!;
+    expect(proj.dash).toBe(path.el.getAttribute("stroke-dasharray"));
+    expect(proj.color).toBe(path.el.getAttribute("stroke")!);
+    expect(proj.opacity).toBe(path.el.getAttribute("opacity")!);
+    expect(drawn.marks.find((m) => m.kind === "evenburn")!.dash).toBe("3 3");
+
+    // No dark hours in the window ⇒ no shading row, even though the option is on
+    // and a projection exists. This is the row that used to appear regardless.
+    expect(drawnWith(projectionOf({ dark: [] })).marks.map((m) => m.kind)).not.toContain("shading");
+    // No projection ⇒ the ghost line, and the key names IT, at ITS opacity.
+    const ghost = drawnWith(null).marks.find((m) => m.kind === "projection")!;
+    expect(ghost.opacity).toBe("0.5");
+  });
+
+  test("formatWhen answers with an instant when the window empties", () => {
+    const empty = Date.parse("2026-08-03T17:33:00.000Z");
+    const p = projectionOf({ emptyAt: empty, status: "over" });
+    const remaining = Math.round((RESET - NOW) / 1000);
+    const text = client.formatWhen(p, remaining);
+    // A weekday and a wall-clock time, plus how much of the window it costs you.
+    expect(text).toMatch(/^empty ~\w+ \d{2}:\d{2} · \d/);
+    expect(text).toContain("before the reset");
+    expect(text).toContain(localHm(new Date(empty)));
+  });
+
+  test("formatWhen names the day for the two days that have names", () => {
+    const p = (ms: number) => projectionOf({ emptyAt: ms, status: "over" });
+    const rem = Math.round((RESET - NOW) / 1000);
+    // "Sat 14:00" three hours from now reads as a week away.
+    const soon = new Date(NOW);
+    soon.setHours(soon.getHours() + 3);
+    expect(client.formatWhen(p(soon.getTime()), rem)).toContain("today ");
+    const tomorrow = new Date(NOW);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    expect(client.formatWhen(p(tomorrow.getTime()), rem)).toContain("tomorrow ");
+  });
+
+  test("formatWhen says `next` for the weekday seven days out", () => {
+    // A weekly window is exactly seven days wide, so its far end lands on
+    // TODAY'S weekday name: a fresh window that empties a week from now says
+    // "Mon" on a Monday, which reads as five minutes ago.
+    const rem = Math.round((RESET - NOW) / 1000);
+    const week = new Date(NOW);
+    week.setDate(week.getDate() + 7);
+    const text = client.formatWhen(projectionOf({ emptyAt: week.getTime() }), rem);
+    const weekday = week.toLocaleDateString(undefined, { weekday: "short" });
+    expect(text).toContain(`next ${weekday} `);
+  });
+
+  test("formatWhen is past tense once the window is already empty", () => {
+    // `project()` pins `emptyAt` to `now` the moment the gauge reads 100%, so
+    // this is the ≥100% card — and "empty ~today 15:38", printed at 15:38, is a
+    // prediction about the past.
+    const rem = Math.round((RESET - NOW) / 1000);
+    const text = client.formatWhen(projectionOf({ emptyAt: NOW, status: "over" }), rem);
+    expect(text).toStartWith(`empty since ${localHm(new Date(NOW))}`);
+    expect(text).not.toContain("~");
+  });
+
+  test("formatWhen drops the countdown clause inside the last minute", () => {
+    // `formatCountdown` answers "now" at or under 30 seconds, and
+    // "· now before the reset" is not a sentence.
+    const p = projectionOf({ emptyAt: NOW + 20 * HOUR, status: "over" });
+    const text = client.formatWhen(p, Math.round((NOW + 20 * HOUR - NOW) / 1000) + 20);
+    expect(text).not.toContain("before the reset");
+    expect(text).toStartWith("empty ~");
+  });
+
+  test("formatWhen keeps the unclamped landing when the window never empties", () => {
+    expect(client.formatWhen(projectionOf({ emptyAt: null, landing: 349 }), 1000)).toBe(
+      "lands ~349% at reset",
+    );
+  });
+
+  test("an empty projection path falls back to the straight-line lines", () => {
+    // `points[0]` is read for "now". An empty array there is not a blank card —
+    // it is a throw inside `renderLimits` that takes the whole overview down.
+    // `project()` always returns the anchor, so this is version skew.
+    const broken = projectionOf({ points: [], emptyAt: NOW + HOUR });
+    const [rates, verdict] = client.paceNotes(paceOf(broken));
+    expect(rates!.textContent).toBe("0.7%/h now (≈ $8.00/h) · 0.8%/h to spare");
+    expect(verdict!.textContent).toContain("lands ~92% at reset");
+    // And called directly it still answers rather than throwing: `landing` needs
+    // no anchor, so it is the one figure a pathless projection can still print.
+    expect(client.formatWhen(broken, 1000)).toBe(`lands ~${Math.round(broken.landing)}% at reset`);
+  });
+
+  test("the projection's note lines are $/RUNNING hour, and say what they know", () => {
+    const [rates, verdict] = client.paceNotes(paceOf(projectionOf()));
+    expect(rates!.textContent).toBe("≈ $12.40/h while running · $8.10/h to spare");
+    // The risk this clause exists to cover: the card would otherwise read as a
+    // measurement of the week ahead rather than a projection off four weeks of
+    // habit.
+    expect(rates!.title).toContain("last 4 weeks");
+    // The pill takes the PROJECTION's status, not the pace's ("tight" here), so
+    // it cannot contradict the sentence it introduces.
+    expect(verdict!.querySelector(".pace-pill")!.className).toBe("pace-pill ok");
+    expect(verdict!.textContent).toContain("lands ~");
+  });
+
+  test("a window without a projection keeps today's two lines verbatim", () => {
+    // The 5-hour and Fable cards, and any weekly window before the status line
+    // first reports 1%. Structural, not literal: `now` vs `avg` and the inline
+    // $/h both depend on the basis.
+    const [rates, verdict] = client.paceNotes(paceOf(null));
+    expect(rates!.textContent).toBe("0.7%/h now (≈ $8.00/h) · 0.8%/h to spare");
+    expect(verdict!.querySelector(".pace-pill")!.className).toBe("pace-pill tight");
+    expect(verdict!.textContent).toContain("lands ~92% at reset");
+    expect(rates!.title).not.toContain("last 4 weeks");
+  });
+
+  test("the null-budget window (0% used) still gets today's lines", () => {
+    // `estimateLimit` returns null at `usedPercentage: 0`, so there is no
+    // budget, no projection, and every $ figure on the block is null. The card
+    // must still render both lines rather than printing "≈ $NaN/h".
+    const bare: Pace = {
+      ...paceOf(null),
+      avgPctPerHour: 0,
+      recentPctPerHour: null,
+      basis: "average",
+      projectedEndPercentage: 0,
+      averageProjectedEndPercentage: 0,
+      status: "ok",
+      allowanceUSDPerHour: null,
+      recentUSDPerHour: null,
+      allowanceTokensPerHour: null,
+      recentTokensPerHour: null,
+    };
+    const [rates, verdict] = client.paceNotes(bare);
+    expect(rates!.textContent).toBe("0%/h avg · 0.8%/h to spare");
+    expect(rates!.textContent).not.toContain("NaN");
+    expect(verdict!.textContent).toContain("lands ~0% at reset");
   });
 });
 

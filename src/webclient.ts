@@ -101,6 +101,7 @@ import {
   type Limits,
   type Live,
   type Pace,
+  type Projection,
 } from "./liveview";
 import { readPref, writePref } from "./pref";
 // The SEARCH PALETTE, on the same terms as the sheet and the live panel: its own
@@ -739,7 +740,7 @@ function limitCard(opts: {
   tickFraction?: number | null;
   /**
    * Drawn INSTEAD of the flat bar when present (the weekly card's burn-up
-   * chart — see `weeklyWhenChart`). It carries the same three readings the bar
+   * chart — see `whenChart`). It carries the same three readings the bar
    * does, over time rather than at a point: the fill becomes the curve, the
    * projection ghost becomes the dashed continuation, the on-track tick becomes
    * the even-burn diagonal. Passing both would say the same thing twice.
@@ -846,10 +847,139 @@ const PACE_PILL_TEXT: Record<Pace["status"], string> = {
  * Line one compares the two rates that matter (what you're burning vs what you
  * may burn to reach the reset at exactly 100%); line two turns that into the
  * verdict: where you land at the reset, or how long before you hit the wall.
- * Rates are in % of the window per hour so they're directly comparable to the
- * gauge above; the $ and token equivalents ride in the hover title.
+ *
+ * TWO SHAPES, selected by `p.projection` and NOT by which card is asking. The
+ * hour-by-hour model answers both questions in better units — dollars per hour
+ * you are actually running, and an instant rather than a duration — so a window
+ * that carries one says it that way. Every window that does not (the 5-hour
+ * card, Fable, and any weekly window whose budget could not be back-extrapolated
+ * yet, i.e. from the reset until the status line first reports 1%) keeps the
+ * straight-line rate lines below, unchanged.
+ *
+ * Exported for `test/webclient.test.ts` only — three cards share it and the
+ * branch is the whole point, so which shape each one gets is worth pinning.
  */
-function paceNotes(p: Pace): HTMLElement[] {
+export function paceNotes(p: Pace): HTMLElement[] {
+  // The projection also has to HAVE a path before the lines below can speak:
+  // they name an instant relative to `points[0]`, and an empty array there is
+  // not a blank card, it is a throw inside `renderLimits` that takes the entire
+  // overview down with it. `project()` always returns at least the anchor, so
+  // this covers version skew (a cached `app.js` against a rolled-back server)
+  // rather than a shape the current server can produce.
+  const proj = p.projection;
+  return proj && proj.points.length > 0 ? projectionNotes(p, proj) : rateNotes(p);
+}
+
+/**
+ * The projection's verdict text: an INSTANT you can sanity-check against your
+ * own evening, not a duration you have to add to the clock in your head. "empty
+ * in 22h" at 23:00 means 03:00, which is the hour the model is most confident
+ * you will not be working.
+ *
+ * `remainingSeconds` comes from the same `Pace` block, so the "before the reset"
+ * clause is the gap between two server-side instants rather than anything read
+ * off the browser clock.
+ *
+ * THREE SENTENCES, not one with holes in it:
+ *
+ *   * `lands ~N% at reset` when the curve never reaches the cap.
+ *   * `empty since 15:38` when it already has — `project()` pins `emptyAt` to
+ *     `now` the moment the gauge reads 100%, and the future tense ("empty
+ *     ~today 15:38", printed at 15:38) is a prediction about the past.
+ *   * `empty ~tomorrow 09:12 · 1d 4h before the reset` otherwise, with the
+ *     trailing clause dropped inside the last minute: `formatCountdown` answers
+ *     "now" at or under 30 seconds, and "· now before the reset" is not a
+ *     sentence.
+ */
+export function formatWhen(p: Projection, remainingSeconds: number): string {
+  const nowMs = p.points[0]?.[0];
+  // The `nowMs` half is defensive only — `paceNotes` never routes an empty path
+  // here. Without an anchor there is no "now" to name an instant against, so
+  // fall back to the one figure that needs none.
+  if (p.emptyAt === null || nowMs === undefined) {
+    return `lands ~${Math.round(p.landing)}% at reset`;
+  }
+  const resetMs = nowMs + remainingSeconds * 1000;
+  const gapSec = Math.max(0, (resetMs - p.emptyAt) / 1000);
+  const before = gapSec > 60 ? ` · ${formatCountdown(gapSec)} before the reset` : "";
+  if (p.emptyAt <= nowMs) return `empty since ${localHm(new Date(p.emptyAt))}${before}`;
+  return `empty ~${clockAt(p.emptyAt, nowMs)}${before}`;
+}
+
+/**
+ * A future instant as a weekday and a time — "Mon 19:33". Named relatively for
+ * the two days a reader would otherwise have to count to ("today"/"tomorrow"),
+ * since a weekly window is at most seven days wide and a bare "Fri 19:33" three
+ * hours from now reads as a week away.
+ *
+ * And "next" at the far end, for the same reason from the other side: a weekly
+ * window is exactly seven days wide, so the day it can least afford to be vague
+ * about is the one that carries TODAY'S weekday name. A window that opened this
+ * morning and empties a week out says "Mon" on a Monday, which reads as five
+ * minutes ago. Seven days is the only collision the span allows.
+ */
+function clockAt(ms: number, nowMs: number): string {
+  const d = new Date(ms);
+  const hm = localHm(d);
+  const days = Math.round(
+    (new Date(ms).setHours(0, 0, 0, 0) - new Date(nowMs).setHours(0, 0, 0, 0)) / 86_400_000,
+  );
+  if (days === 0) return `today ${hm}`;
+  if (days === 1) return `tomorrow ${hm}`;
+  const weekday = d.toLocaleDateString(undefined, { weekday: "short" });
+  return days >= 7 ? `next ${weekday} ${hm}` : `${weekday} ${hm}`;
+}
+
+/**
+ * The hour-by-hour model's two lines. Both numbers on line one share a
+ * denominator — hours you were actually RUNNING — so "what I burn" and "what I
+ * may burn" are finally the same kind of number; the straight-line pair below
+ * compares a 24 h average against a wall-clock allowance, which is why they had
+ * to be read as a ratio rather than a difference.
+ *
+ * The pill takes the PROJECTION's status, not the pace's: it sits immediately in
+ * front of the projection's verdict, and a pill disagreeing with the sentence it
+ * introduces is worse than either verdict alone.
+ */
+function projectionNotes(p: Pace, proj: Projection): HTMLElement[] {
+  const rates = el(
+    "div",
+    { class: "limit-note" },
+    `≈ ${formatUsd(proj.ratePerRunningHour)}/h while running · ` +
+      `${formatUsd(proj.sparePerRunningHour)}/h to spare`,
+  );
+  // Both lines say what the number IS rather than what it would be in the happy
+  // case, because both denominators have a floor and a young window sits on it:
+  // the rate divides by `max(1, running hours so far)` and the allowance by
+  // `max(0.5, running hours the model still expects`. Naming the floor is the
+  // difference between an odd-looking figure and an unexplained one — "over the
+  // hours that actually burned" is simply false on a window forty minutes old.
+  rates.title = [
+    `${formatUsd(proj.ratePerRunningHour)}/h — everything spent this window over the hours ` +
+      `that burned, counting at least one (a window younger than that is not extrapolated)`,
+    `${formatUsd(proj.sparePerRunningHour)}/h — what is left of the budget over the running ` +
+      `hours the model still expects, counting at least half an hour (so a week that ends in ` +
+      `hours you never work reports a large but finite allowance, not an infinite one)`,
+    // What the model is entitled to claim, said on the card's own hover: it
+    // predicts which HOURS burn from four weeks of your rhythm, so it is a
+    // statement about your habits and not a measurement of the week ahead.
+    "projected hour by hour from the last 4 weeks' rhythm",
+    `at the straight-line rate instead: ~${Math.round(p.projectedEndPercentage)}% at reset`,
+  ].join("\n");
+
+  const verdict = el("div", { class: "limit-note" });
+  verdict.append(el("span", { class: `pace-pill ${proj.status}` }, PACE_PILL_TEXT[proj.status]));
+  verdict.append(document.createTextNode(" " + formatWhen(proj, p.remainingSeconds)));
+  return [rates, verdict];
+}
+
+/**
+ * The straight-line rate lines — what every card printed before the projection
+ * existed, and what every card without one still prints. Rates are in % of the
+ * window per hour so they're directly comparable to the gauge above; the $ and
+ * token equivalents ride in the hover title.
+ */
+function rateNotes(p: Pace): HTMLElement[] {
   const rate = p.recentPctPerHour ?? p.avgPctPerHour;
   // The $/h sits inline rather than in the title: "0.7%/h" is the number that
   // compares to the gauge, but "≈$8/h" is the one that means something on its
@@ -947,11 +1077,94 @@ export const WHEN_TOP_PAD = 4;
  * glyph is ever scaled.
  */
 const WHEN_W = 400;
+/**
+ * Opacity of the night bands, named because the key has to render the SAME
+ * weight — a key whose swatch is darker than the band is a key to a different
+ * chart, and 0.05 is faint enough that a literal repeated three lines apart
+ * drifts without anyone seeing it.
+ */
+const DARK_OPACITY = 0.05;
+/** Opacity of the per-bucket spend columns, shared with the key for that reason. */
+const UNDERLAY_OPACITY = 0.16;
 
 /**
- * The weekly card's burn-up chart, which REPLACES that card's flat bar (the 5h
- * and Fable cards keep theirs). x is time across the real reset-to-reset
- * window; y is 0–100% of the limit; the curve is cumulative spend.
+ * What one card's burn-up chart draws, beyond the series itself.
+ *
+ * STRUCTURAL rather than a `LimitWindow`, deliberately and while there is still
+ * one caller: the Fable card's gauge is an `estimate` block, not a window, and
+ * the 5-hour card wants the same chart with a different grid. Passing the three
+ * readings the chart actually uses — the reset instant, the measured
+ * percentage, the pacing block — is what lets those two adopt it without either
+ * of them inventing a `LimitWindow` to satisfy a parameter.
+ */
+export interface WhenChartOptions {
+  /** The window's reset instant, epoch MS (`LimitWindow.resetsAt` is seconds). */
+  reset: number;
+  /** The measured percentage the curve is scaled to end on. */
+  usedPct: number;
+  /** Drives the projection: the curve when it carries one, else the ghost line. */
+  pace: Pace | null;
+  /**
+   * Restrict the drawing to one model. **DECLARED FOR PR 5, NOT YET READ** —
+   * the Fable card is the one that needs it and it lands with that card.
+   * Passing it today is a NO-OP: the chart draws the whole series either way,
+   * and `test/webclient.test.ts` pins that the SVG is byte-identical with and
+   * without it, so this comment cannot quietly stop being true.
+   */
+  modelFilter?: string;
+  /** Shade the hours you normally do not work (needs `pace.projection.dark`). */
+  shading?: boolean;
+  /** Draw the per-bucket spend columns under the curve. */
+  underlay?: boolean;
+  /**
+   * The time grid. **DECLARED FOR PR 5, NOT YET READ**, and optional for the
+   * same reason `modelFilter` is: a required option nothing reads is a parameter
+   * a caller has to guess a value for. "hour" is the five-hour card's — a
+   * five-hour window drawn on midnight gridlines has no gridlines, and its axis
+   * wants `14`/`15` rather than `WE`. Today the grid is always the day one,
+   * whichever value is passed, and the same test pins that.
+   */
+  axis?: "day" | "hour";
+}
+
+/**
+ * One mark the chart ACTUALLY DREW, returned so the key beside it can be built
+ * from the drawing rather than from a second reading of the same payload.
+ *
+ * The legend used to be assembled from the caller's own flags, and every way
+ * those two can disagree, they did: a solid swatch for a dashed line, a `0.5`
+ * ghost against a `0.75` block, a "hours you rarely work" row on a chart with
+ * no dark hours in its window, a colour expression re-derived from `landing`
+ * beside a stroke that took its colour from somewhere else. Returning the marks
+ * makes the key a RENDERING of the chart instead of a claim about it.
+ */
+export interface WhenMark {
+  /** What was drawn. Stable identifier for tests; the label is the prose. */
+  kind: "projection" | "evenburn" | "shading" | "underlay";
+  label: string;
+  /** The exact `stroke`/`fill` the mark carries. */
+  color: string;
+  /** The exact opacity the mark carries, so the swatch is the same weight. */
+  opacity: string;
+  /**
+   * The mark's `stroke-dasharray`, or null for a filled area. A dashed line
+   * gets a dashed swatch drawn with THIS array — a solid block cannot say
+   * "dashed", and the chart's two dashed marks ("2 3" and "3 3") are told apart
+   * by their pattern as much as by their hue.
+   */
+  dash: string | null;
+}
+
+/** A drawn chart and the key to it. */
+export interface WhenChart {
+  node: Node;
+  marks: WhenMark[];
+}
+
+/**
+ * A card's burn-up chart, which REPLACES that card's flat bar. x is time across
+ * the real reset-to-reset window; y is 0–100% of the limit; the curve is
+ * cumulative spend.
  *
  * The flat bar can only ever answer "how much" and "on pace?" — a week burned
  * in two days and a week burned evenly draw the IDENTICAL bar. This answers
@@ -971,13 +1184,18 @@ const WHEN_W = 400;
  * disagree with the gauge.
  *
  * Returns null when the shape cannot be trusted — no window, no spend, or a
- * degenerate span — and the card falls back to the plain bar.
+ * degenerate span — and the card falls back to the plain bar. Otherwise the
+ * node AND the marks it drew, so the key can be built from the drawing (see
+ * `WhenMark`).
  */
-export function weeklyWhenChart(series: RecentModelSeries | null, w: LimitWindow): Node | null {
+export function whenChart(
+  series: RecentModelSeries | null,
+  opts: WhenChartOptions,
+): WhenChart | null {
   if (!series || series.buckets.length === 0) return null;
   const startMs = Date.parse(series.sinceIso);
   const nowMs = Date.parse(series.generatedAt);
-  const resetMs = w.resetsAt * 1000;
+  const resetMs = opts.reset;
   const spanMs = resetMs - startMs;
   if (!Number.isFinite(startMs) || !Number.isFinite(nowMs) || !(spanMs > 0)) return null;
 
@@ -991,7 +1209,8 @@ export function weeklyWhenChart(series: RecentModelSeries | null, w: LimitWindow
   // perfectly well on its own.
   if (!(total > 0) || !(maxCost > 0)) return null;
 
-  const used = w.usedPercentage;
+  const used = opts.usedPct;
+  const proj = opts.pace?.projection ?? null;
   const color = gaugeColor(used);
   const x = (ms: number) => ((ms - startMs) / spanMs) * WHEN_W;
   const plotH = WHEN_H - WHEN_TOP_PAD;
@@ -1012,20 +1231,85 @@ export function weeklyWhenChart(series: RecentModelSeries | null, w: LimitWindow
     height: String(WHEN_H),
   });
 
+  const marks: WhenMark[] = [];
+
+  // The hours you normally do not work, from the projection's four-week profile.
+  // This is what stops the flat stretches in the curve reading as a stalled
+  // model: they are nights, and the shading says the model KNOWS they are
+  // nights. Drawn under the gridlines and everything else — it is a background,
+  // and the curve stays the reading.
+  //
+  // Whole window, not just the future: the same rhythm explains last Tuesday's
+  // plateau in the measured curve as explains next Tuesday's in the projection.
+  //
+  // The ranges arrive as EPOCHS (`[startMs, endMs)`), already merged by the
+  // server. They used to arrive as 168 hour-of-week slot flags for this function
+  // to re-index in the BROWSER's zone, which shaded the wrong instants whenever
+  // the two zones differed — see `Projection.dark`. `?? []` rather than a
+  // subscript, because a cached `app.js` against a rolled-back server would
+  // otherwise throw here and take the whole overview render with it.
+  const darkPx: Array<[number, number]> = [];
+  if (opts.shading) {
+    for (const [from, to] of proj?.dark ?? []) {
+      const left = Math.max(0, x(from));
+      const right = Math.min(WHEN_W, x(to));
+      if (right <= left) continue;
+      darkPx.push([left, right]);
+      svg.append(
+        svgEl("rect", {
+          x: String(left),
+          y: "0",
+          width: String(right - left),
+          height: String(WHEN_H),
+          fill: "var(--fg)",
+          opacity: String(DARK_OPACITY),
+        }),
+      );
+    }
+    if (darkPx.length > 0) {
+      marks.push({
+        kind: "shading",
+        label: "hours you rarely work",
+        color: "var(--fg)",
+        opacity: String(DARK_OPACITY),
+        dash: null,
+      });
+    }
+  }
+
   // Everything right of "now" is the part of the window still to come. Shaded,
   // not cropped: the empty space IS the headroom, and cropping it would make a
   // week that is nearly over look like a week that is nearly full.
+  //
+  // Drawn as the headroom MINUS the night bands rather than as one rect over
+  // them. Two translucent rects stack — 0.04 under 0.05 composites to 0.088,
+  // which is not the 0.05 the key shows, and the step where the stack begins
+  // lands exactly on the head of the curve, so the chart grew a density edge at
+  // "now" that means nothing. Carved, every painted pixel carries exactly one of
+  // the two weights.
   if (nowX < WHEN_W) {
-    svg.append(
-      svgEl("rect", {
-        x: String(nowX),
-        y: "0",
-        width: String(WHEN_W - nowX),
-        height: String(WHEN_H),
-        fill: "var(--fg)",
-        opacity: "0.04",
-      }),
-    );
+    let cursor = nowX;
+    const gaps: Array<[number, number]> = [];
+    for (const [left, right] of darkPx) {
+      if (right <= cursor) continue;
+      if (left > cursor) gaps.push([cursor, Math.min(left, WHEN_W)]);
+      cursor = Math.max(cursor, right);
+      if (cursor >= WHEN_W) break;
+    }
+    if (cursor < WHEN_W) gaps.push([cursor, WHEN_W]);
+    for (const [left, right] of gaps) {
+      if (right <= left) continue;
+      svg.append(
+        svgEl("rect", {
+          x: String(left),
+          y: "0",
+          width: String(right - left),
+          height: String(WHEN_H),
+          fill: "var(--fg)",
+          opacity: "0.04",
+        }),
+      );
+    }
   }
   for (const ms of dayBoundaries(startMs, resetMs)) {
     const dx = x(ms);
@@ -1050,34 +1334,54 @@ export function weeklyWhenChart(series: RecentModelSeries | null, w: LimitWindow
   // burst on the total, these show its intensity. Deliberately low-contrast —
   // they are texture, and the curve is the reading.
   const colW = Math.max(1, (bucketMs / spanMs) * WHEN_W - 0.6);
-  series.buckets.forEach((b, i) => {
-    if (costs[i]! <= 0) return;
-    const h = Math.max(0.75, (costs[i]! / maxCost) * (WHEN_H * 0.55));
-    // Clipped to the left edge, because the first bucket can START BEFORE the
-    // window does: `recentByModelBuckets` floors bucket starts onto the global
-    // bucket grid, so `buckets[0].start` precedes `sinceIso` by up to one
-    // bucket — a live overhang, not a theoretical one: `weeklyWindowStartISO`
-    // narrows the start to an arbitrary instant, and the five-hour card this
-    // chart is being generalised toward resets on a 5/10-minute grid (live
-    // snapshot: `resets_at % 3600 = 600`). Unclipped that column lands at a
-    // negative x and — again, overflow:visible — paints outside the chart.
-    const cx = x(Date.parse(b.start));
-    const left = Math.max(0, cx);
-    const w = colW - (left - cx);
-    if (w <= 0) return;
-    svg.append(
-      svgEl("rect", {
-        x: String(left), y: String(WHEN_H - h),
-        width: String(w), height: String(h),
-        fill: "var(--fg)", opacity: "0.16",
-      }),
-    );
-  });
+  let columns = 0;
+  if (opts.underlay) {
+    series.buckets.forEach((b, i) => {
+      if (costs[i]! <= 0) return;
+      const h = Math.max(0.75, (costs[i]! / maxCost) * (WHEN_H * 0.55));
+      // Clipped to the left edge, because the first bucket can START BEFORE the
+      // window does: `recentByModelBuckets` floors bucket starts onto the global
+      // bucket grid, so `buckets[0].start` precedes `sinceIso` by up to one
+      // bucket — a live overhang, not a theoretical one: `weeklyWindowStartISO`
+      // narrows the start to an arbitrary instant, and the five-hour card this
+      // chart is being generalised toward resets on a 5/10-minute grid (live
+      // snapshot: `resets_at % 3600 = 600`). Unclipped that column lands at a
+      // negative x and — again, overflow:visible — paints outside the chart.
+      const cx = x(Date.parse(b.start));
+      const left = Math.max(0, cx);
+      const w = colW - (left - cx);
+      if (w <= 0) return;
+      columns += 1;
+      svg.append(
+        svgEl("rect", {
+          x: String(left),
+          y: String(WHEN_H - h),
+          width: String(w),
+          height: String(h),
+          fill: "var(--fg)",
+          opacity: String(UNDERLAY_OPACITY),
+        }),
+      );
+    });
+  }
+  if (columns > 0) {
+    marks.push({
+      kind: "underlay",
+      label: "spend per hour",
+      color: "var(--fg)",
+      opacity: String(UNDERLAY_OPACITY),
+      dash: null,
+    });
+  }
 
   // The even-burn budget: where the curve would run if the cap were spent at a
   // constant rate from reset to reset. Above the line is ahead of budget. This
   // is the same reference the flat bar drew as a single tick — as a line it
   // reads for the whole week instead of only for right now.
+  //
+  // In the key, and it has to be: it is the SECOND dashed line on the chart, all
+  // but parallel to the projection, and hue was the only thing telling them
+  // apart.
   svg.append(
     svgEl("line", {
       x1: "0", x2: String(WHEN_W), y1: String(y(0)), y2: String(y(100)),
@@ -1085,6 +1389,13 @@ export function weeklyWhenChart(series: RecentModelSeries | null, w: LimitWindow
       "stroke-dasharray": "3 3", "vector-effect": "non-scaling-stroke",
     }),
   );
+  marks.push({
+    kind: "evenburn",
+    label: "even burn to the reset",
+    color: "var(--fg)",
+    opacity: "0.3",
+    dash: "3 3",
+  });
 
   // The curve itself, sampled at bucket ENDS (a bucket's spend has landed by
   // the time it closes, not when it opens) with the last point pulled back to
@@ -1108,19 +1419,59 @@ export function weeklyWhenChart(series: RecentModelSeries | null, w: LimitWindow
     }),
   );
 
-  // Where the current rate lands at the reset — the projection the bar drew as
-  // a ghost segment, here as the continuation of the curve it actually
-  // continues. Colored by the projection so a run at the cap goes red before
-  // the curve does.
-  const proj = w.pace?.projectedEndPercentage;
-  if (proj !== null && proj !== undefined && nowX < WHEN_W) {
+  // Where the window is heading, as the continuation of the curve it actually
+  // continues. Two drawings of the same claim:
+  //
+  //   * with a projection, the model's own hour-by-hour PATH — flat through the
+  //     hours it does not expect you to work, steep through the ones it does.
+  //     `y()` already clamps to the top of the box, which is the renderer's half
+  //     of the payload's "landing is unbounded, cap the bar and keep the number"
+  //     contract: the verdict underneath prints the real figure.
+  //   * without one, the straight line to `projectedEndPercentage` — the ghost
+  //     the bar drew, unchanged. That is the live path for every card that has
+  //     no projection. It ALSO covers a projection whose `points` is the single
+  //     anchor a passed reset returns — defensively: `limits.ts`'s `win()` drops
+  //     a window whose `resetsAt` has passed before it is serialised, so that
+  //     shape cannot reach a browser from today's payload.
+  //
+  // Still dashed, and that is not an oversight: a solid stroke is the
+  // prototype's, where a P10–P90 band carries the uncertainty. Until that band
+  // ships, the dashes are the only thing on the chart saying this half is a
+  // prediction. Which is exactly why the mark goes into the key with its
+  // dasharray and its own colour rather than as a solid block in a colour
+  // re-derived from the payload.
+  const landing = opts.pace?.projectedEndPercentage;
+  const heading = (color: string, opacity: string) =>
+    marks.push({
+      kind: "projection",
+      label: "where it is heading",
+      color,
+      opacity,
+      dash: "2 3",
+    });
+  if (proj && proj.points.length > 1) {
+    const pd = proj.points
+      .map(([t, pct], i) => `${i ? "L" : "M"}${x(t).toFixed(2)} ${y(pct).toFixed(2)}`)
+      .join(" ");
+    const stroke = gaugeColor(proj.landing);
+    svg.append(
+      svgEl("path", {
+        d: pd, fill: "none", stroke, opacity: "0.75",
+        "stroke-width": "1.5", "stroke-dasharray": "2 3", "stroke-linejoin": "round",
+        "vector-effect": "non-scaling-stroke",
+      }),
+    );
+    heading(stroke, "0.75");
+  } else if (landing !== null && landing !== undefined && nowX < WHEN_W) {
+    const stroke = gaugeColor(landing);
     svg.append(
       svgEl("line", {
-        x1: String(nowX), x2: String(WHEN_W), y1: String(y(used)), y2: String(y(proj)),
-        stroke: gaugeColor(proj), opacity: "0.5", "stroke-width": "1.5",
+        x1: String(nowX), x2: String(WHEN_W), y1: String(y(used)), y2: String(y(landing)),
+        stroke, opacity: "0.5", "stroke-width": "1.5",
         "stroke-dasharray": "2 3", "vector-effect": "non-scaling-stroke",
       }),
     );
+    heading(stroke, "0.5");
   }
   // The head of the curve == the number printed above the chart.
   svg.append(
@@ -1128,12 +1479,13 @@ export function weeklyWhenChart(series: RecentModelSeries | null, w: LimitWindow
   );
 
   const wrap = el("div", { class: "when-wrap" });
+  // The even-burn diagonal used to be named here and nowhere else; it is a key
+  // row now, so the hover is back to the two things a key cannot carry.
   wrap.title =
     `${formatUsd(total)} spent across this window, oldest to newest; ` +
-    `the curve is scaled to end on the measured ${Math.round(used)}%. ` +
-    `Dashed diagonal: even burn to the reset.`;
+    `the curve is scaled to end on the measured ${Math.round(used)}%.`;
   wrap.append(svg, dayAxis(startMs, resetMs, nowMs));
-  return wrap;
+  return { node: wrap, marks };
 }
 
 /**
@@ -1185,9 +1537,88 @@ function dayAxis(startMs: number, endMs: number, nowMs: number): HTMLElement {
   return ax;
 }
 
+/**
+ * Reading order for the key, independent of the order the chart happens to paint
+ * in (backgrounds first, curve last). The prediction is the row a reader is
+ * looking for; the reference line it is easiest to confuse with comes next; the
+ * two textures are last because they are texture.
+ */
+const WHEN_MARK_ORDER: WhenMark["kind"][] = ["projection", "evenburn", "shading", "underlay"];
+
+/**
+ * The key to the chart, built from the marks the chart REPORTED DRAWING rather
+ * than from the flags the caller passed it. That is the whole design of it: the
+ * previous version re-derived every row from the payload and was wrong four
+ * separate ways at once — a solid block for a dashed line, `0.75` beside a
+ * stroke drawn at `0.5`, a "hours you rarely work" row on a window with no dark
+ * hours in it, and a "where it is heading" row on a card whose chart never drew
+ * one. A key that cannot be built without the drawing cannot describe a
+ * different drawing.
+ *
+ * Built from the existing `.recent-legend` / `.recent-legend-row` /
+ * `.recent-swatch` trio the by-model legends use, so it ships no CSS at all —
+ * the stylesheet has no compiler and this PR adds nothing to it. Two inline
+ * departures, both per-card rather than per-class: the swatches are widened so
+ * that a 0.05 fill has enough area to be seen at all, and the block's own 14px
+ * bottom margin is dropped (it sits above `.limit-note`, whose 8px top margin
+ * would stack with it into a 22px hole under the chart).
+ *
+ * Returns null when nothing was drawn worth naming, so an empty `.recent-legend`
+ * never takes up a row of the card.
+ */
+function whenLegend(marks: WhenMark[]): HTMLElement | null {
+  if (marks.length === 0) return null;
+  const legend = el("div", { class: "recent-legend" });
+  legend.style.margin = "8px 0 0";
+  const ordered = [...marks].sort(
+    (a, b) => WHEN_MARK_ORDER.indexOf(a.kind) - WHEN_MARK_ORDER.indexOf(b.kind),
+  );
+  for (const m of ordered) {
+    legend.append(el("div", { class: "recent-legend-row" }, whenSwatch(m), m.label));
+  }
+  return legend;
+}
+
+/** One key swatch: a filled block, or a short line carrying the mark's own dashes. */
+function whenSwatch(m: WhenMark): HTMLElement | SVGElement {
+  if (m.dash === null) {
+    const block = el("div", { class: "recent-swatch" });
+    block.style.background = m.color;
+    block.style.opacity = m.opacity;
+    block.style.width = "20px";
+    return block;
+  }
+  const line = svgEl("svg", {
+    class: "recent-swatch",
+    viewBox: "0 0 20 10",
+    preserveAspectRatio: "none",
+  });
+  // `.recent-swatch` is a 10px square; a dash pattern needs the length.
+  (line as unknown as HTMLElement).style.width = "20px";
+  line.append(
+    svgEl("line", {
+      x1: "0",
+      x2: "20",
+      y1: "5",
+      y2: "5",
+      stroke: m.color,
+      opacity: m.opacity,
+      "stroke-width": "2",
+      "stroke-dasharray": m.dash,
+    }),
+  );
+  return line;
+}
+
 /** Card for a measured status-line window (5h session / weekly all-models). */
-function windowCard(label: string, w: LimitWindow | null, when?: Node | null): HTMLElement {
+function windowCard(
+  label: string,
+  w: LimitWindow | null,
+  when?: Node | null,
+  legend?: Node | null,
+): HTMLElement {
   const notes: (string | Node)[] = [];
+  if (when && legend) notes.push(legend);
   if (w?.estimate) {
     notes.push(
       `≈ ${formatUsd(w.estimate.costRemainingUSD)} · ` +
@@ -1262,8 +1693,17 @@ function fableCard(f: Limits["fable"]): HTMLElement {
 /**
  * POST one Desktop reading; the server refits the window's line, persists it,
  * and returns the fresh limits payload. Re-render in place from that payload —
- * only the history panel needs one extra fetch; the rest of the overview
- * caches are untouched (no reason to refetch summary/projects/etc.).
+ * only the history panel and the weekly chart's series need an extra fetch; the
+ * rest of the overview caches are untouched (no reason to refetch
+ * summary/projects/etc.).
+ *
+ * THE SERIES HAS TO COME WITH IT. The weekly card draws two things on one set of
+ * axes: the measured curve, from `weeklySeries`, and the projection, from
+ * `limits`. Replacing only the second on a tab that has been open for a while
+ * leaves the projection's head at a fresh `now` and the measured curve's head
+ * wherever the last poll left it — a visible gap between two marks that are
+ * supposed to meet at the head circle, on the one code path a user triggers by
+ * hand and then stares at.
  */
 async function submitCalibration(pct: number): Promise<void> {
   const r = await fetch("/api/limits/calibrate", {
@@ -1274,6 +1714,11 @@ async function submitCalibration(pct: number): Promise<void> {
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error((body as any)?.error ?? `HTTP ${r.status}`);
   limits = body as Limits;
+  // Same bargain as `loadOverview`: the chart is an extra on a gauge that works
+  // without it, so a failed refetch keeps the series we already had rather than
+  // failing the calibration the user actually asked for.
+  const wk = await getJSON<RecentModelSeries>(WEEKLY_SERIES_URL).catch(() => null);
+  if (wk) weeklySeries = wk;
   calHistory = (await getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration")).weeks;
   void renderRoute();
 }
@@ -1480,13 +1925,27 @@ function renderLimits(l: Limits): HTMLElement {
   // argument). 5h and Fable pair off above it,
   // both of which are a number and a bar and neither of which reads worse
   // narrow. So the layout change is an APPEND ORDER, not a CSS rewrite.
+  // The weekly window's chart, and the key to the marks IT SAYS it drew — so a
+  // card that fell back to its flat bar cannot ship a key to a chart that is not
+  // there, and a key row cannot name a mark the chart skipped.
+  const weekly = s.sevenDay;
+  const weeklyChart = weekly
+    ? whenChart(weeklySeries, {
+        reset: weekly.resetsAt * 1000,
+        usedPct: weekly.usedPercentage,
+        pace: weekly.pace,
+        shading: true,
+        underlay: true,
+      })
+    : null;
   cards.append(
     windowCard("5-hour session", s.fiveHour),
     fableCard(l.fable),
     windowCard(
       "Weekly · all models",
-      s.sevenDay,
-      s.sevenDay ? weeklyWhenChart(weeklySeries, s.sevenDay) : null,
+      weekly,
+      weeklyChart?.node ?? null,
+      weeklyChart ? whenLegend(weeklyChart.marks) : null,
     ),
   );
   wrap.append(cards);
@@ -3386,13 +3845,21 @@ let recent: RecentUsage | null = null;
 let series: RecentModelSeries | null = null;
 /**
  * The by-model series over the WEEKLY limit window specifically — the weekly
- * gauge's burn-up chart (`weeklyWhenChart`). Deliberately separate from
+ * gauge's burn-up chart (`whenChart`). Deliberately separate from
  * `series`, which follows the shared activity-window toggle: this chart is the
  * weekly limit card's own body, so it has to stay pinned to the reset-to-reset
  * window whatever the toggle says, and it must not re-fetch when the toggle
  * moves. Null when the fetch failed — the card falls back to its flat bar.
  */
 let weeklySeries: RecentModelSeries | null = null;
+/**
+ * The one request that fills `weeklySeries`, spelled once because two call sites
+ * load it — the overview poll and a hand-entered calibration, which has to
+ * refresh the measured curve alongside the projection it just moved. Two
+ * literals is how the two heads drift apart. See `loadOverview` for why
+ * `bucket=60` rather than the route's own ladder.
+ */
+const WEEKLY_SERIES_URL = "/api/recent-series?window=weekly&bucket=60";
 let delegation: Delegation | null = null;
 let concurrency: Concurrency | null = null;
 /**
@@ -3491,9 +3958,7 @@ async function loadOverview(token: number): Promise<void> {
   // hand a full week 3-hour columns: 56 of them across a chart this wide is a
   // staircase where the curve should read as a shape. 169 columns / ~38 KB on a
   // complete week, measured — against 57 / 15 KB at the ladder's 180.
-  const weeklyPromise = getJSON<RecentModelSeries>(
-    "/api/recent-series?window=weekly&bucket=60",
-  ).catch(() => null);
+  const weeklyPromise = getJSON<RecentModelSeries>(WEEKLY_SERIES_URL).catch(() => null);
   const [s, p, m, a, sk, mc, l, c, r, sr, dg, cc] = await Promise.all([
     getJSON<Summary>("/api/summary"),
     getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
