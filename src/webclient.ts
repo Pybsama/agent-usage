@@ -853,10 +853,20 @@ const PACE_PILL_TEXT: Record<Pace["status"], string> = {
  * hour-by-hour model answers both questions in better units — dollars per hour
  * you are actually running, and an instant rather than a duration — so a window
  * that carries one says it that way. The weekly all-models window and the Fable
- * gauge both do. Every window that does not (the 5-hour card, any weekly window
- * whose budget could not be back-extrapolated yet — i.e. from the reset until
- * the status line first reports 1% — and Fable whenever that weekly window is
- * itself absent) keeps the straight-line rate lines below, unchanged.
+ * gauge both do. Every window that does not keeps the straight-line rate lines
+ * below, unchanged: the 5-hour card; a weekly window with no back-extrapolated
+ * budget yet (from the reset until the status line first reports 1%) or one that
+ * has not cleared the quantisation gate (under 10% AND under 48 h old — see
+ * `PROJECTION_MIN_USED_PCT` in `limits.ts`); and Fable whenever that weekly
+ * window is itself absent.
+ *
+ * Worth being precise about what the gated case means here, since this is the
+ * function that prints the alternative: the straight-line lines are NOT the
+ * accurate fallback the gate protects. They scale with the same rounded gauge
+ * (`recentPctPerHour` divides by a budget that is `spentUSD / usedPct`), so one
+ * rounding step moves them as much as it moves the curve. What the gate spares
+ * the reader is the *appearance* of precision — an hour-by-hour path and a
+ * clock-time verdict — not the error underneath it.
  *
  * Exported for `test/webclient.test.ts` only — three cards share it and the
  * branch is the whole point, so which shape each one gets is worth pinning.

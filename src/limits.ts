@@ -55,6 +55,87 @@ export const FABLE_MODEL_PREFIX = "claude-fable";
 export const FABLE_MODEL_LIKE = `${FABLE_MODEL_PREFIX}%`;
 export const SEVEN_DAY_SECONDS = 7 * 24 * 3600;
 export const FIVE_HOUR_SECONDS = 5 * 3600;
+/**
+ * The reported `sevenDay.usedPercentage` at or above which the weekly window
+ * carries an hour-by-hour projection. A gate on the GAUGE, not on the model —
+ * and only half the gate: `PROJECTION_AGE_ESCAPE_HOURS` below is the other way
+ * in, and either one on its own is enough.
+ *
+ * WHY A GATE AT ALL. `usedPercentage` arrives from the status line quantised to
+ * whole percent, and the projection's `usdPerPct` is `costBudgetUSD / 100` =
+ * `spentUSD / usedPct` — so the reported integer is a DIVISOR, and its rounding
+ * scales everything derived from it, bounded by `1 / usedPct`. Replaying the
+ * checked-in fixture (`test/fixtures/projection-hourly.ts`, three weeks, every
+ * hour, the percentage re-quantised the way the status line would report it)
+ * puts numbers on both halves:
+ *
+ *   * the $/pp error is median 9.6% and up to 57.5% in the first 24 h, 3.0% at
+ *     24-48 h, 1.0% after 48 h;
+ *   * the part of the projected LANDING that is that rounding rather than the
+ *     model — |landing(quantised) − landing(true budget and true percentage)| —
+ *     is a median 14.3 pp and up to 38.4 pp at a reported 1%, and falls to
+ *     3.9 pp median / 5.3 pp max only once the gauge reads 10%. That is also
+ *     where the `1 / usedPct` bound lands, so the constant is the measurement
+ *     and the arithmetic agreeing rather than a fitted number.
+ *
+ * WHAT THE GATE BUYS — and it is LESS than "the printed numbers stay right",
+ * which is what an earlier draft of this comment claimed. The straight line the
+ * card falls back to is scaled by the SAME divisor: `pace.recentPctPerHour` is
+ * `recentUSDPerHour / budgetUSD` and `budgetUSD` is `spentUSD / usedPct`, so
+ * `projectedEndPercentage = usedPct + rate × hours-left` scales LINEARLY with
+ * the reported integer — one rounding step doubles it. Measured on a copy of the
+ * production corpus at a 30 h-old window, everything but the gauge held fixed:
+ * a reported 1% lands the straight line at 6.56%, a reported 2% at 13.12%, a
+ * reported 3% at 19.68% (and the whole-window-average line moves with it,
+ * 5.60 → 11.20%). Below this gate the card is therefore NOT accurate; it is
+ * merely no more wrong than it has been since long before the projection
+ * existed. What the gate removes is the NEW artifact: a detailed hour-by-hour
+ * curve carrying a clock-time verdict ("empty ~tomorrow 09:12"), which reads as
+ * high-confidence precisely where the divisor behind it is least trustworthy.
+ * The pre-existing straight line keeps its pre-existing error, stated as such.
+ *
+ * WHAT IT COSTS. The weekly chart's night shading rides in the same block
+ * (`Projection.dark`), so a gated window loses the shading too — and that loss
+ * is quantisation-INDEPENDENT (an instant is dark or not regardless of what the
+ * gauge rounded to), pure cost, bundled only because it ships inside the
+ * projection. It is what bounds how long this gate may last, which is why the
+ * age escape exists.
+ *
+ * NOT applied to the Fable gauge, whose `usdPerPct` is `(budgetUSD −
+ * offsetUSD) / 100` from a configured or calibrated budget and never passes
+ * through the status line — so a fresh week can show the Fable curve while this
+ * one waits. `calibrate.ts` carries `MIN_SINGLE_POINT_FIT_PCT`, the matching
+ * floor for the one place THAT budget divides by a whole-percent reading.
+ *
+ * Why not carry the previous window's settled budget through the gap instead —
+ * the rejected alternative — is argued in `docs/rate-limits.md`; the short of it
+ * is that the budget is not what is broken in the first day (with the gauge
+ * taken out entirely the model's own landing error is still a median 19.3 pp
+ * over the same instants).
+ */
+export const PROJECTION_MIN_USED_PCT = 10;
+/**
+ * The window age at or past which the weekly projection is drawn WHATEVER the
+ * gauge reads — the escape hatch out of `PROJECTION_MIN_USED_PCT`.
+ *
+ * Without it the gate is a percent test and nothing else, so a genuinely quiet
+ * week — one heading for 8% — would never clear it at all: no curve and, worse,
+ * no night shading (see above) for its entire seven days, on the weeks where the
+ * answer is least alarming and the model is under no strain to produce it.
+ *
+ * 48 h is read off the SAME fixture replay as the floor, whose $/pp error table
+ * is bucketed by window AGE rather than by gauge reading: median 9.6% / max
+ * 57.5% in the first 24 h, 3.0% / 8.4% at 24-48 h, then 1.0% / 3.5% past 48 h.
+ * Past that age the quantisation has stopped being the dominant term regardless
+ * of what the gauge says, which is exactly the condition the floor was standing
+ * in for — so age alone is a sufficient ticket, and the two conditions are OR'd.
+ *
+ * Measured against the window start the curve is actually built over
+ * (`windowStartMs`), not against `resetsAt − 7d`: an out-of-band
+ * `weeklyWindowStartISO` clamp narrows the accounting window, and the spend the
+ * projection reads starts there, so that is how old its evidence really is.
+ */
+export const PROJECTION_AGE_ESCAPE_HOURS = 48;
 /** A snapshot older than this has no active session refreshing it (=> stale). */
 export const STALE_SNAPSHOT_SECONDS = 15 * 60;
 /**
@@ -839,6 +920,11 @@ export function buildLimits(
      * `estimateLimit` returns null whenever `usedPercentage` is 0, so every
      * weekly window from its reset until the status line first reports 1%
      * (~$33 of spend) has no budget, and therefore no projection.
+     *
+     * That is the only rule THIS helper enforces. Any further gate belongs to
+     * the callback rather than to `win()`: the quantisation gate is a fact
+     * about a divisor read off the status line, and `win()` is shared with
+     * windows that do not have one. See the `sevenDay` call site.
      */
     projectionFor?: (w: RateWindow, costBudgetUSD: number) => Projection | null,
   ) => {
@@ -922,8 +1008,29 @@ export function buildLimits(
           SEVEN_DAY_SECONDS,
           RECENT_BURN_WEEKLY_SECONDS,
           weeklyStartSec,
-          (w, costBudgetUSD) =>
-            project({
+          (w, costBudgetUSD) => {
+            /**
+             * THE QUANTISATION GATE, and it lives here rather than in `win()`
+             * or inside `project()` because this is the only place the divisor
+             * is a whole-percent number read off the status line. `win()` is
+             * shared with the 5-hour window and `project()` with the Fable
+             * gauge, whose `usdPerPct` comes from a configured or calibrated
+             * budget; neither must inherit a floor derived from THIS window's
+             * fixture. See `PROJECTION_MIN_USED_PCT` /
+             * `PROJECTION_AGE_ESCAPE_HOURS` for both halves and their cost.
+             *
+             * Age is measured over the window the curve is built across — the
+             * same `windowStartMs` passed below — so a narrowed accounting
+             * window is correctly treated as young.
+             */
+            const elapsedHours = (now.getTime() - weeklyStartSec * 1000) / 3_600_000;
+            if (
+              w.usedPercentage < PROJECTION_MIN_USED_PCT &&
+              elapsedHours < PROJECTION_AGE_ESCAPE_HOURS
+            ) {
+              return null;
+            }
+            return project({
               hourly: weeklyHourly(),
               nowMs: now.getTime(),
               windowStartMs: weeklyStartSec * 1000,
@@ -939,7 +1046,8 @@ export function buildLimits(
               // something a future edit could quietly break.
               usedPercentage: w.usedPercentage,
               spentUSD: total.costUSD,
-            }),
+            });
+          },
         ),
       }
     : null;

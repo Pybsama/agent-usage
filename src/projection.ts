@@ -150,6 +150,13 @@ export interface Projection {
    * are burning at three times the cap", which is exactly what a reader needs to
    * see — so the CLAMP BELONGS TO THE RENDERER (cap the bar, keep the number),
    * never to the payload.
+   *
+   * Both of those figures were measured on a two-hour-old window, i.e. BEFORE
+   * `PROJECTION_MIN_USED_PCT` / `PROJECTION_AGE_ESCAPE_HOURS` (`limits.ts`)
+   * stopped the weekly window from asking for a curve that early at all. The
+   * field is still unbounded — a Fable curve off a small configured budget, or a
+   * genuine 3x week, reaches past 100 with the gate fully satisfied — and every
+   * renderer still has to cap its own drawing.
    */
   landing: number;
   /** Whole epoch ms the curve crosses 100%, or null if it never does. */

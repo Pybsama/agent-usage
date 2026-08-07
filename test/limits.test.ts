@@ -7,11 +7,14 @@ import { startServer, type RunningServer } from "../src/server";
 import {
   buildLimits,
   FABLE_MODEL_PREFIX,
+  PROJECTION_AGE_ESCAPE_HOURS,
+  PROJECTION_MIN_USED_PCT,
   SEVEN_DAY_SECONDS,
   warmWindowHourly,
   windowHourly,
   type WindowHourly,
 } from "../src/limits";
+import { MIN_SINGLE_POINT_FIT_PCT } from "../src/calibrate";
 import { computePace } from "../src/pace";
 import { PROFILE_DAYS, project, type HourlyCost } from "../src/projection";
 import type { UsageRow } from "../src/parse";
@@ -463,6 +466,57 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
     rmSync(d, { recursive: true, force: true });
   });
 
+  test("a first point below the single-point floor is refused, with a reason", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-calfloor-"));
+    const calPath = join(d, "fable-calibration.json");
+    const r = await startServer({
+      heartbeatPath: null,
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "ratelimits"),
+      fableWeeklyBudgetUSD: 0.1,
+      calibrationPath: calPath,
+    });
+    const b = `http://127.0.0.1:${r.port}`;
+    const post = (pct: number) =>
+      fetch(b + "/api/limits/calibrate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pct }),
+      });
+
+    // A lone 3% reading would set the budget by dividing by 3 whole percent —
+    // refused rather than recorded-and-silently-unfitted, so the click says why.
+    const low = await post(3);
+    expect(low.status).toBe(409);
+    const { error } = await low.json();
+    expect(error).toContain(String(MIN_SINGLE_POINT_FIT_PCT));
+    expect(error).toContain("3%");
+    // Nothing was written: the gauge is still on the config seed.
+    let { fable } = await (await fetch(b + "/api/limits")).json();
+    expect(fable.estimate.source).toBe("config");
+    expect(fable.calibration).toBeNull();
+
+    // Once a real point exists, a low SECOND reading is welcome — it is a
+    // second anchor for the least-squares path, not a lone divisor. Accepted
+    // and recorded is the whole claim: this store's Fable spend is fixed at
+    // $0.05, so 25% and 3% against the SAME spend are contradictory readings
+    // and `fitCalibration` rightly refuses to draw a line through them (a
+    // non-positive slope) — which is the two-point path's own gate doing its
+    // job, not the floor.
+    expect((await post(25)).status).toBe(200);
+    const second = await post(3);
+    expect(second.status).toBe(200);
+    ({ fable } = await second.json());
+    expect(fable.calibration.points).toBe(2);
+    expect(fable.calibration.lastPct).toBe(3);
+
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+
   test("a corrupt calibration file degrades to the config seed and self-repairs", async () => {
     const d = mkdtempSync(join(tmpdir(), "claude-usage-calcorrupt-"));
     const calPath = join(d, "cal.json");
@@ -778,7 +832,21 @@ function projStore(dir: string, name: string): SqliteStore {
   return s;
 }
 
-function projSnapshotDir(parent: string, sevenDayPct: number): string {
+/**
+ * `elapsedHours` is the AGE of the weekly window, expressed through the only
+ * thing the snapshot carries: its reset instant, `now + (168 - age)` hours. The
+ * default 120 h is the two-days-out reset the projection tests were written
+ * against — every caller that does not care about age reads exactly as before.
+ *
+ * Age matters because the projection gate is `percentage OR age`
+ * (`PROJECTION_AGE_ESCAPE_HOURS`), so a test about the percentage half has to
+ * pin a young window or it is testing nothing.
+ */
+function projSnapshotDir(
+  parent: string,
+  sevenDayPct: number,
+  elapsedHours = 120,
+): string {
   const d = mkdtempSync(join(parent, "snap-"));
   writeFileSync(
     join(d, "mini.json"),
@@ -790,12 +858,22 @@ function projSnapshotDir(parent: string, sevenDayPct: number): string {
       five_hour: { used_percentage: 12, resets_at: PROJ_NOW_SEC + 3 * 3600 },
       seven_day: {
         used_percentage: sevenDayPct,
-        resets_at: PROJ_NOW_SEC + 2 * 86400,
+        resets_at: PROJ_NOW_SEC + Math.round((168 - elapsedHours) * 3600),
       },
     }),
   );
   return d;
 }
+
+/**
+ * A window young enough that only the percentage can open the gate: 30 h old,
+ * so it is under `PROJECTION_AGE_ESCAPE_HOURS` and still contains one whole
+ * 09:00-11:00 morning of the fixture habit ($15) — the spend `estimateLimit`
+ * needs before the question "is there a curve?" is even reachable.
+ */
+const YOUNG_HOURS = 30;
+/** Comfortably past the escape hatch, and still two habit mornings of spend. */
+const OLD_HOURS = 60;
 
 describe("the weekly window's hour-by-hour projection", () => {
   let d: string;
@@ -885,6 +963,162 @@ describe("the weekly window's hour-by-hour projection", () => {
     // The pace block still renders — only the projection is absent.
     expect(win.pace!.projection).toBeNull();
     expect(win.pace!.avgPctPerHour).toBe(0);
+  });
+
+  // --- the first-day rule ----------------------------------------------------
+  //
+  // `usedPercentage` is quantised to whole percent, and `usdPerPct` is
+  // `spentUSD / usedPercentage` — so at a reported 1-3% the divisor's rounding
+  // scales everything derived from it by up to `1 / usedPct`. Measured on the
+  // projection fixture: the part of the landing that is that rounding rather
+  // than the model is a median 14.3 pp (max 38.4) at a reported 1%, against
+  // 3.9 pp (max 5.3) at 10%. So a YOUNG window waits for
+  // `PROJECTION_MIN_USED_PCT` before it draws a curve, and an old one stops
+  // waiting whatever the gauge reads (`PROJECTION_AGE_ESCAPE_HOURS`).
+  test("a 1-3% gauge on a young window is quantisation, not a budget: no curve", () => {
+    for (const pct of [1, 2, 3]) {
+      const body = buildLimits(s, [projSnapshotDir(d, pct, YOUNG_HOURS)], PROJ_NOW, 0.1);
+      const win = body.snapshot!.sevenDay!;
+      // Everything else the window had, it still has — but NOT because those
+      // figures are immune to the divisor. They are not: `budgetUSD` is
+      // `spentUSD / usedPct`, `recentPctPerHour` is `recentUSDPerHour /
+      // budgetUSD`, and `projectedEndPercentage` is `usedPct + rate × hours`,
+      // so the straight line scales LINEARLY with the same rounded integer
+      // (pinned directly in the test below). The gate is not "keep the accurate
+      // numbers, drop the inaccurate curve" — it is "do not ADD a detailed
+      // curve and a clock-time verdict on top of an error that was already
+      // there", so the pre-existing lines keep their pre-existing error.
+      expect(win.estimate).not.toBeNull();
+      expect(win.estimate!.costBudgetUSD).toBeGreaterThan(0);
+      expect(win.pace).not.toBeNull();
+      expect(win.pace!.projectedEndPercentage).not.toBeNull();
+      expect(win.pace!.projection).toBeNull();
+    }
+  });
+
+  test("the straight line it falls back to scales with the same rounded gauge", () => {
+    // The claim above, measured rather than asserted — and the reason the
+    // rationale is written the way it is. One reported point apart, nothing
+    // else changed: the fallback's landing DOUBLES. (`recentPctPerHour` needs a
+    // measured slice, so this one uses the old window, which has spend in its
+    // trailing 24 h; the scaling is a property of the divisor, not of the age.)
+    const at = (pct: number) =>
+      buildLimits(s, [projSnapshotDir(d, pct)], PROJ_NOW, 0.1).snapshot!.sevenDay!.pace!;
+    const one = at(1);
+    const two = at(2);
+    expect(two.averageProjectedEndPercentage).toBeCloseTo(
+      2 * one.averageProjectedEndPercentage,
+      6,
+    );
+    expect(two.projectedEndPercentage).toBeCloseTo(2 * one.projectedEndPercentage, 6);
+    // ... and it is the budget doing it: half the budget, twice the %/h.
+    const budget = (pct: number) =>
+      buildLimits(s, [projSnapshotDir(d, pct)], PROJ_NOW, 0.1).snapshot!.sevenDay!.estimate!
+        .costBudgetUSD;
+    expect(budget(1)).toBeCloseTo(2 * budget(2), 6);
+  });
+
+  test("the wait does not end early because history exists", () => {
+    // The rejected alternative was to carry the PREVIOUS window's settled budget
+    // through the quantised stretch. `s` holds 33 local days — four full prior
+    // weeks, i.e. exactly the settled history that rule would have read — and the
+    // answer at 2% is still no curve, because a better budget does not fix the
+    // model's own first-day error (median 19.3 pp with the gauge taken out
+    // entirely). Nothing in the payload may depend on that history.
+    const body = buildLimits(s, [projSnapshotDir(d, 2, YOUNG_HOURS)], PROJ_NOW, 0.1);
+    expect(body.snapshot!.sevenDay!.pace!.projection).toBeNull();
+  });
+
+  test("the floor is inclusive, and one point below it is still silent", () => {
+    const below = buildLimits(
+      s,
+      [projSnapshotDir(d, PROJECTION_MIN_USED_PCT - 1, YOUNG_HOURS)],
+      PROJ_NOW,
+      0.1,
+    );
+    expect(below.snapshot!.sevenDay!.pace!.projection).toBeNull();
+    const at = buildLimits(
+      s,
+      [projSnapshotDir(d, PROJECTION_MIN_USED_PCT, YOUNG_HOURS)],
+      PROJ_NOW,
+      0.1,
+    );
+    const proj = at.snapshot!.sevenDay!.pace!.projection;
+    expect(proj).not.toBeNull();
+    // A real curve, anchored on the gauge — not an empty shell that happens to
+    // be non-null.
+    expect(proj!.points[0]![1]).toBeCloseTo(PROJECTION_MIN_USED_PCT, 6);
+    expect(proj!.points.length).toBeGreaterThan(1);
+  });
+
+  // --- the age escape --------------------------------------------------------
+  //
+  // The floor keys on percent alone, so without this a genuinely quiet week —
+  // one heading for 8% — would never draw a curve OR its night shading for the
+  // whole seven days. The fixture's $/pp error is bucketed by window AGE too
+  // (median 9.6% in the first 24 h, 3.0% at 24-48 h, 1.0% after), so age is its
+  // own sufficient ticket and the two conditions are OR'd.
+  test("a week past the escape age draws its curve however low the gauge reads", () => {
+    for (const pct of [1, 3, 5]) {
+      const body = buildLimits(s, [projSnapshotDir(d, pct, OLD_HOURS)], PROJ_NOW, 0.1);
+      const proj = body.snapshot!.sevenDay!.pace!.projection;
+      expect(proj).not.toBeNull();
+      expect(proj!.points[0]![1]).toBeCloseTo(pct, 6);
+      expect(proj!.points.length).toBeGreaterThan(1);
+      // The shading is the half of this block that is quantisation-independent,
+      // and getting it back is most of why the escape exists.
+      expect(proj!.dark.length).toBeGreaterThan(0);
+    }
+  });
+
+  test("the escape is inclusive, and one hour short of it is still silent", () => {
+    const shy = buildLimits(
+      s,
+      [projSnapshotDir(d, 5, PROJECTION_AGE_ESCAPE_HOURS - 1)],
+      PROJ_NOW,
+      0.1,
+    );
+    expect(shy.snapshot!.sevenDay!.pace!.projection).toBeNull();
+    const at = buildLimits(
+      s,
+      [projSnapshotDir(d, 5, PROJECTION_AGE_ESCAPE_HOURS)],
+      PROJ_NOW,
+      0.1,
+    );
+    expect(at.snapshot!.sevenDay!.pace!.projection).not.toBeNull();
+  });
+
+  test("the two conditions are OR'd, not AND'd", () => {
+    // Each one alone is enough, and the pair that fails both is the only null.
+    const proj = (pct: number, age: number) =>
+      buildLimits(s, [projSnapshotDir(d, pct, age)], PROJ_NOW, 0.1).snapshot!.sevenDay!.pace!
+        .projection;
+    expect(proj(PROJECTION_MIN_USED_PCT, YOUNG_HOURS)).not.toBeNull(); // pct only
+    expect(proj(1, OLD_HOURS)).not.toBeNull(); // age only
+    expect(proj(PROJECTION_MIN_USED_PCT, OLD_HOURS)).not.toBeNull(); // both
+    expect(proj(1, YOUNG_HOURS)).toBeNull(); // neither
+  });
+
+  test("the constants are pinned, so a silent retune fails here", () => {
+    // Both are read off the same fixture replay and neither is arbitrary:
+    // 10% is where the rounding's share of the landing first drops below the
+    // model's own error (3.9 pp median / 5.3 pp max, against 14.3 / 38.4 at 1%)
+    // AND where the `1 / usedPct` bound lands; 48 h is where the $/pp error
+    // settles at a median 1.0% / max 3.5% whatever the gauge reads. Changing
+    // either without re-running that measurement is the failure this catches.
+    expect(PROJECTION_MIN_USED_PCT).toBe(10);
+    expect(PROJECTION_AGE_ESCAPE_HOURS).toBe(48);
+  });
+
+  test("the Fable gauge keeps its curve while the weekly window waits", () => {
+    // Fable's `usdPerPct` is `(budget − offset) / 100` from a configured or
+    // calibrated budget — it never passes through the status line, so it is not
+    // quantised and the gate above must not reach it. Same request, two
+    // different answers, on purpose. (`calibrate.ts` carries the floor for the
+    // one place that budget divides by a whole-percent Desktop reading.)
+    const body = buildLimits(s, [projSnapshotDir(d, 2, YOUNG_HOURS)], PROJ_NOW, 40, 10);
+    expect(body.snapshot!.sevenDay!.pace!.projection).toBeNull();
+    expect(body.fable.estimate!.pace!.projection).not.toBeNull();
   });
 
   test("computePace passes the projection through and changes nothing else", () => {

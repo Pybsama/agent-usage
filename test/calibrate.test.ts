@@ -7,11 +7,13 @@ import {
   findWeek,
   fitCalibration,
   loadCalibrationHistory,
+  MIN_SINGLE_POINT_FIT_PCT,
   parseCalibrationHistory,
   recordCalibrationPoint,
   saveCalibrationHistory,
   type CalibrationPoint,
 } from "../src/calibrate";
+import { PROJECTION_MIN_USED_PCT } from "../src/limits";
 
 const pt = (at: string, spentUSD: number, pct: number): CalibrationPoint => ({
   at,
@@ -91,6 +93,66 @@ describe("fitCalibration", () => {
       pt("2026-07-21T10:00:00Z", 50, 90),
     ]);
     expect(fit!.budgetUSD).toBeCloseTo(50 / 0.9, 4);
+  });
+
+  // --- the single-point floor ------------------------------------------------
+  //
+  // A lone point is fitted by DIVIDING by its percentage, and Desktop reports
+  // whole percent — the same quantisation as the status line's weekly gauge, and
+  // the same `1 / pct` bound on what it propagates. It matters more here than
+  // there: the weekly window's curve is gated on that gauge, Fable's is not,
+  // because Fable's budget is supposed to be a calibrated number rather than a
+  // quantised one. This is what keeps that true.
+  test("a single point below the floor cannot define the line", () => {
+    for (const pct of [1, 3, MIN_SINGLE_POINT_FIT_PCT - 1]) {
+      expect(fitCalibration([pt("2026-07-20T10:00:00Z", 50, pct)])).toBeNull();
+      // Not even with an inherited offset to hang it on.
+      expect(fitCalibration([pt("2026-07-20T10:00:00Z", 50, pct)], 10)).toBeNull();
+    }
+    // Inclusive: the floor itself fits. (50 / 0.10 = 500.)
+    expect(
+      fitCalibration([pt("2026-07-20T10:00:00Z", 50, MIN_SINGLE_POINT_FIT_PCT)]),
+    ).toEqual({ budgetUSD: 500, offsetUSD: 0 });
+  });
+
+  test("the floor is on the SINGLE-point path only; spread still fits", () => {
+    // A low reading is real data and a perfectly good second anchor — the
+    // two-point path keeps its own gate (`MIN_PCT_SPREAD`) and nothing else.
+    // Line: spent = 20 + 180*frac, sampled at 3% and 50%.
+    const fit = fitCalibration([
+      pt("2026-07-20T10:00:00Z", 20 + 180 * 0.03, 3),
+      pt("2026-07-21T10:00:00Z", 110, 50),
+    ]);
+    expect(fit!.offsetUSD).toBeCloseTo(20, 6);
+    expect(fit!.budgetUSD).toBeCloseTo(200, 6);
+  });
+
+  test("a below-floor latest point is not rescued by either fallback path", () => {
+    // BOTH routes into `singlePointFit(latest)` have to hold the floor, or the
+    // guard is one `if` from useless.
+    // 1. Too little spread to support a slope: two early readings a day apart.
+    expect(
+      fitCalibration([
+        pt("2026-07-20T10:00:00Z", 30, 2),
+        pt("2026-07-21T10:00:00Z", 40, 3),
+      ]),
+    ).toBeNull();
+    // 2. Contradictory readings (spend FALLING as the percentage rises) give a
+    //    non-positive slope, which also drops through to the latest point.
+    expect(
+      fitCalibration([
+        pt("2026-07-20T10:00:00Z", 5, 80),
+        pt("2026-07-21T10:00:00Z", 100, 2),
+      ]),
+    ).toBeNull();
+  });
+
+  test("the calibration floor and the projection floor are the same number", () => {
+    // Declared twice (an import edge back from `calibrate.ts` to `limits.ts`
+    // would be a cycle), so the equality is pinned rather than assumed: they
+    // are the same measurement about the same whole-percent quantisation.
+    expect(MIN_SINGLE_POINT_FIT_PCT).toBe(PROJECTION_MIN_USED_PCT);
+    expect(MIN_SINGLE_POINT_FIT_PCT).toBe(10);
   });
 });
 

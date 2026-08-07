@@ -118,9 +118,12 @@ and each card falls back to the bar when its series or its window is missing:
   from being over it.
 
 **Those last two bullets are what a card prints when it has no projection** —
-the 5-hour card, any weekly window whose budget could not be back-extrapolated
-yet, and Fable whenever that weekly window is itself absent. The weekly
-all-models card and the Fable card have one, and say both lines differently:
+the 5-hour card; any weekly window whose budget could not be back-extrapolated
+yet (no reported percentage at all) **or that has not yet cleared the
+quantisation gate** — under 10 % on a window less than 48 h old, see
+[The first day](#the-first-day-why-a-young-weekly-curve-waits-for-10-); and Fable
+whenever that weekly window is itself absent. The weekly all-models card and the
+Fable card otherwise have one, and say both lines differently:
 `≈ $12.40/h while running · $8.10/h to spare`, and a verdict in clock time
 (`empty ~tomorrow 19:33 · 16h 12m before the reset`). Same two questions, two
 better units — see
@@ -253,7 +256,132 @@ too short a horizon for a chain over hours — that card keeps its 1-hour rate.
 since the model needs `$ per percentage point` = `costBudgetUSD / 100`: that is
 every weekly window from its reset until the status line first reports 1 % (~$33
 of spend), which is routine rather than an error, and the card falls back to the
-straight line.
+straight line. On a **young** window that wait then runs to **10 %**, for the
+reason below.
+
+### The first day: why a young weekly curve waits for 10 %
+
+`sevenDay.usedPercentage` arrives from the status-line blob **quantised to whole
+percent** — the live snapshot literally reads `"used_percentage": 41`. The
+projection's `usdPerPct` is `costBudgetUSD / 100`, and `costBudgetUSD` is
+`spentUSD / (usedPercentage / 100)`, so that integer is a **divisor**: its
+rounding error scales everything derived from it and is bounded by `1 / usedPct`.
+At a reported 1 % the derived budget can be twice the real one, and a week truly
+heading for 60 % prints ~38 %.
+
+Replaying the projection fixture (`test/fixtures/projection-hourly.ts`, three
+recorded weeks, every hour, with the percentage re-quantised the way the status
+line would report it) measures both halves of that:
+
+| window age | $/pp error, median | max |
+| --- | --- | --- |
+| 0-24 h | **9.6 %** | **57.5 %** |
+| 24-48 h | 3.0 % | 8.4 % |
+| > 48 h | 1.0 % | 3.5 % |
+
+The number that decides the rule is not that one, though — it is how much of the
+printed **landing** is the rounding rather than the model, i.e. `|landing(what
+the gauge reports) − landing(the true budget and the true percentage)|`:
+
+| reported gauge | landing that is rounding, median | max |
+| --- | --- | --- |
+| 1 % | **14.3 pp** | **38.4 pp** |
+| 3 % | 24.5 pp | 28.2 pp |
+| 4-5 % | 4.0 pp | 15.7 pp |
+| 6-9 % | 3.5 pp | 9.1 pp |
+| **10-14 %** | **3.9 pp** | **5.3 pp** |
+| 25 %+ | 0.8 pp | 3.1 pp |
+
+Ten percent is where the worst case first drops below the model's own error, and
+it is also where the `1 / usedPct` bound lands — the measurement and the
+arithmetic agree, so `PROJECTION_MIN_USED_PCT` in `src/limits.ts` is not a fitted
+number. It costs 9 of the fixture's 81 six-hourly instants: the first 10-30 h of
+a week, depending on how fast it opens.
+
+#### What the rule actually buys — and what it does not
+
+**It does not make the card accurate below the floor.** An earlier version of
+this page said "only the curve waits", which reads as though the numbers left on
+screen were unaffected by the rounding. They are not. The fallback straight line
+is scaled by the *same* divisor, through `src/pace.ts`:
+`recentPctPerHour = recentUSDPerHour / budgetUSD`, `budgetUSD = spentUSD /
+usedPct`, and `projectedEndPercentage = usedPct + rate × hours-left` — every term
+moves with the reported integer, so the printed landing scales **linearly** with
+it. Measured on a copy of the production corpus, one 30 h-old window, nothing
+changed but the gauge:
+
+| reported gauge | back-extrapolated budget | `recentPctPerHour` | `lands …% at reset` |
+| --- | --- | --- | --- |
+| 1 % | $80 083 | 0.040 %/h | **6.56 %** |
+| 2 % | $40 041 | 0.081 %/h | **13.12 %** |
+| 3 % | $26 694 | 0.121 %/h | 19.68 % |
+| 5 % | $16 017 | 0.201 %/h | 32.80 % |
+
+One rounding step doubles the verdict the card prints. So the honest claim is
+narrower: the floor **removes the newly added high-confidence artifact** — a
+detailed hour-by-hour curve plus a clock-time verdict (`empty ~tomorrow 09:12`),
+which reads as precision — while the **pre-existing straight line keeps its
+pre-existing error**, stated as such. It is a rule about not making the first day
+*look* more certain than it is, not a rule that makes it certain.
+
+**And it costs the shading.** `dark` ships inside the same `projection` block, so
+a gated window loses the night bands on its weekly chart too — and that loss is
+quantisation-*independent*: whether an hour is one you normally work is a fact
+about your calendar, not about what the gauge rounded to. It is pure cost,
+bundled only because it travels in the same object. Bounding how long the card
+can be without it is precisely the job of the age escape below.
+
+**Why not carry the previous window's settled budget instead** (the other
+candidate — a settled window's final `costUSD / used %` is a far better `$/pp`
+than an early integer division)? Because the budget is not what is broken in the
+first day. With the gauge taken out **entirely** — true budget, true unrounded
+percentage — the model's own landing error over the same instants is still a
+median **19.3 pp** (max 78.7) in the first 24 h. Carrying moves the median from
+26.7 pp to 20.6 pp against that 19.3 pp floor: it buys ~6 pp of a ~20 pp error
+and still prints a curve that is wrong by a fifth of the cap. Two further
+reasons it was rejected: the fixture scores it near-oracle **by construction**
+(it holds one `WEEKLY_BUDGET_USD` for all three weeks, so "last week's budget" is
+handed this week's truth — the fixture header's METRIC HONESTY note says drift in
+the cost-to-limit ratio is invisible to it), and nothing in this repo persists the
+account's `used_percentage` history to carry (`data/ratelimits/<host>.json` is one
+file per host, overwritten on every status-line refresh, and there is no
+rate-limit table in SQLite), so it would need new state and weeks of accumulation
+before its first carry.
+
+The floor is on the **gauge**, not on the model: the window keeps its `estimate`,
+its `pace` block and its bar the whole time, and `pace.projection === null` is
+the same routine shape the card already draws before the first 1 %. It is also
+**not** applied to the Fable gauge, whose `usdPerPct` is `(budgetUSD −
+offsetUSD) / 100` from a configured or calibrated budget and never passes through
+the status line — so a fresh week can show the Fable curve while the all-models
+card is still waiting. The one place *that* budget divides by a whole-percent
+reading is a single-point Desktop calibration, and it carries the matching floor
+— see [The separate Fable weekly limit](#the-separate-fable-weekly-limit) and
+`MIN_SINGLE_POINT_FIT_PCT` in `src/calibrate.ts`.
+
+#### The age escape: 48 h, whatever the gauge reads
+
+A floor on the percentage alone has a hole in it: a **quiet week never clears
+it**. A week heading for 8 % would sit under 10 % for all seven days and draw no
+curve — and, worse, no night shading — on exactly the weeks where the answer is
+least alarming. So the gate is a disjunction, not a floor:
+
+```
+usedPct >= PROJECTION_MIN_USED_PCT || elapsedHours >= PROJECTION_AGE_ESCAPE_HOURS
+```
+
+48 h comes off the **same** fixture replay as the floor — the first table above,
+which buckets the `$/pp` error by window *age* rather than by gauge reading:
+median 9.6 % (max 57.5 %) in the first 24 h, 3.0 % (8.4 %) at 24-48 h, then
+**1.0 % (max 3.5 %) past 48 h**, whatever the gauge says. Past that age the
+quantisation has stopped being the dominant term, which was the whole condition
+the floor was standing in for — so age is a sufficient ticket on its own, and the
+worst case for the shading is bounded at two days rather than a week.
+
+Age is measured against the window start the curve is actually built over
+(`windowStartMs`), not `resetsAt − 7 d`: an out-of-band `weeklyWindowStartISO`
+clamp narrows the accounting window, and the spend the projection reads begins
+there, so that is genuinely how old its evidence is.
 
 ### The Fable projection's two different inputs
 
@@ -291,8 +419,14 @@ series itself is account-level throughout:
   for, and Fable's own history is far too sparse to learn a chain from. The two
   cards therefore shade byte-identical nights.
 
-Fable's projection is `null` on the same rules as the weekly window's, plus one
-of its own: **no live `sevenDay` window, no projection.** Fable borrows that
+Fable's projection is `null` on the weekly window's *budget* rule — no
+back-extrapolated budget, no curve — but **not** on its quantisation gate: the
+floor and the 48 h escape above are facts about a whole-percent status-line
+divisor, and Fable's `usdPerPct` comes from a configured or calibrated budget
+instead (the single-point calibration that *would* divide by a whole-percent
+reading carries its own floor, above). So a fresh week routinely shows a Fable
+curve while the all-models card is still waiting. Fable then adds one rule of its
+own: **no live `sevenDay` window, no projection.** Fable borrows that
 window's reset instant, and `currentResetAt` rolls an expired reset forward — so
 `estimate.pace` survives a passed reset while `snapshot.sevenDay` goes `null`.
 The card reads the same field to decide whether to draw a chart at all, and a
@@ -553,6 +687,20 @@ omit it (or `0`) for the origin model. Note the relationship is only
 *approximately* linear — the marginal `$/%` still shifts with usage mix — so
 prefer the two most **recent** readings, which pin the line near where you are
 now.
+
+**A lone reading must be at least 10 %** (`MIN_SINGLE_POINT_FIT_PCT` in
+`src/calibrate.ts`). The single-point fit is
+`budget = offset + (spent − offset) ÷ (pct / 100)` — it *divides* by the reading,
+and Desktop reports whole percent, so a day-1 calibration at 1-3 % carries the
+same `1 / pct` error as the weekly gauge's quantisation and can set the budget to
+within a factor of two. That matters more here than it does there: the weekly
+window's curve is gated on its gauge, Fable's deliberately is **not**, on the
+grounds that a calibrated budget is not a quantised one — which is only true if
+this floor holds. `POST /api/limits/calibrate` answers **409** with that reason
+when the reading would be a window's *first* point; a low reading with an earlier
+point to pair against is accepted as usual, since the least-squares path uses it
+as a second anchor rather than as a divisor (it keeps its own `MIN_PCT_SPREAD`
+gate instead).
 
 ## Out-of-band resets (`weeklyWindowStartISO`)
 

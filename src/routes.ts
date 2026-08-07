@@ -114,7 +114,9 @@ import {
 } from "./concurrency";
 import {
   type CalibrationHistory,
+  findWeek,
   loadCalibrationHistory,
+  MIN_SINGLE_POINT_FIT_PCT,
   recordCalibrationPoint,
   saveCalibrationHistory,
 } from "./calibrate";
@@ -1514,6 +1516,29 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         );
       }
       const history = loadCalibrationHistory(calibrationPath);
+      // A reading this low cannot define the line BY ITSELF: the single-point
+      // fit divides by it, and Desktop reports whole percent (see
+      // `MIN_SINGLE_POINT_FIT_PCT`). Rejected only when it would be the
+      // window's lone point — with an earlier point to pair against, a low
+      // reading is a perfectly good second anchor for the least-squares path
+      // and is recorded as usual. Refusing rather than recording-and-ignoring,
+      // because the fit would come back null and the click would look like it
+      // did nothing.
+      if (
+        pct < MIN_SINGLE_POINT_FIT_PCT &&
+        !findWeek(history, w.weeklyStartIso)?.points.length
+      ) {
+        return json(
+          {
+            error:
+              `the first calibration point of a window needs Desktop at ` +
+              `${MIN_SINGLE_POINT_FIT_PCT}% or more (got ${pct}%) — a single ` +
+              `point is fitted by dividing by it, and a whole-percent reading ` +
+              `that low sets the budget to within a factor of two`,
+          },
+          409,
+        );
+      }
       recordCalibrationPoint(
         history,
         w.weeklyStartIso,

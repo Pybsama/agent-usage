@@ -89,11 +89,35 @@ export function findWeek(
 /** Minimum % spread below which two points can't support a stable slope. */
 const MIN_PCT_SPREAD = 2;
 
+/**
+ * Minimum Desktop reading a SINGLE point may be fitted through. Below it the
+ * point is still recorded — it is real data, and it feeds the two-point
+ * least-squares path perfectly well — but it cannot define the line on its own.
+ *
+ * The single-point fit divides by the reading: `budget = offset + (spent −
+ * offset) / (pct / 100)`. Desktop reports whole percent, so that divisor carries
+ * the same quantisation as the status line's weekly gauge, and the same
+ * `1 / pct` bound on the error it propagates — a day-1 calibration at 1% can
+ * hand the Fable gauge a budget half or double the real one. Everything
+ * downstream of `budgetUSD` inherits it: the bar, the pace lines, and — unlike
+ * the weekly window — Fable's hour-by-hour projection, which is deliberately
+ * NOT gated on a percentage (see `PROJECTION_MIN_USED_PCT` in `limits.ts`)
+ * precisely because this budget is supposed to be a calibrated one rather than
+ * a quantised one. This is what keeps that promise true.
+ *
+ * Same number and same measurement as `PROJECTION_MIN_USED_PCT`; declared here
+ * rather than imported because `limits.ts` imports THIS module, and an edge back
+ * would make an import cycle out of a constant. `test/calibrate.test.ts` pins
+ * the two equal, so a retune of either fails loudly.
+ */
+export const MIN_SINGLE_POINT_FIT_PCT = 10;
+
 function singlePointFit(
   p: CalibrationPoint,
   fallbackOffsetUSD: number,
 ): CalibrationFit | null {
   if (!(p.spentUSD > 0)) return null;
+  if (p.pct < MIN_SINGLE_POINT_FIT_PCT) return null;
   const offset =
     fallbackOffsetUSD > 0 && fallbackOffsetUSD < p.spentUSD ? fallbackOffsetUSD : 0;
   const budget = offset + (p.spentUSD - offset) / (p.pct / 100);
