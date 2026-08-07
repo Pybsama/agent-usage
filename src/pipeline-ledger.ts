@@ -202,6 +202,30 @@ export const PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED = "2026-08-06T22:00:00.000Z";
 /** ...and the local date, for the surfaces that print it. */
 export const PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE = "2026-08-07";
 
+/**
+ * Whether the gate-event PRECISION of this extractor has been measured to meet
+ * the ≥95% bar — one of the TWO conditions that let a compliance number be shown
+ * as a PERCENTAGE. The other is the population, and it lives one constant down:
+ * **`PRECISION_BEARING_GATE_KINDS` is the canonical account of this rule**, what
+ * was measured and what was left out. Read it rather than this.
+ *
+ * A percentage is a claim about a denominator. "Review floor stated on 86% of
+ * merges" is only true if a gate event means what the extractor says it means:
+ * at 90% precision the same corpus is somewhere between 77% and 86% and the
+ * page has no way to say so. Counts survive that ("12 of 14 landed merges
+ * carried a floor line") because a reader can see the population and disagree
+ * with a row; a rounded percentage cannot be disagreed with.
+ *
+ * While this is false EVERY coverage tile on the Pipeline page renders as a
+ * COUNT of a stated population; while it is true, only the tiles whose gate kind
+ * is in `PRECISION_BEARING_GATE_KINDS` may render a percentage.
+ *
+ * The SILENT-UNREVIEWED tile is not gated by this and never will be: it is a
+ * count, it is the alarm the audits exist to raise, and gating an alarm behind
+ * a measurement of its own precision is how an alarm gets turned off.
+ */
+export const PIPELINE_PRECISION_BAR_MET = true;
+
 /** The gate kinds this ledger associates with a merge, in report order. */
 export const ASSOCIABLE_GATE_KINDS = [
   "gate-review-floor",
@@ -215,29 +239,77 @@ export const ASSOCIABLE_GATE_KINDS = [
 export type AssociableGateKind = (typeof ASSOCIABLE_GATE_KINDS)[number];
 
 /**
- * The gate kinds a PRECISION measurement — and therefore any percentage tile
- * gated behind one — is counted over. Identical to `ASSOCIABLE_GATE_KINDS` by
- * construction, and the point is what it LEAVES OUT: `ci-paused`.
+ * THE CANONICAL ACCOUNT OF THE PERCENTAGE RULE. Every other surface that gates a
+ * percentage — `PIPELINE_PRECISION_BAR_MET` above, `coverageBig` and the tiles in
+ * `pipelineview.ts`, `docs/api.md`, `docs/dashboard.md` — points here instead of
+ * restating it. Five copies of this rationale is how the arithmetic below drifted
+ * out of agreement with the list beside it in the first place.
  *
- * `ci-paused` is a SESSION fact ("this repo's CI is off, review is the only
- * gate"), stated once and true for every merge in the session, which is why this
- * module never associates it with a merge and why it rides on `PipelineMerge` as
- * its own boolean rather than inside `gates`. Counting it in the precision of
- * per-merge gates mixes two populations, and it is the whole of the miss:
- * measured 2026-08-07 over the audit window, the four prose gate kinds score
- * 100% strict precision while `ci-paused` scored 33% on the round-5 audit's
- * strict sample (83% on a full re-count of the window's rows, 94% after the
- * phrase was tightened). Pooling it in dragged the number to 93.8% against a
- * ≥95% bar; on this population the bar is met at 100%.
+ * These are the gate kinds a PRECISION measurement was actually taken over, and
+ * therefore the only kinds a percentage tile may be rendered for. A STRICT SUBSET
+ * of `ASSOCIABLE_GATE_KINDS`, and the two things it leaves out are left out for
+ * two different reasons.
  *
- * NO READER YET, deliberately: the intended consumer is the dashboard's
- * compliance TILES (PR #117), which is where a percentage gets a bar to be
- * measured against. It is exported ahead of them so the tiles read this
- * population instead of re-deriving one — a list that ships with its
- * measurement is the point of it — and this note is here so the next reader
- * knows the absence of a call site is the plan rather than dead code.
+ * MEASURED 2026-08-07 (acceptance run, hand-classified against the transcripts):
+ *
+ *   | kind                | events sampled | strict precision |
+ *   |---------------------|---------------:|-----------------:|
+ *   | `gate-review-floor` |             14 |             100% |
+ *   | `gate-split-check`  |             13 |             100% |
+ *   | `triviality`        |              4 |             100% |
+ *   | `ceremony-check`    |              6 |             100% |
+ *
+ * 37 events on this population, all four kinds clean, against a ≥95% bar — so
+ * `PIPELINE_PRECISION_BAR_MET` is true and a tile counted over one of these four
+ * may print a percentage.
+ *
+ * LEFT OUT (1) — `ci-paused`, which is not even associable. It is a SESSION fact
+ * ("this repo's CI is off, review is the only gate"), stated once and true for
+ * every merge in the session, which is why this module never associates it with a
+ * merge and why it rides on `PipelineMerge` as its own boolean rather than inside
+ * `gates`. It is also the whole of the earlier miss: pooling its 12 events into
+ * the same sample takes the 49-event pooled number to 93.8%, under the bar. It
+ * scored 33% strict on the round-5 audit's sample (83% on a full re-count of the
+ * window's rows, 94% after the phrase was tightened) — three numbers about one
+ * marker, which is its own argument for keeping it out of a per-merge population.
+ *
+ * LEFT OUT (2) — `gate-campaign` and `gate-closing`, which are associable and
+ * would belong here on the day they are measured. They have NO MEASURED
+ * POPULATION: the corpus holds 0 real events of either (the compressed campaign
+ * line was mandated on 2026-08-07, see `PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED`),
+ * so there was nothing to hand-classify and "100% of nothing" is not a
+ * measurement. Their absence here is what keeps the campaign-gate tile a COUNT,
+ * which is the honest reading until a future PR samples a real population and
+ * adds them. Do not add them on the strength of an empty sample.
+ *
+ * THE READER is the dashboard's compliance TILES (`coverageBig` in
+ * `pipelineview.ts`), which is where a percentage gets a bar to be measured
+ * against. Each tile names the gate kind its numerator is counted over and
+ * `coverageBig` checks that kind against this list, so a tile can only render a
+ * percentage over a population the precision run actually covered — the tiles
+ * read this list rather than re-deriving one, which is the point of a list that
+ * ships with its measurement.
  */
-export const PRECISION_BEARING_GATE_KINDS = ASSOCIABLE_GATE_KINDS;
+export const PRECISION_BEARING_GATE_KINDS = [
+  "gate-review-floor",
+  "gate-split-check",
+  "triviality",
+  "ceremony-check",
+] as const satisfies readonly AssociableGateKind[];
+
+/**
+ * The subset union — a kind a percentage may be rendered for. `AssociableGateKind`
+ * minus the two above, expressed as a type so a call site cannot quietly widen it.
+ */
+export type PrecisionBearingGateKind = (typeof PRECISION_BEARING_GATE_KINDS)[number];
+
+/**
+ * Whether a percentage may be rendered over this gate kind — the membership check
+ * as a type guard, so the caller's `kind` narrows instead of being asserted.
+ */
+export function isPrecisionBearing(kind: AssociableGateKind): kind is PrecisionBearingGateKind {
+  return (PRECISION_BEARING_GATE_KINDS as readonly AssociableGateKind[]).includes(kind);
+}
 
 /** One row of `pipeline_merge_event` / `pipeline_gate_event`, as read. */
 export interface LedgerEvent {
@@ -468,6 +540,14 @@ export interface CampaignCard {
   splitCheckStated: number;
   reviewed: number;
   silentUnreviewed: number;
+  /**
+   * Findings across every verdict associated with this campaign's merges.
+   *
+   * A verdict that reported no count contributes 0 (see `ReviewState.findings`),
+   * so a low number is "the reviewers found little OR did not say", never
+   * "nobody reviewed" — `reviewed` is the field that answers that.
+   */
+  findings: number;
   closingGate: boolean;
   /**
    * Whether this campaign ran entirely BEFORE the compressed campaign line was
@@ -506,6 +586,21 @@ export interface PipelineCompliance {
   sessionsPast2ndPR: number;
   /** ...of which stated a split check at or after that 2nd merge. */
   sessionsWithSplitCheck: number;
+  /**
+   * Landed merges made in campaign mode — the DENOMINATOR of the campaign gate
+   * line, which is a rule about campaign merges only. An ad-hoc merge that never
+   * stated one is compliant, so counting it here would make every ad-hoc week
+   * look like a campaign violation.
+   */
+  campaignLanded: number;
+  /**
+   * ...of which carried the mandated compressed campaign line (`gate-campaign`).
+   * Counted from the ASSOCIATED gate rather than from `floorStatedBy`, which
+   * reports `floor` when a campaign merge stated the long form as well — both
+   * are compliant for the review floor, but only the compressed line satisfies
+   * the per-merge campaign statement this counts.
+   */
+  campaignGateStated: number;
 }
 
 export interface PipelineLedger {
@@ -1336,6 +1431,7 @@ function campaignCards(
       splitCheckStated: sorted.filter((m) => m.gates["gate-split-check"]).length,
       reviewed: sorted.filter((m) => m.reviewed).length,
       silentUnreviewed: sorted.filter((m) => m.silentUnreviewed).length,
+      findings: sorted.reduce((n, m) => n + m.review.findings, 0),
       closingGate: closingBySession.has(sessionId),
       // Wholly before the boundary — its LAST merge is still earlier than the
       // day the phrase was standardized. A campaign straddling the boundary is
@@ -1394,6 +1490,13 @@ function complianceOf(
     silentUnreviewed: merges.filter((m) => m.silentUnreviewed).length,
     sessionsPast2ndPR,
     sessionsWithSplitCheck,
+    // Over LANDED merges, like every other review-side number here: a
+    // composition nobody confirmed is not a campaign merge that skipped its gate
+    // line, it is a merge the ledger cannot say happened.
+    campaignLanded: landedRows.filter((m) => m.mode === "campaign").length,
+    campaignGateStated: landedRows.filter(
+      (m) => m.mode === "campaign" && !!m.gates["gate-campaign"],
+    ).length,
   };
 }
 
@@ -1431,7 +1534,12 @@ export function renderPipelineMarkdown(
   },
 ): string {
   const c = ledger.compliance;
-  const pct = (n: number, d: number) => (d ? `${Math.round((n / d) * 100)}%` : "n/a");
+  // FLOORED, like the page's tiles (`coverageBig`): rounding prints "100%" at
+  // 199/200, and the one thing an audit share must not do is report a population
+  // clean while a member of it is not. Every row here carries its own count
+  // beside the share, so flooring can only ever understate a number the reader
+  // can already check.
+  const pct = (n: number, d: number) => (d ? `${Math.floor((n / d) * 100)}%` : "n/a");
   const out: string[] = [];
   out.push(`# Shipping-pipeline ledger — since ${opts.sinceIso}`);
   out.push("");
@@ -1479,6 +1587,14 @@ export function renderPipelineMarkdown(
     c.sessionsWithSplitCheck,
     c.sessionsPast2ndPR,
     " sessions",
+  );
+  // Campaign-mode merges only — the compressed line is a rule about them, and an
+  // ad-hoc merge with no campaign line is compliant.
+  row(
+    "Campaign gate line stated (campaign merges)",
+    c.campaignGateStated,
+    c.campaignLanded,
+    " campaign",
   );
   row("Reviewed (a verdict landed, or /code-review typed)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");
@@ -1564,6 +1680,7 @@ export function renderPipelineMarkdown(
           `reviewed ${card.reviewed}/${card.merges}` +
           (card.silentUnreviewed ? `, **${card.silentUnreviewed} silently unreviewed**` : ""),
       );
+      out.push(`- findings across the reviews: ${card.findings}`);
       // NO DATA, not a violation, for a campaign that ran before the compressed
       // line existed — see `PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED`.
       out.push(

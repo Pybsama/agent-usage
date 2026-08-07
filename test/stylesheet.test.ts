@@ -151,13 +151,14 @@ describe("the phone layout (portrait, <= 560px)", () => {
   });
 
   test("560px is the one phone breakpoint, not a drifting family of them", () => {
-    // Four blocks share it today (.sheet-stats, .limits-panel,
-    // .sp-palette, and the layout above). A fifth written at 600 or 480 would
-    // put two phone layouts in play at widths between them, which is the kind
-    // of thing only a real device catches.
+    // Five blocks share it today (.sheet-stats, .limits-panel, .sp-palette,
+    // the Pipeline page's census grid, and the layout above). A sixth written
+    // at 600 or 480 would put two phone layouts in play at widths between them,
+    // which is the kind of thing only a real device catches — so the count is
+    // allowed to grow at THIS width and the width list is not.
     const widths = [...RULES.matchAll(/@media\s*\(max-width:\s*(\d+)px\)/g)].map((m) => m[1]);
     expect([...new Set(widths)].sort()).toEqual(["1100", "560", "820"]);
-    expect(phoneBlocks.length).toBe(4);
+    expect(phoneBlocks.length).toBe(5);
   });
 
   test("the rail keeps all four money columns", () => {

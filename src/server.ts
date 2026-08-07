@@ -2850,13 +2850,19 @@ export const INDEX_HTML = `<!doctype html>
      "in flight" with a colour on the field's underline (.sp-busy) instead.
      Nothing here starts an animation, so nothing here needs to be exempted from
      one. */
-  .search-open {
+  /* THE HEADER'S TWO PILLS SHARE ONE RULE, and they have to: they are the two
+     things in this header that go somewhere, so a second shape for the same kind
+     of control would read as a second kind. .hnav (the Pipeline link, ~120 lines
+     down) used to re-declare all seven of these declarations plus a
+     byte-identical :hover, which is two places to change a border radius. It
+     keeps only its delta, beside its own section. */
+  .search-open, .hnav {
     display: flex; align-items: center; gap: 6px;
     background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
     border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 12px;
     cursor: pointer; white-space: nowrap;
   }
-  .search-open:hover { color: var(--fg); border-color: var(--accent); }
+  .search-open:hover, .hnav:hover { color: var(--fg); border-color: var(--accent); }
   .search-open-icon { font-size: 15px; line-height: 1; }
   /* The shortcut hint reads as a KEY CAP, not as a second word in the label. */
   .search-open-kbd {
@@ -2965,12 +2971,94 @@ export const INDEX_HTML = `<!doctype html>
     .search-open-kbd { display: none; }
   }
 
+  /* --- THE PIPELINE PAGE (#/pipeline, src/pipelineview.ts) -------------------
+     The header's only NAV LINK takes the search button's pill wholesale (see
+     ".search-open, .hnav" above). Its whole delta is that it is an <a> and not a
+     <button>: an anchor is not a flex container by default and carries the base
+     "a" colour, both of which the shared rule already sets. The base "a" rule
+     covers the underline, and "font: inherit" carries body's 1.5 line-height to
+     the <button> so the two pills are the same height. NOTHING IS LEFT to
+     declare here at desktop width; the phone block at the foot of this sheet is
+     where .hnav gets its one rule of its own. */
+  .pipe-h1 { font-size: 20px; margin: 4px 0 0; }
+  /* The window segment and the three filter selects on one line: the window is
+     a REFETCH and the selects narrow what came back, so they sit together but
+     with the gap that says they are two different kinds of control. */
+  .pipe-controls { display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+    margin: 12px 0 0; }
+  .pipe-filters { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pipe-filters select {
+    background: var(--panel); border: 1px solid var(--border); color: var(--fg);
+    border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 12px;
+  }
+  .pipe-filters select:focus { outline: none; border-color: var(--accent); }
+  .pipe-note { font-size: 11.5px; margin: 10px 0 0; max-width: 90ch; }
+  .pipe-note-line { margin-top: 5px; }
+  /* The alarm, in both places it appears: the tile and the rows behind it. The
+     tile keeps the panel background and spends the danger colour on the number
+     — a filled red card in a dark sheet reads as an error state of the PAGE,
+     which is not what a nonzero count means. */
+  .pipe-alarm { color: var(--danger); }
+  .pipe-alarm-card { border-color: var(--danger); }
+  /* A row whose merge has no session cannot be opened, so it does not claim it
+     can. "tbody tr" sets the pointer for every table on this dashboard; this
+     needs the tbody in front of it to outrank that rather than to be scoped. */
+  tbody tr.pipe-row-dead { cursor: default; }
+  tbody tr.pipe-alarm-row td:first-child { box-shadow: inset 2px 0 0 var(--danger); }
+  /* The merges table is the widest thing on the page (nine columns, two of them
+     quoted evidence), so it scrolls INSIDE its panel rather than making the
+     document scroll sideways. */
+  .pipe-scroll { overflow-x: auto; }
+  .pipe-table { font-size: 12.5px; }
+  /* Not sortable — the base th rule's pointer cursor promises a control that is
+     not there. The order is merge order, newest first, and it is the order the
+     ledger's own report uses. */
+  .pipe-table th { cursor: default; }
+  .pipe-table td { vertical-align: top; }
+  .pipe-when { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .pipe-reviews { font-size: 11.5px; }
+  .pipe-empty { padding: 6px 0 2px; }
+  .pipe-section { font-size: 13px; margin: 24px 0 0; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .04em; }
+  .pipe-camp-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    margin-bottom: 10px; }
+  .pipe-camp-title { font-size: 14px; font-weight: 650; cursor: pointer;
+    overflow: hidden; text-overflow: ellipsis; max-width: 60ch; white-space: nowrap; }
+  /* Same k/v strip as the agent sheet's, re-declared rather than borrowed: the
+     sheet's is scoped to a fixed-position dialog and picks up its 560px block. */
+  .pipe-stats { display: flex; gap: 20px 22px; flex-wrap: wrap; }
+  .pipe-stat .k { font-size: 9.5px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); }
+  .pipe-stat .v { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .pipe-census-head { font-size: 10px; text-transform: uppercase; letter-spacing: .06em;
+    margin: 14px 0 4px; }
+  /* Five tracks: type, count, model, tokens, cost. All five are BOUNDED rather
+     than fractional, so the census reads as one compact block on the left of a
+     wide card — a fractional first track pushed the money to the right edge of a
+     1440px panel with 700px of nothing in between (measured, 2026-08-07). The
+     numbers still line up down the card the way the live panel's rail does. */
+  .pipe-census-row { display: grid;
+    grid-template-columns: minmax(0, 22ch) 4ch minmax(0, 18ch) 9ch 9ch;
+    gap: 10px; align-items: baseline; padding: 2px 0; font-size: 12px; }
+  .pipe-census-type, .pipe-census-model { overflow: hidden; text-overflow: ellipsis;
+    white-space: nowrap; }
+  .pipe-census-n, .pipe-census-num { text-align: right;
+    font-variant-numeric: tabular-nums; }
+  .pipe-census-n { color: var(--muted); }
+  @media (max-width: 560px) {
+    /* The model column is the one of the five a phone can lose: the type names
+       the row and the two money columns are the news. */
+    .pipe-census-row { grid-template-columns: minmax(0, 1fr) 4ch 8ch 9ch; }
+    .pipe-census-model { display: none; }
+    .pipe-controls { gap: 10px; }
+  }
+
   /* ========================================================================
      THE PHONE LAYOUT (portrait). One block rather than a rule tucked beside
-     each subject, because unlike the three other 560px blocks in this sheet
-     (.sheet-stats, .limits-panel, .sp-palette above — each a local
-     tweak to one component) this one is a different ARRANGEMENT of the live
-     panel, and it is only legible read end to end.
+     each subject, because unlike the four other 560px blocks in this sheet
+     (.sheet-stats, .limits-panel, .sp-palette and .pipe-census-row above — each
+     a local tweak to one component) this one is a different ARRANGEMENT of the
+     live panel, and it is only legible read end to end.
 
      IT SITS LAST ON PURPOSE. Everything here overrides a base rule declared
      above it at equal specificity, so source order is what makes it win. The
@@ -3043,7 +3131,16 @@ export const INDEX_HTML = `<!doctype html>
     }
     .hstat .val { font-size: 13px; }
     .hstat .label { font-size: 9px; }
-    .search-open { order: 2; }
+    /* THE TWO PILLS TRAVEL TOGETHER, and they must be ordered or the header
+       grows a line. .hstats is width:100% just above, so it takes a row of its
+       own and everything before it in flex order is pushed onto a row before
+       that: .hnav at the default order:0 sat ahead of the totals and .search-open
+       at order:2 sat behind them, which put one pill on each side of the totals
+       and made the header 38px taller at 393px (measured, iPhone 15 portrait —
+       the same box the block above is written against). Same order value for
+       both, so document order keeps Pipeline left of Search, and both land on
+       the last row beside the refresh dot. */
+    .hnav, .search-open { order: 2; }
 
     /* THE ORDERED SCALES SCROLL IN THEIR OWN BOX rather than wrapping. The
        activity window measured 723px and the tab strip 423px; both are peers
@@ -3234,6 +3331,8 @@ export const INDEX_HTML = `<!doctype html>
   </div>
   <div class="hwindow" id="hwindow"></div>
   <div class="header-right">
+    <a class="hnav" href="#/pipeline"
+       title="The shipping-pipeline ledger: merges, gates, reviews and campaigns">Pipeline</a>
     <button class="search-open" id="searchOpen" type="button"
             title="Search transcripts (⌘K, or / anywhere on the page)">
       <span class="search-open-icon" aria-hidden="true">⌕</span>Search<span class="search-open-kbd">⌘K</span>

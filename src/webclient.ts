@@ -103,6 +103,10 @@ import {
   type Pace,
   type Projection,
 } from "./liveview";
+// The PIPELINE page, on the same terms as the sheet, the live panel and the
+// palette: its own module, importing nothing from here. What it needs from the
+// entry point is one route branch and the route-staleness guard.
+import { renderPipelinePage } from "./pipelineview";
 import { readPref, writePref } from "./pref";
 import {
   attachSplitter,
@@ -4940,6 +4944,21 @@ async function renderRoute(): Promise<void> {
       // leave refreshLive with a detached node to "replace".
       liveNode = null;
       await renderSessionDetail(sessionId!, agentId);
+      return;
+    }
+    // `#/pipeline` — the shipping-pipeline ledger. Its own module (see the
+    // import), and like the session page it owns its whole body: the header's
+    // window/metric bar drives four all-projects panels that are not on screen
+    // here, and this page carries its own window control (a different window, in
+    // days, over a different route), so leaving both bars up would be two
+    // controls claiming to scope the same page.
+    if (hash === "#/pipeline") {
+      hstats.replaceChildren();
+      hwindow.replaceChildren();
+      expandedPanel = null;
+      liveNode = null;
+      sub.textContent = "shipping pipeline";
+      await renderPipelinePage(app, () => token !== routeReq);
       return;
     }
     if (detail) {

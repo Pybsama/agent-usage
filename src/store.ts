@@ -709,6 +709,28 @@ export interface AgentTypeTotals extends Totals {
 }
 
 /**
+ * One line of a campaign's DISPATCH CENSUS: an agent type, how many subagents
+ * of it the session dispatched, and what they cost. See `campaignUsage` for why
+ * there is no effort column and never will be one.
+ */
+export interface CampaignCensusRow {
+  agentType: string;
+  /** Distinct `agent_id`s of this type in the session. */
+  dispatches: number;
+  /** The models these dispatches ran on, most tokens first. Usually one. */
+  models: string[];
+  totalTokens: number;
+  costUSD: number;
+}
+
+/** One campaign session's whole-session spend and its dispatch census. */
+export interface CampaignUsage {
+  /** The WHOLE session — main loop included, which the census excludes. */
+  totals: Totals;
+  census: CampaignCensusRow[];
+}
+
+/**
  * Token/cost totals for one tag name (a skill or an MCP server). Overlapping
  * slices — a message can carry several tags — so these do NOT sum to the
  * grand total, unlike the agent-type partition.
@@ -2678,6 +2700,118 @@ export class SqliteStore
         )
         .all(sinceIso) as { r: string }[]
     ).map((row) => row.r);
+  }
+
+  /**
+   * What each of a set of sessions SPENT and DISPATCHED — the campaign cards'
+   * half of the Pipeline page, which the ledger itself cannot answer: the ledger
+   * is built from marker events and knows nothing about tokens or subagents.
+   *
+   * Two queries for the whole set rather than a pair per card. The census is by
+   * AGENT TYPE, resolved exactly the way `agentTypeTotals` resolves it
+   * (`agent_types` COALESCEd over the deduped link join), so the Pipeline page
+   * and the Agents tab cannot disagree about what a dispatch was called.
+   *
+   * WHAT IS DELIBERATELY ABSENT: per-dispatch EFFORT. It is never persisted —
+   * `store.ts` contains the word nowhere else — and it stays a drill-down fact
+   * read from the transcript, so no census row and no tile can depend on it. A
+   * column here would be a column nothing can fill.
+   *
+   * `dispatches` is a distinct `agent_id` count and is therefore its own query:
+   * folding it into the per-model grouping below would count an agent that ran
+   * on two models twice. The main loop is not in the census at all (it is not a
+   * dispatch) but its tokens are in `totals`, which is the whole session.
+   *
+   * Session-scoped, NOT window-scoped: a campaign is a session, and a card
+   * reading "3 dispatches" because the other nine happened twenty minutes before
+   * the window opened would be a wrong number about the campaign it names.
+   */
+  campaignUsage(sessionIds: string[]): Map<string, CampaignUsage> {
+    const out = new Map<string, CampaignUsage>();
+    if (!sessionIds.length) return out;
+    const holes = sessionIds.map(() => "?").join(", ");
+    const get = (sessionId: string): CampaignUsage => {
+      let u = out.get(sessionId);
+      if (!u) out.set(sessionId, (u = { totals: emptyTotals(), census: [] }));
+      return u;
+    };
+
+    const rows = this.db
+      .query(
+        `SELECT m.session_id AS sessionId, (m.agent_id IS NULL) AS isMain,
+                COALESCE(t.agent_type, l.agent_type) AS linkedType, m.model,
+                ${TOKEN_SUM_SQL_M}
+           FROM messages m
+           LEFT JOIN agent_types t ON t.agent_id = m.agent_id
+           LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
+          WHERE m.session_id IN (${holes})
+          GROUP BY sessionId, isMain, linkedType, m.model`,
+      )
+      .all(...(sessionIds as never[])) as (Omit<GroupRow, "k"> & {
+      sessionId: string;
+      isMain: number;
+      linkedType: string | null;
+    })[];
+
+    // Per (session, type): the totals, plus the models that ran under it in
+    // descending token order — "the model" of an agent type is a fact the
+    // existing attribution already carries, and a type that ran on two is a card
+    // that should say two rather than pick one.
+    const byType = new Map<string, { totals: Totals; models: Map<string, number> }>();
+    for (const r of rows) {
+      const u = get(r.sessionId);
+      addGroupRow(u.totals, r);
+      if (r.isMain) continue;
+      // `\x1f` (ASCII UNIT SEPARATOR) joins the two halves of the composite key
+      // and is split back out below. A separator, not a delimiter of taste: a
+      // session id is a UUID and an agent type is an identifier, so neither can
+      // contain it, while `:` and `/` both occur in agent types. Written as an
+      // ESCAPE rather than as the literal byte — a literal NUL-class control
+      // character in a source file makes git treat it as binary and grep return
+      // nothing for lines that are plainly there.
+      const key = `${r.sessionId}\x1f${r.linkedType ?? UNLINKED_AGENT}`;
+      let slot = byType.get(key);
+      if (!slot) byType.set(key, (slot = { totals: emptyTotals(), models: new Map() }));
+      addGroupRow(slot.totals, r);
+      const tokens = r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      slot.models.set(r.model, (slot.models.get(r.model) ?? 0) + tokens);
+    }
+
+    const dispatchRows = this.db
+      .query(
+        `SELECT m.session_id AS sessionId,
+                COALESCE(t.agent_type, l.agent_type) AS linkedType,
+                COUNT(DISTINCT m.agent_id) AS dispatches
+           FROM messages m
+           LEFT JOIN agent_types t ON t.agent_id = m.agent_id
+           LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
+          WHERE m.agent_id IS NOT NULL AND m.session_id IN (${holes})
+          GROUP BY sessionId, linkedType`,
+      )
+      .all(...(sessionIds as never[])) as {
+      sessionId: string;
+      linkedType: string | null;
+      dispatches: number;
+    }[];
+    const dispatchCounts = new Map<string, number>();
+    for (const r of dispatchRows) {
+      dispatchCounts.set(`${r.sessionId}\x1f${r.linkedType ?? UNLINKED_AGENT}`, r.dispatches);
+    }
+
+    for (const [key, slot] of byType) {
+      const [sessionId, agentType] = key.split("\x1f") as [string, string];
+      get(sessionId).census.push({
+        agentType,
+        dispatches: dispatchCounts.get(key) ?? 0,
+        models: [...slot.models.entries()].sort((a, b) => b[1] - a[1]).map(([m]) => m),
+        totalTokens: slot.totals.totalTokens,
+        costUSD: slot.totals.costUSD,
+      });
+    }
+    for (const u of out.values()) {
+      u.census.sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
+    }
+    return out;
   }
 
   /**

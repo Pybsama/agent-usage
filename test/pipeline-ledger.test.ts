@@ -806,6 +806,64 @@ describe("mode, campaigns and compliance", () => {
     expect(l.compliance.sessionsWithSplitCheck).toBe(0);
   });
 
+  test("the campaign gate line is counted over CAMPAIGN merges only", () => {
+    // The Pipeline page's coverage tile. An ad-hoc merge that never stated a
+    // compressed campaign line is compliant — putting it in the denominator
+    // would score every ad-hoc week as a campaign violation.
+    const l = ledger({
+      merges: [merged(0, 10), merged(3600, 11)],
+      gates: [ev("gate-campaign", -5, { prNumber: 3, quote: "campaign gate PR 3/6: reviewed" })],
+    });
+    expect(l.compliance.campaignLanded).toBe(1);
+    expect(l.compliance.campaignGateStated).toBe(1);
+    // ...and the ad-hoc one is in neither, not merely in the numerator's miss.
+    expect(l.merges.find((m) => m.prNumber === 11)!.mode).toBe("ad-hoc");
+  });
+
+  test("a campaign merge with no campaign line is in the denominator only", () => {
+    // Campaign by the fable-orchestrate span, silent per merge — exactly the
+    // shape the round-6 target is about.
+    const l = ledger({ merges: [merged(0, 10)], campaignSessions: new Set(["s1"]) });
+    expect(l.compliance.campaignLanded).toBe(1);
+    expect(l.compliance.campaignGateStated).toBe(0);
+  });
+
+  test("a campaign card sums the findings of its merges' verdicts", () => {
+    const l = ledger({
+      merges: [merged(0, 10), merged(3600, 11)],
+      campaignSessions: new Set(["s1"]),
+      reviews: [
+        {
+          toolUseId: "tu_a",
+          sessionId: "s1",
+          timestamp: at(-60),
+          prNumber: 10,
+          agentId: "ag1",
+          findingsCount: 3,
+          empirical: true,
+          verdictQuote: "Verdict: 3 findings",
+          hasVerdict: true,
+        },
+        // A verdict that reported NO count contributes 0 rather than dropping
+        // the card's total — "the reviewers did not say" is not "no findings".
+        {
+          toolUseId: "tu_b",
+          sessionId: "s1",
+          timestamp: at(3540),
+          prNumber: 11,
+          agentId: "ag2",
+          findingsCount: null,
+          empirical: false,
+          verdictQuote: "Verdict: looks fine",
+          hasVerdict: true,
+        },
+      ],
+    });
+    expect(l.campaigns[0]!.merges).toBe(2);
+    expect(l.campaigns[0]!.findings).toBe(3);
+    expect(l.campaigns[0]!.reviewed).toBe(2);
+  });
+
   test("`since` reports only the newer merges but keeps the older ones' indices", () => {
     const l = buildPipelineLedger({
       merges: [merged(0, 1), merged(600, 2)],

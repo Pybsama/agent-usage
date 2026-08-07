@@ -43,6 +43,10 @@ import {
 } from "../src/livestate";
 import { HeartbeatStore } from "../src/heartbeat";
 import { parseHookEvent } from "../src/events";
+// The precision gate the /api/pipeline payload echoes: pinned against the
+// constant rather than against `false`, so flipping it does not need this test
+// edited in lockstep.
+import { PIPELINE_PRECISION_BAR_MET } from "../src/pipeline-ledger";
 
 // Attribute the fixture transcripts to real project roots, matching the other
 // tests. The fixture data lives under test/fixtures/projects.
@@ -7748,6 +7752,23 @@ describe("GET /api/pipeline", () => {
     expect((justBefore.body as any).preStandardization).toBe(true);
   });
 
+  test("?since= is held to the SAME floor as ?days=, not a way around it", async () => {
+    // `?since=` is authoritative over `?days=`, which had quietly made it a way
+    // past the clamp `?days=` is held to: `?since=1970-01-01` returned 1012
+    // merges in 802 KB (1.4 s) with an unbounded campaignUsage IN-query behind
+    // it — and reported the pre-standardization numbers the clamp exists to keep
+    // off the page. Clamped rather than 400'd: a very old `since` is also how a
+    // reader asks for everything, and the floor is the honest answer.
+    const r = await get("/api/pipeline?since=1970-01-01");
+    expect(r.status).toBe(200);
+    const days = (Date.now() - Date.parse((r.body as any).since)) / 86_400_000;
+    expect(days).toBeLessThan(91);
+    expect(days).toBeGreaterThan(89);
+    // A `since` INSIDE the floor is still honoured to the second.
+    const inside = await get(`/api/pipeline?since=${at(-3600)}`);
+    expect((inside.body as any).since).toBe(at(-3600));
+  });
+
   test("a rolled-over ?since= is a 400 too, exactly as the CLI rejects it", async () => {
     const r = await get("/api/pipeline?since=2026-99-99");
     expect(r.status).toBe(400);
@@ -7760,6 +7781,104 @@ describe("GET /api/pipeline", () => {
     // The message is the SHARED parser's, which is the point: the route and the
     // CLI reject the same strings with the same words.
     expect((r.body as any).error).toMatch(/is not a date/);
+  });
+
+  test("the precision gate travels in the payload, so one flip moves every client", async () => {
+    // The Pipeline page renders a coverage tile as a COUNT while this is false.
+    // It rides in the payload rather than being compiled into the bundle so a
+    // client that is not this dashboard reads the same gate.
+    const r = await get(`/api/pipeline?since=${at(-3600)}`);
+    const body = r.body as any;
+    expect(typeof body.precisionBarMet).toBe("boolean");
+    expect(body.precisionBarMet).toBe(PIPELINE_PRECISION_BAR_MET);
+    // The tiles' two new denominators, over landed merges.
+    expect(typeof body.compliance.campaignLanded).toBe("number");
+    expect(body.compliance.campaignGateStated).toBeLessThanOrEqual(body.compliance.campaignLanded);
+  });
+
+  test("campaign cards carry the dispatch census the ledger cannot know", async () => {
+    // The ledger is built from marker events and knows nothing about tokens or
+    // subagents; the route joins them from the same attribution the Agents tab
+    // reads. Seeded here as its own campaign session so the assertion does not
+    // depend on what the transcript fixtures happen to contain.
+    const CAMP = "s_pipeline_campaign";
+    const base2 = {
+      host: "test-host",
+      sessionId: CAMP,
+      seq: 0,
+      project: "/repo",
+      repo: "/repo",
+      markersVersion: 2,
+      prNumber: null as number | null,
+    };
+    store.upsertPipelineEvent({
+      ...base2,
+      uuid: "camp-m1",
+      toolUseId: "camp-tu1",
+      timestamp: at(10),
+      kind: "merge-cmd",
+      prNumber: 91,
+      quote: "gh pr merge 91 --squash",
+    });
+    store.upsertPipelineEvent({
+      ...base2,
+      uuid: "camp-m2",
+      toolUseId: "camp-tu1",
+      timestamp: at(14),
+      kind: "merge-ok",
+      prNumber: 91,
+      quote: "cafef00d Something else (#91)",
+    });
+    store.upsertPipelineEvent({
+      ...base2,
+      uuid: "camp-g1",
+      toolUseId: "",
+      timestamp: at(-20),
+      kind: "gate-campaign",
+      prNumber: 2,
+      quote: "campaign gate PR 2/4: reviewed by code-reviewer, incl. empirical",
+    });
+    store.upsert({
+      dedupKey: "camp-sub-1",
+      messageId: "camp-sub-1",
+      requestId: "req_camp",
+      timestamp: at(5),
+      model: "claude-opus-4-8",
+      project: "/repo",
+      sessionId: CAMP,
+      sourceFile: "/tmp/camp.jsonl",
+      input: 1000,
+      output: 50,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: "camp-agent-1",
+    });
+    store.upsertLink({
+      toolUseId: "camp-link-1",
+      agentType: "opus-implementer",
+      agentId: "camp-agent-1",
+    });
+
+    const r = await get(`/api/pipeline?since=${at(-3600)}`);
+    const card = (r.body as any).campaigns.find((c: any) => c.sessionId === CAMP);
+    expect(card.merges).toBe(1);
+    expect(card.campaignIndex).toBe(2);
+    expect(card.campaignTotal).toBe(4);
+    expect(card.census).toEqual([
+      {
+        agentType: "opus-implementer",
+        dispatches: 1,
+        models: ["claude-opus-4-8"],
+        totalTokens: 1050,
+        costUSD: expect.any(Number),
+      },
+    ]);
+    expect(card.totalTokens).toBe(1050);
+    expect(typeof card.findings).toBe("number");
+    // NO EFFORT anywhere in the payload: it is never persisted, and a card that
+    // grew an effort column would be a column nothing can fill.
+    expect(JSON.stringify(card)).not.toContain("effort");
   });
 
   test("the wrong method is 405, like every other route", async () => {

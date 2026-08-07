@@ -651,6 +651,53 @@ describe("agent-type attribution", () => {
     store.close();
   });
 
+  test("campaignUsage counts DISPATCHES per type, not one per model", () => {
+    // The Pipeline page's campaign card. An agent that ran on two models is one
+    // dispatch: folding the count into the per-model grouping counted it twice,
+    // which is why `dispatches` is its own query.
+    const store = new SqliteStore(join(dir, "cu.db"), { host: "h" });
+    store.upsert(row({ messageId: "main1", input: 100 }));
+    store.upsert(row({ messageId: "s1a", agentId: "a1", input: 1000 }));
+    store.upsert(row({ messageId: "s1b", agentId: "a1", input: 500, model: "claude-haiku-4-5" }));
+    store.upsert(row({ messageId: "s2a", agentId: "a2", input: 700 }));
+    store.upsert(row({ messageId: "orph", agentId: "a9", input: 30 }));
+    // A second session, to pin that one call answers for a SET without leaking
+    // rows across the cards.
+    store.upsert(row({ messageId: "o1", sessionId: "s2", agentId: "b1", input: 42 }));
+    store.upsertLink({ toolUseId: "t1", agentType: "opus-implementer", agentId: "a1" });
+    store.upsertLink({ toolUseId: "t2", agentType: "opus-implementer", agentId: "a2" });
+    store.upsertLink({ toolUseId: "t3", agentType: "Explore", agentId: "b1" });
+
+    const usage = store.campaignUsage(["s1", "s2"]);
+    const s1 = usage.get("s1")!;
+    const byType = new Map(s1.census.map((c) => [c.agentType, c]));
+    expect(byType.get("opus-implementer")!.dispatches).toBe(2);
+    expect(byType.get("opus-implementer")!.models).toEqual([
+      "claude-opus-4-8",
+      "claude-haiku-4-5",
+    ]);
+    // The unlinked subagent is still a dispatch — losing it would understate
+    // the census exactly where attribution is weakest.
+    expect(byType.get("(unknown agent)")!.dispatches).toBe(1);
+    // The main loop is NOT a dispatch, but its tokens are in the session total.
+    expect(byType.has("(main session)")).toBe(false);
+    expect(s1.totals.totalTokens).toBe(
+      store.agentTypeTotals(undefined, "s1").reduce((n, t) => n + t.totalTokens, 0),
+    );
+    expect(usage.get("s2")!.census.map((c) => c.agentType)).toEqual(["Explore"]);
+    // NO EFFORT COLUMN, and the census row shape is where that is enforced:
+    // effort is never persisted, so nothing here could fill one.
+    expect(Object.keys(byType.get("Explore") ?? s1.census[0]!).sort()).toEqual([
+      "agentType",
+      "costUSD",
+      "dispatches",
+      "models",
+      "totalTokens",
+    ]);
+    expect(store.campaignUsage([]).size).toBe(0);
+    store.close();
+  });
+
   test("an equal-timestamp duplicate without agentId never nulls attribution", () => {
     // A re-ingested copy of a subagent message may lack the agentId (e.g. a
     // copied transcript outside subagents/); the newer-or-equal timestamp lets

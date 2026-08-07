@@ -146,6 +146,97 @@ ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
 real dollars — like the built-in `/usage` insights' subagent list, but priced,
 all-time, and cross-machine; `(main session)` is the non-subagent remainder.
 
+**Pipeline (`#/pipeline`).** The header's one nav link opens the shipping-pipeline
+ledger of [`GET /api/pipeline`](./api.md) as a page — `src/pipelineview.ts`, its own
+module for the same reason `searchpalette.ts` and `liveview.ts` are. It is the
+artifact five pipeline audits produced by hand, live: four standing **compliance
+tiles**, the **merges table** with every merge's evidence, and one **card per
+campaign**.
+
+*The tiles* are the window's own numbers — merges landed, campaign gate line, split
+check by the 2nd PR, and **silently unreviewed**, which is the alarm the audits exist
+to raise (nonzero is a finding: it marks its own tile and every row behind it in
+`--danger`). They are deliberately **not moved by the filters below them**, and the
+note under them says so: the split-check number is counted over *sessions* and over
+each session's whole merge history, which no client-side filter over one window's
+rows can reconstruct.
+
+*Percentages are display-gated, on three conditions — and today most tiles are still
+counts.* (1) The **flag**: while `precisionBarMet` is false in the payload
+(`PIPELINE_PRECISION_BAR_MET`, `src/pipeline-ledger.ts`) every coverage tile reads
+`n/of`. A percentage is a claim about a denominator, and until gate-event precision is
+measured against the ≥95% bar the honest reading is a count of a stated population —
+one a reader can check row by row in the table underneath. (2) The **population**: each
+tile names the gate kind its numerator is counted over, and `coverageBig` renders a
+percentage only when that kind is in `PRECISION_BEARING_GATE_KINDS` — a *strict subset*
+holding the four kinds a precision run actually covered (`gate-review-floor`,
+`gate-split-check`, `triviality`, `ceremony-check`; 37 hand-classified events on
+**2026-08-07**, 100% strict, which is why the flag is now `true`). `ci-paused` is out
+because it is a *session* fact never associated with a merge, and pooling its 12 events
+in took the 49-event number to 93.8%; `gate-campaign` and `gate-closing` are out for the
+opposite reason — **zero real events corpus-wide**, so there is nothing to measure and
+"100% of nothing" is not a measurement. That keeps the **campaign-gate tile a count**
+until a future PR samples a real population — and on today's corpus that tile reads
+`0/96`, which is a measurement of the **extractor**, not of the pipeline: 96 campaign
+merges landed and the compressed-phrase anchor matched none of them, because almost all
+of them predate the phrase (hence the `no data before 2026-08-07` caveat beside the
+number). Whether the marker should also recognise the phrase's earlier wordings, and how
+long a stated gate line should persist across a campaign's merges, is open and
+deliberately **out of scope here** — widening the anchor to every shape a gate line has
+ever had cannot tell a compliant campaign from a narrated one. (3) The **window**: a tile whose rule has a
+standardization date shows a count while the window reaches back past it (campaign gate
+→ `campaignPhraseStandardized`, split check → `rulesStandardized`), with a
+`no data before …` caveat under the number — on the default 14-day window both do. The
+constant's own header in `pipeline-ledger.ts` is the one canonical account of all of
+this; every other surface points at it. Percentages are **floored, never rounded**
+(`Math.round` prints 100% at 199/200), and the alarm is a **count under every flag**.
+
+*The table* is one row per merge, newest first, with the gate cells carrying the
+**signed distance** that won each association (`yes (-30s)` — negative means the line
+was stated before the merge, the mandated shape) and the line itself in the cell's
+tooltip, so a reader can disagree with one row without re-deriving the ledger. Rows
+open the session they were merged from. **Window** (7/14/30/90 d, remembered) is a
+refetch — the route does the windowing, and `indexInSession` and the split-check
+denominator are computed from each session's whole history server-side. **Host, repo
+and mode** are client-side; all three are offered from the window's own rows, and repo
+labels that collide (`private/muninn` vs `acme/muninn`) take a parent segment so two
+options are never one word. They narrow **which rows the table shows and which campaign
+cards appear** — they do **not** narrow the numbers on a card, which stay whole-session
+figures and say so on the card whenever a filter is active. (Reproduced with
+`repo=huginn`: one row in the table under a card still reading "PRs landed 6". `findings`,
+`closingGate` and the spend are session facts aggregated server-side, so a re-derived
+card would be one card about two populations.) `mode=ad-hoc` hides campaign cards
+outright. An empty result says the filters are why and offers **Clear filters**, and a
+filter the next window has never heard of is dropped rather than left narrowing the page
+from a control that shows nothing set.
+
+*Campaign cards* carry PRs landed, reviewed / floor stated / split check / closing
+gate, the findings across the reviews, the session's tokens and cost, and the
+**dispatch census by agent type** (`opus-implementer ×8 · claude-opus-5 · 199M ·
+$127.22`) joined from the same attribution the Agents tab reads. There is **no
+effort column and cannot be one**: per-dispatch effort is never persisted, so it
+stays a drill-down fact read from the transcript. A card whose merges predate the
+day the compressed campaign line was standardized (`preStandardPhrase` on the card,
+`campaignPhraseStandardizedDate` on the payload) reads its closing gate as **`no
+data`** rather than "not stated" in danger ink, and says on the card why — those
+campaigns wrote `**Pre-merge gate**` / `Landing gate:`, so a zero there is an absent
+*channel*, not an absent statement. The long-form floor count is still printed.
+
+*Which clock each surface speaks.* The page reads in **local** time like every other
+date on this dashboard (the merges table's When column, the campaign cards, the `Since`
+date under the tiles); `usage report --pipeline` prints **UTC**, because it is an audit
+artifact that gets pasted between machines. The same merge therefore reads `23:43` on
+the page and `21:43` in the report, so every local timestamp on the page carries the UTC
+instant in its tooltip.
+
+*Two window-level caveats* ride under the tiles when they apply: `preStandardization`
+(the window reaches past the day the gate phrases were standardized) and
+**`markersVersionCaveat`** — one sentence, the server's own, when some rows in the
+window were extracted by an older marker version. A half-extracted table renders
+byte-identically to a rebuilt one, which is the whole reason the stamp is read and
+shown; the fix it names is `make backup && make backfill-pipeline ARGS="--force
+--rebuild"`.
+
 **Search (⌘K).** A type-ahead palette over the `GET /api/search` route below —
 `src/searchpalette.ts`, its own module for the same reason `agentsheet.ts` and
 `liveview.ts` are — opened from the header button, from **⌘K/Ctrl-K**, or from a

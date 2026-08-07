@@ -130,6 +130,7 @@ import {
   PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
   PIPELINE_DEFAULT_DAYS,
   PIPELINE_MAX_DAYS,
+  PIPELINE_PRECISION_BAR_MET,
   PIPELINE_RULES_STANDARDIZED,
   PIPELINE_RULES_STANDARDIZED_DATE,
 } from "./pipeline-ledger";
@@ -1507,6 +1508,16 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         } catch (e) {
           return json({ error: (e as Error).message }, 400);
         }
+        // ...and then held to the SAME floor `?days=` is clamped to. The two
+        // parameters name one window, so a bound on one that the other walks
+        // straight past is not a bound. `?since=1970-01-01` returned 1012 merges
+        // in 802 KB (1.4 s), with an unbounded `campaignUsage` IN-query behind it
+        // — and the number it reports is the `?days=365` number the clamp exists
+        // to prevent: sessions scored against gate phrases that did not exist.
+        // Clamped rather than 400'd, because `since` is also how a reader asks
+        // for "everything you have" and the honest answer to that is the floor.
+        const floorIso = new Date(Date.now() - PIPELINE_MAX_DAYS * 86_400_000).toISOString();
+        if (sinceIso < floorIso) sinceIso = floorIso;
       } else {
         const days = clampInt(q.get("days"), PIPELINE_DEFAULT_DAYS, 1, PIPELINE_MAX_DAYS);
         sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
@@ -1520,6 +1531,23 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const ledger = buildPipelineLedger(
         store.pipelineLedgerInput(sinceIso, { repoPaths: ctx.repoPaths }),
       );
+      // The campaign cards' spend half. The ledger is pure and knows only marker
+      // events, so tokens, cost and the dispatch census are joined HERE, from the
+      // attribution tables the Agents tab already reads — two queries for the
+      // whole set, not a pair per card. A session whose rows are all on the other
+      // machine (markers synced, usage rows not yet) simply has no entry, and the
+      // card renders without a census rather than with zeros that read as "this
+      // campaign dispatched nothing".
+      const usage = store.campaignUsage(ledger.campaigns.map((c) => c.sessionId));
+      const campaigns = ledger.campaigns.map((c) => {
+        const u = usage.get(c.sessionId);
+        return {
+          ...c,
+          census: u?.census ?? [],
+          totalTokens: u?.totals.totalTokens ?? null,
+          costUSD: u?.totals.costUSD ?? null,
+        };
+      });
       return json({
         generatedAt: new Date().toISOString(),
         since: sinceIso,
@@ -1550,8 +1578,14 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // the same sentence.
         markersVersion: ledger.markersVersion,
         markersVersionCaveat: markersVersionCaveat(ledger.markersVersion),
+        // The one flag that decides whether a client may render any of these
+        // counts as a PERCENTAGE — see `PIPELINE_PRECISION_BAR_MET`. Carried in
+        // the payload rather than compiled into the page so that flipping the
+        // constant moves every client at once, including one that is not this
+        // dashboard.
+        precisionBarMet: PIPELINE_PRECISION_BAR_MET,
         compliance: ledger.compliance,
-        campaigns: ledger.campaigns,
+        campaigns,
         merges: ledger.merges,
       });
     },
