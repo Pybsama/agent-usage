@@ -14,6 +14,7 @@
 import { basename, dirname, isAbsolute, join } from "node:path";
 import {
   assistantTextFromEntry,
+  messageContentText as messageText,
   parseEntry,
   userPromptFromEntry,
 } from "./parse";
@@ -785,24 +786,9 @@ interface AgentDetail {
   resultTruncated: boolean;
 }
 
-/**
- * The prose of a message's `content`, or null when there is none.
- *
- * `skipToolResult` is the user-line rule: a turn carrying a `tool_result` block
- * is the model's own tool loop, never a delegation prompt. Both shapes occur —
- * a subagent's opening prompt line is very often a plain STRING content, which
- * is why `userPromptFromEntry` (block-array oriented AND sidechain-rejecting)
- * cannot be reused here: every line of an agent transcript is `isSidechain`.
- */
-function messageText(content: unknown, skipToolResult: boolean): string | null {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return null;
-  if (skipToolResult && content.some((b: any) => b?.type === "tool_result")) return null;
-  const parts = content
-    .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-    .map((b: any) => b.text as string);
-  return parts.length ? parts.join("\n") : null;
-}
+// `messageText` is `parse.ts`'s `messageContentText`, imported under its old
+// local name: a fourth caller (the pipeline extractor's tool_result flatten)
+// arrived and the definition moved down to the module they all already import.
 
 /**
  * The delegation prompt carried by a user line, or null when the line is not a

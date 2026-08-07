@@ -4,12 +4,12 @@
 //
 // src/scan.ts states this as PROSE — "FIELD FOR FIELD with
 // `SqliteStore.upsertLink`'s COALESCE merge", "matching the SQLite upsert field
-// for field" — on three of the seven sinks. Prose does not fail a build. The
+// for field" — on four of the nine sinks. Prose does not fail a build. The
 // Map* implementations are kept precisely so they can serve as the reference
 // implementation here, so this is what makes the two families' merge rules
-// (latest-timestamp-wins rows, half-merging links, per-field agent types,
-// insert-if-absent tags, titles and text) an enforced invariant instead of a
-// comment.
+// (latest-timestamp-wins rows and review runs, half-merging links, per-field
+// agent types, insert-if-absent tags, titles, text and pipeline events) an
+// enforced invariant instead of a comment.
 
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner, makeScanner, type RootConfig } from "../src/scan";
 import { SqliteStore } from "../src/store";
+import { PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 import {
   appendIngestFixtureTail,
   dumpScanner,
@@ -25,11 +26,15 @@ import {
   FIXTURE_AGENT_ID,
   FIXTURE_AGENT_TYPE,
   FIXTURE_ASSISTANT_TEXT,
+  FIXTURE_CLOSING_GATE_QUOTE,
   FIXTURE_CWD,
   FIXTURE_DESCRIPTION_STORED,
   FIXTURE_FINISHED_AT,
   FIXTURE_PATHS_TEXT,
   FIXTURE_REPLAYED_TEXT,
+  FIXTURE_REVIEW_FINDINGS,
+  FIXTURE_REVIEW_QUOTE,
+  FIXTURE_REVIEW_TS,
   FIXTURE_ROW_COUNT,
   FIXTURE_SESSION,
   FIXTURE_TITLE,
@@ -76,7 +81,7 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
     store.close();
   });
 
-  test("the fixture actually exercises all seven sinks", () => {
+  test("the fixture actually exercises all nine sinks", () => {
     // Without this the test above passes just as happily on two empty dumps.
     const mem = new UsageScanner({ isProjectRoot });
     mem.scan([hosted(root)]);
@@ -129,7 +134,14 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
     expect(d.text.map((t) => `${t.uuid}:${t.kind}`)).toEqual([
       "u-asst:assistant",
       "u-asst:paths",
+      // The two pipeline turns are ordinary assistant prose to THIS sink: it
+      // indexes what the model said and the paths its tools named, and knows
+      // nothing about markers.
+      "u-closing:assistant",
+      "u-closing:paths",
       "u-commit:user",
+      "u-merge:assistant",
+      "u-merge:paths",
       "u-thanks:user",
       "u-title:user",
     ]);
@@ -151,6 +163,76 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
       host: "h",
       timestamp: "2026-07-04T09:00:00.000Z",
     });
+
+    // The pipeline sink, exhaustively — the only way to assert what must NOT be
+    // here: the `Edit` block on `u-merge` carries marker text in both of its
+    // strings and yields nothing, while the `gh pr merge` in the same entry is
+    // kept (block-level granularity), and the CLAUDE.md-shaped prose in the
+    // typed user turns never reaches this sink at all (assistant entries only).
+    expect(d.pipelineEvents.map((e) => `${e.uuid}:${e.kind}:${e.seq}`)).toEqual([
+      "u-closing:gate-closing:0",
+      // TWO review-floor lines in ONE entry, one per landed PR: two rows,
+      // distinguished only by `seq`. Collapsing them is the failure this pins.
+      "u-closing:gate-review-floor:1",
+      "u-closing:gate-review-floor:2",
+      "u-closing:squash-composed:1",
+      "u-launch:review-launch:0",
+      "u-merge:ci-paused:2",
+      "u-merge:gate-review-floor:0",
+      "u-merge:gate-split-check:1",
+      "u-merge:merge-cmd:2",
+      "u-mergeok:merge-ok:0",
+    ]);
+    const ev = (uuid: string, kind: string) =>
+      d.pipelineEvents.find((e) => e.uuid === uuid && e.kind === kind)!;
+    // Parsed at ingest into its own column, on both halves of the merge — the
+    // result half gets it from the command it is paired with, never from its
+    // own output (which routinely carries no number at all).
+    expect(ev("u-merge", "merge-cmd")).toMatchObject({
+      prNumber: 42,
+      repo: FIXTURE_CWD,
+      toolUseId: "toolu_merge",
+      host: "h",
+      sessionId: FIXTURE_SESSION,
+    });
+    expect(ev("u-mergeok", "merge-ok")).toMatchObject({
+      prNumber: 42,
+      toolUseId: "toolu_merge",
+    });
+    expect(ev("u-closing", "squash-composed")).toMatchObject({
+      prNumber: 43,
+      quote: "Hold the fixture tree to nine sinks (#43)",
+    });
+    // INSERT-IF-ABSENT, on both sides: `u-closing` is offered twice with
+    // different text under the same (uuid, kind, tool_use_id, seq), and the
+    // FIRST write is the one that stands. The row count above cannot see this —
+    // both a first-wins and a last-wins sink yield exactly one row — so the
+    // quote is the assertion, and it is the one that goes red if either side is
+    // flipped to last-wins.
+    expect(ev("u-closing", "gate-closing").quote).toBe(FIXTURE_CLOSING_GATE_QUOTE);
+    // Every row stamps the extractor that wrote it, so a phrase-shape change
+    // (which bumps the constant) is visible per row rather than repo-wide.
+    expect(ev("u-merge", "merge-cmd").markersVersion).toBe(PIPELINE_MARKERS_VERSION);
+    // The launch half of a review: the reviewer-typed Agent block, carrying the
+    // prompt no existing sink stores (agent_links keeps 80 chars of description).
+    expect(ev("u-launch", "review-launch")).toMatchObject({
+      toolUseId: "toolu_ag",
+      prNumber: null,
+    });
+
+    // ...and the verdict half, from the SUBAGENT's transcript — the one sink fed
+    // by a file every other sink here reads only for its rows.
+    expect(d.reviewRuns).toEqual([
+      {
+        agentId: FIXTURE_AGENT_ID,
+        host: "h",
+        sessionId: FIXTURE_SESSION,
+        timestamp: FIXTURE_REVIEW_TS,
+        findingsCount: FIXTURE_REVIEW_FINDINGS,
+        empirical: true,
+        verdictQuote: FIXTURE_REVIEW_QUOTE,
+      },
+    ]);
   });
 
   test("an APPENDED transcript merges identically on both sides", () => {
@@ -179,6 +261,8 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
     const first = new SqliteStore(dbPath, { host: "h" });
     makeScanner(first, isProjectRoot).scan([hosted(root)]);
     expect(dumpSqlite(first)).toEqual(dumpScanner(mem));
+    // Half a review, too: the interim verdict is what both sinks hold here.
+    expect(dumpSqlite(first).reviewRuns[0]).toMatchObject({ findingsCount: 2 });
     // Half a transcript: the span is still open at the cursor, and the row and
     // the finish the tail carries have not been seen.
     expect(dumpSqlite(first).cursors.some((c) => (c.openSkills as string[]).length > 0)).toBe(true);
@@ -209,6 +293,22 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
     const replayed = d.text.find((t) => t.uuid === "u-title" && t.kind === "user")!;
     expect(replayed.text).toBe(FIXTURE_TITLE);
     expect(replayed.text).not.toBe(FIXTURE_REPLAYED_TEXT);
+    // The review sink's own across-writes rule, and the only place it is really
+    // decided: the head carries an interim verdict ("2 findings so far"), the
+    // appended tail the closing one. Latest-timestamp-wins has to take the tail
+    // on both sides — one scan would never ask, because the closing entry is the
+    // only one the file has.
+    expect(d.reviewRuns).toEqual([
+      {
+        agentId: FIXTURE_AGENT_ID,
+        host: "h",
+        sessionId: FIXTURE_SESSION,
+        timestamp: FIXTURE_REVIEW_TS,
+        findingsCount: FIXTURE_REVIEW_FINDINGS,
+        empirical: true,
+        verdictQuote: FIXTURE_REVIEW_QUOTE,
+      },
+    ]);
     second.close();
   });
 

@@ -1,0 +1,387 @@
+// The marker contract: what the two pipeline sinks extract, and — mostly — what
+// they must NOT.
+//
+// The fixture tree under `test/fixtures/pipeline/` is written for this suite and
+// carries one of every marker kind plus the false-positive classes the design is
+// built around:
+//
+//   * `handoff.jsonl` — the clipboard HANDOFF prompt this same pipeline mandates
+//     copying, quoting PR numbers in its prose, and a pbcopy that PIPES rather
+//     than composes with the subject quoted beside it. Neither is a squash.
+//   * `docs.jsonl` — a mimir-editing session: marker text inside `Edit`/`Write`
+//     payloads (zero events, ever) and marker prose in an assistant turn (rows,
+//     but no merge in the session, so the ledger views will not count them).
+//   * `ship.jsonl`'s `s-quoted` — a merge verb inside a quoted `--body` argument
+//     and another inside a heredoc body. Neither is a command.
+//   * `ship.jsonl`'s `s-fail` — a merge whose piped result states a failure the
+//     exit status lost. The command stands, unconfirmed.
+//   * a non-reviewer subagent whose report states a findings count, which is not
+//     a review run.
+//
+// Every number in the phrase-shape comments came from the local transcript
+// corpus (see `PIPELINE_CORPUS_MEASURED`); the ones that are cheap to re-take
+// are listed in the PR body rather than asserted here, because this suite has to
+// pass on a machine with no corpus at all.
+
+import { expect, test, describe } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { UsageScanner, makeScanner, type RootConfig } from "../src/scan";
+import { SqliteStore } from "../src/store";
+import {
+  CI_PAUSED_RE,
+  GH_PR_MERGE_RE,
+  PIPELINE_MARKERS_VERSION,
+  PROSE_GATE_MARKERS,
+  SQUASH_SUBJECT_RE,
+  parseVerdict,
+  type PipelineEvent,
+  type PipelineEventKind,
+} from "../src/pipeline-markers";
+
+const CU = "/Users/rune/source/private/claude-usage";
+const MIMIR = "/Users/rune/source/private/mimir";
+const root = join(import.meta.dir, "fixtures", "pipeline");
+const isProjectRoot = (p: string) => p === CU || p === MIMIR;
+const hosted: RootConfig = { dir: root, host: "h" };
+
+// ONE scan for the whole suite: the fixture tree is read-only and the scanner is
+// pure over it, so re-scanning per test bought nothing but wall time.
+const scanned = new UsageScanner({ isProjectRoot });
+scanned.scan([hosted]);
+const events = [...scanned.pipelineEvents.values()];
+const inSession = (id: string) => events.filter((e) => e.sessionId === id);
+
+/** Every event, as `uuid:kind`, in a stable order. */
+const keysOf = (evs: Iterable<PipelineEvent>) =>
+  [...evs].map((e) => `${e.uuid}:${e.kind}`).sort();
+
+describe("pipeline marker events", () => {
+  test("a merge-shaped session yields one row per marker, tool ids and all", () => {
+    const ship = inSession("p_ship");
+    expect(keysOf(ship)).toEqual([
+      "s-body:ci-paused",
+      "s-cd:merge-cmd",
+      "s-close:gate-closing",
+      "s-close:triviality",
+      "s-compressed:ci-paused",
+      "s-compressed:gate-campaign",
+      "s-compressed:gate-split-check",
+      "s-enum:gate-closing",
+      "s-enum:gate-review-floor",
+      "s-fail:merge-cmd",
+      "s-gate:ceremony-check",
+      "s-gate:gate-campaign",
+      "s-gate:gate-split-check",
+      "s-launch:review-launch",
+      "s-merge:merge-cmd",
+      "s-mergeok:merge-ok",
+      "s-squash:squash-composed",
+    ]);
+    const one = (uuid: string, kind: string) =>
+      ship.find((e) => e.uuid === uuid && e.kind === kind)!;
+
+    // A BARE `gh pr merge` names no PR: null, for the view to resolve from the
+    // session or flag — never a number guessed out of the rest of the command.
+    expect(one("s-merge", "merge-cmd")).toMatchObject({
+      prNumber: null,
+      toolUseId: "tu_bare",
+      repo: CU,
+      host: "h",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+    });
+    // The result half is a DIFFERENT entry, joined on tool_use_id. Its own text
+    // says nothing ("(Bash completed with no output)" is 50 of 211 real merge
+    // results), which is exactly why the pairing is by id.
+    expect(one("s-mergeok", "merge-ok")).toMatchObject({
+      toolUseId: "tu_bare",
+      prNumber: null,
+    });
+    // `PR N/M` in a campaign gate is the campaign INDEX, not a GitHub number.
+    expect(one("s-gate", "gate-campaign").prNumber).toBe(3);
+    // The PR under review lives in the launch PROMPT and nowhere else — the
+    // description `agent_links` stores is capped at 80 chars and says
+    // "review:correctness".
+    expect(one("s-launch", "review-launch")).toMatchObject({
+      prNumber: 77,
+      toolUseId: "tu_rev",
+    });
+    // ...and the `Read` of CLAUDE.md in that same entry contributes nothing,
+    // though the file it reads contains every phrase in the contract.
+    expect(ship.filter((e) => e.toolUseId === "tu_read")).toEqual([]);
+    // A gate sentence composed into a PR BODY is still the session stating it,
+    // and carries the Bash block's id — unlike the same sentence written into a
+    // docs page, which is the editing-the-rules class (see `docs.jsonl`).
+    expect(one("s-body", "ci-paused")).toMatchObject({ toolUseId: "tu_body" });
+    // A subject that OPENS a heredoc body is the composed message; the same
+    // number quoted inside the body's prose is not.
+    expect(one("s-squash", "squash-composed")).toMatchObject({
+      prNumber: 114,
+      quote: "Record what the shipping pipeline did (#114)",
+    });
+  });
+
+  test("the mandated compressed campaign line states three gates on one line", () => {
+    // The R5-1 form puts the split check and the CI-paused clause MID-line, so
+    // the line-opening anchor sees only the campaign gate. Without the mid-line
+    // re-scan a fully compliant campaign scores a 100% split-check violation.
+    const line = inSession("p_ship").filter((e) => e.uuid === "s-compressed");
+    expect(line.map((e) => e.kind).sort()).toEqual([
+      "ci-paused",
+      "gate-campaign",
+      "gate-split-check",
+    ]);
+    // All three sit at the same seq — `kind` is what keeps them apart in the
+    // key, and a replay lands them at the same seq again, which is what makes
+    // insert-if-absent idempotent.
+    expect(new Set(line.map((e) => e.seq)).size).toBe(1);
+    expect(line.find((e) => e.kind === "gate-campaign")!.prNumber).toBe(4);
+  });
+
+  test("a numbered enumeration is a gate line — the closing gate is one by spec", () => {
+    const enumerated = inSession("p_ship").filter((e) => e.uuid === "s-enum");
+    expect(enumerated.map((e) => `${e.kind}:${e.seq}`).sort()).toEqual([
+      "gate-closing:1",
+      "gate-review-floor:2",
+    ]);
+  });
+
+  test("a merge verb that is not a command yields nothing", () => {
+    // Both classes this repo produces itself: a `gh pr merge` quoted inside a
+    // `--body` argument, and one inside a heredoc body being written to a file.
+    // The heredoc write SUCCEEDS, so `is_error` cannot save us here.
+    expect(inSession("p_ship").filter((e) => e.uuid === "s-quoted")).toEqual([]);
+  });
+
+  test("a failed merge leaves its command unconfirmed", () => {
+    const failed = inSession("p_ship").filter((e) => e.uuid.startsWith("s-fail"));
+    // The command row stands — it happened. What is absent is the confirmation:
+    // merges run piped, so the exit status is the pipeline's and `is_error`
+    // stays false while the text says "GraphQL: … not mergeable".
+    expect(failed.map((e) => e.kind)).toEqual(["merge-cmd"]);
+    expect(failed[0]).toMatchObject({ prNumber: 62 });
+  });
+
+  test("a merge's repo comes from its leading cd, and its quote holds the verb", () => {
+    const cd = inSession("p_ship").find((e) => e.uuid === "s-cd")!;
+    // Real merges run as `cd <repo> && gh pr merge …` from a session whose own
+    // cwd is a worktree or another repo; the entry's project is the wrong answer.
+    expect(cd.repo).toBe(MIMIR);
+    expect(cd.prNumber).toBe(91);
+    // ...and the 512-byte quote is CENTRED on the match. Cut from byte 0, this
+    // command's quote would be padding — 42 of 211 real ones were.
+    expect(cd.quote.length).toBeLessThanOrEqual(512);
+    expect(cd.quote).toContain("gh pr merge 91");
+    // ...and it is a WINDOW, not a prefix — the command is longer than the
+    // budget, so a quote that still started at byte 0 would end before the verb.
+    expect(cd.quote.startsWith("cd ")).toBe(false);
+  });
+
+  test("the clipboard-handoff class is not a composed squash message", () => {
+    // The handoff prompt names two PRs — mere `(#N)` CONTAINMENT would certify
+    // it as a merge, and 150 of 676 measured pbcopy blocks are of this class.
+    // The end-anchored subject shape rejects it; the piped one is rejected
+    // because its subject-shaped line is not inside a heredoc body at all.
+    expect(inSession("p_hand")).toEqual([]);
+  });
+
+  test("marker text inside Edit/Write payloads yields nothing at all", () => {
+    const docs = inSession("p_docs");
+    // The whole editing-the-rules class: `mimir/log.md`, the audit blogs and the
+    // skill files carry these phrases and are edited during merge sessions.
+    expect(
+      docs.filter((e) => e.toolUseId === "tu_edit" || e.toolUseId === "tu_write"),
+    ).toEqual([]);
+    // The assistant's own prose about the rule DOES land — defense 1 is a view:
+    // this session contains no merge-shaped event, so no ledger tile counts it.
+    expect(keysOf(docs)).toEqual(["d-prose:gate-review-floor"]);
+    expect(
+      docs.some((e) => e.kind === "merge-cmd" || e.kind === "squash-composed"),
+    ).toBe(false);
+    // ...and the USER turn quoting CLAUDE.md verbatim never reaches the sink,
+    // which is what the assistant-entries-only gate is for: injected rule text
+    // is the largest raw phrase-hit source in the corpus.
+    expect(docs.some((e) => e.uuid === "d-user")).toBe(false);
+  });
+
+  test("only reviewer-typed subagents write a review run", () => {
+    expect([...scanned.reviewRuns.keys()].sort()).toEqual([
+      "a1111111111111111",
+      "a3333333333333333",
+      "a4444444444444444",
+      "a5555555555555555",
+    ]);
+    // The counting fallback, which is the common case: most reviewer reports lay
+    // their findings out rather than closing with a count.
+    expect(scanned.reviewRuns.get("a1111111111111111")).toMatchObject({
+      findingsCount: 3,
+      empirical: true,
+      sessionId: "p_ship",
+      host: "h",
+    });
+    // A labelled clean verdict is a verdict: zero findings, not "no review".
+    expect(scanned.reviewRuns.get("a3333333333333333")).toMatchObject({
+      findingsCount: 0,
+      empirical: true,
+    });
+    // HEADING-numbered findings — the shape 17 of the 24 silent reviewer
+    // transcripts used. The method/evidence/recommendation lists NESTED under
+    // each heading must not be counted with them (that read 5 findings as 10),
+    // and "Ran 3 findings-free checks" in the opening line is not a count.
+    expect(scanned.reviewRuns.get("a4444444444444444")!.findingsCount).toBe(3);
+    // A clean review with no verdict WORD must still reach 0. Null reads as
+    // "crashed, unreviewed" — the worst direction for this ledger to be wrong in.
+    expect(scanned.reviewRuns.get("a5555555555555555")!.findingsCount).toBe(0);
+    // The implementer states a count in the same shape and is not a review.
+    expect(scanned.reviewRuns.has("a2222222222222222")).toBe(false);
+  });
+
+  test("a re-scan from byte 0 writes no second row", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-pipeline-"));
+    try {
+      const store = new SqliteStore(join(dir, "p.db"), { host: "h" });
+      makeScanner(store, isProjectRoot).scan([hosted]);
+      const after = () =>
+        (store.db.query("SELECT COUNT(*) AS n FROM pipeline_event").get() as { n: number })
+          .n;
+      const first = after();
+      expect(first).toBeGreaterThan(0);
+      // Every sink here has to survive a whole-file re-read: rsync writes
+      // temp+rename, so an mtime regression re-offers every marker in the file.
+      store.db.exec("DELETE FROM cursors");
+      makeScanner(store, isProjectRoot).scan([hosted]);
+      expect(after()).toBe(first);
+      const runs = store.db.query("SELECT COUNT(*) AS n FROM review_run").all() as {
+        n: number;
+      }[];
+      expect(runs[0]!.n).toBe(4);
+      // The version stamp rides on every row, so a phrase-shape change is
+      // visible per row rather than only in the source.
+      const versions = store.db
+        .query("SELECT DISTINCT markers_version AS v FROM pipeline_event")
+        .all() as { v: number }[];
+      expect(versions).toEqual([{ v: PIPELINE_MARKERS_VERSION }]);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the phrase shapes themselves", () => {
+  test("a squash subject ENDS with its PR number and is short", () => {
+    expect(
+      SQUASH_SUBJECT_RE.test("Hold the week's curve until the gauge can carry it (#109)"),
+    ).toBe(true);
+    // A handoff paragraph quoting the same number: containment, not a subject.
+    expect(
+      SQUASH_SUBJECT_RE.test("PRs (#109) and (#110) are landed and deployed; PR A is next."),
+    ).toBe(false);
+    // Over-long "subjects" are prose that happens to end in a number.
+    expect(SQUASH_SUBJECT_RE.test("x".repeat(120) + " (#1)")).toBe(false);
+    // A leading space means it is a body line, not the subject.
+    expect(SQUASH_SUBJECT_RE.test("  indented recap of the change (#42)")).toBe(false);
+  });
+
+  test("the PR number must follow the merge verb, at command position", () => {
+    expect(GH_PR_MERGE_RE.exec('gh pr merge 113 --squash --subject "x (#999)"')?.[1]).toBe(
+      "113",
+    );
+    // The number in a `--subject` is NOT the argument: a bare merge stays null
+    // rather than picking up whatever digits the command carries.
+    expect(GH_PR_MERGE_RE.exec('gh pr merge --squash --subject "x (#999)"')?.[1]).toBe(
+      undefined,
+    );
+    expect(
+      GH_PR_MERGE_RE.exec("gh pr merge https://github.com/o/r/pull/416 --squash")?.[2],
+    ).toBe("416");
+    expect(GH_PR_MERGE_RE.test("gh pr view 113")).toBe(false);
+    // Command position: after `&&`, `;`, a pipe or a subshell — never inside a
+    // quoted argument, which is how this repo composes its own PR bodies.
+    expect(GH_PR_MERGE_RE.exec("cd /repo && gh pr merge 73 --squash")?.[1]).toBe("73");
+    expect(GH_PR_MERGE_RE.test('gh pr create --body "Land with: gh pr merge 999"')).toBe(
+      false,
+    );
+  });
+
+  /**
+   * The cross-repo contract, as an executable spec: these are the shapes
+   * claude-skills' `global/CLAUDE.md` mandates, and the three worked examples
+   * the anchor's own comment cites. A phrase change on that side that is not
+   * mirrored here turns compliant sessions into ledger violations silently, and
+   * this table is what makes that a red test instead.
+   */
+  const GATE_CASES: [PipelineEventKind, string, boolean][] = [
+    ["gate-review-floor", "- **Review floor:** reviewed by the code-reviewer agent.", true],
+    ["gate-review-floor", "**Review floor**: PASSED — empirical pass executed.", true],
+    ["gate-review-floor", "Review floor satisfied — you typed `/code-review`.", true],
+    ["gate-review-floor", "**Review floor not satisfied.** Say the word and I'll run it.", true],
+    ["gate-review-floor", "**Merge gate:** review floor satisfied (4 rounds, empirical).", true],
+    ["gate-review-floor", "1. **Review floor:** reviewed by three opus-finders.", true],
+    // ...and the discussion-of-the-rule class, which is most of what the corpus
+    // contains and none of what the ledger may count.
+    ["gate-review-floor", "The review floor gets satisfied by the agent at PR time.", false],
+    ["gate-review-floor", "- **Repo rules** — `make backup`, the review floor, no amend.", false],
+    ["gate-split-check", "- **Split check: 3 PRs this session / ~2h** — continuing.", true],
+    ["gate-split-check", "Post-land split check: 1 PR landed, ~1¼ hours in — no handoff.", true],
+    ["gate-split-check", "Left untouched: two protos. Split check closed at 3 PRs — done.", true],
+    ["gate-campaign", "campaign gate PR 3/6: reviewed by code-reviewer, empirical.", true],
+    ["gate-campaign", "2) Campaign gate PR 2/6: reviewed by the code-reviewer agent.", true],
+    ["gate-closing", "1. **Closing gate:** PR #77 — code-reviewer, empirical pass.", true],
+    ["triviality", "- **Review floor:** review skipped: docs-only — one log line.", true],
+    ["triviality", "Review skipped: docs-only wiki page.", true],
+    // A ceremony check is about CHANGE SIZE and says nothing about review; it
+    // must not land as a triviality statement, which is the review floor's
+    // stated exemption.
+    ["ceremony-check", "Ceremony check: 11 lines of behavior, ~90 of prose.", true],
+    ["triviality", "Ceremony check: 11 lines of behavior, ~90 of prose.", false],
+  ];
+
+  test.each(GATE_CASES)("gate %s matches %p = %p", (kind, line, expected) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === kind)!;
+    expect(marker.re.test(line)).toBe(expected);
+  });
+
+  test("ci-paused wants the whole mandated clause, not the two words", () => {
+    expect(CI_PAUSED_RE.test("CI paused — review is the only gate.")).toBe(true);
+    expect(
+      CI_PAUSED_RE.test("- CI is paused (billing): merge gate is local make test."),
+    ).toBe(true);
+    // The phrase without what it implies is prose about the pause, and roughly
+    // 5 of 13 rows were exactly that.
+    expect(CI_PAUSED_RE.test("CI paused since 2026-08-06, both jobs failing.")).toBe(false);
+  });
+
+  test("verdict parsing prefers an explicit count, then clean, then counts", () => {
+    expect(
+      parseVerdict("**Verdict: 13 findings, 6 of them in the follow-up.**"),
+    ).toMatchObject({ findingsCount: 13 });
+    // A section header stating a sub-claim must not zero a report that has ten
+    // findings under it — the clean rule needs a verdict-shaped opening.
+    const withSections =
+      "## Verified clean (no defect)\nTraced the seams.\n\n**1. a real one.**\n**2. another.**";
+    expect(parseVerdict(withSections)).toMatchObject({ findingsCount: 2 });
+    expect(parseVerdict("## Verdict: clean — no findings confirmed.")).toMatchObject({
+      findingsCount: 0,
+    });
+    // "all N items pass" is a clean verdict too, and the evidence list under it
+    // is evidence — this exact report was read as 18 findings.
+    expect(
+      parseVerdict(
+        "## Verdict: all 12 brief items pass.\n1. item one\n2. item two\n3. item three",
+      ),
+    ).toMatchObject({ findingsCount: 0 });
+    // ...but "not clean" is not clean, whatever else the line says.
+    expect(
+      parseVerdict("## Verdict: not clean — one confirmed regression.\n### 1. the one"),
+    ).toMatchObject({ findingsCount: 1 });
+    // A count in the opening prose is not the bottom line, and `findings-free`
+    // is not a count at all.
+    expect(
+      parseVerdict("Ran 3 findings-free checks.\n\n## 1. a real one\n## 2. another"),
+    ).toMatchObject({ findingsCount: 2 });
+    // Prose that states no verdict at all writes no row.
+    expect(parseVerdict("Reading the store, then I will report back.")).toBeNull();
+  });
+});

@@ -118,7 +118,8 @@ leaves **~700 MiB** in `data/backups/` by itself.
 
 ### Searchable transcript text (`message_text` + FTS5)
 
-The ingest writes a seventh sink: `message_text`, one row per **(entry uuid,
+The seventh of nine sinks (the two below are the eighth and ninth):
+`message_text`, one row per **(entry uuid,
 kind)**, with `kind` one of `user` (a typed prompt), `assistant` (the main
 loop's prose) or `paths` (the file paths and shell commands the entry's own
 `Read`/`Edit`/`Write`/`Bash` tool calls named, with `/ . - _` pre-split so a
@@ -193,6 +194,142 @@ adding **~298 MB** to a 201 MB database. Exhaustively, from `dbstat`: 183 MB
 table + 87 MB FTS index + 14.8 MB for the `UNIQUE(uuid, kind)` autoindex +
 13.3 MB for `idx_message_text_session`. The two b-trees are 28 MB between them —
 roughly a tenth of the total, and the part a "table + index" summary hides.
+
+### Shipping-pipeline markers (`pipeline_event` + `review_run`)
+
+The eighth and ninth sinks record what the **shipping pipeline** did: which
+sessions merged a PR, which stated the mandated gate lines, which launched a
+reviewer, and what the reviewer concluded. The phrases and command shapes live in
+one place, `src/pipeline-markers.ts`, as named constants with a version stamp
+(`PIPELINE_MARKERS_VERSION`, stored on every event row) and a source pin
+(`PIPELINE_MARKERS_SOURCE`) — they are one end of a contract whose other end is
+claude-skills' `global/CLAUDE.md`, and changing a phrase's shape there means
+changing it here in the same sitting.
+
+**`pipeline_event`** is one row per marker observed in a **main** transcript,
+keyed `(uuid, kind, tool_use_id, seq)` and inserted **if absent** like every other
+sink. All four key parts earn their place: one entry routinely carries several
+`tool_use` blocks (two merges in one turn) *and* several same-kind prose markers
+(a closing summary restating the gate line for two PRs), and neither may collapse
+to one row. `tool_use_id` is `''` for prose kinds and `seq` is the index of the
+matched line or block, so a replay is deterministic. Two markers of **different**
+kinds share a `seq` on purpose: the mandated compressed campaign line states three
+gates on one line, and `kind` is what keeps them apart.
+
+| `kind` | Source | Carries |
+|---|---|---|
+| `merge-cmd` | a `gh pr merge` **Bash** `tool_use`, at command position | `pr_number` when it follows the verb (a bare merge leaves it NULL), `repo` (below) |
+| `merge-ok` | that command's non-error `tool_result`, with no failure signature in its text | the same `tool_use_id`, so the two halves join like `agent_links`' do — never by time proximity |
+| `squash-composed` | a squash-subject-shaped line **opening a heredoc body**, in a command that pbcopies | `pr_number` from the `(#NNN)` suffix, and `repo` like a merge's |
+| `gate-review-floor`, `gate-split-check`, `gate-campaign`, `gate-closing` | assistant **prose** | the matched line, capped at 512 B; `gate-campaign` also the `PR N/M` index |
+| `triviality` | a "review skipped: …" statement, including one written *inside* a review-floor line | the matched line |
+| `ceremony-check` | a "ceremony check: …" statement | the matched line. A **change-size** decision, not a review decision — deliberately not the same kind as `triviality` |
+| `ci-paused` | assistant prose, a Bash command, a reviewer's launch prompt, or a **publishing** heredoc body (`gh …`/`pbcopy`, never `cat > file`) | the matched line |
+| `review-launch` | a reviewer-typed **Agent** `tool_use` | the launch prompt and any `#N` in it — the prompt exists nowhere else (`agent_links.description` is 80 chars) |
+
+Two columns to read carefully:
+
+- **`repo`** is either a GitHub `owner/repo` coordinate, when the command names
+  one with `-R`/`--repo`, or a normalized project **path** — taken from a leading
+  `cd /abs/path &&` when there is one, and otherwise the entry's own project.
+  Real merges run as `cd <repo> && gh pr merge …` from a session whose cwd is a
+  worktree or another repo, so the entry's project alone is often the wrong answer.
+- **`pr_number` on a `gate-campaign` row is the campaign INDEX** from `PR 3/6` —
+  the third PR of *this campaign*, not GitHub's #3. Never join it against a
+  merge's `pr_number`.
+
+Nothing here associates a gate with a merge. It cannot: the scanner reads the
+**appended tail** of each file every few minutes, so a gate line and the
+`gh pr merge` two minutes later routinely land in different increments and the
+gate's bytes are gone by then. Association, absence, campaign-vs-ad-hoc and
+`via` are all **queries** over these rows.
+
+Three noise defenses, because the marker phrases appear in the very documents
+that define them:
+
+1. **Tool-side events come only from `Bash` and `Agent` blocks.** `Read`/`Edit`/
+   `Write` produce **no** event of any kind, which closes the whole
+   editing-the-rules class — writing "Review floor: …" into `mimir/log.md`, an
+   audit blog or a skill file can never register. Granularity is per *block*: an
+   entry that both reads CLAUDE.md and runs `gh pr merge` keeps its merge. On the
+   Bash side the rule extends **inside** the command: a merge verb only counts at
+   command position (line start, or after `;` `&&` `||` `|` `(`), and never inside
+   a quoted argument or a heredoc body — `gh pr create --body "… gh pr merge 999"`
+   and `cat > plan.md <<'EOF' … gh pr merge 113 … EOF` are both real shapes here.
+2. **Prose kinds come from assistant entries only.** User/attachment/queue
+   entries carry the injected CLAUDE.md text and are the largest raw phrase-hit
+   source in the corpus.
+3. **Prose gates are shape-anchored**: the phrase must *open* a line (or a
+   sentence), markdown tolerantly — optional bullet/blockquote/**numbered-list**/
+   heading marker, an optional short bolded label, an optional single short word,
+   optional `**` runs — and then end in a colon, an em dash, or an immediate
+   `satisfied`/`not satisfied`/`closed`. So `- **Review floor:** …`,
+   `**Review floor**: PASSED — …`, `- **Split check: 3 PRs / ~2h** —`,
+   `1. **Closing gate:** …`, `**Merge gate:** review floor satisfied (…)` and
+   `Post-land split check: 1 PR landed — …` all count, while a paragraph that
+   merely discusses the rule does not. A literal `^review floor:` matcher scores
+   **0%**. `ci-paused` is the one exception to the line-opening rule — the
+   mandated form is a clause inside another gate line ("… CI paused — review is
+   the only gate") — and it demands the rest of that clause, not just the two
+   words.
+
+A fourth defense is view-side and lands with the ledger queries: only gate events
+in sessions that **also** contain a merge-shaped event are ever counted.
+
+**`review_run`** is one row per reviewer subagent, keyed on **`agent_id`**, with
+**latest-timestamp-wins**: a forward-only scanner cannot know which prose entry
+closes a review, so every verdict-shaped entry writes and a later one supersedes
+it whole. It is fed by the **subagent** transcripts — the exact inverse of the
+searchable-text corpus's file-level exclusion, and the only sink here that reads
+their prose — and only for reviewer agent types (`code-reviewer`, `opus-finder`).
+
+`findings_count` is resolved in five steps: an explicit "N findings" count on a
+*verdict-shaped* line (last one wins), then a **labelled clean verdict**
+("Verdict: no findings", "Verdict: all 12 items pass") → 0, then an explicit
+count anywhere, then a count of **heading-numbered** findings (`## 1.`, `### 1.`,
+`## A.` — the report's own structure, which wins outright over the numbered
+method/evidence lists nested under it), then numbered items or severity headers,
+and last a **bare** clean statement ("No findings on my angle.") → 0. Read `0` and
+`NULL` as different things: 0 is a review that said it found nothing, NULL is a
+verdict shape with nothing countable in it.
+
+The launch side is a `review-launch` event; the two join at query time through
+`agent_links` (`tool_use_id ↔ agent_id`), and both orphan directions are real
+states — a verdict with no launch still counts as a review, a launch with no
+verdict counts as **not** reviewed. And there is a third state with no row on
+either side: **a `/code-review` the user typed leaves no subagent transcript at
+all.** It is a skill span on the main transcript, derived from `message_tags` at
+query time, so a ledger view that counts reviews from these two tables alone will
+score those sessions unreviewed. Count the skill span too.
+
+Two bounds worth knowing when reading these tables, both measured — the numbers
+themselves live in one place, `PIPELINE_CORPUS_MEASURED` in
+`src/pipeline-markers.ts`:
+
+- **`merge-ok` needs the command's id, and remembers it for one read.** A
+  `tool_result` carries no reference to the command that produced it, and gh's
+  own success line never reaches the transcript because the merge is issued
+  inside a compound command whose last stage writes the output. So the scanner
+  holds the ids of merge commands seen earlier **in the same read**. A whole-file
+  read — every backfill, every rescan from 0 — never loses a pairing; a live
+  increment that lands between the command and its result does, and that merge
+  renders as *unconfirmed* rather than as anything wrong. A result whose text
+  carries a failure signature (`GraphQL: …`, `not mergeable`, `was already
+  merged`) is likewise left unconfirmed: merges run piped, so the exit status is
+  the pipeline's and `is_error` stays false. The signature list is short and
+  derived rather than a `/failed|error/` sweep, because the most common text
+  here is "failed to delete local branch …" — a successful merge whose cleanup
+  lost a race with a worktree.
+- **A composed squash message is recognised by shape + heredoc position**, not by
+  an open `/squash-pr-message` skill span. The span rule was measured inoperable:
+  it is open at **0 of 126** real squash compositions, because the CLI injects a
+  "Base directory for this skill" user turn that closes every span one line after
+  the skill opens it. The subject must be a line *ending* in `(#NNN)` (≤ ~90
+  chars) that **opens a heredoc body** — which rejects both the clipboard-handoff
+  prompts this pipeline mandates copying and the `git log … | pbcopy` class. It
+  finds 125 of the 126; the one it misses puts its subject in a shell variable
+  outside the heredoc, and an unconfirmed `squash-composed` never renders as a
+  merge on its own.
 
 ## Validation against ccusage
 

@@ -34,6 +34,13 @@ import {
   type UsageRow,
 } from "./parse";
 import {
+  newPipelineScanState,
+  pipelineEventsFromEntry,
+  reviewRunFromEntry,
+  type PipelineEvent,
+  type ReviewRun,
+} from "./pipeline-markers";
+import {
   gitProjectRoot,
   remoteProjectRoot,
   stripWorktree,
@@ -158,6 +165,32 @@ export interface TextStore {
   upsertText(rec: MessageTextRecord): void;
 }
 
+/**
+ * Pluggable sink for shipping-pipeline marker events (`PipelineEvent`). Keyed on
+ * (uuid, kind, toolUseId, seq) and INSERT-IF-ABSENT, for the reason every sink
+ * here is idempotent — a file that shrank or whose mtime regressed is re-read
+ * from byte 0 and re-offers every marker in it. All four key parts are load
+ * bearing: one entry routinely carries several tool_use blocks (two merges in
+ * one turn) AND several same-kind prose markers (a closing summary restating the
+ * gate lines for two PRs), and neither may collapse to one row.
+ */
+export interface PipelineEventStore {
+  upsertPipelineEvent(event: PipelineEvent): void;
+}
+
+/**
+ * Pluggable sink for reviewer verdicts (`ReviewRun`). Keyed on the AGENT id,
+ * with LATEST-TIMESTAMP-WINS: a forward-only scanner cannot know which prose
+ * entry of a review is the closing one, so every verdict-shaped entry writes and
+ * a later one overwrites. Same policy as the row store's dedup, and for the same
+ * reason (the last statement of a fact is the complete one) — not the
+ * per-field merge `AgentTypeStore` uses, whose fields are each first-observed
+ * facts about a whole life. The default is in-memory; the SQLite store persists.
+ */
+export interface ReviewRunStore {
+  upsertReviewRun(run: ReviewRun): void;
+}
+
 export interface ScannerOptions {
   /** Predicate for project-root detection; defaults to a `.git` check. */
   isProjectRoot?: IsProjectRoot;
@@ -175,6 +208,10 @@ export interface ScannerOptions {
   sessionMeta?: SessionMetaStore;
   /** Searchable-text backend; defaults to in-memory. */
   text?: TextStore;
+  /** Pipeline marker-event backend; defaults to in-memory. */
+  pipelineEvents?: PipelineEventStore;
+  /** Reviewer-verdict backend; defaults to in-memory. */
+  reviewRuns?: ReviewRunStore;
 }
 
 const NEWLINE = 0x0a;
@@ -287,6 +324,37 @@ class MapTextStore implements TextStore {
   }
 }
 
+/**
+ * In-memory pipeline-event backend (default): insert-if-absent per
+ * (uuid, kind, toolUseId, seq), matching the SQLite side's
+ * ON CONFLICT ... DO NOTHING field for field.
+ */
+class MapPipelineEventStore implements PipelineEventStore {
+  constructor(private readonly map: Map<string, PipelineEvent>) {}
+  upsertPipelineEvent(event: PipelineEvent) {
+    const key = `${event.uuid} ${event.kind} ${event.toolUseId} ${event.seq}`;
+    if (!this.map.has(key)) this.map.set(key, event);
+  }
+}
+
+/**
+ * In-memory review-run backend (default): latest-timestamp-wins per agent id.
+ *
+ * FIELD FOR FIELD with `SqliteStore.upsertReviewRun`, including the comparison:
+ * `>` and not `>=`, so re-offering the same entry (every rescan from 0 does) is
+ * a no-op rather than a rewrite, and a tie resolves to the first observation on
+ * both sides. The record is replaced WHOLE — unlike the link and agent-type
+ * stores' per-field merges — because every field comes from the same prose
+ * entry and a later verdict supersedes an earlier one as a unit.
+ */
+class MapReviewRunStore implements ReviewRunStore {
+  constructor(private readonly map: Map<string, ReviewRun>) {}
+  upsertReviewRun(run: ReviewRun) {
+    const existing = this.map.get(run.agentId);
+    if (!existing || run.timestamp > existing.timestamp) this.map.set(run.agentId, run);
+  }
+}
+
 export class UsageScanner {
   /**
    * dedupKey -> row for the default in-memory backend. When a `rows` store is
@@ -303,8 +371,12 @@ export class UsageScanner {
   readonly sessionMeta = new Map<string, SessionMeta>();
   /** `<uuid> <kind>` -> searchable text for the default in-memory backend. */
   readonly messageText = new Map<string, MessageTextRecord>();
+  /** `<uuid> <kind> <toolUseId> <seq>` -> pipeline marker event, in-memory. */
+  readonly pipelineEvents = new Map<string, PipelineEvent>();
+  /** agentId -> reviewer verdict for the default in-memory backend. */
+  readonly reviewRuns = new Map<string, ReviewRun>();
   /**
-   * file -> cursor for the default in-memory backend. Public like its six
+   * file -> cursor for the default in-memory backend. Public like its eight
    * siblings so the differential test can compare this sink too: a scan's
    * cursors are the one output that message-id dedup MASKS — drop the `cursors`
    * sink from `makeScanner` and every row/link/tag still lands, because the
@@ -318,6 +390,8 @@ export class UsageScanner {
   private readonly tagStore: TagStore;
   private readonly sessionMetaStore: SessionMetaStore;
   private readonly textStore: TextStore;
+  private readonly pipelineEventStore: PipelineEventStore;
+  private readonly reviewRunStore: ReviewRunStore;
   private readonly isProjectRoot: IsProjectRoot;
 
   constructor(opts: ScannerOptions = {}) {
@@ -331,6 +405,9 @@ export class UsageScanner {
     this.sessionMetaStore =
       opts.sessionMeta ?? new MapSessionMetaStore(this.sessionMeta);
     this.textStore = opts.text ?? new MapTextStore(this.messageText);
+    this.pipelineEventStore =
+      opts.pipelineEvents ?? new MapPipelineEventStore(this.pipelineEvents);
+    this.reviewRunStore = opts.reviewRuns ?? new MapReviewRunStore(this.reviewRuns);
   }
 
   /**
@@ -433,7 +510,21 @@ export class UsageScanner {
     // file: a subagent's usage rows, links and types are exactly as billable and
     // as interesting as anyone's, it is only its CHATTER that must not surface
     // when the user searches their own prompts.
-    const searchable = !isSubagentTranscript(file);
+    const subagentFile = isSubagentTranscript(file);
+    const searchable = !subagentFile;
+
+    // The pipeline extractors split on the SAME file-level line, in opposite
+    // directions. Marker events are a MAIN-transcript fact — the session that
+    // merged, stated a gate, launched a reviewer — while a reviewer's verdict
+    // exists only inside the subagent's own transcript, which no other sink here
+    // reads for its prose. So one predicate feeds both, negated for one of them.
+    //
+    // `pipeline` is per-READ state, not per-file-forever: see `PipelineScanState`
+    // for what it holds (the ids of merge commands seen earlier in this read,
+    // which is the only way their tool_result half can be recognised) and for
+    // the bound that carries — a whole-file read never loses a pairing, an
+    // increment that lands between the command and its result does.
+    const pipeline = newPipelineScanState();
 
     // Skill spans open at the resume point. A rescan-from-0 starts empty; an
     // append-resume restores the set saved with the cursor, so a turn that
@@ -492,6 +583,18 @@ export class UsageScanner {
         }
       }
 
+      // The two pipeline sinks. Both are cheap to reach and expensive to enter:
+      // the extractors gate on entry type and block type before any phrase regex
+      // touches content that can be megabytes (see `MAX_MARKER_TEXT_LEN`).
+      if (subagentFile) {
+        const run = reviewRunFromEntry(entry, ctx, file);
+        if (run) this.reviewRunStore.upsertReviewRun(run);
+      } else {
+        for (const event of pipelineEventsFromEntry(entry, ctx, pipeline)) {
+          this.pipelineEventStore.upsertPipelineEvent(event);
+        }
+      }
+
       // The subagent's own claim about its type — available from its FIRST
       // assistant line, long before the parent writes the result half that
       // `agentLinksFromEntry` needs. Extracted independently of `row` because
@@ -546,11 +649,11 @@ export class UsageScanner {
 /**
  * A backend that can absorb EVERY kind of thing an ingest produces — what
  * `SqliteStore` is. Spelled as an intersection of the individual sink
- * interfaces rather than as one nominal type so ANY object satisfying all seven
+ * interfaces rather than as one nominal type so ANY object satisfying all nine
  * methods qualifies structurally — no `implements IngestStore` declaration, and
  * no coupling of the store to this module.
  *
- * The intersection itself demands all seven: what lets a test double back a
+ * The intersection itself demands all nine: what lets a test double back a
  * SINGLE sink is `ScannerOptions`' optional fields, which take the sinks one by
  * one and default the rest to the `Map*Store`s.
  */
@@ -560,7 +663,9 @@ export type IngestStore = CursorStore &
   AgentTypeStore &
   TagStore &
   SessionMetaStore &
-  TextStore;
+  TextStore &
+  PipelineEventStore &
+  ReviewRunStore;
 
 /**
  * The one way production code builds a scanner: every sink wired to `store`.
@@ -593,6 +698,8 @@ export function makeScanner(
     tags: store,
     sessionMeta: store,
     text: store,
+    pipelineEvents: store,
+    reviewRuns: store,
   };
   // `isProjectRoot: undefined` is what the constructor's `?? gitProjectRoot`
   // already expects, so the default needs no branch here.

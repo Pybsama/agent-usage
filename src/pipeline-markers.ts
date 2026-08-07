@@ -1,0 +1,1072 @@
+// The shipping-pipeline marker contract: the phrases and command shapes that
+// say a session merged something, stated a gate, or ran a review — plus the two
+// extractors the scanner feeds its two pipeline sinks from.
+//
+// WHY A CONTRACT MODULE. The phrases live in claude-skills (`global/CLAUDE.md`
+// and the ship/squash skills) and here, and the two ends have to move together:
+// a gate phrase whose shape changes there and not here turns compliant sessions
+// into ledger violations, silently. So every phrase is a NAMED constant with a
+// version stamp (`PIPELINE_MARKERS_VERSION`) and a source pin
+// (`PIPELINE_MARKERS_SOURCE`), matched case-insensitively and
+// whitespace-tolerantly, and nothing anywhere else in the codebase spells one.
+//
+// WHAT THIS MODULE MAY DECIDE, and what it may not. The scanner is a
+// forward-only, per-line pass over the appended TAIL of each transcript, ticking
+// every few minutes: a gate line stated at 10:00 and the `gh pr merge` at 10:02
+// routinely land in different scan increments, and by the time the merge arrives
+// the gate's bytes are long gone. So this module only ever records ATOMIC,
+// ORDER-INDEPENDENT facts — "this entry contains this marker" — one row per
+// observation. Everything relational (which gate belongs to which merge, whether
+// a gate is ABSENT, campaign vs ad-hoc, pbcopy-vs-CLI) is a QUERY over those
+// rows, and lives in later PRs. The one piece of sequential state used here is
+// per-file and already carried by the scanner (`PipelineScanState`), for the two
+// cases documented on it.
+//
+// WHERE THE NUMBERS LIVE. Every measured figure that justifies a rule in here is
+// stated ONCE, in `PIPELINE_CORPUS_MEASURED` below. Call sites cite the symbol.
+// (They used to be restated in three places — here, `scan.ts` and
+// `docs/ingest.md` — and a re-measurement then had three copies to find.)
+
+import {
+  MAX_NOTIFICATION_LEN,
+  agentIdFromPath,
+  assistantTextFromEntry,
+  isAssistantProseEntry,
+  messageContentText,
+  projectOf,
+  truncateMessageText,
+  type ParseContext,
+} from "./parse";
+import { normalizeProject } from "./project";
+
+/**
+ * Bumped whenever a phrase's SHAPE changes (not when a comment does), and
+ * STORED on every `pipeline_event` row (`markers_version`) so a row can be told
+ * apart from one the previous extractor wrote. Insert-if-absent means a rescan
+ * after a bump does NOT rewrite old rows — which is the honest record: the row
+ * says what the extractor that produced it was.
+ *
+ * 2 — the first fix round: heading-numbered findings, failed-merge inspection,
+ * `#`-only launch PR numbers, mid-line campaign/triviality clauses, numbered and
+ * em-dash gate openings, heredoc-aware merge and squash matching.
+ */
+export const PIPELINE_MARKERS_VERSION = 2;
+
+/**
+ * The other end of the contract, pinned to a commit. Grep for this string when a
+ * gate phrase changes in claude-skills: it is the one place that says WHICH
+ * revision of `global/CLAUDE.md` the phrases below were transcribed from.
+ */
+export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ b1f080f";
+
+/**
+ * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
+ * (331 main + 1,087 subagent transcripts under `~/.claude/projects`), re-taken
+ * after this fix round. Cited by symbol from the rules they justify, and from
+ * `scan.ts` and `docs/ingest.md`, so there is one copy to re-take.
+ *
+ * MERGES — 211 `gh pr merge` command blocks; 206 paired with a result before
+ * this round's failure inspection, 203 after.
+ * - gh's own success line never reaches the transcript: the merge is issued
+ *   inside a compound command whose LAST stage writes the output. Only 74 of
+ *   211 results (35%) contain a `(#N)` at all; 50 are literally
+ *   "(Bash completed with no output)". Hence the id-pairing in
+ *   `PipelineScanState` rather than any text rule.
+ * - 5 results are `is_error` — the CLI refusing worktree-unsafe commands, and a
+ *   merge whose branch cleanup failed. Of the NON-error results, 3 state a
+ *   failure the exit status lost (`GraphQL: … not mergeable`, `was already
+ *   merged`), while 5 say only "failed to delete local branch …" — a SUCCESSFUL
+ *   merge with a failed cleanup. That asymmetry is why `MERGE_FAILURE_RE` is a
+ *   short derived list and not a `/failed|error/` sweep.
+ * - 42 of the 211 quotes taken from byte 0 did not contain the merge verb, which
+ *   is what `quoteAround` fixes; 61 of the commands lead with a `cd /abs/path`
+ *   that names a repo other than the session's own.
+ *
+ * SQUASH COMPOSITIONS — 126 of 126 real ones write the message into a HEREDOC
+ * (`pbcopy <<'EOF'`, or `cat > file <<'EOF'` in the same command). The
+ * open-skill-span rule the plan specified is open at 0 of those 126: a `Skill`
+ * tool_use opens the span and the CLI's injected "Base directory for this
+ * skill: …" user entry closes it one line later. Of the 18 clipboard-HANDOFF
+ * pbcopy blocks in the same corpus, 1 contains `(#N)` at all and 0 are
+ * subject-shaped. `squashSubjectIn`'s rule finds 125 of the 126.
+ *
+ * GATE PROSE — 139 assistant-prose lines contain a gate phrase at all. The
+ * anchors here match 95 of them, against 80 before this fix round: +15 gained,
+ * 0 lost, and all 15 read as real statements. The 44 rejected are paragraphs
+ * that discuss the rule rather than state it. A literal `^phrase:` matcher
+ * scores 0.
+ *
+ * REVIEWER VERDICTS — 149 reviewer-typed subagent transcripts. 125 wrote a row
+ * before this fix round and 144 do now; 17 of the 24 silent ones numbered their
+ * findings as markdown HEADINGS (`## 1.`, `### 1.`, `## A.`), which the
+ * numbered-item and severity-header shapes both reject. Of the 125 rows, 0 had a
+ * findings count of 0 or NULL — "clean" was unrepresentable, which is the worst
+ * error direction for a review ledger; of the 144, 7 are clean and 0 are NULL.
+ *
+ * REVIEW LAUNCHES — 152, of which 18 carried a campaign INDEX or a branch slug's
+ * digits where a GitHub PR number belongs. `LAUNCH_PR_RE`'s `#` requirement
+ * takes that to 0, at 147 of 152 still carrying a number.
+ */
+export const PIPELINE_CORPUS_MEASURED = "2026-08-07";
+
+/**
+ * One observed marker. `kind` says which marker; the columns beside it are the
+ * facts the marker itself carries, never anything inferred from its neighbours.
+ */
+export interface PipelineEvent {
+  /** Host label from the scan root; the store falls back to its own default. */
+  host?: string;
+  sessionId: string | null;
+  /** The entry's own uuid — part of the idempotency key. */
+  uuid: string;
+  /** The tool_use block's id for tool-side kinds, `""` for prose kinds. */
+  toolUseId: string;
+  /**
+   * Index of the matched LINE (prose kinds) or BLOCK (tool kinds) within the
+   * entry. The rest of the key repeats when one entry carries several markers of
+   * the same kind — a closing summary restating the gate lines for two PRs, or a
+   * turn that runs two `gh pr merge`s — and those must not collapse to one row.
+   *
+   * Two markers of DIFFERENT kinds may share a seq, and routinely do: a
+   * compressed campaign line is one line stating three gates, and a reviewer
+   * launch block whose prompt also says "CI paused" is one block stating two.
+   * `kind` is part of the key, so those are distinct rows without a synthetic
+   * offset — and a replay lands them at the same seq, which is what makes
+   * insert-if-absent idempotent.
+   */
+  seq: number;
+  timestamp: string;
+  project: string;
+  kind: PipelineEventKind;
+  /** Parsed AT INGEST into its own column; never re-parsed out of `quote`. */
+  prNumber: number | null;
+  /**
+   * Where the merge (or squash composition) was aimed. Either a GitHub
+   * `owner/repo` coordinate, when the command names one with `-R`/`--repo`, or a
+   * normalized project PATH — from a leading `cd <abs path> &&` when there is
+   * one, and otherwise the entry's own project. A bare `gh pr merge` names no
+   * repo at all, and real ones routinely run as `cd <repo> && gh pr merge …`
+   * from a session whose cwd is somewhere else entirely.
+   */
+  repo: string | null;
+  /**
+   * The matched line or command, capped at `PIPELINE_QUOTE_MAX_BYTES` and — for
+   * command kinds — CENTRED on the match, because the interesting 11 bytes of a
+   * 4 KB compound command are rarely in its first 512.
+   */
+  quote: string;
+  /** `PIPELINE_MARKERS_VERSION` at the time the row was extracted. */
+  markersVersion: number;
+}
+
+export type PipelineEventKind =
+  /** A `gh pr merge` Bash tool_use block, at command position. */
+  | "merge-cmd"
+  /**
+   * Its tool_result, non-error AND without a failure signature in the text. See
+   * `PipelineScanState` for the pairing and `MERGE_FAILURE_RE` for the text
+   * inspection; the ABSENCE of this row is what "unconfirmed merge" means.
+   */
+  | "merge-ok"
+  /** A squash SUBJECT line inside a heredoc body, in a command that pbcopies. */
+  | "squash-composed"
+  | "gate-review-floor"
+  | "gate-split-check"
+  /**
+   * The campaign gate line. Its `pr_number` is the campaign INDEX from
+   * `PR N/M` — the Nth PR of this campaign — and is NOT a GitHub PR number.
+   * Never join it against `merge-cmd.pr_number` or a real PR.
+   */
+  | "gate-campaign"
+  | "gate-closing"
+  /** A "review skipped: …" statement — the review floor's stated exemption. */
+  | "triviality"
+  /** A "ceremony check: …" statement — about CHANGE SIZE, not about review. */
+  | "ceremony-check"
+  | "ci-paused"
+  /** A reviewer-typed Agent tool_use block, from the launching (parent) side. */
+  | "review-launch";
+
+/**
+ * What a reviewer subagent said about its own review, keyed on the agent id.
+ *
+ * Written by exactly ONE half — the verdict side, i.e. the pass over the
+ * SUBAGENT's own transcript. A subagent file identifies itself only by its agent
+ * id and never carries the parent's launching `tool_use_id`, so a tool_use_id
+ * key could never accept a verdict-side write; conversely the launch side never
+ * knows the agent id. The launch side's facts are a `review-launch`
+ * `PipelineEvent`, and the two join at query time through `agent_links`.
+ */
+export interface ReviewRun {
+  agentId: string;
+  host?: string;
+  sessionId: string | null;
+  /**
+   * The verdict entry's timestamp — the comparison column that makes
+   * latest-wins expressible. NOT in the plan's column list, and it has to be:
+   * "latest-timestamp-wins" needs a timestamp to compare, exactly as
+   * `messages.timestamp` backs the row store's dedup.
+   */
+  timestamp: string;
+  /**
+   * 0 for a review that stated a clean verdict, a count when one is stated or
+   * countable, null only when the prose stated a verdict shape with nothing
+   * countable in it. A clean review MUST reach 0 and not null: null reads as
+   * "crashed, unreviewed", the worst direction for this ledger to be wrong in.
+   */
+  findingsCount: number | null;
+  /** Whether the verdict claims an empirical pass (the mandated one). */
+  empirical: boolean;
+  /** The verdict line, capped at `PIPELINE_QUOTE_MAX_BYTES`. */
+  verdictQuote: string;
+}
+
+/** Longest quote kept per event, in UTF-8 bytes. */
+const PIPELINE_QUOTE_MAX_BYTES = 512;
+
+/**
+ * Bytes of context kept BEFORE the match when a command is too long to quote
+ * whole. Enough to show the pipe stage or `&&` the merge hangs off, small
+ * enough that the verb and its arguments always fit in the remaining budget.
+ */
+const PIPELINE_QUOTE_LEAD_BYTES = 64;
+
+/**
+ * Above this, a string is not a marker-bearing turn and is not worth scanning:
+ * an assistant `content` can be megabytes of pasted file that no regex should
+ * walk. Oversized content is not DROPPED — the first 64 KB is scanned, because a
+ * dropped 70 KB command containing a real `gh pr merge` is a missing merge, and
+ * a marker that is not in the first 64 KB of a turn is not the turn's point.
+ *
+ * Imported rather than redeclared: `parse.ts` defends its own hot-path scans
+ * with the same number for the same reason.
+ */
+const MAX_MARKER_TEXT_LEN = MAX_NOTIFICATION_LEN;
+
+/**
+ * Agent types whose transcripts are REVIEWS. Deliberately not "any agent with a
+ * review-shaped prompt": the review floor names its mechanisms, and a
+ * general-purpose agent that happens to read a diff is not one of them.
+ */
+const REVIEWER_AGENT_TYPES: ReadonlySet<string> = new Set([
+  "code-reviewer",
+  "opus-finder",
+]);
+
+// --- The phrase shapes -----------------------------------------------------
+
+/**
+ * How a mandated gate line may OPEN, in markdown.
+ *
+ * Not `^phrase:` — that has 0% recall (see `PIPELINE_CORPUS_MEASURED`). Real
+ * statements are written as markdown, and all of these are current:
+ *
+ *   - **Review floor:** reviewed by the code-reviewer agent …
+ *   **Review floor**: PASSED — empirical pass executed …
+ *   - **Split check: 3 PRs this session / ~2h** — continuing because …
+ *   2. Campaign gate PR 2/6: reviewed by three opus-finders …
+ *   **Merge gate:** review floor satisfied (4 rounds …)
+ *   Post-land split check: 1 PR landed, ~1¼ hours in — no handoff needed.
+ *   Left untouched: … . Split check closed at 3 PRs — campaign done.
+ *
+ * So, in order: optional indent, optional blockquote/bullet/NUMBERED-list/heading
+ * marker, an optional short bolded LABEL (`**Merge gate:**`), an optional single
+ * short word (`Post-land`), and an optional emphasis run — and then the phrase
+ * must OPEN what is left. The last alternative lets the phrase open a SENTENCE
+ * rather than a line, because a compliant statement is routinely the second
+ * clause of a landing summary.
+ *
+ * The numbered-list opener is not optional politeness: the CLOSING gate is BY
+ * SPEC a numbered enumeration, so without `\d{1,3}[.)]` the one gate that always
+ * appears as a list scored zero.
+ *
+ * That anchor is the whole precision story for prose kinds; without it the
+ * phrase matches every paragraph that merely discusses the rule.
+ */
+const LINE_OPEN = String.raw`(?:^[ \t]{0,8}(?:>[ \t]{0,2})?(?:[-*+][ \t]+|\d{1,3}[.)][ \t]+|#{1,6}[ \t]+)?[ \t]{0,4}(?:[*_]{1,3}[^\n*_]{0,24}[*_]{1,3}:?[ \t]+)?(?:[A-Za-z][A-Za-z-]{0,11}[ \t]+)?|[.;!?][ \t]+)(?:[*_]{1,3})?`;
+
+/**
+ * ...and how it may END. Three alternatives, each a real corpus shape:
+ *
+ * 1. up to 40 characters of status word or restatement, then a COLON.
+ *    `- **Split check: 3 PRs / ~2h**` puts it straight after the phrase;
+ *    `**Review floor**: PASSED` puts an emphasis run in between; `campaign gate
+ *    PR 3/6:` puts the PR coordinates in between.
+ * 2. the same budget, then an EM DASH — `- **Review floor** — nothing but me
+ *    has looked at this diff.`
+ * 3. an IMMEDIATE verdict word: `Review floor satisfied — …`, `**Review floor
+ *    not satisfied.**`, `Split check closed at 3 PRs — …`.
+ *
+ * Alternative 3 is deliberately immediate (emphasis and spaces only, no 40-char
+ * budget): "the review floor gets satisfied by the code-reviewer agent" is a
+ * sentence ABOUT the rule, and the intervening words are what tell them apart.
+ * The 40-character budget on 1 and 2 is what separates a statement from a
+ * sentence that merely begins with the phrase and runs on.
+ */
+const PHRASE_TAIL = String.raw`[*_]{0,3}(?:[^\n:]{0,40}?:|[^\n:]{0,40}?[—–]|[ \t]{0,3}(?:not[ \t]+)?(?:satisfied|closed|skipped)\b)`;
+
+/** A gate phrase, anchored the tolerant way. Case-insensitive by construction. */
+function gateRe(phrase: string): RegExp {
+  return new RegExp(LINE_OPEN + "(?:" + phrase + ")" + PHRASE_TAIL, "i");
+}
+
+/** The same phrase, unanchored — for finding it as a CLAUSE inside a line. */
+function clauseRe(phrase: string): RegExp {
+  return new RegExp(String.raw`(?:^|[^\w-])(?:` + phrase + ")" + PHRASE_TAIL, "i");
+}
+
+const SPLIT_CHECK_PHRASE = String.raw`split\s+check`;
+const TRIVIALITY_PHRASE = String.raw`review\s+skipped|triviality(?:\s+line)?`;
+
+/**
+ * THE PROSE GATE MARKERS. Phrase source of truth: `PIPELINE_MARKERS_SOURCE`
+ * (review floor / split check / campaign gate / closing gate / triviality), plus
+ * the ceremony check from the same file's change-size tier.
+ *
+ * `triviality` and `ceremony-check` are separate kinds because they are separate
+ * statements: "review skipped: docs-only" is a REVIEW decision (the floor's
+ * stated exemption), while "ceremony check: 11 lines of behavior" is a
+ * CHANGE-SIZE decision that says nothing about whether anything was reviewed.
+ * Bundling them made all 8 real `triviality` rows ceremony checks and left the
+ * real review-skipped statements — which sit mid-line inside review-floor lines
+ * — recorded as review-floor rows only. Kinds are cheap while the table is
+ * empty; splitting historical rows later is not.
+ */
+export const PROSE_GATE_MARKERS: ReadonlyArray<{
+  kind: PipelineEventKind;
+  re: RegExp;
+}> = [
+  { kind: "gate-review-floor", re: gateRe(String.raw`review\s+floor`) },
+  { kind: "gate-split-check", re: gateRe(SPLIT_CHECK_PHRASE) },
+  { kind: "gate-campaign", re: gateRe(String.raw`campaign\s+gate`) },
+  { kind: "gate-closing", re: gateRe(String.raw`closing\s+gate`) },
+  { kind: "triviality", re: gateRe(TRIVIALITY_PHRASE) },
+  { kind: "ceremony-check", re: gateRe(String.raw`ceremony\s+check`) },
+];
+
+/**
+ * The mandated COMPRESSED campaign line states three gates on one line:
+ *
+ *   campaign gate PR 3/6: reviewed by <mechanism, incl. empirical>; split
+ *   check: 3 PRs / ~4h — continuing because …; CI paused — review is the only
+ *   gate
+ *
+ * Only the first clause opens the line, so the line-opening anchor sees one
+ * gate and a fully compliant campaign scored a 100% split-check violation. These
+ * are the clauses re-scanned MID-LINE once a `gate-campaign` line has matched —
+ * never on an arbitrary line, which is the precision the anchor buys.
+ */
+const CAMPAIGN_INLINE_CLAUSES: ReadonlyArray<{
+  kind: PipelineEventKind;
+  re: RegExp;
+}> = [{ kind: "gate-split-check", re: clauseRe(SPLIT_CHECK_PHRASE) }];
+
+/**
+ * The same trick for the review floor, whose stated exemption is written inside
+ * it: `- **Review floor:** review skipped: docs-only — …`. Both facts are true
+ * of that line and both are wanted.
+ */
+const REVIEW_FLOOR_INLINE_CLAUSES: ReadonlyArray<{
+  kind: PipelineEventKind;
+  re: RegExp;
+}> = [{ kind: "triviality", re: clauseRe(TRIVIALITY_PHRASE) }];
+
+/**
+ * `ci-paused` is the ONE marker not anchored to the line opening, and the corpus
+ * is why: the mandated form is a CLAUSE inside another gate line — "review
+ * floor: reviewed by …; CI paused — review is the only gate".
+ *
+ * What it does demand is the rest of the mandated clause: the phrase must be
+ * followed, within 80 characters, by what the pause implies ("review is the only
+ * gate"). Bare "CI paused" alone matched paragraphs ABOUT the pause and quoted
+ * memory text — roughly 5 of 13 rows. Also matched inside Bash commands, because
+ * the same sentence is routinely composed into a PR body through a heredoc —
+ * but only OUTSIDE heredoc bodies, so writing the sentence into a docs page is
+ * not the session stating it.
+ */
+export const CI_PAUSED_RE =
+  /\bCI(?:[ \t]+is)?[ \t]*[:—–-]?[ \t]*paused\b[^\n]{0,80}?\b(?:only[ \t]+gate|review|merge[ \t]+gate)\b/i;
+
+/** `PR 3/6` inside a campaign-gate line — the PR's index, not its number. */
+const CAMPAIGN_PR_RE = /\bPR\s*(\d+)\s*\/\s*(\d+)\b/i;
+
+/**
+ * A SQUASH SUBJECT line: something short that ENDS with `(#NNN)`.
+ *
+ * The end-anchor is load-bearing, not decoration. Mere `(#N)` CONTAINMENT also
+ * matches the clipboard HANDOFF PROMPTS this same pipeline mandates copying
+ * (`/checkpoint-handoff`), which quote PR numbers by the paragraph — see
+ * `PIPELINE_CORPUS_MEASURED`. A subject is one line, at most ~90 characters,
+ * and the number is the last thing on it.
+ */
+export const SQUASH_SUBJECT_RE = /^\S.{0,90}\(#(\d+)\)$/;
+
+/**
+ * A heredoc OPENING (`<<EOF`, `<<-'MSG'`, `<<~"BODY"`), and the delimiter it
+ * names. Kept beside `SQUASH_SUBJECT_RE` because the two are one rule: a squash
+ * subject counts only INSIDE a heredoc body.
+ *
+ * The heredoc requirement REPLACES the open-`squash-pr-message`/`ship-pr`-skill-
+ * span rule the plan specified, which is inoperable against the CLI's current
+ * behaviour (0 of 126, see `PIPELINE_CORPUS_MEASURED`) because the injected
+ * "Base directory for this skill: …" user entry closes every open span one line
+ * after a `Skill` tool_use opens it. This rule is per-BLOCK, so it also survives
+ * the scan increment landing between the invocation and the composition.
+ *
+ * `<<<` (herestring) and `1 << 3` (shift) are both rejected by the delimiter
+ * having to be a bare word.
+ */
+const HEREDOC_OPEN_RE = /<<[-~]?[ \t]*(['"]?)([A-Za-z_]\w*)\1/g;
+
+/**
+ * `gh pr merge`, at COMMAND POSITION, with the PR number only when it
+ * IMMEDIATELY follows the verb.
+ *
+ * Two deliberate narrowings, each closing a real false positive:
+ *
+ * - COMMAND POSITION (line start, or after `;` `&&` `||` `|` `(` `` ` ``).
+ *   Without it, `gh pr create --body "Land with: gh pr merge 999 --squash"`
+ *   records a merge of #999 that never happened. This repo's own PR bodies are
+ *   composed exactly that way.
+ * - the number must FOLLOW THE VERB, not be "the first number anywhere": the
+ *   standard form is `gh pr merge 113 --squash --subject "… (#113)"`, and a
+ *   looser rule would pull digits out of the subject or a `--repo` argument. A
+ *   bare `gh pr merge` (current branch) leaves the number NULL for the view to
+ *   resolve — which is the honest state, not a guess.
+ *
+ * Callers must strip heredoc BODIES first (`withoutHeredocBodies`): a plan
+ * document written with `cat > plan.md <<'EOF' … gh pr merge 113 … EOF` is a
+ * successful file write, and its body is at command position by construction.
+ */
+export const GH_PR_MERGE_RE =
+  /(?:^|[\n;&|(`])[ \t]*gh\s+pr\s+merge(?:\s+(?:#?(\d+)\b|\S*?\/pull\/(\d+)\b))?/;
+
+/**
+ * A failure the pipe swallowed. Merges are run piped (`gh pr merge … 2>&1 |
+ * tail -3`), so the exit status is the pipeline's and `is_error` stays false;
+ * a refused merge then recorded as `merge-ok`, which is the one direction this
+ * table must never be wrong in.
+ *
+ * DERIVED from the real results, not guessed, and deliberately short — see the
+ * merge paragraph of `PIPELINE_CORPUS_MEASURED` for the counts. In particular a
+ * `/failed|error/i` sweep is WRONG here: the most common non-error text in the
+ * corpus is "failed to delete local branch …", which is a successful merge
+ * whose branch cleanup lost a race with a worktree. `CONFLICTING` is likewise
+ * absent on purpose — it appears in these results as the state of a DIFFERENT,
+ * later PR being reported in the same compound command.
+ */
+const MERGE_FAILURE_RE = /\bGraphQL:|\bnot mergeable\b|\bwas already merged\b/i;
+
+/**
+ * A PR number named in a reviewer launch prompt. The `#` is REQUIRED.
+ *
+ * `PR\s*#?(\d+)` looked harmless and mis-numbered 18 of 150 launches: branch
+ * slugs (`hardening-pr1-correctness`, `discover-hardening-pr4-client`) and
+ * campaign coordinates ("PR 3/6") match before the real "(PR #9)" later in the
+ * prompt, so a campaign INDEX was stored where a GitHub number belongs. NULL
+ * when the prompt names no `#N` — the launch still counts as a review, it just
+ * does not claim to know which PR.
+ */
+const LAUNCH_PR_RE = /(?:^|[^\w#])#(\d+)\b/;
+
+// --- Review verdict shapes -------------------------------------------------
+
+/**
+ * An explicit findings COUNT in a verdict line ("Verdict: 13 findings", "5
+ * findings, none blocking"). Digits only — the spelled-out forms in the corpus
+ * are all inside section headers like "## Verified clean (no finding)", which
+ * are NOT verdicts and would zero a report that has ten of them.
+ *
+ * `(?![-\w])` rather than `\b`: "Ran 3 findings-free checks" ended a `\b` and
+ * was read as three findings.
+ */
+const FINDINGS_COUNT_RE =
+  /\b(\d{1,3})\s+(?:confirmed\s+|real\s+|new\s+)?(?:findings?|defects?)(?![-\w])/i;
+
+/** How a verdict/clean statement may open: indent, bullet or heading, emphasis. */
+const VERDICT_OPEN = String.raw`^[ \t]{0,8}(?:[-*+>][ \t]*|#{1,6}[ \t]*)*[*_]{0,3}`;
+/** The words a review uses to label its own bottom line. */
+const VERDICT_WORD = String.raw`verdict|result|conclusion`;
+/** "no findings", "zero confirmed defects", "none of the 12 issues". */
+const NO_FINDINGS = String.raw`(?:no|zero|none|0)[ \t]+(?:\w+[ \t]+){0,2}?(?:findings?|defects?|issues?|blockers?|bugs?)`;
+/** "all 12 brief items pass", "everything passes", "clean". */
+const ALL_PASS = String.raw`(?:all|every)\b[^\n]{0,40}?\b(?:pass(?:es|ed)?)\b|\bclean\b`;
+
+/**
+ * A LABELLED clean verdict: a line that names itself a verdict AND says there is
+ * nothing in it. Authoritative — it beats the counting fallback, because a
+ * review that closes "## Verdict: all 12 brief items pass" and then enumerates
+ * its 12 pieces of evidence has 12 evidence items and no findings.
+ *
+ * The negative lookahead is what keeps "## Verdict: not clean — one confirmed
+ * regression" out: a verdict clause containing `not`/`n't`/`fail` is not a clean
+ * verdict whatever else it says.
+ */
+const CLEAN_VERDICT_RE = new RegExp(
+  VERDICT_OPEN +
+    `(?:${VERDICT_WORD})\\b(?![^\\n]{0,80}?(?:\\bnot\\b|n't|\\bfail))[^\\n]{0,80}?(?:${NO_FINDINGS}|${ALL_PASS})`,
+  "im",
+);
+
+/**
+ * A BARE clean statement — "No findings.", "No findings on my angle.",
+ * "## Nothing found on the parser" — with no verdict word to label it.
+ *
+ * Not optional: a clean review that never writes the word "verdict" used to
+ * write findings_count = null, which reads as a crashed or unreviewed agent, and
+ * across 121 rows the labelled shape fired 0 times. A review ledger in which
+ * "clean" is unrepresentable is wrong in its worst direction.
+ *
+ * Consulted LAST, after the counting fallback, and that order is the whole
+ * reason it is a separate constant: "## Nothing found on aria" is also how a
+ * report with six real findings titles its one clean SECTION, and treating a
+ * section header as the bottom line zeroed a report that had them.
+ */
+const BARE_CLEAN_RE = new RegExp(
+  VERDICT_OPEN + `(?:${NO_FINDINGS}\\b|nothing[ \\t]+(?:found|to[ \\t]+report))`,
+  "im",
+);
+
+/**
+ * A line that OPENS as a verdict — what makes an explicit count the review's
+ * bottom line rather than a number in its prose. Shares `VERDICT_OPEN` and
+ * `VERDICT_WORD` with `CLEAN_VERDICT_RE`, which is the point of spelling those
+ * as fragments instead of one 155-character literal.
+ */
+const VERDICT_OPENER_RE = new RegExp(
+  VERDICT_OPEN + `(?:${VERDICT_WORD}|findings?)\\b`,
+  "i",
+);
+
+/**
+ * The counting FALLBACK, in three shapes, most-structural first.
+ *
+ * Necessary, not belt-and-braces: most reviewer reports lay their findings out
+ * rather than closing with a count (see `PIPELINE_CORPUS_MEASURED`), and a
+ * parser that only read the mandated count line would score ~25% on the corpus
+ * it exists to read.
+ *
+ * HEADING-numbered findings are checked FIRST and win outright when present.
+ * They are the report's own structure (`## 1.`, `### 1.`, `## A.`), and a report
+ * that has them also has numbered lists of methods, evidence and
+ * recommendations inside each finding — counting those together read 5 findings
+ * as 10. `\d{1,3}|[A-Z]` because lettered sections are as common as numbered
+ * ones and a review does not renumber itself halfway.
+ */
+const HEADING_FINDING_RE =
+  /^[ \t]{0,4}#{2,6}[ \t]+(?:[*_]{0,3})?(?:\d{1,3}|[A-Z])[.)][ \t]+\S/;
+const NUMBERED_FINDING_RE = /^[ \t]{0,4}(?:[-*+][ \t]+)?[*_]{0,3}(\d{1,3})[.)][ \t]+\S/;
+const SEVERITY_HEADER_RE =
+  /^[ \t]{0,4}#{2,4}[ \t]+(?:[*_]{0,3})?(?:\[[A-Z]{2,12}\]|F\d+\b|finding\b)/i;
+/** "empirical pass executed", "Empirical basis: …" — the mandated pass. */
+const EMPIRICAL_RE = /\bempiric(?:al|ally)\b/i;
+
+// --- Extraction ------------------------------------------------------------
+
+/**
+ * Per-file scanner state the pipeline extractor reads and maintains, alongside
+ * the open skill spans the scanner already carries.
+ *
+ * `pendingMerges` is how `merge-ok` is recognised at all, and the alternative is
+ * measured: a tool_result carries NO reference to the command that produced it,
+ * and gh's own success line never reaches the transcript (see the merge
+ * paragraph of `PIPELINE_CORPUS_MEASURED`). So the id of the merge command is
+ * remembered when it is seen, and the result half is emitted only for a
+ * tool_result that claims one of those ids — no merge-shaped guessing over the
+ * other 19,000 tool results in that sample.
+ *
+ * The bound this accepts: a merge command and its result that fall on either
+ * side of a scan increment lose the pairing (the map lives for one read of one
+ * file). Whole-file reads — every backfill, every rescan-from-0 — never can, so
+ * the historical replay the ledger is built for is unaffected, and a live miss
+ * renders as an UNCONFIRMED merge rather than a wrong one.
+ */
+export interface PipelineScanState {
+  /** tool_use_id -> the merge command's PR number and repo, for this read. */
+  pendingMerges: Map<string, { prNumber: number | null; repo: string | null }>;
+}
+
+/** A fresh per-file state, one per read. */
+export function newPipelineScanState(): PipelineScanState {
+  return { pendingMerges: new Map() };
+}
+
+/** A trimmed quote, cut the same way the searchable-text sink cuts its corpus. */
+const quote = (s: string) => truncateMessageText(s.trim(), PIPELINE_QUOTE_MAX_BYTES);
+
+/**
+ * The 512 bytes of `text` AROUND the match at character offset `at`.
+ *
+ * Cutting from byte 0 is what a quote of a LINE wants and what a quote of a
+ * COMMAND does not: real merges hang off the end of a 4 KB compound command, and
+ * 42 of 211 quotes taken from the front did not contain the merge verb at all —
+ * a quote column whose job is "show me what matched" showing everything but.
+ */
+function quoteAround(text: string, at: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= PIPELINE_QUOTE_MAX_BYTES) return quote(text);
+  const matchByte = Buffer.byteLength(text.slice(0, at), "utf8");
+  let start = Math.max(
+    0,
+    Math.min(matchByte - PIPELINE_QUOTE_LEAD_BYTES, buf.length - PIPELINE_QUOTE_MAX_BYTES),
+  );
+  // Never start mid-codepoint; `truncateMessageText` handles the far end.
+  while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start++;
+  return quote(buf.subarray(start).toString("utf8"));
+}
+
+/**
+ * A command split into what is OUTSIDE heredoc bodies and the bodies themselves.
+ *
+ * Both halves are load bearing, in opposite directions. The outside is where a
+ * command actually RUNS, so it is the only place a merge or a CI-paused
+ * statement may be found — `cat > plan.md <<'EOF' … gh pr merge 113 … EOF` is a
+ * file write that succeeds, and reading its body as a merge invents one. The
+ * bodies are the only place a squash SUBJECT may be found, because that is what
+ * composing a message into the clipboard means.
+ */
+function splitHeredocs(command: string): {
+  outside: string;
+  bodies: { opener: string; body: string[] }[];
+} {
+  const lines = command.split("\n");
+  const outside: string[] = [];
+  const bodies: { opener: string; body: string[] }[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const opener = lines[i]!;
+    outside.push(opener);
+    i++;
+    // Every delimiter opened on this line, in the order bash consumes them.
+    const delims: string[] = [];
+    HEREDOC_OPEN_RE.lastIndex = 0;
+    for (let m = HEREDOC_OPEN_RE.exec(opener); m; m = HEREDOC_OPEN_RE.exec(opener)) {
+      delims.push(m[2]!);
+    }
+    for (const delim of delims) {
+      const body: string[] = [];
+      while (i < lines.length && lines[i]!.trim() !== delim) body.push(lines[i++]!);
+      i++; // the terminator line itself is neither body nor command
+      bodies.push({ opener, body });
+    }
+  }
+  return { outside: outside.join("\n"), bodies };
+}
+
+/**
+ * Does this heredoc PUBLISH its body into the pipeline, rather than write it to
+ * a file? `gh pr create --body "$(cat <<'EOF' …)"` and `pbcopy <<'EOF'` are the
+ * session saying a thing; `cat > docs/ingest.md <<'EOF'` is the session editing
+ * a document that happens to quote the rule, which is the same
+ * editing-the-rules class the Read/Edit/Write block gate closes.
+ *
+ * The distinction is only consulted for `ci-paused`, the one marker whose
+ * mandated form is a sentence that gets composed into PR bodies and handoff
+ * briefs. Measured over the corpus: 3 Bash commands carry the phrase at all and
+ * all 3 are publishing heredocs.
+ */
+const PUBLISHING_HEREDOC_RE = /\b(?:pbcopy|gh)\b/;
+
+/** Whether a heredoc's opener publishes its body — see `PUBLISHING_HEREDOC_RE`. */
+const isPublishing = (h: { opener: string }) => PUBLISHING_HEREDOC_RE.test(h.opener);
+
+/** `-R owner/repo` / `--repo=owner/repo` — the repo the command names outright. */
+const GH_REPO_FLAG_RE = /(?:^|\s)(?:-R|--repo)(?:[= ]\s*)['"]?([\w.-]+\/[\w.-]+)/;
+/**
+ * A `cd /abs/path &&` at the start of a command STAGE — the directory the merge
+ * really runs in. Real merges are issued as
+ * `cd /Users/rune/source/private/claude-usage && gh pr merge 73 …` from a session
+ * whose own cwd is a worktree or another repo entirely, so the entry's project is
+ * the wrong answer whenever this is present. Absolute paths only: `~` and
+ * relative paths cannot be normalized without guessing.
+ */
+const LEADING_CD_RE = /(?:^|[\n;&|(])[ \t]*cd[ \t]+(?:"(\/[^"]*)"|'(\/[^']*)'|(\/\S*))[ \t]*(?=&&|;|\n|$)/g;
+
+/**
+ * Where a merge command was aimed: a GitHub coordinate, or a normalized path.
+ *
+ * `at` bounds the `cd` search to what runs BEFORE the merge, and the LAST such
+ * `cd` wins — a compound command that walks through three repos aims its merge
+ * at the one it was standing in, not at the first one it visited.
+ */
+function mergeRepo(
+  command: string,
+  at: number,
+  ctx: ParseContext,
+  fallback: string,
+): string {
+  const flag = GH_REPO_FLAG_RE.exec(command);
+  if (flag) return flag[1]!;
+  const before = command.slice(0, at);
+  let path: string | undefined;
+  LEADING_CD_RE.lastIndex = 0;
+  for (let m = LEADING_CD_RE.exec(before); m; m = LEADING_CD_RE.exec(before)) {
+    path = m[1] ?? m[2] ?? m[3];
+  }
+  return path ? normalizeProject(path, ctx.isProjectRoot) : fallback;
+}
+
+/**
+ * Every pipeline marker one transcript entry carries.
+ *
+ * TWO GATES run before any phrase is looked for, and both are noise defenses
+ * with a measured reason:
+ *
+ * 1. ENTRY TYPE. Prose kinds come from ASSISTANT entries only. User, attachment
+ *    and queue-operation entries carry the injected CLAUDE.md text — which
+ *    contains every one of these phrases verbatim — and are the single largest
+ *    source of raw phrase hits in the corpus.
+ * 2. TOOL BLOCK TYPE. Tool-side kinds come from `Bash` (and, for `review-launch`,
+ *    `Agent`) blocks only. A `Read`/`Edit`/`Write` block produces NO event of any
+ *    kind, which closes the whole editing-the-rules class: writing "review
+ *    floor: …" into `mimir/log.md`, an audit blog or a skill file can never
+ *    register. The granularity is per BLOCK, not per entry — one assistant entry
+ *    routinely reads CLAUDE.md and runs `gh pr merge`, and it must keep its
+ *    merge.
+ *
+ * The caller applies the third defense (main transcripts only) at file level,
+ * and the fourth (only count gates in merge-shaped sessions) is a view.
+ */
+export function pipelineEventsFromEntry(
+  entry: unknown,
+  ctx: ParseContext,
+  state: PipelineScanState,
+): PipelineEvent[] {
+  const obj = entry as any;
+  const uuid = typeof obj?.uuid === "string" ? obj.uuid : "";
+  // The row's identity is (uuid, kind, tool_use_id, seq); an entry that cannot
+  // be identified cannot be de-duplicated on a re-read, so it yields nothing.
+  if (!uuid) return [];
+  // ...and, like `review_run`, an entry with no timestamp yields nothing: every
+  // question these rows answer is "when", and a row stamped "" answers it wrong
+  // rather than not at all.
+  const timestamp = typeof obj.timestamp === "string" ? obj.timestamp : "";
+  if (!timestamp) return [];
+
+  const sessionId = typeof obj.sessionId === "string" ? obj.sessionId : null;
+  // Derived LAZILY: `normalizeProject` walks the filesystem looking for a `.git`,
+  // and the overwhelming majority of entries carry no marker at all.
+  let cachedProject: string | null = null;
+  const project = () => (cachedProject ??= projectOf(obj, ctx));
+
+  const out: PipelineEvent[] = [];
+  // Idempotent within the entry, for the same reason the sinks are idempotent
+  // across reads: the same fact is reachable by more than one rule (a compressed
+  // campaign line's split-check clause is found both by the line anchor's
+  // sentence alternative and by the mid-line re-scan), and offering it twice
+  // would leave the Map and SQLite sinks agreeing only by accident.
+  const push = (
+    kind: PipelineEventKind,
+    seq: number,
+    quoted: string,
+    opts: { toolUseId?: string; prNumber?: number | null; repo?: string | null } = {},
+  ) => {
+    const toolUseId = opts.toolUseId ?? "";
+    if (out.some((e) => e.kind === kind && e.seq === seq && e.toolUseId === toolUseId)) return;
+    out.push({
+      host: ctx.host,
+      sessionId,
+      uuid,
+      timestamp,
+      project: project(),
+      kind,
+      seq,
+      toolUseId,
+      prNumber: opts.prNumber ?? null,
+      repo: opts.repo ?? null,
+      quote: quoted,
+      markersVersion: PIPELINE_MARKERS_VERSION,
+    });
+  };
+
+  // --- The result half, from a tool_result user entry ------------------------
+  // Emitted for the ids `pendingMerges` is holding, and only when the result is
+  // neither an error nor a text stating a failure the pipe swallowed: a refused
+  // or failed merge must leave its command unconfirmed, which is exactly what
+  // the absence of this row means.
+  const content = obj?.message?.content;
+  if (Array.isArray(content) && state.pendingMerges.size) {
+    let seq = -1;
+    for (const block of content) {
+      seq++;
+      if (block?.type !== "tool_result") continue;
+      const id = block.tool_use_id;
+      if (typeof id !== "string" || !state.pendingMerges.has(id)) continue;
+      if (block.is_error === true) continue;
+      const tur = obj.toolUseResult;
+      if (typeof tur === "string" && /^Error\b/i.test(tur)) continue;
+      if (tur && typeof tur === "object" && tur.interrupted === true) continue;
+      const text = messageContentText(block.content, false) ?? "";
+      if (MERGE_FAILURE_RE.test(text)) continue;
+      const pending = state.pendingMerges.get(id)!;
+      push("merge-ok", seq, quote(text || "(no output)"), {
+        toolUseId: id,
+        prNumber: pending.prNumber,
+        repo: pending.repo,
+      });
+    }
+  }
+
+  if (!isAssistantProseEntry(obj)) return out;
+
+  // --- Prose kinds -----------------------------------------------------------
+  const prose = assistantTextFromEntry(obj)?.slice(0, MAX_MARKER_TEXT_LEN);
+  if (prose) {
+    const lines = prose.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (!line.trim()) continue;
+      for (const marker of PROSE_GATE_MARKERS) {
+        if (!marker.re.test(line)) continue;
+        let prNumber: number | null = null;
+        if (marker.kind === "gate-campaign") {
+          const m = CAMPAIGN_PR_RE.exec(line);
+          if (m) prNumber = Number(m[1]);
+        }
+        push(marker.kind, i, quote(line), { prNumber });
+        // The compressed campaign line, and the review floor's inline
+        // exemption: further gates stated MID-line, only inside a line that has
+        // already matched as the gate they ride on. `kind` keeps them apart at
+        // the same seq.
+        const inline =
+          marker.kind === "gate-campaign"
+            ? CAMPAIGN_INLINE_CLAUSES
+            : marker.kind === "gate-review-floor"
+              ? REVIEW_FLOOR_INLINE_CLAUSES
+              : null;
+        for (const clause of inline ?? []) {
+          if (clause.re.test(line)) push(clause.kind, i, quote(line));
+        }
+      }
+      // The compressed campaign line's third clause needs no special case: the
+      // ci-paused scan below is already per-line and not anchored to the opening.
+      if (CI_PAUSED_RE.test(line)) push("ci-paused", i, quote(line));
+    }
+  }
+
+  // --- Tool-side kinds -------------------------------------------------------
+  if (!Array.isArray(content)) return out;
+  let seq = -1;
+  for (const block of content) {
+    seq++;
+    if (block?.type !== "tool_use") continue;
+    const id = typeof block.id === "string" ? block.id : "";
+
+    if (block.name === "Agent" || block.name === "Task") {
+      const type = block.input?.subagent_type;
+      if (typeof type !== "string" || !REVIEWER_AGENT_TYPES.has(type) || !id) continue;
+      // The launch PROMPT, which no existing sink stores: `agent_links` keeps
+      // only the 80-char `description`, and the PR under review is routinely
+      // named in the prompt and nowhere else.
+      const prompt = typeof block.input?.prompt === "string" ? block.input.prompt : "";
+      const text = prompt.slice(0, MAX_MARKER_TEXT_LEN);
+      const m = LAUNCH_PR_RE.exec(text);
+      push("review-launch", seq, quote(text || type), {
+        toolUseId: id,
+        prNumber: m ? Number(m[1]) : null,
+      });
+      // A reviewer brief that says the repo's CI is paused is the session
+      // stating it, and 7 of 152 real briefs carry the line. This branch used to
+      // `continue` before the scan, so none of them were ever recorded.
+      if (CI_PAUSED_RE.test(text)) push("ci-paused", seq, quote(text), { toolUseId: id });
+      continue;
+    }
+
+    if (block.name !== "Bash") continue;
+    const raw = block.input?.command;
+    if (typeof raw !== "string" || !raw) continue;
+    const command = raw.slice(0, MAX_MARKER_TEXT_LEN);
+    const { outside, bodies } = splitHeredocs(command);
+
+    const merge = GH_PR_MERGE_RE.exec(outside);
+    if (merge) {
+      const pr = merge[1] ?? merge[2];
+      const prNumber = pr ? Number(pr) : null;
+      const repo = mergeRepo(outside, merge.index, ctx, project());
+      // Remembered for the result half — see `PipelineScanState`.
+      if (id) state.pendingMerges.set(id, { prNumber, repo });
+      push("merge-cmd", seq, quoteAround(outside, merge.index), {
+        toolUseId: id,
+        prNumber,
+        repo,
+      });
+    }
+
+    // A composed squash message: BOTH rules, and each rejects a different real
+    // class. The SHAPE rejects the clipboard-handoff prompts this pipeline
+    // mandates copying; the HEREDOC rejects `git log --oneline | pbcopy`, whose
+    // every line is subject-shaped — and searching only INSIDE the bodies is
+    // what keeps `git log … | pbcopy && cat > notes.md <<EOF` from taking its
+    // subject off the git-log side of the `&&`.
+    if (command.includes("pbcopy")) {
+      const subject = squashSubjectIn(bodies);
+      if (subject) {
+        push("squash-composed", seq, quote(subject.line), {
+          toolUseId: id,
+          prNumber: subject.pr,
+          repo: mergeRepo(outside, outside.length, ctx, project()),
+        });
+      }
+    }
+
+    // One per block: the same sentence repeats inside a body. Searched OUTSIDE
+    // the heredocs first, then inside the bodies that PUBLISH — a PR body or a
+    // handoff brief is the session stating the fact, a `cat > docs/x.md <<EOF`
+    // is the session editing a page that quotes the rule.
+    const ciTexts = [outside, ...bodies.filter(isPublishing).map((b) => b.body.join("\n"))];
+    for (const text of ciTexts) {
+      const ci = CI_PAUSED_RE.exec(text);
+      if (!ci) continue;
+      push("ci-paused", seq, quoteAround(text, ci.index), { toolUseId: id });
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * The squash subject a command composes, or null.
+ *
+ * Two narrowings on top of the subject SHAPE, both measured (126 real squash
+ * compositions in the corpus; this rule finds 125 of them):
+ *
+ * - INSIDE a heredoc body, never on the command lines around it. A command like
+ *   `git log --oneline | pbcopy && cat > notes.md <<EOF …` has subject-shaped
+ *   text on both sides of the `&&`, and only one of them is a composed message.
+ * - the body's FIRST non-empty line. A squash message opens with its subject, by
+ *   construction — and the handoff prompts this pipeline also mandates copying
+ *   quote PR numbers in the middle of paragraphs, which is exactly the class the
+ *   end-anchored shape alone was measured not to reject in every case.
+ *
+ * The one composition this misses puts its subject in a shell variable outside
+ * the heredoc (`MSG=$(cat <<'EOF' …`), and its cost is bounded: an unconfirmed
+ * `squash-composed` never renders as a merge, because the ledger views join
+ * these rows to a confirmed merge before showing one.
+ */
+function squashSubjectIn(
+  bodies: { opener: string; body: string[] }[],
+): { line: string; pr: number } | null {
+  for (const { body } of bodies) {
+    const first = body.find((l) => l.trim());
+    if (first === undefined) continue;
+    const line = first.replace(/[ \t\r]+$/, "");
+    const m = SQUASH_SUBJECT_RE.exec(line);
+    if (m) return { line, pr: Number(m[1]) };
+  }
+  return null;
+}
+
+/**
+ * The review verdict one entry of a REVIEWER's own transcript states, or null.
+ *
+ * The caller applies the file-level gate — this runs on subagent transcripts,
+ * the exact inverse of the searchable-text corpus's exclusion — and this
+ * function applies the agent-type gate (`attributionAgent`, the subagent's own
+ * claim about itself, which is on every one of its assistant lines).
+ *
+ * A forward-only scanner cannot know which prose entry is the CLOSING one, so
+ * every verdict-shaped entry writes the row and later ones overwrite earlier
+ * ones by timestamp — the same shape as the row store's latest-occurrence-wins
+ * dedup, and for the same reason: the last statement is the complete one.
+ */
+export function reviewRunFromEntry(
+  entry: unknown,
+  ctx: ParseContext,
+  sourceFile: string,
+): ReviewRun | null {
+  const obj = entry as any;
+  const type = obj?.attributionAgent;
+  if (typeof type !== "string" || !REVIEWER_AGENT_TYPES.has(type)) return null;
+  const agentId =
+    typeof obj.agentId === "string" && obj.agentId
+      ? obj.agentId
+      : agentIdFromPath(sourceFile);
+  if (!agentId) return null;
+  const timestamp = typeof obj.timestamp === "string" ? obj.timestamp : "";
+  if (!timestamp) return null;
+
+  // `allowSidechain`, and it is not optional: every line of every real subagent
+  // transcript sets the flag, so the search corpus's rule would reject all of it.
+  const prose = assistantTextFromEntry(obj, { allowSidechain: true })?.slice(
+    0,
+    MAX_MARKER_TEXT_LEN,
+  );
+  if (!prose) return null;
+  const verdict = parseVerdict(prose);
+  if (!verdict) return null;
+
+  return {
+    agentId,
+    host: ctx.host,
+    sessionId: typeof obj.sessionId === "string" ? obj.sessionId : null,
+    timestamp,
+    findingsCount: verdict.findingsCount,
+    empirical: EMPIRICAL_RE.test(prose),
+    verdictQuote: quote(verdict.quote),
+  };
+}
+
+/**
+ * The findings count and the line that states it, or null when this prose is not
+ * a verdict at all.
+ *
+ * FIVE SOURCES, in precedence order, and the order is the whole design:
+ *
+ * 1. An explicit count on a VERDICT-shaped line, LAST one wins. A review states
+ *    its count when it closes; taking the first match anywhere read "Ran 3
+ *    findings-free checks" in the opening paragraph as the answer.
+ * 2. A LABELLED clean verdict — 0, not null, not a count of whatever lists
+ *    follow it. A review that closes "## Verdict: all 12 brief items pass" and
+ *    then enumerates 12 evidence items and 6 non-blocking deviations was read as
+ *    18 findings.
+ * 3. An explicit count anywhere, LAST one wins.
+ * 4. The counting fallback: heading-numbered findings if the report has any (the
+ *    report's own structure), else numbered items, else severity headers.
+ * 5. A BARE clean statement — after the fallback, never before it, because
+ *    "## Nothing found on aria" is also how a report with six findings titles
+ *    its one clean section.
+ */
+export function parseVerdict(
+  prose: string,
+): { findingsCount: number | null; quote: string } | null {
+  const lines = prose.split("\n");
+  let headings = 0;
+  let numbered = 0;
+  let severity = 0;
+  let firstHeadingLine = "";
+  let firstFindingLine = "";
+  let lastCount: { n: number; line: string } | null = null;
+  let lastVerdictCount: { n: number; line: string } | null = null;
+
+  for (const line of lines) {
+    const explicit = FINDINGS_COUNT_RE.exec(line);
+    if (explicit) {
+      const hit = { n: Number(explicit[1]), line };
+      lastCount = hit;
+      if (VERDICT_OPENER_RE.test(line)) lastVerdictCount = hit;
+    }
+    if (HEADING_FINDING_RE.test(line)) {
+      headings++;
+      if (!firstHeadingLine) firstHeadingLine = line;
+    } else if (NUMBERED_FINDING_RE.test(line)) {
+      numbered++;
+      if (!firstFindingLine) firstFindingLine = line;
+    } else if (SEVERITY_HEADER_RE.test(line)) {
+      severity++;
+      if (!firstFindingLine) firstFindingLine = line;
+    }
+  }
+
+  if (lastVerdictCount) {
+    return { findingsCount: lastVerdictCount.n, quote: lastVerdictCount.line };
+  }
+  const labelled = CLEAN_VERDICT_RE.exec(prose);
+  if (labelled) return { findingsCount: 0, quote: labelled[0] };
+  if (lastCount) return { findingsCount: lastCount.n, quote: lastCount.line };
+  if (headings > 0) return { findingsCount: headings, quote: firstHeadingLine };
+  const counted = Math.max(numbered, severity);
+  if (counted > 0) return { findingsCount: counted, quote: firstFindingLine };
+  const bare = BARE_CLEAN_RE.exec(prose);
+  if (bare) return { findingsCount: 0, quote: bare[0] };
+  return null;
+}

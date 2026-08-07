@@ -10,6 +10,7 @@
 | `src/group.ts` | Folder/repo/name grouping for the dashboard Projects tree |
 | `src/parse.ts` | One JSONL line → a `UsageRow` (or null) |
 | `src/scan.ts` | Recursive incremental scanner + dedup |
+| `src/pipeline-markers.ts` | The shipping-pipeline **marker contract**: the gate phrases and command shapes (versioned constants, one place), plus the two extractors behind `pipeline_event` / `review_run`. The other end of the contract is claude-skills' `global/CLAUDE.md` — see [ingest](./ingest.md#shipping-pipeline-markers-pipeline_event--review_run) |
 | `src/aggregate.ts` | Day / project / grand-total / unknown-model views |
 | `src/store.ts` | SQLite per-message store + cursor persistence + query helpers |
 | `src/format.ts` | Token/cost formatting, date buckets, chart scaling (shared, tested) |

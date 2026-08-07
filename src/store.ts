@@ -29,11 +29,14 @@ import {
   type SessionMeta,
   type UsageRow,
 } from "./parse";
+import type { PipelineEvent, ReviewRun } from "./pipeline-markers";
 import type {
   AgentLinkStore,
   AgentTypeStore,
   CursorStore,
   FileCursor,
+  PipelineEventStore,
+  ReviewRunStore,
   RowStore,
   SessionMetaStore,
   TagStore,
@@ -300,6 +303,82 @@ CREATE TRIGGER IF NOT EXISTS message_text_au AFTER UPDATE ON message_text BEGIN
     VALUES ('delete', old.id, old.text);
   INSERT INTO message_text_fts(rowid, text) VALUES (new.id, new.text);
 END;
+
+-- Shipping-pipeline marker EVENTS: one row per marker observed in a main
+-- transcript -- a gh pr merge command and its result, a composed squash
+-- message, a stated gate line, a reviewer launch. Atomic, order-independent
+-- facts only: which gate belongs to which merge, whether one is ABSENT, and
+-- campaign-vs-ad-hoc are QUERIES over these rows, because the scanner reads the
+-- appended tail of a file every few minutes and a gate and its merge routinely
+-- land in different increments. See src/pipeline-markers.ts for the phrases,
+-- the noise defenses and every measured number behind them.
+--
+-- INSERT-IF-ABSENT on (uuid, kind, tool_use_id, seq), like every other sink
+-- here: a file that shrank or whose mtime regressed is re-read from byte 0 and
+-- re-offers every marker in it. All four parts are load bearing -- one entry can
+-- carry two merges (two tool_use blocks) and a closing summary can restate the
+-- same gate for two PRs (two lines), and neither may collapse to one row.
+-- tool_use_id is the empty string for prose kinds, seq the index of the matched
+-- line or block within the entry, so a replay is deterministic. Two DIFFERENT
+-- kinds may share a seq on purpose: the mandated compressed campaign line states
+-- three gates on one line, and kind is what keeps them apart.
+--
+-- pr_number is parsed AT INGEST into its own column and never re-parsed out of
+-- quote in SQL; it is NULL for a bare gh pr merge (current branch), which is an
+-- honest state for the view to resolve rather than a guess. LOUD WARNING for the
+-- ledger views: on a gate-campaign row pr_number is the CAMPAIGN INDEX from
+-- "PR 3/6", not a GitHub number -- never join it against a merge's pr_number.
+-- repo is either a GitHub owner/repo coordinate (when the command names one) or
+-- a normalized project path, because a bare merge command names no repo at all.
+--
+-- markers_version is PIPELINE_MARKERS_VERSION as of extraction. Insert-if-absent
+-- means a rescan after a phrase change does NOT rewrite old rows, which is the
+-- honest record: a row says which extractor produced it.
+CREATE TABLE IF NOT EXISTS pipeline_event (
+  host            TEXT    NOT NULL,
+  session_id      TEXT,
+  uuid            TEXT    NOT NULL,
+  tool_use_id     TEXT    NOT NULL DEFAULT '',
+  seq             INTEGER NOT NULL DEFAULT 0,
+  timestamp       TEXT    NOT NULL,
+  project         TEXT    NOT NULL,
+  kind            TEXT    NOT NULL,
+  pr_number       INTEGER,
+  repo            TEXT,
+  quote           TEXT    NOT NULL,
+  markers_version INTEGER NOT NULL DEFAULT 1,
+  UNIQUE (uuid, kind, tool_use_id, seq)
+);
+-- The two joins the ledger views are built from: gates and merges of one
+-- SESSION (the association rule never crosses sessions), and the two halves of
+-- a merge, matched on tool_use_id like the agent_links halves are.
+CREATE INDEX IF NOT EXISTS idx_pipeline_event_session ON pipeline_event(session_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_pipeline_event_tool_use ON pipeline_event(tool_use_id);
+
+-- What a reviewer subagent said about its OWN review, keyed on the agent id and
+-- written by exactly one half: the pass over the subagent's transcript. A
+-- subagent file identifies itself only by its agent id and never carries the
+-- parent's launching tool_use_id, so the launch side (a review-launch
+-- pipeline_event) and this table can only meet at query time, through
+-- agent_links.
+--
+-- LATEST-TIMESTAMP-WINS, not the per-field merge agent_types uses: a forward-only
+-- scanner cannot know which prose entry is the closing one, so every
+-- verdict-shaped entry writes and a later one supersedes it as a unit. The
+-- guard makes a re-offered entry a no-op rather than a dirtied row.
+--
+-- findings_count 0 means a review that stated a CLEAN verdict; NULL means the
+-- prose was verdict-shaped with nothing countable in it. The two must not be
+-- read as the same thing -- NULL is the "we cannot tell" state.
+CREATE TABLE IF NOT EXISTS review_run (
+  agent_id       TEXT PRIMARY KEY,
+  host           TEXT NOT NULL,
+  session_id     TEXT,
+  timestamp      TEXT NOT NULL,
+  findings_count INTEGER,
+  empirical      INTEGER NOT NULL DEFAULT 0,
+  verdict_quote  TEXT NOT NULL
+);
 
 -- Token-only day/project/model rollups. Cost is not expressible in plain SQL
 -- (per-model rates + cache multipliers), so the query helpers below fold these
@@ -994,7 +1073,9 @@ export class SqliteStore
     AgentTypeStore,
     TagStore,
     SessionMetaStore,
-    TextStore
+    TextStore,
+    PipelineEventStore,
+    ReviewRunStore
 {
   readonly db: Database;
   readonly host: string;
@@ -1017,6 +1098,8 @@ export class SqliteStore
   private readonly upsertTagStmt;
   private readonly upsertSessionMetaStmt;
   private readonly upsertTextStmt;
+  private readonly upsertPipelineEventStmt;
+  private readonly upsertReviewRunStmt;
   private readonly getCursorStmt;
   private readonly setCursorStmt;
   private readonly countStmt;
@@ -1170,6 +1253,39 @@ export class SqliteStore
          (session_id, uuid, kind, project, host, timestamp, text)
        VALUES ($session_id, $uuid, $kind, $project, $host, $timestamp, $text)
        ON CONFLICT (uuid, kind) DO NOTHING`,
+    );
+    // Insert-if-absent per marker occurrence — the same DO NOTHING shape as the
+    // text sink, and targeted at the conflict rather than a blanket INSERT OR
+    // IGNORE for the same reason: a NOT NULL violation from a broken extractor
+    // must throw instead of counting as "already present".
+    this.upsertPipelineEventStmt = this.db.query(
+      `INSERT INTO pipeline_event
+         (host, session_id, uuid, tool_use_id, seq, timestamp, project, kind,
+          pr_number, repo, quote, markers_version)
+       VALUES
+         ($host, $session_id, $uuid, $tool_use_id, $seq, $timestamp, $project,
+          $kind, $pr_number, $repo, $quote, $markers_version)
+       ON CONFLICT (uuid, kind, tool_use_id, seq) DO NOTHING`,
+    );
+    // Latest-timestamp-wins for the whole record (see the review_run schema
+    // comment). Strictly greater, so a rescan-from-0 re-offering the same
+    // verdict entry writes nothing and a tie keeps the first observation — the
+    // Map sink compares the same way, which is what the differential test pins.
+    this.upsertReviewRunStmt = this.db.query(
+      `INSERT INTO review_run
+         (agent_id, host, session_id, timestamp, findings_count, empirical,
+          verdict_quote)
+       VALUES
+         ($agent_id, $host, $session_id, $timestamp, $findings_count, $empirical,
+          $verdict_quote)
+       ON CONFLICT(agent_id) DO UPDATE SET
+         host = excluded.host,
+         session_id = excluded.session_id,
+         timestamp = excluded.timestamp,
+         findings_count = excluded.findings_count,
+         empirical = excluded.empirical,
+         verdict_quote = excluded.verdict_quote
+       WHERE excluded.timestamp > review_run.timestamp`,
     );
     this.getCursorStmt = this.db.query(
       "SELECT offset, size, mtime_ms, open_skills FROM cursors WHERE file = ?",
@@ -1898,6 +2014,51 @@ export class SqliteStore
       $host: rec.host ?? this.host,
       $timestamp: rec.timestamp,
       $text: rec.text,
+    });
+  }
+
+  // --- PipelineEventStore -----------------------------------------------------
+
+  /**
+   * Store one shipping-pipeline marker event.
+   *
+   * NO host allow-list check, for the same reason `upsertText` has none: the
+   * guard on `upsert` exists because `messages.host` corruption is invisible in
+   * every total and rides into Prometheus, while this table is a derived,
+   * re-buildable extraction whose honest cost for a wrong label is a
+   * mis-filtered audit row. The column is still `host` and still carries the
+   * scanner's per-root stamp — never `machine`, and never re-derived here.
+   */
+  upsertPipelineEvent(event: PipelineEvent): void {
+    this.upsertPipelineEventStmt.run({
+      $host: event.host ?? this.host,
+      $session_id: event.sessionId,
+      $uuid: event.uuid,
+      $tool_use_id: event.toolUseId,
+      $seq: event.seq,
+      $timestamp: event.timestamp,
+      $project: event.project,
+      $kind: event.kind,
+      $pr_number: event.prNumber,
+      $repo: event.repo,
+      $quote: event.quote,
+      $markers_version: event.markersVersion,
+    });
+  }
+
+  // --- ReviewRunStore ---------------------------------------------------------
+
+  upsertReviewRun(run: ReviewRun): void {
+    this.upsertReviewRunStmt.run({
+      $agent_id: run.agentId,
+      $host: run.host ?? this.host,
+      $session_id: run.sessionId,
+      $timestamp: run.timestamp,
+      $findings_count: run.findingsCount,
+      // SQLite has no boolean; stored as 0/1 and read back through the same
+      // convention by every consumer of this table.
+      $empirical: run.empirical ? 1 : 0,
+      $verdict_quote: run.verdictQuote,
     });
   }
 

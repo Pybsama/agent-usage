@@ -200,11 +200,7 @@ export function rowFromEntry(entry: unknown, ctx: ParseContext): UsageRow | null
     cacheWrite5m = num(usage.cache_creation_input_tokens);
   }
 
-  const cwd: string | undefined =
-    typeof obj.cwd === "string" && obj.cwd ? obj.cwd : undefined;
-  const project = cwd
-    ? normalizeProject(cwd, ctx.isProjectRoot)
-    : ctx.fallbackProject;
+  const project = projectOf(obj, ctx);
 
   // Prefer the line's own agentId (also present in older inline-sidechain
   // transcripts); fall back to the subagents/agent-<id>.jsonl path.
@@ -375,13 +371,18 @@ export const AGENT_ID_RE = /^a[0-9a-f]{16}$/;
 const NOTIFICATION_ENTRY_TYPES = new Set(["queue-operation", "attachment", "user"]);
 
 /**
- * Above this, a string is not a notification and is not worth scanning.
+ * Above this, a string is not worth scanning on the ingest hot path.
  * Notifications are small (corpus max ~23 KB, and that is the injected user
  * turn with the agent's whole result quoted in it); a `message.content` string
  * on the ingest hot path can be megabytes of pasted file. 64 KB clears the
  * observed maximum by ~3x and keeps `.includes` off the big ones.
+ *
+ * EXPORTED because it is now the one budget two hot-path scanners share:
+ * `pipeline-markers.ts` walks its phrase regexes over the same prose and wants
+ * the same bound, and two constants with the same value and the same
+ * justification are one constant with two names.
  */
-const MAX_NOTIFICATION_LEN = 64 * 1024;
+export const MAX_NOTIFICATION_LEN = 64 * 1024;
 
 /**
  * Whatever prose this entry carries, for the task-notification scan below. The
@@ -697,11 +698,12 @@ export function userPromptFromEntry(entry: unknown): UserPrompt | null {
  * and they land LAST in an aborted turn, so a caller keeping the last prose
  * would show the harness's failure notice as the model's answer.
  */
-export function assistantTextFromEntry(entry: unknown): string | null {
-  const obj = entry as any;
-  if (obj?.type !== "assistant" || obj?.message?.role !== "assistant") return null;
-  if (obj.isSidechain || obj.isMeta || obj.isApiErrorMessage) return null;
-  const content = obj.message.content;
+export function assistantTextFromEntry(
+  entry: unknown,
+  opts: { allowSidechain?: boolean } = {},
+): string | null {
+  if (!isAssistantProseEntry(entry, opts)) return null;
+  const content = (entry as any).message.content;
   if (!Array.isArray(content)) return null;
   const text = content
     .filter((b: any) => b?.type === "text" && typeof b.text === "string")
@@ -709,6 +711,72 @@ export function assistantTextFromEntry(entry: unknown): string | null {
     .join("\n")
     .trim();
   return text || null;
+}
+
+/**
+ * Is this entry an assistant turn whose prose may be read as the MODEL's own —
+ * never the harness's, never (by default) a delegated subagent's?
+ *
+ * The flag list is exported as a predicate because it had three copies: this
+ * one, `assistantTextFromEntry`'s, and `pipeline-markers.ts`'s gate on which
+ * entries may state a pipeline marker. They must agree — a flag added to one
+ * and not the others silently changes which turns a sink believes in.
+ *
+ * `allowSidechain` is the ONE axis on which callers legitimately differ. The
+ * search corpus drops sidechain entries by contract (a subagent's report is not
+ * an answer to the user's prompt); the reviewer-verdict extractor reads nothing
+ * else, because every line of every real subagent transcript carries the flag.
+ */
+export function isAssistantProseEntry(
+  entry: unknown,
+  opts: { allowSidechain?: boolean } = {},
+): boolean {
+  const obj = entry as any;
+  if (obj?.type !== "assistant" || obj?.message?.role !== "assistant") return false;
+  if (!opts.allowSidechain && obj.isSidechain) return false;
+  return !obj.isMeta && !obj.isApiErrorMessage;
+}
+
+/**
+ * The prose of a message's `content`, or null when there is none.
+ *
+ * `skipToolResult` is the user-line rule: a turn carrying a `tool_result` block
+ * is the model's own tool loop, never a delegation prompt. Both shapes occur —
+ * a subagent's opening prompt line is very often a plain STRING content, which
+ * is why `userPromptFromEntry` (block-array oriented AND sidechain-rejecting)
+ * cannot be reused there: every line of an agent transcript is `isSidechain`.
+ *
+ * Lifted here from `transcripts.ts` when a fourth caller arrived: the pipeline
+ * extractor flattens a `tool_result`'s content exactly this way, and a
+ * hand-rolled fourth copy of "join the text blocks" is how the four drift.
+ */
+export function messageContentText(
+  content: unknown,
+  skipToolResult: boolean,
+): string | null {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return null;
+  if (skipToolResult && content.some((b: any) => b?.type === "tool_result")) return null;
+  const parts = content
+    .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+    .map((b: any) => b.text as string);
+  return parts.length ? parts.join("\n") : null;
+}
+
+/**
+ * The project an entry belongs to: its own `cwd`, normalized to a project root,
+ * falling back to the scan's per-file default when the entry has no `cwd`.
+ *
+ * One spelling, because it was three (`rowFromEntry`, `messageTextsFromEntry`,
+ * `pipelineEventsFromEntry`) and `normalizeProject` STATS THE FILESYSTEM
+ * walking up for a `.git` — a per-entry cost that a caller with no events to
+ * write should not pay at all, which it now can avoid by calling this lazily.
+ */
+export function projectOf(entry: unknown, ctx: ParseContext): string {
+  const cwd = (entry as any)?.cwd;
+  return typeof cwd === "string" && cwd
+    ? normalizeProject(cwd, ctx.isProjectRoot)
+    : ctx.fallbackProject;
 }
 
 // --- Searchable text (message_text / FTS) ----------------------------------
@@ -757,8 +825,9 @@ export interface MessageTextRecord {
 export const MESSAGE_TEXT_MAX_BYTES = 8 * 1024;
 
 /**
- * `s` cut to `MESSAGE_TEXT_MAX_BYTES` UTF-8 bytes, never mid-codepoint, and
- * stripped of the two control characters the search snippet format reserves.
+ * `s` cut to `max` UTF-8 bytes (default `MESSAGE_TEXT_MAX_BYTES`), never
+ * mid-codepoint, and stripped of the two control characters the search snippet
+ * format reserves.
  *
  * Bytes rather than chars because the budget being defended is index size, and
  * one emoji is four bytes of it. The backwards walk drops a trailing partial
@@ -776,12 +845,21 @@ export const MESSAGE_TEXT_MAX_BYTES = 8 * 1024;
  * containment is one `replace` at the point the text is captured, and applies to
  * NEW ROWS ONLY — existing rows keep whatever they stored, which is why the
  * renderer stays tolerant of an unterminated run rather than trusting this.
+ *
+ * `max` is a PARAMETER because a second consumer arrived with its own budget:
+ * `pipeline-markers.ts` keeps 512-byte quotes of the lines it matched, and that
+ * cut has to be this one (never mid-codepoint, control characters stripped)
+ * rather than a second hand-rolled slice. Defaulted, so the text sink's call
+ * site and every byte it has already stored are untouched.
  */
-export function truncateMessageText(s: string): string {
+export function truncateMessageText(
+  s: string,
+  max: number = MESSAGE_TEXT_MAX_BYTES,
+): string {
   s = s.replace(/[\u0002\u0003]/g, "");
   const buf = Buffer.from(s, "utf8");
-  if (buf.length <= MESSAGE_TEXT_MAX_BYTES) return s;
-  let end = MESSAGE_TEXT_MAX_BYTES;
+  if (buf.length <= max) return s;
+  let end = max;
   while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
   return buf.subarray(0, end).toString("utf8");
 }
@@ -909,12 +987,10 @@ export function messageTextsFromEntry(
   const uuid = typeof obj?.uuid === "string" ? obj.uuid : "";
   if (!uuid) return [];
 
-  const cwd: string | undefined =
-    typeof obj.cwd === "string" && obj.cwd ? obj.cwd : undefined;
   const base = {
     sessionId: typeof obj.sessionId === "string" ? obj.sessionId : null,
     uuid,
-    project: cwd ? normalizeProject(cwd, ctx.isProjectRoot) : ctx.fallbackProject,
+    project: projectOf(obj, ctx),
     host: ctx.host,
     timestamp: typeof obj.timestamp === "string" ? obj.timestamp : "",
   };

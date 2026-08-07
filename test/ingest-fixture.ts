@@ -3,15 +3,18 @@
 //
 // One transcript tree that exercises EVERY scanner sink in a single scan:
 // rows, cursors, agent links (both halves + a description), self-declared agent
-// types (+ a completion instant), skill/MCP tags, a harvested session title, and
-// searchable text (typed prompt, model prose, tool paths).
+// types (+ a completion instant), skill/MCP tags, a harvested session title,
+// searchable text (typed prompt, model prose, tool paths), shipping-pipeline
+// marker events (both merge halves, a composed squash subject, three gate kinds,
+// a reviewer launch — beside an `Edit` block full of marker text that must yield
+// nothing) and one reviewer verdict from the subagent's own transcript.
 //
 // Shared by the differential test (Map* sinks vs SQLite sinks over this tree)
 // and the CLI test (`usage ingest` vs the serve path over this tree). It has to
 // be ONE tree for both: the sessionMeta omission the factory closes was only
 // visible when a path that writes titles and a path that does not read the same
-// bytes, so a fixture that covers five of the six sinks would have proved
-// nothing about the sixth.
+// bytes, so a fixture that covers eight of the nine sinks would have proved
+// nothing about the ninth.
 //
 // The main transcript is split HEAD / TAIL so the same tree can also be written
 // half-way and then appended to. Every merge rule the two sink families share
@@ -142,6 +145,11 @@ const MAIN_HEAD = [
     timestamp: "2026-07-04T09:00:20.000Z",
     message: {
       id: "im_launch",
+      // Spelled out because the pipeline extractor gates on it (as the two prose
+      // extractors already do): a `role`-less assistant entry is not the model
+      // speaking as far as those are concerned, and real transcripts always
+      // carry it.
+      role: "assistant",
       model: "claude-opus-4-8",
       content: [
         {
@@ -199,7 +207,76 @@ const MAIN_HEAD = [
     },
     toolUseResult: { agentId: FIXTURE_AGENT_ID, agentType: FIXTURE_AGENT_TYPE, status: "completed" },
   }),
+  // 7b. THE MERGE TURN, and the whole of the pipeline sink's block-level rule in
+  //     one entry: gate prose, an `Edit` whose payload is full of marker text
+  //     that must yield NOTHING, and a `gh pr merge` beside it that must be
+  //     kept. No usage block, so no row — the pipeline sinks are independent of
+  //     billability like every other extractor here.
+  line({
+    ...base,
+    uuid: "u-merge",
+    type: "assistant",
+    timestamp: "2026-07-04T09:05:30.000Z",
+    message: {
+      id: "im_merge",
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text:
+            "- **Review floor:** reviewed by the code-reviewer agent, empirical pass done.\n" +
+            "- **Split check: 1 PR this session / ~2h** — continuing, no split needed.\n" +
+            "CI paused — review is the only gate.",
+        },
+        {
+          type: "tool_use",
+          id: "toolu_edit",
+          name: "Edit",
+          input: {
+            file_path: "/Users/rune/source/private/mimir/log.md",
+            old_string: "Review floor: not stated",
+            new_string: "Review floor: stated",
+          },
+        },
+        {
+          type: "tool_use",
+          id: "toolu_merge",
+          name: "Bash",
+          input: {
+            command:
+              'gh pr merge 42 --squash --subject "Wire every ingest sink through one factory (#42)"',
+          },
+        },
+      ],
+    },
+  }),
+  // 7c. ...and its result half, a DIFFERENT entry, joined on tool_use_id — never
+  //     on time proximity. Not a turn boundary, so the skill span survives.
+  line({
+    ...base,
+    uuid: "u-mergeok",
+    type: "user",
+    timestamp: "2026-07-04T09:05:40.000Z",
+    message: {
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "toolu_merge",
+          content: "c0ffee1 Wire every ingest sink through one factory (#42)",
+        },
+      ],
+    },
+    toolUseResult: { stdout: "c0ffee1 …", stderr: "", interrupted: false },
+  }),
 ].join("");
+
+/**
+ * The closing gate line #9b states, and #9c re-offers with different text under
+ * the same event key. Named because both the write and the replay assertion
+ * have to mean the same string.
+ */
+export const FIXTURE_CLOSING_GATE_QUOTE = "**Closing gate:** both PRs landed.";
 
 // The appended half. Everything here is a SECOND observation of something the
 // head already wrote, which is the point: read as one scan the scanner's own
@@ -262,6 +339,59 @@ const MAIN_TAIL = [
       usage: { input_tokens: 50, output_tokens: 10 },
     },
   }),
+  // 9b. The closing summary: TWO review-floor lines (one per landed PR) plus a
+  //     closing gate, and a pbcopy heredoc carrying a squash SUBJECT. The two
+  //     same-kind prose markers are the reason `seq` is in the event key — they
+  //     must land as two rows, not one. The pbcopy is `squash-composed`: the
+  //     subject shape plus the heredoc, no skill span required (see
+  //     `pipeline-markers.ts` for why the span rule was measured inoperable).
+  line({
+    ...base,
+    uuid: "u-closing",
+    type: "assistant",
+    timestamp: "2026-07-04T09:06:20.000Z",
+    message: {
+      id: "im_closing",
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text:
+            FIXTURE_CLOSING_GATE_QUOTE +
+            "\n- **Review floor:** PR 42 — code-reviewer, empirical pass.\n" +
+            "- **Review floor:** PR 43 — three opus-finders, empirical pass.",
+        },
+        {
+          type: "tool_use",
+          id: "toolu_pbcopy",
+          name: "Bash",
+          input: {
+            command:
+              "pbcopy <<'EOF'\nHold the fixture tree to nine sinks (#43)\n\nBody prose that is not a subject.\nEOF",
+          },
+        },
+      ],
+    },
+  }),
+  // 9c. The SAME (uuid, kind, tool_use_id, seq) as #9b's first prose line,
+  //     carrying DIFFERENT text — a resumed session replaying an earlier turn,
+  //     the same thing #8b does to the text sink. Nothing about the pipeline
+  //     sink's key is under test without it: both sides collapse this to one
+  //     row either way, and only the QUOTE says which of the two writes won.
+  //     `pipeline_event` is insert-if-absent on both sides, so #9b's text must
+  //     survive; flip either side to last-wins and this is the assertion that
+  //     goes red.
+  line({
+    ...base,
+    uuid: "u-closing",
+    type: "assistant",
+    timestamp: "2026-07-04T09:06:25.000Z",
+    message: {
+      id: "im_closing_replay",
+      role: "assistant",
+      content: [{ type: "text", text: "**Closing gate:** the replay that must LOSE." }],
+    },
+  }),
   // 10. The agent returning a SECOND time (a notified agent can be resumed).
   //     Later than #7, so this is the instant both sides' greatest-wins finish
   //     rule must keep — SQLite's `MAX(...)`, the Map store's `>` compare.
@@ -286,10 +416,17 @@ const MAIN_TAIL = [
 // corpus is the FILE-level rule (`agent-*.jsonl` / `subagents/`). That is the
 // belt half of the belt-and-braces exclusion, under test on its own here the
 // way the braces half is on the main transcript's #8c.
-const SUBAGENT = line({
+// It is also a REVIEWER (`opus-finder`), so its prose is where `review_run`
+// comes from — the one sink fed by subagent transcripts, and the exact inverse
+// of the text sink's file-level exclusion. Split head/tail like the main
+// transcript: an interim verdict first, the closing one in the appended half, so
+// latest-timestamp-wins is actually asked to decide rather than being swallowed
+// by a single scan.
+const SUBAGENT_HEAD = line({
   ...base,
   uuid: "u-sub",
   type: "assistant",
+  isSidechain: true,
   timestamp: "2026-07-04T09:01:00.000Z",
   requestId: "rq_sub",
   attributionAgent: FIXTURE_AGENT_TYPE,
@@ -299,12 +436,59 @@ const SUBAGENT = line({
     role: "assistant",
     model: "claude-haiku-4-5-20251001",
     content: [
-      { type: "text", text: "subagent prose that must never be searchable" },
+      {
+        type: "text",
+        text:
+          "subagent prose that must never be searchable\n" +
+          "**Verdict: 2 findings so far**, still reading.",
+      },
       { type: "tool_use", id: "toolu_sub", name: "Read", input: { file_path: "/never/indexed.ts" } },
     ],
     usage: { input_tokens: 1000, output_tokens: 100 },
   },
 });
+
+/** The reviewer's CLOSING verdict — later, so it must supersede the interim one. */
+export const FIXTURE_REVIEW_TS = "2026-07-04T09:04:00.000Z";
+export const FIXTURE_REVIEW_FINDINGS = 5;
+export const FIXTURE_REVIEW_QUOTE =
+  "**Verdict: 5 findings (1 blocker, 4 minor). Empirical pass executed** — full suite, 1523 pass.";
+
+const SUBAGENT_TAIL = [
+  line({
+    ...base,
+    uuid: "u-sub2",
+    type: "assistant",
+    isSidechain: true,
+    timestamp: FIXTURE_REVIEW_TS,
+    attributionAgent: FIXTURE_AGENT_TYPE,
+    agentId: FIXTURE_AGENT_ID,
+    message: {
+      id: "im_sub2",
+      role: "assistant",
+      content: [{ type: "text", text: FIXTURE_REVIEW_QUOTE }],
+    },
+  }),
+  // A TIE: same instant, different verdict. Latest-wins has to break it the same
+  // way on both sides or the two sink families would disagree on a real
+  // transcript (a reviewer writing two entries inside one second is not exotic).
+  // Both compare with a strict `>`, so the FIRST observation at an instant
+  // stands — which also makes a rescan-from-0 a no-op instead of a rewrite.
+  line({
+    ...base,
+    uuid: "u-sub3",
+    type: "assistant",
+    isSidechain: true,
+    timestamp: FIXTURE_REVIEW_TS,
+    attributionAgent: FIXTURE_AGENT_TYPE,
+    agentId: FIXTURE_AGENT_ID,
+    message: {
+      id: "im_sub3",
+      role: "assistant",
+      content: [{ type: "text", text: "**Verdict: 99 findings** — the tie-breaker loser." }],
+    },
+  }),
+].join("");
 
 /** Where the main transcript lands under a root written by the writers below. */
 function mainTranscript(root: string): string {
@@ -312,6 +496,17 @@ function mainTranscript(root: string): string {
     root,
     "-Users-rune-source-private-torrent-manager",
     `${FIXTURE_SESSION}.jsonl`,
+  );
+}
+
+/** ...and the subagent's, which grows across the same two writes. */
+function subagentTranscript(root: string): string {
+  return join(
+    root,
+    "-Users-rune-source-private-torrent-manager",
+    FIXTURE_SESSION,
+    "subagents",
+    `agent-${FIXTURE_AGENT_ID}.jsonl`,
   );
 }
 
@@ -326,7 +521,10 @@ export function writeIngestFixture(dir: string, head = false): string {
   const subagents = join(project, FIXTURE_SESSION, "subagents");
   mkdirSync(subagents, { recursive: true });
   writeFileSync(mainTranscript(root), head ? MAIN_HEAD : MAIN_HEAD + MAIN_TAIL);
-  writeFileSync(join(subagents, `agent-${FIXTURE_AGENT_ID}.jsonl`), SUBAGENT);
+  writeFileSync(
+    subagentTranscript(root),
+    head ? SUBAGENT_HEAD : SUBAGENT_HEAD + SUBAGENT_TAIL,
+  );
   return root;
 }
 
@@ -337,6 +535,7 @@ export function writeIngestFixture(dir: string, head = false): string {
  */
 export function appendIngestFixtureTail(root: string): void {
   appendFileSync(mainTranscript(root), MAIN_TAIL);
+  appendFileSync(subagentTranscript(root), SUBAGENT_TAIL);
 }
 
 // --- Normalized dump -------------------------------------------------------
@@ -365,6 +564,8 @@ export interface IngestDump {
   tags: Record<string, unknown>[];
   sessionMeta: Record<string, unknown>[];
   text: Record<string, unknown>[];
+  pipelineEvents: Record<string, unknown>[];
+  reviewRuns: Record<string, unknown>[];
 }
 
 const nn = (v: unknown) => v ?? null;
@@ -453,6 +654,43 @@ export function dumpSqlite(store: SqliteStore): IngestDump {
         text: r.text,
       }))
       .sort(by("uuid", "kind")),
+    pipelineEvents: all(
+      `SELECT host, session_id, uuid, tool_use_id, seq, timestamp, project, kind,
+              pr_number, repo, quote, markers_version
+       FROM pipeline_event`,
+    )
+      .map((r) => ({
+        host: r.host,
+        sessionId: nn(r.session_id),
+        uuid: r.uuid,
+        toolUseId: r.tool_use_id,
+        seq: r.seq,
+        timestamp: r.timestamp,
+        project: r.project,
+        kind: r.kind,
+        prNumber: nn(r.pr_number),
+        repo: nn(r.repo),
+        quote: r.quote,
+        markersVersion: r.markers_version,
+      }))
+      .sort(by("uuid", "kind", "toolUseId", "seq")),
+    reviewRuns: all(
+      `SELECT agent_id, host, session_id, timestamp, findings_count, empirical,
+              verdict_quote
+       FROM review_run`,
+    )
+      .map((r) => ({
+        agentId: r.agent_id,
+        host: r.host,
+        sessionId: nn(r.session_id),
+        timestamp: r.timestamp,
+        findingsCount: nn(r.findings_count),
+        // SQLite has no boolean: stored 0/1, compared as the boolean the
+        // extractor produced. The only normalization on this side.
+        empirical: !!r.empirical,
+        verdictQuote: r.verdict_quote,
+      }))
+      .sort(by("agentId")),
   };
 }
 
@@ -527,5 +765,32 @@ export function dumpScanner(s: UsageScanner): IngestDump {
         text: t.text,
       }))
       .sort(by("uuid", "kind")),
+    pipelineEvents: [...s.pipelineEvents.values()]
+      .map((e) => ({
+        host: e.host,
+        sessionId: nn(e.sessionId),
+        uuid: e.uuid,
+        toolUseId: e.toolUseId,
+        seq: e.seq,
+        timestamp: e.timestamp,
+        project: e.project,
+        kind: e.kind,
+        prNumber: nn(e.prNumber),
+        repo: nn(e.repo),
+        quote: e.quote,
+        markersVersion: e.markersVersion,
+      }))
+      .sort(by("uuid", "kind", "toolUseId", "seq")),
+    reviewRuns: [...s.reviewRuns.values()]
+      .map((r) => ({
+        agentId: r.agentId,
+        host: r.host,
+        sessionId: nn(r.sessionId),
+        timestamp: r.timestamp,
+        findingsCount: nn(r.findingsCount),
+        empirical: r.empirical,
+        verdictQuote: r.verdictQuote,
+      }))
+      .sort(by("agentId")),
   };
 }
