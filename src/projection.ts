@@ -76,6 +76,69 @@ const BAND_SEED = 1337;
 const BAND_DAYS = 28;
 
 /**
+ * The model's own landing error, as SIGNED quantiles in PP OF THE WEEKLY CAP
+ * (`err = model − actual`). The resampler knows how much a week varies; it does
+ * not know how wrong THIS model is, and left alone it covered 0.593 of a nominal
+ * 0.80. These two numbers are the missing half, convolved into the resampler's
+ * width by `band()` (quadrature, per edge).
+ *
+ * Measured over the 81 backtest instants in `test/fixtures/projection-hourly.ts`
+ * (three completed weekly windows, every 6 h): mean −6.89, sd 15.20, P10 −24.98,
+ * P90 +8.31 — the model UNDER-predicts, which is why the −24.98 tail widens the
+ * band's UPPER edge (see `band()`). Re-derive with `deriveBandSpread` whenever
+ * the fixture is regenerated; `test/projection.test.ts` asserts these two against
+ * a live derivation so a regenerated fixture cannot silently strand them.
+ *
+ * WEEKLY-WINDOW ONLY. They are the error distribution of the all-models weekly
+ * projection; the Fable gauge runs the same model against a calibrated
+ * `(budget − offset)/100` divisor that has never been backtested.
+ */
+export const BAND_ERR_P10_PP = -24.9763628808;
+export const BAND_ERR_P90_PP = 8.3084913994;
+
+/** The two signed landing-error quantiles `band()` convolves in, in pp. */
+export interface BandSpread {
+  /** The under-prediction tail, ≤ 0. Widens the band's UPPER edge. */
+  errP10: number;
+  /** The over-prediction tail, ≥ 0. Widens the band's LOWER edge. */
+  errP90: number;
+}
+
+const SHIPPED_BAND_SPREAD: BandSpread = {
+  errP10: BAND_ERR_P10_PP,
+  errP90: BAND_ERR_P90_PP,
+};
+
+/**
+ * The derivation behind `BAND_ERR_P10_PP` / `BAND_ERR_P90_PP`, shipped as a
+ * function rather than only as its output — the band's width is derived, not
+ * tuned, and a derivation that only exists in a scratch script cannot be
+ * validated out of sample.
+ *
+ * Input is an array of SIGNED landing errors in pp (`model − actual`); the
+ * server never has ground truth, so what a caller can supply is errors, not
+ * fixture rows. Output is the P10/P90 of that distribution, in the same pp.
+ *
+ * `test/projection.test.ts` calls this three times per run on two-weeks-out-of-
+ * three subsets and scores the held-out third: leave-one-week-out is the only
+ * evidence here that the width is not fitted to the three weeks the gate scores.
+ *
+ * THROWS on an empty input rather than deriving `{0, 0}` from it. `quantile([])`
+ * is 0 by convention, and a `{0, 0}` spread satisfies `band()`'s
+ * `errP10 ≤ 0 ≤ errP90` precondition — so an empty error set would have shipped
+ * a bare-resampler band (measured coverage 0.395) under a P10–P90 label, which
+ * is the exact failure that precondition exists to catch. `band()` still admits
+ * `{0, 0}` from a caller that passes it EXPLICITLY: there it means "no model
+ * error", a degenerate but stated choice, not an empty derivation nobody noticed.
+ */
+export function deriveBandSpread(errors: number[]): BandSpread {
+  if (errors.length === 0) {
+    throw new Error("deriveBandSpread: cannot derive an error spread from zero errors");
+  }
+  return { errP10: quantile(errors, 0.1), errP90: quantile(errors, 0.9) };
+}
+
+/**
  * Priced cost per hour, keyed by the epoch ms of the hour's start. A missing key
  * means an hour that cost nothing; `startMs` is the boundary before which the
  * series has nothing to say at all, which is a different claim and is why the
@@ -202,12 +265,30 @@ export interface Projection {
    * none` used to leave hairline seams between them.
    */
   dark: Array<[number, number]>;
+  /**
+   * The band's P10 path, `[instant, percent]` — `band().lo`, spliced on by the
+   * WEEKLY call site in `limits.ts` and by nothing else. Optional because it is
+   * the only projection field a caller chooses: the Fable gauge deliberately
+   * ships without one (every coverage number behind the width was measured on
+   * the weekly window), and `band()` returns an empty pair on a context it
+   * cannot answer for, which is spliced on as nothing rather than as `[]`.
+   *
+   * Plain `[number, number][]`, like `points` and `dark`: a typed array
+   * serialises to `{"0":…}` and the payload has been bitten by that before.
+   */
+  p10?: Array<[number, number]>;
+  /** The band's P90 path — see `p10`; the two are always present together. */
+  p90?: Array<[number, number]>;
 }
 
 export interface Band {
-  /** P10 path, [instant, percent]. */
+  /**
+   * P10 path, [instant, percent]. Emitted at the PROJECTION's own instants when
+   * there is one (so the polygon's linear interior cannot let the curve escape
+   * it), and at day edges only on the `projection === null` read.
+   */
   lo: Array<[number, number]>;
-  /** P90 path, [instant, percent]. */
+  /** P90 path, [instant, percent]. Same grid as `lo`, same length. */
   hi: Array<[number, number]>;
 }
 
@@ -289,12 +370,21 @@ export function percentAt(points: Array<[number, number]>, t: number): number {
  * whole band and not just its width.
  */
 export function quantile(values: readonly number[], p: number): number {
-  if (values.length === 0) return 0;
-  const s = [...values].sort((x, y) => x - y);
-  const idx = clamp(p, 0, 1) * (s.length - 1);
+  return quantileSorted([...values].sort((x, y) => x - y), p);
+}
+
+/**
+ * `quantile` on an ALREADY-SORTED array. The band reads three quantiles off each
+ * of ~170 columns of 500 draws, and `quantile` sorts a fresh copy every call —
+ * 510 sorts per request where 170 will do, on the per-request `/api/limits`
+ * path. Same arithmetic, so the two cannot disagree about an edge.
+ */
+function quantileSorted(sorted: ArrayLike<number>, p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = clamp(p, 0, 1) * (sorted.length - 1);
   const lo = Math.floor(idx);
   const hi = Math.ceil(idx);
-  return s[lo]! + (s[hi]! - s[lo]!) * (idx - lo);
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (idx - lo);
 }
 
 /**
@@ -605,7 +695,8 @@ function mulberry32(seed: number): () => number {
 /**
  * P10/P90 of where the window finishes: whole local days resampled from the same
  * weekday over the last four weeks, `BAND_DRAWS` draws from a seeded PRNG, scaled
- * by how heavy this window is running against the same four-week shape.
+ * by how heavy this window is running against the same four-week shape — and
+ * then widened by the model's OWN measured landing error.
  *
  * The resampler contributes only the WIDTH. Its median is shifted onto the
  * projection at every point, because the two are different models — the
@@ -613,13 +704,52 @@ function mulberry32(seed: number): () => number {
  * what is happening right now — and left alone they argue: on the prototype's
  * Fable card the line landed at 29% inside a band of 16-27%. Clamped below by
  * the measured percentage, since cumulative spend cannot go backwards.
+ *
+ * THE RESAMPLER ALONE IS NOT AN INTERVAL. Re-centred on the projection it
+ * measured 0.593 coverage against a nominal 0.80 on the 81-instant backtest —
+ * an interval that would be labelled "likely 51-78%" and be wrong two times in
+ * five. What it is missing is the model's own error, and `spread` supplies it:
+ *
+ *   * combined in QUADRATURE per edge, not added — the resampler's week-to-week
+ *     variation and the model's error are not the same disagreement, and linear
+ *     addition measured 53.6 pp of median landing span (against a registered
+ *     45 pp usefulness bar) for 0.963 coverage;
+ *   * with the TAILS CROSSED, because `err = model − actual` and the model
+ *     under-predicts: the −24.98 P10 tail is "the week came in HIGHER than the
+ *     curve", so it widens the UPPER edge. The reversed pairing measured pooled
+ *     0.691 with week −3 at 0.33 — a fail;
+ *   * TAPERED across the interior by the resampler's own growth fraction (this
+ *     instant's half-width over the terminal one, per edge), so the error term
+ *     is 0 at `now` — where the value is MEASURED and the band pinches to it —
+ *     and full at the landing. Untapered it would claim ~25 pp of uncertainty
+ *     about a number the status line just reported.
+ *
+ * With the shipped spread the construction measures pooled 0.889 (per week
+ * 0.89 / 0.93 / 0.85, leave-one-week-out holdouts 0.89 / 0.93 / 0.74) at a
+ * median landing span of 40.2 pp — see `test/projection.test.ts`, which gates
+ * all of those.
+ *
+ * `spread` defaults to the SHIPPED weekly-window constants and a caller on a
+ * differently-scaled window must not silently inherit them: `band()` is
+ * exported, and a Fable band needs its own backtest arm before it can have a
+ * spread. The precondition is executable rather than documentary — quadrature
+ * on magnitudes is only defined for an error distribution that STRADDLES ZERO
+ * (for one-sided quantiles the magnitude form widens the wrong edge and cannot
+ * express narrowing), so a spread that does not gets the empty band.
  */
-export function band(ctx: ProjectionContext, projection: Projection | null): Band {
+export function band(
+  ctx: ProjectionContext,
+  projection: Projection | null,
+  spread: BandSpread = SHIPPED_BAND_SPREAD,
+): Band {
   const { hourly, nowMs, windowStartMs, resetMs, usdPerPct, usedPercentage, spentUSD } = ctx;
   if (!(resetMs > nowMs)) return { lo: [], hi: [] };
   // Same precondition as `project`, same reason.
   if (!Number.isFinite(usdPerPct) || usdPerPct <= 0) return { lo: [], hi: [] };
   if (!Number.isFinite(usedPercentage) || !Number.isFinite(spentUSD)) return { lo: [], hi: [] };
+  // See the header: the magnitude quadrature below is undefined off a one-sided
+  // error distribution.
+  if (!(spread.errP10 <= 0 && spread.errP90 >= 0)) return { lo: [], hi: [] };
   const profile = hourProfile(hourly, windowStartMs);
 
   // Whole-day totals by weekday, over the four local weeks before the window
@@ -660,10 +790,12 @@ export function band(ctx: ProjectionContext, projection: Projection | null): Ban
     for (; d.getTime() < resetMs; d.setDate(d.getDate() + 1)) edges.push(d.getTime());
   }
   edges.push(resetMs);
-  const segments: Array<{ frac: number; pool: number[] }> = [];
-  for (let i = 0; i < edges.length - 1; i++) {
-    const a = edges[i]!;
-    const b = edges[i + 1]!;
+  /**
+   * The share of one weekday's typical spend that falls in `[a, b)`, where `a`
+   * and `b` lie in the same local day. This is what lets a day's single draw be
+   * read at an arbitrary instant inside it — see the subdivision note below.
+   */
+  const spendFrac = (a: number, b: number): number => {
     const dayStart = startOfLocalDay(a);
     const dayEnd = endOfLocalDay(dayStart);
     let inSeg = 0;
@@ -675,32 +807,163 @@ export function band(ctx: ProjectionContext, projection: Projection | null): Ban
         inSeg += v * ((Math.min(t + HOUR_MS, b) - Math.max(t, a)) / HOUR_MS);
       }
     }
+    return inDay > 0 ? inSeg / inDay : (b - a) / (dayEnd - dayStart);
+  };
+  const segments: Array<{ frac: number; pool: number[] }> = [];
+  for (let i = 0; i < edges.length - 1; i++) {
     segments.push({
-      frac: inDay > 0 ? inSeg / inDay : (b - a) / (dayEnd - dayStart),
-      pool: byDow[new Date(a).getDay()]!,
+      frac: spendFrac(edges[i]!, edges[i + 1]!),
+      pool: byDow[new Date(edges[i]!).getDay()]!,
     });
   }
 
-  const rnd = mulberry32(BAND_SEED);
-  const paths: number[][] = [];
-  for (let k = 0; k < BAND_DRAWS; k++) {
-    let since = 0;
-    const path = [usedPercentage];
-    for (const s of segments) {
-      const pool = s.pool.length ? s.pool : [0];
-      since += pool[Math.floor(rnd() * pool.length)]! * s.frac * level;
-      path.push(usedPercentage + since / usdPerPct);
+  /**
+   * WHERE THE BAND IS EMITTED, which is not the same grid it is DRAWN from.
+   *
+   * The draws are per calendar day and stay that way. What changed is the
+   * output: at day edges only (≤ 9 vertices) the polygon's linear interior let
+   * the flat-nights/steep-mornings curve escape its own band — 49 of the 81
+   * backtest runs had a projection point outside [lo, hi], by up to 2.79 pp, and
+   * that is a visible excursion on the live chart. So lo/hi come out at the
+   * PROJECTION's own instants instead.
+   *
+   * The added instants are cut INSIDE a day and take that day's single draw
+   * scaled by `spendFrac` of the day elapsed at that instant. They must NOT draw
+   * independently: 24 independent sub-draws where there was one would collapse
+   * the resampler's variance by ~sqrt(24) and silently invalidate every coverage
+   * figure this band was built against. One rnd() per segment per draw, in
+   * segment order, exactly as before — so the terminal column is the day-edge
+   * construction's to within float re-association.
+   */
+  // ONE binding for the grid AND the error term. They used to be two tests —
+  // `points.length <= 1` chose the grid, `projection !== null` chose the error
+  // term — so a non-null single-point projection got the day-edge grid (a curve
+  // it was not centred on) WITH the full error term applied to it. Everything
+  // downstream that means "there is a curve here" reads this one name.
+  const curve = projection && projection.points.length > 1 ? projection : null;
+  const times = curve ? curve.points.map((p) => p[0]!) : edges;
+  /** For each emitted instant: its segment, and the share of that segment run. */
+  const emitSeg: number[] = [];
+  const emitFrac: number[] = [];
+  {
+    let si = 0;
+    for (const t of times) {
+      while (si < segments.length - 1 && t > edges[si + 1]!) si++;
+      emitSeg.push(si);
+      // At `t === edges[si + 1]` this is `spendFrac(edges[si], edges[si + 1])`,
+      // i.e. `segments[si].frac` recomputed by the same call — which is what
+      // makes a subdivided column land on the day-edge one rather than near it.
+      emitFrac.push(t <= edges[si]! ? 0 : spendFrac(edges[si]!, t));
     }
-    paths.push(path);
   }
 
+  const rnd = mulberry32(BAND_SEED);
+  // `Float64Array` for the columns, and INTERNAL ONLY — the returned `Band` is
+  // plain pairs, because a typed array serialises to `{"0":…}` and this payload
+  // has been bitten by that. Here it is worth it: `.sort()` on a Float64Array is
+  // numeric by default, so the ~163 column sorts skip a comparator call per
+  // comparison. Same order, same values, same quantiles — measured over 163
+  // columns of 500 draws (the widest window a weekly card asks for), THE SORTS
+  // ALONE: 15.9 ms as `Float64Array`s against 61.2 ms as `number[]` with an
+  // `(x, y) => x - y` comparator, ~4x, on the per-request `/api/limits` path.
+  // (Three separate `quantile()` calls per column instead of one sort would have
+  // been 510 sorts rather than 163 on top of that.)
+  const cols: Float64Array[] = times.map(() => new Float64Array(BAND_DRAWS));
+  for (let k = 0; k < BAND_DRAWS; k++) {
+    let since = 0;
+    let ei = 0;
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i]!;
+      const pool = s.pool.length ? s.pool : [0];
+      const drawn = pool[Math.floor(rnd() * pool.length)]!;
+      while (ei < times.length && emitSeg[ei] === i) {
+        cols[ei]![k] = usedPercentage + (since + drawn * emitFrac[ei]! * level) / usdPerPct;
+        ei++;
+      }
+      since += drawn * s.frac * level;
+    }
+  }
+
+  // Pass one: the resampler's own edges, and its half-widths about the centre.
+  // The half-widths are taken AFTER the `usedPercentage` clamp, so the error
+  // term below is convolved into the width the reader will actually see rather
+  // than into one the clamp is about to eat.
+  const centres: number[] = [];
+  const hwLo: number[] = [];
+  const hwHi: number[] = [];
+  const loRaw: number[] = [];
+  const hiRaw: number[] = [];
+  for (let i = 0; i < times.length; i++) {
+    const col = cols[i]!;
+    // Sorted ONCE, three quantiles read off it — see `quantileSorted`.
+    col.sort();
+    const q50 = quantileSorted(col, 0.5);
+    const centre = curve ? percentAt(curve.points, times[i]!) : q50;
+    const shift = centre - q50;
+    const l = Math.max(usedPercentage, quantileSorted(col, 0.1) + shift);
+    const h = quantileSorted(col, 0.9) + shift;
+    centres.push(centre);
+    loRaw.push(l);
+    hiRaw.push(h);
+    hwLo.push(Math.max(0, centre - l));
+    hwHi.push(Math.max(0, h - centre));
+  }
+
+  // Pass two: the error term, tapered onto the interior and combined in
+  // quadrature. Skipped entirely without a `curve` — that read is the resampler
+  // alone by definition (it is the "resampler alone" diagnostic and the DST
+  // fixture's path), and there is no curve for an error about the curve to be an
+  // error about.
+  const last = times.length - 1;
+  const errHi = Math.abs(spread.errP10);
+  const errLo = Math.abs(spread.errP90);
   const lo: Array<[number, number]> = [];
   const hi: Array<[number, number]> = [];
-  for (let i = 0; i < edges.length; i++) {
-    const col = paths.map((p) => p[i]!);
-    const shift = projection ? percentAt(projection.points, edges[i]!) - quantile(col, 0.5) : 0;
-    lo.push([edges[i]!, Math.max(usedPercentage, quantile(col, 0.1) + shift)]);
-    hi.push([edges[i]!, quantile(col, 0.9) + shift]);
+  // Running maxima, one per edge. BOTH EDGES ARE QUANTILE PATHS OF A CUMULATIVE
+  // QUANTITY, so neither may step backwards — the same claim that makes the
+  // curve itself non-decreasing. The resampler's own columns satisfy it by
+  // construction (every draw is a running sum, and a pointwise quantile over
+  // monotone paths is monotone), but the re-centring shift and the tapered error
+  // term are read per column and can dip: measured on the fixture before this
+  // guard, `lo` stepped backwards at 13 of 99 instants (worst −1.54 pp) and `hi`
+  // at 5. This is a shape constraint on the estimator, not a tuning knob — it
+  // can only raise a column, and only to a value the band already claimed
+  // earlier, so it moves the terminal pair exactly where an interior column had
+  // already exceeded it (measured: by ≤ 0.94 pp, all gates still clear).
+  let runLo = -Infinity;
+  let runHi = -Infinity;
+  for (let i = 0; i < times.length; i++) {
+    let l: number;
+    let h: number;
+    if (curve) {
+      // The growth fraction: how far this instant's resampler spread has opened
+      // toward its terminal one, per edge. The `> 0` test is a plain
+      // divide-by-zero guard on ANY zero terminal half-width, not only the
+      // degenerate-pool case that motivated it (an empty or single-valued
+      // weekday pool, production-reachable on a young install): a zero also
+      // shows up whenever the `usedPercentage` clamp has eaten the whole lower
+      // edge, i.e. when the resampler projects no further spend at all. Falling
+      // back to elapsed time is right in both — the taper is still 0 at `now`
+      // and 1 at the reset instead of 0/0 — and harmless in the clamped case,
+      // because the clamp below re-applies and swallows whatever the taper let
+      // through.
+      const elapsed = clamp((times[i]! - nowMs) / (resetMs - nowMs), 0, 1);
+      const gHi = hwHi[last]! > 0 ? clamp(hwHi[i]! / hwHi[last]!, 0, 1) : elapsed;
+      const gLo = hwLo[last]! > 0 ? clamp(hwLo[i]! / hwLo[last]!, 0, 1) : elapsed;
+      const eHi = gHi * errHi;
+      const eLo = gLo * errLo;
+      h = centres[i]! + Math.sqrt(hwHi[i]! * hwHi[i]! + eHi * eHi);
+      // Re-clamped: the offset is applied to the clamped edge, and pushing it
+      // out again can take it back below the measurement.
+      l = Math.max(usedPercentage, centres[i]! - Math.sqrt(hwLo[i]! * hwLo[i]! + eLo * eLo));
+    } else {
+      l = loRaw[i]!;
+      h = hiRaw[i]!;
+    }
+    runLo = Math.max(runLo, l);
+    runHi = Math.max(runHi, h);
+    lo.push([times[i]!, runLo]);
+    hi.push([times[i]!, runHi]);
   }
   return { lo, hi };
 }

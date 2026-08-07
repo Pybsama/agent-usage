@@ -3797,14 +3797,30 @@ describe("the projection's chart, verdict and note lines", () => {
     };
   }
 
-  function drawnWith(projection: Projection | null, shading = true) {
+  function drawnWith(projection: Projection | null, shading = true, band = false) {
     return client.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]), {
       reset: RESET,
       usedPct: 40,
       pace: paceOf(projection),
       shading,
       underlay: true,
+      band,
     })!;
+  }
+
+  /**
+   * A projection carrying the band the weekly payload ships: emitted at the
+   * curve's OWN instants (that is the server's contract — see `band()`), and
+   * pinched onto the measurement at `points[0]`.
+   */
+  function withBand(over: Partial<Projection> = {}): Projection {
+    const p = projectionOf(over);
+    const spread = (i: number, pp: number) => (i / (p.points.length - 1)) * pp;
+    return {
+      ...p,
+      p10: p.points.map(([t, pct], i) => [t, pct - spread(i, 12)] as [number, number]),
+      p90: p.points.map(([t, pct], i) => [t, pct + spread(i, 28)] as [number, number]),
+    };
   }
 
   function chartWith(projection: Projection | null, shading = true): HTMLElement {
@@ -3827,10 +3843,16 @@ describe("the projection's chart, verdict and note lines", () => {
     }));
   }
 
-  /** The dashed projection path — the only stroked path carrying a dasharray. */
+  /**
+   * The dashed projection path, identified by its own `"2 3"` pattern. It used
+   * to be "the only stroked path carrying a dasharray", which stopped being true
+   * when the band grew two `"1 2"` edges — and those are drawn FIRST, so the
+   * looser match would have silently started returning a band edge.
+   */
   function projPath(node: HTMLElement) {
     return paths(node).find(
-      (p) => p.el.getAttribute("fill") === "none" && p.el.getAttribute("stroke-dasharray"),
+      (p) =>
+        p.el.getAttribute("fill") === "none" && p.el.getAttribute("stroke-dasharray") === "2 3",
     );
   }
 
@@ -3882,6 +3904,16 @@ describe("the projection's chart, verdict and note lines", () => {
     // the live one, which would have made the next reader wire a card to it.
     const node = chartWith(projectionOf({ points: [[NOW, 40]] }));
     expect(projPath(node)).toBeUndefined();
+    // …and the ORIGINAL strength of that assertion, restored explicitly. When
+    // `projPath` was "the only stroked dashed path" this line ruled out every
+    // dashed path on the chart; narrowing it to the `"2 3"` pattern (so it could
+    // not match a band edge) quietly reduced it to ruling out one. The claim
+    // being made is that a one-point projection draws NO stroked dashed path at
+    // all — no curve, and no band around a curve that is not there.
+    const dashedPaths = paths(node).filter(
+      (p) => p.el.getAttribute("fill") === "none" && p.el.getAttribute("stroke-dasharray"),
+    );
+    expect(dashedPaths).toHaveLength(0);
     const ghost = [...node.querySelectorAll<SVGLineElement>("line")].filter(
       (l) => l.getAttribute("stroke-dasharray") === "2 3",
     );
@@ -3988,9 +4020,9 @@ describe("the projection's chart, verdict and note lines", () => {
   test("the key is built from the marks the chart says it drew", () => {
     // Every row here used to be re-derived from the payload beside the chart
     // rather than from the chart, and every way the two can disagree, they did.
-    const drawn = drawnWith(projectionOf({ dark: [[NOW + HOUR, NOW + 4 * HOUR]] }));
+    const drawn = drawnWith(withBand({ dark: [[NOW + HOUR, NOW + 4 * HOUR]] }), true, true);
     const kinds = drawn.marks.map((m) => m.kind).sort();
-    expect(kinds).toEqual(["evenburn", "projection", "shading", "underlay"]);
+    expect(kinds).toEqual(["band", "evenburn", "projection", "shading", "underlay"]);
     // The dashed marks carry the dasharray they were STROKED with, so the key
     // can draw a dashed swatch rather than a solid block for a dashed line.
     const proj = drawn.marks.find((m) => m.kind === "projection")!;
@@ -4006,6 +4038,203 @@ describe("the projection's chart, verdict and note lines", () => {
     // No projection ⇒ the ghost line, and the key names IT, at ITS opacity.
     const ghost = drawnWith(null).marks.find((m) => m.kind === "projection")!;
     expect(ghost.opacity).toBe("0.5");
+  });
+
+  test("the band is a filled polygon with its own dashed edges, in the curve's hue", () => {
+    const drawn = drawnWith(withBand(), true, true);
+    const node = drawn.node as HTMLElement;
+    const stroke = projPath(node)!.el.getAttribute("stroke")!;
+    // ONE ENTITY, ONE HUE: the prototype's fixed violet becomes the projection
+    // stroke's own `gaugeColor(landing)`, so a band and a curve on the same card
+    // can never disagree about what colour this prediction is. And no CSS: the
+    // stylesheet is a template literal with no compiler, so this ships as SVG
+    // attributes or not at all.
+    const fill = paths(node).find(
+      (p) => p.el.getAttribute("fill") === stroke && p.el.getAttribute("opacity") === "0.22",
+    );
+    expect(fill).toBeDefined();
+    // Closed: up the P90 edge and back down the P10 one, so the fill composites
+    // exactly once rather than doubling where two half-areas overlap.
+    expect(fill!.el.getAttribute("d")!.endsWith("Z")).toBe(true);
+    const edges = paths(node).filter((p) => p.el.getAttribute("stroke-dasharray") === "1 2");
+    expect(edges.length).toBe(2);
+    for (const e of edges) {
+      expect(e.el.getAttribute("fill")).toBe("none");
+      expect(e.el.getAttribute("stroke")).toBe(stroke);
+      expect(e.el.getAttribute("opacity")).toBe("0.45");
+      // Stretched viewBox: without this the 1px edge thickens with the card.
+      expect(e.el.getAttribute("vector-effect")).toBe("non-scaling-stroke");
+    }
+    // Under the curve and the projection — the band is the width, they are the
+    // reading. (`paths` is in document order, which is paint order in SVG.)
+    const els = paths(node).map((p) => p.el);
+    expect(els.indexOf(fill!.el)).toBeLessThan(els.indexOf(projPath(node)!.el));
+    // The key row reproduces all three weights, so the swatch is the drawing.
+    const mark = drawn.marks.find((m) => m.kind === "band")!;
+    expect(mark.color).toBe(stroke);
+    expect(mark.opacity).toBe("0.22");
+    expect(mark.edgeOpacity).toBe("0.45");
+    expect(mark.edgeDash).toBe("1 2");
+  });
+
+  test("no band without the payload fields, and none without the card asking", () => {
+    // TWO independent gates, and the point of testing both is that either one
+    // alone would let a Fable card draw an interval nothing has backtested.
+    const asked = drawnWith(projectionOf(), true, true);
+    expect(asked.marks.map((m) => m.kind)).not.toContain("band");
+    expect(paths(asked.node as HTMLElement).filter(
+      (p) => p.el.getAttribute("stroke-dasharray") === "1 2",
+    ).length).toBe(0);
+    const carried = drawnWith(withBand(), true, false);
+    expect(carried.marks.map((m) => m.kind)).not.toContain("band");
+    // …and no band around a curve the chart never drew: `points.length === 1`
+    // falls back to the straight ghost, and an area with no path in it is not a
+    // prediction's width.
+    const single = drawnWith(withBand({ points: [[NOW, 40]] }), true, true);
+    expect(single.marks.map((m) => m.kind)).not.toContain("band");
+  });
+
+  test("the band's key row is a filled block inside its own dashed edges", () => {
+    // A `WhenMark` used to carry exactly one colour/opacity/dash, which can say
+    // "a 0.22 area" or "a 0.45 dashed line" but not "a 0.22 area bounded by 0.45
+    // dashed lines". Splitting the band into two rows would claim the chart drew
+    // two marks; a plain block would put a solid swatch beside a dashed-edged
+    // area. Hence the third, composite shape — still ONE row.
+    const legend = client.whenLegend(drawnWith(withBand(), true, true).marks)!;
+    const rows = [...legend.querySelectorAll(".recent-legend-row")];
+    expect(rows.filter((r) => r.textContent!.includes("likely range")).length).toBe(1);
+    const row = rows.find((r) => r.textContent!.includes("likely range"))!;
+    const rect = row.querySelector("rect")!;
+    expect(rect.getAttribute("opacity")).toBe("0.22");
+    const lines = [...row.querySelectorAll("line")];
+    expect(lines.length).toBe(2);
+    for (const l of lines) {
+      expect(l.getAttribute("opacity")).toBe("0.45");
+      expect(l.getAttribute("stroke-dasharray")).toBe("1 2");
+    }
+    // Same hue as the area it describes, not one re-derived from the payload.
+    expect(rect.getAttribute("fill")).toBe(lines[0]!.getAttribute("stroke"));
+  });
+
+  /** Every band artefact on a chart: the fill, the two dashed edges, the key row. */
+  function bandArtefacts(drawn: NonNullable<ReturnType<typeof client.whenChart>>) {
+    const node = drawn.node as HTMLElement;
+    const legend = client.whenLegend(drawn.marks);
+    return {
+      edges: paths(node).filter((p) => p.el.getAttribute("stroke-dasharray") === "1 2").length,
+      fills: paths(node).filter((p) => p.el.getAttribute("opacity") === "0.22").length,
+      marks: drawn.marks.filter((m) => m.kind === "band").length,
+      rows: legend
+        ? [...legend.querySelectorAll(".recent-legend-row")].filter((r) =>
+            r.textContent!.includes("likely range"),
+          ).length
+        : 0,
+    };
+  }
+
+  test("edges that do not pair up draw nothing at all", () => {
+    // The polygon walks `p90` forward and `p10` BACK, so mismatched lengths do
+    // not throw — they join two paths that were never a pair and fill the
+    // triangle between them. Probed on a 2-point edge against a 100-point one:
+    // a silent wedge across the card, with a legend row calling it a likely
+    // range. Length equality is the cheapest thing that rules it out.
+    const p = withBand();
+    const short = drawnWith({ ...p, p10: p.p10!.slice(0, 2) }, true, true);
+    expect(bandArtefacts(short)).toEqual({ edges: 0, fills: 0, marks: 0, rows: 0 });
+    // A ONE-VERTEX band is the mirror image: it draws no visible area, but the
+    // old `length &&` gate still pushed the mark, so the key grew a row for
+    // something that is not on the chart.
+    const single = drawnWith(
+      { ...p, p10: [p.p10![0]!], p90: [p.p90![0]!] },
+      true,
+      true,
+    );
+    expect(bandArtefacts(single)).toEqual({ edges: 0, fills: 0, marks: 0, rows: 0 });
+  });
+
+  test("a band entirely above the chart's ceiling is dropped, not flattened", () => {
+    // `y()` clamps to the top of the box, so a band every vertex of which is
+    // above the ceiling collapses onto y = 0: a ZERO-AREA polygon plus two
+    // dashed edges exactly on top of each other, which paints as a hairline
+    // border along the top of the card — and `.when` is `overflow: visible`, so
+    // half of that stroke lands outside the chart, over the "% used" text.
+    //
+    // DEFENSIVE, like the single-point projection above: today's payload pinches
+    // `p10[0]` onto the measured percentage, which is 0-100, while the ceiling
+    // is (WHEN_H / (WHEN_H - WHEN_TOP_PAD)) x 100 ≈ 105.9 — so the lower edge's
+    // first vertex cannot clip. It becomes reachable the moment that padding
+    // ratio changes, and the failure mode is a mark painted outside its own card.
+    const p = projectionOf({ landing: 400, status: "over" });
+    const high = drawnWith(
+      {
+        ...p,
+        p10: p.points.map(([t]) => [t, 300] as [number, number]),
+        p90: p.points.map(([t]) => [t, 400] as [number, number]),
+      },
+      true,
+      true,
+    );
+    expect(bandArtefacts(high)).toEqual({ edges: 0, fills: 0, marks: 0, rows: 0 });
+    // A band that clips only PARTLY still draws — the top edge riding the ceiling
+    // is honest (the bar clamps the same way) and the area below it is real.
+    const partial = drawnWith(
+      {
+        ...p,
+        p10: p.points.map(([t, pct]) => [t, pct] as [number, number]),
+        p90: p.points.map(([t]) => [t, 400] as [number, number]),
+      },
+      true,
+      true,
+    );
+    expect(bandArtefacts(partial).marks).toBe(1);
+  });
+
+  test("the cap line is painted over the band, not under it", () => {
+    // The band fill takes `gaugeColor(landing)`, which for a hot landing is the
+    // SAME `var(--danger)` as the 100% cap line. Drawn first, the cap then sat
+    // under a 0.22 wash of its own colour and disappeared exactly when the week
+    // was heading over it. Still under the curve and the projection.
+    const node = drawnWith(withBand({ landing: 96, status: "over" }), true, true)
+      .node as HTMLElement;
+    const order = [...node.querySelectorAll("*")];
+    const cap = order.find(
+      (n) => n.tagName === "line" && n.getAttribute("stroke") === "var(--danger)",
+    )!;
+    const fill = paths(node).find((p) => p.el.getAttribute("opacity") === "0.22")!;
+    expect(order.indexOf(fill.el)).toBeLessThan(order.indexOf(cap));
+    expect(order.indexOf(cap)).toBeLessThan(order.indexOf(projPath(node)!.el));
+  });
+
+  test("a band that rounds to zero width prints no likely clause", () => {
+    // `likely 44–44%` reads as a bug rather than as certainty. Reachable on a
+    // degenerate weekday pool, where the resampler contributes no spread at all
+    // and the two edges can land within half a point of each other.
+    const p = projectionOf({ emptyAt: null, landing: 44 });
+    const pinched: Projection = {
+      ...p,
+      p10: p.points.map(([t, pct]) => [t, pct - 0.1] as [number, number]),
+      p90: p.points.map(([t, pct]) => [t, pct + 0.1] as [number, number]),
+    };
+    expect(client.formatWhen(pinched, 1000)).toBe("lands ~44% at reset");
+    // Reversed ends are ordered at the format site rather than trusted from the
+    // payload — free, and `likely 78–44%` would be the worse failure.
+    const banded = withBand({ emptyAt: null, landing: 44 });
+    const swapped: Projection = { ...banded, p10: banded.p90, p90: banded.p10 };
+    expect(client.formatWhen(swapped, 1000)).toBe(client.formatWhen(banded, 1000));
+    expect(client.formatWhen(swapped, 1000)).toMatch(/likely \d+–\d+%$/);
+  });
+
+  test("the widened verdict reaches the rendered card, not just formatWhen", () => {
+    // `renderLimits` is not exported, so this drives `paceNotes` — the function
+    // it delegates every note line to, and the one that actually builds the
+    // element. What is being checked is that the longer sentence survives the
+    // pill + text-node assembly rather than only the string helper.
+    const notes = client.paceNotes(paceOf(withBand({ emptyAt: null, landing: 92 })));
+    const verdict = notes[notes.length - 1]!;
+    expect(verdict.className).toBe("limit-note");
+    expect(verdict.querySelector(".pace-pill")).not.toBeNull();
+    expect(verdict.textContent).toContain("lands ~92% at reset · likely ");
+    expect(verdict.textContent).toMatch(/likely \d+–\d+%$/);
   });
 
   test("formatWhen answers with an instant when the window empties", () => {
@@ -4066,6 +4295,26 @@ describe("the projection's chart, verdict and note lines", () => {
     expect(client.formatWhen(projectionOf({ emptyAt: null, landing: 349 }), 1000)).toBe(
       "lands ~349% at reset",
     );
+  });
+
+  test("formatWhen quotes the band's landing interval, and only that branch", () => {
+    // The clause is the TERMINAL P10/P90 pair — the only column that answers the
+    // same question `lands ~N%` does.
+    const p = withBand({ emptyAt: null, landing: 92 });
+    const hi = p.p90![p.p90!.length - 1]![1];
+    const lo = p.p10![p.p10!.length - 1]![1];
+    expect(client.formatWhen(p, 1000)).toBe(
+      `lands ~92% at reset · likely ${Math.round(lo)}–${Math.round(hi)}%`,
+    );
+    // Without the fields — every card but the weekly one, and any older server —
+    // the sentence is exactly what it was.
+    expect(client.formatWhen(projectionOf({ emptyAt: null, landing: 92 }), 1000)).toBe(
+      "lands ~92% at reset",
+    );
+    // And NOT on the `empty ~…` branch: that names an instant, and a percentage
+    // range is not a spread on a clock time.
+    const emptying = withBand({ emptyAt: NOW + 20 * HOUR, status: "over" });
+    expect(client.formatWhen(emptying, Math.round((RESET - NOW) / 1000))).not.toContain("likely");
   });
 
   test("an empty projection path falls back to the straight-line lines", () => {

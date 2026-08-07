@@ -20,10 +20,12 @@ import type { SqliteStore } from "./store";
 import type { RateLimitGaugeInput } from "./metrics";
 import { computePace, MIN_RECENT_SECONDS, type RecentUsageSlice } from "./pace";
 import {
+  band,
   localDaysBefore,
   PROFILE_DAYS,
   project,
   type HourlyCost,
+  type ProjectionContext,
   type Projection,
 } from "./projection";
 import { REMOTE_SIGNAL_LAG_MS } from "./livestate";
@@ -1030,7 +1032,7 @@ export function buildLimits(
             ) {
               return null;
             }
-            return project({
+            const ctx: ProjectionContext = {
               hourly: weeklyHourly(),
               nowMs: now.getTime(),
               windowStartMs: weeklyStartSec * 1000,
@@ -1046,7 +1048,31 @@ export function buildLimits(
               // something a future edit could quietly break.
               usedPercentage: w.usedPercentage,
               spentUSD: total.costUSD,
-            });
+            };
+            const projection = project(ctx);
+            if (!projection) return null;
+            /**
+             * THE ONLY SITE THAT SPLICES THE BAND ON, and the Fable site below
+             * deliberately does not. `band()`'s width is the resampler's
+             * week-to-week spread convolved with the model's measured landing
+             * error, and that error was measured on THIS window — the all-models
+             * weekly one — over three completed weeks. The Fable curve runs the
+             * same model against a calibrated `(budget − offset)/100` divisor
+             * whose landing error has never been backtested, so it gets no band
+             * until it has its own arm. `test/limits.test.ts` pins both halves.
+             *
+             * Spliced rather than returned from `project()` because the band is
+             * a second model with a second gate (`test/projection.test.ts`), and
+             * the landing/horizon backtests must be able to move independently
+             * of it.
+             *
+             * The empty-band shapes (`resetsAt` already past, an unusable
+             * context) are dropped rather than serialised as `[]`: the fields
+             * are optional, and "absent" is the one state every renderer already
+             * has to handle.
+             */
+            const b = band(ctx, projection);
+            return b.lo.length > 0 ? { ...projection, p10: b.lo, p90: b.hi } : projection;
           },
         ),
       }

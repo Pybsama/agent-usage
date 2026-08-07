@@ -920,9 +920,23 @@ describe("the weekly window's hour-by-hour projection", () => {
     expect(proj.points[0]![0]).toBe(PROJ_NOW_MS);
     expect(proj.points[0]![1]).toBeCloseTo(40, 6);
     expect(proj.points[proj.points.length - 1]![1]).toBeCloseTo(proj.landing, 6);
-    // No band: P10/P90 belong to the PR that draws them.
-    expect(proj).not.toHaveProperty("p10");
-    expect(proj).not.toHaveProperty("p90");
+    // THE BAND, spliced on at this site and nowhere else. Same instants as
+    // `points` (the polygon's linear interior cannot then let the curve escape
+    // it), ordered, and pinched onto the measurement at `now` — the value there
+    // is measured, not predicted.
+    expect(proj.p10!.map((p) => p[0])).toEqual(proj.points.map((p) => p[0]));
+    expect(proj.p90!.map((p) => p[0])).toEqual(proj.points.map((p) => p[0]));
+    expect(proj.p10![0]![1]).toBeCloseTo(40, 6);
+    expect(proj.p90![0]![1]).toBeCloseTo(40, 6);
+    for (let i = 0; i < proj.points.length; i++) {
+      expect(proj.p90![i]![1]).toBeGreaterThanOrEqual(proj.p10![i]![1]);
+      expect(proj.p10![i]![1]).toBeLessThanOrEqual(proj.points[i]![1] + 1e-9);
+      expect(proj.p90![i]![1]).toBeGreaterThanOrEqual(proj.points[i]![1] - 1e-9);
+    }
+    // JSON-safe: plain arrays of pairs, not a typed array (which serialises to
+    // `{"0":…}` and has bitten this payload before).
+    expect(Array.isArray(proj.p10)).toBe(true);
+    expect(JSON.parse(JSON.stringify(proj)).p10[0]).toEqual(proj.p10![0]);
   });
 
   test("a landing past the cap reads 'over' on the projection, not on the pace", () => {
@@ -1242,6 +1256,24 @@ describe("the Fable gauge's hour-by-hour projection", () => {
     expect(proj.points[0]![0]).toBe(PROJ_NOW_MS);
     expect(proj.points[0]![1]).toBeCloseTo(est.estimatedUsedPercentage, 6);
     expect(proj).toEqual(reference());
+  });
+
+  test("the Fable projection carries NO band, and that is the safety decision", () => {
+    const proj = build().fable.estimate!.pace!.projection!;
+    // Every coverage figure behind the band's width (pooled 0.889, worst
+    // leave-one-week-out holdout 0.74 — `test/projection.test.ts`) was measured
+    // on the all-models WEEKLY window. This curve runs the same model against a
+    // calibrated `(budget − offset)/100` divisor whose landing error has never
+    // been backtested, so `likely X–Y%` here would be a number with nothing
+    // behind it. "It hangs off `pace.projection`" establishes reachability, not
+    // validity. A Fable band is a follow-up that needs its own backtest arm.
+    expect(proj).not.toHaveProperty("p10");
+    expect(proj).not.toHaveProperty("p90");
+    // …while the weekly window in the SAME payload does carry one, so this is a
+    // deliberate exclusion rather than a band that failed to compute.
+    const weekly = buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW, 0.1)
+      .snapshot!.sevenDay!.pace!.projection!;
+    expect(weekly.p10!.length).toBeGreaterThan(0);
   });
 
   test("the rate is Fable's spend over the ACCOUNT's running hours", () => {

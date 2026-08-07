@@ -185,14 +185,23 @@ straight-line values whether or not a projection is present — the ghost segmen
 and its colour, the `lands ~45% at reset` verdict, the `empty in …` branch and
 the average hover all still read those. The projection carries its **own**
 `landing` / `emptyAt` / `status` (same 85 % "tight" threshold) plus
-`ratePerRunningHour`, `sparePerRunningHour` and `dark`, and a card adopts
-it by reading those instead.
+`ratePerRunningHour`, `sparePerRunningHour` and `dark` — and, on the weekly
+window only, the `p10`/`p90` band — and a card adopts it by reading those
+instead.
 
 ### What a card says with one
 
 The branch is on `pace.projection`, not on which card is asking. The weekly
 all-models card and the Fable card both carry one and print the lines below; the
 5-hour card does not and keeps the straight-line lines above, unchanged.
+
+One thing the two projection cards do **not** share is the band. `p10`/`p90` are
+spliced onto the weekly projection alone, so the `likely X–Y%` clause and the
+shaded polygon appear on the weekly card and nowhere else — see
+[the band](#the-band) below. Two independent gates hold that in place: the server
+withholds the fields from the Fable projection, and the Fable card does not pass
+the chart's `band` option. Neither is redundant, but they are not the same gate —
+the clause follows the fields, the polygon follows the option.
 
 * **The rate line** becomes `≈ $12.40/h while running · $8.10/h to spare`.
   Today's pair has two different denominators — a 24 h average against a
@@ -204,7 +213,17 @@ all-models card and the Fable card both carry one and print the lines below; the
   comparison is the chart underneath.
 * **The verdict** becomes an instant rather than a duration, in one of four
   forms:
-  * `lands ~N% at reset` from `landing`, when the curve never reaches the cap.
+  * `lands ~N% at reset` from `landing`, when the curve never reaches the cap —
+    and on the weekly card `lands ~N% at reset · likely X–Y%`, the band's own
+    terminal interval. The clause rides on the **payload** carrying `p10`/`p90`,
+    which today means the weekly card and nothing else. That is a *different*
+    condition from the one the drawn polygon uses — the chart additionally
+    requires its `band` option — so the two coincide because the server ships
+    the fields to exactly one card, not because they share a test. The clause is
+    **not** added to the `empty ~…` forms, which name an instant, and a
+    percentage range is not a spread on a clock time. It is also dropped when the
+    two ends round to the same number, since `likely 44–44%` reads as a bug
+    rather than as certainty.
   * `empty ~today 15:38 · 3d 20h before the reset` / `empty ~tomorrow 09:12 ·
     2d 4h before the reset` — the dominant forms, since a weekly window that is
     going to empty usually empties soon. Two days out and beyond it is the
@@ -258,6 +277,72 @@ every weekly window from its reset until the status line first reports 1 % (~$33
 of spend), which is routine rather than an error, and the card falls back to the
 straight line. On a **young** window that wait then runs to **10 %**, for the
 reason below.
+
+### The band
+
+`p10`/`p90` are the weekly card's P10–P90 interval — `[epochMs, percent][]` on
+the same instants as `points`, drawn as a shaded polygon with faint dashed
+edges under the curve, and quoted at its terminal column as `· likely X–Y%`.
+`band()` in `src/projection.ts` builds it; `test/projection.test.ts` gates it.
+
+**It is two spreads, not one.** The resampler draws 500 futures by resampling
+whole local days from the same weekday over the last four weeks, scaled by how
+heavy this window is running against that same four-week shape, with its median
+shifted onto the projection at every point (the two are different models, and
+left alone they argue — on the prototype's Fable card the line landed at 29 %
+inside a band of 16–27 %). That alone is **not an interval**: re-centred on the
+projection it measured **0.593** coverage of a nominal 0.80 over the 81-instant
+backtest, an interval that would be labelled `likely 51–78%` and be wrong two
+times in five. What it is missing is the model's own error, measured over the
+same 81 instants as signed landing errors (`model − actual`): mean −6.89 pp,
+sd 15.20, **P10 −24.98, P90 +8.31** — a *biased* distribution, so the interval
+is asymmetric about the curve.
+
+Three construction rules, each pinned because a plausible alternative measures
+worse:
+
+* **Quadrature, per edge**, not linear addition: `hi = centre + √(resampler_hi²
+  + 24.98²)`, `lo = centre − √(resampler_lo² + 8.31²)`. Adding linearly gives a
+  53.6 pp median landing span for 0.963 coverage — over the 45 pp width bar the
+  band is only worth drawing under.
+* **The tails cross.** The model under-predicts, so the −24.98 P10 tail is "the
+  week came in *higher* than the curve" and widens the **upper** edge. The
+  reversed pairing measured pooled 0.691 with one week at 0.33.
+* **The interior tapers.** The error quantiles are a *landing* spread; applied
+  untapered they would claim ~25 pp of uncertainty at `now`, where the value is
+  measured. Each instant's error term is scaled by the resampler's own growth
+  fraction (this instant's half-width over the terminal one, per edge), so the
+  band pinches to the measurement at `points[0]` and is full at the reset. With
+  an empty or single-valued weekday pool the terminal half-width is 0 and the
+  fraction falls back to elapsed time rather than 0/0.
+
+Measured: **pooled 0.889**, per week 0.89 / 0.93 / 0.85, median landing span
+39.6 pp. The pooled figure is *in sample* — the constants were fitted to these
+same three weeks — so the evidence is the leave-one-week-out block beside it:
+derive the two quantiles from two weeks, score the third, rotate, and the
+holdouts come out **0.89 / 0.93 / 0.74**, all clear of the 0.50 floor. (With
+three week-clusters the standard error on a pooled coverage figure is of order
+0.19, which is why a pooled number alone proves little.) The gate is pooled
+≥ 0.70, every week ≥ 0.50, every holdout ≥ 0.50, median span ≤ 45 pp; the
+derivation ships as `deriveBandSpread()` so the folds are computed live rather
+than pasted, and the shipped constants are asserted to equal it over all 81
+errors.
+
+**Emitted at the curve's own instants**, not at the ≤ 9 day boundaries the draws
+are made on: the polygon's linear interior used to let the flat-nights /
+steep-mornings curve escape its own band at 49 of the 81 runs, by up to 2.79 pp.
+The draws stay **one per calendar day** — a sub-day instant takes that day's
+single draw scaled by the profile fraction of the day elapsed. Drawing
+independently per hour would collapse the resampler's variance by ~√24 and
+silently invalidate every number above.
+
+**Weekly only.** The Fable card is excluded deliberately, not by omission: every
+figure here was measured on the all-models weekly window, while the Fable curve
+runs the same model against a calibrated `(budget − offset) / 100` divisor whose
+landing error has never been backtested. A Fable band needs its own backtest arm
+first. The 5-hour card has no projection at all. The band is also clipped like
+the bar is — a hot upper edge pins flat against the top of the box — and the
+`likely X–Y%` clause carries the unclipped numbers.
 
 ### The first day: why a young weekly curve waits for 10 %
 
@@ -523,10 +608,13 @@ the same three readings the bar does, over time rather than at a point:
 | the fill | the curve |
 | the projection ghost | the dashed continuation past `now` |
 | the on-track tick | the dashed 0→100 % diagonal (even burn to the reset) |
+| — | the shaded P10–P90 band around the continuation (weekly card only) |
 
 plus a faint per-bucket spend underlay (intensity, where the curve shows
 effect), midnight gridlines with weekday ticks, and the remaining window shaded
-rather than cropped — the empty space on the right *is* the headroom.
+rather than cropped — the empty space on the right *is* the headroom. The band
+has no counterpart on the bar at all — a bar can show a point, not a range —
+which is why it is the one row of that table with nothing on the left.
 
 The 5-hour card asks the same route for `?window=fivehour&bucket=15` — ~20
 columns, the readable count a full week gets from its own 169 over a card ten
@@ -603,9 +691,12 @@ triggers by hand and then stares at.
 flat through the hours it does not expect you to work, steep through the ones it
 does — and shades the `dark` ranges behind the whole window, so a plateau in
 the curve reads as a night the model *knows about* rather than as a stalled
-model. It stays dashed: the prototype draws it solid because a P10–P90 band
-carries the uncertainty beside it, and until that band ships the dashes are the
-only mark saying this half is a prediction. `landing` is unbounded above, so the
+model. It stays dashed on **every** card, including the weekly one that now
+has a band. Dashes and band say different things: the dashes mark *this half is
+a prediction*, the band marks *how wide that prediction is*. The Fable card has
+no band and would lose the first mark entirely with a solid stroke, and the key
+tells the chart's dashed marks apart by pattern (`2 3` projection, `3 3` even
+burn, `1 2` band edges) rather than by weight. `landing` is unbounded above, so the
 path is clamped to the top of the box while the verdict names the instant it
 crosses the cap. Without a projection — every other card — it is the straight
 ghost line to `projectedEndPercentage`, exactly as before. (The same fallback
@@ -623,15 +714,20 @@ A **key** under the chart names the marks a reader cannot infer from the shape,
 built from the `.recent-legend` / `.recent-swatch` classes the by-model legends
 already use — and built from what `whenChart()` **reports having drawn**, not
 from the flags it was passed. It returns its marks (`{ kind, label, color,
-opacity, dash }`) for exactly that reason: a key assembled beside the chart drew
-solid swatches for dashed lines, a `0.75` block beside a `0.5` stroke, a "hours
+opacity, dash, edgeOpacity?, edgeDash? }`) for exactly that reason: a key
+assembled beside the chart drew solid swatches for dashed lines, a `0.75` block
+beside a `0.5` stroke, a "hours
 you rarely work" row on a window with no dark hours in it, and left the second
 dashed line (even burn) unnamed beside the first. A dashed mark gets a dashed
-swatch carrying its own `stroke-dasharray`.
+swatch carrying its own `stroke-dasharray`. The band is the one mark that is a
+fill **and** a pair of edges, so it carries `edgeOpacity`/`edgeDash` too and its
+swatch is a composite — a filled block with dashed top and bottom — in a single
+row. Two rows would claim the chart drew two marks; a plain block would put a
+solid swatch beside a dashed-edged area.
 
 `whenChart()` takes its window **structurally** — `{ reset, usedPct, pace,
-shading?, underlay?, modelFilter?, axis? }` — rather than a `LimitWindow`, and
-that is what lets the Fable card adopt it at all: its gauge is an `estimate`
+shading?, underlay?, band?, modelFilter?, axis? }` — rather than a `LimitWindow`,
+and that is what lets the Fable card adopt it at all: its gauge is an `estimate`
 block with no `resetsAt` and no `usedPercentage`, so it passes
 `estimatedUsedPercentage` and borrows the weekly window's reset. Every
 difference between the three cards is a value in that object; none of them is a

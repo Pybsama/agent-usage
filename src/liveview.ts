@@ -50,10 +50,14 @@ interface LimitEstimate {
  * The hour-by-hour model's answer for one window (mirror of `Projection` in
  * `projection.ts`), or null on `Pace.projection` when none was run.
  *
- * A FAITHFUL mirror: `p10`/`p90` are absent because the SERVER TYPE HAS NEVER
- * HAD THEM. The band is a separate `Band` return in `projection.ts`, computed by
- * a different function, and no payload carries it — so there is nothing here to
- * omit, and adding the fields would be inventing them.
+ * A FAITHFUL mirror, `p10`/`p90` included — and both are optional because the
+ * band is WEEKLY-CARD ONLY. `band()` in `projection.ts` is a separate function
+ * from `project()`, and only the weekly call site in `limits.ts` splices its
+ * result onto the projection it returns. The Fable gauge deliberately ships
+ * without one: every coverage figure behind the band's width was measured on the
+ * all-models weekly window, while the Fable curve runs against a calibrated
+ * `(budget − offset)/100` divisor whose landing error has never been backtested.
+ * So a renderer must treat the pair as present-or-absent, never as guaranteed.
  *
  * TWO SHAPES A RENDERER MUST HANDLE, both documented on the server type and
  * neither one an error case:
@@ -91,6 +95,19 @@ export interface Projection {
    * missing or empty as "no shading", never as a reason not to render.
    */
   dark?: Array<[number, number]>;
+  /**
+   * The P10 edge of the landing band, `[epochMs, percent]` on the SAME instants
+   * as `points`. Present on the weekly card's projection and nowhere else (see
+   * the type's header); absent, too, on a payload written by an older server.
+   *
+   * A measured 0.89 interval labelled 0.80 — the width is the resampler's
+   * week-to-week spread convolved with the model's own landing error, and
+   * `test/projection.test.ts` gates it (pooled ≥ 0.70, every week and every
+   * leave-one-week-out holdout ≥ 0.50, median landing span ≤ 45 pp).
+   */
+  p10?: Array<[number, number]>;
+  /** The P90 edge — see `p10`; the two are always present or absent together. */
+  p90?: Array<[number, number]>;
 }
 /** Burn-rate pacing for one window (see `pace.ts`); null when it can't be projected. */
 export interface Pace {

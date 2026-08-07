@@ -894,7 +894,18 @@ export function paceNotes(p: Pace): HTMLElement[] {
  *
  * THREE SENTENCES, not one with holes in it:
  *
- *   * `lands ~N% at reset` when the curve never reaches the cap.
+ *   * `lands ~N% at reset · likely 44–78%` when the curve never reaches the
+ *     cap. The `likely` clause is the P10–P90 band's terminal interval. It
+ *     rides on the PAYLOAD carrying `p10`/`p90` — which today means the weekly
+ *     card and nothing else, because `src/limits.ts` splices the band onto that
+ *     projection alone. Note that this is a different gate from the one the
+ *     drawn polygon uses: the chart additionally requires `WhenChartOptions.band`,
+ *     so a future card handed the fields would print the clause without drawing
+ *     the area. The two are kept in step by the server, not by a shared test.
+ *     It is deliberately NOT added to the `empty ~…` branches: those name an
+ *     instant, and a percentage range is not a spread on a clock time (the
+ *     band's own uncertainty about WHEN would be a different derivation, off a
+ *     different measurement).
  *   * `empty since 15:38` when it already has — `project()` pins `emptyAt` to
  *     `now` the moment the gauge reads 100%, and the future tense ("empty
  *     ~today 15:38", printed at 15:38) is a prediction about the past.
@@ -909,13 +920,45 @@ export function formatWhen(p: Projection, remainingSeconds: number): string {
   // here. Without an anchor there is no "now" to name an instant against, so
   // fall back to the one figure that needs none.
   if (p.emptyAt === null || nowMs === undefined) {
-    return `lands ~${Math.round(p.landing)}% at reset`;
+    return `lands ~${Math.round(p.landing)}% at reset${likelyClause(p)}`;
   }
   const resetMs = nowMs + remainingSeconds * 1000;
   const gapSec = Math.max(0, (resetMs - p.emptyAt) / 1000);
   const before = gapSec > 60 ? ` · ${formatCountdown(gapSec)} before the reset` : "";
   if (p.emptyAt <= nowMs) return `empty since ${localHm(new Date(p.emptyAt))}${before}`;
   return `empty ~${clockAt(p.emptyAt, nowMs)}${before}`;
+}
+
+/**
+ * ` · likely 44–78%` — the band's landing interval, or nothing at all when the
+ * projection carries no band (every card but the weekly one, and any payload
+ * from a server older than the band).
+ *
+ * The TERMINAL pair, because the verdict beside it is about the reset: the band
+ * is emitted along the whole curve and the last column is the only one that
+ * answers the same question `lands ~N%` does. Rounded like the landing it sits
+ * next to — the interval is 40 points wide on a median week, so a decimal place
+ * would be precision the measurement does not have.
+ *
+ * Gated on the FIELDS, not on the chart's `band` option — so the clause and the
+ * drawn polygon are two decisions kept in step by the server shipping the pair
+ * to exactly one card, not by one shared condition.
+ */
+function likelyClause(p: Projection): string {
+  const rawLo = p.p10?.[p.p10.length - 1]?.[1];
+  const rawHi = p.p90?.[p.p90.length - 1]?.[1];
+  if (rawLo === undefined || rawHi === undefined) return "";
+  // Ordered here rather than trusted from the payload: it costs nothing, and
+  // `likely 78–44%` would be a worse failure than a slightly wrong bound.
+  const lo = Math.round(Math.min(rawLo, rawHi));
+  const hi = Math.round(Math.max(rawLo, rawHi));
+  // A zero-WIDTH interval after rounding — reachable on a degenerate pool, where
+  // the resampler has no spread to contribute and the taper can leave the two
+  // edges within half a point of each other. `likely 44–44%` reads as a bug
+  // rather than as certainty, so the clause is dropped and `lands ~44% at reset`
+  // stands alone, which is what a zero-width band actually says.
+  if (lo === hi) return "";
+  return ` · likely ${lo}–${hi}%`;
 }
 
 /**
@@ -1098,6 +1141,19 @@ const WHEN_W = 400;
 const DARK_OPACITY = 0.05;
 /** Opacity of the per-bucket spend columns, shared with the key for that reason. */
 const UNDERLAY_OPACITY = 0.16;
+/**
+ * The P10–P90 band: a polygon at `BAND_FILL_OPACITY` with both edges stroked at
+ * `BAND_EDGE_OPACITY` in `BAND_EDGE_DASH`. Three constants for one mark because
+ * the key has to reproduce all three — the swatch is a filled block WITH dashed
+ * top and bottom edges, which is the only shape that says "this area, bounded
+ * like that" (see `whenSwatch`).
+ *
+ * The edges are not decoration: the fill alone loses its boundary against the
+ * night shading, and the P90 edge is the number `likely X–Y%` quotes.
+ */
+const BAND_FILL_OPACITY = 0.22;
+const BAND_EDGE_OPACITY = 0.45;
+const BAND_EDGE_DASH = "1 2";
 
 /**
  * What one card's burn-up chart draws, beyond the series itself.
@@ -1135,6 +1191,17 @@ export interface WhenChartOptions {
   modelFilter?: string;
   /** Shade the hours you normally do not work (needs `pace.projection.dark`). */
   shading?: boolean;
+  /**
+   * Draw the P10–P90 uncertainty band under the projection (needs
+   * `pace.projection.p10` / `.p90`, which only the WEEKLY payload carries).
+   *
+   * A flag rather than "draw it whenever the fields are there", because the
+   * decision is the card's: the width was measured on the all-models weekly
+   * window and nothing else has a backtest arm. Both gates have to pass — the
+   * server withholds the fields from the Fable projection AND no other card
+   * asks for them.
+   */
+  band?: boolean;
   /** Draw the per-bucket spend columns under the curve. */
   underlay?: boolean;
   /**
@@ -1163,7 +1230,7 @@ export interface WhenChartOptions {
  */
 export interface WhenMark {
   /** What was drawn. Stable identifier for tests; the label is the prose. */
-  kind: "projection" | "evenburn" | "shading" | "underlay";
+  kind: "projection" | "band" | "evenburn" | "shading" | "underlay";
   label: string;
   /** The exact `stroke`/`fill` the mark carries. */
   color: string;
@@ -1172,10 +1239,23 @@ export interface WhenMark {
   /**
    * The mark's `stroke-dasharray`, or null for a filled area. A dashed line
    * gets a dashed swatch drawn with THIS array — a solid block cannot say
-   * "dashed", and the chart's two dashed marks ("2 3" and "3 3") are told apart
-   * by their pattern as much as by their hue.
+   * "dashed", and the chart's three dashed patterns ("2 3" the projection,
+   * "3 3" the even-burn line, "1 2" the band's two edges) are told apart by
+   * their pattern as much as by their hue. The band's is carried on `edgeDash`
+   * below rather than here, because there the dashes bound a fill.
    */
   dash: string | null;
+  /**
+   * A mark that is a FILL WITH ITS OWN EDGES carries them here — the band is
+   * one shape drawn twice (a 0.22 polygon inside 0.45 dashed boundaries), and
+   * the two-field `color`/`opacity`/`dash` triple above cannot express that: it
+   * would have to become two legend rows for one mark, which is exactly the
+   * key-does-not-match-the-drawing failure the marks design exists to stop.
+   *
+   * Present together or not at all; `whenSwatch` dispatches on them.
+   */
+  edgeOpacity?: string;
+  edgeDash?: string;
 }
 
 /** A drawn chart and the key to it. */
@@ -1347,16 +1427,6 @@ export function whenChart(
       }),
     );
   }
-  // The cap. The curve running into it is what "empty before the reset" looks
-  // like before the words underneath say it.
-  svg.append(
-    svgEl("line", {
-      x1: "0", x2: String(WHEN_W), y1: String(y(100)), y2: String(y(100)),
-      stroke: "var(--danger)", opacity: "0.5", "stroke-width": "1",
-      "vector-effect": "non-scaling-stroke",
-    }),
-  );
-
   // Per-bucket spend as a faint underlay: the curve shows the EFFECT of a
   // burst on the total, these show its intensity. Deliberately low-contrast —
   // they are texture, and the curve is the reading.
@@ -1401,6 +1471,108 @@ export function whenChart(
     });
   }
 
+  // The P10–P90 band, drawn UNDER the curve and the projection so those stay
+  // the reading. It is where the week is likely to finish, not where it will:
+  // measured 0.889 coverage of a nominal 0.80 over 81 backtest instants, with
+  // every leave-one-week-out holdout clear of the 0.50 floor — see `band()` in
+  // `src/projection.ts` and the gate in `test/projection.test.ts`.
+  //
+  // ONE ENTITY, ONE HUE. The prototype draws band and curve in a fixed
+  // `--proj` violet; the shipped chart strokes the projection with
+  // `gaugeColor(landing)`, so the band takes the same colour rather than
+  // introducing a token the stylesheet would have to learn (and this file
+  // ships no CSS — the sheet is a template literal with no compiler).
+  //
+  // Gated on the projection PATH being drawable too, not just on the fields
+  // being present: a band around a curve the chart did not draw is an area with
+  // nothing in it.
+  //
+  // THE TWO EDGES MUST PAIR UP, and the check is on the lengths rather than on
+  // trust. The polygon walks `p90` forward and `p10` back, so a payload whose
+  // edges disagree in length does not fail — it draws a silent triangle between
+  // two paths that were never meant to be joined (probed: a 2-point edge against
+  // a 100-point one). A single-vertex band is excluded for the mirror-image
+  // reason: it draws nothing at all, but would still claim a legend row.
+  const rawLo = proj?.p10;
+  const rawHi = proj?.p90;
+  const pair =
+    rawLo && rawHi && rawLo.length === rawHi.length && rawLo.length > 1
+      ? { lo: rawLo, hi: rawHi }
+      : null;
+  // FULLY CLIPPED: the whole band sits above the chart's ceiling, so `y()` flattens
+  // every vertex onto y = 0. The polygon is then zero-area and the two dashed
+  // edges land on top of each other, painting what looks like a border along the
+  // top of the card — and `.when` is `overflow: visible`, so half that stroke
+  // bleeds above the chart entirely. There is no area to show, so the mark is
+  // dropped whole (no polygon, no edges, NO LEGEND ROW: a key entry for an
+  // invisible mark is the same lie in the other direction). The verdict line
+  // still carries the numbers, unclipped, via `likelyClause`.
+  const clippedOut =
+    !!pair &&
+    pair.lo.every(([, pct]) => pct >= maxPct) &&
+    pair.hi.every(([, pct]) => pct >= maxPct);
+  if (opts.band && proj && proj.points.length > 1 && pair && !clippedOut) {
+    const bandColor = gaugeColor(proj.landing);
+    const edge = (side: Array<[number, number]>) =>
+      side.map(([t, pct], i) => `${i ? "L" : "M"}${x(t).toFixed(2)} ${y(pct).toFixed(2)}`).join(" ");
+    // Up the P90 edge and back down the P10 one: one closed polygon, so the
+    // fill composites once. Two stacked half-areas would double the weight
+    // wherever they overlapped.
+    const back = [...pair.lo]
+      .reverse()
+      .map(([t, pct]) => `L${x(t).toFixed(2)} ${y(pct).toFixed(2)}`)
+      .join(" ");
+    svg.append(
+      svgEl("path", {
+        d: `${edge(pair.hi)} ${back} Z`,
+        fill: bandColor,
+        opacity: String(BAND_FILL_OPACITY),
+      }),
+    );
+    for (const side of [pair.hi, pair.lo]) {
+      svg.append(
+        svgEl("path", {
+          d: edge(side),
+          fill: "none",
+          stroke: bandColor,
+          opacity: String(BAND_EDGE_OPACITY),
+          "stroke-width": "1",
+          "stroke-dasharray": BAND_EDGE_DASH,
+          "vector-effect": "non-scaling-stroke",
+        }),
+      );
+    }
+    marks.push({
+      kind: "band",
+      // "likely range", not "likely range at the reset": the swatch stands for
+      // the whole shaded AREA, which is drawn along the entire curve. Only the
+      // verdict's `likely X–Y%` is about the reset, and it says so where it sits.
+      label: "likely range",
+      color: bandColor,
+      opacity: String(BAND_FILL_OPACITY),
+      dash: null,
+      edgeOpacity: String(BAND_EDGE_OPACITY),
+      edgeDash: BAND_EDGE_DASH,
+    });
+  }
+
+  // The cap. The curve running into it is what "empty before the reset" looks
+  // like before the words underneath say it.
+  //
+  // PAINTED AFTER THE BAND, and that ordering is load-bearing. The band fill
+  // takes `gaugeColor(landing)`, which for a hot landing is the same
+  // `var(--danger)` as this line — so drawing the cap first let a 0.22 fill of
+  // the identical hue wash it out exactly when the week is heading over it,
+  // which is the only time the reader needs it. Still under the curve, the
+  // projection and the even-burn line: it is a reference, not a reading.
+  svg.append(
+    svgEl("line", {
+      x1: "0", x2: String(WHEN_W), y1: String(y(100)), y2: String(y(100)),
+      stroke: "var(--danger)", opacity: "0.5", "stroke-width": "1",
+      "vector-effect": "non-scaling-stroke",
+    }),
+  );
+
   // The even-burn budget: where the curve would run if the cap were spent at a
   // constant rate from reset to reset. Above the line is ahead of budget. This
   // is the same reference the flat bar drew as a single tick — as a line it
@@ -1409,6 +1581,10 @@ export function whenChart(
   // In the key, and it has to be: it is the SECOND dashed line on the chart, all
   // but parallel to the projection, and hue was the only thing telling them
   // apart.
+  //
+  // Drawn OVER the band, where the prototype draws it under: it is the one fixed
+  // reference on the chart, and a 0.22 fill crossing it is exactly the moment a
+  // reader needs to see which side of budget the band sits on.
   svg.append(
     svgEl("line", {
       x1: "0", x2: String(WHEN_W), y1: String(y(0)), y2: String(y(100)),
@@ -1461,12 +1637,13 @@ export function whenChart(
   //     a window whose `resetsAt` has passed before it is serialised, so that
   //     shape cannot reach a browser from today's payload.
   //
-  // Still dashed, and that is not an oversight: a solid stroke is the
-  // prototype's, where a P10–P90 band carries the uncertainty. Until that band
-  // ships, the dashes are the only thing on the chart saying this half is a
-  // prediction. Which is exactly why the mark goes into the key with its
-  // dasharray and its own colour rather than as a solid block in a colour
-  // re-derived from the payload.
+  // Still dashed, and that is not an oversight — the band shipping did not
+  // retire the dashes, it split the job. The DASHES mark prediction, the BAND
+  // marks width, and the two are not interchangeable: the band rides on the
+  // weekly card only, so on the Fable card the dashes are still the sole thing
+  // on the chart saying this half has not happened yet. Which is exactly why the
+  // mark goes into the key with its dasharray and its own colour rather than as
+  // a solid block in a colour re-derived from the payload.
   const landing = opts.pace?.projectedEndPercentage;
   const heading = (color: string, opacity: string) =>
     marks.push({
@@ -1695,7 +1872,15 @@ function whenAxis(
  * looking for; the reference line it is easiest to confuse with comes next; the
  * two textures are last because they are texture.
  */
-const WHEN_MARK_ORDER: WhenMark["kind"][] = ["projection", "evenburn", "shading", "underlay"];
+const WHEN_MARK_ORDER: WhenMark["kind"][] = [
+  "projection",
+  // Immediately under the prediction it is the width of, and above the
+  // even-burn line it is easiest to mistake for a second prediction.
+  "band",
+  "evenburn",
+  "shading",
+  "underlay",
+];
 
 /**
  * The key to the chart, built from the marks the chart REPORTED DRAWING rather
@@ -1717,8 +1902,12 @@ const WHEN_MARK_ORDER: WhenMark["kind"][] = ["projection", "evenburn", "shading"
  *
  * Returns null when nothing was drawn worth naming, so an empty `.recent-legend`
  * never takes up a row of the card.
+ *
+ * Exported for `test/webclient.test.ts` only — the band's row is the first one
+ * that is not a single shape, so what the swatch actually renders is worth
+ * pinning rather than inferring from the mark.
  */
-function whenLegend(marks: WhenMark[]): HTMLElement | null {
+export function whenLegend(marks: WhenMark[]): HTMLElement | null {
   if (marks.length === 0) return null;
   const legend = el("div", { class: "recent-legend" });
   legend.style.margin = "8px 0 0";
@@ -1731,8 +1920,43 @@ function whenLegend(marks: WhenMark[]): HTMLElement | null {
   return legend;
 }
 
-/** One key swatch: a filled block, or a short line carrying the mark's own dashes. */
+/**
+ * One key swatch: a composite (a filled block inside its own dashed edges), a
+ * plain filled block, or a short line carrying the mark's own dashes.
+ *
+ * The composite exists for the band, which is a single mark drawn as two things
+ * — a 0.22 polygon bounded by 0.45 dashed edges. Rendering it as a plain block
+ * would put a solid swatch beside a dashed-edged area, and splitting it into two
+ * rows would claim the chart drew two marks. Both are the key-describes-a-
+ * different-drawing failure this whole mechanism exists to prevent.
+ */
 function whenSwatch(m: WhenMark): HTMLElement | SVGElement {
+  if (m.edgeOpacity !== undefined && m.edgeDash !== undefined) {
+    const area = svgEl("svg", {
+      class: "recent-swatch",
+      viewBox: "0 0 20 10",
+      preserveAspectRatio: "none",
+    });
+    (area as unknown as HTMLElement).style.width = "20px";
+    // Inset by the edge strokes' own half-width, so the dashes sit ON the
+    // boundary of the fill rather than half outside the viewBox.
+    area.append(
+      svgEl("rect", {
+        x: "0", y: "1", width: "20", height: "8",
+        fill: m.color, opacity: m.opacity,
+      }),
+    );
+    for (const edgeY of ["1", "9"]) {
+      area.append(
+        svgEl("line", {
+          x1: "0", x2: "20", y1: edgeY, y2: edgeY,
+          stroke: m.color, opacity: m.edgeOpacity,
+          "stroke-width": "1", "stroke-dasharray": m.edgeDash,
+        }),
+      );
+    }
+    return area;
+  }
   if (m.dash === null) {
     const block = el("div", { class: "recent-swatch" });
     block.style.background = m.color;
@@ -1857,6 +2081,15 @@ function fableCard(f: Limits["fable"], weekly: LimitWindow | null): HTMLElement 
   //     not texture. (Sharing the series is what rules out a coarser bucket.)
   //     The curve is the reading; the night shading stays, since it is what
   //     makes a flat stretch read as a night rather than a stall.
+  //   * no `band`, and this one is a SAFETY decision rather than a layout one.
+  //     Every coverage figure behind the band's width was measured on the
+  //     all-models weekly window; this curve runs the same model against a
+  //     calibrated `(budget − offset)/100` divisor whose landing error has never
+  //     been backtested, so a band here would be a measured-looking claim with
+  //     no measurement under it. Belt and braces: the server also withholds
+  //     `p10`/`p90` from this projection (`src/limits.ts`), and
+  //     `test/limits.test.ts` pins that half — so omitting the flag here is the
+  //     second of two independent gates, not the only one.
   //
   // …and one case where the chart is WORSE than the bar it replaces — see
   // `fableChartSuppressed`.
@@ -2200,6 +2433,12 @@ function renderLimits(l: Limits): HTMLElement {
         pace: weekly.pace,
         shading: true,
         underlay: true,
+        // The ONLY card that asks for the band, matching the only payload that
+        // carries it (`src/limits.ts` splices `band()` onto the weekly
+        // projection and not the Fable one). Both halves are deliberate: the
+        // band's width was derived from the all-models weekly window's own
+        // landing errors, and the Fable curve has never been backtested.
+        band: true,
       })
     : null;
   // The 5-hour card's chart. THREE gates, and none of them is redundant.

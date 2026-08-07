@@ -41,9 +41,12 @@ import { describe, expect, test } from "bun:test";
 import { TIGHT_END_PCT } from "../src/pace";
 import {
   ACTIVE_USD_PER_HOUR,
+  BAND_ERR_P10_PP,
+  BAND_ERR_P90_PP,
   band,
   darkHours,
   darkRanges,
+  deriveBandSpread,
   hourProfile,
   learnTransitions,
   percentAt,
@@ -51,6 +54,7 @@ import {
   quantile,
   slotOfWeek,
   sumHourly,
+  type Band,
   type HourlyCost,
   type Projection,
   type ProjectionContext,
@@ -126,9 +130,14 @@ interface Run {
   actualLanding: number;
   modelLanding: number;
   baseLanding: number;
+  pr: Projection;
   points: Array<[number, number]>;
+  /** The band as shipped: `band(ctx, pr)` on the default (shipped) spread. */
+  bnd: Band;
   bandLoLanding: number;
   bandHiLanding: number;
+  /** SIGNED landing error in pp, `model − actual` — what `deriveBandSpread` eats. */
+  err: number;
 }
 
 /** Every 6 h through each scored week, using only data available at that instant. */
@@ -148,12 +157,21 @@ for (const w of WEEKS) {
       actualLanding,
       modelLanding: pr.landing,
       baseLanding: baselineLanding(ctx),
+      pr,
       points: pr.points,
+      bnd: b,
       bandLoLanding: b.lo[b.lo.length - 1]![1],
       bandHiLanding: b.hi[b.hi.length - 1]![1],
+      err: pr.landing - actualLanding,
     });
   }
 }
+
+/** The terminal [lo, hi] of a band — the landing interval the card quotes. */
+const landingInterval = (b: Band): [number, number] => [
+  b.lo[b.lo.length - 1]![1],
+  b.hi[b.hi.length - 1]![1],
+];
 
 describe("projection fixture", () => {
   test("covers seven weeks of hourly cost and three scorable windows", () => {
@@ -439,10 +457,187 @@ describe("band", () => {
       expect(a.lo[i]![1]).toBeGreaterThanOrEqual(c.usedPercentage);
     }
     expect(a.lo[0]![1]).toBe(c.usedPercentage);
+    // …and so does the upper edge: the error term is TAPERED by the resampler's
+    // own growth fraction, which is 0 at `now`, so the band still pinches to the
+    // measurement rather than opening ~25 pp of claimed uncertainty about a
+    // number the status line just reported.
+    expect(a.hi[0]![1]).toBe(c.usedPercentage);
     // Re-centred: the projection's landing sits inside its own band, which is
     // the whole point — an un-shifted resampler routinely lands outside it.
     expect(pr.landing).toBeGreaterThanOrEqual(a.lo[a.lo.length - 1]![1] - 1e-9);
     expect(pr.landing).toBeLessThanOrEqual(a.hi[a.hi.length - 1]![1] + 1e-9);
+    // Emitted at the PROJECTION's instants, not at the ≤ 9 day edges — the whole
+    // reason the curve can no longer escape its own polygon.
+    expect(a.lo.map((p) => p[0])).toEqual(pr.points.map((p) => p[0]));
+  });
+
+  test("the shipped constants ARE the derivation, over all 81 fixture errors", () => {
+    // A tripwire, not a restatement: `BAND_ERR_P10_PP`/`_P90_PP` are pasted
+    // numbers, and a regenerated fixture would otherwise leave them describing
+    // an error distribution that no longer exists, silently.
+    const derived = deriveBandSpread(RUNS.map((r) => r.err));
+    expect(derived.errP10).toBeCloseTo(BAND_ERR_P10_PP, 6);
+    expect(derived.errP90).toBeCloseTo(BAND_ERR_P90_PP, 6);
+    // Signed, and straddling zero — the precondition below is about exactly this.
+    expect(BAND_ERR_P10_PP).toBeLessThan(0);
+    expect(BAND_ERR_P90_PP).toBeGreaterThan(0);
+  });
+
+  test("a one-sided error spread is rejected rather than applied", () => {
+    // The quadrature enters MAGNITUDES, which is only meaningful for a
+    // distribution that straddles zero: with both quantiles positive the
+    // construction would widen the upper edge with an over-prediction tail and
+    // still be unable to express the narrowing that a one-sided error implies.
+    const w = WEEKS[1]!;
+    const c = contextAt(w.windowStartMs, w.resetMs, w.windowStartMs + 54 * HOUR);
+    const pr = projected(c);
+    expect(band(c, pr, { errP10: 1, errP90: 5 })).toEqual({ lo: [], hi: [] });
+    expect(band(c, pr, { errP10: -9, errP90: -1 })).toEqual({ lo: [], hi: [] });
+    // The boundary case is admitted: a spread of exactly zero is a degenerate
+    // but well-defined "no model error", i.e. the resampler alone.
+    expect(band(c, pr, { errP10: 0, errP90: 0 }).lo.length).toBe(pr.points.length);
+  });
+
+  test("an empty error set is refused, not derived into a zero spread", () => {
+    // `quantile([])` is 0 by convention, so the derivation used to hand back
+    // `{0, 0}` — which SATISFIES `band()`'s `errP10 ≤ 0 ≤ errP90` precondition
+    // and would have shipped a bare-resampler band (0.395 coverage, measured
+    // below) wearing a P10–P90 label. That is the exact hazard the precondition
+    // exists for, so the derivation refuses the input instead of laundering it.
+    expect(() => deriveBandSpread([])).toThrow();
+    // Still fine from one error upward — the refusal is about emptiness, not
+    // about a sample size the derivation has no way to judge.
+    expect(deriveBandSpread([-3])).toEqual({ errP10: -3, errP90: -3 });
+  });
+
+  test("a single-point projection is read as no curve at all", () => {
+    // ONE BINDING for the grid and the error term. These used to be two
+    // different tests — the grid fell back on `points.length <= 1`, the error
+    // term gated on `projection !== null` — so a non-null single-point
+    // projection got the day-edge grid WITH a full error term applied around a
+    // curve it had not been centred on. Unreachable through `project()` today
+    // (a one-point projection means `resetMs <= nowMs`, which `band()` rejects
+    // outright above), so this is a guard on the binding, not on a live path.
+    const w = WEEKS[1]!;
+    const c = contextAt(w.windowStartMs, w.resetMs, w.windowStartMs + 54 * HOUR);
+    const pr = projected(c);
+    const onePoint: Projection = { ...pr, points: [pr.points[0]!] };
+    // Identical to the null read, edge for edge: same day-edge grid, same
+    // resampler-alone construction, no error term.
+    expect(band(c, onePoint)).toEqual(band(c, null));
+  });
+
+  test("neither edge ever steps backwards", () => {
+    // Both edges are quantile paths of a CUMULATIVE quantity, so a decreasing
+    // step is a claim that spend was refunded. The resampler's own columns are
+    // monotone by construction, but the re-centring shift and the tapered error
+    // term are read per column: before the running max in `band()`, `lo` stepped
+    // backwards at 13 of 99 instants on a median run (worst −1.54 pp) and `hi`
+    // at 5.
+    for (const r of RUNS) {
+      for (let i = 1; i < r.bnd.lo.length; i++) {
+        expect(r.bnd.lo[i]![1]).toBeGreaterThanOrEqual(r.bnd.lo[i - 1]![1]);
+        expect(r.bnd.hi[i]![1]).toBeGreaterThanOrEqual(r.bnd.hi[i - 1]![1]);
+      }
+    }
+  });
+
+  test("subdividing a day changes where the band is drawn, never what it says", () => {
+    // THE SUBDIVISION RULE, asserted on the path that subdivides. One pool draw
+    // per CALENDAR DAY, unchanged — the added instants take that day's single
+    // draw scaled by the profile fraction of the day elapsed. Sub-day instants
+    // drawing independently would collapse the resampler's variance by ~√24 and
+    // silently invalidate every coverage figure in the gate below, while leaving
+    // the `projection === null` assertions (which never subdivide) green.
+    for (const r of RUNS) {
+      const dayEdges = [r.nowMs];
+      const d = new Date(r.nowMs);
+      d.setHours(24, 0, 0, 0);
+      for (; d.getTime() < r.ctx.resetMs; d.setDate(d.getDate() + 1)) dayEdges.push(d.getTime());
+      dayEdges.push(r.ctx.resetMs);
+      // The same projection read on the OLD grid: same centres, same re-centring,
+      // same error term — only the emission instants differ.
+      const coarse: Projection = {
+        ...r.pr,
+        points: dayEdges.map((t) => [t, percentAt(r.pr.points, t)] as [number, number]),
+      };
+      const [cLo, cHi] = landingInterval(band(r.ctx, coarse));
+      // NOT equality any more, and the reason is the running max each edge
+      // carries. The two grids agree column for column where they share an
+      // instant (the day edges are a subset of the projection's hour grid), so
+      // pre-monotone the terminals were identical to 1e-9 — but a max taken over
+      // 163 columns can pick up an interior peak that a max over 9 never sees.
+      // The subdivided terminal can therefore only sit HIGHER, never lower, and
+      // only by as much as the interior overshoot: measured across all 81 runs,
+      // the `hi` edge is still bit-identical and `lo` is up by at most 1.71 pp.
+      expect(r.bandLoLanding).toBeGreaterThanOrEqual(cLo - 1e-9);
+      expect(r.bandHiLanding).toBeGreaterThanOrEqual(cHi - 1e-9);
+      expect(r.bandLoLanding - cLo).toBeLessThanOrEqual(2);
+      expect(r.bandHiLanding - cHi).toBeLessThanOrEqual(2);
+      // The variance tripwire the equality used to be, stated directly. Drawing
+      // per EMITTED INSTANT instead of per segment would accumulate ~163
+      // independent draws where 8 belong, shrinking the terminal spread by
+      // ~√(163/8) ≈ 4.5x — a ~31 pp move on a ~40 pp span, which this 2 pp bound
+      // catches by more than an order of magnitude.
+      const fineSpan = r.bandHiLanding - r.bandLoLanding;
+      expect(Math.abs(fineSpan - (cHi - cLo))).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test("a single-valued weekday pool still produces a finite, widening band", () => {
+    // The degenerate taper. With every day of history identical, the resampler's
+    // terminal half-width is exactly 0 on both edges and the growth fraction is
+    // a 0/0 quotient — production-reachable on a young install. The fallback is
+    // elapsed time. This needs a NON-NULL projection: the DST fixture below has
+    // such a pool but takes the null-projection path, which has no error term
+    // and therefore never reaches this branch.
+    const lm = (y: number, mo: number, day: number) => new Date(y, mo, day, 0, 0, 0, 0).getTime();
+    // May, deliberately: 28 local days before the window start must not reach
+    // Oslo's 23-hour 2026-03-29, which would give that Sunday $230 against its
+    // siblings' $240 and make the pool two-valued.
+    const from = lm(2026, 3, 1);
+    const m = new Map<number, number>();
+    for (let t = from; t < lm(2026, 5, 1); t += HOUR) m.set(t, 10);
+    const windowStartMs = lm(2026, 4, 11);
+    const nowMs = windowStartMs + 40 * HOUR;
+    const seen: HourlyCost = {
+      byHour: new Map([...m].filter(([t]) => t < nowMs)),
+      startMs: from,
+    };
+    const spentUSD = sumHourly(seen, windowStartMs, nowMs);
+    const c: ProjectionContext = {
+      hourly: seen,
+      nowMs,
+      windowStartMs,
+      resetMs: lm(2026, 4, 18),
+      usdPerPct: 10,
+      usedPercentage: spentUSD / 10,
+      spentUSD,
+    };
+    const pr = projected(c);
+    const b = band(c, pr);
+    expect(b.lo.length).toBe(pr.points.length);
+    let prevWidth = -Infinity;
+    for (let i = 0; i < b.lo.length; i++) {
+      expect(Number.isFinite(b.lo[i]![1])).toBe(true);
+      expect(Number.isFinite(b.hi[i]![1])).toBe(true);
+      expect(b.hi[i]![1]).toBeGreaterThanOrEqual(b.lo[i]![1]);
+      const width = b.hi[i]![1] - b.lo[i]![1];
+      expect(width).toBeGreaterThanOrEqual(prevWidth - 1e-9);
+      prevWidth = width;
+    }
+    // Pinched at `now`, and open by exactly the two error magnitudes at the
+    // reset — with a zero resampler half-width the quadrature is the error term
+    // alone, which is what makes this the branch's fingerprint.
+    expect(b.hi[0]![1] - b.lo[0]![1]).toBe(0);
+    // FIXTURE-DEPENDENT, and only in one direction: the exact-width equality
+    // holds while the `usedPercentage` clamp does not bind on the lower edge. It
+    // does not bind here because this fixture spends a flat $10/h forever, so the
+    // curve keeps climbing and `centre − errLo` stays above the measurement. A
+    // fixture whose lower edge ran into the clamp would report a NARROWER
+    // terminal width than the two magnitudes sum to, and this line would have to
+    // become an upper bound rather than an equality.
+    expect(prevWidth).toBeCloseTo(Math.abs(BAND_ERR_P10_PP) + Math.abs(BAND_ERR_P90_PP), 9);
   });
 });
 
@@ -557,41 +752,152 @@ describe("backtest", () => {
     expect(h72.med).toBeLessThanOrEqual(18);
   });
 
-  // Diagnostic, NOT a gate. The band is written here but is not exported to the
-  // client and rides in no payload, so nothing user-visible depends on these
-  // numbers yet. They are printed because the gated follow-up (>= 0.70 pooled,
-  // no week below 0.50) needs a runnable measurement to move, and a coverage
-  // number nobody can re-run is a claim rather than a baseline.
-  test("reports band coverage (diagnostic, not gating)", () => {
-    // Both bands are reported because the plan's recorded figures were measured
-    // BEFORE the re-centring, and a follow-up that has to move a number needs to
-    // know which number it is looking at.
-    const report = (label: string, hit: (r: Run) => boolean) => {
-      const pooled = RUNS.filter(hit).length / RUNS.length;
-      const perWeek = WEEKS.map((w) => {
-        const rows = RUNS.filter((r) => r.week === w.k);
-        return `week -${w.k} ${(rows.filter(hit).length / rows.length).toFixed(2)}`;
-      });
-      return { pooled, line: `  ${label}: pooled ${pooled.toFixed(3)}  ${perWeek.join("  ")}` };
-    };
-    const centred = report(
-      "re-centred on the projection",
-      (r) => r.actualLanding >= r.bandLoLanding && r.actualLanding <= r.bandHiLanding,
-    );
-    const raw = report("resampler alone", (r) => {
-      const b = band(r.ctx, null);
-      const lo = b.lo[b.lo.length - 1]![1];
-      const hi = b.hi[b.hi.length - 1]![1];
-      return r.actualLanding >= lo && r.actualLanding <= hi;
+  // THE BAND'S GATE, and it is a gate now: the band ships in the weekly
+  // payload, so `likely X–Y%` is a claim a reader acts on.
+  //
+  // Read the three numbers in the right order. Pooled coverage and the per-week
+  // table are computed on the SHIPPED constants, which were fitted to these same
+  // three weeks — they are in-sample regression guards, not evidence. The
+  // evidence is the leave-one-week-out block: derive the two error quantiles
+  // from two weeks, score the third, rotate. Only that one bounds the derivation
+  // step. And with three week-clusters the standard error on a pooled figure is
+  // of order 0.19, so a pooled number scraping past 0.70 proves little on its
+  // own — hence the worst-week and worst-holdout floors beside it.
+  test("the band covers its nominal interval, in sample and out, at a usable width", () => {
+    const hit = (r: Run, lo: number, hi: number) =>
+      r.actualLanding >= lo && r.actualLanding <= hi;
+    const coverage = (rows: Run[]) =>
+      rows.filter((r) => hit(r, r.bandLoLanding, r.bandHiLanding)).length / rows.length;
+
+    const pooled = coverage(RUNS);
+    const perWeek = WEEKS.map((w) => ({ k: w.k, cov: coverage(RUNS.filter((r) => r.week === w.k)) }));
+    // Which side the misses fall on. A band that covers from one side only is a
+    // one-tailed interval wearing a two-tailed label, and the asymmetry here is
+    // the whole reason the two edges take different error quantiles.
+    let missLo = 0;
+    let missHi = 0;
+    for (const r of RUNS) {
+      if (r.actualLanding < r.bandLoLanding) missLo += 1;
+      else if (r.actualLanding > r.bandHiLanding) missHi += 1;
+    }
+    const spans = RUNS.map((r) => r.bandHiLanding - r.bandLoLanding);
+    const medianSpan = median(spans);
+
+    // Out of sample. The folds are DERIVED HERE, live, from the held-out split's
+    // own errors — a pasted fold literal would be the in-sample number wearing a
+    // holdout's name.
+    const lowo = WEEKS.map((w) => {
+      const spread = deriveBandSpread(RUNS.filter((r) => r.week !== w.k).map((r) => r.err));
+      const rows = RUNS.filter((r) => r.week === w.k);
+      const hits = rows.filter((r) => {
+        const [lo, hi] = landingInterval(band(r.ctx, r.pr, spread));
+        return hit(r, lo, hi);
+      }).length;
+      return { k: w.k, spread, cov: hits / rows.length };
     });
+
+    // The resampler alone, unchanged and still printed: it is the `projection ===
+    // null` read (no error term, day-edge grid), and it is the number that says
+    // how much of the interval the error term is carrying.
+    //
+    // PER WEEK AS WELL AS POOLED, because the pooled 0.395 is not the pathology
+    // — week −3's 0.07 is, and it is the figure on record in the plan. A pooled
+    // line alone would let that week drift back toward the others (or away from
+    // them) with nothing printed to notice it.
+    const rawHit = (r: Run) => {
+      const [lo, hi] = landingInterval(band(r.ctx, null));
+      return hit(r, lo, hi);
+    };
+    const rawCov = RUNS.filter(rawHit).length / RUNS.length;
+    const rawPerWeek = WEEKS.map((w) => {
+      const rows = RUNS.filter((r) => r.week === w.k);
+      return `week -${w.k} ${(rows.filter(rawHit).length / rows.length).toFixed(2)}`;
+    });
+
+    // Non-gating: the gate validates the TERMINAL landing interval only. The
+    // interior shares the construction (same draws, same quadrature, tapered by
+    // the resampler's growth fraction) but the error quantiles it is widened by
+    // are a landing spread, so the interior claim is printed rather than gated.
+    const interior = (hours: number) => {
+      let n = 0;
+      let inside = 0;
+      for (const r of RUNS) {
+        const t = r.nowMs + hours * HOUR;
+        if (t > r.ctx.resetMs) continue;
+        const actual = sumHourly(hourly, r.ctx.windowStartMs, t) / USD_PER_PCT;
+        n += 1;
+        if (actual >= percentAt(r.bnd.lo, t) && actual <= percentAt(r.bnd.hi, t)) inside += 1;
+      }
+      return `${(inside / n).toFixed(2)} (n=${n})`;
+    };
+
     console.log(
       `band coverage — actual landing inside P10-P90, ${RUNS.length} predictions.\n` +
-        `DIAGNOSTIC ONLY: the band is not exported to the client and rides in no payload.\n` +
-        `${centred.line}\n${raw.line}`,
+        `construction: per-instant emission on the projection's own grid; one pool draw per\n` +
+        `  calendar day; resampler median shifted onto the curve; half-widths taken AFTER the\n` +
+        `  usedPercentage clamp; error term (P10 ${BAND_ERR_P10_PP.toFixed(2)} on hi, ` +
+        `P90 ${BAND_ERR_P90_PP.toFixed(2)} on lo) tapered by\n` +
+        `  the resampler's growth fraction and combined in quadrature; clamp re-applied;\n` +
+        `  running max per edge (both edges are quantile paths of a cumulative quantity).\n` +
+        `  in sample: pooled ${pooled.toFixed(3)}  ` +
+        perWeek.map((w) => `week -${w.k} ${w.cov.toFixed(2)}`).join("  ") +
+        `\n  leave-one-week-out: ` +
+        lowo
+          .map(
+            (w) =>
+              `holdout -${w.k} ${w.cov.toFixed(2)} ` +
+              `(from P10 ${w.spread.errP10.toFixed(2)} / P90 ${w.spread.errP90.toFixed(2)})`,
+          )
+          .join("  ") +
+        `\n  resampler alone: pooled ${rawCov.toFixed(3)}  ${rawPerWeek.join("  ")}\n` +
+        `  misses: ${missLo} below lo, ${missHi} above hi   ` +
+        `median landing span ${medianSpan.toFixed(1)} pp\n` +
+        `  interior (NOT gated): +24 h ${interior(24)}   +72 h ${interior(72)}`,
     );
-    for (const p of [centred.pooled, raw.pooled]) {
-      expect(p).toBeGreaterThanOrEqual(0);
-      expect(p).toBeLessThanOrEqual(1);
+
+    expect(pooled).toBeGreaterThanOrEqual(0.7);
+    for (const w of perWeek) expect(w.cov).toBeGreaterThanOrEqual(0.5);
+    for (const w of lowo) expect(w.cov).toBeGreaterThanOrEqual(0.5);
+    // The registered width bar: wider than this on a 0-100 gauge and `likely
+    // 40-81%` is a claim nobody can act on.
+    expect(medianSpan).toBeLessThanOrEqual(45);
+  });
+
+  test("the band contains its own curve, between the vertices as well as on them", () => {
+    // Measured before per-instant emission: 49 of the 81 runs had a projection
+    // point outside its own band, by up to 2.79 pp, because the polygon's linear
+    // interior cut the corner of a flat night into a steep morning.
+    //
+    // The vertex check alone is tautological now that lo/hi are emitted at the
+    // curve's own instants — which is exactly why the interpolated sample is
+    // here too: it is the assertion that fails if the grid ever coarsens back.
+    let worstVertex = 0;
+    let worstInterior = 0;
+    for (const r of RUNS) {
+      for (const [t, pct] of r.pr.points) {
+        worstVertex = Math.max(
+          worstVertex,
+          percentAt(r.bnd.lo, t) - pct,
+          pct - percentAt(r.bnd.hi, t),
+        );
+      }
+      for (let i = 1; i < r.pr.points.length; i++) {
+        const t0 = r.pr.points[i - 1]![0];
+        const t1 = r.pr.points[i]![0];
+        // Five sub-hour probes per segment: the grid is hourly, so these are
+        // 10-minute samples of the drawn polygon against the drawn curve.
+        for (let f = 1; f < 6; f++) {
+          const t = t0 + ((t1 - t0) * f) / 6;
+          const y = percentAt(r.pr.points, t);
+          worstInterior = Math.max(
+            worstInterior,
+            percentAt(r.bnd.lo, t) - y,
+            y - percentAt(r.bnd.hi, t),
+          );
+        }
+      }
     }
+    expect(worstVertex).toBeLessThanOrEqual(1e-9);
+    expect(worstInterior).toBeLessThanOrEqual(1e-9);
   });
 });
