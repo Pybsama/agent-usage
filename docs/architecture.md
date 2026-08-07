@@ -11,6 +11,8 @@
 | `src/parse.ts` | One JSONL line → a `UsageRow` (or null) |
 | `src/scan.ts` | Recursive incremental scanner + dedup |
 | `src/pipeline-markers.ts` | The shipping-pipeline **marker contract**: the gate phrases and command shapes (versioned constants, one place), plus the two extractors behind `pipeline_event` / `review_run`. The other end of the contract is claude-skills' `global/CLAUDE.md` — see [ingest](./ingest.md#shipping-pipeline-markers-pipeline_event--review_run) |
+| `src/pipeline-ledger.ts` | The shipping-pipeline **ledger**: what the marker events MEAN together — the calibrated gate-association rule (window + direction weight, with the measurements, as an exact per-kind assignment), merge deduplication by Bash BLOCK and then by `(repo, PR)`, the subject-matched git confirmation, the review join, the campaign cards, the compliance counts and the markdown report. Pure: rows in, ledger out. The two rules SQL can express are views in `store.ts` (`pipeline_merge_event`, `pipeline_gate_event`) — see [ingest](./ingest.md#the-ledger-pipeline_merge_event--pipeline_gate_event--merge_confirm) |
+| `src/merge-confirm.ts` | Confirms a composed squash message against the repo's own `git log` — the one part of the ledger that shells out, and the only writer of `merge_confirm`. Owns its rate limit and single-flight guard so a page load can trigger it without blocking a request; resolves repo keys through `config.repoPaths`; **never** runs `git fetch` |
 | `src/aggregate.ts` | Day / project / grand-total / unknown-model views |
 | `src/store.ts` | SQLite per-message store + cursor persistence + query helpers |
 | `src/format.ts` | Token/cost formatting, date buckets, chart scaling (shared, tested) |
@@ -25,7 +27,7 @@
 | `src/pref.ts` | Every `localStorage` read/write, behind a try/catch — a blocked origin loses the preference, not the page. Both directions: an unguarded READ at module scope blanked the client outright, and an unguarded WRITE inside a click handler abandoned the repaint after it (safe to swallow only because every caller sets its in-memory state first) |
 | `src/liveview.ts` | LIVE panel rendering (rows, the subagent tree, the click contract, the 10 s swap) — split out of `webclient.ts` so it can be DOM-tested; imports nothing from it. No longer render-only: the narration log issues **its own `fetch`** to `/api/session-prose` (on expand, and on a newer head while open) and caches the rows in module state, because the swap replaces every child of every block. That is why the one-way import rule matters more here than the "no state" one — the fetch goes straight at the global, so the module still drags no entry point into a test |
 | `src/config.ts` | Sync config parse + root resolution + rsync argv (cross-machine collection) |
-| `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI |
+| `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI. `report --pipeline --since <date>` replaces the usage report with the shipping-pipeline ledger (and refreshes `merge_confirm` first — the one `report` that WRITES, announced on stderr and skippable with `--no-refresh`) |
 | `src/heartbeat.ts` | LIVE layer: heartbeat + attention-stamp validation, the bounded in-memory session store, host-alias resolution |
 | `src/livestate.ts` | LIVE layer: the pure working / idle / needs-attention state machine |
 | `src/notify.ts` | LIVE layer: optional fire-and-forget forwarding of the two attention-worthy events (`notifyCommand`) |

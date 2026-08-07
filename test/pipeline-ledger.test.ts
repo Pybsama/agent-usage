@@ -1,0 +1,1221 @@
+// The shipping-pipeline LEDGER: the association rule, the merge dedup, the
+// review join and the compliance counts (src/pipeline-ledger.ts), plus the two
+// SQL views and the git-log confirmation helper that feed it.
+//
+// The association cases are not invented shapes. Each one names the real
+// session it was reduced from, because the constants in `pipeline-ledger.ts`
+// were calibrated against those sessions and a test built from a guess would
+// pin the wrong behaviour with the same confidence.
+
+import { expect, test, describe, beforeEach, afterEach } from "bun:test";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SqliteStore } from "../src/store";
+import {
+  buildPipelineLedger,
+  type LedgerConfirm,
+  type LedgerEvent,
+  type LedgerInput,
+  type LedgerReview,
+  parsePipelineSince,
+  PIPELINE_AFTER_PENALTY,
+  PIPELINE_ASSOC_WINDOW_SEC,
+  renderPipelineMarkdown,
+  repoAliasMap,
+} from "../src/pipeline-ledger";
+import {
+  confirmationsFrom,
+  MERGE_CONFIRM_REFS,
+  MergeConfirmRefresher,
+  parseGitLog,
+  resolveRepoPath,
+} from "../src/merge-confirm";
+
+const T0 = Date.parse("2026-08-06T12:00:00.000Z");
+/** An instant `sec` seconds after the fixture epoch. */
+const at = (sec: number) => new Date(T0 + sec * 1000).toISOString();
+
+let seq = 0;
+function ev(kind: string, sec: number, over: Partial<LedgerEvent> = {}): LedgerEvent {
+  seq++;
+  return {
+    host: "mini",
+    sessionId: "s1",
+    uuid: `u${seq}`,
+    toolUseId: kind === "merge-cmd" ? `tu${seq}` : "",
+    seq: 0,
+    timestamp: at(sec),
+    project: "/repo",
+    kind,
+    prNumber: null,
+    repo: "/repo",
+    quote: `${kind} quote ${seq}`,
+    ...over,
+  };
+}
+
+/** A merge command that got its `merge-ok` — the ordinary landed merge. */
+const merged = (sec: number, pr: number, over: Partial<LedgerEvent> = {}) =>
+  ev("merge-cmd", sec, { prNumber: pr, mergeOk: 1, ...over });
+
+function ledger(over: Partial<LedgerInput> = {}) {
+  return buildPipelineLedger({
+    merges: [],
+    gates: [],
+    reviewTyped: [],
+    reviews: [],
+    confirms: [],
+    campaignSessions: new Set(),
+    ...over,
+  });
+}
+
+describe("gate association", () => {
+  test("a gate stated just before the merge attaches to it", () => {
+    // The dominant real shape: 81% of gate events precede their merge, median
+    // 27 s (the closing summary right before `gh pr merge`).
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("gate-review-floor", -27)],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.gates["gate-review-floor"]?.deltaSec).toBe(-27);
+    expect(l.merges[0]!.silentUnreviewed).toBe(false);
+  });
+
+  test("a gate stated AFTER the merge still attaches — the closing summary", () => {
+    // Session 655c512a: muninn #409's review floor and split check are both
+    // stated 157 s after the merge tool call. A preceding-only rule would call
+    // this merge ungated, and 21 of the window's gate events are this shape.
+    const l = ledger({
+      merges: [merged(0, 409)],
+      gates: [ev("gate-review-floor", 157), ev("gate-split-check", 157)],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]?.deltaSec).toBe(157);
+    expect(l.merges[0]!.gates["gate-split-check"]?.deltaSec).toBe(157);
+  });
+
+  test("the direction weight settles the f04e659e contest correctly", () => {
+    // The decisive real case. One session merged muninn#408 and mimir#1 53 s
+    // apart with each merge's own gate stated in the gap:
+    //   t+0    merge #408
+    //   t+22   "Split check: this is the session's 2nd PR"  <- belongs to mimir#1
+    //   t+53   merge mimir#1
+    // Unweighted |Δ| gives that line to #408 (22 s) over mimir#1 (31 s) and the
+    // two merges end up holding each other's gates. The ×2 after-the-merge
+    // penalty scores it 44 s vs 31 s, so the earlier merge keeps the earlier
+    // gate and the later merge keeps the later one.
+    const l = ledger({
+      merges: [merged(0, 408), merged(53, 1, { repo: "/mimir", project: "/mimir" })],
+      gates: [
+        ev("gate-split-check", -40, { quote: "0 PRs landed this session" }),
+        ev("gate-split-check", 22, { quote: "this is the session's 2nd PR" }),
+      ],
+    });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(408)!.gates["gate-split-check"]?.quote).toBe("0 PRs landed this session");
+    expect(byPr.get(1)!.gates["gate-split-check"]?.quote).toBe("this is the session's 2nd PR");
+  });
+
+  test("...but the weight is bounded: a close after-gate beats a distant before-gate", () => {
+    // The other side of the bound, from session efb4704d: #405's closing review
+    // floor is stated 53 s after that merge and 649 s before the next one. A
+    // strict "before wins" preference would hand it to the wrong merge; ×2
+    // scores it 106 s against 649 s.
+    const l = ledger({
+      merges: [merged(0, 405), merged(702, 406)],
+      gates: [ev("gate-review-floor", 53, { quote: "closing floor for 405" })],
+    });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(405)!.gates["gate-review-floor"]?.quote).toBe("closing floor for 405");
+    expect(byPr.get(406)!.gates["gate-review-floor"]).toBeUndefined();
+  });
+
+  test("a gate is CONSUMED by one merge — the session's first merge keeps nothing", () => {
+    // Session 549de584: merge #51 lands, then 28 minutes later a gate is stated
+    // and #52 is merged 24 s after it. A per-merge "nearest gate" without
+    // consumption gives that one gate to BOTH merges; the real answer is that
+    // #51 was merged without one.
+    const l = ledger({
+      merges: [merged(0, 51), merged(1728, 52)],
+      gates: [ev("gate-review-floor", 1704)],
+    });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(52)!.gates["gate-review-floor"]).toBeDefined();
+    expect(byPr.get(51)!.gates["gate-review-floor"]).toBeUndefined();
+    expect(byPr.get(51)!.silentUnreviewed).toBe(true);
+  });
+
+  test("a merge takes at most ONE gate of each kind, and different kinds coexist", () => {
+    const l = ledger({
+      merges: [merged(0, 1)],
+      gates: [
+        ev("gate-review-floor", -10, { quote: "floor A" }),
+        ev("gate-review-floor", -20, { quote: "floor B" }),
+        ev("gate-split-check", -10),
+      ],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]?.quote).toBe("floor A");
+    expect(l.merges[0]!.gates["gate-split-check"]).toBeDefined();
+  });
+
+  test("the window is asymmetric: W before, W/penalty after", () => {
+    const before = PIPELINE_ASSOC_WINDOW_SEC;
+    const after = PIPELINE_ASSOC_WINDOW_SEC / PIPELINE_AFTER_PENALTY;
+    expect(
+      ledger({ merges: [merged(0, 1)], gates: [ev("gate-review-floor", -(before - 1))] })
+        .merges[0]!.gates["gate-review-floor"],
+    ).toBeDefined();
+    expect(
+      ledger({ merges: [merged(0, 1)], gates: [ev("gate-review-floor", -(before + 1))] })
+        .merges[0]!.gates["gate-review-floor"],
+    ).toBeUndefined();
+    expect(
+      ledger({ merges: [merged(0, 1)], gates: [ev("gate-review-floor", after - 1)] })
+        .merges[0]!.gates["gate-review-floor"],
+    ).toBeDefined();
+    expect(
+      ledger({ merges: [merged(0, 1)], gates: [ev("gate-review-floor", after + 1)] })
+        .merges[0]!.gates["gate-review-floor"],
+    ).toBeUndefined();
+  });
+
+  test("an 18-merge session assigns each gate to its own merge, with no crosstalk", () => {
+    // The stress shape the plan names. The busiest real session in the corpus
+    // carries 16 merge-shaped events (12 `gh pr merge`s); this one is denser
+    // than anything measured, on purpose — every merge is 200 s apart, well
+    // inside the 1200 s window, so every gate is contested by its neighbours.
+    const merges: LedgerEvent[] = [];
+    const gates: LedgerEvent[] = [];
+    for (let i = 0; i < 18; i++) {
+      merges.push(merged(i * 200, 500 + i));
+      gates.push(ev("gate-review-floor", i * 200 - 12, { quote: `floor for ${500 + i}` }));
+      gates.push(ev("gate-split-check", i * 200 - 12, { quote: `split for ${500 + i}` }));
+    }
+    const l = ledger({ merges, gates });
+    expect(l.merges).toHaveLength(18);
+    for (const m of l.merges) {
+      expect(m.gates["gate-review-floor"]?.quote).toBe(`floor for ${m.prNumber}`);
+      expect(m.gates["gate-split-check"]?.quote).toBe(`split for ${m.prNumber}`);
+      expect(m.gates["gate-review-floor"]?.deltaSec).toBe(-12);
+    }
+    // ...and the session index is by time, 1-based, over the whole session.
+    expect(l.merges.at(-1)!.indexInSession).toBe(1);
+    expect(l.merges[0]!.indexInSession).toBe(18);
+  });
+
+  test("a gate never crosses a session boundary", () => {
+    const l = ledger({
+      merges: [merged(0, 1)],
+      gates: [ev("gate-review-floor", -5, { sessionId: "other" })],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]).toBeUndefined();
+  });
+
+  test("ci-paused is a SESSION fact, not an associated one", () => {
+    // "The repo's CI is paused" is stated once and true for every merge in the
+    // session; associating it would hand it to the nearest merge and report the
+    // others as running under CI.
+    const l = ledger({
+      merges: [merged(0, 1), merged(6000, 2)],
+      gates: [ev("ci-paused", -5)],
+    });
+    expect(l.merges.every((m) => m.ciPaused)).toBe(true);
+  });
+});
+
+describe("merge dedup and state", () => {
+  test("merge-cmd and squash-composed for one PR collapse to one row", () => {
+    // The normal flow fires both: the message is composed onto the clipboard and
+    // the `gh pr merge` that follows carries it as --subject.
+    const l = ledger({
+      merges: [ev("squash-composed", -20, { prNumber: 42 }), merged(0, 42)],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.via).toBe("merge-cmd");
+    expect(l.merges[0]!.state).toBe("merged");
+  });
+
+  test("a composition with no merge command is 'composed, unconfirmed' — never merged", () => {
+    // Real case: claude-usage #91 was composed on 2026-08-05 and is still an
+    // OPEN pull request. Rendering it as a merge would invent a landing.
+    const l = ledger({ merges: [ev("squash-composed", 0, { prNumber: 91 })] });
+    expect(l.merges[0]!.state).toBe("composed-unconfirmed");
+    expect(l.merges[0]!.via).toBe("squash-composed");
+    // ...and it is not counted as an unreviewed MERGE, because it never landed.
+    expect(l.merges[0]!.unreviewed).toBe(false);
+    expect(l.compliance.composedUnconfirmed).toBe(1);
+  });
+
+  test("git confirmation promotes a composition to merged", () => {
+    const composed = ev("squash-composed", 0, {
+      prNumber: 91,
+      quote: "Something (#91)",
+    });
+    const confirms: LedgerConfirm[] = [
+      {
+        project: "/repo",
+        prNumber: 91,
+        sha: "c0ffee1",
+        // The SAME subject, differently spaced: the comparison collapses
+        // whitespace and folds case, and nothing else.
+        subject: "something   (#91)",
+        confirmedAt: at(0),
+      },
+    ];
+    const l = ledger({ merges: [composed], confirms });
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.confirm?.sha).toBe("c0ffee1");
+  });
+
+  test("a confirmation with a DIFFERENT subject does not confirm anything", () => {
+    // The real fabrication, twice over: a mimir wiki commit titled "muninn:
+    // source-drafter attempt ledger + per-doc retry (#416)" confirmed mimir#416,
+    // and a 2026-03 commit confirmed a muninn#3 that the session never merged.
+    // `(#N)` is minted per repo and reused forever; the subject is the identity.
+    const composed = ev("squash-composed", 0, {
+      prNumber: 416,
+      quote: "Explain why a captured doc has no wiki page, and retry it (#416)",
+    });
+    const confirms: LedgerConfirm[] = [
+      {
+        project: "/repo",
+        prNumber: 416,
+        sha: "cb14882",
+        subject: "muninn: source-drafter attempt ledger + per-doc retry (#416)",
+        confirmedAt: at(0),
+      },
+    ];
+    const l = ledger({ merges: [composed], confirms });
+    expect(l.merges[0]!.state).toBe("composed-unconfirmed");
+    expect(l.merges[0]!.confirm).toBeNull();
+  });
+
+  test("a merge command with no result and no confirmation is merge-unconfirmed", () => {
+    const l = ledger({ merges: [ev("merge-cmd", 0, { prNumber: 7, mergeOk: 0 })] });
+    expect(l.merges[0]!.state).toBe("merge-unconfirmed");
+    // ...and it does NOT fire the alarm. The command ran and its result was lost
+    // across a scan increment, so the ledger does not know anything landed —
+    // the same reason a composition that was never confirmed is excluded.
+    expect(l.merges[0]!.unreviewed).toBe(false);
+    expect(l.merges[0]!.silentUnreviewed).toBe(false);
+    expect(l.compliance.mergeUnconfirmed).toBe(1);
+  });
+
+  test("two bare `gh pr merge`s do not collapse into one row", () => {
+    const l = ledger({
+      merges: [ev("merge-cmd", 0, { mergeOk: 1 }), ev("merge-cmd", 60, { mergeOk: 1 })],
+    });
+    expect(l.merges).toHaveLength(2);
+    expect(l.merges.every((m) => m.prNumber === null)).toBe(true);
+  });
+
+  test("the same PR number in two repos is two merges", () => {
+    const l = ledger({
+      merges: [merged(0, 1), merged(53, 1, { repo: "/mimir", project: "/mimir" })],
+    });
+    expect(l.merges).toHaveLength(2);
+    expect(new Set(l.merges.map((m) => m.repo))).toEqual(new Set(["/repo", "/mimir"]));
+  });
+});
+
+describe("one Bash block is one merge", () => {
+  test("a block whose two events disagree about the repo is ONE row", () => {
+    // Session 05c4a046, mimir#3. The command and the composition are the same
+    // `tool_use_id` and derived `repo` by two different rules, so the ledger
+    // split one merge into muninn#3 (one verdict) and mimir#3 (none, ALARM).
+    // 27 (session, PR) groups in the production corpus disagreed this way.
+    const cmd = ev("merge-cmd", 0, {
+      prNumber: 3,
+      mergeOk: 1,
+      toolUseId: "tu_block",
+      repo: "/muninn",
+      project: "/muninn",
+    });
+    const comp = ev("squash-composed", 0, {
+      prNumber: 3,
+      toolUseId: "tu_block",
+      repo: "/mimir",
+      project: "/muninn",
+      quote: "Document the plan_status contract (#3)",
+    });
+    const l = ledger({ merges: [cmd, comp], reviews: [] });
+    expect(l.merges).toHaveLength(1);
+    // The EXPLICIT repo wins: `/muninn` equals the entry's own project, i.e. a
+    // fallback, while `/mimir` was read off a `cd` or a `-R`.
+    expect(l.merges[0]!.repo).toBe("/mimir");
+    expect(l.merges[0]!.state).toBe("merged");
+    // ...and the block's facts are unioned: the command's result AND the
+    // composition's subject are both on the one row.
+    expect(l.merges[0]!.via).toBe("merge-cmd");
+  });
+
+  test("the verdicts land on the surviving row, not on a phantom", () => {
+    const cmd = ev("merge-cmd", 0, {
+      prNumber: 3,
+      mergeOk: 1,
+      toolUseId: "tu_block",
+      repo: "/muninn",
+      project: "/muninn",
+    });
+    const comp = ev("squash-composed", 0, {
+      prNumber: 3,
+      toolUseId: "tu_block",
+      repo: "/mimir",
+      project: "/muninn",
+    });
+    const l = ledger({
+      merges: [cmd, comp],
+      reviews: [
+        {
+          toolUseId: "tu_r",
+          sessionId: "s1",
+          timestamp: at(-600),
+          prNumber: 3,
+          agentId: "ag1",
+          findingsCount: 2,
+          empirical: true,
+          verdictQuote: "Verdict: 2 findings",
+          hasVerdict: true,
+        },
+      ],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.review.verdicts).toBe(1);
+    expect(l.compliance.silentUnreviewed).toBe(0);
+  });
+
+  test("`owner/repo` and its checkout path are one repo, via repoPaths", () => {
+    // Session 0773d604, meadow#313: the message was composed in the checkout
+    // and the merge ran with `--repo example-org/meadow-e2e-tests`, in two separate
+    // Bash blocks. Two keys, two rows, and the gates on only one of them.
+    const comp = ev("squash-composed", 0, {
+      prNumber: 313,
+      toolUseId: "tu_a",
+      repo: "/Users/rune/source/acme/meadow-e2e-tests",
+      project: "/Users/rune/source/acme/meadow-e2e-tests",
+      quote: "NOJIRA Fiks flaky annullering-test (#313)",
+    });
+    const cmd = ev("merge-cmd", 6000, {
+      prNumber: 313,
+      mergeOk: 1,
+      toolUseId: "tu_b",
+      repo: "example-org/meadow-e2e-tests",
+      project: "/Users/rune/source/acme/meadow-e2e-tests",
+    });
+    const aliases = repoAliasMap({
+      "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests",
+    });
+    expect(ledger({ merges: [comp, cmd] }).merges).toHaveLength(2);
+    const l = ledger({ merges: [comp, cmd], repoAliases: aliases });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.repo).toBe("/Users/rune/source/acme/meadow-e2e-tests");
+    expect(l.merges[0]!.state).toBe("merged");
+  });
+
+  test("two bare merges in one block are still one merge", () => {
+    // The dedup key is the BLOCK, so a command that merges and then composes
+    // cannot become two rows even with no PR number to key on.
+    const l = ledger({
+      merges: [
+        ev("merge-cmd", 0, { toolUseId: "tu_x", mergeOk: 1 }),
+        ev("squash-composed", 0, { toolUseId: "tu_x" }),
+      ],
+    });
+    expect(l.merges).toHaveLength(1);
+  });
+});
+
+describe("review association", () => {
+  const review = (over: Partial<LedgerReview> = {}): LedgerReview => ({
+    toolUseId: "tu_r",
+    sessionId: "s1",
+    timestamp: at(-1500),
+    prNumber: null,
+    agentId: "ag1",
+    findingsCount: 3,
+    empirical: true,
+    verdictQuote: "Verdict: 3 findings",
+    hasVerdict: true,
+    ...over,
+  });
+
+  test("a launch with a verdict counts as reviewed, matched by PR number", () => {
+    const l = ledger({
+      merges: [merged(0, 10), merged(600, 11)],
+      reviews: [review({ prNumber: 11 })],
+    });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(11)!.reviewed).toBe(true);
+    expect(byPr.get(11)!.review.findings).toBe(3);
+    expect(byPr.get(11)!.review.empirical).toBe(true);
+    expect(byPr.get(10)!.reviewed).toBe(false);
+  });
+
+  test("a launch with NO verdict is NOT reviewed and does not suppress the alarm", () => {
+    // The crashed / 529'd reviewer. Twelve of the window's 216 launches are
+    // this, and treating a launch as evidence would silence exactly the merges
+    // whose review never finished.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      reviews: [review({ prNumber: 10, hasVerdict: false, findingsCount: null, agentId: null })],
+    });
+    expect(l.merges[0]!.reviewed).toBe(false);
+    expect(l.merges[0]!.review.launchedNoVerdict).toBe(1);
+    expect(l.merges[0]!.silentUnreviewed).toBe(true);
+    expect(l.compliance.silentUnreviewed).toBe(1);
+  });
+
+  test("an ORPHAN verdict (no linkable launch) still counts as a review", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      reviews: [review({ toolUseId: "", prNumber: null })],
+    });
+    expect(l.merges[0]!.reviewed).toBe(true);
+  });
+
+  test("an unnumbered review falls back to the session's nearest merge", () => {
+    const l = ledger({
+      merges: [merged(0, 10), merged(6000, 11)],
+      reviews: [review({ prNumber: null, timestamp: at(5900) })],
+    });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(11)!.reviewed).toBe(true);
+    expect(byPr.get(10)!.reviewed).toBe(false);
+  });
+
+  test("a typed /code-review counts as reviewed for the merge it precedes", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      reviewTyped: [ev("review-typed", -900, { quote: "/code-review medium" })],
+    });
+    expect(l.merges[0]!.reviewed).toBe(true);
+    expect(l.merges[0]!.review.typed).toBe(true);
+    expect(l.merges[0]!.review.typedDeltaSec).toBe(-900);
+    expect(l.merges[0]!.silentUnreviewed).toBe(false);
+  });
+
+  test("...and only for that merge — one typed review does not clear a session", () => {
+    // The P0-5 shape. A session that typed /code-review once and then merged
+    // twice has ONE reviewed merge; the second is the silence the floor exists
+    // to catch. The session-level fallback marked both reviewed.
+    const l = ledger({
+      merges: [merged(0, 10), merged(20_000, 11)],
+      reviewTyped: [ev("review-typed", -900)],
+    });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(10)!.review.typed).toBe(true);
+    expect(byPr.get(11)!.review.typed).toBe(false);
+    expect(byPr.get(11)!.silentUnreviewed).toBe(true);
+  });
+
+  test("a /code-review typed AFTER a merge did not review it", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      reviewTyped: [ev("review-typed", 60)],
+    });
+    expect(l.merges[0]!.review.typed).toBe(false);
+    expect(l.merges[0]!.silentUnreviewed).toBe(true);
+  });
+
+  test("the typed window reaches further than a gate's — #50 and #49", () => {
+    // Measured: the user typed /code-review at 09:24:18 and merged #50 at
+    // 09:45:30 (1272 s later); session 9a2c75e4's last typed review and its #49
+    // are 2291 s apart. A typed review is an agent RUN whose findings then get
+    // applied, so the gate window (1200 s, sized for a one-line statement next
+    // to the merge) drops two merges that were really reviewed.
+    for (const delta of [-1272, -2291]) {
+      const l = ledger({ merges: [merged(0, 50)], reviewTyped: [ev("review-typed", delta)] });
+      expect(l.merges[0]!.review.typed).toBe(true);
+      expect(l.merges[0]!.silentUnreviewed).toBe(false);
+    }
+    // ...and it still ends: a review typed one day and merged the next is not
+    // that merge's review.
+    const far = ledger({ merges: [merged(0, 50)], reviewTyped: [ev("review-typed", -5483)] });
+    expect(far.merges[0]!.review.typed).toBe(false);
+    expect(far.merges[0]!.silentUnreviewed).toBe(true);
+  });
+
+  test("a stated triviality exempts the merge; a stated floor makes it loud, not silent", () => {
+    const exempt = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("triviality", -5)],
+    });
+    expect(exempt.merges[0]!.unreviewed).toBe(false);
+
+    // Unreviewed but STATED: the review floor was spoken and not satisfied. That
+    // is a decision, not a silence, and only the silence is the alarm.
+    const stated = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("gate-review-floor", -5, { quote: "Review floor: not satisfied" })],
+    });
+    expect(stated.merges[0]!.unreviewed).toBe(true);
+    expect(stated.merges[0]!.silentUnreviewed).toBe(false);
+  });
+});
+
+describe("mode, campaigns and compliance", () => {
+  test("an associated campaign gate makes the merge a campaign merge", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("gate-campaign", -5, { prNumber: 3, quote: "campaign gate PR 3/6: reviewed" })],
+    });
+    expect(l.merges[0]!.mode).toBe("campaign");
+    // The campaign gate's pr_number is an INDEX, never a PR number.
+    expect(l.merges[0]!.campaignIndex).toBe(3);
+    expect(l.merges[0]!.prNumber).toBe(10);
+    expect(l.campaigns[0]!.campaignIndex).toBe(3);
+    expect(l.campaigns[0]!.campaignTotal).toBe(6);
+  });
+
+  test("a fable-orchestrate span makes it a campaign when no gate was stated", () => {
+    const l = ledger({ merges: [merged(0, 10)], campaignSessions: new Set(["s1"]) });
+    expect(l.merges[0]!.mode).toBe("campaign");
+    expect(l.merges[0]!.campaignIndex).toBeNull();
+    expect(l.campaigns).toHaveLength(1);
+    expect(l.campaigns[0]!.merges).toBe(1);
+  });
+
+  test("the split check is counted per SESSION at the 2nd PR, not per merge", () => {
+    // A three-merge session that stated the check once, at the 2nd merge, is
+    // compliant. Counting per merge would score it 1/3 forever.
+    const l = ledger({
+      merges: [merged(0, 1), merged(600, 2), merged(1800, 3)],
+      gates: [ev("gate-split-check", 590)],
+    });
+    expect(l.compliance.sessionsPast2ndPR).toBe(1);
+    expect(l.compliance.sessionsWithSplitCheck).toBe(1);
+    expect(l.compliance.splitCheckStated).toBe(1);
+  });
+
+  test("a session that never reached a 2nd PR is not in the split-check denominator", () => {
+    const l = ledger({ merges: [merged(0, 1)] });
+    expect(l.compliance.sessionsPast2ndPR).toBe(0);
+    expect(l.compliance.sessionsWithSplitCheck).toBe(0);
+  });
+
+  test("`since` reports only the newer merges but keeps the older ones' indices", () => {
+    const l = buildPipelineLedger({
+      merges: [merged(0, 1), merged(600, 2)],
+      gates: [],
+      reviewTyped: [],
+      reviews: [],
+      confirms: [],
+      campaignSessions: new Set(),
+      sinceIso: at(300),
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.prNumber).toBe(2);
+    // The 2nd-PR rule still knows this was the session's second merge.
+    expect(l.merges[0]!.indexInSession).toBe(2);
+    expect(l.compliance.sessionsPast2ndPR).toBe(1);
+  });
+});
+
+describe("the exact assignment, the alarm, and the window guards", () => {
+  test("a gate is not STRANDED by a greedy pick — the rescue case", () => {
+    // Greedy nearest-first takes the globally cheapest pair first. Here the
+    // early gate is 10 s from merge 1 and 40 s from merge 2, and the distant one
+    // (1190 s before merge 1) is INSIDE merge 1's window and outside merge 2's.
+    // Greedy hands the early gate to merge 1 and merge 2 — whose only candidate
+    // that was — is reported as having stated nothing: a false
+    // silentUnreviewed. The exact assignment prefers covering both merges over
+    // the cheaper single pair.
+    const l = ledger({
+      merges: [merged(0, 1), merged(30, 2)],
+      gates: [ev("gate-review-floor", -10), ev("gate-review-floor", -1190)],
+    });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(1)!.gates["gate-review-floor"]).toBeDefined();
+    expect(byPr.get(2)!.gates["gate-review-floor"]).toBeDefined();
+    expect(l.compliance.silentUnreviewed).toBe(0);
+  });
+
+  test("the compressed campaign line satisfies the review floor", () => {
+    // The MANDATED shape for a campaign merge states the mechanism inside
+    // itself. Keying the floor only on the long form scored every compliant
+    // campaign merge a violation, and fired the alarm on any whose reviewer
+    // crashed.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [
+        ev("gate-campaign", -20, {
+          prNumber: 2,
+          quote: "campaign gate PR 2/4: reviewed by three opus-finders, incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.floorStatedBy).toBe("campaign");
+    expect(l.merges[0]!.unreviewed).toBe(true);
+    expect(l.merges[0]!.silentUnreviewed).toBe(false);
+    expect(l.compliance.reviewFloorStated).toBe(1);
+    expect(
+      renderPipelineMarkdown(l, { generatedAt: "x", sinceIso: "y" }),
+    ).toContain("| campaign |");
+  });
+
+  test("a stated triviality and a stated floor are shown as two facts", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [
+        ev("gate-review-floor", -5, { quote: "Review floor: review skipped: docs-only" }),
+        ev("triviality", -5, { quote: "review skipped: docs-only" }),
+      ],
+    });
+    expect(renderPipelineMarkdown(l, { generatedAt: "x", sinceIso: "y" })).toContain(
+      "yes (-5s) + skip",
+    );
+  });
+
+  test("a malformed timestamp does not pass the window check", () => {
+    // `Date.parse` returns NaN and every comparison against it is false —
+    // including the rejection — so a bad gate used to associate and render
+    // `NaN s`.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("gate-review-floor", 0, { timestamp: "not-a-time" })],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]).toBeUndefined();
+    expect(renderPipelineMarkdown(l, { generatedAt: "x", sinceIso: "y" })).not.toContain("NaN");
+  });
+
+  test("a review that names a PR this session never merged attaches to nothing", () => {
+    // The cross-repo #51 collision: a review of #51 used to fall back to the
+    // nearest merge and clear the alarm on #52.
+    const l = ledger({
+      merges: [merged(0, 52)],
+      reviews: [
+        {
+          toolUseId: "tu_r",
+          sessionId: "s1",
+          timestamp: at(-60),
+          prNumber: 51,
+          agentId: "ag1",
+          findingsCount: 0,
+          empirical: true,
+          verdictQuote: "Verdict: clean",
+          hasVerdict: true,
+        },
+      ],
+    });
+    expect(l.merges[0]!.reviewed).toBe(false);
+    expect(l.merges[0]!.silentUnreviewed).toBe(true);
+  });
+
+  test("indexInSession counts the session, not the window", () => {
+    // Measured: the same merge came out as the session's 6th under one --since
+    // and its 4th under another, and the split check was scored against both.
+    const full = {
+      merges: [merged(0, 1), merged(600, 2), merged(1200, 3)],
+      gates: [],
+      reviewTyped: [],
+      reviews: [],
+      confirms: [],
+      campaignSessions: new Set<string>(),
+    };
+    const wide = buildPipelineLedger(full);
+    const narrow = buildPipelineLedger({ ...full, sinceIso: at(900) });
+    expect(wide.merges.map((m) => m.indexInSession).sort()).toEqual([1, 2, 3]);
+    expect(narrow.merges).toHaveLength(1);
+    expect(narrow.merges[0]!.indexInSession).toBe(3);
+  });
+
+  test("the split check is scored from the raw gate list, not from associations", () => {
+    // A compliant three-merge session states the check once, near its 2nd merge.
+    // Scored through the association it can be consumed by the 1st merge (which
+    // was nearer) and the session then reads as a violation.
+    const l = ledger({
+      merges: [merged(0, 1), merged(60, 2), merged(1800, 3)],
+      gates: [ev("gate-split-check", 30)],
+    });
+    expect(l.compliance.sessionsPast2ndPR).toBe(1);
+    expect(l.compliance.sessionsWithSplitCheck).toBe(1);
+  });
+
+  test("a campaign session's ad-hoc merges are not stamped campaign", () => {
+    // The marker is primary PER MERGE once the session has any: a campaign that
+    // ran in the morning must not stamp the afternoon's unrelated merge.
+    const l = ledger({
+      merges: [merged(0, 1), merged(20_000, 2)],
+      gates: [ev("gate-campaign", -20, { prNumber: 1, quote: "campaign gate PR 1/2: reviewed" })],
+      campaignSessions: new Set(["s1"]),
+    });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(1)!.mode).toBe("campaign");
+    expect(byPr.get(2)!.mode).toBe("ad-hoc");
+  });
+
+  test("`PR 3 of 6` states a campaign total too", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("gate-campaign", -5, { prNumber: 3, quote: "Campaign gate PR 3 of 6: reviewed" })],
+    });
+    expect(l.campaigns[0]!.campaignTotal).toBe(6);
+  });
+});
+
+describe("the shared since parser", () => {
+  test("a bare YYYY-MM-DD is the start of that local day", () => {
+    const iso = parsePipelineSince("2026-08-05", 0);
+    expect(new Date(iso).getFullYear()).toBe(2026);
+    expect(new Date(iso).getHours()).toBe(0);
+  });
+
+  test("a rolled-over date is rejected rather than moved", () => {
+    // `new Date(2026, 98, 99)` lands in 2034 without complaining.
+    expect(() => parsePipelineSince("2026-99-99", 0)).toThrow(/not a real date/);
+    expect(() => parsePipelineSince("2026-02-30", 0)).toThrow(/not a real date/);
+  });
+
+  test("an empty or unparseable value is rejected", () => {
+    expect(() => parsePipelineSince("", 0)).toThrow(/empty/);
+    expect(() => parsePipelineSince("last tuesday", 0)).toThrow(/not a date/);
+  });
+
+  test("undefined means the default window", () => {
+    const iso = parsePipelineSince(undefined, Date.parse("2026-08-07T00:00:00Z"));
+    expect(iso).toBe("2026-07-24T00:00:00.000Z");
+  });
+});
+
+describe("markdown report", () => {
+  test("renders the counts, the deltas and the quote that justified each gate", () => {
+    const l = ledger({
+      merges: [merged(0, 42)],
+      gates: [ev("gate-review-floor", -27, { quote: "Review floor: satisfied — code-reviewer" })],
+      reviews: [
+        {
+          toolUseId: "tu",
+          sessionId: "s1",
+          timestamp: at(-900),
+          prNumber: 42,
+          agentId: "ag",
+          findingsCount: 2,
+          empirical: true,
+          verdictQuote: "Verdict: 2 findings",
+          hasVerdict: true,
+        },
+      ],
+      sessionTitles: new Map([["s1", "a fixture session"]]),
+    });
+    const md = renderPipelineMarkdown(l, {
+      generatedAt: "2026-08-06T13:00:00.000Z",
+      sinceIso: "2026-08-01",
+      refresh: { ranAt: "2026-08-06T12:59:00.000Z", caveat: "no fetch", lines: ["`/repo` — 1"] },
+    });
+    expect(md).toContain("| Merges in window | 1 |");
+    expect(md).toContain("| #42 | merged |");
+    expect(md).toContain("yes (-27s)");
+    expect(md).toContain("1 verdict, empirical");
+    expect(md).toContain("Review floor: satisfied — code-reviewer");
+    expect(md).toContain("no fetch");
+    // A pipe inside a quote must not break the table it lands in.
+    const piped = ledger({
+      merges: [merged(0, 1)],
+      gates: [ev("gate-review-floor", -1, { quote: "a | b" })],
+    });
+    // NOT escaped: the quotes render as list items, not table cells, and `\\|`
+    // there is two literal characters.
+    expect(
+      renderPipelineMarkdown(piped, { generatedAt: "x", sinceIso: "y" }),
+    ).toContain("`gate-review-floor` -1s: a | b");
+  });
+});
+
+describe("the SQL half: views and pipelineLedgerInput", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-ledger-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A bare store at `path` — the view-rebuild test needs its own file. */
+  const seed0 = (path: string) => new SqliteStore(path, { host: "mini" });
+
+  /** A store seeded with two sessions: one that merged, one that only talked. */
+  function seed(): SqliteStore {
+    const store = new SqliteStore(join(dir, "t.db"), { host: "mini" });
+    const base = {
+      host: "mini",
+      seq: 0,
+      project: "/repo",
+      prNumber: null as number | null,
+      repo: "/repo",
+      markersVersion: 2,
+    };
+    // The session that merged.
+    store.upsertPipelineEvent({
+      ...base,
+      sessionId: "s_merge",
+      uuid: "m1",
+      toolUseId: "tu1",
+      timestamp: at(0),
+      kind: "merge-cmd",
+      prNumber: 42,
+      quote: "gh pr merge 42",
+    });
+    store.upsertPipelineEvent({
+      ...base,
+      sessionId: "s_merge",
+      uuid: "m2",
+      toolUseId: "tu1",
+      timestamp: at(5),
+      kind: "merge-ok",
+      prNumber: 42,
+      quote: "c0ffee (#42)",
+    });
+    store.upsertPipelineEvent({
+      ...base,
+      sessionId: "s_merge",
+      uuid: "g1",
+      toolUseId: "",
+      timestamp: at(-20),
+      kind: "gate-review-floor",
+      quote: "Review floor: satisfied",
+    });
+    // The session that only TALKED about the rules — noise defense 1.
+    store.upsertPipelineEvent({
+      ...base,
+      sessionId: "s_talk",
+      uuid: "g2",
+      toolUseId: "",
+      timestamp: at(10),
+      kind: "gate-review-floor",
+      quote: "Review floor: this is a paragraph about the rule",
+    });
+    return store;
+  }
+
+  test("pipeline_gate_event hides gates from sessions that merged nothing", () => {
+    const store = seed();
+    const rows = store.db
+      .query("SELECT session_id FROM pipeline_gate_event ORDER BY session_id")
+      .all() as { session_id: string }[];
+    expect(rows.map((r) => r.session_id)).toEqual(["s_merge"]);
+    store.close();
+  });
+
+  test("pipeline_merge_event carries the tool_use_id-matched merge-ok", () => {
+    const store = seed();
+    const rows = store.db
+      .query("SELECT pr_number, merge_ok FROM pipeline_merge_event")
+      .all() as { pr_number: number; merge_ok: number }[];
+    expect(rows).toEqual([{ pr_number: 42, merge_ok: 1 }]);
+    store.close();
+  });
+
+  test("an empty tool_use_id never matches another prose event's empty one", () => {
+    // Both prose kinds store "" for tool_use_id, so an unqualified join on that
+    // column would confirm every composition that shared a session with a gate.
+    const store = seed();
+    store.upsertPipelineEvent({
+      host: "mini",
+      sessionId: "s_merge",
+      uuid: "sq",
+      toolUseId: "",
+      seq: 0,
+      timestamp: at(30),
+      project: "/repo",
+      kind: "squash-composed",
+      prNumber: 43,
+      repo: "/repo",
+      quote: "Something (#43)",
+      markersVersion: 2,
+    });
+    const row = store.db
+      .query("SELECT merge_ok FROM pipeline_merge_event WHERE pr_number = 43")
+      .get() as { merge_ok: number };
+    expect(row.merge_ok).toBe(0);
+    store.close();
+  });
+
+  test("pipelineLedgerInput feeds a ledger that sees the merge and its gate", () => {
+    const store = seed();
+    const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.prNumber).toBe(42);
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.gates["gate-review-floor"]?.deltaSec).toBe(-20);
+    expect(l.compliance.silentUnreviewed).toBe(0);
+    store.close();
+  });
+
+  test("pipelineRepoKeys names the repos a confirm refresh would scrape", () => {
+    const store = seed();
+    expect(store.pipelineRepoKeys(at(-3600))).toEqual(["/repo"]);
+    store.close();
+  });
+
+  test("the two pipeline views are REBUILT on open, not left as they were", () => {
+    // `CREATE VIEW IF NOT EXISTS` never updates an existing database: probed on
+    // a stubbed view, the stub survived a close and re-open. These two are
+    // derived and still being calibrated, so a shipped change to their SQL has
+    // to reach deployed databases without a migration number per revision.
+    const path = join(dir, "views.db");
+    const first = seed0(path);
+    first.db.exec("DROP VIEW pipeline_merge_event");
+    first.db.exec("CREATE VIEW pipeline_merge_event AS SELECT 1 AS host");
+    first.close();
+    const again = new SqliteStore(path, { host: "mini" });
+    const cols = (again.db.query("PRAGMA table_info(pipeline_merge_event)").all() as {
+      name: string;
+    }[]).map((c) => c.name);
+    expect(cols).toContain("merge_ok");
+    expect(cols).toContain("pr_number");
+    again.close();
+  });
+
+  test("a review-typed event reaches the ledger through the session read", () => {
+    const store = seed();
+    store.upsertPipelineEvent({
+      host: "mini",
+      sessionId: "s_merge",
+      uuid: "rt",
+      toolUseId: "",
+      seq: 0,
+      timestamp: at(-900),
+      project: "/repo",
+      kind: "review-typed",
+      prNumber: null,
+      repo: "/repo",
+      quote: "/code-review medium",
+      markersVersion: 3,
+    });
+    const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
+    expect(l.merges[0]!.review.typed).toBe(true);
+    expect(l.merges[0]!.reviewed).toBe(true);
+    store.close();
+  });
+
+  test("merge_confirm upserts and the newest scrape wins", () => {
+    const store = seed();
+    store.upsertMergeConfirm({
+      project: "/repo",
+      prNumber: 42,
+      sha: "old",
+      subject: "s (#42)",
+      confirmedAt: at(0),
+    });
+    store.upsertMergeConfirm({
+      project: "/repo",
+      prNumber: 42,
+      sha: "new",
+      subject: "s2 (#42)",
+      confirmedAt: at(60),
+    });
+    expect(store.db.query("SELECT sha FROM merge_confirm").all()).toEqual([{ sha: "new" }]);
+    store.close();
+  });
+});
+
+describe("merge confirmation from git", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-confirm-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a repo key that is an absolute checkout resolves to itself", () => {
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    expect(resolveRepoPath(dir, undefined)).toBe(dir);
+    // A worktree's `.git` is a FILE, and this repo's campaigns run out of them.
+    const wt = join(dir, "wt");
+    mkdirSync(wt);
+    writeFileSync(join(wt, ".git"), "gitdir: /elsewhere\n");
+    expect(resolveRepoPath(wt, undefined)).toBe(wt);
+  });
+
+  test("a prototype key is not a path", () => {
+    // The config builds this map with a null prototype, but the function is
+    // exported and takes a plain Record: on an object literal, `constructor`
+    // resolves through Object.prototype to a function that then becomes a path.
+    expect(resolveRepoPath("constructor", {})).toBeNull();
+    expect(resolveRepoPath("toString", {})).toBeNull();
+  });
+
+  test("an owner/repo coordinate resolves only through the config", () => {
+    expect(resolveRepoPath("example-org/meadow-e2e-tests", undefined)).toBeNull();
+    expect(resolveRepoPath("example-org/meadow-e2e-tests", { "example-org/meadow-e2e-tests": "/x" })).toBe(
+      "/x",
+    );
+    // A relative configured path is refused rather than resolved against a cwd
+    // this process does not control.
+    expect(resolveRepoPath("a/b", { "a/b": "relative/path" })).toBeNull();
+  });
+
+  test("a directory with no .git does not resolve", () => {
+    expect(resolveRepoPath(dir, undefined)).toBeNull();
+  });
+
+  test("the git-log framing survives subjects with newlines and pipes", () => {
+    const out = "sha1\x1fFirst (#1)\x1e\nsha2\x1fSecond | thing (#2)\x1e\n";
+    expect(parseGitLog(out)).toEqual([
+      { sha: "sha1", subject: "First (#1)" },
+      { sha: "sha2", subject: "Second | thing (#2)" },
+    ]);
+  });
+
+  test("only subjects ENDING in (#N) confirm, newest wins per PR", () => {
+    const confirms = confirmationsFrom(
+      "/repo",
+      [
+        { sha: "new", subject: "Newest (#7)" },
+        { sha: "mid", subject: "a handoff quoting (#7) in the middle of a line" },
+        { sha: "old", subject: "Older (#7)" },
+        { sha: "x", subject: "no pr number here" },
+      ],
+      "2026-08-06T12:00:00.000Z",
+    );
+    expect(confirms).toEqual([
+      {
+        project: "/repo",
+        prNumber: 7,
+        sha: "new",
+        subject: "Newest (#7)",
+        confirmedAt: "2026-08-06T12:00:00.000Z",
+      },
+    ]);
+  });
+
+  test("an unresolvable repo is REPORTED, never silently skipped", async () => {
+    const written: LedgerConfirm[] = [];
+    const report = await new MergeConfirmRefresher(0).refresh({
+      sink: { upsertMergeConfirm: (c) => written.push(c) },
+      repos: ["example-org/nope", join(dir, "not-a-checkout")],
+      repoPaths: undefined,
+      sinceIso: at(0),
+      runGit: async () => ({ ok: true, out: "" }),
+    });
+    expect(report.repos.map((r) => r.skipped)).toEqual(["unresolved", "unresolved"]);
+    expect(written).toEqual([]);
+    expect(report.caveat).toMatch(/git fetch/);
+  });
+
+  test("a failing git log is a line in the report, not a thrown refresh", async () => {
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    const report = await new MergeConfirmRefresher(0).refresh({
+      sink: { upsertMergeConfirm: () => {} },
+      repos: [dir],
+      repoPaths: undefined,
+      sinceIso: at(0),
+      runGit: async () => ({ ok: false, out: "", error: "not a git repository" }),
+    });
+    expect(report.repos[0]!.skipped).toBe("git-failed");
+    expect(report.repos[0]!.error).toBe("not a git repository");
+  });
+
+  test("a failing SINK is its own state, and keeps the rows that landed", async () => {
+    // `refresh` promises a page load that it never throws, so a locked database
+    // on the tenth row must keep the nine that landed and say how far it got.
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    const written: LedgerConfirm[] = [];
+    const report = await new MergeConfirmRefresher(0).refresh({
+      sink: {
+        upsertMergeConfirm: (c) => {
+          if (written.length >= 1) throw new Error("database is locked");
+          written.push(c);
+        },
+      },
+      repos: [dir],
+      repoPaths: undefined,
+      sinceIso: at(0),
+      runGit: async () => ({ ok: true, out: "a\x1fOne (#1)\x1e\nb\x1fTwo (#2)\x1e" }),
+    });
+    expect(report.repos[0]!.skipped).toBe("sink-failed");
+    expect(report.repos[0]!.confirmed).toBe(1);
+    expect(report.repos[0]!.error).toBe("database is locked");
+    expect(written).toHaveLength(1);
+  });
+
+  test("a wholly failed run does not stamp the rate limit", async () => {
+    // Nothing was scraped, so the next call must be allowed to try; stamping it
+    // would leave the page with no confirmations for ten minutes because of a
+    // transient error.
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    const refresher = new MergeConfirmRefresher(60_000);
+    let runs = 0;
+    const base = {
+      sink: { upsertMergeConfirm: () => {} },
+      repoPaths: undefined,
+      sinceIso: at(0),
+      runGit: async () => {
+        runs++;
+        return { ok: true, out: "" };
+      },
+    };
+    // A repo list that throws when iterated is the "outside a repo's own
+    // scrape" failure the method-level catch exists for.
+    const exploding = {
+      [Symbol.iterator]() {
+        throw new Error("repo list unavailable");
+      },
+    } as unknown as string[];
+    const failed = await refresher.refresh({ ...base, repos: exploding });
+    expect(failed.failed).toBe("repo list unavailable");
+    expect(failed.throttled).toBeNull();
+    // ...and the very next call still runs.
+    expect((await refresher.refresh({ ...base, repos: [dir] })).throttled).toBeNull();
+    expect(runs).toBe(1);
+  });
+
+  test("the git log is read along the DEFAULT BRANCH, not --all", async () => {
+    // "Merged" means "on the branch the PR targeted". `--all` also sees a
+    // squash-shaped subject cherry-picked onto a local branch and a stale
+    // remote-tracking ref for a PR that was closed.
+    expect(MERGE_CONFIRM_REFS).toContain("origin/main");
+    expect(MERGE_CONFIRM_REFS as readonly string[]).not.toContain("--all");
+  });
+
+  test("the refresher rate-limits, and `force` bypasses the interval", async () => {
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    let runs = 0;
+    const refresher = new MergeConfirmRefresher(60_000);
+    const opts = {
+      sink: { upsertMergeConfirm: () => {} },
+      repos: [dir],
+      repoPaths: undefined,
+      sinceIso: at(0),
+      runGit: async () => {
+        runs++;
+        return { ok: true, out: "sha\x1fThing (#3)\x1e" };
+      },
+    };
+    expect((await refresher.refresh(opts)).throttled).toBeNull();
+    expect(runs).toBe(1);
+    // A page load moments later must not shell out again.
+    expect((await refresher.refresh(opts)).throttled).toBe("too-soon");
+    expect(runs).toBe(1);
+    expect((await refresher.refresh(opts, true)).throttled).toBeNull();
+    expect(runs).toBe(2);
+  });
+
+  test("two concurrent refreshes do not both scrape", async () => {
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    let runs = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const refresher = new MergeConfirmRefresher(0);
+    const opts = {
+      sink: { upsertMergeConfirm: () => {} },
+      repos: [dir],
+      repoPaths: undefined,
+      sinceIso: at(0),
+      runGit: async () => {
+        runs++;
+        await gate;
+        return { ok: true, out: "" };
+      },
+    };
+    const first = refresher.refresh(opts);
+    const second = await refresher.refresh(opts);
+    expect(second.throttled).toBe("in-flight");
+    release();
+    expect((await first).throttled).toBeNull();
+    expect(runs).toBe(1);
+  });
+});

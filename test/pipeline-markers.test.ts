@@ -61,6 +61,9 @@ describe("pipeline marker events", () => {
   test("a merge-shaped session yields one row per marker, tool ids and all", () => {
     const ship = inSession("p_ship");
     expect(keysOf(ship)).toEqual([
+      "s-block:merge-cmd",
+      "s-block:squash-composed",
+      "s-blockok:merge-ok",
       "s-body:ci-paused",
       "s-cd:merge-cmd",
       "s-close:gate-closing",
@@ -78,6 +81,8 @@ describe("pipeline marker events", () => {
       "s-merge:merge-cmd",
       "s-mergeok:merge-ok",
       "s-squash:squash-composed",
+      "s-typed:review-typed",
+      "s-typedtag:review-typed",
     ]);
     const one = (uuid: string, kind: string) =>
       ship.find((e) => e.uuid === uuid && e.kind === kind)!;
@@ -100,6 +105,32 @@ describe("pipeline marker events", () => {
     });
     // `PR N/M` in a campaign gate is the campaign INDEX, not a GitHub number.
     expect(one("s-gate", "gate-campaign").prNumber).toBe(3);
+
+    // THE TYPED /code-review, in both of the CLI's envelope shapes — the one
+    // marker read out of a user entry, and the reason 5 real merges scored
+    // unreviewed once the CLI stopped emitting `<command-name>`.
+    expect(one("s-typed", "review-typed").quote).toBe("/code-review medium");
+    expect(one("s-typedtag", "review-typed").quote).toContain("<command-name>/code-review");
+    // ...and a sentence that merely names it is not the user typing it. The
+    // injected CLAUDE.md text says "You type `/code-review`" verbatim.
+    expect(ship.some((e) => e.uuid === "s-typedprose")).toBe(false);
+
+    // ONE Bash block that composes the subject and then merges IN ANOTHER REPO.
+    // Both events must name mimir: the merge command used to be handed the
+    // offset of the `&` the regex consumed, which cut the `cd`'s terminating
+    // `&&` in half and left the row pointing at the session's own project. The
+    // ledger then read one merge as two, one holding the verdicts and the other
+    // holding the alarm (session 05c4a046, mimir#3).
+    expect(one("s-block", "merge-cmd")).toMatchObject({
+      prNumber: 3,
+      repo: MIMIR,
+      toolUseId: "tu_block",
+    });
+    expect(one("s-block", "squash-composed")).toMatchObject({
+      prNumber: 3,
+      repo: MIMIR,
+      toolUseId: "tu_block",
+    });
     // The PR under review lives in the launch PROMPT and nowhere else — the
     // description `agent_links` stores is capped at 80 chars and says
     // "review:correctness".

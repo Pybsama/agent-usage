@@ -164,6 +164,27 @@ export interface SyncConfig {
    * rather than a copy-pasteable public topic.)
    */
   notifyCommand?: string[];
+  /**
+   * Shipping-pipeline ledger: repo key → the checkout on THIS machine, for the
+   * `merge_confirm` refresh (`src/merge-confirm.ts`).
+   *
+   *   "repoPaths": {
+   *     "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests",
+   *     "/Users/other/muninn": "/Users/rune/source/private/muninn"
+   *   }
+   *
+   * A key is whatever the merge event recorded as its repo: a GitHub
+   * `owner/repo` coordinate when the command carried `-R`, and a normalized
+   * checkout path otherwise. Only two kinds of key NEED an entry — a coordinate
+   * (which is not a path at all) and a path that is right on the machine the
+   * transcript came from and wrong here — because a key that is already an
+   * absolute path holding a `.git` resolves to itself.
+   *
+   * An unresolvable repo is not an error: its merges simply stay "composed,
+   * unconfirmed", and the refresh report says which repos it could not resolve
+   * so that state is never mistaken for "we looked".
+   */
+  repoPaths?: Record<string, string>;
 }
 
 /**
@@ -347,6 +368,34 @@ export function parseConfig(text: string): SyncConfig {
     }
   }
 
+  // `repoPaths` is the shipping-pipeline ledger's repo-key → checkout resolver.
+  // Values must be ABSOLUTE: this is the directory `git log` is run in, from a
+  // launchd job whose cwd is unrelated to any repo, so a relative path here
+  // would name a different directory depending on who started the process — the
+  // same failure this file's `baseDir` exists to prevent for `db`/`localRoot`.
+  // (It is deliberately NOT absolutized against `baseDir` in `absolutizeConfig`:
+  // a checkout is not a path relative to the config file, and quietly rebasing a
+  // typo'd one would point git at some sibling directory of the config.)
+  let repoPaths: Record<string, string> | undefined;
+  if (o.repoPaths !== undefined) {
+    if (!o.repoPaths || typeof o.repoPaths !== "object" || Array.isArray(o.repoPaths)) {
+      throw new Error("config.repoPaths must be an object");
+    }
+    // Null-prototype like the other two maps here: the KEY is a repo coordinate
+    // that came out of a transcript, and on a plain object `"constructor"` would
+    // resolve through Object.prototype to a function that then becomes a path.
+    repoPaths = Object.create(null) as Record<string, string>;
+    for (const [k, v] of Object.entries(o.repoPaths as Record<string, unknown>)) {
+      if (typeof v !== "string" || !v || !v.startsWith("/")) {
+        throw new Error(
+          `config.repoPaths["${k}"] must be an absolute path to a checkout ` +
+            `(e.g. "/Users/rune/source/private/muninn")`,
+        );
+      }
+      repoPaths[k] = v.replace(/\/+$/, "");
+    }
+  }
+
   const remotes: RemoteConfig[] = ((o.remotes as unknown[]) ?? []).map((r, i) => {
     if (!r || typeof r !== "object") {
       throw new Error(`config.remotes[${i}] must be an object`);
@@ -411,6 +460,7 @@ export function parseConfig(text: string): SyncConfig {
     hostAliases,
     liveAttach,
     notifyCommand,
+    repoPaths,
   };
 }
 

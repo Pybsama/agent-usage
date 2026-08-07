@@ -216,6 +216,23 @@ DB attribution, the burn chip's three null cases plus its lag-shifted slice, and
 excerpt, transcript growth clearing it, and the `unknown-session` / throttled /
 411 / 413 / 400 outcomes).
 
+`test/pipeline-markers.test.ts` covers the marker CONTRACT against a fixture
+tree written for it (`test/fixtures/pipeline/`), and asserts the exhaustive set
+of events one merge-shaped session yields — so a new kind, or a phrase that
+starts matching one line more, fails a test rather than moving a compliance
+number quietly. Most of it is **refusals**: a merge verb inside a quoted
+`--body` or a heredoc body, a clipboard HANDOFF prompt quoting `(#N)` in prose,
+marker text inside `Edit`/`Write` payloads, a non-reviewer subagent stating a
+findings count, and the sentence "you type `/code-review`" as against the user
+actually typing it. `test/pipeline-ledger.test.ts` covers the half that is
+relational: every association case names the real session it was reduced from,
+because the window and the direction weight were calibrated against those
+sessions. It pins the shapes a guess would get wrong — one Bash block being one
+merge however its two events spell the repo, a confirmation that matches the
+`(#N)` but not the subject, a gate that greedy nearest-first would STRAND, a
+typed `/code-review` clearing exactly one merge and not the session, and a
+malformed timestamp that used to pass the window check and render `NaN`.
+
 **The capture scripts are tested by spawning them**, end to end, against a
 one-shot `Bun.serve` on an ephemeral port: `test/capture-ratelimits.test.ts`,
 `test/capture-needs-attention.test.ts` and `test/capture-session-heartbeat.test.ts`

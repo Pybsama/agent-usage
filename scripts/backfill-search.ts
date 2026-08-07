@@ -423,14 +423,27 @@ export function checkCursors(before: CursorSnapshot, db: Database): { ok: boolea
     };
   }
   const added = verdict.added ? ` (+${verdict.added} added by the live ingest meanwhile)` : "";
+  // Forward-only offsets are the live serve job, not this script — named in the
+  // line so the run is still fully accounted for, but not a failure. See
+  // `verifyCursors`.
+  const moved = verdict.advanced.length
+    ? `; ${verdict.advanced.length} advanced by concurrent ingest (benign): ` +
+      verdict.advanced.slice(0, 3).join(", ")
+    : "";
+  const held = before.rows.size - verdict.advanced.length;
   // "all 0 snapshotted rows unchanged, as required" was the line a run against a
   // FRESH or mistyped `--db` printed, which reads as a verified claim and is in
-  // fact the guard having nothing to compare.
+  // fact the guard having nothing to compare. And "0 of 1 ... unchanged, as
+  // required" was the line an entirely correct run printed when the live ingest
+  // advanced its only cursor: the numbers were right and the grammar claimed
+  // the opposite of what they said.
   return {
     ok: true,
-    line: before.rows.size
-      ? `Cursors: all ${before.rows.size} snapshotted rows unchanged, as required${added}`
-      : `Cursors: none to verify — this database had no cursor rows before the run${added}`,
+    line: !before.rows.size
+      ? `Cursors: none to verify — this database had no cursor rows before the run${added}`
+      : held
+        ? `Cursors: ${held} of ${before.rows.size} snapshotted rows unchanged, as required${added}${moved}`
+        : `Cursors: none of the ${before.rows.size} snapshotted rows was modified${added}${moved}`,
   };
 }
 
@@ -447,8 +460,14 @@ function readCursors(db: Database, columns: string[]): Map<string, string> {
 export interface CursorVerdict {
   /** Snapshotted rows that are gone — the 2026-07-07 shape. */
   missing: string[];
-  /** Snapshotted rows whose columns moved. */
+  /** Snapshotted rows whose columns moved BACKWARDS or sideways. Fatal. */
   changed: string[];
+  /**
+   * Snapshotted rows whose `offset` only went UP, for a file still on disk —
+   * the live serve job ingesting more of a transcript while this ran. Benign;
+   * reported, never fatal. See `verifyCursors`.
+   */
+  advanced: string[];
   /** Rows that appeared during the run. Expected: the live ingest kept going. */
   added: number;
 }
@@ -457,18 +476,94 @@ export interface CursorVerdict {
  * Compare `before` against the cursors table as it stands now, over the columns
  * the snapshot was taken with — a migration that ADDs a column is not a change
  * to the data that was there, and this script's whole claim is about the data.
+ *
+ * ADVANCED vs CHANGED, and why the distinction had to be made. The claim these
+ * scripts make is "I did not touch your cursors", and the thing that would make
+ * it false is a cursor moving BACKWARDS or disappearing — that is what causes a
+ * re-read of a transcript through every sink. A cursor moving FORWARD is the
+ * opposite: it is the serve job doing its job on a file that is still being
+ * written, and it happened on 3 live-session transcripts in a real backfill run,
+ * which the guard then called "CURSORS WERE MODIFIED" and exited 1 on a run that
+ * had been correct. So a row whose `offset` strictly increased, for a file that
+ * still exists, is reported as concurrent ingest and does not fail the run.
+ *
+ * The narrowness is the point. Only `offset` may move, only upward, the file
+ * must still be there, and the file must not have SHRUNK; a row whose
+ * `size`/`mtime_ms` moved without the offset moving, or whose file is gone,
+ * stays FATAL. `existsSync` is checked because a forward offset on a file that
+ * no longer exists is not an ingest — it is a snapshot of something this script
+ * can no longer reason about.
+ *
+ * The size conditions are what keep a TRUNCATE-AND-REWRITE out: probed with a
+ * cursor whose offset went up while `size` fell from 5000 to 10, the guard
+ * called it benign concurrent ingest. That is the one shape that looks like an
+ * advance and is a data loss — the file was replaced, and the rows the old
+ * offset accounted for describe bytes that are gone.
  */
 export function verifyCursors(before: CursorSnapshot, db: Database): CursorVerdict {
-  if (!before.columns.length) return { missing: [], changed: [], added: 0 };
+  if (!before.columns.length) return { missing: [], changed: [], advanced: [], added: 0 };
   const now = readCursors(db, before.columns);
+  const offsetAt = before.columns.indexOf("offset");
+  const sizeAt = before.columns.indexOf("size");
   const missing: string[] = [];
   const changed: string[] = [];
+  const advanced: string[] = [];
   for (const [file, was] of before.rows) {
     const is = now.get(file);
-    if (is === undefined) missing.push(file);
-    else if (is !== was) changed.push(file);
+    if (is === undefined) {
+      missing.push(file);
+      continue;
+    }
+    if (is === was) continue;
+    if (onlyOffsetAdvanced(was, is, offsetAt, sizeAt) && existsSync(file)) advanced.push(file);
+    else changed.push(file);
   }
-  return { missing, changed, added: now.size - (before.rows.size - missing.length) };
+  return {
+    missing,
+    changed,
+    advanced,
+    added: now.size - (before.rows.size - missing.length),
+  };
+}
+
+/**
+ * Whether the only difference between two serialized cursor rows is an `offset`
+ * that went UP.
+ *
+ * The other columns are allowed to move WITH it — a file that grew has a new
+ * `size` and `mtime_ms`, and a scan that ended mid-skill-span has new
+ * `open_skills` — but the offset is what must have advanced for any of that to
+ * be an ingest rather than a rewrite. Parsed off the same JSON the snapshot
+ * stores, so this cannot drift from `readCursors`' serialization.
+ *
+ * `size` is checked too, and it is not decoration: a truncate-and-rewrite can
+ * raise the offset while the file shrinks (probed: offset up, size 5000 -> 10),
+ * and that is a rewrite wearing an advance's clothes. So the file must not have
+ * shrunk, and the offset must still be inside it.
+ */
+function onlyOffsetAdvanced(
+  was: string,
+  is: string,
+  offsetAt: number,
+  sizeAt: number,
+): boolean {
+  if (offsetAt < 0) return false;
+  let a: unknown[];
+  let b: unknown[];
+  try {
+    a = JSON.parse(was) as unknown[];
+    b = JSON.parse(is) as unknown[];
+  } catch {
+    return false;
+  }
+  const from = a[offsetAt];
+  const to = b[offsetAt];
+  if (typeof from !== "number" || typeof to !== "number" || to <= from) return false;
+  if (sizeAt < 0) return true;
+  const sizeWas = a[sizeAt];
+  const sizeIs = b[sizeAt];
+  if (typeof sizeWas !== "number" || typeof sizeIs !== "number") return true;
+  return sizeIs >= sizeWas && to <= sizeIs;
 }
 
 /** The argv both backfills take — they share this parser, see `parseArgs`. */

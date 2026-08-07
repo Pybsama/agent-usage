@@ -63,7 +63,7 @@ The detail lives under [`docs/`](./docs); this README is the map.
 
 | Page | What's in it |
 |---|---|
-| [docs/ingest.md](./docs/ingest.md) | The pipeline: what the scanner extracts, `ingest`/`report`, backups, searchable transcript text (FTS5), shipping-pipeline markers (`pipeline_event` / `review_run`), ccusage validation |
+| [docs/ingest.md](./docs/ingest.md) | The pipeline: what the scanner extracts, `ingest`/`report`, backups, searchable transcript text (FTS5), shipping-pipeline markers (`pipeline_event` / `review_run`) and the ledger derived from them (`report --pipeline`), ccusage validation |
 | [docs/dashboard.md](./docs/dashboard.md) | `serve`, the SessionStart auto-starter, views, project grouping, ⌘K search, project page, charts |
 | [docs/session-drilldown.md](./docs/session-drilldown.md) | Session detail page, prompts panel, the waterfall, and the subagent **agent sheet** (Story / Log layouts, ribbon, effort reads) |
 | [docs/live-sessions.md](./docs/live-sessions.md) | The LIVE panel: hook-event signal, working/idle state machine, money rail, subagent tree, needs-attention |

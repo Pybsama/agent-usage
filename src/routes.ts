@@ -121,6 +121,14 @@ import {
   recordCalibrationPoint,
   saveCalibrationHistory,
 } from "./calibrate";
+import { MERGE_CONFIRM_STALE_CAVEAT } from "./merge-confirm";
+import {
+  buildPipelineLedger,
+  parsePipelineSince,
+  PIPELINE_DEFAULT_DAYS,
+  PIPELINE_MAX_DAYS,
+  PIPELINE_RULES_STANDARDIZED,
+} from "./pipeline-ledger";
 import {
   capQuery,
   emptySearchResult,
@@ -372,6 +380,12 @@ export interface ServerContext {
   eventBucket: TokenBucket;
   /** Host label → that machine's ttyd base URL (`config.liveAttach`). */
   attachBases: Map<string, string>;
+  /**
+   * `config.repoPaths` — the shipping-pipeline ledger's repo-key aliases. One
+   * real merge is recorded under a GitHub coordinate in one Bash block and under
+   * a checkout path in another, and without this the ledger reports two.
+   */
+  readonly repoPaths?: Record<string, string>;
   applyDerived: (
     rec: HeartbeatRecord,
     next: LiveSessionState,
@@ -1470,6 +1484,54 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           ? new Date(Date.now() - hours * 3_600_000).toISOString()
           : undefined;
       return json({ tags: store.tagTotals(kind, sinceIso) });
+    },
+  });
+  table.set("/api/pipeline", {
+    GET: async (req, q) => {
+      // ?days=N (default 14, matching `report --pipeline`'s own default) or an
+      // explicit ?since=. The two are not both allowed to be authoritative: an
+      // explicit `since` wins, and an unparseable one is a 400 rather than a
+      // confident report about a window nobody asked for — a ledger whose
+      // numbers look authoritative is the worst place to guess. The parser is
+      // `parsePipelineSince`, SHARED with the CLI: the two had drifted, and the
+      // CLI accepted `2026-99-99` as a window starting in 2034.
+      const sinceParam = q.get("since");
+      let sinceIso: string;
+      if (sinceParam) {
+        try {
+          sinceIso = parsePipelineSince(sinceParam, Date.now());
+        } catch (e) {
+          return json({ error: (e as Error).message }, 400);
+        }
+      } else {
+        const days = clampInt(q.get("days"), PIPELINE_DEFAULT_DAYS, 1, PIPELINE_MAX_DAYS);
+        sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
+      }
+      // NO `merge_confirm` refresh here, deliberately. Scraping `git log` across
+      // every audited repo is seconds of work that a request must never wait
+      // for; the refresh is the CLI's job today and will be page-load-TRIGGERED
+      // (not request-blocking) when the dashboard panel lands. So this route
+      // reports the confirmations that exist and carries the caveat that says
+      // what their absence does and does not mean.
+      const ledger = buildPipelineLedger(
+        store.pipelineLedgerInput(sinceIso, { repoPaths: ctx.repoPaths }),
+      );
+      return json({
+        generatedAt: new Date().toISOString(),
+        since: sinceIso,
+        windowSec: ledger.windowSec,
+        afterPenalty: ledger.afterPenalty,
+        confirmCaveat: MERGE_CONFIRM_STALE_CAVEAT,
+        // A window reaching past the day the gate phrases were standardized is
+        // scoring sessions against rules that did not exist yet, and the client
+        // has to be able to say so: `?days=365` reported 666 "silently
+        // unreviewed" merges, essentially all of them pre-rules.
+        preStandardization: sinceIso < `${PIPELINE_RULES_STANDARDIZED}T00:00:00.000Z`,
+        rulesStandardized: PIPELINE_RULES_STANDARDIZED,
+        compliance: ledger.compliance,
+        campaigns: ledger.campaigns,
+        merges: ledger.merges,
+      });
     },
   });
   table.set("/api/limits", {

@@ -75,6 +75,26 @@ cp claude-usage.example.json claude-usage.json
   ```json
   "notifyCommand": ["/usr/bin/curl", "-sS", "-X", "POST", "-d@-", "https://ntfy.sh/my-private-topic"]
   ```
+- `repoPaths` (optional) — repo key → the checkout on **this** machine, for the
+  shipping-pipeline ledger's `merge_confirm` refresh (`usage report --pipeline`;
+  see [ingest](./ingest.md#the-ledger-pipeline_merge_event--pipeline_gate_event--merge_confirm)).
+  A key is whatever a merge event recorded as its repo: a GitHub `owner/repo`
+  coordinate when the command carried `-R`, and a normalized checkout path
+  otherwise. Only two kinds of key need an entry — a coordinate (not a path at
+  all) and a path that is right on the machine the transcript came from and
+  wrong here, which is the cross-machine case this file is about. A key that is
+  already an absolute path holding a `.git` resolves to itself.
+
+  ```json
+  "repoPaths": { "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests" }
+  ```
+
+  Values must be **absolute** and are deliberately NOT resolved against the
+  config's directory: a checkout is not a path relative to the config file, and
+  quietly rebasing a typo'd one would point `git log` at some sibling directory.
+  An unresolvable repo is not an error — its merges stay "composed, unconfirmed"
+  and the refresh report names it, so that state is never mistaken for
+  "we looked and it was not there".
 - `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).

@@ -49,8 +49,15 @@ import { normalizeProject } from "./project";
  * 2 — the first fix round: heading-numbered findings, failed-merge inspection,
  * `#`-only launch PR numbers, mid-line campaign/triviality clauses, numbered and
  * em-dash gate openings, heredoc-aware merge and squash matching.
+ *
+ * 3 — the ledger fix round: the `review-typed` kind (the typed `/code-review`,
+ * in both of the CLI's two envelope shapes), and the `cd <path> && gh pr merge`
+ * repo fix — `mergeRepo` was handed the offset of the SEPARATOR the merge regex
+ * consumed rather than of the verb, which cut the `&&` in half and lost the
+ * `cd`. 24 of the 25 stored merges whose command has that shape recorded the
+ * session's own project instead of the repo they merged in.
  */
-export const PIPELINE_MARKERS_VERSION = 2;
+export const PIPELINE_MARKERS_VERSION = 3;
 
 /**
  * The other end of the contract, pinned to a commit. Grep for this string when a
@@ -185,7 +192,15 @@ export type PipelineEventKind =
   | "ceremony-check"
   | "ci-paused"
   /** A reviewer-typed Agent tool_use block, from the launching (parent) side. */
-  | "review-launch";
+  | "review-launch"
+  /**
+   * The user TYPED `/code-review` — the review floor's first named mechanism.
+   * The built-in leaves no reviewer subagent transcript and so no `review_run`
+   * row, so without this kind a typed review is invisible to the ledger. See
+   * `REVIEW_TYPED_TAG_RE` for the two envelope shapes and why it is the one
+   * marker read out of a USER entry.
+   */
+  | "review-typed";
 
 /**
  * What a reviewer subagent said about its own review, keyed on the agent id.
@@ -389,6 +404,41 @@ export const CI_PAUSED_RE =
 
 /** `PR 3/6` inside a campaign-gate line — the PR's index, not its number. */
 const CAMPAIGN_PR_RE = /\bPR\s*(\d+)\s*\/\s*(\d+)\b/i;
+
+/**
+ * THE TYPED `/code-review`, in the CLI's two envelope shapes — the one marker
+ * read out of a USER entry, and a deliberate exception to noise defense 1.
+ *
+ * It has to be an exception: the review floor names three mechanisms, and its
+ * FIRST one is the built-in typed slash command, which is `disable-model-
+ * invocation` and therefore only ever appears as something the user typed. It
+ * runs inside the CLI, leaves no reviewer subagent transcript, and so writes no
+ * `review_run` row — a ledger that reads only `review-launch` scores every one
+ * of those merges "unreviewed".
+ *
+ * TWO SHAPES, both measured over the whole local corpus (43 invocations):
+ *
+ *   1. `<command-message>code-review</command-message>\n<command-name>/code-
+ *      review</command-name>\n<command-args>…</command-args>` — 28 of 43, all
+ *      of them 2026-07-24 or earlier.
+ *   2. the bare typed line, content exactly `/code-review` or `/code-review
+ *      medium` — 15 of 43, and the ONLY shape since 2026-07-29. The CLI stopped
+ *      wrapping the command in the envelope, which is what took the derivation
+ *      that keyed on the skill span (via `<command-name>`) to zero: 6 real
+ *      sessions typed it bare and 5 of their merges scored unreviewed.
+ *
+ * The envelope shape is matched by CONTAINMENT (the CLI writes the tags, and
+ * `<command-message>` precedes `<command-name>`, so an opening anchor scores 0);
+ * the bare shape must OPEN the trimmed content, because "you type `/code-review`"
+ * is a sentence in the injected CLAUDE.md text and in half the plan documents in
+ * this corpus. The caller additionally requires a plain STRING content on a real
+ * user turn, which is what every one of the 43 is and what no injected
+ * attachment, tool-result or queue-operation entry is.
+ */
+export const REVIEW_TYPED_TAG_RE = /<command-name>\/?code-review<\/command-name>/;
+
+/** ...and the bare shape. See `REVIEW_TYPED_TAG_RE`. */
+export const REVIEW_TYPED_BARE_RE = /^\/code-review\b/;
 
 /**
  * A SQUASH SUBJECT line: something short that ENDS with `(#NNN)`.
@@ -807,6 +857,19 @@ export function pipelineEventsFromEntry(
     }
   }
 
+  // --- The one USER-entry kind ----------------------------------------------
+  // See `REVIEW_TYPED_TAG_RE` for why the typed `/code-review` has to be read
+  // here and nowhere else. The guards are the whole precision story: a plain
+  // STRING content on a real, non-meta, non-sidechain user turn. Injected
+  // CLAUDE.md text, skill preambles and tool results are all block arrays or
+  // meta entries, and those carry the phrase constantly.
+  if (obj.type === "user" && obj.message?.role === "user" && !obj.isMeta && !obj.isSidechain) {
+    const typed = typeof obj.message.content === "string" ? obj.message.content.trim() : "";
+    if (typed && (REVIEW_TYPED_TAG_RE.test(typed) || REVIEW_TYPED_BARE_RE.test(typed))) {
+      push("review-typed", 0, quote(typed));
+    }
+  }
+
   if (!isAssistantProseEntry(obj)) return out;
 
   // --- Prose kinds -----------------------------------------------------------
@@ -882,7 +945,16 @@ export function pipelineEventsFromEntry(
     if (merge) {
       const pr = merge[1] ?? merge[2];
       const prNumber = pr ? Number(pr) : null;
-      const repo = mergeRepo(outside, merge.index, ctx, project());
+      // The offset of the VERB, not of the match. `GH_PR_MERGE_RE` opens by
+      // CONSUMING the separator it hangs off, so `merge.index` on
+      // `cd /repo && gh pr merge 3` points at the SECOND `&` — and the `before`
+      // slice `mergeRepo` then searches ends in a half `&&`, which
+      // `LEADING_CD_RE`'s terminator lookahead rejects. The `cd` was therefore
+      // invisible and the row fell back to the session's own project: 24 of the
+      // 25 stored merges with that command shape recorded the wrong repo, which
+      // then split one merge into two ledger rows.
+      const verbAt = merge.index + merge[0].indexOf("gh");
+      const repo = mergeRepo(outside, verbAt, ctx, project());
       // Remembered for the result half — see `PipelineScanState`.
       if (id) state.pendingMerges.set(id, { prNumber, repo });
       push("merge-cmd", seq, quoteAround(outside, merge.index), {

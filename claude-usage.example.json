@@ -11,6 +11,9 @@
   "liveAttach": {
     "mac": "http://example-mini:7681"
   },
+  "repoPaths": {
+    "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests"
+  },
   "remotes": [
     {
       "host": "macpro",

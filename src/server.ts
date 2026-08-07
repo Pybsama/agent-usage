@@ -188,6 +188,11 @@ export interface StartServerOptions {
    */
   liveAttach?: Record<string, string>;
   /**
+   * `config.repoPaths` — the ledger's repo-key aliases, passed straight through
+   * to `/api/pipeline`. See `ServerContext.repoPaths`.
+   */
+  repoPaths?: Record<string, string>;
+  /**
    * Mirror file for the live heartbeat store, so a restart doesn't blank the
    * panel. Defaults to `DEFAULT_HEARTBEAT_PATH`; `null` disables persistence
    * (the tests, which must not read or write the repo's real `data/`).
@@ -703,6 +708,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     reaperReports,
     eventBucket,
     attachBases,
+    ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
     applyDerived,
     applyReap,
     queueAgentFinish,

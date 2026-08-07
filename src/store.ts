@@ -30,6 +30,15 @@ import {
   type UsageRow,
 } from "./parse";
 import type { PipelineEvent, ReviewRun } from "./pipeline-markers";
+import {
+  CAMPAIGN_SKILL,
+  type LedgerConfirm,
+  type LedgerEvent,
+  type LedgerInput,
+  type LedgerReview,
+  PIPELINE_ASSOC_WINDOW_SEC,
+  repoAliasMap,
+} from "./pipeline-ledger";
 import type {
   AgentLinkStore,
   AgentTypeStore,
@@ -379,6 +388,79 @@ CREATE TABLE IF NOT EXISTS review_run (
   empirical      INTEGER NOT NULL DEFAULT 0,
   verdict_quote  TEXT NOT NULL
 );
+
+-- A git-log CONFIRMATION that a composed squash message actually landed: the
+-- commit whose subject the composition matches, scraped from the audited repo's
+-- own history. The ONE materialized piece of the shipping-pipeline ledger, and
+-- only because a SQLite view cannot shell out to git log.
+--
+-- WHY IT MUST EXIST AT ALL. squash-composed says a message was written onto
+-- the clipboard, which is the step BEFORE the merge in the pbcopy flow; the
+-- merge itself then happens in the GitHub UI and leaves no transcript trace.
+-- Without this table those merges are indistinguishable from a composition that
+-- was abandoned, so the ledger would either invent merges or lose real ones.
+-- A row here means "a commit with this subject is in that repo's history"; its
+-- ABSENCE means "composed, unconfirmed" and never "merged".
+--
+-- project is the merge's own repo key -- the repo column of the pipeline
+-- event, which is a GitHub owner/repo coordinate when the command named one and
+-- a normalized checkout path otherwise. Same spelling on both sides, so the
+-- ledger's join is a string equality and not a second normalization.
+--
+-- ON CONFLICT DO UPDATE, not DO NOTHING: a refresh re-reads a repo that has
+-- moved on, and the newest scrape is the truth (a subject can be amended, and a
+-- rewritten sha for the same PR number must not keep the old one).
+CREATE TABLE IF NOT EXISTS merge_confirm (
+  project      TEXT    NOT NULL,
+  pr_number    INTEGER NOT NULL,
+  sha          TEXT    NOT NULL,
+  subject      TEXT    NOT NULL,
+  confirmed_at TEXT    NOT NULL,
+  PRIMARY KEY (project, pr_number)
+);
+
+-- The two shipping-pipeline ledger views. They are THIN on purpose: everything
+-- relational that SQL can express lives here, and the one rule it cannot --
+-- associating a gate with a merge, which is a global nearest-first assignment
+-- with a direction-weighted cost and per-event consumption -- lives in
+-- src/pipeline-ledger.ts. See that module for the calibrated window and the
+-- measurements behind it.
+--
+-- pipeline_merge_event: every merge-shaped event with the ONE fact that is a
+-- join rather than an association -- whether the merge command's own
+-- tool_use_id ever got a merge-ok result. Deduplication across the two kinds
+-- (a normal flow fires BOTH squash-composed and merge-cmd for one PR)
+-- is per (repo, pr_number) per session and is done by the module, because its
+-- precedence rule has to survive a NULL pr_number without collapsing two bare
+-- gh pr merges into one row.
+CREATE VIEW IF NOT EXISTS pipeline_merge_event AS
+  SELECT p.host, p.session_id, p.uuid, p.tool_use_id, p.seq, p.timestamp,
+         p.project, p.kind, p.pr_number, p.repo, p.quote,
+         EXISTS (SELECT 1 FROM pipeline_event ok
+                  WHERE ok.kind = 'merge-ok'
+                    AND ok.tool_use_id = p.tool_use_id
+                    AND p.tool_use_id <> '') AS merge_ok
+    FROM pipeline_event p
+   WHERE p.kind IN ('merge-cmd', 'squash-composed');
+
+-- pipeline_gate_event: NOISE DEFENSE 1, as a view. A gate phrase only counts in
+-- a session that also merged something -- a free-floating "review floor" line in
+-- a session that shipped nothing is a sentence, not a compliance signal, and
+-- must never reach a number. Sessions with a NULL session_id drop out here by
+-- construction (SQL's IN never matches NULL), which is correct: an event that
+-- cannot be attributed to a session cannot be associated with a merge either.
+--
+-- gate-campaign rows carry a CAMPAIGN INDEX in pr_number ("PR 3/6"), NOT a
+-- GitHub PR number. Nothing may join that column against a merge's pr_number;
+-- the ledger reads it as an index and says so.
+CREATE VIEW IF NOT EXISTS pipeline_gate_event AS
+  SELECT p.host, p.session_id, p.uuid, p.tool_use_id, p.seq, p.timestamp,
+         p.project, p.kind, p.pr_number, p.repo, p.quote
+    FROM pipeline_event p
+   WHERE p.kind IN ('gate-review-floor', 'gate-split-check', 'gate-campaign',
+                    'gate-closing', 'triviality', 'ceremony-check', 'ci-paused')
+     AND p.session_id IN (SELECT session_id FROM pipeline_event
+                           WHERE kind IN ('merge-cmd', 'squash-composed'));
 
 -- Token-only day/project/model rollups. Cost is not expressible in plain SQL
 -- (per-model rates + cache multipliers), so the query helpers below fold these
@@ -1100,6 +1182,7 @@ export class SqliteStore
   private readonly upsertTextStmt;
   private readonly upsertPipelineEventStmt;
   private readonly upsertReviewRunStmt;
+  private readonly upsertMergeConfirmStmt;
   private readonly getCursorStmt;
   private readonly setCursorStmt;
   private readonly countStmt;
@@ -1287,6 +1370,17 @@ export class SqliteStore
          verdict_quote = excluded.verdict_quote
        WHERE excluded.timestamp > review_run.timestamp`,
     );
+    // Newest scrape wins, unconditionally: a refresh re-reads a repo whose
+    // history has moved on, and an amended subject or a rewritten sha for the
+    // same PR number must replace the old answer rather than be ignored.
+    this.upsertMergeConfirmStmt = this.db.query(
+      `INSERT INTO merge_confirm (project, pr_number, sha, subject, confirmed_at)
+       VALUES ($project, $pr_number, $sha, $subject, $confirmed_at)
+       ON CONFLICT(project, pr_number) DO UPDATE SET
+         sha = excluded.sha,
+         subject = excluded.subject,
+         confirmed_at = excluded.confirmed_at`,
+    );
     this.getCursorStmt = this.db.query(
       "SELECT offset, size, mtime_ms, open_skills FROM cursors WHERE file = ?",
     );
@@ -1440,6 +1534,22 @@ export class SqliteStore
     for (const m of pending) {
       if (m.phase === "pre-schema" && m.run(this)) done.add(m.version);
     }
+    // The two pipeline views are DROPPED first, so `SCHEMA` re-creates them.
+    //
+    // `CREATE VIEW IF NOT EXISTS` never updates an existing database: probed on
+    // a DB whose `pipeline_merge_event` had been stubbed to a different SELECT,
+    // the stub survived a close and re-open. Every other view here has held its
+    // definition since it was written; these two are DERIVED (no rows of their
+    // own, no cost to rebuild) and are still being calibrated against the
+    // corpus, so a shipped change to their SQL has to reach deployed databases
+    // without a migration number for each revision. `day_totals` and
+    // `project_totals` deliberately do NOT do this: they are a stable, public,
+    // ad-hoc-SQL surface, and silently redefining those under a reader would be
+    // a different kind of surprise.
+    this.db.exec(
+      `DROP VIEW IF EXISTS pipeline_merge_event;
+       DROP VIEW IF EXISTS pipeline_gate_event;`,
+    );
     this.db.exec(SCHEMA);
     for (const m of pending) {
       if (m.phase === "post-schema" && m.run(this)) done.add(m.version);
@@ -2284,6 +2394,211 @@ export class SqliteStore
       .map(([name, t]) => ({ name, ...t }))
       .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
   }
+
+  /**
+   * Everything `buildPipelineLedger` needs for one time window, in one place.
+   *
+   * The SQL here is the half of the ledger that IS expressible: the two views
+   * (`pipeline_merge_event`, `pipeline_gate_event`), the `agent_links` join that
+   * pairs a reviewer launch with its verdict, and the two session sets. The
+   * association rule is not, and is the module's job.
+   *
+   * ONE SCOPE, and it is SESSION MEMBERSHIP — the window only picks the
+   * sessions. The window selects every session that merged something inside it,
+   * and then every merge, gate, typed review, reviewer launch and title of those
+   * sessions is read WHOLE, with no time bound; the module cuts the REPORTED
+   * rows back to `sinceIso`. Three things need that, and a windowed read broke
+   * all three:
+   *
+   *   * A merge at 00:02 whose review floor was stated at 23:58 the previous
+   *     evening is a compliant merge, and a context cut at midnight called it
+   *     silently unreviewed — the direction this ledger must not be wrong in.
+   *   * "The session's 2nd PR" is a fact about the SESSION. Counted inside the
+   *     window, the same merge was its 6th under one `--since` and its 4th under
+   *     another, and the split check was scored against both.
+   *   * A reviewer fan-out routinely runs hours before the merge it belongs to
+   *     (measured: 10 to 337 minutes in one real campaign session), so
+   *     time-bounding reviews dropped every review of the merges nearest the
+   *     start of the window — the first run of this query scored a fully
+   *     reviewed 5-PR session as 0 reviewed.
+   *
+   * A session is bounded by construction (one transcript, hours long), so
+   * "whole session" is a handful of rows, not an unbounded read.
+   *
+   * `merge_confirm` is read WHOLE for a different reason: it is one row per PR
+   * ever confirmed (hundreds at most), and a row's `confirmed_at` is when the
+   * scrape ran, not when the PR merged, so it cannot be filtered by the window
+   * without dropping confirmations of in-window merges.
+   */
+  pipelineLedgerInput(sinceIso: string, opts: { repoPaths?: Record<string, string> } = {}): LedgerInput {
+    const windowMs = PIPELINE_ASSOC_WINDOW_SEC * 1000;
+    const contextFrom = new Date(Date.parse(sinceIso) - windowMs).toISOString();
+    const evCols =
+      `host, session_id AS sessionId, uuid, tool_use_id AS toolUseId, seq, ` +
+      `timestamp, project, kind, pr_number AS prNumber, repo, quote`;
+
+    // The sessions that merged something in the window. Everything below is
+    // read by membership of THIS list and nothing else — see the note above.
+    // Bound as literal `?` holes rather than interpolated, because the list
+    // comes out of the DB but the SQL is still SQL.
+    //
+    // The bound worth knowing: one hole per session, against SQLite's variable
+    // limit (32,766 on this build). A busy week of the real corpus produces 43
+    // sessions with a merge, so a decade would still be inside it; a window that
+    // somehow was not would fail loudly on the prepare rather than quietly
+    // return a subset.
+    const sessionIds = (
+      this.db
+        .query(
+          `SELECT DISTINCT session_id AS s FROM pipeline_merge_event
+            WHERE timestamp >= ?1 AND session_id IS NOT NULL ORDER BY s`,
+        )
+        .all(contextFrom) as { s: string }[]
+    ).map((r) => r.s);
+    const holes = sessionIds.map(() => "?").join(", ");
+    const bySession = <T>(sql: string, extra: unknown[] = []): T[] =>
+      sessionIds.length
+        ? (this.db.query(sql).all(...([...extra, ...sessionIds] as never[])) as T[])
+        : [];
+
+    const merges = bySession<LedgerEvent>(
+      `SELECT ${evCols}, merge_ok AS mergeOk FROM pipeline_merge_event
+        WHERE session_id IN (${holes}) ORDER BY timestamp`,
+    );
+    const gates = bySession<LedgerEvent>(
+      `SELECT ${evCols} FROM pipeline_gate_event
+        WHERE session_id IN (${holes}) ORDER BY timestamp`,
+    );
+    // The typed `/code-review`, read straight from `pipeline_event` rather than
+    // through `pipeline_gate_event`: it is not a gate, it has its own window,
+    // and the view's "only in a session that merged something" defense is
+    // already satisfied by the session list above.
+    const reviewTyped = bySession<LedgerEvent>(
+      `SELECT ${evCols} FROM pipeline_event
+        WHERE kind = 'review-typed' AND session_id IN (${holes}) ORDER BY timestamp`,
+    );
+
+    // Reviewer launches, LEFT-joined to their verdicts: a launch with no
+    // `review_run` is the "launched, no verdict" state and must survive the join
+    // (an INNER join here would delete exactly the reviews that crashed, which
+    // is the population the silent-unreviewed count exists to catch).
+    const launches = bySession<
+      Omit<LedgerReview, "empirical" | "hasVerdict"> & {
+        empiricalInt: number;
+        hasVerdictInt: number;
+      }
+    >(
+      `SELECT p.tool_use_id AS toolUseId, p.session_id AS sessionId, p.timestamp,
+              p.pr_number AS prNumber, l.agent_id AS agentId,
+              r.findings_count AS findingsCount, r.empirical AS empiricalInt,
+              COALESCE(r.verdict_quote, '') AS verdictQuote,
+              r.agent_id IS NOT NULL AS hasVerdictInt
+         FROM pipeline_event p
+         LEFT JOIN agent_links l ON l.tool_use_id = p.tool_use_id
+         LEFT JOIN review_run r ON r.agent_id = l.agent_id
+        WHERE p.kind = 'review-launch' AND p.session_id IN (${holes})`,
+    );
+    // ...and the verdicts with NO linkable launch ("orphan reviews"), which
+    // still count as reviews. Measured 0 in the current corpus; kept because
+    // losing one understates the alarm rather than overstating it.
+    const orphans = bySession<(typeof launches)[number]>(
+      `SELECT '' AS toolUseId, r.session_id AS sessionId, r.timestamp,
+              NULL AS prNumber, r.agent_id AS agentId,
+              r.findings_count AS findingsCount, r.empirical AS empiricalInt,
+              r.verdict_quote AS verdictQuote, 1 AS hasVerdictInt
+         FROM review_run r
+        WHERE r.session_id IN (${holes})
+          AND NOT EXISTS (SELECT 1 FROM agent_links l
+                           WHERE l.agent_id = r.agent_id
+                             AND EXISTS (SELECT 1 FROM pipeline_event p
+                                          WHERE p.kind = 'review-launch'
+                                            AND p.tool_use_id = l.tool_use_id))`,
+    );
+    const reviews: LedgerReview[] = [...launches, ...orphans].map((r) => ({
+      toolUseId: r.toolUseId,
+      sessionId: r.sessionId,
+      timestamp: r.timestamp,
+      prNumber: r.prNumber,
+      agentId: r.agentId,
+      findingsCount: r.findingsCount,
+      empirical: !!r.empiricalInt,
+      verdictQuote: r.verdictQuote,
+      hasVerdict: !!r.hasVerdictInt,
+    }));
+
+    const confirms = this.db
+      .query(
+        `SELECT project, pr_number AS prNumber, sha, subject,
+                confirmed_at AS confirmedAt FROM merge_confirm`,
+      )
+      .all() as LedgerConfirm[];
+
+    // The campaign FALLBACK, from `message_tags` — DERIVED at query time, never
+    // a new event kind. A `fable-orchestrate` skill span closes at the next real
+    // user turn while a campaign runs for hours, so the span proves a campaign
+    // STARTED and says nothing about how far it reached; the module uses the
+    // campaign-gate marker first and this only for a session with no marker.
+    // (The typed `/code-review` used to be derived the same way and is now a
+    // timestamped event: the CLI stopped emitting the `<command-name>` envelope
+    // the span keys on, so the derivation had been dead since 2026-07-29.)
+    const sessionsTagged = (name: string): Set<string> =>
+      new Set(
+        bySession<{ s: string }>(
+          `SELECT DISTINCT m.session_id AS s FROM message_tags t
+             JOIN messages m
+               ON m.message_id = t.message_id AND m.request_id = t.request_id
+            WHERE t.kind = 'skill' AND t.name = ?
+              AND m.session_id IN (${holes})`,
+          [name],
+        ).map((r) => r.s),
+      );
+
+    const sessionTitles = new Map<string, string>();
+    for (const r of bySession<{ s: string; title: string }>(
+      `SELECT session_id AS s, title FROM session_meta WHERE session_id IN (${holes})`,
+    )) {
+      sessionTitles.set(r.s, r.title);
+    }
+
+    return {
+      merges,
+      gates,
+      reviewTyped,
+      reviews,
+      confirms,
+      campaignSessions: sessionsTagged(CAMPAIGN_SKILL),
+      repoAliases: repoAliasMap(opts.repoPaths),
+      sessionTitles,
+      sinceIso,
+    };
+  }
+
+  /** Every repo key the ledger's merges name — what a confirm refresh scrapes. */
+  pipelineRepoKeys(sinceIso: string): string[] {
+    return (
+      this.db
+        .query(
+          `SELECT DISTINCT COALESCE(repo, project) AS r FROM pipeline_merge_event
+            WHERE timestamp >= ?1 AND pr_number IS NOT NULL ORDER BY r`,
+        )
+        .all(sinceIso) as { r: string }[]
+    ).map((row) => row.r);
+  }
+
+  /**
+   * Record a git-log confirmation. ON CONFLICT DO UPDATE — see the table's
+   * schema comment: the newest scrape of a repo is the truth.
+   */
+  upsertMergeConfirm(c: LedgerConfirm): void {
+    this.upsertMergeConfirmStmt.run({
+      $project: c.project,
+      $pr_number: c.prNumber,
+      $sha: c.sha,
+      $subject: c.subject,
+      $confirmed_at: c.confirmedAt,
+    });
+  }
+
 
   /**
    * Per-`(project, model, host)` cumulative rollup for the Prometheus exporter.

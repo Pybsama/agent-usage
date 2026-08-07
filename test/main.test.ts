@@ -14,9 +14,17 @@
 // cwd in a temp dir, so even a dropped `--db` could not reach it.
 
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, existsSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  existsSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { SqliteStore } from "../src/store";
 import { runIngest } from "../src/server";
 import { absolutizeConfig, parseConfig } from "../src/config";
@@ -32,6 +40,7 @@ import {
 } from "../src/main";
 import {
   dumpSqlite,
+  FIXTURE_CWD,
   writeIngestFixture,
   FIXTURE_ROW_COUNT,
   FIXTURE_SESSION,
@@ -299,6 +308,188 @@ describe("usage report", () => {
     expect(r.out).toContain("Per-MCP-server usage (overlapping slices)");
     expect(r.out).toMatch(/\n {2}commit\s.*\s1,460 tok/);
     expect(r.out).toMatch(/\n {2}github\s.*\s120 tok/);
+  });
+});
+
+describe("usage report --pipeline", () => {
+  /**
+   * The shipping-pipeline ledger, end to end through the CLI: ingest the
+   * fixture tree (which carries a `gh pr merge`, its result, a review floor, a
+   * split check and a CI-paused line), then render the report.
+   *
+   * `--since` is passed as a date BEFORE the fixture's timestamps, and asserted
+   * on, because the default window is a trailing 14 days and the fixture is
+   * dated 2026-07-04 — a report that silently found nothing would otherwise
+   * pass every "does it run" assertion there is.
+   */
+  /**
+   * A throwaway git checkout with one commit, whose subject is a real squash
+   * subject — what `merge_confirm` is supposed to find.
+   *
+   * Built rather than mocked because this is the ONE place `spawnGitLog` runs
+   * for real, and because the alternative is worse: the fixture's project path
+   * is `/Users/rune/source/private/torrent-manager`, which happens to be a real
+   * checkout on the machine this was written on, so a test that let the repo key
+   * resolve to itself would read that developer's history and score differently
+   * everywhere else. `repoPaths` points the resolver here instead.
+   */
+  function writeConfirmRepo(subject: string): string {
+    const repo = join(dir, "confirm-repo");
+    mkdirSync(repo, { recursive: true });
+    const git = (...args: string[]) =>
+      Bun.spawnSync({
+        cmd: ["git", "-C", repo, ...args],
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: dir,
+          GIT_AUTHOR_NAME: "t",
+          GIT_AUTHOR_EMAIL: "t@example.com",
+          GIT_COMMITTER_NAME: "t",
+          GIT_COMMITTER_EMAIL: "t@example.com",
+        },
+      });
+    git("init", "-q", "-b", "main");
+    writeFileSync(join(repo, "f.txt"), "x\n");
+    git("add", "f.txt");
+    git("commit", "-q", "-m", subject);
+    return repo;
+  }
+
+  test("emits the audit tables instead of the usage report", () => {
+    const db = join(dir, "cli.db");
+    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    // The fixture composes a squash message for #43 and never merges it — the
+    // "composed, unconfirmed" state — so confirming it in git is what proves the
+    // refresh step is wired into the report rather than merely printed. The
+    // commit subject is the one the fixture COMPOSED, byte for byte: a
+    // confirmation must match the subject and not merely the `(#N)`.
+    const repo = writeConfirmRepo("Hold the fixture tree to nine sinks (#43)");
+    const cfgPath = join(dir, "cfg.json");
+    writeFileSync(cfgPath, JSON.stringify({ repoPaths: { [FIXTURE_CWD]: repo } }));
+
+    const r = cli(
+      "report",
+      "--pipeline",
+      "--since",
+      "2026-07-01T00:00:00Z",
+      "--db",
+      db,
+      "--config",
+      cfgPath,
+    );
+    expectNoErrors(r.err);
+    expect(r.code).toBe(0);
+    // The standard report's sections are REPLACED, not appended to.
+    expect(r.out).not.toContain("Per-project totals:");
+    expect(r.out).toContain("# Shipping-pipeline ledger — since 2026-07-01T00:00:00.000Z");
+    expect(r.out).toContain("## Compliance");
+    expect(r.out).toContain("## Merges");
+    // The fixture's merge, landed, with both gates associated and nothing
+    // silently unreviewed...
+    expect(r.out).toContain("| #42 | merged |");
+    expect(r.out).toMatch(/\| Merges in window \| 2 \|/);
+    // Counted over LANDED merges — a composition that was never confirmed is
+    // not a reviewed-or-not merge. Both of these landed (#43 via the scrape).
+    expect(r.out).toMatch(/\| Review floor stated[^|]*\| 2 \| 2 landed \| 100% \|/);
+    expect(r.out).toMatch(/\*\*Silently unreviewed\*\*.*\| \*\*0\*\* \|/);
+    expect(r.out).toContain("CI paused");
+    // ...and the composition, promoted to `merged` by the git scrape that ran
+    // as a step of this report.
+    expect(r.out).toContain("| #43 | merged |");
+    expect(r.out).toContain("## merge_confirm refresh");
+    expect(r.out).toContain("1 confirmation from 1 commit");
+    expect(r.out).toContain("git fetch");
+    // The quote that put the gate on the row is carried, so a reader can
+    // disagree with an association without re-deriving it.
+    expect(r.out).toContain("gate-review-floor");
+  });
+
+  test("a repo the config cannot resolve is reported, and its merge stays unconfirmed", () => {
+    const db = join(dir, "cli.db");
+    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    // No `repoPaths`, and the fixture's project is not a checkout under this
+    // test's HOME — so the scrape has nowhere to look and must say so rather
+    // than leave the reader unable to tell "unconfirmed" from "unchecked".
+    const cfgPath = join(dir, "empty.json");
+    writeFileSync(cfgPath, JSON.stringify({ repoPaths: { "some/other": join(dir, "x") } }));
+    const r = cli(
+      "report",
+      "--pipeline",
+      "--since",
+      "2026-07-01T00:00:00Z",
+      "--db",
+      db,
+      "--config",
+      cfgPath,
+    );
+    expect(r.code).toBe(0);
+    // Only meaningful when the fixture's project really is absent here, which is
+    // the case everywhere except the machine that has that checkout.
+    if (!existsSync(join(FIXTURE_CWD, ".git"))) {
+      expect(r.out).toContain("unresolved");
+      expect(r.out).toContain("| #43 | composed-unconfirmed |");
+    }
+  });
+
+  test("a --since that is not a date fails loudly rather than reporting a guess", () => {
+    const db = join(dir, "cli.db");
+    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    const r = cli("report", "--pipeline", "--since", "last tuesday", "--db", db);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain("since last tuesday is not a date");
+  });
+
+  test("a rolled-over --since is rejected, not silently moved", () => {
+    // `new Date(2026, 98, 99)` does not throw, it lands in 2034. The CLI used to
+    // print a confident report about that window and exit 0, while the route
+    // 400'd the same string — the drift the shared parser exists to close.
+    const db = join(dir, "cli.db");
+    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    const r = cli("report", "--pipeline", "--since", "2026-99-99", "--db", db);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain("is not a real date");
+    expect(r.out).not.toContain("Shipping-pipeline ledger");
+  });
+
+  test("a bare --since is an error, not a silent default window", () => {
+    const db = join(dir, "cli.db");
+    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    const r = cli("report", "--pipeline", "--since", "--db", db);
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain("since is empty");
+  });
+
+  test("--no-refresh reads the stored confirmations and writes nothing", () => {
+    // `report` is a read-only verb everywhere else, and the pipeline report is
+    // the one that scrapes git and upserts `merge_confirm`. It says so, and it
+    // can be told not to.
+    const db = join(dir, "norefresh.db");
+    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    const repo = writeConfirmRepo("Hold the fixture tree to nine sinks (#43)");
+    const cfgPath = join(dir, "norefresh.json");
+    writeFileSync(cfgPath, JSON.stringify({ repoPaths: { [FIXTURE_CWD]: repo } }));
+    const r = cli(
+      "report",
+      "--pipeline",
+      "--no-refresh",
+      "--since",
+      "2026-07-01T00:00:00Z",
+      "--db",
+      db,
+      "--config",
+      cfgPath,
+    );
+    expect(r.code).toBe(0);
+    expect(r.err).toContain("no merge_confirm refresh");
+    expect(r.out).not.toContain("## merge_confirm refresh");
+    // Nothing was scraped, so the composition is still unconfirmed.
+    expect(r.out).toContain("| #43 | composed-unconfirmed |");
+    const db2 = new Database(db, { readonly: true });
+    try {
+      expect((db2.query("SELECT COUNT(*) n FROM merge_confirm").get() as { n: number }).n).toBe(0);
+    } finally {
+      db2.close();
+    }
   });
 });
 

@@ -78,6 +78,18 @@ bun run src/main.ts ingest --db /path/to/usage.db /path/to/projects
 
 # Per-project and per-day totals straight from the DB
 bun run src/main.ts report
+
+# ...or the shipping-pipeline audit instead, as markdown on stdout:
+# a merges table, campaign cards and the compliance counts, preceded by a
+# merge_confirm refresh. --since takes YYYY-MM-DD (local midnight) or an ISO
+# instant; without it, a trailing 14 days. A bare, unparseable or rolled-over
+# --since is an ERROR, not a quietly different window.
+bun run src/main.ts report --pipeline --since 2026-07-30 --config claude-usage.json
+
+# ...and the same report WITHOUT the git scrape. `report` is read-only
+# everywhere else; --pipeline upserts merge_confirm unless told not to, and says
+# so on stderr either way.
+bun run src/main.ts report --pipeline --no-refresh --config claude-usage.json
 ```
 
 The `serve` loop's ingest tick is **quiet**: it logs only when it actually
@@ -233,6 +245,7 @@ gates on one line, and `kind` is what keeps them apart.
 | `ceremony-check` | a "ceremony check: …" statement | the matched line. A **change-size** decision, not a review decision — deliberately not the same kind as `triviality` |
 | `ci-paused` | assistant prose, a Bash command, a reviewer's launch prompt, or a **publishing** heredoc body (`gh …`/`pbcopy`, never `cat > file`) | the matched line |
 | `review-launch` | a reviewer-typed **Agent** `tool_use` | the launch prompt and any `#N` in it — the prompt exists nowhere else (`agent_links.description` is 80 chars) |
+| `review-typed` | the user TYPED `/code-review`, in a **user** entry — the one exception to noise defense 2 | the typed line. Both CLI envelope shapes: the `<command-name>/code-review</command-name>` wrapper (28 of 43 corpus invocations, all ≤ 2026-07-24) and the bare `/code-review medium` line (the only shape since 2026-07-29) |
 
 Two columns to read carefully:
 
@@ -265,7 +278,15 @@ that define them:
    and `cat > plan.md <<'EOF' … gh pr merge 113 … EOF` are both real shapes here.
 2. **Prose kinds come from assistant entries only.** User/attachment/queue
    entries carry the injected CLAUDE.md text and are the largest raw phrase-hit
-   source in the corpus.
+   source in the corpus. `review-typed` is the **one exception**, and has to be:
+   the review floor's first named mechanism is the built-in typed slash command,
+   which is `disable-model-invocation` and therefore only ever appears as
+   something the user typed, runs inside the CLI, and writes no `review_run` row.
+   It is guarded instead by demanding a plain **string** `content` on a real,
+   non-meta, non-sidechain user turn — which every one of the 43 corpus
+   invocations is and no injected attachment, tool result or queue operation is —
+   and by anchoring the bare shape to the start of the trimmed content, because
+   "you type `/code-review`" is a sentence in the injected CLAUDE.md itself.
 3. **Prose gates are shape-anchored**: the phrase must *open* a line (or a
    sentence), markdown tolerantly — optional bullet/blockquote/**numbered-list**/
    heading marker, an optional short bolded label, an optional single short word,
@@ -363,6 +384,18 @@ are insert-if-absent, so rows already there keep whatever the extractor that
 wrote them produced, `markers_version` included, and a re-run after a version
 bump leaves a mixed table on purpose (`src/store.ts`, `upsertPipelineEvent`).
 
+**A new event KIND needs a `--force` re-walk to reach history**, and that is the
+one thing insert-if-absent does give you: a kind that did not exist has no rows
+to be absent from, so the re-walk adds them everywhere without rewriting a
+single existing row. `review-typed` (markers version 3) is the current example —
+until the re-walk runs, no historical merge shows a typed `/code-review`. What a
+re-walk does **not** do is correct a row whose columns the extractor now derives
+differently: the same version-3 bump fixed the `repo` of a `cd <path> && gh pr
+merge` command (24 of the 25 stored merges with that shape named the session's
+own project), and those rows keep their old `repo` because their key already
+exists. The ledger recovers the common case anyway, by agreeing the repo across
+the events of one Bash block.
+
 Expect that run to **insert rows for days that were already ingested**, rather
 than the ~0 an idempotent walk suggests: the live ingest is incremental and
 `PipelineScanState` is per read, so a `gh pr merge` whose `tool_result` landed in
@@ -402,14 +435,91 @@ carries more resumed transcripts). The numbers themselves live in one place, the
 same way the extractor's do: `BACKFILL_PARITY_MEASURED` in
 `scripts/backfill-pipeline.ts`.
 
-That 1% is a design input, not a footnote: `session_id` is how the ledger
-associates a gate with the merge in the same session, so a per-PR view that
-cannot absorb it must resolve the session from `messages` by uuid rather than
-trust the row's own column.
+That 1% was a design input, and the answer turned out to be "nothing to absorb":
+`session_id` is how the ledger associates a gate with the merge in the same
+session, and the fallback held in reserve — resolving the session from the
+transcript-text rows by uuid instead of trusting the column — was measured
+unnecessary and is **not** shipped. Over the 2026-07-30 → 2026-08-07 window, 0 of
+the 623 pipeline events with a `message_text` row for the same uuid carry a
+divergent session id, and of the 53 merges with no in-session review floor
+exactly 1 has a same-host gate in another session within the association window
+— a different project 989 s away, i.e. a coincidence the fallback would have
+turned into a false "covered". (`messages` itself is not a candidate: it is keyed
+by `(message_id, request_id)` and carries no entry uuid at all.)
 
 These tables carry **events**. Confirming that a squash-composed message really
 merged is a separate step that needs the audited repos fetched on the dashboard
 host, and it never writes here.
+
+### The ledger (`pipeline_merge_event` + `pipeline_gate_event` + `merge_confirm`)
+
+What the events MEAN together is derived, not stored — see
+`src/pipeline-ledger.ts` for the rules and every measurement behind them, and
+`docs/api.md` for `GET /api/pipeline`. Three pieces live in the database:
+
+- **`pipeline_merge_event`** (view) — every merge-shaped event with the one fact
+  that is a join and not an association: whether the merge command's own
+  `tool_use_id` ever got a `merge-ok`.
+- **`pipeline_gate_event`** (view) — the gate events, restricted to sessions that
+  also merged something. This is **noise defense 1**: a free-floating "review
+  floor" line in a session that shipped nothing is a sentence, not a compliance
+  signal, and must never reach a number.
+- **`merge_confirm`** (table) — the one materialized piece, because a SQLite view
+  cannot shell out to `git log`. One row per `(project, pr_number)` confirming
+  that a commit with that squash subject is in the repo's history. Its ABSENCE
+  means *composed, unconfirmed* and never *merged*.
+
+The two **views are dropped and re-created on every open**, unlike
+`day_totals`/`project_totals`: `CREATE VIEW IF NOT EXISTS` never updates an
+existing database (probed — a stubbed view survived a re-open), and these two are
+derived, cheap, and still being calibrated, so a change to their SQL has to reach
+deployed databases without a migration number per revision.
+
+Everything else is computed in TypeScript, because the association rule is not
+expressible in SQL: it is an **exact assignment** per (session, gate kind) —
+each merge takes at most one gate of a kind, each gate is taken by at most one
+merge, and coverage is maximized before distance is minimized. Consumption alone
+is what a correlated subquery cannot do; greedy nearest-first can additionally
+STRAND a gate (a merge with alternatives takes the only candidate its neighbour
+had) and report a compliant merge as silently unreviewed. Sessions are tiny — 16
+merges and 4 gates of a kind at the corpus maximum — so the assignment is an
+exhaustive DP rather than a heuristic.
+
+The window is **1200 s**, two-directional, with a gate stated *after* the merge
+counting **twice** its distance (so 600 s after, 1200 s before) — both calibrated
+against the production corpus, with the two real sessions that pin the weight
+written out in `PIPELINE_ASSOC_WINDOW_SEC`. A typed `/code-review` has its own,
+**before-the-merge-only, 3600 s** window (`PIPELINE_REVIEW_TYPED_WINDOW_SEC`): it
+is an agent RUN whose findings then get applied, not a line stated next to the
+merge, and the count of merges it covers is flat from 2400 s to 5400 s.
+
+**One Bash block is one merge.** The dedup key is the `tool_use_id` FIRST and
+`(repo, PR)` second, because the two events a block can produce (the composed
+subject and the `gh pr merge`) derived their `repo` by different rules and 27
+`(session, PR)` groups in the production corpus disagreed — splitting one merge
+into a row holding the verdicts and a row holding the alarm. Repo keys are then
+canonicalized through `config.repoPaths`, so `example-org/meadow-e2e-tests` and the
+checkout it names are one repo and not two.
+
+**A confirmation must match the SUBJECT, not just the `(#N)`.** `(#N)` is minted
+per repo and reused forever: a mimir wiki commit titled `muninn: source-drafter
+attempt ledger … (#416)` confirmed mimir#416, and a 2026-03 commit confirmed a
+muninn#3 that the session never merged. The comparison collapses whitespace and
+folds case, and applies whenever the merge carries a subject (always for a
+composition; for a command when its `--subject` survived into the quote).
+
+Refreshing `merge_confirm` is a step of `usage report --pipeline` — the one
+`report` invocation that **writes**, which it says on stderr and which
+`--no-refresh` skips. It resolves each repo key through `config.repoPaths` (or
+through the key itself when it is already an absolute checkout) and reads
+`git log` over the **default branch** (`origin/HEAD`, `origin/main`,
+`origin/master`, `main`, `master`, tried together with `--ignore-missing`)
+rather than `--all`, because "merged" means "reachable from the branch the PR
+targeted" — but *reachable*, not `--first-parent`: a squash commit that landed
+on a side branch which was merged later is an ancestor of the default branch and
+not on its first-parent chain, which is exactly how mimir#3 (`3ff0461`) landed. It **never fetches**: a PR merged in the GitHub UI stays
+unconfirmed here until an operator runs `git fetch` in that repo, and every
+report carries that caveat.
 
 ## Validation against ccusage
 

@@ -316,6 +316,63 @@ describe("parseConfig: notifyCommand", () => {
   });
 });
 
+describe("parseConfig: repoPaths", () => {
+  test("maps a repo key to an absolute checkout, trailing slashes trimmed", () => {
+    const cfg = parseConfig(
+      JSON.stringify({
+        repoPaths: {
+          "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests//",
+          "/other/muninn": "/Users/rune/source/private/muninn",
+        },
+      }),
+    );
+    expect(cfg.repoPaths).toEqual({
+      "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests",
+      "/other/muninn": "/Users/rune/source/private/muninn",
+    });
+  });
+
+  test("absent is the default — a key that is already a checkout resolves to itself", () => {
+    expect(parseConfig("{}").repoPaths).toBeUndefined();
+  });
+
+  test("the map itself must be an object", () => {
+    expect(() => parseConfig(JSON.stringify({ repoPaths: "x" }))).toThrow(
+      /repoPaths must be an object/,
+    );
+    expect(() => parseConfig(JSON.stringify({ repoPaths: ["x"] }))).toThrow(
+      /repoPaths must be an object/,
+    );
+    expect(() => parseConfig(JSON.stringify({ repoPaths: null }))).toThrow(
+      /repoPaths must be an object/,
+    );
+  });
+
+  test("a value that is not an ABSOLUTE path is refused at load", () => {
+    // This is the directory `git log` runs in, from a launchd job whose cwd is
+    // unrelated to any repo, so a relative path names a different directory
+    // depending on who started the process.
+    expect(() => parseConfig(JSON.stringify({ repoPaths: { a: "relative/path" } }))).toThrow(
+      /repoPaths\["a"\] must be an absolute path/,
+    );
+    expect(() => parseConfig(JSON.stringify({ repoPaths: { a: "~/muninn" } }))).toThrow(
+      /must be an absolute path/,
+    );
+    expect(() => parseConfig(JSON.stringify({ repoPaths: { a: "" } }))).toThrow(
+      /must be an absolute path/,
+    );
+    expect(() => parseConfig(JSON.stringify({ repoPaths: { a: 7 } }))).toThrow(
+      /must be an absolute path/,
+    );
+  });
+
+  test("the map has a null prototype, so `constructor` is not a path", () => {
+    const cfg = parseConfig(JSON.stringify({ repoPaths: { "/a": "/b" } }));
+    expect(Object.getPrototypeOf(cfg.repoPaths!)).toBeNull();
+    expect(cfg.repoPaths!["constructor"]).toBeUndefined();
+  });
+});
+
 describe("absolutizeConfig / loadConfig", () => {
   test("resolves db, localRoot and remotes[].root against the given base", () => {
     const cfg = absolutizeConfig(

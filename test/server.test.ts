@@ -7642,3 +7642,120 @@ describe("resolveSourceFile", () => {
     expect(d.available).toBe(false);
   });
 });
+
+describe("GET /api/pipeline", () => {
+  // The shipping-pipeline ledger over HTTP. The fixture scanner above does not
+  // wire the pipeline sinks (they are opt-in, per `makeScanner`), so this seeds
+  // the two events the route has to turn into one merge row — which also keeps
+  // the assertion independent of whatever the transcript fixtures happen to say.
+  const PIPE_SESSION = "s_pipeline_route";
+  const at = (sec: number) =>
+    new Date(Date.parse("2026-08-06T12:00:00.000Z") + sec * 1000).toISOString();
+
+  beforeAll(() => {
+    const base = {
+      host: "test-host",
+      sessionId: PIPE_SESSION,
+      seq: 0,
+      project: "/repo",
+      repo: "/repo",
+      markersVersion: 2,
+      prNumber: null as number | null,
+    };
+    store.upsertPipelineEvent({
+      ...base,
+      uuid: "route-m1",
+      toolUseId: "route-tu1",
+      timestamp: at(0),
+      kind: "merge-cmd",
+      prNumber: 77,
+      quote: "gh pr merge 77 --squash",
+    });
+    store.upsertPipelineEvent({
+      ...base,
+      uuid: "route-m2",
+      toolUseId: "route-tu1",
+      timestamp: at(4),
+      kind: "merge-ok",
+      prNumber: 77,
+      quote: "deadbee Something (#77)",
+    });
+    store.upsertPipelineEvent({
+      ...base,
+      uuid: "route-g1",
+      toolUseId: "",
+      timestamp: at(-30),
+      kind: "gate-review-floor",
+      quote: "Review floor: satisfied — code-reviewer",
+    });
+  });
+
+  test("serves the ledger, the compliance counts and the confirmation caveat", async () => {
+    const r = await get(`/api/pipeline?since=${at(-3600)}`);
+    expect(r.status).toBe(200);
+    const body = r.body as any;
+    expect(body.since).toBe(at(-3600));
+    expect(body.windowSec).toBe(1200);
+    expect(body.afterPenalty).toBe(2);
+    // Absence of a confirmation must never be readable as "not merged".
+    expect(body.confirmCaveat).toMatch(/git fetch/);
+    const merge = body.merges.find((m: any) => m.prNumber === 77);
+    expect(merge.state).toBe("merged");
+    expect(merge.gates["gate-review-floor"].deltaSec).toBe(-30);
+    expect(merge.silentUnreviewed).toBe(false);
+    expect(body.compliance.merges).toBeGreaterThanOrEqual(1);
+  });
+
+  test("?days= windows it, and every reported merge is inside the window", async () => {
+    // Asserted against the window the route ITSELF reports rather than against
+    // the fixture's date, which made this test depend on the wall clock: the
+    // fixture is stamped 2026-08-06, so "a 1-day window cannot contain it" was
+    // true only while the machine's date said otherwise.
+    const r = await get("/api/pipeline?days=1");
+    expect(r.status).toBe(200);
+    const body = r.body as any;
+    const since = Date.parse(body.since);
+    expect(Date.now() - since).toBeGreaterThan(23 * 3600_000);
+    expect(Date.now() - since).toBeLessThan(25 * 3600_000);
+    for (const m of body.merges) expect(Date.parse(m.timestamp)).toBeGreaterThanOrEqual(since);
+  });
+
+  test("?days= is clamped, and a pre-standardization window says so", async () => {
+    // `?days=365` reported 666 "silently unreviewed" merges on the production
+    // corpus, essentially all of them from before these gate phrases were
+    // mandated. The clamp is the guard; the flag is the caveat for what is left.
+    const r = await get("/api/pipeline?days=999");
+    expect(r.status).toBe(200);
+    const body = r.body as any;
+    const days = (Date.now() - Date.parse(body.since)) / 86_400_000;
+    expect(days).toBeLessThan(91);
+    expect(days).toBeGreaterThan(89);
+    expect(body.rulesStandardized).toBe("2026-07-30");
+    expect(typeof body.preStandardization).toBe("boolean");
+
+    const old = await get("/api/pipeline?since=2026-01-01");
+    expect((old.body as any).preStandardization).toBe(true);
+    const recent = await get("/api/pipeline?since=2026-08-01");
+    expect((recent.body as any).preStandardization).toBe(false);
+  });
+
+  test("a rolled-over ?since= is a 400 too, exactly as the CLI rejects it", async () => {
+    const r = await get("/api/pipeline?since=2026-99-99");
+    expect(r.status).toBe(400);
+    expect((r.body as any).error).toMatch(/not a real date/);
+  });
+
+  test("an unparseable ?since= is a 400, not a confident report", async () => {
+    const r = await get("/api/pipeline?since=last%20tuesday");
+    expect(r.status).toBe(400);
+    // The message is the SHARED parser's, which is the point: the route and the
+    // CLI reject the same strings with the same words.
+    expect((r.body as any).error).toMatch(/is not a date/);
+  });
+
+  test("the wrong method is 405, like every other route", async () => {
+    const r = await fetch(base + "/api/pipeline", { method: "POST" });
+    expect(r.status).toBe(405);
+    expect(r.headers.get("allow")).toBe("GET, HEAD");
+  });
+});

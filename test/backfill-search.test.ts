@@ -251,15 +251,111 @@ describe("backfill is idempotent and leaves cursors alone", () => {
     expect([...before.rows.keys()].sort()).toEqual(["/a.jsonl", "/b.jsonl"]);
 
     const store = new SqliteStore(path, { host: "mini" });
-    expect(verifyCursors(before, store.db)).toEqual({ missing: [], changed: [], added: 0 });
+    expect(verifyCursors(before, store.db)).toEqual({
+      missing: [],
+      changed: [],
+      advanced: [],
+      added: 0,
+    });
 
     // A wipe is caught by name, not by a count that a concurrent insert could
     // have balanced back out.
     store.db.exec("DELETE FROM cursors WHERE file = '/a.jsonl'");
     expect(verifyCursors(before, store.db).missing).toEqual(["/a.jsonl"]);
-    // ...as is a row that stayed but MOVED.
+    // ...as is a row that stayed but MOVED. A forward offset counts as a benign
+    // concurrent ingest only for a file that still EXISTS (see the two tests
+    // below); `/b.jsonl` is a fixture path with nothing behind it, so this one
+    // is still fatal.
     store.db.exec("UPDATE cursors SET offset = 99 WHERE file = '/b.jsonl'");
     expect(verifyCursors(before, store.db).changed).toEqual(["/b.jsonl"]);
+    store.close();
+  });
+
+  test("a cursor the LIVE ingest ADVANCED mid-run is benign, not a failure", () => {
+    // Measured on a real backfill: the serve job ingested more of 3 live-session
+    // transcripts while the script ran, their offsets moved FORWARD, and the
+    // guard called that "CURSORS WERE MODIFIED" and exited 1 on a correct run.
+    // Forward-only, file still on disk => reported as concurrent ingest.
+    const path = join(dir, "adv.db");
+    const live = join(dir, "live.jsonl");
+    writeFileSync(live, "{}\n");
+    const seed = new SqliteStore(path, { host: "mini" });
+    seed.set(live, { offset: 10, size: 10, mtimeMs: 10 });
+    seed.close();
+
+    const before = snapshotCursors(path);
+    const store = new SqliteStore(path, { host: "mini" });
+    // What the serve job's next tick writes: more bytes read, new size/mtime,
+    // and an open skill span it ended inside.
+    store.set(live, { offset: 40, size: 40, mtimeMs: 40, openSkills: ["commit"] });
+    const verdict = verifyCursors(before, store.db);
+    expect(verdict).toEqual({ missing: [], changed: [], advanced: [live], added: 0 });
+    const claim = checkCursors(before, store.db);
+    expect(claim.ok).toBe(true);
+    expect(claim.line).toContain("advanced by concurrent ingest (benign)");
+    // ...and the count it still vouches for excludes the advanced one — said as
+    // grammar rather than as "0 of 1 snapshotted rows unchanged, as required",
+    // which read as a failed claim on a run that had passed.
+    expect(claim.line).toContain("none of the 1 snapshotted rows was modified");
+    expect(claim.line).not.toContain("as required");
+    store.close();
+  });
+
+  test("a TRUNCATE-and-rewrite is fatal even though the offset went up", () => {
+    // The one shape that looks like an advance and is a data loss: the file was
+    // replaced, so the bytes the old offset accounted for are gone. Probed
+    // against the first version of the guard, offset up with size 5000 -> 10
+    // was reported as benign concurrent ingest.
+    const path = join(dir, "trunc.db");
+    const live = join(dir, "trunc.jsonl");
+    writeFileSync(live, "{}\n");
+    const seed = new SqliteStore(path, { host: "mini" });
+    seed.set(live, { offset: 4000, size: 5000, mtimeMs: 100 });
+    seed.close();
+
+    const before = snapshotCursors(path);
+    const store = new SqliteStore(path, { host: "mini" });
+    store.set(live, { offset: 4200, size: 10, mtimeMs: 200 });
+    expect(verifyCursors(before, store.db).changed).toEqual([live]);
+    expect(checkCursors(before, store.db).ok).toBe(false);
+    store.close();
+  });
+
+  test("an offset that ran past the file's own size is fatal", () => {
+    const path = join(dir, "past.db");
+    const live = join(dir, "past.jsonl");
+    writeFileSync(live, "{}\n");
+    const seed = new SqliteStore(path, { host: "mini" });
+    seed.set(live, { offset: 10, size: 100, mtimeMs: 100 });
+    seed.close();
+
+    const before = snapshotCursors(path);
+    const store = new SqliteStore(path, { host: "mini" });
+    store.set(live, { offset: 500, size: 100, mtimeMs: 100 });
+    expect(verifyCursors(before, store.db).changed).toEqual([live]);
+    store.close();
+  });
+
+  test("a cursor that moved BACKWARDS stays fatal, file on disk or not", () => {
+    // The direction is the whole distinction: a regressed offset is what makes
+    // the next ingest re-read a transcript through every sink, which is the
+    // 2026-07-07 shape this guard exists for.
+    const path = join(dir, "back.db");
+    const live = join(dir, "back.jsonl");
+    writeFileSync(live, "{}\n");
+    const seed = new SqliteStore(path, { host: "mini" });
+    seed.set(live, { offset: 100, size: 100, mtimeMs: 100 });
+    seed.close();
+
+    const before = snapshotCursors(path);
+    const store = new SqliteStore(path, { host: "mini" });
+    store.set(live, { offset: 0, size: 100, mtimeMs: 100 });
+    expect(verifyCursors(before, store.db).changed).toEqual([live]);
+    expect(checkCursors(before, store.db).ok).toBe(false);
+    // A row whose offset did NOT move but whose other columns did is not an
+    // ingest either — only `offset` may move, and only upward.
+    store.set(live, { offset: 100, size: 999, mtimeMs: 999 });
+    expect(verifyCursors(before, store.db).changed).toEqual([live]);
     store.close();
   });
 
@@ -275,7 +371,12 @@ describe("backfill is idempotent and leaves cursors alone", () => {
     const before = snapshotCursors(path);
     const store = new SqliteStore(path, { host: "mini" });
     store.set("/new-from-serve.jsonl", { offset: 5, size: 5, mtimeMs: 5 });
-    expect(verifyCursors(before, store.db)).toEqual({ missing: [], changed: [], added: 1 });
+    expect(verifyCursors(before, store.db)).toEqual({
+      missing: [],
+      changed: [],
+      advanced: [],
+      added: 1,
+    });
     store.close();
   });
 
@@ -359,7 +460,7 @@ describe("backfill is idempotent and leaves cursors alone", () => {
 
     store.set("/a.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
     const before = snapshotCursors(path);
-    expect(checkCursors(before, store.db).line).toMatch(/all 1 snapshotted rows unchanged/);
+    expect(checkCursors(before, store.db).line).toMatch(/1 of 1 snapshotted rows unchanged/);
 
     store.db.exec("DELETE FROM cursors");
     const wiped = checkCursors(before, store.db);

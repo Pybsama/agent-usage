@@ -21,6 +21,12 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { makeScanner, type RootConfig } from "./scan";
 import { MAIN_SESSION_AGENT, shortHostname, SqliteStore } from "./store";
+import { MergeConfirmRefresher } from "./merge-confirm";
+import {
+  buildPipelineLedger,
+  parsePipelineSince,
+  renderPipelineMarkdown,
+} from "./pipeline-ledger";
 import { DEFAULT_CALIBRATION_PATH, startServer } from "./server";
 import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
 import {
@@ -54,11 +60,29 @@ export function parseArgs(argv: string[]): {
    */
   dbExplicit: boolean;
   config: string | undefined;
+  /**
+   * `report --pipeline`: emit the shipping-pipeline ledger INSTEAD of the usage
+   * report. A flag rather than a subcommand because `report` has no subcommand
+   * layer and adding one for this would change how every existing invocation is
+   * spelled.
+   */
+  pipeline: boolean;
+  /** `--since <ISO instant or YYYY-MM-DD>`. Only `--pipeline` reads it. */
+  since: string | undefined;
+  /**
+   * `report --pipeline --no-refresh`: read the confirmations already stored
+   * instead of scraping `git log` and WRITING to the database. `report` reads
+   * everywhere else, so the write has to be refusable.
+   */
+  noRefresh: boolean;
   rest: string[];
 } {
   let db = DEFAULT_DB;
   let dbExplicit = false;
   let config: string | undefined;
+  let pipeline = false;
+  let since: string | undefined;
+  let noRefresh = false;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--db") {
@@ -75,11 +99,21 @@ export function parseArgs(argv: string[]): {
       } else {
         config = DEFAULT_CONFIG_PATH;
       }
+    } else if (argv[i] === "--pipeline") {
+      pipeline = true;
+    } else if (argv[i] === "--no-refresh") {
+      noRefresh = true;
+    } else if (argv[i] === "--since") {
+      const next = argv[i + 1];
+      // A bare `--since` used to be dropped silently and the report then covered
+      // the default window while looking like it covered the one that was asked
+      // for. An empty value reaches the shared parser, which rejects it.
+      since = next && !next.startsWith("--") ? argv[++i] : "";
     } else {
       rest.push(argv[i]!);
     }
   }
-  return { db, dbExplicit, config, rest };
+  return { db, dbExplicit, config, pipeline, since, noRefresh, rest };
 }
 
 /**
@@ -218,11 +252,82 @@ function ingest(argv: string[]): void {
   console.log(`Rows: ${num(after)} total, ${num(after - before)} new`);
 }
 
-function report(argv: string[]): void {
-  const { db, dbExplicit, config } = parseArgs(argv);
+/**
+ * `report --pipeline --since <date>`: the shipping-pipeline ledger as markdown
+ * — the "round-N report starter" five audits produced by hand.
+ *
+ * IT WRITES, and says so on stderr before it does. `report` is a read-only verb
+ * everywhere else, so the one command that scrapes `git log` and upserts
+ * `merge_confirm` into the DB announces the database it is about to write and
+ * offers `--no-refresh`, which reads the confirmations already stored.
+ *
+ * The refresh runs FIRST and is FORCED (bypassing the refresher's interval,
+ * never its in-flight guard): a one-shot CLI run that printed a stale
+ * confirmation set because a dashboard had scraped nine minutes earlier would be
+ * reporting merges as unconfirmed for no reason the operator can see. It is also
+ * fail-soft — a repo that cannot be resolved or whose `git log` fails is a LINE
+ * in the report, not an aborted report.
+ */
+async function pipelineReport(
+  store: SqliteStore,
+  cfg: SyncConfig | null,
+  dbPath: string,
+  since: string | undefined,
+  noRefresh: boolean,
+): Promise<void> {
+  const sinceIso = parsePipelineSince(since, Date.now());
+  let refresh: { ranAt: string; caveat: string; lines: string[] } | null = null;
+  if (noRefresh) {
+    console.error(`Reading ${dbPath} (no merge_confirm refresh: --no-refresh).`);
+  } else {
+    console.error(
+      `Refreshing merge_confirm in ${dbPath} from local git checkouts ` +
+        `(read-only elsewhere; pass --no-refresh to skip the write).`,
+    );
+    const refresher = new MergeConfirmRefresher();
+    const report = await refresher.refresh(
+      {
+        sink: store,
+        repos: store.pipelineRepoKeys(sinceIso),
+        repoPaths: cfg?.repoPaths,
+        sinceIso,
+      },
+      true,
+    );
+    const lines = report.repos.map((r) =>
+      r.skipped
+        ? `\`${r.repo}\` — ${r.skipped}${r.path ? ` (${r.path})` : ""}${r.error ? `: ${r.error}` : ""}`
+        : `\`${r.repo}\` — ${r.confirmed} confirmation${r.confirmed === 1 ? "" : "s"} from ` +
+          `${r.scanned} commit${r.scanned === 1 ? "" : "s"} in ${r.path}`,
+    );
+    refresh = { ranAt: report.ranAt, caveat: report.caveat, lines };
+  }
+  const ledger = buildPipelineLedger(
+    store.pipelineLedgerInput(sinceIso, { repoPaths: cfg?.repoPaths }),
+  );
+  console.log(
+    renderPipelineMarkdown(ledger, {
+      generatedAt: new Date().toISOString(),
+      sinceIso,
+      refresh,
+    }),
+  );
+}
+
+async function report(argv: string[]): Promise<void> {
+  const { db, dbExplicit, config, pipeline, since, noRefresh } = parseArgs(argv);
   const cfg = config ? requireConfig(config) : null;
   const dbPath = resolveDb(db, cfg, dbExplicit);
   const store = openStore(dbPath, cfg);
+
+  if (pipeline) {
+    try {
+      await pipelineReport(store, cfg, dbPath, since, noRefresh);
+    } finally {
+      store.close();
+    }
+    return;
+  }
 
   console.log(`Report from ${dbPath}\n`);
 
@@ -426,6 +531,8 @@ async function serve(argv: string[]): Promise<void> {
     // Per-host ttyd bases, so a live row under zmx can offer an attach link
     // (see `SyncConfig.liveAttach`). Absent — no links.
     liveAttach: cfg?.liveAttach,
+    // The shipping-pipeline ledger's repo-key aliases (see `SyncConfig.repoPaths`).
+    repoPaths: cfg?.repoPaths,
     // Off unless the config asks for it: forwards "needs a human" and "probably
     // finished" to a user command (see `SyncConfig.notifyCommand`).
     notifyCommand: cfg?.notifyCommand,
@@ -510,7 +617,15 @@ function main(): void {
     case "ingest":
       return ingest(argv);
     case "report":
-      return report(argv);
+      // The rejection is HANDLED, not fired and forgotten: `report --pipeline`
+      // is async, and a floating promise turned a rejected `--since` into an
+      // unhandled-rejection trace with exit code 0 — a wrong window reported as
+      // a successful run.
+      report(argv).catch((e: unknown) => {
+        console.error(`report failed: ${(e as Error).message}`);
+        process.exit(1);
+      });
+      return;
     case "serve":
       void serve(argv);
       return;
