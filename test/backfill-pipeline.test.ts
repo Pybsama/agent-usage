@@ -23,7 +23,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
 import { makeScanner, type RootConfig } from "../src/scan";
-import { backfill, countTargets, markersFromFile } from "../scripts/backfill-pipeline";
+import {
+  assertRebuildScope,
+  backfill,
+  clearPipelineMarkers,
+  countTargets,
+  markersFromFile,
+} from "../scripts/backfill-pipeline";
 import { collectFiles } from "../scripts/backfill-search";
 
 const root = join(import.meta.dir, "fixtures", "pipeline");
@@ -69,12 +75,15 @@ describe("the backfill and the live scanner write the same rows", () => {
 
     expect(dump(back)).toEqual(dump(live));
     // ...and it is not two empty tables agreeing. The subagent half is the point:
-    // FIVE reviewer transcripts in the fixture, four of which state a verdict,
-    // and the search backfill's file-level exclusion would have found none of
-    // them.
+    // SEVEN subagent transcripts in the fixture, five of which are reviews that
+    // state a verdict, and the search backfill's file-level exclusion would have
+    // found none of them. One of the five is a `general-purpose` agent that is a
+    // reviewer only because its transcript OPENS with a review brief — the rule
+    // this walk reads off the first parsed entry and the scanner off the first
+    // line, which is what this equality also pins.
     const counts = countTargets(back);
     expect(counts.events).toBeGreaterThan(0);
-    expect(counts.runs).toBe(4);
+    expect(counts.runs).toBe(5);
     expect(result.eventsInserted).toBe(counts.events);
     live.close();
     back.close();
@@ -85,7 +94,7 @@ describe("the backfill and the live scanner write the same rows", () => {
     const all = collectFiles(roots(), { includeSubagents: true }).map((f) => f.file);
     expect(mains.some((f) => f.includes("/subagents/"))).toBe(false);
     expect(all.length).toBeGreaterThan(mains.length);
-    expect(all.filter((f) => f.includes("/subagents/")).length).toBe(5);
+    expect(all.filter((f) => f.includes("/subagents/")).length).toBe(7);
 
     // Routing is per file and mutually exclusive, exactly as src/scan.ts routes:
     // a subagent file yields verdicts and no events, a main file the reverse.
@@ -173,6 +182,162 @@ describe("the backfill is idempotent and leaves cursors alone", () => {
     expect(first.eventsPresent).toBe(0);
     expect(second.eventsPresent + second.eventsRepeated).toBe(second.eventsOffered);
     expect(second.eventsPresent).toBe(afterFirst.events);
+    store.close();
+  });
+
+  test("--rebuild clears THIS walk's hosts, so the walk re-extracts them", () => {
+    // Insert-if-absent is why a marker RULE change cannot reach history on its
+    // own: measured at v4, 3,033 of 4,859 offers were stepped over, among them
+    // a `merge-cmd` whose repo the v2 extractor had recorded wrong. `--rebuild`
+    // is the way out, and it is scoped by HOST so a one-root walk cannot delete
+    // the other machine's rows.
+    const store = openStore("t.db");
+    backfill(store, roots());
+    const seeded = countTargets(store);
+    expect(seeded.events).toBeGreaterThan(0);
+    // A row belonging to a host this walk does not cover.
+    store.upsertPipelineEvent({
+      host: "other-box",
+      sessionId: "s_other",
+      uuid: "other-1",
+      toolUseId: "",
+      seq: 0,
+      timestamp: "2026-08-06T12:00:00.000Z",
+      project: "/repo",
+      kind: "gate-review-floor",
+      prNumber: null,
+      repo: "/repo",
+      quote: "Review floor: satisfied",
+      markersVersion: 2,
+    });
+
+    const cleared = clearPipelineMarkers(store, ["macpro"]);
+    expect(cleared.events).toBe(seeded.events);
+    expect(cleared.runs).toBe(seeded.runs);
+    // Only the walked host's rows went.
+    expect(countTargets(store)).toEqual({ events: 1, runs: 0 });
+
+    const again = backfill(store, roots());
+    expect(again.eventsInserted).toBe(seeded.events);
+    expect(countTargets(store)).toEqual({
+      events: seeded.events + 1,
+      runs: seeded.runs,
+    });
+    store.close();
+  });
+
+  test("--rebuild refuses a positional --root, and the CLI leaves the rows", () => {
+    // THE MEASURED HAZARD. `--root <one project dir> --host mini --force
+    // --rebuild` deleted mini's whole ledger (1,103 events, 291 review runs),
+    // re-derived the 11 files it walked, printed "Cursors … unchanged, as
+    // required" and exited 0. The delete is scoped by host; the walk is scoped
+    // by the tree it was given.
+    expect(() => assertRebuildScope({ roots: [root], force: true })).toThrow(/--config/);
+    // ...and the second refusal, which only an EMPTY database can reach.
+    expect(() => assertRebuildScope({ roots: [], force: false })).toThrow(/--force/);
+    expect(() => assertRebuildScope({ roots: [], force: true })).not.toThrow();
+
+    // End to end, because the refusal is only worth anything if it fires before
+    // the delete does: seed a database, then run the real CLI the wrong way.
+    const dbPath = join(dir, "refuse.db");
+    const store = openStore("refuse.db");
+    backfill(store, roots());
+    const seeded = countTargets(store);
+    expect(seeded.events).toBeGreaterThan(0);
+    store.close();
+
+    const proc = Bun.spawnSync({
+      cmd: [
+        process.execPath,
+        "run",
+        join(import.meta.dir, "..", "scripts", "backfill-pipeline.ts"),
+        "--db",
+        dbPath,
+        "--root",
+        root,
+        "--host",
+        "macpro",
+        "--force",
+        "--rebuild",
+      ],
+    });
+    expect(proc.exitCode).toBe(1);
+    expect(proc.stderr.toString()).toMatch(/--rebuild deletes every/);
+
+    const after = openStore("refuse.db");
+    expect(countTargets(after)).toEqual(seeded);
+    after.close();
+  });
+
+  test("...and the CONFIG-mode rebuild still clears and re-derives", () => {
+    // The path the refusal above leaves open, run as the operator runs it:
+    // `--config`, whose roots are every configured tree under its own label.
+    const dbPath = join(dir, "cfg.db");
+    const store = openStore("cfg.db");
+    backfill(store, [{ dir: root, host: "macpro" }]);
+    const seeded = countTargets(store);
+    // A row of a host this config does not cover, to prove the delete is still
+    // scoped rather than a truncate.
+    store.upsertPipelineEvent({
+      host: "other-box",
+      sessionId: "s_other",
+      uuid: "other-1",
+      toolUseId: "",
+      seq: 0,
+      timestamp: "2026-08-06T12:00:00.000Z",
+      project: "/repo",
+      kind: "gate-review-floor",
+      prNumber: null,
+      repo: "/repo",
+      quote: "Review floor: satisfied",
+      markersVersion: 2,
+    });
+    store.close();
+
+    const cfgPath = join(dir, "cfg.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ db: dbPath, localRoot: root, localHost: "macpro" }),
+    );
+    const proc = Bun.spawnSync({
+      cmd: [
+        process.execPath,
+        "run",
+        join(import.meta.dir, "..", "scripts", "backfill-pipeline.ts"),
+        "--config",
+        cfgPath,
+        "--force",
+        "--rebuild",
+      ],
+    });
+    const out = proc.stdout.toString();
+    expect(proc.exitCode).toBe(0);
+    expect(out).toMatch(new RegExp(`--rebuild: deleted ${seeded.events} pipeline events`));
+    // The cursor claim is still made — this scratch database simply has no
+    // cursor rows to compare, which is its own line.
+    expect(out).toMatch(/^Cursors: /m);
+
+    const after = openStore("cfg.db");
+    // Everything back, at the current markers version, plus the untouched row of
+    // the host this walk never covered.
+    expect(countTargets(after)).toEqual({ events: seeded.events + 1, runs: seeded.runs });
+    expect(
+      after.db
+        .query("SELECT COUNT(*) AS n FROM pipeline_event WHERE host = 'other-box'")
+        .get(),
+    ).toEqual({ n: 1 });
+    after.close();
+  });
+
+  test("clearing with no hosts at all is refused, not an unscoped DELETE", () => {
+    // `WHERE host IN ()` is a syntax error at best and a whole-table delete at
+    // worst. No caller can produce an empty list today; the guard exists because
+    // the next refactor is what would.
+    const store = openStore("t.db");
+    backfill(store, roots());
+    const seeded = countTargets(store);
+    expect(() => clearPipelineMarkers(store, [])).toThrow(/unscoped/);
+    expect(countTargets(store)).toEqual(seeded);
     store.close();
   });
 

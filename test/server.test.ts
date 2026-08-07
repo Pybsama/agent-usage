@@ -7730,13 +7730,22 @@ describe("GET /api/pipeline", () => {
     const days = (Date.now() - Date.parse(body.since)) / 86_400_000;
     expect(days).toBeLessThan(91);
     expect(days).toBeGreaterThan(89);
-    expect(body.rulesStandardized).toBe("2026-07-30");
+    // The boundary is an INSTANT — Europe/Oslo midnight, i.e. 22:00Z the day
+    // before — beside the local date the client prints.
+    expect(body.rulesStandardized).toBe("2026-07-29T22:00:00.000Z");
+    expect(body.rulesStandardizedDate).toBe("2026-07-30");
     expect(typeof body.preStandardization).toBe("boolean");
 
     const old = await get("/api/pipeline?since=2026-01-01");
     expect((old.body as any).preStandardization).toBe(true);
     const recent = await get("/api/pipeline?since=2026-08-01");
     expect((recent.body as any).preStandardization).toBe(false);
+    // The two hours the bare-date comparison used to get wrong: a window opening
+    // at Oslo midnight on the 30th is NOT pre-standardization.
+    const boundary = await get("/api/pipeline?since=2026-07-29T22:00:00Z");
+    expect((boundary.body as any).preStandardization).toBe(false);
+    const justBefore = await get("/api/pipeline?since=2026-07-29T21:59:00Z");
+    expect((justBefore.body as any).preStandardization).toBe(true);
   });
 
   test("a rolled-over ?since= is a 400 too, exactly as the CLI rejects it", async () => {

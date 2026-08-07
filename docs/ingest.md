@@ -92,6 +92,15 @@ bun run src/main.ts report --pipeline --since 2026-07-30 --config claude-usage.j
 bun run src/main.ts report --pipeline --no-refresh --config claude-usage.json
 ```
 
+Without `--config`, `report` falls back to `claude-usage.json` **beside this
+checkout** — `DEFAULT_CONFIG_PATH` is resolved from the module's own directory,
+not from the process cwd, so the same command answers the same way from a
+worktree or a subdirectory. It used to be cwd-relative, which meant a run from
+anywhere else silently found no config, no `repoPaths` aliases and a
+cwd-relative `data/usage.db` (creating an empty one, migrations and all, in a
+bare directory). The report's header now echoes the database and config it was
+built from, so the artifact says which numbers it is.
+
 The `serve` loop's ingest tick is **quiet**: it logs only when it actually
 ingested rows, plus one heartbeat line an hour so a silent log still
 distinguishes "nothing to do" from "the loop died". `/metrics` carries the
@@ -243,8 +252,9 @@ gates on one line, and `kind` is what keeps them apart.
 | `gate-review-floor`, `gate-split-check`, `gate-campaign`, `gate-closing` | assistant **prose** | the matched line, capped at 512 B; `gate-campaign` also the `PR N/M` index |
 | `triviality` | a "review skipped: …" statement, including one written *inside* a review-floor line | the matched line |
 | `ceremony-check` | a "ceremony check: …" statement | the matched line. A **change-size** decision, not a review decision — deliberately not the same kind as `triviality` |
-| `ci-paused` | assistant prose, a Bash command, a reviewer's launch prompt, or a **publishing** heredoc body (`gh …`/`pbcopy`, never `cat > file`) | the matched line |
-| `review-launch` | a reviewer-typed **Agent** `tool_use` | the launch prompt and any `#N` in it — the prompt exists nowhere else (`agent_links.description` is 80 chars) |
+| `ci-paused` | assistant prose, a Bash command, a reviewer's launch prompt, or a **publishing** heredoc body (`gh …`/`pbcopy`, never `cat > file`) | 512 B *around* the match — the phrase is a clause deep inside a long line, and a quote cut from the front showed everything except it |
+| `review-launch` | an **Agent** `tool_use` whose `subagent_type` is a reviewer **or** whose launch prompt is a code-review brief (`isReviewLaunchPrompt`) | the launch prompt and any `#N` in it — the prompt exists nowhere else (`agent_links.description` is 80 chars) |
+| `campaign-skill` | a `/fable-orchestrate` invocation, in **both** shapes: a `Skill` `tool_use` block and the typed slash command's `<command-name>` envelope | the skill name, or the typed line. The session declaring itself a campaign |
 | `review-typed` | the user TYPED `/code-review`, in a **user** entry — the one exception to noise defense 2 | the typed line. Both CLI envelope shapes: the `<command-name>/code-review</command-name>` wrapper (28 of 43 corpus invocations, all ≤ 2026-07-24) and the bare `/code-review medium` line (the only shape since 2026-07-29) |
 
 Two columns to read carefully:
@@ -298,8 +308,26 @@ that define them:
    merely discusses the rule does not. A literal `^review floor:` matcher scores
    **0%**. `ci-paused` is the one exception to the line-opening rule — the
    mandated form is a clause inside another gate line ("… CI paused — review is
-   the only gate") — and it demands the rest of that clause, not just the two
-   words.
+   the only gate") — and it demands that clause's **consequence** within 60
+   characters (*is/are the only gate*, *the merge gate is*), not merely the word
+   "review", which took a sentence listing the repo's rules as a stated gate. It
+   is also the one gate kind kept **out** of every precision measurement and of
+   any percentage tile (`PRECISION_BEARING_GATE_KINDS` in
+   `src/pipeline-ledger.ts`): it is a session fact, true of every merge in the
+   session, not a per-merge gate. Measured over the audit window, the four prose
+   gate kinds score 100% and this one 83% → 94% after the tightening (18 rows
+   with 15 real statements, then 16 with 15), and pooling it in was the whole of
+   a ≥95% precision-bar miss. **Which population that 94% is over matters**: it
+   is the rows the ledger can see — `ci-paused` rows in sessions that also
+   *merged* something, i.e. what `pipeline_gate_event` selects (16 rows in the
+   window, 15 real). The raw `pipeline_event` table holds more, because a session
+   that only *talked* is in it too: re-counted 2026-08-07 on a production copy,
+   the same window is **18 rows through the view against 24 in the table**, and
+   the six the view drops are one session quoting the R5-7 rule at itself while
+   merging nothing. Over the raw table the share was **75%** at the same
+   measurement. Neither number is wrong; the ledger's is the one a tile can be
+   built on, because a gate in a session that shipped nothing never reaches a
+   merge row at all.
 
 A fourth defense is view-side and lands with the ledger queries: only gate events
 in sessions that **also** contain a merge-shaped event are ever counted.
@@ -309,7 +337,50 @@ in sessions that **also** contain a merge-shaped event are ever counted.
 closes a review, so every verdict-shaped entry writes and a later one supersedes
 it whole. It is fed by the **subagent** transcripts — the exact inverse of the
 searchable-text corpus's file-level exclusion, and the only sink here that reads
-their prose — and only for reviewer agent types (`code-reviewer`, `opus-finder`).
+their prose.
+
+**Who counts as a reviewer** is the same two-part rule on both sides of the
+ledger, and it has to be: the named reviewer types (`code-reviewer`,
+`opus-finder`) were created on 2026-08-03, and every fan-out before them was a
+`general-purpose` or `Explore` agent handed a review brief. So a dispatch is a
+review when its `subagent_type` is one of those **or** its launch prompt is a
+code-review brief — a reviewer ROLE in the opening sentence ("Adversarial code
+review, single angle: …", "You are a code-review finder…") or an imperative to
+review a code OBJECT ("Review PR #56 …", "Review the diff at /tmp/x.diff"). The
+verdict side asks the same question of the subagent transcript's **own first
+line**, which is the launch prompt verbatim (6,240 of 6,311 transcripts open with
+it); reading the file head rather than per-read state is what makes the answer
+survive an incremental re-read. **Both sinks read the RAW first line** — the
+backfill used the first *parsed entry*, which is the second line on a file whose
+head is truncated, and two sinks that can disagree about who is a reviewer is a
+ledger that disagrees with itself. The line is parsed whole: it was cut at 256 KB
+for a while, and a cut JSON object does not parse at all, so the reviewer was
+silently dropped — on 9% of headroom, the largest real first line being 239,790
+bytes. Measured over the audit window, exhaustively: 25 of 25 code-review
+fan-outs matched and 0 of 247 non-review dispatches did — including the 99
+`/plan-review-loop` dispatches, which review a **plan document** and do not
+satisfy the review floor, and the "applying code-review fixes" implementer
+briefs.
+
+Three refinements, each measured on the whole corpus (2026-08-07, 5,891
+`Agent`/`Task` dispatches, 5,667 of them to a non-canonical agent type) and on a
+29-brief hand-built near-miss set:
+
+* the "not a review" veto ("you are **applying** code-review fixes") reads the
+  brief's **first sentence** only. As an unconditional veto over the whole
+  300-character head it rejected real reviewers for the instruction every finder
+  brief carries — *"Adversarial code review, single angle: correctness. Do NOT
+  apply code-review fixes yourself."*
+* the role-opening rule's leading-word run may not contain a word that makes the
+  opening a **task** rather than a role (`explain`, `draft`, `rename`, `how`, …):
+  "Explain how the code review skill works" is not a review.
+* the reviewed OBJECT excludes a commit's `history`/`log`/`messages` and a
+  branch's `naming`/`convention` — documents about the work rather than the work.
+
+Net effect: **1,698 → 1,699** matched non-canonical dispatches (one gained,
+`commits` now matching alongside `commit`; none lost), while the near-miss set
+went from **11 of 29** false positives to **1**. A 20-dispatch systematic sample
+of the matched set re-read afterwards: 0 false positives.
 
 `findings_count` is resolved in five steps: an explicit "N findings" count on a
 *verdict-shaped* line (last one wins), then a **labelled clean verdict**
@@ -326,9 +397,18 @@ The launch side is a `review-launch` event; the two join at query time through
 states — a verdict with no launch still counts as a review, a launch with no
 verdict counts as **not** reviewed. And there is a third state with no row on
 either side: **a `/code-review` the user typed leaves no subagent transcript at
-all.** It is a skill span on the main transcript, derived from `message_tags` at
-query time, so a ledger view that counts reviews from these two tables alone will
-score those sessions unreviewed. Count the skill span too.
+all** — it runs inside the CLI. That is what the `review-typed` event records,
+and a ledger counting reviews from the two tables alone scores those merges
+unreviewed.
+
+**Skill spans are not a substitute for either.** A span closes at the next real
+user turn, and the CLI injects one — the "Base directory for this skill: …"
+entry — one line after the span opens, so a `Skill` tool_use tags exactly the
+message that made it (55 sessions, 55 tag rows) and a typed slash command tags
+**nothing**, because its user entry carries no usage row. That is why
+`/fable-orchestrate` gets its own `campaign-skill` event: 33 of the corpus's 91
+invocations are typed, 6 of the 21 in the audit window, and every one of those
+sessions reported as ad-hoc.
 
 Two bounds worth knowing when reading these tables, both measured — the numbers
 themselves live in one place, `PIPELINE_CORPUS_MEASURED` in
@@ -387,14 +467,45 @@ bump leaves a mixed table on purpose (`src/store.ts`, `upsertPipelineEvent`).
 **A new event KIND needs a `--force` re-walk to reach history**, and that is the
 one thing insert-if-absent does give you: a kind that did not exist has no rows
 to be absent from, so the re-walk adds them everywhere without rewriting a
-single existing row. `review-typed` (markers version 3) is the current example —
-until the re-walk runs, no historical merge shows a typed `/code-review`. What a
-re-walk does **not** do is correct a row whose columns the extractor now derives
-differently: the same version-3 bump fixed the `repo` of a `cd <path> && gh pr
+single existing row. `review-typed` (markers version 3) and `campaign-skill`
+(version 4) are the examples — until the re-walk runs, no historical merge shows
+a typed `/code-review` and no typed `/fable-orchestrate` session reads as a
+campaign.
+
+What a re-walk does **not** do is correct a row whose columns the extractor now
+derives differently: the version-3 bump fixed the `repo` of a `cd <path> && gh pr
 merge` command (24 of the 25 stored merges with that shape named the session's
-own project), and those rows keep their old `repo` because their key already
-exists. The ledger recovers the common case anyway, by agreeing the repo across
-the events of one Bash block.
+own project) and those rows kept their old `repo`, because their key already
+exists. On the production corpus that was 3,033 of 4,859 offers stepped over.
+
+```bash
+make backup
+make backfill-pipeline ARGS="--force --rebuild"   # after a marker RULE changed
+```
+
+**`--rebuild` deletes this walk's hosts' rows from both tables first**, so the
+walk re-derives them at the current `PIPELINE_MARKERS_VERSION`. It is the
+invocation to use after any version bump, and it requires `--force` as well.
+Both tables are DERIVED and every row is re-derivable from the transcripts
+**still on disk**: a marker whose transcript has since been deleted (or dropped
+from the rsync'd remote tree) does not come back, which is the whole reason
+`make backup` comes first.
+
+**`--rebuild` is `--config`-only and refuses a positional `--root`.** The delete
+is scoped by HOST — the finest scope these rows carry — while the walk is scoped
+by the roots it was given, so a one-tree walk would delete far more than it
+re-derives. Measured before the refusal existed: `--root <one project dir>
+--host mini --force --rebuild` deleted all **1,103** of mini's events and **291**
+review runs, re-derived 11 files' worth, printed "Cursors … unchanged, as
+required" and exited **0**. To rebuild from one tree, point `--db` at a fresh
+scratch file instead of clearing an existing one.
+
+The version stamp is now **read**, not only written: `report --pipeline` and
+`GET /api/pipeline` carry `MIN(markers_version)` over the window for both tables
+and say so in one line when it is behind the code's own version. `review_run`
+carries the stamp too (schema `user_version` 6) — the reviewer rules change on
+both sides at once, so a stamp on `pipeline_event` alone answered half the
+question.
 
 Expect that run to **insert rows for days that were already ingested**, rather
 than the ~0 an idempotent walk suggests: the live ingest is incremental and
@@ -405,7 +516,8 @@ halves. New rows are the point.
 Use `--config` and not `--root` for anything real: `--root` walks the one tree it
 is handed (the local root alone is 807 of 2,915 events on this machine) and
 produces output indistinguishable from a full run. It exists for scratch
-databases and fixtures, and the script prints a note saying so when it is used.
+databases and fixtures, and the script prints a note saying so when it is used —
+and refuses outright when it is combined with `--rebuild`.
 
 It shares the walk, the argument rules and the cursor guard with
 `scripts/backfill-search.ts` — including that `--root` **requires `--host`** —

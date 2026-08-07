@@ -29,7 +29,11 @@ import {
   type SessionMeta,
   type UsageRow,
 } from "./parse";
-import type { PipelineEvent, ReviewRun } from "./pipeline-markers";
+import {
+  PIPELINE_MARKERS_VERSION,
+  type PipelineEvent,
+  type ReviewRun,
+} from "./pipeline-markers";
 import {
   CAMPAIGN_SKILL,
   type LedgerConfirm,
@@ -379,14 +383,22 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_event_tool_use ON pipeline_event(tool_us
 -- findings_count 0 means a review that stated a CLEAN verdict; NULL means the
 -- prose was verdict-shaped with nothing countable in it. The two must not be
 -- read as the same thing -- NULL is the "we cannot tell" state.
+--
+-- markers_version is PIPELINE_MARKERS_VERSION as of extraction, exactly as on
+-- pipeline_event. It is on BOTH tables because the verdict rules move with the
+-- launch rules -- the v4 round changed who counts as a reviewer on both sides at
+-- once -- so a stamp on one table alone can only ever answer half of "were these
+-- rows produced by the current extractor". NULL on a row written before the
+-- column existed, which the readers count as 0 (i.e. stale).
 CREATE TABLE IF NOT EXISTS review_run (
-  agent_id       TEXT PRIMARY KEY,
-  host           TEXT NOT NULL,
-  session_id     TEXT,
-  timestamp      TEXT NOT NULL,
-  findings_count INTEGER,
-  empirical      INTEGER NOT NULL DEFAULT 0,
-  verdict_quote  TEXT NOT NULL
+  agent_id        TEXT PRIMARY KEY,
+  host            TEXT NOT NULL,
+  session_id      TEXT,
+  timestamp       TEXT NOT NULL,
+  findings_count  INTEGER,
+  empirical       INTEGER NOT NULL DEFAULT 0,
+  verdict_quote   TEXT NOT NULL,
+  markers_version INTEGER
 );
 
 -- A git-log CONFIRMATION that a composed squash message actually landed: the
@@ -1357,17 +1369,18 @@ export class SqliteStore
     this.upsertReviewRunStmt = this.db.query(
       `INSERT INTO review_run
          (agent_id, host, session_id, timestamp, findings_count, empirical,
-          verdict_quote)
+          verdict_quote, markers_version)
        VALUES
          ($agent_id, $host, $session_id, $timestamp, $findings_count, $empirical,
-          $verdict_quote)
+          $verdict_quote, $markers_version)
        ON CONFLICT(agent_id) DO UPDATE SET
          host = excluded.host,
          session_id = excluded.session_id,
          timestamp = excluded.timestamp,
          findings_count = excluded.findings_count,
          empirical = excluded.empirical,
-         verdict_quote = excluded.verdict_quote
+         verdict_quote = excluded.verdict_quote,
+         markers_version = excluded.markers_version
        WHERE excluded.timestamp > review_run.timestamp`,
     );
     // Newest scrape wins, unconditionally: a refresh re-reads a repo whose
@@ -1450,6 +1463,12 @@ export class SqliteStore
       name: "absolutize-paths",
       phase: "post-schema",
       run: (s) => s.migratePathBase(),
+    },
+    {
+      version: 6,
+      name: "review-run-markers-version",
+      phase: "post-schema",
+      run: (s) => s.migrateReviewRunMarkersVersion(),
     },
   ];
 
@@ -1716,6 +1735,44 @@ export class SqliteStore
         return true;
       }
       this.db.exec("ALTER TABLE agent_links ADD COLUMN description TEXT");
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return true;
+  }
+
+  /**
+   * Sixth upgrade: add `review_run.markers_version`, the other half of the
+   * extractor stamp.
+   *
+   * WHY IT IS WORTH A MIGRATION on a table that a `--rebuild` refills anyway:
+   * the stamp exists so a reader can tell rows an old extractor wrote from rows
+   * the current one did, and until now it could only answer that for
+   * `pipeline_event`. The reviewer rules changed on BOTH sides in the same round
+   * (v4 made a launch prompt's SHAPE part of who counts as a reviewer, on the
+   * parent's `Agent` block and on the subagent's own first line), so a stale
+   * `review_run` and a current `pipeline_event` is a real, reachable state and
+   * the report has no way to say so.
+   *
+   * RUNS AFTER SCHEMA, like its two predecessors and for the same reason:
+   * `hasColumn` is false for a table that does not exist, so an ALTER among the
+   * pre-SCHEMA steps would throw `no such table` on any DB older than the
+   * ledger. Existing rows keep NULL, which every reader counts as "older than
+   * the stamp" — which is exactly what they are. NO CURSOR RESET: the column is
+   * forward-only and `--rebuild` is how history gets it.
+   */
+  private migrateReviewRunMarkersVersion(): boolean {
+    if (this.hasColumn("review_run", "markers_version")) return true;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.hasColumn("review_run", "markers_version")) {
+        this.db.exec("COMMIT");
+        return true;
+      }
+      this.db.exec("ALTER TABLE review_run ADD COLUMN markers_version INTEGER");
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
@@ -2184,6 +2241,7 @@ export class SqliteStore
       // convention by every consumer of this table.
       $empirical: run.empirical ? 1 : 0,
       $verdict_quote: run.verdictQuote,
+      $markers_version: run.markersVersion,
     });
   }
 
@@ -2533,14 +2591,21 @@ export class SqliteStore
       )
       .all() as LedgerConfirm[];
 
-    // The campaign FALLBACK, from `message_tags` — DERIVED at query time, never
-    // a new event kind. A `fable-orchestrate` skill span closes at the next real
-    // user turn while a campaign runs for hours, so the span proves a campaign
-    // STARTED and says nothing about how far it reached; the module uses the
-    // campaign-gate marker first and this only for a session with no marker.
-    // (The typed `/code-review` used to be derived the same way and is now a
-    // timestamped event: the CLI stopped emitting the `<command-name>` envelope
-    // the span keys on, so the derivation had been dead since 2026-07-29.)
+    // The campaign FALLBACK, from BOTH sources, unioned. A `fable-orchestrate`
+    // skill span closes at the next real user turn while a campaign runs for
+    // hours, so either source proves a campaign STARTED and says nothing about
+    // how far it reached; the module uses the campaign-gate marker first and
+    // this only for a session with no marker.
+    //
+    // TWO sources because the skill TAGS see only half the invocations: a tag is
+    // written for a message that carries a usage row, inside a span that the
+    // CLI's injected skill preamble closes one line after it opens, so a `Skill`
+    // tool_use tags exactly one message and a TYPED `/fable-orchestrate` tags
+    // nothing at all. 6 of the 21 campaign sessions in the audit window are
+    // typed — including 55a78b33, which ran a three-PR muninn campaign and
+    // reported as ad-hoc. The `campaign-skill` marker event records both shapes;
+    // the tag query stays as the fallback for sessions ingested before it
+    // existed and not yet re-scanned.
     const sessionsTagged = (name: string): Set<string> =>
       new Set(
         bySession<{ s: string }>(
@@ -2552,6 +2617,12 @@ export class SqliteStore
           [name],
         ).map((r) => r.s),
       );
+    const sessionsWithCampaignMarker = new Set(
+      bySession<{ s: string }>(
+        `SELECT DISTINCT session_id AS s FROM pipeline_event
+          WHERE kind = 'campaign-skill' AND session_id IN (${holes})`,
+      ).map((r) => r.s),
+    );
 
     const sessionTitles = new Map<string, string>();
     for (const r of bySession<{ s: string; title: string }>(
@@ -2560,15 +2631,39 @@ export class SqliteStore
       sessionTitles.set(r.s, r.title);
     }
 
+    // The age of the rows this report is about to be built from — see
+    // `MarkersVersionSpread`. Over the WINDOW rather than the whole table: a
+    // 2026-06 row extracted by v1 says nothing about whether the audited week
+    // needs a rebuild, and a caveat that never clears is a caveat nobody reads.
+    // COALESCE, because a row written before the column existed is stale by
+    // definition and MIN would otherwise skip it.
+    const floor = (table: string): number | null =>
+      (
+        this.db
+          .query(
+            `SELECT MIN(COALESCE(markers_version, 0)) AS v FROM ${table}
+              WHERE timestamp >= ?1`,
+          )
+          .get(contextFrom) as { v: number | null }
+      ).v;
+
     return {
       merges,
       gates,
       reviewTyped,
       reviews,
       confirms,
-      campaignSessions: sessionsTagged(CAMPAIGN_SKILL),
+      campaignSessions: new Set([
+        ...sessionsTagged(CAMPAIGN_SKILL),
+        ...sessionsWithCampaignMarker,
+      ]),
       repoAliases: repoAliasMap(opts.repoPaths),
       sessionTitles,
+      markersVersion: {
+        events: floor("pipeline_event"),
+        runs: floor("review_run"),
+        current: PIPELINE_MARKERS_VERSION,
+      },
       sinceIso,
     };
   }

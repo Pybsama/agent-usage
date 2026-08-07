@@ -124,10 +124,14 @@ import {
 import { MERGE_CONFIRM_STALE_CAVEAT } from "./merge-confirm";
 import {
   buildPipelineLedger,
+  markersVersionCaveat,
   parsePipelineSince,
+  PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED,
+  PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
   PIPELINE_DEFAULT_DAYS,
   PIPELINE_MAX_DAYS,
   PIPELINE_RULES_STANDARDIZED,
+  PIPELINE_RULES_STANDARDIZED_DATE,
 } from "./pipeline-ledger";
 import {
   capQuery,
@@ -1526,8 +1530,26 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // scoring sessions against rules that did not exist yet, and the client
         // has to be able to say so: `?days=365` reported 666 "silently
         // unreviewed" merges, essentially all of them pre-rules.
-        preStandardization: sinceIso < `${PIPELINE_RULES_STANDARDIZED}T00:00:00.000Z`,
+        // The constant is an INSTANT (Europe/Oslo midnight, which is 22:00Z the
+        // day before), so the comparison no longer builds one out of a bare date
+        // and no longer drew the line two hours late.
+        preStandardization: sinceIso < PIPELINE_RULES_STANDARDIZED,
         rulesStandardized: PIPELINE_RULES_STANDARDIZED,
+        rulesStandardizedDate: PIPELINE_RULES_STANDARDIZED_DATE,
+        // ...and the LATER boundary that belongs to the campaign line alone: the
+        // compressed "campaign gate PR N/M:" shape was standardized a week after
+        // the rest, so a campaign card older than this has NO DATA about it
+        // rather than a violation (`CampaignCard.preStandardPhrase` says which
+        // cards those are).
+        campaignPhraseStandardized: PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED,
+        campaignPhraseStandardizedDate: PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
+        // How OLD the rows behind these numbers are. `markers_version` was
+        // written by both sinks and read by nobody, so a database half-extracted
+        // by an older rule set rendered byte-identically to a rebuilt one; the
+        // caveat string is the ledger's own, so the panel and the CLI report say
+        // the same sentence.
+        markersVersion: ledger.markersVersion,
+        markersVersionCaveat: markersVersionCaveat(ledger.markersVersion),
         compliance: ledger.compliance,
         campaigns: ledger.campaigns,
         merges: ledger.merges,

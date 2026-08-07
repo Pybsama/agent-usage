@@ -186,6 +186,16 @@ export function collectFiles(roots: RootConfig[], opts: CollectOptions = {}): Pe
 export interface FileEntries {
   ctx: ParseContext;
   entries: unknown[];
+  /**
+   * The file's RAW first line, unparsed and possibly not JSON at all.
+   *
+   * `entries[0]` is not the same fact: unparseable lines are skipped, so on a
+   * file with a corrupt head `entries[0]` is the SECOND line. The live scanner
+   * asks the same question of the raw first line (`isReviewerTranscriptHead`),
+   * and the two sinks must not be able to disagree about whether a transcript
+   * was launched as a reviewer — so the raw line is what both of them read.
+   */
+  firstLine: string;
 }
 
 /**
@@ -217,12 +227,13 @@ export function readEntries(f: PendingFile): FileEntries | null {
     host: f.host,
   };
   const entries: unknown[] = [];
-  for (const line of text.split("\n")) {
+  const lines = text.split("\n");
+  for (const line of lines) {
     if (!line) continue;
     const entry = parseEntry(line);
     if (entry) entries.push(entry);
   }
-  return { ctx, entries };
+  return { ctx, entries, firstLine: lines[0] ?? "" };
 }
 
 /** Every searchable record one transcript file yields. */

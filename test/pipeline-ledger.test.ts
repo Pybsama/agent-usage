@@ -12,15 +12,18 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
+import { PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 import {
   buildPipelineLedger,
   type LedgerConfirm,
   type LedgerEvent,
   type LedgerInput,
   type LedgerReview,
+  markersVersionCaveat,
   parsePipelineSince,
   PIPELINE_AFTER_PENALTY,
   PIPELINE_ASSOC_WINDOW_SEC,
+  PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
   renderPipelineMarkdown,
   repoAliasMap,
 } from "../src/pipeline-ledger";
@@ -414,6 +417,64 @@ describe("one Bash block is one merge", () => {
     expect(l.merges[0]!.state).toBe("merged");
   });
 
+  test("two BLOCKS seconds apart that disagree about the repo are one merge", () => {
+    // Session 05c4a046, mimir#2 — the shape the same-block fix could not reach.
+    // The squash message was composed standing in muninn (no `cd`, so the repo
+    // falls back to the session's own project) and the merge ran in the next
+    // block as `cd /mimir && gh pr merge 2`. Two `tool_use_id`s, two keys, and
+    // the ledger reported a mimir merge as muninn#2. `gh` confirms mimir#2
+    // landed at 10:31:43Z, 4 s after the command.
+    const comp = ev("squash-composed", 0, {
+      prNumber: 2,
+      toolUseId: "tu_c",
+      repo: "/muninn",
+      project: "/muninn",
+      quote: "Plan status D — fold, backfill 145 plans (#2)",
+    });
+    const cmd = ev("merge-cmd", 15, {
+      prNumber: 2,
+      mergeOk: 1,
+      toolUseId: "tu_m",
+      repo: "/mimir",
+      project: "/muninn",
+    });
+    const l = ledger({ merges: [comp, cmd] });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.repo).toBe("/mimir");
+    expect(l.merges[0]!.state).toBe("merged");
+    // The composition's subject rides along, so a confirmation can still match
+    // it by subject rather than by the reused `(#N)` alone.
+    expect(l.merges[0]!.via).toBe("merge-cmd");
+  });
+
+  test("...but two COMMANDS, or two blocks an hour apart, are two merges", () => {
+    // Repos mint `#N` independently, so the same number in two repos is two
+    // merges whenever both blocks actually ran a merge...
+    const two = ledger({
+      merges: [
+        ev("merge-cmd", 0, { prNumber: 2, mergeOk: 1, toolUseId: "tu_1", repo: "/mimir", project: "/muninn" }),
+        ev("merge-cmd", 20, { prNumber: 2, mergeOk: 1, toolUseId: "tu_2", repo: "/huginn", project: "/muninn" }),
+      ],
+    });
+    expect(two.merges.map((m) => m.repo).sort()).toEqual(["/huginn", "/mimir"]);
+    // ...and a composition and a command far enough apart are not one merge
+    // either: meadow#313's two blocks are 98 minutes apart and are reconciled
+    // by the repo ALIASES instead (the test above), never by proximity.
+    const far = ledger({
+      merges: [
+        ev("squash-composed", 0, { prNumber: 2, toolUseId: "tu_c", repo: "/muninn", project: "/muninn" }),
+        ev("merge-cmd", PIPELINE_ASSOC_WINDOW_SEC + 60, {
+          prNumber: 2,
+          mergeOk: 1,
+          toolUseId: "tu_m",
+          repo: "/mimir",
+          project: "/muninn",
+        }),
+      ],
+    });
+    expect(far.merges).toHaveLength(2);
+  });
+
   test("two bare merges in one block are still one merge", () => {
     // The dedup key is the BLOCK, so a command that merges and then composes
     // cannot become two rows even with no PR number to key on.
@@ -424,6 +485,121 @@ describe("one Bash block is one merge", () => {
       ],
     });
     expect(l.merges).toHaveLength(1);
+  });
+
+  test("a merge run out of a scratch worktree is a merge in the REPO", () => {
+    // claude-usage #88, session 25505094: the squash message was composed
+    // standing in the checkout and the merge ran as
+    // `cd /private/tmp/claude-501/…/scratchpad/ci-lint-fix && gh pr merge 88`.
+    // The `cd` is explicit and the command is the one that got a `merge-ok`, so
+    // both of the old precedence steps picked it — and the ledger reported a
+    // repo called `ci-lint-fix`, which `merge_confirm` then could not resolve.
+    const scratch =
+      "/private/tmp/claude-501/-Users-rune-source-private-claude-usage/" +
+      "25505094-1434-4f3c-8110-5741f16d231a/scratchpad/ci-lint-fix";
+    const comp = ev("squash-composed", 0, {
+      prNumber: 88,
+      toolUseId: "tu_c",
+      repo: "/Users/rune/source/private/claude-usage",
+      project: "/Users/rune/source/private/claude-usage",
+      quote: "Install shellcheck authenticated in CI, not anonymously (#88)",
+    });
+    const cmd = ev("merge-cmd", 19, {
+      prNumber: 88,
+      mergeOk: 1,
+      toolUseId: "tu_m",
+      repo: scratch,
+      project: "/Users/rune/source/private/claude-usage",
+    });
+    const l = ledger({ merges: [comp, cmd] });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.repo).toBe("/Users/rune/source/private/claude-usage");
+    expect(l.merges[0]!.state).toBe("merged");
+    // ...and the same on its own, with no composition to reconcile against: the
+    // block falls back to the entry's project rather than keeping the scratch
+    // path, which is what makes the row confirmable at all.
+    const alone = ledger({ merges: [cmd] });
+    expect(alone.merges[0]!.repo).toBe("/Users/rune/source/private/claude-usage");
+  });
+
+  test("a `.claude/worktrees` copy folds onto its checkout, both sides", () => {
+    const l = ledger({
+      merges: [
+        ev("squash-composed", 0, {
+          prNumber: 9,
+          toolUseId: "tu_c",
+          repo: "/repo/.claude/worktrees/agent-abc",
+          project: "/repo/.claude/worktrees/agent-abc",
+          quote: "Do the thing (#9)",
+        }),
+        ev("merge-cmd", 10, {
+          prNumber: 9,
+          mergeOk: 1,
+          toolUseId: "tu_m",
+          repo: "/repo",
+          project: "/repo/.claude/worktrees/agent-abc",
+        }),
+      ],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.repo).toBe("/repo");
+  });
+
+  test("an EXPLICIT repo beats a merge-ok whose repo merely fell back", () => {
+    // The precedence inversion: `merge-ok` was asked first, so the step that
+    // prefers an explicitly-named repo could never be reached when the confirmed
+    // command's own repo had fallen back to the session's project. A `merge-ok`
+    // says where the command RAN, not which repo it was aimed at.
+    const comp = ev("squash-composed", 0, {
+      prNumber: 2,
+      toolUseId: "tu_c",
+      repo: "/repoB",
+      project: "/repoA",
+      quote: "Composed in the repo it names (#2)",
+    });
+    const cmd = ev("merge-cmd", 30, {
+      prNumber: 2,
+      mergeOk: 1,
+      toolUseId: "tu_m",
+      repo: "/repoA",
+      project: "/repoA",
+    });
+    const l = ledger({ merges: [comp, cmd] });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.repo).toBe("/repoB");
+    expect(l.merges[0]!.state).toBe("merged");
+  });
+
+  test("two blocks that each NAME a repo are two merges, not one", () => {
+    // Repos mint `#N` independently, so a merge of #118 in one repo and a
+    // composition of #118's message in another — both explicit, both inside the
+    // association window — are two merges. Folding them reported one row in the
+    // wrong repo and put the other's gates and verdicts on it.
+    const cmd = ev("merge-cmd", 0, {
+      prNumber: 118,
+      mergeOk: 1,
+      toolUseId: "tu_m",
+      repo: "/repoA",
+      project: "/repoC",
+    });
+    const comp = ev("squash-composed", 120, {
+      prNumber: 118,
+      toolUseId: "tu_c",
+      repo: "/repoB",
+      project: "/repoC",
+      quote: "The other repo's own #118 (#118)",
+    });
+    const l = ledger({ merges: [cmd, comp] });
+    expect(l.merges).toHaveLength(2);
+    expect(l.merges.map((m) => m.repo).sort()).toEqual(["/repoA", "/repoB"]);
+    // ...and they are still ONE merge when the two names are two spellings of
+    // one checkout, which is what the aliases are for (meadow#313).
+    const one = ledger({
+      merges: [cmd, comp],
+      repoAliases: repoAliasMap({ "/repoB": "/repoA" }),
+    });
+    expect(one.merges).toHaveLength(1);
+    expect(one.merges[0]!.repo).toBe("/repoA");
   });
 });
 
@@ -577,6 +753,41 @@ describe("mode, campaigns and compliance", () => {
     expect(l.campaigns[0]!.merges).toBe(1);
   });
 
+  test("a campaign older than the phrase reports NO DATA, not a violation", () => {
+    // The compressed campaign line was standardized on 2026-08-07 (claude-skills
+    // b1f080f); before it, campaigns wrote "**Pre-merge gate**" and "Landing
+    // gate:", so the anchor scores 1 row EVER and the closing gate 0. That is
+    // missing data, and a card that renders it as 0-of-N is asserting compliance
+    // it cannot know. The fixture epoch is 2026-08-06, i.e. the day before.
+    const before = ledger({ merges: [merged(0, 10)], campaignSessions: new Set(["s1"]) });
+    expect(before.campaigns[0]!.preStandardPhrase).toBe(true);
+    const md = renderPipelineMarkdown(before, {
+      generatedAt: at(0),
+      sinceIso: at(-3600),
+    });
+    expect(md).toContain(
+      `- closing gate: no data before ${PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE} (phrase standardized)`,
+    );
+    expect(md).not.toContain("closing gate: **not stated**");
+    // The floor line carries the caveat too: on a pre-phrase card the compressed
+    // line IS the floor statement, so "0/1" and "no data" are the same absence.
+    expect(md).toContain("review floor stated 0/1 (campaign-line channel: no data before");
+    // The boundary is an INSTANT in Europe/Oslo, not a bare UTC date: a campaign
+    // that ended at 00:30 Oslo on the 7th (22:30Z on the 6th) HAD the phrase.
+    const evening = ledger({
+      merges: [merged(0, 10, { timestamp: "2026-08-06T22:30:00.000Z" })],
+      campaignSessions: new Set(["s1"]),
+    });
+    expect(evening.campaigns[0]!.preStandardPhrase).toBe(false);
+    // ...and a campaign that ran after the boundary is scored normally: it had
+    // the rule, so a missing line is a missing line.
+    const after = ledger({
+      merges: [merged(0, 10, { timestamp: "2026-08-07T09:00:00.000Z" })],
+      campaignSessions: new Set(["s1"]),
+    });
+    expect(after.campaigns[0]!.preStandardPhrase).toBe(false);
+  });
+
   test("the split check is counted per SESSION at the 2nd PR, not per merge", () => {
     // A three-merge session that stated the check once, at the 2nd merge, is
     // compliant. Counting per merge would score it 1/3 forever.
@@ -666,6 +877,52 @@ describe("the exact assignment, the alarm, and the window guards", () => {
     expect(renderPipelineMarkdown(l, { generatedAt: "x", sinceIso: "y" })).toContain(
       "yes (-5s) + skip",
     );
+  });
+
+  test("the report says which database and config it was built from", () => {
+    // The same command in two directories produced two different reports and
+    // neither said so: the config decides the database AND the repo aliases.
+    const l = ledger({ merges: [merged(0, 10)] });
+    const named = renderPipelineMarkdown(l, {
+      generatedAt: "x",
+      sinceIso: "y",
+      dbPath: "/data/usage.db",
+      configPath: "/repo/claude-usage.json",
+    });
+    expect(named).toContain("Source: `/data/usage.db`, config `/repo/claude-usage.json`.");
+    const configless = renderPipelineMarkdown(l, {
+      generatedAt: "x",
+      sinceIso: "y",
+      dbPath: "/data/usage.db",
+      configPath: null,
+    });
+    expect(configless).toContain("config **none** (no repo aliases)");
+  });
+
+  test("rows an older extractor wrote are CALLED OUT, not silently mixed in", () => {
+    // `markers_version` was written by both sinks and read by nobody: a table
+    // deliberately mixed at v2/v3/v4 rendered byte-identically to a rebuilt one.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      markersVersion: { events: 2, runs: 4, current: 4 },
+    });
+    const md = renderPipelineMarkdown(l, { generatedAt: "x", sinceIso: "y" });
+    expect(md).toContain("**Marker versions:**");
+    expect(md).toContain("pipeline_event at v2");
+    expect(md).toContain('--force --rebuild');
+    expect(md).not.toContain("review_run at v4");
+    // ...and a ledger whose rows are all current says nothing at all.
+    const current = ledger({
+      merges: [merged(0, 10)],
+      markersVersion: { events: 4, runs: 4, current: 4 },
+    });
+    expect(markersVersionCaveat(current.markersVersion)).toBeNull();
+    expect(
+      renderPipelineMarkdown(current, { generatedAt: "x", sinceIso: "y" }),
+    ).not.toContain("Marker versions");
+    // An empty table is not a stale one.
+    expect(markersVersionCaveat({ events: null, runs: null, current: 4 })).toBeNull();
+    expect(markersVersionCaveat(null)).toBeNull();
   });
 
   test("a malformed timestamp does not pass the window check", () => {
@@ -940,6 +1197,66 @@ describe("the SQL half: views and pipelineLedgerInput", () => {
     expect(l.merges[0]!.state).toBe("merged");
     expect(l.merges[0]!.gates["gate-review-floor"]?.deltaSec).toBe(-20);
     expect(l.compliance.silentUnreviewed).toBe(0);
+    store.close();
+  });
+
+  test("both sinks stamp their extractor version, and the ledger reads it", () => {
+    // The stamp was write-only on `pipeline_event` and absent from `review_run`,
+    // so a database half-extracted by an older rule set could not be told from a
+    // rebuilt one on either table. The seed writes v2 events.
+    const store = seed();
+    store.upsertReviewRun({
+      agentId: "ag1",
+      host: "mini",
+      sessionId: "s_merge",
+      timestamp: at(-30),
+      findingsCount: 0,
+      empirical: true,
+      verdictQuote: "Verdict: no findings",
+      markersVersion: 3,
+    });
+    expect(
+      store.db.query("SELECT markers_version FROM review_run WHERE agent_id = 'ag1'").get(),
+    ).toEqual({ markers_version: 3 });
+
+    const input = store.pipelineLedgerInput(at(-3600));
+    expect(input.markersVersion).toEqual({
+      events: 2,
+      runs: 3,
+      current: PIPELINE_MARKERS_VERSION,
+    });
+    const caveat = markersVersionCaveat(buildPipelineLedger(input).markersVersion);
+    expect(caveat).toContain("pipeline_event at v2");
+    expect(caveat).toContain("review_run at v3");
+    store.close();
+  });
+
+  test("a campaign-skill event makes the session a campaign, with no skill tag", () => {
+    // The half the `message_tags` query cannot see: a TYPED `/fable-orchestrate`
+    // tags nothing (its user entry has no usage row to tag), so 6 of the audit
+    // window's 21 campaign sessions — 55a78b33 among them, three muninn PRs —
+    // reported as ad-hoc. This seeded store has no `message_tags` row at all.
+    const store = seed();
+    expect(buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).merges[0]!.mode).toBe(
+      "ad-hoc",
+    );
+    store.upsertPipelineEvent({
+      host: "mini",
+      sessionId: "s_merge",
+      uuid: "cs1",
+      toolUseId: "",
+      seq: 0,
+      timestamp: at(-1800),
+      project: "/repo",
+      kind: "campaign-skill",
+      prNumber: null,
+      repo: null,
+      quote: "<command-name>/fable-orchestrate</command-name>",
+      markersVersion: 4,
+    });
+    const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
+    expect(l.merges[0]!.mode).toBe("campaign");
+    expect(l.campaigns).toHaveLength(1);
     store.close();
   });
 

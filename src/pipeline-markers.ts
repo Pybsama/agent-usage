@@ -37,6 +37,12 @@ import {
   truncateMessageText,
   type ParseContext,
 } from "./parse";
+// The campaign skill's NAME, from the ledger — one spelling for the marker that
+// records an invocation and for the query that reads the skill tags. The
+// dependency runs this way round on purpose: the ledger is pure and imports
+// nothing, and a second string literal here is exactly the kind of drift the
+// version stamp at the top of this file exists to prevent.
+import { CAMPAIGN_SKILL } from "./pipeline-ledger";
 import { normalizeProject } from "./project";
 
 /**
@@ -56,8 +62,24 @@ import { normalizeProject } from "./project";
  * consumed rather than of the verb, which cut the `&&` in half and lost the
  * `cd`. 24 of the 25 stored merges whose command has that shape recorded the
  * session's own project instead of the repo they merged in.
+ *
+ * 4 — the acceptance fix round: reviewer launches recognised by the launch
+ * PROMPT'S SHAPE as well as by agent type (`isReviewLaunchPrompt`), the same
+ * rule applied to the verdict side through the subagent transcript's own first
+ * line, the `campaign-skill` kind (a `/fable-orchestrate` the skill-tag
+ * derivation could not see), and a tightened `CI_PAUSED_RE` that demands the
+ * mandated clause's CONSEQUENCE rather than the word "review".
+ *
+ * 5 — the review round on top of it, all four changes to WHO IS A REVIEWER or
+ * WHAT IS A CAMPAIGN: the anti-review veto reads the brief's first SENTENCE
+ * (every finder brief carries "do NOT apply code-review fixes" in its
+ * instructions and was being rejected for it), the role-opening rule refuses a
+ * leading run that makes the opening a task, the reviewed OBJECT excludes a
+ * commit's history and a branch's naming convention, and the campaign skill is
+ * matched case-insensitively with a `plugin:`/scoped prefix allowed. The stamp
+ * also reaches `review_run` from this version on.
  */
-export const PIPELINE_MARKERS_VERSION = 3;
+export const PIPELINE_MARKERS_VERSION = 5;
 
 /**
  * The other end of the contract, pinned to a commit. Grep for this string when a
@@ -113,6 +135,29 @@ export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ b1f080f
  * REVIEW LAUNCHES — 152, of which 18 carried a campaign INDEX or a branch slug's
  * digits where a GitHub PR number belongs. `LAUNCH_PR_RE`'s `#` requirement
  * takes that to 0, at 147 of 152 still carrying a number.
+ *
+ * WHO IS A REVIEWER (the v4 round) — 6,009 `Agent`/`Task` dispatches in the
+ * corpus, 5,787 of them to an agent type that is not a named reviewer. The
+ * prompt-shape half of the gate (`isReviewLaunchPrompt`) takes 1,736 of those
+ * 5,787, and inside the audit window it is exhaustive: 25 of 25 code-review
+ * fan-outs, 0 of 247 non-review dispatches. Across the whole corpus that turned
+ * 204 `review_run` rows into 1,155, and inside the window it took the ledger
+ * from 78 reviewed merges to 85 and from 4 silent-unreviewed alarms to 1 — the
+ * three that went were false.
+ *
+ * ...RE-SWEPT for v5 over the MAIN transcripts of both trees: 5,891 dispatches,
+ * 5,667 non-canonical, 1,698 matched before the v5 tightenings and 1,699 after —
+ * one GAINED ("Review a set of changes (3 commits, …)", which `\bcommits?\b` now
+ * reaches) and none lost, including the "Read-only code review (do NOT edit any
+ * files)" openings that a word-boundary stoplist would have eaten. On a
+ * 29-brief hand-built near-miss set the same changes took the false positives
+ * from 11 to 1 with 0 of 15 real briefs lost, and a 20-dispatch systematic
+ * re-sample of the matched set found none.
+ *
+ * CAMPAIGNS — 91 `/fable-orchestrate` invocations in 89 sessions, of which 33
+ * are TYPED slash commands (6 of the 21 inside the audit window). The skill-tag
+ * derivation sees none of those: 55 sessions carry a tag, one row each, always
+ * the assistant message that made a `Skill` tool_use call. Hence `campaign-skill`.
  */
 export const PIPELINE_CORPUS_MEASURED = "2026-08-07";
 
@@ -191,6 +236,23 @@ export type PipelineEventKind =
   /** A "ceremony check: …" statement — about CHANGE SIZE, not about review. */
   | "ceremony-check"
   | "ci-paused"
+  /**
+   * A `/fable-orchestrate` invocation — the session declaring itself a CAMPAIGN,
+   * in both shapes the CLI produces (a `Skill` tool_use block, and the typed
+   * slash command's `<command-name>` envelope).
+   *
+   * It exists because the skill-TAG derivation cannot see half of them. A tag is
+   * written only for a message that carries a usage row, and only while the
+   * skill's span is open — and the span closes one line after it opens, at the
+   * CLI's injected "Base directory for this skill: …" user entry. So a `Skill`
+   * tool_use invocation tags exactly the one assistant message that made it
+   * (55 sessions, 55 tag rows in the corpus), and a TYPED `/fable-orchestrate`
+   * tags nothing at all: its user entry has no usage row. 33 of the 91
+   * invocations in the corpus are typed, 6 of the 21 in the audit window —
+   * among them session 55a78b33, which ran a three-PR muninn campaign and
+   * reported as ad-hoc.
+   */
+  | "campaign-skill"
   /** A reviewer-typed Agent tool_use block, from the launching (parent) side. */
   | "review-launch"
   /**
@@ -234,6 +296,14 @@ export interface ReviewRun {
   empirical: boolean;
   /** The verdict line, capped at `PIPELINE_QUOTE_MAX_BYTES`. */
   verdictQuote: string;
+  /**
+   * `PIPELINE_MARKERS_VERSION` at the time the row was extracted — the same
+   * stamp `PipelineEvent` carries, and on this table for the same reason. The
+   * reviewer rules move on both sides at once (v4 changed who counts as a
+   * reviewer for the launch AND for the verdict), so a version readable on only
+   * one of the two tables can answer only half the question a reader asks.
+   */
+  markersVersion: number;
 }
 
 /** Longest quote kept per event, in UTF-8 bytes. */
@@ -259,14 +329,214 @@ const PIPELINE_QUOTE_LEAD_BYTES = 64;
 const MAX_MARKER_TEXT_LEN = MAX_NOTIFICATION_LEN;
 
 /**
- * Agent types whose transcripts are REVIEWS. Deliberately not "any agent with a
- * review-shaped prompt": the review floor names its mechanisms, and a
- * general-purpose agent that happens to read a diff is not one of them.
+ * Agent types that are reviewers BY NAME. Necessary and not sufficient: the two
+ * types were created 2026-08-03, and every review fan-out before that was
+ * dispatched as `general-purpose` (or `Explore`) with a review BRIEF for a
+ * prompt — see `isReviewLaunchPrompt`, which is the other half of the gate.
+ *
+ * A closed allowlist here was the single largest hole in the first ledger: 25
+ * code-review dispatches inside the audit window were invisible, seven merges
+ * (claude-usage #51–#57) scored zero verdicts, and three of the four
+ * silent-unreviewed alarms it raised were false — sessions 549de584 and
+ * ac2c23a6 had run 18 and 7 finders respectively.
  */
 const REVIEWER_AGENT_TYPES: ReadonlySet<string> = new Set([
   "code-reviewer",
   "opus-finder",
 ]);
+
+/**
+ * How much of a launch prompt the shape rules read. A brief states its role in
+ * its opening sentence; reading further only adds the diff, the context and the
+ * checklist, which is where the words that look like a role but are not
+ * ("apply the review's findings", "the reviewer said…") live.
+ */
+const REVIEW_PROMPT_HEAD = 300;
+
+/** `code review`, `code-review`, `code reviewer` — the token that names one. */
+const CODE_REVIEW = String.raw`code[-\s]?review(?:er|ers)?`;
+
+/**
+ * Words that make the opening a TASK rather than a ROLE.
+ *
+ * The four-leading-word allowance below is what lets `Adversarial verifier for
+ * one code-review candidate …` name its role, and it is also what let `Explain
+ * how the code review skill works`, `Draft a code-review checklist` and `Rename
+ * the code-reviewer agent file` name a job ABOUT reviews and be counted as one.
+ * The distinction is grammatical and cheap: a role is named with adjectives and
+ * nouns, a task opens with an imperative VERB or an interrogative.
+ *
+ * Measured both ways before it was added (2026-08-07): it rejects 7 of a
+ * 29-brief hand-built near-miss set and costs 0 of the 1,698 corpus dispatches
+ * the rule matched — including the 13 that need the full four-word run, which
+ * are `Adversarial verifier for one …` and `Verifier for a …` and carry no verb.
+ */
+const NOT_A_ROLE_WORD =
+  String.raw`how|what|why|whether|when|about|explain\w*|describ\w*|summar\w*|` +
+  String.raw`document\w*|writ\w*|draft\w*|read|updat\w*|renam\w*|find\w*|` +
+  String.raw`search\w*|count\w*|compar\w*|tell\w*|show\w*|list\w*|check\w*|` +
+  String.raw`creat\w*|add\w*|fix\w*|appl\w*|implement\w*|land\w*|ship\w*`;
+
+/**
+ * The brief OPENS by naming the role: up to four leading words (an adjective
+ * run — "Adversarial", "Empirical", "Recall-mode", "You are a bug-finding"),
+ * then the token. `Adversarial code review, single angle: …` and `Code-review
+ * verifier. Worktree: …` are both this shape. None of those words may be one
+ * that turns the opening into a task — see `NOT_A_ROLE_WORD`.
+ */
+const REVIEW_ROLE_OPEN_RE = new RegExp(
+  String.raw`^[\s>*_#-]{0,8}(?:(?:you(?:'re|\s+are)|acting\s+as)\s+(?:the\s+|an?\s+|one\s+)?)?` +
+    // `(?![\w-])` and not `\b`: `\b` sits inside "Read-only code review", which
+    // is a real reviewer's opening and was rejected by an earlier draft of this.
+    String.raw`(?:(?!(?:${NOT_A_ROLE_WORD})(?![\w-]))[A-Za-z][\w-]*[ \t]+){0,4}` +
+    `(?:${CODE_REVIEW})\\b`,
+  "i",
+);
+
+/** ...or states it mid-sentence: "You are one finder angle in a code review of …". */
+const REVIEW_ROLE_SENTENCE_RE = new RegExp(
+  String.raw`\byou(?:'re|\s+are)\b[^\n.]{0,90}?\b(?:${CODE_REVIEW})\b`,
+  "i",
+);
+
+/**
+ * The code artifact a review is OF. Required by the two "review …" shapes below,
+ * and it is what keeps the plan reviewers out: `/plan-review-loop` dispatches
+ * ("You are an independent, skeptical reviewer … before anyone executes") review
+ * a PLAN DOCUMENT, not a diff, and a plan review does not satisfy the review
+ * floor. 99 of them are inside the audit window alone.
+ *
+ * `commit` and `branch` carry 56 of the corpus's matches between them ("Review
+ * this commit for code quality issues", "Review this branch for efficiency
+ * issues: `dashboard-helpers-bundle`") and are kept for that — but only where
+ * they name the CODE. A commit's history, log or messages and a branch's naming
+ * convention are documents about the work, not the work, and they were the two
+ * shapes a hand-built near-miss set caught the imperative rule on.
+ */
+const REVIEW_CODE_OBJECT =
+  String.raw`\bdiff\b|\bpull\s+request\b|\bPRs?\s*#?\d|` +
+  String.raw`\bbranch(?:es)?\b(?![ \t]+(?:nam(?:e|es|ing)|convention))|` +
+  String.raw`\bcommits?\b(?![ \t]+(?:history|log|messages?))|` +
+  String.raw`\bworktree\b|\bgh\s+pr\b`;
+
+/** An imperative opening: `Review PR #56 …`, `Review the diff at /tmp/x.diff …`. */
+const REVIEW_IMPERATIVE_RE = new RegExp(
+  String.raw`^[\s>*_#-]{0,8}(?:please\s+)?(?:code[-\s]?)?review(?:ing)?\b[^\n]{0,80}?(?:${REVIEW_CODE_OBJECT})`,
+  "i",
+);
+
+/** ...and its second person: `You are reviewing the diff for PR #73 …`. */
+const REVIEW_SECOND_PERSON_RE = new RegExp(
+  String.raw`\byou(?:'re|\s+are)\s+review(?:ing)?\b[^\n]{0,60}?(?:${REVIEW_CODE_OBJECT})`,
+  "i",
+);
+
+/**
+ * An IMPLEMENTER brief that names the review it is acting on — "You are applying
+ * code-review fixes to an open PR …". Four of them are inside the audit window,
+ * and every one would otherwise have counted as a review of the PR it was
+ * about to change.
+ *
+ * Read on the brief's FIRST SENTENCE only (see `briefSubject`), because that is
+ * where a brief says what it IS. As an unconditional veto over the whole 300-
+ * character head it rejected real reviewers for the instruction every finder
+ * brief carries: "Adversarial code review, single angle: correctness. Do NOT
+ * apply code-review fixes yourself — report only." matched `apply … code-review`
+ * in its second sentence and scored 0 reviews for a fan-out that ran.
+ */
+const NOT_A_REVIEW_RE =
+  /\b(?:appl(?:y|ying|ies)|address(?:ing)?|implement(?:ing)?|fix(?:es|ing)?|land|ship(?:ping)?|incorporat\w*|respond(?:ing)?\s+to)\b[^.\n]{0,60}?code[-\s]?review/i;
+
+/**
+ * The brief's opening sentence — up to the first sentence terminator followed by
+ * whitespace, or the first line break, whichever comes first.
+ *
+ * Deliberately crude. `Code-review verifier. Worktree: /tmp/wt.` cuts at the
+ * first period and that is the whole point: the SUBJECT of a brief is stated
+ * before anything else, and everything after it is instructions — which is
+ * exactly where an anti-review clause ("do NOT apply the fixes", "report only")
+ * legitimately lives.
+ */
+function briefSubject(head: string): string {
+  const stop = head.search(/[.!?](?:\s|$)|\n/);
+  return stop < 0 ? head : head.slice(0, stop + 1);
+}
+
+/**
+ * Is this launch prompt a CODE-REVIEW brief? The agent-type-independent half of
+ * the reviewer gate, applied on both sides of the ledger: to the parent's `Agent`
+ * block (`review-launch`) and to the first line of the subagent's own transcript
+ * (`review_run`), so the two halves cannot disagree about what a reviewer is.
+ *
+ * MEASURED 2026-08-07 over the whole local corpus (6,009 `Agent`/`Task`
+ * dispatches; 5,787 of them to a non-reviewer agent type):
+ *
+ * - IN-WINDOW (2026-07-30 →), exhaustively hand-classified: 272 non-canonical
+ *   dispatches — 25 code-review fan-outs (all 25 matched, recall 100%), 99
+ *   plan-review-loop dispatches (0 matched), 148 others: scouts, auditors, a
+ *   Gmail search, and the four "applying code-review fixes" implementer briefs
+ *   (0 matched). Zero false positives on 247 non-review dispatches.
+ * - WHOLE CORPUS: 1,736 of the 5,787 match (1,699 of 5,667 on the v5 re-sweep,
+ *   which walked main transcripts only — see `PIPELINE_CORPUS_MEASURED`). An
+ *   80-dispatch systematic sample of
+ *   those was hand-classified: 80 real code reviews, 0 false positives (Wilson
+ *   95% lower bound ≈ 95.5% precision). Recall against the historical wordings
+ *   is deliberately partial — "Verifier. Worktree: …", "Quality review (REUSE +
+ *   EFFICIENCY)" and "Skeptical line-by-line bug review" carry no code-review
+ *   token and no reviewed object in their opening, and are LEFT OUT rather than
+ *   bought with a rule that also takes the plan reviewers.
+ * - As a cross-check the shape also matches 188 of the 222 briefs sent to the
+ *   two named reviewer types, which the type gate takes anyway.
+ */
+export function isReviewLaunchPrompt(prompt: string): boolean {
+  const head = prompt.slice(0, REVIEW_PROMPT_HEAD);
+  if (NOT_A_REVIEW_RE.test(briefSubject(head))) return false;
+  return (
+    REVIEW_ROLE_OPEN_RE.test(head) ||
+    REVIEW_ROLE_SENTENCE_RE.test(head) ||
+    REVIEW_IMPERATIVE_RE.test(head) ||
+    REVIEW_SECOND_PERSON_RE.test(head)
+  );
+}
+
+/**
+ * Was the subagent whose transcript this is launched as a REVIEWER? Answered
+ * from the transcript's own FIRST LINE, which is the launch prompt verbatim:
+ * 6,240 of the 6,311 subagent transcripts in the corpus open with a `user` entry
+ * whose `content` is a plain string, and the 63 that do not are the CLI's own
+ * internal agents (`prompt_suggestion`, `compact`, `fork-context-ref`), which
+ * are never reviewers.
+ *
+ * WHY THE FILE HEAD and not per-read state: the scanner resumes a subagent
+ * transcript at its stored offset, so a flag learned from the first line of an
+ * INCREMENT would be lost on every read after the first. The head is free — the
+ * scanner already has the whole file in memory before it decides where to start.
+ */
+export function isReviewerLaunchEntry(entry: unknown): boolean {
+  const obj = entry as any;
+  if (obj?.type !== "user" || obj?.message?.role !== "user") return false;
+  const content = obj.message.content;
+  return typeof content === "string" && isReviewLaunchPrompt(content);
+}
+
+/**
+ * ...from the RAW first line, which is what BOTH sinks read — the scanner, which
+ * has bytes rather than entries, and the backfill, which has parsed entries and
+ * deliberately does not use them here: a parse loop skips unparseable lines, so
+ * `entries[0]` on a file with a truncated head is the second entry and the two
+ * sinks would disagree about who is a reviewer.
+ *
+ * The line is parsed WHOLE. It was cut at 256 KB before the same fix, and a cut
+ * JSON object does not parse at all — a silently dropped reviewer, on 9% of
+ * headroom (largest real first line: 239,790 bytes).
+ */
+export function isReviewerTranscriptHead(firstLine: string): boolean {
+  try {
+    return isReviewerLaunchEntry(JSON.parse(firstLine));
+  } catch {
+    return false;
+  }
+}
 
 // --- The phrase shapes -----------------------------------------------------
 
@@ -391,16 +661,27 @@ const REVIEW_FLOOR_INLINE_CLAUSES: ReadonlyArray<{
  * is why: the mandated form is a CLAUSE inside another gate line — "review
  * floor: reviewed by …; CI paused — review is the only gate".
  *
- * What it does demand is the rest of the mandated clause: the phrase must be
- * followed, within 80 characters, by what the pause implies ("review is the only
- * gate"). Bare "CI paused" alone matched paragraphs ABOUT the pause and quoted
- * memory text — roughly 5 of 13 rows. Also matched inside Bash commands, because
- * the same sentence is routinely composed into a PR body through a heredoc —
- * but only OUTSIDE heredoc bodies, so writing the sentence into a docs page is
- * not the session stating it.
+ * What it demands instead is the mandated clause's CONSEQUENCE, within 60
+ * characters of the phrase: that something *is the only gate*, or what the merge
+ * gate *is* instead. The word "review" alone used to satisfy it, and that is the
+ * whole of this marker's precision problem: it took "…`make test`/`make
+ * restart`, CI paused, and the 3-finder + mandatory-empirical review floor…" —
+ * a sentence listing the repo's rules — as a session stating the gate.
+ * Re-measured over the audit window after the change, reading each row's full
+ * line: 18 rows with 15 real statements (83%) become 16 rows with 15 (94%). The
+ * two that drop are that rules list and a plan narrating "the CI-paused merge
+ * gate"; the one that survives and should not is a line QUOTING the mandated
+ * clause while describing the briefs it is about to go into, which no shape rule
+ * can tell from the clause itself. See `PRECISION_BEARING_GATE_KINDS` in the
+ * ledger for why this marker is kept out of the population any precision BAR is
+ * measured over regardless: it is a session fact, not a per-merge gate.
+ *
+ * Also matched inside Bash commands, because the same sentence is routinely
+ * composed into a PR body through a heredoc — but only OUTSIDE heredoc bodies,
+ * so writing the sentence into a docs page is not the session stating it.
  */
 export const CI_PAUSED_RE =
-  /\bCI(?:[ \t]+is)?[ \t]*[:—–-]?[ \t]*paused\b[^\n]{0,80}?\b(?:only[ \t]+gate|review|merge[ \t]+gate)\b/i;
+  /\bCI(?:[ \t]+is)?[ \t]*[:—–-]?[ \t]*paused\b[^\n]{0,60}?\b(?:(?:is|are)[ \t]+the[ \t]+only[ \t]+gates?|only[ \t]+gates?\b|merge[ \t]+gate[ \t]+is)/i;
 
 /** `PR 3/6` inside a campaign-gate line — the PR's index, not its number. */
 const CAMPAIGN_PR_RE = /\bPR\s*(\d+)\s*\/\s*(\d+)\b/i;
@@ -439,6 +720,45 @@ export const REVIEW_TYPED_TAG_RE = /<command-name>\/?code-review<\/command-name>
 
 /** ...and the bare shape. See `REVIEW_TYPED_TAG_RE`. */
 export const REVIEW_TYPED_BARE_RE = /^\/code-review\b/;
+
+/** A literal for a regex — the skill NAME comes from a constant, not a literal. */
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * The TYPED `/fable-orchestrate` — the other half of `campaign-skill`, and the
+ * one the skill tags never see (see that kind for the span arithmetic).
+ *
+ * Envelope shape only, deliberately: unlike `/code-review` there is no bare form
+ * to catch, and the bare form would match the sentence "run /fable-orchestrate"
+ * in a handoff prompt, which is a plan for a campaign rather than one starting.
+ * Measured over the corpus: all 33 typed invocations carry the `<command-name>`
+ * tags, and 30 of the 33 carry `<command-args>` — so the envelope is what to key
+ * on and the ARGUMENTS are not, which an earlier version of this comment had the
+ * wrong way round.
+ *
+ * Case-insensitive and prefix-tolerant because a skill's INVOCATION NAME is not
+ * its identity: the same skill reaches the CLI as `/fable-orchestrate`,
+ * `/plugin:fable-orchestrate` or a directory-scoped `/some/path:fable-orchestrate`
+ * depending on how it is installed. 33 of 33 in this corpus are the bare
+ * spelling; the tolerance costs nothing and is what keeps a re-install from
+ * silently turning every campaign into an ad-hoc session.
+ */
+export const CAMPAIGN_SKILL_TYPED_RE = new RegExp(
+  `<command-name>/?(?:[\\w./-]+:)?${escapeRe(CAMPAIGN_SKILL)}</command-name>`,
+  "i",
+);
+
+/**
+ * ...and the same name as a `Skill` tool_use's `skill` input, where the CLI
+ * spells the plugin/scope prefix the same way. `input.skill === CAMPAIGN_SKILL`
+ * was an exact match on one of the three spellings.
+ */
+export function isCampaignSkill(name: unknown): boolean {
+  return (
+    typeof name === "string" &&
+    new RegExp(`^(?:[\\w./-]+:)?${escapeRe(CAMPAIGN_SKILL)}$`, "i").test(name)
+  );
+}
 
 /**
  * A SQUASH SUBJECT line: something short that ENDS with `(#NNN)`.
@@ -857,16 +1177,20 @@ export function pipelineEventsFromEntry(
     }
   }
 
-  // --- The one USER-entry kind ----------------------------------------------
+  // --- The USER-entry kinds --------------------------------------------------
   // See `REVIEW_TYPED_TAG_RE` for why the typed `/code-review` has to be read
-  // here and nowhere else. The guards are the whole precision story: a plain
-  // STRING content on a real, non-meta, non-sidechain user turn. Injected
+  // here and nowhere else, and `campaign-skill` for why the typed
+  // `/fable-orchestrate` joins it. The guards are the whole precision story: a
+  // plain STRING content on a real, non-meta, non-sidechain user turn. Injected
   // CLAUDE.md text, skill preambles and tool results are all block arrays or
-  // meta entries, and those carry the phrase constantly.
+  // meta entries, and those carry the phrases constantly.
   if (obj.type === "user" && obj.message?.role === "user" && !obj.isMeta && !obj.isSidechain) {
     const typed = typeof obj.message.content === "string" ? obj.message.content.trim() : "";
     if (typed && (REVIEW_TYPED_TAG_RE.test(typed) || REVIEW_TYPED_BARE_RE.test(typed))) {
       push("review-typed", 0, quote(typed));
+    }
+    if (typed && CAMPAIGN_SKILL_TYPED_RE.test(typed)) {
+      push("campaign-skill", 0, quote(typed));
     }
   }
 
@@ -903,7 +1227,12 @@ export function pipelineEventsFromEntry(
       }
       // The compressed campaign line's third clause needs no special case: the
       // ci-paused scan below is already per-line and not anchored to the opening.
-      if (CI_PAUSED_RE.test(line)) push("ci-paused", i, quote(line));
+      // Quoted AROUND the match for the same reason a merge command is: this is
+      // the one prose kind whose phrase is routinely a clause deep inside a long
+      // line, and a quote cut at 512 bytes from the front showed everything
+      // except the sentence that produced the row.
+      const ciLine = CI_PAUSED_RE.exec(line);
+      if (ciLine) push("ci-paused", i, quoteAround(line, ciLine.index));
     }
   }
 
@@ -915,14 +1244,27 @@ export function pipelineEventsFromEntry(
     if (block?.type !== "tool_use") continue;
     const id = typeof block.id === "string" ? block.id : "";
 
+    // The campaign declaring itself, tool-side. `campaign-skill`'s comment has
+    // the arithmetic; the short version is that the skill TAG survives for
+    // exactly one message and only when that message carries a usage row.
+    if (block.name === "Skill" && isCampaignSkill(block.input?.skill)) {
+      push("campaign-skill", seq, quote(CAMPAIGN_SKILL), { toolUseId: id });
+      continue;
+    }
+
     if (block.name === "Agent" || block.name === "Task") {
       const type = block.input?.subagent_type;
-      if (typeof type !== "string" || !REVIEWER_AGENT_TYPES.has(type) || !id) continue;
+      if (typeof type !== "string" || !id) continue;
       // The launch PROMPT, which no existing sink stores: `agent_links` keeps
       // only the 80-char `description`, and the PR under review is routinely
       // named in the prompt and nowhere else.
       const prompt = typeof block.input?.prompt === "string" ? block.input.prompt : "";
       const text = prompt.slice(0, MAX_MARKER_TEXT_LEN);
+      // A reviewer BY NAME, or by the shape of the brief it was handed — see
+      // `REVIEWER_AGENT_TYPES` and `isReviewLaunchPrompt`. Both halves are
+      // needed: the named types are three days old, and the briefs older than
+      // them went to `general-purpose` and `Explore`.
+      if (!REVIEWER_AGENT_TYPES.has(type) && !isReviewLaunchPrompt(text)) continue;
       const m = LAUNCH_PR_RE.exec(text);
       push("review-launch", seq, quote(text || type), {
         toolUseId: id,
@@ -930,8 +1272,11 @@ export function pipelineEventsFromEntry(
       });
       // A reviewer brief that says the repo's CI is paused is the session
       // stating it, and 7 of 152 real briefs carry the line. This branch used to
-      // `continue` before the scan, so none of them were ever recorded.
-      if (CI_PAUSED_RE.test(text)) push("ci-paused", seq, quote(text), { toolUseId: id });
+      // `continue` before the scan, so none of them were ever recorded. Quoted
+      // AROUND the match: a brief states it after the repo and the diff, so a
+      // quote from byte 0 showed the assignment and not the claim.
+      const ciBrief = CI_PAUSED_RE.exec(text);
+      if (ciBrief) push("ci-paused", seq, quoteAround(text, ciBrief.index), { toolUseId: id });
       continue;
     }
 
@@ -1033,8 +1378,16 @@ function squashSubjectIn(
  *
  * The caller applies the file-level gate — this runs on subagent transcripts,
  * the exact inverse of the searchable-text corpus's exclusion — and this
- * function applies the agent-type gate (`attributionAgent`, the subagent's own
- * claim about itself, which is on every one of its assistant lines).
+ * function applies the reviewer gate, in the SAME two halves the launch side
+ * uses: the subagent's own claim about its type (`attributionAgent`, on every
+ * one of its assistant lines) OR `launchedAsReviewer`, which the caller derives
+ * from the transcript's first line (see `isReviewerTranscriptHead`).
+ *
+ * The two halves have to be read on different sides of the file boundary, and
+ * that is why the second one is a parameter rather than a fact re-derived here:
+ * the parent's prompt-shape and the subagent's `attributionAgent` never appear
+ * in the same entry, and a row written on the agent-type half alone was blind
+ * to every review dispatched before the named reviewer types existed.
  *
  * A forward-only scanner cannot know which prose entry is the CLOSING one, so
  * every verdict-shaped entry writes the row and later ones overwrite earlier
@@ -1045,10 +1398,12 @@ export function reviewRunFromEntry(
   entry: unknown,
   ctx: ParseContext,
   sourceFile: string,
+  launchedAsReviewer = false,
 ): ReviewRun | null {
   const obj = entry as any;
   const type = obj?.attributionAgent;
-  if (typeof type !== "string" || !REVIEWER_AGENT_TYPES.has(type)) return null;
+  if (typeof type !== "string") return null;
+  if (!launchedAsReviewer && !REVIEWER_AGENT_TYPES.has(type)) return null;
   const agentId =
     typeof obj.agentId === "string" && obj.agentId
       ? obj.agentId
@@ -1075,6 +1430,7 @@ export function reviewRunFromEntry(
     findingsCount: verdict.findingsCount,
     empirical: EMPIRICAL_RE.test(prose),
     verdictQuote: quote(verdict.quote),
+    markersVersion: PIPELINE_MARKERS_VERSION,
   };
 }
 

@@ -30,11 +30,15 @@ import { join } from "node:path";
 import { UsageScanner, makeScanner, type RootConfig } from "../src/scan";
 import { SqliteStore } from "../src/store";
 import {
+  CAMPAIGN_SKILL_TYPED_RE,
   CI_PAUSED_RE,
   GH_PR_MERGE_RE,
+  isCampaignSkill,
   PIPELINE_MARKERS_VERSION,
   PROSE_GATE_MARKERS,
   SQUASH_SUBJECT_RE,
+  isReviewLaunchPrompt,
+  isReviewerTranscriptHead,
   parseVerdict,
   type PipelineEvent,
   type PipelineEventKind,
@@ -77,9 +81,12 @@ describe("pipeline marker events", () => {
       "s-gate:ceremony-check",
       "s-gate:gate-campaign",
       "s-gate:gate-split-check",
+      "s-gplaunch:review-launch",
       "s-launch:review-launch",
       "s-merge:merge-cmd",
       "s-mergeok:merge-ok",
+      "s-skill:campaign-skill",
+      "s-skilltyped:campaign-skill",
       "s-squash:squash-composed",
       "s-typed:review-typed",
       "s-typedtag:review-typed",
@@ -151,6 +158,61 @@ describe("pipeline marker events", () => {
       prNumber: 114,
       quote: "Record what the shipping pipeline did (#114)",
     });
+  });
+
+  test("a reviewer is one by AGENT TYPE or by the shape of its brief", () => {
+    const ship = inSession("p_ship");
+    // The historical fan-out: `general-purpose` with a review brief. The named
+    // reviewer types are three days old, and 25 dispatches inside the audit
+    // window are this shape — seven merges scored zero verdicts without it.
+    expect(ship.find((e) => e.uuid === "s-gplaunch")).toMatchObject({
+      kind: "review-launch",
+      toolUseId: "tu_gprev",
+      prNumber: 78,
+    });
+    // ...and the two neighbouring classes that must NOT be reviews: a
+    // `/plan-review-loop` dispatch (99 of them in the same window) reviews a
+    // PLAN, and an implementer APPLYING a review's findings is the thing being
+    // reviewed. Both name "review" in their opening sentence.
+    expect(ship.filter((e) => e.uuid === "s-planreview")).toEqual([]);
+  });
+
+  test("a fable-orchestrate invocation is recorded in BOTH shapes", () => {
+    const ship = inSession("p_ship");
+    // The skill TAG sees only the first of these — a span closes one line after
+    // it opens, and a typed slash command's user entry carries no usage row to
+    // tag at all. 6 of the 21 campaign sessions in the audit window are typed.
+    expect(ship.find((e) => e.uuid === "s-skill")).toMatchObject({
+      kind: "campaign-skill",
+      toolUseId: "tu_skill",
+    });
+    expect(ship.find((e) => e.uuid === "s-skilltyped")?.kind).toBe("campaign-skill");
+    // A different skill is not a campaign, and a sentence NAMING the campaign
+    // skill is a plan to run one — the same distinction `review-typed` draws.
+    expect(ship.some((e) => e.toolUseId === "tu_skill2")).toBe(false);
+    expect(ship.some((e) => e.uuid === "s-skillprose")).toBe(false);
+  });
+
+  test("...whatever prefix the install gives the skill's invocation name", () => {
+    // A skill's NAME is not its identity: the same skill arrives as
+    // `/fable-orchestrate`, `/plugin:fable-orchestrate` or a directory-scoped
+    // `apps/web:fable-orchestrate` depending on how it is installed, and an
+    // exact-string match turns every campaign run through a re-install into an
+    // ad-hoc session. 33 of 33 in the corpus are the bare spelling today.
+    expect(CAMPAIGN_SKILL_TYPED_RE.test("<command-name>/fable-orchestrate</command-name>")).toBe(true);
+    expect(
+      CAMPAIGN_SKILL_TYPED_RE.test("<command-name>/plugin:fable-orchestrate</command-name>"),
+    ).toBe(true);
+    expect(
+      CAMPAIGN_SKILL_TYPED_RE.test("<command-name>/Fable-Orchestrate</command-name>"),
+    ).toBe(true);
+    expect(CAMPAIGN_SKILL_TYPED_RE.test("<command-name>/fable-orchestrator</command-name>")).toBe(
+      false,
+    );
+    expect(isCampaignSkill("fable-orchestrate")).toBe(true);
+    expect(isCampaignSkill("plugin:fable-orchestrate")).toBe(true);
+    expect(isCampaignSkill("fable-orchestrate-lite")).toBe(false);
+    expect(isCampaignSkill(undefined)).toBe(false);
   });
 
   test("the mandated compressed campaign line states three gates on one line", () => {
@@ -242,6 +304,7 @@ describe("pipeline marker events", () => {
       "a3333333333333333",
       "a4444444444444444",
       "a5555555555555555",
+      "a6666666666666666",
     ]);
     // The counting fallback, which is the common case: most reviewer reports lay
     // their findings out rather than closing with a count.
@@ -266,6 +329,16 @@ describe("pipeline marker events", () => {
     expect(scanned.reviewRuns.get("a5555555555555555")!.findingsCount).toBe(0);
     // The implementer states a count in the same shape and is not a review.
     expect(scanned.reviewRuns.has("a2222222222222222")).toBe(false);
+    // A `general-purpose` agent whose TRANSCRIPT OPENS with a review brief is a
+    // reviewer — the verdict side asks the same question of the launch prompt
+    // that the launch side does, off the file's own first line.
+    expect(scanned.reviewRuns.get("a6666666666666666")).toMatchObject({
+      findingsCount: 2,
+      empirical: true,
+    });
+    // ...and the same agent type with a SCOUTING brief is not, though its report
+    // is numbered exactly like a findings list.
+    expect(scanned.reviewRuns.has("a7777777777777777")).toBe(false);
   });
 
   test("a re-scan from byte 0 writes no second row", () => {
@@ -286,7 +359,7 @@ describe("pipeline marker events", () => {
       const runs = store.db.query("SELECT COUNT(*) AS n FROM review_run").all() as {
         n: number;
       }[];
-      expect(runs[0]!.n).toBe(4);
+      expect(runs[0]!.n).toBe(5);
       // The version stamp rides on every row, so a phrase-shape change is
       // visible per row rather than only in the source.
       const versions = store.db
@@ -379,9 +452,103 @@ describe("the phrase shapes themselves", () => {
     expect(
       CI_PAUSED_RE.test("- CI is paused (billing): merge gate is local make test."),
     ).toBe(true);
+    expect(
+      CI_PAUSED_RE.test(
+        "**CI paused on this repo since 2026-08-06 — review + local gates are the only gates**.",
+      ),
+    ).toBe(true);
     // The phrase without what it implies is prose about the pause, and roughly
     // 5 of 13 rows were exactly that.
     expect(CI_PAUSED_RE.test("CI paused since 2026-08-06, both jobs failing.")).toBe(false);
+    // The word "review" NEAR the phrase used to be enough, and these two are why
+    // it is not: a sentence listing the repo's rules, and a narrative naming the
+    // gate in passing. Together they were 2 of the 18 in-window rows.
+    expect(
+      CI_PAUSED_RE.test(
+        "- **Repo rules** — `make backup`, append-never-renumber, CI paused, and the " +
+          "3-finder + mandatory-empirical review floor.",
+      ),
+    ).toBe(false);
+    expect(
+      CI_PAUSED_RE.test("Both briefs carry the plan slice and the CI-paused merge gate (make test)."),
+    ).toBe(false);
+  });
+
+  /**
+   * The reviewer-brief shape, as an executable spec. The false cases are the
+   * classes that cost the ledger its first round: a PLAN review is not a code
+   * review, and an implementer acting on a review's findings is not one either.
+   * All ten lines are corpus wordings.
+   */
+  const LAUNCH_CASES: [string, boolean][] = [
+    ["Adversarial code review, single angle: LINE-BY-LINE CORRECTNESS. Repo /r, PR #43.", true],
+    ["You are a code-review finder. Repo: /r. Review scope is `git diff main...HEAD`.", true],
+    ["Code-review verifier. Worktree: /tmp/m6-review (M6 branch). Candidate: service.py.", true],
+    ["You are a bug-finding code reviewer. Review ONLY the changes to deploy/x.ts.", true],
+    ["Review PR #27 i dette repoet.\n\na) Hent diffen:\n   gh pr diff 27", true],
+    ["Review the diff at `/tmp/simplify-diff.txt` (524 lines) for code quality issues.", true],
+    ["You are reviewing the diff for PR #73 on the Muninn project (Phase 1).", true],
+    [
+      "You are an independent, skeptical reviewer. You have NO prior context on this work — " +
+        "your job is to find real problems before anyone executes the plan.",
+      false,
+    ],
+    ["You are applying code-review fixes to an open PR in /r. Branch `pr1` (PR #61).", false],
+    ["Read-only scouting task in /r — do not modify any files. Return a file:line map.", false],
+    // The anti-review clause EVERY finder brief carries, in its instructions
+    // rather than as its subject. As an unconditional veto over the whole head
+    // these three scored 0 reviews for fan-outs that ran.
+    [
+      "Adversarial code review, single angle: correctness. Do NOT apply code-review " +
+        "fixes yourself — report only.",
+      true,
+    ],
+    [
+      "You are one finder angle in a code review of PR #118. Do not implement the " +
+        "code-review findings; the orchestrator applies them.",
+      true,
+    ],
+    [
+      "Code-review verifier. Worktree: /tmp/wt. Do NOT land or ship anything, and do " +
+        "not apply code-review fixes.",
+      true,
+    ],
+    // ...and the tightenings: a brief ABOUT reviews opens with a verb, and a
+    // commit's history is a document rather than the code.
+    ["Explain how the code review skill works, and where its prompt lives.", false],
+    ["Review the commit history and write a changelog for the 2.3 release.", false],
+    ["Draft a code-review checklist for the team to use on future PRs.", false],
+    ["Review the branch naming convention in docs/ and tell me if we follow it.", false],
+    // ...without touching the openings that are roles: an adjective run, and the
+    // hyphenated one that a word-boundary stoplist would have eaten.
+    ["Read-only code review (do NOT edit any files). In /r, run `git diff main...HEAD`.", true],
+    ["Adversarial verifier for one code-review candidate in /r (branch x).", true],
+    ["Review this commit for code quality issues. Path: /r. Commit 7f94f47 on `x`.", true],
+  ];
+
+  test.each(LAUNCH_CASES)("review brief %p = %p", (prompt, expected) => {
+    expect(isReviewLaunchPrompt(prompt)).toBe(expected);
+  });
+
+  test("a reviewer's transcript head is read WHOLE, not to a byte cap", () => {
+    // The launch prompt is the first line's JSON, and a line cut at any byte
+    // does not parse — so a cap silently dropped the reviewer whose brief pasted
+    // a diff. The largest real first line in the corpus is 239,790 bytes against
+    // what was a 256 KB cap: 9% of headroom, not the "far past every one" the
+    // comment claimed.
+    const prompt =
+      "Adversarial code review, single angle: EMPIRICAL. Repo /r, PR #118.\n\n```diff\n" +
+      "+".repeat(400_000) +
+      "\n```";
+    const line = JSON.stringify({
+      type: "user",
+      message: { role: "user", content: prompt },
+    });
+    expect(line.length).toBeGreaterThan(256 * 1024);
+    expect(isReviewerTranscriptHead(line)).toBe(true);
+    // A head that really is not JSON is still a `false`, not a throw.
+    expect(isReviewerTranscriptHead('{"type":"user","message":{"role":"us')).toBe(false);
+    expect(isReviewerTranscriptHead("")).toBe(false);
   });
 
   test("verdict parsing prefers an explicit count, then clean, then counts", () => {

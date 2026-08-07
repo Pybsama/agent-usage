@@ -14,8 +14,24 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { RootConfig } from "./scan";
 import { shortHostname } from "./store";
 
-/** Default config path, relative to the process cwd (repo root in practice). */
-export const DEFAULT_CONFIG_PATH = "claude-usage.json";
+/**
+ * Default config path: `claude-usage.json` beside THIS CHECKOUT, never beside
+ * whatever directory the process happened to start in.
+ *
+ * It was cwd-relative, and that made a read-only command's ANSWER depend on the
+ * shell: `report --pipeline` run from the repo read the configured database and
+ * the repo aliases, and the same command run from anywhere else found no config,
+ * fell back to a cwd-relative `data/usage.db` — creating an empty one, migrations
+ * and all, in a bare directory — and reported a different set of numbers with the
+ * same confidence. The deployed jobs pass an absolute `--config` and never saw
+ * it; a human in a worktree or a subdirectory does.
+ *
+ * `import.meta.dir` is this module's own directory (`<repo>/src`), so the base is
+ * the checkout the CODE came from. That is what survives `bun run` from
+ * anywhere, and it is the same anchor `scripts/backup-db.ts` and
+ * `scripts/backfill-search.ts` already use for the repo root.
+ */
+export const DEFAULT_CONFIG_PATH = join(dirname(import.meta.dir), "claude-usage.json");
 
 /** One remote machine to pull transcripts from. */
 export interface RemoteConfig {

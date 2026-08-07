@@ -20,6 +20,12 @@
 // `PIPELINE_ASSOC_MEASURED` case (2). So the SQL half selects the rows and this
 // half assigns them.
 
+// The ONE import, and it does not cost the purity above: `stripWorktree` is a
+// string function. It is imported rather than respelled because a repo key and a
+// project key must fold worktree copies onto their checkout the SAME way, and
+// two regexes agreeing is a coincidence rather than a contract.
+import { stripWorktree } from "./project";
+
 /**
  * THE ASSOCIATION WINDOW, in seconds, calibrated 2026-08-07 against the
  * production corpus over 2026-07-30 → 2026-08-07: 91 deduplicated merges in 43
@@ -157,8 +163,44 @@ export const PIPELINE_MAX_DAYS = 90;
  * When the gate phrases this ledger looks for became the mandated ones. Merges
  * before it are scored against rules that did not exist when they happened, so
  * every surface that can reach past it says so.
+ *
+ * AN INSTANT, not a date, and the timezone is the point: the rules were written
+ * on 2026-07-30 in Europe/Oslo (UTC+2 in July), while every timestamp compared
+ * against this is UTC. As a bare `2026-07-30` it drew the line two hours late
+ * and scored the sessions of that Oslo evening — 22:00 to 24:00 local — against
+ * rules that were in force when they ran. `Z`-normalized ISO strings compare
+ * lexicographically, which is how every caller uses it.
  */
-export const PIPELINE_RULES_STANDARDIZED = "2026-07-30";
+export const PIPELINE_RULES_STANDARDIZED = "2026-07-29T22:00:00.000Z";
+
+/** ...and the local date it is the start of, for the surfaces that SAY it. */
+export const PIPELINE_RULES_STANDARDIZED_DATE = "2026-07-30";
+
+/**
+ * When the COMPRESSED CAMPAIGN LINE ("campaign gate PR N/M: reviewed by …;
+ * split check: …") became the mandated shape — claude-skills b1f080f, the same
+ * commit `PIPELINE_MARKERS_SOURCE` pins.
+ *
+ * Later than `PIPELINE_RULES_STANDARDIZED`, and the two are different events: the
+ * review-floor and split-check phrasings were standardized on 2026-07-30, the
+ * campaign line a week after. Campaigns before this wrote "**Pre-merge gate**"
+ * and "Landing gate:", so the anchor this ledger looks for scores 1 row EVER
+ * (itself a false positive) and the closing gate 0. That is not 0% compliance,
+ * it is NO DATA, and every surface that counts campaign gates has to say which
+ * one it means — see `CampaignCard.preStandardPhrase`. Widening the anchor to
+ * the historical wordings is deliberately NOT the fix: the phrase contract is
+ * versioned, and a marker that matches every shape a gate line has ever had
+ * cannot tell a compliant campaign from a narrated one.
+ *
+ * An INSTANT for the same reason as `PIPELINE_RULES_STANDARDIZED`: Europe/Oslo
+ * midnight on 2026-08-07 is 22:00Z on the 6th, and the bare date compared
+ * against UTC timestamps marked the campaigns of that evening "no data" while
+ * the phrase was already mandated.
+ */
+export const PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED = "2026-08-06T22:00:00.000Z";
+
+/** ...and the local date, for the surfaces that print it. */
+export const PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE = "2026-08-07";
 
 /** The gate kinds this ledger associates with a merge, in report order. */
 export const ASSOCIABLE_GATE_KINDS = [
@@ -171,6 +213,31 @@ export const ASSOCIABLE_GATE_KINDS = [
 ] as const;
 
 export type AssociableGateKind = (typeof ASSOCIABLE_GATE_KINDS)[number];
+
+/**
+ * The gate kinds a PRECISION measurement — and therefore any percentage tile
+ * gated behind one — is counted over. Identical to `ASSOCIABLE_GATE_KINDS` by
+ * construction, and the point is what it LEAVES OUT: `ci-paused`.
+ *
+ * `ci-paused` is a SESSION fact ("this repo's CI is off, review is the only
+ * gate"), stated once and true for every merge in the session, which is why this
+ * module never associates it with a merge and why it rides on `PipelineMerge` as
+ * its own boolean rather than inside `gates`. Counting it in the precision of
+ * per-merge gates mixes two populations, and it is the whole of the miss:
+ * measured 2026-08-07 over the audit window, the four prose gate kinds score
+ * 100% strict precision while `ci-paused` scored 33% on the round-5 audit's
+ * strict sample (83% on a full re-count of the window's rows, 94% after the
+ * phrase was tightened). Pooling it in dragged the number to 93.8% against a
+ * ≥95% bar; on this population the bar is met at 100%.
+ *
+ * NO READER YET, deliberately: the intended consumer is the dashboard's
+ * compliance TILES (PR #117), which is where a percentage gets a bar to be
+ * measured against. It is exported ahead of them so the tiles read this
+ * population instead of re-deriving one — a list that ships with its
+ * measurement is the point of it — and this note is here so the next reader
+ * knows the absence of a call site is the plan rather than dead code.
+ */
+export const PRECISION_BEARING_GATE_KINDS = ASSOCIABLE_GATE_KINDS;
 
 /** One row of `pipeline_merge_event` / `pipeline_gate_event`, as read. */
 export interface LedgerEvent {
@@ -216,6 +283,48 @@ export interface LedgerConfirm {
   confirmedAt: string;
 }
 
+/**
+ * How OLD the rows this ledger read are, in extractor terms.
+ *
+ * `pipeline_event.markers_version` and (since the same round) `review_run`'s
+ * have always been WRITTEN and never READ, so a table half-filled by a v2
+ * extractor reported byte-identically to one rebuilt at v4 — measured on a
+ * deliberately mixed database: 2/3/4 rows in `pipeline_event`, and a report that
+ * said nothing about it. The stamp only means something if a reader compares it,
+ * so every surface that shows these numbers shows this too.
+ *
+ * A NULL floor means "no rows at all". A row with no stamp counts as 0: the
+ * column post-dates it, which is exactly the case the caveat is for.
+ */
+export interface MarkersVersionSpread {
+  /** Lowest `markers_version` among the `pipeline_event` rows in the window. */
+  events: number | null;
+  /** ...and among the `review_run` rows. */
+  runs: number | null;
+  /** `PIPELINE_MARKERS_VERSION` in the code that produced this report. */
+  current: number;
+}
+
+/**
+ * The one-line caveat for a ledger built from rows an older extractor wrote, or
+ * null when every row is current. Spelled once so the report, the API and (next)
+ * the dashboard cannot each phrase it differently.
+ */
+export function markersVersionCaveat(v: MarkersVersionSpread | null): string | null {
+  if (!v) return null;
+  const stale = [
+    v.events !== null && v.events < v.current ? `pipeline_event at v${v.events}` : "",
+    v.runs !== null && v.runs < v.current ? `review_run at v${v.runs}` : "",
+  ].filter(Boolean);
+  if (!stale.length) return null;
+  return (
+    `Some rows below were extracted by an OLDER marker version (${stale.join(", ")}; ` +
+    `this code is v${v.current}). Insert-if-absent means a re-walk does not ` +
+    `re-extract them — run \`make backup && make backfill-pipeline ` +
+    `ARGS="--force --rebuild"\` to bring them up to date.`
+  );
+}
+
 /** Everything the ledger is built from. Rows in, ledger out; no I/O. */
 export interface LedgerInput {
   merges: LedgerEvent[];
@@ -237,6 +346,8 @@ export interface LedgerInput {
   repoAliases?: Map<string, string>;
   /** session_id -> harvested title, for the report's session column. */
   sessionTitles?: Map<string, string>;
+  /** See `MarkersVersionSpread` — the age of the rows, carried to every surface. */
+  markersVersion?: MarkersVersionSpread;
   /** Merges before this instant are context only and are not reported. */
   sinceIso?: string;
 }
@@ -358,6 +469,13 @@ export interface CampaignCard {
   reviewed: number;
   silentUnreviewed: number;
   closingGate: boolean;
+  /**
+   * Whether this campaign ran entirely BEFORE the compressed campaign line was
+   * standardized (`PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED`). While true, "no
+   * campaign gate" and "no closing gate" mean the phrase did not exist yet, and
+   * every surface must render them as NO DATA rather than as a violation.
+   */
+  preStandardPhrase: boolean;
   ciPaused: boolean;
 }
 
@@ -396,6 +514,8 @@ export interface PipelineLedger {
   compliance: PipelineCompliance;
   windowSec: number;
   afterPenalty: number;
+  /** Null only when the caller did not measure it — see `MarkersVersionSpread`. */
+  markersVersion: MarkersVersionSpread | null;
 }
 
 /**
@@ -442,6 +562,33 @@ function normalizeSubject(s: string): string {
 }
 
 /**
+ * Working copies a merge is RUN from that are not the repo it was run ON: the
+ * per-session scratch checkouts this pipeline's own agents merge out of.
+ *
+ * Measured on the production corpus (2026-08-07): one such key, and it cost a
+ * whole row — claude-usage #88 was merged as `cd /private/tmp/claude-501/…/
+ * scratchpad/ci-lint-fix && gh pr merge 88`, so the ledger keyed the merge on
+ * `ci-lint-fix`, reported it as a repo of that name and could not confirm it
+ * against claude-usage's git history. A `-R owner/repo` coordinate and an
+ * ordinary checkout path are both ANCHORED; a path under a temp root names a
+ * directory that no longer exists and never named a repository.
+ *
+ * `/.claude/worktrees/<id>` needs no entry here: `stripWorktree` folds those
+ * onto the checkout they belong to, which is the right answer rather than an
+ * unusable one, and `canonRepo` applies it to every key.
+ */
+const EPHEMERAL_REPO_RE = /^(?:\/private)?\/(?:tmp\/|var\/folders\/)/;
+
+/**
+ * Does this repo key name a repository one could point at? See
+ * `EPHEMERAL_REPO_RE`. A configured `repoPaths` key is anchored by definition —
+ * the operator named it — whatever it looks like.
+ */
+function repoAnchored(repo: string, aliases?: Map<string, string>): boolean {
+  return aliases?.has(repo) === true || !EPHEMERAL_REPO_RE.test(repo);
+}
+
+/**
  * `config.repoPaths` as the ledger's ALIAS map: every key that names the same
  * checkout resolves to one canonical key.
  *
@@ -473,6 +620,12 @@ interface MergeRow {
   /** The composed or announced subject, when the events carry one. */
   subject: string | null;
   via: "merge-cmd" | "squash-composed";
+  /**
+   * Whether the repo was read out of the COMMAND (a `-R` flag or a `cd`) rather
+   * than fallen back to the entry's own project. The discriminator the
+   * cross-block reconciliation below runs on — see `reconcileRepos`.
+   */
+  repoExplicit: boolean;
 }
 
 /**
@@ -490,12 +643,115 @@ interface MergeRow {
  * `project` had a `-R` flag or a `cd` to read, and one that equals it may simply
  * have fallen back. The merge command is asked first, because its rule (the last
  * `cd` BEFORE the verb) is the one that describes where the merge ran.
+ *
+ * ...ANCHORED-first, though: WHERE the command ran is not WHICH repo it merged.
+ * A `cd` into a per-session scratch checkout (`EPHEMERAL_REPO_RE`) is explicit
+ * about a directory that names no repository, and the entry's own project is
+ * then the better answer — claude-usage #88, merged out of a `ci-lint-fix`
+ * worktree under `/private/tmp`, is the corpus's one case.
  */
-function blockRepo(cmd: LedgerEvent | undefined, comp: LedgerEvent | undefined): string {
-  const explicit = [cmd, comp].find((e) => e && e.repo && e.repo !== e.project);
-  if (explicit) return explicit.repo!;
+function blockRepo(
+  cmd: LedgerEvent | undefined,
+  comp: LedgerEvent | undefined,
+  anchored: (repo: string) => boolean,
+): { repo: string; explicit: boolean } {
+  const explicit = [cmd, comp].find(
+    (e) => e && e.repo && e.repo !== e.project && anchored(e.repo),
+  );
+  if (explicit) return { repo: explicit.repo!, explicit: true };
   const any = cmd ?? comp!;
-  return any.repo ?? any.project;
+  const own = any.repo && anchored(any.repo) ? any.repo : any.project;
+  return { repo: own, explicit: false };
+}
+
+/**
+ * ...and the same rule ACROSS blocks: one merge whose halves landed in two
+ * different Bash blocks is still one merge.
+ *
+ * The same-block fix (PR #116) unified two events sharing a `tool_use_id`. It
+ * did not reach the shape one block further apart, which the corpus has: session
+ * 05c4a046 composed mimir#2's squash message in one block, standing in muninn,
+ * and ran `cd /Users/rune/source/private/mimir && gh pr merge 2` in the next.
+ * The composition falls back to the session's own project and the command reads
+ * the `cd`, so the two rows key on two repos — and the ledger reported a mimir
+ * merge as muninn#2, with the confirmed merge and the composition split apart.
+ * `gh` confirms mimir#2 landed at 2026-07-31T10:31:43Z, inside that 15-second
+ * span.
+ *
+ * PRECEDENCE, in order, and each step is a fact about the corpus rather than a
+ * preference:
+ *
+ * 1. CANDIDATES: rows of the same session and the same PR NUMBER whose
+ *    timestamps are within `PIPELINE_ASSOC_WINDOW_SEC`, of which AT MOST ONE is
+ *    a `merge-cmd`. Two commands naming the same number in two repos are two
+ *    merges (repos mint `#N` independently), and a number reused hours apart is
+ *    not one merge either.
+ * 2. ...and NOR are two blocks that each NAMED a repo of their own, when those
+ *    repos are still different after the aliases have resolved. A `-R` flag and
+ *    a `cd` are statements, so two of them disagreeing is two merges rather than
+ *    one merge described twice — a session that merges `#118` in one repo and
+ *    composes `#118`'s message in another inside the same 20 minutes is exactly
+ *    the shape a fold would collapse into a single wrong row.
+ * 3. ANCHORED repos first: a row whose key names a repository one can point at
+ *    beats one whose key is a per-session scratch checkout, whatever else is
+ *    true of it (`EPHEMERAL_REPO_RE`).
+ * 4. Then CONFIRMED-AND-EXPLICIT, then EXPLICIT, then CONFIRMED, then the
+ *    earliest row so the result does not depend on map order. Explicit outranks
+ *    a bare `merge-ok` on purpose: a result proves WHERE the command ran, which
+ *    is not the same claim as which repo it was aimed at, and the ordering used
+ *    to make step 3 unreachable — a confirmed command whose repo had fallen back
+ *    to the session's project beat a composition that named one outright.
+ *
+ * The rows are then FOLDED into one, exactly as two events of one block are:
+ * the `merge-cmd` half carries the row, and the composition contributes its
+ * subject.
+ */
+function reconcileRepos(rows: MergeRow[], anchored: (repo: string) => boolean): MergeRow[] {
+  const byPr = new Map<number, MergeRow[]>();
+  for (const r of rows) {
+    if (r.prNumber === null) continue;
+    const list = byPr.get(r.prNumber);
+    if (list) list.push(r);
+    else byPr.set(r.prNumber, [r]);
+  }
+  const folded = new Map<MergeRow, MergeRow>();
+  const dropped = new Set<MergeRow>();
+  for (const group of byPr.values()) {
+    if (group.length < 2) continue;
+    if (new Set(group.map((r) => r.repo)).size < 2) continue;
+    if (group.filter((r) => r.via === "merge-cmd").length > 1) continue;
+    // Step 2: two blocks that each named their own, still-different repo.
+    const named = new Set(
+      group.filter((r) => r.repoExplicit && anchored(r.repo)).map((r) => r.repo),
+    );
+    if (named.size > 1) continue;
+    const sorted = [...group].sort((a, b) =>
+      a.ev.timestamp.localeCompare(b.ev.timestamp) || a.ev.uuid.localeCompare(b.ev.uuid),
+    );
+    const first = msOf(sorted[0]!.ev.timestamp);
+    const last = msOf(sorted.at(-1)!.ev.timestamp);
+    if (!bothTimed(first, last) || last - first > PIPELINE_ASSOC_WINDOW_SEC * 1000) continue;
+    // Steps 3 and 4.
+    const pool = sorted.filter((r) => anchored(r.repo));
+    const cands = pool.length ? pool : sorted;
+    const winner =
+      cands.find((r) => r.mergeOk && r.repoExplicit) ??
+      cands.find((r) => r.repoExplicit) ??
+      cands.find((r) => r.mergeOk) ??
+      cands[0]!;
+    const cmd = sorted.find((r) => r.via === "merge-cmd");
+    const keep = cmd ?? sorted[0]!;
+    folded.set(keep, {
+      ...keep,
+      repo: winner.repo,
+      repoExplicit: keep.repoExplicit || winner.repoExplicit,
+      key: `${winner.repo}\x1f${keep.prNumber}`,
+      mergeOk: sorted.some((r) => r.mergeOk),
+      subject: sorted.map((r) => r.subject).find((s) => s) ?? null,
+    });
+    for (const r of sorted) if (r !== keep) dropped.add(r);
+  }
+  return rows.filter((r) => !dropped.has(r)).map((r) => folded.get(r) ?? r);
 }
 
 /**
@@ -519,7 +775,11 @@ function blockRepo(cmd: LedgerEvent | undefined, comp: LedgerEvent | undefined):
  * one session are two merges — so a null number keys on the block's own uuid
  * rather than collapsing them into one row.
  */
-function dedupeMerges(evs: LedgerEvent[], canon: (repo: string) => string): MergeRow[] {
+function dedupeMerges(
+  evs: LedgerEvent[],
+  canon: (repo: string) => string,
+  anchored: (repo: string) => boolean,
+): MergeRow[] {
   const blocks = new Map<string, LedgerEvent[]>();
   for (const e of evs) {
     if (e.kind !== "merge-cmd" && e.kind !== "squash-composed") continue;
@@ -536,7 +796,8 @@ function dedupeMerges(evs: LedgerEvent[], canon: (repo: string) => string): Merg
     const cmd = list.find((e) => e.kind === "merge-cmd");
     const comp = list.find((e) => e.kind === "squash-composed");
     const ev = cmd ?? comp!;
-    const repo = canon(blockRepo(cmd, comp));
+    const block = blockRepo(cmd, comp, anchored);
+    const repo = canon(block.repo);
     const prNumber = cmd?.prNumber ?? comp?.prNumber ?? null;
     const subjectFlag = cmd ? MERGE_SUBJECT_FLAG_RE.exec(cmd.quote) : null;
     const row: MergeRow = {
@@ -547,6 +808,7 @@ function dedupeMerges(evs: LedgerEvent[], canon: (repo: string) => string): Merg
       mergeOk: list.some((e) => !!e.mergeOk),
       subject: comp?.quote ?? subjectFlag?.[1] ?? subjectFlag?.[2] ?? subjectFlag?.[3] ?? null,
       via: cmd ? "merge-cmd" : "squash-composed",
+      repoExplicit: block.explicit,
     };
     const prev = byKey.get(row.key);
     if (!prev) {
@@ -569,7 +831,11 @@ function dedupeMerges(evs: LedgerEvent[], canon: (repo: string) => string): Merg
   // assignment's tie-break: time first, then the entry uuid. Two merges with the
   // SAME timestamp are real (PR #104 merged two in one second), and the gate-side
   // keys alone cannot tell them apart.
-  return [...byKey.values()].sort(
+  //
+  // The cross-block repo reconciliation runs BEFORE the sort and AFTER the
+  // keying: it can only see disagreements between finished rows — see
+  // `reconcileRepos`.
+  return reconcileRepos([...byKey.values()], anchored).sort(
     (a, b) => a.ev.timestamp.localeCompare(b.ev.timestamp) || a.ev.uuid.localeCompare(b.ev.uuid),
   );
 }
@@ -751,7 +1017,14 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     sinceIso,
   } = input;
 
-  const canon = (repo: string) => repoAliases?.get(repo) ?? repo;
+  // The canonical repo key: a `/.claude/worktrees/<id>` copy folded onto the
+  // checkout it belongs to (the same rule project attribution uses), then the
+  // configured aliases. Applied before ANY keying, `merge_confirm`'s included.
+  const canon = (repo: string) => {
+    const base = stripWorktree(repo);
+    return repoAliases?.get(base) ?? base;
+  };
+  const anchored = (repo: string) => repoAnchored(repo, repoAliases);
   const confirmByKey = new Map<string, LedgerConfirm>();
   for (const c of confirms) confirmByKey.set(`${canon(c.project)}\x1f${c.prNumber}`, c);
 
@@ -779,7 +1052,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     // The session's WHOLE merge history, not the window's slice — see
     // `PipelineMerge.indexInSession`. The store reads merges by session
     // membership for exactly this reason.
-    const rows = dedupeMerges(b.merges, canon);
+    const rows = dedupeMerges(b.merges, canon, anchored);
     if (!rows.length) continue;
 
     // --- gate association ----------------------------------------------------
@@ -979,6 +1252,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     compliance: complianceOf(reported, splitCompliance),
     windowSec: PIPELINE_ASSOC_WINDOW_SEC,
     afterPenalty: PIPELINE_AFTER_PENALTY,
+    markersVersion: input.markersVersion ?? null,
   };
 }
 
@@ -1063,6 +1337,11 @@ function campaignCards(
       reviewed: sorted.filter((m) => m.reviewed).length,
       silentUnreviewed: sorted.filter((m) => m.silentUnreviewed).length,
       closingGate: closingBySession.has(sessionId),
+      // Wholly before the boundary — its LAST merge is still earlier than the
+      // day the phrase was standardized. A campaign straddling the boundary is
+      // scored normally: it had the rule for part of its run and the honest
+      // reading of a missing line is then "not stated".
+      preStandardPhrase: sorted.at(-1)!.timestamp < PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED,
       ciPaused: sorted.some((m) => m.ciPaused),
     });
   }
@@ -1138,6 +1417,15 @@ export function renderPipelineMarkdown(
   opts: {
     generatedAt: string;
     sinceIso: string;
+    /**
+     * The config this report was built with, or null for none. Echoed in the
+     * header because every number below depends on it — the repo ALIASES come
+     * from `repoPaths` and the database from `db` — and a report that does not
+     * say which config it used is a report two machines cannot compare.
+     */
+    configPath?: string | null;
+    /** The database it read, for the same reason. */
+    dbPath?: string;
     /** The `merge_confirm` refresh that ran before this, if one did. */
     refresh?: { ranAt: string; caveat: string; lines: string[] } | null;
   },
@@ -1147,6 +1435,21 @@ export function renderPipelineMarkdown(
   const out: string[] = [];
   out.push(`# Shipping-pipeline ledger — since ${opts.sinceIso}`);
   out.push("");
+  // WHAT THIS REPORT WAS BUILT FROM, before anything it says: the config decides
+  // the database and the repo aliases, and the same command run in two
+  // directories used to produce two different reports without either saying so.
+  if (opts.dbPath || opts.configPath !== undefined) {
+    out.push(
+      `Source: ${opts.dbPath ? `\`${opts.dbPath}\`` : "(database unstated)"}, ` +
+        `config ${opts.configPath ? `\`${opts.configPath}\`` : "**none** (no repo aliases)"}.`,
+    );
+    out.push("");
+  }
+  const stale = markersVersionCaveat(ledger.markersVersion);
+  if (stale) {
+    out.push(`> **Marker versions:** ${stale}`);
+    out.push("");
+  }
   out.push(
     `Generated ${opts.generatedAt}. Gate association: ±${ledger.windowSec}s of the ` +
       `merge, with a gate stated AFTER the merge counting ${ledger.afterPenalty}× ` +
@@ -1245,13 +1548,40 @@ export function renderPipelineMarkdown(
           `${card.startedAt.slice(0, 16).replace("T", " ")} → ${card.endedAt.slice(11, 16)}` +
           (card.ciPaused ? " · CI paused, review is the only gate" : ""),
       );
+      // The floor line carries the SAME caveat as the two below it, and it has
+      // to: inside a campaign the compressed line IS the floor statement, so on
+      // a pre-phrase card "review floor stated 0/3" and "campaign gate line: no
+      // data" are the same absence stated twice — once as no-data and once as a
+      // zero. The long-form floor still counts, which is why the number is
+      // printed rather than suppressed.
+      const noPhrase = card.preStandardPhrase
+        ? ` (campaign-line channel: no data before ` +
+          `${PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE}; long-form floors still counted)`
+        : "";
       out.push(
-        `- review floor stated ${card.reviewFloorStated}/${card.merges}, ` +
+        `- review floor stated ${card.reviewFloorStated}/${card.merges}${noPhrase}, ` +
           `split check ${card.splitCheckStated}/${card.merges}, ` +
           `reviewed ${card.reviewed}/${card.merges}` +
           (card.silentUnreviewed ? `, **${card.silentUnreviewed} silently unreviewed**` : ""),
       );
-      out.push(`- closing gate: ${card.closingGate ? "stated" : "**not stated**"}`);
+      // NO DATA, not a violation, for a campaign that ran before the compressed
+      // line existed — see `PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED`.
+      out.push(
+        `- campaign gate line: ` +
+          (card.preStandardPhrase
+            ? `no data before ${PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE} (phrase standardized)`
+            : card.campaignIndex !== null
+              ? "stated"
+              : "**not stated**"),
+      );
+      out.push(
+        `- closing gate: ` +
+          (card.preStandardPhrase
+            ? `no data before ${PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE} (phrase standardized)`
+            : card.closingGate
+              ? "stated"
+              : "**not stated**"),
+      );
       out.push("");
     }
   }

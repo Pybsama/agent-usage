@@ -34,6 +34,7 @@ import {
   type UsageRow,
 } from "./parse";
 import {
+  isReviewerTranscriptHead,
   newPipelineScanState,
   pipelineEventsFromEntry,
   reviewRunFromEntry,
@@ -215,6 +216,27 @@ export interface ScannerOptions {
 }
 
 const NEWLINE = 0x0a;
+
+/**
+ * The first line of an already-read transcript, WHOLE.
+ *
+ * It used to be cut at 256 KB, and the cut was the bug: the line is JSON, and a
+ * JSON object cut anywhere does not parse — so a first line past the cap made
+ * `isReviewerTranscriptHead` return false and silently dropped the reviewer,
+ * which is the direction this ledger must never be wrong in. The headroom was
+ * 9%, not the "far past every one" the comment claimed: the largest real first
+ * line in the corpus is 239,790 bytes, and a launch prompt that pastes a diff
+ * is exactly the brief a reviewer gets.
+ *
+ * The bound belongs on the decoded STRING instead, and it is already there:
+ * `isReviewLaunchPrompt` reads `REVIEW_PROMPT_HEAD` characters of the prompt.
+ * The whole file is in `buf` regardless, so this costs one parse of one line per
+ * changed subagent transcript.
+ */
+function headLineOf(buf: Buffer): string {
+  const end = buf.indexOf(NEWLINE);
+  return buf.subarray(0, end < 0 ? buf.length : end).toString("utf8");
+}
 
 /** In-memory cursor backend (default) — the behavior before cursor persistence. */
 class MapCursorStore implements CursorStore {
@@ -513,6 +535,13 @@ export class UsageScanner {
     const subagentFile = isSubagentTranscript(file);
     const searchable = !subagentFile;
 
+    // Was this subagent LAUNCHED as a reviewer? Read from the transcript's own
+    // first line — the launch prompt verbatim — and not from the increment being
+    // scanned, because a resumed read never sees it again. See
+    // `isReviewerTranscriptHead`; the whole file is already in `buf`, so this
+    // costs one JSON.parse of one line per changed subagent transcript.
+    const launchedAsReviewer = subagentFile && isReviewerTranscriptHead(headLineOf(buf));
+
     // The pipeline extractors split on the SAME file-level line, in opposite
     // directions. Marker events are a MAIN-transcript fact — the session that
     // merged, stated a gate, launched a reviewer — while a reviewer's verdict
@@ -587,7 +616,7 @@ export class UsageScanner {
       // the extractors gate on entry type and block type before any phrase regex
       // touches content that can be megabytes (see `MAX_MARKER_TEXT_LEN`).
       if (subagentFile) {
-        const run = reviewRunFromEntry(entry, ctx, file);
+        const run = reviewRunFromEntry(entry, ctx, file, launchedAsReviewer);
         if (run) this.reviewRunStore.upsertReviewRun(run);
       } else {
         for (const event of pipelineEventsFromEntry(entry, ctx, pipeline)) {

@@ -197,6 +197,33 @@ function requireConfig(path: string): SyncConfig {
 }
 
 /**
+ * The config a READ-ONLY command should use when none was named: the default
+ * path if it is there, and nothing if it is not.
+ *
+ * A typed `--config` stays `requireConfig` — a path the operator spelled out and
+ * that fails to load is an error. Its ABSENCE is not, because `report` has
+ * always worked configless on a machine that has no `claude-usage.json`.
+ *
+ * What it fixes: `report --pipeline` without `--config` ran with an empty
+ * `repoPaths`, so the ledger's repo ALIASES were empty and one real merge
+ * recorded under two keys stayed two rows — `gh pr merge 313 --repo
+ * example-org/meadow-e2e-tests` in one Bash block and its squash message composed in
+ * `/Users/rune/source/acme/meadow-e2e-tests` in another split meadow#313 into a
+ * phantom merged row plus a phantom composed-unconfirmed one. The same run also
+ * read `data/usage.db` relative to the cwd rather than the configured database.
+ * An INVALID default config is still loud: it is reported and then ignored,
+ * rather than silently producing a report about a different window.
+ */
+function defaultConfigIfPresent(): SyncConfig | null {
+  try {
+    return loadConfig(DEFAULT_CONFIG_PATH);
+  } catch (e) {
+    console.error(`Ignoring invalid config ${DEFAULT_CONFIG_PATH}: ${(e as Error).message}`);
+    return null;
+  }
+}
+
+/**
  * Resolve the roots for ingest/serve: explicit positional roots win (each the
  * store's default local host); otherwise a `--config` gives local + per-host
  * remote roots; otherwise the single-host default (`~/.claude/projects`).
@@ -272,6 +299,7 @@ async function pipelineReport(
   store: SqliteStore,
   cfg: SyncConfig | null,
   dbPath: string,
+  configPath: string | null,
   since: string | undefined,
   noRefresh: boolean,
 ): Promise<void> {
@@ -309,6 +337,8 @@ async function pipelineReport(
     renderPipelineMarkdown(ledger, {
       generatedAt: new Date().toISOString(),
       sinceIso,
+      configPath,
+      dbPath,
       refresh,
     }),
   );
@@ -316,13 +346,19 @@ async function pipelineReport(
 
 async function report(argv: string[]): Promise<void> {
   const { db, dbExplicit, config, pipeline, since, noRefresh } = parseArgs(argv);
-  const cfg = config ? requireConfig(config) : null;
+  // A named config is required; an unnamed one falls back to the default path if
+  // it exists — see `defaultConfigIfPresent` for the ledger this silently broke.
+  const cfg = config ? requireConfig(config) : defaultConfigIfPresent();
   const dbPath = resolveDb(db, cfg, dbExplicit);
   const store = openStore(dbPath, cfg);
+  // The path that was actually LOADED, which is what the report echoes: `config`
+  // when one was typed, the resolved default when that is what answered, and
+  // null when neither did.
+  const configPath = cfg ? (config ?? DEFAULT_CONFIG_PATH) : null;
 
   if (pipeline) {
     try {
-      await pipelineReport(store, cfg, dbPath, since, noRefresh);
+      await pipelineReport(store, cfg, dbPath, configPath, since, noRefresh);
     } finally {
       store.close();
     }
