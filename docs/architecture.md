@@ -31,6 +31,7 @@
 | `src/notify.ts` | LIVE layer: optional fire-and-forget forwarding of the two attention-worthy events (`notifyCommand`) |
 | `src/reaper.ts` | LIVE layer: the host-local **pid reaper** — session registry, pid/start-time/boot-generation judging, the >50% safety valve, and the in-process sweep `serve` runs |
 | `scripts/backfill-search.ts` | One-shot backfill of `message_text` + its FTS index from the transcript trees. Walks in ascending mtime and **never touches `cursors`** — see [Searchable transcript text](./ingest.md#searchable-transcript-text-message_text--fts5) |
+| `scripts/backfill-pipeline.ts` | One-shot backfill of `pipeline_event` + `review_run` from the transcript trees. Shares the walk, the argv rules and the cursor guard with the search backfill, with one inversion — it **includes** subagent transcripts, which is where every `review_run` row lives — see [Shipping-pipeline markers](./ingest.md#shipping-pipeline-markers-pipeline_event--review_run) |
 | `scripts/capture-ratelimits.sh` | Status-line hook: write a rate-limit snapshot per refresh |
 | `scripts/capture-session-heartbeat.sh` | Status-line hook: POST this session's live heartbeat to `/api/heartbeat` |
 | `scripts/capture-needs-attention.sh` | **Notification** hook: POST a stamp saying this session is waiting for a human, to `/api/attention` |

@@ -317,3 +317,21 @@ backup: ## VACUUM INTO a dated snapshot under data/backups/ (run before a migrat
 .PHONY: backfill-search
 backfill-search: ## Populate message_text + the FTS index from the transcript trees (run `make backup` first)
 	@$(BUN) run $(REPO)/scripts/backfill-search.ts --config $(REPO)/claude-usage.json
+
+# The one-shot pipeline-marker backfill: same kind of thing again, same
+# `--config` reason (the host label per root), same `make backup` first.
+#
+# ORDER: deploy the code that creates the two tables, then
+# `make backup && make backfill-pipeline ARGS=--force`. Why the order is less
+# fragile than the search backfill's, and why `--force` is the NORMAL argument on
+# a machine whose serve job has already written these tables, are both in the
+# script's header — this comment used to restate them and was the fourth copy.
+#
+# `ARGS` is the whole reason this target differs from `backfill-search`'s: on any
+# deployed machine the tables are non-empty and the script (correctly) refuses
+# without `--force`, so a target with no way to pass one is a target that cannot
+# be run where it is needed. Not added to `backfill-search`, whose `--force`
+# defeats an ordering constraint that is real.
+.PHONY: backfill-pipeline
+backfill-pipeline: ## Populate pipeline_event + review_run from the transcript trees (`make backup` first; ARGS=--force once the serve job has written them)
+	@$(BUN) run $(REPO)/scripts/backfill-pipeline.ts --config $(REPO)/claude-usage.json $(ARGS)

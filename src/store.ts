@@ -1359,6 +1359,21 @@ export class SqliteStore
     },
   ];
 
+  /**
+   * The `user_version` this code migrates a database up to — the last entry of
+   * `MIGRATIONS`, never a hand-kept copy of it.
+   *
+   * Public because a caller may need to know that a database is BEHIND before
+   * opening it: two of the migrations wipe `cursors` outright and a third
+   * deletes rows from it, and the constructor is what runs
+   * them. `scripts/backfill-search.ts` (`assertSchemaCurrent`)
+   * refuses in that case rather than discovering it after the fact from the
+   * cursor guard.
+   */
+  static latestVersion(): number {
+    return SqliteStore.MIGRATIONS.at(-1)!.version;
+  }
+
   private userVersion(): number {
     return (this.db.query("PRAGMA user_version").get() as { user_version: number })
       .user_version;

@@ -13,7 +13,9 @@ import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "../src/store";
 import {
+  assertSchemaCurrent,
   backfill,
+  checkCursors,
   collectFiles,
   parseArgs,
   recordsFromFile,
@@ -139,6 +141,14 @@ describe("backfill exclusions and content", () => {
     writeSubagents(2_000_000);
 
     expect(collectFiles(roots()).map((f) => f.file.split("/").pop())).toEqual(["s1.jsonl"]);
+    // ...and the opt-in that the pipeline backfill runs on (`review_run` rows
+    // exist ONLY in these files) takes the same walk the other way, so the two
+    // halves of the rule are pinned in the module that owns them.
+    expect(
+      collectFiles(roots(), { includeSubagents: true })
+        .map((f) => f.file.split("/").pop())
+        .sort(),
+    ).toEqual(["agent-a01.jsonl", "agent-a02.jsonl", "chain-1.jsonl", "s1.jsonl"]);
 
     const store = openStore();
     backfill(store, roots());
@@ -299,6 +309,62 @@ describe("backfill is idempotent and leaves cursors alone", () => {
     const store = new SqliteStore(path, { host: "mini" });
     const verdict = verifyCursors(before, store.db);
     expect(verdict.missing).toEqual(["/a.jsonl"]);
+    store.close();
+  });
+
+  test("a version-behind database is REFUSED before it is opened", () => {
+    // The prevention half of the case above, which the guard could only detect
+    // — after a full corpus walk's worth of writes, and after the migrations had
+    // already taken the cursors. `prepareBackfill` runs this on the snapshot,
+    // before `openStore`.
+    const path = join(dir, "behind.db");
+    const seed = new SqliteStore(path, { host: "mini" });
+    seed.set("/a.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
+    seed.db.exec("PRAGMA user_version = 1");
+    seed.close();
+
+    const behind = snapshotCursors(path);
+    expect(behind.userVersion).toBe(1);
+    expect(() => assertSchemaCurrent(behind, path)).toThrow(
+      /user_version 1, behind this code's/,
+    );
+    // The count of rows at stake is in the message: it is what the operator is
+    // being asked not to lose.
+    expect(() => assertSchemaCurrent(behind, path)).toThrow(/all 1 cursor row/);
+  });
+
+  test("a current database, and one that does not exist yet, both pass", () => {
+    const path = join(dir, "current.db");
+    const seed = new SqliteStore(path, { host: "mini" });
+    seed.set("/a.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
+    seed.close();
+    const snap = snapshotCursors(path);
+    expect(snap.userVersion).toBe(SqliteStore.latestVersion());
+    expect(() => assertSchemaCurrent(snap, path)).not.toThrow();
+
+    // A scratch `--db` the run is about to create has no schema and nothing to
+    // lose; refusing it would break every scratch invocation.
+    const fresh = join(dir, "nope.db");
+    expect(() => assertSchemaCurrent(snapshotCursors(fresh), fresh)).not.toThrow();
+  });
+
+  test("with no cursors to compare, the line says so instead of claiming a check", () => {
+    // "all 0 snapshotted rows unchanged, as required" is what a run against a
+    // fresh or mistyped `--db` printed: a verified-sounding claim about nothing.
+    const path = join(dir, "empty.db");
+    const store = new SqliteStore(path, { host: "mini" });
+    const none = checkCursors(snapshotCursors(path), store.db);
+    expect(none.ok).toBe(true);
+    expect(none.line).toMatch(/none to verify/);
+
+    store.set("/a.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
+    const before = snapshotCursors(path);
+    expect(checkCursors(before, store.db).line).toMatch(/all 1 snapshotted rows unchanged/);
+
+    store.db.exec("DELETE FROM cursors");
+    const wiped = checkCursors(before, store.db);
+    expect(wiped.ok).toBe(false);
+    expect(wiped.line).toMatch(/CURSORS WERE MODIFIED/);
     store.close();
   });
 });

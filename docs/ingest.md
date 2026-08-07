@@ -175,6 +175,13 @@ belong to. The `--root` form is for scratch databases and **requires `--host`**
 (plus `--remote` for a rsync'd tree): an unlabelled root is stamped with this
 machine's own hostname, and first-seen-wins makes that unrepairable.
 
+Both backfills share one prologue (`prepareBackfill`), and its order is the safety
+argument: the `cursors` snapshot **and** a `PRAGMA user_version` check happen on
+their own connection *before* the store is opened, because opening it migrates —
+and two migrations wipe `cursors`. A database behind this code's schema is
+**refused** (`assertSchemaCurrent`) instead of being detected as damaged a minute
+of writes later; bring it up to date with the deployed job first.
+
 It visits files in **ascending mtime**, globally across roots, so `message_text.id`
 comes out roughly chronological (measured: Spearman ρ = 0.998 against `timestamp`,
 mean rank displacement 0.6% of the table). That is a *hint*, not an invariant — a
@@ -330,6 +337,79 @@ themselves live in one place, `PIPELINE_CORPUS_MEASURED` in
   finds 125 of the 126; the one it misses puts its subject in a shell variable
   outside the heredoc, and an unconfirmed `squash-composed` never renders as a
   merge on its own.
+
+#### Backfilling them
+
+Same problem as the search corpus, same shape of answer. Cursors are **per file
+and shared by every sink**, so on an already-ingested machine both tables read
+zero bytes forever; clearing the cursors would replay all of history through
+*every* sink, which is the 2026-07-07 host-label incident. So the backfill is a
+second standalone script that walks the trees itself and **touches no cursor**
+(checked, not intended — it snapshots the `cursors` rows before opening the store
+and compares them after):
+
+```bash
+make backup                            # first, always
+make backfill-pipeline ARGS=--force    # == backfill-pipeline.ts --config claude-usage.json --force
+```
+
+**`--force` is part of the happy path on a deployed machine, not an override.**
+The serve job has been writing both tables since the extractors shipped — the
+mini's live DB held 6 `pipeline_event` and 3 `review_run` rows the day this
+landed — so the tables are never empty when the backfill is first run and the
+no-`--force` refusal always fires. What `--force` means is *re-walk every
+transcript against the live database*; it does **not** mean re-extract. Writes
+are insert-if-absent, so rows already there keep whatever the extractor that
+wrote them produced, `markers_version` included, and a re-run after a version
+bump leaves a mixed table on purpose (`src/store.ts`, `upsertPipelineEvent`).
+
+Expect that run to **insert rows for days that were already ingested**, rather
+than the ~0 an idempotent walk suggests: the live ingest is incremental and
+`PipelineScanState` is per read, so a `gh pr merge` whose `tool_result` landed in
+the next tick never got a `merge-ok` row at all. The whole-file read sees both
+halves. New rows are the point.
+
+Use `--config` and not `--root` for anything real: `--root` walks the one tree it
+is handed (the local root alone is 807 of 2,915 events on this machine) and
+produces output indistinguishable from a full run. It exists for scratch
+databases and fixtures, and the script prints a note saying so when it is used.
+
+It shares the walk, the argument rules and the cursor guard with
+`scripts/backfill-search.ts` — including that `--root` **requires `--host`** —
+with **one inversion**: this walk *includes* subagent transcripts
+(`collectFiles(roots, { includeSubagents: true })`) and routes each file through
+the same file-level predicate `src/scan.ts` uses, because `review_run` rows exist
+only inside a reviewer's own transcript. Copied without that inversion it would
+backfill zero of them. Extraction is `pipelineEventsFromEntry` /
+`reviewRunFromEntry` and the writes go through the same `SqliteStore` methods the
+live sinks call, so the conflict policies are identical by construction.
+
+**Order is less fragile here than for the search backfill**, and it is worth
+saying plainly rather than copying that warning across: nothing reads these
+tables by rowid, so a backfill landing above or below the serve job's rows makes
+no difference. Deploy the code first (the tables have to exist), then back up,
+then run it; an overlap with a live ingest in either direction is a no-op,
+because events insert only if absent on `(uuid, kind, tool_use_id, seq)` and a
+review run only ever moves forward in time.
+
+What the two walks can still disagree about is who owns a **replayed** uuid: this
+one visits files in ascending mtime, the scanner's in readdir order, and
+insert-if-absent then keeps a different winner. Measured over the **full** corpus
+— both roots, 27,790 files, both walks into scratch databases — the two produce
+identical key sets and byte-identical `review_run` rows, and differ on
+`session_id` for **1.03% of rows** (concentrated on macpro, whose rsync'd tree
+carries more resumed transcripts). The numbers themselves live in one place, the
+same way the extractor's do: `BACKFILL_PARITY_MEASURED` in
+`scripts/backfill-pipeline.ts`.
+
+That 1% is a design input, not a footnote: `session_id` is how the ledger
+associates a gate with the merge in the same session, so a per-PR view that
+cannot absorb it must resolve the session from `messages` by uuid rather than
+trust the row's own column.
+
+These tables carry **events**. Confirming that a squash-composed message really
+merged is a separate step that needs the audited repos fetched on the dashboard
+host, and it never writes here.
 
 ## Validation against ccusage
 

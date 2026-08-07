@@ -73,10 +73,11 @@ import {
   messageTextsFromEntry,
   parseEntry,
   type MessageTextRecord,
+  type ParseContext,
 } from "../src/parse";
 import { collectStartCwds, projectDirName, walkJsonl, type RootConfig } from "../src/scan";
 import { gitProjectRoot, remoteProjectRoot, type IsProjectRoot } from "../src/project";
-import { loadConfig } from "../src/config";
+import { loadConfig, type SyncConfig } from "../src/config";
 import { openStore, resolveDb, resolveRoots } from "../src/main";
 import { SqliteStore } from "../src/store";
 import { Database } from "bun:sqlite";
@@ -133,15 +134,33 @@ export function assertRootsExist(roots: RootConfig[]): void {
   }
 }
 
+/** Options for `collectFiles`. */
+export interface CollectOptions {
+  /**
+   * Include subagent transcripts, which this walk drops by default.
+   *
+   * OFF for the search corpus and ON for the pipeline backfill
+   * (scripts/backfill-pipeline.ts), whose `review_run` rows exist ONLY inside
+   * subagent transcripts — the exact inverse of the exclusion below. It is a
+   * flag on the shared walk rather than a second walk in that script because
+   * everything else here (mtime order, the per-root host label, the remote
+   * project-root heuristic) has to be the same on both, and the one copy that
+   * drifted would attribute a backfilled row to a different project than a live
+   * one.
+   */
+  includeSubagents?: boolean;
+}
+
 /**
  * Every searchable file under every root, ASCENDING BY MTIME — see the header.
  *
  * Subagent transcripts are dropped here, at file level, by the same predicate
- * the scanner applies (`isSubagentTranscript`). Remote roots get the data-derived
- * project-root heuristic, resolved by the same cwd pre-pass the scanner runs, so
- * a macpro session lands under the same project either way.
+ * the scanner applies (`isSubagentTranscript`), unless the caller asks for them
+ * (`includeSubagents`). Remote roots get the data-derived project-root
+ * heuristic, resolved by the same cwd pre-pass the scanner runs, so a macpro
+ * session lands under the same project either way.
  */
-export function collectFiles(roots: RootConfig[]): PendingFile[] {
+export function collectFiles(roots: RootConfig[], opts: CollectOptions = {}): PendingFile[] {
   assertRootsExist(roots);
   const out: PendingFile[] = [];
   for (const root of roots) {
@@ -149,7 +168,7 @@ export function collectFiles(roots: RootConfig[]): PendingFile[] {
       ? remoteProjectRoot(collectStartCwds(root.dir))
       : gitProjectRoot;
     for (const file of walkJsonl(root.dir)) {
-      if (isSubagentTranscript(file)) continue;
+      if (!opts.includeSubagents && isSubagentTranscript(file)) continue;
       let mtimeMs: number;
       try {
         mtimeMs = statSync(file).mtimeMs;
@@ -163,27 +182,55 @@ export function collectFiles(roots: RootConfig[]): PendingFile[] {
   return out.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.file < b.file ? -1 : 1));
 }
 
-/** Every searchable record one transcript file yields. */
-export function recordsFromFile(f: PendingFile): MessageTextRecord[] {
+/** One file's parsed entries, with the context every extractor needs beside it. */
+export interface FileEntries {
+  ctx: ParseContext;
+  entries: unknown[];
+}
+
+/**
+ * Read one transcript file and parse it, or `null` if it could not be read.
+ *
+ * Shared with `scripts/backfill-pipeline.ts` for the `ctx`, not for the loop:
+ * `project` and `repo` on every backfilled row are derived from this context, so
+ * a second construction of it that differed in any field would file a
+ * backfilled row under a different project than the live pipeline files the same
+ * entry under. Built exactly as `src/scan.ts` builds it — `sourceFile`, the
+ * root's project-root predicate, the dash-encoded directory fallback, the root's
+ * host.
+ *
+ * `null` (unreadable) is distinct from an empty entry list on purpose: the
+ * pipeline backfill counts those files and says so, because a tree it cannot
+ * read otherwise reports a green "backfilled 0 rows".
+ */
+export function readEntries(f: PendingFile): FileEntries | null {
   let text: string;
   try {
     text = readFileSync(f.file, "utf8");
   } catch {
-    return [];
+    return null; // vanished between the walk and the read, or unreadable
   }
-  const ctx = {
+  const ctx: ParseContext = {
     sourceFile: f.file,
     isProjectRoot: f.isProjectRoot,
     fallbackProject: projectDirName(f.file, f.root),
     host: f.host,
   };
-  const out: MessageTextRecord[] = [];
+  const entries: unknown[] = [];
   for (const line of text.split("\n")) {
     if (!line) continue;
     const entry = parseEntry(line);
-    if (!entry) continue;
-    out.push(...messageTextsFromEntry(entry, ctx));
+    if (entry) entries.push(entry);
   }
+  return { ctx, entries };
+}
+
+/** Every searchable record one transcript file yields. */
+export function recordsFromFile(f: PendingFile): MessageTextRecord[] {
+  const read = readEntries(f);
+  if (!read) return [];
+  const out: MessageTextRecord[] = [];
+  for (const entry of read.entries) out.push(...messageTextsFromEntry(entry, read.ctx));
   return out;
 }
 
@@ -269,6 +316,12 @@ export interface CursorSnapshot {
   columns: string[];
   /** cursors.file -> its columns serialized in `columns` order. */
   rows: Map<string, string>;
+  /**
+   * `PRAGMA user_version` as it stood BEFORE the store was opened — read on the
+   * same connection, because it is the same question: what is this database
+   * about to have done to it. See `assertSchemaCurrent`.
+   */
+  userVersion: number;
 }
 
 /**
@@ -295,7 +348,7 @@ export interface CursorSnapshot {
  * belt here, not the guarantee: this connection issues two SELECTs.
  */
 export function snapshotCursors(dbPath: string): CursorSnapshot {
-  const empty: CursorSnapshot = { columns: [], rows: new Map() };
+  const empty: CursorSnapshot = { columns: [], rows: new Map(), userVersion: 0 };
   if (!existsSync(dbPath)) return empty; // a DB this run is about to create
   let db: Database;
   try {
@@ -304,15 +357,81 @@ export function snapshotCursors(dbPath: string): CursorSnapshot {
     db = new Database(dbPath);
   }
   try {
+    const userVersion = (db.query("PRAGMA user_version").get() as { user_version: number })
+      .user_version;
     const columns = (db.query("PRAGMA table_info(cursors)").all() as { name: string }[]).map(
       (c) => c.name,
     );
     // No table at all: a fresh or pre-schema DB the store is about to create.
-    if (!columns.length) return empty;
-    return { columns, rows: readCursors(db, columns) };
+    if (!columns.length) return { ...empty, userVersion };
+    return { columns, rows: readCursors(db, columns), userVersion };
   } finally {
     db.close();
   }
+}
+
+/**
+ * Refuse a database that is BEHIND this code's migrations, before it is opened.
+ *
+ * The cursor guard below is a detector, not a preventer: `new SqliteStore(...)`
+ * migrates in its constructor, two of those migrations wipe `cursors` outright,
+ * and the guard can only report that afterwards — on the real corpus, a minute
+ * of writes after the damage. The version is knowable in the same read that
+ * takes the snapshot, so a version-behind DB is refused up front instead.
+ *
+ * Deliberately NOT a migration: raising a database's schema is `serve`/`ingest`'s
+ * job, deliberately, with the store's own host histogram printed first. A
+ * backfill script silently doing it as a side effect of an unrelated one-shot is
+ * the shape this repo has an incident about.
+ *
+ * Only for a database that already HAS the schema — a fresh file (no `cursors`
+ * table) has nothing to lose and is exactly what a scratch run creates.
+ */
+export function assertSchemaCurrent(snap: CursorSnapshot, dbPath: string): void {
+  const expected = SqliteStore.latestVersion();
+  if (!snap.columns.length || snap.userVersion >= expected) return;
+  throw new Error(
+    `${dbPath} is at schema user_version ${snap.userVersion}, behind this ` +
+      `code's ${expected}. Opening it here would run the pending migrations, ` +
+      `two of which WIPE the cursors table — all ${snap.rows.size} cursor ` +
+      `row${snap.rows.size === 1 ? "" : "s"} of it — and the next ingest would ` +
+      `then replay every transcript through every sink. Bring the database up ` +
+      `to date with the deployed job first (\`make restart\`, or one \`ingest\` ` +
+      `run), then re-run this.`,
+  );
+}
+
+/**
+ * The cursor claim, checked and turned into the ONE line that says it.
+ *
+ * Never throws — the callers differ on what a failure means (the success path
+ * turns `!ok` into a fatal error, the failure path only reports it beside the
+ * error that already happened), and a guard that throws cannot be used from a
+ * `catch`.
+ */
+export function checkCursors(before: CursorSnapshot, db: Database): { ok: boolean; line: string } {
+  const verdict = verifyCursors(before, db);
+  if (verdict.missing.length || verdict.changed.length) {
+    return {
+      ok: false,
+      line:
+        `CURSORS WERE MODIFIED — ${verdict.missing.length} of ` +
+        `${before.rows.size} snapshotted rows are gone and ` +
+        `${verdict.changed.length} changed. This script must never touch them; ` +
+        `the next ingest will now RE-READ those transcripts through every ` +
+        `sink. First few: ${[...verdict.missing, ...verdict.changed].slice(0, 3).join(", ")}`,
+    };
+  }
+  const added = verdict.added ? ` (+${verdict.added} added by the live ingest meanwhile)` : "";
+  // "all 0 snapshotted rows unchanged, as required" was the line a run against a
+  // FRESH or mistyped `--db` printed, which reads as a verified claim and is in
+  // fact the guard having nothing to compare.
+  return {
+    ok: true,
+    line: before.rows.size
+      ? `Cursors: all ${before.rows.size} snapshotted rows unchanged, as required${added}`
+      : `Cursors: none to verify — this database had no cursor rows before the run${added}`,
+  };
 }
 
 /** `file` -> the row's `columns` serialized, for whole-row comparison. */
@@ -352,7 +471,8 @@ export function verifyCursors(before: CursorSnapshot, db: Database): CursorVerdi
   return { missing, changed, added: now.size - (before.rows.size - missing.length) };
 }
 
-interface Args {
+/** The argv both backfills take — they share this parser, see `parseArgs`. */
+export interface BackfillArgs {
   db: string;
   dbExplicit: boolean;
   config: string | null;
@@ -361,7 +481,11 @@ interface Args {
   host: string | null;
   /** `--remote`: a rsync'd copy of another machine's tree. `--root` only. */
   remote: boolean;
-  /** `--force`: run even though `message_text` already has rows. */
+  /**
+   * `--force`: run even though the script's target table already has rows —
+   * `message_text` here, `pipeline_event`/`review_run` in the pipeline backfill.
+   * Each script's refusal message says what its own non-empty table means.
+   */
   force: boolean;
 }
 
@@ -373,7 +497,7 @@ interface Args {
  * a testable rule and not a startup message: it is the difference between a
  * correct corpus and 241k permanently mislabelled rows.
  */
-export function parseArgs(argv: string[]): Args {
+export function parseArgs(argv: string[]): BackfillArgs {
   let db = DEFAULT_DB;
   let dbExplicit = false;
   let config: string | null = null;
@@ -412,14 +536,36 @@ export function parseArgs(argv: string[]): Args {
   };
 }
 
-function run(): void {
-  const args = parseArgs(process.argv.slice(2));
+/** Everything a backfill needs settled before it may open the database. */
+export interface PreparedBackfill {
+  args: BackfillArgs;
+  cfg: SyncConfig | null;
+  dbPath: string;
+  roots: RootConfig[];
+  cursorsBefore: CursorSnapshot;
+}
+
+/**
+ * The prologue both backfill scripts run, in the ONE order that is correct.
+ *
+ * Shared as a function rather than as two copies because the order is the whole
+ * safety argument and it is not visible from any one line: the cursor snapshot
+ * and the version check must happen BEFORE `openStore` (whose constructor
+ * migrates, and three migrations `DELETE FROM cursors`), and `assertRootsExist`
+ * must happen before it too, so a typo'd root does not leave a freshly created
+ * database file behind. A second copy that reordered any of that would still
+ * pass its own cursor guard — reading 0 before and 0 after and calling the
+ * 2026-07-07 incident a clean run.
+ */
+export function prepareBackfill(argv: string[]): PreparedBackfill {
+  const args = parseArgs(argv);
   const cfg = args.config ? loadConfig(args.config) : null;
   if (args.config && !cfg) throw new Error(`config not found: ${args.config}`);
   const dbPath = resolveDb(args.db, cfg, args.dbExplicit);
 
   // BEFORE the store is constructed — see `snapshotCursors`.
   const cursorsBefore = snapshotCursors(dbPath);
+  assertSchemaCurrent(cursorsBefore, dbPath);
 
   // `resolveRoots` is the CLI's own three-case resolution (positional roots,
   // else config roots, else the local default); the label is pinned on here,
@@ -431,6 +577,12 @@ function run(): void {
   );
   // Before the store, so a typo'd root does not leave a new DB file behind.
   assertRootsExist(roots);
+
+  return { args, cfg, dbPath, roots, cursorsBefore };
+}
+
+function run(): void {
+  const { args, cfg, dbPath, roots, cursorsBefore } = prepareBackfill(process.argv.slice(2));
 
   const store = openStore(dbPath, cfg);
   try {
@@ -451,12 +603,21 @@ function run(): void {
       console.log(`  ${r.dir} [${r.host ?? "local"}]${r.remote ? " (remote tree)" : ""}`);
     }
 
-    const result = backfill(store, roots, (done, total, inserted) => {
-      const pct = ((done / total) * 100).toFixed(0);
-      console.log(`  ${done}/${total} files (${pct}%), ${inserted} rows`);
-    });
+    let result: BackfillResult;
+    try {
+      result = backfill(store, roots, (done, total, inserted) => {
+        const pct = ((done / total) * 100).toFixed(0);
+        console.log(`  ${done}/${total} files (${pct}%), ${inserted} rows`);
+      });
+    } catch (e) {
+      // The cursor claim is most worth making when the walk DIED — a crash
+      // halfway through is exactly the run whose damage nobody would otherwise
+      // look for, and the check below is only reached on the success path.
+      console.error(checkCursors(cursorsBefore, store.db).line);
+      throw e;
+    }
 
-    const verdict = verifyCursors(cursorsBefore, store.db);
+    const cursors = checkCursors(cursorsBefore, store.db);
     const bytes =
       (store.db.query("PRAGMA page_count").get() as { page_count: number }).page_count *
       (store.db.query("PRAGMA page_size").get() as { page_size: number }).page_size;
@@ -467,19 +628,8 @@ function run(): void {
         `in ${result.seconds.toFixed(1)}s`,
     );
     console.log(`Database now ${humanBytes(bytes)}`);
-    if (verdict.missing.length || verdict.changed.length) {
-      throw new Error(
-        `CURSORS WERE MODIFIED — ${verdict.missing.length} of ` +
-          `${cursorsBefore.rows.size} snapshotted rows are gone and ` +
-          `${verdict.changed.length} changed. This script must never touch them; ` +
-          `the next ingest will now RE-READ those transcripts through every ` +
-          `sink. First few: ${[...verdict.missing, ...verdict.changed].slice(0, 3).join(", ")}`,
-      );
-    }
-    console.log(
-      `Cursors: all ${cursorsBefore.rows.size} snapshotted rows unchanged, as required` +
-        (verdict.added ? ` (+${verdict.added} added by the live ingest meanwhile)` : ""),
-    );
+    if (!cursors.ok) throw new Error(cursors.line);
+    console.log(cursors.line);
   } finally {
     store.close();
   }
