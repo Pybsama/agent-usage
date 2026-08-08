@@ -3,6 +3,8 @@ import {
   AGENT_FINISH_TOLERANCE_MS,
   AGENT_LINGER_MS,
   agentLiveState,
+  agentToolsSinceAnchor,
+  type AgentToolCount,
   agentWindowMs,
   ATTENTION_CLEAR_GRACE_MS,
   ATTENTION_STALE_MS,
@@ -18,6 +20,7 @@ import {
   LOCAL_SIGNAL_LAG_MS,
   MAX_SIGNAL_SKEW_MS,
   REMOTE_SIGNAL_LAG_MS,
+  MAX_TOOL_RING,
   signalLagByHost,
   toolsSinceAnchor,
   WORKING_WINDOW_MS,
@@ -295,7 +298,7 @@ describe("liveState", () => {
       // The COUNT sets the same trap and pays worse for it: a tail cleared by a
       // poll refills on the agent's next event, while a count cleared by a poll
       // restarts at 1 and draws a confident wrong number on the row.
-      agentToolCount: { abf234d98bcd6336b: { n: 17, lastAtMs: T0, ring: [T0] } },
+      agentToolCount: { abf234d98bcd6336b: { n: 17, lastAtMs: T0, bornMs: T0, ring: [T0] } },
     };
     const polled = liveState(prev, hb(), QUIET, T0 + 10_000);
     expect(polled.agentTool).toEqual(prev.agentTool);
@@ -933,6 +936,10 @@ describe("derived state across a mirror reload", () => {
         [AG]: {
           n: 987_654,
           lastAtMs: 1_778_000_000_999,
+          // The entry's own birth goes out with the rest of it — a restored
+          // `bornMs` would vouch for a window this process never watched, which
+          // is the same lie `proseRingSinceMs` is re-dated to avoid.
+          bornMs: 1_778_000_000_111,
           ring: Array.from({ length: 8 }, (_, i) => 1_778_000_000_000 + i),
         },
       };
@@ -953,6 +960,8 @@ describe("derived state across a mirror reload", () => {
       for (const at of ring) expect(bytes).not.toContain(String(at));
       expect(bytes).not.toContain("agentToolCount");
       expect(bytes).not.toContain("987654");
+      expect(bytes).not.toContain("bornMs");
+      expect(bytes).not.toContain(String(agentToolCount[AG]!.bornMs));
       expect(bytes).not.toContain(AG);
       for (const at of agentToolCount[AG]!.ring) expect(bytes).not.toContain(String(at));
 
@@ -978,5 +987,141 @@ describe("derived state across a mirror reload", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("agentToolsSinceAnchor", () => {
+  // THE PER-AGENT HALF OF THE SENTENCE TOOLTIP (live-row v3 PR 4): how many of
+  // ONE subagent's calls landed at or after the sentence it is drawn beside.
+  // Same guards and the same null contract as the main loop's counter, over a
+  // different ring — and the three properties below are the ones a caller
+  // reading "12 calls since" is trusting.
+  const nowMs = 1_800_000_000_000;
+  const state = (over: Partial<LiveSessionState> = {}): LiveSessionState =>
+    ({
+      state: "working",
+      sinceMs: nowMs,
+      lastCounters: {},
+      lastAdvancedAtMs: null,
+      lastSignalAtMs: null,
+      inTool: {},
+      agentSeen: {},
+      agentTool: {},
+      agentToolCount: {},
+      toolRing: [],
+      turnStartMs: null,
+      // Watching for an hour, which is what a dashboard that has not just been
+      // restarted looks like.
+      proseRingSinceMs: nowMs - 3_600_000,
+      needsAttentionAtMs: null,
+      attentionMessage: null,
+      finishedHintUntilMs: null,
+      ...over,
+    }) as unknown as LiveSessionState;
+
+  /**
+   * One `agentToolCount` entry. `bornMs` defaults to an hour back — an entry
+   * created while this process was already watching, which is the ordinary
+   * case; the rebirth test below is the one that overrides it.
+   */
+  const entry = (ring: number[], bornMs = nowMs - 3_600_000): AgentToolCount => ({
+    n: ring.length,
+    lastAtMs: nowMs,
+    bornMs,
+    ring,
+  });
+
+  test("A FILTER, not an index: an out-of-order ring still counts correctly", () => {
+    // THE RING IS APPEND-ORDERED BY ARRIVAL, NOT SORTED. Entries carry the
+    // SENDER's `capturedAt` and the POSTs that deliver them are
+    // fire-and-forget, so a straggler parks an OLD stamp at the END of the
+    // array. Anything that assumed order — a binary search, or `findIndex` plus
+    // `length - i` — would answer a confident wrong number on exactly the
+    // delivery this dashboard sees every day.
+    const anchor = nowMs - 60_000;
+    // Two after, one long before, then a STRAGGLER from before the anchor
+    // arriving last. Sorted-order arithmetic would say "3 since"; the truth is 2.
+    const ring = [anchor + 1_000, anchor + 2_000, anchor - 100_000, anchor - 5_000];
+    expect(agentToolsSinceAnchor(state(), entry(ring), anchor, nowMs)).toBe(2);
+    // ...and the exact boundary is INCLUSIVE: a call stamped at the sentence's
+    // own instant is a call made after it was written.
+    expect(agentToolsSinceAnchor(state(), entry([anchor]), anchor, nowMs)).toBe(1);
+  });
+
+  test("NO ENTRY is unknown, and unknown is not zero", () => {
+    // The commonest null on the panel: an unarmed host, an agent whose first
+    // call has not landed, and every agent in the minutes after a restart — the
+    // per-agent counter map is stripped from the disk mirror, so the ABSENCE of
+    // an entry is what says "this process has not been watching".
+    expect(agentToolsSinceAnchor(state(), undefined, nowMs - 60_000, nowMs)).toBeNull();
+    // An entry that exists and is empty is a different statement, and it is a
+    // real zero: the entry was created BY a call, so an empty ring means every
+    // call it holds was evicted, not that none were seen.
+    expect(agentToolsSinceAnchor(state(), entry([]), nowMs - 60_000, nowMs)).toBe(0);
+  });
+
+  test("COLD RING: a sentence older than the observation window is unknown", () => {
+    // The restart case. `proseRingSinceMs` is re-dated on every mirror load, so
+    // a sentence from before it cannot have had its aftermath watched — and a
+    // `0` there is the false "idle-blocked" reading the guard exists to
+    // prevent. The allowance is ADDED to the window's start, not subtracted:
+    // these are two machines' clocks, so only a sentence a full skew INSIDE the
+    // window is certainly covered.
+    const cold = state({ proseRingSinceMs: nowMs - 1_000 });
+    expect(agentToolsSinceAnchor(cold, entry([nowMs]), nowMs - 300_000, nowMs)).toBeNull();
+    expect(agentToolsSinceAnchor(cold, entry([nowMs]), nowMs - 500, nowMs)).toBeNull();
+    // Exactly a skew inside the window is the first anchor it will count.
+    const warm = state({ proseRingSinceMs: nowMs - 600_000 });
+    const anchor = nowMs - 600_000 + MAX_SIGNAL_SKEW_MS;
+    expect(agentToolsSinceAnchor(warm, entry([anchor]), anchor, nowMs)).toBe(1);
+  });
+
+  test("FUTURE ANCHOR: a fast sender's sentence is unknown, never a permanent 0", () => {
+    // Ring entries are clamped to `now + skew` on the way in and the sentence's
+    // stamp is not clamped at all, so a machine running minutes ahead parks
+    // every entry BELOW every sentence — a busy agent reading 0 forever. The
+    // cold-ring test cannot catch it: a future sentence is trivially inside the
+    // window.
+    const ring = [nowMs, nowMs - 1_000, nowMs - 2_000];
+    expect(agentToolsSinceAnchor(state(), entry(ring), nowMs + 300_000, nowMs)).toBeNull();
+    // Inside the allowance it still counts — ordinary NTP drift must not cost a
+    // reader the number.
+    expect(agentToolsSinceAnchor(state(), entry(ring), nowMs - 5_000, nowMs)).toBe(3);
+    // An unparseable stamp arrives here as NaN and is the same answer.
+    expect(agentToolsSinceAnchor(state(), entry(ring), Number.NaN, nowMs)).toBeNull();
+  });
+
+  test("REBIRTH: an evicted-and-re-sighted agent is unknown, not a confident 1", () => {
+    // THE UNDERCOUNT THE SESSION-LEVEL GUARD CANNOT SEE. `bumpAgentToolCount`
+    // evicts at `MAX_AGENTS_SEEN`, so on a big fan-out an agent's entry can be
+    // deleted and then RE-CREATED by its next call — with an empty ring, while
+    // `proseRingSinceMs` still dates from process start an hour ago. The
+    // sentence is trivially "inside the session's window", scores against the
+    // one stamp the fresh ring holds, and the row reads "1 call since" for an
+    // agent that made forty. A confident undercount is exactly the error this
+    // counter exists not to make.
+    const bornMs = nowMs - 5_000; // re-sighted five seconds ago
+    const reborn = entry([nowMs - 4_000], bornMs);
+    // The sentence is ten minutes old — from well before the eviction.
+    expect(agentToolsSinceAnchor(state(), reborn, nowMs - 600_000, nowMs)).toBeNull();
+    // And a sentence written INSIDE the reborn entry's own window still counts,
+    // on the same skew allowance the session-level guard uses: the guard takes
+    // the LATER of the two starts, it does not disable the counter.
+    const old = entry([nowMs - 4_000], nowMs - 600_000);
+    expect(agentToolsSinceAnchor(state(), old, nowMs - 300_000, nowMs)).toBe(1);
+    // THE NORMAL PATH IS UNCHANGED: an entry born before the session's own
+    // window start is governed by the session's, exactly as before.
+    expect(agentToolsSinceAnchor(state(), entry([nowMs]), nowMs - 60_000, nowMs)).toBe(1);
+  });
+
+  test("SATURATION: a full ring of post-sentence calls returns the ring's own size", () => {
+    // The ring holds `MAX_TOOL_RING` stamps and drops from the front, so an
+    // agent that has made 200 calls since it last spoke returns exactly 64 —
+    // every stamp is at or after the sentence. The number must therefore be
+    // drawn as "64 or more" and never as an exact count; this pins the value the
+    // renderer's cap test is made against.
+    const anchor = nowMs - 60_000;
+    const full = Array.from({ length: MAX_TOOL_RING }, (_, i) => anchor + i);
+    expect(agentToolsSinceAnchor(state(), entry(full), anchor, nowMs)).toBe(MAX_TOOL_RING);
   });
 });

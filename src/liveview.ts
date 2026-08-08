@@ -22,7 +22,8 @@
 // and stays with the poll loop in `webclient.ts`, which reaches back in through
 // `setLiveRepaint`.
 
-import { formatUsd, modelLabel, timelineTimeLabel, ymd } from "./format";
+import { formatUsd, modelLabel } from "./format";
+import { readPref, writePref } from "./pref";
 import {
   liveContextLeftPct,
   liveDuration,
@@ -260,21 +261,25 @@ export interface LiveSession {
    * line, server-sanitized and capped at 240 chars — with the instant it wrote
    * them.
    *
-   * Served ONLY for a block the SERVER judges to nest (`!folded &&
-   * agents.length > 0`), since that is the only one with a `main loop` row to
-   * put it on, and prose over an unauthenticated route is not shipped to rows
-   * that cannot render it. Same rule as `nests` here, not the same verdict —
-   * the two `folded`s run on different clocks and can disagree at the fold
-   * boundary — so a nesting block with `said: null` is ordinary.
+   * Served for EVERY live session the server does not judge FOLDED (live-row v3
+   * PR 4 lifted the old "delegating sessions only" gate, along with the query
+   * filter behind it). A folded ghost is one line by definition, and prose over
+   * an unauthenticated route is not shipped to rows that cannot render it. The
+   * fold is the same RULE as the client's, not the same verdict — the two
+   * `folded`s run on different clocks and can disagree at the boundary.
    *
    * NULL is the honest and ordinary answer, not an error: a session with no
    * ingested prose yet, one whose last line survived sanitizing as nothing at
-   * all, one whose stored timestamp is unparseable, and any row the server did
-   * not judge to nest. A null narration falls down the ladder to the tool tail.
+   * all, one whose stored timestamp is unparseable, and every folded row. A null
+   * draws NO sentence line — never a blank one.
    *
-   * Optional: absent entirely from a payload that predates this field.
+   * REQUIRED AND `| null`, not optional (live-row v3 PR 4 fix round). This is
+   * one of the six fields the campaign made load-bearing, and the harness's
+   * type guard is only real for the ones the type insists on: an optional field
+   * that `routes.ts` stopped emitting would still typecheck everywhere. The
+   * server always emits it, null or value, so the type says so.
    */
-  said?: { text: string; atIso: string } | null;
+  said: { text: string; atIso: string } | null;
   /**
    * How many MAIN-LOOP tool calls the server has seen at or after `said.atIso`
    * — the honesty counter beside the narration, since a sentence said a second
@@ -291,9 +296,10 @@ export interface LiveSession {
    * A LOWER BOUND by construction (hook POSTs are fire-and-forget) and capped
    * at 64, the size of the ring behind it — draw a 64 as `64+`.
    *
-   * Optional: absent entirely from a payload that predates this field.
+   * REQUIRED AND `| null` — see `said` above for why these six fields are not
+   * optional.
    */
-  toolsSince?: number | null;
+  toolsSince: number | null;
   /**
    * How many tool calls this session's main loop has made SINCE ITS CURRENT
    * PROMPT — the count the tool tail draws INSTEAD of the input summary.
@@ -317,9 +323,10 @@ export interface LiveSession {
    * server's record of it. The row falls back to the input summary rather than
    * drawing a count it cannot stand behind. Saturates at 64.
    *
-   * Optional: absent entirely from a payload that predates this field.
+   * REQUIRED AND `| null` — see `said` above for why these six fields are not
+   * optional.
    */
-  toolsThisTurn?: number | null;
+  toolsThisTurn: number | null;
   state: "needs-attention" | "working" | "idle";
   /** When the CURRENT state began — what "working 4m" counts from. */
   stateSinceIso: string;
@@ -395,9 +402,54 @@ export interface LiveAgentRow {
    * memory-only and stripped from the disk mirror). Never `0` — the entry
    * behind the number is created BY a call — and never an em dash: a row with
    * no count says nothing rather than saying "unknown" in the space where a
-   * number goes. Absent entirely from a payload that predates this PR.
+   * number goes.
+   *
+   * REQUIRED AND `| null`, not optional (live-row v3 PR 4 fix round): the
+   * server always emits it, and an optional field the server stopped emitting
+   * would still typecheck in the geometry harness that exists to catch exactly
+   * that drift.
    */
-  toolCount?: number | null;
+  toolCount: number | null;
+  /**
+   * The last thing THIS SUBAGENT said, as the model wrote it — one line,
+   * server-sanitized and capped at 240 chars, with the instant it wrote it
+   * (live-row v3 PR 4).
+   *
+   * READ OFF THE AGENT'S OWN `agent-<id>.jsonl`, not out of the database: the
+   * `message_text` table holds MAIN-LOOP prose only, so this is the one narration
+   * on the panel that costs the server a file read (`AgentProseReader` — bounded,
+   * cached and capped, see its header). Same field name and same shape as the
+   * session's `said`, because they are the same statement about different actors
+   * and the panel draws them through one node.
+   *
+   * NULL IS ORDINARY, roughly half the time, and is NOT an error: 18% of live
+   * instants have no agent prose at all yet, the reader's window can miss the
+   * newest line on a fast writer, and an agent whose own transcript could not be
+   * resolved has no sentence by construction. The row draws NO line — never a
+   * blank one, and never the parent's words.
+   *
+   * REQUIRED AND `| null` — see `toolCount` above for why these six campaign
+   * fields are not optional.
+   */
+  said: { text: string; atIso: string } | null;
+  /**
+   * How many of THIS AGENT's tool calls the server has seen at or after
+   * `said.atIso` — the honesty clause in the sentence's tooltip, and the
+   * per-agent twin of the session's `toolsSince`.
+   *
+   * NULL IS UNKNOWN AND RENDERS AS NO CLAUSE: no sentence to count from, no
+   * counter entry (an unarmed host, or the minutes after a restart — the map is
+   * dropped from the disk mirror), a sentence older than the window this server
+   * has been watching, or a sender clock too far ahead to compare. **A null is
+   * not a zero**: `0` is the claim "it has done nothing since it spoke".
+   *
+   * A LOWER BOUND (hook POSTs are fire-and-forget) that SATURATES at 64, the size
+   * of the ring behind it — draw a 64 as "64 or more", never as an exact count.
+   *
+   * REQUIRED AND `| null` — see `toolCount` above for why these six campaign
+   * fields are not optional.
+   */
+  toolsSince: number | null;
 }
 export interface LiveHost {
   host: string;
@@ -592,171 +644,52 @@ export const liveAgentsExpanded = new Set<string>();
  */
 export const liveTreeOpen = new Map<string, boolean>();
 
-/** One line of a session's narration log — a row of `GET /api/session-prose`. */
-export interface ProseLine {
-  text: string;
-  atIso: string;
+/**
+ * THE NARRATION PREFERENCE (live-row v3 PR 4): whether rows draw their sentence
+ * line at all.
+ *
+ * DEFAULT ON, and stored only when the reader turns it OFF — `readPref` answers
+ * `null` both for "nothing stored" and for "storage is blocked" (a private
+ * window, a locked-down profile), and defaulting ON makes those two the same
+ * harmless answer. The stored value is the two-state `"0"`/`"1"` the rest of
+ * this app uses rather than a word, for the same reason.
+ *
+ * WHAT OFF MEANS, exactly, because it is a layout promise and not just a hidden
+ * string: every row is ONE LINE, and every COUNT is still there. The preference
+ * turns off narration, not measurement — a reader who finds the model's prose
+ * distracting still gets `12 tools`, which is the number the panel is scanned
+ * for. It is read through `liveSaid`, the single place the payload's `said`
+ * becomes a rendered line, so nothing can draw one behind its back.
+ *
+ * THE WAIT CHIP IS THE ONE THING THAT DOES GO, and the honest statement of this
+ * promise names it. The chip is gated on the sentence in `liveMainRow` — the
+ * quiet cell it would sit beside already says `waiting on 2 subagents` in words,
+ * and two accounts of one wait on one line is what the gate prevents. So with
+ * narration off the CHIP disappears and the CELL carries the wait instead: the
+ * fact survives at the same x, in a different voice. "Every count still drawn"
+ * is true of counts; it was never true of the wait chip, and a doc that said
+ * "still gets 12 tools and waiting on 4" was wrong about the second half.
+ *
+ * A MODULE-SCOPE LET, refreshed only by the toggle: the panel repaints every
+ * 10 s and re-reading `localStorage` per row per repaint is a synchronous
+ * storage hit on the hot path for a value that changes when a human clicks.
+ */
+export const LIVE_NARRATION_PREF = "liveNarration";
+let narrationOn: boolean = readPref(LIVE_NARRATION_PREF) !== "0";
+
+/** Is the sentence line drawn? See `LIVE_NARRATION_PREF`. */
+export function liveNarrationOn(): boolean {
+  return narrationOn;
 }
 
 /**
- * Which sessions have their NARRATION LOG open (live-prose PR 4). Closed is the
- * default and a Set is therefore enough, exactly as `liveFoldOpen`'s is and
- * unlike `liveTreeOpen`'s three-valued map: nothing here ever opens by itself,
- * so absent and closed mean the same thing.
+ * Flip the preference and persist it. Exported for the panel head's toggle and
+ * for the tests, which are the only two callers there should ever be — a row
+ * that set this while rendering would be a paint with a side effect.
  */
-export const liveProseOpen = new Set<string>();
-
-/**
- * THE LOG'S ROWS, cached per session — and a cache is not an optimisation here,
- * it is the only way rows survive at all.
- *
- * The panel is a PURE FUNCTION of the payload plus this module's state, and the
- * poll swap replaces every child of every block (`swapLivePanel`:
- * `existing.replaceChildren(...fresh.childNodes)`). Rows fetched straight into
- * the DOM would therefore be deleted by the next tick — within 10 s, while the
- * reader is still reading them. So the fetch fills this map, every paint
- * renders from it, and the rows outlive the nodes that showed them.
- *
- * NEWEST FIRST, the route's own order, and the head row is what the staleness
- * test compares against `said.atIso`.
- *
- * An EMPTY array is a real answer ("this session has said nothing this log can
- * show") and is also what a failed fetch leaves behind — deliberately, since a
- * missing entry would make the staleness test below true forever and turn a
- * broken route into one fetch per paint, six a minute per open log. The cost of
- * conflating them is that a transient failure shows an empty log until the
- * reader closes and re-opens it, which is a gesture they already have.
- */
-export const liveProseLines = new Map<string, ProseLine[]>();
-
-/** Sessions with a prose fetch in flight — the "one fetch per expand" guard. */
-export const liveProseFetching = new Set<string>();
-
-/**
- * THE STALE-REFETCH BUDGET: the `said.atIso` each session has already been
- * asked about, so the same sentence is never asked about twice.
- *
- * `liveProseFetching` alone does NOT bound the stale path, and the gap is a
- * loop rather than a leak. `fetchProse`'s `finally` releases the in-flight
- * guard and then repaints; the paint re-runs `proseStale`; if the route's
- * answer never catches up to the payload's `said` — a query divergence, a
- * cursor reset, a session whose newest row this server cannot date — the
- * condition is still true and the whole thing goes round again, as fast as the
- * network answers. Measured on the real page against a deliberately lagging
- * route: **1,768 requests in 35 s from one tab.**
- *
- * So the trigger is armed by the SENTENCE, not by the outcome: a fetch issued
- * for a given `said.atIso` disarms it for that value forever, and only a NEW
- * sentence on the row above re-arms it. That keeps the useful case whole (every
- * new head is still re-read in full, which is the point of the re-fetch) while
- * a route that cannot satisfy the condition costs exactly one request per
- * sentence instead of one per paint.
- *
- * The reader's own click is NOT gated on this — see the click branch in
- * `liveRow`. An expand is the gesture that recovers a log whose fetch failed,
- * and a marker left behind by a failure must not take that away.
- */
-export const liveProseFetchedFor = new Map<string, string>();
-
-/**
- * Sessions whose last prose fetch FAILED, as opposed to came back empty.
- *
- * Both land as `[]` in `liveProseLines` — deliberately, since a missing entry
- * would make the staleness test true forever (see `liveProseFetchedFor` for
- * what that cost). But they are not the same thing to a READER: "nothing
- * written yet" under a row that is visibly showing a sentence is the panel
- * calling itself a liar. This set is the one bit that tells the empty state
- * which sentence to use, and nothing else keys on it.
- */
-export const liveProseFailed = new Set<string>();
-
-/**
- * Fetch one session's narration log into the cache, then repaint.
- *
- * FIRED FROM TWO PLACES and no others: the twisty's own click (one fetch per
- * expand) and the paint that notices the payload's `said` is newer than the
- * cached head. Never from the poll — an open log costs nothing until the loop
- * says something new.
- *
- * A WHOLE RE-READ rather than a prepend of the newest line, and that is the
- * decision this function exists to record. `/api/live` carries only the head
- * sentence while the ingest tick is about a minute, so a tick routinely lands
- * SEVERAL sentences at once — measured over the corpus's main-loop prose, 63.5 %
- * of consecutive sentences are less than one tick apart. Prepending the head
- * would silently drop every sentence in between, and the reader would have no
- * way to know the log had holes in it. The re-read is a single indexed seek and
- * a sort of one session's rows — 338 at the corpus's worst, 1 ms — see
- * `SqliteStore.sessionProse`.
- *
- * `forAtIso` is the sentence this fetch is being issued FOR, recorded in
- * `liveProseFetchedFor` so the stale path can never re-issue for the same one.
- *
- * FAILURES ARE CACHED AS EMPTY plus a flag in `liveProseFailed`. A non-2xx is
- * thrown into the same `catch` as the offline tab and the malformed body: this
- * end validates the shape rather than trusting it, because the rows are
- * model-authored prose arriving over an unauthenticated route and are rendered
- * as text nodes on that basis.
- */
-function fetchProse(sessionId: string, forAtIso: string | null): void {
-  if (liveProseFetching.has(sessionId)) return;
-  liveProseFetching.add(sessionId);
-  // Armed before the request rather than after it, so an answer that never
-  // satisfies the condition still spends its one budgeted request.
-  if (forAtIso) liveProseFetchedFor.set(sessionId, forAtIso);
-  fetch(`/api/session-prose?id=${encodeURIComponent(sessionId)}`)
-    .then((r) => {
-      // A 500 used to resolve to `{ lines: [] }`, which rendered as "nothing
-      // written yet" under a row showing a sentence. A failed read is a failed
-      // read whichever layer noticed it.
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return r.json();
-    })
-    .then((d: unknown) => {
-      const raw = (d as { lines?: unknown } | null)?.lines;
-      const lines = Array.isArray(raw)
-        ? raw.flatMap((l: unknown) => {
-            const line = l as { text?: unknown; atIso?: unknown } | null;
-            return typeof line?.text === "string" && typeof line?.atIso === "string"
-              ? [{ text: line.text, atIso: line.atIso }]
-              : [];
-          })
-        : [];
-      liveProseFailed.delete(sessionId);
-      liveProseLines.set(sessionId, lines);
-    })
-    .catch(() => {
-      liveProseFailed.add(sessionId);
-      liveProseLines.set(sessionId, []);
-    })
-    .finally(() => {
-      liveProseFetching.delete(sessionId);
-      liveRepaint();
-    });
-}
-
-/**
- * Is this session's cached log missing the sentence the payload is showing —
- * and has that sentence not already been asked about?
- *
- * The re-fetch trigger, in two comparisons. The row above the log draws `said`,
- * the log's head is the same query's newest row, so a head OLDER than `said`
- * means the log is behind the row it hangs under — which a reader can see, and
- * which is the only state that justifies going back to the server while the log
- * is open. The second comparison is what makes it a trigger rather than a loop:
- * this runs on every paint, and the paint that follows a fetch is one of them,
- * so a route whose answer never catches up would otherwise spin (see
- * `liveProseFetchedFor` — 1,768 requests in 35 s, measured).
- *
- * An EMPTY cache is never stale: it is either a genuinely empty log or a failed
- * fetch, and neither is fixed by asking again on a 10 s timer.
- */
-function proseStale(sessionId: string, said: { atIso: string } | null): boolean {
-  const lines = liveProseLines.get(sessionId);
-  if (!lines || !lines.length || !said) return false;
-  if (liveProseFetchedFor.get(sessionId) === said.atIso) return false;
-  const head = Date.parse(lines[0]!.atIso);
-  const now = Date.parse(said.atIso);
-  return Number.isFinite(head) && Number.isFinite(now) && now > head;
+export function setLiveNarration(on: boolean): void {
+  narrationOn = on;
+  writePref(LIVE_NARRATION_PREF, on ? "1" : "0");
 }
 
 /**
@@ -847,28 +780,12 @@ export function pruneLiveExpansion(l: Live): void {
   for (const h of l.hosts) for (const s of h.sessions) present.add(s.sessionId);
   for (const id of liveAgentsExpanded) if (!present.has(id)) liveAgentsExpanded.delete(id);
   for (const id of [...liveTreeOpen.keys()]) if (!present.has(id)) liveTreeOpen.delete(id);
-  // ...and the narration log's OBSERVABLE state, on the same pass. The cache is
-  // the one that would show: it holds a departed session's model prose for the
-  // life of the tab, and a recycled id would open its twisty onto someone
-  // else's sentences before the fetch replaced them. The failure flag and the
-  // re-fetch marker are the cache's own annotations and go with it.
-  for (const id of liveProseOpen) if (!present.has(id)) liveProseOpen.delete(id);
-  for (const id of [...liveProseLines.keys()]) if (!present.has(id)) liveProseLines.delete(id);
-  for (const id of liveProseFailed) if (!present.has(id)) liveProseFailed.delete(id);
-  for (const id of [...liveProseFetchedFor.keys()])
-    if (!present.has(id)) liveProseFetchedFor.delete(id);
-  // `liveProseFetching` is DELIBERATELY NOT PRUNED, and it is the one piece of
-  // this state that must not be. It is not a record of anything on screen — it
-  // is a live claim that a request is outstanding, owned by the request itself
-  // and cleared by its own `finally`. Dropping the id while the request is
-  // still running re-opens the very window the guard exists to close: a session
-  // that leaves the payload and comes back one poll later (a fold, a reap that
-  // undoes itself, a host that misses a beat) would clear the guard, let the
-  // re-open fire a SECOND concurrent fetch, and the two would land in whichever
-  // order the network chose — measured, with the older answer overwriting the
-  // newer. There is nothing to reclaim by pruning it: an entry lives for the
-  // life of one request, and its late write into the cache is harmless because
-  // nothing renders a block the payload has dropped.
+  // THE NARRATION LOG'S STATE USED TO BE PRUNED HERE TOO — five containers, a
+  // fetch guard and a re-fetch marker. All of it went with the log itself
+  // (live-row v3 PR 4): the sentence is on every row now, so the twisty that
+  // opened a session's history had nothing left to add that the panel does not
+  // already show, and its route was serving 50 lines of verbatim model prose
+  // over an unauthenticated endpoint to one caller.
 }
 
 // --- Rows --------------------------------------------------------------------
@@ -908,68 +825,15 @@ function agentAge(a: LiveAgentRow, nowMs: number): string {
   return Number.isFinite(started) ? `running ${liveDuration(nowMs - started)}` : "running";
 }
 
-/**
- * The tool tail, as text nodes.
- *
- * `el` appends TEXT, never HTML, and that is load-bearing rather than stylistic:
- * a `Bash` summary is the command line verbatim, so it is prompt-authored
- * content arriving from another machine. `<script>` in a command has to render
- * as the characters of a command.
- *
- * TWO SHAPES, and `n` picks. The tail was built to name the call and then say
- * WHICH one by spending the rest of the cell on a scalar out of `tool_input`.
- * That is right for `Edit /src/server.ts` and wrong for `Bash`, whose scalar is
- * the command line: an observed row read `Bash curl -s
- * "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht…` — 120
- * characters of shell, clipped mid-format-string, to say the session is busy.
- *
- *  - `n` is a NUMBER — draw `Bash · 12 tools`: how many calls this loop has made
- *    in the span the row already shows as `working 4m`. Eight characters for the
- *    same fact, and a better one (it says busy-ness, which a single command
- *    never did). The summary is not lost, it moves into the tooltip.
- *  - `n` is null/absent — draw the summary, exactly as before. Two callers land
- *    here: subagent rows, whose calls this ring does not count (it is fed by the
- *    session's own `PreToolUse`), and any row whose count came back UNKNOWN,
- *    which is what a dashboard restarted mid-turn reports. Falling back to the
- *    old tail beats drawing a bare tool name.
- *
- * The count is a LOWER BOUND that saturates at `MAX_TOOL_RING`, drawn `64+` for
- * the same reason `liveCountChip` does it one rung up: the label is the ring's
- * own size, so the number and the label cannot disagree.
+/*
+ * THE TOOL TAIL IS GONE FROM EVERY ROW (live-row v3 PR 4). `toolTail(...)` drew
+ * `Bash bun test` as a cell on the row; its last two callers — the `main loop`
+ * row and the subagent row — both lost it to the uniform sentence line, which
+ * carries the tool name in a tooltip instead of spending the row's one elastic
+ * cell on it. What survives of the class is `.live-tool.idle`, the quiet cell a
+ * sentence-less `main loop` row draws (see `liveMainRow`); `.live-tool-name` and
+ * `.live-tool-arg` went with the function, out of `server.ts` too.
  */
-function toolTail(
-  name: string,
-  summary: string | null | undefined,
-  title: string,
-  n?: number | null,
-): HTMLElement {
-  const tool = el("span", { class: "live-tool" });
-  tool.append(el("span", { class: "live-tool-name" }, name));
-  // `Number.isInteger`, not truthiness and not merely `>= 0`. A zero is a CLAIM
-  // (the ring was watching this turn and has seen nothing yet — the ordinary
-  // reading two seconds into a prompt) and `0 tools` is the honest way to draw
-  // it. A negative is not a claim, and neither is a FRACTION: nothing here
-  // manufactures either, but the field crosses a network boundary as a plain
-  // JSON number and `12.5 tools` is not a thing a ring can report.
-  const counted = Number.isInteger(n) && (n as number) >= 0;
-  if (counted) {
-    const capped = (n as number) >= MAX_TOOL_RING;
-    tool.append(
-      el(
-        "span",
-        { class: "live-tool-n" },
-        capped ? `${MAX_TOOL_RING}+ tools` : `${n} tool${n === 1 ? "" : "s"}`,
-      ),
-    );
-  } else if (summary) {
-    tool.append(el("span", { class: "live-tool-arg" }, summary));
-  }
-  // THE SUMMARY SURVIVES HERE whichever shape drew. It costs nothing — the field
-  // is already on the wire — and it is the answer to "yes, but WHICH bash call",
-  // which the count deliberately stops answering on the row itself.
-  tool.title = summary ? `${title} — ${summary}` : title;
-  return tool;
-}
 
 /**
  * The per-session twisty (live-nesting PR 4): the one control that opens and
@@ -1087,76 +951,120 @@ function liveAgentsSummary(agents: LiveAgentRow[]): HTMLElement {
 }
 
 /**
- * THE MAIN LOOP'S OWN SENTENCE, as the main-loop row's tail.
+ * THE SENTENCE LINE — ONE NODE, THREE ACTORS (live-row v3 PR 4).
  *
- * `class="live-tool said"` is a MODIFIER on the shipped tail cell rather than a
- * `.live-said` twin, so it inherits every rule that sizes and clips the tail —
- * including the phone one, which is the rule a twin always forgets. Which rules
- * those are, and the one declaration the modifier adds, is the stylesheet's own
- * business: see the `.live-tool.said` comment in `server.ts`.
+ * The session's own line, the `main loop` row and every subagent row draw their
+ * narration through this one function, because the three are the same statement
+ * about different actors and a reader should not have to learn three shapes for
+ * it. What differs between them is carried in `owner`: the routing attribute,
+ * the words the tooltip uses for whose sentence it is, and which counter the
+ * "N calls since" clause comes from.
+ *
+ * IT IS A LINE OF ITS OWN, not a cell in the row above it. That is the whole
+ * change from the shipped `.live-tool.said`, which was a modifier on the tool
+ * tail and therefore shared a flex line with the chips, the model and the rail:
+ * a sentence is the one thing on this panel worth reading in full, and in a
+ * shared line it was the cell that gave way. NOTHING ELSE GOES ON THIS LINE —
+ * no chip, no clock, no marker — so its left edge is the only x a reader has to
+ * find. The indents are the stylesheet's (26px under a parent row's state dot,
+ * 14px inside a child's own 36px column); see `.live-say` in `server.ts`.
+ *
+ * THE ROUTING ATTRIBUTE IS NOT COSMETIC. The block's click handler tests
+ * `[data-agent]` BEFORE `[data-parent-row]` and returns on the first match, so
+ * an agent's sentence carrying `data-parent-row` would navigate to the SESSION
+ * — a misroute, which is worse than a dead click — and one carrying neither
+ * would do nothing at all. Each sentence therefore carries its OWN owner's
+ * attribute, written here rather than by the caller.
  *
  * The text is appended as a TEXT NODE: it is model-authored prose arriving over
  * an unauthenticated route from another machine. The server sanitizes it and
  * caps it at 240 chars; this end renders it as characters and never as markup.
  *
- * THE TOOLTIP IS THE CELL'S OTHER HALF and lives only here, carrying three
- * things the row itself cannot: the sentence's own CLOCK (a quotation with no
- * timestamp is a claim about now, and this one can be twenty tool calls old),
- * the full text the ellipsis took, and THE LIVE TOOL NAME the sentence
- * displaced — carrying that name on the row instead cost the sentence ~90px of
- * clip at 1100px, measured against the prototype, to repeat the word "Bash"
- * down four rows of five.
+ * THE TOOLTIP IS THE LINE'S OTHER HALF, carrying what the line itself cannot:
+ * the sentence's own CLOCK (a quotation with no timestamp is a claim about now,
+ * and this one can be twenty tool calls old), the full text an ellipsis took,
+ * the count of calls made since it was written, and — on the two loop rows —
+ * THE LIVE TOOL NAME the sentence displaced.
  *
- * NEITHER THE CLOCK NOR THE TOOL CLAUSE GUESSES. A stamp this server cannot
- * verify — unparseable, or further ahead of its clock than `MAX_SIGNAL_SKEW_MS`
- * explains — is DROPPED rather than clamped, because `liveDuration` floors at
- * zero and a fast-clocked sender would otherwise read a permanent "0s ago" on a
- * sentence `toolsSince` has already declared unknown for that same reason. And
- * "between tool calls" is only said of a loop that is between them: a blocked
- * or idle row with no live tool gets no tool clause at all, since its parent
- * line already says it is stopped at a prompt.
+ * NEITHER THE CLOCK NOR THE COUNT GUESSES. A stamp this server cannot verify —
+ * unparseable, or further ahead of its clock than `MAX_SIGNAL_SKEW_MS` explains
+ * — is DROPPED rather than clamped, because `liveDuration` floors at zero and a
+ * fast-clocked sender would otherwise read a permanent "0s ago". A NULL count
+ * renders as NO CLAUSE AT ALL, never as "0 calls since": null is unknown (a cold
+ * ring after a restart, an unarmed host, a sentence older than the window the
+ * ring can vouch for) and zero is a claim.
  */
-function saidTail(
+interface SentenceOwner {
+  /** `data-agent="<id>"`, or `data-parent-row` for the session and its loop. */
+  agentId?: string;
+  /** "this session's own loop" / "this subagent" — the tooltip's subject. */
+  who: string;
+  /** Calls at or after the sentence: `toolsSince` on either payload, or null. */
+  since: number | null | undefined;
+  /** Trailing clauses the caller composes (the live tool, or a wait). */
+  tail?: string[];
+}
+
+function liveSentence(
   said: { text: string; atIso: string },
-  s: LiveSession,
-  waiting: number,
+  owner: SentenceOwner,
   nowMs: number,
 ): HTMLElement {
-  const cell = el("span", { class: "live-tool said" }, said.text);
+  const line = el("div", { class: "live-say" }, said.text);
+  if (owner.agentId !== undefined) line.dataset.agent = owner.agentId;
+  else line.dataset.parentRow = "";
   const clauses: string[] = [];
   const atMs = Date.parse(said.atIso);
   const datable = Number.isFinite(atMs) && atMs <= nowMs + MAX_SIGNAL_SKEW_MS;
   clauses.push(
     datable
-      ? `the last thing this session's own loop said, ${liveDuration(nowMs - atMs)} ago`
-      : "the last thing this session's own loop said",
+      ? `the last thing ${owner.who} said, ${liveDuration(nowMs - atMs)} ago`
+      : `the last thing ${owner.who} said`,
   );
-  // THE SENTENCE'S OWN COUNTER, and since live-row v3 PR 2 it is the only place
-  // this number appears. It is `toolsSince` — calls made at or after THIS
-  // SENTENCE — while the chip beside it on the row is `toolsThisTurn`, calls
-  // made since the last prompt. Two denominators over the same ring, so the row
-  // and the tooltip can legitimately read 3 and 12 at the same moment; spelling
-  // the clause out in words ("3 tool calls since") is what keeps that from
-  // looking like a contradiction. NULL says nothing at all: the ring cannot
-  // vouch for this sentence's aftermath, and a tooltip that guessed would be the
-  // one thing this field exists to prevent.
-  const n = s.toolsSince;
+  // THE SENTENCE'S OWN COUNTER — calls made at or after THIS SENTENCE, which is
+  // a different denominator from the `N tools` chip on the row above (that one
+  // counts the loop's current TURN, or an agent's whole life). The two can
+  // legitimately read 3 and 12 at the same moment, which is why the clause is
+  // spelled out in words rather than left as a bare number beside the other.
+  //
+  // SATURATION IS DRAWN AS SATURATION. Both rings hold `MAX_TOOL_RING` stamps,
+  // so a count that has reached it is "64 or more" and never an exact 64 — the
+  // label and the number come from one constant so they cannot disagree.
+  const n = owner.since;
   if (n !== null && n !== undefined) {
     clauses.push(
       n === 0
-        ? "no tool call since"
-        : `${n >= MAX_TOOL_RING ? `${MAX_TOOL_RING} or more` : n} tool call${n === 1 ? "" : "s"} since`,
+        ? "no call since"
+        : `${n >= MAX_TOOL_RING ? `${MAX_TOOL_RING} or more` : n} call${n === 1 ? "" : "s"} since`,
     );
   }
-  if (s.toolName) {
-    clauses.push(s.state === "working" ? `now on ${s.toolName}` : `last tool call ${s.toolName}`);
-  } else if (waiting > 0) {
-    clauses.push(`between tool calls, ${waiting} subagent${waiting === 1 ? "" : "s"} still running`);
-  } else if (s.state === "working") {
-    clauses.push("between tool calls");
-  }
-  cell.title = `${clauses.join(" — ")}: “${said.text}”`;
-  return cell;
+  for (const t of owner.tail ?? []) clauses.push(t);
+  line.title = `${clauses.join(" — ")}: “${said.text}”`;
+  return line;
+}
+
+/**
+ * A sentence worth drawing, or null — the ONE place the payload's `said` is
+ * trusted, and the one place the narration preference is applied.
+ *
+ * A BLANK SENTENCE IS NOT A SENTENCE, and the guard trims because a truthiness
+ * test does not: `"   "` is truthy, and it would draw a bright empty line under
+ * a row. The server's `sanitizeOneLine` nulls whitespace-only text today, so
+ * this is a latent coupling rather than a live bug; the panel should not depend
+ * on a sanitizer two modules away to know what it is rendering.
+ *
+ * THE FOLD IS THE OTHER HALF. A folded ghost is one line by definition — that is
+ * what the fold is for — so it draws no sentence whatever the payload carries.
+ * The server already nulls `said` for a row IT judges folded, and this is the
+ * same rule on the client's own clock: the two `folded`s can disagree at the
+ * `IDLE_FOLD_MS` boundary, and the row on screen is the one this decides.
+ */
+function liveSaid(
+  said: { text: string; atIso: string } | null | undefined,
+  folded: boolean,
+): { text: string; atIso: string } | null {
+  if (folded || !liveNarrationOn()) return null;
+  return said && said.text.trim() ? said : null;
 }
 
 /**
@@ -1183,7 +1091,7 @@ function saidTail(
  * in the space where a number goes is read as a number that is somehow zero, and
  * this counter's whole value is that it never claims idleness it did not watch.
  *
- * `Number.isInteger` and `>= 0`, the same guard `toolTail` states: the value
+ * `Number.isInteger` and `>= 0`, and the guard is not a formality: the value
  * crosses a network boundary as a plain JSON number, and neither `-1 tools` nor
  * `12.5 tools` is a thing a counter can report.
  */
@@ -1316,96 +1224,104 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
   // block happens to draw: the `+N more` cap is a rendering limit, and a main
   // loop waiting on 9 agents with 6 rows shown is still waiting on 9.
   const waiting = s.state === "working" ? agents.filter((a) => a.state === "running").length : 0;
-  // THE TAIL LADDER, first match wins:
-  //   1. a sentence is known                     -> the sentence  (+ up to two
-  //                                                  chips: count, wait)
-  //   2. no sentence, a live tool tail           -> the tool tail, as before
-  //   3. neither, working, agents running        -> `waiting on N subagents`
-  //   4. otherwise                               -> `—`
+  // WHAT THIS ROW SAYS, since the tool tail left it (live-row v3 PR 4):
   //
-  // RUNG 2 IS THE INGEST WINDOW and is why the tool tail keeps its place rather
-  // than being replaced. `said` is read from ingested transcript rows, which
-  // arrive on a ~1-minute tick; a session younger than that tick has said
-  // plenty and this dashboard has read none of it. A live tool call is a worse
-  // answer than prose and a much better one than a blank.
+  //   line 1   `main loop`, the model, up to two chips (count, wait), and — only
+  //            when there is NO sentence — one quiet cell saying why
+  //   line 2   the sentence, when there is one
   //
-  // A BLANK SENTENCE IS NOT A SENTENCE, and the guard trims because a truthiness
-  // test does not: `"   "` is truthy, and it would take rung 1 — a bright empty
-  // cell where a live tool name was available, with a `12 tools` chip hung on
-  // nothing. The server's `sanitizeOneLine` nulls whitespace-only text today, so
-  // this is a latent coupling rather than a live bug; the ladder should not
-  // depend on a sanitizer two modules away to know what it is rendering.
-  const said = s.said && s.said.text.trim() ? s.said : null;
-  if (said) {
-    // THE LOG'S CONTROL, before the sentence it opens the history of.
+  // RUNG 2 IS GONE, AND THAT IS THE DELIBERATE LOSS. The ladder used to fall
+  // from the sentence to `toolTail(...)` — a live tool name plus the turn's
+  // count — because `said` comes from ingested rows on a ~1-minute tick while a
+  // tool call is live. The count survives that fall (it is a chip now, drawn on
+  // every rung), and the tool NAME moves into this row's tooltip, one hover
+  // away. It is further than #113 went and it is the price of the sentence
+  // having a line of its own: the name was the cell that shared it.
+  //
+  // WHAT IS NOT REMOVED is the `.live-tool idle` cell below — the old rungs 3
+  // and 4. `waiting on N subagents` is the only thing a sentence-less delegating
+  // loop says about itself, and the `—` keeps a FIXED row from blinking empty
+  // (this row is drawn whether or not it has anything to report; an appearing
+  // and disappearing first child shifted every agent row under it, which is the
+  // misroute the whole swap machinery exists to prevent).
+  const said = liveSaid(s.said, false);
+  if (!said) {
+    // NO SENTENCE, so the row says WHY rather than going blank. A null tail on a
+    // WORKING session that has fanned out is the ordinary shape of delegation —
+    // the loop dispatched its agents and is waiting on them, which is a fact
+    // worth reading, not an absence.
     //
-    // GATED ON THE SENTENCE, not on the row: a `said` is proof this session has
-    // at least one ingested assistant line, so a twisty drawn beside one always
-    // opens onto something. On rungs 2-4 there is no sentence — no ingested
-    // prose at all, or none this server could date — and a control there would
-    // be one whose only possible answer is "nothing written yet".
+    // IT IS THE ROW'S ONE ELASTIC CELL (`.live-krow .live-tool` is
+    // `flex: 1 1000 auto`), which is the second reason it stays: without it a
+    // sentence-less row is three nowrap cells and a fixed rail, with nothing to
+    // absorb a narrow panel.
     //
-    // BEFORE the sentence and after the model, which is where the prototype put
-    // it (variant C) and the only place on this row that stays put: the
-    // sentence is the elastic cell and the rail is a fixed grid, so a control
-    // appended after either would move under the reader as the sentence grows.
-    // It also keeps the control in the default flex group at ≤560px, so the
-    // twisty stays on the row's first line while the sentence takes its own.
-    row.append(liveProseTwisty(s.sessionId));
-    row.append(saidTail(said, s, waiting, nowMs));
-    // The chips go AFTER the sentence in the DOM: on a desktop row they read in
-    // that order, and at ≤560px they land on the row's first line rather than
-    // their own, because the sentence takes `order: 3` from the tail rule there
-    // and they stay in the default group with the type and the model.
+    // AND IT IS WHY THE WAIT CHIP BELOW IS GATED ON THE SENTENCE. This cell
+    // already says the wait; drawing `waiting on 2` beside it would be the same
+    // claim twice on one line, in two voices. That gating is also why this cell
+    // must keep saying the wait even when it has a tool to name — with narration
+    // off there is no sentence anywhere, so this cell is the ONLY place the wait
+    // survives on the row.
     //
-    // TWO CHIPS NOW, NOT ONE OF TWO. The count is `toolsThisTurn` — this row's
-    // share of the campaign's one uniform answer, the same question the agent
-    // rows below it answer — and the wait is drawn independently beside it (see
-    // `liveWaitChip` for why the old exclusivity had to go). `toolsSince` is no
-    // longer drawn on this row at all; the "how stale is that sentence" question
-    // it answers lives in the sentence's own tooltip.
-    const count = liveCountChip(s.toolsThisTurn, "loop");
-    if (count) row.append(count);
-    const wait = liveWaitChip(waiting);
-    if (wait) row.append(wait);
-  } else if (s.toolName) {
-    // AND NO COUNT CHIP ON THIS RUNG, deliberately. `toolTail` renders the count
-    // itself (`Bash · 12 tools`), from the same `toolsThisTurn` the chip one rung
-    // up draws — appending a chip here as well would print the number twice on
-    // one row. Dropping the argument instead was the other option and is worse:
-    // `toolTail` falls through to the raw `tool_input` scalar when `n` is
-    // absent, which is the 120-characters-of-shell rendering #113 removed. The
-    // tail goes when the sentence lands on every row (PR 4), and the chip
-    // becomes unconditional then.
-    row.append(
-      toolTail(
-        s.toolName,
-        s.toolSummary,
-        s.state === "working"
-          ? "the tool call this session's own loop is on, from its hook events"
-          : "the last tool call of this session's turn",
-        s.toolsThisTurn,
-      ),
-    );
-  } else {
-    // NO TOOL TAIL AND NO SENTENCE, and the row says WHY rather than drawing a
-    // dash. A null tail on a WORKING session that has fanned out is the
-    // ordinary shape of delegation — the loop dispatched its agents and is
-    // waiting on them, which is a fact worth reading, not an absence.
+    // "BETWEEN TOOL CALLS" IS ONLY SAID OF A LOOP THAT IS BETWEEN THEM. It was
+    // said unconditionally, at opacity .5, on rows whose own `title` two lines
+    // down said `now on Bash` — two accounts of one loop contradicting each
+    // other, which is the exact failure the `main loop` row exists to prevent.
+    // A loop mid-call names its tool and is NOT dimmed (`.busy`): a working loop
+    // whispering "—" is the one thing this cell must never do.
     const many = waiting !== 1;
+    const busy = s.state === "working" && !!s.toolName;
     const idle = el(
       "span",
-      { class: "live-tool idle" },
-      waiting > 0 ? `waiting on ${waiting} subagent${many ? "s" : ""}` : "—",
+      { class: busy ? "live-tool idle busy" : "live-tool idle" },
+      busy
+        ? waiting > 0
+          ? `on ${s.toolName} · waiting on ${waiting}`
+          : `on ${s.toolName}`
+        : waiting > 0
+          ? `waiting on ${waiting} subagent${many ? "s" : ""}`
+          : "—",
     );
+    const doing = busy
+      ? `is on ${s.toolName}${s.toolSummary ? " " + s.toolSummary : ""}`
+      : "is between tool calls";
     idle.title =
       waiting > 0
-        ? `this session's own loop is between tool calls while ${waiting} of its ` +
+        ? `this session's own loop ${doing} while ${waiting} of its ` +
           `subagents ${many ? "run" : "runs"} — the rows below are what is working`
-        : "this session's own loop is between tool calls — its subagents below are " +
+        : `this session's own loop ${doing} — its subagents below are ` +
           "what is running";
     row.append(idle);
   }
+  // THE COUNT, ON EVERY RUNG NOW. It used to be suppressed whenever the tool
+  // tail drew, because `toolTail` printed the same number itself and two copies
+  // on one row is worse than none. With the tail gone the chip is the only place
+  // this number appears, so it is drawn wherever it is non-null — beside a
+  // sentence, beside the quiet cell, or alone.
+  const count = liveCountChip(s.toolsThisTurn, "loop");
+  if (count) row.append(count);
+  // THE WAIT, only alongside a sentence — see the quiet cell above, which is the
+  // OTHER way this row says the same thing and the one that gets to say it when
+  // there is no sentence competing for the line.
+  if (said) {
+    const wait = liveWaitChip(waiting);
+    if (wait) row.append(wait);
+  }
+  // THE ROW'S OWN TOOLTIP, which this row did not have before: the tool name the
+  // sentence displaced, plus the model. Composed from independent clauses rather
+  // than branched, the way `liveAgentRow`'s has always been — a ternary over one
+  // field is how the clause that matters most goes missing on the row that has
+  // least else to say.
+  const rowParts: string[] = ["this session's own main loop"];
+  if (s.model) rowParts.push(`running ${s.model}`);
+  if (s.toolName) {
+    rowParts.push(
+      s.state === "working"
+        ? `now on ${s.toolName}${s.toolSummary ? " " + s.toolSummary : ""}`
+        : `last tool call ${s.toolName}${s.toolSummary ? " " + s.toolSummary : ""}`,
+    );
+  }
+  row.title = rowParts.join(" · ");
   // AN EMPTY RAIL, and it is not decoration. `liveRail`'s invariant is that
   // every row of this panel draws the same track list; this was the one row
   // that drew none, so its tool tail — `flex: 1 1 auto` — ran straight through
@@ -1416,123 +1332,42 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
   // of that session rather than a second one), so every cell stays empty.
   row.append(liveRail());
   kid.append(row);
-  // THE LOG, under the row and INSIDE the same `.live-kid` — so it inherits the
-  // child column's indent (36px, 20px on a phone) instead of restating it, and
-  // the tree's own elbow at `left: 13px` runs down past it to the agent rows
-  // below rather than stopping at a gap. A second indent here would be a second
-  // level of nesting on the one axis this panel uses to mean containment, and
-  // the log is not a child of the row — it is the same row's history.
-  if (said && liveProseOpen.has(s.sessionId)) kid.append(liveProseLog(s.sessionId, said));
-  return kid;
-}
-
-/**
- * The narration log's twisty: `▸` on the main-loop row, beside the sentence.
- *
- * `data-prose-twisty`, NOT `data-twisty`, and the distinction is the whole
- * routing argument. The block's click handler matches with `closest()`, which
- * matches the element itself — so a control carrying `data-twisty` inside a
- * child row would take the TREE's branch, collapse the whole block, and delete
- * the row the control sits on. Its own attribute gets its own branch, ordered
- * above `[data-parent-row]` (which this row carries, and which would otherwise
- * swallow the click and navigate away from a control that toggles).
- *
- * The state is read from the module, not from the DOM: unlike the tree twisty
- * there is no default to undo — closed is closed — so there is nothing to carry
- * on the element.
- */
-function liveProseTwisty(sessionId: string): HTMLElement {
-  const open = liveProseOpen.has(sessionId);
-  const tw = el("span", { class: "live-ptwisty" }, open ? "▾" : "▸");
-  tw.dataset.proseTwisty = "";
-  tw.title = open
-    ? "hide what this session's loop has been saying"
-    : "show what this session's loop has been saying, newest first";
-  return tw;
-}
-
-/**
- * The log itself: one line per sentence, newest first, each with its clock.
- *
- * RENDERED FROM THE CACHE, never from the DOM it drew last time — see
- * `liveProseLines`. Three states, and they are told apart on purpose: no cache
- * entry with a fetch in flight is a wait, an empty list is an answer, and a
- * list is the log. A wait rendered as an empty log is how a reader learns to
- * distrust the panel.
- *
- * THE FETCH IS KICKED FROM HERE for the stale case only. The expand's own fetch
- * is fired by the click handler, because "the reader asked" is an event and not
- * a state; this one is a state — the row's sentence is newer than the log's
- * head — and it has to be re-checked on every paint, since the payload that
- * makes it true arrives on the poll.
- *
- * CLOCKS, not ages. The rows on the panel are all "3m ago" because they are
- * about now; a log is a column of moments, and relative ages down a column are
- * unreadable (five rows of "12m ago" that were minutes apart). The absolute
- * time is also what a reader compares against the transcript.
- */
-function liveProseLog(sessionId: string, said: { text: string; atIso: string }): HTMLElement {
-  if (proseStale(sessionId, said)) fetchProse(sessionId, said.atIso);
-  const log = el("div", { class: "live-prose" });
-  const lines = liveProseLines.get(sessionId);
-  if (!lines) {
-    log.append(el("div", { class: "live-prose-line muted" }, "reading this session's lines…"));
-    return log;
-  }
-  if (!lines.length) {
-    // AN EMPTY LOG AND A BROKEN ONE READ DIFFERENTLY, though both are cached as
-    // `[]`. "nothing written yet" under a row that is visibly showing a
-    // sentence is the panel contradicting itself in the space of two lines, and
-    // a reader who sees that once stops believing the empty state anywhere.
-    // Closing and re-opening is the retry, and it is a gesture they already
-    // have — so the message names the failure rather than offering a button.
-    const why = liveProseFailed.has(sessionId)
-      ? "couldn't read this session's lines"
-      : "nothing written yet";
-    log.append(el("div", { class: "live-prose-line muted" }, why));
-    return log;
-  }
-  // THE NEWEST LINE'S DAY, which decides whether the whole column carries
-  // dates. A log is 50 lines of one session and sessions are resumed: 2.5 % of
-  // the corpus's 50-line windows span more than a calendar day, the worst 122
-  // of them, and a bare "12:35" in that column is a time with no day attached.
-  const headDay = dayKey(lines[0]!.atIso);
-  for (const [i, line] of lines.entries()) {
-    // THE HEAD LINE IS MARKED BY POSITION, not by stamp. The list is the same
-    // query `said` came off, newest first, so its first row IS the row above
-    // the log — matching `line.atIso === said.atIso` instead marked every line
-    // that happened to share the stamp (the real corpus has 4-way duplicate
-    // stamps inside a served 50, a loop emitting several sentences in the same
-    // second), and marked NOTHING for the one poll where the payload's `said`
-    // was newer than a log that had not re-fetched yet.
-    const div = el("div", { class: i === 0 ? "live-prose-line now" : "live-prose-line" });
-    const at = Date.parse(line.atIso);
-    const stamp = new Date(at);
-    const clock = el(
-      "span",
-      { class: "live-prose-at" },
-      // `timelineTimeLabel`, the app's own instant label, rather than
-      // `toLocaleTimeString`: that was the only such call in `src/`, and it
-      // rendered seconds, at the visitor's locale, at a width that changed from
-      // row to row — three things a column of clocks cannot afford. The route
-      // drops undatable rows, so the fallback is the client refusing to trust a
-      // route it did not write rather than a case it expects.
-      Number.isFinite(at) ? timelineTimeLabel(stamp, dayKey(line.atIso) !== headDay) : "—",
+  // THE SENTENCE, under the row and INSIDE the same `.live-kid` — so it inherits
+  // the child column's indent (36px, 20px on a phone) and adds its own 14px on
+  // top of it, and the tree's own elbow at `left: 13px` runs down past it to the
+  // agent rows below rather than stopping at a gap.
+  //
+  // ITS OWN `data-parent-row`, not the row's: the sentence is a SIBLING of the
+  // row, so `closest()` from a click on it finds nothing the row carries. See
+  // `liveSentence` — an attribute-less sentence is a dead click.
+  if (said) {
+    kid.append(
+      liveSentence(
+        said,
+        {
+          who: "this session's own loop",
+          since: s.toolsSince,
+          // THE LIVE TOOL, and the wait, as trailing clauses — the two things the
+          // row itself no longer says beside the sentence. "between tool calls"
+          // is only said OF a loop that is between them: a blocked or idle row
+          // gets no such clause, since its parent line has already said it is
+          // stopped at a prompt.
+          tail: s.toolName
+            ? [s.state === "working" ? `now on ${s.toolName}` : `last tool call ${s.toolName}`]
+            : waiting > 0
+              ? [
+                  `between tool calls, ${waiting} subagent${waiting === 1 ? "" : "s"} ` +
+                    "still running",
+                ]
+              : s.state === "working"
+                ? ["between tool calls"]
+                : [],
+        },
+        nowMs,
+      ),
     );
-    if (Number.isFinite(at)) clock.title = stamp.toLocaleString();
-    div.append(clock);
-    // A TEXT NODE, exactly as the row's sentence is: model-authored prose off
-    // an unauthenticated route, rendered as characters and never as markup.
-    div.append(el("span", { class: "live-prose-text" }, line.text));
-    log.append(div);
   }
-  return log;
-}
-
-/** A line's LOCAL calendar day, for "does this column need dates on it". */
-function dayKey(atIso: string): string {
-  const t = Date.parse(atIso);
-  return Number.isFinite(t) ? ymd(new Date(t)) : "";
+  return kid;
 }
 
 /**
@@ -1656,9 +1491,17 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
   }
   if (a.model) row.append(el("span", { class: "live-kmodel" }, modelLabel(a.model)));
   row.append(el("span", { class: "live-kage" }, agentAge(a, nowMs)));
-  if (running && a.toolName) {
-    row.append(toolTail(a.toolName, a.toolSummary, "the tool call this subagent is on"));
-  }
+  // NO TOOL TAIL ON THIS ROW EITHER (live-row v3 PR 4 fix round). It was left
+  // here on the argument that a subagent row "has no second account of itself" —
+  // and this PR falsified that in two places at once: the agent's own sentence
+  // line carries `now on <tool>` in its tooltip, and the row's `title` below
+  // carries the same name a third time. THREE ACTORS EACH NAMING A TOOL IS THE
+  // REPETITION the uniform line exists to remove, and the tail was the copy that
+  // cost layout: measured on the acceptance corpus, taking it off moved 780px
+  // from 4 counted defects to 2 and 560px from 9 to 4 — the two defects deleted
+  // at each width were this cell giving way, exactly as its `flex: 1 1000 auto`
+  // shrink order promised. The name survives in the row tooltip (below) at every
+  // state, which is one hover, the same price the `main loop` row already pays.
   // HOW MUCH THIS AGENT HAS DONE — the row's half of the uniform answer, and the
   // first thing on a subagent row that is about the agent's WORK rather than
   // about its identity or its cost.
@@ -1711,12 +1554,53 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
   // target than the row it sits in.
   if (a.description) parts.push(`asked to: ${a.description}`);
   if (a.skill) parts.push(`launched inside /${a.skill}`);
-  if (!running && a.toolName) {
-    parts.push(`last tool call: ${a.toolName}${a.toolSummary ? " " + a.toolSummary : ""}`);
+  // THE TOOL, AT EVERY STATE — this row's only account of it since the tail came
+  // off (above). A running agent says `now on`, a finished one `last tool call`:
+  // the tail was gated on `running` precisely because a `just-finished` row
+  // claiming "Grep …" would be narrating an agent that returned two minutes ago,
+  // and a tooltip can say WHICH of the two it means where a bare cell could not.
+  // The summary rides along because the field is already on the wire and this is
+  // now the only place it is legible at all.
+  if (a.toolName) {
+    const what = `${a.toolName}${a.toolSummary ? " " + a.toolSummary : ""}`;
+    parts.push(running ? `now on: ${what}` : `last tool call: ${what}`);
   }
   parts.push(`started ${a.startedAt}`);
   row.title = parts.join(" · ");
   kid.append(row);
+  // THIS AGENT'S OWN SENTENCE, on the same second line the session and its main
+  // loop draw theirs on (live-row v3 PR 4), at the same indent as the main-loop
+  // row's — one x per nesting level, so the tree still reads as a tree.
+  //
+  // NULL IS ORDINARY AND DRAWS NOTHING: roughly half of live agent rows have no
+  // sentence at any instant (18% of instants have no agent prose at all yet —
+  // a subagent's opening move is usually a tool call), plus every agent whose
+  // own transcript this server could not resolve, and every one whose newest
+  // line fell outside the reader's window. THE ROW STILL CARRIES ITS COUNT. What
+  // it must never carry is somebody else's words: the server resolves the file
+  // through `liveAgentFiles` and the reader requires `isSidechain` on the line,
+  // so the parent's prose cannot arrive here.
+  //
+  // `data-agent` ON THE SENTENCE ITSELF. The row above it carries one, but the
+  // sentence is a SIBLING of the row inside `.live-kid` — `closest()` walks
+  // ancestors, not siblings — so without its own attribute a click on the agent's
+  // own words would fall through every branch of the block handler and do
+  // nothing at all.
+  const agentSaid = liveSaid(a.said, false);
+  if (agentSaid) {
+    kid.append(
+      liveSentence(
+        agentSaid,
+        {
+          agentId: a.agentId,
+          who: "this subagent",
+          since: a.toolsSince,
+          tail: running && a.toolName ? [`now on ${a.toolName}`] : [],
+        },
+        nowMs,
+      ),
+    );
+  }
   return kid;
 }
 
@@ -1767,32 +1651,6 @@ export function liveRow(
     // testing `[data-agent]` first would navigate away from a button whose only
     // job is to toggle. A control must never be a link, at any nesting depth.
     //
-    // THE NARRATION LOG'S TWISTY, and it is FIRST because it is the deepest
-    // control on the block: it sits inside the `main loop` row, which carries
-    // `[data-parent-row]`, so every branch below would match it. Its own
-    // attribute is what keeps it out of the TREE twisty's branch — `closest()`
-    // matches the element itself, so re-using `data-twisty` here would collapse
-    // the whole block and delete the row the control is drawn on.
-    //
-    // THE FETCH IS FIRED ON THE OPENING CLICK, not on the paint that follows
-    // it: "the reader asked" is an event, and a state-driven fetch would have
-    // to invent a condition that is true exactly once. It runs even when the
-    // session is already cached — an expand is also the reader's own refresh,
-    // and it is the only gesture that recovers a log whose fetch failed.
-    const proseTwisty = t.closest("[data-prose-twisty]");
-    if (proseTwisty) {
-      if (liveProseOpen.has(s.sessionId)) liveProseOpen.delete(s.sessionId);
-      else {
-        liveProseOpen.add(s.sessionId);
-        // Armed for the sentence the row is showing, so the paint that follows
-        // this fetch does not fire a second one for the same head — and so a
-        // route that answers with something older than `said` costs one
-        // request here rather than one per paint forever (`proseStale`).
-        fetchProse(s.sessionId, s.said?.atIso ?? null);
-      }
-      liveRepaint();
-      return;
-    }
     // THE PER-SESSION TWISTY (PR 4). It reads the state it is toggling off the
     // ELEMENT rather than recomputing it from `s`: this closure holds the
     // payload the block was born with, which the 10s swap does not refresh, so
@@ -1836,10 +1694,10 @@ export function liveRow(
   };
 
   // THE TREE, OR NOT, decided before anything is drawn — the parent line's own
-  // contents depend on it (the twisty, the collapsed chip and where the tool
-  // tail goes).
+  // contents depend on it (the twisty, the collapsed chip, and where the
+  // session's sentence, count and tool tooltip go).
   //
-  // A session with subagents moves its own tool tail down to a `main loop` child
+  // A session with subagents moves its own narration down to a `main loop` child
   // row, so "who is running what" reads as one column of rows rather than a
   // sentence wedged between the title and the money. A session WITHOUT them
   // keeps the shipped one-line shape — and so does a FOLDED ghost, whatever it
@@ -1847,7 +1705,8 @@ export function liveRow(
   // a tree inside it (or a twisty offering one) would defeat it. THE FOLD WINS.
   //
   // A COLLAPSED block renders exactly like a session with no agents, plus the
-  // chip: tail back on the parent line, no `.live-kids`, no main-loop row.
+  // chip: sentence and count back on the parent line, no `.live-kids`, no
+  // main-loop row.
   const agents = sortLiveAgents(s.agents ?? []);
   const nests = !folded && agents.length > 0;
   const tree = nests && liveTreeExpanded(s.sessionId, agents);
@@ -1862,21 +1721,14 @@ export function liveRow(
   // ever drawn in between to say why. Same argument the `+N more` state has
   // made since it shipped: state whose subject is gone is a state the reader
   // never asked for and cannot see the cause of.
-  if (agents.length === 0) {
-    liveTreeOpen.delete(s.sessionId);
-    // THE NARRATION LOG GOES WITH THEM, for the same reason and at the same
-    // moment. Its twisty only exists on the `main loop` row, which only exists
-    // inside a tree — so between waves the log has no control on screen, and an
-    // open one left in the set springs back hours later with a cache of what
-    // the loop was saying before the last fan-out ended. That stale column gets
-    // one paint before the re-fetch replaces it, which is one paint of a
-    // confident wrong answer. The marker goes too: the sentence it was armed
-    // for belongs to the wave that just ended.
-    liveProseOpen.delete(s.sessionId);
-    liveProseLines.delete(s.sessionId);
-    liveProseFailed.delete(s.sessionId);
-    liveProseFetchedFor.delete(s.sessionId);
-  }
+  //
+  // THE NARRATION LOG'S CACHE USED TO BE DROPPED HERE TOO, on the same boundary:
+  // its twisty lived only on the `main loop` row, so between waves an open log
+  // had no control on screen and would spring back hours later showing what the
+  // loop was saying before the last fan-out ended. The log is gone (live-row v3
+  // PR 4) and so is that hazard — the sentence a row draws now is the one the
+  // current payload carries, and there is no client-side cache of prose at all.
+  if (agents.length === 0) liveTreeOpen.delete(s.sessionId);
   // STICKY EXPANSION, dropped here — ABOVE the `!tree` return below and not
   // inside the tree, which is where it sat when the twisty landed. A session
   // expanded at 8 agents that shrinks back under the cap has no `+N more` row
@@ -2060,7 +1912,9 @@ export function liveRow(
   // A COLLAPSED OR TREELESS ROW KEEPS IT, and that is the whole condition: there
   // is no second row to read the model off, so dropping it there would delete
   // the fact rather than de-duplicate it. `tree` is exactly "is a `main loop`
-  // row drawn", which is the same test the tool tail already makes below.
+  // row drawn", which is the same test the sentence and the count already make
+  // below. (It was "the same test the tool tail makes" until PR 4 removed that
+  // cell from every row; the deferral rule outlived the cell it came from.)
   if (s.model && !tree) {
     // Its own column, and it may not wrap: `Opus 5 (1M context)` breaking over
     // two lines is what made the shipped row twice as tall as it needed to be.
@@ -2094,18 +1948,46 @@ export function liveRow(
   //
   // They live in `.live-marks` — the SECOND of the parent line's three cells,
   // between the age (the last thing in `.live-main`) and the rail — along with
-  // the "probably finished" hint, the waiting session's message and the
-  // `compacting` chip. Everything in it either qualifies the state to its left
-  // or is the tool call the row is on; nothing in it is a number. Before the
-  // rail these were loose children of one flex row and the markers rendered on
-  // the WRONG SIDE of the age they qualify ("· inferred idle 4m").
+  // the "probably finished" hint, the waiting session's message, the
+  // `compacting` chip and, since live-row v3 PR 4, THE COUNT. Everything else in
+  // it qualifies the state to its left; the count is the one number here, and it
+  // is here because the cell it used to share with the tool tail is the cell the
+  // tail vacated. Before the rail these were loose children of one flex row and
+  // the markers rendered on the WRONG SIDE of the age they qualify ("· inferred
+  // idle 4m").
   //
-  // The cell CLIPS FROM THE RIGHT, so the append order below is a priority
-  // order, most important first: the `compacting` chip (above), then these
-  // markers, then the attention message or finished hint, then the tool tail.
-  // The tail is the longest thing here and the one whose loss costs least — it
-  // is 120 characters of someone else's command line, and its first word (the
-  // tool's name) survives the clip.
+  // THE CELL CLIPS FROM THE RIGHT, so the append order below is a PRIORITY
+  // ORDER and it is a documented contract, most important first:
+  //
+  //   1. the `compacting` chip      — why a row has been sitting still
+  //   2. the honesty markers        — `· inferred` / `· no hooks`
+  //   3. THE COUNT                  — `12 tools` (new in PR 4)
+  //   4. the agents summary         — `3 agents · 2 running`
+  //   5. the attention message      — or the "probably finished" hint
+  //
+  // THE COUNT OUTRANKS THE AGENTS SUMMARY, which is the one placement in this
+  // list that is not obvious. Both are about what the row is hiding, but on a
+  // COLLAPSED or treeless line the count is the only busy-signal there is —
+  // `working 10m` alone cannot tell a test run from a hung `curl`, and that was
+  // the whole argument for the tool tail this replaces. The summary says how
+  // many agents there are, which the twisty beside it already implies.
+  //
+  // AND THE ATTENTION MESSAGE STILL LOSES FIRST, unchanged: it is last here and
+  // it is the longest thing in the cell, which is right — it wraps to its own
+  // line under the phone block, where it is the reason to read this panel at
+  // all.
+  //
+  // WHICH CHIP LOSES FIRST, now that the count and the wait are separate
+  // elements (live-row v3 PR 2 split them): NEITHER OF THEM IS IN THIS CELL
+  // TOGETHER. The wait chip is drawn only on the `main loop` row, which is a
+  // flex row and not this clipping cell, and the count is the only one of the two
+  // that ever appears here — on a treeless or collapsed line, which by definition
+  // has no `main loop` row and therefore no wait. When THIS cell clips, what goes
+  // is the attention message, then the agents summary, then the count. On the
+  // `main loop` row the pair sit side by side and neither clips: both are
+  // `flex: 0 0 auto` nowrap chips and the elastic cell beside them absorbs the
+  // shrink (at ≤560px they wrap onto the next line instead — measured, and
+  // accepted; see the `.live-krow .live-kmodel` note in server.ts).
   const marks = el("span", { class: "live-marks" });
 
   // THE COMPACTING CHIP, and it is FIRST in this cell rather than last.
@@ -2122,8 +2004,10 @@ export function liveRow(
   // to disappear on a narrow window — and appended last, the chip was fully
   // invisible by ~460px of row width. The one element that explains why a row
   // has been sitting still cannot be the one the row drops first: it goes ahead
-  // of the honesty markers and the tool tail, both of which qualify a state the
-  // reader can already see.
+  // of the honesty markers, which qualify a state the reader can already see.
+  // (It read "the honesty markers and the tool tail" until PR 4; the tail is not
+  // in this cell — or on any row — any more. The priority list above is the
+  // cell's actual membership.)
   if (s.compactionPending) {
     marks.append(
       el(
@@ -2203,11 +2087,29 @@ export function liveRow(
   // THE COLLAPSED BLOCK'S CHIP, and its place in this cell is the same priority
   // argument as everything else here. It goes AFTER the honesty markers, which
   // are glued to the age they qualify one cell to the left, and BEFORE the
-  // attention message and the tool tail — it is the only thing on a collapsed
+  // attention message — it is the only thing on a collapsed
   // line that says what the line is hiding, so it must outlive the prose beside
   // it when the cell clips from the right. It is short (`3 agents · 2 running`,
   // nowrap, ~90px) and it is drawn only while the block is collapsed, so the
   // expanded case pays nothing for it.
+  //
+  // THE COUNT GOES ABOVE IT (live-row v3 PR 4) — see the priority list on
+  // `.live-marks`. It is drawn on exactly the rows that have no `main loop` row
+  // to carry it, which is the tool tail's own deferral rule restated for the
+  // chip that replaced it: a tree puts the count (and the sentence) on the child
+  // row, and printing it in both places would be the row saying twice what the
+  // block already says once.
+  //
+  // AND NOT ON A FOLDED GHOST. `toolsThisTurn` is anchored to the last
+  // `UserPromptSubmit` and cleared by `Stop` — but a turn that DECAYED to idle
+  // never got a `Stop`, so the anchor survives and a days-quiet ghost would print
+  // a confident `12 tools` beside `idle 4h`. The sentence is already suppressed
+  // there by the server's own fold; the count is suppressed here, on the client's
+  // clock, so the two halves of a ghost's one line stay consistent.
+  if (!tree && !folded) {
+    const count = liveCountChip(s.toolsThisTurn, "loop");
+    if (count) marks.append(count);
+  }
   if (nests && !tree) marks.append(liveAgentsSummary(agents));
   if (s.state === "needs-attention" && s.attentionMessage) {
     // The hook's own words. Appended as a TEXT node by `el`, never as HTML: it
@@ -2228,34 +2130,26 @@ export function liveRow(
     );
   }
 
-  // THE TOOL TAIL (PR 8): what this row is actually doing. `working 4m` alone
-  // could equally be a test run and a hung `curl`, and telling them apart meant
-  // switching to the terminal — which is the thing this panel exists to save.
+  // THE PARENT ROW'S OWN TOOLTIP, which this row did not have before live-row v3
+  // PR 4: the tool name and its input summary, which used to be a cell in
+  // `.live-marks` and are now one hover away.
   //
-  // It comes BACK here whenever there is no `main loop` row to hold it — a
-  // session with no agents, a folded ghost, and (PR 4) a collapsed block. The
-  // condition is "is a tree drawn", never "does this session have agents": the
-  // one thing a collapsed line must not do is lose the sentence saying what the
-  // session itself is doing.
+  // ONLY WHEN THIS ROW IS THE ONE THAT WOULD HAVE DRAWN THEM — the tool tail's
+  // own deferral rule again. A row with a tree open has a `main loop` row one
+  // line down carrying the same fact in its own tooltip, and two tooltips for
+  // one loop is the duplication this whole PR is removing.
+  //
+  // SET ONLY WHEN THERE IS SOMETHING TO SAY. An empty `title` on every row of
+  // the panel is a hover target that flashes an empty box, and the cells inside
+  // this row (the project, the age, the cost) all carry their own titles, which
+  // win inside their own boxes either way.
   if (!tree && s.toolName) {
-    marks.append(
-      toolTail(
-        s.toolName,
-        s.toolSummary,
-        s.state === "working"
-          ? "the tool call this session is on, from its hook events"
-          : "the last tool call of this session's turn",
-        // THE ROW THE COUNT WAS BUILT FOR. This is the parent line — the one a
-        // treeless session keeps, and the one the observed `Bash curl -s …` row
-        // was. It is also the most width-starved cell on the panel (`.live-marks`
-        // is capped at 30% of the row and shared with the compaction chip and
-        // the attention message), so trading 120 characters of shell for eight
-        // pays here before it pays anywhere else.
-        s.toolsThisTurn,
-      ),
-    );
+    row.title =
+      (s.state === "working"
+        ? `this session's loop is on ${s.toolName}`
+        : `this session's last tool call was ${s.toolName}`) +
+      (s.toolSummary ? ` ${s.toolSummary}` : "");
   }
-
   row.append(main, marks);
 
   // THE RAIL, and as of live-row v3 it is ONE COLUMN: the session's cost.
@@ -2322,6 +2216,37 @@ export function liveRow(
     ),
   );
   block.append(row);
+
+  // THE SESSION'S OWN SENTENCE, on the second line of its parent row — and only
+  // when NO `main loop` row is drawn.
+  //
+  // THAT DEFERRAL IS THE TOOL TAIL'S OWN RULE, INHERITED (`if (!tree &&
+  // s.toolName)`, which this replaces): the condition is "is a tree drawn", not
+  // "does this session have agents", so a COLLAPSED block keeps its sentence and
+  // an expanded one hands it down. `said`, `toolsSince` and `toolsThisTurn` are
+  // all MAIN-LOOP facts by construction — `setToolTail` is main-loop-only and
+  // `sessionsLastProse` reads a table that excludes subagent files — so the
+  // session row and the `main loop` row describe the SAME ACTOR. Printing the
+  // sentence on both would be one loop quoted twice, 26px apart.
+  //
+  // ITS OWN `data-parent-row`: it is a sibling of `.live-parent`, not a child, so
+  // it carries the attribute rather than inheriting a match through `closest()`.
+  const said = liveSaid(s.said, folded);
+  if (said && !tree) {
+    block.append(
+      liveSentence(
+        said,
+        {
+          who: "this session's own loop",
+          since: s.toolsSince,
+          tail: s.toolName
+            ? [s.state === "working" ? `now on ${s.toolName}` : `last tool call ${s.toolName}`]
+            : [],
+        },
+        nowMs,
+      ),
+    );
+  }
 
   if (!tree) return block;
 
@@ -2516,6 +2441,43 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
       ),
     );
   }
+  // THE NARRATION TOGGLE, in the head's trailing group rather than beside the
+  // title (live-row v3 PR 4). `.panel-head` is `space-between`, so a third
+  // top-level child would spread all three across the head; it goes INSIDE the
+  // counts span, like the two figures above it, and keeps its own tooltip — a
+  // nested span's title wins over its parent's inside its own box.
+  //
+  // A CONTROL, IN THE ONE PLACE ON THIS PANEL THAT IS NOT A ROW. The precedent
+  // is the agent sheet's layout toggle (`agentsheet.ts`): a small text switch
+  // that says what it will do rather than what is on, so a reader who has never
+  // seen it can predict the click. It is a `<button>` and not a styled span,
+  // because it does something and a keyboard has to be able to reach it.
+  //
+  // IT REPAINTS RATHER THAN RE-FETCHING. The sentence is already in the payload
+  // the panel is holding — turning it off is a rendering decision and costs no
+  // request, which is also why it takes effect on the same frame as the click.
+  counts.append(" · ");
+  const narration = el(
+    "button",
+    {
+      type: "button",
+      class: "live-narr-toggle",
+      title: liveNarrationOn()
+        ? "hide the sentence line under each row — counts and states stay"
+        : "show what each session, loop and subagent last said, under its row",
+    },
+    liveNarrationOn() ? "narration on" : "narration off",
+  );
+  narration.onclick = (ev) => {
+    // The head is not inside a block, so nothing here would route the click
+    // anywhere — but this control sits in a panel whose every other clickable
+    // thing navigates, and stopping the bubble is what keeps that true if the
+    // head ever gains a handler of its own.
+    ev.stopPropagation();
+    setLiveNarration(!liveNarrationOn());
+    liveRepaint();
+  };
+  counts.append(narration);
   head.append(el("h2", {}, "Live sessions"), counts);
   panel.append(head);
 

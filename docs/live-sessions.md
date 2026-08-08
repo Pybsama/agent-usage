@@ -402,10 +402,19 @@ tooltip at every width.
    (68.3), `% ctx` (50.6) and six 8px gaps are a hard **402.2px** floor, and
    without a clip they spilled onto the markers and the rail. (It was **294px**
    before live-row v3, on a row with no twisty column and no `% ctx`.)
-2. **`.live-marks`** — what qualifies the row: the `compacting` chip, the
-   honesty markers (`· inferred`, `· no hooks`), the waiting session's own
-   message or `· probably finished`, then the tool tail. Nothing in it is a
-   number. It is capped at **30 %** of the row, or it would claim its full
+2. **`.live-marks`** — what qualifies the row, in the append order that IS the
+   priority order: the `compacting` chip, the honesty markers (`· inferred`,
+   `· no hooks`), **the count** (`12 tools`), the collapsed block's agents
+   summary, then the waiting session's own message or `· probably finished`.
+   Live-row v3 PR 4 replaced the tool tail at the end of that list with the
+   count at the middle of it: the count **outranks the agents summary** because
+   on a collapsed or treeless line it is the only busy-signal there is, while
+   the summary largely repeats what the twisty beside it implies, and the
+   attention message still loses first because it is the longest thing here.
+   The count is drawn only where no `main loop` row exists to carry it (the
+   tool tail's own deferral rule, inherited) and **never on a folded ghost** —
+   a decay to idle leaves the turn anchor standing, so a ghost would otherwise
+   print `12 tools` beside `idle 4h`. It is capped at **30 %** of the row, or it would claim its full
    content width before main saw a pixel (an auto flex-basis settles ahead of a
    zero one — measured: a long attention message left the title 90px and took
    703px). 30 % is what keeps main's 402.2px floor inside the row at the panel
@@ -417,44 +426,65 @@ tooltip at every width.
    so it sat above its own ceiling at the default split.) It clips
    **from the right**, which is why that append order is a
    priority order: the chip explaining a stalled session must not be the first
-   thing the row drops, and the tool tail — 120 characters of someone else's
-   command line, whose first word is the tool's name — is the right thing to
-   lose first.
+   thing the row drops, and the attention message — the longest thing in the
+   cell, and the one that wraps to its own line on a phone — is the right thing
+   to lose first.
 3. **`.live-rail`** — the one money column above (four until live-row v3).
 
 The `main loop` row is **unconditional** once the tree renders — it is drawn
-even when the session's own tail is null. Its one tail cell is a **ladder**,
-first match wins:
+even when the session has nothing to report. Since live-row v3 PR 4 it is two
+lines rather than one cell of a ladder:
 
-| # | condition | tail |
-|---|---|---|
-| 1 | a sentence is known (`said`) | **the sentence**, `.live-tool.said` |
-| 2 | no sentence, a live tool tail | the tool tail, `Bash · 12 tools` |
-| 3 | neither, **working**, ≥1 agent running | `waiting on 4 subagents` |
-| 4 | otherwise | `—` |
-
-Row 1 is the point of the row: a tool name is true and unreadable, and one line
-up in the same transcript the model wrote what it was doing. Row 2 is the
-**ingest window** and is why the tool tail keeps its place rather than being
-replaced — prose arrives on the ingest tick (~1 min), so a session younger than
-that tick has said plenty and this dashboard has read none of it; a live tool
-call is a worse answer than prose and a much better one than a blank. Row 3 is
-delegation's ordinary shape (counted over **every** agent in the payload rather
-than the ones the `+N more` cap draws). Row 4 claims nothing.
-
-### What the tool tail says, and what it used to
-
-The tail names the call and then says **how much this turn has done**, not which
-call it is:
-
-| `toolsThisTurn` | tail |
+| line | what is on it |
 |---|---|
-| a number | `Bash · 12 tools`, saturating at `64+ tools`; `toolSummary` moves to the cell's `title` |
-| `null` (unknown) | `Bash run the suite` — the input summary, exactly as before |
+| 1 | `main loop`, the model, the **count** (`12 tools`), the **wait** (`waiting on 4`), and — only when there is no sentence — one quiet cell saying why |
+| 2 | **the sentence**, `.live-say`, when there is one |
 
-The count is anchored to `stateSinceIso`, the same instant the row's own
-`working 4m` counts from, so `working 4m · 12 tools` is twelve calls in those
-four minutes by construction rather than by agreement.
+**The old rung 2 is gone, and that is the deliberate loss.** The ladder used to
+fall from the sentence to `Bash · 12 tools`, because `said` arrives on the ingest
+tick (~1 min) while a tool call is live. The count survives that fall — it is a
+chip now, drawn on every rung — and the tool **name** moves into the row's own
+`title`, one hover away. It was the cell the sentence had to share a line with,
+and the sentence is the one thing on the row a reader is meant to read.
+
+**The quiet cell is not removed.** `waiting on 4 subagents` is the only thing a
+sentence-less delegating loop says about itself, and the `—` keeps a fixed row
+from blinking empty; it is also the row's one elastic member, so without it a
+sentence-less row is three nowrap cells and a fixed rail with nothing to absorb a
+narrow panel. It is drawn exactly when there is no sentence, which is also why
+the **wait chip** is gated on the sentence: the cell already says `waiting on 4
+subagents`, and a `waiting on 4` chip beside it would be the same claim twice on
+one line in two voices.
+
+**And it does not claim to be idle when it is not.** A loop that is mid-call says
+so — `on Bash · waiting on 2` rather than `waiting on 2 subagents`, and at
+opacity `.78` rather than `.5`. It said "between tool calls" unconditionally
+until PR 4's fix round, at half opacity, on rows whose own `title` one hover away
+said `now on Bash`: two accounts of one loop contradicting each other, which is
+the failure this row exists to prevent. The wait stays beside the tool name
+because with narration off this cell is the *only* place it is drawn. A
+`needs-attention` or `idle` row still names nothing — it is not "on" the tool it
+stopped at, and its parent line already says what it is waiting for.
+
+### What the count says, and what it used to
+
+**The count is a chip on every row of this panel now** (`12 tools`), and the tool
+tail it used to live inside is **gone from every row** — live-row v3 PR 4 took it
+off the parent line and off the `main loop` row, where the sentence line replaced
+it, and the same PR's fix round took it off subagent rows too. It survived there
+for one review round on the argument that an agent row has "no second account of
+itself", which the PR itself falsified twice over: the agent's own sentence
+tooltip already says `now on Grep`, and the row's `title` says it a third time.
+Three actors each naming a tool is exactly the repetition the uniform line exists
+to remove — and the tail was the copy that cost layout (measured on the
+acceptance corpus, removing it took 780px from 4 counted defects to 2 and 560px
+from 9 to 4, the deleted defects being that cell giving way).
+
+| row | what says what it is doing |
+|---|---|
+| a session's own line | the **sentence** under it, plus `12 tools` in `.live-marks`; the tool name is in the row's `title` |
+| the `main loop` row | the **sentence** under it, plus `12 tools` and `waiting on 4`; the tool name is in the row's `title` — or, with no sentence, in the quiet cell itself |
+| a subagent row | its **own sentence** under it, plus `9 tools` beside it; the tool name is in the row's `title` (`now on: Grep src/` while running, `last tool call: …` once returned) |
 
 **It replaced a command line.** The tail used to spend the whole cell on one
 scalar out of `tool_input`, which is right for `Edit /src/server.ts` and wrong
@@ -466,31 +496,29 @@ Two changes together got there; the second matters even where the first does not
 apply:
 
 - the count itself, which needs no query at all (see `toolsThisTurn` in
-  [the API](./api.md)) — unlike the sentence above it, which is why solo rows get
-  a count and never a sentence;
+  [the API](./api.md)) — it was the answer for solo rows while the sentence was
+  gated to delegating ones, and PR 4 lifted that gate so those rows now get both;
 - **`description` before `command`** in the capture script's precedence list, so
-  the summary that survives into the tooltip (and onto the row whenever the count
-  is unknown) is the model's own one-line summary of the call. **About one Bash
-  call in six still has none** — 5,406 of 6,470 across every transcript modified
+  the summary that survives into the tooltip — which since PR 4's fix round is
+  the only place it is drawn at all — is the model's own one-line summary of the
+  call. **About one Bash call in six still has none** — 5,406 of 6,470 across every transcript modified
   since 2026-08-05 carry a `description` — so `command` remains the fallback and
   the raw-shell tail has not disappeared, it has become the minority case. It
   changes `Bash` alone — `Read`/`Write`/`Edit` have no `description` and still show
   `file_path`, `Grep`/`Glob` show `pattern`, `WebSearch` `query`, and `Task`
   already fell through to `description`.
 
-**Subagent rows are unchanged** and keep their input summary: the ring is fed by
-the session's own `PreToolUse`, so there is no honest per-agent count to draw and
-passing the parent's would credit the main loop's work to whichever agent
-happened to be on screen.
+**A subagent's count is never the session's**: the main-loop ring is fed by the
+session's own `PreToolUse`, so drawing it on a child row would credit the main
+loop's work to whichever agent happened to be on screen. An agent's own count is
+`toolCount`, a separate per-agent counter, and it is a chip on the row.
 
-**The gate is on the wait, not on the sentence.** Row 3 turns on
+**The gate is on the wait, not on the sentence.** The wait turns on
 `state === "working"` — a `needs-attention` row is blocked on the reader, not on
 its fan-out, and its parent line already says so; an `idle` row's turn has
-ended, whatever outlives it. Row 4 is not gated on anything: it is the
-unconditional fallback the ladder ends in, and a non-working row with no
-sentence and no tool tail simply falls through to it. A sentence is not a claim
-about now, it is a quotation carrying its own clock, so a blocked or idle
-session still shows what it last said. The row also carries the **session's model**, so the tier split of
+ended, whatever outlives it. A sentence is not a claim about now, it is a
+quotation carrying its own clock, so a blocked or idle session still shows what
+it last said. The row also carries the **session's model**, so the tier split of
 a delegating session (a Fable main loop over four Opus finders) reads inside the
 block instead of off the pill at the far right of the line above. Near its
 children's labels, not aligned with them — these rows are flex, with no shared
@@ -500,19 +528,20 @@ Gating the row on the tail made it blink in and out on the parent's turn boundar
 (the tail is null between tool calls), which shifted every agent row under it up
 one line mid-poll and sent a click aimed at row N to row N−1.
 
-The sentence in row 1 is `said` on the payload, and it is **brighter** than a
-tool tail (`.live-tool.said` — a modifier on the shipped cell, so it inherits
-the four rules that size and clip the tail, including the two 560px ones that
-move it to its own line on a phone). A tool tail is 120 characters of someone
-else's shell and is muted on purpose; this is the one thing on the row a reader
-is meant to read. It **clips with an ellipsis** exactly as the tool tail does —
-same cell, same `flex: 1 1000 auto`, same right boundary at the money rail. It
-is the one tail cell **exempt from the `.idle` dimming**: an idle loop showing
-what it signed off with is deliberate, so the sentence stays at opacity `.92`
-where a quiet tool cell drops to `.5`.
+The sentence on line 2 is `said` on the payload. It is **its own line**
+(`.live-say`), not a cell on the row — that is what live-row v3 PR 4 changed, and
+the [sentence-line section](#the-sentence-line) below is where its geometry,
+clamp and routing live. It shipped as `.live-tool.said`, a modifier on the
+tool-tail cell, which meant it inherited the four rules that sized and clipped
+that cell and shared a flex line with the model, the chips and the rail — being
+the only elastic member there, it was the one that gave way. It is **brighter**
+than the quiet cell beside it (opacity `.92` against `.5`): the cell is a
+placeholder, and this is the one thing on the row a reader is meant to read. It
+does not ellipsise on one line; it **clamps at two** and keeps its full text in
+its own tooltip.
 
-**The sentence's tooltip is the cell's other half.** Three things live only
-there: the sentence's own clock (`3m ago`), the full text the ellipsis took, and
+**The sentence's tooltip is the line's other half.** Three things live only
+there: the sentence's own clock (`3m ago`), the full text the clamp cut, and
 **the live tool name the sentence displaced** (`now on Bash` while working,
 `last tool call Bash` otherwise). The alternative was a trailing `· Bash` on the
 row itself; measured against the prototype at 1100px it cost the sentence ~90px
@@ -534,8 +563,15 @@ work: `12 tools · waiting on 4`.
 | chip | drawn when | reads |
 |---|---|---|
 | count | `toolsThisTurn` is a non-negative integer | `12 tools`, `1 tool`, `64+ tools` at the cap |
-| wait | working **and** ≥1 agent running | `waiting on 4` |
+| wait | working **and** ≥1 agent running **and** this row drew a sentence | `waiting on 4` |
 | — | `toolsThisTurn` is `null` (no count) / no agents running (no wait) | nothing at all |
+
+**The wait chip's third condition is the sentence**, and it is not a detail: with
+no sentence the row draws its quiet cell instead, and that cell already says
+`waiting on 2 subagents` in words. Two accounts of one wait on one line, in two
+voices, is what the gate prevents — so with narration **off** the chip is gone
+from every row and the cell is what carries the wait. (`api.md` states the same
+gate on the field.)
 
 **The count is `toolsThisTurn`, not `toolsSince`.** The campaign's rule is that
 every actor on the panel answers one question — *how much has this one done in
@@ -544,9 +580,12 @@ prompt. The sentence's own staleness (`toolsSince`) is still served and still
 spelled out in the sentence's tooltip; it is no longer a chip on the row. The
 count is a **lower bound** and saturates at 64, the size of the ring behind it,
 drawn as `64+` — the label is the ring, so the number and the chip cannot
-disagree. Both chips are drawn only on ladder row 1: on row 2 the tool tail
-already renders the same count (`Bash · 12 tools`) and a chip beside it would
-print the number twice.
+disagree. **The count is drawn on every rung now.** It used to be suppressed
+whenever the tool tail drew, because the tail printed the same number itself
+(`Bash · 12 tools`) and two copies on one row is worse than none — but the ladder
+has no second rung any more (see above, and the tail is gone from every row), so
+the chip is the only place this number appears and it is drawn wherever
+`toolsThisTurn` is non-null.
 
 **The wait used to be the count's other branch and is not any more**, and the
 split is load-bearing rather than tidy. The old rule fired the wait only on
@@ -699,114 +738,97 @@ does not author — a **duplicated** `data-session` drops out of the keep map
 entirely, so both rows render fresh and the worst case is a lost node identity
 rather than a row deleted from the page.
 
-### The narration log
+### The sentence line
 
-The sentence on the `main loop` row is the head of a list, and the row's own
-**`▸` twisty** opens the rest: that session's sentences, **newest first, each
-with the clock it was written at**, from `GET /api/session-prose?id=`. **Closed
-by default**, fetched on expand, capped at **50 lines** — the heaviest sessions
-in the corpus hold 228-338 assistant rows, and a twisty that unrolled 338 lines
-under one live row would push every other host off the page (the same argument
-`LIVE_AGENT_EXPANDED_MAX` makes about subagent rows one level up). It is
-**session-scoped**: a compacted session's prose either side of the compaction is
-one list, undistinguished.
+**One node, three actors** (live-row v3 PR 4). A session's own row, its
+`main loop` row and every subagent row draw their narration through the same
+element, on a **second line under the row that owns it**. Before PR 4 the
+sentence was a modifier on the tool-tail cell (`.live-tool.said`) and therefore
+shared a flex line with the model, the chips and the rail — being the only
+elastic cell there, it was the one that gave way. It owns a line now, and
+**nothing else is allowed on that line**.
 
-A full 50 lines measures **992px** at 1400 and **1829px** at 393, so the log
-itself **scrolls at 380px** (`max-height` on `.live-prose`) — 19 lines and 10
-lines respectively — rather than pushing the rest of the page away. The cap in
-the route bounds what is *served*; this one bounds what is *shown*. Each line's clock is the app's own `HH:MM`, tabular-figured so the text
-column starts at one x all the way down; a line from a different calendar day
-than the newest one widens to `MM-DD HH:MM`, because **2.5 %** of 50-line
-windows span more than a day (the worst, 122 days) and a bare clock there is a
-time with no day attached. The **first** line is marked as the one the row above
-is showing — by position, since the corpus has sessions emitting four sentences
-inside one second and matching on the stamp marked them all.
+**Who gets one.** Every non-folded live session, its main loop, and every live
+subagent whose own transcript yields a readable line. The session row and the
+`main loop` row describe the **same actor** — `said`, `toolsSince` and
+`toolsThisTurn` are main-loop facts by construction, since `setToolTail` is
+main-loop-only and `sessionsLastProse` reads a table that excludes subagent
+files — so the session row carries the sentence and the count **only when no
+`main loop` row is drawn** (treeless, or a collapsed block). That is the tool
+tail's own deferral rule, inherited. A **folded ghost** gets neither: one line is
+what the fold is for.
 
-The control is drawn **only on ladder row 1** — beside a sentence. A `said` is
-proof the session has at least one ingested assistant line, so a twisty next to
-one always opens onto something; on rungs 2-4 there is no ingested prose at all
-and the control's only possible answer would be "nothing written yet".
+**The indents are one per level.** 26px on a parent row — 6px of row padding, the
+12px twisty column and the 8px gap — which puts the sentence's left edge exactly
+under the **state dot**, i.e. under the row's identity rather than under its
+title, whose x moves with the project name's length and would make the indent
+jitter from row to row. A child's sentence adds **14px inside `.live-kid`'s own
+36px**, i.e. 50px, deliberately *not* the parent's 26px: the tree still has to
+read as a tree when every row is talking.
 
-**The rows live in module state, not in the DOM, and that is not an
-optimisation.** The panel is a pure function of the payload plus this module's
-state, and the poll swap replaces every child of every block — so rows fetched
-straight into the page would be deleted by the next tick, within 10 s, while the
-reader was still reading them. The log therefore has **five** pieces of state
-beside the tree's: the open-set, a per-session **row cache**, a failed-fetch
-flag, the **re-fetch marker** (which `said.atIso` each session has already been
-asked about), and an in-flight set.
+**On a phone (≤560px) the parent indent is unchanged at 26px** and only the
+child's moves, to **34px** — `.live-kid`'s 20px there plus the same 14px. The
+two are measured from different origins and that is the whole trap: `.live-marks`
+and `.live-rail` are *children* of the row, so their phone `padding-left: 20px`
+sits inside the row's own 6px and lands at 26px, level with the dot; `.live-say`
+is a *sibling* of the row, so the same 20px would put it at 20px — 6px **left**
+of the dot it is meant to line up under, which is a left edge that steps outward
+on the one line that is prose. Measured at 393px: dot x=51, sentence x=51.
 
-The first four are **pruned** against every payload, like the expansion state
-above them, and **reset at the wave boundary** — where `liveTreeOpen` is
-dropped for a session reporting no agents. The cache is the one that would
-show, since it otherwise holds a departed session's prose for the life of the
-tab and a recycled id would open onto it; and since the twisty only exists on
-the `main loop` row, an open log left across a gap between fan-outs springs
-back hours later showing the previous wave's sentences for one paint.
+**Clamped to two lines**, which is the one place this departs from every other
+prose cell on the panel. Those are all one clipped line because they *share* a
+line with the money rail; this one owns its line, and a sentence you cannot
+finish reading is the feature not happening. The server caps the text at 240
+chars — ~1 line at a 1006px panel and ~2 at 780px — so two lines is "the whole
+sentence at every width this panel supports", and the clamp is the floor under a
+phone rather than a routine cut. The full text is in the line's own tooltip
+either way.
 
-**The in-flight set is deliberately not pruned.** It is not a record of
-anything on screen — it is a live claim that a request is outstanding, owned by
-that request and cleared by its own `finally`. Dropping the id mid-flight
-re-opens the window the guard exists to close: a session that leaves the
-payload and returns one poll later (a fold, a reap that undoes itself, a host
-that misses a beat) would clear it, let the re-open fire a second concurrent
-fetch, and the two would land in whichever order the network chose — measured,
-with the older answer overwriting the newer.
+**The routing attribute is not cosmetic.** The block's click handler tests
+`[data-agent]` **first** and returns on the first match, and a sentence is a
+*sibling* of the row it belongs to rather than a cell inside it — so `closest()`
+from a click on it finds nothing the row carries. Each line therefore carries its
+own owner's attribute: `data-agent="<id>"` on an agent's, `data-parent-row` on the
+session's and the loop's. An agent sentence carrying `data-parent-row` would
+navigate to the **session** (a misroute, which is worse than a dead click); one
+carrying neither would do nothing at all.
 
-**An open log re-reads when the row's sentence is newer than its head — it does
-not prepend.** `/api/live` carries only the head sentence while ingest runs on a
-~1-minute tick, so a tick routinely lands **several** sentences at once:
-measured over the corpus's main-loop prose, **63.5 %** of consecutive sentences
-are less than one tick apart. Prepending the head would silently drop every
-sentence in between, and nothing on screen would reveal the hole.
+**The tooltip is the line's other half**, and it carries what the line cannot:
+the sentence's own **clock** (a quotation with no timestamp is a claim about
+now, and this one can be twenty tool calls old), the count of calls made **since**
+it was written, the full text an ellipsis took, and — on the two loop rows — the
+live **tool name** the sentence displaced. Neither the clock nor the count
+guesses: a stamp this server cannot verify is *dropped* rather than clamped, and
+a null count renders as **no clause at all**, never `0 calls since`. A saturated
+ring reads `64 or more calls since` rather than a confident 64.
 
-A re-read is **not** 50 rows walked off an index: `idx_message_text_session`
-indexes `session_id` alone, so the plan is an index seek plus a `TEMP B-TREE`
-sort over *all* of that session's assistant rows, with the 50 taken off the top
-(338 rows at the corpus's worst, **1 ms** measured). It is cheap because a
-session is small, not because the limit is.
+### Narration, on and off
 
-So: **one fetch per expand, plus one per newer head while open**, and an open
-log on a quiet session costs nothing at all however long it is left open. That
-bound is enforced by the re-fetch marker, not merely implied by it — the
-staleness test runs on every paint including the one that *follows* a fetch, so
-a route whose answer never catches up to `said` (a query divergence, a cursor
-reset) once spun at a measured **1,768 requests in 35 s** from a single tab. A
-fetch issued for a given `said.atIso` disarms the trigger for that value; only a
-new sentence on the row above re-arms it. The reader's own click is not gated on
-the marker, so re-opening is still the retry.
+The sentence line is a **preference** — `liveNarration`, **default on**, drawn as
+a small text toggle in the panel head beside the summed burn. Off means exactly
+two things, and they are a layout promise rather than a hidden string: **one line
+per row**, and **every count still drawn**. It turns off narration, not
+measurement — a reader who finds the model's prose distracting still gets
+`12 tools`, which is the number the panel is scanned for.
 
-Three empty-ish states are drawn differently, because collapsing them is how a
-reader learns to distrust the panel: `reading this session's lines…` for an
-unresolved fetch, `nothing written yet` for a genuinely empty answer, and
-`couldn't read this session's lines` for a failure. A failed fetch is still
-cached **as empty** — a missing entry would make the staleness test true forever
-— with a flag beside it carrying the difference, since "nothing written yet"
-under a row that is visibly showing a sentence is the panel contradicting itself
-in the space of two lines. Closing and re-opening is the retry.
+**The wait chip is the one thing that does go**, and the honest statement of the
+promise names it. That chip is gated on the sentence (see the chip table above),
+so with narration off the `main loop` row falls back to its **quiet cell** and
+`waiting on 2 subagents` is what is on screen instead — the same fact at the same
+x, in words rather than as a chip. "Every count still drawn" is true of counts;
+it was never true of the wait chip.
 
-**The control is `data-prose-twisty`, with its own branch ordered above
-`[data-parent-row]`.** It sits inside the `main loop` row, which carries
-`data-parent-row`, so an unrecognised control there falls straight through to
-the drill-down navigation. Re-using `data-twisty` would be worse than useless:
-`closest()` matches the element itself, so the **tree's** branch would fire and
-collapse the block — deleting the very row the control is drawn on.
+The preference is stored (it survives a reload) and applied in one place,
+`liveSaid`, so nothing can draw a line behind its back.
 
-**The log draws inside `.live-kid`** and adds no indent of its own. That element
-already pays the child column (36px; 20px under the phone query) and its
-`::before` draws the tree's vertical at `left: 13px` straight down past the log
-to the agent rows below. The log's own margin is therefore the row's 6px padding
-and nothing more, so its left rule lands under the main-loop row's dot and the
-two verticals read as two different things — the tree's spine and the log's left
-edge — rather than as one doubled indent. Its lines **wrap**, the one place this
-feature departs from the row above it: every tail on this panel is one clipped
-line because it shares its row with the money rail, and the reason to open the
-log at all is to read the sentences the row ellipsised. Times are **clocks, not
-ages** — the rows on the panel are all "3m ago" because they are about now,
-while a log is a column of moments and five relative ages down a column are
-unreadable. The head line is marked in the accent, because the row directly
-above the log is showing it and it would otherwise read as a duplicate of that
-row rather than as its source.
+**The narration log is gone.** Until PR 4 the `main loop` row carried a `▸`
+twisty that opened that session's last 50 sentences, newest first, each with the
+clock it was written at, from `GET /api/session-prose?id=`. The sentence is on
+every row now, so the log had nothing left to add that the panel does not already
+show — and its route was the one live endpoint that took *any* session id rather
+than a live one, serving several hours of a loop's thinking over an
+unauthenticated port to a single caller. The route, its store method, its client
+cache and its five module-scope containers went with it.
 
 ## Needs attention: the red dot
 
@@ -989,31 +1011,41 @@ instants are written by different processes into different files and a 1 ms
 inversion would otherwise flip a finished agent back to `running` for a full
 window.
 
-### What an agent last said — built, not yet served
+### What an agent last said
 
-Live-row v3 PR 3 builds the mechanism behind a per-agent sentence and **changes
-no payload**: nothing on `/api/live` calls it yet. The field and its renderer
-land together in PR 4, because serving model prose for every live subagent over
-an unauthenticated route with nothing drawing it is the shape this repo already
-refused once (see the privacy note in [api.md](./api.md)). What exists today is
-`src/agent-prose.ts`, `Store.liveAgentFiles`, and `tailScan` in
-`transcripts.ts`, all under test.
+Live-row v3 PR 3 built the mechanism behind a per-agent sentence and **changed no
+payload**; PR 4 wired it into the poll, in the merge that also renders it —
+serving model prose for every live subagent over an unauthenticated route with
+nothing drawing it is the shape this repo already refused once (see the privacy
+note in [api.md](./api.md)). It is `src/agent-prose.ts`, `Store.liveAgentFiles`
+and `tailScan` in `transcripts.ts`.
 
-**What PR 4 will narrate: agents *and* every non-folded live session.** The scope
-was decided here rather than left to be discovered, and it has a **session-side
-half** as well as the per-agent one this section is mostly about. Today `said` is
-gated twice — the query is filtered to sessions that have recently-active
-subagents (`routes.ts`), and the emission is skipped again when
-`agents.length === 0` — and PR 4 **lifts both**, since lifting either alone still
-sends those rows `said: null`. What it does *not* lift is the `folded` half of
-the emission gate: a days-idle ghost still narrates nothing. The reason is the
+**What PR 4 narrates: agents *and* every non-folded live session.** The scope was
+decided in PR 3 rather than left to be discovered, and it has a **session-side
+half** as well as the per-agent one this section is mostly about. `said` used to
+be gated twice — the query was filtered to sessions that have recently-active
+subagents (`routes.ts`), and the emission was skipped again when
+`agents.length === 0` — and PR 4 **lifted both**, since lifting either alone
+still sends those rows `said: null`. What it does *not* lift is the `folded` half
+of the emission gate: a days-idle ghost still narrates nothing. The reason is the
 panel's own claim — that one glance tells you what every actor is doing — which a
 narration appearing only under sessions that happen to be delegating answers for
 a minority of rows, leaving the rest on a tool name that says what is being
 touched and never what for. The cost is measured, not assumed: running
 `sessionsLastProse` for every beating session instead of the delegating ones
 costs ~0.010 ms per added *ghost* row and ~1.0 ms per added *heavy* one (162-338
-assistant rows), so a realistic 8-row panel pays roughly 0.5-7 ms per poll. The
+assistant rows), so a realistic 8-row panel pays roughly 0.5-7 ms per poll —
+**and PR 4 pays it only when the answer can have changed**: `said` is memoized
+per session against `sessionActivitySpans`' `lastIso` (`MAX(timestamp)` over
+`messages`), and only the sessions whose key moved go into the batch's id list,
+so the query stays one call with a short list. The key is deliberately *not* the
+payload's `lastActiveAtMs`, whose clock freezes outside `WORKING_WINDOW_MS` —
+keyed on that, an idle row would be served its sentence from the memo forever,
+which is precisely the row this design keeps sentences on. The **accepted gap**:
+`lastIso` is a MAX over `messages` while `said` reads `message_text`, so a
+synthetic or interrupt assistant line moves the sentence without moving the key
+and the memo holds the old one until the next usage-bearing row lands. Measured
+on the production database, **0.09 %** of sessions disagree that way. The
 exposure it widens is recorded as a deliberate acceptance in
 [api.md's privacy note](./api.md#privacy-note), and
 bounded exactly as `said` already is: one `sanitizeOneLine` pass at 240 chars, no
@@ -1024,7 +1056,8 @@ second copy.
 a subagent's own words are indexed nowhere and the only copy is the
 `agent-<id>.jsonl` the CLI is appending to right now. So this is the one thing
 on the live panel that cannot be a query, and it is the reason `/api/live`'s
-"no disk I/O" invariant is **deliberately** given up when PR 4 turns it on.
+"no disk I/O" invariant is **deliberately** given up — PR 4 is where that
+became true rather than planned.
 
 **Its own file or nothing.** The file comes from `Store.liveAgentFiles`, which is
 `sessionAgentFiles` batched over the `(session, agent)` pairs `liveSessionAgents`
@@ -1050,19 +1083,54 @@ sliced UTF-8 sequence is confined), and walks complete lines newest-first until
 the caller says stop. Its cost is the window, not the file — 32 KB whether the
 transcript is 412 KB or 100 MB.
 
-**The ladder, and what it is really worth.** 32 KB first, then one 128 KB retry,
-then nothing. Measured at the **end of a finished** transcript, 32 KB finds a
-sentence for 97.86 % of 2,471 agents and the retry lifts that to 98.54 % — but
-that is the flattering question. Asked the question the panel actually asks
-(3,090 instants spread through 618 transcripts, "how far back from *here* is the
-newest thing this agent had said by then"): **18.0 %** of instants have no prose
-at all yet — a subagent's opening move is a tool call, and the median transcript
-holds just 5 prose lines in 354 KB — and of the 82 % that do, 32 KB reaches
-60.4 %, 128 KB 83.0 %, 512 KB 98.5 %. So roughly half of live agent rows will
-carry a sentence at any moment, and that is a fact about how subagents write,
-not about the window. A third 512 KB rung is left to PR 4 to decide with the
-panel in front of it (1.70 ms/read against 0.64 ms at 32 KB, paid by exactly the
-agents that miss and therefore never hit the cache).
+**The ladder, and what it is really worth.** 32 KB, then 128 KB, then 512 KB,
+then nothing — a wider rung is walked only when the one before it both missed and
+did not already see the whole file. Measured at the **end of a finished**
+transcript, 32 KB finds a sentence for 97.86 % of 2,471 agents and the second
+rung lifts that to 98.54 % — but that is the flattering question. Asked the
+question the panel actually asks (3,090 instants spread through 618 transcripts,
+"how far back from *here* is the newest thing this agent had said by then"):
+**18.0 %** of instants have no prose at all yet — a subagent's opening move is a
+tool call, and the median transcript holds just 5 prose lines in 354 KB — and of
+the 82 % that do, 32 KB reaches 60.4 %, 128 KB 83.0 %, 512 KB 98.5 %. So roughly
+half of live agent rows carry a sentence at any moment, and that is a fact about
+how subagents write, not about the window.
+
+**The 512 KB rung was PR 4's decision, made with the panel open.** PR 3 left it
+out rather than declining it, on the grounds that the agents it recovers are the
+ones writing fastest and would therefore pay every rung on every poll. The look
+settled it the other way: on a real live fan-out of two agents the shipped
+32+128 ladder found **0 of 2** sentences and 32+512 found **1 of 2** — the
+recovered agent's newest line sat ~200 KB back in a 0.37 MB transcript, which is
+an ordinary shape a few minutes into a tool run. What it costs, measured on the
+32 **largest** live agent transcripts (120 MB between them), every one a cache
+miss, which is the cap's worst case and not a case anything has been observed
+reaching: **23-50 ms** cold at 32+128 against **34-62 ms** at 32+512, and warm
+**1.4-2.4 ms** either way, because the rungs are only walked on a miss. (The pair
+was measured twice in alternating order in fresh processes: the OS page cache
+flatters whichever ladder runs second, and in the first ordering 512 KB came out
+*faster* than 128.)
+
+**And it does not fix everything — on numbers much smaller than PR 4 first
+wrote down.** That paragraph said the unrecoverable case was an agent "hours into
+a tool run with a 5.72 MB transcript"; re-measured over the 120 most recent agent
+transcripts, **53 of them (44 %)** contain at least one stretch where more than
+512 KB of tool traffic sits between a prose line and the next one. The smallest
+such file is **0.56 MB**, the median **2.1 MB**, and the gap opens in a **median
+5.2 minutes** — the fastest inside one minute, from a single wide tool result
+(one image read fills the window on its own). So "the sentence goes out of reach"
+is a **minutes-scale, sub-megabyte** event on a busy agent, not an hours-scale
+multi-megabyte one, and any row can hit it.
+
+**The behaviour there is contract-correct and self-healing**, which is why the
+answer is a wider rung rather than a different design: the row keeps its count,
+draws **no line** rather than a stale one, and gets its sentence back the moment
+the agent writes the next one. What the rung buys is the *ordinary* case, and the
+ordinary case is close: measured over the 40 most recent agent transcripts, the
+newest prose sits **4.3–18.6 KB from the end** (median 9.1 KB) — 40 of 40 inside
+the *first* 32 KB rung. The ladder is not paying for the median row, it is paying
+for the tail, where a row is mid-tool-run and 512 KB is the difference between a
+sentence and a count on its own.
 
 **Three bounds keep it on a 10 s poll.** *Windowed*, above. *Cached*: keyed on
 the file's `(mtime, size)` — an agent transcript is append-only, so an unchanged
@@ -1077,8 +1145,15 @@ same agent gain and lose its sentence between two polls of an unchanged panel.
 **The sentence keeps its own timestamp.** `{ text, atIso }`, exactly as `said`
 does: `atIso` is the entry's own stamp, validated `Date.parse`-able (an entry
 with an unreadable stamp is skipped in favour of an older one), and it is both
-the "said 4m ago" the tooltip will print and the anchor PR 4 counts the agent's
-tool ring against. That arithmetic is only sound because both stamps are **one
+the "said 4m ago" the tooltip prints and the anchor the agent's tool ring is
+counted against — `toolsSince` on the agent row, which is `agentToolsSinceAnchor`
+over `AgentToolCount.ring`. That ring is **append-ordered by arrival, not sorted
+by stamp** (a straggler POST parks an old stamp at the end), so the count is a
+FILTER and never an index; a **cold** ring answers `null` rather than `0`, since
+the counter map is stripped from the disk mirror and a restart must not report an
+hour-old sentence as unaccompanied; and because the ring holds at most 64 stamps,
+a count that reaches 64 is drawn as **"64 or more calls since"** and never as an
+exact number. That arithmetic is only sound because both stamps are **one
 machine's clock**, and that holds for a **remote** agent too: the hook's
 `capturedAt` is stamped by `perl -MTime::HiRes` on the machine running the CLI,
 and the transcript stamp is written by that same CLI on that same machine — rsync

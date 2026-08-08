@@ -34,13 +34,10 @@ import {
   liveAgentsExpanded,
   liveAttachUrl,
   liveFoldOpen,
-  liveProseFailed,
-  liveProseFetchedFor,
-  liveProseFetching,
-  liveProseLines,
-  liveProseOpen,
   liveTreeOpen,
+  LIVE_NARRATION_PREF,
   renderLivePanel,
+  setLiveNarration,
   setLiveRepaint,
   swapLivePanel,
   type Live,
@@ -48,7 +45,6 @@ import {
   type LiveSession,
   type Pace,
   type Projection,
-  type ProseLine,
 } from "../src/liveview";
 import { localHm } from "../src/format";
 // The one server-side value this file pins a client constant against: the Fable
@@ -97,6 +93,12 @@ function session(over: Partial<LiveSession> & { sessionId: string }): LiveSessio
     lastAdvancedAtMs: NOW_MS - 5_000,
     lastActiveAtMs: NOW_MS - 5_000,
     burnPerHour: null,
+    // THE THREE CAMPAIGN FIELDS, spelled out because the type now REQUIRES them
+    // (`| null`, not optional). A fixture that could leave them off is a fixture
+    // that can silently measure a payload the server no longer sends.
+    said: null,
+    toolsSince: null,
+    toolsThisTurn: null,
     ...over,
   };
 }
@@ -112,6 +114,10 @@ function agent(over: Partial<LiveAgentRow> & { agentId: string }): LiveAgentRow 
     startedAt: new Date(NOW_MS - 120_000).toISOString(),
     toolName: null,
     toolSummary: null,
+    // Required `| null` since PR 4's fix round — see `session` above.
+    toolCount: null,
+    said: null,
+    toolsSince: null,
     ...over,
   };
 }
@@ -170,16 +176,13 @@ beforeEach(() => {
   liveAgentsExpanded.clear();
   liveFoldOpen.clear();
   liveTreeOpen.clear();
-  // The narration log's five: open-set, row cache, failure flag, re-fetch
-  // marker and in-flight set. All five are module scope and all five leak
-  // across cases if any one is missed — a stale cache entry in particular makes
-  // a later test's log render rows it never fetched, and a stale marker
-  // SUPPRESSES a fetch a later test is asserting on.
-  liveProseOpen.clear();
-  liveProseLines.clear();
-  liveProseFailed.clear();
-  liveProseFetchedFor.clear();
-  liveProseFetching.clear();
+  // THE NARRATION PREFERENCE IS MODULE STATE TOO: a case that turns narration
+  // off leaves every later case rendering a panel with no sentences on it, which
+  // reads as twenty unrelated failures rather than as one. This resets the flag
+  // AND the stored value in one call — `setLiveNarration` persists — and it goes
+  // through that function rather than touching `localStorage` here, because one
+  // describe below deletes the global outright to test a storage-blocked origin.
+  setLiveNarration(true);
   setLiveRepaint(() => {});
   location.hash = "";
   document.body.replaceChildren();
@@ -354,8 +357,11 @@ describe("the live panel's click routing", () => {
     const only = block("s1");
     expect(only.querySelector("[data-parent-row]")).not.toBeNull();
     expect(only.querySelector(".live-kids")).toBeNull();
-    // The tool tail stays on the parent line when there is no tree to move it to.
-    expect(only.querySelector(".live-parent .live-tool")?.textContent).toBe("Readsrc/x.ts");
+    // The tool tail is gone from this row entirely since live-row v3 PR 4: its
+    // name and summary are the row's own tooltip, and its cell in `.live-marks`
+    // is now the count chip's.
+    expect(only.querySelector(".live-parent .live-tool")).toBeNull();
+    expect(only.querySelector<HTMLElement>(".live-parent")!.title).toContain("Read src/x.ts");
     click(only.querySelector(".live-title")!);
     expect(location.hash).toBe("#/session/s1");
   });
@@ -402,11 +408,18 @@ describe("the subagent tree", () => {
     expect(agentIds(block("s1"))).toEqual(expected);
   });
 
-  test("the session's own tool tail moves to a main-loop row when it has agents", () => {
+  test("the session's own SENTENCE and count move to a main-loop row when it has agents", () => {
+    // THE DEFERRAL RULE, inherited from the tool tail this replaces (live-row v3
+    // PR 4). `said`, `toolsSince` and `toolsThisTurn` are main-loop facts by
+    // construction, so a session row and its `main loop` row describe the SAME
+    // actor: printing the sentence on both would be one loop quoted twice, 26px
+    // apart. A tree is drawn, so the parent line keeps neither.
     paint(
       live([
         session({
           sessionId: "s1",
+          said: { text: "Dispatching the finders.", atIso: NOW_ISO },
+          toolsThisTurn: 12,
           toolName: "Bash",
           toolSummary: "bun test",
           agents: [agent({ agentId: "ag-1" })],
@@ -414,8 +427,19 @@ describe("the subagent tree", () => {
       ]),
     );
     const b = block("s1");
+    // Nothing on the parent line: no sentence of its own, no count, and no tool
+    // tail at all (that cell is gone from this row — the name is in the tooltip).
+    expect(b.querySelector(":scope > .live-say")).toBeNull();
+    expect(b.querySelector(".live-parent .live-since")).toBeNull();
     expect(b.querySelector(".live-parent .live-tool")).toBeNull();
-    expect(b.querySelector(".live-krow.main .live-tool")?.textContent).toBe("Bashbun test");
+    // ...and both on the main-loop row, the sentence on its own second line.
+    expect(b.querySelector(".live-krow.main .live-since")!.textContent).toBe("12 tools");
+    expect(b.querySelector(".live-kid > .live-say")!.textContent).toBe(
+      "Dispatching the finders.",
+    );
+    // THE TOOL NAME IS ONE HOVER AWAY, which is the deliberate loss this PR
+    // takes: the row it used to sit on had no tooltip at all before now.
+    expect(b.querySelector<HTMLElement>(".live-krow.main")!.title).toContain("now on Bash");
   });
 
   test("the main-loop row stays put when the session's tail cycles null", () => {
@@ -436,34 +460,38 @@ describe("the subagent tree", () => {
 
     const first = paint(withTail("Bash"));
     expect(rows()).toBe(3); // main loop + two agents
-    expect(block("s1").querySelector(".live-krow.main .live-tool")?.textContent).toBe(
-      "Bashbun test",
+    // The row says the same thing at both ends of the cycle now — it has no
+    // sentence, so it draws the `waiting on N` / dash cell either way. What
+    // changes is the TOOLTIP, which is where the tool name went.
+    expect(block("s1").querySelector<HTMLElement>(".live-krow.main")!.title).toContain(
+      "now on Bash",
     );
 
     const second = poll(first, withTail(null)); // between tool calls
     expect(rows()).toBe(3);
     const main = block("s1").querySelector<HTMLElement>(".live-krow.main")!;
     expect(main).not.toBeNull();
-    // The row is fixed; only its tail cell goes quiet.
+    // The row is fixed; only its quiet cell speaks.
     expect(main.querySelector(".live-tool.idle")).not.toBeNull();
+    expect(main.title).not.toContain("now on");
     // Still the session's own line, still clickable as one.
     click(main);
     expect(location.hash).toBe("#/session/s1");
 
     poll(second, withTail("Read"));
     expect(rows()).toBe(3);
-    expect(block("s1").querySelector(".live-krow.main .live-tool")?.textContent).toBe(
-      "Readbun test",
+    expect(block("s1").querySelector<HTMLElement>(".live-krow.main")!.title).toContain(
+      "now on Read",
     );
   });
 
-  test("the tail is the sentence when there is one, and the tool tail when there is not", () => {
-    // LADDER ROWS 1 AND 2. The sentence outranks the tool tail — a tool name is
-    // true and unreadable, and one line up in the same transcript the model
-    // said what it was doing. But the tool tail KEEPS ITS PLACE below it, and
-    // the reason is the ingest window: prose arrives on a ~1-minute tick, so a
-    // session younger than that tick has said plenty and this dashboard has
-    // read none of it. A live tool call beats a blank.
+  test("the sentence is a SECOND LINE, and its absence leaves the quiet cell", () => {
+    // WHAT REPLACED THE LADDER (live-row v3 PR 4). The sentence used to be rung
+    // 1 of a four-rung tail and the tool tail rung 2, competing for one cell.
+    // The sentence has a line of its own now, so there is nothing to outrank:
+    // rung 2 is gone (its tool name moved into the row tooltip) and what is left
+    // on the row is the `waiting on N` / dash cell — drawn exactly when there is
+    // no sentence, so the fixed row never blinks empty.
     const withSaid = (said: { text: string; atIso: string } | null) =>
       live([
         session({
@@ -479,17 +507,19 @@ describe("the subagent tree", () => {
       ]);
 
     const first = paint(withSaid({ text: "Verification done. Now implementing.", atIso: NOW_ISO }));
-    const said = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!;
+    const said = block("s1").querySelector<HTMLElement>(".live-kid > .live-say")!;
     expect(said.textContent).toBe("Verification done. Now implementing.");
-    // One tail cell, not two: the sentence REPLACES the tool tail, it does not
-    // sit beside it. The tool name is not lost — it rides in the tooltip.
-    expect(block("s1").querySelectorAll(".live-krow.main .live-tool").length).toBe(1);
+    // NOTHING PRECEDES A SENTENCE ON ITS LINE: the node's only child is the text.
+    expect(said.childElementCount).toBe(0);
+    // ...and the row above it has no quiet cell while it is talking — two
+    // accounts of the same loop on two adjacent lines is what this replaced.
+    expect(block("s1").querySelector(".live-krow.main .live-tool")).toBeNull();
 
-    // Same session, no ingested prose yet: the shipped tool tail, unchanged.
+    // Same session, no ingested prose yet: no line at all, and the quiet cell
+    // comes back so the fixed row still says something.
     poll(first, withSaid(null));
-    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
-    expect(tail.classList.contains("said")).toBe(false);
-    expect(tail.textContent).toBe("Bashbun test");
+    expect(block("s1").querySelector(".live-say")).toBeNull();
+    expect(block("s1").querySelector(".live-krow.main .live-tool.idle")).not.toBeNull();
   });
 
   test("the sentence's tooltip carries its own clock and the tool name that left the row", () => {
@@ -509,11 +539,11 @@ describe("the subagent tree", () => {
         }),
       ]),
     );
-    const said = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!;
+    const said = block("s1").querySelector<HTMLElement>(".live-kid > .live-say")!;
     expect(said.title).toContain("3m ago");
     expect(said.title).toContain("now on Bash");
     // The counter is spelled out for a reader who does not know what "+12" counts.
-    expect(said.title).toContain("12 tool calls since");
+    expect(said.title).toContain("12 calls since");
     // And the ellipsis's other half: the full text, whatever the cell clipped.
     expect(said.title).toContain("Now implementing.");
   });
@@ -583,7 +613,7 @@ describe("the subagent tree", () => {
     poll(first, withCount(null));
     expect(chips()).toEqual(["waiting on 2"]);
     // The sentence is unaffected: unknown busy-ness is not unknown prose.
-    expect(block("s1").querySelector(".live-krow.main .live-tool.said")!.textContent).toBe(
+    expect(block("s1").querySelector(".live-kid > .live-say")!.textContent).toBe(
       "Dispatching the finders.",
     );
   });
@@ -608,7 +638,7 @@ describe("the subagent tree", () => {
           }),
         ]),
       );
-      expect(block("s1").querySelector(".live-krow.main .live-tool.said")!.textContent).toBe(
+      expect(block("s1").querySelector(".live-kid > .live-say")!.textContent).toBe(
         "Waiting for your call on the migration.",
       );
       expect(block("s1").querySelector(".live-krow.main .live-since")).toBeNull();
@@ -664,7 +694,7 @@ describe("the subagent tree", () => {
     );
     expect(block("s1").querySelector(".live-krow.main .live-since:not(.wait)")).toBeNull();
     // The sentence is unaffected — a broken counter is not broken prose.
-    expect(block("s1").querySelector(".live-krow.main .live-tool.said")!.textContent).toBe(
+    expect(block("s1").querySelector(".live-kid > .live-say")!.textContent).toBe(
       "Dispatching the finders.",
     );
   });
@@ -718,13 +748,12 @@ describe("the subagent tree", () => {
     expect(chip.title).toContain("re-sighted");
   });
 
-  test("a whitespace-only sentence is not a sentence, and the tool tail keeps the cell", () => {
-    // `s.said.text` is TRUTHY for "   ". Taking rung 1 on it draws a bright
-    // empty cell, suppresses a perfectly good live tool tail and can hang a
-    // `N tools` chip on nothing at all. The server's sanitizer nulls
-    // whitespace-only text today, so this is latent coupling rather than a live
-    // bug — and the ladder should not need a sanitizer two modules away to know
-    // what it is rendering.
+  test("a whitespace-only sentence draws no line at all", () => {
+    // `s.said.text` is TRUTHY for "   ". Drawing it gives the row a bright EMPTY
+    // second line — the one output this feature must never produce. The server's
+    // sanitizer nulls whitespace-only text today, so this is latent coupling
+    // rather than a live bug, and the panel should not need a sanitizer two
+    // modules away to know what it is rendering.
     paint(
       live([
         session({
@@ -737,84 +766,45 @@ describe("the subagent tree", () => {
         }),
       ]),
     );
-    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
-    expect(tail.classList.contains("said")).toBe(false);
-    expect(tail.textContent).toBe("Bashbun test");
-    // No sentence means no chip: the chip qualifies a sentence.
-    expect(block("s1").querySelector(".live-krow.main .live-since")).toBeNull();
+    expect(block("s1").querySelector(".live-say")).toBeNull();
+    // ...and the row falls back to its quiet cell rather than going blank.
+    expect(block("s1").querySelector(".live-krow.main .live-tool.idle")).not.toBeNull();
   });
 
-  test("rung 2 keeps the tool tail's own two spans, not a flattened string", () => {
-    // The tool tail is a NAME plus a quieter summary, and the stylesheet styles
-    // them separately (`.live-tool-name` is 600 weight, `.live-tool-arg` is
-    // opacity .8 with its own left margin). Every other assertion about rung 2
-    // reads `textContent`, which is identical for one span and for two — so a
-    // refactor that flattened the cell would pass the whole suite and ship a
-    // tool name that no longer reads as one. #99's title comes with it.
+  test("NO tool tail on a subagent row either — the name is in the row's tooltip", () => {
+    // THE LAST CALLER WENT TOO (live-row v3 PR 4, fix round). The tail survived
+    // here on the argument that an agent row "has no second account of itself",
+    // and this PR falsified it twice over: the agent's own sentence tooltip says
+    // `now on Grep` and the row's `title` says it again. Three actors each
+    // naming a tool is the repetition the uniform line exists to remove — and
+    // the tail was the copy that cost layout (780px went 4 counted defects → 2,
+    // 560px 9 → 4, the deleted defects being this cell giving way).
     paint(
       live([
         session({
           sessionId: "s1",
           said: null,
           toolsSince: null,
-          toolName: "Bash",
-          toolSummary: "bun test",
-          agents: [agent({ agentId: "ag-1" })],
+          agents: [agent({ agentId: "ag-1", toolName: "Bash", toolSummary: "bun test" })],
         }),
       ]),
     );
-    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
-    expect(tail.querySelector(".live-tool-name")!.textContent).toBe("Bash");
-    expect(tail.querySelector(".live-tool-arg")!.textContent).toBe("bun test");
-    // The summary is in the TITLE as well as the cell now, and that is not a
-    // duplication to tidy away: it is the one place it survives when the count
-    // takes the cell (the `toolsThisTurn` case below). One title rule for both
-    // shapes beats a conditional that can disagree with what was drawn.
-    expect(tail.title).toBe(
-      "the tool call this session's own loop is on, from its hook events — bun test",
-    );
+    const row = block("s1").querySelector<HTMLElement>('.live-krow[data-agent="ag-1"]')!;
+    expect(row.querySelector(".live-tool")).toBeNull();
+    // Both halves survive in the tooltip — a running agent says `now on`, so the
+    // row cannot be read as narrating an agent that has already returned.
+    expect(row.title).toContain("now on: Bash bun test");
   });
 
-  test("a known `toolsThisTurn` REPLACES the input summary with the count", () => {
-    // The row this was built for read `Bash curl -s
-    // "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht` — 120
-    // characters of shell to say a session is busy. The count says it in eight
-    // and says something the command never did: how much has happened.
-    paint(
-      live([
-        session({
-          sessionId: "s1",
-          said: null,
-          toolsSince: null,
-          toolsThisTurn: 12,
-          toolName: "Bash",
-          toolSummary: "run the suite",
-          agents: [agent({ agentId: "ag-1" })],
-        }),
-      ]),
-    );
-    const tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
-    expect(tail.querySelector(".live-tool-name")!.textContent).toBe("Bash");
-    expect(tail.querySelector(".live-tool-n")!.textContent).toBe("12 tools");
-    // REPLACES, not joins — the whole point is the width the summary was taking.
-    expect(tail.querySelector(".live-tool-arg")).toBeNull();
-    // ...and the summary is not lost, it is one hover away.
-    expect(tail.title).toContain("run the suite");
-    // The separator lives in the stylesheet (`.live-tool-n::before`), so the
-    // text node stays exactly the count — what a copy-paste and a screen reader
-    // get. A "· " baked into the string would defeat that and cannot be tested
-    // through `textContent` once it is there.
-    expect(tail.textContent).toBe("Bash12 tools");
-  });
-
-  test("a ZERO count is drawn, and a NULL one falls back to the summary", () => {
-    // The two cases the field's contract turns on, in one test because they are
-    // the same distinction: `0` is a CLAIM (the ring watched this turn and has
-    // seen nothing yet — the ordinary reading two seconds into a prompt) and
-    // `null` is UNKNOWN (a dashboard restarted mid-turn, whose ring is younger
-    // than the turn it is being asked about). Drawing "0 tools" for the second
-    // would be a confident undercount on the busiest sessions there are.
-    const paintWith = (n: number | null) =>
+  test("the count is a CHIP on every rung now, and the tool tail no longer prints it", () => {
+    // WHAT #113 DID AND WHERE IT WENT. The tool tail used to swallow the count
+    // (`Bash · 12 tools`) so the row would stop spending itself on 120
+    // characters of shell. The tail is gone from this row entirely (live-row v3
+    // PR 4) and the count is `liveCountChip`, drawn wherever it is non-null —
+    // including on the rungs that used to suppress it because the tail was
+    // already printing it. The name is in the row's tooltip.
+    const drawn = (n: number | null) => {
+      document.body.replaceChildren();
       paint(
         live([
           session({
@@ -828,58 +818,45 @@ describe("the subagent tree", () => {
           }),
         ]),
       );
-    paintWith(0);
-    let tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
-    expect(tail.querySelector(".live-tool-n")!.textContent).toBe("0 tools");
-    expect(tail.querySelector(".live-tool-arg")).toBeNull();
-    paintWith(null);
-    tail = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
-    expect(tail.querySelector(".live-tool-n")).toBeNull();
-    expect(tail.querySelector(".live-tool-arg")!.textContent).toBe("run the suite");
-  });
-
-  test("the count saturates at the ring's own size, drawn `64+`", () => {
-    // Same reasoning as the `toolsSince` chip: the ring holds 64, so 64 is a
-    // LOWER BOUND and a flat "64" would be the one number on the row pretending
-    // to be exact. Singular/plural is checked here too — "1 tool", not "1 tools".
-    const drawn = (n: number) => {
-      paint(
-        live([
-          session({
-            sessionId: "s1",
-            said: null,
-            toolsSince: null,
-            toolsThisTurn: n,
-            toolName: "Bash",
-            toolSummary: "run the suite",
-            agents: [agent({ agentId: "ag-1" })],
-          }),
-        ]),
-      );
-      return block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool-n")!.textContent;
+      return block("s1").querySelector<HTMLElement>(".live-krow.main .live-since:not(.wait)");
     };
-    expect(drawn(1)).toBe("1 tool");
-    expect(drawn(63)).toBe("63 tools");
-    expect(drawn(64)).toBe("64+ tools");
-    expect(drawn(9999)).toBe("64+ tools");
+    // A ZERO IS A CLAIM (the ring watched this turn and has seen nothing yet —
+    // the ordinary reading two seconds into a prompt) and is drawn as one.
+    expect(drawn(0)!.textContent).toBe("0 tools");
+    expect(drawn(1)!.textContent).toBe("1 tool");
+    expect(drawn(12)!.textContent).toBe("12 tools");
+    // A LOWER BOUND at the cap: the ring holds 64, so a flat "64" would be the
+    // one number on this row pretending to be exact.
+    expect(drawn(64)!.textContent).toBe("64+ tools");
+    expect(drawn(9999)!.textContent).toBe("64+ tools");
+    // NULL IS UNKNOWN — a dashboard restarted mid-turn, whose ring is younger
+    // than the turn it is being asked about. No chip, no placeholder, no zero.
+    expect(drawn(null)).toBeNull();
+    // And no tool tail on this row at any of them: the name is one hover away.
+    expect(block("s1").querySelector(".live-krow.main .live-tool-name")).toBeNull();
+    expect(block("s1").querySelector<HTMLElement>(".live-krow.main")!.title).toContain(
+      "now on Bash run the suite",
+    );
   });
 
-  test("THE SCREENSHOT ROW: a treeless session's parent line counts too", () => {
-    // The row that started this — a solo session, no subagents, so no tree, no
-    // `main loop` row, and the tail falls back to the parent line's `.live-marks`
-    // (the most width-starved cell on the panel: capped at 30% of the row and
-    // shared with the compaction chip and the attention message). It read `Bash
-    // curl -s "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht`.
+  test("THE SCREENSHOT ROW: a treeless session narrates and counts on its own line", () => {
+    // The row that started this — a solo session, no subagents, so no tree and
+    // no `main loop` row. It read `Bash curl -s
+    // "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht`: 120
+    // characters of shell in `.live-marks`, the most width-starved cell on the
+    // panel.
     //
-    // This is ALSO the row that gets no sentence at all — `said` is gated on
-    // having subagents because it costs a database read. The count is not, which
-    // is the whole reason it exists rather than the prose gate being lifted.
+    // AND IT IS THE ROW BOTH `said` GATES USED TO EXCLUDE. `said` was served
+    // only to sessions with subagents, because it costs a database read; PR 4
+    // lifted that gate and the query filter behind it together, so this row —
+    // the commonest kind on the panel — finally says what it is doing rather
+    // than which file it is touching.
     paint(
       live([
         session({
           sessionId: "s1",
-          said: null,
-          toolsSince: null,
+          said: { text: "Measuring what the live payload actually costs.", atIso: NOW_ISO },
+          toolsSince: 3,
           toolsThisTurn: 12,
           toolName: "Bash",
           toolSummary: "Measure /api/live payload composition",
@@ -887,18 +864,27 @@ describe("the subagent tree", () => {
         }),
       ]),
     );
-    expect(block("s1").querySelector(".live-krow.main")).toBeNull(); // no tree
-    const tail = block("s1").querySelector<HTMLElement>(".live-marks .live-tool")!;
-    expect(tail.querySelector(".live-tool-name")!.textContent).toBe("Bash");
-    expect(tail.querySelector(".live-tool-n")!.textContent).toBe("12 tools");
-    expect(tail.querySelector(".live-tool-arg")).toBeNull();
-    expect(tail.title).toContain("Measure /api/live payload composition");
+    const b = block("s1");
+    expect(b.querySelector(".live-krow.main")).toBeNull(); // no tree
+    // The count is a chip in `.live-marks` — the cell the tail vacated.
+    expect(b.querySelector<HTMLElement>(".live-marks .live-since")!.textContent).toBe("12 tools");
+    expect(b.querySelector(".live-marks .live-tool")).toBeNull();
+    // ...and the sentence is a line of its own, directly inside the block.
+    const say = b.querySelector<HTMLElement>(":scope > .live-say")!;
+    expect(say.textContent).toBe("Measuring what the live payload actually costs.");
+    expect(say.title).toContain("3 calls since");
+    expect(say.title).toContain("now on Bash");
+    // The tool SUMMARY survives in the parent row's own tooltip, which this row
+    // did not have before this PR.
+    expect(b.querySelector<HTMLElement>(".live-parent")!.title).toContain(
+      "Measure /api/live payload composition",
+    );
   });
 
-  test("a subagent row keeps its input summary — the ring does not count agents", () => {
+  test("a subagent row never borrows the parent's count — and prints no `N` inside a cell", () => {
     // The ring is fed by the SESSION's own PreToolUse, so there is no honest
-    // count to draw on a child row. Passing the parent's would be attributing
-    // the main loop's work to whichever agent happened to be drawn.
+    // count to draw on a child row from it. Passing the parent's would be
+    // attributing the main loop's work to whichever agent happened to be drawn.
     paint(
       live([
         session({
@@ -912,9 +898,15 @@ describe("the subagent tree", () => {
         }),
       ]),
     );
-    const kid = block("s1").querySelector<HTMLElement>('.live-krow[data-agent="ag-1"] .live-tool')!;
-    expect(kid.querySelector(".live-tool-arg")!.textContent).toBe("toolsThisTurn");
+    const kid = block("s1").querySelector<HTMLElement>('.live-krow[data-agent="ag-1"]')!;
+    // The parent's `12 tools` is on the parent's own rung, never here: this
+    // agent has no `toolCount`, so it draws no count chip at all.
+    expect(kid.querySelector(".live-since")).toBeNull();
+    // There has never been a count INSIDE a cell on an agent row, and since
+    // live-row v3 PR 4 there is no such shape anywhere — no cell either: an
+    // actor's count is a chip on the row, on every row of the panel.
     expect(kid.querySelector(".live-tool-n")).toBeNull();
+    expect(kid.querySelector(".live-tool")).toBeNull();
   });
 
   test("the tooltip's tool clause reads `last tool call` on a session that is not working", () => {
@@ -934,7 +926,7 @@ describe("the subagent tree", () => {
         }),
       ]),
     );
-    const said = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!;
+    const said = block("s1").querySelector<HTMLElement>(".live-kid > .live-say")!;
     expect(said.title).toContain("last tool call Bash");
     expect(said.title).not.toContain("now on Bash");
   });
@@ -957,11 +949,11 @@ describe("the subagent tree", () => {
         }),
       ]),
     );
-    const said = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!;
+    const said = block("s1").querySelector<HTMLElement>(".live-kid > .live-say")!;
     expect(said.title).not.toContain("between tool calls");
     // The clauses it DOES keep are intact — this is a removal, not a blanking.
     expect(said.title).toContain("the last thing this session's own loop said");
-    expect(said.title).toContain("no tool call since");
+    expect(said.title).toContain("no call since");
   });
 
   test("a sentence this server cannot date drops the clock rather than reading `0s ago`", () => {
@@ -984,7 +976,7 @@ describe("the subagent tree", () => {
           }),
         ]),
       );
-      return block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool.said")!.title;
+      return block("s1").querySelector<HTMLElement>(".live-kid > .live-say")!.title;
     };
 
     // A minute into the future: past the 30s allowance, so undatable.
@@ -1074,6 +1066,69 @@ describe("the subagent tree", () => {
       );
       expect(block("s1").querySelector(".live-krow.main .live-tool")!.textContent).toBe("—");
     }
+  });
+
+  test("the quiet cell does not claim `between tool calls` while the loop is on one", () => {
+    // TWO ACCOUNTS OF ONE LOOP MUST NOT CONTRADICT EACH OTHER — the rule this
+    // row exists for, applied to the row itself. With narration off (or on any
+    // sentence-less row) the cell said "between tool calls while 2 subagents
+    // run" at opacity .5, while the SAME row's `title` said "now on Bash". A
+    // busy loop whispering that it is idle is the one thing this cell must not
+    // do, so it names the tool, keeps the wait beside it, and is not dimmed.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: null,
+          toolName: "Bash",
+          toolSummary: "bun test",
+          agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
+        }),
+      ]),
+    );
+    const cell = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    // The wait survives beside the tool: with narration off this cell is the
+    // ONLY place it is drawn, so replacing it wholesale would delete the fact.
+    expect(cell.textContent).toBe("on Bash · waiting on 2");
+    expect(cell.title).toContain("is on Bash bun test while 2 of its subagents run");
+    expect(cell.title).not.toContain("between tool calls");
+    expect(cell.className).toBe("live-tool idle busy");
+
+    // A loop that really IS between calls says so, unchanged, and stays dim.
+    document.body.replaceChildren();
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: null,
+          toolName: null,
+          agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
+        }),
+      ]),
+    );
+    const quiet = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(quiet.textContent).toBe("waiting on 2 subagents");
+    expect(quiet.title).toContain("is between tool calls");
+    expect(quiet.className).toBe("live-tool idle");
+
+    // AND A BLOCKED ROW NAMES NOTHING. `needs-attention` is stopped at a
+    // permission prompt: its parent line says "waiting for you", and the tool it
+    // was on when it stopped is not something it is "on" now.
+    document.body.replaceChildren();
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          state: "needs-attention",
+          said: null,
+          toolName: "Bash",
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    expect(block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!.textContent).toBe(
+      "—",
+    );
   });
 
   test("the wait counts every agent, not the ones the +N cap happens to draw", () => {
@@ -1203,17 +1258,28 @@ describe("the subagent tree", () => {
     );
     const running = document.querySelector<HTMLElement>('[data-agent="run"]')!;
     const finished = document.querySelector<HTMLElement>('[data-agent="fin"]')!;
-    expect(running.querySelector(".live-tool")?.textContent).toBe("Grepphase(");
+    // Neither row DRAWS a tool cell any more (PR 4 fix round) — the distinction
+    // moved into the tooltip, where it can be stated in words instead of implied
+    // by a cell's presence.
+    expect(running.querySelector(".live-tool")).toBeNull();
     expect(finished.querySelector(".live-tool")).toBeNull();
+    expect(running.title).toContain("now on: Grep phase(");
     // Kept as what it is — the last thing that agent was seen doing.
     expect(finished.title).toContain("last tool call: Edit src/x.ts");
   });
 
   test("a prompt-authored tool summary is TEXT, never markup", () => {
+    // A `Bash` summary is the command line verbatim — prompt-authored content
+    // arriving from another machine. Since PR 4's fix round it reaches the panel
+    // only through `title`, which is a PROPERTY assignment and never parsed as
+    // markup; the tool NAME still reaches the quiet cell as a text node.
     paint(
       live([
         session({
           sessionId: "s1",
+          toolName: "<b>Bash</b>",
+          toolSummary: "<img src=x onerror=alert(1)>",
+          said: null,
           agents: [
             agent({
               agentId: "ag-1",
@@ -1226,10 +1292,27 @@ describe("the subagent tree", () => {
     );
     const row = document.querySelector<HTMLElement>('[data-agent="ag-1"]')!;
     expect(row.querySelector("img")).toBeNull();
-    expect(row.textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(row.title).toContain("<img src=x onerror=alert(1)>");
+    // The main loop's quiet cell prints the NAME, as characters.
+    const cell = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(cell.querySelector("b")).toBeNull();
+    expect(cell.textContent).toContain("<b>Bash</b>");
   });
 
-  test("a folded ghost stays one line and keeps its tail on the parent row", () => {
+  test("a folded ghost stays ONE LINE — no sentence, and no stale count either", () => {
+    // THE FOLD WINS, and since live-row v3 PR 4 it has to win over two things
+    // rather than one. The sentence is the obvious half: a ghost is one line by
+    // definition, and the server already nulls `said` for a row IT judges folded
+    // (this asserts the CLIENT's own fold, on its own clock — the two can
+    // disagree at the IDLE_FOLD_MS boundary, so the row on screen is the one
+    // this decides).
+    //
+    // THE COUNT IS THE HALF THAT IS EASY TO MISS. `toolsThisTurn` is anchored to
+    // the last `UserPromptSubmit` and cleared by `Stop` — but a turn that
+    // DECAYED to idle never got a `Stop`, so the anchor survives and the payload
+    // keeps serving a count. Drawn, it reads `12 tools` beside `idle 2h`: a
+    // confident claim about a turn that ended hours ago, on the one row whose
+    // whole job is to be quiet.
     const ghost = session({
       sessionId: "old",
       state: "idle",
@@ -1238,13 +1321,21 @@ describe("the subagent tree", () => {
       stateSinceIso: new Date(NOW_MS - 2 * 60 * 60_000).toISOString(),
       toolName: "Bash",
       toolSummary: "sleep 1",
+      said: { text: "Sleeping for a second before the next check.", atIso: NOW_ISO },
+      toolsSince: 2,
+      toolsThisTurn: 12,
       agents: [agent({ agentId: "ag-1" })],
     });
     paint(live([session({ sessionId: "s1" }), ghost]));
     const b = block("old");
     expect(b.closest("details.live-fold")).not.toBeNull();
     expect(b.querySelector(".live-kids")).toBeNull();
-    expect(b.querySelector(".live-parent .live-tool")?.textContent).toBe("Bashsleep 1");
+    expect(b.querySelector(".live-say")).toBeNull();
+    expect(b.querySelector(".live-since")).toBeNull();
+    // ONE LINE, exactly: the parent row and nothing else in the block.
+    expect(b.children.length).toBe(1);
+    // The tool name is still recoverable — the fold hides prose, not facts.
+    expect(b.querySelector<HTMLElement>(".live-parent")!.title).toContain("Bash sleep 1");
   });
 });
 
@@ -1442,13 +1533,14 @@ describe("the honesty markers keep their place in the fifth cell", () => {
     expect(chip.textContent).toBe("compacting");
   });
 
-  test("the waiting session's own message, and the tool tail", () => {
+  test("the waiting session's own message, and the count beside it", () => {
     paint(
       live([
         session({
           sessionId: "s1",
           state: "needs-attention",
           attentionMessage: "Claude needs your permission to use Bash",
+          toolsThisTurn: 4,
           toolName: "Bash",
           toolSummary: "rm -rf /",
         }),
@@ -1458,7 +1550,14 @@ describe("the honesty markers keep their place in the fifth cell", () => {
     expect(m.querySelector(".live-attn-msg")?.textContent).toBe(
       "Claude needs your permission to use Bash",
     );
-    expect(m.querySelector(".live-tool")?.textContent).toBe("Bashrm -rf /");
+    // The tool tail left this cell in live-row v3 PR 4; the COUNT took its place
+    // and outranks the message beside it (the message is the longest thing here
+    // and is what the clip is meant to eat first).
+    expect(m.querySelector(".live-tool")).toBeNull();
+    expect(m.querySelector(".live-since")!.textContent).toBe("4 tools");
+    expect([...m.children].map((c) => c.className)).toEqual(["live-since", "live-attn-msg"]);
+    // ...and the command it quotes is one hover away rather than gone.
+    expect(block("s1").querySelector<HTMLElement>(".live-parent")!.title).toContain("rm -rf /");
   });
 
   test("the compacting chip is FIRST in the cell — it is the last thing clipped", () => {
@@ -1473,6 +1572,7 @@ describe("the honesty markers keep their place in the fifth cell", () => {
           sessionId: "s1",
           compactionPending: true,
           inferred: true,
+          toolsThisTurn: 3,
           toolName: "Bash",
           toolSummary: "bun test",
         }),
@@ -1480,7 +1580,42 @@ describe("the honesty markers keep their place in the fifth cell", () => {
     );
     const kids = [...marks("s1").children].map((c) => c.className);
     expect(kids[0]).toBe("pill warn-pill");
-    expect(kids).toEqual(["pill warn-pill", "live-infer", "live-tool"]);
+    expect(kids).toEqual(["pill warn-pill", "live-infer", "live-since"]);
+  });
+
+  test("THE FULL APPEND ORDER of the marks cell, which is a documented contract", () => {
+    // The cell clips from the right, so this list IS the priority order and a
+    // reordering is a silent change to what a narrow panel drops first. Every
+    // member at once, in the one payload that can carry all of them: compacting,
+    // an honesty marker, the count, the collapsed block's agents summary, and
+    // the attention message last.
+    //
+    // THE COUNT OUTRANKS THE AGENTS SUMMARY (live-row v3 PR 4) and that is the
+    // one placement worth pinning: on a collapsed line the count is the only
+    // busy-signal there is, while the summary largely repeats what the twisty
+    // beside it already implies.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          state: "needs-attention",
+          attentionMessage: "Claude needs your permission to use Bash",
+          compactionPending: true,
+          inferred: true,
+          toolsThisTurn: 12,
+          // A returned fan-out defaults COLLAPSED, which is the state that draws
+          // the summary chip and keeps the count on the parent line.
+          agents: [agent({ agentId: "ag-1", state: "just-finished" })],
+        }),
+      ]),
+    );
+    expect([...marks("s1").children].map((c) => c.className)).toEqual([
+      "pill warn-pill",
+      "live-infer",
+      "live-since",
+      "live-agents-sum idle",
+      "live-attn-msg",
+    ]);
   });
 
   test("the markers sit AFTER the age, which is what they qualify", () => {
@@ -1864,7 +1999,7 @@ describe("the model pill, the ctx figure and the panel head", () => {
     const head = panel.querySelector<HTMLElement>(".panel-head")!;
     expect(head.querySelector(".live-head-burn")).toBeNull();
     expect(head.querySelector(".live-head-reset")).toBeNull();
-    expect(head.textContent).toBe("Live sessions1 working · 1 open");
+    expect(head.textContent).toBe("Live sessions1 working · 1 open · narration on");
   });
 });
 
@@ -2014,7 +2149,17 @@ describe("the per-session collapse twisty", () => {
 
   /** A session with one running and two finished agents — the default-open shape. */
   const busy = (agents = [running("r-1"), finished("d-1"), finished("d-2")]) =>
-    live([session({ sessionId: "s1", toolName: "Bash", toolSummary: "bun test", agents })]);
+    live([
+      session({
+        sessionId: "s1",
+        toolName: "Bash",
+        toolSummary: "bun test",
+        toolsThisTurn: 12,
+        said: { text: "Fanning out the reviewers.", atIso: NOW_ISO },
+        toolsSince: 1,
+        agents,
+      }),
+    ]);
 
   test("a click collapses the block, and the choice is remembered as FALSE", () => {
     const first = paint(busy());
@@ -2195,15 +2340,21 @@ describe("the per-session collapse twisty", () => {
 
   test("a collapsed block renders like a session with no agents, plus the chip", () => {
     const first = paint(busy());
-    expect(block("s1").querySelector(".live-parent .live-tool")).toBeNull();
+    // While the tree is OPEN the parent line defers both to the `main loop` row.
+    expect(block("s1").querySelector(":scope > .live-say")).toBeNull();
+    expect(block("s1").querySelector(".live-parent .live-since")).toBeNull();
 
     click(twisty("s1")!);
     poll(first, busy());
     const b = block("s1");
     expect(b.querySelectorAll(".live-krow").length).toBe(0); // no main loop, no agents
     expect(b.querySelector(".live-kids")).toBeNull();
-    // The tool tail comes back to the parent line it left when the tree opened.
-    expect(b.querySelector(".live-parent .live-tool")?.textContent).toBe("Bashbun test");
+    // THE DEFERRAL RULE IN BOTH DIRECTIONS: the sentence and the count come back
+    // to the parent line the moment there is no `main loop` row to hold them.
+    // The condition is "is a tree drawn", never "does this session have agents"
+    // — a collapsed line must not lose what the session itself is doing.
+    expect(b.querySelector(":scope > .live-say")!.textContent).toBe("Fanning out the reviewers.");
+    expect(b.querySelector(".live-marks .live-since")!.textContent).toBe("12 tools");
     // The rail is untouched: still one rail, still last on the row.
     const rails = [...b.querySelectorAll(".live-rail")];
     expect(rails.length).toBe(1);
@@ -2375,445 +2526,304 @@ describe("the twisty's column is on every parent row", () => {
   });
 });
 
-describe("the narration log", () => {
-  // THE ▸ ON THE `main loop` ROW: the session's own sentences, newest first,
-  // fetched on expand from `/api/session-prose` and cached in module state
-  // because the poll swap replaces every child of the block it draws into.
-  //
-  // The fetch is stubbed at `globalThis.fetch` rather than at a seam of our own
-  // (there isn't one — `liveview.ts` calls the global directly, which is what
-  // keeps it importable without dragging `webclient.ts` in). Each test drives
-  // the resolution itself, so the assertions are about ordering rather than
-  // about a timer.
-  const realFetch = globalThis.fetch;
-  /** Every prose URL asked for, in order. */
-  let asked: string[] = [];
-  /** What the next fetch resolves with, keyed by session id. */
-  let served = new Map<string, ProseLine[]>();
-  /** HTTP status per session id, for the routes that answer badly. */
-  let status = new Map<string, number>();
-  /** Resolvers for the in-flight fetches, so a test can hold one open. */
-  let pending: (() => void)[] = [];
+describe("the uniform sentence line", () => {
+  // LIVE-ROW V3 PR 4: one node, three actors. The session's own line, the
+  // `main loop` row and every subagent row draw their narration through
+  // `liveSentence`, on a second line under the row that owns it. What this
+  // suite pins is the part a screenshot cannot: WHO each line belongs to, which
+  // is a routing fact, and the three tooltip rules the ring's shape forces.
 
-  beforeEach(() => {
-    asked = [];
-    served = new Map();
-    status = new Map();
-    pending = [];
-    globalThis.fetch = ((input: RequestInfo | URL) => {
-      const url = new URL(String(input), "http://localhost:8787/");
-      asked.push(url.pathname + url.search);
-      const id = url.searchParams.get("id") ?? "";
-      return new Promise((resolve) => {
-        pending.push(() =>
-          resolve(
-            new Response(JSON.stringify({ sessionId: id, lines: served.get(id) ?? [] }), {
-              status: status.get(id) ?? 200,
-              headers: { "content-type": "application/json" },
-            }),
-          ),
-        );
-      });
-    }) as typeof globalThis.fetch;
-  });
-  afterEach(() => {
-    globalThis.fetch = realFetch;
-    liveProseOpen.clear();
-    liveProseLines.clear();
-    liveProseFailed.clear();
-    liveProseFetchedFor.clear();
-    liveProseFetching.clear();
-  });
-
-  /** Let every held fetch resolve, and let its `.then` chain run. */
-  async function deliver(): Promise<void> {
-    for (const r of pending.splice(0)) r();
-    for (let i = 0; i < 20; i++) await Promise.resolve();
-    await new Promise((r) => setTimeout(r, 0));
-  }
-
-  const line = (text: string, minute: number): ProseLine => ({
-    text,
-    atIso: new Date(NOW_MS - minute * 60_000).toISOString(),
-  });
-
-  /** A delegating session whose main loop said `head`. */
-  function payload(head: ProseLine): Live {
-    return live([
-      session({
-        sessionId: "s1",
-        said: head,
-        toolsSince: 3,
-        agents: [agent({ agentId: "ag-1" })],
-      }),
-    ]);
-  }
-
-  /**
-   * Paint, and wire `liveRepaint` the way `webclient.ts` does — a real
-   * re-render and swap off the payload in hand. Half of what this suite is
-   * about is what survives that swap, so a no-op repaint would test nothing.
-   */
-  function mountPanel(l: Live): { setPayload: (l: Live) => void } {
-    let current = paint(l);
-    let held = l;
-    setLiveRepaint(() => {
-      current = poll(current, held);
-    });
-    return {
-      setPayload: (next: Live) => {
-        held = next;
-        current = poll(current, next);
-      },
-    };
-  }
-
-  const twistyOf = (id: string) =>
-    block(id).querySelector<HTMLElement>("[data-prose-twisty]");
-  const logLines = (id: string) =>
-    [...block(id).querySelectorAll<HTMLElement>(".live-prose-line")].map(
-      (n) => n.querySelector(".live-prose-text")?.textContent ?? n.textContent,
-    );
-
-  test("the control is drawn only where there is a sentence to have a history of", () => {
-    // A `said` is proof the session has at least one ingested assistant line,
-    // so a twisty beside one always opens onto something. On the ladder's other
-    // rungs there is no prose at all and the control would be one whose only
-    // answer is "nothing written yet".
-    paint(payload(line("Dispatching the finders.", 2)));
-    expect(twistyOf("s1")).not.toBeNull();
-    expect(twistyOf("s1")!.textContent).toBe("▸");
-
-    document.body.replaceChildren();
+  test("all three actors draw the same node, at their own indents", () => {
     paint(
       live([
         session({
           sessionId: "s1",
-          said: null,
-          toolName: "Bash",
-          toolSummary: "bun test",
-          agents: [agent({ agentId: "ag-1" })],
+          said: { text: "Fanning out two reviewers.", atIso: NOW_ISO },
+          toolsSince: 3,
+          toolsThisTurn: 12,
+          agents: [
+            agent({
+              agentId: "ag-1",
+              said: { text: "Reading livestate.ts before I judge the guard.", atIso: NOW_ISO },
+              toolsSince: 2,
+              toolCount: 9,
+            }),
+          ],
         }),
       ]),
     );
-    expect(twistyOf("s1")).toBeNull();
+    const b = block("s1");
+    // The session defers to its `main loop` row (a tree is drawn), so exactly
+    // two sentences: the loop's and the agent's, each inside its own `.live-kid`.
+    const lines = [...b.querySelectorAll<HTMLElement>(".live-say")];
+    expect(lines.map((l) => l.textContent)).toEqual([
+      "Fanning out two reviewers.",
+      "Reading livestate.ts before I judge the guard.",
+    ]);
+    // ONE NODE: same class, same shape, whoever is speaking.
+    expect(lines.every((l) => l.className === "live-say")).toBe(true);
+    // A LINE OF ITS OWN, and a SIBLING of the row rather than a cell in it —
+    // which is exactly why each line has to carry its own routing attribute.
+    for (const line of lines) {
+      expect(line.parentElement!.className).toBe("live-kid");
+      expect(line.previousElementSibling!.classList.contains("live-krow")).toBe(true);
+      expect(line.childElementCount).toBe(0); // nothing precedes a sentence
+    }
   });
 
-  test("it takes its own branch, above the row's navigation and clear of the tree's", async () => {
-    // THE ROUTING CONTRACT. The control sits inside the `main loop` row, which
-    // carries `data-parent-row`, so an unrecognised control there falls through
-    // to the drill-down. And it must NOT carry `data-twisty`: `closest()`
-    // matches the element itself, so the tree branch would fire and collapse
-    // the block — deleting the row the control is drawn on.
-    const l = payload(line("Now implementing.", 1));
-    served.set("s1", [line("Now implementing.", 1)]);
-    mountPanel(l);
-
-    // The tree twisty is still exactly one node, and it is the PARENT's.
-    expect(block("s1").querySelectorAll("[data-twisty]").length).toBe(1);
-    expect(twistyOf("s1")!.hasAttribute("data-twisty")).toBe(false);
-
-    click(twistyOf("s1")!);
-    // No navigation…
-    expect(location.hash).toBe("");
-    // …and the block did not collapse: its subagent row is still there.
-    expect(block("s1").querySelectorAll("[data-agent]").length).toBe(1);
-    expect(liveProseOpen.has("s1")).toBe(true);
-    expect(twistyOf("s1")!.textContent).toBe("▾");
-
-    await deliver();
-    expect(logLines("s1")).toEqual(["Now implementing."]);
-
-    // Closing is the same gesture, and it leaves nothing on screen.
-    click(twistyOf("s1")!);
-    expect(liveProseOpen.has("s1")).toBe(false);
-    expect(block("s1").querySelector(".live-prose")).toBeNull();
-    // Still never a navigation, at either end of the toggle.
-    expect(location.hash).toBe("");
-  });
-
-  test("an open log survives the swap with its rows still on screen", async () => {
-    // THE REASON THE CACHE EXISTS. `swapLivePanel` replaces every child of the
-    // block, so rows fetched into the DOM would be deleted by the next 10s
-    // tick — while the reader is still reading them.
-    const head = line("Ran the suite.", 1);
-    served.set("s1", [head, line("Wrote the route.", 5)]);
-    const panel = mountPanel(payload(head));
-    click(twistyOf("s1")!);
-    await deliver();
-    expect(logLines("s1")).toEqual(["Ran the suite.", "Wrote the route."]);
-    const fetchesAfterOpen = asked.length;
-
-    // Three polls with an unchanged head — the ordinary quiet minute.
-    for (let i = 0; i < 3; i++) panel.setPayload(payload(head));
-    expect(liveProseOpen.has("s1")).toBe(true);
-    expect(logLines("s1")).toEqual(["Ran the suite.", "Wrote the route."]);
-    // ONE FETCH PER EXPAND: an open log that is not behind its row costs
-    // nothing at all, however long it is left open.
-    expect(asked.length).toBe(fetchesAfterOpen);
-    expect(asked).toEqual(["/api/session-prose?id=s1"]);
-  });
-
-  test("a closed log stays closed across polls, and a fresh panel opens closed", () => {
-    const head = line("Signing off.", 1);
-    const panel = mountPanel(payload(head));
-    expect(block("s1").querySelector(".live-prose")).toBeNull();
-    for (let i = 0; i < 3; i++) panel.setPayload(payload(head));
-    expect(block("s1").querySelector(".live-prose")).toBeNull();
-    expect(asked).toEqual([]);
-  });
-
-  test("a tick that adds TWO sentences re-reads the log rather than prepending one", async () => {
-    // THE WHOLE ARGUMENT FOR A RE-FETCH. `/api/live` carries only the head
-    // sentence while ingest runs on a ~1-minute tick, so a tick routinely lands
-    // several sentences at once (measured over the corpus: 63.5% of consecutive
-    // main-loop sentences are less than one tick apart). A prepend of the head
-    // would silently drop S2, and the log would have a hole in it that nothing
-    // on screen could reveal.
-    const s1 = line("First.", 9);
-    const s2 = line("Second.", 5);
-    const s3 = line("Third.", 1);
-    served.set("s1", [s1]);
-    const panel = mountPanel(payload(s1));
-    click(twistyOf("s1")!);
-    await deliver();
-    expect(logLines("s1")).toEqual(["First."]);
-
-    // One tick later the row shows S3 — and S2 landed in the same tick.
-    served.set("s1", [s3, s2, s1]);
-    panel.setPayload(payload(s3));
-    await deliver();
-    // COMPLETENESS, not "a second fetch happened": the assertion is that the
-    // sentence between the two heads is on screen.
-    expect(logLines("s1")).toEqual(["Third.", "Second.", "First."]);
-    expect(asked.length).toBe(2);
-
-    // And it settles: a paint whose head the log already has asks for nothing.
-    panel.setPayload(payload(s3));
-    expect(asked.length).toBe(2);
-  });
-
-  test("the head line is marked as the one the row above it is showing", async () => {
-    const head = line("Third.", 1);
-    served.set("s1", [head, line("Second.", 5)]);
-    mountPanel(payload(head));
-    click(twistyOf("s1")!);
-    await deliver();
-    const rows = [...block("s1").querySelectorAll<HTMLElement>(".live-prose-line")];
-    expect(rows[0]!.classList.contains("now")).toBe(true);
-    expect(rows[1]!.classList.contains("now")).toBe(false);
-    // Every row carries its own clock, which is the log's reason to exist as a
-    // column rather than as one more tail.
-    expect(rows[0]!.querySelector(".live-prose-at")?.textContent).toBeTruthy();
-  });
-
-  test("the log says it is reading before it says there is nothing", async () => {
-    // A WAIT AND AN ANSWER ARE DIFFERENT THINGS. Rendering an unresolved fetch
-    // as an empty log is how a reader learns to distrust the panel.
-    served.set("s1", []);
-    mountPanel(payload(line("Something.", 1)));
-    click(twistyOf("s1")!);
-    expect(logLines("s1")).toEqual(["reading this session's lines…"]);
-    await deliver();
-    expect(logLines("s1")).toEqual(["nothing written yet"]);
-  });
-
-  test("the log's observable state is pruned when the session leaves the payload", async () => {
-    const head = line("Done.", 1);
-    served.set("s1", [head]);
-    const panel = mountPanel(payload(head));
-    click(twistyOf("s1")!);
-    await deliver();
-    expect(liveProseOpen.has("s1")).toBe(true);
-    expect(liveProseLines.has("s1")).toBe(true);
-    expect(liveProseFetchedFor.has("s1")).toBe(true);
-
-    // A payload that still has A session, so `renderLivePanel` gets past its
-    // own "nothing is beating" guard and reaches the prune.
-    panel.setPayload(
-      live([session({ sessionId: "s2", said: head, agents: [agent({ agentId: "ag-2" })] })]),
+  test("ROUTING: an agent's sentence goes to the AGENT, the loop's to the session", () => {
+    // THE MISROUTE THIS PREVENTS. The block handler tests `[data-agent]` FIRST
+    // and returns, so an agent's sentence carrying `data-parent-row` would open
+    // the SESSION — a wrong destination, which is worse than a dead click — and
+    // one carrying neither attribute would do nothing at all. Both failures are
+    // invisible in a screenshot.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "Fanning out two reviewers.", atIso: NOW_ISO },
+          agents: [
+            agent({ agentId: "ag-1", said: { text: "Reading livestate.ts.", atIso: NOW_ISO } }),
+          ],
+        }),
+      ]),
     );
-    // The CACHE is the one that would show: it holds a departed session's model
-    // prose for the life of the tab, and a recycled id would open onto it.
-    expect(liveProseOpen.has("s1")).toBe(false);
-    expect(liveProseLines.has("s1")).toBe(false);
-    expect(liveProseFailed.has("s1")).toBe(false);
-    expect(liveProseFetchedFor.has("s1")).toBe(false);
+    const [loopLine, agentLine] = [...block("s1").querySelectorAll<HTMLElement>(".live-say")];
+    expect(loopLine!.dataset.parentRow).toBe("");
+    expect(loopLine!.dataset.agent).toBeUndefined();
+    expect(agentLine!.dataset.agent).toBe("ag-1");
+    expect(agentLine!.dataset.parentRow).toBeUndefined();
+
+    click(agentLine!);
+    expect(location.hash).toBe("#/session/s1/agent/ag-1");
+    location.hash = "";
+    click(loopLine!);
+    expect(location.hash).toBe("#/session/s1");
   });
 
-  test("a session that leaves and returns MID-FETCH still fetches only once", async () => {
-    // THE IN-FLIGHT SET IS NOT PRUNED, and this is why. It is not a record of
-    // anything on screen — it is a live claim that a request is outstanding,
-    // owned by that request and cleared by its own `finally`. Pruning it while
-    // the request was still running let a session that blinked out of the
-    // payload and back (a fold, a reap that undoes itself, a host that misses a
-    // beat) clear the guard and fire a SECOND concurrent fetch, with the two
-    // landing in whichever order the network chose.
-    const head = line("Still going.", 1);
-    served.set("s1", [head, line("Earlier.", 6)]);
-    const panel = mountPanel(payload(head));
-    click(twistyOf("s1")!);
-    // Deliberately NOT delivered: the fetch is held open across everything
-    // below, which is the whole point of the case.
-    expect(asked.length).toBe(1);
-    expect(liveProseFetching.has("s1")).toBe(true);
-
-    // Gone for one poll…
-    panel.setPayload(
-      live([session({ sessionId: "s2", said: head, agents: [agent({ agentId: "ag-2" })] })]),
+  test("a treeless session's sentence carries data-parent-row and routes to it", () => {
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "Measuring the payload.", atIso: NOW_ISO },
+          agents: [],
+        }),
+      ]),
     );
-    expect(liveProseFetching.has("s1")).toBe(true);
-    // …and back on the next, with the reader re-opening it.
-    panel.setPayload(payload(head));
-    click(twistyOf("s1")!);
-    expect(asked.length).toBe(1);
-
-    await deliver();
-    expect(asked.length).toBe(1);
-    expect(logLines("s1")).toEqual(["Still going.", "Earlier."]);
+    const line = block("s1").querySelector<HTMLElement>(":scope > .live-say")!;
+    expect(line.dataset.parentRow).toBe("");
+    click(line);
+    expect(location.hash).toBe("#/session/s1");
   });
 
-  test("a route whose head never catches up is asked ONCE, not once per paint", async () => {
-    // THE UNBOUNDED LOOP. `fetchProse`'s `finally` releases the in-flight guard
-    // and then repaints; the paint re-runs the staleness test; if the route's
-    // answer never catches up to the payload's `said` — a query divergence, a
-    // cursor reset, a row this server cannot date — the condition is still true
-    // and it goes round again as fast as the network answers. Measured on the
-    // real page before the marker landed: 1,768 requests in 35 s from one tab.
-    const stale = line("What the log has.", 20);
-    const newer = line("What the row shows.", 1);
-    // The route is stuck: it keeps answering with the OLD head, whatever the
-    // payload says.
-    served.set("s1", [stale]);
-    const panel = mountPanel(payload(newer));
-    click(twistyOf("s1")!);
-    await deliver();
-    // One request, and the log is drawn from what the route actually gave.
-    expect(asked.length).toBe(1);
-    expect(logLines("s1")).toEqual(["What the log has."]);
-
-    // Ten more polls with the same divergence, each one a fresh paint that
-    // re-evaluates the trigger. Before the marker this was ten more fetches,
-    // each of which repainted and fetched again.
-    for (let i = 0; i < 10; i++) {
-      panel.setPayload(payload(newer));
-      await deliver();
+  test("an agent with NO sentence draws no line — never the parent's words", () => {
+    // CAMPAIGN ACCEPTANCE #4. An agent whose own transcript could not be
+    // resolved, or whose newest prose fell outside the reader's window, has no
+    // sentence. The row keeps its count; it must not inherit the loop's line,
+    // which is the one misattribution this whole mechanism exists to prevent.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "The loop's own words.", atIso: NOW_ISO },
+          agents: [
+            agent({ agentId: "ag-1", said: null, toolCount: 9 }),
+            agent({ agentId: "ag-2", toolCount: 4 }), // a payload predating the field
+          ],
+        }),
+      ]),
+    );
+    for (const id of ["ag-1", "ag-2"]) {
+      const kid = block("s1").querySelector<HTMLElement>(`.live-krow[data-agent="${id}"]`)!
+        .parentElement!;
+      expect(kid.querySelector(".live-say")).toBeNull();
+      expect(kid.querySelector(".live-since")!.textContent).toContain("tools");
     }
-    expect(asked.length).toBe(1);
-
-    // AND IT IS A BUDGET, NOT A LATCH: a genuinely new sentence on the row
-    // above re-arms the trigger, because that is the case the re-fetch exists
-    // for. (The route is still stuck, so this too costs exactly one.)
-    const newest = line("Something else again.", 0);
-    panel.setPayload(payload(newest));
-    await deliver();
-    expect(asked.length).toBe(2);
-    for (let i = 0; i < 5; i++) {
-      panel.setPayload(payload(newest));
-      await deliver();
-    }
-    expect(asked.length).toBe(2);
+    // The only sentence on the panel is the loop's, and it is not on either row.
+    expect(block("s1").querySelectorAll(".live-say").length).toBe(1);
   });
 
-  test("open, close, open is exactly two fetches — the click is never gated", async () => {
-    // The marker bounds the STALE path only. An expand is the reader's own
-    // refresh and the only gesture that recovers a log whose fetch failed, so
-    // gating it on the marker would have taken that away.
-    const head = line("Once more.", 1);
-    served.set("s1", [head]);
-    const panel = mountPanel(payload(head));
-
-    click(twistyOf("s1")!);
-    await deliver();
-    expect(asked.length).toBe(1);
-    click(twistyOf("s1")!);
-    expect(block("s1").querySelector(".live-prose")).toBeNull();
-    click(twistyOf("s1")!);
-    await deliver();
-    expect(asked.length).toBe(2);
-    expect(logLines("s1")).toEqual(["Once more."]);
-
-    // And the polls that follow add nothing.
-    for (let i = 0; i < 3; i++) panel.setPayload(payload(head));
-    expect(asked.length).toBe(2);
-  });
-
-  test("a 500 says it could not read, not that nothing was written", async () => {
-    // A FAILED READ IS NOT AN EMPTY ONE. Both are cached as `[]` — a missing
-    // entry would make the staleness test true forever — but "nothing written
-    // yet" printed under a row that is visibly showing a sentence is the panel
-    // contradicting itself in the space of two lines.
-    status.set("s1", 500);
-    const head = line("The row still shows this.", 1);
-    const panel = mountPanel(payload(head));
-    click(twistyOf("s1")!);
-    await deliver();
-    expect(logLines("s1")).toEqual(["couldn't read this session's lines"]);
-    expect(liveProseFailed.has("s1")).toBe(true);
-
-    // NO REFETCH STORM behind the message: the empty cache is never stale, and
-    // the marker is armed either way.
-    for (let i = 0; i < 5; i++) {
-      panel.setPayload(payload(head));
-      await deliver();
-    }
-    expect(asked.length).toBe(1);
-    expect(logLines("s1")).toEqual(["couldn't read this session's lines"]);
-
-    // Re-opening is the retry, and a route that has recovered clears the flag.
-    click(twistyOf("s1")!);
-    status.delete("s1");
-    served.set("s1", [head]);
-    click(twistyOf("s1")!);
-    await deliver();
-    expect(asked.length).toBe(2);
-    expect(liveProseFailed.has("s1")).toBe(false);
-    expect(logLines("s1")).toEqual(["The row still shows this."]);
-  });
-
-  test("duplicate stamps mark exactly one head line, and it is the first", async () => {
-    // Matching `line.atIso === said.atIso` marked EVERY line sharing the stamp,
-    // and the real corpus has main loops emitting four sentences inside one
-    // second. The list is the same query `said` comes off, newest first, so the
-    // head is a position — which also removes the one-poll window where the
-    // payload's `said` was newer than the log and nothing matched at all.
-    const at = new Date(NOW_MS - 60_000).toISOString();
-    const head = { text: "Third in the same second.", atIso: at };
-    served.set("s1", [head, { text: "Second.", atIso: at }, { text: "First.", atIso: at }]);
-    mountPanel(payload(head));
-    click(twistyOf("s1")!);
-    await deliver();
-    const rows = [...block("s1").querySelectorAll<HTMLElement>(".live-prose-line")];
-    expect(rows.length).toBe(3);
-    expect(rows.filter((r) => r.classList.contains("now")).length).toBe(1);
-    expect(rows[0]!.classList.contains("now")).toBe(true);
-  });
-
-  test("the clock is the app's fixed-width HH:MM, and dates itself across days", async () => {
-    // `toLocaleTimeString` was the only such call in `src/`: locale-dependent,
-    // seconds included, width changing from row to row. A log is a column, and
-    // it can span months — 2.5% of 50-line windows cross a calendar day, the
-    // worst by 122 of them — so a line from another day carries its date.
-    const head = line("Today.", 1);
-    const yesterday = {
-      text: "A while back.",
-      atIso: new Date(NOW_MS - 36 * 60 * 60_000).toISOString(),
+  test("TOOLTIP: the count clause is ABSENT for a null, and never `0 calls since`", () => {
+    // A NULL IS UNKNOWN, and the ways to one are all real: a cold ring after a
+    // restart (the per-agent counter map is stripped from the disk mirror), an
+    // unarmed host, a sentence older than the window the ring can vouch for. A
+    // zero is a CLAIM — "it has done nothing since it spoke" — and printing one
+    // for an unknown is the single failure this field exists to prevent.
+    const titleOf = (toolsSince: number | null | undefined) => {
+      document.body.replaceChildren();
+      paint(
+        live([
+          session({
+            sessionId: "s1",
+            agents: [
+              agent({
+                agentId: "ag-1",
+                said: { text: "Reading the guard.", atIso: NOW_ISO },
+                toolsSince,
+              }),
+            ],
+          }),
+        ]),
+      );
+      return block("s1").querySelector<HTMLElement>('.live-say[data-agent="ag-1"]')!.title;
     };
-    served.set("s1", [head, yesterday]);
-    mountPanel(payload(head));
-    click(twistyOf("s1")!);
-    await deliver();
-    const clocks = [...block("s1").querySelectorAll<HTMLElement>(".live-prose-at")].map(
-      (n) => n.textContent ?? "",
+    expect(titleOf(null)).not.toContain("since");
+    expect(titleOf(undefined)).not.toContain("since"); // a payload predating the field
+    // A REAL ZERO IS STILL DRAWN, and differently — that is the whole point of
+    // holding the two apart.
+    expect(titleOf(0)).toContain("no call since");
+    expect(titleOf(1)).toContain("1 call since");
+    expect(titleOf(7)).toContain("7 calls since");
+  });
+
+  test("TOOLTIP: a saturated ring reads `64 or more`, never a confident 64", () => {
+    // The ring holds `MAX_TOOL_RING` stamps, so an agent that made 200 calls
+    // since it last spoke returns exactly 64 — every stamp in the ring is at or
+    // after the sentence. Printing that as "64 calls since" would be the one
+    // number on this panel pretending to be exact.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "The loop is busy too.", atIso: NOW_ISO },
+          toolsSince: 64,
+          agents: [
+            agent({
+              agentId: "ag-1",
+              said: { text: "Grinding through the fixtures.", atIso: NOW_ISO },
+              toolsSince: 64,
+            }),
+          ],
+        }),
+      ]),
     );
-    // Same day as the newest line: a bare, zero-padded, second-less HH:MM.
-    expect(clocks[0]).toMatch(/^\d{2}:\d{2}$/);
-    // A different calendar day: MM-DD HH:MM, so the time has a day attached.
-    expect(clocks[1]).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/);
-    // The full instant stays available without taking column width for it.
+    for (const line of block("s1").querySelectorAll<HTMLElement>(".live-say")) {
+      expect(line.title).toContain("64 or more calls since");
+      expect(line.title).not.toContain(" 64 calls since");
+    }
+  });
+
+  test("TOOLTIP: the full text survives whatever the line clipped", () => {
+    // The panel's standing rule for every cell that can ellipsise. The sentence
+    // is one nowrap line, so at a narrow panel it is the cell that gets cut —
+    // and it is the one thing on the row a reader opened the panel to read.
+    const long = "A ".repeat(120) + "end.";
+    paint(
+      live([
+        session({ sessionId: "s1", said: { text: long, atIso: NOW_ISO }, agents: [] }),
+      ]),
+    );
+    const line = block("s1").querySelector<HTMLElement>(".live-say")!;
+    expect(line.textContent).toBe(long);
+    expect(line.title).toContain(long);
+  });
+});
+
+describe("the narration preference", () => {
+  // CAMPAIGN ACCEPTANCE #5: off means ONE LINE PER ROW and every count still
+  // present. The preference turns off narration, not measurement.
+  const fanout = () =>
+    live([
+      session({
+        sessionId: "s1",
+        said: { text: "Fanning out two reviewers.", atIso: NOW_ISO },
+        toolsThisTurn: 12,
+        agents: [
+          agent({
+            agentId: "ag-1",
+            said: { text: "Reading livestate.ts.", atIso: NOW_ISO },
+            toolCount: 9,
+          }),
+        ],
+      }),
+      session({
+        sessionId: "s2",
+        said: { text: "Measuring the payload.", atIso: NOW_ISO },
+        toolsThisTurn: 3,
+        agents: [],
+      }),
+    ]);
+
+  test("ON by default, and the toggle says what it will do", () => {
+    paint(fanout());
+    expect(document.querySelectorAll(".live-say").length).toBe(3);
+    const toggle = document.querySelector<HTMLElement>(".live-narr-toggle")!;
+    expect(toggle.textContent).toBe("narration on");
+    expect(toggle.title).toContain("hide the sentence line");
+  });
+
+  test("OFF: no sentence anywhere, every COUNT still drawn, one line per row", () => {
+    // ON, first, so the difference is measured rather than asserted: the
+    // `main loop` row carries a `waiting on 1` chip beside its sentence.
+    paint(fanout());
     expect(
-      block("s1").querySelector<HTMLElement>(".live-prose-at")!.title.length,
-    ).toBeGreaterThan(0);
+      block("s1").querySelector<HTMLElement>(".live-krow.main .live-since.wait")!.textContent,
+    ).toBe("waiting on 1");
+
+    setLiveNarration(false);
+    document.body.replaceChildren();
+    paint(fanout());
+    expect(document.querySelectorAll(".live-say").length).toBe(0);
+    // The COUNTS are untouched — that is the promise this preference makes, and
+    // it is a promise about counts specifically.
+    expect(
+      [...document.querySelectorAll<HTMLElement>(".live-since:not(.wait)")].map(
+        (c) => c.textContent,
+      ),
+    ).toEqual(["12 tools", "9 tools", "3 tools"]);
+    // THE WAIT CHIP IS NOT A COUNT AND DOES NOT SURVIVE, and saying so is the
+    // point of this assertion. The chip is gated on the sentence (`liveMainRow`)
+    // because the quiet cell it would sit beside makes the same claim in words —
+    // so with narration off the chip goes and the QUIET CELL is what carries the
+    // wait. The fact survives; the chip does not, and a PR body promising "the
+    // same count chips" would be wrong about exactly this one.
+    expect(block("s1").querySelector(".live-krow.main .live-since.wait")).toBeNull();
+    expect(block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!.textContent).toBe(
+      "waiting on 1 subagent",
+    );
+    // ONE LINE PER ROW, structurally: the treeless block is its parent row and
+    // nothing else, and the delegating block is its row plus its `.live-kids`.
+    expect(block("s2").children.length).toBe(1);
+    expect([...block("s1").children].map((c) => c.className)).toEqual([
+      "live-parent",
+      "live-kids",
+    ]);
+    for (const kid of document.querySelectorAll(".live-kid")) {
+      expect(kid.children.length).toBe(1);
+    }
+    expect(document.querySelector<HTMLElement>(".live-narr-toggle")!.textContent).toBe(
+      "narration off",
+    );
+  });
+
+  test("the choice is persisted, so a reload comes back off", () => {
+    // The pref survives the page, which is the whole reason it is stored rather
+    // than held in the panel: the panel is rebuilt from scratch every 10 s and
+    // from scratch again on every load.
+    paint(fanout());
+    click(document.querySelector<HTMLElement>(".live-narr-toggle")!);
+    expect(localStorage.getItem(LIVE_NARRATION_PREF)).toBe("0");
+    // A fresh render — what a reload does — reads the stored value back.
+    setLiveNarration(localStorage.getItem(LIVE_NARRATION_PREF) !== "0");
+    document.body.replaceChildren();
+    paint(fanout());
+    expect(document.querySelectorAll(".live-say").length).toBe(0);
+
+    click(document.querySelector<HTMLElement>(".live-narr-toggle")!);
+    expect(localStorage.getItem(LIVE_NARRATION_PREF)).toBe("1");
+    document.body.replaceChildren();
+    paint(fanout());
+    expect(document.querySelectorAll(".live-say").length).toBe(3);
+  });
+
+  test("the toggle is a control, not a link — it never navigates", () => {
+    // It lives in the panel head rather than on a row, so nothing should route
+    // it anywhere; the assertion is here because every other clickable thing on
+    // this panel does navigate, and a future head handler must not change that.
+    paint(fanout());
+    click(document.querySelector<HTMLElement>(".live-narr-toggle")!);
+    expect(location.hash).toBe("");
   });
 });
 

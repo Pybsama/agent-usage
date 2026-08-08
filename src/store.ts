@@ -3948,58 +3948,6 @@ export class SqliteStore
   }
 
   /**
-   * ONE session's whole narration, newest first — `sessionsLastProse` widened
-   * from the head row to the head `limit` rows, for the live panel's prose log.
-   *
-   * A SEPARATE METHOD rather than a `limit` on the batched one, because the two
-   * ride different plans and answer different callers. The batched query is a
-   * grouped MAX over every live session and runs on the `/api/live` hot path
-   * once every 10 s; this one narrows to a single session and runs only when a
-   * reader opens a twisty. Merging them would put a per-session `LIMIT` inside
-   * a GROUP BY, which SQLite cannot express without the window form the batched
-   * query's own comment measured as 3× slower.
-   *
-   * THE `LIMIT` IS NOT A WALK DOWN AN INDEX, and the plan is worth writing down
-   * because the obvious reading of this query is wrong. `idx_message_text_session`
-   * indexes `session_id` ALONE, so it cannot also deliver `timestamp DESC` —
-   * `EXPLAIN QUERY PLAN` against the production database is `SEARCH
-   * message_text USING INDEX idx_message_text_session (session_id=?)` followed
-   * by `USE TEMP B-TREE FOR ORDER BY`. Every assistant row of that session is
-   * read and sorted, and only then are `limit` taken off the top. What makes it
-   * cheap is the SESSION being small — 338 assistant rows at the corpus's worst
-   * of 17,549 sessions, 1 ms measured — not the limit being small. Widening the
-   * limit is therefore nearly free; a session with orders of magnitude more
-   * rows is what would hurt, and that is what a covering
-   * `(session_id, timestamp DESC, id DESC)` index would be for if it ever does.
-   *
-   * SAME ORDER as the batched query's key (`timestamp DESC, id DESC`) and for
-   * the same reason: `id` is insertion order and only near-chronological, so
-   * neither column alone is a total order, and the log's first row must be the
-   * same row `/api/live` picked as `said` — a reader comparing the row above
-   * the log with the first line inside it is comparing two queries.
-   *
-   * SAME 4096-BYTE TEXT CLIP, through BLOB rather than `substr(text, …)` so a
-   * NUL cannot truncate the line early. The caller sanitizes and caps at 240
-   * chars, exactly as it does for `said`; 4096 bytes is ≥1024 chars at UTF-8's
-   * worst, so a sequence cut in half is always past that cap.
-   *
-   * The `LIMIT` is a bound PARAMETER, so the cap lives with the route that
-   * publishes it rather than being spelled twice.
-   */
-  sessionProse(sessionId: string, limit: number): { text: string; atIso: string }[] {
-    return this.db
-      .query(
-        `SELECT timestamp AS atIso,
-                CAST(substr(CAST(text AS BLOB), 1, 4096) AS TEXT) AS text
-         FROM message_text
-         WHERE session_id = ? AND kind = 'assistant'
-         ORDER BY timestamp DESC, id DESC
-         LIMIT ?`,
-      )
-      .all(sessionId, limit) as { text: string; atIso: string }[];
-  }
-
-  /**
    * Totals for ONE session over `[fromIso, toIso)` — `usageBetween` narrowed to
    * a session, for the live panel's per-session $/h chip.
    *

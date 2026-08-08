@@ -2155,116 +2155,6 @@ describe("GET /api/session-tools", () => {
   });
 });
 
-describe("GET /api/session-prose", () => {
-  // The narration log's route: `said` on /api/live widened from the head
-  // sentence to the head 50, for the twisty on the `main loop` row. Unlike its
-  // siblings above it reads the CORPUS and never a transcript, so it shares the
-  // suite's own store and server — there is no temp-dir JSONL to hand it.
-  const rget = async (path: string) => {
-    const r = await fetch(base + path);
-    return { status: r.status, body: await r.json() };
-  };
-  const say = (sessionId: string, uuid: string, text: string, timestamp: string) =>
-    store.upsertText({
-      sessionId,
-      uuid,
-      kind: "assistant" as const,
-      project: "/Users/rune/source/private/torrent-manager",
-      host: "test-host",
-      timestamp,
-      text,
-    });
-  const at = (n: number) => `2026-08-06T10:${String(n).padStart(2, "0")}:00.000Z`;
-
-  test("newest first, with the clock each line was written at", async () => {
-    say("prose-order", "po-1", "First I read the plan.", at(1));
-    say("prose-order", "po-3", "Then I ran the suite.", at(3));
-    say("prose-order", "po-2", "Then I wrote the route.", at(2));
-
-    const { status, body } = await rget("/api/session-prose?id=prose-order");
-    expect(status).toBe(200);
-    expect(body.sessionId).toBe("prose-order");
-    // NEWEST FIRST is the log's whole reading order — the row above it shows
-    // the head, and the reader scrolls backwards in time from there.
-    expect(body.lines).toEqual([
-      { text: "Then I ran the suite.", atIso: at(3) },
-      { text: "Then I wrote the route.", atIso: at(2) },
-      { text: "First I read the plan.", atIso: at(1) },
-    ]);
-  });
-
-  test("only this session's own loop — never a neighbour's, never a user's line", async () => {
-    say("prose-mine", "pm-1", "Mine.", at(10));
-    say("prose-theirs", "pt-1", "Theirs.", at(11));
-    // `kind: 'user'` is the reader's own prompts. The log is what the MODEL
-    // said; a route that mixed the two would put prompt text on the live panel,
-    // which is a different privacy claim than the one this route documents.
-    store.upsertText({
-      sessionId: "prose-mine",
-      uuid: "pm-user",
-      kind: "user",
-      project: "/Users/rune/source/private/torrent-manager",
-      host: "test-host",
-      timestamp: at(12),
-      text: "A prompt I typed.",
-    });
-
-    const { body } = await rget("/api/session-prose?id=prose-mine");
-    expect(body.lines.map((l: any) => l.text)).toEqual(["Mine."]);
-    expect(JSON.stringify(body)).not.toContain("Theirs.");
-    expect(JSON.stringify(body)).not.toContain("A prompt I typed.");
-  });
-
-  test("sanitized and capped exactly like `said`, and blank lines are dropped", async () => {
-    // Byte-identical to the row above the log, or the reader is comparing two
-    // renderings of one sentence: same `sanitizeOneLine`, same 240 cap with the
-    // ellipsis inside it, same whitespace collapse and BIDI strip.
-    say("prose-clean", "pc-dirty", "Line one.\n\n\tLine two ‮reversed‬  after.", at(21));
-    say("prose-clean", "pc-long", "x".repeat(900), at(22));
-    // Prose that sanitizes to nothing is DROPPED rather than served as "": a
-    // blank row in a log is a line the reader cannot account for.
-    say("prose-clean", "pc-blank", "  \n\t‪  ", at(23));
-
-    const { body } = await rget("/api/session-prose?id=prose-clean");
-    expect(body.lines.length).toBe(2);
-    expect(body.lines[1].text).toBe("Line one. Line two reversed after.");
-    expect(body.lines[0].text.length).toBe(240);
-    expect(body.lines[0].text.endsWith("…")).toBe(true);
-  });
-
-  test("an undatable line is dropped — the log is a column of clocks", async () => {
-    // `message_text.timestamp` is NOT NULL but ingest copies the JSONL stamp
-    // verbatim and defaults it to "", so this is a real corpus shape and not a
-    // hypothetical. `said` drops it for the same reason one rung up.
-    say("prose-nots", "pn-ok", "Datable.", at(31));
-    say("prose-nots", "pn-bad", "Said at no time at all, in the log.", "");
-
-    const { body } = await rget("/api/session-prose?id=prose-nots");
-    expect(body.lines.map((l: any) => l.text)).toEqual(["Datable."]);
-  });
-
-  test("capped at 50 lines — a twisty may not unroll a whole session", async () => {
-    // The heaviest sessions in the corpus hold 228-338 assistant rows, and this
-    // log opens under a live row: 338 lines would push every other host off the
-    // page. The cap keeps the newest 50, which is the end a reader reads from.
-    for (let i = 0; i < 60; i++) {
-      const ts = `2026-08-06T12:00:${String(i).padStart(2, "0")}.000Z`;
-      say("prose-cap", `pcap-${i}`, `line ${i}`, ts);
-    }
-    const { body } = await rget("/api/session-prose?id=prose-cap");
-    expect(body.lines.length).toBe(50);
-    expect(body.lines[0].text).toBe("line 59");
-    expect(body.lines[49].text).toBe("line 10");
-  });
-
-  test("400 without an id, 404 for a session with no prose at all", async () => {
-    expect((await rget("/api/session-prose")).status).toBe(400);
-    const unknown = await rget("/api/session-prose?id=nope");
-    expect(unknown.status).toBe(404);
-    expect(unknown.body.error).toBe("session not found");
-  });
-});
-
 describe("GET /api/session-extras", () => {
   // Own store + server, same reason as the suites around it: these rows point
   // at hand-written transcripts under a temp dir.
@@ -5368,7 +5258,7 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     // Prose that sanitizes to NOTHING is the same null as no prose at all —
     // both mean "nothing was said", and the panel falls to the tool tail.
     prose("said-blank", "p-blank", "  \n\t‪  ");
-    prose("said-solo", "p-solo", "This session has no subagents.");
+    const soloIso = prose("said-solo", "p-solo", "This session has no subagents.");
     // `atIso` is the one field on the wire with no ingress validation: the
     // column is NOT NULL but ingest copies the JSONL stamp verbatim and
     // defaults it to "" (`parse.ts`). Unparseable drops the WHOLE field — a
@@ -5402,16 +5292,21 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(byId.get("said-none").said).toBeNull();
     expect(byId.get("said-nots").said).toBeNull();
     expect(JSON.stringify(body)).not.toContain("Said at no time at all.");
-    // The privacy half of the filter. This session HAS prose in the DB and is
-    // live — it is null because a block with no agents draws no `main loop`
-    // row, so its prose has nowhere to go and does not go on the wire.
+    // THE GATE THAT LIFTED (live-row v3 PR 4). This session has prose in the DB
+    // and NO subagents, and until PR 4 it was served `said: null` by two
+    // independent gates — the batch's "delegating sessions only" filter and the
+    // emission gate below it — because a block with no agents drew no `main
+    // loop` row to put a sentence on. It has a sentence line of its own now, so
+    // both gates went, in the merge that also renders it.
     expect(byId.get("said-solo").agents).toEqual([]);
-    expect(byId.get("said-solo").said).toBeNull();
-    expect(JSON.stringify(body)).not.toContain("This session has no subagents.");
+    expect(byId.get("said-solo").said).toEqual({
+      text: "This session has no subagents.",
+      atIso: soloIso,
+    });
     // The honesty counter rides the same gate: meaningless without a sentence
     // to count from, so every null `said` above carries a null `toolsSince`.
     // (Its own cases are the next test.)
-    for (const sid of ["said-blank", "said-none", "said-nots", "said-solo"]) {
+    for (const sid of ["said-blank", "said-none", "said-nots"]) {
       expect(byId.get(sid).toolsSince).toBeNull();
     }
     // `said-yes` HAS a sentence and still reads null, which is the conservative
@@ -5492,6 +5387,25 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     // -ring guard cannot catch it, because a future sentence is trivially
     // inside the window.
     const fastIso = prose("since-fast", "since-p3", "Running the suite.", opened + 300_000);
+    // THE MEMO'S KEY, restated by the fixture (live-row v3 PR 4). `said` is
+    // memoized per session against `sessionActivitySpans`' `lastIso` —
+    // MAX(timestamp) over `messages` — so the ring-opening poll above has
+    // already answered "no prose" for all three of these sessions, and it will
+    // keep answering it until a USAGE-BEARING row moves that key. Production
+    // gets one for free: ingest writes a main-loop assistant line into
+    // `messages` and `message_text` in the same pass, so the key moves whenever
+    // the sentence does. This fixture writes text directly and has to move it
+    // itself — and doing that here is exactly what keeps this test measuring
+    // `toolsSince` rather than measuring the memo.
+    for (const [i, sid] of ["since-warm", "since-cold", "since-fast"].entries()) {
+      store.upsert(
+        arow({
+          messageId: `${sid}-prose`,
+          sessionId: sid,
+          timestamp: new Date(nowMs + 1_000 + i).toISOString(),
+        }),
+      );
+    }
 
     const ev = (sessionId: string, body: Record<string, unknown>) =>
       fetch(lbase + "/api/event", {
@@ -5590,6 +5504,186 @@ describe("POST /api/heartbeat + GET /api/live", () => {
       .flatMap((h: any) => h.sessions)
       .find((s: any) => s.sessionId === "since-warm");
     expect(warmAgain.toolsSince).toBe(3);
+  });
+
+  test("/api/live carries each SUBAGENT's own sentence, read off its own transcript", async () => {
+    // LIVE-ROW V3 PR 4 wires `AgentProseReader` into the poll. This is the one
+    // narration on the panel that cannot come from the database: `message_text`
+    // holds MAIN-LOOP prose only (`messageTextsFromEntry` drops sidechain
+    // entries by contract), so a subagent's own words exist nowhere but the
+    // `agent-<id>.jsonl` the CLI is appending to.
+    //
+    // WHAT THIS PINS is the wiring and the two rules that make it safe to serve:
+    // the file comes from `liveAgentFiles` and nowhere else, and a line that is
+    // not `isSidechain` is not this agent's. Between them they are why the
+    // parent's prose can never land on a child row — campaign acceptance #4.
+    const sid = "agent-say";
+    const nowMs = Date.now();
+    // NOT NAMED "agent-…": `liveAgentFiles` matches `source_file LIKE
+    // '%/agent-%.jsonl'`, so a temp DIRECTORY starting with "agent-" makes every
+    // file under it look like an agent transcript — including the one this test
+    // needs to be unresolvable.
+    const tdir = mkdtempSync(join(tmpdir(), "sayfixture-"));
+    try {
+      const write = (file: string, lines: unknown[]) =>
+        writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+      const line = (over: Record<string, unknown>) => ({
+        type: "assistant",
+        sessionId: sid,
+        isSidechain: true,
+        timestamp: new Date(nowMs - 30_000).toISOString(),
+        message: { role: "assistant", content: [{ type: "text", text: "unset" }] },
+        ...over,
+      });
+      const said = (text: string, over: Record<string, unknown> = {}) =>
+        line({ message: { role: "assistant", content: [{ type: "text", text }] }, ...over });
+
+      // AGENT ONE — an ordinary agent transcript: the newest prose line wins.
+      const f1 = join(tdir, "agent-aa11.jsonl");
+      write(f1, [
+        said("An older thought.", { timestamp: new Date(nowMs - 300_000).toISOString() }),
+        said("Reading livestate.ts before I judge the guard."),
+      ]);
+      // AGENT TWO — a file whose only assistant line is NOT a sidechain entry,
+      // i.e. the main loop's. It must be refused: printing it here is the
+      // misattribution the whole mechanism exists to prevent.
+      const f2 = join(tdir, "agent-bb22.jsonl");
+      write(f2, [said("THE PARENT LOOP SPEAKING.", { isSidechain: false })]);
+      // AGENT THREE — no `agent-*.jsonl` at all in its rows, so `liveAgentFiles`
+      // returns nothing for it and it is never even a read target.
+      const f3 = join(tdir, "plain.jsonl");
+      write(f3, [said("Should never be reachable.")]);
+
+      const arow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+        dedupKey: `${over.messageId} req`,
+        requestId: "req",
+        timestamp: new Date(nowMs).toISOString(),
+        model: "claude-opus-4-8",
+        project: "/Users/rune/source/private/torrent-manager",
+        sessionId: sid,
+        sourceFile: f1,
+        input: 1000,
+        output: 500,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        agentId: null,
+        ...over,
+      });
+      store.upsert(arow({ messageId: `${sid}-main`, sourceFile: join(tdir, "main.jsonl") }));
+      for (const [agentId, file] of [
+        ["aa11aa11aa11aa11a", f1],
+        ["bb22bb22bb22bb22b", f2],
+        ["cc33cc33cc33cc33c", f3],
+      ] as const) {
+        store.upsert(arow({ messageId: `${sid}-${agentId}`, agentId, sourceFile: file }));
+        store.upsertAgentType({ agentId, agentType: "opus-finder" });
+      }
+      expect((await beat(hbBody({ sessionId: sid }))).status).toBe(200);
+
+      const body = await (await fetch(lbase + "/api/live")).json();
+      const row = body.hosts
+        .flatMap((h: any) => h.sessions)
+        .find((x: any) => x.sessionId === sid);
+      const byAgent = new Map<string, any>(row.agents.map((a: any) => [a.agentId, a]));
+      expect(byAgent.get("aa11aa11aa11aa11a").said.text).toBe(
+        "Reading livestate.ts before I judge the guard.",
+      );
+      // The stamp rides beside the text, exactly as the loop's `said` does — it
+      // is the tooltip's clock and the anchor the per-agent ring is counted
+      // against, and it is guaranteed `Date.parse`-able.
+      expect(
+        Number.isFinite(Date.parse(byAgent.get("aa11aa11aa11aa11a").said.atIso)),
+      ).toBe(true);
+      // NULL, not the parent's line and not a blank: the row keeps its count and
+      // draws no sentence.
+      expect(byAgent.get("bb22bb22bb22bb22b").said).toBeNull();
+      expect(byAgent.get("cc33cc33cc33cc33c").said).toBeNull();
+      // ...and neither refused string reaches the wire at all.
+      const wire = JSON.stringify(body);
+      expect(wire).not.toContain("THE PARENT LOOP SPEAKING.");
+      expect(wire).not.toContain("Should never be reachable.");
+      // No sentence means no count to hang on one — the same pairing the loop's
+      // `said`/`toolsSince` have.
+      expect(byAgent.get("bb22bb22bb22bb22b").toolsSince).toBeNull();
+      // A warm agent's `toolsSince` is null here for the conservative reason its
+      // sibling field is: this record was created milliseconds ago, so its ring
+      // has observed nothing and a sentence from before that birth is exactly
+      // the one a zero would misreport. `agentToolsSinceAnchor`'s own cases are
+      // in test/livestate.test.ts.
+      expect(byAgent.get("aa11aa11aa11aa11a").toolsSince).toBeNull();
+    } finally {
+      rmSync(tdir, { recursive: true, force: true });
+    }
+  });
+
+  test("`said` is MEMOIZED per session, and the memo is keyed on the activity span", async () => {
+    // THE MITIGATION FOR THE GATE LIFT (live-row v3 PR 4). Widening `said` from
+    // "delegating sessions" to "every live session" multiplies a ~1 ms grouped
+    // MAX over `message_text` by the row count, every 10 s, per open browser. So
+    // the answer is memoized per session and only the sessions whose key MOVED
+    // go into the batch's id list.
+    //
+    // THE KEY IS `sessionActivitySpans`' `lastIso` — MAX(timestamp) over
+    // `messages` — and NOT the payload's `lastActiveAtMs`, whose clock FREEZES
+    // outside WORKING_WINDOW_MS: keyed on that, an idle row would be served its
+    // sentence from the memo forever, which is precisely the row this design
+    // keeps sentences on. What this test pins is both halves: an unchanged key
+    // does not re-read, and a moved key does.
+    const sid = "memo-say";
+    const nowMs = Date.now();
+    const mrow = (messageId: string, tsMs: number): UsageRow => ({
+      dedupKey: `${messageId} req`,
+      requestId: "req",
+      timestamp: new Date(tsMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: sid,
+      sourceFile: "/nowhere/main.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      messageId,
+    });
+    const say = (uuid: string, text: string, tsMs: number) =>
+      store.upsertText({
+        sessionId: sid,
+        uuid,
+        kind: "assistant" as const,
+        project: "/Users/rune/source/private/torrent-manager",
+        host: "test-host",
+        timestamp: new Date(tsMs).toISOString(),
+        text,
+      });
+    const sentence = async () => {
+      const body = await (await fetch(lbase + "/api/live")).json();
+      return body.hosts
+        .flatMap((h: any) => h.sessions)
+        .find((x: any) => x.sessionId === sid).said;
+    };
+
+    store.upsert(mrow(`${sid}-1`, nowMs));
+    say("memo-p1", "The first thing it said.", nowMs);
+    expect((await beat(hbBody({ sessionId: sid }))).status).toBe(200);
+    expect((await sentence()).text).toBe("The first thing it said.");
+
+    // THE ACCEPTED GAP, asserted rather than left implicit: a new sentence with
+    // NO usage-bearing row behind it — a synthetic or interrupt assistant line —
+    // does not move the key, so the memo keeps serving the old one until the
+    // next ordinary row lands. Measured on the production DB, 0.09% of sessions
+    // disagree this way; it is bounded by the next usage row and it is the price
+    // of not re-running the query for every live session on every poll.
+    say("memo-p2", "A synthetic line with no usage row.", nowMs + 1_000);
+    expect((await sentence()).text).toBe("The first thing it said.");
+
+    // ...and the moment a usage-bearing row moves `MAX(timestamp)`, the memo
+    // refreshes and the newest sentence is served — including the one it was
+    // holding back.
+    store.upsert(mrow(`${sid}-2`, nowMs + 2_000));
+    expect((await sentence()).text).toBe("A synthetic line with no usage row.");
   });
 
   test("/api/live carries `toolsThisTurn` for EVERY live session, with no prose join", async () => {

@@ -223,12 +223,18 @@ truncated). The tail read: walking backwards and stopping at the first hit, the
 half-line drop and the **boundary that lands exactly on a line start** (where
 dropping it would delete a whole record — 3 of 2,477 real agent transcripts at
 the 128 KB rung), no trailing newline, CRLF, and a read that FAILED being told
-apart from one that found nothing. The reader: the 32 KB → 128 KB ladder,
-sanitization and the one-line cap, the ownership guards (another session's line,
-another agent's, and the main loop's — which is the misattribution the whole
-mechanism must never produce), an unparseable timestamp and whitespace-only
-prose being skipped in favour of an older line, and a prose line wider than both
-rungs as a documented quiet miss. The cache: hit, re-read on growth, a
+apart from one that found nothing. The reader: the **three-rung** ladder
+(32 KB → 128 KB → 512 KB — the third rung landed in live-row v3 PR 4, with a
+fixture whose sentence is reachable on it and only on it), how the ladder is
+FOLDED (a rung at or below the last one *kept* is dropped, folded against the
+kept value rather than against the input neighbour, so a descending input cannot
+produce a ladder whose second pass reads fewer bytes than its first — and the
+sharp edge that collapsing the ladder takes all three knobs, since `finalBytes`
+keeps its own default), sanitization and the one-line cap, the ownership guards
+(another session's line, another agent's, and the main loop's — which is the
+misattribution the whole mechanism must never produce), an unparseable timestamp
+and whitespace-only prose being skipped in favour of an older line, and a prose
+line wider than every rung as a documented quiet miss. The cache: hit, re-read on growth, a
 remembered genuine miss, LRU eviction, never answering for a different agent,
 and — the one a reviewer found — an **errored read never being remembered**,
 since the memo key is (mtime, size) and nothing about an `EACCES` moves it, so a

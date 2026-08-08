@@ -442,6 +442,15 @@ four: **identity** (dot, project, age) / **title** / **what it is doing** /
 panel, which is the whole point of it — but its tracks become fractions of the
 phone's width instead of character counts.
 
+Since live-row v3 PR 4 there is a **fifth** line under most rows: the
+**sentence** (`.live-say` — what that session, loop or subagent last said), which
+is a line of its own at *every* width rather than something this block creates.
+All the phone query does to it is re-cut the indents to the 20px column
+everything else here uses. It stays **clamped to two lines**: 240 chars is ~4
+lines at 393px, so this is the width the clamp was chosen for, and it is turned
+off wholesale by the panel head's **narration** toggle for a reader who wants one
+line per row.
+
 **The rail is one track now** (live-row v3, see *The money rail* in
 [live-sessions.md](./live-sessions.md)): 83.1px, which a phone could afford. That
 does **not** retire this block, and the arithmetic says why — `.live-main`'s own
@@ -460,8 +469,8 @@ Two decisions worth knowing:
   is the scarce one. On a phone that inverts: rows rendered as `claud…` and
   `claude-…`, two sessions indistinguishable on the one panel whose job is to
   tell them apart.
-- **The attention message wraps instead of ellipsising** — the only string on
-  this panel allowed to. It is the hook's own words about what a session is
+- **The attention message wraps instead of ellipsising** — still the only string
+  on this panel allowed to run long, sentence line included. It is the hook's own words about what a session is
   blocked on, and clipped to `Claude needs your permission…` it costs the trip to
   the laptop the phone was meant to save.
 
@@ -585,9 +594,25 @@ the `/api/attention` → `applyDerived` → `notifyCommand` path and could push 
 real notification about a session that does not exist.
 
 It **cannot seed subagents**: the panel reads a session's agents from the DB
-(`store.liveSessionAgents`), not from any ingress. To look at a nested row, wrap
-`fetch` in the browser and edit the `/api/live` response — `renderLivePanel`
-builds the tree from whatever it is handed.
+(`store.liveSessionAgents`), not from any ingress.
+
+It **cannot seed a sentence** either (live-row v3 PR 4). `.live-say` is fed by
+`said`, which comes from the `message_text` table for a session's own loop and
+from a tail read of `agent-<id>.jsonl` for a subagent — neither of them
+reachable from a heartbeat. Every seeded row renders `said: null` at every
+width; that is a valid panel, not a regression.
+
+For either, drive `/api/live` from the browser instead. The geometry harness
+will hand you its own corpus in the exact wire shape — fanned-out sessions,
+sentences on all three actor kinds, and a 240-char cap-length one:
+
+```bash
+bun run scripts/measure-live-row.ts --dump-fixture /tmp/live.json
+```
+
+Wrap `fetch` and return that as the `/api/live` response — `renderLivePanel`
+builds the tree from whatever it is handed — and the picture then describes the
+same panel the harness's numbers do.
 
 When measuring, **assert the page is ready before trusting a number**: against a
 500MB DB the first paint takes ~14s, and a page still showing "Loading…" reports

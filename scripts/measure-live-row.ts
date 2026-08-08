@@ -25,12 +25,22 @@
 //     a per-child check cannot see it. This is "working 46m" sliced mid-glyph.
 //   * a CLIPPED PROJECT NAME — the row's only identity, and the one cell with
 //     no floor.
-//   * CLIPPED PROSE — the tool tail / sentence losing its summary.
+//   * CLIPPED PROSE — the `main loop` row's quiet cell, or the sentence line,
+//     losing text HORIZONTALLY.
 //
 // AN ELLIPSIS ON THE TITLE IS NOT A DEFECT. That cell is the designed elastic
 // one: a 47-character prompt summary in a 12ch floor is SUPPOSED to end in an
 // ellipsis, and counting it would report every healthy panel as broken. It is
 // measured and printed, never added up.
+//
+// NEITHER IS THE SENTENCE'S TWO-LINE CLAMP, on exactly the same logic, and the
+// `clamp` column exists so that exemption is a measured number rather than an
+// unexamined one. `-webkit-line-clamp: 2` is the sentence's designed elastic
+// behaviour — it cuts in HEIGHT, the full text is in the line's own tooltip,
+// and the corpus deliberately carries a 240-character (cap-length) sentence so
+// the column is exercised at every width. Reported for eyes; never summed. A
+// HORIZONTAL clip on the same node is a different thing — that is the layout
+// failing rather than the design engaging — and it still counts.
 //
 // HOW THE PANEL IS PINNED, which is the part a reader of these numbers has to
 // know, because "panel width" and "window width" have not been the same thing
@@ -68,6 +78,15 @@ export {};
 // `make test`: `scripts/` is inside the tsconfig include, so typing the fixture
 // as `Live` makes a drift in what `/api/live` serves a TYPE ERROR here instead
 // of a harness that quietly measures a shape the dashboard no longer sends.
+//
+// THAT GUARD IS ONLY AS STRONG AS THE TYPE, which is why live-row v3 PR 4's fix
+// round made the campaign's six fields REQUIRED `| null` rather than optional
+// (`said`, `toolsSince`, `toolsThisTurn` on a session; `toolCount`, `said`,
+// `toolsSince` on an agent). While they were optional this comment overclaimed:
+// a `routes.ts` that stopped emitting any of them would have typechecked
+// everywhere, here included, and this harness would have gone on measuring a
+// panel with no sentences and reported it as clean. `routes.ts` already emitted
+// all six unconditionally; the type now says so.
 import { optionalArg } from "./argv";
 import type { Live, LiveHost, LiveSession } from "../src/liveview";
 import { SPLIT_MAX, SPLIT_MIN, clampSplit } from "../src/split";
@@ -83,6 +102,15 @@ const keep = process.argv.includes("--keep");
 // and the only way to tell that apart from a chip pushing it over is to remove
 // the chips and re-measure. Run it alongside the ordinary run and diff.
 const hideChips = process.argv.includes("--hide-chips");
+// THE NARRATION-OFF ARM (live-row v3 PR 4). The sentence line is a preference
+// (`liveNarration`, default on), and "off" is a LAYOUT PROMISE the panel makes:
+// one line per row, every count still drawn. Measuring it means writing the pref
+// on the dashboard's own origin before the page paints — not display:none'ing
+// `.live-say`, which would leave the node in the DOM and measure a layout the
+// reader never gets. What this run reports is therefore a table with an empty
+// `sentence` column and the same `chips` column as the ordinary run; a run where
+// those two disagree is the promise broken.
+const narrationOff = process.argv.includes("--narration-off");
 
 // --------------------------------------------------------------- the corpus --
 // The prototype's rows, in the wire shape. Ages are relative to the run so the
@@ -162,6 +190,19 @@ const LIVE_FIXTURE: Live = {
           contextPct: 33,
           sessionCostUSD: 81.98,
           burnPerHour: null,
+          // AN IDLE ROW NARRATES TOO (live-row v3 PR 4): the sentence is a
+          // quotation carrying its own clock, so a loop showing what it signed
+          // off with is right rather than stale. It has no count — a told-idle
+          // turn cleared its anchor — which is exactly the row that proves the
+          // sentence line is not gated on the chip beside it.
+          said: {
+            text:
+              "Both skills reviewed. The collaboration doc and fable-orchestrate " +
+              "disagree in one place only, and I have written that up rather than " +
+              "changing either.",
+            atIso: iso(1_690_000),
+          },
+          toolsSince: null,
         }),
       ],
     }),
@@ -182,6 +223,16 @@ const LIVE_FIXTURE: Live = {
           toolName: "Bash",
           toolSummary: "bun test test/webclient.test.ts",
           toolsThisTurn: 12,
+          // The delegating loop's own sentence, on the `main loop` row's second
+          // line — the widest of the three indents this PR introduced (50px).
+          said: {
+            text:
+              "Waiting on two executors: the dashboard page and the acceptance-fix " +
+              "PR, then I will re-run the ledger backfill and check the two tables " +
+              "agree.",
+            atIso: iso(90_000),
+          },
+          toolsSince: 7,
           agents: [
             {
               agentId: "ag-1",
@@ -195,6 +246,18 @@ const LIVE_FIXTURE: Live = {
               toolName: "Bash",
               toolSummary: "Lengthen waits in the shoot script",
               description: "Implement PR B2 dashboard page",
+              // A SUBAGENT'S OWN SENTENCE (live-row v3 PR 4) — the row that
+              // could not have one before this PR, since `message_text` holds no
+              // sidechain prose. It sits at the same 50px as the `main loop`
+              // row's, one x per nesting level.
+              said: {
+                text:
+                  "The shoot script was racing the server: three of six frames " +
+                  "captured before the panel had painted. Lengthening the waits " +
+                  "fixed it.",
+                atIso: iso(120_000),
+              },
+              toolsSince: 4,
               // THE PER-AGENT COUNT (live-row v3 PR 2), on the corpus because
               // the chip is real width on the narrowest rows on the panel: a
               // subagent row carries a launch label AND a tool tail inside a box
@@ -215,6 +278,14 @@ const LIVE_FIXTURE: Live = {
               toolSummary: "Inspect Explore detector matches",
               description: "Implement acceptance-fix PR",
               toolCount: 7,
+              // A SATURATED counter beside a sentence: 64 stamps in a 64-stamp
+              // ring all landed after this line, so the tooltip must read "64 or
+              // more calls since" and never a confident 64.
+              said: {
+                text: "Re-running the suite with the fixture the reviewer asked for.",
+                atIso: iso(300_000),
+              },
+              toolsSince: 64,
             },
             // THE NULL-COUNT ROW, and it is in THIS block deliberately. It used
             // to be the finished agent of the collapsed session below, which
@@ -241,6 +312,13 @@ const LIVE_FIXTURE: Live = {
               toolSummary: "PIPELINE_MARKERS_SOURCE src/",
               description: "Review the marker contract",
               toolCount: null,
+              // THE SENTENCE-LESS AGENT, and it is the acceptance case that
+              // matters most: no resolvable file, or no prose in the window, must
+              // draw NO line at all — never a blank one, and never the parent's
+              // words on a child row. It keeps its tool tail and (here) its null
+              // count, so the only difference from its siblings is the sentence.
+              said: null,
+              toolsSince: null,
             },
           ],
         }),
@@ -288,6 +366,11 @@ const LIVE_FIXTURE: Live = {
               toolSummary: "src/livestate.ts",
               description: "review:correctness",
               toolCount: 9,
+              said: {
+                text: "The cold-ring guard is the half that was missing; measuring it now.",
+                atIso: iso(60_000),
+              },
+              toolsSince: 2,
             },
             {
               agentId: "ag-6",
@@ -302,6 +385,8 @@ const LIVE_FIXTURE: Live = {
               toolSummary: "bun test test/events.test.ts",
               description: "review:harness",
               toolCount: 4,
+              said: null,
+              toolsSince: null,
             },
           ],
         }),
@@ -319,6 +404,19 @@ const LIVE_FIXTURE: Live = {
           toolName: "Bash",
           toolSummary: "Backup, restart, backfill v3 markers and diff the two ledger tables",
           toolsThisTurn: 12,
+          // A COLLAPSED block, so the sentence and the count stay on the PARENT
+          // line — the deferral rule the tool tail already had, inherited. This
+          // is the widest `.live-marks` the panel ever draws (compacting chip
+          // aside): the count, the agents summary and no main-loop row to defer
+          // to.
+          said: {
+            text:
+              "Backfill is done and the two ledger tables agree on all 118 markers. " +
+              "Restarting the dashboard, then I will diff v2 against v3 on the same " +
+              "window.",
+            atIso: iso(3_700_000),
+          },
+          toolsSince: 0,
           agents: [
             {
               agentId: "ag-3",
@@ -332,6 +430,12 @@ const LIVE_FIXTURE: Live = {
               toolName: null,
               toolSummary: null,
               description: null,
+              // A FINISHED AGENT WITH NOTHING TO SAY, spelled out rather than
+              // omitted: the three campaign fields are required `| null` now, so
+              // the guard this fixture's `Live` type exists for actually binds.
+              toolCount: null,
+              said: null,
+              toolsSince: null,
             },
           ],
         }),
@@ -347,6 +451,27 @@ const LIVE_FIXTURE: Live = {
           toolName: "Read",
           toolSummary: "~/.claude/skills/fable-orchestrate/SKILL.md",
           toolsThisTurn: 3,
+          // THE ROW THE GATE LIFT EXISTS FOR: no subagents at all, so before
+          // this PR it was served `said: null` by two independent gates and drew
+          // a tool tail. It is a treeless session, so its sentence goes on the
+          // PARENT line at 26px.
+          //
+          // AND IT CARRIES THE CAP-LENGTH SENTENCE — EXACTLY 240 CHARACTERS,
+          // `SENTENCE_MAX_CHARS`, the longest string the server can ever serve
+          // in this field. Without one in the corpus the two-line clamp was
+          // never exercised at any width and the harness's clamp column would
+          // have been all zeroes on every arm, which is the same blindness as
+          // not measuring it. (Count it before editing this string; a 239 or a
+          // 241 measures a different question.)
+          said: {
+            text:
+              "--overnight already exists and does most of this, so before adding a flag I " +
+              "want to read what it actually skips: the handoff pause, the closing gate, or " +
+              "just the split check that would otherwise halt an unattended run at its own " +
+              "next merge.",
+            atIso: iso(920_000),
+          },
+          toolsSince: 1,
         }),
         sess({
           sessionId: "00000005-0000-4000-8000-000000000005",
@@ -363,6 +488,15 @@ const LIVE_FIXTURE: Live = {
           toolName: "Bash",
           toolSummary: "rm -rf node_modules/.cache",
           toolsThisTurn: 1,
+          // A BLOCKED row still shows what it said before it stopped, on the 20ch
+          // project label that is this corpus's worst identity cell. The count is
+          // beside the attention message in `.live-marks`, which is the squeeze
+          // the append order is documented for.
+          said: {
+            text: "Clearing the stale build cache before re-running the rounding suite.",
+            atIso: iso(130_000),
+          },
+          toolsSince: 0,
         }),
       ],
     }),
@@ -417,9 +551,30 @@ const SHIM = `
  * A fan-out of six was measured as one line. Both `.live-parent` and every
  * `.live-krow` are measured here, each against its own cells.
  *
- * `.said-text` is gone from the selector rather than kept as a placeholder: the
- * sentence renders as `.live-tool.said` (see `liveMainRow`), which the remaining
- * half already matches. There is no element with that class on the page.
+ * TWO PROSE CELLS ARE MEASURED, and they are different elements since live-row
+ * v3 PR 4. `.live-tool` is now only the `main loop` row's quiet cell (`waiting
+ * on 2 subagents` / `on Bash · waiting on 2`) — the tool tail came off every row
+ * in PR 4's fix round — and `.live-say` is THE SENTENCE LINE, which is not a
+ * cell on the row at all but a sibling line under it. Both clip from the right
+ * and both count as CLIPPED PROSE, because both carry the text a reader opened
+ * this panel to read.
+ *
+ * AND ONE THING IS MEASURED BUT NOT COUNTED: `sayOverflow`, the sentence running
+ * past its two-line clamp. See the note beside it — the clamp is the sentence's
+ * designed elastic behaviour, the same exemption the title's ellipsis and the
+ * launch label's already get, so it is reported for eyes rather than scored.
+ * A horizontal clip on the same node still counts.
+ *
+ * The selector was `.live-tool, .said-text` until PR 3 fixed half of it: there
+ * has never been a `.said-text` on this page (the shipped sentence was
+ * `.live-tool.said`, which the other half already matched), and the fix left the
+ * check pointing at a class that PR 4 then moved. It names the real one now.
+ *
+ * `.live-say` IS FOUND FROM THE BLOCK, NOT FROM THE ROW, and that is the one
+ * place this measurement cannot use `row.querySelector`: the sentence is a
+ * SIBLING of the row it belongs to (a child of `.live-row` for a session, of
+ * `.live-kid` for a `main loop` or agent row), so a row-scoped query would find
+ * nothing and report every sentence on the panel as absent.
  */
 const MEASURE = `
 (() => {
@@ -443,6 +598,16 @@ const MEASURE = `
       // The child row's own identity: its launch label, or "main loop".
       const label = row.querySelector(".live-kdesc");
       const tail = row.querySelector(".live-tool");
+      // THE SENTENCE LINE, off the row's PARENT — see the header. A parent row's
+      // sentence is the ".live-say" directly inside ".live-row"; a child row's is
+      // the one inside its own ".live-kid". ":scope >" keeps a session's sentence
+      // from being credited to its "main loop" row, and vice versa.
+      // NO BACKTICKS IN HERE: this comment lives inside the MEASURE template
+      // literal, and one would close it and break the whole rig (the same trap
+      // the stylesheet in src/server.ts documents for itself).
+      const say = row.parentElement
+        ? row.parentElement.querySelector(":scope > .live-say")
+        : null;
       const starved = clipped(main);
       // A SUPPRESSED REPEAT IS NOT A CLIPPED NAME. The project-once rule caps
       // the cell at zero width and leaves the text in the DOM (so the phone
@@ -451,9 +616,25 @@ const MEASURE = `
       // win as five new defects.
       const projClipped = !!proj && !proj.classList.contains("repeat") && clipped(proj);
       const tailClipped = clipped(tail);
+      const sayClipped = clipped(say);
+      // THE CLAMP, REPORTED AND NEVER COUNTED — the sentence running past its
+      // second line. It is measured on the VERTICAL axis because that is the
+      // axis the clamp works on: "-webkit-line-clamp: 2" cuts the box at two
+      // lines, so a longer sentence overflows in HEIGHT, not in width, and the
+      // horizontal check above cannot see it at all.
+      // WHY IT IS NOT A DEFECT: the two-line clamp is the sentence's DESIGNED
+      // elastic behaviour, exactly as the ellipsis is the title's and the launch
+      // label's — those are already reported-not-counted here for the same
+      // reason. The 240-char server cap is ~1 line at 1006px and ~2 at 780px, so
+      // the clamp is the floor under a phone rather than a routine cut, and the
+      // full text is in the line's own tooltip whatever it does. What IS a
+      // defect is a HORIZONTAL clip, which means the layout failed rather than
+      // the design engaging: that is "sayClipped" above and it still counts.
+      const sayOverflow = !!say && say.scrollHeight > say.clientHeight + 1;
       if (starved) defects++;
       if (projClipped) defects++;
       if (tailClipped) defects++;
+      if (sayClipped) defects++;
       rows.push({
         parent,
         name: parent
@@ -473,6 +654,22 @@ const MEASURE = `
         titleEllipsis: clipped(title),
         labelEllipsis: clipped(label),
         hasTail: !!tail,
+        hasSay: !!say,
+        sayClipped,
+        sayOverflow,
+        // WHAT ".live-marks" IS DOING, on the row where it exists. It is the
+        // parent line's second cell — the compacting chip, the honesty markers,
+        // the count and the attention message — and since live-row v3 PR 4 it
+        // carries the COUNT that the tool tail used to render for it. It clips
+        // from the right by design (that is its job), so this is REPORTED and
+        // never counted: what would be a defect is main's own starvation, which
+        // is already measured. The width is what a reader of these numbers wants
+        // when a chip goes missing at one width and not another.
+        marksPx: Math.round(
+          row.querySelector(".live-marks")
+            ? row.querySelector(".live-marks").getBoundingClientRect().width
+            : 0,
+        ),
         // HOW MANY CHIPS THIS ROW DREW (".live-since": the count, the wait, or
         // both). Reported, never counted as a defect — it is the evidence that
         // the corpus actually exercises live-row v3 PR 2 at this width, which
@@ -643,6 +840,10 @@ interface RunResult {
     titleEllipsis: boolean;
     labelEllipsis: boolean;
     hasTail: boolean;
+    hasSay: boolean;
+    sayClipped: boolean;
+    sayOverflow: boolean;
+    marksPx: number;
     chips: number;
   }[];
   documentPx: number;
@@ -697,6 +898,14 @@ try {
 
   async function writeSplit(frac: number): Promise<void> {
     await cdp.eval(`localStorage.setItem("splitRowTop", ${JSON.stringify(String(frac))})`);
+    // Written beside the split and on every write, for the same origin reason:
+    // both prefs have to exist before the page's own script reads them, and the
+    // reload that follows is what makes either take effect.
+    await cdp.eval(
+      narrationOff
+        ? `localStorage.setItem("liveNarration", "0")`
+        : `localStorage.removeItem("liveNarration")`,
+    );
   }
 
   async function measure(): Promise<Omit<RunResult, "label" | "mode" | "target" | "viewport" | "splitPref">> {
@@ -769,6 +978,9 @@ try {
   // panel IS the window; at <= 560px the phone block restacks the row. The
   // stored fraction is left where it is precisely to show it does nothing here.
   await setViewport(560, 900);
+  // The split pref is left where it is (it does nothing below 1100px), but the
+  // narration pref is not a split and still has to be right for this run.
+  await writeSplit(clampSplit(1006 / perFrac));
   await load();
   const phone = await measure();
   results.push({
@@ -791,12 +1003,13 @@ try {
   for (const r of results) {
     console.log(
       `${r.label}  ·  viewport ${r.viewport}  ·  ${r.splitPref}  ·  ` +
+      `narration ${narrationOff ? "OFF" : "on"}  ·  ` +
         `panel measured ${r.achievedPanelPx}px  ·  document ${r.documentPx}px`,
     );
     console.log(
-      `  ${pad("row", 24)}${num("main", 7)}${num("rail", 7)}  ` +
-        `${pad("identity", 10)}${pad("project", 10)}${pad("prose", 10)}${pad("elastic", 10)}` +
-        `${pad("chips", 6)}`,
+      `  ${pad("row", 24)}${num("main", 7)}${num("marks", 7)}${num("rail", 7)}  ` +
+        `${pad("identity", 10)}${pad("project", 10)}${pad("tail", 10)}${pad("sentence", 10)}` +
+        `${pad("clamp", 10)}${pad("elastic", 10)}${pad("chips", 6)}`,
     );
     for (const row of r.rows) {
       // Child rows are indented in the report the way they are on the panel, so
@@ -806,10 +1019,13 @@ try {
         : "  └ " + row.name;
       console.log(
         `  ${pad(name.slice(0, 23), 24)}` +
-          `${num(row.mainPx, 7)}${num(row.railPx, 7)}  ` +
+          `${num(row.mainPx, 7)}${num(row.marksPx, 7)}${num(row.railPx, 7)}  ` +
           `${pad(row.parent ? (row.starved ? "STARVED" : "ok") : "—", 10)}` +
           `${pad(row.parent ? (row.projClipped ? "CLIPPED" : "ok") : "—", 10)}` +
           `${pad(row.hasTail ? (row.tailClipped ? "CLIPPED" : "ok") : "—", 10)}` +
+          `${pad(row.hasSay ? (row.sayClipped ? "CLIPPED" : "ok") : "—", 10)}` +
+          // REPORTED, NEVER SUMMED — the clamp doing its job, not a failure.
+          `${pad(row.hasSay ? (row.sayOverflow ? "over-2ln" : "fits") : "—", 10)}` +
           `${pad(row.titleEllipsis || row.labelEllipsis ? "ellipsis" : "ok", 10)}` +
           `${pad(row.chips ? String(row.chips) : "—", 6)}`,
       );

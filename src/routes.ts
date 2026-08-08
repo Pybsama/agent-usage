@@ -24,7 +24,12 @@
 
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { SENTENCE_MAX_CHARS } from "./agent-prose";
+import {
+  AgentProseReader,
+  agentProseKey,
+  MAX_AGENTS_PER_POLL,
+  SENTENCE_MAX_CHARS,
+} from "./agent-prose";
 import { clampInt, json, positiveIntParam, readBoundedJson } from "./http";
 import {
   buildLimits,
@@ -55,7 +60,7 @@ import {
   mapPool,
   PREVIEW_CONCURRENCY,
 } from "./transcripts";
-import type { MetricsRow, SqliteStore } from "./store";
+import type { LiveAgent, MetricsRow, SqliteStore } from "./store";
 import { UNATTRIBUTED_PARENT } from "./store";
 import type { RootConfig } from "./scan";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
@@ -92,6 +97,7 @@ import {
 import type { ReaperReports } from "./reaper";
 import {
   agentLiveState,
+  agentToolsSinceAnchor,
   agentWindowMs,
   applyHookEvent,
   hasFinishedHint,
@@ -175,39 +181,6 @@ const CALIBRATE_MAX_BYTES = 1024;
  * different width than the row below it for no reason a reader could see.
  */
 const SAID_MAX_CHARS = SENTENCE_MAX_CHARS;
-/**
- * How many lines `GET /api/session-prose` serves — the narration log's depth.
- *
- * FIFTY, and the number is a reading limit rather than a storage one. The log
- * opens under a live row that is already on a 10 s poll, so its job is "what
- * has this loop been saying", not "everything it ever said": the heaviest
- * sessions in the corpus hold 228-338 assistant rows, and a twisty that
- * unrolled 338 lines under one session would push every other host off the
- * page — the same argument `LIVE_AGENT_EXPANDED_MAX` makes about subagent rows.
- * Fifty lines of a delegating loop is several hours of narration. (The reading
- * limit is only half of that promise. Measured with a full 50 served, the log
- * itself is 992px at 1400 and 1829px at 393 — so the panel also SCROLLS it, at
- * 380px, which is 19 lines and 10 lines respectively. See `.live-prose` in the
- * sheet: this cap bounds what is served, that one bounds what is shown.)
- *
- * It is also the re-fetch's budget: an open log re-reads all 50 whenever a
- * newer sentence lands, because the panel's own tick usually carries several
- * sentences at once and a prepend of the newest would silently drop the ones
- * between (measured over the corpus's main-loop prose: 63.5 % of consecutive
- * sentences are less than one ingest tick apart).
- *
- * WHAT THE RE-READ ACTUALLY COSTS, since this cap does not bound it: the
- * `LIMIT` is applied last, not walked off an index. `EXPLAIN QUERY PLAN` on the
- * production database is `SEARCH message_text USING INDEX
- * idx_message_text_session (session_id=?)` plus `USE TEMP B-TREE FOR ORDER BY`
- * — the index has only `session_id` in it, so every one of that session's
- * assistant rows is read and sorted and the 50 are taken off the top. That is
- * cheap because a SESSION is small, not because the limit is: 338 rows at the
- * corpus's worst, 1 ms measured. It is the session's row count that would have
- * to grow by orders of magnitude before "read it again" stopped beating
- * "reconcile it", and this cap would not move that at all.
- */
-const PROSE_MAX_LINES = 50;
 /**
  * Server-chosen bucket size (minutes) for a RESOLVED window span, so each
  * window toggle lands on a readable column count: ≤1h → 2-min buckets (30
@@ -451,6 +424,18 @@ export type RouteEntry = Partial<Record<"GET" | "POST", RouteHandler>> & {
 export type RouteTable = Map<string, RouteEntry>;
 
 /**
+ * One live subagent with the verdict `/api/live` reached about it — running, or
+ * briefly-visible just-finished. A DROPPED agent never gets one of these.
+ *
+ * Named because the verdicts are now computed in a pass of their own, above the
+ * row loop: the per-agent sentence read is one capped pass over the whole poll,
+ * so it has to see every agent that will be drawn before the first row is built.
+ */
+type LiveAgentWithState = LiveAgent & {
+  agentState: NonNullable<ReturnType<typeof agentLiveState>>;
+};
+
+/**
  * What this entry would put in an `Allow` header — the methods it implements,
  * plus HEAD when the GET handler is safe to reach that way.
  *
@@ -565,6 +550,18 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // on every scrape it would not be.
   let transportCache: { hosts: Array<{ host: string; sec: number }>; at: number } | null =
     null;
+  // THE PER-AGENT SENTENCE READER, one per server because its mtime cache is the
+  // whole reason it is an object (see `AgentProseReader`). Built here rather than
+  // per request for the same reason `rowsCache` is: a reader constructed inside
+  // the handler would start cold on every 10 s poll and turn a cache into an
+  // allocation.
+  const agentProse = new AgentProseReader({ sourceBase });
+  /** Has the per-agent sentence cap been reported? See the `shed` note below. */
+  let proseShedWarned = false;
+  // WHAT EACH LIVE SESSION'S MAIN LOOP LAST SAID, memoized per session against
+  // the activity span's `lastIso` — see `SAID_MEMO_NOTE` at the `/api/live`
+  // batch, which is where the key's one accepted gap is stated.
+  const saidMemo = new Map<string, { key: string; said: { text: string; atIso: string } | null }>();
   // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
   // so they never pay the bundle cost.
   let clientJs: string | null = null;
@@ -921,51 +918,6 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           : { mainToolCounts: read.mainToolCounts }),
         truncation: { byBytes: read.byBytes },
         filesMissing: read.filesMissing,
-      });
-    },
-  });
-  table.set("/api/session-prose", {
-    GET: (req, q) => {
-      // ONE session's NARRATION LOG: what its main loop said, newest first,
-      // capped at `PROSE_MAX_LINES`. The live panel's `main loop` row shows the
-      // head of this list as its tail (`said` on `/api/live`); the row's own
-      // twisty opens the rest, fetched on expand and never in bulk — no poll
-      // touches this route, and a panel nobody expands never calls it.
-      //
-      // A READ OF THE CORPUS, not of a transcript, and that is what makes it
-      // cheap enough to hang off a twisty: its siblings on this table
-      // (`/api/session-prompts`, `/api/session-tools`, `/api/session-agent`)
-      // all re-read JSONL off disk, which is why they are async and fail-soft
-      // with `available` + `reason`. This one is a single indexed SELECT, so it
-      // has no partial answer to describe and no shape to apologise with.
-      //
-      // 404 ON A SESSION WITH NO ROWS, the same 404 every other session route
-      // answers — and here it doubles as the membership check, since there is
-      // no separate probe: a session id with no assistant prose is either not a
-      // session or not one this dashboard has ingested, and both are "nothing
-      // to open".
-      //
-      // SANITIZED EXACTLY LIKE `said`, line for line: one `sanitizeOneLine`
-      // pass at `SAID_MAX_CHARS`, so a line in the log and the same line on the
-      // row above it are byte-identical rather than merely similar. Lines that
-      // sanitize to nothing are DROPPED rather than served as empty strings —
-      // a blank row in a log is a line the reader cannot account for.
-      const id = q.get("id");
-      if (!id) return json({ error: "id is required" }, 400);
-      const rows = store.sessionProse(id, PROSE_MAX_LINES);
-      if (!rows.length) return json({ error: "session not found" }, 404);
-      return json({
-        sessionId: id,
-        generatedAt: new Date().toISOString(),
-        // `atIso` is copied verbatim from the JSONL by ingest and defaults to
-        // `""` there, so a line this server cannot date is dropped too: the log
-        // is a column of clocks, and a row with no clock in it is the one thing
-        // the column cannot show.
-        lines: rows.flatMap((r) => {
-          const text = sanitizeOneLine(r.text, SAID_MAX_CHARS);
-          if (text === null || !Number.isFinite(Date.parse(r.atIso))) return [];
-          return [{ text, atIso: r.atIso }];
-        }),
       });
     },
   });
@@ -2066,16 +2018,30 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     // answers HEAD here with 405 + `Allow: GET`.
     headOk: false,
     GET: async (req, q) => {
-      // Every session currently heartbeating, grouped by host. Read-only over
-      // the in-memory store plus TWO batched queries for the whole payload
-      // (activity spans, live subagents) and, per session, one indexed point
-      // lookup for attribution and — for the ones that aren't folded-away
-      // ghosts — one session-scoped scan for burn. Anything per-session that
-      // could be batched has been: this runs every 10s per open browser.
-      // The burn query is NOT a point lookup: it
-      // seeks `idx_messages_session` to the session and walks all of its rows,
-      // applying the timestamp range as a filter (confirmed by EXPLAIN), which
-      // is why it is skipped for the long-idle majority.
+      // Every session currently heartbeating, grouped by host — and THE BUDGET
+      // THIS HANDLER SPENDS TO SAY SO, which is what this note is for: it runs
+      // every 10 s per open browser, so the shape of the work is a contract and
+      // not an implementation detail. It is:
+      //
+      //   * the in-memory live store, folded — free;
+      //   * THREE batched queries for the whole payload — activity spans, live
+      //     subagents, and (live-row v3 PR 4) the main-loop sentences, that last
+      //     one asked only for the sessions whose `lastIso` moved since the
+      //     previous poll (`saidMemo`);
+      //   * per session, one indexed point lookup for attribution, and — for the
+      //     ones that aren't folded-away ghosts — one session-scoped scan for
+      //     burn. That burn query is NOT a point lookup: it seeks
+      //     `idx_messages_session` and walks all of that session's rows,
+      //     applying the timestamp range as a filter (confirmed by EXPLAIN),
+      //     which is why it is skipped for the long-idle majority;
+      //   * BOUNDED DISK TAIL READS, at most `MAX_AGENTS_PER_POLL` of them, for
+      //     the per-agent sentences. This route's old "read-only, no disk I/O"
+      //     line stopped being true in that same PR, deliberately and in one
+      //     merge — the three bounds that keep it safe (windowed, cached,
+      //     capped) are stated at `AgentProseReader` and again at the call site
+      //     below. Measured worst case ~10.7 ms for an uncached 32-agent poll.
+      //
+      // Anything per-session that could be batched has been.
       //
       // Attribution is deliberately DB-first: `project` is the same normalized
       // string every other panel groups by, taken from the session's own rows
@@ -2105,42 +2071,195 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         live.map((r) => r.sessionId),
         new Date(nowMs - agentWindowMs(maxLagMs)).toISOString(),
       );
-      // ...and ONE more for what each DELEGATING session's main loop last SAID,
-      // on the same budget rule. This is the `main loop` row's narration.
+      // ...and ONE more for what EVERY live session's main loop last SAID, on
+      // the same budget rule. This is the sentence line under every row.
       //
-      // FILTERED to the sessions that have agents, which is the only block that
-      // draws a main-loop row at all (`nests = !folded && agents.length > 0`,
-      // `liveview.ts`). Two reasons, and the second is the load-bearing one:
+      // BOTH `said` GATES ARE LIFTED HERE (live-row v3 PR 4), together, in the
+      // merge that also renders the field. They had to move together: this query
+      // filter and the `agents.length === 0` half of the emission gate below
+      // each independently forced `said: null` on a non-delegating row, so
+      // lifting either alone would have changed nothing a reader could see. What
+      // the lift buys is the campaign's whole point — one uniform sentence line
+      // for all three actors (session, main loop, subagent) instead of narration
+      // that only delegating sessions got. Cost, measured on the production DB:
+      // ~0.010 ms per added ghost row, ~1.0 ms per added heavy one.
       //
-      //  1. It cuts the query set to a small minority of live rows — 1 of 8 on
-      //     this machine right now — and this query costs ~1 ms per HEAVY
-      //     session (300+ assistant rows), every 10s per open browser.
-      //  2. It stops shipping MODEL PROSE over an unauthenticated route for
-      //     rows that provably cannot render it. `/api/live` was, until this
-      //     field, the one live route serving no verbatim transcript content;
-      //     the narrowest set that still works is the right one to join on.
+      // THE `folded` HALF STAYS, in the emission gate below: a days-idle ghost
+      // keeps its one line and narrates nothing. `folded` is computed per session
+      // ~90 lines down, long after this batch is issued, so it cannot narrow the
+      // QUERY — it narrows the EMISSION, exactly as it did before.
       //
-      // Deliberately NOT the `folded`-only skip `burnPerHour` uses: `folded` is
-      // computed per session ~90 lines below, long after this batch is issued,
-      // so it cannot narrow the QUERY. It narrows the EMISSION instead — see
-      // `said` in the row literal.
+      // SAID_MEMO_NOTE — THE MITIGATION, and its one stated gap. Widening the set
+      // from "delegating sessions" to "every live session" multiplies a ~1 ms
+      // grouped MAX over `message_text` by the row count, every 10 s, per open
+      // browser. So the answer is memoized per session and only the sessions
+      // whose key MOVED are put in the id list: one batched call still, with a
+      // shorter list.
       //
-      // DECIDED, NOT DEFERRED: the treeless row (a main-loop line for a session
-      // with no subagents) is happening. Live-row v3 PR 3 settled the scope —
-      // agents AND every non-folded live session — and PR 4 lands it. What that
-      // takes is unchanged and is the reason this note sits here: BOTH gates
-      // have to lift together, this query filter and the `agents.length === 0`
-      // half of the `said` emission gate below, because lifting either alone
-      // still sends those rows `said: null`. The `folded` half STAYS, so a
-      // days-idle ghost keeps narrating nothing. Cost of the lift, measured on
-      // the production DB: ~0.010 ms per added ghost row, ~1.0 ms per added
-      // heavy one. Written up in `docs/live-sessions.md` (scope) and
-      // `docs/api.md` (the exposure it widens, accepted deliberately).
-      const proseBySession = store.sessionsLastProse(
-        live
-          .filter((r) => (agentsBySession.get(r.sessionId) ?? []).length > 0)
-          .map((r) => r.sessionId),
+      // KEYED ON `sessionActivitySpans`' `lastIso` — MAX(timestamp) over
+      // `messages` — and NOT on the payload's `lastActiveAtMs`. That field's
+      // clock FREEZES outside `WORKING_WINDOW_MS`, so an idle row would key on a
+      // constant and be served its sentence from this memo forever: precisely the
+      // rows this design keeps sentences on.
+      //
+      // THE GAP, accepted and bounded: `lastIso` is a MAX over `messages` while
+      // `said` reads `message_text`. A synthetic or interrupt assistant line
+      // moves the sentence without moving the key, so a stale sentence survives
+      // until the next USAGE-BEARING row lands. Measured on the production DB:
+      // 0.09% of sessions disagree.
+      // THE EMPTY STRING MERGES TWO NULLS ON PURPOSE: no span row at all (a
+      // brand-new session, or one whose rows have not been ingested yet) and a
+      // span row whose `lastIso` is null. Both mean the same thing to this memo
+      // — "this session has no `messages` rows to have said anything in" — so
+      // both must key to the same value, and both correctly stop keying the
+      // moment a first row lands. A `??` per null would have made them two keys
+      // for one state and re-queried the emptiest sessions every poll.
+      const saidKeyFor = (id: string): string => spans.get(id)?.lastIso ?? "";
+      const saidStale = live.filter((r) => {
+        const memo = saidMemo.get(r.sessionId);
+        return memo === undefined || memo.key !== saidKeyFor(r.sessionId);
+      });
+      const proseBySession = store.sessionsLastProse(saidStale.map((r) => r.sessionId));
+      for (const r of saidStale) {
+        const prose = proseBySession.get(r.sessionId);
+        // SANITIZED INTO THE MEMO, not on the way out of it: the cap and the
+        // control-character strip are a pure function of the text, so paying them
+        // once per CHANGE rather than once per poll is free, and it keeps one
+        // `sanitizeOneLine` call on the path (a second would re-cap and eat the
+        // ellipsis).
+        const text = prose ? sanitizeOneLine(prose.text, SAID_MAX_CHARS) : null;
+        saidMemo.set(r.sessionId, {
+          key: saidKeyFor(r.sessionId),
+          // `atIso` is the one field here with no ingress validation —
+          // `message_text.timestamp` is NOT NULL but copied verbatim from the
+          // JSONL, defaulting to `""` (`parse.ts`). Unparseable drops the whole
+          // field, so a consumer doing `Date.parse(said.atIso)` never gets NaN.
+          said:
+            prose && text !== null && Number.isFinite(Date.parse(prose.atIso))
+              ? { text, atIso: prose.atIso }
+              : null,
+        });
+      }
+      // The memo is keyed by session id and fed by an unauthenticated ingress, so
+      // it is pruned against the live set on every poll rather than left to grow
+      // for the life of the process — the same rule `pruneLiveExpansion` applies
+      // to the client's own per-session state, for the same reason.
+      if (saidMemo.size > live.length) {
+        const beating = new Set(live.map((r) => r.sessionId));
+        for (const id of [...saidMemo.keys()]) if (!beating.has(id)) saidMemo.delete(id);
+      }
+      // THE PER-AGENT VERDICTS, computed for every live session BEFORE the row
+      // loop rather than inside it — because the per-agent sentence read below is
+      // ONE capped pass over the whole poll, and it needs to know every agent
+      // that will be drawn before it can shed a stable subset (see
+      // `AgentProseReader.read`: the shed order is part of the contract).
+      //
+      // Each agent is judged against ITS OWN session's host lag: running, briefly
+      // visible just-finished, or dropped. The running ones are the third signal
+      // behind the session's dot — the one that keeps a session whose main loop
+      // is blocked delegating from reading idle on flat counters.
+      const liveAgentsBySession = new Map<string, LiveAgentWithState[]>();
+      for (const rec of live) {
+        const lagMs = lagFor(rec.host).lagMs;
+        liveAgentsBySession.set(
+          rec.sessionId,
+          (agentsBySession.get(rec.sessionId) ?? []).flatMap((a) => {
+            const agentState = agentLiveState(
+              Date.parse(a.lastActivityIso),
+              a.finishedAt === null ? null : Date.parse(a.finishedAt),
+              lagMs,
+              nowMs,
+            );
+            return agentState === null ? [] : [{ ...a, agentState }];
+          }),
+        );
+      }
+      // ...and WHAT EACH OF THOSE SUBAGENTS LAST SAID, off the end of its own
+      // `agent-<id>.jsonl` — the one narration on this panel that cannot come
+      // from the database, because `message_text` holds main-loop prose only
+      // (`messageTextsFromEntry` drops sidechain entries by contract).
+      //
+      // THIS IS WHERE `/api/live`'S "NO DISK I/O" INVARIANT ENDS, deliberately
+      // and in this merge. The three bounds that make it safe on a 10 s poll are
+      // `AgentProseReader`'s and are stated there: windowed (a tail read costs
+      // its window, not the file), cached (an agent that has not written since
+      // the last poll costs one `stat`), capped (`MAX_AGENTS_PER_POLL`, shed in a
+      // stated order, `PREVIEW_CONCURRENCY` lanes wide). Measured worst case:
+      // ~10.7 ms for an uncached 32-agent poll.
+      //
+      // THE FILE COMES FROM `liveAgentFiles` AND NOWHERE ELSE. An agent with no
+      // own transcript has no row there and therefore no target here, which is
+      // the rule that makes "the parent's prose on a child row" impossible rather
+      // than merely unlikely — see that method, and the `isSidechain` gate inside
+      // the reader that closes the same door from the other side.
+      //
+      // FOLDED SESSIONS ARE NOT EXCLUDED HERE, AND THAT IS A BOUNDS ARGUMENT
+      // RATHER THAN AN OVERSIGHT. A folded ghost's agents draw nothing — the row
+      // loop below discards their sentences at `folded ? null` — so any target
+      // one contributed would be work done and thrown away, and worse, it would
+      // occupy one of `MAX_AGENTS_PER_POLL`'s 32 slots and could shed an agent
+      // that IS drawn. It cannot happen today, twice over:
+      //
+      //   * `agentLiveState` (applied one block up, building
+      //     `liveAgentsBySession`) drops any agent quiet longer than
+      //     `WORKING_WINDOW_MS` (90 s) + host lag, or `AGENT_LINGER_MS` (3 min)
+      //     + lag once returned — ~5.5 min at the worst observed lag, against
+      //     `IDLE_FOLD_MS`'s 30 minutes of session quiet. A session cannot be
+      //     folded and still have an agent in this list.
+      //   * a running agent feeds `runningAgentCount` into `deriveLiveState`,
+      //     which reads the session `working` — so it never reaches the fold.
+      //
+      // WHY THE COMMENT RATHER THAN THE GUARD: `folded` needs `derived`, which
+      // is computed per row inside the loop below (and `applyDerived` mutates
+      // `rec` as it goes), so excluding here would mean hoisting the whole
+      // derive pass above the pair list. THE TWO BOUNDS ARE TUNED IN DIFFERENT
+      // FILES AND FOR DIFFERENT REASONS — 30 min of fold in `livestate.ts`,
+      // 90 s/3 min of agent visibility beside it, 32 slots in `agent-prose.ts`.
+      // If `IDLE_FOLD_MS` is ever cut toward the agent window (or the agent
+      // window widened toward it), this stops being unreachable and the hoist
+      // becomes the fix. That is the load-bearing half of this note.
+      const agentFileByKey = new Map<string, string>();
+      for (const f of store.liveAgentFiles(
+        [...liveAgentsBySession].flatMap(([sessionId, as]) =>
+          as.map((a) => ({ sessionId, agentId: a.agentId })),
+        ),
+      )) {
+        agentFileByKey.set(agentProseKey(f.sessionId, f.agentId), f.file);
+      }
+      const prose = await agentProse.read(
+        [...liveAgentsBySession].flatMap(([sessionId, as]) =>
+          as.flatMap((a) => {
+            const file = agentFileByKey.get(agentProseKey(sessionId, a.agentId));
+            return file === undefined
+              ? []
+              : [{ sessionId, agentId: a.agentId, file, lastActivityIso: a.lastActivityIso }];
+          }),
+        ),
       );
+      // THE ONE BOUND THAT IS INVISIBLE IN THE PAYLOAD, said out loud ONCE.
+      // `filesRead`, `cacheHits` and `retries` are cost — they show up as
+      // latency, which is observable from outside. `shed` is different: it means
+      // some agent that IS on the panel got no sentence for no reason a reader
+      // can see, and the row renders exactly as it does for an agent that simply
+      // has not spoken. Nothing else would ever say so.
+      //
+      // ONCE PER PROCESS, not per poll: this route runs every 10 s per open
+      // browser, and a cap that is being hit is being hit continuously — a line
+      // per poll would be a log flood that says one thing. The flag is
+      // deliberately never reset; the message is "this deployment has crossed
+      // the cap", which is a tuning fact, not an incident.
+      if (prose.shed > 0 && !proseShedWarned) {
+        proseShedWarned = true;
+        console.warn(
+          `[live] per-agent sentence cap reached: ${prose.shed} of ` +
+            `${prose.shed + MAX_AGENTS_PER_POLL} live agents were shed this poll and will ` +
+            `render without a sentence. The shed order is stable (least-recently-active ` +
+            `first), so the same rows are affected until the fan-out changes. Raise ` +
+            `MAX_AGENTS_PER_POLL in agent-prose.ts if this is now the normal shape. ` +
+            `Logged once per process.`,
+        );
+      }
+      const agentSentences = prose.sentences;
       const byHost = new Map<string, Record<string, unknown>[]>();
       // A HOST WITH A REAPER BUT NO LIVE SESSIONS IS STILL A HOST. The groups
       // below are built from live records, so a machine whose sessions have all
@@ -2181,19 +2300,10 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // `working`, so an over-generous lag costs a late idle, while a
         // too-tight one calls live work dead.
         const hostLag = lagFor(rec.host);
-        // This session's agents, each given a verdict against ITS host's lag
-        // allowance: running, briefly-visible just-finished, or dropped. The
-        // running ones are the third signal — the one that keeps a session whose
-        // main loop is blocked delegating from reading idle on flat counters.
-        const agents = (agentsBySession.get(rec.sessionId) ?? []).flatMap((a) => {
-          const agentState = agentLiveState(
-            Date.parse(a.lastActivityIso),
-            a.finishedAt === null ? null : Date.parse(a.finishedAt),
-            hostLag.lagMs,
-            nowMs,
-          );
-          return agentState === null ? [] : [{ ...a, agentState }];
-        });
+        // This session's agents with their verdicts, from the pass above — see
+        // `liveAgentsBySession`, which had to run before the row loop so the
+        // sentence read could cap and shed over the whole poll at once.
+        const agents = liveAgentsBySession.get(rec.sessionId) ?? [];
         const runningAgentCount = agents.filter(
           (a) => a.agentState === "running",
         ).length;
@@ -2227,17 +2337,20 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         const sessionDurationMs = rec.latest?.sessionDurationMs ?? null;
         const folded = isFoldedIdle(derived, sessionDurationMs, nowMs);
         // What this session's main loop last SAID, and how many tool calls it
-        // has made since — computed together, ABOVE the row literal, because
+        // has made since — read out of the memo ABOVE the row literal, because
         // the second is meaningless without the first and both must answer to
         // one gate. Restating the gate twice inside the literal is how the two
         // fields would eventually disagree about which rows get narration.
-        const said = (() => {
-          if (folded || agents.length === 0) return null;
-          const prose = proseBySession.get(rec.sessionId);
-          if (!prose || !Number.isFinite(Date.parse(prose.atIso))) return null;
-          const text = sanitizeOneLine(prose.text, SAID_MAX_CHARS);
-          return text === null ? null : { text, atIso: prose.atIso };
-        })();
+        //
+        // THE GATE IS NOW `folded` AND NOTHING ELSE (live-row v3 PR 4). The
+        // `agents.length === 0` half is gone with the query filter it partnered:
+        // every non-folded live session gets its sentence, delegating or not.
+        // What the fold keeps out is a ghost — a row whose whole job is to be one
+        // quiet line — and it keeps the COUNT out with it on the client, since
+        // `Stop` nulls the turn anchor but a decay to idle does not, and a folded
+        // ghost printing `12 tools` beside `idle 4h` would be narrating a turn
+        // that ended hours ago.
+        const said = folded ? null : (saidMemo.get(rec.sessionId)?.said ?? null);
         byHost.set(rec.host, byHost.get(rec.host) ?? []);
         byHost.get(rec.host)!.push({
           sessionId: rec.sessionId,
@@ -2298,32 +2411,24 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           toolName: derived.lastToolName,
           toolSummary: derived.lastToolSummary,
           // What this session's main loop last SAID, as the model wrote it —
-          // the narration the `main loop` row uses instead of the tool tail
-          // above, which names what is being touched and never what for.
+          // the sentence line under this row, and the one thing on the panel
+          // that says what the work is FOR rather than which file it touched.
           //
-          // Gated on the client's `nests` (`!folded && agents.length > 0`,
-          // `liveview.ts`) restated, not shared: the two `folded`s run on
-          // different clocks (`isFoldedIdle` here, `liveFolds` there) and can
-          // disagree at the `IDLE_FOLD_MS` boundary, so this is the same RULE,
-          // not the same verdict. `agents.length` is the load-bearing half —
-          // the batch above is filtered on the wider pre-fold `agentsBySession`,
-          // since `folded` does not exist yet at that point. `folded ||` is
-          // unreachable today (folding needs 30 min quiet, `agents` needs
-          // activity inside `agentWindowMs` — 3 min plus that host's signal
-          // lag, so 4.25 min local / 5.5 min on a pushed remote) and kept
-          // because those two bounds are tuned separately.
+          // GATED ON `folded` ALONE (live-row v3 PR 4). The old second half,
+          // "only a session with subagents", went with the query filter above:
+          // every non-folded live session narrates now, which is the campaign's
+          // whole point. The fold is restated rather than shared — the two
+          // `folded`s run on different clocks (`isFoldedIdle` here, `liveFolds`
+          // in `liveview.ts`) and can disagree at the `IDLE_FOLD_MS` boundary, so
+          // this is the same RULE and not the same verdict, and a non-folded
+          // block with `said: null` (no ingested prose yet) stays ordinary.
           //
-          // SANITIZED, not merely escaped, in exactly ONE call: a text node
-          // covers HTML (which is why `toolSummary` is raw) but not the C0
-          // controls and BIDI overrides that let a line forge the rows around
-          // it, and ingest strips only the two snippet markers. A second
-          // `sanitizeOneLine` would re-cap and eat the ellipsis. Null for an
-          // all-whitespace result is the no-prose null: fall to the tool tail.
-          //
-          // `atIso` is the one field here with no ingress validation —
-          // `message_text.timestamp` is NOT NULL but copied verbatim from the
-          // JSONL, defaulting to `""` (`parse.ts`). Unparseable drops the whole
-          // field: a consumer doing `Date.parse(said.atIso)` never gets NaN.
+          // SANITIZED, not merely escaped, in exactly ONE call, up in the memo: a
+          // text node covers HTML (which is why `toolSummary` is raw) but not the
+          // C0 controls and BIDI overrides that let a line forge the rows around
+          // it, and ingest strips only the two snippet markers. Null for an
+          // all-whitespace result is the no-prose null: the row draws no sentence
+          // line at all.
           said,
           // How many MAIN-LOOP tool calls this server has seen at or after the
           // instant of `said` — the honesty counter beside the narration. A
@@ -2453,6 +2558,21 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
             // straight into `Object.prototype` and be served `toolName:
             // "Object"`.
             const tail = agentTools[a.agentId] ?? null;
+            // ...and this agent's OWN SENTENCE, off its own transcript's tail
+            // (`AgentProseReader`, read once for the whole poll above). Null is
+            // the ordinary answer roughly half the time and is NOT an error: 18%
+            // of live instants have no agent prose at all yet (a subagent's
+            // opening move is usually a tool call), and the ladder's window can
+            // miss a line on the fastest writers. A null draws NO sentence line —
+            // never a blank one, and never the parent's words on a child row.
+            //
+            // Suppressed on a folded ghost with the loop's own, on that row's one
+            // rule: a folded block draws no child rows at all, so serving prose
+            // for them would be shipping model text over an unauthenticated route
+            // to nothing.
+            const agentSaid = folded
+              ? null
+              : (agentSentences.get(agentProseKey(rec.sessionId, a.agentId)) ?? null);
             return {
               agentId: a.agentId,
               agentType: a.agentType,
@@ -2485,13 +2605,48 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
               // values this field can take, since the entry that carries it is
               // created BY a call.
               //
-              // Only `n`. The entry's ring is deliberately not on the wire —
-              // its consumer is PR 4's sentence tooltip, and a field with no
-              // reader is a field nothing keeps honest.
+              // Only `n`. The RING itself stays off the wire — 64 numbers per
+              // agent, per poll, to answer one arithmetic question — and the
+              // question is answered here instead, in `toolsSince` below.
               //
               // Indexed rather than `hasKey`-guarded for the reason the tail
               // above is: `liveAgentToolCounts` returns a null-prototype map.
               toolCount: agentCounts[a.agentId]?.n ?? null,
+              said: agentSaid,
+              // HOW MANY OF THIS AGENT'S CALLS LANDED AT OR AFTER ITS SENTENCE —
+              // the same honesty clause the main loop's `toolsSince` carries,
+              // asked of the agent's own ring against the agent's own words, and
+              // computed server-side so the ring never has to cross the wire.
+              //
+              // A FILTER OVER THE RING, never an index into it: the ring is
+              // append-ordered by ARRIVAL and a straggler POST parks an old stamp
+              // at the end, so nothing here may assume the stamps are sorted (see
+              // `agentToolsSinceAnchor`, and `AgentToolCount.ring`).
+              //
+              // NULL IS UNKNOWN AND RENDERS AS NO CLAUSE AT ALL — never "0 calls
+              // since". Four ways to one: no sentence to anchor on, no counter
+              // entry (an unarmed host, or the minutes after a restart, when the
+              // map is dropped from the mirror), a sentence older than the window
+              // this ENTRY has been watching (its own `bornMs`, which is what
+              // makes a post-eviction rebirth read `null` instead of a confident
+              // "1 call since"), or a sender clock too far ahead to compare.
+              //
+              // THE WHOLE ENTRY IS PASSED, not its `ring`: the ring and its birth
+              // instant have to come from the same entry, and a call site that
+              // had to remember both is one that will eventually pass one.
+              //
+              // SATURATES AT `MAX_TOOL_RING`. The ring holds 64 stamps, so an
+              // agent that has made 200 calls since it spoke returns exactly 64 —
+              // which the panel draws as "64 or more", never as an exact number.
+              toolsSince:
+                agentSaid === null
+                  ? null
+                  : agentToolsSinceAnchor(
+                      derived,
+                      agentCounts[a.agentId],
+                      Date.parse(agentSaid.atIso),
+                      nowMs,
+                    ),
             };
           }),
         });

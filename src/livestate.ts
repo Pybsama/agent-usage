@@ -700,12 +700,112 @@ export function toolsSinceAnchor(
   anchorMs: number,
   nowMs: number,
 ): number | null {
-  if (!Number.isFinite(anchorMs)) return null;
-  if (anchorMs < s.proseRingSinceMs + MAX_SIGNAL_SKEW_MS) return null;
-  if (anchorMs > nowMs + MAX_SIGNAL_SKEW_MS) return null;
+  if (!anchorInRingWindow(s, anchorMs, nowMs)) return null;
+  return countRingAtOrAfter(s.toolRing, anchorMs);
+}
+
+/**
+ * The two cross-clock guards, extracted so the MAIN LOOP's counter and the
+ * per-agent one below cannot answer them differently.
+ *
+ * `proseRingSinceMs` serves both rings on the RESTART path, and that is a fact
+ * about the mirror rather than a convenience: `toolRing` and `agentToolCount`
+ * are stripped TOGETHER on the way to disk (see `forMirror` in heartbeat.ts), so
+ * both start observing at the same instant — the one this field records.
+ *
+ * IT DOES NOT SERVE THE REBIRTH PATH, and that is why `since` is a parameter
+ * rather than always `s.proseRingSinceMs`. A per-agent entry can be born LONG
+ * after the session's ring: `bumpAgentToolCount` evicts at `MAX_AGENTS_SEEN`,
+ * and an evicted agent that is sighted again gets a FRESH entry with an empty
+ * ring while `proseRingSinceMs` still dates from process start. A sentence
+ * written before that eviction is then trivially "inside the session's window",
+ * scores against a one-entry ring, and the row reads "1 call since" for an agent
+ * that has made forty — a CONFIDENT UNDERCOUNT, which is the exact error class
+ * this guard exists to refuse. The session-keyed field cannot see per-entry
+ * rebirth, so each entry stamps its own `bornMs` and the caller passes the LATER
+ * of the two. Both are this server's receive clock and the skew allowance is the
+ * same one, so this stays one cross-clock comparison and not a new class of it.
+ */
+function anchorInRingWindow(
+  s: LiveSessionState,
+  anchorMs: number,
+  nowMs: number,
+  /** The ring's own observation start, when it is later than the session's. */
+  since = s.proseRingSinceMs,
+): boolean {
+  if (!Number.isFinite(anchorMs)) return false;
+  if (anchorMs < Math.max(s.proseRingSinceMs, since) + MAX_SIGNAL_SKEW_MS) return false;
+  return anchorMs <= nowMs + MAX_SIGNAL_SKEW_MS;
+}
+
+/**
+ * Count a ring's entries at or after an anchor — A FILTER, NEVER A SEARCH.
+ *
+ * Both rings are APPEND-ORDERED BY ARRIVAL, not sorted by their stamps: an
+ * entry carries the SENDER's `capturedAt` and the POSTs that deliver them are
+ * fire-and-forget, so a straggler parks an old stamp at the END of the array.
+ * Anything that assumed order — a binary search, `findIndex` plus
+ * `length - i` — would answer a confident wrong number on exactly the
+ * out-of-order delivery this dashboard sees every day.
+ */
+function countRingAtOrAfter(ring: readonly number[], anchorMs: number): number {
   let n = 0;
-  for (const atMs of s.toolRing) if (atMs >= anchorMs) n++;
+  for (const atMs of ring) if (atMs >= anchorMs) n++;
   return n;
+}
+
+/**
+ * How many of ONE SUBAGENT's tool calls this server has seen at or after
+ * `anchorMs` — the per-agent sibling of `toolsSinceAnchor`, and the number the
+ * live panel's sentence tooltip prints on a subagent row ("12 calls since").
+ *
+ * SAME GUARDS, SAME NULL CONTRACT, DIFFERENT RING. The anchor is that agent's
+ * own sentence stamp, read off its `agent-<id>.jsonl` by `AgentProseReader`;
+ * the ring is `AgentToolCount.ring`, filled from the agent's `PreToolUse`
+ * events. Both are the sending machine's clock — the transcript stamp and the
+ * hook's `capturedAt` are written by the same CLI on the same host, including
+ * for an rsync'd remote (rsync moves bytes, it does not restamp them) — so the
+ * comparison is same-clock and exact, exactly as the main loop's is.
+ *
+ * NULL IS UNKNOWN, and there are three ways to it, all of which must NOT render
+ * as "0 calls since":
+ *
+ *  - NO ENTRY AT ALL (`count` undefined here): this server has not seen this
+ *    agent make a call. That is the ordinary post-restart reading — the counter
+ *    map is stripped from the mirror — and the ordinary reading for an unarmed
+ *    host.
+ *  - COLD RING: the sentence predates the window this ENTRY has been watching.
+ *    Two starts, and the guard takes the LATER of them: the session's
+ *    `proseRingSinceMs` (the restart case — a restarted dashboard would
+ *    otherwise score an hour-old sentence against a ring born a minute ago and
+ *    report a confident zero for an agent that has been working the whole time)
+ *    and the entry's own `bornMs` (the REBIRTH case — `bumpAgentToolCount`
+ *    evicts at `MAX_AGENTS_SEEN`, and a re-sighted agent gets a fresh empty ring
+ *    while the session-level field still dates from process start, so a
+ *    pre-eviction sentence would read "1 call since" for an agent that has made
+ *    forty). Both are receive-clock instants under the same skew allowance.
+ *  - FUTURE ANCHOR: a sender running further ahead than skew explains.
+ *
+ * THE WHOLE ENTRY IS THE PARAMETER, not its `ring`. The ring and the birth
+ * instant have to be read from the SAME entry or the guard is checking one
+ * agent's window against another's stamps — and a caller that had to remember to
+ * pass both is a caller that will eventually pass one.
+ *
+ * SATURATION IS THE CALLER'S TO RENDER, and it is reachable here in a way the
+ * loop's is not: the ring holds at most `MAX_TOOL_RING` stamps, so an agent that
+ * has made 200 calls since it last spoke returns exactly 64 — every stamp in the
+ * ring is at-or-after the sentence. A `MAX_TOOL_RING` is therefore "64 or more",
+ * never a count, and the panel draws it that way.
+ */
+export function agentToolsSinceAnchor(
+  s: LiveSessionState,
+  count: AgentToolCount | undefined,
+  anchorMs: number,
+  nowMs: number,
+): number | null {
+  if (!count) return null;
+  if (!anchorInRingWindow(s, anchorMs, nowMs, count.bornMs)) return null;
+  return countRingAtOrAfter(count.ring, anchorMs);
 }
 
 /**
@@ -753,9 +853,7 @@ export function toolsThisTurn(s: LiveSessionState, nowMs: number): number | null
   const anchorMs = s.turnStartMs;
   if (anchorMs === null || !Number.isFinite(anchorMs)) return null;
   if (anchorMs > nowMs + MAX_SIGNAL_SKEW_MS) return null;
-  let n = 0;
-  for (const atMs of s.toolRing) if (atMs >= anchorMs) n++;
-  return n;
+  return countRingAtOrAfter(s.toolRing, anchorMs);
 }
 
 /**
@@ -1127,6 +1225,13 @@ export function applyHookEvent(
       // The RECEIVE clock, like `AgentToolTail.atMs`: its only reader is the
       // read-side age-out, which compares it against this server's `nowMs`.
       lastAtMs: nowMs,
+      // THIS ENTRY'S OWN BIRTH, receive clock, stamped once and carried. `prev`
+      // is null both for a genuinely new agent AND for one that was evicted at
+      // `MAX_AGENTS_SEEN` and is being sighted again — which is the case that
+      // matters: the new entry's ring starts empty, and only this field can tell
+      // `agentToolsSinceAnchor` that the session's much older
+      // `proseRingSinceMs` does not vouch for it.
+      bornMs: prev?.bornMs ?? nowMs,
       ring: ring.length > MAX_TOOL_RING ? ring.slice(ring.length - MAX_TOOL_RING) : ring,
     };
     const keys = Object.keys(counts);
@@ -1541,6 +1646,19 @@ export interface AgentToolTail {
  *  - `lastAtMs` is the RECEIVE clock (`nowMs`), like `AgentToolTail.atMs`, for
  *    the same reason: its only consumer is the read-side age-out, which
  *    compares it against this server's own `nowMs`.
+ *  - `bornMs` is the RECEIVE clock too, stamped ONCE at first sighting and
+ *    carried through every later bump — THIS ENTRY'S OWN "since when have I been
+ *    watching". It exists because `proseRingSinceMs` is keyed by SESSION and
+ *    cannot see a per-entry rebirth: the eviction below (`MAX_AGENTS_SEEN`)
+ *    deletes an agent's entry, and a later call from the same agent re-creates
+ *    it with an EMPTY ring while the session-level field still dates from
+ *    process start. Without this, a sentence written before the eviction is
+ *    trivially "inside the session's window" and scores 1 against the fresh ring
+ *    — a confident undercount on an agent that has made forty calls, on exactly
+ *    the busy session where eviction happens at all. Read by
+ *    `agentToolsSinceAnchor`, which takes the LATER of the two starts. It is
+ *    mirrored-out with the rest of the entry (the whole `agentToolCount` map is
+ *    stripped in `forMirror`), so a restart cannot resurrect a stale birth.
  *  - `ring` is the sender's clock (`capturedAt`, clamped), like `toolRing`, and
  *    bounded at `MAX_TOOL_RING` for the same reason: its consumer (PR 4's
  *    sentence tooltip) compares it against a transcript stamp written by the
@@ -1563,6 +1681,7 @@ export interface AgentToolTail {
 export interface AgentToolCount {
   n: number;
   lastAtMs: number;
+  bornMs: number;
   ring: number[];
 }
 

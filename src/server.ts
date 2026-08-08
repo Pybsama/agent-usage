@@ -2629,54 +2629,93 @@ export const INDEX_HTML = `<!doctype html>
      these are what gives way first. The zero min-width is what makes the
      ellipsis work at all inside a flex row.
      .live-attn-msg is the hook's own words: enough to know WHICH permission
-     without switching terminals. .live-tool is THE TOOL TAIL (PR 8) —
-     "Bash bun test", in the row's own voice rather than as a chip, because it
-     is a sentence about what the row is doing and a pill would have made it
-     compete with the cost and context figures. */
+     without switching terminals. .live-tool was THE TOOL TAIL (PR 8) —
+     "Bash bun test" — and live-row v3 PR 4 took that cell off every row: the
+     uniform sentence line owns the second line and the tool name is a tooltip
+     clause now. WHAT IS LEFT OF THE CLASS is the "main loop" row's quiet cell
+     below, which shares this rule because it clips for the same reason the
+     hook message does. Its two children (.live-tool-name, .live-tool-arg) went
+     with the function that emitted them. */
   .live-attn-msg, .live-tool { font-size: 11px; color: var(--muted); flex: 0 1 auto;
     min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .live-tool-name { font-weight: 600; }
-  /* The input summary is the least certain thing on the row (one field out of a
-     tool's input, cut at 120 chars), so it is the quietest. */
-  .live-tool-arg { opacity: .8; margin-left: 4px; }
-  /* THE TURN'S TOOL COUNT, which REPLACES the summary above rather than joining
-     it (see toolTail in liveview.ts) — "Bash · 12 tools". NO BACKTICKS ANYWHERE
-     IN HERE: this comment is inside the stylesheet's template literal, and the
-     first draft of it quoted the function name the way every other comment in
-     the codebase does, which closed the literal and broke the whole sheet.
-     Its own separator, in the rule
-     rather than in the text, because the count is a second CLAUSE about the
-     row and not a continuation of the tool's name the way an argument is: a
-     bare space read as "a tool called Bash 12 tools". The dot is a ::before so
-     the text node stays exactly the count, which is what a copy-paste and a
-     screen reader should get.
-     NOT dimmed like .live-tool-arg. The argument is the least certain thing on
-     the row and whispers accordingly; this is a measurement the server made and
-     it reads at the cell's own weight. */
-  .live-tool-n { margin-left: 4px; }
-  .live-tool-n::before { content: "· "; opacity: .55; }
   /* The main-loop row's placeholder while the session's own loop is between
      tool calls. The row itself is FIXED once a session fans out (an appearing
      and disappearing first child shifted every agent row under it), so what
-     varies is this one cell — and it varies quietly. */
+     varies is this one cell — and it varies quietly. NOT DIMMED WHEN THE LOOP
+     IS ON A TOOL: see the ".busy" modifier below. */
   .live-tool.idle { opacity: .5; }
-  /* THE MAIN LOOP'S OWN SENTENCE, in the same cell as the tool tail — a
-     MODIFIER on ".live-tool" rather than a ".live-said" twin, so it inherits
-     the FOUR rules that size and clip the tail for free: the base cell above,
-     the ".live-krow .live-tool" shrink priority below, and the two inside the
-     560px block that give it its own line and cap its width. (Not the ".idle"
-     rule one line up — that is a sibling modifier on the same cell and the two
-     are never co-applied.) A twin would have had to restate all four, and the
-     one that gets forgotten is the phone one, where the cell moves to its own
-     line.
-     The single declaration it adds is BRIGHTNESS. A tool tail is 120 characters
-     of someone else's shell and is muted on purpose; this is the model's own
-     words and is the one thing on the row a reader is meant to read. Not full
-     --fg: it sits one line under a session title in --fg, and matching it made
-     the child row compete with its own parent. The ".idle" dimming above never
-     reaches it — deliberately, since an idle loop showing what it signed off
-     with is worth reading. */
-  .live-tool.said { color: var(--fg); opacity: .92; }
+  /* The same cell on a loop that IS mid-call. It says which tool rather than
+     "between tool calls", and it is not dimmed — a busy loop whispering is the
+     one thing this cell must not do. Overrides the .idle opacity above by
+     coming after it at equal specificity. */
+  .live-tool.idle.busy { opacity: .78; }
+  /* THE SENTENCE LINE (live-row v3 PR 4): what the session, its main loop or one
+     of its subagents last SAID, on a line of its own under the row it belongs to.
+
+     IT IS NO LONGER ".live-tool.said". That was a modifier on the tool-tail cell,
+     which meant the sentence shared a flex line with the model, the chips and the
+     rail — and being the only elastic cell there, it was the one that gave way.
+     A sentence is the one thing on this panel worth reading in full; it now owns
+     a line, and nothing else is allowed on that line.
+
+     THE INDENT IS 26px ON A PARENT ROW and it is not decoration: 6px of row
+     padding + the 12px twisty column + the 8px gap. That puts the sentence's left
+     edge exactly under the STATE DOT — under the row's identity rather than under
+     its title, whose x moves with the project name's length and would make the
+     indent jitter from row to row.
+
+     A CHILD'S SENTENCE ADDS 14px INSIDE ".live-kid"'s own 36px, i.e. 50px, and
+     that is deliberately NOT the parent's 26px. One x per nesting level: the
+     sentence of the "main loop" row and of each subagent sits right of the
+     session's, so the tree still reads as a tree when every row is talking.
+
+     CLAMPED TO TWO LINES, not held to one, and this is the one place the sentence
+     departs from every other prose cell on the panel. Those are all one clipped
+     line because they SHARE a line with the money rail; this one owns its line,
+     and a sentence you cannot finish reading is the feature not happening. The
+     server caps the text at 240 chars, which is ~1 line at a 1006px panel and ~2
+     at 780px — so two lines is "the whole sentence, at every width this panel
+     supports", and the clamp is the floor under a phone rather than a routine
+     cut. MEASURED with the acceptance corpus: at 780px the shipped sentences ran
+     to 2 lines and were whole; at 393px the longest reached the clamp.
+
+     THE CLAMP IS THE SAME DECLARATION TRIPLE THIS SHEET ALREADY USES TWICE
+     (".srow-title", ".opening-body.clamped") — "-webkit-box" plus the
+     orientation plus the count, with the unprefixed "line-clamp" beside it. What
+     it does NOT copy is ".srow-title"'s reserved height: that list upgrades its
+     titles after paint and has to hold the space, while here reserving two lines
+     for every row would double the panel's height to protect against a reflow
+     that a 10 s poll causes anyway. A row whose sentence grows from one line to
+     two shifts the rows below it — the same class of reflow as a row appearing,
+     which the block-identity swap already makes safe (a straddling click is
+     dropped, never misrouted).
+
+     "overflow-wrap: anywhere" for the reason the deleted narration log needed it:
+     2.8% of the corpus's prose lines carry a token wider than this column (a
+     path, a URL), and without it that token does not wrap — it overflows, and an
+     overflowing line is a horizontal scrollbar on the whole page. Same pair as
+     ".prompt-body", ".pc-text", ".md" and ".opening-body".
+
+     BRIGHTER THAN A TOOL TAIL and dimmer than a title: it is the model's own
+     words, the one thing on the row a reader is meant to read, but it sits one
+     line under a session title in --fg and matching that made the second line
+     compete with the first. The cursor is a pointer because the line is a link —
+     it carries its owner's routing attribute and navigates like the row above it.
+
+     NO "min-width: 0" HERE, and its absence is the correction rather than an
+     omission. That declaration is copied around this sheet from the cells that
+     need it (".live-attn-msg", ".live-tool"), where it is what lets a FLEX ITEM
+     ellipsise below its content width. This line is not a flex item: ".live-row"
+     and ".live-kid" are ordinary blocks, so the line already fills its
+     container and the declaration did nothing at all. An inert declaration
+     carrying a comment about work it is not doing is worse than none. */
+  .live-say { padding: 0 6px 2px 26px; margin-top: -1px; font-size: 11.5px;
+    line-height: 1.45; color: var(--fg); opacity: .92; cursor: pointer;
+    overflow-wrap: anywhere;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+    line-clamp: 2; overflow: hidden; }
+  .live-kid > .live-say { padding-left: 14px; }
+  .live-say:hover { background: var(--panel2); }
   /* "probably finished" is a HINT and is styled like one: no colour of its own,
      no weight, and gone from the row after a few minutes. */
   /* The honesty markers (live-agents v2 PR 6): "inferred" and "no hooks".
@@ -2831,41 +2870,36 @@ export const INDEX_HTML = `<!doctype html>
   .live-kmodel, .live-kage { font-size: 11px; color: var(--muted); white-space: nowrap; }
   /* THE LAUNCH LABEL (live-nesting PR 5): what the caller asked this agent to
      do, right after its type — quieter than the type (it qualifies it, it does
-     not replace it) and the SECOND thing to give way, after the tool tail; the
-     two of them are the only shrinkable cells on the row. Nowrap plus a zero
-     min-width is what makes the ellipsis work inside a flex row at all; without
-     it a long label does not shorten, it overflows, and an overflowing child
-     row is a horizontal scrollbar on the whole page. */
+     not replace it) and, since live-row v3 PR 4 took the tool tail off this row,
+     THE ONLY SHRINKABLE CELL ON IT. Nowrap plus a zero min-width is what makes
+     the ellipsis work inside a flex row at all; without it a long label does not
+     shorten, it overflows, and an overflowing child row is a horizontal
+     scrollbar on the whole page. */
   .live-kdesc { font-size: 11px; color: var(--muted); flex: 0 1 auto; min-width: 0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  /* The three nowrap cells hold their width; the TOOL TAIL is what gives way on
-     a narrow window. A nowrap cell allowed to shrink does not get shorter, it
+  /* The three nowrap cells hold their width; the LAUNCH LABEL is what gives way
+     on a narrow window. A nowrap cell allowed to shrink does not get shorter, it
      overflows — and an overflowing row is a horizontal scrollbar on the whole
      page, which is the failure mode this row has the most ways to reach. */
   .live-ktype, .live-kmodel, .live-kage { flex: 0 0 auto; }
-  /* THAT PRIORITY IS THIS NUMBER, and it has to be a lopsided one. Two cells
-     that both carry "flex-shrink: 1" do not take turns: flexbox splits the
-     missing pixels between them in proportion to their BASE widths, so a label
-     and a tail were cut simultaneously and neither ended up readable. Measured
-     at 1100px with a 64-char label beside a 115-char tail, both rows carrying
-     the SAME tail: shrink 1 gave the tail 272px against a label-less sibling's
-     425px, with the label itself down to 145px of the 326px it wanted — the
-     label cost the tail 153px and still did not survive. At 1000 the tail
-     absorbs 99.95% of every missing pixel (326 / 614326 of it reaches the
-     label): the tail gives way to nothing first, and only then does the label
-     start to go. Same row, shrink 1000: the label whole at 326px and the tail
-     at 92px. That is the order this row wants — the label is the row's
-     IDENTITY, the one thing that tells three simultaneous "opus-finder · Opus
-     5" rows apart, and the tail is 120 characters of someone else's command
-     line. It is also the priority the parent line already documents for its
-     own tail.
-     AT ~900px AND BELOW the tail is fully collapsed and the label shrinks;
-     it ELLIPSISES on the way (it keeps its text-overflow all the way down) and
-     is squeezed to zero width around 650px, where every flexible cell on the
-     page is already at nothing. It never overflows: the zero min-width above
-     is what the row's ability to compress at all rests on, and both cells keep
-     it. The full text is recoverable at every width from the span's own title
-     and from the row tooltip. */
+  /* THE ELASTIC CELL, and since live-row v3 PR 4 it exists on exactly ONE kind
+     of row: the "main loop" row's quiet cell (".live-tool idle", drawn only when
+     that row has no sentence). The tool tail is gone from every row, so what
+     used to be a two-cell shrink CONTEST on an agent row is now a single
+     shrinkable label there and a single elastic cell here.
+     THE 1000 IS KEPT AND IS NO LONGER LOPSIDED AGAINST ANYTHING. It was tuned
+     when this cell shared agent rows with ".live-kdesc": two cells both carrying
+     "flex-shrink: 1" do not take turns — flexbox splits the missing pixels in
+     proportion to their base widths, so at shrink 1 (measured at 1100px, a
+     64-char label beside a 115-char tail) the tail came out at 272px against a
+     label-less sibling's 425px while the label itself was cut to 145px of the
+     326px it wanted: both unreadable. At 1000 the wide cell absorbed 99.95% of
+     every missing pixel and the label stayed whole. That contest no longer
+     happens, and the number stays because this cell is still the one thing on a
+     "main loop" row that may give way — its neighbours are nowrap chips, and
+     without an elastic member a sentence-less row is three fixed cells and a
+     fixed rail with nothing to absorb a narrow panel. The cell keeps its own
+     ellipsis and its own tooltip, so nothing it drops is unrecoverable. */
   .live-krow .live-tool { flex: 1 1000 auto; }
   /* A subagent's cost shares its parent's column (it is the same rail) and is
      one voice quieter: it is a PART of the figure on the line above it, not a
@@ -2909,8 +2943,8 @@ export const INDEX_HTML = `<!doctype html>
      for "this actor's current stretch of work", drawn on the "main loop" row
      (its current prompt) and on every ".live-krow" agent row (that agent's calls
      since it was first seen). It stays filed HERE, in the ".live-krow" section,
-     because both of those are child rows — not up beside ".live-tool.said",
-     whose cell it sits after but does not belong to.
+     because both of those are child rows — not up beside ".live-say", which is
+     a line of its own under the row rather than a cell on it.
      Same pill as ".live-agents-sum" directly above — same 11px, same 0 8px, same
      999px radius — because the two are the only chips on this panel and two
      rhythms on one row would read as two kinds of thing. The POLARITY IS
@@ -2923,90 +2957,37 @@ export const INDEX_HTML = `<!doctype html>
      "flex: 0 0 auto" for the reason every nowrap cell on this row is: a nowrap
      chip allowed to shrink does not get shorter, it overflows, and what is meant
      to give way is the shrinkable cell beside it. WHICH ONE, in the order this
-     row already ships: on a "main loop" row the sentence (".live-tool.said",
-     the row's one elastic cell); on an agent row the TOOL TAIL FIRST and all
-     the way to nothing — "flex: 1 1000 auto" against the launch label's
-     "flex: 0 1 auto" — and only once the tail is gone does ".live-kdesc" begin
-     to shorten. That lopsided pair is documented two rules up and in
-     docs/live-sessions.md, and it is the order the chip inherits rather than
-     changes: the tail is 120 characters of someone else's command line, the
-     label is the row's identity, and both are tooltipped and recoverable while
-     a half-drawn number is not. */
+     row already ships: on a "main loop" row the ".live-tool idle" cell (the
+     row's one elastic member — the sentence left this line entirely in PR 4 and
+     is ".live-say" one line down); on an agent row ".live-kdesc", the launch
+     label, which since PR 4 took the tool tail off that row is the only
+     shrinkable cell left on it. The chip inherits that order rather than
+     changing it: the label is tooltipped and recoverable at any width, while a
+     half-drawn number is not.
+     BOTH CHIPS ON ONE ROW IS THE ORDINARY SHAPE of a delegating main loop
+     ("12 tools · waiting on 4"), and NEITHER of them clips: they are the only
+     two nowrap chips on that line and the elastic cell beside them absorbs the
+     shrink. On a PARENT line only the count can appear — a wait belongs to a
+     "main loop" row, and a row that has one has no count of its own — and there
+     it sits in ".live-marks", which clips from the right in the order liveRow
+     documents (attention message, then the agents summary, then the count). */
   .live-since { flex: 0 0 auto; font-size: 11px; white-space: nowrap;
     border: 1px solid var(--border); border-radius: 999px; padding: 0 8px;
     color: var(--muted); }
   .live-since.wait { border-color: var(--accent2); color: var(--accent2); }
-  /* THE NARRATION LOG (live-prose PR 4): the twisty on the "main loop" row and
-     the column of sentences it opens.
-
-     THE TWISTY IS ITS OWN CLASS, not ".live-twisty", and the split is
-     deliberate rather than tidy. That one is a 12px COLUMN — a fixed-width slot
-     at the head of every parent line, whose whole job is that a row's left edge
-     cannot depend on the row's contents. This one is a control sitting mid-row
-     between the model and the sentence, where a fixed 12px box would be a hole
-     in a flex line. Same glyphs, same muted-to-fg hover, different geometry.
-
-     THE LOG'S LEFT RULE DOES NOT ADD AN INDENT. ".live-kid" already pays the
-     child column's 36px (20px under the phone query) and ".live-kid::before"
-     draws the tree's vertical at left:13px straight down through this block to
-     the agent rows below. So the log's own margin is the ROW's 6px padding and
-     nothing more: its rule lands at x=42 on the desktop sheet, under the left
-     edge of the main-loop row's dot, and the two verticals sit 29px apart as
-     two different things (the tree's spine, and this log's own left edge)
-     rather than as one doubled indent. A margin of 34px here — which is what
-     the prototype carried, where ".live-kid" had no indent of its own — would
-     have put the log a whole nesting level right of the row it belongs to.
-
-     THE LINES WRAP, and that is the one place this feature departs from the
-     row above it. Every tail on this panel is one clipped line because it
-     shares its row with the money rail; a log line owns its width, and the
-     reason to open the log at all is to read the sentences the row ellipsised.
-     Wrapping needs BOTH properties and the sheet has learned this repeatedly:
-     "min-width:0" lets the flex item shrink below its content, and
-     "overflow-wrap:anywhere" lets a token that is itself wider than the column
-     break — 2.8% of the corpus's prose lines carry one, and with only the
-     first the page grew a horizontal scrollbar at 1400 and clipped in silence
-     at 393. Same pair as ".prompt-body", ".pc-text", ".md", ".run-chip",
-     ".opening-body" and ".sp-empty".
-
-     THE CLOCK IS A COLUMN, so it is nowrap and tabular-nums — the app's own
-     "HH:MM" (localHm, via timelineTimeLabel), not a monospace FACE, which is
-     what this comment used to claim while the rule set a monospace family that
-     still shipped proportional digits in the fallbacks. Tabular figures in the
-     UI face are how the other eleven numeric sites in this sheet line up, and
-     with a fixed-width HH:MM the text column really does start at one x down
-     the whole log. Lines from another calendar day widen to "MM-DD HH:MM"
-     rather than dropping the date: 2.5% of 50-line windows span more than a
-     day (the worst, 122 days), and a bare clock there is a time with no day.
-
-     THE LOG SCROLLS AT 380px. PROSE_MAX_LINES serves 50, whose own argument is
-     that a twisty must not "push every other host off the page" — and 50 lines
-     measured 992px unwrapped at 1400 and 1829px at 393, which is exactly what
-     it says it will not do. So the cap that keeps the route's promise lives
-     here rather than in the route: 380px shows 19 lines at 1400 and 10 at 393
-     (measured, with a full 50 served), and the rest scrolls. The border-left is
-     on the scroll container, so the rule still runs the log's full height. */
-  /* A REAL HIT BOX. The glyph is 4.8x15px; measured on the page, a tap 4px off
-     centre missed the control and hit the row, which carries [data-parent-row]
-     and replaces the whole panel with the drill-down. Padding takes it to a
-     measured 24.8x24px, and the equal negative margins hand every pixel of that
-     back to the layout — measured on the page, the main-loop row is 22px high
-     with the control and 22px without it at 1400, and 46.5px either way at
-     393. */
-  .live-ptwisty { flex: 0 0 auto; font-size: 10px; line-height: 1; color: var(--muted);
-    cursor: pointer; user-select: none; padding: 7px 10px; margin: -7px -10px; }
-  .live-ptwisty:hover { color: var(--fg); }
-  .live-prose { margin: 2px 0 4px 6px; padding: 2px 0 2px 10px;
-    border-left: 1px solid var(--border); max-height: 380px; overflow-y: auto; }
-  .live-prose-line { display: flex; gap: 10px; align-items: baseline; padding: 1px 0;
-    font-size: 11.5px; }
-  .live-prose-at { flex: 0 0 auto; font-size: 10.5px; color: var(--muted);
-    font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .live-prose-text { color: var(--fg); opacity: .92; min-width: 0;
-    overflow-wrap: anywhere; }
-  /* The line the row above the log is currently showing — marked so the newest
-     entry reads as the row's source rather than as a duplicate of it. */
-  .live-prose-line.now .live-prose-text { color: var(--accent); }
+  /* THE NARRATION TOGGLE, in the live panel's head (live-row v3 PR 4): the one
+     control on this panel that is not on a row.
+     A BUTTON RESET TO A LABEL, not a pill. The head already carries two chips
+     (the summed burn and the "% by reset") and a third bordered thing there
+     would read as a fourth figure rather than as a switch. It borrows the
+     head's own 12px muted voice and earns its affordance from the pointer and
+     the hover, which is the same trick ".live-kmore" uses one panel down.
+     The dotted underline is what separates it from the two figures beside it at
+     a glance: those are values, this is a verb. */
+  .live-narr-toggle { font: inherit; font-size: 12px; color: var(--muted);
+    background: none; border: 0; padding: 0; cursor: pointer;
+    border-bottom: 1px dotted var(--border); }
+  .live-narr-toggle:hover { color: var(--fg); border-bottom-color: var(--fg); }
   /* Context nearly full — compaction is imminent, which changes what the
      session will cost and how it behaves. Same palette as the warn banner. */
   .warn-pill { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }
@@ -3492,27 +3473,67 @@ export const INDEX_HTML = `<!doctype html>
     .live-kid { padding-left: 20px; }
     .live-kid::after { width: 12px; }
     .live-kdesc { flex: 1 1 100%; order: 2; padding-left: 14px; }
+    /* THE SENTENCE LINE ON A PHONE — and the parent-level indent is NOT re-cut,
+       which is the correction here. It shipped as "padding-left: 20px" on the
+       argument that 20px is "the column everything else in this block uses",
+       and that argument compares two lengths measured from different origins:
+       ".live-marks" and ".live-rail" are CHILDREN of ".live-parent", so their
+       20px sits inside the row's own 6px padding and lands at 26px — level with
+       the dot, exactly as their comment says. ".live-say" is a SIBLING of the
+       row, so its padding is measured from the block's edge: the same 20px put
+       the sentence at 20px, i.e. 6px LEFT of the dot it was supposed to line up
+       under, and the panel got a left edge that stepped outward on the one line
+       that is prose. The twisty column is 12px + the row's 8px gap + 6px of row
+       padding = 26px at every width, so the desktop value is already the phone
+       value and the override is deleted rather than retuned. Measured at 393px:
+       dot x=51, sentence x=51.
+       THE CHILD'S 14px IS KEPT and is right for the same arithmetic done
+       correctly: ".live-kid > .live-say" is a child of ".live-kid" (20px here,
+       36px on the desktop), so it lands at 34px against a child dot at 20+6=26 —
+       8px right of its own dot, the same relation the desktop has at 50 vs 42.
+       One x per nesting level, on a phone too.
+       THE TWO-LINE CLAMP IS THE SAME HERE, and it binds rather than idles: 240
+       chars is ~4 lines at 393px, so this is the width the clamp was chosen for.
+       Unclamped prose about what a session is doing would cost four lines per row
+       on the panel with the least vertical room there is — the one string allowed
+       to run long here is ".live-attn-msg", because a clipped permission prompt
+       costs the trip to the laptop the phone was meant to save. */
+    .live-kid > .live-say { padding-left: 14px; }
     /* THE MODEL IS WHAT GIVES WAY ON LINE 1, and without this cap nothing
        does. Every order-0 cell on this row inherits "flex: 0 0 auto" with
        nowrap, so line 1 has no elastic member at all and the only way to make
        room is to cap one of them.
-       LINE 1 NO LONGER FITS EVERYTHING, and the rule is kept for what it still
-       buys rather than for the premise it was written on. That premise —
-       "three order-0 cells, 31px of slack, one chip" — was measured before
-       live-row v3 PR 2, which put FOUR nowrap cells and a prose twisty on a
-       delegating rung-1 row. Re-measured on that row at 393px (the harness's
-       rung-1 fixture, scripts/measure-live-row.ts): "main loop" 57px,
-       "Opus 5 (1M context)" 107px, the prose twisty 25px and "12 tools" 59px
-       end at x=272 against a content edge at 317, and "waiting on 2" wants 82px
-       into the 45px that are left. IT WRAPS, and the row goes 47px -> 68px.
-       THE WRAP IS ACCEPTED, not tuned away. Fitting the second chip means
-       cutting the model to ~19% (≈61px, "Opus 5 (1M…") on every phone row, all
-       the time, to save 21px of height on the delegating ones — and the model
-       is the cell that tells a Fable loop over Opus finders apart. Nothing
-       overflows and nothing is unreadable: the document stays 393px wide, both
-       chips render whole, and the wrapped chip is directly under the count it
-       belongs beside. Agent rows absorb their own chip without wrapping at the
-       same width (type/model/age/"9 tools" end at x=265, 52px to spare).
+       LINE 1 NO LONGER FITS EVERYTHING ON THE WIDEST MODEL, and the rule is kept
+       for what it still buys rather than for the premise it was written on. That
+       premise — "three order-0 cells, 31px of slack, one chip" — was measured
+       before live-row v3 PR 2, which put four nowrap cells and a prose twisty on
+       a delegating "main loop" row.
+       RE-MEASURED ON THE REAL PAGE AT 393px, live-row v3 PR 4 fix round, with
+       the harness's own corpus (bun run scripts/measure-live-row.ts
+       --dump-fixture, then drive /api/live with it). The previous numbers here
+       were stale by the deleted prose twisty and its gap, ~33px: the row's
+       content box runs x=51 to x=362 (311px), and on the widest model
+       ("Opus 5 (1M context)") the cells are "main loop" 57.3 ending at 122, the
+       model 106.6 ending at 237, and "12 tools" 58.8 ending at 304 — 58px short
+       of the edge, of which the 8px gap leaves 50 for a "waiting on 2" that
+       wants 81.5. IT WRAPS, and the row goes 29px -> 49px.
+       ON THE SHORT MODEL IT FITS: "Fable 5" is 38.2px, so the same row ends with
+       "waiting on 3" at x=325 against 362 — 37px to spare, one line, 29px tall.
+       So the wrap is a property of the long model label, not of the two chips.
+       THE WRAP IS ACCEPTED, not tuned away. Fitting the second chip on the long
+       label means cutting the model to ~19% (≈61px, "Opus 5 (1M…") on every
+       phone row, all the time, to save 20px of height on the delegating ones —
+       and the model is the cell that tells a Fable loop over Opus finders apart.
+       Nothing
+       overflows and nothing is unreadable: the document stays 393px wide
+       (measured, not assumed), both chips render whole, and the wrapped chip is
+       directly under the count it belongs beside. Agent rows absorb their own
+       chip on line 1 without wrapping at the same width — the roomiest in the
+       corpus is "opus-finder / opus-5 / running 18m / 9 tools" ending at x=315
+       with 47px to spare, and the TIGHTEST is "opus-implementer / opus-5 /
+       running 36m / 41 tools", which lands on x=362, the content edge itself,
+       with nothing left. It fits; it is one wider type name from not fitting,
+       and the failure there is the same accepted wrap.
        WHAT THE CAP STILL BUYS is the FIRST chip. Measured at 393px with a
        longer name ("Claude Opus 5 (1M context) preview", 190px natural): the
        cap ellipsises it to 124px and "12 tools" stays on line 1; with

@@ -16,9 +16,23 @@
 //
 // IT CANNOT SEED SUBAGENTS. The live panel reads a session's agents from the
 // DB (`store.liveSessionAgents`), not from any ingress, so a heartbeat cannot
-// fan a row out however it is shaped. To look at a nested row, drive
-// `/api/live` from the browser instead — a `fetch` wrapper over the response is
-// enough, since `renderLivePanel` builds the tree from whatever it is handed.
+// fan a row out however it is shaped.
+//
+// AND IT CANNOT SEED A SENTENCE (live-row v3 PR 4). `.live-say` is fed by
+// `said`, which the server takes from the `message_text` table for a session's
+// own loop and from a tail read of `agent-<id>.jsonl` for a subagent — neither
+// of which any ingress this script posts to can write. A seeded row therefore
+// renders with `said: null` at every width, which is a perfectly valid panel
+// and NOT the one the uniform sentence line changed. Do not read "no sentences
+// appeared" here as a regression.
+//
+// FOR EITHER OF THOSE, drive `/api/live` from the browser instead:
+// `bun run scripts/measure-live-row.ts --dump-fixture /tmp/live.json` writes
+// the geometry harness's own corpus — fanned-out sessions, sentences on all
+// three actor kinds, a 240-char cap-length one — in the exact wire shape, and a
+// `fetch` wrapper over that response is enough, since `renderLivePanel` builds
+// the tree from whatever it is handed. That also makes the picture and the
+// harness's numbers describe the same panel.
 //
 // The empty export makes this a MODULE, which is what makes the top-level
 // awaits below legal to `tsc` (TS1375). Bun runs it either way; the pinned

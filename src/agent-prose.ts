@@ -15,10 +15,11 @@
 // stable. `tailScan` in `transcripts.ts` is the read primitive; everything that
 // makes it safe to run on a 10-second poll is here.
 //
-// BUILT, NOT SERVED. Nothing on `/api/live` calls this yet: the field and its
-// renderer land together in the next PR, because serving model prose for every
-// live subagent over an unauthenticated route with nothing rendering it is the
-// exact shape that was refused for `/api/session-prose`.
+// SERVED SINCE live-row v3 PR 4. It was built one PR earlier and deliberately
+// wired to nothing: serving model prose for every live subagent over an
+// unauthenticated route with nothing rendering it is the exact shape that was
+// refused for the narration log's own route (since deleted). The field, its
+// renderer and its `/api/live` call site landed in one merge.
 
 import { statSync } from "node:fs";
 import { sanitizeOneLine } from "./heartbeat";
@@ -66,26 +67,54 @@ export const SENTENCE_MAX_CHARS = 240;
 export const TAIL_FIRST_BYTES = 32 * 1024;
 
 /**
- * The ladder's one retry.
+ * The ladder's middle rung.
  *
- * 128 KB, i.e. 4x, and ONE step rather than a loop. At the end of a finished
- * transcript it recovers 17 of the first pass's 53 misses (97.86% -> 98.54% of
- * 2,471 agents); at an arbitrary live instant it is worth much more, lifting
- * coverage of the instants that have prose from 60.4% to 83.0%.
- *
- * A THIRD RUNG AT 512 KB WOULD REACH 98.5% OF THOSE INSTANTS, and it was left
- * out of this PR rather than declined: 512 KB measures 1.70 ms per read against
- * 0.64 ms at 32 KB and 0.80 ms at 128 KB, and the agents that miss are by
- * definition the ones writing fastest — so they miss the mtime cache every poll
- * and would pay every rung every time. The rungs are constructor parameters;
- * the number to decide it with is above, and the decision belongs with the PR
- * that turns the field on and can see what the panel looks like with it.
- *
- * What the ladder does NOT do is guess. An agent with no prose in its last
- * 128 KB keeps its tool count and its tail and says nothing — never a blank
- * line, never the parent's sentence.
+ * 128 KB, i.e. 4x. At the end of a finished transcript it recovers 17 of the
+ * first pass's 53 misses (97.86% -> 98.54% of 2,471 agents); at an arbitrary
+ * live instant it is worth much more, lifting coverage of the instants that have
+ * prose from 60.4% to 83.0%.
  */
 export const TAIL_RETRY_BYTES = 128 * 1024;
+
+/**
+ * The ladder's LAST rung — added by live-row v3 PR 4, with the panel open.
+ *
+ * IT WAS LEFT OUT OF PR 3 RATHER THAN DECLINED, on the grounds that the agents
+ * this rung recovers are by definition the ones writing fastest, so they miss
+ * the mtime cache every poll and would pay every rung every time. The decision
+ * was deferred to the PR that turns the field on and can look at a real panel.
+ * That is this one, and the look settled it: on a live fan-out of two agents,
+ * the shipped 32+128 ladder found **0 of 2** sentences and 32+512 found **1 of
+ * 2** — the recovered agent's newest prose line sat 200 KB back in a 0.37 MB
+ * transcript, which is an ordinary shape for an agent a few minutes into a tool
+ * run, not a pathological one. Half the rows on the panel carried no sentence
+ * for want of this rung.
+ *
+ * WHAT IT COSTS, measured on the harshest set this corpus has — the 32 LARGEST
+ * live agent transcripts (120 MB between them), every one a cache miss, which is
+ * the cap's own worst case and not a case anything has been observed reaching:
+ *
+ *     32 + 128 KB   COLD 23-50 ms   WARM 1.6-2.4 ms
+ *     32 + 512 KB   COLD 34-62 ms   WARM 1.4-2.4 ms
+ *
+ * So ~+10 ms on a poll where 32 agents are all writing at once, and NOTHING on
+ * the ordinary poll: the warm path is 32 `stat` calls either way, because the
+ * rungs are only walked on a cache miss. (The pair was measured twice in
+ * alternating order, in a fresh process each time, because the OS page cache
+ * flatters whichever ladder runs second — the first ordering had 512 KB coming
+ * out FASTER than 128, which is how that shows up.)
+ *
+ * AND IT DOES NOT FIX EVERYTHING, which is the honest half. The other live agent
+ * — a 5.72 MB transcript, hours into a tool run — is not recovered at 512 KB and
+ * is not recovered at 2 MB either. There is no window that makes "this agent has
+ * said nothing for hours" into a sentence, and the row's answer there is its tool
+ * count and no line, which is exactly what it should be.
+ *
+ * What the ladder does NOT do is guess. An agent with no prose in its last
+ * 512 KB keeps its tool count and its tail and says nothing — never a blank
+ * line, never the parent's sentence.
+ */
+export const TAIL_FINAL_BYTES = 512 * 1024;
 
 /**
  * How many agents one poll may read for, before the cap sheds.
@@ -238,8 +267,14 @@ interface CachedProse {
  */
 export class AgentProseReader {
   private readonly sourceBase: string | undefined;
-  private readonly firstBytes: number;
-  private readonly retryBytes: number;
+  /**
+   * The ladder, ASCENDING and DEDUPED — see `scan`. Held as a list rather than
+   * as named fields because the rung count is a tuning decision that has already
+   * changed once (PR 3 shipped two, PR 4 added the 512 KB one), and a third
+   * named field is how a caller ends up passing a retry wider than the final
+   * pass without anything noticing.
+   */
+  private readonly rungs: number[];
   private readonly cap: number;
   private readonly cacheMax: number;
   private readonly cache = new Map<string, CachedProse>();
@@ -249,13 +284,41 @@ export class AgentProseReader {
       sourceBase?: string;
       firstBytes?: number;
       retryBytes?: number;
+      finalBytes?: number;
       cap?: number;
       cacheMax?: number;
     } = {},
   ) {
     this.sourceBase = opts.sourceBase;
-    this.firstBytes = opts.firstBytes ?? TAIL_FIRST_BYTES;
-    this.retryBytes = opts.retryBytes ?? TAIL_RETRY_BYTES;
+    const first = opts.firstBytes ?? TAIL_FIRST_BYTES;
+    // A rung at or below the one KEPT before it is DROPPED rather than walked:
+    // it would read the same bytes again and find the same nothing.
+    //
+    // FOLDED AGAINST THE LAST KEPT VALUE, not against the original neighbour.
+    // The `filter((b, i, all) => i === 0 || b > all[i - 1])` this replaced
+    // compared against the INPUT, so a rung that had itself been dropped still
+    // shadowed the one after it — and when the dropped rung was strictly
+    // SMALLER than the last kept one, the result was a DESCENDING ladder:
+    // `{first: 512 KB, retry: 32 KB, final: 128 KB}` dropped the 32 KB (not
+    // > 512 KB) and then kept the 128 KB (> the input's 32 KB), producing a
+    // second pass that reads strictly fewer bytes than the first and can
+    // therefore only find less. Measured on every ordering of the three knobs,
+    // that is the ONLY input class where the two folds disagree; the fix is the
+    // same rule stated correctly — each rung must widen on the widest window
+    // actually walked so far.
+    //
+    // WHAT THIS DOES NOT DO, said out loud because it reads like it should:
+    // THE THREE KNOBS ARE INDEPENDENT AND EACH KEEPS ITS OWN DEFAULT, so
+    // `{firstBytes: N, retryBytes: N}` is NOT "one rung" — the untouched
+    // `finalBytes` default (512 KB) is still wider than N and is still walked.
+    // Collapsing the ladder means passing all three (`test/agent-prose.test.ts`
+    // does, and pins this edge). No fold can infer "the caller wanted one rung"
+    // from a knob the caller never mentioned.
+    this.rungs = [first, opts.retryBytes ?? TAIL_RETRY_BYTES, opts.finalBytes ?? TAIL_FINAL_BYTES]
+      .reduce<number[]>((kept, b) => {
+        if (!kept.length || b > kept[kept.length - 1]!) kept.push(b);
+        return kept;
+      }, []);
     this.cap = opts.cap ?? MAX_AGENTS_PER_POLL;
     this.cacheMax = opts.cacheMax ?? PROSE_CACHE_MAX;
   }
@@ -373,29 +436,44 @@ export class AgentProseReader {
   }
 
   /**
-   * The fallback ladder: 32 KB, then one 128 KB pass, then nothing.
+   * The fallback ladder: 32 KB, then 128 KB, then 512 KB, then nothing.
    *
-   * The retry is skipped when the first window already covered the whole file
-   * (`wholeFile`) — including for a file that is missing or unresolvable, which
-   * `tailScan` reports the same way, so a vanished transcript is read zero times
-   * rather than twice.
+   * A WIDER RUNG IS ONLY WALKED WHEN THE ONE BEFORE IT BOTH MISSED AND DID NOT
+   * SEE THE WHOLE FILE. `wholeFile` is what stops a 40 KB transcript being read
+   * three times to find the same nothing — and it covers a file that is missing
+   * or unresolvable too, which `tailScan` reports the same way, so a vanished
+   * transcript is read ZERO times rather than three.
    *
-   * A read that FAILED is the one thing that is neither. It does not license
-   * the skip (nothing was seen, so `wholeFile` is false and the wider rung is
-   * still allowed to try) and it does not license a memo (see `readOne`), so it
-   * is propagated rather than folded into "no sentence".
+   * A read that FAILED is the one thing that is neither a hit nor a clean miss.
+   * It stops the ladder (a wider window on an unreadable file is a second error,
+   * not a second chance) and it does not license a memo — see `readOne`, which
+   * is why this is propagated rather than folded into "no sentence".
+   *
+   * `retried` is "did this file need more than the first window", whatever rung
+   * finally answered. It feeds a counter, not a decision — and that counter is
+   * RETURNED BUT UNCONSUMED, deliberately, along with `filesRead` and
+   * `cacheHits`. All three are COST, and cost is already observable from
+   * outside as latency; they ride on the result so a harness or a probe can
+   * read them without this class growing a logger of its own. (This note used
+   * to say "a counter the route logs". The route logged none of them.)
+   *
+   * `shed` IS THE EXCEPTION and the route does surface it, once per process:
+   * it is the one bound whose effect is invisible in the payload, because a
+   * shed agent's row is indistinguishable from an agent that has not spoken.
    */
   private async scan(
     path: string,
     t: AgentProseTarget,
   ): Promise<{ sentence: AgentSentence | null; retried: boolean; errored: boolean }> {
-    const first = await this.scanOnce(path, t, this.firstBytes);
-    if (first.errored) return { sentence: null, retried: false, errored: true };
-    if (first.sentence || first.wholeFile || this.retryBytes <= this.firstBytes) {
-      return { sentence: first.sentence, retried: false, errored: false };
+    for (const [i, bytes] of this.rungs.entries()) {
+      const pass = await this.scanOnce(path, t, bytes);
+      if (pass.errored) return { sentence: null, retried: i > 0, errored: true };
+      if (pass.sentence || pass.wholeFile || i === this.rungs.length - 1) {
+        return { sentence: pass.sentence, retried: i > 0, errored: false };
+      }
     }
-    const second = await this.scanOnce(path, t, this.retryBytes);
-    return { sentence: second.sentence, retried: true, errored: second.errored };
+    // Unreachable: `rungs` always holds at least the first window.
+    return { sentence: null, retried: false, errored: false };
   }
 
   /** One windowed pass: the newest entry in it that is prose this agent wrote. */

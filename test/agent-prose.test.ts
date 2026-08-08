@@ -8,6 +8,7 @@ import {
   MAX_AGENTS_PER_POLL,
   PROSE_CACHE_MAX,
   SENTENCE_MAX_CHARS,
+  TAIL_FINAL_BYTES,
   TAIL_FIRST_BYTES,
   TAIL_RETRY_BYTES,
   type AgentProseTarget,
@@ -256,7 +257,13 @@ describe("AgentProseReader", () => {
     expect(readFileSync(file).length).toBeGreaterThan(TAIL_FIRST_BYTES);
     expect(readFileSync(file).length).toBeLessThan(TAIL_RETRY_BYTES);
 
-    const narrow = await new AgentProseReader({ retryBytes: TAIL_FIRST_BYTES }).read([target({ file })]);
+    // EVERY rung collapsed onto the first, which is what disabling the ladder
+    // means since live-row v3 PR 4 added the third one: a rung at or below the
+    // one before it is dropped, so this reader walks exactly one window.
+    const narrow = await new AgentProseReader({
+      retryBytes: TAIL_FIRST_BYTES,
+      finalBytes: TAIL_FIRST_BYTES,
+    }).read([target({ file })]);
     expect(narrow.sentences.size).toBe(0);
     expect(narrow.retries).toBe(0);
 
@@ -266,7 +273,94 @@ describe("AgentProseReader", () => {
     expect(ladder.retries).toBe(1);
   });
 
-  test("no sentence within either rung is an absent entry, never a blank one", async () => {
+  test("a sentence past 128 KB is found on the THIRD rung, and only there", async () => {
+    // THE RUNG LIVE-ROW V3 PR 4 ADDED, with the panel open: on a real fan-out
+    // the 32+128 ladder found 0 of 2 sentences and 32+512 found 1 of 2, because
+    // an agent a few minutes into a tool run buries its last line under a few
+    // hundred KB of tool traffic. This is that shape as a fixture.
+    const padded = [
+      ...fixtureLines(),
+      ...Array.from({ length: 100 }, (_, i) => filler(2048, i)),
+    ];
+    const file = transcript("thirdrung.jsonl", padded);
+    const size = readFileSync(file).length;
+    expect(size).toBeGreaterThan(TAIL_RETRY_BYTES);
+    expect(size).toBeLessThan(TAIL_FINAL_BYTES);
+
+    // Two rungs: the sentence is out of reach and the row draws none.
+    const twoRung = await new AgentProseReader({ finalBytes: TAIL_RETRY_BYTES }).read([
+      target({ file }),
+    ]);
+    expect(twoRung.sentences.size).toBe(0);
+
+    // Three: found, and `retries` still says "this file needed more than the
+    // first window" — it counts files, not rungs.
+    const ladder = await new AgentProseReader().read([target({ file })]);
+    expect(ladder.sentences.get(agentProseKey(SESSION, AGENT))!.text.startsWith(
+      LAST_SENTENCE_START,
+    )).toBe(true);
+    expect(ladder.retries).toBe(1);
+    expect(ladder.filesRead).toBe(1);
+  });
+
+  test("collapsing the ladder takes ALL THREE knobs — the final keeps its default", async () => {
+    // A SHARP EDGE PINNED BY A TEST RATHER THAN BY PROSE. The knobs are
+    // independent and each keeps its own default, so `{firstBytes: N,
+    // retryBytes: N}` is not "one rung": the untouched 512 KB final is still
+    // wider than N and is still walked. A reader who assumes otherwise thinks
+    // they are measuring a 32 KB window and is measuring a half-megabyte one.
+    const padded = [...fixtureLines(), ...Array.from({ length: 100 }, (_, i) => filler(2048, i))];
+    const file = transcript("shadow.jsonl", padded);
+    const size = readFileSync(file).length;
+    expect(size).toBeGreaterThan(TAIL_RETRY_BYTES);
+    expect(size).toBeLessThan(TAIL_FINAL_BYTES);
+
+    // Two knobs: the 512 KB final survives and swallows the whole file, so the
+    // sentence ~200 KB back IS found. Not one rung.
+    const twoKnobs = await new AgentProseReader({
+      firstBytes: TAIL_FIRST_BYTES,
+      retryBytes: TAIL_FIRST_BYTES,
+    }).read([target({ file })]);
+    expect(twoKnobs.sentences.size).toBe(1);
+    expect(twoKnobs.retries).toBe(1);
+
+    // Three: genuinely one rung, and the sentence stays out of reach.
+    const oneRung = await new AgentProseReader({
+      firstBytes: TAIL_FIRST_BYTES,
+      retryBytes: TAIL_FIRST_BYTES,
+      finalBytes: TAIL_FIRST_BYTES,
+    }).read([target({ file })]);
+    expect(oneRung.sentences.size).toBe(0);
+    expect(oneRung.retries).toBe(0);
+  });
+
+  test("a descending input cannot produce a descending ladder", async () => {
+    // A second pass that reads strictly FEWER bytes than the first can only
+    // find less — it is a wasted read by construction. The old `filter` fold
+    // produced exactly that whenever a DROPPED rung was strictly smaller than
+    // the last kept one: `[8192, 2048, 4096]` dropped the 2048 (not > 8192) and
+    // then kept the 4096 (> the INPUT's 2048), giving 8192 → 4096. Measured
+    // over every ordering of the three knobs, this is the only class of input
+    // where the two folds disagree — which is why it is the test.
+    //
+    // Observed through `retries`, which is "did this file need more than the
+    // first window": with a sentence out of reach of every rung, a two-rung
+    // ladder walks twice and reports 1, a one-rung ladder walks once and
+    // reports 0.
+    const padded = [...fixtureLines(), ...Array.from({ length: 12 }, (_, i) => filler(2048, i))];
+    const file = transcript("descending.jsonl", padded);
+    expect(readFileSync(file).length).toBeGreaterThan(8192);
+
+    const r = await new AgentProseReader({
+      firstBytes: 8192,
+      retryBytes: 2048,
+      finalBytes: 4096,
+    }).read([target({ file })]);
+    expect(r.sentences.size).toBe(0);
+    expect(r.retries).toBe(0);
+  });
+
+  test("no sentence within any rung is an absent entry, never a blank one", async () => {
     const file = transcript(
       "toolsonly.jsonl",
       Array.from({ length: 96 }, (_, i) => filler(2048, i)),
@@ -479,21 +573,22 @@ describe("AgentProseReader", () => {
     expect((await reader.read([target({ file: barren })])).cacheHits).toBe(1);
   });
 
-  test("a prose line wider than BOTH rungs is a documented miss, remembered as one", async () => {
-    // The contract this PR ships with, stated so a later rung change is a
+  test("a prose line wider than EVERY rung is a documented miss, remembered as one", async () => {
+    // The contract this reader ships with, stated so a later rung change is a
     // deliberate act: a single entry bigger than the widest window has no
     // newline inside that window, so the window holds no complete line and the
     // ladder runs out. That must be a quiet absent row — not a throw, and not a
-    // fragment of JSON rendered as prose.
+    // fragment of JSON rendered as prose. (The size moved with the ladder in
+    // live-row v3 PR 4: the widest window is 512 KB now, not 128.)
     const huge = JSON.stringify({
       type: "assistant",
       isSidechain: true,
       sessionId: SESSION,
       agentId: AGENT,
       timestamp: "2026-08-07T10:02:00.000Z",
-      message: { role: "assistant", content: [{ type: "text", text: `big ${"x".repeat(150 * 1024)}` }] },
+      message: { role: "assistant", content: [{ type: "text", text: `big ${"x".repeat(600 * 1024)}` }] },
     });
-    expect(huge.length).toBeGreaterThan(TAIL_RETRY_BYTES);
+    expect(huge.length).toBeGreaterThan(TAIL_FINAL_BYTES);
     const file = transcript("oversized.jsonl", [...fixtureLines(), huge]);
     const reader = new AgentProseReader();
     const first = await reader.read([target({ file })]);
