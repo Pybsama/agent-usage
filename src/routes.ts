@@ -24,6 +24,7 @@
 
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { SENTENCE_MAX_CHARS } from "./agent-prose";
 import { clampInt, json, positiveIntParam, readBoundedJson } from "./http";
 import {
   buildLimits,
@@ -165,14 +166,15 @@ const CALIBRATE_MAX_BYTES = 1024;
  * Cap for `said.text` on `/api/live` — the main loop's own last line, which
  * replaces the tool tail as that row's narration.
  *
- * Twice the tool tail's 120 (`TOOL_SUMMARY_MAX_CHARS`, `events.ts`) because the
- * two are different kinds of string: a tail is one scalar out of `tool_input`
- * and is already a fragment, while this is prose that has to survive being cut
- * and still read as a sentence. Held here rather than in `heartbeat.ts` since
- * nothing on the ingress side produces it — it is a display contract of the
- * panel, applied on the way out.
+ * DEFINED IN `agent-prose.ts` SINCE THE PER-AGENT SENTENCE ARRIVED, and only
+ * aliased here. The reasoning behind the number is unchanged and lives there;
+ * what changed is that there are now two producers of a live sentence — the
+ * loop's, from `message_text`, and each subagent's, from a tail read — and they
+ * sit in the same column, one indented under the other. Two constants would be
+ * two caps, and the day they diverged the panel would cut one row's prose at a
+ * different width than the row below it for no reason a reader could see.
  */
-const SAID_MAX_CHARS = 240;
+const SAID_MAX_CHARS = SENTENCE_MAX_CHARS;
 /**
  * How many lines `GET /api/session-prose` serves — the narration log's depth.
  *
@@ -2123,10 +2125,17 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // so it cannot narrow the QUERY. It narrows the EMISSION instead — see
       // `said` in the row literal.
       //
-      // NON-GOAL, RECORDED: the treeless-row follow-up (a main-loop line for a
-      // session with no subagents) must lift BOTH gates when it lands — this
-      // query filter and the `agents.length === 0` half of the `said` emission
-      // gate below. Lifting either alone still sends those rows `said: null`.
+      // DECIDED, NOT DEFERRED: the treeless row (a main-loop line for a session
+      // with no subagents) is happening. Live-row v3 PR 3 settled the scope —
+      // agents AND every non-folded live session — and PR 4 lands it. What that
+      // takes is unchanged and is the reason this note sits here: BOTH gates
+      // have to lift together, this query filter and the `agents.length === 0`
+      // half of the `said` emission gate below, because lifting either alone
+      // still sends those rows `said: null`. The `folded` half STAYS, so a
+      // days-idle ghost keeps narrating nothing. Cost of the lift, measured on
+      // the production DB: ~0.010 ms per added ghost row, ~1.0 ms per added
+      // heavy one. Written up in `docs/live-sessions.md` (scope) and
+      // `docs/api.md` (the exposure it widens, accepted deliberately).
       const proseBySession = store.sessionsLastProse(
         live
           .filter((r) => (agentsBySession.get(r.sessionId) ?? []).length > 0)

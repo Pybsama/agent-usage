@@ -919,6 +919,65 @@ function agentFileCase(col = "source_file"): string {
 }
 
 /**
+ * How many `(session, agent)` pairs `liveAgentFiles` will put in one statement.
+ *
+ * A FAIL-SAFE, NOT A BUDGET: it is deliberately far above anything this corpus
+ * has produced (the busiest whole day was 79 pairs across 8 sessions, and the
+ * largest single session ever run here had 363 agents), and far below where
+ * binding breaks (32,767 pairs / 65,534 binds is fine; 32,768 wraps the count
+ * and throws `expected 0 values, received 65536`). 4,000 pairs is 8,000 binds —
+ * an 8x margin under the wrap, and 11x over the biggest session — so in normal
+ * operation there is exactly one statement and this constant is invisible.
+ *
+ * It sits at 4,000 rather than a tidy 200 for a cost reason specific to this
+ * query: `liveAgentFiles` is bounded by the SESSIONS in the list, not the pair
+ * count (each distinct session is walked whole), so a session split across two
+ * chunks is walked TWICE. A chunk that cannot hold the largest session anyone
+ * has run turns the fail-safe into a cost multiplier on exactly the pathological
+ * fan-out it exists for.
+ */
+export const LIVE_AGENT_FILES_CHUNK = 4000;
+
+/**
+ * Split a pair list into statement-sized chunks WITHOUT splitting a session
+ * across two of them where that can be avoided.
+ *
+ * Grouping first is the whole point — see `LIVE_AGENT_FILES_CHUNK`. A session
+ * is walked once per chunk it appears in, so packing whole sessions keeps the
+ * chunked query's cost identical to the single-statement one it replaces. The
+ * only case that still splits is a single session with more than `max` live
+ * agents, which needs 4,000 subagents alive at once inside one session.
+ */
+function chunkPairsBySession<T extends { sessionId: string }>(pairs: T[], max: number): T[][] {
+  const size = Math.max(1, max);
+  if (pairs.length <= size) return [pairs];
+  const bySession = new Map<string, T[]>();
+  for (const p of pairs) {
+    const seen = bySession.get(p.sessionId);
+    if (seen) seen.push(p);
+    else bySession.set(p.sessionId, [p]);
+  }
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  for (const group of bySession.values()) {
+    // Start this session in a fresh chunk rather than straddling two.
+    if (current.length && current.length + group.length > size) {
+      chunks.push(current);
+      current = [];
+    }
+    for (const p of group) {
+      current.push(p);
+      if (current.length >= size) {
+        chunks.push(current);
+        current = [];
+      }
+    }
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
+/**
  * The ONE way to reach `agent_links` from a per-`agent_id` query.
  *
  * THE RULE, stated exactly: the latest whole row per `agent_id` **among the rows
@@ -4385,6 +4444,85 @@ export class SqliteStore
          HAVING file IS NOT NULL`,
       )
       .all(sessionId) as { agentId: string; file: string }[];
+  }
+
+  /**
+   * `sessionAgentFiles` BATCHED over `(session, agent)` PAIRS — the live panel's
+   * source for which file each live subagent's newest sentence may be read from.
+   *
+   * SAME RULE, deliberately not a second one: the agent's own `agent-*.jsonl`
+   * (`agentFileCase`) or no row at all (`HAVING file IS NOT NULL`). A bare
+   * `MAX(source_file)` would be the WRONG value rather than a coarser one — an
+   * agent's rows can appear in its parent's transcript (inline sidechain lines
+   * carry `agent_id` inside the parent's file) and in a flat project-level path,
+   * and tail-reading the parent's transcript would print the MAIN LOOP's newest
+   * sentence on the agent's row as the agent's own. A fallback ladder can cover
+   * a missing sentence; nothing covers a wrong one.
+   *
+   * PAIRS, NOT SESSIONS, and that is the whole reason this exists beside the
+   * per-session method: the caller already knows which agents are live (they are
+   * `liveSessionAgents`' own output, bounded by `agentWindowMs`), so re-grouping
+   * every row of every live session — including the days-idle ghosts whose
+   * agents the window already threw away — buys nothing. The row-value
+   * `IN (VALUES …)` keeps the pair intact for the reason `liveSessionAgents`
+   * gives: joining on `agent_id` alone would silently merge a repeat.
+   *
+   * THE COST IS THE SESSIONS' SIZE, NOT THE PAIR COUNT, and that is worth
+   * saying because the shape suggests otherwise. `EXPLAIN QUERY PLAN` on the
+   * production database is `SEARCH messages USING INDEX idx_messages_session
+   * (session_id=?)` + `USE TEMP B-TREE FOR GROUP BY`: the pair list seeks by
+   * SESSION and the agent half is a filter, so each distinct session in the
+   * list is walked whole. Measured (2026-08-08, 338,786 rows, warm): 0.21 ms
+   * for 4 pairs across 2 sessions, 0.33 ms for 8 across 3 — the shape a live
+   * poll actually asks — and 26 ms for the pathological 79 pairs across the 8
+   * sessions that ran agents in a whole day, several of them thousands of rows
+   * long. The per-session form over those same 8 sessions is 19 ms, so batching
+   * is not what bounds this; the `agentWindowMs` filter on the pairs is, by
+   * keeping the SESSION count at what is live right now. (An index on
+   * `agent_id` would collapse it outright. That is a migration, and this is not
+   * yet a query anything waits on.)
+   *
+   * BOUNDED IN STATEMENTS, because it is the one part of this mechanism that
+   * cannot fail soft. Everything downstream renders "no sentence" when it goes
+   * wrong; a throw HERE happens inside `/api/live` and takes the whole poll —
+   * every session's row, on every open browser — with it. The pair list is not
+   * self-limiting: `AgentProseReader`'s 32-agent cap sheds AFTER this query, so
+   * the store side is the fail-safe rather than the policy, and it is handed
+   * however many agents `liveSessionAgents` found inside the window.
+   *
+   * The ceiling is real and it is nastier than a clean error. Measured against
+   * this Bun's SQLite (3.51.0): 32,767 pairs / 65,534 binds is fine, and at
+   * 32,768 pairs / 65,536 binds the bound-parameter count WRAPS — the failure
+   * is `expected 0 values, received 65536`, not `too many SQL variables`, which
+   * only appears far above that. An error message that names the wrong number
+   * is a bad thing to meet for the first time in production.
+   */
+  liveAgentFiles(
+    pairs: { sessionId: string; agentId: string }[],
+    opts: { chunkPairs?: number } = {},
+  ): { sessionId: string; agentId: string; file: string }[] {
+    if (!pairs.length) return [];
+    const out: { sessionId: string; agentId: string; file: string }[] = [];
+    for (const chunk of chunkPairsBySession(pairs, opts.chunkPairs ?? LIVE_AGENT_FILES_CHUNK)) {
+      const holes = chunk.map(() => "(?,?)").join(",");
+      const params = chunk.flatMap((p) => [p.sessionId, p.agentId]);
+      out.push(
+        ...(this.db
+          .query(
+            `SELECT session_id AS sessionId, agent_id AS agentId, ${agentFileCase()} AS file
+             FROM messages
+             WHERE (session_id, agent_id) IN (VALUES ${holes})
+             GROUP BY session_id, agent_id
+             HAVING file IS NOT NULL`,
+          )
+          .all(...(params as never[])) as {
+          sessionId: string;
+          agentId: string;
+          file: string;
+        }[]),
+      );
+    }
+    return out;
   }
 
   /**

@@ -2211,6 +2211,133 @@ export async function headScan(
   }
 }
 
+/** What a `tailScan` pass could and could not vouch for. */
+export interface TailScanResult {
+  /** `onLine` accepted a line — the scan stopped there. */
+  found: boolean;
+  /**
+   * The window reached byte 0, so every line of the file was offered. FALSE
+   * whenever a wider read could still find something older — including for a
+   * zero-byte window, which offered nothing, and for a read that FAILED. A
+   * missing or unresolvable file is TRUE, because widening the window would
+   * re-read the same nothing. That is the whole contract a retry ladder needs.
+   */
+  wholeFile: boolean;
+  /**
+   * THE READ ITSELF FAILED — permissions, an I/O blip, a remote root that went
+   * away between the caller's `stat` and this slice — as opposed to succeeding
+   * and holding no matching line. Both used to be spelled `{found: false,
+   * wholeFile: true}`, and collapsing them is not a cosmetic loss: it is the
+   * difference between a fact about the FILE and a fact about this ATTEMPT.
+   *
+   * A caller that treats the two alike does two wrong things at once. It skips
+   * the wider retry (`wholeFile: true` claims the whole file was seen, when
+   * nothing was), and — if it memoizes, as `AgentProseReader` does on
+   * (mtime, size) — it remembers the miss under a key that the failure did not
+   * move, so a transient EACCES outlives its cause by the life of the process
+   * and a finished agent's sentence is gone for good. Reproduced by chmod'ing a
+   * transcript to 000 between the stat and the read: permanently stuck miss.
+   *
+   * So: never remember an errored pass, and never let it suppress a retry.
+   */
+  errored: boolean;
+  /**
+   * Complete lines the window held and actually offered to `onLine`. The count
+   * stops where the walk did, so a `found` pass reports how deep it had to go.
+   *
+   * ZERO is the honest report of a pass that examined NOTHING — a zero-byte
+   * window, a window holding no newline at all, or a failed read. Without it
+   * "I read a window and there was no prose in it" and "I never looked" are the
+   * same two booleans.
+   */
+  linesOffered: number;
+}
+
+/**
+ * Read complete lines off the BACK of a JSONL transcript, newest first, and stop
+ * as soon as `onLine` says it has what it came for.
+ *
+ * `headScan`'s mirror image, and NOT expressible through it: every other reader
+ * in this file is front-to-back, because everything they want (a session's first
+ * prompt, its whole tool history) either lives at the head or needs the whole
+ * file. The live panel's per-agent sentence wants exactly the opposite — the
+ * NEWEST assistant line of a file that is being appended to right now — and
+ * streaming a 100 MB transcript forward to reach its last line is not a thing
+ * that can run on a 10-second poll. So this reads a fixed-size WINDOW off the
+ * end and walks it backwards, and its cost is that window's size, not the
+ * file's: 412 KB and 100 MB cost the same read.
+ *
+ * THE FIRST LINE OF A WINDOW THAT DID NOT START AT BYTE 0 IS HALF A LINE, and it
+ * is dropped — but only after establishing that it really is half a line. A byte
+ * offset lands wherever it lands — mid-JSON, and possibly mid-UTF-8-sequence —
+ * so the leading fragment is never a record and never decodes reliably. Dropping
+ * it also confines the only place a slice can cut a multi-byte character to text
+ * nothing reads. (A window with no newline in it at all is therefore EMPTY, not
+ * one giant line: `HEAD_SCAN_LINE_CAP`'s problem does not arise here, because a
+ * bounded window cannot buffer more than it is.)
+ *
+ * SO THE SLICE STARTS ONE BYTE EARLIER THAN THE WINDOW, which is not an
+ * off-by-one but the thing that makes that drop correct. Sometimes the boundary
+ * lands EXACTLY on a line start, and then the "leading fragment" is a whole
+ * record and dropping it deletes real data — the OLDEST line in the window,
+ * i.e. precisely the line a wider rung would otherwise have been needed for.
+ * That is not a corner case invented for a test: at the 128 KB rung it happens
+ * to 3 of this corpus's 2,477 agent transcripts, and it shows up as a window
+ * size where w-1 and w find nothing and w+1 finds the sentence. Reading the
+ * preceding byte removes the ambiguity without a second syscall: if the
+ * boundary was a line start that byte is the `\n` before it, the split yields a
+ * leading EMPTY string, and the drop costs nothing; if it was mid-record the
+ * byte is part of the fragment and the drop removes it as before. The probe
+ * byte cannot itself be a UTF-8 continuation byte in the case that matters
+ * (`\n` is 0x0A), so the decode still starts clean whenever it needs to. Cost:
+ * one byte more than the window asked for.
+ *
+ * Fail-soft in every branch, like `headScan`: a missing, unresolvable or
+ * unreadable file yields `found: false` rather than a throw — the callers all
+ * render "nothing to show". A FAILED read is distinguished from an empty one by
+ * `errored`; see `TailScanResult` for why a caller that conflates them caches a
+ * transient blip forever.
+ */
+export async function tailScan(
+  file: string,
+  bytes: number,
+  onLine: (line: string) => boolean,
+  opts: { sourceBase?: string } = {},
+): Promise<TailScanResult> {
+  const path = resolveSourceFile(opts.sourceBase, file);
+  // Unresolvable relative key — the same "nothing to show" as a missing file,
+  // and no wider read would help.
+  if (path === null) return { found: false, wholeFile: true, errored: false, linesOffered: 0 };
+  try {
+    const handle = Bun.file(path);
+    if (!(await handle.exists())) {
+      return { found: false, wholeFile: true, errored: false, linesOffered: 0 };
+    }
+    const start = Math.max(0, handle.size - Math.max(0, bytes));
+    // The probe byte, per the note above: one before the window, or nothing to
+    // probe when the window already begins at byte 0.
+    const text = await handle.slice(start > 0 ? start - 1 : 0).text();
+    const parts = text.split("\n");
+    // With the probe byte in front, this drops the leading EMPTY string when the
+    // boundary was a line start and the leading FRAGMENT when it was not.
+    if (start > 0) parts.shift();
+    let linesOffered = 0;
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const line = parts[i]!;
+      // Blank tail line of a file that ends in a newline, and blank lines
+      // generally: nothing to parse, and not evidence of anything.
+      if (!line) continue;
+      linesOffered++;
+      if (onLine(line)) return { found: true, wholeFile: start === 0, errored: false, linesOffered };
+    }
+    return { found: false, wholeFile: start === 0, errored: false, linesOffered };
+  } catch {
+    // The read FAILED. `wholeFile: false` so a ladder still widens, `errored`
+    // so a cache still refuses to remember — see `TailScanResult.errored`.
+    return { found: false, wholeFile: false, errored: true, linesOffered: 0 };
+  }
+}
+
 /**
  * The first line of one agent's delegation prompt, collapsed to a single line —
  * what the timeline paints after that agent's bar so a fan-out of forty

@@ -1098,6 +1098,124 @@ describe("liveSessionAgents", () => {
   });
 });
 
+describe("liveAgentFiles", () => {
+  test("the agent's OWN transcript or no row at all — never the parent's", () => {
+    const store = new SqliteStore(join(dir, "laf.db"), { host: "h" });
+    // `own` wrote its own agent file, and ALSO has a row inside the parent's
+    // transcript (an inline sidechain line, which really does carry the
+    // agent id). The own file must win: tail-reading the parent would print the
+    // MAIN LOOP's newest sentence as this agent's own words.
+    store.upsert(
+      row({ messageId: "o1", sessionId: "s1", agentId: "own", sourceFile: "/t/main-s1.jsonl" }),
+    );
+    store.upsert(
+      row({ messageId: "o2", sessionId: "s1", agentId: "own", sourceFile: "/t/subagents/agent-own.jsonl" }),
+    );
+    // `inline` wrote ONLY into the parent's transcript, and into a flat
+    // project-level file. Both are the wrong file, so it gets no row — the
+    // panel gives it its count and no sentence.
+    store.upsert(
+      row({ messageId: "i1", sessionId: "s1", agentId: "inline", sourceFile: "/t/main-s1.jsonl" }),
+    );
+    store.upsert(
+      row({ messageId: "i2", sessionId: "s1", agentId: "inline", sourceFile: "/t/flat.jsonl" }),
+    );
+    // A second session with an agent id that repeats: the pair is the key, so
+    // one session's file can never answer for the other's.
+    store.upsert(
+      row({ messageId: "x1", sessionId: "s2", agentId: "own", sourceFile: "/t/other/agent-own.jsonl" }),
+    );
+
+    const rows = store.liveAgentFiles([
+      { sessionId: "s1", agentId: "own" },
+      { sessionId: "s1", agentId: "inline" },
+      { sessionId: "s2", agentId: "own" },
+    ]);
+    expect(rows.sort((a, b) => (a.sessionId + a.agentId).localeCompare(b.sessionId + b.agentId))).toEqual([
+      { sessionId: "s1", agentId: "own", file: "/t/subagents/agent-own.jsonl" },
+      { sessionId: "s2", agentId: "own", file: "/t/other/agent-own.jsonl" },
+    ]);
+
+    // Pairs that were never asked for are never returned, and asking for
+    // nothing runs no query at all.
+    expect(store.liveAgentFiles([{ sessionId: "s1", agentId: "nobody" }])).toEqual([]);
+    expect(store.liveAgentFiles([])).toEqual([]);
+    // The (session, agent) pair is intact: the right agent id under the wrong
+    // session matches nothing.
+    expect(store.liveAgentFiles([{ sessionId: "s2", agentId: "inline" }])).toEqual([]);
+    store.close();
+  });
+
+  test("agrees with the per-session form it batches", () => {
+    const store = new SqliteStore(join(dir, "laf2.db"), { host: "h" });
+    store.upsert(
+      row({ messageId: "a1", sessionId: "s1", agentId: "a", sourceFile: "/t/subagents/agent-a.jsonl" }),
+    );
+    store.upsert(
+      row({ messageId: "b1", sessionId: "s1", agentId: "b", sourceFile: "/t/subagents/agent-b.jsonl" }),
+    );
+    store.upsert(row({ messageId: "c1", sessionId: "s1", agentId: "c", sourceFile: "/t/main.jsonl" }));
+    const perSession = store.sessionAgentFiles("s1");
+    const batched = store.liveAgentFiles(
+      perSession.map((e) => ({ sessionId: "s1", agentId: e.agentId })).concat({
+        sessionId: "s1",
+        agentId: "c",
+      }),
+    );
+    expect(batched.map((r) => ({ agentId: r.agentId, file: r.file })).sort((x, y) =>
+      x.agentId.localeCompare(y.agentId),
+    )).toEqual(perSession.slice().sort((x, y) => x.agentId.localeCompare(y.agentId)));
+    store.close();
+  });
+
+  test("a pair list past the chunk size is several statements with one merged answer", () => {
+    // This query is the mechanism's only path that cannot fail soft — a throw
+    // lands inside `/api/live` and takes every session's row with it — and the
+    // pair list is not self-limiting, because the reader's 32-agent cap sheds
+    // AFTER it. So the statement is bounded. Driven here through the `chunkPairs`
+    // seam rather than by fabricating 4,000 live agents; what matters is that
+    // splitting changes nothing about the answer.
+    const store = new SqliteStore(join(dir, "laf3.db"), { host: "h" });
+    const pairs: { sessionId: string; agentId: string }[] = [];
+    for (let s = 0; s < 5; s++) {
+      for (let a = 0; a < 5; a++) {
+        const sessionId = `s${s}`;
+        const agentId = `a${s}-${a}`;
+        // Every third agent gets only a parent-transcript row, so the chunked
+        // run has to reproduce the `HAVING file IS NOT NULL` drops too, not just
+        // the hits.
+        const own = (s * 5 + a) % 3 !== 0;
+        store.upsert(
+          row({
+            messageId: `m${s}-${a}`,
+            sessionId,
+            agentId,
+            sourceFile: own ? `/t/subagents/agent-${agentId}.jsonl` : `/t/main-${sessionId}.jsonl`,
+          }),
+        );
+        pairs.push({ sessionId, agentId });
+      }
+    }
+    const key = (r: { sessionId: string; agentId: string }) => `${r.sessionId}/${r.agentId}`;
+    const sorted = (rows: { sessionId: string; agentId: string; file: string }[]) =>
+      rows.slice().sort((x, y) => key(x).localeCompare(key(y)));
+
+    const whole = store.liveAgentFiles(pairs);
+    expect(whole.length).toBe(pairs.length - pairs.filter((_, i) => i % 3 === 0).length);
+
+    // A chunk that packs whole sessions (5 pairs each), and one that has to cut
+    // a session in half — the case where a session is walked twice and the
+    // GROUP BY runs on partial pair sets.
+    for (const chunkPairs of [1, 3, 5, 7, 25, 1000]) {
+      expect(sorted(store.liveAgentFiles(pairs, { chunkPairs }))).toEqual(sorted(whole));
+    }
+    // Shuffled input, chunked: the pairing must survive being repacked.
+    const shuffled = pairs.slice().reverse();
+    expect(sorted(store.liveAgentFiles(shuffled, { chunkPairs: 4 }))).toEqual(sorted(whole));
+    store.close();
+  });
+});
+
 describe("sessionActivitySpans", () => {
   const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
 

@@ -989,3 +989,105 @@ instants are written by different processes into different files and a 1 ms
 inversion would otherwise flip a finished agent back to `running` for a full
 window.
 
+### What an agent last said — built, not yet served
+
+Live-row v3 PR 3 builds the mechanism behind a per-agent sentence and **changes
+no payload**: nothing on `/api/live` calls it yet. The field and its renderer
+land together in PR 4, because serving model prose for every live subagent over
+an unauthenticated route with nothing drawing it is the shape this repo already
+refused once (see the privacy note in [api.md](./api.md)). What exists today is
+`src/agent-prose.ts`, `Store.liveAgentFiles`, and `tailScan` in
+`transcripts.ts`, all under test.
+
+**What PR 4 will narrate: agents *and* every non-folded live session.** The scope
+was decided here rather than left to be discovered, and it has a **session-side
+half** as well as the per-agent one this section is mostly about. Today `said` is
+gated twice — the query is filtered to sessions that have recently-active
+subagents (`routes.ts`), and the emission is skipped again when
+`agents.length === 0` — and PR 4 **lifts both**, since lifting either alone still
+sends those rows `said: null`. What it does *not* lift is the `folded` half of
+the emission gate: a days-idle ghost still narrates nothing. The reason is the
+panel's own claim — that one glance tells you what every actor is doing — which a
+narration appearing only under sessions that happen to be delegating answers for
+a minority of rows, leaving the rest on a tool name that says what is being
+touched and never what for. The cost is measured, not assumed: running
+`sessionsLastProse` for every beating session instead of the delegating ones
+costs ~0.010 ms per added *ghost* row and ~1.0 ms per added *heavy* one (162-338
+assistant rows), so a realistic 8-row panel pays roughly 0.5-7 ms per poll. The
+exposure it widens is recorded as a deliberate acceptance in
+[api.md's privacy note](./api.md#privacy-note), and
+bounded exactly as `said` already is: one `sanitizeOneLine` pass at 240 chars, no
+second copy.
+
+**It has to be a file read.** `message_text` — the table `said` comes off — holds
+**main-loop prose only**: the extractor drops sidechain entries by contract, so
+a subagent's own words are indexed nowhere and the only copy is the
+`agent-<id>.jsonl` the CLI is appending to right now. So this is the one thing
+on the live panel that cannot be a query, and it is the reason `/api/live`'s
+"no disk I/O" invariant is **deliberately** given up when PR 4 turns it on.
+
+**Its own file or nothing.** The file comes from `Store.liveAgentFiles`, which is
+`sessionAgentFiles` batched over the `(session, agent)` pairs `liveSessionAgents`
+already computed inside `agentWindowMs` — same rule, same `HAVING file IS NOT
+NULL`: the agent's own `agent-*.jsonl`, or the agent gets **no sentence** (it
+keeps its count and its tail). A bare newest-`source_file` would be the *wrong*
+value rather than a coarser one, because an agent's rows can also appear in its
+parent's transcript (inline sidechain lines carry the agent id) and in a flat
+project-level path — and tail-reading the parent's file prints the **main
+loop's** newest sentence on the agent's row as the agent's own words. A fallback
+ladder can cover a missing sentence; nothing covers a wrong one. Two further
+guards make that failure impossible rather than unlikely: the scan requires
+`isSidechain` on the entry (a main-loop line has none) and rejects an entry whose
+own `agentId` names a different agent. In the corpus since 2026-07-01 all
+**2,471** agents have their own file, none spans two, and all **3,737** prose
+entries across 412 sampled agent transcripts carry both `isSidechain` and an
+`agentId`.
+
+**The read is a window off the end.** `tailScan` is `headScan`'s mirror image and
+the first backwards reader in this repo: it takes the last *N* bytes, drops the
+leading half-line (a byte offset lands mid-record, and that is also where a
+sliced UTF-8 sequence is confined), and walks complete lines newest-first until
+the caller says stop. Its cost is the window, not the file — 32 KB whether the
+transcript is 412 KB or 100 MB.
+
+**The ladder, and what it is really worth.** 32 KB first, then one 128 KB retry,
+then nothing. Measured at the **end of a finished** transcript, 32 KB finds a
+sentence for 97.86 % of 2,471 agents and the retry lifts that to 98.54 % — but
+that is the flattering question. Asked the question the panel actually asks
+(3,090 instants spread through 618 transcripts, "how far back from *here* is the
+newest thing this agent had said by then"): **18.0 %** of instants have no prose
+at all yet — a subagent's opening move is a tool call, and the median transcript
+holds just 5 prose lines in 354 KB — and of the 82 % that do, 32 KB reaches
+60.4 %, 128 KB 83.0 %, 512 KB 98.5 %. So roughly half of live agent rows will
+carry a sentence at any moment, and that is a fact about how subagents write,
+not about the window. A third 512 KB rung is left to PR 4 to decide with the
+panel in front of it (1.70 ms/read against 0.64 ms at 32 KB, paid by exactly the
+agents that miss and therefore never hit the cache).
+
+**Three bounds keep it on a 10 s poll.** *Windowed*, above. *Cached*: keyed on
+the file's `(mtime, size)` — an agent transcript is append-only, so an unchanged
+pair means the newest entry is the one already remembered, **including when that
+was a miss**; a warm poll costs one `stat` per agent (0.0022 ms) and no reads.
+*Capped*: at most **32** agents read per poll (the busiest minute in the whole
+corpus had 27 agents writing at once), shed **most-recently-active first, ties by
+agent id** — a stated total order, because the server cannot know which rows the
+client draws (twisty state is client-only) and an unordered shed would make the
+same agent gain and lose its sentence between two polls of an unchanged panel.
+
+**The sentence keeps its own timestamp.** `{ text, atIso }`, exactly as `said`
+does: `atIso` is the entry's own stamp, validated `Date.parse`-able (an entry
+with an unreadable stamp is skipped in favour of an older one), and it is both
+the "said 4m ago" the tooltip will print and the anchor PR 4 counts the agent's
+tool ring against. That arithmetic is only sound because both stamps are **one
+machine's clock**, and that holds for a **remote** agent too: the hook's
+`capturedAt` is stamped by `perl -MTime::HiRes` on the machine running the CLI,
+and the transcript stamp is written by that same CLI on that same machine — rsync
+(`-az --delete`, so `-t`) moves the bytes and preserves the times, it does not
+restamp them. Checked on the newest macpro agent transcripts: the last entry's
+stamp matches the rsync-preserved mtime to 0.4-0.8 s in 4 of 5 (the fifth is a
+file appended after its snapshot, which is sync lag, not clock disagreement), and
+a macpro heartbeat's `capturedAt` sits 0.4 s from this host's receive clock —
+the same figure as a local session's, i.e. the two machines agree far inside
+`MAX_SIGNAL_SKEW_MS`. What sync lag delays is the **arrival** of both signals,
+which the panel already declares per host, not their agreement.
+

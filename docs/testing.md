@@ -216,6 +216,29 @@ DB attribution, the burn chip's three null cases plus its lag-shifted slice, and
 excerpt, transcript growth clearing it, and the `unknown-session` / throttled /
 411 / 413 / 400 outcomes).
 
+`test/agent-prose.test.ts` covers the per-agent sentence reader
+(`src/agent-prose.ts`) and the `tailScan` primitive under it, against a real
+reviewer subagent's transcript (`test/fixtures/agent-tail.jsonl`, payloads
+truncated). The tail read: walking backwards and stopping at the first hit, the
+half-line drop and the **boundary that lands exactly on a line start** (where
+dropping it would delete a whole record — 3 of 2,477 real agent transcripts at
+the 128 KB rung), no trailing newline, CRLF, and a read that FAILED being told
+apart from one that found nothing. The reader: the 32 KB → 128 KB ladder,
+sanitization and the one-line cap, the ownership guards (another session's line,
+another agent's, and the main loop's — which is the misattribution the whole
+mechanism must never produce), an unparseable timestamp and whitespace-only
+prose being skipped in favour of an older line, and a prose line wider than both
+rungs as a documented quiet miss. The cache: hit, re-read on growth, a
+remembered genuine miss, LRU eviction, never answering for a different agent,
+and — the one a reviewer found — an **errored read never being remembered**,
+since the memo key is (mtime, size) and nothing about an `EACCES` moves it, so a
+blip would otherwise cost that agent its sentence for the life of the process
+(driven with `chmod 000`). And the cap: the stated shed order, invariance under
+reordered input, and the same rows keeping their sentence across two
+consecutive polls. `test/store.test.ts` holds the `liveAgentFiles` half — the
+own-file-or-no-row rule, the pair staying intact, and the chunked bind list
+merging to the same answer the single statement gives.
+
 `test/pipeline-markers.test.ts` covers the marker CONTRACT against a fixture
 tree written for it (`test/fixtures/pipeline/`), and asserts the exhaustive set
 of events one merge-shaped session yields — so a new kind, or a phrase that
