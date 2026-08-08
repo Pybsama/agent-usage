@@ -67,7 +67,7 @@ The detail lives under [`docs/`](./docs); this README is the map.
 | [docs/dashboard.md](./docs/dashboard.md) | `serve`, the SessionStart auto-starter, views, project grouping, ⌘K search, project page, charts |
 | [docs/session-drilldown.md](./docs/session-drilldown.md) | Session detail page, prompts panel, the waterfall, and the subagent **agent sheet** (Story / Log layouts, ribbon, effort reads) |
 | [docs/live-sessions.md](./docs/live-sessions.md) | The LIVE panel: hook-event signal, working/idle state machine, money rail, subagent tree, needs-attention |
-| [docs/live-hooks.md](./docs/live-hooks.md) | **Setting the live panel up** — the ordered per-machine checklist, the capture hooks, `notifyCommand` forwarding, the pid reaper |
+| [docs/live-hooks.md](./docs/live-hooks.md) | **Setting the live panel up** — the ordered per-machine checklist, the capture hooks, `notifyCommand` forwarding, **what the event carries** (the inbound field contract), the pid reaper |
 | [docs/rate-limits.md](./docs/rate-limits.md) | 5-hour / weekly / Fable-5 gauges, estimated limits, pacing, burn-up chart, out-of-band resets |
 | [docs/cross-machine.md](./docs/cross-machine.md) | Collecting from other machines: `claude-usage.json`, rsync pull and push mode, per-host attribution, launchd job layout |
 | [docs/api.md](./docs/api.md) | The JSON API — every route, its envelope, and the privacy note |

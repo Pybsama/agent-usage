@@ -199,6 +199,59 @@ them `· no hooks` — but its idle sessions still vanish at 15 minutes. Confirm
 curl -s localhost:8787/api/live | jq '.hosts[].sessions[] | {sessionId, state, hooksFirstSeenIso, inferred}'
 ```
 
+## What the event actually carries
+
+The rollout sections above say *which* events are registered. This one is the
+**inbound contract**: what `capture-hook-event.sh` puts on the wire, what it
+refuses to, and where each field lands. (The *outbound* side — every field of
+`/api/live` — is documented in
+[live-sessions.md](./live-sessions.md#live-subagents-agents).) It is written down
+because the contract otherwise exists only in the capture script's own comments,
+and a reader who needs one field has to read 400 lines of bash to find it.
+
+The script **builds** its own object from a dozen scalars. It never forwards the
+CLI's hook input.
+
+| field | on which events | what it is, and where it lands |
+|---|---|---|
+| `sessionId` | all | the CLI's `session_id`. Validated against the same charset and 128-char bound on both ends; a leading dot is refused, because this id becomes a **file name** in the host-local registry |
+| `event` | all | the hook name, from a sender-side allow-list of the ten registered events |
+| `host` | all | `hostname -s`. Must stay `mini`/`macpro` — see the repo `CLAUDE.md` |
+| `toolName` | the three tool events | `Bash`, `Read`… → the row's tool tail |
+| `toolSummary` | the three tool events | **one scalar** out of `tool_input`, capped at 120 chars, tried in order `description`, `command`, `file_path`, `pattern`, `url`, `query`. `description` is first so a `Bash` row reads the model's own summary instead of raw shell (~1 call in 6 still falls through to the command) |
+| `toolUseId` | the three tool events | the CLI's `tool_use_id` → keys the in-tool set, and gates the `toolsSince` ring |
+| **`agentId`** | **every event a subagent raises** | the subagent's own id. **This is the field most worth knowing about**: a subagent's tool hooks carry the *parent's* `session_id` but their own `agent_id`, so subagent tool calls are fully attributable without any transcript read. It is what keys the per-agent tool tail (`agentTool`) |
+| **`agentType`** | same | `opus-finder`, `code-reviewer`… An empty `agentType` on a `SubagentStop` is Claude Code's internal title agent and is dropped at ingress |
+| `agentTranscriptPath` | `SubagentStop` **only** | corroboration for a `console.warn` cross-check, never the source of truth — ~8% of agents write to a flat project-level path it yields nothing from |
+| `sessionTitle`, `model`, `cwd` | all | capped at 200/128/512 chars |
+| `entrypoint` | all | `$CLAUDE_CODE_ENTRYPOINT`, the **only** reliable way to tell `claude -p` from an interactive TUI. Keeps headless invocations off the panel |
+| `pid` | all | the claude pid, verified by `comm` before it is recorded → the reaper's input |
+| `capturedAt` | all | **milliseconds, the sender's clock** (`perl -MTime::HiRes`; BSD `date` has no `%N`). Orders transitions within a session; the server's own clock still governs staleness |
+
+**What is never forwarded, and why it matters when you are looking for data that
+"should be there":** the user's `prompt`, the whole `tool_input` object, the
+`tool_response`, `last_assistant_message`, and `PostCompact`'s `compact_summary`
+(measured at 9,758 bytes). So the model's prose reaches this dashboard **only**
+through ingested transcripts, never through hooks — which is why the live panel's
+narration is a DB read and why a subagent's prose needs a transcript tail read.
+
+Two size guards ride along: every free-text field is capped in **characters** by
+the sender, and then the assembled body is measured in **bytes** and spent down
+in two rounds if it nears the 4 KB ingress limit — a body whose per-field caps
+all passed still measured 4,976 bytes when every field was 3-byte CJK, and a 413
+loses the whole event rather than a label.
+
+### Where the tool events go, in one line each
+
+`PreToolUse` and both `PostToolUse` variants write the **tool tail** (idempotent:
+the tail overwrites, the in-tool set is keyed by `tool_use_id`). The
+**`toolsSince` ring** appends and is therefore fed from `PreToolUse` *alone* —
+that branch is the whole dedupe. And the ring is gated `!ev.agentId`: **subagent
+tool events arrive and are deliberately dropped from it**, because a subagent's
+hooks carry the parent's `session_id` and would otherwise count the fan-out's
+`Read` calls as the main loop's own. Any per-agent counting is that guard
+inverted, not new plumbing.
+
 ## The pid reaper: sessions that die without saying so
 
 Told state has one hole, and the probe measured it on both machines: **`kill -9`
