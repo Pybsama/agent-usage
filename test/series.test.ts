@@ -1,6 +1,7 @@
 import { expect, test, describe } from "bun:test";
 import {
   cacheHitRatio,
+  dayAxisTicks,
   fillingFlags,
   firstBucketPartial,
   fmtMsgsPerMin,
@@ -187,5 +188,212 @@ describe("fmtMsgsPerMin", () => {
   });
   test("null → em-dash", () => {
     expect(fmtMsgsPerMin(null)).toBe("—");
+  });
+});
+
+// --- dayAxisTicks -------------------------------------------------------------
+//
+// THE FIXTURES ARE EPOCH-FLOORED, and that is the whole point of this block.
+// Production grids come off `CAST(unixepoch(timestamp)/? AS INTEGER)`
+// (`store.recentByModelBuckets`) and `Math.floor(t / step)` (`concurrency.ts`),
+// so at 60-min buckets every column starts on a UTC hour — which is a local
+// `:30` in India and Adelaide and a `:45` in Nepal and Chatham. The first
+// version of this block built its grids by adding a fixed offset to a LOCAL
+// midnight, which is wall-clock-aligned in every zone; it passed 35 assertions
+// under `TZ=Asia/Kolkata` while the real grid there produced ZERO hour ticks.
+describe("dayAxisTicks", () => {
+  const HOUR = 3_600_000;
+
+  /** The dense grid a window ending at `endIso` really produces, epoch-floored. */
+  const grid = (endIso: string, spanMinutes: number, bucketMinutes: number): number[] => {
+    const b = bucketMinutes * 60_000;
+    const end = Date.parse(endIso);
+    const first = Math.floor((end - spanMinutes * 60_000) / b) * b;
+    const cols = Math.floor(end / b) - first / b + 1;
+    return Array.from({ length: cols }, (_, i) => first + i * b);
+  };
+
+  /**
+   * Run `fn` with the process in `tz`, then put the zone back — the same helper
+   * `test/webclient.test.ts` uses for its DST axis block, restored by NAME
+   * because `process.env.TZ` is unset in a normal run and unset is not a value.
+   */
+  function inZone<T>(tz: string, fn: () => T): T {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    process.env.TZ = tz;
+    try {
+      return fn();
+    } finally {
+      process.env.TZ = zone;
+    }
+  }
+
+  const WEEK_END = "2026-08-08T11:23:00.000Z";
+  /** The pitch a 169-column week gets in the main column: (720−44−34)/169. */
+  const WEEK_STEP = 3.8;
+
+  test("a full week at the ≤7d rung: 169 columns, 7 midnights, 6-hourly ticks", () => {
+    inZone("Europe/Oslo", () => {
+      const g = grid(WEEK_END, 10080, 60);
+      expect(g).toHaveLength(169);
+      const a = dayAxisTicks(g, 60, WEEK_STEP);
+      expect(a).not.toBeNull();
+      // Seven local midnights in a week, one separator each, 24 columns apart.
+      expect(a!.separators).toHaveLength(7);
+      expect(a!.separators.map((s, i) => s - (a!.separators[i - 1] ?? s - 24))).toEqual(
+        Array(7).fill(24),
+      );
+      // 4 ticks a day over 7 days, at the local hours the step names.
+      expect(a!.hourTicks).toHaveLength(28);
+      expect([...new Set(a!.hourTicks.map((t) => t.hour))].sort((x, y) => x - y)).toEqual([
+        0, 6, 12, 18,
+      ]);
+      // Every separator carries the day's own `00` under it: the two are chosen
+      // by the same crossing rule, so the rule and its label cannot drift apart.
+      const at = new Map(a!.hourTicks.map((t) => [t.index, t.hour]));
+      expect(a!.separators.filter((s) => at.get(s) !== 0)).toEqual([]);
+      // Eight runs: six whole local days plus the partial one at each end. At
+      // this pitch a name needs ⌈32/3.8⌉ = 9 columns, and all eight clear it, so
+      // every run is named — `days` mirrors the runs the separators cut.
+      const edges = [0, ...a!.separators, g.length];
+      const runs = edges.slice(1).map((to, i) => to - edges[i]!);
+      expect(runs.slice(1, -1)).toEqual(Array(6).fill(24));
+      expect(a!.days.map((d) => d.to - d.from)).toEqual(runs);
+      expect(a!.days[0]!.startMs).toBe(g[a!.days[0]!.from]!);
+    });
+  });
+
+  // THE BUG THIS BLOCK EXISTS FOR. Every column of an epoch-floored 60-min grid
+  // starts on a local :30 in Kolkata and :45 in Kathmandu, so an exact-`:00`
+  // test labelled none of them: those viewers got weekday names, separators, and
+  // no time of day at all — strictly less than the quartile labels they had.
+  test("a half-hour or three-quarter-hour UTC offset still gets its hour ticks", () => {
+    for (const tz of ["Asia/Kolkata", "Asia/Kathmandu", "America/St_Johns", "Pacific/Chatham"]) {
+      const a = inZone(tz, () => dayAxisTicks(grid(WEEK_END, 10080, 60), 60, WEEK_STEP));
+      expect(`${tz}: ${a?.hourTicks.length}`).toBe(`${tz}: 28`);
+      expect(`${tz}: ${a?.separators.length}`).toBe(`${tz}: 7`);
+    }
+  });
+
+  test("a local day of 23 or 25 hours is one run, and still carries its 00", () => {
+    // Europe/Oslo 2026-10-25 falls back (02:00 CEST → 01:00 CET, a 25-hour day)
+    // and 2026-03-29 springs forward (a 23-hour one). The run lengths are the
+    // assertion: a day that is not 24 columns is exactly what a wall-clock rule
+    // gets wrong, and `days` must still name it.
+    const runs = (endIso: string): number[] =>
+      inZone("Europe/Oslo", () => {
+        const g = grid(endIso, 10080, 60);
+        const a = dayAxisTicks(g, 60, WEEK_STEP)!;
+        const edges = [0, ...a.separators, g.length];
+        return edges.slice(1).map((to, i) => to - edges[i]!);
+      });
+    expect(runs("2026-10-28T00:00:00.000Z")).toContain(25);
+    expect(runs("2026-04-01T00:00:00.000Z")).toContain(23);
+    // A fall-back repeats the local hour 02; with a 6-hourly step no boundary
+    // is repeated, and no index is labelled twice either way.
+    const a = inZone("Europe/Oslo", () =>
+      dayAxisTicks(grid("2026-10-28T00:00:00.000Z", 10080, 60), 60, WEEK_STEP)!,
+    );
+    expect(new Set(a.hourTicks.map((t) => t.index)).size).toBe(a.hourTicks.length);
+  });
+
+  test("a DST transition AT local midnight still labels the day it starts", () => {
+    // America/Santiago starts DST at 24:00 and America/Havana at 00:00, so the
+    // transition day has no local 00:00 for an equality test to match: those
+    // days used to get a separator with nothing under it.
+    for (const [tz, end] of [
+      ["America/Santiago", "2026-09-10T00:00:00.000Z"],
+      ["America/Havana", "2026-03-12T00:00:00.000Z"],
+    ] as const) {
+      const a = inZone(tz, () => dayAxisTicks(grid(end, 10080, 60), 60, WEEK_STEP))!;
+      const at = new Map(a.hourTicks.map((t) => [t.index, t.hour]));
+      expect(`${tz}: ${a.separators.filter((s) => at.get(s) !== 0).length}`).toBe(`${tz}: 0`);
+    }
+  });
+
+  test("a half-hour DST shift mid-grid does not stop the ticks", () => {
+    // Australia/Lord_Howe moves by THIRTY minutes, so the local minute of every
+    // column changes partway through the week. Equality gave the first four days
+    // ticks and then nothing.
+    const a = inZone("Australia/Lord_Howe", () =>
+      dayAxisTicks(grid("2026-04-08T00:00:00.000Z", 10080, 60), 60, WEEK_STEP),
+    );
+    expect(a!.hourTicks).toHaveLength(28);
+  });
+
+  test("which windows get the day axis, and which keep their quartile labels", () => {
+    // The rungs of `seriesBucketMinutes`, each on a span that crosses a local
+    // midnight — the case the finer rungs used to take the day axis on. A 1h
+    // window at 2-min buckets is not a day, whatever it straddles.
+    const MIDNIGHT_CROSSING = "2026-08-05T00:30:00.000Z";
+    inZone("UTC", () => {
+      for (const [span, bucket] of [
+        [60, 2],
+        [180, 5],
+        [360, 10],
+        [720, 15],
+      ] as const) {
+        const g = grid(MIDNIGHT_CROSSING, span, bucket);
+        expect(`${span}m: ${dayAxisTicks(g, bucket, 8)}`).toBe(`${span}m: null`);
+      }
+      for (const [span, bucket] of [
+        [1440, 30],
+        [4320, 60],
+        [10080, 60],
+      ] as const) {
+        const a = dayAxisTicks(grid(MIDNIGHT_CROSSING, span, bucket), bucket, 8);
+        expect(`${span}m: ${a === null}`).toBe(`${span}m: false`);
+      }
+      // Above the ladder's ≤7d rung the buckets are days and weeks; a day grid
+      // over day columns is one separator per column.
+      expect(dayAxisTicks(grid(MIDNIGHT_CROSSING, 43200, 1440), 1440, 8)).toBeNull();
+    });
+  });
+
+  test("a grid with no midnight in it, and a grid too short to have one", () => {
+    inZone("UTC", () => {
+      // A 10h span inside one local day at the 30-min rung: no midnight to cut.
+      expect(dayAxisTicks(grid("2026-08-05T22:00:00.000Z", 600, 30), 30, 13)).toBeNull();
+      expect(dayAxisTicks([], 60, 8)).toBeNull();
+      expect(dayAxisTicks([Date.parse("2026-08-05T00:00:00.000Z")], 60, 8)).toBeNull();
+    });
+  });
+
+  test("no day name and no hour tick is not worth a second axis line", () => {
+    inZone("UTC", () => {
+      // Two columns across a midnight: one separator, whose own `00` is the one
+      // thing on the second line — that earns the taller padding.
+      const two = [Date.parse("2026-08-04T23:00:00.000Z"), Date.parse("2026-08-05T00:00:00.000Z")];
+      const a = dayAxisTicks(two, 60, 8)!;
+      expect(a.days).toEqual([]);
+      expect(a.hourTicks).toEqual([{ index: 1, hour: 0 }]);
+      // The same pair across a midnight the 6-hourly step does not label — there
+      // is no such pair, since every midnight IS a 6-hourly boundary. So the
+      // empty case is reached by asking for a day name that cannot fit and an
+      // hour step that has already been spent: a run entirely inside one
+      // 6-hour block, with the boundary behind the grid's left edge.
+      const inside = [
+        Date.parse("2026-08-04T01:00:00.000Z"),
+        Date.parse("2026-08-04T02:00:00.000Z"),
+      ];
+      expect(dayAxisTicks(inside, 60, 8)).toBeNull();
+    });
+  });
+
+  test("a day run too narrow for its own name is left unnamed", () => {
+    inZone("UTC", () => {
+      // A 24h grid ending at 02:00, so the trailing run is 3 columns. At the
+      // weekly pitch a name needs ⌈32/3.8⌉ = 9 columns and that run is dropped;
+      // at a 24h window's own pitch (13) it needs 3 and is kept. A COLUMN COUNT
+      // cannot express that — the same 3-column run is nameable at one pitch and
+      // an overrun at the other, which is the collision `minDayCols` could not
+      // see: 3 columns of a 169-column week is an 11-unit slot for a 24-unit
+      // "WED", measured against the real `.series-dayname` rule.
+      const g = grid("2026-08-05T02:00:00.000Z", 24 * 60, 60);
+      const narrow = dayAxisTicks(g, 60, WEEK_STEP)!;
+      expect(narrow.days.map((d) => d.to - d.from)).toEqual([22]);
+      const wide = dayAxisTicks(g, 60, 13)!;
+      expect(wide.days.map((d) => d.to - d.from)).toEqual([22, 3]);
+    });
   });
 });

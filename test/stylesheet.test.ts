@@ -229,3 +229,19 @@ describe("the phone layout (portrait, <= 560px)", () => {
     expect(tracks(rail![1]!).every((t) => t.startsWith("minmax(0,"))).toBe(true);
   });
 });
+
+describe("classes the charts emit exist as rules", () => {
+  // `drawXAxis` / `drawDaySeparators` (webclient.ts) name these in `svgEl`
+  // attributes — plain strings, which tsc cannot check against a stylesheet that
+  // is itself a string. A typo ships an unstyled `<text>`: 16px black serif over
+  // the bars, green through tsc and the whole suite. That is the 2026-07-31
+  // failure mode this file's header records, so the guard is three lines.
+  for (const cls of ["series-daysep", "series-dayname", "series-hourtick"]) {
+    test(`.${cls} is a rule, not just a mention`, () => {
+      // Same anchoring the phone block uses: the class must START a selector, so
+      // deleting its own rule cannot be satisfied by a descendant selector.
+      const esc = cls.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      expect(new RegExp(`(^|[,{}])\\s*\\.${esc}\\s*(?:,[^{}]*)?\\{`).test(RULES)).toBe(true);
+    });
+  }
+});

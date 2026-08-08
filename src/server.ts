@@ -2186,6 +2186,11 @@ export const INDEX_HTML = `<!doctype html>
   .series-burn-filling { opacity: .3; stroke-dasharray: 3 3; }
   .series-pace { stroke: var(--fg); stroke-width: 1; stroke-dasharray: 3 3; opacity: .55; }
   .series-axis-r { fill: var(--muted); font-size: 9px; }
+  /* Day furniture on a fine grid (bucket ≤ 60 min): a midnight rule, the
+     weekday over each day's columns, and hour ticks on a second line. */
+  .series-daysep { stroke: var(--border); stroke-width: 1; }
+  .series-dayname { fill: var(--muted); font-size: 10px; font-weight: 600; }
+  .series-hourtick { fill: var(--muted); font-size: 9px; }
   .series-pace-lbl { fill: var(--muted); font-size: 9px; }
   /* The stat tiles under the chart reuse the .card system but sit tighter.
      auto-fit: one 4-across row in the wide main column, 2×2 on small screens. */

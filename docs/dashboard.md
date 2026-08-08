@@ -348,7 +348,21 @@ one project: the same `Since reset · 1h · 3h · 6h · 12h · 24h · 7d · 30d 
 same span — **Activity** (the window's cost and tokens, the models that ran, and
 their split as one stacked bar), the front page's stacked **by model over time**
 chart scoped to this project (server-chosen bucket size, stated under it), and a
-**Model split** ranked by whichever metric is selected. A window picked here is
+**Model split** ranked by whichever metric is selected.
+
+*The x-axis speaks one of two vocabularies*, on this chart and on the overview's
+"Agents working at once" beside it — they share the bucket ladder, so they always
+agree. On the **24h, 3d and 7d** windows (30- and 60-min buckets) it is a **day
+grid**: a rule at each local midnight, the weekday over the columns it owns, and
+an hour tick every six hours on a second line. Every one of those is chosen from
+the column's **local calendar position**, not from a clock reading — the grid is
+floored from the epoch, so outside an integer-offset zone no column ever starts
+on a local `:00`, and a label sits on the first column to reach its boundary
+(within one bucket of it). Every other window keeps the five `HH:MM` quartile
+labels, including a 1h window that happens to straddle midnight: two weekday
+names on a one-hour chart say less than the five timestamps they would replace.
+
+A window picked here is
 the window on the front page and vice versa (one `overviewWindow` key), but a
 click here only refetches this project — the overview's four all-projects panels
 are not on screen, and the Sessions tab keeps its filter text and scroll position

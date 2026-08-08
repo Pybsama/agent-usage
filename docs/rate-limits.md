@@ -598,9 +598,10 @@ The weekly card is the full treatment; the other two differ only in the options
 It reuses the existing series route, so **nothing new is collected**:
 `GET /api/recent-series?window=weekly&bucket=60` returns ~169 hourly buckets
 aligned to the actual reset (`resolveWindowSince` → `weeklyWindowFor`, not a
-calendar week). `bucket=` is the client pinning the grid: the route's own ladder
-gives a week 3-hour columns (~56 of them), which draws the curve as a staircase
-— see the bounds on that param in [the API page](./api.md). The chart carries
+calendar week). `bucket=` is the client pinning the grid to this window rather
+than to the overview's toggle; since the ladder's ≤7d rung became hourly it now
+asks for the same 169 columns the ladder would give a week anyway — see the
+bounds on that param in [the API page](./api.md). The chart carries
 the same three readings the bar does, over time rather than at a point:
 
 | bar | chart |

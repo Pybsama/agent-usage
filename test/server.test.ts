@@ -486,8 +486,9 @@ describe("GET /api/recent-series", () => {
     expect(day.buckets.length).toBeGreaterThanOrEqual(48);
     const week = (await get("/api/recent-series?window=10080")).body;
     expect(week.window).toBe("10080");
-    expect(week.bucketMinutes).toBe(180); // 7d → 3h buckets
-    expect(week.buckets.length).toBeGreaterThanOrEqual(56);
+    expect(week.bucketMinutes).toBe(60); // 7d → 1h buckets
+    // 10080/60 intervals + 1 (the grid is inclusive at both ends).
+    expect(week.buckets.length).toBe(169);
     const month = (await get("/api/recent-series?window=43200")).body;
     expect(month.window).toBe("43200");
     expect(month.bucketMinutes).toBe(1440); // 30d → 1-day buckets
@@ -508,7 +509,7 @@ describe("GET /api/recent-series", () => {
     // back to a trailing 7 days, so it buckets like the 7d view.
     const weekly = (await get("/api/recent-series?window=weekly")).body;
     expect(weekly.window).toBe("weekly");
-    expect(weekly.bucketMinutes).toBe(180);
+    expect(weekly.bucketMinutes).toBe(60);
     expect(weekly.windowMinutes).toBeGreaterThan(1440);
     // Out-of-range and garbage clamp/fall back exactly like /api/recent.
     expect((await get("/api/recent-series?window=99999999")).body.window).toBe("525600");
@@ -856,7 +857,7 @@ describe("GET /api/concurrency", () => {
     for (const [win, bucket] of [
       ["60", 2],
       ["1440", 30],
-      ["10080", 180],
+      ["10080", 60],
       ["43200", 1440],
       ["525600", 10080],
     ] as const) {
@@ -864,10 +865,14 @@ describe("GET /api/concurrency", () => {
       expect(body.window).toBe(win);
       expect(body.bucketMinutes).toBe(bucket);
     }
+    // The ladder exists so the two charts' columns line up, which means the
+    // same window must also produce the same COUNT of them — a full week is
+    // 169 hourly columns on both routes, each grid built independently.
+    expect((await cget("/api/concurrency?window=10080")).body.buckets).toHaveLength(169);
     // `weekly` with no snapshot falls back to a trailing 7 days, like everywhere.
     const weekly = (await cget("/api/concurrency?window=weekly")).body;
     expect(weekly.window).toBe("weekly");
-    expect(weekly.bucketMinutes).toBe(180);
+    expect(weekly.bucketMinutes).toBe(60);
     // Same clamping as its sibling endpoints.
     expect((await cget("/api/concurrency?window=99999999")).body.window).toBe("525600");
     expect((await cget("/api/concurrency?window=1")).body.window).toBe("5");

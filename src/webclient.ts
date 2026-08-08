@@ -55,6 +55,7 @@ import {
 } from "./group";
 import {
   cacheHitRatio,
+  dayAxisTicks,
   fillingFlags,
   firstBucketPartial,
   fmtMsgsPerMin,
@@ -68,6 +69,7 @@ import {
   smoothingWindowBuckets,
   sumSettled,
   type BucketComponents,
+  type DayAxis,
 } from "./series";
 import { countAxis } from "./concurrency";
 // The subagent DRILL-DOWN SHEET lives in its own module for the same reason the
@@ -2923,6 +2925,103 @@ function bucketTimeLabel(d: Date, bucketMinutes: number, windowMinutes: number):
   return localHm(d);
 }
 
+/** Bottom padding an x-axis needs: one line of labels, or two with day furniture. */
+const X_AXIS_PAD_B = 18;
+const X_AXIS_PAD_B_DAYS = 30;
+
+/**
+ * The day separators, drawn with the GRIDLINES rather than with the axis below.
+ *
+ * They are gridlines — a rule the full height of the plot — so they belong under
+ * the bars and under the freshness shading, exactly where the horizontal ones
+ * are. Called from both panels right after their gridline loop; `drawXAxis`
+ * draws only the text, and is still called last.
+ *
+ * A separator sits on the day's leading EDGE (`i * step`), not a column centre.
+ */
+function drawDaySeparators(
+  svg: SVGElement,
+  o: { dayAxis: DayAxis | null; padL: number; padT: number; plotH: number; step: number },
+): void {
+  if (!o.dayAxis) return;
+  for (const i of o.dayAxis.separators) {
+    svg.append(
+      svgEl("line", {
+        class: "series-daysep",
+        x1: String(o.padL + i * o.step),
+        y1: String(o.padT),
+        x2: String(o.padL + i * o.step),
+        y2: String(o.padT + o.plotH),
+      }),
+    );
+  }
+}
+
+/**
+ * The x-axis TEXT of both overview charts, drawn once for the pair.
+ *
+ * They share the bucket ladder (`seriesBucketMinutes`, routes.ts), so they also
+ * share the readability problem it now creates: a full week is 169 hourly
+ * columns, and five quartile timestamps under them cannot tell Thursday from
+ * Friday. With `dayAxis` (from `dayAxisTicks`) the axis becomes a weekday per
+ * day and hour ticks on a second line, over the separators
+ * `drawDaySeparators` has already laid down; without one it is the quartile
+ * labels the charts have always had.
+ */
+function drawXAxis(
+  svg: SVGElement,
+  o: {
+    startsMs: number[];
+    bucketMinutes: number;
+    windowMinutes: number;
+    dayAxis: DayAxis | null;
+    padL: number;
+    padB: number;
+    H: number;
+    step: number;
+  },
+): void {
+  const { padL, padB, H, step, dayAxis } = o;
+  const cols = o.startsMs.length;
+  if (!dayAxis) {
+    // Sparse x labels at the quartiles — five fit the main-column width without
+    // clutter (the old 400px rail only had room for first/middle/last).
+    const xIdx = new Set([0, 1, 2, 3, 4].map((q) => Math.round((q * (cols - 1)) / 4)));
+    for (const i of xIdx) {
+      const lbl = svgEl("text", {
+        x: String(padL + i * step + step / 2),
+        y: String(H - padB + 12),
+        "text-anchor": i === 0 ? "start" : i === cols - 1 ? "end" : "middle",
+      });
+      lbl.textContent = bucketTimeLabel(new Date(o.startsMs[i]!), o.bucketMinutes, o.windowMinutes);
+      svg.append(lbl);
+    }
+    return;
+  }
+  for (const d of dayAxis.days) {
+    const lbl = svgEl("text", {
+      class: "series-dayname",
+      x: String(padL + ((d.from + d.to) / 2) * step),
+      y: String(H - padB + 12),
+      "text-anchor": "middle",
+    });
+    lbl.textContent = new Date(d.startMs)
+      .toLocaleDateString(undefined, { weekday: "short" })
+      .toUpperCase();
+    svg.append(lbl);
+  }
+  for (const t of dayAxis.hourTicks) {
+    const lbl = svgEl("text", {
+      class: "series-hourtick",
+      x: String(padL + t.index * step),
+      y: String(H - padB + 24),
+      "text-anchor": "middle",
+    });
+    lbl.textContent = String(t.hour).padStart(2, "0");
+    svg.append(lbl);
+  }
+}
+
 /**
  * `opts` is what the project page's Stats tab needs to reuse this panel as-is
  * for ONE project — it draws the same chart from the same route, just with
@@ -3028,12 +3127,16 @@ function renderSeriesPanel(
   // tokens/h) tick labels off the right edge, so reserve room for them.
   const padR = 34;
   const padT = 8;
-  const padB = 18;
   const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
   const { max, ticks } = chartScale(colTotals, 4);
   const step = plotW / cols;
   const bw = Math.max(1, step - (cols > 40 ? 0.5 : 1.5));
+  // Day furniture takes a second line under the axis, so the bottom padding —
+  // and with it the plot height — depends on which axis this grid gets.
+  const bucketStarts = buckets.map((b) => Date.parse(b.start));
+  const dayAxis = dayAxisTicks(bucketStarts, data.bucketMinutes, step);
+  const padB = dayAxis ? X_AXIS_PAD_B_DAYS : X_AXIS_PAD_B;
+  const plotH = H - padT - padB;
 
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
@@ -3059,13 +3162,13 @@ function renderSeriesPanel(
     label.textContent = fmtTick(t);
     svg.append(label);
   }
+  drawDaySeparators(svg, { dayAxis, padL, padT, plotH, step });
 
   // Trailing ~10 min "still filling in": a bucket qualifies when its end reaches
   // past (generatedAt − 10 min). Shade the region and dim its columns so the
   // right edge doesn't read as a usage drop while remote rows are still landing.
   // `fillingFlags` is the single source of the settled boundary — the burn line
   // and the stat row derive their settled set from this same predicate.
-  const bucketStarts = buckets.map((b) => Date.parse(b.start));
   const filling = fillingFlags(
     bucketStarts,
     Date.parse(data.generatedAt),
@@ -3253,19 +3356,15 @@ function renderSeriesPanel(
       }),
     );
 
-  // Sparse x labels at the quartiles — five fit the main-column width without
-  // clutter (the old 400px rail only had room for first/middle/last).
-  const xIdx = new Set([0, 1, 2, 3, 4].map((q) => Math.round((q * (cols - 1)) / 4)));
-  buckets.forEach((b, i) => {
-    if (!xIdx.has(i)) return;
-    const anchor = i === 0 ? "start" : i === cols - 1 ? "end" : "middle";
-    const lbl = svgEl("text", {
-      x: String(padL + i * step + step / 2),
-      y: String(H - padB + 12),
-      "text-anchor": anchor,
-    });
-    lbl.textContent = bucketTimeLabel(new Date(b.start), data.bucketMinutes, data.windowMinutes);
-    svg.append(lbl);
+  drawXAxis(svg, {
+    startsMs: bucketStarts,
+    bucketMinutes: data.bucketMinutes,
+    windowMinutes: data.windowMinutes,
+    dayAxis,
+    padL,
+    padB,
+    H,
+    step,
   });
   panel.append(svg);
 
@@ -3565,12 +3664,16 @@ function renderConcurrencyPanel(data: Concurrency, width?: number): HTMLElement 
   const padL = 44;
   const padR = 34;
   const padT = 8;
-  const padB = 18;
   const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
   const { max, ticks } = countAxis(data.peak, 4);
   const step = plotW / cols;
   const bw = Math.max(1, step - (cols > 40 ? 0.5 : 1.5));
+  // Same axis rule as the by-model chart — it shares the bucket ladder, so it
+  // shares the column count and the unreadability that comes with it.
+  const bucketStarts = buckets.map((b) => Date.parse(b.start));
+  const dayAxis = dayAxisTicks(bucketStarts, data.bucketMinutes, step);
+  const padB = dayAxis ? X_AXIS_PAD_B_DAYS : X_AXIS_PAD_B;
+  const plotH = H - padT - padB;
 
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
@@ -3592,11 +3695,11 @@ function renderConcurrencyPanel(data: Concurrency, width?: number): HTMLElement 
     label.textContent = String(t);
     svg.append(label);
   }
+  drawDaySeparators(svg, { dayAxis, padL, padT, plotH, step });
 
   // The trailing "still filling in" region, exactly as the by-model chart marks
   // it: remote rows land up to ~10 min late, so the newest columns can only
   // ever undercount concurrency.
-  const bucketStarts = buckets.map((b) => Date.parse(b.start));
   const filling = fillingFlags(bucketStarts, Date.parse(data.generatedAt), data.bucketMinutes);
   const firstFill = filling.indexOf(true);
   if (firstFill >= 0) {
@@ -3662,17 +3765,15 @@ function renderConcurrencyPanel(data: Concurrency, width?: number): HTMLElement 
     svg.append(g);
   });
 
-  const xIdx = new Set([0, 1, 2, 3, 4].map((q) => Math.round((q * (cols - 1)) / 4)));
-  buckets.forEach((b, i) => {
-    if (!xIdx.has(i)) return;
-    const anchor = i === 0 ? "start" : i === cols - 1 ? "end" : "middle";
-    const lbl = svgEl("text", {
-      x: String(padL + i * step + step / 2),
-      y: String(H - padB + 12),
-      "text-anchor": anchor,
-    });
-    lbl.textContent = bucketTimeLabel(new Date(b.start), data.bucketMinutes, data.windowMinutes);
-    svg.append(lbl);
+  drawXAxis(svg, {
+    startsMs: bucketStarts,
+    bucketMinutes: data.bucketMinutes,
+    windowMinutes: data.windowMinutes,
+    dayAxis,
+    padL,
+    padB,
+    H,
+    step,
   });
   panel.append(svg);
 
@@ -4523,8 +4624,8 @@ let fiveHourSeries: RecentModelSeries | null = null;
  * The one request that fills `weeklySeries`, spelled once because two call sites
  * load it — the overview poll and a hand-entered calibration, which has to
  * refresh the measured curve alongside the projection it just moved. Two
- * literals is how the two heads drift apart. See `loadOverview` for why
- * `bucket=60` rather than the route's own ladder.
+ * literals is how the two heads drift apart. See `loadOverview` for what
+ * `bucket=60` pins now that the ladder's own ≤7d rung is 60 too.
  */
 const WEEKLY_SERIES_URL = "/api/recent-series?window=weekly&bucket=60";
 /**
@@ -4671,10 +4772,12 @@ async function loadOverview(token: number): Promise<void> {
   // Same bargain as the live payload: the weekly gauge's chart is an extra on
   // top of a gauge that has always worked without it, so its failure degrades
   // to the flat bar instead of taking the whole overview down with it.
-  // `bucket=60` pins the grid instead of taking the route's ladder, which would
-  // hand a full week 3-hour columns: 56 of them across a chart this wide is a
-  // staircase where the curve should read as a shape. 169 columns / ~38 KB on a
-  // complete week, measured — against 57 / 15 KB at the ladder's 180.
+  // `bucket=60` pins the grid to THIS window rather than to the overview's
+  // toggle, which is the whole reason the override exists — the ladder now puts
+  // a week on the same 60-min rung, so while the toggle is on weekly the two
+  // URLs fetch a byte-identical response and nothing dedupes them (measured:
+  // 29,491 B either way). Kept because the toggle can move and this chart may
+  // not; collapsing the pair is a follow-up, not a defect in either.
   const weeklyPromise = getJSON<RecentModelSeries>(WEEKLY_SERIES_URL).catch(() => null);
   // And the 5-hour card's, on exactly the same terms — but off whichever URL
   // the window it is about is old enough for. See `fiveHourSeriesUrl`: this is

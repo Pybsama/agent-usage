@@ -183,11 +183,15 @@ const CALIBRATE_MAX_BYTES = 1024;
 const SAID_MAX_CHARS = SENTENCE_MAX_CHARS;
 /**
  * Server-chosen bucket size (minutes) for a RESOLVED window span, so each
- * window toggle lands on a readable column count: ≤1h → 2-min buckets (30
- * cols), ≤3h → 5-min (36), ≤6h → 10-min (36), ≤12h → 15-min (48), ≤24h → 30-min
- * (48), ≤7d → 3h (56 for a full week; a young weekly window simply has fewer
- * columns), ≤6m (30d/3m/6m) → 1-day (up to 180 cols), otherwise (1y) → 1-week
- * (≈52 cols).
+ * window toggle lands on a readable column count: ≤1h → 2-min buckets (31
+ * cols), ≤3h → 5-min (37), ≤6h → 10-min (37), ≤12h → 15-min (49), ≤24h → 30-min
+ * (49), ≤7d → 1h (169 for a full week; a young weekly window simply has fewer
+ * columns), ≤6m (30d/3m/6m) → 1-day (up to 181 cols), otherwise (1y) → 1-week
+ * (≈53 cols).
+ *
+ * Those counts are span/bucket PLUS ONE: the dense grid is inclusive at both
+ * ends (`floor(now / b) − floor(start / b) + 1`, `store.recentByModelBuckets`),
+ * so a full week at 60-min buckets is 168 intervals and 169 columns.
  *
  * Shared by `/api/recent-series` and `/api/concurrency` so the two charts under
  * the same window toggle have columns that line up instant for instant — their
@@ -200,7 +204,7 @@ const SAID_MAX_CHARS = SENTENCE_MAX_CHARS;
  * caller that overrides is the weekly gauge's own chart, which is pinned to the
  * reset window and was never one of the pair.
  */
-function seriesBucketMinutes(windowMinutes: number): number {
+export function seriesBucketMinutes(windowMinutes: number): number {
   return windowMinutes <= 60
     ? 2
     : windowMinutes <= 180
@@ -212,7 +216,7 @@ function seriesBucketMinutes(windowMinutes: number): number {
     : windowMinutes <= 1440
     ? 30
     : windowMinutes <= 10080
-    ? 180
+    ? 60
     : windowMinutes <= 259_200
     ? 1440
     : 10080;
@@ -2926,10 +2930,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // `bucket=<minutes>` OVERRIDES the ladder, for a caller whose chart is
       // not one of the two the ladder exists to align: the limit gauges' own
       // burn-up charts, which are pinned to a reset window regardless of the
-      // overview toggle and want a finer grid than a full week's 3-hour
-      // columns. Opt-in — omitted, nothing about this route changes — and
-      // bounded on the span, on the bucket-vs-span relation and on the
-      // resulting column count (see SERIES_BUCKET_MAX_SPAN_MINUTES above).
+      // overview toggle and so need a grid that does not move when it moves.
+      // (Since the ≤7d rung became 1h, the weekly gauge's `bucket=60` asks for
+      // exactly what the ladder would give it — same grid, two URLs; see the
+      // note in docs/api.md.) Opt-in — omitted, nothing about this route
+      // changes — and bounded on the span, on the bucket-vs-span relation and
+      // on the resulting column count (see SERIES_BUCKET_MAX_SPAN_MINUTES).
       const now = new Date();
       const { sinceIso, label: windowLabel } = resolveWindow(
         q.get("window"),

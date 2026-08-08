@@ -471,6 +471,20 @@ describe("SqliteStore.recentByModelBuckets", () => {
     store.close();
   });
 
+  test("a full week at the ≤7d rung's 60-min buckets is 169 columns", () => {
+    // The count the ladder's doc comment and docs/api.md both state, pinned
+    // against the real grid: 10080/60 = 168 intervals, and the grid is
+    // INCLUSIVE at both ends (floor(until/b) − floor(since/b) + 1), so 169.
+    // The prose said 168-style interval counts for years while the route
+    // emitted one more; nothing in the suite could see the difference.
+    const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
+    const weekAgo = "2026-06-26T11:00:00.000Z";
+    const r = store.recentByModelBuckets(weekAgo, UNTIL, 60);
+    expect(Date.parse(UNTIL) - Date.parse(weekAgo)).toBe(7 * 24 * 60 * 60_000);
+    expect(r.buckets).toHaveLength(169);
+    store.close();
+  });
+
   test("empty window still emits the full dense grid of idle buckets", () => {
     const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
     store.upsert(row({ messageId: "old", timestamp: "2026-07-03T09:00:00.000Z", project: PA }));
