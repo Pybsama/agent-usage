@@ -145,8 +145,11 @@ describe("the phone layout (portrait, <= 560px)", () => {
     // here is narrower and real — that no nested @media re-widens the
     // condition from within.
     // The property this test is named for is established by measurement, not
-    // here: at 852px and 1440px a live row is 178/235/329 and 594/408/329 with
-    // flex-wrap: nowrap and the rail's four fixed tracks. See docs/dashboard.md.
+    // here — and the measurement it used to cite (178/235/329 and 594/408/329 at
+    // 852/1440px, "the rail's four fixed tracks") is from before live-row v3 cut
+    // the rail to one 12ch track. Current numbers at any width come from
+    // scripts/measure-live-row.ts, which drives the running dashboard over CDP;
+    // see docs/dashboard.md, which keeps the old figures marked as history.
     for (const body of phoneBlocks) expect(body).not.toContain("@media");
   });
 
@@ -161,15 +164,68 @@ describe("the phone layout (portrait, <= 560px)", () => {
     expect(phoneBlocks.length).toBe(5);
   });
 
-  test("the rail keeps all four money columns", () => {
-    // The alignment invariant survives the restack: every row of the panel —
-    // a session's line and each of its subagents' — still draws four tracks,
-    // so the figures read straight down the panel. Narrowing them is allowed;
-    // dropping one is the thing that would quietly break the invariant.
+  test("the phone rail declares the same track list the desktop rail does", () => {
+    // WAS "the rail keeps all four money columns" — rewritten, not deleted, and
+    // the rewrite is the point of the test.
+    // It shipped asserting FOUR `minmax(` tracks, because the rail was cost /
+    // burn / % by reset / ctx. live-row v3 cut the desktop rail to the cost
+    // alone — burn and % by reset went into the cost cell's tooltip and the
+    // panel head, `% ctx` went beside the age it qualifies — so four is now the
+    // wrong number and asserting it would pin a phone to a layout no other width
+    // has.
+    //
+    // THE INVARIANT WAS NEVER "FOUR CELLS". It is #62's: a child row fills
+    // exactly the cost cell, so the money reads straight down the panel — which
+    // requires the phone block to declare the SAME NUMBER OF TRACKS the desktop
+    // rail declares, whatever that number is, and requires it to keep declaring
+    // its own (the base rule sizes in `ch` against a viewport that is why this
+    // block exists). Both halves are asserted here, and NEITHER count is written
+    // down: a literal on either side is the "read, don't write down twice" rule
+    // this test states and then broke — it read the desktop count out of the
+    // sheet and immediately pinned it to 1, so cutting the rail to one track
+    // needed this file edited anyway, which is the drift it exists to catch.
+    //
+    // ONE TOKENIZER FOR BOTH SIDES, because the two were counted differently:
+    // whitespace-split on the desktop (which counts `minmax(0,` and `1fr)` as
+    // two tracks) and `minmax(` occurrences on the phone (which cannot see a
+    // bare `1fr` at all). Either side could change shape and the comparison
+    // would silently stop comparing.
+    const tracks = (list: string): string[] => {
+      const out: string[] = [];
+      let depth = 0;
+      let cur = "";
+      for (const ch of list.trim()) {
+        if (ch === "(") depth++;
+        if (ch === ")") depth--;
+        if (depth === 0 && /\s/.test(ch)) {
+          if (cur) out.push(cur);
+          cur = "";
+          continue;
+        }
+        cur += ch;
+      }
+      if (cur) out.push(cur);
+      return out;
+    };
+
+    // ANCHORED to a rule that starts a selector — the phone block declares
+    // `.live-rail` too, and an unanchored match would happily find `.live-krow
+    // .live-rail` or a media-block copy and compare that against itself.
+    const desktop = RULES.match(
+      /(?:^|[,{}])\s*\.live-rail\s*\{[^}]*grid-template-columns:([^;]*);/,
+    );
+    expect(desktop).not.toBeNull();
+    const desktopTracks = tracks(desktop![1]!);
+    expect(desktopTracks.length).toBeGreaterThan(0);
+
     const rail = phoneBlocks
       .join("\n")
-      .match(/\.live-rail\s*\{[^}]*grid-template-columns:([^;]*);/);
+      .match(/(?:^|[,{}])\s*\.live-rail\s*\{[^}]*grid-template-columns:([^;]*);/);
     expect(rail).not.toBeNull();
-    expect(rail![1].match(/minmax\(/g)?.length).toBe(4);
+    expect(tracks(rail![1]!).length).toBe(desktopTracks.length);
+    // `minmax(0, …)` on every phone track, not a bare fraction: a grid track has
+    // an `auto` minimum, so `1fr` alone refuses to shrink below its content and
+    // a long figure widens the row past the screen.
+    expect(tracks(rail![1]!).every((t) => t.startsWith("minmax(0,"))).toBe(true);
   });
 });

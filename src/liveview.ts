@@ -419,6 +419,14 @@ export interface Live {
   staleAfterSeconds: number;
   /** The sibling bound: how long a row the HOOKS told us about survives silence. */
   toldIdleAfterSeconds?: number;
+  /**
+   * The shorter told-idle bound the server applies on a host with NO reaper
+   * covering it (routes.ts). Nothing on this panel reads it — it is here
+   * because `/api/live` sends it and this interface is the client's statement
+   * of the wire shape; a fixture typed against it (scripts/measure-live-row.ts)
+   * would otherwise have to drop a field the real payload carries.
+   */
+  toldIdleNoReaperSeconds?: number;
   unaliasedHosts: string[];
   hosts: LiveHost[];
 }
@@ -465,6 +473,20 @@ export function projectedPct(s: LiveSession, lim: Limits | null): number | null 
     w?.resetsInSeconds ?? null,
     w?.estimate?.costBudgetUSD ?? null,
   );
+}
+
+/**
+ * A projected percentage as this panel prints it: one decimal under 1 %, whole
+ * numbers above.
+ *
+ * Two places render this figure — the row's cost tooltip and the panel head's
+ * summed chip — and they were formatting it with the same inline ternary twice.
+ * The row's copy then had to `replace(" by reset", "")` its own suffix back off
+ * a string it had just built, which is a good sign the FORMAT and the LABEL had
+ * been welded together. They are separate here: this returns the number.
+ */
+function livePctText(p: number): string {
+  return p < 1 ? p.toFixed(1) : String(Math.round(p));
 }
 
 /**
@@ -992,9 +1014,11 @@ function liveTwisty(expanded: boolean, agentCount: number, defaultOpen: boolean)
  * (`renderTree` in `webclient.ts`: `n.children.length ? "twisty" : "twisty
  * empty"`, "so labels line up whether or not a row can expand") — same idea,
  * same class suffix, and the closer precedent of the two. And `.live-rail` puts
- * cost/burn/reset/ctx in four fixed columns on every row of THIS panel precisely
- * so a row's x cannot depend on that row's own contents; an `auto` track there
- * was rejected in the same words. This is that rule applied to the left edge.
+ * puts the cost in a fixed column on every row of THIS panel precisely so a
+ * row's x cannot depend on that row's own contents; an `auto` track there was
+ * rejected in the same words. (It was four such columns — cost, burn, % by
+ * reset, ctx — until live-row v3 cut it to one; the argument is about the track
+ * being FIXED, not about how many there are.) This is that rule applied to the left edge.
  *
  * NO `data-twisty`, and that is load-bearing rather than tidy: the block's click
  * handler routes on the control's presence, and the DOM tests read a block's
@@ -1302,11 +1326,11 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
     row.append(idle);
   }
   // AN EMPTY RAIL, and it is not decoration. `liveRail`'s invariant is that
-  // every row of this panel draws the same four tracks; this was the one row
+  // every row of this panel draws the same track list; this was the one row
   // that drew none, so its tool tail — `flex: 1 1 auto` — ran straight through
-  // all four money columns and out to the panel's right edge, crossing under
-  // the costs of every row above and below it. Four empty cells give the tail
-  // the same right boundary its siblings have. It carries no figures of its own
+  // the money column and out to the panel's right edge, crossing under the
+  // costs of every row above and below it. An empty cell gives the tail the
+  // same right boundary its siblings have. It carries no figures of its own
   // (the session's cost is on the parent line above it, and this row is a part
   // of that session rather than a second one), so every cell stays empty.
   row.append(liveRail());
@@ -1431,37 +1455,78 @@ function dayKey(atIso: string): string {
 }
 
 /**
- * THE RAIL (live-nesting PR 3): the four fixed columns every row ends with.
+ * THE RAIL (live-nesting PR 3, cut to one track by live-row v3): the fixed money
+ * column every row on this panel ends with.
  *
- * Cost, burn, % by reset and ctx are a GRID, not the tail of a flex row, and
- * every row on the panel — a parent's line and each of its children — draws the
- * same four tracks. That is what lets the money be read straight down the panel
- * instead of hunted for at a different x on every line.
+ * A GRID, not the tail of a flex row, and every row — a parent's line, the `main
+ * loop` row and each subagent's — draws the same track list. That is what lets
+ * the money be read straight down the panel instead of hunted for at a different
+ * x on every line.
  *
- * The cells are ALWAYS FOUR, empty ones included. A child fills only the cost
- * cell; dropping the other three would slide its cost out from under its
- * parent's, which is the one thing this whole structure exists to prevent. For
- * the same reason a parent with no burn figure still emits the burn cell.
+ * THE INVARIANT IS "A CHILD ROW FILLS EXACTLY THE COST CELL", NOT "FOUR CELLS",
+ * and the distinction is what this function's padding loop is for. It shipped as
+ * four (cost, burn, % by reset, ctx) and the padding was `< 4`; v3 moved burn and
+ * % by reset into the cost cell's tooltip and `ctx` out to `.live-main`, so the
+ * list is one — but the rule is unchanged: a rail is padded to the FULL track
+ * list, empty cells included, because a rail that emitted only the cells it had
+ * figures for would slide the next figure one column left. Grow the track list
+ * again and this loop's bound grows with it; it is `RAIL_CELLS` rather than a
+ * literal so the two cannot drift.
  *
- * EVERY row means every row, including the `main loop` row, whose four cells
- * are all empty. It has no figures to show — but a row with no rail has no
- * right boundary either, and its `flex: 1 1 auto` tool tail ran the full width
- * of the panel, straight through the four columns the rest of the block lines
- * up in. An empty rail is a reserved column, which is exactly what the
- * alignment invariant is made of.
+ * EVERY row means every row, including the `main loop` row, whose one cell is
+ * empty. It has no figure to show — but a row with no rail has no right boundary
+ * either, and its `flex: 1 1 auto` tool tail ran the full width of the panel,
+ * straight through the money column the rest of the block lines up in. An empty
+ * rail is a reserved column, which is exactly what the alignment invariant is
+ * made of.
  */
+const RAIL_CELLS = 1;
+
 function liveRail(...cells: HTMLElement[]): HTMLElement {
+  // BOTH BOUNDS, and the upper one is the half that was missing. The padding
+  // loop below makes a SHORT rail correct; nothing made a long one fail. The
+  // grid declares exactly `RAIL_CELLS` tracks, so an extra cell does not widen
+  // the rail — it wraps onto an implicit second grid ROW, which makes that one
+  // row of the panel taller than every other and puts a figure under the money
+  // column instead of in it. A caller passing more cells than the track list has
+  // is a change to the LAYOUT that forgot the stylesheet, which is exactly the
+  // kind of drift this constant exists to catch.
+  if (cells.length > RAIL_CELLS) {
+    throw new Error(`liveRail: ${cells.length} cells for ${RAIL_CELLS} tracks`);
+  }
   const rail = el("div", { class: "live-rail" });
   for (const c of cells) rail.append(c);
-  while (rail.childElementCount < 4) rail.append(el("span", {}));
+  while (rail.childElementCount < RAIL_CELLS) rail.append(el("span", {}));
   return rail;
 }
 
-/** One rail cell: its text and its tooltip, or an empty placeholder cell. */
+/**
+ * One rail cell: its text and its tooltip, or an em dash standing in for a
+ * figure this row does not have.
+ *
+ * THE TOOLTIP IS NOT PART OF THE TEXT, and this function used to treat it as if
+ * it were: a `null` text returned early, BEFORE the title was assigned. That was
+ * harmless while the only tooltip on the rail described the figure printed in
+ * the cell — and stopped being harmless the moment live-row v3 moved burn and
+ * "% by reset" INTO the cost cell's tooltip. An event-only session (hook-born,
+ * no status line yet — `sessionCostUSD` is `rec.latest?.sessionCostUSD ?? null`
+ * in routes.ts) has no cost and can perfectly well have a DB-derived burn, so
+ * the row rendered an empty cell and silently dropped both figures the panel had
+ * for it.
+ *
+ * THE EM DASH IS THE OTHER HALF OF THE FIX, and it is required rather than
+ * decorative. ".live-rail" is a grid with "align-items: baseline": an empty span
+ * has no line box, so it is a zero-height item and a tooltip on it can never be
+ * hovered. A cell carrying a tooltip therefore has to paint something. It says
+ * "—" rather than "$0.00", which would be a figure this row does not have.
+ *
+ * A cell with NO tooltip and no text stays genuinely empty — that is the
+ * `main loop` row's reserved column (see `liveRail`), which must draw nothing.
+ */
 function railCell(cls: string, text: string | null, title?: string): HTMLElement {
   const cell = el("span", { class: cls });
-  if (text === null) return cell;
-  cell.append(text);
+  if (text !== null) cell.append(text);
+  else if (title) cell.append("—");
   if (title) cell.title = title;
   return cell;
 }
@@ -1513,8 +1578,10 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
   if (running && a.toolName) {
     row.append(toolTail(a.toolName, a.toolSummary, "the tool call this subagent is on"));
   }
-  // The child's own rail: its cost, in the same column as its parent's, and
-  // three empty cells so it lands there rather than one cell to the left.
+  // The child's own rail: its cost, in the same column as its parent's. It fills
+  // the whole track list now that the list is one cell long — which is what
+  // #62's invariant always asked for, stated the other way round: the child
+  // fills EXACTLY the cost cell, and the cell it fills is the parent's.
   //
   // MUTED AT ZERO on the same rule as the parent's, and for the reason the
   // shared column exists: an agent that has cost nothing yet is the same figure
@@ -1582,6 +1649,13 @@ export function liveRow(
   folded = false,
   /** This host's ttyd base, or null — see `liveAttachUrl`. */
   attachBase: string | null = null,
+  /**
+   * The project label of the row DIRECTLY ABOVE this one inside the same host
+   * group, or null when this row starts a group. Only ever compared for
+   * equality — see the project-once rule below, which is scoped to CONSECUTIVE
+   * rows and to nothing else.
+   */
+  prevProject: string | null = null,
 ): HTMLElement {
   const block = el("div", { class: "live-row" });
   block.dataset.session = s.sessionId;
@@ -1722,7 +1796,8 @@ export function liveRow(
   row.dataset.parentRow = "";
   // THREE CELLS, in this order and no other (live-nesting PR 3): who this row
   // is (`.live-main`, and the only cell that grows), what qualifies it
-  // (`.live-marks`), and the numbers (`.live-rail`, four fixed columns). The
+  // (`.live-marks`), and the money (`.live-rail`, one fixed column since
+  // live-row v3 — it shipped as four). The
   // split is what gives the TITLE the elastic width — before it, the title
   // shared one flex row with the chips and lost, so a 60-character title was
   // cut to 30 while a `$0.00` sat at full width beside it.
@@ -1741,7 +1816,40 @@ export function liveRow(
   main.append(el("span", { class: `live-dot ${s.state}` }));
 
   const proj = s.project ? projectLabel(s.project) : "—";
-  const projEl = el("span", { class: "live-proj" }, proj);
+  // THE TITLE IS DECIDED BEFORE THE PROJECT IS DRAWN, because the project's own
+  // rule depends on the answer. See the two comments below, which are one rule
+  // read in two halves.
+  const title = s.title ?? s.sessionId.slice(0, 8);
+  const titleText = title === proj ? "" : title;
+  // THE PROJECT, ONCE PER RUN OF CONSECUTIVE ROWS THAT SHARE IT (live-row v3,
+  // cheap win 2). Under `mini` three rows in a row read `claude-usage`, at up to
+  // 20ch each, in the cell the whole row is starved of — it is the GROUP's
+  // label, repeated per row. #99 did this for one case (an untitled session
+  // whose title IS the project name) and the rule generalises.
+  //
+  // CONSECUTIVE, never "seen anywhere on the panel": the panel is ordered by
+  // state and recency, not grouped by project, so hiding a project's second
+  // appearance three rows below its first would read as a different session
+  // rather than as the same one. `prevProject` is the row directly above inside
+  // this host group, and the caller resets it per group and per list.
+  //
+  // AND ONLY WHILE THE ROW STILL HAS A TITLE. The two suppressions compose: an
+  // untitled session already renders an EMPTY title cell (#99, just above), so
+  // suppressing its project too would leave a row identified by nothing at all —
+  // a dot, a model pill and an age, on a panel whose job is to say which session
+  // is which. The blank-title rule wins; this one stands down for that row, and
+  // the row after it compares against the project that row still shows.
+  const repeatProj = prevProject !== null && prevProject === proj && titleText !== "";
+  // SUPPRESSED IN CSS, NOT BY BLANKING THE TEXT, and the phone is why. The
+  // prototype emitted the cell empty; on a 393px screen that leaves a row whose
+  // first line is a dot and a chip, because the phone layout makes the PROJECT
+  // the identity (it gives the title a line of its own and hides the model
+  // outright — see "THE PHONE LAYOUT" in server.ts). A row is not the same
+  // shape at both widths, so the decision cannot be baked into the text.
+  // The class carries it instead: ".live-proj.repeat" is capped to zero width on
+  // the desktop sheet and the phone block's own ".live-main .live-proj" rule —
+  // same specificity, later in source — hands the name straight back.
+  const projEl = el("span", { class: repeatProj ? "live-proj repeat" : "live-proj" }, proj);
   // The FULL label in the tooltip, because the cell is capped in CSS now
   // (`meadow-contribution-beregning` is 190px of nowrap, unshrinkable width and
   // it took that width out of the title) and an ellipsised project name must
@@ -1768,8 +1876,13 @@ export function liveRow(
   // scanner to keep.
   //
   // Blanked rather than substituted: this panel has no second name for a
-  // session, and the row is still identified by the project, the model and the
-  // attach chip.
+  // session, and the row is still identified by the project — which is why the
+  // project-once rule stands down on exactly this row (see `repeatProj` above).
+  // The list used to read "the project, the model and the attach chip"; neither
+  // of the other two is a guarantee. Live-row v3 hides the model pill while the
+  // tree is open, and the attach glyph is drawn only for a zmx session on a host
+  // with a ttyd. On a blank-titled row with an open tree and no attach, the
+  // project name is the whole of the row's identity.
   //
   // But the CELL STAYS, empty, and that is the part worth stating. `.live-title`
   // is the only growing child of `.live-main`, so removing it entirely let the
@@ -1780,8 +1893,7 @@ export function liveRow(
   // (On a phone that cell is a LINE of its own — `.live-main .live-title` is
   // `flex: 1 1 100%` there — so the stylesheet hides it at `:empty`, where an
   // empty line would be pure scroll.)
-  const title = s.title ?? s.sessionId.slice(0, 8);
-  main.append(el("span", { class: "live-title" }, title === proj ? "" : title));
+  main.append(el("span", { class: "live-title" }, titleText));
   // THE ATTACH LINK (live-attach Tier 1): this session's terminal, one click
   // away, served by the host's own ttyd. Drawn only when the host has a ttyd
   // base AND the session reported a zmx name; neither half is guessable, so a
@@ -1816,16 +1928,43 @@ export function liveRow(
   // rescued at without taking the title's place.
   const attachUrl = liveAttachUrl(attachBase, s.zmxSession);
   if (attachUrl) {
+    // A GLYPH, NOT THE WORD (live-row v3, cheap win 3). This chip is a CONTROL,
+    // not information — the only thing on the row that does something — and the
+    // word cost ~60px of `.live-main` on every zmx session, in the cell every
+    // other change in this PR is feeding. A terminal prompt says the same thing
+    // in ~26px, and it is a shape a reader recognises without reading.
+    //
+    // NOTHING IS LOST TO THE CUT, which is the condition for making it: the
+    // sentence the word used to imply is now the ACCESSIBLE NAME (`aria-label`,
+    // which wins over the glyph's own text for a screen reader) and the tooltip
+    // still names the zmx session. A glyph with no accessible name would be a
+    // link announced as "❯_".
     const attach = el(
       "a",
       { class: "live-attach", href: attachUrl, target: "_blank", rel: "noopener noreferrer" },
-      "attach",
+      "❯_",
     );
     attach.dataset.attach = "";
     attach.title = `open this session's terminal (zmx ${s.zmxSession}) in a new tab`;
+    // THE ACCESSIBLE NAME CARRIES THE SESSION NAME TOO, and it did not when the
+    // glyph landed. A row of identical "attach to this session's terminal" links
+    // is exactly the ambiguity the tooltip already avoids for a sighted reader —
+    // a screen reader listing the page's links needs the same discriminator, and
+    // "this session" resolves to nothing out of the row's context.
+    attach.setAttribute("aria-label", `attach to this session's terminal (zmx ${s.zmxSession})`);
     main.append(attach);
   }
-  if (s.model) {
+  // NO MODEL PILL WHILE THE TREE IS OPEN (live-row v3, cheap win 1). The `main
+  // loop` row one line below prints the same model for the same actor, so the
+  // pill is the row saying twice what one line of the block already says once —
+  // and it is the largest fixed item in this cell after the title's floor
+  // (124.6px at its 20ch ceiling, measured; see the stylesheet's `.live-model`).
+  //
+  // A COLLAPSED OR TREELESS ROW KEEPS IT, and that is the whole condition: there
+  // is no second row to read the model off, so dropping it there would delete
+  // the fact rather than de-duplicate it. `tree` is exactly "is a `main loop`
+  // row drawn", which is the same test the tool tail already makes below.
+  if (s.model && !tree) {
     // Its own column, and it may not wrap: `Opus 5 (1M context)` breaking over
     // two lines is what made the shipped row twice as tall as it needed to be.
     // Ellipsised past its ceiling rather than allowed to grow, with the full
@@ -1878,7 +2017,7 @@ export function liveRow(
   // `SessionStart{source:compact}` nor the turn's `Stop` has closed it. It sits
   // in `.live-marks` and not in the rail because it is not a figure — it is the
   // one chip that explains a session about to spend a minute doing nothing the
-  // user asked for, and the rail's four columns are reserved for numbers that
+  // user asked for, and the rail's column is reserved for the one number that
   // must line up down the panel.
   //
   // Its POSITION is the second half of the same argument. This cell clips from
@@ -1928,7 +2067,42 @@ export function liveRow(
       "this session is waiting for you — it clears when the session moves " +
       "again (or after 30 minutes)";
   }
-  main.append(age);
+  // AGE AND `ctx` ARE ONE GROUP, NOT TWO SIBLINGS (`.live-when`), and the phone
+  // is the whole reason. On the desktop this wrapper is invisible: it is a flex
+  // box with the same 8px gap `.live-main` uses, holding two nowrap children
+  // that neither grow nor shrink, so the row measures and clips exactly as it
+  // did when both were direct children — the floor arithmetic in server.ts is
+  // unchanged.
+  //
+  // Down in the phone block `.live-main` WRAPS. Line 1 carries the twisty, the
+  // dot, the project and this trailing pair, and a long project
+  // (`meadow-contribution-beregning`, 190px) makes that line overflow 393px.
+  // Flex breaks lines by item, so the two figures were split: the age stayed on
+  // line 1 and `% ctx` wrapped alone onto a line of its own, between the project
+  // and the title — an orphan figure with nothing beside it to say what it
+  // qualifies, and a whole extra line per row on the panel with the least
+  // vertical room there is. As one item the pair breaks together and stays
+  // readable as "working 10m · 75% ctx".
+  const when = el("span", { class: "live-when" });
+  when.append(age);
+  // `ctx` BESIDE THE AGE IT QUALIFIES (live-row v3, cheap win 4), out of the
+  // money rail. It is the one rail figure that is not money: "how much room this
+  // turn has left" is a fact about the session's STATE, which is exactly what
+  // `working 10m` says one gap to its left, and in the rail it was being read
+  // down a column against three costs it has nothing to do with.
+  //
+  // IT COSTS `.live-main` ~55px AND GIVES THE RAIL BACK 8ch + a gap, which is
+  // close to a wash in pixels and a clear win in meaning — but it does RAISE
+  // main's hard floor, so the stylesheet's arithmetic block counts it (see the
+  // `.live-main` note in server.ts). It goes AFTER the age rather than before
+  // it: main clips from the right, and between the two the age is the one a
+  // reader scans down the panel.
+  if (s.contextPct !== null) {
+    const ctx = el("span", { class: "live-ctx" }, `${liveContextLeftPct(s.contextPct)}% ctx`);
+    ctx.title = "context window remaining";
+    when.append(ctx);
+  }
+  main.append(when);
   // THE COLLAPSED BLOCK'S CHIP, and its place in this cell is the same priority
   // argument as everything else here. It goes AFTER the honesty markers, which
   // are glued to the age they qualify one cell to the left, and BEFORE the
@@ -1977,7 +2151,7 @@ export function liveRow(
         // THE ROW THE COUNT WAS BUILT FOR. This is the parent line — the one a
         // treeless session keeps, and the one the observed `Bash curl -s …` row
         // was. It is also the most width-starved cell on the panel (`.live-marks`
-        // is capped at 31% of the row and shared with the compaction chip and
+        // is capped at 30% of the row and shared with the compaction chip and
         // the attention message), so trading 120 characters of shell for eight
         // pays here before it pays anywhere else.
         s.toolsThisTurn,
@@ -1987,40 +2161,66 @@ export function liveRow(
 
   row.append(main, marks);
 
-  // THE RAIL. Burn, % by reset and ctx were `.pill`s in a flex tail until PR 3;
-  // they are right-aligned cells in a fixed grid now, so they are read as one
-  // column each rather than as chips whose x depends on what else the row
-  // happened to carry. The tooltips came with them — the figures are projections
-  // and measurements, and each still says over what.
+  // THE RAIL, and as of live-row v3 it is ONE COLUMN: the session's cost.
+  //
+  // Burn, % by reset and ctx were `.pill`s in a flex tail until live-nesting
+  // PR 3, which made all four right-aligned cells of a fixed grid so each is
+  // read as a column rather than as a chip whose x depends on what else the row
+  // happened to carry. That argument still holds for the money; what changed is
+  // the WIDTH the argument is spending. The rail measured 329px of a row that,
+  // since the split landed (#111/#112), is 722px of content at a 1600px window
+  // — 46% of the row, against 30% in the panel's original full-width life — and
+  // it is what pushed `.live-main` to render the project name as `clau…`.
+  // (722 = P − 46 at the 768px panel a 1600px window's default split gives; this
+  // comment said "~754px" and "44%", which was half the window with neither the
+  // page's padding nor the split handle taken off it.)
+  //
+  // WHAT LEFT, AND WHERE EACH WENT (nothing is deleted):
+  //   * `ctx`  — beside the age, in `.live-main`, which is what it qualifies.
+  //   * burn and `% by reset` — into this cell's TOOLTIP, and summed once in the
+  //     panel head (`renderLivePanel`). "$52.88/h" on one row answers nothing a
+  //     reader acts on: four sessions each show their own share of ONE shared
+  //     5-hour bucket, so the four figures had to be added mentally before they
+  //     meant anything — in the panel's widest track (13ch).
+  //
+  // STILL A GRID, with one track, and that is deliberate rather than left over.
+  // A child row fills exactly the cost cell (#62's alignment invariant), which
+  // is a statement about the FIRST cell of every rail on the panel; a flex child
+  // here would size to its own row's content and the costs would stop sharing an
+  // x, which is the one thing this structure exists to prevent.
   const pct = s.burnPerHour !== null ? projectedPct(s, lim) : null;
+  const burn = s.burnPerHour !== null ? `${formatUsd(s.burnPerHour)}/h` : null;
   row.append(
     liveRail(
       railCell(
-        // Muted at zero, the way the mockup has it: a session that has cost
-        // nothing yet should not be the loudest number in its own column.
-        s.sessionCostUSD === 0 ? "live-cost zero" : "live-cost",
+        // Muted at zero AND at null, on one argument: neither is a figure worth
+        // shouting. Zero is the mockup's rule (a session that has cost nothing
+        // yet should not be the loudest number in its own column); null is the
+        // em-dash placeholder below, which must not be drawn at 13px/650 in --fg
+        // as if it were money.
+        s.sessionCostUSD === 0 || s.sessionCostUSD === null ? "live-cost zero" : "live-cost",
         s.sessionCostUSD !== null ? formatUsd(s.sessionCostUSD) : null,
-        "session cost (subagents included)",
-      ),
-      railCell(
-        "live-burn",
-        s.burnPerHour !== null ? `${formatUsd(s.burnPerHour)}/h` : null,
-        "measured over the last 15 minutes of this session",
-      ),
-      railCell(
-        "live-reset",
-        pct !== null ? `${pct < 1 ? pct.toFixed(1) : Math.round(pct)}% by reset` : null,
-        "share of the 5-hour limit this burn eats by the reset",
-      ),
-      railCell(
-        // Informational since PR 8, and still. This cell used to shout —
-        // `warn-pill`, "compaction imminent" — once the remaining context
-        // crossed 15%, which was a guess at a threshold the CLI never told it,
-        // on a number an event-only row does not report at all. The real signal
-        // is the `compacting` chip above; a percentage stays a percentage.
-        "live-ctx",
-        s.contextPct !== null ? `${liveContextLeftPct(s.contextPct)}% ctx` : null,
-        "context window remaining",
+        // The two figures that left the rail, on the cell they were beside.
+        // Composed from clauses rather than a template with holes in it: a row
+        // with no burn yet (the first minute of a session, and every remote row
+        // between syncs) must say what it knows, not "— /h · — by reset".
+        //
+        // THE FIRST CLAUSE IS CONDITIONAL TOO. An event-only row has no cost at
+        // all, and "session cost (subagents included)" over an em dash would be
+        // labelling a figure that is not there instead of saying why.
+        [
+          s.sessionCostUSD !== null
+            ? "session cost (subagents included)"
+            : "no cost yet — this session has never rendered a status line",
+          burn ? `${burn} measured over the last 15 minutes of this session` : null,
+          // The percentage is formatted ONCE, here, and the " by reset" suffix
+          // belongs to the head's chip rather than to this sentence. This used
+          // to build the chip's string and then `replace(" by reset", "")` its
+          // own suffix back off.
+          pct !== null ? `${livePctText(pct)}% of the 5-hour limit by the reset` : null,
+        ]
+          .filter((p) => p !== null)
+          .join(" · "),
       ),
     ),
   );
@@ -2102,38 +2302,124 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
 
   const panel = el("div", { class: "panel live-panel" });
   const head = el("div", { class: "panel-head" });
-  const working = l.hosts.reduce(
-    (n, h) => n + h.sessions.filter((s) => s.state === "working").length,
-    0,
+  // ONE PASS over the payload for everything in the head. It was five reduces
+  // (working, total, waiting, the burn sum and the projected sum), each walking
+  // every session of every host, on a panel that repaints every 10 seconds — and
+  // the projection was recomputed per row inside its own.
+  //
+  // THE COUNTS SPAN EVERY ROW, THE MONEY SPANS THE VISIBLE ONES, and that split
+  // is the point rather than an accident of where the code sits. "5 open" is a
+  // census: a ghost idle for six hours is still an open session and still shows
+  // in the fold's own summary line. The two figures beside it are not a census —
+  // they are what the reader can see burning right now, and a folded ghost's
+  // burn added into a total whose rows are behind a closed `<details>` is a
+  // number with no visible source. Near the 30-minute boundary that difference
+  // is live: a row folds itself out of the list on one repaint and its burn
+  // would have kept counting in the sum on the next.
+  //
+  // The fold test is the SAME call the per-host loop below makes (`liveFolds`
+  // over the same `nowMs`), not a second rule that happens to agree today.
+  let working = 0;
+  let total = 0;
+  let waiting = 0;
+  // NULL IS "NOT MEASURED", NOT ZERO — the distinction the comment below has
+  // always claimed and `> 0` did not keep. A house whose sessions have all
+  // genuinely measured $0.00/h is not the same as a house nothing has a burn
+  // for yet, and the second is the normal state for the first minute after a
+  // restart. Only a real figure moves these off null.
+  let burnSum: number | null = null;
+  let pctSum: number | null = null;
+  for (const h of l.hosts) {
+    for (const s of h.sessions) {
+      total++;
+      if (s.state === "working") working++;
+      else if (s.state === "needs-attention") waiting++;
+      if (liveFolds(s.state, quietMs(s, nowMs), s.sessionDurationMs)) continue;
+      if (s.burnPerHour !== null) burnSum = (burnSum ?? 0) + s.burnPerHour;
+      const p = projectedPct(s, lim);
+      if (p !== null) pctSum = (pctSum ?? 0) + p;
+    }
+  }
+  const counts = el(
+    "span",
+    {
+      class: "muted",
+      style: "font-size:12px",
+      // Says what the dot means NOW that hooks are the signal: the CLI's own
+      // events, with the counter/transcript inference behind them only for
+      // rows the hooks have never reached (marked "no hooks") and for turns
+      // whose end events were lost (marked "inferred").
+      title:
+        "working / idle is what the CLI's hook events said — working from " +
+        "the prompt or an outstanding tool call, idle from the turn's Stop; " +
+        "waiting = the CLI asked for a human and nothing has moved since. " +
+        'Rows marked "no hooks" or "inferred" fall back to counter and ' +
+        "transcript movement instead.",
+    },
+    // The waiting count leads when there is one: it is the only number here
+    // that is a request rather than a report.
+    `${waiting ? `${waiting} waiting · ` : ""}${working} working · ${total} open`,
   );
-  const total = l.hosts.reduce((n, h) => n + h.sessions.length, 0);
-  const waiting = l.hosts.reduce(
-    (n, h) => n + h.sessions.filter((s) => s.state === "needs-attention").length,
-    0,
-  );
-  head.append(
-    el("h2", {}, "Live sessions"),
-    el(
-      "span",
-      {
-        class: "muted",
-        style: "font-size:12px",
-        // Says what the dot means NOW that hooks are the signal: the CLI's own
-        // events, with the counter/transcript inference behind them only for
-        // rows the hooks have never reached (marked "no hooks") and for turns
-        // whose end events were lost (marked "inferred").
-        title:
-          "working / idle is what the CLI's hook events said — working from " +
-          "the prompt or an outstanding tool call, idle from the turn's Stop; " +
-          "waiting = the CLI asked for a human and nothing has moved since. " +
-          "Rows marked \"no hooks\" or \"inferred\" fall back to counter and " +
-          "transcript movement instead.",
-      },
-      // The waiting count leads when there is one: it is the only number here
-      // that is a request rather than a report.
-      `${waiting ? `${waiting} waiting · ` : ""}${working} working · ${total} open`,
-    ),
-  );
+  // THE TWO FIGURES THAT LEFT THE RAIL, SUMMED ONCE WHERE THE SUM MEANS
+  // SOMETHING (live-row v3).
+  //
+  // `$52.88/h` on one row answers nothing a reader acts on. What matters is the
+  // house's burn against ONE shared 5-hour limit — the bucket is account-wide
+  // (see docs/rate-limits.md: there is no per-model bucket), so a session's
+  // share of it is only readable added to every other session's. Four rows each
+  // shouting their own share, in the panel's widest track, was four numbers that
+  // had to be added mentally before they meant anything.
+  //
+  // ADDED ACROSS HOSTS ON PURPOSE, for the same reason: both machines spend the
+  // same account's limit. `null` is "not measured yet" and contributes nothing —
+  // it is not zero, and the row-level tooltips still say which rows had a figure
+  // at all. When NO row has a figure the chip is not drawn at all, which is a
+  // different statement from "$0.00/h" and the one that is true.
+  //
+  // ADDED OVER THE ROWS THE PANEL DRAWS UNFOLDED, though — see the pass above.
+  // The counts beside it are a census and the money is not.
+  //
+  // The per-row values are NOT deleted: each one is in its own cost cell's
+  // tooltip (`liveRow`). One number stops being shouted four times; no number
+  // stops being available.
+  //
+  // INSIDE the counts span, not beside it: `.panel-head` is
+  // `justify-content: space-between`, which with two children pins the title
+  // left and the summary right and with four would spread all four evenly
+  // across the head. Each figure keeps its OWN `title` — a nested span's
+  // tooltip wins over its parent's inside its own box, which is the same trick
+  // the subagent row's launch label already uses.
+  if (burnSum !== null) {
+    counts.append(" · ");
+    counts.append(
+      el(
+        "span",
+        {
+          class: "live-head-burn",
+          title:
+            "every unfolded session's measured burn, added — the 5-hour limit " +
+            "is account-wide, so one session's share only reads against the rest",
+        },
+        `${formatUsd(burnSum)}/h`,
+      ),
+    );
+  }
+  if (pctSum !== null) {
+    counts.append(" · ");
+    counts.append(
+      el(
+        "span",
+        {
+          class: "live-head-reset",
+          title:
+            "share of the 5-hour limit these sessions eat by the reset, at their " +
+            "measured burn — the projection is uncapped, so it can exceed 100%",
+        },
+        `${livePctText(pctSum)}% by reset`,
+      ),
+    );
+  }
+  head.append(el("h2", {}, "Live sessions"), counts);
   panel.append(head);
 
   // A COPY, because `l` is the payload `webclient.ts` retains between polls and
@@ -2232,7 +2518,37 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
         a.sessionId.localeCompare(b.sessionId),
     );
     const attachBase = h.attachBase ?? null;
-    for (const s of live) panel.append(liveRow(s, nowMs, lim, false, attachBase));
+    // THE PROJECT-ONCE RULE'S SCOPE, and it is spelled here rather than inside
+    // the row because only this loop knows what "the row above" is. It resets at
+    // the top of every host group — a group is a heading, so its first row is
+    // never a repeat of the row above the heading — the folded list below starts
+    // its own run (the ghosts are behind a `<details>` that is closed by
+    // default, so the row above the first ghost is often not on screen at all),
+    // and it resets again after any row that drew an open tree (see below: a
+    // tree puts child lines between the two labels).
+    let prevProject: string | null = null;
+    for (const s of live) {
+      const block = liveRow(s, nowMs, lim, false, attachBase, prevProject);
+      panel.append(block);
+      // AN OPEN TREE BREAKS THE RUN, and this is the difference between
+      // "consecutive sessions" (which is what this loop iterates) and
+      // "consecutive LINES" (which is what a reader sees). A session whose tree
+      // is open draws a `main loop` row and one row per subagent underneath
+      // itself, so the next session's suppressed name refers to a label four or
+      // more lines up, with a column of indented rows in between. The rule the
+      // suppression is sold on is that the name is still on screen DIRECTLY
+      // ABOVE; past a tree it stops being true, so the run restarts.
+      //
+      // Read off the rendered block rather than recomputed from `s`: what
+      // matters is whether child rows were actually drawn, which is exactly what
+      // `.live-kids` being present means. A second copy of `liveRow`'s tree
+      // decision here could drift from the one that did the drawing.
+      prevProject = block.querySelector(".live-kids")
+        ? null
+        : s.project
+          ? projectLabel(s.project)
+          : "—";
+    }
 
     if (folded.length) {
       const fold = el("details", { class: "live-fold" });
@@ -2267,7 +2583,11 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
         } else if (qa !== qb) return qa - qb;
         return a.sessionId.localeCompare(b.sessionId);
       });
-      for (const s of folded) fold.append(liveRow(s, nowMs, lim, true, attachBase));
+      let prevFoldedProject: string | null = null;
+      for (const s of folded) {
+        fold.append(liveRow(s, nowMs, lim, true, attachBase, prevFoldedProject));
+        prevFoldedProject = s.project ? projectLabel(s.project) : "—";
+      }
       panel.append(fold);
     }
   }

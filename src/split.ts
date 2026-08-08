@@ -19,9 +19,29 @@ import { readPref, writePref } from "./pref";
 
 /**
  * How far the divider may travel. A row dragged to its stop still shows both
- * panels: the narrow one is a quarter of the row, which at 1600px is ~384px —
- * wider than the live rail's four fixed tracks, so nothing in LIVE overflows at
- * either end.
+ * panels: the narrow one is a quarter of the row, which at 1600px is ~384px.
+ *
+ * THAT IS NOT A GUARANTEE THAT LIVE SURVIVES IT, and the original of this
+ * comment claimed it was: it argued that 384px is "wider than the live rail's
+ * four fixed tracks, so nothing in LIVE overflows at either end". Both halves
+ * were wrong. The rail is ONE track now (83.1px — live-row v3 moved burn and
+ * "% by reset" into the cost cell's tooltip and "% ctx" beside the age), so the
+ * figure it compared against is gone; and a rail that fits was never the
+ * condition anyway — the binding cell is ".live-main", whose floor is 402.2px,
+ * and it needs a panel of ~762px before it stops clipping (the arithmetic is in
+ * src/server.ts's ".live-main" note, stated against the PANEL's width). A 384px
+ * panel is well under that.
+ *
+ * SO THE STOPS ARE NOT A CLIPPING GUARD AND ARE NOT BECOMING ONE. A px floor on
+ * the live column was considered for live-row v3 and refused, for reasons that
+ * are properties of this file rather than opinions: `clampSplit` is
+ * width-unaware by construction (it takes a fraction and knows nothing about the
+ * row it will be applied to), the handle publishes `aria-valuemin` as the
+ * compile-time `SPLIT_MIN * 100`, and a 560px floor at a 1280px window would put
+ * the CHART under `CHART_MIN_WIDTH` — the failure mode this comment names two
+ * paragraphs down. Dragging LIVE below its floor gives a row that clips its
+ * identity cell from the right, which is the designed failure rather than an
+ * overlap, and double-click resets.
  *
  * The CHART on the narrow side is a different story and the stops cannot fix
  * it: `CHART_MIN_WIDTH` is 720, so any column under that is a 720-unit viewBox

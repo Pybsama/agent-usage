@@ -428,7 +428,7 @@ portrait, 393 CSS px. Measured there in headless Chrome before any of this:
 | `.live-main` (twisty, dot, project, title, model, age) | **width 0** |
 | `.live-marks` (what the session is doing) | **width 0** |
 
-That is the whole bug: the rail's four fixed tracks (`12ch 11ch 13ch 8ch`) are
+That is the whole bug: the rail's four fixed tracks (`12ch 11ch 13ch 8ch`) were
 wider than a phone, so flexbox paid them first and crushed both other cells to
 nothing. A live row rendered as four money columns and no session identity. The
 sideways scroll was the same arithmetic elsewhere — `.tabs`
@@ -438,9 +438,20 @@ header totals.
 The fix is one `@media (max-width: 560px)` block at the end of the sheet in
 `src/server.ts`. On a phone the live row stops being one flex line and becomes
 four: **identity** (dot, project, age) / **title** / **what it is doing** /
-**the four figures**. The rail stays a four-track grid — the money still reads
-straight down the panel, which is the whole point of it — but its tracks become
-fractions of the phone's width instead of character counts.
+**the money**. The rail stays a grid — the money still reads straight down the
+panel, which is the whole point of it — but its tracks become fractions of the
+phone's width instead of character counts.
+
+**The rail is one track now** (live-row v3, see *The money rail* in
+[live-sessions.md](./live-sessions.md)): 83.1px, which a phone could afford. That
+does **not** retire this block, and the arithmetic says why — `.live-main`'s own
+floor is **402.2px** (twisty 12 + dot 8 + a 12ch title 90.7 + the model pill at
+its 20ch ceiling 124.6 + `working 46m` 68.3 + `100% ctx` 50.6 + six 8px gaps)
+against a 331px row at 393px of screen. The identity cell still does not fit on
+one line, so the stacking is still what makes the panel readable there. What the
+cut changed here is only the phone rail's own track list, which shrank with the
+desktop's: `test/stylesheet.test.ts` now asserts the two declare the **same
+number of tracks**, whatever that number is, rather than pinning either to four.
 
 Two decisions worth knowing:
 
@@ -455,10 +466,17 @@ Two decisions worth knowing:
   the laptop the phone was meant to save.
 
 **Landscape (852px) and every desktop width are untouched**, and that is verified
-rather than asserted: at 852px and 1440px a live row measures cells
-`178/235/329` and `594/408/329` with `flex-wrap: nowrap` and the rail's four
-fixed tracks — the same as the sheet without this block. At 393px the same row
-measures `331/331/331`, `wrap`, and four fractional tracks.
+rather than asserted: when this block landed, a live row at 852px and 1440px
+measured cells `178/235/329` and `594/408/329` with `flex-wrap: nowrap` and the
+rail's four fixed tracks — the same as the sheet without this block. At 393px the
+same row measured `331/331/331`, `wrap`, and four fractional tracks.
+
+Those `329`s are **history now**: live-row v3 cut the rail to one 12ch track, so
+the third number is `83` at every desktop width and the 246px it freed went to
+`.live-main`. The property the measurement was making — *this block changes
+nothing above 560px* — is unchanged, and the current numbers for it are whatever
+`scripts/measure-live-row.ts` prints (it reports `main` and `rail` per row at
+three panel widths plus a 560px viewport).
 
 ### Known gap: landscape and the 561–747px band
 
@@ -471,10 +489,38 @@ it — so the project, which alone has no floor, absorbs the whole squeeze. It i
 the same defect as portrait's, one step less severe: portrait loses the entire
 identity cell, landscape loses the project half of it.
 
+**That paragraph is a measurement from before live-row v3**, like the `329`s
+above, and both terms of it moved: the rail no longer takes 329px of the 852
+(so `.live-main` gets far more than 178), and the floor it is compared against
+gained the `% ctx` term and rose to 402.2px. It is kept as the record of *why*
+landscape was called a known gap; the current numbers at any width are whatever
+`scripts/measure-live-row.ts` prints, and 852px is not one of the widths it
+runs.
+
 **561–747px has the original bug in full.** At 700px the document is 747px wide
 in a 700px viewport (so it scrolls sideways) and `.live-main` is 73px; at 561px
 `.live-main` is 0. A half-width laptop window or an iPhone SE in landscape (667)
 lands in that band.
+
+**And there is now a third member of this family: the split.** Since #111/#112
+the live panel is one column of a draggable row, so "panel width" and "window
+width" have come apart — a 1600px window at the default 50/50 split gives the
+panel ~768px. `.live-main`'s floor needs **~762px of panel** (the arithmetic is
+in the `.live-main` note in `src/server.ts`, stated against the panel's width),
+so a laptop window at the default split clears it by ~6px and dragging the
+divider left walks under. It did *not* clear it while the marks cap was 31 %
+(that cap was derived at a 780px panel — half the window, with the page padding
+and the split handle not subtracted — and sat above its own ceiling at 768px);
+re-deriving at the real 768 gave 30 %, which is what the sheet carries. A panel
+that overflows its 460px `max-height` and draws a *classic* scrollbar spends
+those 6px and more, which is stated in the sheet and not corrected for. A px
+floor on the live column was
+considered for live-row v3 and **refused**: `clampSplit` is width-unaware by
+construction, the handle publishes `aria-valuemin` as a compile-time constant,
+and a 560px floor at a 1280px window would cap the *chart* under
+`CHART_MIN_WIDTH` (720) — `split.ts`'s own named failure mode. Below the floor
+the row clips its identity cell from the right, which is the designed failure
+rather than an overlap, and double-click resets the split.
 
 Neither is a missing rule — both are a decision about where the breakpoint goes.
 Raising it from 560 to ~900 would cover portrait, landscape and the band in one
@@ -494,10 +540,31 @@ flexbox subtlety and was debugged as one.
 
 `test/stylesheet.test.ts` guards the structural half: comment delimiters and
 braces balance, the load-bearing selectors resolve to real rules, no nested
-`@media` widens the block back out, and the rail still declares four tracks. It
-is a guard, not acceptance.
+`@media` widens the block back out, and the phone rail still declares **as many
+tracks as the desktop rail does** (read out of the sheet, not written down
+twice). It is a guard, not acceptance.
 
-Acceptance is loading the page and looking. The awkward part is that the row
+Acceptance for the live row itself is `scripts/measure-live-row.ts`: headless
+Chrome over CDP against the **running** dashboard, a fixed five-row corpus
+injected by shimming `fetch` for `/api/live`, and a per-cell
+`scrollWidth > clientWidth` check at three panel widths (560/780/1006, pinned by
+writing the `splitRowTop` pref) plus a 560px viewport (where the split is inert
+and the phone block is what is under test). It counts *defects* — a starved
+identity cell, a clipped project name, clipped prose — on **every** `.live-krow`
+in the panel, parent lines and subagent rows alike, and does not count an
+ellipsis on the title, which is the row's designed elastic cell.
+
+**The 560px-viewport run's `0` is weak evidence and should be read as such.**
+Down there the phone block wraps `.live-main`, gives the title its own line and
+uncaps the project — so two of the three defects it counts are *structurally*
+unreachable, and only prose clipping can register at all. A phone regression of
+the kind that actually happens (a figure orphaned onto its own line, a row grown
+two lines taller) is invisible to it. Loading the page at 393px is what covers
+that, and it is where the orphaned `% ctx` this harness scored 0 on was found.
+
+Neither is a substitute for the last one. **Acceptance is loading the page and
+looking** — a measured `scrollWidth` says a cell fits, not that the row reads.
+The awkward part is that the row
 worth looking at — one blocked on a permission prompt, with a long project name
 and a long title — is rarely in the live corpus when you want it, and live state
 is in-memory, so a second server on another port starts with an empty panel.

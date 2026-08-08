@@ -25,17 +25,12 @@
 // typecheck in `make test` is the one that cares.
 export {};
 
-function arg(name: string): string | null {
-  const i = process.argv.indexOf(name);
-  // `--base` last on the line yielded `undefined` and threw inside fetch with
-  // an unhelpful message; `--base=URL` was silently ignored and fell back to
-  // the default port, which is the more dangerous of the two.
-  if (i >= 0) return process.argv[i + 1] ?? null;
-  const eq = process.argv.find((a) => a.startsWith(name + "="));
-  return eq ? eq.slice(name.length + 1) : null;
-}
+// The `--base URL` / `--base=URL` rule, from the one place it is written: a
+// local copy of it here silently ignored the `=` form and posted the fixture at
+// the default port. See `optionalArg` in scripts/argv.ts.
+import { optionalArg } from "./argv";
 
-const base = arg("--base") ?? "http://127.0.0.1:8788";
+const base = optionalArg("--base") ?? "http://127.0.0.1:8788";
 
 // THE PORT GUARD, and it is a check rather than the comment it used to be.
 // `/api/attention` lands on the `applyDerived` path that can fire
@@ -58,7 +53,7 @@ const base = arg("--base") ?? "http://127.0.0.1:8788";
 
 // The host label the rows land under. Not hardcoded: run on the Mac Pro, "mini"
 // would file the fixture under the wrong machine's group.
-const host = arg("--host") ?? "mini";
+const host = optionalArg("--host") ?? "mini";
 
 // Session ids must be real uuids — `parseHeartbeat` drops anything else, so a
 // short group is a silent no-op rather than an error. Padded rather than

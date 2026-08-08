@@ -192,44 +192,148 @@ The panel itself collapses anything idle for more than **30 minutes** into one
 expandable line per host, and the server skips the per-session burn query for
 exactly those sessions (it walks the session's whole row history — the timestamp
 range is a post-filter on `idx_messages_session`, not a bound inside it). The
-`$/h` **burn column** (see *The money rail* below) is measured over a 15-minute
-slice shifted back by the host's signal lag, so a pushed remote's structurally
-un-ingested tail doesn't drag the rate ~17 % low and then multiply that error
-into the "% by reset" projection.
+`$/h` **burn** — a tooltip clause on the row's cost cell and one summed chip in
+the panel head since live-row v3, not a column of its own (see *The money rail*
+below) — is measured over a 15-minute slice shifted back by the host's signal
+lag, so a pushed remote's structurally un-ingested tail doesn't drag the rate
+~17 % low and then multiply that error into the "% by reset" projection.
 
 ## The money rail
 
-Every row of the panel ends in the **same four fixed columns** — cost, `$/h`
-burn, `% by reset`, `% ctx` — so the money reads straight down the page instead
-of starting at a different x on every line. They were a flex tail of pills until
-live-nesting PR 3, which put each figure wherever the rest of the row happened
-to end.
+Every row of the panel ends in the **same fixed money column** — the session's
+cost — so the money reads straight down the page instead of starting at a
+different x on every line. It was a flex tail of pills until live-nesting PR 3,
+which put each figure wherever the rest of the row happened to end.
 
-The tracks are **fixed `ch` widths** (`12ch 11ch 13ch 8ch`), never `auto`: an
-auto track sizes to its own row's content, so a parent's `$12.44` and a child's
-`$0.42` would size two different columns and stop lining up. They are the one
-thing on the row that never grows and never shrinks, and **every row draws all
-four cells even when it has no figures for them** — a parent with no burn yet, a
-subagent (which fills only the cost cell), the `main loop` row (whose four cells
-are all empty, and which needs the rail purely as the right boundary its tool
-tail would otherwise run straight past), and an idle ghost. A rail that dropped
-its empty cells would slide the next figure one column left, which is the single
-failure this structure exists to prevent.
+It shipped as **four** tracks (`12ch 11ch 13ch 8ch` — cost, `$/h` burn,
+`% by reset`, `% ctx`) and **live-row v3 cut it to one**. Three gaps plus those
+tracks measure **329px**, which was 30 % of the row while the panel was the whole
+page and became ~46 % of a **722px** row once the panel became one column of a
+draggable split (#111/#112) — the width that started rendering project names as
+`clau…`. (722px is the row's content inside the **768px** panel a 1600px window
+gives at the default split: `P = 0.5·(W − 64)` for the page's padding and the
+handle, then `P − 46` for the panel's and the row's own. An earlier cut of this
+paragraph said "~44 % of a ~754px row", which was half the window with neither
+subtraction made.) The cost alone measures **83.1px**, and the 246px goes straight into
+`.live-main`, the residue cell that holds the row's identity.
+
+**Nothing was deleted to get there:**
+
+| left the rail | went to |
+|---|---|
+| `% ctx` | beside the age in `.live-main` — it qualifies the session's *state*, which is what `working 10m` says one gap to its left, and in the rail it was read down a column against three costs it has nothing to do with |
+| `$/h` burn | the cost cell's **tooltip**, and the panel head, summed |
+| `% by reset` | the same two places |
+
+The head sum is the point of moving those two: the 5-hour bucket is
+**account-wide**, so one row's `$52.88/h` is only readable added to every other
+row's. The head reads `1 waiting · 2 working · 5 open · $89.32/h · 17 % by reset`,
+summed across hosts, and a `null` figure contributes nothing (it means "not
+measured yet", which is not zero) — when *no* row has one, the chip is not drawn
+at all rather than reading `$0.00/h`.
+
+**The counts span every session; the two money figures span the ones the panel
+draws unfolded.** `5 open` is a census — a ghost idle for six hours is still an
+open session — but a burn added out of rows sitting behind a closed `<details>`
+is a number with no visible source, and near the 30-minute fold boundary a row
+would leave the list on one repaint and keep counting in the sum on the next.
+The head uses the same `liveFolds` call and the same clock the rows do.
+
+The track is a **fixed `ch` width** (`12ch`), never `auto`: an auto track sizes to
+its own row's content, so a parent's `$12.44` and a child's `$0.42` would size two
+different columns and stop lining up. It is the one thing on the row that never
+grows and never shrinks, and **every row draws the cell even when it has no
+figure for it** — a subagent (which fills exactly the cost cell), the `main loop`
+row (whose cell is empty, and which needs the rail purely as the right boundary
+its tool tail would otherwise run straight past), and an idle ghost. A rail that
+dropped its empty cell would slide a figure out from under the one above it,
+which is the single failure this structure exists to prevent. That invariant —
+**a child row fills exactly the cost cell** — is what "still a grid" is protecting;
+it was never "four cells", which is why the cut did not break it.
 
 Widths are measured, not guessed. A track's `ch` resolves against the **rail's**
 11px font while the cost cell renders at **13px/650**, so the widest figure on
 the row is sized in the narrowest font on it — the first cut of this rail gave
-cost `8ch` (55.4px) for a `$1,234.56` that needs 68.6px, and it spilled. Each
-track now clears its widest reachable content by ~5px or more: cost fits
-`$12,345.67` (77.2px in 83.1px), burn fits `$1,234.56/h`, `% ctx` maxes out at
-`100% ctx`, and `% by reset` carries the widest slack because the projection is
-**uncapped** and has no ceiling to size against. All four cells are `nowrap`: a
+cost `8ch` (55.4px) for a `$1,234.56` that needs 68.6px, and it spilled. `12ch`
+(83.1px) fits `$12,345.67` (77.2px) with ~6px of slack. The cell is `nowrap`: a
 grid cell that wraps doesn't overflow, it breaks the figure over two lines and
 doubles the row height.
 
 A **zero** cost is muted on parent and subagent alike — same figure, same
 column, so it must not read as two different numbers depending on which row it
 sits on.
+
+A **null** cost is muted too, and draws an **em dash** rather than nothing.
+`sessionCostUSD` is null for a session that has never rendered a status line
+(hook-born rows, before the first heartbeat), and such a row can still have a
+DB-derived burn — so the cell has a tooltip worth reading. The rail is a grid
+with `align-items: baseline`, where an empty cell is a zero-height box and its
+tooltip can never be hovered; the dash is what makes the tooltip reachable, and
+it says "no figure" rather than `$0.00`, which would be a figure. The `main loop`
+row's cell has no tooltip and stays genuinely empty.
+
+### What the row gives the identity cell back
+
+The rail cut is one of five moves in live-row v3, all of which feed
+`.live-main` — the cell that says *which session this is* and the only one that
+grows. The other four:
+
+- **The title takes leftovers only** (`flex-basis: 0`). `clau…` was never a width
+  problem: with an `auto` basis a long title pushed the flex line into overflow
+  and every shrinkable child gave up width in proportion — including the project
+  name, which is the row's only identity and the one cell with no floor. A
+  `min-width` floor on the project was tried first and **refuted**: a floor does
+  not create room, it moves the cut, and main then clipped the age with no
+  ellipsis.
+- **No model pill while the tree is open.** The `main loop` row one line below
+  prints the same model. A collapsed or treeless row keeps it — there is no
+  second row to read it off.
+- **The project, once per run of consecutive rows** inside one host block (never
+  "seen anywhere": the panel is ordered by state and recency, so hiding a
+  project's second appearance three rows down would read as a different session).
+  It stands down on a row whose **title is also blank** — an untitled session
+  already blanks its title cell, and suppressing both leaves a row identified by
+  nothing. The suppression is a CSS cap on a cell whose text is still there, so
+  the phone layout can hand the name straight back: down there the project *is*
+  the identity.
+- **`attach` is a glyph** — `❯_`, ~26px against ~60px for the word, with the
+  sentence kept as the link's `aria-label` and tooltip. It is a control, not
+  information.
+
+Measured with `scripts/measure-live-row.ts` (headless Chrome against the running
+dashboard, a fixed five-row corpus, defects = starved identity cell + clipped
+project + clipped prose, counted on **every row** — parent lines and subagent
+rows alike):
+
+| panel | live-row v3 | + the fix round |
+|---|---|---|
+| 560px | 7 | 8 |
+| 780px | 4 | 5 |
+| 1006px | 2 | 2 |
+| 560px viewport (phone) | 0 | 0 |
+
+**The scope of these numbers is not what the first cut of the harness measured.**
+It took the parent line per block and then the block's *first* prose node, so on
+an expanded session every subagent row was invisible to it — a fan-out of six
+counted as one line. The parent-only figures were 13→5, 8→2, 5→2, 0→0; the table
+above is the current harness on both commits, which is the comparison that holds.
+
+**The +1 at 560 and 780 is the project-once rule's fix showing its price.** The
+run resets after a row that drew an open tree (see above); the row that was
+suppressed behind one now prints a name its cell cannot fit at those widths, and
+a printed-and-clipped name is a defect where a suppressed one is correctly not
+counted. The rule is right — a label four lines up is not "the row above" — and
+it is not free.
+
+The rest of the residue at 780/1006 is one parent row — a 29-character project
+name and a permission prompt in the marks cell — plus two subagent rows whose
+tool tails clip; all of that prose is what the narration line (a later PR) takes
+off the row.
+
+The phone run's `0` is **weak evidence**: down there the block wraps `.live-main`
+and uncaps the project, so only prose clipping can register at all. Loading the
+page at 393px is what covers the phone — it is how the orphaned `% ctx` this
+harness scored 0 on was found.
 
 ## The subagent tree
 
@@ -265,8 +369,9 @@ tooltip at every width.
 
 **The parent line is three cells**, in this order and no other:
 
-1. **`.live-main`** — who the row is: state dot, project, title, model pill,
-   age. It takes the leftover width (`flex: 1 1 0%`), and the **title** is the
+1. **`.live-main`** — who the row is: twisty (or its inert slot), state dot,
+   project, title, `attach` glyph, model pill, then the age and its `% ctx` as
+   one group. It takes the leftover width (`flex: 1 1 0%`), and the **title** is the
    one thing in it that ellipsises. The title cell is emitted **empty** when the
    title equals the project label beside it — the end of `/api/live`'s title
    precedence is the basename of the session's cwd, so an untitled session
@@ -285,23 +390,30 @@ tooltip at every width.
    of the inherited 14px is 186.6px — it cut 3px), so the cell gets `min-width:
    0` too and contributes **nothing** to the row's minimum; the untruncated path
    is in its tooltip. The whole cell **clips** rather than overlapping, for the
-   widths below where even that is not enough: the dot, a `12ch` title, the
-   model pill and the age are a hard **294px** floor, and without a clip they
-   spilled onto the markers and the rail.
+   widths below where even that is not enough: the twisty column (12), the dot
+   (8), a `12ch` title (90.7), the model pill at its ceiling (124.6), the age
+   (68.3), `% ctx` (50.6) and six 8px gaps are a hard **402.2px** floor, and
+   without a clip they spilled onto the markers and the rail. (It was **294px**
+   before live-row v3, on a row with no twisty column and no `% ctx`.)
 2. **`.live-marks`** — what qualifies the row: the `compacting` chip, the
    honesty markers (`· inferred`, `· no hooks`), the waiting session's own
    message or `· probably finished`, then the tool tail. Nothing in it is a
-   number. It is capped at **32 %** of the row, or it would claim its full
+   number. It is capped at **30 %** of the row, or it would claim its full
    content width before main saw a pixel (an auto flex-basis settles ahead of a
    zero one — measured: a long attention message left the title 90px and took
-   703px). 32 % is what keeps main's 294px floor inside the row at 1100px, with
-   ~30px to spare; at 40 % it is 50px short and the boxes overlap. It clips
+   703px). 30 % is what keeps main's 402.2px floor inside the row at the panel
+   the default split gives a 1600px window — 768px, so 722px of row content:
+   `C ≤ 1 − (402.2 + 99.1)/722 = 0.306`, and 30 % leaves 4.1px under it. (The
+   figure was **32 %** against the old 294px floor at 1100px of *window*, and
+   shipped as 31 % in live-row v3 — that one was solved at a 780px panel, which
+   is half the window with the page padding and the split handle not taken off,
+   so it sat above its own ceiling at the default split.) It clips
    **from the right**, which is why that append order is a
    priority order: the chip explaining a stalled session must not be the first
    thing the row drops, and the tool tail — 120 characters of someone else's
    command line, whose first word is the tool's name — is the right thing to
    lose first.
-3. **`.live-rail`** — the four money columns above.
+3. **`.live-rail`** — the one money column above (four until live-row v3).
 
 The `main loop` row is **unconditional** once the tree renders — it is drawn
 even when the session's own tail is null. Its one tail cell is a **ladder**,

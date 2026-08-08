@@ -16,8 +16,9 @@ including the dashboard host — the capture scripts are what produce the signal
    ```
 
    It wires the two **status-line** captures — `capture-session-heartbeat.sh`
-   (the money rail and context %) and `capture-ratelimits.sh` (the 5h/weekly
-   gauges) — and symlinks `capture-needs-attention.sh` without registering it.
+   (the row's cost cell and its tooltip, and the `% ctx` beside the age) and
+   `capture-ratelimits.sh` (the 5h/weekly gauges) — and symlinks
+   `capture-needs-attention.sh` without registering it.
    The `~/.claude/*.sh` captures are always symlinks into this checkout, so it
    has to outlive the install. Details of what it touches:
    [live-sessions.md](./live-sessions.md#live-sessions) step 2.

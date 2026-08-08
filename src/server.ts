@@ -2310,7 +2310,7 @@ export const INDEX_HTML = `<!doctype html>
      0 — sees a pixel. Main is therefore not the elastic winner by construction;
      it is the residue. Measured: a row carrying a long attention message gave
      the title 90px and the marks 703px.
-     "max-width: 31%" is what makes the intended order true. Marks may claim its
+     "max-width: 30%" is what makes the intended order true. Marks may claim its
      content up to about a third of the row and no further, so main's share is
      bounded BELOW instead of being whatever the marks left over.
 
@@ -2323,32 +2323,102 @@ export const INDEX_HTML = `<!doctype html>
      It does spend the flat row's slack, and that mattered — see the age below.
 
      Main has a hard FLOOR: the twisty column (12), the dot (8), a 12ch title
-     (90.7), the model pill at its own ceiling (124.6), the age and five 8px
-     gaps, with ".live-proj" contributing 0 because it can shrink away.
+     (90.7), the model pill at its own ceiling (124.6), the age, "% ctx" and six
+     8px gaps, with ".live-proj" contributing 0 because it can shrink away.
 
-     THE AGE IS THE TERM THIS COMMENT GOT WRONG, and the gutter is what exposed
-     it. It was written as "39-53, it is a variable string", which is "idle 7m"
-     (37.9) and a little headroom — but the string this cell actually holds at
-     its widest is "working 46m", measured 68.3px in this stack's -apple-system
-     at 11px. So the true floor is 12 + 8 + 90.7 + 124.6 + 68.3 + 40 = 343.6,
-     not 329. At 1100px this row has ~1006px of content and the rail takes 329
-     of it plus two gaps, so with the marks at a cap of C the floor survives
-     while (1 − C)·1006 − 345 >= floor. At 32% that is 339px, which is 5px UNDER
-     the real floor: measured on the live panel at 1100px, a row carrying a long
-     tool tail (so the marks are at the cap) gave main 339.3px against 344px of
-     content and clipped "working 46m" mid-glyph.
+     THE AGE IS THE TERM THIS COMMENT ONCE GOT WRONG, and the gutter is what
+     exposed it. It was written as "39-53, it is a variable string", which is
+     "idle 7m" (37.9) and a little headroom — but the string this cell actually
+     holds at its widest is "working 46m", measured 68.3px in this stack's
+     -apple-system at 11px.
 
-     That clip is not new to the gutter — a NESTING row has always had the 343.6
-     floor and has always been ~4px short at 1100px. What the gutter changed is
-     that flat rows now share it, which is what made a latent 4px wrong on some
-     rows into a visible wrong on every row. So the cap moves to 31%: (1 − 0.31)
-     ·1006 − 345 = 349px, 5px of slack over the real floor, verified at 1100px
-     (main 349.4 against 344 of content, no clip on either row kind). The marks
-     give up ~10px of tool tail at that width, which is a cell that is already
-     clipping there and whose content is 120 characters of someone else's
-     command line. At the 40% this first shipped with it is 259px, i.e. 85px
-     short, which is the 1100px overlap below, arrived at from the other
-     direction.
+     THE UNIT IT GOT WRONG NEXT WAS THE WINDOW, and #111/#112 exposed that one.
+     This arithmetic used to read "at 1100px this row has ~1006px of content",
+     which was true while the panel WAS the page. The live panel is now one
+     column of a draggable two-column row, so the width that decides everything
+     below is the PANEL's, and dragging moves it without touching the window.
+     Every figure here is stated against P, the panel element's own border-box
+     width:
+
+       row content = P − 34 (the panel's 16px padding and 1px border, twice)
+                       − 12 (".live-parent"'s own 6px padding, twice)
+
+     AND THE UNIT IT GOT WRONG AFTER THAT WAS P ITSELF, which is the correction
+     this paragraph exists to carry. The first cut of this block wrote "a 1600px
+     window at the default 50/50 split gives it ~780px" — half the window, with
+     nothing taken off it. The live column is
+
+       P = 0.5·(W − 64)
+
+     the page's own 24px padding twice and the handle's 16px column (the same
+     arithmetic split.ts states as CHART_COLUMN_GAP / SPLIT_HANDLE_PX), so a
+     1600px window gives 768px and NOT 780. The derivation below then used 780
+     to justify a cap, and 768 forty lines further down to describe the failure —
+     the same block disagreeing with itself. It is 768 everywhere now, and the
+     cap moved because of it.
+
+     ONE APPROXIMATION IS ACCEPTED HERE AND IS NAMED RATHER THAN LEFT SILENT:
+     ".row-top .live-panel" is "max-height: 460px; overflow-y: auto", so a panel
+     with more rows than fit draws a scrollbar — and a CLASSIC (non-overlay)
+     scrollbar takes ~15px out of P before any of this arithmetic sees it. That
+     is ~10px of main's share at the cap below, which is more than the ~4px of
+     slack the cap leaves: on a machine set to "always show scrollbars", a full
+     panel starts clipping ~20px of window earlier than the floor below says.
+     Not corrected for, deliberately — the width is an OS setting (macOS default
+     is overlay, which takes 0), it applies only while the panel overflows, and
+     the failure it brings forward is a clip rather than an overlap.
+
+     THE CTX TERM IS NEW, AND IT RAISES THIS FLOOR (live-row v3). "% ctx" left
+     the rail for the age it qualifies, which costs main "100% ctx" (50.6px at
+     11px) plus one more 8px gap — a real cost to the cell this whole change is
+     feeding, paid deliberately: the rail gives back 8ch and a gap for it, and
+     the figure is finally beside the thing it describes. So the floor is
+
+       12 + 8 + 90.7 + 124.6 + 68.3 + 50.6 + 48 = 402.2
+
+     The model pill is IN it: v3 drops that pill only while the tree is open, and
+     a collapsed or treeless row — which keeps it — is the binding case. The
+     attach chip is not, on the same footing as before: it is drawn only for a
+     zmx session on a host with a ttyd.
+
+     THE RAIL IS 83.1px NOW, not 329 — one 12ch track (see ".live-rail" below).
+     With the marks at a cap of C, main survives while
+
+       (1 − C)·(P − 46) − (83.1 + 16) >= 402.2
+
+     the 16 being the row's two 8px cell gaps.
+
+     WHICH IS WHERE 30% COMES FROM, RE-DERIVED RATHER THAN RE-COMMENTED. The old
+     number was a function of the 329px rail and the old floor, and this change
+     moved both, so it had to be worked again rather than inherited. Solving for
+     the panel this layout must hold at — 768px, the live column of a 1600px
+     window at the default split, whose row content is 722:
+
+       C <= 1 − (402.2 + 99.1) / 722 = 0.306
+
+     THIS IS THE STEP THAT SHIPPED WRONG. It was solved at 780 (row content 734)
+     and gave 0.317, so the sheet carried "max-width: 31%" — a cap ABOVE its own
+     ceiling at the default split, i.e. a rule that failed the case it was
+     derived for. At the real 768 the ceiling is 30.6%.
+
+     30% keeps 4.1px of slack under it (0.70·722 = 505.4 against a 501.3 floor).
+     That is thinner than the ~5px the 1100px derivation left and it is what the
+     equation supports; the next round number down would cost the tool tail ~7px
+     at every width to buy main pixels it does not need. It is not loosened,
+     because the marks cell is what clips the tail. Two more points on the same
+     curve, P = 46 + 501.3/(1 − C): 40% needs 881.5px of panel, 32% needs 783.2.
+     (Those two read "902px" and "773px" before this round — arithmetic written
+     into a comment without being run. 773 is the 31% figure below, copied one
+     line up.)
+
+     THE PANEL FLOOR THIS IMPLIES IS ~762px, and it is DOCUMENTATION rather than
+     a stop: 0.70·(P − 46) >= 501.3 gives P >= 762.1. A px floor on this column
+     was considered and refused — the split's stops are fractions (SPLIT_MIN /
+     SPLIT_MAX in src/split.ts) and width-unaware by construction, and a 560px
+     floor at a 1280px window would cap the CHART under CHART_MIN_WIDTH (720),
+     which is split.ts's own named failure mode. Below ~762px of panel this row
+     clips its identity cell from the right, which is the designed failure: a
+     cell may cut its own content, it may never draw on the cell beside it.
 
      "flex-basis: 0" on main, NOT "auto", and it is why the row cannot push
      itself wider than the panel. With an auto basis a long title makes the
@@ -2367,21 +2437,23 @@ export const INDEX_HTML = `<!doctype html>
      off the supported range; the clip is what makes the failure BELOW it a clip
      rather than an overlap, and the age is what it eats.
 
-     WHERE "below" IS was also wrong here, from the same 39-53 age: this said
-     the boxes stop fitting at ~868px, "well under the 1100px this panel is
-     checked at". With the real 68.3px age the threshold is (1 − C)·(W − 94) −
-     345 >= 343.6, so at the old 32% it was ~1107px for a nesting row — i.e.
-     ABOVE the checked width, which is exactly the clip found at 1100px — and
-     ~1077px for a flat one. At 31% it is ~1092px for every row. So this cap
-     move is not merely a patch for what the gutter spent: it is the first
-     arrangement in which the whole panel actually holds at the width it claims
-     to support. The margin is thin (~8px, about one more character of age), and
-     the honest reading is that 1100px is the floor rather than a comfortable
-     one. A cell may cut its own content; it may never
-     draw on the cell beside it. Clipping is also the right failure for what the
-     marks carry — a tool summary is 120 characters of someone else's command
-     line — and both cells clip from the RIGHT, which is why the append order
-     inside each is a priority order (see liveRow).
+     WHERE "below" IS has been wrong here twice, and both corrections are the
+     same lesson. It first read ~868px, from the 39-53 age; with the real 68.3px
+     age and the 329px rail it was ~1092px of WINDOW — i.e. the panel was
+     clipping at the width it claimed to support, which is the clip that was
+     actually found at 1100px. It is now ~762px of PANEL (the derivation above),
+     because the rail lost 246px and the identity cell gained the ctx figure.
+     The window that produces a 762px panel at the default 50/50 split is
+     ~1589px wide (P = 0.5·(W − 64), above). So a 1600px laptop window — 768px of
+     panel — clears the floor by ~6px, and it did NOT under the 31% cap this
+     block shipped with: the same window was ~5px under. That is the honest
+     reading: the floor is real, it is close, and the split can walk under it on
+     purpose — every stop left of the default is under it, and the scrollbar
+     named at the top of this block eats the 6px on its own.
+     Clipping is the right failure for what the marks carry — a tool summary is
+     120 characters of someone else's command line — and both cells clip from the
+     RIGHT, which is why the append order inside each is a priority order (see
+     liveRow).
 
      THE MIRRORED "padding/margin" PAIR is not spacing — it is what lets the
      twisty own the full height of the row. Main's box is 10px shorter than the
@@ -2395,7 +2467,7 @@ export const INDEX_HTML = `<!doctype html>
     flex: 1 1 0%; min-width: 0; overflow: hidden;
     padding: 5px 0; margin: -5px 0; }
   .live-marks { display: flex; align-items: baseline; gap: 8px;
-    flex: 0 1 auto; min-width: 0; max-width: 31%; overflow: hidden; }
+    flex: 0 1 auto; min-width: 0; max-width: 30%; overflow: hidden; }
   /* The state dot: green and breathing while the session is working, a flat
      amber while it is idle. The pulse is the one animation on the page that
      means something — it is the only signal that this panel is live rather
@@ -2437,6 +2509,22 @@ export const INDEX_HTML = `<!doctype html>
      the untruncated path in the cell's tooltip, so neither cut loses anything. */
   .live-proj { font-weight: 600; white-space: nowrap; flex: 0 1 auto;
     min-width: 0; max-width: 20ch; overflow: hidden; text-overflow: ellipsis; }
+  /* THE PROJECT, ONCE PER RUN OF CONSECUTIVE ROWS (live-row v3). Under "mini"
+     three rows in a row read "claude-usage", at up to 20ch each, in the cell
+     this whole change is trying to feed — it is the group's label, repeated per
+     row. liveRow decides WHICH rows repeat (consecutive only, and never on a row
+     whose title is also blank); this rule is what a repeat looks like.
+
+     A CAP RATHER THAN "display: none", so the cell stays a flex item: the row
+     keeps both of its 8px gaps and the title starts at the same x it would if
+     the name were merely short. The text stays in the DOM too, which is what
+     lets the phone block below take it back — a decision that has to be made per
+     WIDTH, because down there the project IS the identity (the title moves to
+     its own line and the model pill is hidden outright). "max-width: 0" and the
+     inherited "overflow: hidden" mean nothing paints and no ellipsis is drawn:
+     an ellipsis here would say "there is a name and you cannot read it", which
+     is the opposite of what a suppressed repeat means. */
+  .live-proj.repeat { max-width: 0; }
   /* Everything on the parent line that is a PILL is a fixed column now, and may
      not wrap: "Opus 5 (1M context)" breaking over two lines is what made the
      shipped row twice as tall as it needed to be, and a skill pill beside it
@@ -2456,10 +2544,52 @@ export const INDEX_HTML = `<!doctype html>
      Ellipsis, not overflow: a long title must be CUT, not push the rail off the
      panel (see the .prompt-preview note above). The floor is a readable MINIMUM
      rather than 0 — everything beside it is nowrap, so a zero-width title was a
-     real outcome, and a row with no title at all is not identifiable. */
-  .live-title { flex: 1 1 auto; min-width: 12ch; overflow: hidden; text-overflow: ellipsis;
+     real outcome, and a row with no title at all is not identifiable.
+
+     "flex-basis: 0", NOT "auto", AND IT IS WHAT SAVES THE PROJECT NAME
+     (live-row v3). "clau…" on the cell beside this one is not a width problem,
+     it is a SHRINK-ORDER one: with an auto basis, a 47-character title makes
+     this flex line's hypothetical width exceed ".live-main"'s box, every
+     shrinkable child then gives up width in proportion to its basis, and
+     ".live-proj" — which is "flex: 0 1 auto" with "min-width: 0", i.e. the row's
+     ONLY identity and the one cell with no floor — is cut at the same moment the
+     title is. From a zero basis this cell claims only LEFTOVER space, so a long
+     title can no longer push the line into overflow at all: the project keeps
+     its content width up to its own 20ch ceiling and this cell keeps its 12ch
+     floor. It is the same argument ".live-main" itself already wins against
+     ".live-marks" one level up, applied one level in.
+     THE FIX THAT WAS TRIED FIRST AND REFUTED, kept here because it is the
+     tempting one: a "min-width: 9ch" floor on ".live-proj". A floor does not
+     create room, it only moves the cut — with the project unable to shrink,
+     main's content overflows main's own box instead, and main clips from the
+     right with NO ellipsis. The row trades a soft "clau…" for "working 1h 2m"
+     sliced mid-glyph, which is exactly the failure the arithmetic block above
+     exists to prevent. Measured in the prototype's rig: 10 -> 11 defects at a
+     780px panel. */
+  .live-title { flex: 1 1 0%; min-width: 12ch; overflow: hidden; text-overflow: ellipsis;
     white-space: nowrap; color: var(--muted); font-size: 12px; }
+  /* "% ctx" BESIDE THE AGE (live-row v3): the one figure that left the rail for
+     ".live-main" rather than for a tooltip. It is not money — it qualifies the
+     session's STATE, which is what "working 10m" says one gap to its left — and
+     down in the rail it was read against three costs it has nothing to do with.
+     "flex: 0 0 auto" and nowrap like every other trailing cell here: a nowrap
+     cell allowed to shrink does not get shorter, it overflows, and main's clip
+     is what must cut it. It costs main 50.6px at its widest ("100% ctx") and is
+     counted in the floor above. */
+  .live-ctx { font-size: 11px; white-space: nowrap; color: var(--muted);
+    flex: 0 0 auto; font-variant-numeric: tabular-nums; opacity: .8; }
   .live-age { font-size: 11px; white-space: nowrap; color: var(--muted); flex: 0 0 auto; }
+  /* THE AGE AND ITS "% ctx" AS ONE ITEM. On this sheet the wrapper is a no-op by
+     construction: same 8px gap as ".live-main"'s own, baseline alignment like
+     everything else on the line, and "flex: 0 0 auto" — two nowrap children that
+     neither grow nor shrink measure the same wrapped as they did loose, so the
+     floor arithmetic above is untouched (68.3 + 8 + 50.6, exactly as counted).
+     It exists for the PHONE block, where ".live-main" wraps and the two were
+     being split across two lines — "% ctx" orphaned on a line of its own with
+     nothing beside it to say what it qualifies. Flex breaks lines by ITEM, so
+     the only way to keep two things together across a wrap is to make them one.
+     See "the live panel's row" in the 560px block. */
+  .live-when { display: flex; align-items: baseline; gap: 8px; flex: 0 0 auto; }
   /* THE ATTACH LINK (live-attach Tier 1): opens this session's terminal in the
      host's ttyd, in a new tab. Drawn as an outlined chip rather than an
      underlined link so it reads as an action; muted until hover, because most
@@ -2475,9 +2605,17 @@ export const INDEX_HTML = `<!doctype html>
      title and the trailing model/age, so the clip eats those instead, and that
      comment carries the arithmetic. Measured in headless Chrome against this
      stylesheet and a real renderLivePanel row (widest case): whole down to
-     690px of window, against 860px when it was appended last. */
-  .live-attach { flex: 0 0 auto; font-size: 11px; white-space: nowrap;
-    border: 1px solid var(--border); border-radius: 999px; padding: 0 8px;
+     690px of window, against 860px when it was appended last.
+
+     IT IS A GLYPH NOW, NOT THE WORD (live-row v3): "❯_" rather than "attach",
+     ~26px against ~60px, which is the cheapest width this row has to give. The
+     chip is a CONTROL and controls are recognised by shape; the sentence it used
+     to spell is the link's "aria-label" and its tooltip, so nothing is lost to a
+     reader who cannot see it (see liveRow). The padding tightens to 7px and the
+     font goes up a point, because a two-character glyph in an 8px-padded pill
+     reads as a chip with something missing rather than as a button. */
+  .live-attach { flex: 0 0 auto; font-size: 12px; line-height: 1.2; white-space: nowrap;
+    border: 1px solid var(--border); border-radius: 999px; padding: 0 7px;
     color: var(--muted); text-decoration: none; }
   .live-attach:hover { color: var(--accent2); border-color: var(--accent2); }
   .live-age.working { color: var(--accent2); }
@@ -2549,11 +2687,33 @@ export const INDEX_HTML = `<!doctype html>
     flex: 0 0 auto; }
   .live-finished { font-size: 11px; color: var(--muted); white-space: nowrap;
     opacity: .8; }
-  /* THE RAIL (live-nesting PR 3). Cost / burn / % by reset / ctx land in the
-     same four columns on EVERY row of this panel — a session's own line and
-     each of its subagents' — so the money reads straight down the page instead
-     of starting at a different x on every line. It replaced a flex tail of
-     chips whose position depended on what else the row happened to carry.
+  /* THE RAIL (live-nesting PR 3, cut to ONE TRACK by live-row v3). The session's
+     cost lands in the same column on EVERY row of this panel — a session's own
+     line and each of its subagents' — so the money reads straight down the page
+     instead of starting at a different x on every line. It replaced a flex tail
+     of chips whose position depended on what else the row happened to carry.
+
+     WHY IT IS ONE TRACK AND NOT FOUR. "12ch 11ch 13ch 8ch" plus three 8px gaps
+     measures 329px. In the panel's original full-width life that was 30% of the
+     row; since the split landed (#111/#112) the live panel is one column of two,
+     so at a 1600px window the same rail is ~46% of a 722px row — which is what
+     started rendering the project name as "clau…". (722 is the row's content
+     width inside the 768px panel that window's default split gives: P − 46, per
+     the ".live-main" note above. This read "~44% of a ~754px row" and was half
+     the window with nothing taken off it.) Cutting to the cost alone
+     measures 83.1px and hands 246px straight back to ".live-main", the residue
+     cell every other change in live-row v3 is feeding.
+     NOTHING WAS DELETED TO GET IT. "% ctx" moved beside the age it qualifies
+     (".live-ctx" above); burn and "% by reset" moved into this cell's TOOLTIP
+     and are summed once in the panel head, which is the only place their sum
+     means anything — the 5-hour bucket is account-wide, so four rows each
+     showing their own share were four numbers a reader had to add up first.
+
+     STILL A GRID WITH ONE TRACK, rather than a flex child, and that is the
+     invariant surviving rather than a leftover: #62's rule is "a child row fills
+     exactly the cost cell", so the cost's x must be a TRACK's x and not the
+     content width of whatever row it sits on. liveRail pads every rail to the
+     full track list for the same reason.
 
      FIXED "ch" TRACKS, never "auto". An auto track sizes to its own row's
      content, which is exactly the ragged edge this exists to remove: a parent's
@@ -2570,11 +2730,16 @@ export const INDEX_HTML = `<!doctype html>
        cost   "$1,234.56"  at 13px/650 = 68.6px  -> the old 8ch (55.4px) SPILLED
               "$12,345.67" at 13px/650 = 77.2px  -> 12ch (83.1px), +5.9px slack
               "$1,234.56"  at 11px/500 = 57.1px  (a child's) -> +26.0px
+
+     The three tracks that are gone were sized the same way, and the numbers are
+     kept because they are what the tooltip and the panel head now carry, and
+     what a future cell here would be sized against:
        burn   "$124.52/h"    = 55.3px, "$1,234.56/h" = 65.6px -> 11ch (76.1px)
        reset  "100% by reset" = 76.9px -> 13ch (90.0px). The widest slack on the
               rail, deliberately: the projection is UNCAPPED, so this is the one
-              cell whose content has no ceiling this sheet can state.
-       ctx    "100% ctx" = 50.6px -> 8ch (55.4px), and 100% is the maximum.
+              cell whose content had no ceiling this sheet could state.
+       ctx    "100% ctx" = 50.6px -> 8ch (55.4px), and 100% is the maximum. It is
+              this figure, at this size, that ".live-main"'s floor now carries.
 
      The slack is not padding for its own sake. "ch" is the advance of "0" in
      the PROPORTIONAL face, and these cells render with "font-variant-numeric:
@@ -2584,11 +2749,12 @@ export const INDEX_HTML = `<!doctype html>
      above therefore clears its widest REACHABLE content by at least ~5px in the
      face this measurement used, and the fallbacks land inside that.
 
-     "white-space: nowrap" on ALL FOUR cells, not just the cost. A grid cell is a
-     block box: an over-long figure in one that is allowed to wrap does not
-     overflow, it BREAKS — "0.4% by" over "reset" — and takes the whole row to
-     two lines. Clipping past a fixed track is the failure this rail wants; a
-     doubled row height is not.
+     "white-space: nowrap" on EVERY cell, not just the cost (the selector is the
+     universal child, so it keeps holding as the track list changes). A grid cell
+     is a block box: an over-long figure in one that is allowed to wrap does not
+     overflow, it BREAKS — "$1,234." over "56" — and takes the whole row to two
+     lines. Clipping past a fixed track is the failure this rail wants; a doubled
+     row height is not.
 
      "margin-left: auto" rather than a grow on the cell before it. It is a no-op
      on the parent line, where ".live-main" already absorbs every pixel of free
@@ -2597,7 +2763,7 @@ export const INDEX_HTML = `<!doctype html>
      front of the rail at all, and without the auto margin its rail would sit
      wherever its age happened to end. Written on ".live-rail" itself so both
      kinds of row get it from one rule. */
-  .live-rail { display: grid; grid-template-columns: 12ch 11ch 13ch 8ch; gap: 8px;
+  .live-rail { display: grid; grid-template-columns: 12ch; gap: 8px;
     flex: 0 0 auto; margin-left: auto; font-size: 11px; color: var(--muted);
     font-variant-numeric: tabular-nums; text-align: right; align-items: baseline; }
   .live-rail > * { white-space: nowrap; }
@@ -3076,11 +3242,17 @@ export const INDEX_HTML = `<!doctype html>
          session this is) and .live-marks (what it is doing). The row rendered
          as four money columns and nothing else.
 
-     The rail is not at fault. Its four fixed tracks are what let the money be
-     read straight down the panel, and that is worth more than it costs at
-     every width this panel was designed for. 12ch + 11ch + 13ch + 8ch is
-     simply more than a 393px phone has, so on a phone the row stops being one
-     line.
+     The rail is not at fault. Its fixed tracks are what let the money be read
+     straight down the panel, and that is worth more than it costs at every width
+     this panel was designed for. 12ch + 11ch + 13ch + 8ch was simply more than a
+     393px phone has, so on a phone the row stops being one line.
+
+     THE ONE-TRACK RAIL DOES NOT RETIRE THIS BLOCK (live-row v3). The rail is
+     83.1px now, which a phone can afford — but ".live-main"'s own floor is
+     402.2px (see its note above) against a 331px row, so the identity cell still
+     does not fit on one line at 393px and this stacking is still what puts the
+     project, the title and the money on lines a phone can read. What the cut
+     changes here is only the rail's own track list, below.
 
      LANDSCAPE IS NOT FIXED BY THIS BLOCK, AND IS NOT FINE. 560px was chosen as
      the portrait breakpoint the sheet already had, which leaves iPhone 15
@@ -3217,6 +3389,13 @@ export const INDEX_HTML = `<!doctype html>
        would attach to, and there are rarely more than a handful on screen. The
        title is prose, and prose can have a line of its own. */
     .live-main { flex: 1 1 100%; min-width: 0; flex-wrap: wrap; row-gap: 1px; }
+    /* AND THIS RULE ALSO UNDOES THE PROJECT-ONCE SUPPRESSION, which is not a
+       side effect — it is the reason ".live-proj.repeat" is a cap in the desktop
+       sheet rather than blanked text in liveRow. Same specificity as
+       ".live-proj.repeat" and later in source, so the name comes back on every
+       row here. On a desktop the repeat is 20ch of noise in a starved cell; on a
+       phone it is the only thing on line 1 that says which session this is, and
+       the two answers have to be allowed to differ. */
     .live-main .live-proj { flex: 0 1 auto; max-width: 100%; }
     .live-main .live-title { flex: 1 1 100%; min-width: 0; order: 2; padding-left: 20px; }
     /* An UNTITLED session's title cell is emitted empty, to hold the desktop's
@@ -3224,9 +3403,20 @@ export const INDEX_HTML = `<!doctype html>
        empty one is a blank line per row on the panel with the least vertical
        room there is. */
     .live-main .live-title:empty { display: none; }
-    /* Everything that is not the project or the title stays on line 1. */
-    .live-main .live-attach, .live-main .live-age { order: 1; }
-    .live-main .live-age { margin-left: auto; }
+    /* Everything that is not the project or the title stays on line 1, and the
+       age carries its "% ctx" with it: the two are ONE flex item here
+       (".live-when" — see its rule on the desktop sheet), ordered after the
+       attach control and pushed right by the auto margin, so line 1 ends
+       "working 10m · 75% ctx".
+       THEY HAVE TO BE ONE ITEM. As two, this line's own wrap split them: a long
+       project ("meadow-contribution-beregning" is 190px of a 331px line) left
+       no room for both, and flex breaks lines by item — so the age stayed put
+       and "% ctx" wrapped alone onto a line between the project and the title.
+       An orphaned percentage says nothing on its own; ordering cannot fix it,
+       because the two were never adjacent across the break. Grouped, the pair
+       moves down together and stays right-aligned on its own line. */
+    .live-main .live-attach, .live-main .live-when { order: 1; }
+    .live-main .live-when { margin-left: auto; }
     /* The model is a fact the drill-down carries, and on a phone it costs a
        fifth of the identity line to say the same thing on every row. */
     .live-main .live-model { display: none; }
@@ -3244,12 +3434,22 @@ export const INDEX_HTML = `<!doctype html>
     .live-tool { max-width: 100%; }
 
     /* THE RAIL keeps being a grid — the money still reads straight down the
-       panel, which is the whole point of it — but its tracks become fractions
-       of the phone's width instead of character counts that add up to more
-       than the screen. Cost stays first and stays emphatic. */
+       panel, which is the whole point of it — but its track becomes a fraction
+       of the phone's width instead of a character count. It DECLARES ITS OWN
+       TRACK LIST rather than inheriting the desktop's: the base rule sizes in
+       "ch" against a viewport this block exists because the "ch"s did not fit.
+
+       ONE TRACK NOW, and the block shrank with the desktop rail rather than
+       ahead of it (live-row v3). It was four fractions —
+       "1fr 1fr 1.15fr .6fr" — for cost / burn / % by reset / ctx; three of those
+       cells no longer exist on any row, and four tracks under a one-cell rail
+       would draw the cost at a quarter width against the left edge of a phone
+       row that has nothing else on its line. The invariant is unchanged and is
+       the reason this is still a grid: a subagent's cost lands in the same track
+       as its parent's. */
     .live-rail {
       order: 4; flex: 1 1 100%; width: 100%;
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, .6fr);
+      grid-template-columns: minmax(0, 1fr);
       gap: 6px; padding-left: 20px; font-size: 11px;
     }
     .live-rail > * { overflow: hidden; text-overflow: ellipsis; }
