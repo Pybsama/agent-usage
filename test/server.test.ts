@@ -5834,6 +5834,110 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(after.agents.find((a: any) => a.agentId === AG).toolName).toBeNull();
   });
 
+  test("/api/live carries each agent's TOOL COUNT, from the real ingress", async () => {
+    // THE WIRE FIELD, and nothing else checks it. `routes.ts` builds each agent
+    // row into a `Record<string, unknown>`, and `LiveAgentRow.toolCount` is
+    // OPTIONAL on the client side — so dropping the line, renaming the key, or
+    // serving the whole entry instead of its `n` type-checks clean and leaves
+    // the suite green. Everything else about this counter is tested against
+    // `applyHookEvent` directly (test/events.test.ts); this is the only test
+    // that walks the path a browser actually reads.
+    //
+    // POSTED AS A Pre/Post PAIR on purpose: the double-count guard is the one
+    // property of this field that a unit test cannot prove is wired up, since
+    // the ingress is what decides which branch runs.
+    const nowMs = Date.now();
+    const BUSY = "a1234567890abc111";
+    const IDLE = "a1234567890abc222";
+    const crow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
+      dedupKey: `${over.messageId} req`,
+      requestId: "req",
+      timestamp: new Date(nowMs).toISOString(),
+      model: "claude-opus-4-8",
+      project: "/Users/rune/source/private/torrent-manager",
+      sessionId: "live-agent-count",
+      sourceFile: "/nowhere/agent.jsonl",
+      input: 1000,
+      output: 500,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...over,
+    });
+    store.upsert(crow({ messageId: "count-main", agentId: null }));
+    for (const id of [BUSY, IDLE]) {
+      store.upsert(crow({ messageId: `count-${id}`, agentId: id }));
+      store.upsertAgentType({ agentId: id, agentType: "opus-finder" });
+    }
+    expect((await beat(hbBody({ sessionId: "live-agent-count" }))).status).toBe(200);
+    const ev = (body: Record<string, unknown>) =>
+      fetch(lbase + "/api/event", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          host: "example-laptop",
+          sessionId: "live-agent-count",
+          cwd: "/Users/rune/source/private/torrent-manager",
+          entrypoint: "cli",
+          ...body,
+        }),
+      });
+    for (const event of ["PreToolUse", "PostToolUse"]) {
+      expect(
+        (
+          await ev({
+            event,
+            toolName: "Read",
+            toolSummary: "src/livestate.ts",
+            toolUseId: "tu-count-1",
+            agentId: BUSY,
+            agentType: "opus-finder",
+            capturedAt: nowMs,
+          })
+        ).status,
+      ).toBe(200);
+    }
+    const s = (await (await fetch(lbase + "/api/live")).json()).hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-agent-count");
+    const byId = new Map<string, any>(s.agents.map((a: any) => [a.agentId, a]));
+    // ONE call, two events: the pair is worth one, on the wire and not just in
+    // the state.
+    expect(byId.get(BUSY).toolCount).toBe(1);
+    // THE HONESTY RULE AT ROUTE LEVEL: an agent this server has observed no call
+    // from carries `null`, never `0`. A zero would be a claim the counter has
+    // no way to make — the entry behind the number is created BY a call — and
+    // the panel draws nothing at all for the null. Present as a key, like every
+    // other "not reported" field on the row.
+    expect(byId.get(IDLE).toolCount).toBeNull();
+    expect(Object.hasOwn(byId.get(IDLE), "toolCount")).toBe(true);
+    // A second call moves it, and `SubagentStop` does NOT take it away — the
+    // lifecycle split that lets a `just finished` row still say what it did.
+    expect(
+      (
+        await ev({
+          event: "PreToolUse",
+          toolName: "Grep",
+          toolUseId: "tu-count-2",
+          agentId: BUSY,
+          agentType: "opus-finder",
+          capturedAt: nowMs + 500,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (await ev({ event: "SubagentStop", agentId: BUSY, agentType: "opus-finder", capturedAt: nowMs + 1_000 }))
+        .status,
+    ).toBe(200);
+    const after2 = (await (await fetch(lbase + "/api/live")).json()).hosts
+      .flatMap((h: any) => h.sessions)
+      .find((x: any) => x.sessionId === "live-agent-count");
+    const stopped = after2.agents.find((a: any) => a.agentId === BUSY);
+    expect(stopped.toolName).toBeNull(); // the tail went...
+    expect(stopped.toolCount).toBe(2); // ...and the count stayed
+  });
+
   test("/api/live serves NO tail for an agent named `constructor` — the map is indexed", async () => {
     // The prototype-chain fabrication, end to end. `messages.agent_id` is NOT
     // `AGENT_ID_RE`-gated on the scan side — `parse.ts` takes the transcript's

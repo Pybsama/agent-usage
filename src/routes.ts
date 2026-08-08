@@ -99,6 +99,7 @@ import {
   isGone,
   lastActiveAtMs,
   liveAgentTools,
+  liveAgentToolCounts,
   liveState,
   type LiveSessionState,
   subagentFinish,
@@ -2206,6 +2207,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // quiet is one whose tail should stop being narrated, not one whose
         // stored entry must be rewritten on every poll.
         const agentTools = liveAgentTools(derived.agentTool, nowMs);
+        // ...and their tool COUNTS, aged out on the same bound but by a FILTER:
+        // the stored entry survives, because an entry that is dropped and later
+        // re-created restarts at 1 and reports a confident wrong number for an
+        // agent that has been working for an hour (see `liveAgentToolCounts`).
+        const agentCounts = liveAgentToolCounts(derived.agentToolCount, nowMs);
         // Ghosts skip the burn query entirely: it walks every row the session
         // ever wrote, and in the real corpus 4 of 6 beating sessions are
         // days-idle tabs that the panel folds away unread.
@@ -2294,8 +2300,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // the batch above is filtered on the wider pre-fold `agentsBySession`,
           // since `folded` does not exist yet at that point. `folded ||` is
           // unreachable today (folding needs 30 min quiet, `agents` needs
-          // activity inside `agentWindowMs`, ~5.5 min) and kept because those
-          // two bounds are tuned separately.
+          // activity inside `agentWindowMs` — 3 min plus that host's signal
+          // lag, so 4.25 min local / 5.5 min on a pushed remote) and kept
+          // because those two bounds are tuned separately.
           //
           // SANITIZED, not merely escaped, in exactly ONE call: a text node
           // covers HTML (which is why `toolSummary` is raw) but not the C0
@@ -2457,6 +2464,25 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
               startedAt: a.startedAt,
               toolName: tail?.name ?? null,
               toolSummary: tail?.summary ?? null,
+              // HOW MANY calls this agent has been observed making — the row's
+              // half of the campaign's one uniform answer (the loop gets
+              // `toolsThisTurn` above; this is the same question asked of an
+              // actor that has no turn of its own).
+              //
+              // NULL IS THE ORDINARY ANSWER for an agent on an unarmed host, in
+              // the seconds before its first call, and in the minutes after a
+              // restart — the map is memory-only. The panel draws NOTHING for a
+              // null: no placeholder, no `0`. A count of 0 is not among the
+              // values this field can take, since the entry that carries it is
+              // created BY a call.
+              //
+              // Only `n`. The entry's ring is deliberately not on the wire —
+              // its consumer is PR 4's sentence tooltip, and a field with no
+              // reader is a field nothing keeps honest.
+              //
+              // Indexed rather than `hasKey`-guarded for the reason the tail
+              // above is: `liveAgentToolCounts` returns a null-prototype map.
+              toolCount: agentCounts[a.agentId]?.n ?? null,
             };
           }),
         });

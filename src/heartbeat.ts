@@ -394,17 +394,27 @@ export interface HeartbeatRecord {
  * would let a restarted process count a fresh, nearly-empty ring against a turn
  * that started before it was watching — reporting `2 tools` about a turn that
  * has made ninety. Dropping both is what makes the restart answer `null`.
+ *
+ * `agentToolCount` GOES WITH THEM, and it is the same rule stated for the
+ * per-agent counter: that map's whole contract is that an entry's EXISTENCE is
+ * the window it counts over ("since this server first saw this agent do
+ * anything"). A restored entry would move that window onto a PREVIOUS process's
+ * observations — a count of calls this process never watched, drawn beside rows
+ * it is otherwise narrating live. Dropping it makes the minutes after a restart
+ * answer with NO count at all, which is the honest reading and the one the
+ * chip's nullability was built for. Unlike the ring it is not merely wasteful
+ * on disk; it would be wrong.
  */
 function forMirror(rec: HeartbeatRecord): MirroredRecord {
   if (!rec.derived) return rec;
-  const { toolRing: _ring, turnStartMs: _turn, ...derived } = rec.derived;
+  const { toolRing: _ring, turnStartMs: _turn, agentToolCount: _counts, ...derived } = rec.derived;
   return { ...rec, derived };
 }
 
 /**
- * What a record looks like ON DISK — the live record minus the two fields the
- * mirror deliberately does not carry (the ring and the anchor it is counted
- * from; they are dropped together, see `forMirror`).
+ * What a record looks like ON DISK — the live record minus the three fields the
+ * mirror deliberately does not carry (the ring, the anchor it is counted from,
+ * and the per-agent counter; they are dropped together, see `forMirror`).
  *
  * The type NAMES the omission, and that is all it does. It does not enforce it:
  * `LiveSessionState` is structurally assignable to `Omit<…, "toolRing">`, so
@@ -415,7 +425,7 @@ function forMirror(rec: HeartbeatRecord): MirroredRecord {
  * of distinctive instants written, then the mirror file searched for them.
  */
 type MirroredRecord = Omit<HeartbeatRecord, "derived"> & {
-  derived: Omit<LiveSessionState, "toolRing" | "turnStartMs"> | null;
+  derived: Omit<LiveSessionState, "toolRing" | "turnStartMs" | "agentToolCount"> | null;
 };
 
 /** A finite number off a mirrored record, or null. */
@@ -505,6 +515,14 @@ function parseDerived(raw: unknown, nowMs: number): LiveSessionState | null {
     // Absent in a mirror written before this field existed, which reads
     // correctly as "no agent tail known" and refills on the next tool event.
     agentTool: parseAgentTool(o.agentTool, nowMs),
+    // THE PER-AGENT COUNT IS NOT RESTORED EITHER, and unlike its neighbour
+    // above that is a correctness rule rather than a size one: an entry in that
+    // map IS the window it counts over ("since this server first saw this agent
+    // do anything"), so a restored one would report a previous process's
+    // observations as this one's. Empty here means the chip draws nothing until
+    // the agent's next call — no element, never a confident `0`. Nothing is
+    // parsed off `o` at all; the mirror does not carry the field to parse.
+    agentToolCount: {},
     // THE RING IS NOT RESTORED, and the mirror does not carry one to restore
     // (`mirror()` strips it on the way out). Liveness, not history: 64
     // timestamps per session, times a per-host session ceiling, in a file every

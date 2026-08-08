@@ -340,7 +340,7 @@ harness scored 0 on was found.
 A session and everything it delegated to render as **one block**: the session's
 own line, then a `main loop` row carrying its tool tail, then one indented row
 per subagent (dot, type, **launch label**, model, age, that agent's own tool
-tail, cost). They used to be pills on the session's line, four at most, and they
+tail, its **count chip**, cost). They used to be pills on the session's line, four at most, and they
 took the width the title needed — a 60-character title was cut to 30 by a
 fan-out nobody could read anyway. Running agents sort ahead of finished ones,
 then by start time (as a **timestamp**, not lexically), then by id.
@@ -349,6 +349,13 @@ The **launch label** is what the launching call asked that agent to do
 (`review:correctness`, from `agent_links.description`) — the only cell that
 tells three simultaneous `opus-finder · Opus 5` rows apart. It renders as
 nothing at all when absent, never as a placeholder.
+
+The **count chip** (`7 tools`, live-row v3 PR 2) is the same chip the `main loop`
+row draws, and the row's only cell about the agent's *work* rather than its
+identity or its cost. It is **not** gated on the agent still running — a
+`SubagentStop` clears the tool tail and deliberately leaves the count — and a
+`null` draws nothing at all, never an em dash and never a `0`. Full contract in
+the [`toolCount` field](#live-subagents-agents) below.
 
 **Two cells on a child row shrink, and they take turns rather than sharing.**
 The **tool tail** gives way first and all the way to nothing; only once it is
@@ -519,28 +526,43 @@ already called `null` for that same reason. And `between tool calls` is only
 said of a loop that is between them — a blocked or idle row with no live tool
 gets no tool clause at all.
 
-Beside it, **at most one chip**, and `toolsSince` picks it — how many main-loop
-tool calls this server has seen since the sentence, because a sentence is not a
-timestamp a reader can weigh. "Rebuilt the index and re-ran the suite" reads
-identically whether it was written a second ago or forty tool calls ago, and
-those are opposite situations: one is a loop narrating itself, the other is a
-loop that stopped narrating and kept working.
+Beside it, **two independent chips** — a **count** and a **wait** — since
+live-row v3 PR 2. Each is drawn on its own terms and both can appear at once,
+which is the ordinary shape of a delegating loop that is also doing its own
+work: `12 tools · waiting on 4`.
 
-| `toolsSince` | chip |
-|---|---|
-| `> 0` | `+12 tools`, and `64+ tools` at the cap |
-| `0` **and** working **and** ≥1 agent running | `waiting on 4` |
-| anything else, **including `null`** | none |
+| chip | drawn when | reads |
+|---|---|---|
+| count | `toolsThisTurn` is a non-negative integer | `12 tools`, `1 tool`, `64+ tools` at the cap |
+| wait | working **and** ≥1 agent running | `waiting on 4` |
+| — | `toolsThisTurn` is `null` (no count) / no agents running (no wait) | nothing at all |
 
-`toolsSince` is a **lower bound** and saturates at 64 (the size of the ring
-behind it), drawn as `64+` — the label is the ring, so the number and the chip
-cannot disagree. The chip is drawn only on ladder row 1: it qualifies a
-sentence, and there is nothing to qualify without one.
+**The count is `toolsThisTurn`, not `toolsSince`.** The campaign's rule is that
+every actor on the panel answers one question — *how much has this one done in
+its current stretch of work* — and for a main loop that stretch is its current
+prompt. The sentence's own staleness (`toolsSince`) is still served and still
+spelled out in the sentence's tooltip; it is no longer a chip on the row. The
+count is a **lower bound** and saturates at 64, the size of the ring behind it,
+drawn as `64+` — the label is the ring, so the number and the chip cannot
+disagree. Both chips are drawn only on ladder row 1: on row 2 the tool tail
+already renders the same count (`Bash · 12 tools`) and a chip beside it would
+print the number twice.
+
+**The wait used to be the count's other branch and is not any more**, and the
+split is load-bearing rather than tidy. The old rule fired the wait only on
+`toolsSince === 0` — a loop that had made no call since it last spoke, which was
+exactly the loop worth calling blocked. Counting the *turn* instead makes that
+zero unreachable on the only row that could show it: a `Task` dispatch is itself
+a counted `PreToolUse`, so a delegating turn has at least one by construction.
+The wait is now read off the session's own agent rows, which come from the
+transcripts rather than from the memory-only ring — so, unlike the count, it
+survives a restart intact and is drawn beside an unknown count without guessing.
 
 The counter is deliberately allowed to say **"I don't know"**, and `null` is
 that answer, distinct from `0`. A zero is a claim — the ring was watching and
-the loop did nothing — and a claim of that shape is what routes this row to its
-`waiting on N` chip. The ring lives only in memory (it is stripped from the
+the loop did nothing — and `0 tools` is how the row draws it; `null` draws no
+element at all, never a placeholder and never a zero. The ring lives only in
+memory (it is stripped from the
 disk mirror, while the tool tail beside it is restored), so for the first
 minutes after a `make restart` a session that has made twenty calls since it
 last spoke has an empty ring; each record therefore remembers when its ring
@@ -905,6 +927,7 @@ feeding signal 3. Per agent:
 | `startedAt` | its genuine first row, likewise unbounded, and the row sort key (after the running-first rank) |
 | `toolName` | the tool **this agent** was last seen on (`Grep`), from its own `PreToolUse`/`PostToolUse` events. A subagent's tool hooks carry the *parent's* `session_id` — which is why they may never write the parent's tail — but their own `agent_id`, so they are kept keyed by agent instead of dropped. **null** for an agent on an unarmed host, for one whose `SubagentStop` has landed, and for one nothing has been heard from for 30 minutes (`IN_TOOL_MAX_AGE_MS`, applied **on read**, since an ESC interrupt mid-tool emits no closing event at all). Sanitized and capped exactly like the session's tail, on ingress and again on the way back off the disk mirror; the map is bounded at 32 agents per session, least-recently-active evicted first |
 | `toolSummary` | the one scalar out of that call's `tool_input` (`phase( src/ --type ts`), ≤120 chars, null on the same terms as `toolName` and served **unescaped** for the same reason the session's is — the panel appends it as a text node |
+| `toolCount` | **how many tool calls this agent has been observed making** (live-row v3 PR 2), drawn as the row's own `7 tools` chip — the agent's answer to the same question `toolsThisTurn` answers for the main loop. Its window is "since this dashboard first saw this agent do anything", and the counter entry's **existence is that window**: no entry means `null`, which draws **no element at all** — never an em dash, never a `0`. Nothing is compared against a timestamp, deliberately (an agent has no prompt of its own to anchor to, and comparing its transcript `startedAt` against the ring's server-clock window is the cross-clock bug this repo shipped once). Counted from `PreToolUse` **only**, gated on `tool_use_id` **and** `tool_name` — the tail above it is written from `PreToolUse` *and* both `PostToolUse` variants, so counting beside it scores every call twice, and it refuses a name-less event for the reason the tail does, so the chip never claims a call the cell beside it has no evidence of. That branch dedupes **Pre against Post and nothing else**: the `tool_use_id` gate is on the id being *present*, not on its identity, so a **re-delivered `PreToolUse`** bearing an id already counted increments again — the one direction in which "at least N" can read high, and the reason an id-set dedupe (unbounded per-agent memory) was priced and declined here exactly as it was for the main-loop ring. Unlike the loop's it **does not saturate**: the bound that protects the map is 32 agents per session, on the ingress's axis, not on how busy one agent was, so an agent that made 200 calls reads `200 tools` while the loop still reads `64+`. A **lower bound** all the same — hook POSTs are fire-and-forget. Unlike `toolName` it **survives that agent's `SubagentStop`**: the panel keeps drawing a returned agent as a `just-finished` row, and blanking the count there would empty most of a landed fan-out. Its only removals are the read-side 30-minute age-out (which **filters a copy** and leaves the stored entry alone, because an entry dropped and later re-created restarts at 1 and reports a confident wrong number) and LRU eviction past 32 agents — the one case that *can* be wrong, which the chip's tooltip states. **Stripped from the disk mirror** like the ring: a count restored from a previous process's observations is exactly what the nullability forbids, so for the first minutes after a `make restart` no agent row draws one |
 
 `state` comes from `agentLiveState`: **`running`** = still writing rows inside
 the (lag-compensated) 90 s working window with no recorded finish after its last

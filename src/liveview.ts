@@ -34,6 +34,7 @@ import {
 } from "./live-format";
 import {
   IDLE_FOLD_MS as LIVE_IDLE_FOLD_MS,
+  MAX_AGENTS_SEEN,
   MAX_SIGNAL_SKEW_MS,
   MAX_TOOL_RING,
 } from "./livestate";
@@ -384,6 +385,19 @@ export interface LiveAgentRow {
    */
   toolName: string | null;
   toolSummary: string | null;
+  /**
+   * How many tool calls this agent has been observed making since this server
+   * first heard from it (live-row v3 PR 2) — the count `liveCountChip` draws.
+   *
+   * NULL IS UNKNOWN AND DRAWS NOTHING: an agent on an unarmed host, one whose
+   * first call has not arrived, one nothing has been heard from in half an hour,
+   * and every agent in the minutes after a dashboard restart (the counter is
+   * memory-only and stripped from the disk mirror). Never `0` — the entry
+   * behind the number is created BY a call — and never an em dash: a row with
+   * no count says nothing rather than saying "unknown" in the space where a
+   * number goes. Absent entirely from a payload that predates this PR.
+   */
+  toolCount?: number | null;
 }
 export interface LiveHost {
   host: string;
@@ -920,8 +934,8 @@ function agentAge(a: LiveAgentRow, nowMs: number): string {
  *    old tail beats drawing a bare tool name.
  *
  * The count is a LOWER BOUND that saturates at `MAX_TOOL_RING`, drawn `64+` for
- * the same reason the `toolsSince` chip does it: one number behind the count and
- * its label, so the two cannot disagree.
+ * the same reason `liveCountChip` does it one rung up: the label is the ring's
+ * own size, so the number and the label cannot disagree.
  */
 function toolTail(
   name: string,
@@ -1117,11 +1131,15 @@ function saidTail(
       ? `the last thing this session's own loop said, ${liveDuration(nowMs - atMs)} ago`
       : "the last thing this session's own loop said",
   );
-  // The counter is spelled out here even when the chip beside it says the same
-  // number, because a chip is four characters and this is where the reader who
-  // does not know what "+12" counts finds out. NULL says nothing at all: the
-  // ring cannot vouch for this sentence's aftermath, and a tooltip that guessed
-  // would be the one thing this field exists to prevent.
+  // THE SENTENCE'S OWN COUNTER, and since live-row v3 PR 2 it is the only place
+  // this number appears. It is `toolsSince` — calls made at or after THIS
+  // SENTENCE — while the chip beside it on the row is `toolsThisTurn`, calls
+  // made since the last prompt. Two denominators over the same ring, so the row
+  // and the tooltip can legitimately read 3 and 12 at the same moment; spelling
+  // the clause out in words ("3 tool calls since") is what keeps that from
+  // looking like a contradiction. NULL says nothing at all: the ring cannot
+  // vouch for this sentence's aftermath, and a tooltip that guessed would be the
+  // one thing this field exists to prevent.
   const n = s.toolsSince;
   if (n !== null && n !== undefined) {
     clauses.push(
@@ -1142,57 +1160,102 @@ function saidTail(
 }
 
 /**
- * The one chip beside the sentence: `+12 tools`, or `waiting on 4`.
+ * HOW MUCH THIS ACTOR HAS DONE, as a chip: `12 tools`.
  *
- * A SENTENCE GOES STALE THE MOMENT IT IS WRITTEN — that is the point of holding
- * it — so the row states how far past it the loop has got. "Verification done,
- * now implementing" said one second ago and said twenty tool calls ago read
- * identically, and only one of them means the loop is still on that thought.
+ * ONE SHAPE FOR EVERY ACTOR ON THE PANEL (live-row v3), and the denominator is
+ * always "this actor's current stretch of work" — which is a different clause
+ * for each of them and the same sentence to a reader:
+ *  - `"loop"` — the session's own loop, counted over its CURRENT PROMPT
+ *    (`toolsThisTurn`). A LOWER BOUND that SATURATES at the ring's own size and
+ *    is drawn `64+` there: hook POSTs are fire-and-forget, and a flat "64" would
+ *    be the only number on this panel pretending to be exact.
+ *  - `"agent"` — one subagent, counted from THIS SERVER'S FIRST SIGHTING of it.
+ *    A lower bound that does NOT saturate: it is fed by a per-agent counter
+ *    whose bound is on how many agents are tracked, not on how busy one was.
+ *    Two different structures behind one chip shape, which is why the tooltips
+ *    say which is which rather than leaving `64+` to imply a shared ceiling.
  *
- * AT MOST ONE, and `toolsSince` picks:
- *  - `> 0` — the loop has moved on, by this much. Capped at the ring's own size,
- *    drawn `64+`: the counter is a LOWER BOUND (hook POSTs are fire-and-forget)
- *    and a flat "64" would be the only number here pretending to be exact.
- *  - `0` AND the loop is working with agents running — the ring was watching and
- *    the loop did nothing, which is the reading that justifies naming the wait.
- *    Same words and same gate as the dash-replacement below, one ladder rung up.
- *  - anything else, INCLUDING NULL — no chip. Null is UNKNOWN, not zero, and the
- *    case it exists for is the minutes after a restart: the ring is memory-only
- *    while the tail beside it is restored from disk, so a null read as a zero
- *    would draw a confident `waiting on 4` on every delegating session on the
- *    panel seconds after a deploy. The counter's whole value is that it does not
- *    do that.
+ * NULL DRAWS NOTHING AT ALL — no chip, no em dash, no `0 tools`. Null is
+ * UNKNOWN: the minutes after a restart (both counters are memory-only and
+ * stripped from the disk mirror while the tails beside them are restored), an
+ * agent whose first call has not landed, a turn whose prompt event was lost. The
+ * prototype drew an italic `— tools` for this and it was declined: a placeholder
+ * in the space where a number goes is read as a number that is somehow zero, and
+ * this counter's whole value is that it never claims idleness it did not watch.
+ *
+ * `Number.isInteger` and `>= 0`, the same guard `toolTail` states: the value
+ * crosses a network boundary as a plain JSON number, and neither `-1 tools` nor
+ * `12.5 tools` is a thing a counter can report.
  */
-function liveSinceChip(n: number | null | undefined, waiting: number): HTMLElement | null {
-  if (n === null || n === undefined) return null;
-  if (n > 0) {
-    const capped = n >= MAX_TOOL_RING;
-    const chip = el(
-      "span",
-      { class: "live-since" },
-      capped ? `${MAX_TOOL_RING}+ tools` : `+${n} tool${n === 1 ? "" : "s"}`,
-    );
+function liveCountChip(n: number | null | undefined, who: "loop" | "agent"): HTMLElement | null {
+  if (!Number.isInteger(n) || (n as number) < 0) return null;
+  const count = n as number;
+  // Only the loop's count can saturate — see above.
+  const capped = who === "loop" && count >= MAX_TOOL_RING;
+  const chip = el(
+    "span",
+    { class: "live-since" },
+    capped ? `${MAX_TOOL_RING}+ tools` : `${count} tool${count === 1 ? "" : "s"}`,
+  );
+  if (who === "loop") {
     chip.title = capped
-      ? `this session's own loop has made at least ${MAX_TOOL_RING} tool calls since it ` +
-        `last said anything — the ring behind this counter holds ${MAX_TOOL_RING}`
-      : `this session's own loop has made ${n} tool call${n === 1 ? "" : "s"} since it ` +
-        "last said anything — at least, since a hook POST can be lost";
-    return chip;
-  }
-  // `=== 0`, not "not > 0". The contract is that a zero is a CLAIM the ring
-  // made, and a negative is not one: nothing here manufactures one, but the
-  // field crosses a network boundary as a plain JSON number, and a `-1` under
-  // an `else` would have drawn `waiting on 4` beside a tooltip reading "-1 tool
-  // calls since".
-  if (n === 0 && waiting > 0) {
-    const chip = el("span", { class: "live-since wait" }, `waiting on ${waiting}`);
+      ? `this session's own loop has made at least ${MAX_TOOL_RING} tool calls this turn — ` +
+        `the ring behind this counter holds ${MAX_TOOL_RING}`
+      : `this session's own loop has made ${count} tool call${count === 1 ? "" : "s"} this ` +
+        "turn — at least, since a hook POST can be lost";
+  } else {
+    // THE RE-SIGHT CAVEAT, said on the row rather than left in a comment. The
+    // counter's map evicts the least-recently-active agent past
+    // `MAX_AGENTS_SEEN`, and an evicted agent that is then sighted again starts
+    // over at 1 — a confident wrong number rather than a null. It is rare (32
+    // tracked agents per session) and it is not detectable from the entry, so
+    // the honest place for it is the tooltip of the number it can be wrong in.
     chip.title =
-      `this session's own loop has made no tool call since it last said anything, while ` +
-      `${waiting} of its subagents ${waiting === 1 ? "runs" : "run"} — the rows below are ` +
-      "what is working";
-    return chip;
+      `this subagent has made at least ${count} tool call${count === 1 ? "" : "s"} since this ` +
+      `dashboard first saw it — at least, since a hook POST can be lost, and since the ` +
+      `dashboard tracks ${MAX_AGENTS_SEEN} agents per session and this one may have been ` +
+      "re-sighted after being dropped";
   }
-  return null;
+  return chip;
+}
+
+/**
+ * THE WAIT, as the count chip's neighbour: `waiting on 4`.
+ *
+ * ITS OWN RULE SINCE live-row v3 PR 2, and it needs one. It used to be the other
+ * branch of a single chip that `toolsSince` picked between: `> 0` drew the
+ * count, `=== 0` with agents running drew the wait, and the two were exclusive
+ * because a loop that had made no call since it last spoke was exactly the loop
+ * worth describing as blocked. The count beside it is `toolsThisTurn` now, and
+ * that exclusivity silently became unreachability — a `Task` dispatch is itself
+ * a counted `PreToolUse`, so a delegating turn has `>= 1` by construction and
+ * the zero the wait branch tested for can no longer happen on the only kind of
+ * row that could show it.
+ *
+ * So the wait is drawn on its own terms: agents of this session are running,
+ * therefore the row says so, whatever the count beside it reads. Both chips on
+ * one row is the ordinary shape of delegation ("12 tools · waiting on 4"), and
+ * the pair is more informative than either was alone.
+ *
+ * AND THAT IS NOT THE NULL-AS-ZERO HAZARD THE OLD CHIP DOCUMENTED, which was
+ * the one reason to fear an independent wait. The old worry was that a `null`
+ * count read as a zero would draw a confident `waiting on 4` on every delegating
+ * session seconds after a deploy — but the wait was being INFERRED FROM THE
+ * COUNT there. Here it is read off `agents`, which comes from the transcripts
+ * rather than from a memory-only ring and survives a restart intact. A wait
+ * drawn beside an unknown count is two honest statements, not one guess.
+ *
+ * `waiting` is already gated on the session being `working` by its one caller —
+ * a blocked or idle row does not claim a wait, since its parent line has
+ * already said it is stopped.
+ */
+function liveWaitChip(waiting: number): HTMLElement | null {
+  if (!Number.isInteger(waiting) || waiting <= 0) return null;
+  const chip = el("span", { class: "live-since wait" }, `waiting on ${waiting}`);
+  chip.title =
+    `${waiting} of this session's subagents ${waiting === 1 ? "is" : "are"} still running — ` +
+    "the rows below are what is working";
+  return chip;
 }
 
 /**
@@ -1254,7 +1317,8 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
   // loop waiting on 9 agents with 6 rows shown is still waiting on 9.
   const waiting = s.state === "working" ? agents.filter((a) => a.state === "running").length : 0;
   // THE TAIL LADDER, first match wins:
-  //   1. a sentence is known                     -> the sentence  (+ one chip)
+  //   1. a sentence is known                     -> the sentence  (+ up to two
+  //                                                  chips: count, wait)
   //   2. no sentence, a live tool tail           -> the tool tail, as before
   //   3. neither, working, agents running        -> `waiting on N subagents`
   //   4. otherwise                               -> `—`
@@ -1267,7 +1331,7 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
   //
   // A BLANK SENTENCE IS NOT A SENTENCE, and the guard trims because a truthiness
   // test does not: `"   "` is truthy, and it would take rung 1 — a bright empty
-  // cell where a live tool name was available, with a `+12 tools` chip hung on
+  // cell where a live tool name was available, with a `12 tools` chip hung on
   // nothing. The server's `sanitizeOneLine` nulls whitespace-only text today, so
   // this is a latent coupling rather than a live bug; the ladder should not
   // depend on a sanitizer two modules away to know what it is rendering.
@@ -1289,13 +1353,30 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
     // twisty stays on the row's first line while the sentence takes its own.
     row.append(liveProseTwisty(s.sessionId));
     row.append(saidTail(said, s, waiting, nowMs));
-    // The chip goes AFTER the sentence in the DOM: on a desktop row it reads in
-    // that order, and at ≤560px it lands on the row's first line rather than
-    // its own, because the sentence takes `order: 3` from the tail rule there
-    // and this chip stays in the default group with the type and the model.
-    const chip = liveSinceChip(s.toolsSince, waiting);
-    if (chip) row.append(chip);
+    // The chips go AFTER the sentence in the DOM: on a desktop row they read in
+    // that order, and at ≤560px they land on the row's first line rather than
+    // their own, because the sentence takes `order: 3` from the tail rule there
+    // and they stay in the default group with the type and the model.
+    //
+    // TWO CHIPS NOW, NOT ONE OF TWO. The count is `toolsThisTurn` — this row's
+    // share of the campaign's one uniform answer, the same question the agent
+    // rows below it answer — and the wait is drawn independently beside it (see
+    // `liveWaitChip` for why the old exclusivity had to go). `toolsSince` is no
+    // longer drawn on this row at all; the "how stale is that sentence" question
+    // it answers lives in the sentence's own tooltip.
+    const count = liveCountChip(s.toolsThisTurn, "loop");
+    if (count) row.append(count);
+    const wait = liveWaitChip(waiting);
+    if (wait) row.append(wait);
   } else if (s.toolName) {
+    // AND NO COUNT CHIP ON THIS RUNG, deliberately. `toolTail` renders the count
+    // itself (`Bash · 12 tools`), from the same `toolsThisTurn` the chip one rung
+    // up draws — appending a chip here as well would print the number twice on
+    // one row. Dropping the argument instead was the other option and is worse:
+    // `toolTail` falls through to the raw `tool_input` scalar when `n` is
+    // absent, which is the 120-characters-of-shell rendering #113 removed. The
+    // tail goes when the sentence lands on every row (PR 4), and the chip
+    // becomes unconditional then.
     row.append(
       toolTail(
         s.toolName,
@@ -1578,6 +1659,22 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
   if (running && a.toolName) {
     row.append(toolTail(a.toolName, a.toolSummary, "the tool call this subagent is on"));
   }
+  // HOW MUCH THIS AGENT HAS DONE — the row's half of the uniform answer, and the
+  // first thing on a subagent row that is about the agent's WORK rather than
+  // about its identity or its cost.
+  //
+  // NOT GATED ON `running`, unlike the tail above it. A finished agent is not on
+  // a tool, so narrating one would be a false claim about the present; a
+  // finished agent HAS made its calls, and a `done` row — which this panel keeps
+  // drawing for the whole just-finished window — is exactly where the total is
+  // worth reading. (The counter's own lifecycle is what makes this possible:
+  // `SubagentStop` clears the tail and deliberately leaves the count.)
+  //
+  // Null draws nothing, which is most agents most of the time: unarmed hosts,
+  // the seconds before a first call, and every row for a few minutes after a
+  // dashboard restart.
+  const count = liveCountChip(a.toolCount, "agent");
+  if (count) row.append(count);
   // The child's own rail: its cost, in the same column as its parent's. It fills
   // the whole track list now that the list is one cell long — which is what
   // #62's invariant always asked for, stated the other way round: the child

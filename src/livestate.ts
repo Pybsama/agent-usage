@@ -584,6 +584,39 @@ export function liveAgentTools(
 }
 
 /**
+ * The per-agent tool COUNTS that are still within `IN_TOOL_MAX_AGE_MS`.
+ *
+ * `liveAgentTools`'s sibling, aged out on the same bound and for the same
+ * reason — an ESC interrupt mid-tool emits no closing event, so a counter that
+ * were cleared only by `SubagentStop` would inherit that leak — with ONE
+ * difference that is load-bearing: this filters a COPY and never deletes from
+ * the stored map. The tail can be deleted because re-deriving it costs one
+ * event; a count cannot, because an entry that is dropped and then re-created
+ * restarts at `n = 1` and reports a confident wrong number for an agent that
+ * has been working for an hour. Aged out of the READ, kept in the STATE.
+ *
+ * SAFE FOR ANY ROW ACTUALLY DRAWN: `agentWindowMs` bounds a visible agent to
+ * `max(WORKING_WINDOW_MS, AGENT_LINGER_MS)` — 3 min — plus that host's signal
+ * lag, so **4.25 min on the local machine (75 s) and 5.5 min on a pushed remote
+ * (150 s)**. A counter can therefore never age out from under a row still on
+ * screen. The 30-minute bound is about agents nothing will draw again.
+ *
+ * NULL-PROTOTYPE for the reason `liveAgentTools` is: the caller indexes it with
+ * an `agentId` taken verbatim off a transcript, and an agent named
+ * `constructor` must read as absent rather than as `Object`.
+ */
+export function liveAgentToolCounts(
+  agentToolCount: Record<string, AgentToolCount>,
+  nowMs: number,
+): Record<string, AgentToolCount> {
+  const out: Record<string, AgentToolCount> = Object.create(null);
+  for (const [k, v] of Object.entries(agentToolCount)) {
+    if (nowMs - v.lastAtMs <= IN_TOOL_MAX_AGE_MS) out[k] = v;
+  }
+  return out;
+}
+
+/**
  * Ceiling on outstanding arms held for one session.
  *
  * The set is fed by an unauthenticated ingress and mirrored to disk, so it needs
@@ -726,13 +759,30 @@ export function toolsThisTurn(s: LiveSessionState, nowMs: number): number | null
 }
 
 /**
- * Ceiling on remembered subagent ids per session (PR 8).
+ * Ceiling on remembered subagent ids per session (PR 8) — and, since, on the
+ * two per-agent maps beside that set (`agentTool`, `agentToolCount`).
  *
- * The set exists to answer one question — "did this session ever launch the
- * agent whose `SubagentStop` just arrived?" — and entries leave it the moment
- * that question is answered, so it is normally the number of agents running at
- * once. The cap is the bound for the case where it isn't: an agent that never
- * stops, on a session that keeps launching more.
+ * THE SET it was written for exists to answer one question — "did this session
+ * ever launch the agent whose `SubagentStop` just arrived?" — and entries leave
+ * it the moment that question is answered, so it is normally the number of
+ * agents running at once. The cap is the bound for the case where it isn't: an
+ * agent that never stops, on a session that keeps launching more.
+ *
+ * THAT RATIONALE DOES NOT DESCRIBE `agentToolCount`, which shares the number
+ * and not the lifecycle. `SubagentStop` deliberately leaves a count in place
+ * (see the field), so the counter map has NO shrinking event at all: it fills
+ * and then sits full for the rest of a long session, and eviction is its only
+ * removal. The number is therefore doing real work there rather than guarding a
+ * pathological case.
+ *
+ * MEASURED on this machine's corpus (`messages.agent_id`, the transcript-side
+ * proxy for what the hooks deliver — 1,395 agent-bearing sessions): the busiest
+ * single session holds **363** distinct agents, and **29** sessions (2.1%) hold
+ * more than 32. Over the last 30 days the busiest **10-minute** window of any
+ * one session held **34** distinct agents, and exactly one window exceeded 32.
+ * So eviction is rare but not hypothetical, and what it costs is stated where
+ * it is visible: an evicted agent that is sighted again restarts at `n = 1`,
+ * which the chip's tooltip says out loud.
  */
 export const MAX_AGENTS_SEEN = 32;
 
@@ -763,6 +813,7 @@ export function emptyLiveState(nowMs: number): LiveSessionState {
     lastToolSummary: null,
     agentSeen: {},
     agentTool: {},
+    agentToolCount: {},
     toolRing: [],
     turnStartMs: null,
     // This record's ring starts observing NOW — which is the honest statement
@@ -1008,6 +1059,85 @@ export function applyHookEvent(
       keys.slice(keys.length - MAX_AGENTS_SEEN).map((k) => [k, tails[k]!]),
     );
   };
+  /**
+   * COUNT one subagent tool call — the per-agent sibling of the `toolRing`
+   * append, and called from exactly one place for exactly that reason.
+   *
+   * NOT CALLED BESIDE `setAgentToolTail` ABOVE, which is where it would
+   * naturally go and where it would be wrong: that helper runs from `PreToolUse`
+   * AND both `PostToolUse` variants, and overwriting a tail twice is idempotent
+   * while incrementing a counter twice is not. The main-loop ring measured
+   * exactly this — +14 for a run of 7 calls — and its separate, `PreToolUse`-
+   * only branch is what fixed it. This is that branch, keyed by agent instead
+   * of by session.
+   *
+   * WHAT THAT DEDUPES AND WHAT IT DOES NOT, said exactly, because "the branch IS
+   * the dedupe" reads as more than it is. The branch dedupes PRE AGAINST POST —
+   * one call, three possible events, one increment. It does NOT dedupe a
+   * RE-DELIVERED `PreToolUse` carrying a `tool_use_id` already counted: the gate
+   * below is on the id's PRESENCE, not on its identity, so a redelivery
+   * increments a second time (confirmed at the ingress). That is the same trade
+   * `toolRing` states and declined for the same reason — dedupe by identity
+   * means keeping a set of ids per agent, unbounded on a session's busiest
+   * axis, to correct an over-count on a number documented as a lower bound.
+   * The chip's tooltip says "at least N" and that clause covers the loss in the
+   * other direction (a shed POST); this is the one way the number can be too
+   * HIGH, and it is why the field's doc says so too.
+   *
+   * GATED ON `toolUseId` like the ring and the arm set: an event with no tool id
+   * is not a tool call this server can account for.
+   *
+   * AND ON `toolName`, which the ring does NOT require and this map must — the
+   * two gates are set by what the row draws, not by symmetry. The ring's number
+   * stands alone on the loop's own row; this one stands beside a tail that
+   * `setAgentToolTail` refuses to write without a `tool_name`. Counting a
+   * name-less `PreToolUse` therefore raised `n` on a row that had no other
+   * evidence of the call at all, which is a chip claiming work no cell beside it
+   * can corroborate. The field is optional to this server by construction (the
+   * sender may cap or drop it), so the honest reading of an event without it is
+   * "something happened that this server cannot describe" — and an undercount is
+   * this counter's declared failure direction anyway.
+   *
+   * NOT GATED ON `outOfOrder`, like the ring and unlike the tail: a straggler
+   * `PreToolUse` is a call that really happened, and this is a count of calls
+   * rather than a claim about the latest one.
+   *
+   * THE LRU REFRESH READS BEFORE IT DELETES. `setAgentToolTail` and `noteAgent`
+   * both refresh recency by `delete` then a FRESH object literal, which is
+   * correct for a value that is fully re-derived from the event; copying that
+   * shape here would reset `n` to 1 on every call and pin the counter at 1
+   * forever. The delete is still needed — it is what moves the key to the end of
+   * the insertion order the eviction slice sheds from — so the previous entry is
+   * read first and the new one is built from it.
+   */
+  const bumpAgentToolCount = () => {
+    if (!ev.agentId || !ev.toolUseId || !ev.toolName) return;
+    if (!AGENT_ID_RE.test(ev.agentId)) return;
+    const counts = { ...next.agentToolCount };
+    const prev = hasKey(counts, ev.agentId) ? counts[ev.agentId]! : null;
+    delete counts[ev.agentId];
+    // The SENDER's clock, clamped exactly as the main-loop ring's entries are:
+    // the ring's only consumer compares it against a transcript stamp written
+    // by that same machine. Bounded at `MAX_TOOL_RING`, dropping from the front
+    // — a window, not a history — while `n` beside it keeps counting.
+    const atMs = Math.min(ev.capturedAtMs ?? nowMs, nowMs + MAX_SIGNAL_SKEW_MS);
+    const ring = [...(prev?.ring ?? []), atMs];
+    counts[ev.agentId] = {
+      n: (prev?.n ?? 0) + 1,
+      // The RECEIVE clock, like `AgentToolTail.atMs`: its only reader is the
+      // read-side age-out, which compares it against this server's `nowMs`.
+      lastAtMs: nowMs,
+      ring: ring.length > MAX_TOOL_RING ? ring.slice(ring.length - MAX_TOOL_RING) : ring,
+    };
+    const keys = Object.keys(counts);
+    if (keys.length <= MAX_AGENTS_SEEN) {
+      next.agentToolCount = counts;
+      return;
+    }
+    next.agentToolCount = Object.fromEntries(
+      keys.slice(keys.length - MAX_AGENTS_SEEN).map((k) => [k, counts[k]!]),
+    );
+  };
   /** A finished turn has no current tool call. See `UserPromptSubmit`/`Stop`. */
   const clearToolTail = () => {
     if (outOfOrder) return;
@@ -1127,6 +1257,10 @@ export function applyHookEvent(
       noteAgent();
       setToolTail();
       setAgentToolTail();
+      // ...and the per-agent COUNT, here and only here — see the helper for why
+      // it is not a line inside `setAgentToolTail`, which runs from `PostToolUse`
+      // too.
+      bumpAgentToolCount();
       // UNCONDITIONAL, watermark or no watermark: see the doc comment.
       if (!ev.agentId && ev.toolUseId && Object.keys(next.inTool).length < MAX_IN_TOOL) {
         next.inTool = { ...next.inTool, [ev.toolUseId]: nowMs };
@@ -1245,6 +1379,15 @@ export function applyHookEvent(
         const { [ev.agentId]: _tail, ...restTails } = next.agentTool;
         next.agentTool = restTails;
       }
+      // AND `agentToolCount` DOES NOT GO WITH IT. The omission is the decision,
+      // so it is stated here rather than left to be inferred from the absence
+      // of three lines: the tail is a claim about the present and a returned
+      // agent is not on a tool, but the count is a claim about a stretch of
+      // work that has just ENDED, and the panel keeps drawing that agent as a
+      // `done` row for the whole just-finished window. Copying the removal
+      // above would blank the count on most of a landed fan-out — the rows a
+      // reader is looking at precisely then. See the field's own comment for
+      // the only two things that do remove an entry.
       break;
     case "SessionEnd":
       if (!outOfOrder) {
@@ -1370,6 +1513,57 @@ export interface AgentToolTail {
   name: string;
   summary: string | null;
   atMs: number;
+}
+
+/**
+ * One subagent's TOOL COUNT: how many of its calls this server has observed
+ * since it first heard from that agent, when the last of them arrived (server
+ * clock, for the read-side age-out), and the sender-clock instants behind them.
+ *
+ * THE DENOMINATOR IS THE ENTRY'S OWN EXISTENCE and nothing else. There is no
+ * anchor to compare against and deliberately so: an agent has no
+ * `UserPromptSubmit` of its own, so the only honest window is "since this
+ * server first saw this agent do anything", and the entry IS that window. No
+ * entry means the count is UNKNOWN — never a zero — which is the same
+ * nullability guard `toolsThisTurn` states at length, applied to a map instead
+ * of to a field. The tempting alternative (compare the agent's `startedAt` from
+ * its transcript against `proseRingSinceMs`) is a cross-clock comparison
+ * between the sending machine's write and this server's receipt: exactly the
+ * bug this repo already shipped once and `toolsThisTurn` documents.
+ *
+ *  - `n` DOES NOT SATURATE. It is the number a row draws, and unlike the
+ *    main-loop ring nothing bounds the quantity it is counting — the bound that
+ *    protects this map is `MAX_AGENTS_SEEN`, on the ingress's own axis (how
+ *    many agents one session can make this server remember), not on how busy
+ *    one of them was. So an agent that made 200 calls reads `200 tools` while
+ *    the loop's own counter still reads `64+`: two different structures, and
+ *    the chips' tooltips say which.
+ *  - `lastAtMs` is the RECEIVE clock (`nowMs`), like `AgentToolTail.atMs`, for
+ *    the same reason: its only consumer is the read-side age-out, which
+ *    compares it against this server's own `nowMs`.
+ *  - `ring` is the sender's clock (`capturedAt`, clamped), like `toolRing`, and
+ *    bounded at `MAX_TOOL_RING` for the same reason: its consumer (PR 4's
+ *    sentence tooltip) compares it against a transcript stamp written by the
+ *    sending machine. It has NO consumer yet and is filled from this PR only so
+ *    the tooltip is warm on the day the sentence lands. Its bound cannot reach
+ *    `n`, which is why the two are separate fields rather than `ring.length`.
+ *
+ *    ITS STAMPS ARE NOT SORTED, exactly as `toolRing`'s are not, and the day
+ *    something reads them is the day that matters. Entries are appended in
+ *    ARRIVAL order and dropped from the FRONT at the cap, while the value
+ *    stored is the SENDER's instant — so a straggler `PreToolUse` (counted
+ *    deliberately: see the bump helper) parks an OLD stamp at the END of the
+ *    array, and eviction at the cap can shed an entry newer than the one that
+ *    caused it. A consumer must therefore filter or `Math.max` rather than
+ *    assume `ring[ring.length - 1]` is the latest or that a scan can stop
+ *    early; `ring[0]` is the oldest ARRIVAL, not the oldest instant. The error
+ *    is one-directional on a count — it can only drop an entry, never invent
+ *    one — which is why the arrangement is kept rather than sorted on write.
+ */
+export interface AgentToolCount {
+  n: number;
+  lastAtMs: number;
+  ring: number[];
 }
 
 export interface LiveSessionState {
@@ -1502,6 +1696,43 @@ export interface LiveSessionState {
    * on the events that carry a `tool_name`.
    */
   agentTool: Record<string, AgentToolTail>;
+  /**
+   * How many tool calls each SUBAGENT of this session has been observed making,
+   * by agent id — the per-agent answer to the question `toolsThisTurn` answers
+   * for the loop (live-row v3 PR 2).
+   *
+   * ITS LIFECYCLE IS NOT `agentTool`'S, and the difference is the whole point.
+   * That map is a claim about the PRESENT ("this agent is on Grep"), so a
+   * `SubagentStop` must clear it — a returned agent is not on a tool. This one
+   * is a claim about a stretch of work that a `SubagentStop` ENDS rather than
+   * invalidates, and the panel keeps drawing a returned agent as a `done` row
+   * for the whole just-finished window. Clearing it there would blank the count
+   * on most of a finished fan-out, which is precisely the rows a reader is
+   * looking at when the fan-out lands.
+   *
+   * SO ITS ONLY REMOVALS ARE THE TWO THAT ARE NOT ABOUT THE AGENT FINISHING:
+   * the read-side age-out (`liveAgentToolCounts`, `IN_TOOL_MAX_AGE_MS`, which
+   * FILTERS A COPY and leaves the stored entry alone) and `MAX_AGENTS_SEEN`
+   * eviction. The eviction is destructive and is the one wrongness this
+   * structure can produce: an evicted agent that is then sighted again restarts
+   * at `n = 1`, a confident wrong number rather than a null. The chip's tooltip
+   * says so ("at least N; the dashboard tracks 32 agents per session and this
+   * one may have been re-sighted"), and the age-out is a filter rather than a
+   * delete precisely so a quiet-then-loud agent does not take that path too.
+   *
+   * INCREMENTED FROM `PreToolUse` ONLY, like `toolRing` and for the identical
+   * measured reason: the tool tail beside it is written from Pre AND both Post
+   * variants, and counting there scored +14 for a run of 7 calls. That is a
+   * dedupe of PRE AGAINST POST and nothing more — a RE-DELIVERED `PreToolUse`
+   * with a `tool_use_id` already counted increments again, exactly as
+   * `toolRing` documents for itself, because the gate is on the id's presence
+   * rather than on its identity. So the number is a lower bound in the usual
+   * direction (a shed POST loses a call) and can be too HIGH in that one.
+   * Dedupe by identity was priced and declined in both places: a per-agent set
+   * of ids, unbounded on a session's busiest axis, to fix a miscount on a
+   * counter nothing reads as exact.
+   */
+  agentToolCount: Record<string, AgentToolCount>;
   /**
    * Sender-clock instants of this session's MAIN-LOOP tool calls, oldest first,
    * capped at `MAX_TOOL_RING` — the evidence behind `toolsSince` on `/api/live`.
@@ -1959,6 +2190,13 @@ export function liveState(
     // null — the failure looks like "the feature does not work" rather than
     // like a bug. The read-side age-out is `liveAgentTools`, at the endpoint.
     agentTool: prev?.agentTool ?? {},
+    // The per-agent COUNT, carried on exactly the same terms and for exactly the
+    // same reason — this literal is the whole record, `/api/live` persists what
+    // it returns on every poll, and a field left off it is a field cleared every
+    // ~10 s. Its read-side age-out is `liveAgentToolCounts`, at the endpoint,
+    // and unlike the tail's it filters a copy rather than deleting: an entry
+    // that is dropped and later re-created restarts at 1.
+    agentToolCount: prev?.agentToolCount ?? {},
     // Told-only and carried verbatim, for the reason the line above spells out:
     // this literal IS the record, so an omission here is a CLEAR, and
     // `/api/live` persists what it returns on every poll — a dropped ring would

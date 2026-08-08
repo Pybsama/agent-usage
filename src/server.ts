@@ -2901,12 +2901,16 @@ export const INDEX_HTML = `<!doctype html>
     border: 1px solid var(--accent2); border-radius: 999px; padding: 0 8px;
     color: var(--accent2); }
   .live-agents-sum.idle { border-color: var(--border); color: var(--muted); }
-  /* HOW STALE THE MAIN LOOP'S SENTENCE IS, as that row's one chip: "+12 tools",
-     or "waiting on 4" when the ring watched and the loop did nothing. It is
-     filed HERE, in the ".live-krow" section, and not up beside ".live-tool.said"
-     whose cell it qualifies — the sentence's cell is shared with every row on
-     the panel, but this chip is emitted only on a ".live-krow.main", which is
-     the convention the rules around it follow.
+  /* HOW MUCH AN ACTOR HAS DONE, as its row's chip: "12 tools" — and, on a
+     delegating main loop, "waiting on 4" beside it.
+     ON MORE THAN ONE KIND OF ROW SINCE live-row v3 PR 2, and this comment used
+     to say the opposite ("emitted only on a .live-krow.main"), which is why the
+     filing is restated rather than left: the count is now the panel's ONE shape
+     for "this actor's current stretch of work", drawn on the "main loop" row
+     (its current prompt) and on every ".live-krow" agent row (that agent's calls
+     since it was first seen). It stays filed HERE, in the ".live-krow" section,
+     because both of those are child rows — not up beside ".live-tool.said",
+     whose cell it sits after but does not belong to.
      Same pill as ".live-agents-sum" directly above — same 11px, same 0 8px, same
      999px radius — because the two are the only chips on this panel and two
      rhythms on one row would read as two kinds of thing. The POLARITY IS
@@ -2917,8 +2921,17 @@ export const INDEX_HTML = `<!doctype html>
      bookkeeping and only the claim "it is waiting on live subagents" earns the
      working dot's green.
      "flex: 0 0 auto" for the reason every nowrap cell on this row is: a nowrap
-     chip allowed to shrink does not get shorter, it overflows, and the sentence
-     beside it is what is meant to give way. */
+     chip allowed to shrink does not get shorter, it overflows, and what is meant
+     to give way is the shrinkable cell beside it. WHICH ONE, in the order this
+     row already ships: on a "main loop" row the sentence (".live-tool.said",
+     the row's one elastic cell); on an agent row the TOOL TAIL FIRST and all
+     the way to nothing — "flex: 1 1000 auto" against the launch label's
+     "flex: 0 1 auto" — and only once the tail is gone does ".live-kdesc" begin
+     to shorten. That lopsided pair is documented two rules up and in
+     docs/live-sessions.md, and it is the order the chip inherits rather than
+     changes: the tail is 120 characters of someone else's command line, the
+     label is the row's identity, and both are tooltipped and recoverable while
+     a half-drawn number is not. */
   .live-since { flex: 0 0 auto; font-size: 11px; white-space: nowrap;
     border: 1px solid var(--border); border-radius: 999px; padding: 0 8px;
     color: var(--muted); }
@@ -3480,14 +3493,33 @@ export const INDEX_HTML = `<!doctype html>
     .live-kid::after { width: 12px; }
     .live-kdesc { flex: 1 1 100%; order: 2; padding-left: 14px; }
     /* THE MODEL IS WHAT GIVES WAY ON LINE 1, and without this cap nothing
-       does. The main-loop row's first line is three order-0 cells — the type,
-       the model and the ".live-since" chip — and all three inherit
-       "flex: 0 0 auto" with nowrap, so line 1 has no elastic member at all.
-       Measured at 393px: "main loop" + "Opus 5 (1M context)" + "waiting on 12"
-       ends at x=332 against a content edge at 363, and a model name ~30px
-       longer wraps the chip onto a line of its own (row 47px -> 67px). The chip
-       sharing line 1 with the identity is what the DOM order beside it was
-       arranged for.
+       does. Every order-0 cell on this row inherits "flex: 0 0 auto" with
+       nowrap, so line 1 has no elastic member at all and the only way to make
+       room is to cap one of them.
+       LINE 1 NO LONGER FITS EVERYTHING, and the rule is kept for what it still
+       buys rather than for the premise it was written on. That premise —
+       "three order-0 cells, 31px of slack, one chip" — was measured before
+       live-row v3 PR 2, which put FOUR nowrap cells and a prose twisty on a
+       delegating rung-1 row. Re-measured on that row at 393px (the harness's
+       rung-1 fixture, scripts/measure-live-row.ts): "main loop" 57px,
+       "Opus 5 (1M context)" 107px, the prose twisty 25px and "12 tools" 59px
+       end at x=272 against a content edge at 317, and "waiting on 2" wants 82px
+       into the 45px that are left. IT WRAPS, and the row goes 47px -> 68px.
+       THE WRAP IS ACCEPTED, not tuned away. Fitting the second chip means
+       cutting the model to ~19% (≈61px, "Opus 5 (1M…") on every phone row, all
+       the time, to save 21px of height on the delegating ones — and the model
+       is the cell that tells a Fable loop over Opus finders apart. Nothing
+       overflows and nothing is unreadable: the document stays 393px wide, both
+       chips render whole, and the wrapped chip is directly under the count it
+       belongs beside. Agent rows absorb their own chip without wrapping at the
+       same width (type/model/age/"9 tools" end at x=265, 52px to spare).
+       WHAT THE CAP STILL BUYS is the FIRST chip. Measured at 393px with a
+       longer name ("Claude Opus 5 (1M context) preview", 190px natural): the
+       cap ellipsises it to 124px and "12 tools" stays on line 1; with
+       "max-width: none" the model renders whole and BOTH chips drop to line 2.
+       At the shipped name the cap does not bind at all (40% of the 311px
+       content box is 124px, the model is 107px) — it binds only on the long
+       names, which is what a max-width is for.
        IT IS A MAX-WIDTH AND NOT A SHRINK FACTOR, which is the whole reason this
        rule looks the way it does: a wrapping flex container WRAPS BEFORE IT
        SHRINKS — line breaking uses each item's hypothetical size, so
@@ -3501,9 +3533,9 @@ export const INDEX_HTML = `<!doctype html>
        both widths, and only the longer name ellipsises, at 124px on a 393
        screen and not at all on a 560 one. The percentage resolves against the
        row's own content box, so the cap loosens exactly as the screen widens.
-       The model is the right cell to cut: the type names the row, the chip is
-       13 characters and is this row's news, and the model is the one of the
-       three the drill-down also carries. Scoped to ".live-krow" because the
+       The model is the right cell to cut: the type names the row, the chips are
+       eight and twelve characters and are this row's news, and the model is the
+       one cell here the drill-down also carries. Scoped to ".live-krow" because the
        parent row's model is hidden outright at this width. */
     .live-krow .live-kmodel { min-width: 0; max-width: 40%;
       overflow: hidden; text-overflow: ellipsis; }

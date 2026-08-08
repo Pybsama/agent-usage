@@ -220,8 +220,8 @@ CLI's hook input.
 | `host` | all | `hostname -s`. Must stay `mini`/`macpro` — see the repo `CLAUDE.md` |
 | `toolName` | the three tool events | `Bash`, `Read`… → the row's tool tail |
 | `toolSummary` | the three tool events | **one scalar** out of `tool_input`, capped at 120 chars, tried in order `description`, `command`, `file_path`, `pattern`, `url`, `query`. `description` is first so a `Bash` row reads the model's own summary instead of raw shell (~1 call in 6 still falls through to the command) |
-| `toolUseId` | the three tool events | the CLI's `tool_use_id` → keys the in-tool set, and gates the `toolsSince` ring |
-| **`agentId`** | **every event a subagent raises** | the subagent's own id. **This is the field most worth knowing about**: a subagent's tool hooks carry the *parent's* `session_id` but their own `agent_id`, so subagent tool calls are fully attributable without any transcript read. It is what keys the per-agent tool tail (`agentTool`) |
+| `toolUseId` | the three tool events | the CLI's `tool_use_id` → keys the in-tool set, and gates both counters: the main-loop `toolsSince` ring and the per-agent `agentToolCount`. A **presence** gate in both, never an identity one — a re-delivered `PreToolUse` bearing an id already counted increments again (see the ring's own note below) |
+| **`agentId`** | **every event a subagent raises** | the subagent's own id. **This is the field most worth knowing about**: a subagent's tool hooks carry the *parent's* `session_id` but their own `agent_id`, so subagent tool calls are fully attributable without any transcript read. It keys the per-agent tool tail (`agentTool`) **and the per-agent tool count (`agentToolCount`)** — what an agent is on, and how much it has done |
 | **`agentType`** | same | `opus-finder`, `code-reviewer`… An empty `agentType` on a `SubagentStop` is Claude Code's internal title agent and is dropped at ingress |
 | `agentTranscriptPath` | `SubagentStop` **only** | corroboration for a `console.warn` cross-check, never the source of truth — ~8% of agents write to a flat project-level path it yields nothing from |
 | `sessionTitle`, `model`, `cwd` | all | capped at 200/128/512 chars |
@@ -247,11 +247,30 @@ loses the whole event rather than a label.
 `PreToolUse` and both `PostToolUse` variants write the **tool tail** (idempotent:
 the tail overwrites, the in-tool set is keyed by `tool_use_id`). The
 **`toolsSince` ring** appends and is therefore fed from `PreToolUse` *alone* —
-that branch is the whole dedupe. And the ring is gated `!ev.agentId`: **subagent
-tool events arrive and are deliberately dropped from it**, because a subagent's
-hooks carry the parent's `session_id` and would otherwise count the fan-out's
-`Read` calls as the main loop's own. Any per-agent counting is that guard
-inverted, not new plumbing.
+appending beside the tail measured +14 for a run of 7 calls. And the ring is
+gated `!ev.agentId`: **subagent tool events arrive and are deliberately dropped
+from it**, because a subagent's hooks carry the parent's `session_id` and would
+otherwise count the fan-out's `Read` calls as the main loop's own.
+
+**Per-agent counting is its own plumbing** (live-row v3 PR 2) and not that guard
+inverted, which is what this page used to claim. `agentToolCount` is a third map
+beside `agentSeen` and `agentTool`, keyed by `agent_id`, holding
+`{ n, lastAtMs, ring }` per agent; it is bumped from a `PreToolUse` branch of its
+own, gated on `agent_id` (charset-validated), `tool_use_id` **and** `tool_name` —
+the tail's evidence standard, so the chip and the cell beside it describe the
+same calls. It is served as each agent row's `toolCount` on `/api/live`, stripped
+from the disk mirror, bounded at 32 agents per session, and aged out **on read**
+at 30 minutes by a filter over a copy (the stored entry survives, because one
+dropped and re-created would restart at 1).
+
+**What the `PreToolUse`-only branch dedupes, exactly:** Pre against Post — one
+call, up to three events, one increment. **Not** a re-delivered `PreToolUse`
+carrying a `tool_use_id` already counted, which increments a second time, because
+both counters gate on that id being *present* rather than on its identity. Both
+numbers are drawn as lower bounds ("at least N") and this is the one direction in
+which they can read high. Dedupe by identity was priced and declined in both
+places: it means keeping a set of ids per session and per agent, unbounded on the
+busiest axis there is, to correct a miscount on a number nothing reads as exact.
 
 ## The pid reaper: sessions that die without saying so
 

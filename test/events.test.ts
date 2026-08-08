@@ -24,7 +24,9 @@ import {
   emptyLiveState,
   IN_TOOL_MAX_AGE_MS,
   isGone,
+  liveAgentToolCounts,
   liveState,
+  MAX_AGENTS_SEEN,
   MAX_SIGNAL_SKEW_MS,
   MAX_TOOL_RING,
   subagentFinish,
@@ -1442,6 +1444,223 @@ describe("the per-agent tool tail", () => {
     // The oldest of the short-lived ones is gone, the newest is not.
     expect(s!.agentTool[agentId(1)]).toBeUndefined();
     expect(s!.agentTool[agentId(40)]).toBeDefined();
+  });
+});
+
+// --- the PER-AGENT tool COUNT (live-row v3 PR 2) --------------------------
+//
+// The tail says WHAT an agent is on; this says HOW MUCH it has done. Written
+// from the same events and with the opposite idempotence, which is the whole
+// hazard — and with a lifecycle that deliberately diverges from the tail's on
+// the one event that ends an agent.
+
+describe("the per-agent tool count", () => {
+  const A = "abf234d98bcd6336b";
+  const B = "a0123456789abcdef";
+  const agentPre = (over: Partial<HookEvent> = {}) =>
+    ev({
+      event: "PreToolUse",
+      toolName: "Read",
+      toolSummary: "/etc/hosts",
+      toolUseId: "tu-sub",
+      agentId: A,
+      agentType: "Explore",
+      ...over,
+    });
+  const agentPost = (over: Partial<HookEvent> = {}) =>
+    ev({ ...agentPre(over), event: "PostToolUse" });
+
+  test("a Pre/Post PAIR for one call counts ONE — the branch IS the dedupe", () => {
+    // The measured double-count, restated for the per-agent map: the tail is
+    // written from `PreToolUse` and both `PostToolUse` variants and is
+    // idempotent under that, so a counter incremented beside it scores +2 per
+    // call (+14 for a run of 7, as the main-loop ring measured). Counting only
+    // in the `PreToolUse` branch is what makes the pair worth one.
+    const s = run(null, [
+      [agentPre({ toolUseId: "tu-1", capturedAtMs: T0 }), T0],
+      [agentPost({ toolUseId: "tu-1", capturedAtMs: T0 + 100 }), T0 + 100],
+      [agentPre({ toolUseId: "tu-2", capturedAtMs: T0 + 200 }), T0 + 200],
+      [ev({ event: "PostToolUseFailure", toolName: "Read", toolUseId: "tu-2", agentId: A, capturedAtMs: T0 + 300 }), T0 + 300],
+    ]);
+    expect(s.agentToolCount[A]!.n).toBe(2);
+    // The tail moved with every one of those four events; the count did not.
+    expect(s.agentTool[A]!.atMs).toBe(T0 + 300);
+    // The ring holds the SENDER's stamps of the two calls — the receive clock is
+    // only on `lastAtMs`, which the read-side age-out compares against `nowMs`.
+    expect(s.agentToolCount[A]!.ring).toEqual([T0, T0 + 200]);
+    expect(s.agentToolCount[A]!.lastAtMs).toBe(T0 + 200);
+  });
+
+  test("the LRU refresh preserves n — it does not rebuild the entry", () => {
+    // The trap the two maps beside this one set: both refresh recency with
+    // `delete` then a fresh object literal, which is right for a value fully
+    // re-derived from the event and resets a COUNTER to 1 on every call. Ten
+    // calls must read 10, not 1 — and the key must still have moved to the end
+    // of the insertion order, which is what the eviction slice sheds from.
+    let s: LiveSessionState | null = null;
+    for (let i = 0; i < 10; i++) {
+      s = applyHookEvent(s, agentPre({ toolUseId: `tu-${i}`, capturedAtMs: T0 + i }), T0 + i).next;
+    }
+    expect(s!.agentToolCount[A]!.n).toBe(10);
+    // A second agent, then the first again: the first must be LAST in insertion
+    // order (most recently active) with its count intact.
+    s = applyHookEvent(s, agentPre({ agentId: B, toolUseId: "tu-b", capturedAtMs: T0 + 100 }), T0 + 100).next;
+    s = applyHookEvent(s, agentPre({ toolUseId: "tu-11", capturedAtMs: T0 + 200 }), T0 + 200).next;
+    expect(Object.keys(s!.agentToolCount)).toEqual([B, A]);
+    expect(s!.agentToolCount[A]!.n).toBe(11);
+    expect(s!.agentToolCount[B]!.n).toBe(1);
+  });
+
+  test("SubagentStop leaves the count INTACT while it clears the tail", () => {
+    // The lifecycle split, and the one place this map must NOT copy its
+    // neighbour. The panel keeps drawing a returned agent as a `done` row for
+    // the whole just-finished window; clearing the count there would blank it
+    // on most of a landed fan-out — exactly the rows a reader is looking at.
+    let s = run(null, [
+      [agentPre({ toolUseId: "tu-1", capturedAtMs: T0 }), T0],
+      [agentPre({ toolUseId: "tu-2", capturedAtMs: T0 + 100 }), T0 + 100],
+      [ev({ event: "SubagentStop", agentId: A, agentType: "Explore", capturedAtMs: T0 + 200 }), T0 + 200],
+    ]);
+    expect(s.agentTool[A]).toBeUndefined();
+    expect(s.agentSeen[A]).toBeUndefined();
+    expect(s.agentToolCount[A]!.n).toBe(2);
+    // ...and a re-delivered stop does not quietly take it either.
+    s = applyHookEvent(
+      s,
+      ev({ event: "SubagentStop", agentId: A, agentType: "Explore", capturedAtMs: T0 + 300 }),
+      T0 + 300,
+    ).next;
+    expect(s.agentToolCount[A]!.n).toBe(2);
+  });
+
+  test("the PARENT's own calls are not counted for anyone", () => {
+    const s = run(null, [
+      [ev({ event: "PreToolUse", toolName: "Bash", toolUseId: "tu-main", capturedAtMs: T0 }), T0],
+      // ...and an agent-bearing event with no tool id is not a call this server
+      // can account for, the same gate the ring and the arm set apply.
+      [agentPre({ toolUseId: null, capturedAtMs: T0 + 100 }), T0 + 100],
+    ]);
+    expect(Object.keys(s.agentToolCount)).toEqual([]);
+  });
+
+  test("a call with NO tool_name is not counted — the tail's evidence standard", () => {
+    // The gates are aligned with what the ROW can corroborate, not with the
+    // ring's. `setAgentToolTail` refuses an event without a `tool_name` (the
+    // field is optional to this server by construction), so counting one raised
+    // `n` on a row that had no other evidence of the call at all: a chip saying
+    // `3 tools` beside a cell that had seen two. An undercount is this
+    // counter's declared failure direction; an uncorroborated chip is not.
+    const s = run(null, [
+      [agentPre({ toolName: "Read", toolUseId: "tu-1", capturedAtMs: T0 }), T0],
+      [agentPre({ toolName: null, toolUseId: "tu-2", capturedAtMs: T0 + 100 }), T0 + 100],
+      [agentPre({ toolName: "", toolUseId: "tu-3", capturedAtMs: T0 + 200 }), T0 + 200],
+    ]);
+    expect(s.agentToolCount[A]!.n).toBe(1);
+    // The tail refused the same two events, which is the whole point: the count
+    // and the cell beside it now describe the same population.
+    expect(s.agentTool[A]!.name).toBe("Read");
+    // ...and the map was not created by them either, when the named call never
+    // arrives at all.
+    const none = run(null, [[agentPre({ toolName: null, toolUseId: "tu-x", capturedAtMs: T0 }), T0]]);
+    expect(Object.keys(none.agentToolCount)).toEqual([]);
+  });
+
+  test("a RE-DELIVERED PreToolUse counts twice — the branch dedupes Pre/Post only", () => {
+    // The comment on `bumpAgentToolCount` used to read "the branch IS the
+    // dedupe", which is true of the Pre/Post PAIR and not of a redelivery: the
+    // gate is on `tool_use_id`'s PRESENCE, never on its identity. This test is
+    // that sentence, executable — so the honest wording cannot drift back and
+    // so a future id-set dedupe (priced and declined: unbounded per-agent
+    // memory to fix an over-count on a number drawn as "at least N") arrives
+    // with a failing test rather than a silent behaviour change.
+    const s = run(null, [
+      [agentPre({ toolUseId: "tu-dup", capturedAtMs: T0 }), T0],
+      [agentPre({ toolUseId: "tu-dup", capturedAtMs: T0 }), T0 + 50],
+    ]);
+    expect(s.agentToolCount[A]!.n).toBe(2);
+    expect(s.agentToolCount[A]!.ring).toEqual([T0, T0]);
+  });
+
+  test("the id must be AGENT-shaped — the map is fed by an open ingress", () => {
+    for (const bad of ["constructor", "toString", "__proto__", "not-an-agent", "a0123"]) {
+      const s = applyHookEvent(null, agentPre({ agentId: bad }), T0).next;
+      expect(Object.keys(s.agentToolCount)).toEqual([]);
+    }
+  });
+
+  test("n does NOT saturate, while the ring beside it does", () => {
+    // The two bounds are on different axes and this is the assertion that keeps
+    // them apart: the ring is a window (`MAX_TOOL_RING` stamps, for PR 4's
+    // tooltip), and `n` is the number the row draws — bounded only by
+    // `MAX_AGENTS_SEEN`, which is about how many AGENTS are tracked, not about
+    // how busy one of them was. A chip reading `64+` for an agent that made 200
+    // calls would be borrowing a ceiling that is not this structure's.
+    let s: LiveSessionState | null = null;
+    for (let i = 0; i < MAX_TOOL_RING + 36; i++) {
+      s = applyHookEvent(s, agentPre({ toolUseId: `tu-${i}`, capturedAtMs: T0 + i }), T0 + i).next;
+    }
+    expect(s!.agentToolCount[A]!.n).toBe(MAX_TOOL_RING + 36);
+    expect(s!.agentToolCount[A]!.ring.length).toBe(MAX_TOOL_RING);
+    // Dropped from the FRONT: the newest stamps are the ones a freshness
+    // question can still be asked about.
+    expect(s!.agentToolCount[A]!.ring[0]).toBe(T0 + 36);
+  });
+
+  test("the map is BOUNDED and sheds the least-recently-ACTIVE agent", () => {
+    const tool = (i: number, atMs: number) =>
+      ev({
+        event: "PreToolUse",
+        toolName: "Read",
+        toolUseId: `tu-${i}-${atMs}`,
+        agentId: agentId(i),
+        agentType: "Explore",
+        capturedAtMs: atMs,
+      });
+    let s: LiveSessionState | null = null;
+    s = applyHookEvent(s, tool(0, T0), T0).next;
+    for (let i = 1; i <= 40; i++) {
+      s = applyHookEvent(s, tool(i, T0 + i * 10), T0 + i * 10).next;
+      s = applyHookEvent(s, tool(0, T0 + i * 10 + 1), T0 + i * 10 + 1).next;
+    }
+    expect(Object.keys(s!.agentToolCount).length).toBe(MAX_AGENTS_SEEN);
+    // The long-running agent survived 40 arrivals AND kept its whole count.
+    expect(s!.agentToolCount[agentId(0)]!.n).toBe(41);
+    expect(s!.agentToolCount[agentId(1)]).toBeUndefined();
+    expect(s!.agentToolCount[agentId(40)]!.n).toBe(1);
+  });
+
+  test("a STRAGGLER counts, unlike the tail it arrives beside", () => {
+    // The ring's rule, restated per agent: this is a count of calls that really
+    // happened, not a claim about the latest one, so an out-of-order
+    // `PreToolUse` belongs in it — while the tail correctly refuses to let it
+    // rewrite what the agent is currently on.
+    const s = run(null, [
+      [agentPre({ toolUseId: "tu-1", capturedAtMs: T0 + 10_000 }), T0 + 10_000],
+      [agentPre({ toolName: "Glob", toolUseId: "tu-0", capturedAtMs: T0 + 1_000 }), T0 + 11_000],
+    ]);
+    expect(s.agentTool[A]!.name).toBe("Read");
+    expect(s.agentToolCount[A]!.n).toBe(2);
+  });
+
+  test("the read-side age-out FILTERS A COPY and never deletes the entry", () => {
+    // The one asymmetry with `liveAgentTools`, and the reason for it: an entry
+    // dropped and later re-created restarts at 1 and reports a confident wrong
+    // number for an agent that has been working for an hour. An agent that goes
+    // quiet stops being COUNTED ON THE PANEL; it does not lose what it did.
+    const s = run(null, [
+      [agentPre({ toolUseId: "tu-1", capturedAtMs: T0 }), T0],
+      [agentPre({ toolUseId: "tu-2", capturedAtMs: T0 + 100 }), T0 + 100],
+    ]);
+    // `lastAtMs` is the RECEIVE clock, so the bound runs from the last event's
+    // arrival (T0 + 100) rather than from its `capturedAt`.
+    const late = T0 + 100 + IN_TOOL_MAX_AGE_MS + 1;
+    expect(Object.keys(liveAgentToolCounts(s.agentToolCount, late))).toEqual([]);
+    expect(s.agentToolCount[A]!.n).toBe(2);
+    // Fresh enough, and the read is the stored entry itself.
+    expect(liveAgentToolCounts(s.agentToolCount, T0 + 200)[A]!.n).toBe(2);
+    // NULL-PROTOTYPE, like its sibling: the caller indexes it with an id taken
+    // verbatim off a transcript.
+    expect(liveAgentToolCounts({}, T0)["constructor"]).toBeUndefined();
   });
 });
 

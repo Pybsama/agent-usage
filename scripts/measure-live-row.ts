@@ -3,6 +3,7 @@
 //
 //   bun run scripts/measure-live-row.ts [--base http://127.0.0.1:8787]
 //                                       [--port 9223] [--json out.json] [--keep]
+//                                       [--hide-chips]
 //   bun run scripts/measure-live-row.ts --dump-fixture /tmp/live.json
 //
 // `--dump-fixture` writes the corpus below and exits without starting Chrome —
@@ -75,6 +76,13 @@ const base = optionalArg("--base") ?? "http://127.0.0.1:8787";
 const cdpPort = Number(optionalArg("--port") ?? 9223);
 const jsonOut = optionalArg("--json");
 const keep = process.argv.includes("--keep");
+// THE CONTROL ARM. `--hide-chips` measures the same corpus with every
+// ".live-since" display:none'd — the count and wait chips gone and nothing else
+// changed. It exists because "the chips cost a clip" is otherwise an assumption:
+// a rung-1 sentence in a narrow cell clips at some widths whatever is beside it,
+// and the only way to tell that apart from a chip pushing it over is to remove
+// the chips and re-measure. Run it alongside the ordinary run and diff.
+const hideChips = process.argv.includes("--hide-chips");
 
 // --------------------------------------------------------------- the corpus --
 // The prototype's rows, in the wire shape. Ages are relative to the run so the
@@ -187,6 +195,12 @@ const LIVE_FIXTURE: Live = {
               toolName: "Bash",
               toolSummary: "Lengthen waits in the shoot script",
               description: "Implement PR B2 dashboard page",
+              // THE PER-AGENT COUNT (live-row v3 PR 2), on the corpus because
+              // the chip is real width on the narrowest rows on the panel: a
+              // subagent row carries a launch label AND a tool tail inside a box
+              // already narrower than its parent's. A corpus without it would
+              // measure a row this branch does not draw.
+              toolCount: 41,
             },
             {
               agentId: "ag-2",
@@ -200,6 +214,94 @@ const LIVE_FIXTURE: Live = {
               toolName: "Bash",
               toolSummary: "Inspect Explore detector matches",
               description: "Implement acceptance-fix PR",
+              toolCount: 7,
+            },
+            // THE NULL-COUNT ROW, and it is in THIS block deliberately. It used
+            // to be the finished agent of the collapsed session below, which
+            // renders no row at all (`liveTreeDefaultOpen` closes a block whose
+            // agents have all returned), so the corpus claimed a case it never
+            // drew. A RUNNING agent in an expanded block is the shape that
+            // actually reaches the measurement: `null` is the ordinary reading
+            // — an unarmed host, a first call that has not landed, the minutes
+            // after a restart — and the row must be measured WITHOUT the chip so
+            // "the chip costs nothing here" is a comparison and not an
+            // assumption. It carries a tool tail and a launch label like its
+            // siblings, so the only difference between it and the row above is
+            // the chip.
+            {
+              agentId: "ag-4",
+              agentType: "opus-finder",
+              skill: "fable-orchestrate",
+              model: "claude-opus-5",
+              state: "running",
+              tokens: 420_000,
+              costUSD: 1.88,
+              startedAt: iso(240_000),
+              toolName: "Grep",
+              toolSummary: "PIPELINE_MARKERS_SOURCE src/",
+              description: "Review the marker contract",
+              toolCount: null,
+            },
+          ],
+        }),
+        // LADDER RUNG 1: a delegating loop that has SAID something. This is the
+        // row live-row v3 PR 2 changed and the corpus did not have — no fixture
+        // session set `said`, so every `main loop` row measured before it was a
+        // rung-2 tool tail and the count/wait chips were never in a measured
+        // row at any width. It is the panel's most crowded first line: four
+        // order-0 nowrap cells (`main loop`, the model, `12 tools`,
+        // `waiting on 2`) around one elastic sentence, and at <= 560px they all
+        // share line 1 with the twisty.
+        //
+        // TWO RUNNING AGENTS so the wait chip is drawn (`waiting on 2`) and
+        // reads two digits wide rather than one; a longer model name than its
+        // siblings' `Fable 5` because the phone block's cap is on the MODEL and
+        // a cap that never binds is not measured.
+        sess({
+          sessionId: "00000006-0000-4000-8000-000000000006",
+          title: "Fix round on the live-row v3 agent counter",
+          zmxSession: "supa-77c31de0",
+          model: "Opus 5 (1M context)",
+          contextPct: 41,
+          sessionCostUSD: 62.4,
+          burnPerHour: 18.9,
+          stateSinceIso: iso(300_000),
+          said: {
+            text:
+              "Now let me check whether the read-side age-out really fires for an " +
+              "agent that has gone quiet.",
+            atIso: iso(45_000),
+          },
+          toolsSince: 3,
+          toolsThisTurn: 12,
+          agents: [
+            {
+              agentId: "ag-5",
+              agentType: "opus-finder",
+              skill: "fable-orchestrate",
+              model: "claude-opus-5",
+              state: "running",
+              tokens: 610_000,
+              costUSD: 2.41,
+              startedAt: iso(300_000),
+              toolName: "Read",
+              toolSummary: "src/livestate.ts",
+              description: "review:correctness",
+              toolCount: 9,
+            },
+            {
+              agentId: "ag-6",
+              agentType: "opus-finder",
+              skill: "fable-orchestrate",
+              model: "claude-opus-5",
+              state: "running",
+              tokens: 480_000,
+              costUSD: 1.97,
+              startedAt: iso(280_000),
+              toolName: "Bash",
+              toolSummary: "bun test test/events.test.ts",
+              description: "review:harness",
+              toolCount: 4,
             },
           ],
         }),
@@ -323,6 +425,7 @@ const MEASURE = `
 (() => {
   const panel = document.querySelector(".live-panel");
   if (!panel) return { error: "no .live-panel on the page" };
+  ${hideChips ? `for (const c of panel.querySelectorAll(".live-since")) c.style.display = "none";` : ``}
   const clipped = (n) => !!n && n.scrollWidth > n.clientWidth + 1;
   const text = (n) => (n && n.textContent) || "";
   const rows = [];
@@ -370,6 +473,15 @@ const MEASURE = `
         titleEllipsis: clipped(title),
         labelEllipsis: clipped(label),
         hasTail: !!tail,
+        // HOW MANY CHIPS THIS ROW DREW (".live-since": the count, the wait, or
+        // both). Reported, never counted as a defect — it is the evidence that
+        // the corpus actually exercises live-row v3 PR 2 at this width, which
+        // a table of clip verdicts cannot show on its own. A run whose chip
+        // column is all zeroes is measuring the pre-PR panel.
+        // VISIBLE ones: "--hide-chips" leaves them in the DOM, and a control arm
+        // that still reported "2" would be indistinguishable from the real run.
+        chips: [...row.querySelectorAll(".live-since")]
+          .filter((n) => n.offsetParent !== null).length,
       });
     }
   }
@@ -531,6 +643,7 @@ interface RunResult {
     titleEllipsis: boolean;
     labelEllipsis: boolean;
     hasTail: boolean;
+    chips: number;
   }[];
   documentPx: number;
 }
@@ -682,7 +795,8 @@ try {
     );
     console.log(
       `  ${pad("row", 24)}${num("main", 7)}${num("rail", 7)}  ` +
-        `${pad("identity", 10)}${pad("project", 10)}${pad("prose", 10)}${pad("elastic", 10)}`,
+        `${pad("identity", 10)}${pad("project", 10)}${pad("prose", 10)}${pad("elastic", 10)}` +
+        `${pad("chips", 6)}`,
     );
     for (const row of r.rows) {
       // Child rows are indented in the report the way they are on the panel, so
@@ -696,7 +810,8 @@ try {
           `${pad(row.parent ? (row.starved ? "STARVED" : "ok") : "—", 10)}` +
           `${pad(row.parent ? (row.projClipped ? "CLIPPED" : "ok") : "—", 10)}` +
           `${pad(row.hasTail ? (row.tailClipped ? "CLIPPED" : "ok") : "—", 10)}` +
-          `${pad(row.titleEllipsis || row.labelEllipsis ? "ellipsis" : "ok", 10)}`,
+          `${pad(row.titleEllipsis || row.labelEllipsis ? "ellipsis" : "ok", 10)}` +
+          `${pad(row.chips ? String(row.chips) : "—", 6)}`,
       );
     }
     console.log(`  => ${r.defects} defect${r.defects === 1 ? "" : "s"}\n`);

@@ -148,6 +148,7 @@ describe("startedEvents", () => {
     lastToolSummary: null,
     agentSeen: {},
     agentTool: {},
+    agentToolCount: {},
     toolRing: [],
     turnStartMs: null,
     proseRingSinceMs: T0,

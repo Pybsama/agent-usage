@@ -73,6 +73,7 @@ const NO_ATTENTION = {
   lastToolSummary: null,
   agentSeen: {},
   agentTool: {},
+  agentToolCount: {},
   // No main-loop tool call observed, and the ring has been watching since T0 —
   // these cases predate the counter and none of them asserts on it.
   toolRing: [],
@@ -291,16 +292,23 @@ describe("liveState", () => {
       toldPulseAtMs: T0,
       agentSeen: { abf234d98bcd6336b: T0 },
       agentTool: { abf234d98bcd6336b: { name: "Grep", summary: "TODO src/", atMs: T0 } },
+      // The COUNT sets the same trap and pays worse for it: a tail cleared by a
+      // poll refills on the agent's next event, while a count cleared by a poll
+      // restarts at 1 and draws a confident wrong number on the row.
+      agentToolCount: { abf234d98bcd6336b: { n: 17, lastAtMs: T0, ring: [T0] } },
     };
     const polled = liveState(prev, hb(), QUIET, T0 + 10_000);
     expect(polled.agentTool).toEqual(prev.agentTool);
+    expect(polled.agentToolCount).toEqual(prev.agentToolCount);
     // ...and a SECOND poll off the first's output, which is what actually runs:
     // the endpoint persists what it gets back and feeds that in next time.
     expect(liveState(polled, hb(), QUIET, T0 + 20_000).agentTool).toEqual(prev.agentTool);
-    // The fold does NOT age entries out — that is `liveAgentTools`, on read.
-    expect(
-      liveState(polled, hb(), QUIET, T0 + IN_TOOL_MAX_AGE_MS + 60_000).agentTool,
-    ).toEqual(prev.agentTool);
+    expect(liveState(polled, hb(), QUIET, T0 + 20_000).agentToolCount).toEqual(prev.agentToolCount);
+    // The fold does NOT age entries out — that is `liveAgentTools` and
+    // `liveAgentToolCounts`, on read.
+    const late = liveState(polled, hb(), QUIET, T0 + IN_TOOL_MAX_AGE_MS + 60_000);
+    expect(late.agentTool).toEqual(prev.agentTool);
+    expect(late.agentToolCount).toEqual(prev.agentToolCount);
   });
 });
 
@@ -884,6 +892,11 @@ describe("derived state across a mirror reload", () => {
       // pinned to the mirrored value here so the rest can be compared whole.
       expect(reloaded.derived!.proseRingSinceMs).toBeGreaterThanOrEqual(nowMs);
       expect({ ...reloaded.derived!, proseRingSinceMs: working.proseRingSinceMs }).toEqual(working);
+      // The whole-object comparison above is only a guard while the fields it
+      // compares are non-empty at their defaults, so the two memory-only maps
+      // are named: an `agentToolCount` that round-tripped would be a previous
+      // process's observations drawn as this one's.
+      expect(reloaded.derived!.agentToolCount).toEqual({});
       // ...so the very next beat is compared against real counters (rather than
       // reading idle for one beat) and "working 4m" keeps counting.
       const next = liveState(reloaded.derived, hb({ sessionCostUSD: 9 }) , QUIET, nowMs + 10_000);
@@ -910,9 +923,27 @@ describe("derived state across a mirror reload", () => {
       // A FULL ring of distinctive instants, so a leak is findable in the bytes
       // rather than merely in a parsed field.
       const ring = Array.from({ length: 64 }, (_, i) => 1_777_000_000_000 + i);
+      // ...and the PER-AGENT counter, stripped on the same trip and for a
+      // stronger reason: an entry in that map IS the window it counts over, so a
+      // restored one reports a previous process's observations as this one's.
+      // Its count and its stamps are as distinctive as the ring's for the same
+      // byte search.
+      const AG = "a00000000000000ff";
+      const agentToolCount = {
+        [AG]: {
+          n: 987_654,
+          lastAtMs: 1_778_000_000_999,
+          ring: Array.from({ length: 8 }, (_, i) => 1_778_000_000_000 + i),
+        },
+      };
       a.setDerived(
         rec,
-        { ...liveState(null, beat, QUIET, nowMs), toolRing: ring, proseRingSinceMs: nowMs - 600_000 },
+        {
+          ...liveState(null, beat, QUIET, nowMs),
+          toolRing: ring,
+          agentToolCount,
+          proseRingSinceMs: nowMs - 600_000,
+        },
         nowMs,
       );
       a.mirror(nowMs, true);
@@ -920,6 +951,10 @@ describe("derived state across a mirror reload", () => {
       const bytes = readFileSync(path, "utf8");
       expect(bytes).not.toContain("toolRing");
       for (const at of ring) expect(bytes).not.toContain(String(at));
+      expect(bytes).not.toContain("agentToolCount");
+      expect(bytes).not.toContain("987654");
+      expect(bytes).not.toContain(AG);
+      for (const at of agentToolCount[AG]!.ring) expect(bytes).not.toContain(String(at));
 
       // On the way back: no ring, and the observation window re-dated to the
       // LOAD's clock. A restored `proseRingSinceMs` would vouch for a window
@@ -929,6 +964,10 @@ describe("derived state across a mirror reload", () => {
       const b = new HeartbeatStore({ path });
       const reloaded = b.entries(Date.now())[0]!.derived!;
       expect(reloaded.toolRing).toEqual([]);
+      // No entry means NO COUNT on the wire and no chip on the row — which is
+      // the honesty rule the restart case exists to state. A restored 987654,
+      // or a defaulted 0, would both be a number this process did not observe.
+      expect(reloaded.agentToolCount).toEqual({});
       expect(reloaded.proseRingSinceMs).not.toBe(nowMs - 600_000);
       expect(reloaded.proseRingSinceMs).toBeGreaterThanOrEqual(nowMs);
       // ...so the sentence that predates the restart reads UNKNOWN, not zero —
