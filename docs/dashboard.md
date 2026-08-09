@@ -587,7 +587,7 @@ the third number is `83` at every desktop width and the 246px it freed went to
 `.live-main`. The property the measurement was making — *this block changes
 nothing above 560px* — is unchanged, and the current numbers for it are whatever
 `scripts/measure-live-row.ts` prints (it reports `main` and `rail` per row at
-three panel widths plus a 560px viewport).
+three panel widths, a 560px viewport, and a 393x852 phone).
 
 ### Known gap: landscape and the 561–747px band
 
@@ -606,7 +606,9 @@ above, and both terms of it moved: the rail no longer takes 329px of the 852
 gained the `% ctx` term and rose to 402.2px. It is kept as the record of *why*
 landscape was called a known gap; the current numbers at any width are whatever
 `scripts/measure-live-row.ts` prints, and 852px is not one of the widths it
-runs.
+runs. **The phone arm's `852` is a height, not a width** — 393x852 is portrait,
+which is the case this block already covers; landscape 852px is still unmeasured
+and this gap is still open.
 
 **561–747px has the original bug in full.** At 700px the document is 747px wide
 in a 700px viewport (so it scrolls sideways) and `.live-main` is 73px; at 561px
@@ -656,22 +658,52 @@ tracks as the desktop rail does** (read out of the sheet, not written down
 twice). It is a guard, not acceptance.
 
 Acceptance for the live row itself is `scripts/measure-live-row.ts`: headless
-Chrome over CDP against the **running** dashboard, a fixed five-row corpus
+Chrome over CDP against the **running** dashboard, a fixed **six-session** corpus
 injected by shimming `fetch` for `/api/live`, and a per-cell
 `scrollWidth > clientWidth` check at three panel widths (560/780/1006, pinned by
-writing the `splitRowTop` pref) plus a 560px viewport (where the split is inert
-and the phone block is what is under test). It counts *defects* — a starved
+writing the `splitRowTop` pref), a 560px viewport (where the split is inert
+and the phone block is what is under test), and a **393x852 phone** — an iPhone
+14 Pro, `deviceScaleFactor: 3` and `mobile: true`, the only arm that emulates a
+device. It counts *defects* — a starved
 identity cell, a clipped project name, clipped prose — on **every** `.live-krow`
 in the panel, parent lines and subagent rows alike, and does not count an
 ellipsis on the title, which is the row's designed elastic cell.
+
+Every arm also reports the panel's **heights**, which is what the `<= 560px`
+block is actually judged on and what no clip verdict can show: the page
+`<header>`'s height, the document y of the first `.live-row`, each block's height
+keyed by its `data-session`, `.live-row`'s own `clientWidth` — *the text column*,
+which is a different box from the `.live-parent`/`.live-krow` width in the clip
+table beside it — and the block list's extent, printed as **two** numbers because
+they answer different questions: the blocks' heights **added** (what the "six
+rows under 1000px" target is stated against) and the **span** from the first
+row's top to the last row's bottom (larger by exactly the gaps between blocks).
+Neither is total scroll, which also includes the chrome above row 1.
+
+**Rows-per-screen is printed only where the viewport is the scroll box** — the
+560px viewport arm and the phone: how many blocks fit a phone's 752 visible CSS
+px (852 less Safari's bars, and conservative, since those bars collapse on
+scroll), at rest and as the best scrollable run of consecutive rows. The panel
+arms get no such count, and the reason is worth knowing: they run at 1600x1000,
+where `.row-top .live-panel` is `max-height: 460px; overflow-y: auto` — the panel
+scrolls inside its own box, so a count against a 752px phone screen would be
+against neither that screen nor that box.
+
+`--phone` runs the 393px arm alone — the other four arms and the 1600x1000 probe
+that solves the split fraction for them are all skipped; without it every arm
+runs, because the phone numbers only mean something read against the panel
+widths.
 
 **The 560px-viewport run's `0` is weak evidence and should be read as such.**
 Down there the phone block wraps `.live-main`, gives the title its own line and
 uncaps the project — so two of the three defects it counts are *structurally*
 unreachable, and only prose clipping can register at all. A phone regression of
 the kind that actually happens (a figure orphaned onto its own line, a row grown
-two lines taller) is invisible to it. Loading the page at 393px is what covers
-that, and it is where the orphaned `% ctx` this harness scored 0 on was found.
+two lines taller) is invisible to it. The 393px arm now measures the second of
+those — a row's height is a number there, keyed by session — but not the first:
+an orphaned figure costs no pixels the harness can name. Loading the page at
+393px is still what covers that, and it is where the orphaned `% ctx` this
+harness scored 0 on was found.
 
 Neither is a substitute for the last one. **Acceptance is loading the page and
 looking** — a measured `scrollWidth` says a cell fits, not that the row reads.

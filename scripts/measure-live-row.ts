@@ -1,9 +1,10 @@
 // Measure the live row's cells against the RUNNING dashboard, in headless
-// Chrome, at four widths — and count DEFECTS rather than eyeballing them.
+// Chrome, across FIVE ARMS — three panel widths, a 560px viewport and a 393x852
+// phone — and count DEFECTS rather than eyeballing them.
 //
 //   bun run scripts/measure-live-row.ts [--base http://127.0.0.1:8787]
 //                                       [--port 9223] [--json out.json] [--keep]
-//                                       [--hide-chips]
+//                                       [--hide-chips] [--narration-off] [--phone]
 //   bun run scripts/measure-live-row.ts --dump-fixture /tmp/live.json
 //
 // `--dump-fixture` writes the corpus below and exits without starting Chrome —
@@ -59,6 +60,15 @@
 //     the window, and the <= 560px phone block is what is under test. The two
 //     560s are therefore different measurements of different layouts, and both
 //     are reported.
+//   * The PHONE run (393x852, deviceScaleFactor 3, `mobile: true`) is the real
+//     device this panel is read on, and it is the only arm that emulates one.
+//     It measures HEIGHT rather than clipping — how much chrome sits above row
+//     1, how tall each row is, and therefore how many rows a thumb gets — so it
+//     is the arm every phone-layout target is derived from. `mobile: true` is
+//     confined to it on purpose: `setViewport` defaults it off, so the panel
+//     runs above keep the desktop metrics their baseline was taken with. What
+//     that flag does and does not buy is spelled out at the call site — it is
+//     the viewport half of a device, not the whole device.
 //
 // THE CORPUS IS FIXED, and that is deliberate. The rows this measures are
 // injected by shimming `fetch` for `/api/live` before the page's own script
@@ -111,6 +121,27 @@ const hideChips = process.argv.includes("--hide-chips");
 // `sentence` column and the same `chips` column as the ordinary run; a run where
 // those two disagree is the promise broken.
 const narrationOff = process.argv.includes("--narration-off");
+// PHONE-ONLY, for iterating on the <= 560px block without paying for the other
+// FOUR arms — the three panel widths and the 560px viewport, each a split-pref
+// write and a full reload — and without the 1600x1000 probe that solves the
+// split fraction for them, which under this flag would have no consumer at all.
+// The phone arm runs in EVERY run — the panel widths are what its numbers are
+// read against — and this flag only drops the others.
+const phoneOnly = process.argv.includes("--phone");
+
+// THE PHONE'S VISIBLE HEIGHT, and the one number here that is not measured.
+// WHERE 752 COMES FROM: the phone arm's own 852 CSS px less ~100 for Safari's
+// two bars at rest (the address bar and the bottom toolbar), which is the
+// commonly cited chrome for this device class. NOBODY HERE MEASURED IT ON A
+// DEVICE — it is an assumption, stated so it can be argued with, and worth ±a
+// few px. Every other figure this script prints came off a real layout.
+// IT IS ALSO CONSERVATIVE ON PURPOSE: iOS Safari COLLAPSES those bars as soon
+// as you scroll, which hands a scrolling reader back most of that 100px — so
+// `rowsScrolled` is a floor, and the real thumb sees at least that many rows.
+// `rowsAtRest`, which is the unscrolled count, is the one 752 is exactly right
+// for. Counted only on the arms whose viewport IS the scroll box; see the note
+// on `rowsAtRest` in RunResult.
+const PHONE_VISIBLE_PX = 752;
 
 // --------------------------------------------------------------- the corpus --
 // The prototype's rows, in the wire shape. Ages are relative to the run so the
@@ -613,8 +644,28 @@ const MEASURE = `
   const clipped = (n) => !!n && n.scrollWidth > n.clientWidth + 1;
   const text = (n) => (n && n.textContent) || "";
   const rows = [];
+  // THE BLOCKS, which are a different thing from the rows below and the reason
+  // this list exists at all. A ".live-row" is the whole SESSION block — its
+  // parent line, its "main loop" row, its subagents, its sentences — and what
+  // the phone arm asks is how tall that block is and how wide its text column
+  // is. The loop below iterates ".live-parent, .live-krow" INSIDE it, so
+  // "row.clientWidth" there is a line's width, not a block's; the two answer
+  // different questions and both are reported under their own names.
+  const blocks = [];
   let defects = 0;
   for (const blockEl of panel.querySelectorAll(".live-row")) {
+    const brect = blockEl.getBoundingClientRect();
+    blocks.push({
+      // The block's identity on the wire — src/liveview.ts sets it here and
+      // nowhere else, so a height can be read against the fixture session that
+      // produced it rather than against a position in the list.
+      session: blockEl.dataset.session || "",
+      y: Math.round(brect.top + window.scrollY),
+      heightPx: Math.round(brect.height),
+      // ".live-row"'s OWN clientWidth: the text column every line in the block
+      // is laid out inside, and the box a margin-inline inset would shrink.
+      textPx: Math.round(blockEl.clientWidth),
+    });
     for (const row of blockEl.querySelectorAll(".live-parent, .live-krow")) {
       // The "+N more" control is a row in the DOM and nothing in the layout:
       // no identity cell, no rail, one short label that cannot clip.
@@ -711,11 +762,18 @@ const MEASURE = `
       });
     }
   }
+  // THE PAGE HEADER, measured because PR 5 of the phone campaign proposes to
+  // hide half of it: it is the tallest single thing between the top of the
+  // document and the first row, and "chrome above row 1" is only actionable
+  // split into the header and the rest.
+  const header = document.querySelector("header");
   return {
     panelPx: Math.round(panel.getBoundingClientRect().width),
     documentPx: Math.round(document.documentElement.scrollWidth),
     viewportPx: window.innerWidth,
+    headerPx: Math.round(header ? header.getBoundingClientRect().height : 0),
     rows,
+    blocks,
     defects,
   };
 })();
@@ -849,7 +907,15 @@ async function targetUrl(): Promise<string> {
 
 interface RunResult {
   label: string;
-  mode: "panel" | "viewport";
+  /**
+   * THE ARM'S SHORT NAME, and the reason it is a field rather than the first
+   * word of `label`: the summary line used to key on `label.split(" ")[0]`, and
+   * two arms are 560px — the panel one and the viewport one — so it printed
+   * `560px=3  …  560px=0` and a reader could not tell which layout either
+   * number belonged to. `<width>-<mode>` distinguishes them by construction.
+   */
+  key: string;
+  mode: "panel" | "viewport" | "phone";
   target: number;
   viewport: string;
   splitPref: string;
@@ -876,6 +942,46 @@ interface RunResult {
     chips: number;
   }[];
   documentPx: number;
+  /** The page `<header>`'s height — the top half of the chrome above row 1. */
+  headerPx: number;
+  /** `.live-row` blocks, in panel order: what the phone arm is about. */
+  blocks: { session: string; y: number; heightPx: number; textPx: number }[];
+  /** Document y of the first block — the chrome above row 1, all of it. */
+  firstRowY: number;
+  /** `.live-row`'s clientWidth (the first block's) — see `textPxMin/Max`. */
+  textPx: number;
+  /** The narrowest `.live-row` clientWidth across the blocks. */
+  textPxMin: number;
+  /** The widest. Equal to `textPxMin` on a panel where every block shares it. */
+  textPxMax: number;
+  /**
+   * EVERY BLOCK'S HEIGHT ADDED. Not a span and not a scroll height: the gaps
+   * BETWEEN blocks are not in it (that is `spanPx`), and neither is the chrome
+   * above row 1 (that is `firstRowY`), so total scroll is `firstRowY + spanPx`
+   * plus whatever follows the panel. This is the sum the `<= 1000px for six
+   * rows` phone target is stated against, which is why it is kept beside the
+   * span rather than replaced by it.
+   */
+  blocksPx: number;
+  /**
+   * FIRST ROW'S TOP TO LAST ROW'S BOTTOM — the real vertical extent of the
+   * block list, gaps included. Larger than `blocksPx` by exactly the inter-block
+   * gaps; still not total scroll, which also includes the chrome above row 1.
+   */
+  spanPx: number;
+  /**
+   * Blocks entirely inside `PHONE_VISIBLE_PX` with the page unscrolled — and
+   * `null` on the PANEL arms, where the question is meaningless twice over.
+   * Those arms run at 1600x1000, so a 752px phone screen is not the screen they
+   * describe; and above 1100px `.row-top .live-panel` is `max-height: 460px;
+   * overflow-y: auto` (src/styles.ts), so the panel's own scroll box is 460px
+   * and a count against 752 is against the wrong box entirely. Only the arms
+   * whose VIEWPORT is the scroll box — the 560px viewport run and the phone —
+   * carry a number here.
+   */
+  rowsAtRest: number | null;
+  /** The best run of consecutive blocks that fits `PHONE_VISIBLE_PX`, or null. */
+  rowsScrolled: number | null;
 }
 
 // EVERYTHING THAT CAN FAIL IS INSIDE THE TRY, and the `finally` owns the two
@@ -916,20 +1022,37 @@ try {
     throw new Error("the live panel never painted — is the dashboard running?");
   }
 
-  async function setViewport(width: number, height: number): Promise<void> {
+  // THE DEFAULTS ARE THE OLD LITERALS, and that is the whole point of the two
+  // new arguments. Every arm shares this call, so making the phone's
+  // `mobile: true` the function's behaviour rather than one caller's argument
+  // would have mobile-emulated the 1600x1000 panel runs too and moved the
+  // baseline the phone campaign compares against, silently, in the same commit
+  // that introduced the thing to compare.
+  async function setViewport(
+    width: number,
+    height: number,
+    deviceScaleFactor = 1,
+    mobile = false,
+  ): Promise<void> {
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width,
       height,
-      deviceScaleFactor: 1,
-      mobile: false,
+      deviceScaleFactor,
+      mobile,
     });
   }
 
-  async function writeSplit(frac: number): Promise<void> {
-    await cdp.eval(`localStorage.setItem("splitRowTop", ${JSON.stringify(String(frac))})`);
-    // Written beside the split and on every write, for the same origin reason:
-    // both prefs have to exist before the page's own script reads them, and the
-    // reload that follows is what makes either take effect.
+  /**
+   * THE NON-SPLIT PREFS, on their own so the phone-only path can write them.
+   * They used to live inside `writeSplit`, which is why `--phone --narration-off`
+   * worked at all: the phone arm never writes a split, and the only reason its
+   * narration pref was set was the probe's `writeSplit(0.5)` on the way past.
+   * Skipping that probe (which `--phone` now does) would have silently turned
+   * `--narration-off` into a no-op on exactly the arm it is most read on.
+   * Like the split, this has to be written on the dashboard's own origin and
+   * needs a reload after to take effect.
+   */
+  async function writePrefs(): Promise<void> {
     await cdp.eval(
       narrationOff
         ? `localStorage.setItem("liveNarration", "0")`
@@ -937,86 +1060,184 @@ try {
     );
   }
 
-  async function measure(): Promise<Omit<RunResult, "label" | "mode" | "target" | "viewport" | "splitPref">> {
+  async function writeSplit(frac: number): Promise<void> {
+    await cdp.eval(`localStorage.setItem("splitRowTop", ${JSON.stringify(String(frac))})`);
+    // Written beside the split and on every write: both prefs have to exist
+    // before the page's own script reads them.
+    await writePrefs();
+  }
+
+  /**
+   * @param viewportPinned whether the WINDOW is this arm's scroll box — true for
+   * the 560px viewport arm and the phone, false for the panel arms, where
+   * `.row-top .live-panel` scrolls inside its own 460px cap and a count of rows
+   * per phone screen would describe neither the screen nor the box. Decides
+   * whether `rowsAtRest`/`rowsScrolled` are counted or left `null`.
+   */
+  async function measure(
+    viewportPinned: boolean,
+  ): Promise<Omit<RunResult, "label" | "key" | "mode" | "target" | "viewport" | "splitPref">> {
     const m = await cdp.eval<{
       error?: string;
       panelPx: number;
       documentPx: number;
+      headerPx: number;
       rows: RunResult["rows"];
+      blocks: RunResult["blocks"];
       defects: number;
     }>(MEASURE);
     if (m.error) throw new Error(m.error);
+    const b = m.blocks;
+    // THE TWO COUNTS, off the blocks' real geometry rather than off their
+    // heights added: the gap between two blocks is part of what a reader has to
+    // scroll past, so a sum of heights would overcount how many rows fit by
+    // exactly the gaps it dropped.
+    //
+    // AT REST is anchored at the top of the document — every block that ends
+    // above the fold with nothing scrolled. SCROLLED is the best a reader can
+    // do by scrolling anywhere: the longest run of CONSECUTIVE blocks whose
+    // first top and last bottom are within one screen.
+    const rowsAtRest = viewportPinned
+      ? b.filter((x) => x.y + x.heightPx <= PHONE_VISIBLE_PX).length
+      : null;
+    let scrolled = 0;
+    for (let i = 0; i < b.length; i++) {
+      let k = 0;
+      while (i + k < b.length && b[i + k]!.y + b[i + k]!.heightPx - b[i]!.y <= PHONE_VISIBLE_PX) k++;
+      if (k > scrolled) scrolled = k;
+    }
+    const last = b[b.length - 1];
     return {
       achievedPanelPx: m.panelPx,
       defects: m.defects,
       rows: m.rows,
       documentPx: m.documentPx,
+      headerPx: m.headerPx,
+      blocks: b,
+      firstRowY: b[0]?.y ?? 0,
+      textPx: b[0]?.textPx ?? 0,
+      textPxMin: b.length ? Math.min(...b.map((x) => x.textPx)) : 0,
+      textPxMax: b.length ? Math.max(...b.map((x) => x.textPx)) : 0,
+      blocksPx: b.reduce((sum, x) => sum + x.heightPx, 0),
+      spanPx: last && b[0] ? last.y + last.heightPx - b[0].y : 0,
+      rowsAtRest,
+      rowsScrolled: viewportPinned ? scrolled : null,
     };
   }
 
   const results: RunResult[] = [];
 
-  // ---- the three PANEL widths -------------------------------------------
+  // ---- the three PANEL widths, and the 560px VIEWPORT ---------------------
   // 1600x1000: over the 1100px breakpoint, so `.row-top` is genuinely two
   // columns and the stored fraction is what decides the live column's width.
+  //
+  // THE WHOLE DESKTOP HALF IS INSIDE THE `--phone` GUARD, probe included. The
+  // probe's only product is `perFrac`, which only the two arms below consume, so
+  // under `--phone` it was a viewport override, two full page loads and a
+  // measure whose result nothing read.
   const VW = 1600;
   const VH = 1000;
-  await setViewport(VW, VH);
-  // THE FIRST LOAD COMES BEFORE THE FIRST WRITE, and that order is not
-  // cosmetic: `localStorage` on `about:blank` is an opaque origin and the
-  // property access itself throws. The pref has to be written on the
-  // dashboard's own origin, which means visiting it first and reloading.
-  await load();
-  await writeSplit(0.5);
-  await load();
-  const probe = await measure();
-  // panel(frac) is linear in frac: probe once and solve, rather than hard-coding
-  // the page's padding and the handle's column here (three places that have
-  // drifted before — see CHART_COLUMN_GAP / SPLIT_HANDLE_PX).
-  const perFrac = probe.achievedPanelPx / 0.5;
-
-  for (const target of [560, 780, 1006]) {
-    const want = target / perFrac;
-    // The page's OWN clamp, imported rather than re-typed: this line was an
-    // inline `Math.min(0.75, Math.max(0.25, …))`, which is `clampSplit` spelled
-    // out with its two stops as literals — three copies of the same pair of
-    // numbers, in a rig whose whole job is to report what the page does.
-    const frac = clampSplit(want);
-    await writeSplit(frac);
+  if (!phoneOnly) {
+    await setViewport(VW, VH);
+    // THE FIRST LOAD COMES BEFORE THE FIRST WRITE, and that order is not
+    // cosmetic: `localStorage` on `about:blank` is an opaque origin and the
+    // property access itself throws. The pref has to be written on the
+    // dashboard's own origin, which means visiting it first and reloading.
     await load();
-    const m = await measure();
-    if (Math.abs(m.achievedPanelPx - target) > 3) {
-      console.warn(
-        `  ! ${target}px panel not reachable at ${VW}px of viewport — the split ` +
-          `stops at ${SPLIT_MIN}/${SPLIT_MAX} (asked ${want.toFixed(3)}, used ${frac}, ` +
-          `got ${m.achievedPanelPx}px)`,
-      );
+    await writeSplit(0.5);
+    await load();
+    const probe = await measure(false);
+    // panel(frac) is linear in frac: probe once and solve, rather than
+    // hard-coding the page's padding and the handle's column here (three places
+    // that have drifted before — see CHART_COLUMN_GAP / SPLIT_HANDLE_PX).
+    const perFrac = probe.achievedPanelPx / 0.5;
+
+    for (const target of [560, 780, 1006]) {
+      const want = target / perFrac;
+      // The page's OWN clamp, imported rather than re-typed: this line was an
+      // inline `Math.min(0.75, Math.max(0.25, …))`, which is `clampSplit`
+      // spelled out with its two stops as literals — three copies of the same
+      // pair of numbers, in a rig whose whole job is to report what the page
+      // does.
+      const frac = clampSplit(want);
+      await writeSplit(frac);
+      await load();
+      // `false`: this arm's scroll box is the panel's own 460px cap, not the
+      // window — see the note on `rowsAtRest`.
+      const m = await measure(false);
+      if (Math.abs(m.achievedPanelPx - target) > 3) {
+        console.warn(
+          `  ! ${target}px panel not reachable at ${VW}px of viewport — the split ` +
+            `stops at ${SPLIT_MIN}/${SPLIT_MAX} (asked ${want.toFixed(3)}, used ${frac}, ` +
+            `got ${m.achievedPanelPx}px)`,
+        );
+      }
+      results.push({
+        label: `${target}px PANEL`,
+        key: `${target}px-panel`,
+        mode: "panel",
+        target,
+        viewport: `${VW}x${VH}`,
+        splitPref: `splitRowTop=${frac}`,
+        ...m,
+      });
     }
+
+    // ---- the 560px VIEWPORT run -------------------------------------------
+    // Below 1100px `.row-top` is one column and the split rule is inert, so the
+    // panel IS the window; at <= 560px the phone block restacks the row. The
+    // stored fraction is left where it is precisely to show it does nothing
+    // here.
+    await setViewport(560, 900);
+    // The split pref is left where it is (it does nothing below 1100px), but the
+    // narration pref is not a split and still has to be right for this run.
+    await writeSplit(clampSplit(1006 / perFrac));
+    await load();
+    const narrow = await measure(true);
     results.push({
-      label: `${target}px PANEL`,
-      mode: "panel",
-      target,
-      viewport: `${VW}x${VH}`,
-      splitPref: `splitRowTop=${frac}`,
-      ...m,
+      label: "560px VIEWPORT (phone block)",
+      key: "560px-vp",
+      mode: "viewport",
+      target: 560,
+      viewport: "560x900",
+      splitPref: "inert below 1100px (one column)",
+      ...narrow,
     });
   }
 
-  // ---- the 560px VIEWPORT run -------------------------------------------
-  // Below 1100px `.row-top` is one column and the split rule is inert, so the
-  // panel IS the window; at <= 560px the phone block restacks the row. The
-  // stored fraction is left where it is precisely to show it does nothing here.
-  await setViewport(560, 900);
-  // The split pref is left where it is (it does nothing below 1100px), but the
-  // narration pref is not a split and still has to be right for this run.
-  await writeSplit(clampSplit(1006 / perFrac));
+  // ---- the 393px PHONE run ----------------------------------------------
+  // An iPhone 14 Pro: 393x852 CSS px, a 3x screen, and mobile emulation on, so
+  // the `width=device-width` meta in INDEX_HTML resolves the way it does on the
+  // device rather than the way it does in a narrow desktop window. Same phone
+  // block as the 560px run above (both are <= 560px) at the width it is
+  // actually read at — and it is the arm the height numbers come from.
+  //
+  // WHAT `mobile: true` DOES NOT BUY, because the name promises more than the
+  // flag: it is the VIEWPORT half of a device and nothing else. No user-agent
+  // override and no touch emulation go with it (`Emulation.setUserAgentOverride`
+  // / `setTouchEmulationEnabled` are not sent). Measured in this browser with
+  // the flag on: `navigator.userAgent` still says `Macintosh; Intel Mac OS X`,
+  // `navigator.maxTouchPoints` is 0, and `(hover: hover)` / `(pointer: fine)`
+  // both still match while `(hover: none)` / `(pointer: coarse)` do not — the
+  // only thing that moved was `innerWidth`. The sheet has no `@media (hover:
+  // none)` rule today, so nothing is being missed; one added tomorrow would go
+  // unexercised here and this arm would report it as fine.
+  await setViewport(393, 852, 3, true);
+  if (phoneOnly) {
+    // The prefs the skipped probe used to write on the way past — same origin
+    // rule as above, so: visit, write, reload. Without this `--phone
+    // --narration-off` would measure a narrated panel and call it narration-off.
+    await load();
+    await writePrefs();
+  }
   await load();
-  const phone = await measure();
+  const phone = await measure(true);
   results.push({
-    label: "560px VIEWPORT (phone block)",
-    mode: "viewport",
-    target: 560,
-    viewport: "560x900",
+    label: "393px PHONE (iPhone 14 Pro)",
+    key: "393px-phone",
+    mode: "phone",
+    target: 393,
+    viewport: "393x852 @3x mobile",
     splitPref: "inert below 1100px (one column)",
     ...phone,
   });
@@ -1034,6 +1255,45 @@ try {
       `${r.label}  ·  viewport ${r.viewport}  ·  ${r.splitPref}  ·  ` +
       `narration ${narrationOff ? "OFF" : "on"}  ·  ` +
         `panel measured ${r.achievedPanelPx}px  ·  document ${r.documentPx}px`,
+    );
+    // THE HEIGHT HALF, printed before the clip table because it is what the
+    // phone campaign reads. Every figure here is measured; the counts are the
+    // only derived ones and they are printed rather than left to the reader,
+    // because "how many rows does a thumb get" is the acceptance item.
+    console.log(
+      `  chrome: header block ${r.headerPx}px · first .live-row at y=${r.firstRowY}px · ` +
+        // ONE NUMBER ONLY WHEN THE BLOCKS AGREE. "every block shares it" was an
+        // assertion nobody checked: the text column is a per-block box, and a
+        // block that gets a different one (a scrollbar, a future inset) would
+        // have been hidden behind block 0's width.
+        (r.textPxMin === r.textPxMax
+          ? `.live-row clientWidth ${r.textPx}px`
+          : `.live-row clientWidth ${r.textPxMin}-${r.textPxMax}px (VARIES)`),
+    );
+    // TWO DIFFERENT HEIGHTS, PRINTED AS TWO. The sum is the one the phone
+    // target ("six rows under 1000px") is stated against; the span is what a
+    // reader actually scrolls past, gaps included. Neither is total scroll —
+    // that is `firstRowY` on top of the span.
+    console.log(
+      `  ${r.blocks.length} blocks · ${r.blocksPx}px of row · span ${r.spanPx}px`,
+    );
+    // ROWS-PER-SCREEN ONLY WHERE THE VIEWPORT IS THE SCROLL BOX. On a panel arm
+    // this described a 752px screen that arm does not have, against a panel that
+    // scrolls inside its own 460px cap — "6 scrolled" inside a 460px box.
+    if (r.rowsAtRest !== null && r.rowsScrolled !== null) {
+      console.log(
+        `  rows in ${PHONE_VISIBLE_PX}px: ${r.rowsAtRest} at rest · ${r.rowsScrolled} scrolled ` +
+          `(best consecutive run)`,
+      );
+    }
+    console.log(`  ${pad("data-session (.live-row block)", 40)}${num("y", 6)}${num("height", 8)}${num("width", 7)}`);
+    for (const b of r.blocks) {
+      console.log(`  ${pad(b.session, 40)}${num(b.y, 6)}${num(b.heightPx, 8)}${num(b.textPx, 7)}`);
+    }
+    console.log(
+      // The column is `height`, so the total under it is the SUM — the span is
+      // on the line above, where it cannot be mistaken for a column total.
+      `  ${pad(`all ${r.blocks.length} rows (sum)`, 40)}${num("", 6)}${num(r.blocksPx, 8)}\n`,
     );
     console.log(
       `  ${pad("row", 24)}${num("main", 7)}${num("marks", 7)}${num("rail", 7)}  ` +
@@ -1062,7 +1322,7 @@ try {
     console.log(`  => ${r.defects} defect${r.defects === 1 ? "" : "s"}\n`);
   }
   console.log(
-    "defects: " + results.map((r) => `${r.label.split(" ")[0]}=${r.defects}`).join("  "),
+    "defects: " + results.map((r) => `${r.key}=${r.defects}`).join("  "),
   );
 
   if (jsonOut) {

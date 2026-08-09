@@ -316,3 +316,17 @@ The installer is not unit-tested — there is no harness
 for a script that rewrites `~/.claude/statusline.sh`, and its idempotence is per
 wire-line `grep` guards exercised by re-running it on a real machine.
 
+## What `make test` cannot reach: the rendered page
+
+`bun test` never renders the stylesheet, so no suite here can tell you that a
+row clips or that it grew two lines taller. **`scripts/measure-live-row.ts`** is
+where that is measured: headless Chrome over CDP against the *running*
+dashboard, a fixed six-session corpus shimmed into `/api/live`, and per-cell clip
+verdicts plus per-block heights across five arms (three panel widths, a 560px
+viewport, and a 393x852 phone — the last two are also the only ones that count
+rows per phone screen, since only there is the viewport the scroll box). It is a
+manual acceptance pass, not part of `make test` — it needs a browser and a live
+server — and the live-row and phone layout work is expected to run it and paste
+its table. `docs/dashboard.md`
+("Working on this sheet") documents what each arm measures and why.
+

@@ -306,16 +306,23 @@ grows. The other four:
   information.
 
 Measured with `scripts/measure-live-row.ts` (headless Chrome against the running
-dashboard, a fixed five-row corpus, defects = starved identity cell + clipped
-project + clipped prose, counted on **every row** — parent lines and subagent
-rows alike):
+dashboard, a fixed **six-session** corpus, defects = starved identity cell +
+clipped project + clipped prose, counted on **every row** — parent lines and
+subagent rows alike):
 
-| panel | live-row v3 | + the fix round |
+| arm | live-row v3 | + the fix round |
 |---|---|---|
-| 560px | 7 | 8 |
-| 780px | 4 | 5 |
-| 1006px | 2 | 2 |
-| 560px viewport (phone) | 0 | 0 |
+| 560px panel | 7 | 8 |
+| 780px panel | 4 | 5 |
+| 1006px panel | 2 | 2 |
+| 560px viewport (phone block) | 0 | 0 |
+| 393x852 phone (iPhone 14 Pro) | — | — |
+
+The phone arm is a **later addition** and has no column here: it landed after
+both commits above, so there is no reading of it on either. It scores 0 defects
+on the current tree — and that 0 says less than the others do, because the arm
+exists to measure **height** (chrome above row 1, per-block heights, rows per
+screen), which no defect count can show. See `docs/dashboard.md`.
 
 **The scope of these numbers is not what the first cut of the harness measured.**
 It took the parent line per block and then the block's *first* prose node, so on

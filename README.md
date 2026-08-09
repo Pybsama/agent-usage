@@ -72,7 +72,7 @@ The detail lives under [`docs/`](./docs); this README is the map.
 | [docs/cross-machine.md](./docs/cross-machine.md) | Collecting from other machines: `claude-usage.json`, rsync pull and push mode, per-host attribution, launchd job layout |
 | [docs/api.md](./docs/api.md) | The JSON API — every route, its envelope, and the privacy note |
 | [docs/architecture.md](./docs/architecture.md) | File-by-file table: what each `src/`, `scripts/` and `deploy/` file is for |
-| [docs/testing.md](./docs/testing.md) | `make test`, the suite's shape, CI, and the gates around a restart |
+| [docs/testing.md](./docs/testing.md) | `make test`, the suite's shape, CI, the gates around a restart, and **what `make test` cannot reach** — the rendered page, measured by `scripts/measure-live-row.ts` |
 | [docs/otel-grafana.md](./docs/otel-grafana.md) | The companion live-metrics setup: Claude Code's own OpenTelemetry export → Grafana |
 | [docs/frozen-ratelimit-blobs.md](./docs/frozen-ratelimit-blobs.md) | Incident note (2026-07-07): why the weekly gauge flapped, and the fix |
 
