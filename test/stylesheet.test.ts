@@ -231,12 +231,38 @@ describe("the phone layout (portrait, <= 560px)", () => {
 });
 
 describe("classes the charts emit exist as rules", () => {
-  // `drawXAxis` / `drawDaySeparators` (webclient.ts) name these in `svgEl`
-  // attributes — plain strings, which tsc cannot check against a stylesheet that
-  // is itself a string. A typo ships an unstyled `<text>`: 16px black serif over
-  // the bars, green through tsc and the whole suite. That is the 2026-07-31
-  // failure mode this file's header records, so the guard is three lines.
-  for (const cls of ["series-daysep", "series-dayname", "series-hourtick"]) {
+  // `drawXAxis` / `drawDaySeparators` / `drawWeeklyPctOverlay` (webclient.ts)
+  // name these in `svgEl` attributes — plain strings, which tsc cannot check
+  // against a stylesheet that is itself a string. A typo ships an unstyled
+  // `<text>`: 16px black serif over the bars, green through tsc and the whole
+  // suite. That is the 2026-07-31 failure mode this file's header records, so
+  // the guard is three lines. An unstyled overlay mark is worse than an unstyled
+  // label — a `<polygon>` with no `fill` rule paints SOLID BLACK over the
+  // columns — so the weekly-budget classes are on the list too.
+  //
+  // The BURN-LINE classes are on it too, and this PR is why: the cumulative
+  // overlay draws on every window the weekly gauge can anchor, so `.series-burn`
+  // & co. are now the RARE branch — reached only by a >7d window, a week still
+  // reading 0%, or the project Stats tab. Deleting or renaming one would ship an
+  // invisible line (`polyline` defaults to `stroke: none`) on a path nobody
+  // happens to be looking at.
+  for (const cls of [
+    "series-daysep",
+    "series-dayname",
+    "series-hourtick",
+    "series-cum",
+    "series-cum-filling",
+    "series-even",
+    "series-even-lbl",
+    "series-ahead",
+    "series-seam",
+    "series-burn",
+    "series-burn-filling",
+    "series-pace",
+    "series-pace-lbl",
+    "series-axis-r",
+    "series-fresh",
+  ]) {
     test(`.${cls} is a rule, not just a mention`, () => {
       // Same anchoring the phone block uses: the class must START a selector, so
       // deleting its own rule cannot be satisfied by a descendant selector.

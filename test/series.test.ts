@@ -14,8 +14,16 @@ import {
   smoothingSpanMinutes,
   smoothingWindowBuckets,
   sumSettled,
+  evenBurnPct,
+  weeklyBudgetFor,
+  weeklyOverlayFor,
+  weekSegments,
+  weekStartOf,
+  WEEK_MS,
+  WEEK_MINUTES,
   type BucketComponents,
 } from "../src/series";
+import type { Limits, LimitWindow } from "../src/liveview";
 
 const ms = (iso: string) => Date.parse(iso);
 
@@ -395,5 +403,296 @@ describe("dayAxisTicks", () => {
       const wide = dayAxisTicks(g, 60, 13)!;
       expect(wide.days.map((d) => d.to - d.from)).toEqual([22, 3]);
     });
+  });
+});
+
+// --- The cumulative weekly-budget overlay ------------------------------------
+
+/** A `sevenDay` window carrying just the fields the overlay reads. */
+const sevenDay = (estimate: LimitWindow["estimate"]): LimitWindow => ({
+  usedPercentage: 75,
+  resetsAt: 0,
+  resetsInSeconds: 0,
+  windowStartSec: 0,
+  estimate,
+  pace: null,
+});
+const estimate = (costBudgetUSD: number, tokenBudget: number) => ({
+  costBudgetUSD,
+  costRemainingUSD: 0,
+  tokenBudget,
+  tokenRemaining: 0,
+});
+
+describe("weeklyBudgetFor: which overlay the panel draws", () => {
+  const est = sevenDay(estimate(3520, 8_000_000_000));
+
+  test("Cost divides by costBudgetUSD, Tokens by tokenBudget", () => {
+    // Not "Tokens silently falls back to Cost": the two differ by six orders of
+    // magnitude here, so the wrong denominator is a flat line or a wall.
+    expect(weeklyBudgetFor(est, "cost", 300)).toBe(3520);
+    expect(weeklyBudgetFor(est, "tokens", 300)).toBe(8_000_000_000);
+  });
+
+  test("null lim / no sevenDay → the burn line (the project Stats tab's case)", () => {
+    expect(weeklyBudgetFor(null, "cost", 300)).toBeNull();
+  });
+
+  test("a window wider than a week → the burn line", () => {
+    // 7d exactly is still the overlay; a minute more is not.
+    expect(weeklyBudgetFor(est, "cost", WEEK_MINUTES)).toBe(3520);
+    expect(weeklyBudgetFor(est, "cost", WEEK_MINUTES + 1)).toBeNull();
+    expect(weeklyBudgetFor(est, "cost", 30 * 24 * 60)).toBeNull();
+  });
+
+  test("no estimate (usedPercentage still 0 early in a week) → the burn line", () => {
+    expect(weeklyBudgetFor(sevenDay(null), "cost", 300)).toBeNull();
+  });
+
+  test("a zero/non-finite budget is not a denominator", () => {
+    expect(weeklyBudgetFor(sevenDay(estimate(0, 0)), "cost", 300)).toBeNull();
+    expect(weeklyBudgetFor(sevenDay(estimate(0, 0)), "tokens", 300)).toBeNull();
+  });
+});
+
+describe("weekStartOf: reset instants march back in 7-day steps", () => {
+  const reset = ms("2026-08-11T00:00:00.000Z");
+  const derived = reset - WEEK_MS;
+  test("the current week is the 7 days below the reported reset", () => {
+    expect(weekStartOf(ms("2026-08-10T23:00:00.000Z"), reset, derived)).toBe(derived);
+    // Inclusive at its own start.
+    expect(weekStartOf(derived, reset, derived)).toBe(derived);
+  });
+  test("an instant a week earlier lands in the previous window", () => {
+    expect(weekStartOf(derived - 1, reset, derived)).toBe(reset - 2 * WEEK_MS);
+  });
+
+  test("an out-of-band clamp moves the boundary, and is never re-derived", () => {
+    // THE DEFECT this argument exists for: `weeklyWindowFor` clamps the weekly
+    // start forward to an out-of-band reset while `resetsAt` stays put, and the
+    // gauge's spend is measured from the CLAMPED start. Anything before it was
+    // discarded by Anthropic and must not join the week the gauge is counting.
+    const clamped = ms("2026-08-09T00:00:00.000Z"); // 2 days below the reset
+    expect(weekStartOf(clamped, reset, clamped)).toBe(clamped);
+    expect(weekStartOf(clamped + 3600_000, reset, clamped)).toBe(clamped);
+    // The cut-off remainder is its own window, not the live one.
+    expect(weekStartOf(clamped - 1, reset, clamped)).toBe(derived);
+    expect(weekStartOf(derived - 1, reset, clamped)).toBe(reset - 2 * WEEK_MS);
+  });
+});
+
+describe("evenBurnPct: the diagonal the shading is measured against", () => {
+  const start = ms("2026-08-04T00:00:00.000Z");
+  const end = start + WEEK_MS;
+  test("0 at the window's start, 100 at its end, 50 at the midpoint", () => {
+    expect(evenBurnPct(start, start, end)).toBeCloseTo(0, 10);
+    expect(evenBurnPct(end, start, end)).toBeCloseTo(100, 10);
+    expect(evenBurnPct(start + WEEK_MS / 2, start, end)).toBeCloseTo(50, 10);
+    // A day in is a seventh of the week — the whole judgment the shading makes.
+    expect(evenBurnPct(start + 86_400_000, start, end)).toBeCloseTo(100 / 7, 10);
+  });
+  test("a clamped week spends the same 100% over a shorter span", () => {
+    // An out-of-band clamp two days before the reset: even burn still reaches
+    // 100 AT the reset, not at `weekStart + 7d` (which is past it).
+    const shortEnd = start + 2 * 86_400_000;
+    expect(evenBurnPct(shortEnd, start, shortEnd)).toBeCloseTo(100, 10);
+    expect(evenBurnPct(start + 86_400_000, start, shortEnd)).toBeCloseTo(50, 10);
+  });
+});
+
+describe("weeklyOverlayFor: the one seam between /api/limits and the overlay", () => {
+  const RESET_SEC = Math.floor(ms("2026-08-11T00:00:00.000Z") / 1000);
+  const START_SEC = RESET_SEC - 7 * 24 * 3600;
+  const limits = (w: Partial<LimitWindow> | null): Limits =>
+    ({
+      snapshot: w && {
+        sevenDay: {
+          usedPercentage: 78,
+          resetsAt: RESET_SEC,
+          resetsInSeconds: 3600,
+          windowStartSec: START_SEC,
+          estimate: estimate(3520, 8_000_000_000),
+          pace: null,
+          ...w,
+        },
+      },
+    }) as unknown as Limits;
+
+  test("seconds become ms — both the reset and the effective week start", () => {
+    // Dropping either `* 1000` puts every column in a week ~55 years in the
+    // past, which is invisible to every other assertion in this file.
+    const o = weeklyOverlayFor(limits({}), "cost", 360)!;
+    expect(o.resetMs).toBe(RESET_SEC * 1000);
+    expect(o.weekStartMs).toBe(START_SEC * 1000);
+  });
+
+  test("the week start is the SERVER's, not `resetMs − 7d`", () => {
+    const clamped = RESET_SEC - 2 * 24 * 3600;
+    const o = weeklyOverlayFor(limits({ windowStartSec: clamped }), "cost", 360)!;
+    expect(o.weekStartMs).toBe(clamped * 1000);
+    expect(o.weekStartMs).not.toBe(o.resetMs - WEEK_MS);
+  });
+
+  test("the anchor is the gauge's PRINTED integer", () => {
+    // The gauge renders `Math.round(usedPct)`; a raw 74.6 there and 75 on the
+    // gauge is exactly the disagreement the anchor exists to prevent.
+    expect(weeklyOverlayFor(limits({ usedPercentage: 74.6 }), "cost", 360)!.gaugePct).toBe(75);
+    expect(weeklyOverlayFor(limits({ usedPercentage: 78 }), "cost", 360)!.gaugePct).toBe(78);
+  });
+
+  test("the metric picks the denominator, and the three fallbacks return null", () => {
+    expect(weeklyOverlayFor(limits({}), "cost", 360)!.budget).toBe(3520);
+    expect(weeklyOverlayFor(limits({}), "tokens", 360)!.budget).toBe(8_000_000_000);
+    expect(weeklyOverlayFor(null, "cost", 360)).toBeNull(); // project Stats tab
+    expect(weeklyOverlayFor(limits(null), "cost", 360)).toBeNull(); // no snapshot
+    expect(weeklyOverlayFor(limits({}), "cost", 30 * 24 * 60)).toBeNull(); // > a week
+    expect(weeklyOverlayFor(limits({ estimate: null }), "cost", 360)).toBeNull(); // 0% week
+  });
+});
+
+describe("weekSegments: the anchor", () => {
+  const reset = ms("2026-08-11T00:00:00.000Z");
+  const weekStart = reset - WEEK_MS; // 2026-08-04T00:00Z
+  const BUDGET = 1000;
+  /** The un-clamped case: the effective start IS `reset − 7d`. */
+  const base = { budget: BUDGET, resetMs: reset, weekStartMs: weekStart, bucketMinutes: 60 };
+
+  /** `n` hourly columns of `perCol` each, starting `hoursIn` into the week. */
+  const grid5h = (hoursIn: number, n: number, perCol: number) => ({
+    starts: Array.from({ length: n }, (_, i) => weekStart + (hoursIn + i) * 3600_000),
+    totals: Array.from({ length: n }, () => perCol),
+  });
+
+  test("the last point IS the gauge percentage, the first IS the offset", () => {
+    // 5 hourly columns of $10 = $50 in-window = 5% of a $1000 budget, under a
+    // gauge reading 75% → the line has to run 70% → 75%, not 0% → 5%.
+    const { starts, totals } = grid5h(100, 5, 10);
+    const [seg] = weekSegments(starts, totals, { ...base, gaugePct: 75 });
+    expect(seg!.anchored).toBe(true);
+    expect(seg!.offset).toBeCloseTo(70, 10);
+    expect(seg!.cum[seg!.cum.length - 1]).toBeCloseTo(75, 10);
+    // The first point is the offset plus that column's own spend — the curve is
+    // read at each bucket's END, which is where the diagonal is read too.
+    expect(seg!.cum[0]).toBeCloseTo(71, 10);
+  });
+
+  test("a full weekly window runs 0% → the gauge", () => {
+    // Over a whole week our own spend ÷ the back-extrapolated budget IS the
+    // gauge, so the anchor is 0 and the line starts at the reset.
+    const { starts, totals } = grid5h(0, 10, 7.5); // $75 = 7.5% of $1000
+    const [seg] = weekSegments(starts, totals, { ...base, gaugePct: 7.5 });
+    expect(seg!.offset).toBeCloseTo(0, 10);
+    expect(seg!.cum[seg!.cum.length - 1]).toBeCloseTo(7.5, 10);
+  });
+
+  test("the offset clamps at 0 rather than driving the line negative", () => {
+    const { starts, totals } = grid5h(100, 5, 10); // 5% in-window
+    const [seg] = weekSegments(starts, totals, { ...base, gaugePct: 2 });
+    expect(seg!.offset).toBe(0);
+    expect(seg!.cum[0]).toBeCloseTo(1, 10);
+  });
+
+  test("Tokens mode is the same arithmetic against tokenBudget", () => {
+    const starts = [weekStart + 3600_000];
+    const [seg] = weekSegments(starts, [200_000_000], {
+      ...base,
+      budget: 8_000_000_000,
+      gaugePct: 40,
+    });
+    expect(seg!.offset).toBeCloseTo(37.5, 10); // 40 − 2.5
+    expect(seg!.cum[0]).toBeCloseTo(40, 10);
+  });
+});
+
+describe("weekSegments: the reset seam", () => {
+  const reset = ms("2026-08-11T00:00:00.000Z");
+  const weekStart = reset - WEEK_MS;
+  const BUDGET = 1000;
+  const base = { budget: BUDGET, resetMs: reset, weekStartMs: weekStart, bucketMinutes: 60 };
+
+  test("a window straddling a reset splits, and the new week starts at 0", () => {
+    // Three hourly columns before the seam and three after it. The whole of the
+    // new week is inside the window, so its in-window spend IS the week's spend
+    // and the anchor comes out 0 — the line drops to the axis and starts over.
+    const starts = [-3, -2, -1, 0, 1, 2].map((h) => weekStart + h * 3600_000);
+    const totals = [50, 50, 50, 10, 10, 10]; // the new week: $30 = 3% of $1000
+    const segs = weekSegments(starts, totals, { ...base, gaugePct: 3 });
+    expect(segs.length).toBe(2);
+    expect(segs[0]!.weekStart).toBe(weekStart - WEEK_MS);
+    expect(segs[1]!.weekStart).toBe(weekStart);
+    expect(segs.map((s) => [s.from, s.to])).toEqual([
+      [0, 2],
+      [3, 5],
+    ]);
+    // The older week has no recorded percentage to anchor to and is flagged for
+    // de-emphasis; the current one carries the gauge.
+    expect(segs[0]!.anchored).toBe(false);
+    expect(segs[0]!.partial).toBe(true);
+    expect(segs[0]!.offset).toBe(0);
+    expect(segs[0]!.cum[0]).toBeCloseTo(5, 10);
+    expect(segs[1]!.anchored).toBe(true);
+    expect(segs[1]!.offset).toBeCloseTo(0, 10);
+    expect(segs[1]!.cum[0]).toBeCloseTo(1, 10);
+    expect(segs[1]!.cum[2]).toBeCloseTo(3, 10);
+  });
+
+  test("`partial` tolerates one bucket of grid float, and nothing more", () => {
+    // The flag decides whether the older segment gets a diagonal at all, so its
+    // ONE-BUCKET tolerance has to be exercised strictly inside and outside.
+    // Exactly on the week start is the trivial case both a correct and a
+    // tolerance-free implementation agree on, so it is not the test.
+    const older = weekStart - WEEK_MS;
+    const segsOf = (firstOffsetMs: number) =>
+      weekSegments([older + firstOffsetMs, weekStart], [10, 10], { ...base, gaugePct: 1 });
+    expect(segsOf(0)[0]!.partial).toBe(false);
+    // Half a bucket in — the epoch-floored grid can't land on an arbitrary
+    // reset instant, so this is the ordinary "window opened at the week start"
+    // case and must not be de-emphasised.
+    expect(segsOf(30 * 60_000)[0]!.partial).toBe(false);
+    // Two whole buckets in: the window genuinely opened mid-week, and that
+    // segment's curve is rebased to 0 with nothing to compare it against.
+    expect(segsOf(2 * 3600_000)[0]!.partial).toBe(true);
+  });
+
+  test("the anchored segment's `weekEnd` is the RESET, an older one's is +7d", () => {
+    // What the even-burn diagonal reaches 100% at. A clamped live week is
+    // shorter than 7 days, so assuming `weekStart + WEEK_MS` would put the
+    // diagonal's 100% mark past the reset and read every week as under pace.
+    const clamped = reset - 2 * 86_400_000;
+    const segs = weekSegments([clamped - 3600_000, clamped], [10, 10], {
+      ...base,
+      weekStartMs: clamped,
+      gaugePct: 1,
+    });
+    expect(segs.map((s) => s.anchored)).toEqual([false, true]);
+    expect(segs[1]!.weekStart).toBe(clamped);
+    expect(segs[1]!.weekEnd).toBe(reset);
+    expect(segs[0]!.weekStart).toBe(weekStart);
+    expect(segs[0]!.weekEnd).toBe(weekStart + WEEK_MS);
+  });
+
+  test("pre-clamp spend is its own segment, never folded into the gauge's week", () => {
+    // THE BLOCKER. An out-of-band reset on 2026-08-09 with `resetsAt` still on
+    // the 11th: $100 spent 08-04→08-09 was discarded by Anthropic and is not in
+    // `usedPercentage`; $50 since gives a gauge of 50% on a $100 budget. Folding
+    // all $150 into the live segment makes its in-window share 150%, clamps the
+    // offset to 0 and ends the line at 150 — pinned flat along the 100% rule
+    // beside a gauge reading 50.
+    const clamped = ms("2026-08-09T00:00:00.000Z");
+    const starts = [ms("2026-08-08T00:00:00.000Z"), clamped, clamped + 3600_000];
+    const segs = weekSegments(starts, [100, 25, 25], {
+      budget: 100,
+      gaugePct: 50,
+      resetMs: reset,
+      weekStartMs: clamped,
+      bucketMinutes: 60,
+    });
+    expect(segs.length).toBe(2);
+    expect(segs[0]!.anchored).toBe(false);
+    expect(segs[1]!.anchored).toBe(true);
+    // The live segment holds only post-clamp spend ($50 = 50% of the budget),
+    // so the offset is 0 and the line ends ON the gauge rather than at 150.
+    expect(segs[1]!.offset).toBeCloseTo(0, 10);
+    expect(segs[1]!.cum[segs[1]!.cum.length - 1]).toBeCloseTo(50, 10);
   });
 });

@@ -147,6 +147,18 @@ export interface LimitWindow {
   usedPercentage: number;
   resetsAt: number;
   resetsInSeconds: number;
+  /**
+   * Epoch-SECONDS start of the window `usedPercentage` was measured over —
+   * `fiveHourWindowFor` / `weeklyWindowFor`'s EFFECTIVE start, which on the
+   * weekly window is `max(resetsAt − 7 d, weeklyWindowStartISO)`.
+   *
+   * A client that needs the window's start must read this and never re-derive
+   * `resetsAt − span`: an out-of-band reset clamps the weekly start forward
+   * without moving `resetsAt`, and the spend before the clamp is not in
+   * `usedPercentage` either. Re-deriving puts a chart's own arithmetic on a
+   * wider window than the gauge it is drawn beside.
+   */
+  windowStartSec: number;
   estimate: LimitEstimate | null;
   pace: Pace | null;
 }

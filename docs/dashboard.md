@@ -130,7 +130,9 @@ sum of the subtree, and the whole tree reconciles to the flat total. The header 
 month / all-time cost stats (tokens in the tooltip), with a visible warning
 banner when the unknown-model (unpriced) bucket is non-empty. Above the tabs, a
 **realtime usage-limits** panel spans the full width under the live/by-model
-row: one panel, three columns — the 5-hour gauge, a Fable-5 weekly card, and
+row (the **By model over time** half of that row is the same chart the project
+page's *Stats* tab draws, described with it below — including the cumulative
+weekly-budget line, which draws *here* and not there): one panel, three columns — the 5-hour gauge, a Fable-5 weekly card, and
 the weekly (7-day) card, which gets the widest column because it draws a full
 week of buckets. Each keeps its own key (the "where it is heading" mark is
 coloured by that window's own usage, so one shared key could only be right
@@ -361,6 +363,40 @@ on a local `:00`, and a label sits on the first column to reach its boundary
 (within one bucket of it). Every other window keeps the five `HH:MM` quartile
 labels, including a 1h window that happens to straddle midnight: two weekday
 names on a one-hour chart say less than the five timestamps they would replace.
+
+*The line over the columns* — on **the overview's copy of this chart**, which is
+the only place it draws; this project-scoped one never does (below) — is the
+**cumulative share of the weekly budget**, restarting at each weekly reset, on a
+fixed 0-100% right axis, with the **even-burn diagonal** it would follow if the
+week were spent at a constant rate and the region above that diagonal shaded. On
+a window shorter than a week it does not start at zero: it starts where the week
+already stood when the window opened (`offset = gauge% − in-window spend ÷ budget
+× 100`, clamped ≥ 0), so its right-hand end reads the **same integer the WEEKLY ·
+ALL MODELS gauge shows** — *unless* in-window spend already exceeds the gauge,
+where that clamp binds and the line reads high rather than dipping below the
+axis. Both figures are measured over the week's **effective** start, which
+`/api/limits` ships as `sevenDay.windowStartSec` precisely so the line cannot
+re-derive a wider one (an out-of-band reset clamps the start forward without
+moving `resetsAt`). The full argument for the anchor — why it lands, why the
+level is **never re-derived from spend** while the gauge is available, and what
+the clamp costs — is written once, in `weekSegments`' docblock (`src/series.ts`);
+everything else points there.
+
+A ≤7d window that **straddles a reset** is split into segments; the line drops to
+0 at the seam, and only the current week's segment is anchored. An older week's
+`used %` was never recorded anywhere, so a segment the window opens *into* is
+rebased to 0 and drawn de-emphasised with **no diagonal and no shading** — a
+rebased curve cannot be judged against an absolute position in the week. One that
+opens exactly *on* a week's start is not rebased and keeps both. Cost divides by
+`costBudgetUSD` and Tokens by `tokenBudget`, never one by the other.
+
+**Three states fall back to the old `$/h` (or `tok/h`) burn line** and its weekly
+pace reference, all of them ordinary: a window **wider than a week** (the line
+would be four sawteeth with one anchor), a week whose `usedPercentage` is still
+0 (`estimateLimit` returns no budget to divide by), and **this project-scoped
+copy of the chart**, which is passed no limits at all — an account-wide gauge
+says nothing about one project's series, and anchoring one project's columns to
+it would have the line claim that project alone had consumed the whole week.
 
 A window picked here is
 the window on the front page and vice versa (one `overviewWindow` key), but a

@@ -887,9 +887,8 @@ export function buildLimits(
   // The 5-hour window's own consumption (a different, shorter span than
   // weekly). Through `fiveHourWindowFor` so this figure and the `?window=
   // fivehour` series are anchored by one piece of arithmetic, not two.
-  const fiveHourUsage = snap?.fiveHour
-    ? store.usageSince(fiveHourWindowFor(snap, nowSec).startIso)
-    : null;
+  const fiveHourWindow = fiveHourWindowFor(snap, nowSec);
+  const fiveHourUsage = snap?.fiveHour ? store.usageSince(fiveHourWindow.startIso) : null;
 
   // A window whose reset has passed describes the PREVIOUS window — its
   // percentage is meaningless now, so drop it rather than show ghost data
@@ -905,12 +904,17 @@ export function buildLimits(
     usage: { costUSD: number; totalTokens: number } | null,
     windowSeconds: number,
     burnLookbackSeconds: number,
-    // Narrowed accounting-window start (weekly `weeklyWindowStartISO` override).
-    // When set, the burn slice can't reach before it: after an out-of-band
-    // reset, `usage`/`used_percentage` count only post-reset spend, so a slice
-    // that reached back into the discarded pre-reset spend would read hotter
-    // than the gauge it's pacing. The Fable path caps the same way.
-    accountingStartSec?: number,
+    // The window's EFFECTIVE start — `fiveHourWindowFor`/`weeklyWindowFor`'s,
+    // i.e. the weekly one already clamped by any `weeklyWindowStartISO`
+    // override. It does two jobs, and both want the clamped figure:
+    //   * it caps the burn slice, which can't reach before it — after an
+    //     out-of-band reset `usage`/`used_percentage` count only post-reset
+    //     spend, so a slice reaching back into the discarded pre-reset spend
+    //     would read hotter than the gauge it's pacing (the Fable path caps the
+    //     same way);
+    //   * it ships on the payload, so a client drawing over this window uses
+    //     the start the percentage was measured over instead of re-deriving one.
+    windowStartSec: number,
     /**
      * The hour-by-hour model for this window, given the back-extrapolated
      * budget. Only `sevenDay` passes one (see the call site); a window without
@@ -935,14 +939,15 @@ export function buildLimits(
       ? estimateLimit(usage.costUSD, usage.totalTokens, w.usedPercentage)
       : null;
     const resetsInSeconds = Math.max(0, w.resetsAt - nowSec);
-    const elapsedForBurn =
-      accountingStartSec !== undefined
-        ? Math.min(windowSeconds - resetsInSeconds, nowSec - accountingStartSec)
-        : windowSeconds - resetsInSeconds;
+    // The two terms are equal for an UN-narrowed window: its start is
+    // `resetsAt − span`, and the guard above has already dropped a reset that
+    // has passed. So the `min` only ever bites on a clamped weekly window.
+    const elapsedForBurn = Math.min(windowSeconds - resetsInSeconds, nowSec - windowStartSec);
     return {
       usedPercentage: w.usedPercentage,
       resetsAt: w.resetsAt,
       resetsInSeconds,
+      windowStartSec,
       estimate,
       pace: computePace({
         usedPercentage: w.usedPercentage,
@@ -995,6 +1000,7 @@ export function buildLimits(
           fiveHourUsage,
           FIVE_HOUR_SECONDS,
           RECENT_BURN_FIVE_HOUR_SECONDS,
+          fiveHourWindow.startSec,
         ),
         /**
          * The only MEASURED window carrying an hour-by-hour projection (the

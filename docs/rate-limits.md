@@ -584,6 +584,16 @@ week burned in two days and a week burned evenly draw the identical bar. So
 time across the real reset-to-reset window, y is 0–100 % of the limit, and the
 curve is cumulative spend. A flat stretch is a pause; a steep one is a burst.
 
+The overview's **By model over time** chart now asks the same *question* over its
+model columns, anchored to the same number — see
+[the dashboard page](./dashboard.md) — but it is not the same curve, and the two
+land on the gauge by different means. This card's cumulative series is scaled
+**proportionally** (`(acc / total) * used`), so its head is the gauge by
+construction. The overview's adds a fixed **offset** (`gauge% − in-window share`)
+that is **clamped at 0**, so a window whose own in-window spend already exceeds
+the gauge ends above it instead; `test/series.test.ts` pins exactly that case.
+Neither ever re-derives the percentage from spend while the gauge is available.
+
 The weekly card is the full treatment; the other two differ only in the options
 `whenChart()` is handed, never in card-specific drawing or text code:
 

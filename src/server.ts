@@ -2192,6 +2192,30 @@ export const INDEX_HTML = `<!doctype html>
   .series-dayname { fill: var(--muted); font-size: 10px; font-weight: 600; }
   .series-hourtick { fill: var(--muted); font-size: 9px; }
   .series-pace-lbl { fill: var(--muted); font-size: 9px; }
+  /* The cumulative weekly-budget overlay that replaces the burn line on any
+     window the weekly gauge can anchor (see drawWeeklyPctOverlay): the line
+     itself, the even-burn diagonal it is judged against, the shading between
+     them, and the dashed rule where a weekly reset falls inside the window. */
+  .series-cum { fill: none; stroke: var(--fg); stroke-width: 1.7;
+    stroke-linejoin: round; stroke-linecap: round; opacity: .9; }
+  .series-cum-filling { opacity: .3; stroke-dasharray: 3 3; }
+  .series-even { stroke: var(--fg); stroke-width: 1; stroke-dasharray: 3 3; opacity: .45; }
+  /* The only text on either chart drawn INSIDE the plot rather than in a
+     margin, so it needs the panel colour knocked out behind it — over a run of
+     stacked columns the bare glyphs are unreadable. */
+  .series-even-lbl { fill: var(--muted); font-size: 9.5px;
+    stroke: var(--panel); stroke-width: 3.5px; paint-order: stroke; }
+  /* Time spent ahead of an even burn — the only mark on the chart that is a
+     judgment, hence the danger hue, kept faint enough to read the columns
+     through. */
+  .series-ahead { fill: var(--danger); opacity: .14; stroke: none; }
+  .series-seam { stroke: var(--warn); stroke-width: 1; stroke-dasharray: 2 3; opacity: .75; }
+  /* The overlay sits ON TOP of the columns, whose <title> tooltips are the only
+     way to read a bucket's per-model split — so none of its marks may swallow a
+     hover. The shading is the one that would hurt: it covers whole runs of the
+     plot, and it is the mark carrying the least information. */
+  .series-cum, .series-even, .series-even-lbl, .series-ahead, .series-seam {
+    pointer-events: none; }
   /* The stat tiles under the chart reuse the .card system but sit tighter.
      auto-fit: one 4-across row in the wide main column, 2×2 on small screens. */
   .stat-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));

@@ -56,6 +56,7 @@ import {
 import {
   cacheHitRatio,
   dayAxisTicks,
+  evenBurnPct,
   fillingFlags,
   firstBucketPartial,
   fmtMsgsPerMin,
@@ -68,8 +69,11 @@ import {
   smoothingSpanMinutes,
   smoothingWindowBuckets,
   sumSettled,
+  weeklyOverlayFor,
+  weekSegments,
   type BucketComponents,
   type DayAxis,
+  type WeekSegment,
 } from "./series";
 import { countAxis } from "./concurrency";
 // The subagent DRILL-DOWN SHEET lives in its own module for the same reason the
@@ -1136,6 +1140,13 @@ function rateNotes(p: Pace): HTMLElement[] {
 }
 
 /**
+ * What the 0→100% diagonal is called, on BOTH charts that draw one — the weekly
+ * card's key mark and the series panel's in-plot caption. The docs' claim is
+ * that the two say the same thing, so they read from one string.
+ */
+export const EVEN_BURN_LABEL = "even burn to the reset";
+
+/**
  * Plot-area height of the weekly burn-up chart, in px (== viewBox units). The
  * card is ~700px wide at full span, so this is a ~10:1 box — enough to read a
  * plateau against a climb without the card growing taller than the two it sits
@@ -1619,7 +1630,7 @@ export function whenChart(
   );
   marks.push({
     kind: "evenburn",
-    label: "even burn to the reset",
+    label: EVEN_BURN_LABEL,
     color: "var(--fg)",
     opacity: "0.3",
     dash: "3 3",
@@ -3023,6 +3034,209 @@ function drawXAxis(
 }
 
 /**
+ * How much room the "even burn to the reset" caption needs, in viewBox units.
+ *
+ * Measured in the running dashboard with `getComputedTextLength()` on the real
+ * `.series-even-lbl` rule (9.5px): 101.98 units, so 104 leaves ~1 unit of gutter
+ * each side. Below that the caption is dropped rather than squeezed — it is
+ * centred on its segment, and a segment narrower than the words would push them
+ * over the reset seam and the right-axis ticks. Units cancel with
+ * `DAY_NAME_MIN_UNITS`' reasoning: `W` is floored at `CHART_MIN_WIDTH` and
+ * everything below that scales down together.
+ */
+const EVEN_BURN_LBL_MIN_UNITS = 104;
+
+/**
+ * The cumulative weekly-budget overlay: one line per weekly window, each rising
+ * from where that week already stood to where it stands now, on a FIXED 0-100%
+ * right axis (the columns keep their own left axis).
+ *
+ * Three marks per segment, in back-to-front order:
+ *   * the even-burn diagonal — `100 × (t − weekStart) ÷ WEEK` — which is where
+ *     the line would run if the week were spent at a constant rate;
+ *   * the region where cumulative runs ABOVE that diagonal, shaded: time spent
+ *     ahead of pace, which is the whole question the gauge answers in words;
+ *   * the line itself, solid to the last settled bucket and dimmed/dashed across
+ *     the still-filling tail, exactly as the burn line already splits.
+ *
+ * A ≤7d window can straddle a weekly reset, so each segment is drawn against
+ * ITS OWN week: the line drops to 0 at the seam and starts over, and only the
+ * current week's segment carries the gauge anchor — `weekSegments` (series.ts)
+ * holds the full statement of that anchor and of its clamp.
+ *
+ * WHICH SEGMENTS ARE JUDGED. The diagonal and the shading are a comparison
+ * against an ABSOLUTE position in the week, so they may only be drawn over a
+ * curve that is itself absolute. The anchored segment is (the offset puts it
+ * where the week really stands) and so is an older week the window happens to
+ * open exactly at (it truly starts at 0). A `partial` segment is not: its curve
+ * was rebased to 0 because that week's `used %` was never recorded, so a week
+ * that ended over budget would read as far under pace. It gets its curve, dimmed
+ * — and nothing to measure it against.
+ *
+ * Both endpoints of a judged segment's diagonal are read at a bucket's END,
+ * because the cumulative line at column `i` already includes the whole of bucket
+ * `i`; that makes the shaded region exactly the area between the two marks as
+ * drawn. The endpoints are then extended half a column each way along that same
+ * line, so the diagonal spans the segment's full width instead of stopping short
+ * of both edges — and so a ONE-COLUMN segment draws a diagonal rather than a
+ * zero-length line. `yR` clamps to 0-100, so a week already over budget — or a
+ * gauge reporting over 100 — flattens along the top rather than escaping the
+ * plot.
+ *
+ * Unlike the burn line this draws EVERY column, including a partial oldest
+ * bucket (`firstBucketPartial`). That exclusion exists because a short bucket
+ * averaged over a full span understates a RATE; a running sum has no such
+ * distortion, and the gauge anchor absorbs whatever the edge holds.
+ */
+export function drawWeeklyPctOverlay(
+  svg: SVGElement,
+  o: {
+    segments: WeekSegment[];
+    startsMs: number[];
+    bucketMinutes: number;
+    lastSettledIdx: number;
+    padL: number;
+    padR: number;
+    padT: number;
+    plotH: number;
+    W: number;
+    step: number;
+  },
+): void {
+  const { padL, padR, padT, plotH, W, step } = o;
+  const xAt = (i: number) => padL + i * step + step / 2;
+  const yR = (v: number) => padT + plotH - (Math.min(100, Math.max(0, v)) / 100) * plotH;
+  const bucketMs = o.bucketMinutes * 60_000;
+
+  for (const t of [25, 50, 75, 100]) {
+    const lbl = svgEl("text", {
+      class: "series-axis-r",
+      x: String(W - padR + 3),
+      y: String(yR(t) + 3),
+      "text-anchor": "start",
+    });
+    lbl.textContent = `${t}%`;
+    svg.append(lbl);
+  }
+
+  o.segments.forEach((seg, gi) => {
+    // One wrapper per segment so the de-emphasis multiplies into every mark at
+    // once instead of being repeated on six elements.
+    const g = svgEl("g");
+    if (!seg.anchored) g.setAttribute("opacity", seg.partial ? "0.45" : "0.75");
+
+    if (gi > 0) {
+      const x = padL + seg.from * step;
+      g.append(
+        svgEl("line", {
+          class: "series-seam",
+          x1: String(x),
+          y1: String(padT),
+          x2: String(x),
+          y2: String(padT + plotH),
+        }),
+      );
+    }
+
+    // A rebased curve carries no comparison — see the docblock. `weekSegments`
+    // only ever sets `partial` on an un-anchored segment, so this covers the
+    // anchored one without naming it.
+    const judged = !seg.partial;
+    const evenAtMs = (ms: number) => evenBurnPct(ms, seg.weekStart, seg.weekEnd);
+    const evenAt = (i: number) => evenAtMs(o.startsMs[i]! + bucketMs);
+    if (judged) {
+      g.append(
+        svgEl("line", {
+          class: "series-even",
+          x1: String(padL + seg.from * step),
+          y1: String(yR(evenAtMs(o.startsMs[seg.from]! + bucketMs / 2))),
+          x2: String(padL + (seg.to + 1) * step),
+          y2: String(yR(evenAtMs(o.startsMs[seg.to]! + bucketMs * 1.5))),
+        }),
+      );
+    }
+
+    const top: string[] = [];
+    const base: string[] = [];
+    let ahead = false;
+    for (let i = seg.from; i <= seg.to; i++) {
+      const c = seg.cum[i - seg.from]!;
+      const e = evenAt(i);
+      if (c > e) ahead = true;
+      top.push(`${xAt(i).toFixed(1)},${yR(c).toFixed(1)}`);
+      base.push(`${xAt(i).toFixed(1)},${yR(Math.min(c, e)).toFixed(1)}`);
+    }
+    // No zero-area polygon on a week that was never ahead of pace: an empty
+    // `<polygon>` is still an element, and one that ever lost its fill rule
+    // paints solid black (which is what the stylesheet guard is for).
+    if (judged && ahead && top.length > 1)
+      g.append(
+        svgEl("polygon", {
+          class: "series-ahead",
+          points: top.concat([...base].reverse()).join(" "),
+        }),
+      );
+
+    if (top.length === 1) {
+      // A ONE-COLUMN segment: the first bucket of every new week, so it is the
+      // anchored segment for a whole bucket after each reset. A 2-point polyline
+      // draws nothing, which would leave the overlay's whole point invisible —
+      // give it a column-wide tick at its level instead.
+      const y = yR(seg.cum[0]!).toFixed(1);
+      g.append(
+        svgEl("line", {
+          class:
+            seg.from > o.lastSettledIdx ? "series-cum series-cum-filling" : "series-cum",
+          x1: String((padL + seg.from * step + step * 0.2).toFixed(1)),
+          y1: y,
+          x2: String((padL + (seg.to + 1) * step - step * 0.2).toFixed(1)),
+          y2: y,
+        }),
+      );
+    } else {
+      const solid: string[] = [];
+      const tail: string[] = [];
+      for (let i = seg.from; i <= seg.to; i++) {
+        const s = top[i - seg.from]!;
+        if (i <= o.lastSettledIdx) solid.push(s);
+        if (i >= o.lastSettledIdx) tail.push(s);
+      }
+      if (solid.length > 1)
+        g.append(svgEl("polyline", { class: "series-cum", points: solid.join(" ") }));
+      if (tail.length > 1)
+        g.append(
+          svgEl("polyline", { class: "series-cum series-cum-filling", points: tail.join(" ") }),
+        );
+    }
+
+    // One caption, and it belongs to the ANCHORED segment (never "the last one",
+    // which is only the same thing while the columns run to now): mid-segment
+    // and BELOW the diagonal, the one placement that clears both the curve
+    // (cumulative sits above the diagonal whenever the week is ahead of pace)
+    // and the right-axis ticks. Early in a week the diagonal runs along the plot
+    // floor, where "below" would put the label on top of the x-axis labels — so
+    // it flips above the diagonal rather than leaving the plot.
+    if (seg.anchored && (seg.to - seg.from + 1) * step >= EVEN_BURN_LBL_MIN_UNITS) {
+      const mid = Math.round((seg.from + seg.to) / 2);
+      const dy = yR(evenAt(mid));
+      const below = dy + 12;
+      const lbl = svgEl("text", {
+        class: "series-even-lbl",
+        x: String(xAt(mid)),
+        y: String(
+          below <= padT + plotH - 3 ? below : Math.min(padT + plotH - 3, Math.max(padT + 9, dy - 5)),
+        ),
+        "text-anchor": "middle",
+      });
+      lbl.textContent = EVEN_BURN_LABEL;
+      g.append(lbl);
+    }
+
+    svg.append(g);
+  });
+}
+
+/**
  * `opts` is what the project page's Stats tab needs to reuse this panel as-is
  * for ONE project — it draws the same chart from the same route, just with
  * `project=` on the query:
@@ -3123,8 +3337,9 @@ function renderSeriesPanel(
   const W = chartWidth(opts.width, { fraction: opts.fraction ?? 0.5, gaps: opts.gaps });
   const H = 220;
   const padL = 44;
-  // Wider than PR 1's 6px: the PR 2 burn-rate overlay hangs its own $/h (or
-  // tokens/h) tick labels off the right edge, so reserve room for them.
+  // Wider than PR 1's 6px: the right-hand overlay hangs its own tick labels off
+  // the right edge — `25%…100%` on the cumulative path, `$/h` (or tokens/h)
+  // figures on the burn-line fallback. 34 covers the wider of the two.
   const padR = 34;
   const padT = 8;
   const plotW = W - padL - padR;
@@ -3243,15 +3458,16 @@ function renderSeriesPanel(
     svg.append(g);
   });
 
-  // --- PR 2 burn-rate overlay --------------------------------------------
-  // Convert each bucket's metric total to a per-hour rate, smooth it over the
-  // trailing ~15 min of buckets, and draw it as a line on its OWN right-hand
-  // axis (independent of the columns' left axis). In Cost mode the units are
-  // $/h and the dotted reference is the 5h session's sustainable spend
-  // (pace.allowanceUSDPerHour); in Tokens mode they're tokens/h against
-  // allowanceTokensPerHour — so the overlay stays meaningful under both
-  // toggles. The line uses a neutral foreground stroke (never a model color)
-  // to read as "a different kind of thing" from the stacked columns.
+  // --- Right-hand overlay ------------------------------------------------
+  // A line on its OWN right-hand axis, independent of the columns' left one.
+  // Which line depends on what the weekly gauge can tell us (see
+  // `weeklyBudgetFor`): normally the cumulative share of the WEEKLY BUDGET, and
+  // where that is unavailable the smoothed $/h (or tokens/h) burn rate this
+  // panel drew before. Either way it is a neutral foreground stroke, never a
+  // model color, so it reads as "a different kind of thing" from the columns.
+  //
+  // The smoothing below feeds BOTH the fallback line and the `$/h now` tile, so
+  // it is computed either way.
   // The dense grid floors the oldest slot below `sinceIso`, so its first bucket
   // covers less than a full span — a partial edge that would understate the
   // smoothed rate and mis-weight the stat denominators. Detect it once and
@@ -3273,88 +3489,125 @@ function renderSeriesPanel(
   const settled = settledIndices(filling, dropFirst);
   const lastSettledIdx = settled.length ? settled[settled.length - 1]! : -1;
 
-  // Reference line = the already-fetched weekly pace allowance (never re-derived).
-  // The 5h session pace churns too fast to be a useful reference for an hourly
-  // burn-rate chart; the weekly allowance is the steadier, more relevant target.
-  // Server staleness rules already null out `pace`, so absent = no line.
-  const pace = lim?.snapshot?.sevenDay?.pace ?? null;
-  const refValue = pace
-    ? overviewMetric === "cost"
-      ? pace.allowanceUSDPerHour
-      : pace.allowanceTokensPerHour
-    : null;
-
-  // Right axis spans both the smoothed line's peak and the reference line, so
-  // neither ever clips off the top. Null points (an excluded partial first
-  // bucket) don't contribute to the peak.
-  const smoothPeak = smoothed.reduce<number>((m, v) => (v !== null && v > m ? v : m), 0);
-  const rScale = chartScale([Math.max(smoothPeak, refValue ?? 0)], 3);
-  const rMax = rScale.max || 1;
-  const yFor = (v: number) => padT + plotH - Math.min(1, v / rMax) * plotH;
   // Rate label: "$1.20/h" in Cost mode, "1.2M tok/h" in Tokens mode — the same
   // `tok/h` unit convention paceNotes uses (item 4), never a bare "1.2M/h".
+  // Used by the fallback line AND the "$/h now" tile, so it lives out here.
   const fmtRate = (v: number) =>
     overviewMetric === "cost" ? `${formatUsd(v)}/h` : `${formatTokens(v)} tok/h`;
 
-  // Right-axis ticks (value only; the "/h" unit rides on the pace label).
-  for (const t of rScale.ticks) {
-    if (t <= 0) continue;
-    const lbl = svgEl("text", {
-      class: "series-axis-r",
-      x: String(W - padR + 3),
-      y: String(yFor(t) + 3),
-      "text-anchor": "start",
-    });
-    lbl.textContent = overviewMetric === "cost" ? formatUsd(t) : formatTokens(t);
-    svg.append(lbl);
-  }
+  // Budget (Cost → `costBudgetUSD`, Tokens → `tokenBudget`, matching
+  // `colTotals`' units), the gauge's printed integer, the reset and the week's
+  // EFFECTIVE start — one seam, testable, one null check here.
+  const overlay = weeklyOverlayFor(lim, overviewMetric, data.windowMinutes);
+  // The clause the `.series-note` uses to describe whichever line got drawn.
+  let lineNote: string;
 
-  if (refValue !== null && refValue > 0) {
-    const y = yFor(refValue);
-    svg.append(
-      svgEl("line", {
-        class: "series-pace",
-        x1: String(padL),
-        y1: String(y),
-        x2: String(W - padR),
-        y2: String(y),
+  if (overlay) {
+    drawWeeklyPctOverlay(svg, {
+      segments: weekSegments(bucketStarts, colTotals, {
+        ...overlay,
+        bucketMinutes: data.bucketMinutes,
       }),
-    );
-    const lbl = svgEl("text", {
-      class: "series-pace-lbl",
-      x: String(W - padR - 2),
-      y: String(Math.max(padT + 8, y - 3)),
-      "text-anchor": "end",
+      startsMs: bucketStarts,
+      bucketMinutes: data.bucketMinutes,
+      lastSettledIdx,
+      padL,
+      padR,
+      padT,
+      plotH,
+      W,
+      step,
     });
-    lbl.textContent = `weekly pace ${fmtRate(refValue)}`;
-    svg.append(lbl);
-  }
+    lineNote =
+      "line = share of the weekly budget used, restarting at each reset · " +
+      `dotted = ${EVEN_BURN_LABEL}`;
+  } else {
+    const sevenDay = lim?.snapshot?.sevenDay ?? null;
+    // Reference line = the already-fetched weekly pace allowance (never re-derived).
+    // The 5h session pace churns too fast to be a useful reference for an hourly
+    // burn-rate chart; the weekly allowance is the steadier, more relevant target.
+    // Server staleness rules already null out `pace`, so absent = no line.
+    const pace = sevenDay?.pace ?? null;
+    const refValue = pace
+      ? overviewMetric === "cost"
+        ? pace.allowanceUSDPerHour
+        : pace.allowanceTokensPerHour
+      : null;
 
-  // "x,y" for every non-null smoothed point (the excluded partial first bucket,
-  // if any, is null and simply absent).
-  const pts = smoothed
-    .map((v, i) =>
-      v === null
-        ? null
-        : { i, s: `${(padL + i * step + step / 2).toFixed(1)},${yFor(v).toFixed(1)}` },
-    )
-    .filter((p): p is { i: number; s: string } => p !== null);
-  // Solid up to the last settled bucket; the still-filling tail is drawn dimmed
-  // and dashed (matching the freshness shading's language), because its trailing
-  // value is artificially depressed while remote rows are still landing. This
-  // keeps the line's live end from disagreeing with the "$/h now" tile, which
-  // deliberately stops at the last settled bucket (item 5).
-  const solidPts = pts.filter((p) => p.i <= lastSettledIdx).map((p) => p.s);
-  const fillingPts = pts.filter((p) => p.i >= lastSettledIdx).map((p) => p.s);
-  if (solidPts.length > 1)
-    svg.append(svgEl("polyline", { class: "series-burn", points: solidPts.join(" ") }));
-  if (fillingPts.length > 1)
-    svg.append(
-      svgEl("polyline", {
-        class: "series-burn series-burn-filling",
-        points: fillingPts.join(" "),
-      }),
-    );
+    // Right axis spans both the smoothed line's peak and the reference line, so
+    // neither ever clips off the top. Null points (an excluded partial first
+    // bucket) don't contribute to the peak.
+    const smoothPeak = smoothed.reduce<number>((m, v) => (v !== null && v > m ? v : m), 0);
+    const rScale = chartScale([Math.max(smoothPeak, refValue ?? 0)], 3);
+    const rMax = rScale.max || 1;
+    const yFor = (v: number) => padT + plotH - Math.min(1, v / rMax) * plotH;
+
+    // Right-axis ticks (value only; the "/h" unit rides on the pace label).
+    for (const t of rScale.ticks) {
+      if (t <= 0) continue;
+      const lbl = svgEl("text", {
+        class: "series-axis-r",
+        x: String(W - padR + 3),
+        y: String(yFor(t) + 3),
+        "text-anchor": "start",
+      });
+      lbl.textContent = overviewMetric === "cost" ? formatUsd(t) : formatTokens(t);
+      svg.append(lbl);
+    }
+
+    if (refValue !== null && refValue > 0) {
+      const y = yFor(refValue);
+      svg.append(
+        svgEl("line", {
+          class: "series-pace",
+          x1: String(padL),
+          y1: String(y),
+          x2: String(W - padR),
+          y2: String(y),
+        }),
+      );
+      const lbl = svgEl("text", {
+        class: "series-pace-lbl",
+        x: String(W - padR - 2),
+        y: String(Math.max(padT + 8, y - 3)),
+        "text-anchor": "end",
+      });
+      lbl.textContent = `weekly pace ${fmtRate(refValue)}`;
+      svg.append(lbl);
+    }
+
+    // "x,y" for every non-null smoothed point (the excluded partial first bucket,
+    // if any, is null and simply absent).
+    const pts = smoothed
+      .map((v, i) =>
+        v === null
+          ? null
+          : { i, s: `${(padL + i * step + step / 2).toFixed(1)},${yFor(v).toFixed(1)}` },
+      )
+      .filter((p): p is { i: number; s: string } => p !== null);
+    // Solid up to the last settled bucket; the still-filling tail is drawn dimmed
+    // and dashed (matching the freshness shading's language), because its trailing
+    // value is artificially depressed while remote rows are still landing. This
+    // keeps the line's live end from disagreeing with the "$/h now" tile, which
+    // deliberately stops at the last settled bucket (item 5).
+    const solidPts = pts.filter((p) => p.i <= lastSettledIdx).map((p) => p.s);
+    const fillingPts = pts.filter((p) => p.i >= lastSettledIdx).map((p) => p.s);
+    if (solidPts.length > 1)
+      svg.append(svgEl("polyline", { class: "series-burn", points: solidPts.join(" ") }));
+    if (fillingPts.length > 1)
+      svg.append(
+        svgEl("polyline", {
+          class: "series-burn series-burn-filling",
+          points: fillingPts.join(" "),
+        }),
+      );
+    lineNote =
+      `line = ${overviewMetric === "cost" ? "$/h" : "tok/h"} burn (${
+        winBuckets > 1
+          ? `${smoothingSpanMinutes(data.bucketMinutes)}-min smoothed`
+          : "per-bucket rate"
+      })`;
+  }
 
   drawXAxis(svg, {
     startsMs: bucketStarts,
@@ -3378,11 +3631,13 @@ function renderSeriesPanel(
       // Bucket size only ever lives here.
       `${opts.heading ? "" : `${seriesWindowLabel()} · `}${
         data.bucketMinutes % 60 === 0 ? `${data.bucketMinutes / 60}h` : `${data.bucketMinutes}-min`
-      } buckets · ` +
-        `line = ${overviewMetric === "cost" ? "$/h" : "tok/h"} burn (${
-          winBuckets > 1 ? `${smoothingSpanMinutes(data.bucketMinutes)}-min smoothed` : "per-bucket rate"
-        }) · ` +
-        "shaded edge = last ~10 min still filling in (remote host up to ~10 min behind)",
+      } buckets · ${lineNote} · ` +
+        // "shaded edge" outlived its pitch: at 60-min buckets the still-filling
+        // rect is ONE column — 6.07 units on the half-width panel, measured
+        // 2026-08-08. Points at the columns' own dimming (opacity .45) instead
+        // of widening the rect, which `fillingFlags` documents as matching the
+        // settled set exactly.
+        "faded right edge = last ~10 min still filling in (remote host up to ~10 min behind)",
     ),
   );
 
@@ -5251,6 +5506,14 @@ function renderProjectStats(
       // nothing beside one project's series — and `limits` is loaded only when
       // the visitor arrived via the overview, so leaving it in drew the line on
       // one navigation path and not on a deep link.
+      //
+      // DO NOT pass limits here to "improve" the chart: `lim` is now also the
+      // only thing keeping the cumulative overlay off this panel, and that
+      // overlay anchors its right-hand end to the ACCOUNT-WIDE gauge. Measured
+      // 2026-08-09 on a project holding 2.24% of the week's budget against a
+      // gauge of 79: offset 76.76, endpoint 79.00 — the line would claim that
+      // one project had consumed 79% of the week. The ≤7d guard does not help;
+      // this tab shares the overview's `overviewWindow`.
       renderSeriesPanel(held.series, null, {
         heading: `${overviewMetric === "cost" ? "Cost" : "Tokens"} by model · ${scope}`,
         expandable: false,

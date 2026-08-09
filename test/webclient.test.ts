@@ -27,6 +27,7 @@
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { weekSegments } from "../src/series";
 
 import {
   LIVE_AGENT_EXPANDED_MAX,
@@ -7809,5 +7810,179 @@ describe("the subagent sheet", () => {
       expect(sheetNode()!.querySelector(".story")).toBeNull();
       expect(sheetNode()!.querySelector(".step-empty")!.textContent).toContain("no longer on disk");
     });
+  });
+});
+
+// --- the by-model panel's cumulative weekly-budget overlay --------------------
+//
+// The drawing was the untested half: `weekSegments` is pinned in
+// test/series.test.ts, but everything between its output and the SVG — which
+// segments get a diagonal, what a one-column segment draws, where the caption
+// lands — lived only in a browser. Two of the defects this suite now pins were
+// found by loading the page, not by reading the code.
+describe("drawWeeklyPctOverlay", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const HOUR = 3_600_000;
+  const RESET = Date.parse("2026-08-11T00:00:00.000Z");
+  const WEEK = 7 * 24 * HOUR;
+  // The panel's own geometry (renderSeriesPanel), so the caption's clamp is
+  // measured against the same plot floor the x-axis labels sit under.
+  const GEOM = { padL: 44, padR: 34, padT: 8, plotH: 182, W: 720 };
+
+  /**
+   * Draw `n` hourly columns starting `hoursIn` into the week named by
+   * `weekStartMs`, and hand back the SVG.
+   */
+  function draw(o: {
+    startMs: number;
+    n: number;
+    perCol: number;
+    gaugePct: number;
+    weekStartMs?: number;
+    lastSettledIdx?: number;
+  }): SVGElement {
+    const starts = Array.from({ length: o.n }, (_, i) => o.startMs + i * HOUR);
+    const totals = Array.from({ length: o.n }, () => o.perCol);
+    const weekStartMs = o.weekStartMs ?? RESET - WEEK;
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    client.drawWeeklyPctOverlay(svg, {
+      segments: weekSegments(starts, totals, {
+        budget: 1000,
+        gaugePct: o.gaugePct,
+        resetMs: RESET,
+        weekStartMs,
+        bucketMinutes: 60,
+      }),
+      startsMs: starts,
+      bucketMinutes: 60,
+      lastSettledIdx: o.lastSettledIdx ?? o.n - 1,
+      step: (GEOM.W - GEOM.padL - GEOM.padR) / o.n,
+      ...GEOM,
+    });
+    return svg;
+  }
+
+  const q = (svg: SVGElement, sel: string) => [...svg.querySelectorAll(sel)];
+  const yOf = (pct: number) => GEOM.padT + GEOM.plotH - (pct / 100) * GEOM.plotH;
+  /** Read a percentage back off a y coordinate (the inverse of the drawer's yR). */
+  const pctOf = (y: number) => ((GEOM.padT + GEOM.plotH - y) / GEOM.plotH) * 100;
+
+  test("the right axis is the fixed 25/50/75/100, not a data-derived scale", () => {
+    const svg = draw({ startMs: RESET - WEEK + 100 * HOUR, n: 6, perCol: 10, gaugePct: 75 });
+    const labels = q(svg, ".series-axis-r").map((n) => n.textContent);
+    expect(labels).toEqual(["25%", "50%", "75%", "100%"]);
+  });
+
+  test("the curve's last point IS the gauge, and it splits at lastSettledIdx", () => {
+    const svg = draw({
+      startMs: RESET - WEEK + 100 * HOUR,
+      n: 6,
+      perCol: 10, // 6 x $10 = 6% in-window, under a gauge of 75
+      gaugePct: 75,
+      lastSettledIdx: 3,
+    });
+    const solid = q(svg, "polyline.series-cum:not(.series-cum-filling)");
+    const tail = q(svg, "polyline.series-cum-filling");
+    expect(solid.length).toBe(1);
+    expect(tail.length).toBe(1);
+    // The split SHARES the boundary column, so the two runs join up rather than
+    // leaving a gap: 0-3 solid, 3-5 filling.
+    expect(solid[0]!.getAttribute("points")!.split(" ").length).toBe(4);
+    expect(tail[0]!.getAttribute("points")!.split(" ").length).toBe(3);
+    const last = tail[0]!.getAttribute("points")!.split(" ").pop()!;
+    expect(pctOf(Number(last.split(",")[1]))).toBeCloseTo(75, 6);
+  });
+
+  test("a ONE-COLUMN segment still draws its value (the first hour of a week)", () => {
+    // For up to one bucket after every reset the live week owns a single column.
+    // A 2-point polyline draws nothing, which used to leave the anchored
+    // segment — the entire point of the overlay — as a bare seam rule.
+    const svg = draw({ startMs: RESET - WEEK - 2 * HOUR, n: 3, perCol: 10, gaugePct: 5 });
+    const seams = q(svg, ".series-seam");
+    expect(seams.length).toBe(1); // one boundary between the two segments
+    const ticks = q(svg, "line.series-cum");
+    expect(ticks.length).toBe(1);
+    // At the gauge, and a real width — not a zero-length line.
+    expect(pctOf(Number(ticks[0]!.getAttribute("y1")))).toBeCloseTo(5, 6);
+    expect(Number(ticks[0]!.getAttribute("x2")) - Number(ticks[0]!.getAttribute("x1")))
+      .toBeGreaterThan(1);
+    // Its diagonal is a real diagonal too, not a point.
+    const evens = q(svg, ".series-even");
+    const anchoredEven = evens[evens.length - 1]!;
+    expect(Number(anchoredEven.getAttribute("x2")) - Number(anchoredEven.getAttribute("x1")))
+      .toBeGreaterThan(1);
+  });
+
+  test("a REBASED older segment carries no diagonal and no shading", () => {
+    // Its curve starts at 0 because that week's `used %` was never recorded, so
+    // an absolute week-position diagonal beside it would read a week that ended
+    // over budget as far under pace.
+    const svg = draw({
+      startMs: RESET - WEEK - 6 * HOUR, // opens 6 buckets into the older week
+      n: 10,
+      perCol: 10,
+      gaugePct: 5,
+    });
+    const segs = q(svg, "g");
+    expect(segs.length).toBe(2);
+    expect(segs[0]!.getAttribute("opacity")).toBe("0.45"); // partial → most dimmed
+    expect(segs[0]!.querySelectorAll(".series-even").length).toBe(0);
+    expect(segs[0]!.querySelectorAll(".series-ahead").length).toBe(0);
+    expect(segs[0]!.querySelectorAll(".series-cum").length).toBeGreaterThan(0);
+    // The anchored one keeps both.
+    expect(segs[1]!.querySelectorAll(".series-even").length).toBe(1);
+  });
+
+  test("an older segment that opens ON its week start keeps its diagonal", () => {
+    const svg = draw({ startMs: RESET - 2 * WEEK, n: 200, perCol: 1, gaugePct: 5 });
+    const segs = q(svg, "g");
+    expect(segs.length).toBe(2);
+    expect(segs[0]!.getAttribute("opacity")).toBe("0.75"); // dimmed, but judged
+    expect(segs[0]!.querySelectorAll(".series-even").length).toBe(1);
+  });
+
+  test("no `.series-ahead` polygon on a week that was never ahead of pace", () => {
+    // An unstyled `<polygon>` paints solid black; a zero-area one is an element
+    // waiting for that to happen. The last 12 h of a week at 5% used: the curve
+    // sits an order of magnitude under a diagonal that is nearly at 100.
+    const under = draw({ startMs: RESET - 12 * HOUR, n: 12, perCol: 0.1, gaugePct: 5 });
+    expect(q(under, ".series-ahead").length).toBe(0);
+    // …and it IS drawn when the week really is running hot: 100 h in, 80% spent
+    // against an even burn that would be at 60.
+    const over = draw({ startMs: RESET - WEEK, n: 100, perCol: 8, gaugePct: 80 });
+    expect(q(over, ".series-ahead").length).toBe(1);
+  });
+
+  test("the caption names the anchored segment's diagonal and stays in the plot", () => {
+    // Late in a week the diagonal is high, so BELOW it — the placement that
+    // clears the curve — is the ordinary case. Mid-column of a 12-column window
+    // ending at the reset is 5 h out, i.e. an even burn of 100 × 163/168.
+    const late = draw({ startMs: RESET - 12 * HOUR, n: 12, perCol: 10, gaugePct: 90 });
+    const lbl = late.querySelector(".series-even-lbl")!;
+    expect(lbl.textContent).toBe(client.EVEN_BURN_LABEL);
+    // In the anchored segment's own <g>, not floating over the whole chart.
+    expect((lbl.parentNode as SVGElement).tagName).toBe("g");
+    expect((lbl.parentNode as SVGElement).querySelectorAll(".series-even").length).toBe(1);
+    expect(Number(lbl.getAttribute("y"))).toBeGreaterThan(yOf((100 * 163) / 168));
+
+    // THE DEFECT: the first hours of a week put the diagonal on the plot floor,
+    // where a caption 12px BELOW it lands on the x-axis labels (which sit at
+    // `H − padB + 12`, i.e. at or below the floor) and neither is readable. It
+    // has to flip above instead of leaving the plot.
+    const early = draw({ startMs: RESET - WEEK, n: 12, perCol: 0.1, gaugePct: 1 });
+    const y = Number(early.querySelector(".series-even-lbl")!.getAttribute("y"));
+    expect(y).toBeLessThanOrEqual(GEOM.padT + GEOM.plotH - 3);
+    expect(y).toBeGreaterThanOrEqual(GEOM.padT);
+  });
+
+  test("the caption is dropped on a segment too narrow to hold it", () => {
+    // 100 columns across a reset leaves the anchored segment two columns wide —
+    // ~13 units against the caption's measured 104.
+    const svg = draw({ startMs: RESET - WEEK - 98 * HOUR, n: 100, perCol: 10, gaugePct: 5 });
+    expect(svg.querySelector(".series-even-lbl")).toBeNull();
   });
 });
