@@ -11,6 +11,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   symlinkSync,
@@ -20,7 +21,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { SqliteStore } from "../src/store";
-import { backupDb, backupName, humanBytes, parseArgs } from "../scripts/backup-db";
+import {
+  backupDb,
+  backupName,
+  backupStateFiles,
+  humanBytes,
+  parseArgs,
+} from "../scripts/backup-db";
 import type { UsageRow } from "../src/parse";
 
 function row(id: string): UsageRow {
@@ -62,6 +69,60 @@ describe("backupName", () => {
     const at = new Date(2026, 7, 3, 9, 5); // 2026-08-03 09:05 local
     expect(backupName(at)).toBe("usage-2026-08-03-0905.db");
     expect(backupName(new Date(2026, 11, 25, 23, 59))).toBe("usage-2026-12-25-2359.db");
+  });
+});
+
+describe("backupStateFiles", () => {
+  // The half of data/ that `usage.db` cannot be rebuilt from — see the
+  // function's header. `dest` is the DB snapshot; the copies go BESIDE IT.
+  let outDir: string;
+  let dest: string;
+  beforeEach(() => {
+    outDir = join(dir, "backups");
+    dest = join(outDir, "usage-2026-08-03-0905.db");
+    mkdirSync(outDir, { recursive: true });
+  });
+
+  test("copies the irrecoverable JSON siblings INTO the backup dir, stamped", () => {
+    writeFileSync(join(dir, "weekly-gauge.json"), '{"weeks":[]}');
+    writeFileSync(join(dir, "fable-calibration.json"), '{"weeks":[1]}');
+    const { written, failed } = backupStateFiles(db, dest, "2026-08-03-0905");
+    expect(failed).toBe(0);
+    // Full paths, not basenames: writing these next to the LIVE db instead of
+    // into the snapshot directory is the mistake worth pinning.
+    expect(written).toEqual([
+      join(outDir, "fable-calibration-2026-08-03-0905.json"),
+      join(outDir, "weekly-gauge-2026-08-03-0905.json"),
+    ]);
+    expect(readFileSync(written[1]!, "utf8")).toBe('{"weeks":[]}');
+    expect(existsSync(join(dir, "weekly-gauge-2026-08-03-0905.json"))).toBe(false);
+  });
+
+  test("copies the .corrupt- asides too — they can be the only surviving copy", () => {
+    writeFileSync(join(dir, "weekly-gauge.json"), '{"weeks":[]}');
+    writeFileSync(join(dir, "weekly-gauge.json.corrupt-1786267082872"), "{trunca");
+    const { written } = backupStateFiles(db, dest, "2026-08-03-0905");
+    expect(written.map((p) => p.split("/").pop())).toEqual([
+      "weekly-gauge-2026-08-03-0905.json",
+      // Under its own name: already unique, already timestamped.
+      "weekly-gauge.json.corrupt-1786267082872",
+    ]);
+    expect(readFileSync(written[1]!, "utf8")).toBe("{trunca");
+  });
+
+  test("a missing state file is the normal case, not a failure", () => {
+    expect(backupStateFiles(db, dest, "2026-08-03-0905")).toEqual({ written: [], failed: 0 });
+  });
+
+  test("refuses to overwrite, and reports the failure rather than swallowing it", () => {
+    writeFileSync(join(dir, "weekly-gauge.json"), '{"weeks":[]}');
+    writeFileSync(join(outDir, "weekly-gauge-2026-08-03-0905.json"), "MINE");
+    const { written, failed } = backupStateFiles(db, dest, "2026-08-03-0905");
+    expect(written).toEqual([]);
+    // Counted, because `main` exits non-zero on it: "the backup ran" and "the
+    // irrecoverable half is in it" have to be the same statement.
+    expect(failed).toBe(1);
+    expect(readFileSync(join(outDir, "weekly-gauge-2026-08-03-0905.json"), "utf8")).toBe("MINE");
   });
 });
 

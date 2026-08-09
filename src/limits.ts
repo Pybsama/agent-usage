@@ -36,6 +36,8 @@ import { clampInt } from "./http";
 export const DEFAULT_RATELIMITS_DIR = "data/ratelimits";
 /** Where GUI Fable calibrations persist, by default (see `calibrate.ts`). */
 export const DEFAULT_CALIBRATION_PATH = "data/fable-calibration.json";
+/** Where the seven-day gauge record accumulates (see `weeklygauge.ts`). */
+export const DEFAULT_WEEKLY_GAUGE_PATH = "data/weekly-gauge.json";
 /**
  * Subdir of a synced remote tree where that machine's rate-limit snapshot lands.
  * Push-only machines (e.g. the MDM-managed Mac Pro) can't be served from, so

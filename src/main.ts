@@ -27,7 +27,11 @@ import {
   parsePipelineSince,
   renderPipelineMarkdown,
 } from "./pipeline-ledger";
-import { DEFAULT_CALIBRATION_PATH, startServer } from "./server";
+import {
+  DEFAULT_CALIBRATION_PATH,
+  DEFAULT_WEEKLY_GAUGE_PATH,
+  startServer,
+} from "./server";
 import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
 import {
   DEFAULT_CONFIG_PATH,
@@ -573,6 +577,12 @@ async function serve(argv: string[]): Promise<void> {
     // finished" to a user command (see `SyncConfig.notifyCommand`).
     notifyCommand: cfg?.notifyCommand,
     calibrationPath: DEFAULT_CALIBRATION_PATH,
+    // Records what the seven-day gauge read, per week, forever forward — the
+    // one number in this dashboard that a re-ingest cannot recover once its
+    // window has rolled (see `weeklygauge.ts`). Passed HERE and not defaulted
+    // inside `startServer` so no test constructing a server starts writing to
+    // the production record.
+    weeklyGaugePath: DEFAULT_WEEKLY_GAUGE_PATH,
     // The PR 7 pid reaper, swept in-process every 60 s: sessions whose claude
     // process is gone (kill -9 and Ctrl-C emit no `SessionEnd` on either host)
     // are tombstoned off the LIVE panel. Passed HERE rather than defaulted

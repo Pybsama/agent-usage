@@ -64,6 +64,12 @@ import {
 } from "./livestate";
 import { Notifier, startedEvents } from "./notify";
 import { loadCalibrationHistory, type CalibrationHistory } from "./calibrate";
+import {
+  emptyGaugeRecord,
+  loadWeeklyGaugeRecord,
+  sampleWeeklyGauge,
+  type WeeklyGaugeRecord,
+} from "./weeklygauge";
 import { SearchIndex } from "./search";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
@@ -76,6 +82,7 @@ export { drainAtMost } from "./http";
 export {
   DEFAULT_CALIBRATION_PATH,
   DEFAULT_RATELIMITS_DIR,
+  DEFAULT_WEEKLY_GAUGE_PATH,
   SYNCED_RATELIMITS_SUBDIR,
 } from "./limits";
 export {
@@ -175,6 +182,12 @@ export interface StartServerOptions {
    */
   calibrationPath?: string;
   /**
+   * File where the seven-day gauge's per-week readings accumulate (see
+   * `weeklygauge.ts`). Set, the ingest tick appends a point whenever the
+   * reported percentage steps up. Omit (tests) to record nothing.
+   */
+  weeklyGaugePath?: string;
+  /**
    * Raw `hostname -s` → dashboard host label, for the live heartbeat layer (see
    * `SyncConfig.hostAliases`). Omitted/empty makes every sender fall back to the
    * DB probe and then to its raw hostname.
@@ -270,6 +283,16 @@ export function runIngest(
   return store.count() - before;
 }
 
+/** `loadWeeklyGaugeRecord`, degraded to an empty cache when the read fails. */
+function tryLoadWeeklyGauge(path: string): WeeklyGaugeRecord {
+  try {
+    return loadWeeklyGaugeRecord(path);
+  } catch (e) {
+    console.error(`weekly-gauge record unreadable at boot (will retry on the tick): ${path}`, e);
+    return emptyGaugeRecord();
+  }
+}
+
 export async function startServer(opts: StartServerOptions): Promise<RunningServer> {
   const { store } = opts;
   const roots = opts.roots ?? [];
@@ -287,6 +310,16 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // copy from another host is picked up without a restart.
   const calibration = (): CalibrationHistory | null =>
     calibrationPath ? loadCalibrationHistory(calibrationPath) : null;
+
+  // The seven-day gauge record, held across ticks as a CACHE — enough to answer
+  // "is this reading new?" without touching the disk on the ~99% of ticks where
+  // it is not. `sampleWeeklyGauge` re-reads the file before it writes, so a
+  // second writer or a hand-restore is merged with rather than clobbered.
+  const weeklyGaugePath = opts.weeklyGaugePath;
+  // An unreadable file throws here rather than being renamed aside (only an
+  // unPARSEable one is), so boot starts on an empty cache and the first tick
+  // re-reads. A blocked read must not cost the dashboard its startup.
+  const weeklyGauge = weeklyGaugePath ? tryLoadWeeklyGauge(weeklyGaugePath) : null;
 
   // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
   // capture dir, plus the synced snapshot subdir under every remote transcript
@@ -775,6 +808,28 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // nothing itself, which makes it the host most dependent on the sync job's
     // out-of-process writes — exactly the case that most needs a re-warm.
     warmWindowHourly(store, rateLimitsDirs, new Date(), weeklyWindowStartISO);
+    // ...and then the one thing on this tick that WRITES something no rebuild
+    // could reproduce: the seven-day gauge's percentage, paired with the spend
+    // it was reported against (see `weeklygauge.ts`). Here rather than on a
+    // timer of its own for the same reason as the line above — it wants rows
+    // this tick's ingest has already written — and after it, because on all but
+    // ~100 ticks a week it does nothing at all.
+    if (weeklyGauge && weeklyGaugePath) {
+      try {
+        sampleWeeklyGauge(
+          store,
+          rateLimitsDirs,
+          new Date(),
+          weeklyGauge,
+          weeklyGaugePath,
+          weeklyWindowStartISO,
+        );
+      } catch (err) {
+        // A full disk or an unwritable path must not take the ingest loop down
+        // with it: this is a side record, not the dashboard's data.
+        console.error("weekly-gauge record failed:", err);
+      }
+    }
   };
   tick();
   if (intervalMinutes > 0) {

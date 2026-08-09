@@ -30,8 +30,16 @@
 // chore on purpose: an automatic pruner is a thing that can delete the backup
 // you were about to need.
 
-import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { DEFAULT_CALIBRATION_PATH, DEFAULT_WEEKLY_GAUGE_PATH } from "../src/limits";
 import { Database } from "bun:sqlite";
 import { absPath, flagValue } from "./argv";
 
@@ -50,12 +58,16 @@ export interface BackupResult {
  * directory listing is in local time, and this file is read by a human deciding
  * "which one is from before I ran the migration".
  */
-export function backupName(at: Date): string {
+export function backupStamp(at: Date): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return (
-    `usage-${at.getFullYear()}-${p(at.getMonth() + 1)}-${p(at.getDate())}` +
-    `-${p(at.getHours())}${p(at.getMinutes())}.db`
+    `${at.getFullYear()}-${p(at.getMonth() + 1)}-${p(at.getDate())}` +
+    `-${p(at.getHours())}${p(at.getMinutes())}`
   );
+}
+
+export function backupName(at: Date): string {
+  return `usage-${backupStamp(at)}.db`;
 }
 
 /**
@@ -113,6 +125,69 @@ export function backupDb(db: string, dest: string): BackupResult {
   return { path: dest, bytes: statSync(dest).size };
 }
 
+/**
+ * The small JSON state files that live beside the DB. Neither can be rebuilt
+ * from the transcripts the way `usage.db` can: `fable-calibration.json` holds
+ * Desktop readings taken by hand, and `weekly-gauge.json` holds percentages the
+ * status line reported once and overwrote (see `src/weeklygauge.ts`). The DB is
+ * the thing this script exists for and the only thing that needs `VACUUM INTO`;
+ * these ride along because a snapshot that captures only the REPRODUCIBLE half
+ * of `data/` is a strange definition of backup.
+ *
+ * Spelled off the server's own constants, not re-typed: renaming a state file
+ * in one place and silently dropping it from every future backup in the other
+ * is not a failure anyone would notice until they needed the backup.
+ */
+const STATE_FILES = [DEFAULT_CALIBRATION_PATH, DEFAULT_WEEKLY_GAUGE_PATH].map((p) => basename(p));
+
+/**
+ * Copy each present state file next to `dest`, sharing its timestamp stamp:
+ * `usage-2026-08-09-1042.db` gets `weekly-gauge-2026-08-09-1042.json`.
+ *
+ * INCLUDING ITS `.corrupt-*` ASIDES. When `weeklygauge.ts` cannot parse the
+ * record it renames the file aside and starts over, which makes that aside the
+ * only surviving copy of history nothing can rebuild — precisely the file a
+ * backup must not skip. They are copied under their own names (already unique
+ * and already timestamped), not re-stamped.
+ *
+ * BEST EFFORT, and after the VACUUM: a missing file is the normal case on a
+ * fresh deployment, and a copy that fails must not undo the DB backup that has
+ * already succeeded. It is NOT silent, though — `main` exits non-zero if any
+ * copy failed, because "the backup ran" and "the irrecoverable half is in it"
+ * have to be the same statement.
+ */
+export function backupStateFiles(
+  dbPath: string,
+  dest: string,
+  stamp: string,
+): { written: string[]; failed: number } {
+  const written: string[] = [];
+  let failed = 0;
+  const dir = dirname(dbPath);
+  const outDir = dirname(dest);
+  const present = existsSync(dir) ? readdirSync(dir) : [];
+  for (const name of STATE_FILES) {
+    const asides = present.filter((f) => f.startsWith(`${name}.corrupt-`));
+    for (const [file, outName] of [
+      [name, name.replace(/\.json$/, `-${stamp}.json`)] as const,
+      ...asides.map((a) => [a, a] as const),
+    ]) {
+      const src = join(dir, file);
+      if (!existsSync(src)) continue;
+      const out = join(outDir, outName);
+      try {
+        if (existsSync(out)) throw new Error(`refusing to overwrite ${out}`);
+        copyFileSync(src, out);
+        written.push(out);
+      } catch (e) {
+        console.error(`state file ${file} not backed up: ${(e as Error).message}`);
+        failed++;
+      }
+    }
+  }
+  return { written, failed };
+}
+
 /** Human-sized bytes — the printed line is for a person, not a parser. */
 export function humanBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -143,10 +218,13 @@ export function parseArgs(argv: string[]): { db: string; out: string } {
 
 function main(): void {
   let result: BackupResult;
+  let state: { written: string[]; failed: number } = { written: [], failed: 0 };
   try {
     const { db, out } = parseArgs(process.argv.slice(2));
-    const dest = join(out, backupName(new Date()));
+    const stamp = backupStamp(new Date());
+    const dest = join(out, `usage-${stamp}.db`);
     result = backupDb(db, dest);
+    state = backupStateFiles(db, dest, stamp);
   } catch (e) {
     // One directed line, no stack: every failure here is operational (wrong
     // path, ran it twice, disk full) and a stack trace hides which.
@@ -154,6 +232,16 @@ function main(): void {
     process.exit(1);
   }
   console.log(`Backup: ${result.path} (${humanBytes(result.bytes)})`);
+  for (const p of state.written) console.log(`        ${p}`);
+  if (state.failed) {
+    // The DB snapshot is real and stays; the exit code is what stops a script —
+    // or an operator about to run a migration — from reading a green backup as
+    // "everything irrecoverable is safe".
+    console.error(
+      `backup INCOMPLETE: ${state.failed} state file(s) not copied (the DB snapshot is fine)`,
+    );
+    process.exit(1);
+  }
 }
 
 if (import.meta.main) main();

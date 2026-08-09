@@ -839,3 +839,96 @@ never widen the window and **self-expires**: once the next real rollover carries
 > not a counter reset. If the budget was calibrated correctly before the reset,
 > it is still correct after it — only the window moved.
 
+
+## The per-week gauge record (`data/weekly-gauge.json`)
+
+The weekly budget is back-extrapolated as `spend ÷ used%`. Every past week's
+**spend** is in the DB; every past week's **used %** was never written down —
+`data/ratelimits/<host>.json` is overwritten in place, so a week's percentages
+vanish at its rollover and its budget becomes unrecoverable. One equation, one
+unknown. That is why a multi-week view can only price old weeks with the
+*current* week's estimate, which drifts with the model mix.
+
+So the serve tick records the pairs as they happen (`src/weeklygauge.ts`),
+appending to a per-week file that is only ever added to:
+
+```json
+{ "weeks": [ { "windowStart": "2026-08-04T10:00:00.000Z",
+               "resetsAt":    "2026-08-11T10:00:00.000Z",
+               "spendBasis":  "2026-08-04T10:00:00.000Z",
+               "points": [ { "at": "2026-08-09T08:35:51.000Z",
+                             "pct": 81, "spentUSD": 2854.063888 } ] } ] }
+```
+
+* **One point per distinct percentage, not per capture.** The gauge reports
+  whole percent, so a week holds at most 101 readings against the ~10 000 ticks
+  that see it. What the repeats would add is the spend at which a step *ended*,
+  and the next step's entry already pins that to within a tick.
+* **`spentUSD` is measured from the entry's `spendBasis` to the point's `at`** —
+  the capture instant, not "now", so both halves of the pair describe the same
+  moment. A reading whose capture is *older* than the last recorded one is
+  skipped: `bestSnapshot` orders payloads by advancement and never by capture
+  ts, so with two hosts a higher percentage can arrive stamped earlier, and
+  recording it would pair a bigger `pct` with a smaller `spentUSD`. The next
+  tick that is both higher and fresher lands normally.
+* **Same gates as the gauge itself**: no seven-day window, an expired one, or a
+  frozen blob records nothing, so the file cannot hold a percentage
+  `/api/limits` would have refused to show. It does record **0% and 1%** points,
+  which the gauge's own estimate refuses — they are real data, and the spend at
+  which a week first crossed 1% bounds the budget from below. But a consumer
+  deriving `spend ÷ pct` from one carries the same `1 / pct` error the
+  [first-day rule](#the-first-day-why-a-young-weekly-curve-waits-for-10-) and
+  `MIN_SINGLE_POINT_FIT_PCT` exist for, and needs the same floor.
+* **A file, not a table.** `data/usage.db` is derived — the repo reconstructs it
+  from the JSONL — and these percentages are the one datum no rebuild can
+  reproduce, so they live next to `fable-calibration.json` rather than in
+  storage a re-ingest takes with it. `make backup` copies both alongside the DB
+  snapshot under the same timestamp (and exits non-zero if it could not).
+
+### An entry is a run, not a calendar week
+
+Readings within an entry increase monotonically. A percentage that *drops*
+under an unchanged window start is not a bad reading — it is an
+[out-of-band counter reset](#out-of-band-resets-weeklywindowstartiso), the one
+thing that can lower a live gauge — so it **opens a second entry** instead of
+being refused. Refusing would end the record for the rest of that week,
+silently, in exactly the situation worth recording.
+
+That second entry is where `spendBasis` earns its place. The reset restarts
+Anthropic's counter while `resets_at` — and so our derived `windowStart` — stays
+put, which makes spend-since-`windowStart` measure a quantity the new
+percentages are no longer about: on the production record, pairing them implied
+a **$71 403** weekly budget against a real ~$3 518. So a run opened by a reset is
+based at the **previous run's last capture** instead. The reset happened
+somewhere between that instant and this one, which the one-minute tick bounds to
+about a minute of spend.
+
+**`spendBasis !== windowStart` therefore marks a run that began at a counter
+reset**, and a consumer must always divide by the run's own basis rather than
+assume the window start. It must also not assume one entry per week, nor a
+unique `resetsAt`: the full workflow — reset, then the operator setting
+`weeklyWindowStartISO` — leaves three entries, two of which share a `resetsAt`
+and the first two of which share a `windowStart`.
+
+### Durability
+
+The record is loaded once at startup and kept in memory as a *cache* — enough to
+answer "is this reading new?" without touching the disk on the ~99% of ticks
+where it is not — but **the file is re-read before every append**, and the point
+merged into what is actually on disk. This process is not necessarily the only
+writer: a hand-started `bun run` beside the launchd job, an operator restoring a
+copy, a hand-edit. Serialising a stale in-memory record over any of those would
+delete history nothing can rebuild. The cache adopts the merged result only
+*after* a successful write, so a failed one is retried on the next tick rather
+than silently skipping a percentage step the gauge only ever passes once.
+
+A file that **does not parse** (truncated write, bad hand-edit) is moved aside to
+`weekly-gauge.json.corrupt-<epoch>` before the record starts over, so the bytes
+survive for a hand-repair and the loss shows up in a directory listing. A file
+that **cannot be read at all** — EACCES, EIO — is left exactly where it is and
+the tick is skipped: an I/O blip says nothing about the contents, and renaming an
+intact record out from under its own filename would turn it into an operator
+chore.
+
+Nothing reads it yet: the multi-week sawtooth it exists for needs two weeks of
+it recorded before there is anything honest to draw.

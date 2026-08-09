@@ -18,18 +18,8 @@
 // changing the cap. Parsing/fitting is pure (tested directly); only the
 // load/save helpers touch the disk.
 
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { writeJsonAtomic } from "./jsonfile";
 
 /** One Desktop reading: our measured Fable spend when Desktop showed `pct`%. */
 export interface CalibrationPoint {
@@ -71,19 +61,32 @@ export function emptyHistory(): CalibrationHistory {
  * (and an out-of-band `weeklyWindowStartISO` clamp shifts it), but successive
  * real windows are 7 days apart — hours of slack cannot cross windows.
  */
-const WINDOW_MATCH_TOLERANCE_SECONDS = 6 * 3600;
+export const WINDOW_MATCH_TOLERANCE_SECONDS = 6 * 3600;
+
+/**
+ * The entry whose weekly window contains `windowStartISO`, if any — the one
+ * definition of "the same weekly window", shared with the seven-day gauge
+ * record (`weeklygauge.ts`), which keys its per-week points the same way and
+ * inherits the same wobble tolerance.
+ */
+export function findWindow<T extends { windowStart: string }>(
+  weeks: readonly T[],
+  windowStartISO: string,
+): T | null {
+  const target = Date.parse(windowStartISO) / 1000;
+  for (const w of weeks) {
+    const start = Date.parse(w.windowStart) / 1000;
+    if (Math.abs(start - target) <= WINDOW_MATCH_TOLERANCE_SECONDS) return w;
+  }
+  return null;
+}
 
 /** The week entry whose window contains `windowStartISO`, if any. */
 export function findWeek(
   history: CalibrationHistory,
   windowStartISO: string,
 ): CalibrationWeek | null {
-  const target = Date.parse(windowStartISO) / 1000;
-  for (const w of history.weeks) {
-    const start = Date.parse(w.windowStart) / 1000;
-    if (Math.abs(start - target) <= WINDOW_MATCH_TOLERANCE_SECONDS) return w;
-  }
-  return null;
+  return findWindow(history.weeks, windowStartISO);
 }
 
 /** Minimum % spread below which two points can't support a stable slope. */
@@ -285,47 +288,11 @@ export function loadCalibrationHistory(path: string): CalibrationHistory {
 /**
  * Persist the history (pretty-printed; creates the parent dir on first save).
  *
- * TEMP + RENAME, not a plain write. A truncating `writeFileSync` is visible to
- * readers in its half-written state, and this file has two kinds of reader that
- * both hit it at arbitrary moments: `loadCalibrationHistory` runs on EVERY
- * `/api/limits` request, and the file rides the transcript rsync to other hosts.
- * A torn read is survivable — the loader falls back to an empty history — but
- * "survivable" there means the Fable gauge silently drops to its config seed
- * until the next POST. `rename(2)` is atomic within a filesystem, so a reader
- * sees either the old file or the new one and never a prefix of the new one.
- *
- * The temp lives in the SAME DIRECTORY as the target, which is what makes the
- * rename atomic rather than a cross-device copy that EXDEVs. It is named off the
- * target and the pid so two writers cannot collide on it, and is cleaned up on a
- * failed write so a full disk does not leave litter next to the real file.
- *
- * AND IT IS fsync'ed BEFORE THE RENAME. Atomicity and durability are different
- * properties: `rename(2)` guarantees a reader never sees a prefix, but it says
- * nothing about the temp's CONTENTS having reached the disk. On a power loss
- * between the write and the flush, macOS can replay the metadata (the rename)
- * over data that never landed — and what the reader then finds at `path` is a
- * zero-length file. Which is precisely the silent fallback-to-config-seed this
- * function's whole design is arguing against, arrived at by the other door.
+ * Crash-safety is `writeJsonAtomic`'s job, and the torn-read this file would
+ * otherwise suffer is the one that motivated it: `loadCalibrationHistory` runs
+ * on EVERY `/api/limits` request, and a half-written read there silently drops
+ * the Fable gauge to its config seed until the next POST.
  */
 export function saveCalibrationHistory(path: string, history: CalibrationHistory): void {
-  const dir = dirname(path);
-  mkdirSync(dir, { recursive: true });
-  const tmp = join(dir, `.${basename(path)}.${process.pid}.tmp`);
-  try {
-    const fd = openSync(tmp, "w");
-    try {
-      writeFileSync(fd, JSON.stringify(history, null, 2) + "\n");
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, path);
-  } catch (e) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // Never written, or already renamed into place — nothing to clean up.
-    }
-    throw e;
-  }
+  writeJsonAtomic(path, history);
 }
