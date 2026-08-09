@@ -15,6 +15,13 @@
 // stable. `tailScan` in `transcripts.ts` is the read primitive; everything that
 // makes it safe to run on a 10-second poll is here.
 //
+// AND, SINCE THE PROSE PAYLOAD, THE SENTENCE CONTRACT ITSELF — the two caps, the
+// payload shape (`LiveSentence`) and `sanitizeProse`, which BOTH producers use:
+// this reader for `agents[].said` and `routes.ts` for the main loop's `said`.
+// They live together for the reason the cap always did — the two sentences share
+// a column, one indented under the other, and a rule that held for only one of
+// them would show up as two shapes in one place.
+//
 // SERVED SINCE live-row v3 PR 4. It was built one PR earlier and deliberately
 // wired to nothing: serving model prose for every live subagent over an
 // unauthenticated route with nothing rendering it is the exact shape that was
@@ -22,7 +29,6 @@
 // renderer and its `/api/live` call site landed in one merge.
 
 import { statSync } from "node:fs";
-import { sanitizeOneLine } from "./heartbeat";
 import { assistantTextFromEntry, parseEntry } from "./parse";
 import { mapPool, PREVIEW_CONCURRENCY, resolveSourceFile, tailScan } from "./transcripts";
 
@@ -40,6 +46,649 @@ import { mapPool, PREVIEW_CONCURRENCY, resolveSourceFile, tailScan } from "./tra
  * line and its loop's line sit in the same column, one indented under the other.
  */
 export const SENTENCE_MAX_CHARS = 240;
+
+/**
+ * How many LINES one sentence may carry — the companion bound to the char cap,
+ * and the reason `sanitizeProse` can preserve newlines without handing the panel
+ * an unbounded number of them.
+ *
+ * THE CHAR CAP ALONE DOES NOT BOUND LINES. 240 characters is 120 lines of `a\n`,
+ * and "how tall can one row get" is a different question from "how much text is
+ * on it" the moment newlines survive — which is what this PR changed.
+ *
+ * 16, MEASURED. Over the newest assistant line of every session in this corpus
+ * (17,771) and the newest sidechain line in a 32 KB tail of every agent
+ * transcript in it (8,678), counting the lines that fall INSIDE the 240-char
+ * cut: 99.99% of main-loop sentences and 99.97% of agent sentences are 16 lines
+ * or fewer, and the deepest in either corpus is 26 and 18. So the cap is a
+ * structural ceiling on the pathological case, not a second content filter — on
+ * the 851 agent transcripts active in the last two weeks it binds on exactly
+ * ONE. A cap tight enough to bind routinely (8 lines would cut 4.5% of main-loop
+ * and 9.4% of agent sentences) is a rendering decision, and rendering is the
+ * renderer's PR.
+ */
+export const SENTENCE_MAX_LINES = 16;
+
+/**
+ * ONE SENTENCE ON `/api/live`, whoever said it — the main loop's `said` and each
+ * subagent's `agents[].said` are this exact shape, for the reason the cap above
+ * is one constant: they sit in the same column, one indented under the other.
+ *
+ * `text` and `atIso` are the shipped pair and unchanged. The two fields beside
+ * them are what the prose payload added, and both exist so the SHAPE never has
+ * to migrate again while the renderer catches up:
+ *
+ *   * `truncated` — this sanitizer removed content at the end. A renderer that
+ *     wants to draw a fade, a "…more", or close an open code fence needs to know
+ *     that the text stops rather than ends, and the ellipsis inside the text is
+ *     not something a renderer should have to parse back out.
+ *   * `skipped` — ALWAYS `null` today, and deliberately shipped early. The
+ *     leading-fence skip (drop a turn's opening code block and say what was
+ *     dropped) is a later PR in this campaign; landing its field now means the
+ *     client's payload type, the docs and the tests describe one shape from here
+ *     on, instead of every consumer learning a second one in three weeks.
+ */
+export interface LiveSentence {
+  /** Sanitized prose, newlines preserved, capped by BOTH bounds above. */
+  text: string;
+  /**
+   * The transcript entry's OWN `timestamp`, verbatim.
+   *
+   * KEPT AND RETURNED BESIDE THE TEXT, and it is not decoration: it is the
+   * "said 4m ago" the tooltip prints, and it is the anchor the tool ring is
+   * counted against — the same `toolsSince` arithmetic both rows do, which is
+   * only sound because both stamps come from ONE machine's clock. An agent's
+   * ring entries carry the SENDER's `capturedAt` (the CLI host's own `perl
+   * -MTime::HiRes`), and this stamp is written by that same CLI on that same
+   * host — including for a REMOTE agent, whose transcript is rsync'd here
+   * verbatim, timestamps and all. rsync moves the bytes; it does not restamp
+   * them. What sync lag delays is the ARRIVAL of both, not their agreement.
+   *
+   * Guaranteed `Date.parse`-able: an entry whose timestamp is missing or
+   * unparseable is skipped in favour of an older one, so no consumer of this
+   * field ever gets a NaN.
+   */
+  atIso: string;
+  /**
+   * Code blocks dropped ahead of the text, newest-first — `null` until the
+   * fence-skip PR populates it, and `null` is not the same as `[]`: `[]` will
+   * mean "the skip ran and found nothing to drop".
+   */
+  skipped: { lang: string; bytes: number }[] | null;
+  /** Content was removed at the end: a cap fired, or a walk-back did. */
+  truncated: boolean;
+}
+
+/** What `sanitizeProse` made of one raw string, before a stamp is attached. */
+export interface ProseCut {
+  text: string;
+  truncated: boolean;
+}
+
+/**
+ * The characters a sentence may not contain, as ESCAPES rather than literally: a
+ * literal NUL in a source file makes git treat the file as binary and makes grep
+ * stop finding this line (see `KEY_SEP` below, and the PR that shipped exactly
+ * that mistake).
+ *
+ * A SUPERSET OF WHAT `sanitizeOneLine` STRIPS, MINUS THE NEWLINE — and the word
+ * "superset" is the fix round's correction to the claim that stood here. That
+ * function collapses `\s+`, so every exotic WHITESPACE codepoint fell to a space
+ * for free; this one preserves structure and therefore has to name them. What is
+ * in the class, and why:
+ *
+ *   * C0 controls (minus the newline, minus TAB — see below) and DEL. They forge
+ *     lines.
+ *   * C1 controls, U+0080 to U+009F. Invisible in every browser and never
+ *     stripped by the class this replaces. NEL (U+0085) is among them and is a
+ *     LINE separator — folded to `\n` by `LINE_BREAKS` before this ever runs.
+ *   * The invisible-direction set (the overrides and isolates, the three bare
+ *     marks LRM/RLM/ALM). It reorders a row without rendering, which on a panel
+ *     whose whole job is to say what a machine is doing is the difference
+ *     between a sentence and a disguise.
+ *   * The zero-width set: ZWSP (U+200B), SOFT HYPHEN (U+00AD), WORD JOINER
+ *     (U+2060) and ZWNBSP/BOM (U+FEFF). Every one renders as nothing, so a line
+ *     made of them is a BLANK ROW — the single output this panel must never draw
+ *     — and the emptiness test that returns `null` only sees them once they are
+ *     spaces. Three of the four were passing through verbatim before this round.
+ *
+ * TAB IS NO LONGER IN THE CLASS, which is the round's other correction. It was,
+ * on `sanitizeOneLine`'s reasoning that a tab's width belongs to the terminal
+ * that wrote it — but that reasoning was written for a function that flattened
+ * indentation anyway, and here it collapsed `\t\tindented` to one space and broke
+ * this module's own "leading indentation kept verbatim" promise on tab-indented
+ * output. Leading tabs are EXPANDED to two spaces each before this runs; the ones
+ * that survive that are interior, and `HORIZONTAL_WS` folds them to a single
+ * space exactly as `sanitizeOneLine` did.
+ *
+ * The newline is the one member that leaves, and it is this PR.
+ */
+const PROSE_CONTROLS =
+  /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]+/g;
+
+/**
+ * Everything that separates two LINES, folded to `\n` before anything else runs.
+ *
+ * CRLF and a bare CR were always here. U+2028 (LINE SEPARATOR), U+2029
+ * (PARAGRAPH SEPARATOR) and U+0085 (NEL) are the fix round's addition, and they
+ * are not pedantry: a browser breaks on U+2028 even under `white-space: normal`,
+ * so 40 of them counted as ONE line against `SENTENCE_MAX_LINES` and then drew
+ * 40 rows — defeating the line cap and the client's two-line clamp at once.
+ * Folded FIRST, so the cap counts the lines that will actually be rendered.
+ */
+const LINE_BREAKS = /\r\n?|[\u0085\u2028\u2029]/g;
+
+/**
+ * Whitespace that is not a line break — NBSP, the U+2000 block, IDEOGRAPHIC
+ * SPACE, TAB, VT, FF — folded to a plain space.
+ *
+ * SO THAT ONE CHARACTER CLASS DECIDES WHAT "BLANK" MEANS. The per-line rtrim and
+ * the emptiness test that returns `null` both work in plain spaces, and before
+ * this fix a line of two NBSPs passed both and reached the panel as a BLANK ROW
+ * — the one output the agent reader's backwards walk exists never to produce,
+ * and one `sanitizeOneLine` had returned `null` for.
+ */
+const HORIZONTAL_WS = /[^\S\n]/g;
+
+/** A last line that is a block marker and nothing else: `-`, `3.`, `##`, `>`. */
+const BLOCK_MARKER_ONLY = /^[ ]*(?:[-*+]|\d+[.)]|#{1,6}|>)[ ]*$/;
+
+/**
+ * A line that is a bare fence — an opener with its optional info string, or a
+ * closer — in either CommonMark spelling, and the one line shape the walk-back
+ * may never touch.
+ *
+ * WHY IT IS A RULE OF ITS OWN. The backtick-parity rule slices at the last
+ * backtick when a line's count is odd, and a CLOSING fence has three of them. So
+ * a cut whose fences were BALANCED (`hasOpenFence` false, walk-back allowed) and
+ * whose last line was the closer had that closer rewritten to ` `` ` — an OPEN
+ * fence plus a fragment, invented by the very code that exists to stop dangling
+ * markup. It fired on the line-cap path too, and on 1 sentence in 6,249 of this
+ * corpus. A fence line carries no inline markup by definition, so exempting it
+ * costs nothing and closes the whole class.
+ *
+ * `[ ]*`, NOT COMMONMARK'S `[ ]{0,3}`, and the three fence-shaped rules here all
+ * agree on that — see `hasOpenFence`. A fence indented four spaces (an ordinary
+ * nested-list code block) was invisible to every one of them: not exempted here,
+ * so the parity rule mangled the closer to ` `` `, and not counted there, so the
+ * opener above it silently stayed open. This is a SANITIZER, not a parser: what
+ * matters is that a line the walk-back refuses to touch is also a line the fence
+ * accounting can see, and symmetry between the two buys that at any depth. The
+ * cost of the wider rule is that a genuine four-space code block CONTAINING a
+ * ``` line is read as a fence; the cost of the narrow one was rewriting real
+ * markup into broken markup, which is strictly worse.
+ *
+ * TILDES ARE HERE FOR `appendTruncationMark`'s SAKE. `~~~` is a fence too
+ * (`hasOpenFence` has always known that), and a cut ending on a tilde closer got
+ * the `…` appended straight onto it — `~~~…` is no longer a closer, which is
+ * exactly the defect the backtick half of this rule exists to prevent. In
+ * `walkBackLine` the tilde arm is a no-op: no rule there counts tildes.
+ */
+const BARE_FENCE_LINE = /^[ ]*(?:`{3,}[^`]*|~{3,}[^~]*)$/;
+
+/** A trailing run of one or two backticks — see `walkBackLine`'s fifth rule. */
+const TRAILING_TICKS = /`{1,2}$/;
+
+/**
+ * A last line that is one or two backticks and NOTHING else: what a char cut
+ * through a ``` fence marker leaves behind.
+ *
+ * Dropped whole, ahead of `hasOpenFence`, because it is the one fragment the
+ * fence accounting cannot see. Two backticks are not a fence, so the marker the
+ * cut destroyed stops being counted and the fence above it correctly reads as
+ * OPEN — but only once the remnant is gone; left in place it rides out on the
+ * row as ` `` `, which is what the fix round found on the char-cap path.
+ *
+ * `[ ]*` for `BARE_FENCE_LINE`'s reason — an indented fence's remnant is the
+ * same remnant. BACKTICKS ONLY, deliberately: the tilde analogue would be a last
+ * line of `~` or `~~`, and a lone `~` is a home directory far more often than it
+ * is the wreckage of a `~~~`. This rule DELETES the line, so a false positive
+ * costs content; `BARE_FENCE_LINE` above only exempts one, so its tilde arm is
+ * free.
+ */
+const PARTIAL_FENCE_LINE = /^[ ]*`{1,2}$/;
+
+/**
+ * Trailing plain spaces off one line, in a LINEAR scan.
+ *
+ * NOT `/[ ]+$/`, WHICH IS QUADRATIC AND WAS A LATENT SERVER STALL. That regex
+ * retries `[ ]+` at every position of a run that does not reach the end, and on
+ * a single line of 200,000 spaces it measured **26.9 s** — inside `/api/live`,
+ * on a single-threaded server, so the whole poll and every heartbeat POST behind
+ * it wait. The input is model prose this process did not write and does not
+ * bound, which is the entire reason the caps below exist; the rtrim ran BEFORE
+ * them. A `while` over `charCodeAt` is the same answer in one pass.
+ *
+ * Plain space only, deliberately: `HORIZONTAL_WS` has already folded every other
+ * horizontal whitespace codepoint to one, so there is nothing else left to trim.
+ */
+function rtrimSpaces(s: string): string {
+  let i = s.length;
+  while (i > 0 && s.charCodeAt(i - 1) === 32) i--;
+  return i === s.length ? s : s.slice(0, i);
+}
+
+/** The same linear rtrim, for the two characters an edge can end on. */
+function rtrimEdge(s: string): string {
+  let i = s.length;
+  while (i > 0) {
+    const c = s.charCodeAt(i - 1);
+    if (c !== 32 && c !== 10) break;
+    i--;
+  }
+  return i === s.length ? s : s.slice(0, i);
+}
+
+/**
+ * Leading TABS to two spaces each, so the control strip cannot eat them.
+ *
+ * Tab used to sit in `PROSE_CONTROLS` and `\t\tindented` came out as
+ * ` indented` — the "leading indentation is kept verbatim" promise broken for
+ * every tab-indented turn. Two spaces because that is what the panel's own
+ * nesting step is; the exact width is a display choice and any fixed one keeps
+ * the RELATIVE depth, which is the thing indentation carries.
+ */
+function expandLeadingTabs(line: string): string {
+  const lead = /^[\t ]*/.exec(line)![0];
+  if (!lead.includes("\t")) return line;
+  return lead.replace(/\t/g, "  ") + line.slice(lead.length);
+}
+
+/**
+ * How many times the walk-back may fire on one cut.
+ *
+ * A DROPPED CONSTRUCT CAN EXPOSE ANOTHER — `**see [label](htt` walks off the
+ * link, and what it uncovers is a dangling `**` — so the walk repeats until it
+ * is stable. Bounded rather than `while (true)` because it runs on a 10 s poll
+ * over text this process did not write; 4 is one more round than the deepest
+ * nesting the rules below can produce (link → bold → tick → marker).
+ */
+const WALK_BACK_ROUNDS = 4;
+
+/**
+ * Sanitize model prose for the live panel, KEEPING ITS STRUCTURE.
+ *
+ * THE SIBLING OF `sanitizeOneLine`, AND THE DIFFERENCE IS THE POINT. That one
+ * collapses `\s+` to single spaces, which is right for the fields it guards (a
+ * tool summary, a `Notification` message — fragments that were never lines) and
+ * wrong for this one: a sentence is the only thing on this panel written to be
+ * read, and 88.3% of the main loop's newest lines and 99.6% of a subagent's
+ * carry a newline that the collapse destroyed before the client ever saw it.
+ * Everything that made `sanitizeOneLine` safe is kept — the control and BIDI
+ * strip, the cap, the astral-pair guard, null on nothing-at-all — and only the
+ * flattening goes.
+ *
+ * WHAT SURVIVES AND WHAT DOES NOT, exactly:
+ *   * `\r\n`, a bare `\r`, and — since the fix round — U+2028, U+2029 and U+0085
+ *     all become `\n`; `\n` survives. The three Unicode separators are here
+ *     because a browser BREAKS on them, so leaving them verbatim let 40 of them
+ *     count as one line against `maxLines` and then draw 40 rows.
+ *   * A run of blank lines collapses to ONE, so a paragraph break stays a
+ *     paragraph break and a page of them does not become a page of them. Leading
+ *     and trailing blank lines go entirely.
+ *   * INSIDE a line, a run of spaces after the first non-space collapses to one;
+ *     LEADING indentation is kept, because it is what tells a list item from its
+ *     parent and a fenced line from its fence. The cost is that column alignment
+ *     inside a code block does not survive, which is a fair trade for a 240-char
+ *     row. Leading TABS are expanded to two spaces each rather than dropped —
+ *     "kept verbatim" was the old claim and it was false for tab-indented prose,
+ *     which came back with its whole indent collapsed to a single space.
+ *   * Every other horizontal whitespace codepoint (NBSP, the U+2000 block, an
+ *     interior tab) folds to a plain space, which is what `sanitizeOneLine` did
+ *     for free by collapsing `\s+` and what this one has to do on purpose.
+ *   * Trailing spaces go per line (they are markdown's hard-break spelling, which
+ *     is meaningless once real newlines are preserved) — in a LINEAR scan, see
+ *     `rtrimSpaces`, because the regex spelling of that was a 27-second stall.
+ *
+ * THE TWO CAPS ARE APPLIED IN ORDER, lines then characters, because the line cap
+ * is what bounds how much text the char cap is even looking at. Either firing
+ * sets `truncated` and appends the same `…` `sanitizeOneLine` uses, inside the
+ * cap rather than past it, so the result is never longer than `max`.
+ *
+ * WHERE THE `…` LANDS is one character of contract and worth stating, because it
+ * is not always the last one: see `appendTruncationMark`. When the cut's last
+ * line is a bare fence the mark goes on the line BEFORE it, so the closer stays
+ * a closer. Everywhere else — every row that is not a fenced block truncated at
+ * its closing fence — the `…` is the final character. 7 rows in 20,000 of this
+ * corpus take the other branch.
+ *
+ * MARKUP-AWARE AT THE CUT — see `cutProse`. This is prose in a markup dialect,
+ * and a blind slice at 240 leaves `**Findings`, `` `bun tes ``, or `[the plan](ht`
+ * on the row: a fragment that reads as a typo now and would render as a dangling
+ * construct the moment anything downstream parses it. The cut walks back off the
+ * construct instead. Measured over this whole corpus, that produces a shorter
+ * line than a blind slice on 28.6% of cut main-loop sentences and 41.3% of cut
+ * agent ones, giving up 14.5 and 19.7 characters on average — so the interim
+ * effect is visible: those rows draw a SHORTER line than they did before this PR.
+ *
+ * AND THE ONE CARVE-OUT IN THAT PROMISE, stated here because a reader who takes
+ * "no dangling construct at the cut" as unconditional will read the rows below as
+ * a bug: when the ENTIRE cut is one unterminated construct the walk-back empties
+ * it, and what is served is the BLIND surrogate-safe slice — dangling markup and
+ * all — with `truncated: true` (the paragraph on that below says why null was
+ * worse). Measured over 60,000 real sentences: the fallback fires on 26 of them,
+ * 0.9% of the 21,929 that were cut at all, and every one is a turn that opened
+ * with a JSON payload (`[{"id":…`) rather than with prose. Those rows are the
+ * blob-handling PR's problem, not this function's: a fragment of a payload is a
+ * visibly truncated fragment either way, and the alternative — no sentence on the
+ * session row, and a STALE one on the agent row — is the bug this replaced.
+ *
+ * NULL FOR NOTHING AT ALL, exactly as `sanitizeOneLine` promises, and for
+ * NOTHING ELSE since the fix round: a non-string, and text that is empty once
+ * the invisibles are gone (whitespace-only, NBSP-only, ZWSP-only, BOM-only).
+ * Every caller already treats null as "this actor has said nothing", which draws
+ * no line rather than a blank one. TEXT WITH CONTENT IN IT IS NEVER NULL, which
+ * needed a second fix after the first: a first line indented past the whole
+ * budget made the cut all-whitespace and the blind slice empty, so 130 leading
+ * tabs in front of real content returned null. The indent is dropped instead —
+ * see the `indent >= limit` branch below.
+ *
+ * A CUT THE WALK-BACK CONSUMED IS NO LONGER A NULL, and that was a real bug in
+ * two places at once. `"[" + "a".repeat(300)` — a turn opening a JSON array, which
+ * happens — walked off the unterminated `[` and left nothing, so `routes.ts`
+ * memoized `said: null` and the session row drew NO sentence, while the agent
+ * reader read this null as "keep walking backwards" and served an OLDER sentence
+ * whose stale `atIso` the `toolsSince` ring then counted against. Both producers
+ * are fixed here rather than twice: when the walk-back empties a cut that had
+ * content, the result falls back to the BLIND surrogate-safe slice — the same
+ * `…` and the same `truncated: true`. A fragment on the row is a worse sentence
+ * than a walked-back one and a better one than the wrong sentence.
+ */
+export function sanitizeProse(
+  raw: unknown,
+  max: number,
+  maxLines: number = SENTENCE_MAX_LINES,
+): ProseCut | null {
+  if (typeof raw !== "string") return null;
+  let text = raw
+    // LINE SEPARATORS FIRST, so everything below counts the lines a browser will
+    // actually draw — U+0085 is also a C1 control and would otherwise be eaten
+    // by the strip below and never become the break it is.
+    .replace(LINE_BREAKS, "\n")
+    .split("\n")
+    .map((line) =>
+      // ONE PASS PER LINE, in this order and no other. Leading tabs expand
+      // BEFORE the control strip (which used to swallow them); the strip runs
+      // before the horizontal-whitespace fold so a control does not survive as
+      // one; and the rtrim is last because both of the others can create the
+      // trailing space it removes.
+      rtrimSpaces(
+        expandLeadingTabs(line)
+          .replace(PROSE_CONTROLS, " ")
+          .replace(HORIZONTAL_WS, " ")
+          .replace(/(\S)[ ]{2,}/g, "$1 "),
+      ),
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^\n+/, "");
+  text = rtrimEdge(text);
+  if (!text) return null;
+  let truncated = false;
+  const lines = text.split("\n");
+  if (lines.length > maxLines) {
+    text = rtrimEdge(lines.slice(0, maxLines).join("\n"));
+    truncated = true;
+  }
+  // The ellipsis costs one of `max`, so a text already known to be cut has one
+  // character less to spend than one that might still fit whole. `Math.max(0, …)`
+  // because a `max` of 0 or 1 otherwise reaches `slice(0, -1)`, which returns
+  // text LONGER than `max` — unreachable from either producer today, and the
+  // documented "never longer than `max`" is a contract rather than a hope.
+  const budget = truncated ? max - 1 : max;
+  const limit = Math.max(0, max - 1);
+  // A CUT THAT WOULD BE NOTHING BUT INDENTATION IS NOT A CUT, and letting it be
+  // one contradicted the "null only when there was nothing but invisibles"
+  // contract two lines down. `"\t".repeat(130) + "real content"` expands to a
+  // 260-space indent: the 239-character cut was ALL of it, the blind slice
+  // rtrimmed to empty, and a turn with real content in it returned null — which
+  // both producers read as "this actor has said nothing". Judged by `indent >=
+  // limit`, which is exactly the condition "no content survives the slice": one
+  // character less and the cut carries a character the model wrote, and the
+  // blind slice already floors that case. Only the FIRST line's indent can do
+  // this — a whitespace-only line elsewhere was rtrimmed to empty and collapsed
+  // long before here.
+  if (text.length > budget) {
+    const indent = /^[ ]*/.exec(text)![0].length;
+    if (indent >= limit) text = text.slice(indent);
+  }
+  if (text.length > budget) {
+    text = cutProse(text, limit);
+    truncated = true;
+  } else if (truncated) {
+    // A LINE-CAP-ONLY CUT WALKS BACK TOO — but only over the rules that apply to
+    // a WHOLE line. It slices at a line boundary, so it cannot split a construct
+    // mid-token: the 16th line can be a bare `-`, which says nothing and goes,
+    // but its `Use 2**32 as the bound.` is a complete sentence the model wrote
+    // and the parity rules deleted it back to `Use 2`. `false` is that
+    // distinction — see `walkBackAll`.
+    text = walkBackAll(text, false) || text;
+  }
+  if (!text) return null;
+  return { text: truncated ? appendTruncationMark(text) : text, truncated };
+}
+
+/**
+ * Add the one-character truncation mark without invalidating a closing fence.
+ * CommonMark permits only spaces after a closing fence, so appending `…`
+ * directly to a balanced final ``` turns that closer back into code content.
+ * Put the mark on the preceding line instead; the total length is unchanged.
+ *
+ * SO `said.text` DOES NOT ALWAYS END IN `…`, and that is the contract rather
+ * than an accident — a renderer looking for the mark must look at the text, not
+ * at its last character, and one wanting the flag has `truncated` beside it.
+ * `!hasOpenFence` is the guard that makes this safe to do at all: a last line
+ * that is a bare fence with the block still OPEN is an OPENER, and an opener's
+ * info string is the one place the mark may go.
+ *
+ * BOTH FENCE SPELLINGS AND ANY INDENT, because `BARE_FENCE_LINE` is what decides
+ * — `~~~…` and `␣␣␣␣```…` were the two shapes this missed while that rule was
+ * unindented backticks only.
+ */
+function appendTruncationMark(text: string): string {
+  const nl = text.lastIndexOf("\n");
+  if (nl >= 0 && BARE_FENCE_LINE.test(text.slice(nl + 1)) && !hasOpenFence(text)) {
+    return `${text.slice(0, nl)}…${text.slice(nl)}`;
+  }
+  return `${text}…`;
+}
+
+/**
+ * Cut to `limit` characters WITHOUT leaving a dangling construct behind.
+ *
+ * THE ASTRAL-PAIR GUARD IS FIRST and is `sanitizeOneLine`'s verbatim: `slice`
+ * counts UTF-16 units, emoji are routine in model prose, and a cut between the
+ * surrogates ships a lone high half that renders as U+FFFD.
+ *
+ * AN UNTERMINATED ``` FENCE IS MARKED, NEVER WALKED BACK. Walking back off an
+ * open fence means deleting to its opening line, which on a turn that leads with
+ * a code block is the whole sentence; and closing it here would be this function
+ * inventing markup. So the fence is left exactly as the cut found it and the
+ * caller's `truncated` flag is what says so — that flag is the renderer's
+ * instruction to close the block itself. The walk-back rules are SKIPPED in that
+ * state on purpose: a `**` or a backtick inside a code block is text, not markup,
+ * and "balancing" it would corrupt the block's content. 21.8% of cut main-loop
+ * sentences and 4.6% of cut agent ones land here.
+ *
+ * EVERY OTHER RULE ACTS ON THE LAST LINE ALONE, which is what "the cut landed
+ * inside a construct" means. An unmatched `[` two lines back is prose — a
+ * checklist, an array index, a citation — and treating it as a link fragment
+ * would delete the paragraph under it.
+ */
+function cutProse(text: string, limit: number): string {
+  let cut = text.slice(0, Math.max(0, limit));
+  const lead = cut.charCodeAt(cut.length - 1);
+  if (lead >= 0xd800 && lead <= 0xdbff) cut = cut.slice(0, -1);
+  // THE BLIND SLICE IS THE FLOOR, not a competing answer. `"[" + "a".repeat(300)`
+  // walks back to nothing — the walk-back's rules are individually right and
+  // their fixed point is occasionally empty — and returning that emptiness made
+  // BOTH producers wrong in different ways (see `sanitizeProse`'s doc). So the
+  // walked result is used when it has content and the unwalked cut otherwise.
+  const blind = rtrimEdge(cut);
+  return walkBackAll(cut, true) || blind;
+}
+
+/**
+ * Walk back off whatever construct the end of this text is inside, repeatedly.
+ *
+ * Shared by both cut paths — see `cutProse` above for the fence rule and the
+ * last-line rule, which are this function's whole design.
+ *
+ * `atCut` IS "THE LAST LINE IS NOT WHAT THE MODEL WROTE", and it decides which
+ * rules may fire. The parity and dangling-link rules exist to clean up a line
+ * THIS code split; run against a COMPLETE line they delete the model's own
+ * content, which is what the line-cap path was doing: `Use 2**32 as the bound.`
+ * came back as `Use 2`, `` Use ` as the delimiter. `` as `Use`, and the real
+ * citation line `see [Smith 2020` as `see`. So they are gated on the flag, and
+ * the flag TRACKS: it starts true on the char-cut path and false on the line-cap
+ * path, stays true while a round keeps rewriting the same line (a dropped link
+ * can expose the `**` that this code's own deletion left dangling), and drops to
+ * false the moment a whole line is discarded, because the line now at the end is
+ * one the model wrote entire.
+ */
+function walkBackAll(text: string, atCut: boolean): string {
+  let cut = rtrimEdge(text);
+  let touched = atCut;
+  // THE FENCE MARKER THE CUT ITSELF BROKE, removed before anything counts fences.
+  // See `PARTIAL_FENCE_LINE`: a line of one or two backticks is a ``` marker this
+  // code truncated, it is invisible to `hasOpenFence`, and leaving it makes the
+  // parity read "closed" on a block that is now open. Only on the cut path — on
+  // the line-cap path such a line is one the model wrote.
+  if (touched) {
+    const nl = cut.lastIndexOf("\n");
+    if (nl >= 0 && PARTIAL_FENCE_LINE.test(cut.slice(nl + 1))) {
+      cut = rtrimEdge(cut.slice(0, nl));
+      touched = false;
+    }
+  }
+  if (hasOpenFence(cut)) return cut;
+  for (let i = 0; i < WALK_BACK_ROUNDS; i++) {
+    const before = cut;
+    const nl = cut.lastIndexOf("\n");
+    const head = nl < 0 ? "" : cut.slice(0, nl);
+    const last = cut.slice(nl + 1);
+    const fixed = walkBackLine(last, touched);
+    if (fixed === last) break;
+    if (fixed === "") {
+      cut = rtrimEdge(head);
+      touched = false;
+    } else {
+      cut = nl < 0 ? fixed : `${head}\n${fixed}`;
+      touched = true;
+    }
+    if (cut === before || !cut) break;
+  }
+  return cut;
+}
+
+/**
+ * Is a CommonMark fence open at the end of this cut?
+ *
+ * A fence keeps the opener's character and width. A shorter run cannot close a
+ * longer opener, ` ```foo ` is not a closer, and tildes are fences too. Merely
+ * counting lines beginning with three backticks misclassified all three forms
+ * and let the inline-markup walk-back delete literal code inside an open block.
+ *
+ * INDENT-BLIND, at any depth, and that is a deliberate departure from
+ * CommonMark's four-space rule — the same one `BARE_FENCE_LINE` takes, for the
+ * same reason and it has to be the same: a fence line the walk-back refuses to
+ * rewrite must also be a fence line this function counts, or the two disagree
+ * and the disagreement is a mangled closer over an opener nothing knows is open.
+ */
+function hasOpenFence(cut: string): boolean {
+  let open: { char: "`" | "~"; length: number } | null = null;
+  for (const line of cut.split("\n")) {
+    const m = /^[ ]*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) continue;
+    const run = m[1]!;
+    const rest = m[2]!;
+    const char = run[0] as "`" | "~";
+    if (!open) {
+      // Backticks are forbidden in a backtick fence's info string. Such a line
+      // is ordinary prose, not an opener; tilde info strings have no analogue.
+      if (char === "`" && rest.includes("`")) continue;
+      open = { char, length: run.length };
+      continue;
+    }
+    if (char === open.char && run.length >= open.length && /^[ ]*$/.test(rest)) {
+      open = null;
+    }
+  }
+  return open !== null;
+}
+
+/**
+ * One walk-back pass over the cut's LAST line: the line with the construct in it
+ * or, when the construct is all the line had, the empty string (the caller then
+ * drops the line).
+ *
+ * TWO TIERS OF RULE, AND `atCut` PICKS THE TIER. The parity and dangling-link
+ * rules below assume the line was CUT — they delete whatever follows an
+ * unmatched opener, which is right for a fragment this code created and
+ * destructive on a complete line the model wrote (`Use 2**32 as the bound.` came
+ * back as `Use 2`). They run only when `atCut`. The two STRUCTURAL rules — never
+ * touch a bare fence, drop a line that is only a block marker — run always,
+ * because they are statements about a whole line rather than about a cut.
+ *
+ * ORDER MATTERS inside the cut tier. The link rule runs first because a link is
+ * the only construct that can CONTAIN the others (`[**bold** label](url`), so
+ * walking off it first is what makes one round of the outer loop enough for the
+ * common case.
+ */
+function walkBackLine(line: string, atCut: boolean): string {
+  // A BARE FENCE IS NEVER TOUCHED, in either tier and ahead of every rule that
+  // counts characters — see `BARE_FENCE_LINE` for the closing fence this
+  // function used to rewrite into an opening one.
+  if (BARE_FENCE_LINE.test(line)) return line;
+  if (atCut) {
+    // A `[label](url` whose parenthesis never closed, or a `[label` whose bracket
+    // never did. Anything after that `[` is INSIDE the unterminated construct, so
+    // dropping to it loses exactly the fragment and nothing else.
+    const lb = line.lastIndexOf("[");
+    if (lb >= 0) {
+      const tail = line.slice(lb);
+      if (!tail.includes("]") || /^\[[^\]]*\]\([^)]*$/.test(tail)) return rtrimSpaces(line.slice(0, lb));
+    }
+    // A `**` with no partner. Counted, not matched at the end: `**bold** and **mo`
+    // has a closed pair before the open one, and only the parity says which.
+    if (((line.match(/\*\*/g) ?? []).length & 1) === 1) {
+      return rtrimSpaces(line.slice(0, line.lastIndexOf("**")));
+    }
+    // The cut landed BETWEEN the two stars of a `**`, or on an italic's opener.
+    // PARITY, NOT `endsWith` ALONE: the shipped test was "ends in one star, not
+    // two", which fires on the CLOSER of a balanced `see *this*` and strips it,
+    // manufacturing exactly the dangling markup this function exists to prevent.
+    // So count the SINGLE stars — the `**` pairs come out first, the rule above
+    // having already vouched for them — and act only on an odd count.
+    if (line.endsWith("*") && !line.endsWith("**")) {
+      const singles = (line.replace(/\*\*/g, "").match(/\*/g) ?? []).length;
+      if ((singles & 1) === 1) return rtrimSpaces(line.replace(/\*+$/, ""));
+    }
+    // An inline code span the cut opened. A closed ``` fence contributes an even
+    // number of backticks, so the parity test is unaffected by one above this line.
+    if (((line.match(/`/g) ?? []).length & 1) === 1) {
+      return rtrimSpaces(line.slice(0, line.lastIndexOf("`")));
+    }
+    // AND THE EVEN CASE THE PARITY TEST CANNOT SEE: a cut through a ``` opener
+    // leaves two backticks, which is clean parity and still a fragment. Judged by
+    // RUNS rather than by total count — a trailing run of length L is dangling
+    // when the line holds an ODD number of runs of exactly that length — so the
+    // complete span in `run ``code``` survives (two runs of two) and the lone
+    // opener does not. Bare fences never reach here, per the guard at the top.
+    const ticks = TRAILING_TICKS.exec(line);
+    if (ticks) {
+      const runs = line.match(/`+/g) ?? [];
+      if ((runs.filter((r) => r.length === ticks[0].length).length & 1) === 1) {
+        return rtrimSpaces(line.slice(0, line.length - ticks[0].length));
+      }
+    }
+  }
+  // A bullet, a heading or a quote marker with nothing after it — the cut landed
+  // just past the marker of the next block, or the line cap ended on one. It says
+  // nothing either way, so the line goes.
+  if (BLOCK_MARKER_ONLY.test(line)) return "";
+  return line;
+}
 
 /**
  * How much of an agent transcript's tail the first pass reads.
@@ -140,30 +789,15 @@ export const MAX_AGENTS_PER_POLL = 32;
  */
 export const PROSE_CACHE_MAX = 256;
 
-/** One subagent's newest sentence, as the panel will draw it. */
-export interface AgentSentence {
-  /** Sanitized, one line, capped at `SENTENCE_MAX_CHARS`. */
-  text: string;
-  /**
-   * The transcript entry's OWN `timestamp`, verbatim.
-   *
-   * KEPT AND RETURNED BESIDE THE TEXT, exactly as `said` serves `atIso`, and it
-   * is not decoration: it is the "said 4m ago" the tooltip prints, and it is
-   * the anchor the per-agent tool ring is counted against — the same
-   * `toolsSince` arithmetic the main loop's row already does, which is only
-   * sound because both stamps come from ONE machine's clock. The agent's ring
-   * entries carry the SENDER's `capturedAt` (the CLI host's own `perl
-   * -MTime::HiRes`), and this stamp is written by that same CLI on that same
-   * host — including for a REMOTE agent, whose transcript is rsync'd here
-   * verbatim, timestamps and all. rsync moves the bytes; it does not restamp
-   * them. What sync lag delays is the ARRIVAL of both, not their agreement.
-   *
-   * Guaranteed `Date.parse`-able: an entry whose timestamp is missing or
-   * unparseable is skipped in favour of an older one, so no consumer of this
-   * field ever gets a NaN.
-   */
-  atIso: string;
-}
+/**
+ * One subagent's newest sentence, as the panel will draw it.
+ *
+ * `LiveSentence` (declared with the caps at the top of this file) and not a
+ * shape of its own since the prose payload: the loop's `said` and an agent's
+ * are one contract with two producers, and the two fields the payload added
+ * would otherwise have had to be declared twice and kept equal by hand.
+ */
+export type AgentSentence = LiveSentence;
 
 /** One live subagent to read for. */
 export interface AgentProseTarget {
@@ -521,7 +1155,13 @@ export class AgentProseReader {
       // aborted turn, and it is not what the agent said.
       const text = assistantTextFromEntry(entry, { allowSidechain: true });
       if (text === null) return false;
-      const one = sanitizeOneLine(text, SENTENCE_MAX_CHARS);
+      // `sanitizeProse` and not `sanitizeOneLine` since the prose payload, at the
+      // same cap and through the same function the MAIN LOOP's sentence goes
+      // through in `routes.ts`. The two producers had to move together: one
+      // flattening its newlines while the other kept them would put an agent's
+      // line and its loop's line — the same column, one indented under the other
+      // — in two different shapes.
+      const one = sanitizeProse(text, SENTENCE_MAX_CHARS);
       // Whitespace-only prose is not a sentence. Keep walking BACKWARDS rather
       // than returning a hit with nothing in it: a blank line on the row is the
       // one output this reader must never produce.
@@ -533,7 +1173,9 @@ export class AgentProseReader {
       // cannot be parsed simply is not the sentence: the walk goes on to an
       // older one that can.
       if (typeof atIso !== "string" || !Number.isFinite(Date.parse(atIso))) return false;
-      out.sentence = { text: one, atIso };
+      // `skipped` is null here and everywhere else in this PR — the field lands
+      // with the shape so nothing has to migrate when the fence-skip fills it.
+      out.sentence = { text: one.text, atIso, skipped: null, truncated: one.truncated };
       return true;
     });
     return { sentence: out.sentence, wholeFile: scan.wholeFile, errored: scan.errored };

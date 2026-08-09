@@ -27,7 +27,9 @@ import { join } from "node:path";
 import {
   AgentProseReader,
   agentProseKey,
+  type LiveSentence,
   MAX_AGENTS_PER_POLL,
+  sanitizeProse,
   SENTENCE_MAX_CHARS,
 } from "./agent-prose";
 import { clampInt, json, positiveIntParam, readBoundedJson } from "./http";
@@ -82,7 +84,6 @@ import {
   type HostResolver,
   parseAttention,
   parseHeartbeat,
-  sanitizeOneLine,
 } from "./heartbeat";
 import {
   EVENT_MAX_BYTES,
@@ -179,6 +180,14 @@ const CALIBRATE_MAX_BYTES = 1024;
  * sit in the same column, one indented under the other. Two constants would be
  * two caps, and the day they diverged the panel would cut one row's prose at a
  * different width than the row below it for no reason a reader could see.
+ *
+ * STILL 240, AND STILL SHARED, after the prose payload. The two corpora were
+ * re-measured for that PR and disagree about how much prose there is (an agent's
+ * newest line is over 240 chars 99.6% of the time against the loop's 89.0%, and
+ * five times longer at the median) while agreeing about everything the cap
+ * governs — the number of LINES inside the cut is 8 at the 90th percentile for
+ * both. What differs is the tail this cap is already cutting off; what is shared
+ * is the column it is cut to fit. One cap.
  */
 const SAID_MAX_CHARS = SENTENCE_MAX_CHARS;
 /**
@@ -565,7 +574,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // WHAT EACH LIVE SESSION'S MAIN LOOP LAST SAID, memoized per session against
   // the activity span's `lastIso` — see `SAID_MEMO_NOTE` at the `/api/live`
   // batch, which is where the key's one accepted gap is stated.
-  const saidMemo = new Map<string, { key: string; said: { text: string; atIso: string } | null }>();
+  const saidMemo = new Map<string, { key: string; said: LiveSentence | null }>();
   // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
   // so they never pay the bundle cost.
   let clientJs: string | null = null;
@@ -2126,21 +2135,29 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const proseBySession = store.sessionsLastProse(saidStale.map((r) => r.sessionId));
       for (const r of saidStale) {
         const prose = proseBySession.get(r.sessionId);
-        // SANITIZED INTO THE MEMO, not on the way out of it: the cap and the
+        // SANITIZED INTO THE MEMO, not on the way out of it: the caps and the
         // control-character strip are a pure function of the text, so paying them
         // once per CHANGE rather than once per poll is free, and it keeps one
-        // `sanitizeOneLine` call on the path (a second would re-cap and eat the
+        // `sanitizeProse` call on the path (a second would re-cap and eat the
         // ellipsis).
-        const text = prose ? sanitizeOneLine(prose.text, SAID_MAX_CHARS) : null;
+        //
+        // `sanitizeProse`, THE SUBAGENT READER'S OWN FUNCTION, at the same cap:
+        // the loop's sentence and its agents' sit in one column, and the whole
+        // point of the prose payload is that the panel gets ONE shape from both
+        // producers — structure preserved, markup not left dangling at the cut.
+        const cut = prose ? sanitizeProse(prose.text, SAID_MAX_CHARS) : null;
         saidMemo.set(r.sessionId, {
           key: saidKeyFor(r.sessionId),
           // `atIso` is the one field here with no ingress validation —
           // `message_text.timestamp` is NOT NULL but copied verbatim from the
           // JSONL, defaulting to `""` (`parse.ts`). Unparseable drops the whole
           // field, so a consumer doing `Date.parse(said.atIso)` never gets NaN.
+          //
+          // `skipped` is null on every row this PR serves — the field ships with
+          // the shape, and the leading-fence skip that fills it is a later PR.
           said:
-            prose && text !== null && Number.isFinite(Date.parse(prose.atIso))
-              ? { text, atIso: prose.atIso }
+            prose && cut !== null && Number.isFinite(Date.parse(prose.atIso))
+              ? { text: cut.text, atIso: prose.atIso, skipped: null, truncated: cut.truncated }
               : null,
         });
       }
@@ -2433,6 +2450,13 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // it, and ingest strips only the two snippet markers. Null for an
           // all-whitespace result is the no-prose null: the row draws no sentence
           // line at all.
+          //
+          // `{ text, atIso, skipped, truncated }` SINCE THE PROSE PAYLOAD, and
+          // the text now carries its own NEWLINES: the sanitizer stopped
+          // flattening them (88.3% of the loop's newest lines have one), so the
+          // shape had to grow the flag that says the text was cut and the field
+          // the fence-skip will fill. `skipped` is `null` on every row here and
+          // will be until that PR; `truncated` is live today.
           said,
           // How many MAIN-LOOP tool calls this server has seen at or after the
           // instant of `said` — the honesty counter beside the narration. A

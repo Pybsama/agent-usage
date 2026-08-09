@@ -1048,8 +1048,34 @@ and the memo holds the old one until the next usage-bearing row lands. Measured
 on the production database, **0.09 %** of sessions disagree that way. The
 exposure it widens is recorded as a deliberate acceptance in
 [api.md's privacy note](./api.md#privacy-note), and
-bounded exactly as `said` already is: one `sanitizeOneLine` pass at 240 chars, no
-second copy.
+bounded exactly as `said` already is — the two go through the *same function*: one
+`sanitizeProse` pass at 240 chars and 16 lines, no second copy. Since the prose
+payload that pass **keeps the newlines** (it strips the C0 *and C1* controls, the
+BIDI overrides and the zero-width set — ZWSP, soft hyphen, word joiner, BOM —
+folds U+2028/U+2029/U+0085 to real newlines so the line cap counts what a browser
+will draw, expands leading tabs to two spaces, and still collapses every other
+horizontal whitespace) and
+walks the cut back off a dangling `**`, an unclosed backtick, a `[label](url`
+fragment or a lone block marker; an unterminated ``` fence is left as the cut found
+it, and a **bare fence line is never rewritten** — the parity rule used to slice a
+closing ` ``` ` into an open one. Those walk-back rules apply only to the line the
+CUT itself split: on the line-cap path the 16th line is whole, and running them
+there deleted the model's own `Use 2**32 as the bound.` back to `Use 2`. A cut the
+walk-back empties falls back to the blind slice rather than to `null` — **which is
+the one carve-out in the no-dangling-markup promise, and a contract rather than a
+bug**: such a row is served with its markup dangling and `truncated: true`,
+because no sentence (session row) and a stale sentence (agent row) were both
+worse. It fires on **26 of 60,000** real sentences, 0.9 % of the 21,929 that were
+cut, and every one is a turn that opened with a JSON payload rather than with
+prose; handling those as blobs belongs to the renderer PR, not to the sanitizer.
+Fence rules apply at **any** indent and in both spellings (` ``` ` and `~~~`),
+deliberately wider than CommonMark's four-space limit — a line the walk-back
+refuses to rewrite must also be a line the fence accounting can see, and a
+four-space-indented closer was neither. And the truncation mark's position is
+part of the shape: **the `…` is the last character except when the cut ends in a
+fence**, where it precedes the closing fence line so the closer stays valid. Both sentences are `{ text, atIso, skipped, truncated }` — `truncated` says the
+text stops rather than ends, and `skipped` is `null` on every row until the
+leading-fence skip lands, which is why it ships now rather than with that PR.
 
 **It has to be a file read.** `message_text` — the table `said` comes off — holds
 **main-loop prose only**: the extractor drops sidechain entries by contract, so
@@ -1142,7 +1168,8 @@ agent id** — a stated total order, because the server cannot know which rows t
 client draws (twisty state is client-only) and an unordered shed would make the
 same agent gain and lose its sentence between two polls of an unchanged panel.
 
-**The sentence keeps its own timestamp.** `{ text, atIso }`, exactly as `said`
+**The sentence keeps its own timestamp.** `{ text, atIso, skipped, truncated }`,
+exactly as `said`
 does: `atIso` is the entry's own stamp, validated `Date.parse`-able (an entry
 with an unreadable stamp is skipped in favour of an older one), and it is both
 the "said 4m ago" the tooltip prints and the anchor the agent's tool ring is

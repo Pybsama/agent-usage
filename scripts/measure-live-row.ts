@@ -201,6 +201,8 @@ const LIVE_FIXTURE: Live = {
               "disagree in one place only, and I have written that up rather than " +
               "changing either.",
             atIso: iso(1_690_000),
+            skipped: null,
+            truncated: false,
           },
           toolsSince: null,
         }),
@@ -231,6 +233,8 @@ const LIVE_FIXTURE: Live = {
               "PR, then I will re-run the ledger backfill and check the two tables " +
               "agree.",
             atIso: iso(90_000),
+            skipped: null,
+            truncated: false,
           },
           toolsSince: 7,
           agents: [
@@ -256,6 +260,8 @@ const LIVE_FIXTURE: Live = {
                   "captured before the panel had painted. Lengthening the waits " +
                   "fixed it.",
                 atIso: iso(120_000),
+                skipped: null,
+                truncated: false,
               },
               toolsSince: 4,
               // THE PER-AGENT COUNT (live-row v3 PR 2), on the corpus because
@@ -284,6 +290,8 @@ const LIVE_FIXTURE: Live = {
               said: {
                 text: "Re-running the suite with the fixture the reviewer asked for.",
                 atIso: iso(300_000),
+                skipped: null,
+                truncated: false,
               },
               toolsSince: 64,
             },
@@ -349,6 +357,8 @@ const LIVE_FIXTURE: Live = {
               "Now let me check whether the read-side age-out really fires for an " +
               "agent that has gone quiet.",
             atIso: iso(45_000),
+            skipped: null,
+            truncated: false,
           },
           toolsSince: 3,
           toolsThisTurn: 12,
@@ -369,6 +379,8 @@ const LIVE_FIXTURE: Live = {
               said: {
                 text: "The cold-ring guard is the half that was missing; measuring it now.",
                 atIso: iso(60_000),
+                skipped: null,
+                truncated: false,
               },
               toolsSince: 2,
             },
@@ -415,6 +427,8 @@ const LIVE_FIXTURE: Live = {
               "Restarting the dashboard, then I will diff v2 against v3 on the same " +
               "window.",
             atIso: iso(3_700_000),
+            skipped: null,
+            truncated: false,
           },
           toolsSince: 0,
           agents: [
@@ -463,13 +477,26 @@ const LIVE_FIXTURE: Live = {
           // have been all zeroes on every arm, which is the same blindness as
           // not measuring it. (Count it before editing this string; a 239 or a
           // 241 measures a different question.)
+          //
+          // AND IT CARRIES THE REAL SHAPE OF ONE, since the prose payload's fix
+          // round. A 240-character sentence is a CUT one by definition, so it
+          // ends in the server's own ellipsis and reports `truncated: true`; and
+          // it has newlines in it, because 88.3% of main-loop sentences and
+          // 99.6% of agent ones do now that `sanitizeProse` stops flattening
+          // them. The first version of this fixture was patched mechanically —
+          // `skipped: null, truncated: false` appended, one line, no breaks —
+          // and `dashboard.md` bills this corpus as "the exact wire shape",
+          // which it then was not: the clamp column was measuring a paragraph
+          // the server cannot produce.
           said: {
             text:
-              "--overnight already exists and does most of this, so before adding a flag I " +
-              "want to read what it actually skips: the handoff pause, the closing gate, or " +
-              "just the split check that would otherwise halt an unattended run at its own " +
-              "next merge.",
+              "--overnight already exists and does most of this, so before adding a flag:\n\n" +
+              "- what it skips: the handoff pause or the closing gate\n" +
+              "- whether the split check still halts an unattended run at its own next\n" +
+              "  merge, which is the whole question\u2026",
             atIso: iso(920_000),
+            skipped: null,
+            truncated: true,
           },
           toolsSince: 1,
         }),
@@ -495,6 +522,8 @@ const LIVE_FIXTURE: Live = {
           said: {
             text: "Clearing the stale build cache before re-running the rounding suite.",
             atIso: iso(130_000),
+            skipped: null,
+            truncated: false,
           },
           toolsSince: 0,
         }),

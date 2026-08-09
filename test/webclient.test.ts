@@ -43,6 +43,7 @@ import {
   swapLivePanel,
   type Live,
   type LiveAgentRow,
+  type LiveSaid,
   type LiveSession,
   type Pace,
   type Projection,
@@ -493,7 +494,12 @@ describe("the subagent tree", () => {
     // rung 2 is gone (its tool name moved into the row tooltip) and what is left
     // on the row is the `waiting on N` / dash cell — drawn exactly when there is
     // no sentence, so the fixed row never blinks empty.
-    const withSaid = (said: { text: string; atIso: string } | null) =>
+    // `LiveSaid`, NOT ITS SHAPE SPELLED AGAIN. The payload grew `skipped` and
+    // `truncated` and this helper's inline type did not, which is the drift the
+    // exported type exists to make impossible: a third field arriving on the
+    // wire has to reach this helper, not sit beside a local copy of the old
+    // shape that still typechecks.
+    const withSaid = (said: LiveSaid | null) =>
       live([
         session({
           sessionId: "s1",
@@ -521,6 +527,39 @@ describe("the subagent tree", () => {
     poll(first, withSaid(null));
     expect(block("s1").querySelector(".live-say")).toBeNull();
     expect(block("s1").querySelector(".live-krow.main .live-tool.idle")).not.toBeNull();
+  });
+
+  test("the payload's prose shape renders unchanged, and its newlines reach the tooltip", () => {
+    // CLIENT TOLERANCE FOR THE PROSE PAYLOAD, asserted rather than assumed. The
+    // server's `said` grew two fields and stopped flattening newlines, and this
+    // end was not changed at all — so this test is the claim that it did not
+    // need to be, and the record of what the payload change LOOKS like here.
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: {
+            text: "Ran the suite:\n\n- 2330 pass\n- 0 fail",
+            atIso: NOW_ISO,
+            skipped: null,
+            truncated: true,
+          },
+          toolsSince: 0,
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    const say = block("s1").querySelector<HTMLElement>(".live-kid > .live-say")!;
+    // THE TEXT NODE CARRIES THE NEWLINES and the row draws exactly what it drew
+    // before: `.live-say` sets no `white-space`, so the default collapses them
+    // for rendering and the 2-line clamp is untouched. The extra fields are
+    // ignored end-to-end — nothing here reads them until the renderer PR.
+    expect(say.textContent).toBe("Ran the suite:\n\n- 2330 pass\n- 0 fail");
+    expect(say.childElementCount).toBe(0);
+    // ...and the ONE place they show through today: a `title` attribute does not
+    // collapse whitespace, so the hover box is multi-line the moment the server
+    // stops flattening. Intended, and the reason it is pinned here.
+    expect(say.title).toContain("Ran the suite:\n\n- 2330 pass\n- 0 fail");
   });
 
   test("the sentence's tooltip carries its own clock and the tool name that left the row", () => {

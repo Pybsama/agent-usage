@@ -5255,7 +5255,9 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     const atIso = prose("said-yes", "p-new", "Rebuilt the index and re-ran the suite.");
     // Control characters and BIDI overrides are STRIPPED, not escaped: a text
     // node covers HTML, and neither of these has a rendering that is honest on
-    // a one-line row. Whitespace collapses in the same pass.
+    // a row. Horizontal whitespace still collapses in the same pass and the
+    // leading tab survives as the one space of INDENT it was; the newlines do not
+    // collapse at all, which is what the prose payload changed.
     prose("said-dirty", "p-dirty", "Line one.\n\n\tLine two ‮reversed‬  after.");
     // The cap is 240 with the ellipsis INSIDE it, so a cut line is never longer
     // than the contract and never reads as a whole one.
@@ -5283,14 +5285,28 @@ describe("POST /api/heartbeat + GET /api/live", () => {
       body.hosts.flatMap((h: any) => h.sessions).map((s: any) => [s.sessionId, s]),
     );
 
+    // THE DOCUMENTED SHAPE, in full, on a row that was not cut: four fields, and
+    // `skipped` is `null` on every row this PR serves — the field ships with the
+    // shape so nothing has to migrate when the leading-fence skip fills it.
     expect(byId.get("said-yes").said).toEqual({
       text: "Rebuilt the index and re-ran the suite.",
       atIso,
+      skipped: null,
+      truncated: false,
     });
-    expect(byId.get("said-dirty").said.text).toBe("Line one. Line two reversed after.");
-    const long = byId.get("said-long").said.text;
-    expect(long.length).toBe(240);
-    expect(long.endsWith("…")).toBe(true);
+    // THE NEWLINE REACHES THE CLIENT. Before the prose payload this read
+    // "Line one. Line two reversed after." — the server flattened it, so no
+    // renderer could ever have drawn the structure. The BIDI override and the
+    // double space are still gone; the leading TAB is now two spaces rather than
+    // one, because the fix round took tab out of the control class — it is
+    // indentation on a line, and collapsing it broke this sanitizer's own
+    // "leading indentation is kept" promise for tab-indented prose.
+    expect(byId.get("said-dirty").said.text).toBe("Line one.\n\n  Line two reversed after.");
+    const long = byId.get("said-long").said;
+    expect(long.text.length).toBe(240);
+    expect(long.text.endsWith("…")).toBe(true);
+    expect(long.truncated).toBe(true);
+    expect(long.skipped).toBeNull();
     // Explicit null, never a missing key or an empty string: a client reading
     // `said?.text` and one reading `said === null` must agree.
     expect(byId.get("said-blank").said).toBeNull();
@@ -5307,6 +5323,8 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(byId.get("said-solo").said).toEqual({
       text: "This session has no subagents.",
       atIso: soloIso,
+      skipped: null,
+      truncated: false,
     });
     // The honesty counter rides the same gate: meaningless without a sentence
     // to count from, so every null `said` above carries a null `toolsSince`.

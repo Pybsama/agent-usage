@@ -205,6 +205,36 @@ export interface Limits {
     calibration: { points: number; lastAt: string | null; lastPct: number | null } | null;
   };
 }
+/**
+ * ONE SENTENCE ON THE PANEL, whoever said it: the session's own `said` and each
+ * subagent's are this shape, and one function draws both (`liveSentence`).
+ *
+ * `text` CAN NOW CONTAIN NEWLINES (the prose payload). The server stopped
+ * flattening them — `sanitizeProse` in `agent-prose.ts` — because 88.3% of the
+ * loop's newest lines and 99.6% of a subagent's carry one and the collapse was
+ * destroying the structure before this end ever saw it. What that changed HERE,
+ * with no renderer work at all: `.live-say` is a text node under a 2-line clamp,
+ * so the on-row line is unchanged, and the line's `title` is an attribute where
+ * newlines are NOT collapsed, so the hover box is now multi-line. Both are
+ * intended; the row's own rendering of the structure is the renderer's PR.
+ *
+ * `skipped` AND `truncated` ARE OPTIONAL HERE AND REQUIRED ON THE WIRE, which is
+ * the one place this file's "required and `| null`" rule is deliberately not
+ * applied. That rule exists so a field `routes.ts` stops emitting fails a
+ * fixture rather than a reader, and it is worth its cost for fields something
+ * RENDERS. Nothing on this end reads these two yet: making them required today
+ * would put `skipped: null, truncated: false` into 33 payload fixtures to
+ * describe fields no code path touches. The renderer PR that consumes
+ * `truncated` makes them required in the same diff that gives them meaning.
+ */
+export interface LiveSaid {
+  text: string;
+  atIso: string;
+  /** Fenced blocks the server dropped ahead of the text. Always null today. */
+  skipped?: { lang: string; bytes: number }[] | null;
+  /** The server cut this text short — a cap fired, or a markup walk-back did. */
+  truncated?: boolean;
+}
 // Mirrors the /api/live envelope (server.ts + livestate.ts). The LIVE layer is
 // the only panel that isn't retrospective: it is fed by status-line heartbeats
 // from every machine, ~10s apart, and says what is running RIGHT NOW.
@@ -269,9 +299,9 @@ export interface LiveSession {
   toolName?: string | null;
   toolSummary?: string | null;
   /**
-   * The last thing this session's main loop SAID — the model's own words, one
-   * line, server-sanitized and capped at 240 chars — with the instant it wrote
-   * them.
+   * The last thing this session's main loop SAID — the model's own words,
+   * server-sanitized and capped at 240 chars, its newlines now preserved (see
+   * `LiveSaid`) — with the instant it wrote them.
    *
    * Served for EVERY live session the server does not judge FOLDED (live-row v3
    * PR 4 lifted the old "delegating sessions only" gate, along with the query
@@ -291,7 +321,7 @@ export interface LiveSession {
    * that `routes.ts` stopped emitting would still typecheck everywhere. The
    * server always emits it, null or value, so the type says so.
    */
-  said: { text: string; atIso: string } | null;
+  said: LiveSaid | null;
   /**
    * How many MAIN-LOOP tool calls the server has seen at or after `said.atIso`
    * — the honesty counter beside the narration, since a sentence said a second
@@ -423,9 +453,10 @@ export interface LiveAgentRow {
    */
   toolCount: number | null;
   /**
-   * The last thing THIS SUBAGENT said, as the model wrote it — one line,
-   * server-sanitized and capped at 240 chars, with the instant it wrote it
-   * (live-row v3 PR 4).
+   * The last thing THIS SUBAGENT said, as the model wrote it —
+   * server-sanitized and capped at 240 chars, its newlines preserved since the
+   * prose payload (see `LiveSaid`), with the instant it wrote it (live-row v3
+   * PR 4).
    *
    * READ OFF THE AGENT'S OWN `agent-<id>.jsonl`, not out of the database: the
    * `message_text` table holds MAIN-LOOP prose only, so this is the one narration
@@ -443,7 +474,7 @@ export interface LiveAgentRow {
    * REQUIRED AND `| null` — see `toolCount` above for why these six campaign
    * fields are not optional.
    */
-  said: { text: string; atIso: string } | null;
+  said: LiveSaid | null;
   /**
    * How many of THIS AGENT's tool calls the server has seen at or after
    * `said.atIso` — the honesty clause in the sentence's tooltip, and the
@@ -992,6 +1023,13 @@ function liveAgentsSummary(agents: LiveAgentRow[]): HTMLElement {
  * an unauthenticated route from another machine. The server sanitizes it and
  * caps it at 240 chars; this end renders it as characters and never as markup.
  *
+ * IT MAY NOW CONTAIN NEWLINES (the prose payload), and this function does not
+ * yet do anything with them — the text node collapses them under the sheet's
+ * 2-line clamp exactly as it collapsed the spaces they used to be. The `title`
+ * below is the one place they show through today, because an attribute does NOT
+ * collapse whitespace: the hover box goes multi-line. Deliberate, and the reason
+ * the field became a shape (`LiveSaid`) rather than staying two strings.
+ *
  * THE TOOLTIP IS THE LINE'S OTHER HALF, carrying what the line itself cannot:
  * the sentence's own CLOCK (a quotation with no timestamp is a claim about now,
  * and this one can be twenty tool calls old), the full text an ellipsis took,
@@ -1018,7 +1056,7 @@ interface SentenceOwner {
 }
 
 function liveSentence(
-  said: { text: string; atIso: string },
+  said: LiveSaid,
   owner: SentenceOwner,
   nowMs: number,
 ): HTMLElement {
@@ -1061,9 +1099,11 @@ function liveSentence(
  *
  * A BLANK SENTENCE IS NOT A SENTENCE, and the guard trims because a truthiness
  * test does not: `"   "` is truthy, and it would draw a bright empty line under
- * a row. The server's `sanitizeOneLine` nulls whitespace-only text today, so
- * this is a latent coupling rather than a live bug; the panel should not depend
- * on a sanitizer two modules away to know what it is rendering.
+ * a row. The server's `sanitizeProse` nulls whitespace-only text today (and a
+ * newline-only one, which is the case the prose payload added), so this is a
+ * latent coupling rather than a live bug; the panel should not depend on a
+ * sanitizer two modules away to know what it is rendering. `trim()` covers the
+ * new shape unchanged — `"\n\n"` is falsy after it, exactly as `"   "` is.
  *
  * THE FOLD IS THE OTHER HALF. A folded ghost is one line by definition — that is
  * what the fold is for — so it draws no sentence whatever the payload carries.
@@ -1072,9 +1112,9 @@ function liveSentence(
  * `IDLE_FOLD_MS` boundary, and the row on screen is the one this decides.
  */
 function liveSaid(
-  said: { text: string; atIso: string } | null | undefined,
+  said: LiveSaid | null | undefined,
   folded: boolean,
-): { text: string; atIso: string } | null {
+): LiveSaid | null {
   if (folded || !liveNarrationOn()) return null;
   return said && said.text.trim() ? said : null;
 }
