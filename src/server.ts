@@ -2795,16 +2795,23 @@ export const INDEX_HTML = `<!doctype html>
      A sentence is the one thing on this panel worth reading in full; it now owns
      a line, and nothing else is allowed on that line.
 
-     THE INDENT IS 26px ON A PARENT ROW and it is not decoration: 6px of row
-     padding + the 12px twisty column + the 8px gap. That puts the sentence's left
-     edge exactly under the STATE DOT — under the row's identity rather than under
-     its title, whose x moves with the project name's length and would make the
-     indent jitter from row to row.
+     THE 26px PARENT-LEVEL INDENT IS A STATED FALLBACK, NOT A LIVE CASE: since
+     live-uniform (PR #130) NO sentence renders at parent level. Every
+     non-folded session draws a ".live-kids" block, so the session's own words
+     go on its "main loop" row inside a ".live-kid" and hit the child rule below;
+     a folded ghost draws no sentence at all. The value is kept rather than
+     deleted because it is the base of the cascade the child rule overrides, and
+     because a ".live-say" that ever lands outside a ".live-kid" again should
+     land under the dot rather than at 0. THE ARITHMETIC, for that case: 6px of
+     row padding + the 12px twisty column + the 8px gap = the STATE DOT's own x —
+     under the row's identity rather than under its title, whose x moves with the
+     project name's length and would make the indent jitter from row to row.
 
-     A CHILD'S SENTENCE ADDS 14px INSIDE ".live-kid"'s own 36px, i.e. 50px, and
-     that is deliberately NOT the parent's 26px. One x per nesting level: the
-     sentence of the "main loop" row and of each subagent sits right of the
-     session's, so the tree still reads as a tree when every row is talking.
+     A CHILD'S SENTENCE — i.e. every sentence on the panel — ADDS 14px INSIDE
+     ".live-kid"'s own 36px, i.e. 50px, and that is deliberately NOT 26px. One x
+     per nesting level: the sentence of the "main loop" row and of each subagent
+     sits right of where the session's identity is, so the tree still reads as a
+     tree when every row is talking.
 
      CLAMPED TO TWO LINES, not held to one, and this is the one place the sentence
      departs from every other prose cell on the panel. Those are all one clipped
@@ -2982,6 +2989,23 @@ export const INDEX_HTML = `<!doctype html>
   .live-kid:last-child::before { bottom: auto; height: 13px; }
   .live-kid::after { content: ""; position: absolute; left: 13px; top: 13px; width: 21px;
     height: 1px; background: var(--border); }
+  /* NO CONNECTOR ON A SOLO BLOCK (live-uniform PR 2). Every non-folded session
+     now draws a ".live-kids" holding its "main loop" row, including one that
+     delegated to nothing — and on that block the twisty is ".live-twisty.empty",
+     an inert slot. The rule above descends from left:13px, i.e. from the twisty,
+     so on a session with no control there it would be an elbow hanging off
+     nothing.
+
+     KEYED ON THE MARKER CLASS, NOT ON CHILD COUNT, and that distinction is the
+     whole reason the class exists: a COLLAPSED block with agents also renders
+     exactly one ".live-kid", and there the connector is correct — it descends
+     from a real twisty and says the row belongs to the session above it.
+
+     THE 36px INDENT STAYS. It is what puts a solo session's model, count and
+     sentence at the same x as a delegating session's, which is the alignment
+     this shape exists for; only the two pseudo-elements go. */
+  .live-kids.solo > .live-kid::before,
+  .live-kids.solo > .live-kid::after { content: none; }
   /* Tighter than the parent line it hangs under: six of these must not cost
      more vertical space than the six sessions above them. */
   .live-krow { padding: 2px 6px; }
@@ -3098,9 +3122,17 @@ export const INDEX_HTML = `<!doctype html>
      row's one elastic member — the sentence left this line entirely in PR 4 and
      is ".live-say" one line down); on an agent row ".live-kdesc", the launch
      label, which since PR 4 took the tool tail off that row is the only
-     shrinkable cell left on it. The chip inherits that order rather than
-     changing it: the label is tooltipped and recoverable at any width, while a
-     half-drawn number is not.
+     shrinkable cell left on it. The label is tooltipped and recoverable at any
+     width, while a half-drawn number is not.
+     THE COUNT IS EMITTED BEFORE THE ELASTIC CELL, not after (live-uniform
+     PR #130 fix round), and that is a UNIFORMITY rule rather than a shrink one.
+     "flex: 1 1000 auto" GROWS as well as shrinks: with the quiet cell ahead of
+     it the chip was pushed to the panel's right edge on a sentence-less row and
+     sat right after the model on a sentence-bearing one — the same chip at two
+     x, one line apart, decided by whether the loop had spoken. Emitted first,
+     its x is pinned by the nowrap cells before it in both shapes. The ≤560px
+     block has always rendered it this way (".live-krow .live-tool" is
+     "order: 3"; the chips are order 0), so the desktop DOM now matches it.
      BOTH CHIPS ON ONE ROW IS THE ORDINARY SHAPE of a delegating main loop
      ("12 tools · waiting on 4"), and NEITHER of them clips: they are the only
      two nowrap chips on that line and the elastic cell beside them absorbs the
@@ -3611,20 +3643,27 @@ export const INDEX_HTML = `<!doctype html>
     .live-kid::after { width: 12px; }
     .live-kdesc { flex: 1 1 100%; order: 2; padding-left: 14px; }
     /* THE SENTENCE LINE ON A PHONE — and the parent-level indent is NOT re-cut,
-       which is the correction here. It shipped as "padding-left: 20px" on the
-       argument that 20px is "the column everything else in this block uses",
-       and that argument compares two lengths measured from different origins:
-       ".live-marks" and ".live-rail" are CHILDREN of ".live-parent", so their
-       20px sits inside the row's own 6px padding and lands at 26px — level with
-       the dot, exactly as their comment says. ".live-say" is a SIBLING of the
-       row, so its padding is measured from the block's edge: the same 20px put
-       the sentence at 20px, i.e. 6px LEFT of the dot it was supposed to line up
-       under, and the panel got a left edge that stepped outward on the one line
-       that is prose. The twisty column is 12px + the row's 8px gap + 6px of row
-       padding = 26px at every width, so the desktop value is already the phone
-       value and the override is deleted rather than retuned. Measured at 393px:
-       dot x=51, sentence x=51.
-       THE CHILD'S 14px IS KEPT and is right for the same arithmetic done
+       which is doubly true now. Since live-uniform (PR #130) no sentence renders
+       at parent level at all: a session's own words sit on its "main loop" row
+       inside ".live-kid", so the only rule that fires here is the child one
+       below. What follows is the record of why there is no phone override, kept
+       because the desktop declaration it argues about is still in the sheet as
+       the same fallback.
+       It shipped as "padding-left: 20px" on the argument that 20px is "the
+       column everything else in this block uses", and that argument compares two
+       lengths measured from different origins: ".live-marks" and ".live-rail"
+       are CHILDREN of ".live-parent", so their 20px sits inside the row's own
+       6px padding and lands at 26px — level with the dot, exactly as their
+       comment says. ".live-say" is a SIBLING of the row, so its padding is
+       measured from the block's edge: the same 20px put the sentence at 20px,
+       i.e. 6px LEFT of the dot it was supposed to line up under, and the panel
+       got a left edge that stepped outward on the one line that is prose. The
+       twisty column is 12px + the row's 8px gap + 6px of row padding = 26px at
+       every width, so the desktop value is already the phone value and the
+       override is deleted rather than retuned. Measured at 393px, when that
+       case still existed: dot x=51, sentence x=51.
+       THE CHILD'S 14px IS KEPT — and it is the LIVE rule, not the fallback — and
+       is right for the same arithmetic done
        correctly: ".live-kid > .live-say" is a child of ".live-kid" (20px here,
        36px on the desktop), so it lands at 34px against a child dot at 20+6=26 —
        8px right of its own dot, the same relation the desktop has at 50 vs 42.

@@ -1105,17 +1105,18 @@ function liveSentence(
  * sanitizer two modules away to know what it is rendering. `trim()` covers the
  * new shape unchanged — `"\n\n"` is falsy after it, exactly as `"   "` is.
  *
- * THE FOLD IS THE OTHER HALF. A folded ghost is one line by definition — that is
- * what the fold is for — so it draws no sentence whatever the payload carries.
- * The server already nulls `said` for a row IT judges folded, and this is the
- * same rule on the client's own clock: the two `folded`s can disagree at the
- * `IDLE_FOLD_MS` boundary, and the row on screen is the one this decides.
+ * THE FOLD IS NOT THIS FUNCTION'S BUSINESS ANY MORE, and the parameter that made
+ * it so is gone (live-uniform PR 2 fix round). It took a `folded` flag and
+ * returned null for a ghost, on the argument that the client's clock and the
+ * server's can disagree at the `IDLE_FOLD_MS` boundary. Both call sites passed
+ * `false` even before this PR, and the suppression is STRUCTURAL now: `liveRow`
+ * returns at `if (folded) return block` before any `.live-kids` is built, so a
+ * ghost reaches neither the `main loop` row nor an agent row and there is no
+ * sentence to suppress. A guard that cannot fire, documented as if it does, is
+ * the comment lying about the code — so it is deleted rather than explained.
  */
-function liveSaid(
-  said: LiveSaid | null | undefined,
-  folded: boolean,
-): LiveSaid | null {
-  if (folded || !liveNarrationOn()) return null;
+function liveSaid(said: LiveSaid | null | undefined): LiveSaid | null {
+  if (!liveNarrationOn()) return null;
   return said && said.text.trim() ? said : null;
 }
 
@@ -1208,14 +1209,50 @@ function liveCountChip(n: number | null | undefined, who: "loop" | "agent"): HTM
  * `waiting` is already gated on the session being `working` by its one caller —
  * a blocked or idle row does not claim a wait, since its parent line has
  * already said it is stopped.
+ *
+ * THE "WHERE THEY ARE" CLAUSE IS PASSED IN rather than written here — see
+ * `liveKidsClause`, which is the one place the three cases are decided for both
+ * of this row's tooltips. This one used to end "the rows below are what is
+ * working" unconditionally, and live-uniform PR 2 made that a claim about rows
+ * that may not exist: a COLLAPSED block draws this chip (the main-loop row
+ * survives the twisty now) with no agent row under it at all.
  */
-function liveWaitChip(waiting: number): HTMLElement | null {
+function liveWaitChip(waiting: number, kids: string): HTMLElement | null {
   if (!Number.isInteger(waiting) || waiting <= 0) return null;
   const chip = el("span", { class: "live-since wait" }, `waiting on ${waiting}`);
+  // A wait implies agents, so `kids` is never the empty string here.
   chip.title =
-    `${waiting} of this session's subagents ${waiting === 1 ? "is" : "are"} still running — ` +
-    "the rows below are what is working";
+    `${waiting} of this session's subagents ${waiting === 1 ? "is" : "are"} still running` +
+    (kids ? ` — ${kids}` : "");
   return chip;
+}
+
+/**
+ * WHERE THE SUBAGENTS ARE, as the trailing clause of a `main loop` tooltip — or
+ * nothing at all, which is the state this function exists for.
+ *
+ * BOTH TOOLTIPS ON THIS ROW USED TO ASSERT ROWS THAT ARE NOT ON THE PAGE. They
+ * were written when a `main loop` row implied a rendered fan-out beneath it:
+ * the row only existed on a session that had agents, and `!tree` returned before
+ * the block was built, so "the rows below" was always true by construction.
+ * live-uniform PR 2 deleted both premises at once — every non-folded session
+ * draws this row now, and the twisty governs the agent rows WITHOUT taking the
+ * main-loop row with them — and the strings did not move. A solo session's `—`
+ * cell was telling the reader to look at subagents it does not have.
+ *
+ * THREE STATES, from what the row actually knows:
+ *  - NO AGENTS — no clause. There is nothing below and nothing hidden, and any
+ *    sentence about subagents here is an invention.
+ *  - COLLAPSED — say where they went. The rows exist and the reader closed
+ *    them; pointing at the control that brings them back is the honest form of
+ *    "below".
+ *  - OPEN — the original wording, which is true exactly here.
+ */
+function liveKidsClause(agentCount: number, tree: boolean): string {
+  if (agentCount <= 0) return "";
+  return tree
+    ? "the rows below are what is working"
+    : `the block is collapsed — open the twisty to see ${agentCount === 1 ? "it" : "them"}`;
 }
 
 /**
@@ -1231,8 +1268,19 @@ function liveWaitChip(waiting: number): HTMLElement | null {
  * every agent under it up one line. A click aimed at row N then landed on row
  * N−1 — the exact misroute the whole swap machinery exists to prevent. A quiet
  * main loop says so, in the same muted voice the parent row uses for idle.
+ *
+ * `tree` IS A PARAMETER, not something this row re-derives. It is the caller's
+ * "are the agent rows on the page right now", and both of this row's tooltips
+ * depend on the answer (`liveKidsClause`). A second expression for it here would
+ * be a second place to get the twisty's state wrong — which is exactly how the
+ * two strings this fix round replaced came to assert rows that are not there.
  */
-function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTMLElement {
+function liveMainRow(
+  s: LiveSession,
+  agents: LiveAgentRow[],
+  tree: boolean,
+  nowMs: number,
+): HTMLElement {
   const kid = el("div", { class: "live-kid" });
   const row = el("div", { class: "live-krow main" });
   row.dataset.parentRow = "";
@@ -1278,9 +1326,13 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
   const waiting = s.state === "working" ? agents.filter((a) => a.state === "running").length : 0;
   // WHAT THIS ROW SAYS, since the tool tail left it (live-row v3 PR 4):
   //
-  //   line 1   `main loop`, the model, up to two chips (count, wait), and — only
-  //            when there is NO sentence — one quiet cell saying why
+  //   line 1   `main loop`, the model, the count chip, and then EITHER the wait
+  //            chip (when there is a sentence) or one quiet cell saying why
+  //            there is not
   //   line 2   the sentence, when there is one
+  //
+  // THE COUNT SITS AHEAD OF BOTH OF THOSE and the order is load-bearing — see
+  // the comment on its `append` below.
   //
   // RUNG 2 IS GONE, AND THAT IS THE DELIBERATE LOSS. The ladder used to fall
   // from the sentence to `toolTail(...)` — a live tool name plus the turn's
@@ -1296,7 +1348,31 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
   // (this row is drawn whether or not it has anything to report; an appearing
   // and disappearing first child shifted every agent row under it, which is the
   // misroute the whole swap machinery exists to prevent).
-  const said = liveSaid(s.said, false);
+  const said = liveSaid(s.said);
+  // WHERE THE SUBAGENTS ARE, decided ONCE for both tooltips below. The two of
+  // them are mutually exclusive (the quiet cell is drawn on `!said`, the wait
+  // chip on `said`), so this costs one string either way.
+  const kidsClause = liveKidsClause(agents.length, tree);
+  // THE COUNT, ON EVERY RUNG — drawn wherever `toolsThisTurn` is non-null,
+  // beside a sentence, beside the quiet cell, or alone. It used to be suppressed
+  // whenever the tool tail drew, because the tail printed the same number itself.
+  //
+  // AND APPENDED BEFORE THE QUIET CELL, which is the whole point of this row
+  // rather than a detail of it. MEASURED on the real page (1600px window, 698px
+  // panel): the quiet cell is the row's one ELASTIC member (`flex: 1 1000 auto`,
+  // and the leading `1` is GROW). Appended ahead of the chip it takes the row's
+  // free width and pushes `12 tools` out to x=619, while the sentence-bearing
+  // row one line below keeps it at x=208.5 — the same chip at two x, decided by
+  // whether the loop had said anything yet. That is the exact non-uniformity
+  // this PR exists to delete, reintroduced on the narration-off half of the
+  // panel; the PR's measurement fixtures all carried a sentence, so it could not
+  // see it. With the chip first: 208.5 in both shapes, at both widths measured.
+  // The with-sentence order is unchanged (type, model, count, wait) — that shape
+  // has no quiet cell at all — and the ≤560px block already rendered it this way
+  // (`.live-krow .live-tool` is `order: 3`, the chips are order 0; measured
+  // x=176.5 either way at 393px), so this is the desktop catching up to it.
+  const count = liveCountChip(s.toolsThisTurn, "loop");
+  if (count) row.append(count);
   if (!said) {
     // NO SENTENCE, so the row says WHY rather than going blank. A null tail on a
     // WORKING session that has fanned out is the ordinary shape of delegation —
@@ -1337,26 +1413,23 @@ function liveMainRow(s: LiveSession, agents: LiveAgentRow[], nowMs: number): HTM
     const doing = busy
       ? `is on ${s.toolName}${s.toolSummary ? " " + s.toolSummary : ""}`
       : "is between tool calls";
+    // AND THE TRAILING CLAUSE IS `liveKidsClause`'s, NOT A CONSTANT. This
+    // tooltip shipped ending "its subagents below are what is running" on every
+    // sentence-less row — including, after live-uniform PR 2, an AGENTLESS one,
+    // where the visible cell says `—` and the hover claimed a fan-out. Captured
+    // from the real DOM in the fix round's review.
     idle.title =
-      waiting > 0
+      (waiting > 0
         ? `this session's own loop ${doing} while ${waiting} of its ` +
-          `subagents ${many ? "run" : "runs"} — the rows below are what is working`
-        : `this session's own loop ${doing} — its subagents below are ` +
-          "what is running";
+          `subagents ${many ? "run" : "runs"}`
+        : `this session's own loop ${doing}`) + (kidsClause ? ` — ${kidsClause}` : "");
     row.append(idle);
   }
-  // THE COUNT, ON EVERY RUNG NOW. It used to be suppressed whenever the tool
-  // tail drew, because `toolTail` printed the same number itself and two copies
-  // on one row is worse than none. With the tail gone the chip is the only place
-  // this number appears, so it is drawn wherever it is non-null — beside a
-  // sentence, beside the quiet cell, or alone.
-  const count = liveCountChip(s.toolsThisTurn, "loop");
-  if (count) row.append(count);
   // THE WAIT, only alongside a sentence — see the quiet cell above, which is the
   // OTHER way this row says the same thing and the one that gets to say it when
   // there is no sentence competing for the line.
   if (said) {
-    const wait = liveWaitChip(waiting);
+    const wait = liveWaitChip(waiting, kidsClause);
     if (wait) row.append(wait);
   }
   // THE ROW'S OWN TOOLTIP, which this row did not have before: the tool name the
@@ -1638,7 +1711,7 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
   // ancestors, not siblings — so without its own attribute a click on the agent's
   // own words would fall through every branch of the block handler and do
   // nothing at all.
-  const agentSaid = liveSaid(a.said, false);
+  const agentSaid = liveSaid(a.said);
   if (agentSaid) {
     kid.append(
       liveSentence(
@@ -1745,20 +1818,27 @@ export function liveRow(
     if (t.closest("[data-parent-row]")) location.hash = sessionHash;
   };
 
-  // THE TREE, OR NOT, decided before anything is drawn — the parent line's own
-  // contents depend on it (the twisty, the collapsed chip, and where the
-  // session's sentence, count and tool tooltip go).
+  // THE MAIN-LOOP ROW IS UNIFORM (live-uniform PR 2): EVERY non-folded session
+  // draws a `.live-kids` block whose first child is its `main loop` row, whether
+  // it delegated or not. The session's own line is IDENTITY, STATE AND MONEY;
+  // what the loop is running, how many calls it has made and what it last said
+  // are one line down, at one x, on every row of the panel.
   //
-  // A session with subagents moves its own narration down to a `main loop` child
-  // row, so "who is running what" reads as one column of rows rather than a
-  // sentence wedged between the title and the money. A session WITHOUT them
-  // keeps the shipped one-line shape — and so does a FOLDED ghost, whatever it
-  // has running: the fold's whole job is one line per dead-looking session, and
-  // a tree inside it (or a twisty offering one) would defeat it. THE FOLD WINS.
+  // WHAT THIS REPLACES is a shape that depended on whether the session happened
+  // to delegate: with agents, model/count/sentence moved to a child row; without
+  // them, all three stayed on the session line, ~36px left of where the
+  // delegating session put them. Two rows about the same three facts, at two
+  // different x, decided by something the reader is not looking for.
   //
-  // A COLLAPSED block renders exactly like a session with no agents, plus the
-  // chip: sentence and count back on the parent line, no `.live-kids`, no
-  // main-loop row.
+  // `tree` NO LONGER GOVERNS THE MAIN-LOOP ROW — it governs only the AGENT rows
+  // beneath it. A COLLAPSED block therefore keeps model, count and sentence on
+  // its main-loop row and hides exactly what the twisty says it hides; the
+  // collapsed chip (`3 agents · 2 running`) still says what that is.
+  //
+  // THE FOLD STILL WINS, and it is now the ONLY thing that does: a folded ghost
+  // gets no `.live-kids` at all, so the model pill, the tool tooltip and the
+  // parent line remain the whole of it. One line per dead-looking session is the
+  // fold's entire job, and a child row inside it would defeat it.
   const agents = sortLiveAgents(s.agents ?? []);
   const nests = !folded && agents.length > 0;
   const tree = nests && liveTreeExpanded(s.sessionId, agents);
@@ -1781,14 +1861,18 @@ export function liveRow(
   // PR 4) and so is that hazard — the sentence a row draws now is the one the
   // current payload carries, and there is no client-side cache of prose at all.
   if (agents.length === 0) liveTreeOpen.delete(s.sessionId);
-  // STICKY EXPANSION, dropped here — ABOVE the `!tree` return below and not
-  // inside the tree, which is where it sat when the twisty landed. A session
-  // expanded at 8 agents that shrinks back under the cap has no `+N more` row
-  // left to collapse it, so its id would sit in the set for the life of the tab
-  // and a later fan-out would re-expand by itself; a COLLAPSED block returns
-  // before the tree renders, so gating the cleanup on the tree meant exactly
-  // the sessions whose rows nobody can see never got cleaned. Under the cap
-  // there is nothing to expand, so the state has no meaning: forget it.
+  // STICKY EXPANSION, dropped here — at the TREE DECISION and not inside the
+  // `if (tree)` branch that renders the agent rows, which is where it sat when
+  // the twisty landed. A session expanded at 8 agents that shrinks back under
+  // the cap has no `+N more` row left to collapse it, so its id would sit in the
+  // set for the life of the tab and a later fan-out would re-expand by itself;
+  // a COLLAPSED block draws no agent rows at all, so gating the cleanup on the
+  // tree meant exactly the sessions whose rows nobody can see never got cleaned.
+  // (The justification used to cite a `!tree` early return, which live-uniform
+  // PR 2 deleted — a collapsed block now renders on past this line for its
+  // `main loop` row. The delete is unaffected: what matters is that it runs
+  // whatever the twisty says, and here it does.) Under the cap there is nothing
+  // to expand, so the state has no meaning: forget it.
   // (Folded ghosts are left alone: their rows are unreachable either way, and
   // this is the shape the state had before the fold existed.)
   if (!folded && agents.length <= LIVE_AGENT_ROW_MAX) liveAgentsExpanded.delete(s.sessionId);
@@ -1955,19 +2039,19 @@ export function liveRow(
     attach.setAttribute("aria-label", `attach to this session's terminal (zmx ${s.zmxSession})`);
     main.append(attach);
   }
-  // NO MODEL PILL WHILE THE TREE IS OPEN (live-row v3, cheap win 1). The `main
-  // loop` row one line below prints the same model for the same actor, so the
-  // pill is the row saying twice what one line of the block already says once —
-  // and it is the largest fixed item in this cell after the title's floor
-  // (124.6px at its 20ch ceiling, measured; see the stylesheet's `.live-model`).
+  // THE MODEL PILL IS THE FOLDED GHOST'S ALONE (live-uniform PR 2). It was
+  // `!tree` — "no `main loop` row is drawn, so this line has to carry the
+  // model" — and that test is now true of exactly one shape: a folded ghost,
+  // which gets no `.live-kids` at all. Every other row reads its model off the
+  // `.live-kmodel` on the main-loop row one line down, and printing both would
+  // be the same model for the same actor twice, 26px apart (it is also the
+  // largest fixed item in this cell after the title's floor — 124.6px at its
+  // 20ch ceiling, measured; see the stylesheet's `.live-model`).
   //
-  // A COLLAPSED OR TREELESS ROW KEEPS IT, and that is the whole condition: there
-  // is no second row to read the model off, so dropping it there would delete
-  // the fact rather than de-duplicate it. `tree` is exactly "is a `main loop`
-  // row drawn", which is the same test the sentence and the count already make
-  // below. (It was "the same test the tool tail makes" until PR 4 removed that
-  // cell from every row; the deferral rule outlived the cell it came from.)
-  if (s.model && !tree) {
+  // RE-GATED RATHER THAN DELETED, deliberately. A ghost has no second row to
+  // read the model off, so dropping the branch outright would delete the fact
+  // for every idle session behind the fold rather than de-duplicate it.
+  if (s.model && folded) {
     // Its own column, and it may not wrap: `Opus 5 (1M context)` breaking over
     // two lines is what made the shipped row twice as tall as it needed to be.
     // Ellipsised past its ceiling rather than allowed to grow, with the full
@@ -2000,46 +2084,29 @@ export function liveRow(
   //
   // They live in `.live-marks` — the SECOND of the parent line's three cells,
   // between the age (the last thing in `.live-main`) and the rail — along with
-  // the "probably finished" hint, the waiting session's message, the
-  // `compacting` chip and, since live-row v3 PR 4, THE COUNT. Everything else in
-  // it qualifies the state to its left; the count is the one number here, and it
-  // is here because the cell it used to share with the tool tail is the cell the
-  // tail vacated. Before the rail these were loose children of one flex row and
-  // the markers rendered on the WRONG SIDE of the age they qualify ("· inferred
-  // idle 4m").
+  // the "probably finished" hint, the waiting session's message and the
+  // `compacting` chip. Everything in it qualifies the state to its left. Before
+  // the rail these were loose children of one flex row and the markers rendered
+  // on the WRONG SIDE of the age they qualify ("· inferred idle 4m").
+  //
+  // THE COUNT HAS LEFT THIS CELL (live-uniform PR 2). It arrived in PR 4 as the
+  // tool tail's replacement on the rows that had no `main loop` row to carry it;
+  // every non-folded row has one now, so the chip is drawn there and nowhere
+  // else. Nothing took its slot — this cell simply has one fewer member, which
+  // is width back for the attention message that used to lose first.
   //
   // THE CELL CLIPS FROM THE RIGHT, so the append order below is a PRIORITY
   // ORDER and it is a documented contract, most important first:
   //
   //   1. the `compacting` chip      — why a row has been sitting still
   //   2. the honesty markers        — `· inferred` / `· no hooks`
-  //   3. THE COUNT                  — `12 tools` (new in PR 4)
-  //   4. the agents summary         — `3 agents · 2 running`
-  //   5. the attention message      — or the "probably finished" hint
-  //
-  // THE COUNT OUTRANKS THE AGENTS SUMMARY, which is the one placement in this
-  // list that is not obvious. Both are about what the row is hiding, but on a
-  // COLLAPSED or treeless line the count is the only busy-signal there is —
-  // `working 10m` alone cannot tell a test run from a hung `curl`, and that was
-  // the whole argument for the tool tail this replaces. The summary says how
-  // many agents there are, which the twisty beside it already implies.
+  //   3. the agents summary         — `3 agents · 2 running`
+  //   4. the attention message      — or the "probably finished" hint
   //
   // AND THE ATTENTION MESSAGE STILL LOSES FIRST, unchanged: it is last here and
   // it is the longest thing in the cell, which is right — it wraps to its own
   // line under the phone block, where it is the reason to read this panel at
   // all.
-  //
-  // WHICH CHIP LOSES FIRST, now that the count and the wait are separate
-  // elements (live-row v3 PR 2 split them): NEITHER OF THEM IS IN THIS CELL
-  // TOGETHER. The wait chip is drawn only on the `main loop` row, which is a
-  // flex row and not this clipping cell, and the count is the only one of the two
-  // that ever appears here — on a treeless or collapsed line, which by definition
-  // has no `main loop` row and therefore no wait. When THIS cell clips, what goes
-  // is the attention message, then the agents summary, then the count. On the
-  // `main loop` row the pair sit side by side and neither clips: both are
-  // `flex: 0 0 auto` nowrap chips and the elastic cell beside them absorbs the
-  // shrink (at ≤560px they wrap onto the next line instead — measured, and
-  // accepted; see the `.live-krow .live-kmodel` note in server.ts).
   const marks = el("span", { class: "live-marks" });
 
   // THE COMPACTING CHIP, and it is FIRST in this cell rather than last.
@@ -2145,23 +2212,12 @@ export function liveRow(
   // nowrap, ~90px) and it is drawn only while the block is collapsed, so the
   // expanded case pays nothing for it.
   //
-  // THE COUNT GOES ABOVE IT (live-row v3 PR 4) — see the priority list on
-  // `.live-marks`. It is drawn on exactly the rows that have no `main loop` row
-  // to carry it, which is the tool tail's own deferral rule restated for the
-  // chip that replaced it: a tree puts the count (and the sentence) on the child
-  // row, and printing it in both places would be the row saying twice what the
-  // block already says once.
-  //
-  // AND NOT ON A FOLDED GHOST. `toolsThisTurn` is anchored to the last
-  // `UserPromptSubmit` and cleared by `Stop` — but a turn that DECAYED to idle
-  // never got a `Stop`, so the anchor survives and a days-quiet ghost would print
-  // a confident `12 tools` beside `idle 4h`. The sentence is already suppressed
-  // there by the server's own fold; the count is suppressed here, on the client's
-  // clock, so the two halves of a ghost's one line stay consistent.
-  if (!tree && !folded) {
-    const count = liveCountChip(s.toolsThisTurn, "loop");
-    if (count) marks.append(count);
-  }
+  // IT IS THE LAST OF THE THREE `!tree` BRANCHES STILL ALIVE ON THIS LINE, and
+  // it is alive because `nests && !tree` means COLLAPSED-WITH-AGENTS, which
+  // live-uniform PR 2 preserves exactly: the twisty still hides the agent rows,
+  // and this chip is still the only thing on the line that says what it hid.
+  // (Its two neighbours went: the count moved to the main-loop row, which every
+  // non-folded session now has, and the sentence with it.)
   if (nests && !tree) marks.append(liveAgentsSummary(agents));
   if (s.state === "needs-attention" && s.attentionMessage) {
     // The hook's own words. Appended as a TEXT node by `el`, never as HTML: it
@@ -2186,16 +2242,17 @@ export function liveRow(
   // PR 4: the tool name and its input summary, which used to be a cell in
   // `.live-marks` and are now one hover away.
   //
-  // ONLY WHEN THIS ROW IS THE ONE THAT WOULD HAVE DRAWN THEM — the tool tail's
-  // own deferral rule again. A row with a tree open has a `main loop` row one
-  // line down carrying the same fact in its own tooltip, and two tooltips for
-  // one loop is the duplication this whole PR is removing.
+  // A FOLDED GHOST'S ONLY, since live-uniform PR 2 — the same re-gate the model
+  // pill above took, for the same reason. This was `!tree`: "no `main loop` row
+  // carries the tool name, so this row's tooltip must". A folded ghost is now
+  // the only row with no main-loop row, and on every other row two tooltips for
+  // one loop would be the duplication this shape exists to remove.
   //
   // SET ONLY WHEN THERE IS SOMETHING TO SAY. An empty `title` on every row of
   // the panel is a hover target that flashes an empty box, and the cells inside
   // this row (the project, the age, the cost) all carry their own titles, which
   // win inside their own boxes either way.
-  if (!tree && s.toolName) {
+  if (folded && s.toolName) {
     row.title =
       (s.state === "working"
         ? `this session's loop is on ${s.toolName}`
@@ -2269,80 +2326,76 @@ export function liveRow(
   );
   block.append(row);
 
-  // THE SESSION'S OWN SENTENCE, on the second line of its parent row — and only
-  // when NO `main loop` row is drawn.
+  // THE FOLD IS THE ONLY EARLY RETURN LEFT (live-uniform PR 2). It used to be
+  // `if (!tree)` — a treeless session and a collapsed one both stopped here with
+  // their narration back on the parent line. Everything below is now drawn for
+  // every session the fold did not take, and the session's own sentence branch
+  // that stood here is GONE: `liveMainRow` draws it, once, for every one of them.
+  if (folded) return block;
+
+  // ONE `.live-kids` PER LIVE SESSION, always holding the main-loop row first.
   //
-  // THAT DEFERRAL IS THE TOOL TAIL'S OWN RULE, INHERITED (`if (!tree &&
-  // s.toolName)`, which this replaces): the condition is "is a tree drawn", not
-  // "does this session have agents", so a COLLAPSED block keeps its sentence and
-  // an expanded one hands it down. `said`, `toolsSince` and `toolsThisTurn` are
-  // all MAIN-LOOP facts by construction — `setToolTail` is main-loop-only and
-  // `sessionsLastProse` reads a table that excludes subagent files — so the
-  // session row and the `main loop` row describe the SAME ACTOR. Printing the
-  // sentence on both would be one loop quoted twice, 26px apart.
+  // `.solo` MARKS A BLOCK WITH NO AGENTS, and it is a marker for the stylesheet
+  // rather than a style in itself. `.live-kid`'s connector (`::before`/`::after`
+  // at left:13px) is drawn as descending FROM THE TWISTY, and a session with no
+  // agents has no twisty — only `liveTwistySlot`'s inert 12px — so on that block
+  // the rule would hang off nothing. The class is what the sheet keys on because
+  // CHILD COUNT CANNOT TELL THE TWO APART: a collapsed block with agents also
+  // renders exactly one `.live-kid`, and there the connector is right. The 36px
+  // indent stays either way — it is what puts a solo session's model, count and
+  // sentence at the same x as a delegating session's.
   //
-  // ITS OWN `data-parent-row`: it is a sibling of `.live-parent`, not a child, so
-  // it carries the attribute rather than inheriting a match through `closest()`.
-  const said = liveSaid(s.said, folded);
-  if (said && !tree) {
-    block.append(
-      liveSentence(
-        said,
+  // KEYED ON `nests`, THE SAME BOOLEAN THE TWISTY IS DRAWN FROM, and not on a
+  // second `agents.length === 0` written out here. The class means "there is no
+  // twisty for the connector to descend from", which is the twisty's own
+  // condition restated — two expressions for it agreed only by the ordering luck
+  // that `folded` has already returned by this line.
+  const kids = el("div", { class: nests ? "live-kids" : "live-kids solo" });
+  kids.append(liveMainRow(s, agents, tree, nowMs));
+  // THE TWISTY GOVERNS THE AGENT ROWS AND NOTHING ELSE. A collapsed block keeps
+  // everything above this line and draws none of what is below it, which is
+  // exactly what its `3 agents · 2 running` chip promises.
+  if (tree) {
+    // Sticky expansion was already dropped up by the tree decision, where it runs
+    // for a collapsed block too (`pruneLiveExpansion` only covers sessions that
+    // left the payload entirely; that one is the same session, merely smaller).
+    const expanded = liveAgentsExpanded.has(s.sessionId);
+    // The expanded path is CAPPED too. The server sends every agent in the window
+    // and the map is bounded at 32 per session there — but "the server currently
+    // bounds it" is not a bound this panel has, and one runaway session must not
+    // be able to render an unbounded column of rows over the rest of the page.
+    const shown = expanded
+      ? agents.slice(0, LIVE_AGENT_EXPANDED_MAX)
+      : agents.slice(0, LIVE_AGENT_ROW_MAX);
+    for (const a of shown) kids.append(liveAgentRow(a, nowMs));
+    if (agents.length > LIVE_AGENT_ROW_MAX) {
+      const kid = el("div", { class: "live-kid" });
+      // When even the expanded list is capped the row says so rather than
+      // implying "show fewer" is the whole story — a silent truncation would be
+      // this panel claiming a fan-out is smaller than it is.
+      const hidden = agents.length - shown.length;
+      const label = expanded
+        ? hidden > 0
+          ? `show fewer · ${hidden} not shown`
+          : "show fewer"
+        : `+${agents.length - LIVE_AGENT_ROW_MAX} more`;
+      const more = el(
+        "div",
         {
-          who: "this session's own loop",
-          since: s.toolsSince,
-          tail: s.toolName
-            ? [s.state === "working" ? `now on ${s.toolName}` : `last tool call ${s.toolName}`]
-            : [],
+          class: "live-krow live-kmore",
+          title: expanded
+            ? hidden > 0
+              ? `collapse back to the first ${LIVE_AGENT_ROW_MAX} subagents — this session has ` +
+                `${agents.length}, more than the ${LIVE_AGENT_EXPANDED_MAX} rows this panel will draw`
+              : `collapse back to the first ${LIVE_AGENT_ROW_MAX} subagents`
+            : "show every subagent this session has running",
         },
-        nowMs,
-      ),
-    );
-  }
-
-  if (!tree) return block;
-
-  const kids = el("div", { class: "live-kids" });
-  kids.append(liveMainRow(s, agents, nowMs));
-  // Sticky expansion was already dropped up by the tree decision, where it runs
-  // for a collapsed block too (`pruneLiveExpansion` only covers sessions that
-  // left the payload entirely; that one is the same session, merely smaller).
-  const expanded = liveAgentsExpanded.has(s.sessionId);
-  // The expanded path is CAPPED too. The server sends every agent in the window
-  // and the map is bounded at 32 per session there — but "the server currently
-  // bounds it" is not a bound this panel has, and one runaway session must not
-  // be able to render an unbounded column of rows over the rest of the page.
-  const shown = expanded
-    ? agents.slice(0, LIVE_AGENT_EXPANDED_MAX)
-    : agents.slice(0, LIVE_AGENT_ROW_MAX);
-  for (const a of shown) kids.append(liveAgentRow(a, nowMs));
-  if (agents.length > LIVE_AGENT_ROW_MAX) {
-    const kid = el("div", { class: "live-kid" });
-    // When even the expanded list is capped the row says so rather than
-    // implying "show fewer" is the whole story — a silent truncation would be
-    // this panel claiming a fan-out is smaller than it is.
-    const hidden = agents.length - shown.length;
-    const label = expanded
-      ? hidden > 0
-        ? `show fewer · ${hidden} not shown`
-        : "show fewer"
-      : `+${agents.length - LIVE_AGENT_ROW_MAX} more`;
-    const more = el(
-      "div",
-      {
-        class: "live-krow live-kmore",
-        title: expanded
-          ? hidden > 0
-            ? `collapse back to the first ${LIVE_AGENT_ROW_MAX} subagents — this session has ` +
-              `${agents.length}, more than the ${LIVE_AGENT_EXPANDED_MAX} rows this panel will draw`
-            : `collapse back to the first ${LIVE_AGENT_ROW_MAX} subagents`
-          : "show every subagent this session has running",
-      },
-      label,
-    );
-    more.dataset.more = "";
-    kid.append(more);
-    kids.append(kid);
+        label,
+      );
+      more.dataset.more = "";
+      kid.append(more);
+      kids.append(kid);
+    }
   }
   block.append(kids);
   return block;
@@ -2641,19 +2694,24 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
     for (const s of live) {
       const block = liveRow(s, nowMs, lim, false, attachBase, prevProject);
       panel.append(block);
-      // AN OPEN TREE BREAKS THE RUN, and this is the difference between
-      // "consecutive sessions" (which is what this loop iterates) and
-      // "consecutive LINES" (which is what a reader sees). A session whose tree
-      // is open draws a `main loop` row and one row per subagent underneath
-      // itself, so the next session's suppressed name refers to a label four or
-      // more lines up, with a column of indented rows in between. The rule the
+      // A BLOCK WITH CHILD ROWS BREAKS THE RUN — and since live-uniform PR 2
+      // every live block has them, so ON THIS ARM THE SUPPRESSION HAS STOOD
+      // DOWN ENTIRELY. That is the correct outcome rather than a rule quietly
+      // failing: the test is "consecutive sessions" against what a reader
+      // actually sees, which is "consecutive LINES", and the premise the
       // suppression is sold on is that the name is still on screen DIRECTLY
-      // ABOVE; past a tree it stops being true, so the run restarts.
+      // ABOVE. A main-loop row between two session lines falsifies that premise
+      // on every row, exactly as a fan-out's six rows did before.
+      //
+      // THE RULE ITSELF IS NOT REMOVED, because the OTHER arm still uses it: the
+      // fold's ghosts (`prevFoldedProject`, below) draw no `.live-kids` at all,
+      // so consecutive ghosts really are consecutive lines and the second one is
+      // still suppressed. `repeatProj` and `.live-proj.repeat` stay for them.
       //
       // Read off the rendered block rather than recomputed from `s`: what
       // matters is whether child rows were actually drawn, which is exactly what
-      // `.live-kids` being present means. A second copy of `liveRow`'s tree
-      // decision here could drift from the one that did the drawing.
+      // `.live-kids` being present means. A second copy of `liveRow`'s decision
+      // here could drift from the one that did the drawing.
       prevProject = block.querySelector(".live-kids")
         ? null
         : s.project

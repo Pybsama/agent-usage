@@ -358,12 +358,18 @@ describe("the live panel's click routing", () => {
     paint(live([session({ sessionId: "s1", toolName: "Read", toolSummary: "src/x.ts" })]));
     const only = block("s1");
     expect(only.querySelector("[data-parent-row]")).not.toBeNull();
-    expect(only.querySelector(".live-kids")).toBeNull();
+    // SAME BLOCK SHAPE AS A DELEGATING SESSION (live-uniform PR 2): a
+    // `.live-kids` holding the main-loop row, marked `.solo` so the stylesheet
+    // can drop a connector that would descend from an empty twisty slot.
+    const kids = only.querySelector<HTMLElement>(".live-kids")!;
+    expect(kids.classList.contains("solo")).toBe(true);
+    expect(kids.querySelectorAll(".live-krow").length).toBe(1);
+    expect(kids.querySelector(".live-krow.main")).not.toBeNull();
     // The tool tail is gone from this row entirely since live-row v3 PR 4: its
-    // name and summary are the row's own tooltip, and its cell in `.live-marks`
-    // is now the count chip's.
+    // name and summary are a tooltip — the MAIN-LOOP row's, since PR 2.
     expect(only.querySelector(".live-parent .live-tool")).toBeNull();
-    expect(only.querySelector<HTMLElement>(".live-parent")!.title).toContain("Read src/x.ts");
+    expect(only.querySelector<HTMLElement>(".live-parent")!.title).toBe("");
+    expect(only.querySelector<HTMLElement>(".live-krow.main")!.title).toContain("Read src/x.ts");
     click(only.querySelector(".live-title")!);
     expect(location.hash).toBe("#/session/s1");
   });
@@ -879,9 +885,9 @@ describe("the subagent tree", () => {
     );
   });
 
-  test("THE SCREENSHOT ROW: a treeless session narrates and counts on its own line", () => {
-    // The row that started this — a solo session, no subagents, so no tree and
-    // no `main loop` row. It read `Bash curl -s
+  test("THE SCREENSHOT ROW: a solo session narrates and counts on its main-loop row", () => {
+    // The row that started this — a solo session, no subagents. It read
+    // `Bash curl -s
     // "http://127.0.0.1:8787/api/live" -o /tmp/live.json -w "http %{ht`: 120
     // characters of shell in `.live-marks`, the most width-starved cell on the
     // panel.
@@ -905,20 +911,150 @@ describe("the subagent tree", () => {
       ]),
     );
     const b = block("s1");
-    expect(b.querySelector(".live-krow.main")).toBeNull(); // no tree
-    // The count is a chip in `.live-marks` — the cell the tail vacated.
-    expect(b.querySelector<HTMLElement>(".live-marks .live-since")!.textContent).toBe("12 tools");
-    expect(b.querySelector(".live-marks .live-tool")).toBeNull();
-    // ...and the sentence is a line of its own, directly inside the block.
-    const say = b.querySelector<HTMLElement>(":scope > .live-say")!;
+    // A MAIN-LOOP ROW EVEN WITH NOTHING TO DELEGATE TO (live-uniform PR 2), and
+    // that is the inversion this PR is: the model, the count and the sentence sit
+    // at the SAME x whether or not the session fanned out.
+    expect(b.querySelector(".live-krow.main")).not.toBeNull();
+    expect(b.querySelector(".live-kids")!.className).toBe("live-kids solo");
+    // The count is a chip on that row, not in `.live-marks`.
+    expect(b.querySelector(".live-marks .live-since")).toBeNull();
+    expect(b.querySelector<HTMLElement>(".live-krow.main .live-since")!.textContent).toBe(
+      "12 tools",
+    );
+    // ...and the sentence is a line of its own INSIDE the main-loop row's kid,
+    // never a direct child of the block.
+    expect(b.querySelector(":scope > .live-say")).toBeNull();
+    const say = b.querySelector<HTMLElement>(".live-kid > .live-say")!;
     expect(say.textContent).toBe("Measuring what the live payload actually costs.");
     expect(say.title).toContain("3 calls since");
     expect(say.title).toContain("now on Bash");
-    // The tool SUMMARY survives in the parent row's own tooltip, which this row
-    // did not have before this PR.
-    expect(b.querySelector<HTMLElement>(".live-parent")!.title).toContain(
+    // The tool SUMMARY survives in a tooltip — the main-loop row's, which is the
+    // row that has anything to say about the tool at all.
+    expect(b.querySelector<HTMLElement>(".live-parent")!.title).toBe("");
+    expect(b.querySelector<HTMLElement>(".live-krow.main")!.title).toContain(
       "Measure /api/live payload composition",
     );
+  });
+
+  test("ACCEPTANCE: solo, fan-out and collapsed put the same three facts in the same place", () => {
+    // THE POINT OF live-uniform PR 2, as a structural pin. The model, the count
+    // and the sentence are drawn by ONE function into ONE shape — a `.live-kid`
+    // at the same 36px indent, holding a `.live-krow.main` — whether the session
+    // delegated to five agents, to none, or has its fan-out collapsed away. A DOM
+    // test cannot measure x, so what it holds is the structure the x comes from:
+    // same ancestor chain, same classes, same order.
+    const s = (id: string, agents: LiveAgentRow[]) =>
+      session({
+        sessionId: id,
+        said: { text: `${id} is saying something.`, atIso: NOW_ISO },
+        toolsThisTurn: 12,
+        toolName: "Bash",
+        agents,
+      });
+    const fan = [1, 2, 3, 4, 5].map((n) => agent({ agentId: `ag-${n}`, state: "just-finished" }));
+    const first = paint(live([s("solo", []), s("fan", fan), s("shut", fan)]));
+    // `shut` is collapsed by the reader; `fan` is opened by the reader, since a
+    // fully returned fan-out defaults closed.
+    click(twisty("fan")!);
+    poll(first, live([s("solo", []), s("fan", fan), s("shut", fan)]));
+    expect(agentIds(block("fan")).length).toBe(5);
+    expect(agentIds(block("shut")).length).toBe(0);
+
+    for (const id of ["solo", "fan", "shut"]) {
+      const b = block(id);
+      // The main-loop row is the FIRST kid of the block's `.live-kids`, which is
+      // the LAST child of the block — one x, one vertical position, every shape.
+      const kids = b.lastElementChild!;
+      expect(kids.classList.contains("live-kids")).toBe(true);
+      const kid = kids.firstElementChild!;
+      expect(kid.className).toBe("live-kid"); // the 36px indent, on all three
+      const row = kid.firstElementChild!;
+      expect(row.className).toBe("live-krow main");
+      // The three facts, in one order: type, model, count — then the sentence on
+      // its own line inside the same kid.
+      expect([...row.children].map((c) => c.className)).toEqual([
+        "live-kdot main",
+        "live-ktype",
+        "live-kmodel",
+        "live-since",
+        "live-rail",
+      ]);
+      expect(row.querySelector(".live-kmodel")!.textContent).toBe("Opus 5");
+      expect(row.querySelector(".live-since")!.textContent).toBe("12 tools");
+      expect(kid.querySelector(":scope > .live-say")!.textContent).toBe(
+        `${id} is saying something.`,
+      );
+      // …and none of the three is ALSO on the session line.
+      expect(b.querySelector(".live-parent .live-model")).toBeNull();
+      expect(b.querySelector(".live-marks .live-since")).toBeNull();
+      // ANYWHERE IN THE BLOCK, not just as a direct child of it. `:scope >` is
+      // the pin that says "the session line has no sentence under it", and it
+      // passes just as happily if a SECOND copy is re-added inside `.live-parent`
+      // or beside the main-loop row — which is exactly the regression the
+      // one-sentence-per-actor rule exists to prevent. None of these fixtures'
+      // agents say anything, so the loop's is the only sentence in the block.
+      expect(b.querySelector(":scope > .live-say")).toBeNull();
+      expect(b.querySelectorAll(".live-say").length).toBe(1);
+    }
+    // The ONE difference, and it is a marker for the stylesheet rather than a
+    // layout of its own: only the agentless block is `.solo`, because only it has
+    // an empty twisty slot for the connector to hang off.
+    expect(block("solo").querySelector(".live-kids")!.className).toBe("live-kids solo");
+    expect(block("fan").querySelector(".live-kids")!.className).toBe("live-kids");
+    expect(block("shut").querySelector(".live-kids")!.className).toBe("live-kids");
+    // No twisty at all on the agentless one — an "expand 0 subagents" control is
+    // what the `.solo` connector rule exists because there is no such thing as.
+    expect(twisty("solo")).toBeNull();
+  });
+
+  test("ACCEPTANCE, said = null: the count keeps its place ahead of the quiet cell", () => {
+    // THE HALF THE MEASUREMENT FIXTURES COULD NOT SEE. Every shape measured for
+    // live-uniform PR 2 carried a sentence, and a sentence-bearing row has no
+    // quiet cell at all — so the shape that ships with narration OFF, or in the
+    // minutes before the first prose lands, was never pinned.
+    //
+    // WHY IT MATTERS AT ALL: `.live-krow .live-tool` is `flex: 1 1000 auto`. It
+    // GROWS as well as shrinks, so with the quiet cell emitted first it eats the
+    // row's free width and pushes `12 tools` to the panel's right edge — while
+    // the row one line below it, which happens to have said something, keeps the
+    // same chip hard against the model. Two x for one chip, decided by prose:
+    // the exact non-uniformity this PR exists to delete. A DOM test cannot
+    // measure x, so it holds the ORDER the x comes from.
+    const s = (id: string, agents: LiveAgentRow[]) =>
+      session({ sessionId: id, said: null, toolsThisTurn: 12, toolName: null, agents });
+    const fan = [1, 2, 3].map((n) => agent({ agentId: `ag-${n}` }));
+    const first = paint(live([s("solo", []), s("fan", fan), s("shut", fan)]));
+    click(twisty("shut")!); // a running fan-out defaults OPEN, so collapse this one
+    poll(first, live([s("solo", []), s("fan", fan), s("shut", fan)]));
+    expect(agentIds(block("fan")).length).toBe(3);
+    expect(agentIds(block("shut")).length).toBe(0);
+
+    for (const id of ["solo", "fan", "shut"]) {
+      const row = block(id).querySelector<HTMLElement>(".live-krow.main")!;
+      // THE COUNT IS THE FOURTH CELL in all three shapes, exactly where the
+      // sentence-bearing rows above put it, and the elastic cell trails it.
+      expect([...row.children].map((c) => c.className)).toEqual([
+        "live-kdot main",
+        "live-ktype",
+        "live-kmodel",
+        "live-since",
+        "live-tool idle",
+        "live-rail",
+      ]);
+      expect(row.querySelector(".live-since")!.textContent).toBe("12 tools");
+      // No sentence anywhere in the block: this is the shape narration-off ships.
+      expect(block(id).querySelectorAll(".live-say").length).toBe(0);
+    }
+    // …and the em-dash row is what a quiet SOLO session costs: uniformity has a
+    // price and this is it, stated rather than discovered.
+    expect(block("solo").querySelector<HTMLElement>(".live-krow.main .live-tool")!.textContent).toBe(
+      "—",
+    );
+    for (const id of ["fan", "shut"]) {
+      expect(block(id).querySelector<HTMLElement>(".live-krow.main .live-tool")!.textContent).toBe(
+        "waiting on 3 subagents",
+      );
+    }
   });
 
   test("a subagent row never borrows the parent's count — and prints no `N` inside a cell", () => {
@@ -1106,6 +1242,87 @@ describe("the subagent tree", () => {
       );
       expect(block("s1").querySelector(".live-krow.main .live-tool")!.textContent).toBe("—");
     }
+  });
+
+  test("an AGENTLESS quiet cell mentions no subagents at all", () => {
+    // THE TOOLTIP THAT OUTLIVED ITS PREMISE. Both strings on this row were
+    // written when a `main loop` row implied a rendered fan-out beneath it —
+    // the row only existed on a delegating session, and `!tree` returned before
+    // the block was built. live-uniform PR 2 deleted both premises, and the
+    // strings did not move: a solo session's visible cell said `—` while its
+    // hover said "its subagents below are what is running". Captured from the
+    // real DOM in the fix round's review, on a session that has never delegated
+    // and cannot.
+    paint(live([session({ sessionId: "s1", said: null, toolName: null, agents: [] })]));
+    const cell = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(cell.textContent).toBe("—");
+    expect(cell.title).toBe("this session's own loop is between tool calls");
+    // The words the row must not say. Asserted as substrings rather than by
+    // equality alone so a reworded clause cannot smuggle them back.
+    expect(cell.title).not.toContain("subagent");
+    expect(cell.title).not.toContain("below");
+    // And a BUSY agentless loop names its tool with the same absent clause —
+    // the branch above it in the ternary, which would otherwise be untested.
+    document.body.replaceChildren();
+    paint(
+      live([
+        session({ sessionId: "s1", said: null, toolName: "Bash", toolSummary: "make test", agents: [] }),
+      ]),
+    );
+    const busy = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(busy.textContent).toBe("on Bash");
+    expect(busy.title).toBe("this session's own loop is on Bash make test");
+    expect(busy.title).not.toContain("subagent");
+  });
+
+  test("a COLLAPSED block's tooltips point at the twisty, not at rows that are hidden", () => {
+    // THE OTHER HALF OF THE SAME PREMISE. `tree` no longer governs the main-loop
+    // row — only the agent rows — so a collapsed block draws this row with
+    // NOTHING under it. "the rows below are what is working" is then a claim
+    // about a part of the page the reader closed. Both tooltips get the same
+    // three-state treatment, so both are asserted here: the quiet cell (no
+    // sentence) and the wait chip (a sentence).
+    const s = (said: LiveSaid | null) =>
+      live([
+        session({
+          sessionId: "s1",
+          said,
+          toolsThisTurn: 12,
+          toolName: null,
+          agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
+        }),
+      ]);
+    // A running fan-out defaults OPEN, so the reader's click is what closes it.
+    const first = paint(s(null));
+    click(twisty("s1")!);
+    const second = poll(first, s(null));
+    expect(agentIds(block("s1")).length).toBe(0);
+    const cell = block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!;
+    expect(cell.textContent).toBe("waiting on 2 subagents");
+    expect(cell.title).toBe(
+      "this session's own loop is between tool calls while 2 of its subagents run — " +
+        "the block is collapsed — open the twisty to see them",
+    );
+    expect(cell.title).not.toContain("rows below");
+
+    // THE WAIT CHIP, same block, same collapse, with a sentence to gate it on.
+    const third = poll(second, s({ text: "Fanning out two finders.", atIso: NOW_ISO }));
+    expect(agentIds(block("s1")).length).toBe(0);
+    const chip = block("s1").querySelector<HTMLElement>(".live-krow.main .live-since.wait")!;
+    expect(chip.textContent).toBe("waiting on 2");
+    expect(chip.title).toBe(
+      "2 of this session's subagents are still running — " +
+        "the block is collapsed — open the twisty to see them",
+    );
+    expect(chip.title).not.toContain("rows below");
+
+    // OPEN IT AGAIN and the original wording is back, because it is true again.
+    click(twisty("s1")!);
+    poll(third, s({ text: "Fanning out two finders.", atIso: NOW_ISO }));
+    expect(agentIds(block("s1")).length).toBe(2);
+    expect(
+      block("s1").querySelector<HTMLElement>(".live-krow.main .live-since.wait")!.title,
+    ).toBe("2 of this session's subagents are still running — the rows below are what is working");
   });
 
   test("the quiet cell does not claim `between tool calls` while the loop is on one", () => {
@@ -1573,7 +1790,7 @@ describe("the honesty markers keep their place in the fifth cell", () => {
     expect(chip.textContent).toBe("compacting");
   });
 
-  test("the waiting session's own message, and the count beside it", () => {
+  test("the waiting session's own message — and the count is NOT beside it", () => {
     paint(
       live([
         session({
@@ -1590,14 +1807,19 @@ describe("the honesty markers keep their place in the fifth cell", () => {
     expect(m.querySelector(".live-attn-msg")?.textContent).toBe(
       "Claude needs your permission to use Bash",
     );
-    // The tool tail left this cell in live-row v3 PR 4; the COUNT took its place
-    // and outranks the message beside it (the message is the longest thing here
-    // and is what the clip is meant to eat first).
+    // The tool tail left this cell in live-row v3 PR 4 and the COUNT took its
+    // place; live-uniform PR 2 took the count too. Every non-folded session has
+    // a `main loop` row now, so the chip is drawn there and this cell is back to
+    // holding only what QUALIFIES the state to its left.
     expect(m.querySelector(".live-tool")).toBeNull();
-    expect(m.querySelector(".live-since")!.textContent).toBe("4 tools");
-    expect([...m.children].map((c) => c.className)).toEqual(["live-since", "live-attn-msg"]);
-    // ...and the command it quotes is one hover away rather than gone.
-    expect(block("s1").querySelector<HTMLElement>(".live-parent")!.title).toContain("rm -rf /");
+    expect(m.querySelector(".live-since")).toBeNull();
+    expect([...m.children].map((c) => c.className)).toEqual(["live-attn-msg"]);
+    expect(
+      block("s1").querySelector<HTMLElement>(".live-krow.main .live-since")!.textContent,
+    ).toBe("4 tools");
+    // ...and the command it quotes is one hover away rather than gone — on the
+    // MAIN-LOOP row's tooltip, which is the row that names the tool now.
+    expect(block("s1").querySelector<HTMLElement>(".live-krow.main")!.title).toContain("rm -rf /");
   });
 
   test("the compacting chip is FIRST in the cell — it is the last thing clipped", () => {
@@ -1620,20 +1842,20 @@ describe("the honesty markers keep their place in the fifth cell", () => {
     );
     const kids = [...marks("s1").children].map((c) => c.className);
     expect(kids[0]).toBe("pill warn-pill");
-    expect(kids).toEqual(["pill warn-pill", "live-infer", "live-since"]);
+    expect(kids).toEqual(["pill warn-pill", "live-infer"]);
   });
 
   test("THE FULL APPEND ORDER of the marks cell, which is a documented contract", () => {
     // The cell clips from the right, so this list IS the priority order and a
     // reordering is a silent change to what a narrow panel drops first. Every
     // member at once, in the one payload that can carry all of them: compacting,
-    // an honesty marker, the count, the collapsed block's agents summary, and
-    // the attention message last.
+    // an honesty marker, the collapsed block's agents summary, and the attention
+    // message last.
     //
-    // THE COUNT OUTRANKS THE AGENTS SUMMARY (live-row v3 PR 4) and that is the
-    // one placement worth pinning: on a collapsed line the count is the only
-    // busy-signal there is, while the summary largely repeats what the twisty
-    // beside it already implies.
+    // THE COUNT IS NO LONGER A MEMBER (live-uniform PR 2). It joined this cell in
+    // live-row v3 PR 4 for the rows with no `main loop` row to carry it; every
+    // non-folded row has one now, so the chip is on that row and this cell has
+    // one fewer thing to drop.
     paint(
       live([
         session({
@@ -1652,10 +1874,14 @@ describe("the honesty markers keep their place in the fifth cell", () => {
     expect([...marks("s1").children].map((c) => c.className)).toEqual([
       "pill warn-pill",
       "live-infer",
-      "live-since",
       "live-agents-sum idle",
       "live-attn-msg",
     ]);
+    // …and the count that left is on the collapsed block's main-loop row, which
+    // a collapsed block keeps: the twisty hides the AGENT rows and nothing else.
+    expect(
+      block("s1").querySelector<HTMLElement>(".live-krow.main .live-since")!.textContent,
+    ).toBe("12 tools");
   });
 
   test("the markers sit AFTER the age, which is what they qualify", () => {
@@ -1754,6 +1980,15 @@ describe("the project name is drawn once per run of consecutive rows", () => {
   // ordered by state and recency, not grouped by project, so hiding a project's
   // second appearance three rows below its first would read as a different
   // session rather than as the same one.
+  //
+  // SINCE live-uniform PR 2 IT RUNS ON ONE ARM ONLY, and that is the correct
+  // outcome rather than the rule quietly breaking. The run is broken by a block
+  // that drew child rows (`.live-kids`), because past those the suppressed name
+  // no longer refers to the line DIRECTLY ABOVE — and every non-folded session
+  // now draws a `main loop` row, so the LIVE list suppresses nothing. The FOLD's
+  // ghosts get no `.live-kids` at all, so consecutive ghosts really are
+  // consecutive lines and the rule still applies to them: that is where the run
+  // mechanics below are pinned.
   /**
    * What each row's project cell SAYS — a repeat is reported as "" because the
    * desktop sheet caps it to zero width (`.live-proj.repeat`, server.ts).
@@ -1772,7 +2007,28 @@ describe("the project name is drawn once per run of consecutive rows", () => {
   const row = (id: string, over: Partial<LiveSession> = {}) =>
     session({ sessionId: id, state: "idle", stateSinceIso: NOW_ISO, ...over });
 
-  test("the second and third rows of a run go empty; the cell stays", () => {
+  /** Quiet for an hour, so `liveFolds` puts it behind the fold. */
+  const ghost = (id: string, over: Partial<LiveSession> = {}) =>
+    row(id, {
+      title: id,
+      lastHeartbeatIso: new Date(NOW_MS - 3_600_000).toISOString(),
+      lastHeartbeatAgeSeconds: 3600,
+      lastActiveAtMs: NOW_MS - 3_600_000,
+      stateSinceIso: new Date(NOW_MS - 3_600_000).toISOString(),
+      ...over,
+    });
+
+  /** The same reading of the cell, scoped to one host's fold. */
+  const foldedProjects = (fold: HTMLElement) =>
+    [...fold.querySelectorAll<HTMLElement>(".live-proj")].map((n) =>
+      n.classList.contains("repeat") ? "" : n.textContent,
+    );
+
+  test("ON THE LIVE LIST IT STANDS DOWN: every row prints its own name", () => {
+    // live-uniform PR 2. Each of these blocks draws a `main loop` row, so the
+    // name a suppressed row would be relying on is no longer the line above it —
+    // and the rule restarts on every row of the list. The width it was buying
+    // goes back to the project cell, which is the point of noting it here.
     paint(
       live([
         row("s1", { title: "one" }),
@@ -1780,26 +2036,67 @@ describe("the project name is drawn once per run of consecutive rows", () => {
         row("s3", { title: "three" }),
       ]),
     );
-    expect(projects()).toEqual(["claude-usage", "", ""]);
-    // The CELL is still emitted on every row — an absent one and an empty one
-    // lay out the same width, but the empty one keeps `.live-main`'s child list
-    // the same shape on every row of the panel.
+    expect(projects()).toEqual(["claude-usage", "claude-usage", "claude-usage"]);
+    // The CELL is still emitted on every row, and none of them carries the class.
     expect(document.querySelectorAll(".live-row .live-proj").length).toBe(3);
+    expect(document.querySelectorAll(".live-row .live-proj.repeat").length).toBe(0);
+    // The reason, read off the DOM rather than assumed: child rows were drawn.
+    expect(document.querySelectorAll(".live-row .live-kids").length).toBe(3);
   });
 
-  test("a different project in the middle restarts the run", () => {
+  test("…including a COLLAPSED block, which also has a main-loop row now", () => {
+    // This used to be the one live shape that did NOT restart the run, because a
+    // collapsed block rendered exactly one line. It renders two now — the
+    // session line and its `main loop` row — so it breaks the run like the rest.
+    // (One finished agent, which is what `liveTreeDefaultOpen` closes a block
+    // for.)
     paint(
       live([
-        row("s1", { title: "one" }),
-        row("s2", { project: "/Users/rune/source/private/muninn", title: "two" }),
-        row("s3", { title: "three" }),
+        row("s1", { title: "one", agents: [agent({ agentId: "ag-1", state: "just-finished" })] }),
+        row("s2", { title: "two" }),
       ]),
     );
-    // NOT "seen anywhere": s3 repeats s1's project three rows on, and prints it.
-    expect(projects()).toEqual(["claude-usage", "muninn", "claude-usage"]);
+    const kids = block("s1").querySelector<HTMLElement>(".live-kids")!;
+    // COLLAPSED, and the block still has its `.live-kids`: exactly one row in it,
+    // the main loop's, and no agent row. Not `.solo` — this session HAS agents,
+    // and its connector descends from a real twisty.
+    expect(kids.classList.contains("solo")).toBe(false);
+    expect([...kids.querySelectorAll(".live-krow")].map((n) => n.className)).toEqual([
+      "live-krow main",
+    ]);
+    expect(kids.querySelector("[data-agent]")).toBeNull();
+    // …and the agents summary is still the parent line's, saying what is hidden.
+    expect(block("s1").querySelector(".live-marks .live-agents-sum")).not.toBeNull();
+    expect(projects()).toEqual(["claude-usage", "claude-usage"]);
   });
 
-  test("two consecutive UNTITLED sessions in one project both keep the name", () => {
+  test("INSIDE THE FOLD the run still works: the second ghost goes empty", () => {
+    paint(live([row("s1", { title: "live one" }), ghost("g1"), ghost("g2")]));
+    const fold = document.querySelector<HTMLElement>(".live-fold")!;
+    // The first ghost prints its project even though the live row above it has
+    // the same one — the fold starts its own run — and the second is the repeat.
+    expect(foldedProjects(fold)).toEqual(["claude-usage", ""]);
+    // The reason the rule survives here: a ghost draws no child rows at all.
+    expect(fold.querySelector(".live-kids")).toBeNull();
+  });
+
+  test("a different project in the middle restarts the fold's run", () => {
+    paint(
+      live([
+        ghost("g1"),
+        ghost("g2", { project: "/Users/rune/source/private/muninn" }),
+        ghost("g3"),
+      ]),
+    );
+    // NOT "seen anywhere": g3 repeats g1's project two rows on, and prints it.
+    expect(foldedProjects(document.querySelector<HTMLElement>(".live-fold")!)).toEqual([
+      "claude-usage",
+      "muninn",
+      "claude-usage",
+    ]);
+  });
+
+  test("two consecutive UNTITLED ghosts in one project both keep the name", () => {
     // THE INTERACTION WITH #99's BLANK-TITLE RULE, and the reason this rule
     // carries a second condition at all. An untitled session's title IS the
     // project's basename (`/api/live`'s last title fallback), so the title cell
@@ -1808,138 +2105,123 @@ describe("the project name is drawn once per run of consecutive rows", () => {
     // model pill and an age. The blank-title rule wins; this one stands down.
     paint(
       live([
-        row("s1", { title: "claude-usage" }),
-        row("s2", { title: "claude-usage" }),
-        row("s3", { title: "claude-usage" }),
+        ghost("g1", { title: "claude-usage" }),
+        ghost("g2", { title: "claude-usage" }),
+        ghost("g3", { title: "claude-usage" }),
       ]),
     );
-    expect(projects()).toEqual(["claude-usage", "claude-usage", "claude-usage"]);
-    expect(
-      [...document.querySelectorAll<HTMLElement>(".live-row .live-title")].map(
-        (n) => n.textContent,
-      ),
-    ).toEqual(["", "", ""]);
+    const fold = document.querySelector<HTMLElement>(".live-fold")!;
+    expect(foldedProjects(fold)).toEqual(["claude-usage", "claude-usage", "claude-usage"]);
+    expect([...fold.querySelectorAll<HTMLElement>(".live-title")].map((n) => n.textContent)).toEqual(
+      ["", "", ""],
+    );
   });
 
-  test("a titled row after an untitled one still compares against the name shown", () => {
+  test("a titled ghost after an untitled one still compares against the name shown", () => {
     // The untitled row above kept its project, so the titled row below it IS a
     // repeat and is suppressed — the run is unbroken, which is the whole reason
     // the rule stands down rather than resetting the run.
-    paint(live([row("s1", { title: "claude-usage" }), row("s2", { title: "a real title" })]));
-    expect(projects()).toEqual(["claude-usage", ""]);
+    paint(live([ghost("g1", { title: "claude-usage" }), ghost("g2", { title: "a real title" })]));
+    expect(foldedProjects(document.querySelector<HTMLElement>(".live-fold")!)).toEqual([
+      "claude-usage",
+      "",
+    ]);
   });
 
-  test("a suppressed row keeps the NAME in the DOM, and the full path in its tooltip", () => {
+  test("a suppressed ghost keeps the NAME in the DOM, and the full path in its tooltip", () => {
     // The cap is in CSS, not in the text — see `projects()` above. This is the
     // assertion the phone block depends on: `.live-main .live-proj` there gives
     // the cell its width back, and it can only give back a name that is there.
-    paint(live([row("s1", { title: "one" }), row("s2", { title: "two" })]));
-    const second = block("s2").querySelector<HTMLElement>(".live-proj")!;
+    paint(live([ghost("g1"), ghost("g2")]));
+    const second = block("g2").querySelector<HTMLElement>(".live-proj")!;
     expect(second.classList.contains("repeat")).toBe(true);
     expect(second.textContent).toBe("claude-usage");
     expect(second.title).toBe("/Users/rune/source/private/claude-usage");
     // …and the row that printed it does NOT carry the class.
-    expect(block("s1").querySelector(".live-proj")!.classList.contains("repeat")).toBe(false);
+    expect(block("g1").querySelector(".live-proj")!.classList.contains("repeat")).toBe(false);
   });
 
-  test("a host boundary restarts the run, and so does the idle fold", () => {
+  test("a host boundary restarts the fold's run", () => {
     // A group is a heading: its first row is never a repeat of the row above the
-    // heading. And the folded list is behind a `<details>` that is closed by
-    // default, so the row above the first ghost is often not on screen at all.
-    const l = live([row("s1", { title: "one" })]);
+    // heading, and each host renders its own fold.
+    const l = live([ghost("g1")]);
     l.hosts.push({
       host: "macpro",
-      sessions: [row("s2", { title: "two" }), row("s3", { title: "three" })],
+      sessions: [ghost("g2"), ghost("g3")],
       signalLagSeconds: 60,
       synced: true,
     });
     paint(l);
-    // Hosts render sorted by name: macpro's two rows, then mini's one.
-    expect(projects()).toEqual(["claude-usage", "", "claude-usage"]);
-  });
-
-  test("an OPEN TREE restarts the run — the name above is no longer the line above", () => {
-    // The rule is sold on the name still being on screen DIRECTLY ABOVE, and
-    // this loop iterates SESSIONS while a reader sees LINES. A session with its
-    // tree open draws a `main loop` row and one row per subagent underneath
-    // itself, so the next row's suppressed name refers to a label four or more
-    // lines up with a column of indented rows in between — which is exactly the
-    // "different session rather than the same one" reading the consecutive-only
-    // scope exists to avoid.
-    paint(
-      live([
-        row("s1", { title: "one", agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })] }),
-        row("s2", { title: "two" }),
-      ]),
-    );
-    // The tree really is open (the pill is dropped only then), so the child rows
-    // this test is about are actually on the panel.
-    expect(block("s1").querySelector(".live-kids")).not.toBeNull();
-    expect(projects()).toEqual(["claude-usage", "claude-usage"]);
-  });
-
-  test("a COLLAPSED tree does not restart it — that block is still one line", () => {
-    // The condition is what was DRAWN, not whether the session has agents: a
-    // collapsed block renders exactly one line, so the label above the next row
-    // is still the line above it. (One finished agent, which is what
-    // `liveTreeDefaultOpen` closes a block for.)
-    paint(
-      live([
-        row("s1", { title: "one", agents: [agent({ agentId: "ag-1", state: "just-finished" })] }),
-        row("s2", { title: "two" }),
-      ]),
-    );
-    expect(block("s1").querySelector(".live-kids")).toBeNull();
-    expect(projects()).toEqual(["claude-usage", ""]);
-  });
-
-  test("the fold's ghosts start their own run", () => {
-    const ghost = (id: string) =>
-      row(id, {
-        title: id,
-        lastHeartbeatIso: new Date(NOW_MS - 3_600_000).toISOString(),
-        lastHeartbeatAgeSeconds: 3600,
-        lastActiveAtMs: NOW_MS - 3_600_000,
-        stateSinceIso: new Date(NOW_MS - 3_600_000).toISOString(),
-      });
-    paint(live([row("s1", { title: "live one" }), ghost("g1"), ghost("g2")]));
-    const fold = document.querySelector<HTMLElement>(".live-fold")!;
-    const folded = [...fold.querySelectorAll<HTMLElement>(".live-proj")].map((n) =>
-      n.classList.contains("repeat") ? "" : n.textContent,
-    );
-    // The first ghost prints its project even though the live row above it has
-    // the same one; the second ghost is the repeat.
-    expect(folded).toEqual(["claude-usage", ""]);
+    // Hosts render sorted by name: macpro's fold of two, then mini's fold of one.
+    const folds = [...document.querySelectorAll<HTMLElement>(".live-fold")];
+    expect(folds.map((f) => foldedProjects(f))).toEqual([
+      ["claude-usage", ""],
+      ["claude-usage"],
+    ]);
   });
 });
 
 // --- the four cheap wins ------------------------------------------------------
 
 describe("the model pill, the ctx figure and the panel head", () => {
-  test("no model pill while the tree is open — the main loop row prints it", () => {
-    // live-row v3, cheap win 1. The pill is the largest fixed item in
-    // `.live-main` after the title's floor (124.6px at its 20ch ceiling), and
-    // with a tree open the `main loop` row one line below says the same thing
-    // for the same actor.
+  test("no model pill on a live row — the main loop row prints it", () => {
+    // live-row v3, cheap win 1, generalised by live-uniform PR 2: the pill is
+    // the largest fixed item in `.live-main` after the title's floor (124.6px at
+    // its 20ch ceiling), and EVERY non-folded row now has a `main loop` row one
+    // line below saying the same thing for the same actor.
     paint(live([session({ sessionId: "s1", agents: [agent({ agentId: "ag-1" })] })]));
     const parent = block("s1").querySelector<HTMLElement>(".live-parent")!;
     expect(parent.querySelector(".live-model")).toBeNull();
     // …and it is not lost: the main-loop row below carries the model.
-    expect(block("s1").querySelector(".live-krow .live-kmodel")).not.toBeNull();
+    expect(block("s1").querySelector(".live-krow.main .live-kmodel")!.textContent).toBe("Opus 5");
   });
 
-  test("a collapsed block keeps its pill — there is no second row to read it off", () => {
+  test("a COLLAPSED block reads its model off its main-loop row too", () => {
+    // It kept the parent-line pill until live-uniform PR 2, because collapsing
+    // took the `main loop` row away with the agent rows. The twisty governs only
+    // the agent rows now, so the row that carries the model is still there.
     const first = paint(live([session({ sessionId: "s1", agents: [agent({ agentId: "ag-1" })] })]));
     click(block("s1").querySelector("[data-twisty]")!);
     poll(first, live([session({ sessionId: "s1", agents: [agent({ agentId: "ag-1" })] })]));
-    expect(block("s1").querySelector<HTMLElement>(".live-parent .live-model")?.textContent).toBe(
+    expect(block("s1").querySelector(".live-parent .live-model")).toBeNull();
+    expect(block("s1").querySelector<HTMLElement>(".live-krow.main .live-kmodel")!.textContent).toBe(
       "Opus 5",
     );
   });
 
-  test("a treeless row keeps its pill", () => {
+  test("a SOLO row reads it off its main-loop row, at the same selector", () => {
+    // The alignment this PR is for: a session that delegated to nothing puts its
+    // model in the same element, inside the same 36px column, as one that fanned
+    // out — so the two read down one x rather than two.
     paint(live([session({ sessionId: "s1" })]));
-    expect(block("s1").querySelector<HTMLElement>(".live-model")?.textContent).toBe("Opus 5");
+    expect(block("s1").querySelector(".live-parent .live-model")).toBeNull();
+    expect(block("s1").querySelector<HTMLElement>(".live-krow.main .live-kmodel")!.textContent).toBe(
+      "Opus 5",
+    );
+  });
+
+  test("A FOLDED GHOST KEEPS THE PARENT-LINE PILL — it has no second row", () => {
+    // The re-gate, pinned. `!tree` became `folded` rather than being deleted:
+    // the fold draws no `.live-kids` at all, so deleting the branch would have
+    // lost the model — and the tool tooltip beside it — on every idle ghost.
+    paint(
+      live([
+        session({ sessionId: "s1" }),
+        session({
+          sessionId: "old",
+          state: "idle",
+          lastActiveAtMs: NOW_MS - 2 * 60 * 60_000,
+          stateSinceIso: new Date(NOW_MS - 2 * 60 * 60_000).toISOString(),
+          toolName: "Bash",
+          toolSummary: "sleep 1",
+        }),
+      ]),
+    );
+    const ghost = block("old");
+    expect(ghost.closest("details.live-fold")).not.toBeNull();
+    expect(ghost.querySelector(".live-kids")).toBeNull();
+    expect(ghost.querySelector<HTMLElement>(".live-parent .live-model")!.textContent).toBe("Opus 5");
+    expect(ghost.querySelector<HTMLElement>(".live-parent")!.title).toContain("Bash sleep 1");
   });
 
   test("ctx sits beside the age, inside the identity cell", () => {
@@ -2123,7 +2405,10 @@ describe("the +N more cap", () => {
     const second = poll(first, live([session({ sessionId: "s1", agents: many(8) })]));
     click(twisty("s1")!); // fold the whole tree away
     const third = poll(second, live([session({ sessionId: "s1", agents: many(2) })]));
-    expect(block("s1").querySelector(".live-kids")).toBeNull(); // still collapsed
+    // Still collapsed: the block keeps its `.live-kids` (the main-loop row lives
+    // there now) and draws no agent row inside it.
+    expect(block("s1").querySelector("[data-agent]")).toBeNull();
+    expect(block("s1").querySelector("[data-more]")).toBeNull();
     expect(liveAgentsExpanded.has("s1")).toBe(false); // …and forgotten anyway
 
     const fourth = poll(third, live([session({ sessionId: "s1", agents: many(9) })]));
@@ -2160,7 +2445,11 @@ describe("the +N more cap", () => {
     const second = poll(first, payload);
     click(twisty("s1")!); // collapse
     const third = poll(second, payload);
-    expect(block("s1").querySelector(".live-krow")).toBeNull();
+    // The main-loop row survives a collapse (live-uniform PR 2); the agent rows
+    // are what went.
+    expect([...block("s1").querySelectorAll(".live-krow")].map((n) => n.className)).toEqual([
+      "live-krow main",
+    ]);
     expect(liveAgentsExpanded.has("s1")).toBe(true); // untouched by the collapse
 
     click(twisty("s1")!); // open it again
@@ -2210,9 +2499,13 @@ describe("the per-session collapse twisty", () => {
     // running agent, so the default would re-open it on the very next render.
     expect(liveTreeOpen.get("s1")).toBe(false);
 
-    // The same payload, re-rendered: still collapsed.
+    // The same payload, re-rendered: still collapsed — the main-loop row stays,
+    // the agent rows go. That is the whole of what the twisty governs now.
     poll(first, busy());
-    expect(block("s1").querySelectorAll(".live-krow").length).toBe(0);
+    expect(agentIds(block("s1")).length).toBe(0);
+    expect([...block("s1").querySelectorAll(".live-krow")].map((n) => n.className)).toEqual([
+      "live-krow main",
+    ]);
     expect(twisty("s1")!.dataset.twisty).toBe("closed");
   });
 
@@ -2223,10 +2516,17 @@ describe("the per-session collapse twisty", () => {
     const first = paint(busy());
     click(twisty("s1")!);
 
+    // THE FULL className LIST, not just the agent ids. Since live-uniform PR 2 a
+    // collapsed block is not an EMPTY block — it keeps its `main loop` row — so
+    // "no agents" no longer distinguishes "the collapse held" from "the whole
+    // `.live-kids` was lost on the swap". Both readings satisfy `length === 0`.
+    const rows = () => [...block("s1").querySelectorAll(".live-krow")].map((n) => n.className);
     const second = poll(first, busy());
-    expect(block("s1").querySelectorAll(".live-krow").length).toBe(0);
+    expect(agentIds(block("s1")).length).toBe(0);
+    expect(rows()).toEqual(["live-krow main"]);
     const third = poll(second, busy());
-    expect(block("s1").querySelectorAll(".live-krow").length).toBe(0);
+    expect(agentIds(block("s1")).length).toBe(0);
+    expect(rows()).toEqual(["live-krow main"]);
     expect(liveTreeOpen.get("s1")).toBe(false);
     // …and it is still the same node, with the handler it was born with.
     expect(third.contains(block("s1"))).toBe(true);
@@ -2378,28 +2678,47 @@ describe("the per-session collapse twisty", () => {
     expect(done.classList.contains("idle")).toBe(true);
   });
 
-  test("a collapsed block renders like a session with no agents, plus the chip", () => {
+  test("a collapsed block keeps its main-loop row and hides only the agents", () => {
     const first = paint(busy());
-    // While the tree is OPEN the parent line defers both to the `main loop` row.
+    // The parent line never carries these — open or collapsed, the `main loop`
+    // row is where the session's own narration and count live.
     expect(block("s1").querySelector(":scope > .live-say")).toBeNull();
     expect(block("s1").querySelector(".live-parent .live-since")).toBeNull();
 
     click(twisty("s1")!);
     poll(first, busy());
     const b = block("s1");
-    expect(b.querySelectorAll(".live-krow").length).toBe(0); // no main loop, no agents
-    expect(b.querySelector(".live-kids")).toBeNull();
-    // THE DEFERRAL RULE IN BOTH DIRECTIONS: the sentence and the count come back
-    // to the parent line the moment there is no `main loop` row to hold them.
-    // The condition is "is a tree drawn", never "does this session have agents"
-    // — a collapsed line must not lose what the session itself is doing.
-    expect(b.querySelector(":scope > .live-say")!.textContent).toBe("Fanning out the reviewers.");
-    expect(b.querySelector(".live-marks .live-since")!.textContent).toBe("12 tools");
-    // The rail is untouched: still one rail, still last on the row.
+    // EXACTLY ONE ROW IN THE BLOCK'S `.live-kids`: the main loop's. This used to
+    // be zero rows and no `.live-kids` at all — collapsing took the session's own
+    // model, count and sentence with the agents, and moved all three back up onto
+    // the parent line at a different x. The twisty governs the AGENT rows only.
+    expect([...b.querySelectorAll(".live-krow")].map((n) => n.className)).toEqual([
+      "live-krow main",
+    ]);
+    expect(b.querySelector(".live-kids")).not.toBeNull();
+    expect(b.querySelector("[data-agent]")).toBeNull();
+    // The chip on the parent line is what says how much is hidden.
+    expect(b.querySelector<HTMLElement>(".live-marks .live-agents-sum")!.textContent).toBe(
+      "3 agents · 1 running",
+    );
+    // The sentence and the count stayed on the main-loop row, at the child indent.
+    expect(b.querySelector(":scope > .live-say")).toBeNull();
+    expect(b.querySelector(".live-kid > .live-say")!.textContent).toBe(
+      "Fanning out the reviewers.",
+    );
+    expect(b.querySelector(".live-marks .live-since")).toBeNull();
+    expect(b.querySelector<HTMLElement>(".live-krow.main .live-since:not(.wait)")!.textContent).toBe(
+      "12 tools",
+    );
+    // The rail is untouched: one per row, the same track list on both, and still
+    // the last child of the row it belongs to. (Two now, not one — the main-loop
+    // row draws its own empty rail so its elastic cell has the same right
+    // boundary its siblings have.)
     const rails = [...b.querySelectorAll(".live-rail")];
-    expect(rails.length).toBe(1);
-    expect(rails[0]!.childElementCount).toBe(1);
+    expect(rails.length).toBe(2);
+    expect(rails.map((r) => r.childElementCount)).toEqual([1, 1]);
     expect(b.querySelector<HTMLElement>(".live-parent")!.lastElementChild).toBe(rails[0]!);
+    expect(b.querySelector<HTMLElement>(".live-krow.main")!.lastElementChild).toBe(rails[1]!);
   });
 
   test("a folded ghost has no twisty — the fold wins", () => {
@@ -2641,7 +2960,10 @@ describe("the uniform sentence line", () => {
     expect(location.hash).toBe("#/session/s1");
   });
 
-  test("a treeless session's sentence carries data-parent-row and routes to it", () => {
+  test("a SOLO session's sentence carries data-parent-row and routes to it", () => {
+    // It sits inside the block's `.live-kids` now (live-uniform PR 2), under the
+    // main-loop row — but it is still the SESSION's sentence, so it still carries
+    // `data-parent-row` and still opens the session rather than an agent.
     paint(
       live([
         session({
@@ -2651,8 +2973,10 @@ describe("the uniform sentence line", () => {
         }),
       ]),
     );
-    const line = block("s1").querySelector<HTMLElement>(":scope > .live-say")!;
+    expect(block("s1").querySelector(":scope > .live-say")).toBeNull();
+    const line = block("s1").querySelector<HTMLElement>(".live-kid > .live-say")!;
     expect(line.dataset.parentRow).toBe("");
+    expect(line.dataset.agent).toBeUndefined();
     click(line);
     expect(location.hash).toBe("#/session/s1");
   });
@@ -2822,9 +3146,13 @@ describe("the narration preference", () => {
     expect(block("s1").querySelector<HTMLElement>(".live-krow.main .live-tool")!.textContent).toBe(
       "waiting on 1 subagent",
     );
-    // ONE LINE PER ROW, structurally: the treeless block is its parent row and
-    // nothing else, and the delegating block is its row plus its `.live-kids`.
-    expect(block("s2").children.length).toBe(1);
+    // ONE LINE PER ROW, structurally: since live-uniform PR 2 EVERY live block is
+    // its parent row plus a `.live-kids`, and with narration off each `.live-kid`
+    // inside it holds exactly one row and no sentence line.
+    expect([...block("s2").children].map((c) => c.className)).toEqual([
+      "live-parent",
+      "live-kids solo",
+    ]);
     expect([...block("s1").children].map((c) => c.className)).toEqual([
       "live-parent",
       "live-kids",
@@ -2930,12 +3258,43 @@ describe("the attach link", () => {
     const kids = [...main.children].map((c) => c.className.split(" ")[0]);
     expect(kids).toContain("live-attach");
     expect(kids.indexOf("live-attach")).toBe(kids.indexOf("live-title") + 1);
-    // Everything the chip must outlive is behind it: the model pill, and the age
-    // with its `% ctx` (one item, `.live-when`).
+    // Everything the chip must outlive is behind it: on a live row that is the
+    // age with its `% ctx` (one item, `.live-when`) — the model pill left this
+    // cell in live-uniform PR 2 and is now a folded ghost's alone.
+    expect(kids).not.toContain("pill");
     expect(kids.indexOf("live-attach")).toBeLessThan(kids.indexOf("live-when"));
-    expect(kids.indexOf("live-attach")).toBeLessThan(kids.indexOf("pill"));
     // And it is NOT the cell's last child, which is the arrangement that failed.
     expect(main.lastElementChild!.classList.contains("live-attach")).toBe(false);
+
+    // ON A FOLDED GHOST the pill is still there, and the chip is still ahead of
+    // it: that row is the one shape where both are in this cell at once.
+    document.body.replaceChildren();
+    paint(
+      withBase(
+        live([
+          session({ sessionId: "s1" }),
+          session({
+            sessionId: "old",
+            zmxSession: "supa-1a2b3c4d",
+            state: "idle",
+            lastActiveAtMs: NOW_MS - 2 * 60 * 60_000,
+            stateSinceIso: new Date(NOW_MS - 2 * 60 * 60_000).toISOString(),
+          }),
+        ]),
+        TTYD,
+      ),
+    );
+    const ghostMain = block("old").querySelector<HTMLElement>(".live-main")!;
+    const ghostKids = [...ghostMain.children].map((c) => c.className.split(" ")[0]);
+    // PRESENCE FIRST, THEN ORDER — and the first two lines are the fix rather
+    // than belt-and-braces. `indexOf` returns −1 for a class that is not there,
+    // and −1 is less than every real index, so both `toBeLessThan`s below pass
+    // unchanged if the attach chip or the model pill vanishes from a folded
+    // ghost entirely. An ordering test that a deletion satisfies is not a test.
+    expect(ghostKids).toContain("live-attach");
+    expect(ghostKids).toContain("pill");
+    expect(ghostKids.indexOf("live-attach")).toBeLessThan(ghostKids.indexOf("pill"));
+    expect(ghostKids.indexOf("pill")).toBeLessThan(ghostKids.indexOf("live-when"));
   });
 
   test("a FOLDED row carries the attach link too", () => {

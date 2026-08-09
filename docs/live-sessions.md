@@ -285,9 +285,10 @@ grows. The other four:
   `min-width` floor on the project was tried first and **refuted**: a floor does
   not create room, it moves the cut, and main then clipped the age with no
   ellipsis.
-- **No model pill while the tree is open.** The `main loop` row one line below
-  prints the same model. A collapsed or treeless row keeps it — there is no
-  second row to read it off.
+- **No model pill on a live row.** The `main loop` row one line below prints the
+  same model, and since live-uniform PR 2 every non-folded row has one. Only a
+  **folded ghost** keeps the pill — the fold draws no child rows, so there is no
+  second row to read the model off.
 - **The project, once per run of consecutive rows** inside one host block (never
   "seen anywhere": the panel is ordered by state and recency, so hiding a
   project's second appearance three rows down would read as a different session).
@@ -295,7 +296,11 @@ grows. The other four:
   already blanks its title cell, and suppressing both leaves a row identified by
   nothing. The suppression is a CSS cap on a cell whose text is still there, so
   the phone layout can hand the name straight back: down there the project *is*
-  the identity.
+  the identity. Since live-uniform PR 2 **it applies to the fold's ghosts only**:
+  the run is broken by any block that drew child rows, and every live block now
+  draws a `main loop` row, so a live row's project cell always prints. The width
+  that gives back to `.live-proj` (up to 20ch per row) is the one width effect of
+  that PR.
 - **`attach` is a glyph** — `❯_`, ~26px against ~60px for the word, with the
   sentence kept as the link's `aria-label` and tooltip. It is a control, not
   information.
@@ -338,9 +343,9 @@ harness scored 0 on was found.
 ## The subagent tree
 
 A session and everything it delegated to render as **one block**: the session's
-own line, then a `main loop` row carrying its tool tail, then one indented row
-per subagent (dot, type, **launch label**, model, age, that agent's own tool
-tail, its **count chip**, cost). They used to be pills on the session's line, four at most, and they
+own line, then its `main loop` row, then one indented row per subagent (dot,
+type, **launch label**, model, age, its **count chip**, cost).
+They used to be pills on the session's line, four at most, and they
 took the width the title needed — a 60-character title was cut to 30 by a
 fan-out nobody could read anyway. Running agents sort ahead of finished ones,
 then by start time (as a **timestamp**, not lexically), then by id.
@@ -402,19 +407,26 @@ tooltip at every width.
    (68.3), `% ctx` (50.6) and six 8px gaps are a hard **402.2px** floor, and
    without a clip they spilled onto the markers and the rail. (It was **294px**
    before live-row v3, on a row with no twisty column and no `% ctx`.)
+   **Since live-uniform PR 2 the pill term describes the FOLDED row**, which is
+   the only row that still carries a model pill — a live row's model moved to its
+   `main loop` row. The floor is therefore a **safe upper bound** for a live row
+   rather than a measurement of one: it is 124.6px looser than the live row needs,
+   and every consumer of the number below (the 30 % cap on `.live-marks`) wants an
+   upper bound. It is left at 402.2 rather than re-cut per row shape, because two
+   floors would be two numbers to keep in step for a cap that only one of them can
+   bind.
 2. **`.live-marks`** — what qualifies the row, in the append order that IS the
    priority order: the `compacting` chip, the honesty markers (`· inferred`,
-   `· no hooks`), **the count** (`12 tools`), the collapsed block's agents
-   summary, then the waiting session's own message or `· probably finished`.
-   Live-row v3 PR 4 replaced the tool tail at the end of that list with the
-   count at the middle of it: the count **outranks the agents summary** because
-   on a collapsed or treeless line it is the only busy-signal there is, while
-   the summary largely repeats what the twisty beside it implies, and the
-   attention message still loses first because it is the longest thing here.
-   The count is drawn only where no `main loop` row exists to carry it (the
-   tool tail's own deferral rule, inherited) and **never on a folded ghost** —
-   a decay to idle leaves the turn anchor standing, so a ghost would otherwise
-   print `12 tools` beside `idle 4h`. It is capped at **30 %** of the row, or it would claim its full
+   `· no hooks`), the collapsed block's agents summary, then the waiting
+   session's own message or `· probably finished`. The attention message loses
+   first because it is the longest thing here.
+   **The count is no longer a member** (live-uniform PR 2): it joined this cell
+   in live-row v3 PR 4 for the rows that had no `main loop` row to carry it, and
+   every non-folded row has one now, so the chip is drawn there instead. A
+   folded ghost draws no count anywhere — a decay to idle leaves the turn anchor
+   standing, so it would otherwise print `12 tools` beside `idle 4h`.
+   **The cell** `.live-marks` is capped at **30 %** of the row — the antecedent is
+   the cell, not the count that just left it — or it would claim its full
    content width before main saw a pixel (an auto flex-basis settles ahead of a
    zero one — measured: a long attention message left the title 90px and took
    703px). 30 % is what keeps main's 402.2px floor inside the row at the panel
@@ -431,14 +443,59 @@ tooltip at every width.
    to lose first.
 3. **`.live-rail`** — the one money column above (four until live-row v3).
 
-The `main loop` row is **unconditional** once the tree renders — it is drawn
-even when the session has nothing to report. Since live-row v3 PR 4 it is two
-lines rather than one cell of a ladder:
+### The row shape: every live session has a main-loop row
+
+**Since live-uniform PR 2 the shape does not depend on whether the session
+delegated.** Every session the fold did not take draws a `.live-kids` block whose
+first child is its `main loop` row, so the **model, the count and the sentence
+are at one x on every row of the panel**. The session line is **identity, state
+and money** and nothing else.
+
+- **The twisty governs the agent rows only.** A collapsed block keeps its
+  main-loop row (and therefore its model, count and sentence) and draws no
+  subagent rows; its `3 agents · 2 running` chip on the parent line is still what
+  says how much is hidden.
+- **No twisty at zero agents** — a session that delegated to nothing gets
+  `liveTwistySlot`'s inert 12px, never an "expand 0 subagents" control. Its
+  `.live-kids` carries a **`.solo`** marker class and the stylesheet drops
+  `.live-kid`'s connector there: the rule and elbow are drawn at `left: 13px`, i.e.
+  descending *from the twisty*, and there is no twisty on that block. The **36px
+  indent stays** — it is what puts a solo session's three facts at the same x as a
+  delegating session's. The class is what the sheet keys on rather than child
+  count, because a *collapsed* block also renders exactly one `.live-kid` and
+  there the connector is correct. The class is keyed on **the same boolean the
+  twisty is drawn from** (`nests`), not on a second `agents.length === 0` written
+  out beside it: "no twisty to descend from" is the twisty's own condition
+  restated, and two expressions for it would agree only by ordering luck.
+- **`liveTreeDefaultOpen` keeps its meaning** (`agents.some(running)`) and now
+  governs only the agent rows; an agentless session is not affected by it.
+- **A folded ghost gets no `.live-kids` at all** — one line is what the fold is
+  for. It is therefore the one row that still carries the **model pill** and the
+  **tool-name tooltip** on the parent line: those branches were re-gated from
+  `!tree` to `folded` rather than deleted, because a ghost has no second row to
+  read either fact off.
+
+The `main loop` row is **unconditional** — it is drawn even when the session has
+nothing to report. Since live-row v3 PR 4 it is two lines rather than one cell of
+a ladder:
 
 | line | what is on it |
 |---|---|
-| 1 | `main loop`, the model, the **count** (`12 tools`), the **wait** (`waiting on 4`), and — only when there is no sentence — one quiet cell saying why |
+| 1 | `main loop`, the model, the **count** (`12 tools`), and then **either** the **wait** chip (`waiting on 4`, when there is a sentence) **or** one quiet cell saying why there is not |
 | 2 | **the sentence**, `.live-say`, when there is one |
+
+**The count is emitted before the quiet cell, and that order is what makes the x
+uniform.** The quiet cell is the row's one elastic member (`flex: 1 1000 auto`),
+and `1000` is the *shrink* factor — the `1` in front of it is **grow**. Emitted
+ahead of the chip, the cell absorbs the row's free width and pushes the chip to
+the panel's right edge. **Measured** in headless Chrome against the running
+dashboard, 1600px window / 698px panel: a sentence-less row put `12 tools` at
+**x=619** while the row one line below it, which had spoken, kept it at
+**x=208.5** — the same chip at two x, decided by prose. With the chip first,
+**208.5 in both shapes**; its x is pinned by the nowrap cells before it
+(`main loop`, the model). The ≤560px block has always rendered it this way
+(`.live-krow .live-tool` is `order: 3`; the chips are order 0 — measured x=176.5
+either way at 393px), so this is the desktop DOM catching up to the phone.
 
 **The old rung 2 is gone, and that is the deliberate loss.** The ladder used to
 fall from the sentence to `Bash · 12 tools`, because `said` arrives on the ingest
@@ -466,6 +523,20 @@ because with narration off this cell is the *only* place it is drawn. A
 `needs-attention` or `idle` row still names nothing — it is not "on" the tool it
 stopped at, and its parent line already says what it is waiting for.
 
+**And neither tooltip asserts rows that are not on the page.** Both of this row's
+strings — the quiet cell's and the wait chip's — used to end "the rows below are
+what is working", which was true by construction while a `main loop` row implied a
+rendered fan-out beneath it. live-uniform PR 2 deleted both halves of that premise
+(every session draws this row; the twisty hides the agent rows *without* taking it
+along), so the clause is now derived from what the row knows — `agents.length` and
+the same `tree` boolean the twisty is drawn from — in three states:
+
+| the block | the trailing clause |
+|---|---|
+| no agents | **none at all**. A solo session's `—` cell said "its subagents below are what is running" — a fan-out it does not have and cannot have |
+| collapsed | `the block is collapsed — open the twisty to see them` — the rows exist, the reader closed them, and the honest form of "below" points at the control that brings them back |
+| open | `the rows below are what is working`, which is true exactly here |
+
 ### What the count says, and what it used to
 
 **The count is a chip on every row of this panel now** (`12 tools`), and the tool
@@ -482,7 +553,7 @@ from 9 to 4, the deleted defects being that cell giving way).
 
 | row | what says what it is doing |
 |---|---|
-| a session's own line | the **sentence** under it, plus `12 tools` in `.live-marks`; the tool name is in the row's `title` |
+| a session's own line | **nothing** since live-uniform PR 2 — identity, state and money only; its main-loop row one line down says it all. A **folded ghost** is the exception: no count, no sentence, and the tool name in the row's own `title` |
 | the `main loop` row | the **sentence** under it, plus `12 tools` and `waiting on 4`; the tool name is in the row's `title` — or, with no sentence, in the quiet cell itself |
 | a subagent row | its **own sentence** under it, plus `9 tools` beside it; the tool name is in the row's `title` (`now on: Grep src/` while running, `last tool call: …` once returned) |
 
@@ -640,12 +711,13 @@ is already in the payload. Its **hit box is the full height of the row**, not
 the 15px of the glyph: everything else on that line navigates, so a press that
 lands a few pixels high used to cost the reader the page they were on.
 
-A **collapsed** block renders exactly like a session with no agents plus one
-chip: `3 agents · 2 running`, accented while anything runs and muted once
-nothing does, with the session's own tool tail back on the parent line and no
-`main loop` row. The chip is a **status indicator, not a second control** — it
-sits inside the parent row, so clicking it opens the session like the title
-beside it; the twisty is the only thing on the row that toggles.
+A **collapsed** block keeps its `main loop` row and hides the subagent rows,
+plus one chip on the parent line: `3 agents · 2 running`, accented while anything
+runs and muted once nothing does. (Until live-uniform PR 2 collapsing took the
+main-loop row too, and the session's own model, count and sentence moved back up
+onto the parent line at a different x.) The chip is a **status indicator, not a
+second control** — it sits inside the parent row, so clicking it opens the session
+like the title beside it; the twisty is the only thing on the row that toggles.
 
 The state behind it is a `Map<sessionId, boolean>`, and the map is the point:
 absent means *untouched, follow the default*, `true` and `false` mean the reader
@@ -684,8 +756,8 @@ tree is **collapsed**, which is the one shape where the reader can see neither
 the rows nor the `+N more` row that would clear it. That state is otherwise
 independent of the twisty's: collapsing a block does not throw away which of its
 agents the reader asked to see. A **folded** ghost keeps its one line, renders no
-tree and gets **no twisty** — the fold wins — and a session with no agents keeps
-the shipped one-line shape with its tail on the session line.
+tree and gets **no twisty** — the fold wins — and a session with no agents gets no
+twisty either, but still draws its `main loop` row (see the row shape above).
 
 **The twisty's column is on every session row**, though, whether or not that row
 has a control to put in it: a session with a tree gets the twisty, one without
@@ -753,27 +825,29 @@ subagent whose own transcript yields a readable line. The session row and the
 `main loop` row describe the **same actor** — `said`, `toolsSince` and
 `toolsThisTurn` are main-loop facts by construction, since `setToolTail` is
 main-loop-only and `sessionsLastProse` reads a table that excludes subagent
-files — so the session row carries the sentence and the count **only when no
-`main loop` row is drawn** (treeless, or a collapsed block). That is the tool
-tail's own deferral rule, inherited. A **folded ghost** gets neither: one line is
-what the fold is for.
+files — so the sentence and the count are drawn on the `main loop` row and
+**never on the session line**. Since live-uniform PR 2 every non-folded session
+has such a row, so the deferral is unconditional rather than a rule with two
+cases. A **folded ghost** gets neither: one line is what the fold is for.
 
-**The indents are one per level.** 26px on a parent row — 6px of row padding, the
-12px twisty column and the 8px gap — which puts the sentence's left edge exactly
-under the **state dot**, i.e. under the row's identity rather than under its
-title, whose x moves with the project name's length and would make the indent
-jitter from row to row. A child's sentence adds **14px inside `.live-kid`'s own
-36px**, i.e. 50px, deliberately *not* the parent's 26px: the tree still has to
-read as a tree when every row is talking.
+**The indents are one per level** — and since live-uniform PR 2 there is only
+**one live level**: every sentence on the panel is a child's, because every
+sentence belongs to a `main loop` row or an agent row inside a `.live-kid`. A
+child's sentence adds **14px inside `.live-kid`'s own 36px**, i.e. 50px. The
+parent-level **26px** (6px of row padding + the 12px twisty column + the 8px gap,
+which lands exactly under the **state dot**) is kept in the sheet as the base of
+that cascade and as a **stated fallback**, not as a case anything renders today.
 
-**On a phone (≤560px) the parent indent is unchanged at 26px** and only the
-child's moves, to **34px** — `.live-kid`'s 20px there plus the same 14px. The
-two are measured from different origins and that is the whole trap: `.live-marks`
-and `.live-rail` are *children* of the row, so their phone `padding-left: 20px`
-sits inside the row's own 6px and lands at 26px, level with the dot; `.live-say`
-is a *sibling* of the row, so the same 20px would put it at 20px — 6px **left**
-of the dot it is meant to line up under, which is a left edge that steps outward
-on the one line that is prose. Measured at 393px: dot x=51, sentence x=51.
+**On a phone (≤560px) neither indent is re-cut** — the child's is `.live-kid`'s
+20px plus the same 14px, i.e. **34px**, and the parent-level fallback stays 26px.
+The two are measured from different origins and that is the whole trap, which is
+why the fallback's value is recorded rather than dropped: `.live-marks` and
+`.live-rail` are *children* of the row, so their phone `padding-left: 20px` sits
+inside the row's own 6px and lands at 26px, level with the dot; `.live-say` is a
+*sibling* of the row, so the same 20px would put it at 20px — 6px **left** of the
+dot it is meant to line up under, which is a left edge that steps outward on the
+one line that is prose. Measured at 393px, when a parent-level sentence still
+existed: dot x=51, sentence x=51.
 
 **Clamped to two lines**, which is the one place this departs from every other
 prose cell on the panel. Those are all one clipped line because they *share* a
@@ -810,6 +884,14 @@ two things, and they are a layout promise rather than a hidden string: **one lin
 per row**, and **every count still drawn**. It turns off narration, not
 measurement — a reader who finds the model's prose distracting still gets
 `12 tools`, which is the number the panel is scanned for.
+
+**"One line per row" is a promise about rows, and since live-uniform PR 2 a
+session is two of them**: its own line and its `main loop` row. What narration
+off removes is the *third* line — the sentence — from each of those, so a quiet
+solo session with narration off is exactly two lines (`.live-parent` plus a
+`.live-kid` holding one `.live-krow.main`), not one. Structurally: every
+non-folded block is `.live-parent` + `.live-kids`, and with narration off each
+`.live-kid` inside it holds exactly one child and no `.live-say`.
 
 **The wait chip is the one thing that does go**, and the honest statement of the
 promise names it. That chip is gated on the sentence (see the chip table above),
