@@ -594,6 +594,13 @@ that is **clamped at 0**, so a window whose own in-window spend already exceeds
 the gauge ends above it instead; `test/series.test.ts` pins exactly that case.
 Neither ever re-derives the percentage from spend while the gauge is available.
 
+Every function named in this section lives in **`src/limitspanel.ts`** — the
+cards (`limitCard`, `windowCard`), the pacing prose (`paceNotes`, `formatWhen`),
+the `whenChart` family with its axis and its key, `fiveSeriesMatches`, and the
+two `?window=fivehour` URLs behind `fiveHourSeriesUrl`. What stayed in
+`src/webclient.ts` is the panel's state-bound rim: `renderLimits`, `fableCard`,
+`calibrateControl` and `submitCalibration`.
+
 The weekly card is the full treatment; the other two differ only in the options
 `whenChart()` is handed, never in card-specific drawing or text code:
 

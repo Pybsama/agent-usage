@@ -19,6 +19,13 @@
 // route and install two polling timers by the mere act of being imported, and
 // the test process would hang. That work moved into `mount()`.
 //
+// AND IT IS NO LONGER ONE FILE'S SUITE. The limits cards, the pacing prose and
+// the burn-up chart moved to `limitspanel.ts`, so the describes below import
+// whichever of the three modules owns the thing under test — `limitspanel.ts`
+// for the cards and the chart, `webclient.ts` for the by-model panel and the
+// entry point's own state, `webshared.ts` for what both sides read. Where a
+// describe straddles the seam it takes two bindings, named for their modules.
+//
 // ONE SERVER-SIDE IMPORT, deliberately: `../src/limits` for `FABLE_MODEL_LIKE`.
 // The client may not import that module (it reaches `node:fs` through
 // `ratelimits.ts`, and nothing in the browser bundle may), so the Fable prefix
@@ -1991,7 +1998,7 @@ describe("the project name is drawn once per run of consecutive rows", () => {
   // mechanics below are pinned.
   /**
    * What each row's project cell SAYS — a repeat is reported as "" because the
-   * desktop sheet caps it to zero width (`.live-proj.repeat`, server.ts).
+   * desktop sheet caps it to zero width (`.live-proj.repeat`, styles.ts).
    *
    * The text itself stays in the DOM on purpose and is asserted separately: the
    * suppression has to be undoable per width, because the phone layout makes the
@@ -3921,9 +3928,9 @@ describe("the client's entry seam", () => {
 // screenshot and would stay invisible while drifting. Hence a test that reads
 // the curve's head back out of the path data and compares it to the gauge.
 describe("whenChart", () => {
-  let client: typeof import("../src/webclient");
+  let limits: typeof import("../src/limitspanel");
   beforeAll(async () => {
-    client = await import("../src/webclient");
+    limits = await import("../src/limitspanel");
   });
 
   const START = Date.parse("2026-07-28T10:00:00.000Z");
@@ -3932,7 +3939,7 @@ describe("whenChart", () => {
   const BUCKET_MIN = 180;
 
   /** A weekly series whose per-bucket costs are exactly `costs`, oldest first. */
-  function seriesOf(costs: number[]): Parameters<typeof client.whenChart>[0] {
+  function seriesOf(costs: number[]): Parameters<typeof limits.whenChart>[0] {
     return {
       bucketMinutes: BUCKET_MIN,
       buckets: costs.map((c, i) => ({
@@ -3948,11 +3955,11 @@ describe("whenChart", () => {
       windowMinutes: Math.round((NOW - START) / 60_000),
       sinceIso: new Date(START).toISOString(),
       generatedAt: new Date(NOW).toISOString(),
-    } as Parameters<typeof client.whenChart>[0];
+    } as Parameters<typeof limits.whenChart>[0];
   }
 
   /** The weekly card's own options: the day grid, both extras, no projection. */
-  function optsOf(usedPct: number): Parameters<typeof client.whenChart>[1] {
+  function optsOf(usedPct: number): Parameters<typeof limits.whenChart>[1] {
     return { reset: RESET, usedPct, pace: null, underlay: true, axis: "day" };
   }
 
@@ -3961,8 +3968,8 @@ describe("whenChart", () => {
     const line = (node as HTMLElement).querySelector<SVGPathElement>('path[fill="none"]')!;
     const pts = line.getAttribute("d")!.split(/[ML]/).filter(Boolean);
     const y = Number(pts[pts.length - 1]!.trim().split(/\s+/)[1]);
-    const plotH = client.WHEN_H - client.WHEN_TOP_PAD;
-    return ((client.WHEN_H - y) / plotH) * 100;
+    const plotH = limits.WHEN_H - limits.WHEN_TOP_PAD;
+    return ((limits.WHEN_H - y) / plotH) * 100;
   }
 
   test("the curve ends on the gauge's percentage, whatever the costs are", () => {
@@ -3975,7 +3982,7 @@ describe("whenChart", () => {
       [0, 0, 0, 0, 0, 0, 0, 7], // everything in the last bucket
     ]) {
       for (const used of [3, 47, 93, 100]) {
-        const drawn = client.whenChart(seriesOf(costs), optsOf(used))!;
+        const drawn = limits.whenChart(seriesOf(costs), optsOf(used))!;
         expect(drawn).not.toBeNull();
         expect(headPct(drawn.node)).toBeCloseTo(used, 5);
       }
@@ -3985,13 +3992,13 @@ describe("whenChart", () => {
   test("falls back to the bar when there is no shape worth drawing", () => {
     // Each of these is a card that must still render — as the plain bar it has
     // always been. A chart is an extra; a gauge that vanishes is a regression.
-    expect(client.whenChart(null, optsOf(50))).toBeNull();
-    expect(client.whenChart(seriesOf([]), optsOf(50))).toBeNull();
-    expect(client.whenChart(seriesOf([0, 0, 0]), optsOf(0))).toBeNull();
+    expect(limits.whenChart(null, optsOf(50))).toBeNull();
+    expect(limits.whenChart(seriesOf([]), optsOf(50))).toBeNull();
+    expect(limits.whenChart(seriesOf([0, 0, 0]), optsOf(0))).toBeNull();
     // A reset that has already passed (a stale snapshot the roll-forward has not
     // caught) would put the window's right edge left of its left edge.
     const past = { ...optsOf(50), reset: START - 60_000 };
-    expect(client.whenChart(seriesOf([1, 2, 3]), past)).toBeNull();
+    expect(limits.whenChart(seriesOf([1, 2, 3]), past)).toBeNull();
   });
 
   test("the weekday cells are sized to each day's real share of the window", () => {
@@ -3999,7 +4006,7 @@ describe("whenChart", () => {
     // equal cells drift off the midnight gridlines drawn beside them. The grows
     // are fractions of the window and so must sum to 1, and the two edge days
     // must be strictly smaller than a whole one.
-    const node = client.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5]), optsOf(60))!.node;
+    const node = limits.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5]), optsOf(60))!.node;
     const cells = [...(node as HTMLElement).querySelectorAll<HTMLElement>(".when-axis span")];
     const grows = cells.map((c) => Number(c.style.flexGrow));
     expect(cells.length).toBeGreaterThanOrEqual(7);
@@ -4019,9 +4026,9 @@ describe("whenChart", () => {
 // stroke and a modest overrun have to survive), so "outside the box" means
 // "over the card", not "clipped".
 describe("whenChart edge geometry", () => {
-  let client: typeof import("../src/webclient");
+  let limits: typeof import("../src/limitspanel");
   beforeAll(async () => {
-    client = await import("../src/webclient");
+    limits = await import("../src/limitspanel");
   });
 
   const BUCKET_MIN = 180;
@@ -4051,7 +4058,7 @@ describe("whenChart edge geometry", () => {
       sinceIso: new Date(opts.startMs).toISOString(),
       generatedAt: new Date(opts.nowMs).toISOString(),
     };
-    return client.whenChart(series as Parameters<typeof client.whenChart>[0], {
+    return limits.whenChart(series as Parameters<typeof limits.whenChart>[0], {
       reset: opts.resetMs,
       usedPct: 80,
       pace:
@@ -4133,8 +4140,12 @@ describe("whenChart edge geometry", () => {
 // Every failure mode below is silent: the wrong models are drawn under a Fable
 // cap, or nothing is, and the card falls back to a bar with no error anywhere.
 describe("whenChart's model filter", () => {
+  // Two modules: the chart is the limits panel's, the prefix it is filtered by
+  // is the entry point's — `fableCard`, its only caller, stayed there.
+  let limits: typeof import("../src/limitspanel");
   let client: typeof import("../src/webclient");
   beforeAll(async () => {
+    limits = await import("../src/limitspanel");
     client = await import("../src/webclient");
   });
 
@@ -4144,7 +4155,7 @@ describe("whenChart's model filter", () => {
   const BUCKET_MIN = 180;
 
   /** A weekly series whose buckets carry an explicit per-model cost split. */
-  function mixed(buckets: Array<Record<string, number>>): Parameters<typeof client.whenChart>[0] {
+  function mixed(buckets: Array<Record<string, number>>): Parameters<typeof limits.whenChart>[0] {
     return {
       bucketMinutes: BUCKET_MIN,
       buckets: buckets.map((models, i) => ({
@@ -4162,14 +4173,14 @@ describe("whenChart's model filter", () => {
       windowMinutes: Math.round((NOW - START) / 60_000),
       sinceIso: new Date(START).toISOString(),
       generatedAt: new Date(NOW).toISOString(),
-    } as Parameters<typeof client.whenChart>[0];
+    } as Parameters<typeof limits.whenChart>[0];
   }
 
   function curve(
-    series: Parameters<typeof client.whenChart>[0],
+    series: Parameters<typeof limits.whenChart>[0],
     modelFilter?: string,
   ): string | null {
-    const drawn = client.whenChart(series, { reset: RESET, usedPct: 50, pace: null, modelFilter });
+    const drawn = limits.whenChart(series, { reset: RESET, usedPct: 50, pace: null, modelFilter });
     if (!drawn) return null;
     return (drawn.node as HTMLElement)
       .querySelector<SVGPathElement>('path[fill="none"]')!
@@ -4216,7 +4227,7 @@ describe("whenChart's model filter", () => {
   test("the filtered curve still ends on the gauge's percentage", () => {
     // The scaling invariant is per-drawing, not per-account: the Fable curve is
     // scaled to the FABLE gauge's number, which is the one printed above it.
-    const drawn = client.whenChart(mixed(week), {
+    const drawn = limits.whenChart(mixed(week), {
       reset: RESET,
       usedPct: 37,
       pace: null,
@@ -4226,23 +4237,26 @@ describe("whenChart's model filter", () => {
       .querySelector<SVGPathElement>('path[fill="none"]')!
       .getAttribute("d")!;
     const last = d.split(/[ML]/).filter(Boolean).pop()!.trim().split(/\s+/);
-    const plotH = client.WHEN_H - client.WHEN_TOP_PAD;
-    expect(((client.WHEN_H - Number(last[1])) / plotH) * 100).toBeCloseTo(37, 5);
+    const plotH = limits.WHEN_H - limits.WHEN_TOP_PAD;
+    expect(((limits.WHEN_H - Number(last[1])) / plotH) * 100).toBeCloseTo(37, 5);
   });
 
   test("the client's Fable prefix is the server's LIKE pattern", () => {
     // Two spellings of one fact, in two modules that cannot import each other
     // (`limits.ts` reaches `node:fs`). A drift here scales a curve drawn for one
     // set of models to a gauge counting another.
+    //
+    // The client half lives in `webclient.ts`, not next to the chart: `fableCard`
+    // — its only caller — stayed with the entry point's state.
     expect(FABLE_MODEL_LIKE).toBe(client.FABLE_MODEL_PREFIX + "%");
   });
 });
 
 // --- the five-hour card's hour grid ------------------------------------------
 describe("whenChart's hour grid", () => {
-  let client: typeof import("../src/webclient");
+  let limits: typeof import("../src/limitspanel");
   beforeAll(async () => {
-    client = await import("../src/webclient");
+    limits = await import("../src/limitspanel");
   });
 
   const HOUR = 3_600_000;
@@ -4273,7 +4287,7 @@ describe("whenChart's hour grid", () => {
       sinceIso: new Date(START).toISOString(),
       generatedAt: new Date(NOW).toISOString(),
     };
-    return client.whenChart(series as Parameters<typeof client.whenChart>[0], {
+    return limits.whenChart(series as Parameters<typeof limits.whenChart>[0], {
       reset: RESET,
       usedPct: 40,
       pace: null,
@@ -4349,9 +4363,9 @@ describe("whenChart's hour grid", () => {
 // The one hour of the year the hour grid can get wrong, and it gets it wrong
 // SILENTLY: one cell twice as wide as its neighbours under a single label.
 describe("the hour axis across a DST fall-back", () => {
-  let client: typeof import("../src/webclient");
+  let limits: typeof import("../src/limitspanel");
   beforeAll(async () => {
-    client = await import("../src/webclient");
+    limits = await import("../src/limitspanel");
   });
 
   const HOUR = 3_600_000;
@@ -4397,7 +4411,7 @@ describe("the hour axis across a DST fall-back", () => {
       sinceIso: new Date(START).toISOString(),
       generatedAt: new Date(NOW).toISOString(),
     };
-    const node = client.whenChart(series as Parameters<typeof client.whenChart>[0], {
+    const node = limits.whenChart(series as Parameters<typeof limits.whenChart>[0], {
       reset: RESET,
       usedPct: 40,
       pace: null,
@@ -4442,9 +4456,9 @@ describe("the hour axis across a DST fall-back", () => {
 
 // --- which axis cell reads as "now" ------------------------------------------
 describe("the axis's current cell", () => {
-  let client: typeof import("../src/webclient");
+  let limits: typeof import("../src/limitspanel");
   beforeAll(async () => {
-    client = await import("../src/webclient");
+    limits = await import("../src/limitspanel");
   });
 
   const HOUR = 3_600_000;
@@ -4473,7 +4487,7 @@ describe("the axis's current cell", () => {
       sinceIso: new Date(opts.startMs).toISOString(),
       generatedAt: new Date(opts.generatedAt).toISOString(),
     };
-    const node = client.whenChart(series as Parameters<typeof client.whenChart>[0], {
+    const node = limits.whenChart(series as Parameters<typeof limits.whenChart>[0], {
       reset: opts.resetMs,
       usedPct: 40,
       pace: null,
@@ -4591,9 +4605,12 @@ describe("the axis's current cell", () => {
 
 // --- the two gates on the five-hour series -----------------------------------
 describe("the five-hour card's series URL and window match", () => {
-  let client: typeof import("../src/webclient");
+  // ONE module: both gates are the limits panel's. The URL builder reads nothing
+  // but its argument — the calls below hand it stubs and `null` — so it sits with
+  // the window match it pairs with rather than beside the fetch that issues it.
+  let limits: typeof import("../src/limitspanel");
   beforeAll(async () => {
-    client = await import("../src/webclient");
+    limits = await import("../src/limitspanel");
   });
 
   const HOUR = 3_600_000;
@@ -4604,7 +4621,7 @@ describe("the five-hour card's series URL and window match", () => {
   /** A `Limits` stub carrying nothing but the countdown the URL depends on. */
   const withResetIn = (seconds: number) =>
     ({ snapshot: { fiveHour: { resetsInSeconds: seconds } } }) as unknown as Parameters<
-      typeof client.fiveHourSeriesUrl
+      typeof limits.fiveHourSeriesUrl
     >[0];
 
   test("a window younger than the bucket takes the ladder, not a 400", () => {
@@ -4613,21 +4630,21 @@ describe("the five-hour card's series URL and window match", () => {
     // minutes for the first quarter-hour after every reset. Measured against a
     // scratch server on a fresh window: `bucket=15` is a 400, the ladder serves
     // 2-minute buckets.
-    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC))).toBe(LADDER); // 0 min in
-    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 60))).toBe(LADDER); // 1 min
-    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 14 * 60))).toBe(LADDER);
+    expect(limits.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC))).toBe(LADDER); // 0 min in
+    expect(limits.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 60))).toBe(LADDER); // 1 min
+    expect(limits.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 14 * 60))).toBe(LADDER);
   });
 
   test("from the bucket's own age onward it pins the grid", () => {
-    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 15 * 60))).toBe(BUCKET);
-    expect(client.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 60 * 60))).toBe(BUCKET);
-    expect(client.fiveHourSeriesUrl(withResetIn(30))).toBe(BUCKET);
+    expect(limits.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 15 * 60))).toBe(BUCKET);
+    expect(limits.fiveHourSeriesUrl(withResetIn(FIVE_HOUR_SEC - 60 * 60))).toBe(BUCKET);
+    expect(limits.fiveHourSeriesUrl(withResetIn(30))).toBe(BUCKET);
   });
 
   test("an unknown window takes the ladder — unknown is not `wide enough`", () => {
     // The very first load, before any `/api/limits` payload has arrived.
-    expect(client.fiveHourSeriesUrl(null)).toBe(LADDER);
-    expect(client.fiveHourSeriesUrl({ snapshot: null } as never)).toBe(LADDER);
+    expect(limits.fiveHourSeriesUrl(null)).toBe(LADDER);
+    expect(limits.fiveHourSeriesUrl({ snapshot: null } as never)).toBe(LADDER);
   });
 
   /** A series claiming to be anchored to the window ending at `resetMs`. */
@@ -4635,7 +4652,7 @@ describe("the five-hour card's series URL and window match", () => {
     ({
       bucketMinutes,
       sinceIso: new Date(startMs).toISOString(),
-    }) as unknown as Parameters<typeof client.fiveSeriesMatches>[0];
+    }) as unknown as Parameters<typeof limits.fiveSeriesMatches>[0];
 
   test("a series from the PREVIOUS window is rejected", () => {
     // The label still says "fivehour", truthfully, about the other window —
@@ -4643,9 +4660,9 @@ describe("the five-hour card's series URL and window match", () => {
     // squashed into the left half of a chart whose axis claims otherwise.
     const resetMs = Date.parse("2026-08-07T15:00:00.000Z");
     const five = { resetsAt: resetMs / 1000 };
-    expect(client.fiveSeriesMatches(seriesFor(resetMs - 5 * HOUR), five)).toBe(true);
-    expect(client.fiveSeriesMatches(seriesFor(resetMs - 10 * HOUR), five)).toBe(false);
-    expect(client.fiveSeriesMatches(seriesFor(resetMs), five)).toBe(false);
+    expect(limits.fiveSeriesMatches(seriesFor(resetMs - 5 * HOUR), five)).toBe(true);
+    expect(limits.fiveSeriesMatches(seriesFor(resetMs - 10 * HOUR), five)).toBe(false);
+    expect(limits.fiveSeriesMatches(seriesFor(resetMs), five)).toBe(false);
   });
 
   test("the tolerance is one bucket, and it is the SERIES' bucket", () => {
@@ -4653,56 +4670,56 @@ describe("the five-hour card's series URL and window match", () => {
     const five = { resetsAt: resetMs / 1000 };
     const start = resetMs - 5 * HOUR;
     // Just inside / just outside one 15-minute bucket.
-    expect(client.fiveSeriesMatches(seriesFor(start + 14 * 60_000), five)).toBe(true);
-    expect(client.fiveSeriesMatches(seriesFor(start + 15 * 60_000), five)).toBe(false);
+    expect(limits.fiveSeriesMatches(seriesFor(start + 14 * 60_000), five)).toBe(true);
+    expect(limits.fiveSeriesMatches(seriesFor(start + 15 * 60_000), five)).toBe(false);
     // The ladder's 2-minute grid tightens it, rather than keeping 15 minutes of
     // slack a 2-minute chart never earned.
-    expect(client.fiveSeriesMatches(seriesFor(start + 14 * 60_000, 2), five)).toBe(false);
-    expect(client.fiveSeriesMatches(seriesFor(start + 60_000, 2), five)).toBe(true);
+    expect(limits.fiveSeriesMatches(seriesFor(start + 14 * 60_000, 2), five)).toBe(false);
+    expect(limits.fiveSeriesMatches(seriesFor(start + 60_000, 2), five)).toBe(true);
   });
 
   test("an unparseable start is a mismatch, not a NaN comparison", () => {
     const five = { resetsAt: Date.parse("2026-08-07T15:00:00.000Z") / 1000 };
     expect(
-      client.fiveSeriesMatches({ bucketMinutes: 15, sinceIso: "nonsense" } as never, five),
+      limits.fiveSeriesMatches({ bucketMinutes: 15, sinceIso: "nonsense" } as never, five),
     ).toBe(false);
   });
 });
 
 // --- the Fable card's offset clamp -------------------------------------------
 describe("the Fable card's chart under the calibration offset", () => {
-  let client: typeof import("../src/webclient");
+  let limits: typeof import("../src/limitspanel");
   beforeAll(async () => {
-    client = await import("../src/webclient");
+    limits = await import("../src/limitspanel");
   });
 
   const fable = (fableCostUSD: number, offsetUSD: number | undefined) =>
     ({
       fableCostUSD,
       estimate: offsetUSD === undefined ? null : { offsetUSD, budgetUSD: 1217 },
-    }) as unknown as Parameters<typeof client.fableChartSuppressed>[0];
+    }) as unknown as Parameters<typeof limits.fableChartSuppressed>[0];
 
   test("spend under the offset suppresses the chart", () => {
     // The gauge clamps to 0 there, so the curve would be a flat line along the
     // floor under a projection rising off it — three marks disagreeing about
     // one window. Verified end to end on a scratch server at $337.15 spent
     // against a $500 offset: `~0% used`, flat bar, no `svg.when`.
-    expect(client.fableChartSuppressed(fable(337.15, 500))).toBe(true);
-    expect(client.fableChartSuppressed(fable(500, 500))).toBe(true);
+    expect(limits.fableChartSuppressed(fable(337.15, 500))).toBe(true);
+    expect(limits.fableChartSuppressed(fable(500, 500))).toBe(true);
   });
 
   test("spend past the offset draws it", () => {
-    expect(client.fableChartSuppressed(fable(337.15, 300))).toBe(false);
-    expect(client.fableChartSuppressed(fable(500.01, 500))).toBe(false);
+    expect(limits.fableChartSuppressed(fable(337.15, 300))).toBe(false);
+    expect(limits.fableChartSuppressed(fable(500.01, 500))).toBe(false);
   });
 
   test("no offset and no estimate are both left alone", () => {
     // At `offsetUSD` 0 the gauge is `spent / budget`, which is 0 only when
     // nothing was spent — and `whenChart` already bails on a window with no
     // spend, so there is nothing here to suppress.
-    expect(client.fableChartSuppressed(fable(0, 0))).toBe(false);
-    expect(client.fableChartSuppressed(fable(337.15, 0))).toBe(false);
-    expect(client.fableChartSuppressed(fable(0, undefined))).toBe(false);
+    expect(limits.fableChartSuppressed(fable(0, 0))).toBe(false);
+    expect(limits.fableChartSuppressed(fable(337.15, 0))).toBe(false);
+    expect(limits.fableChartSuppressed(fable(0, undefined))).toBe(false);
   });
 });
 
@@ -4714,9 +4731,9 @@ describe("the Fable card's chart under the calibration offset", () => {
 // that "upgraded" all three cards would pass a screenshot review and print
 // dollars-per-running-hour on a five-hour window that has no such model.
 describe("the projection's chart, verdict and note lines", () => {
-  let client: typeof import("../src/webclient");
+  let limits: typeof import("../src/limitspanel");
   beforeAll(async () => {
-    client = await import("../src/webclient");
+    limits = await import("../src/limitspanel");
   });
 
   const START = Date.parse("2026-07-28T10:00:00.000Z");
@@ -4725,7 +4742,7 @@ describe("the projection's chart, verdict and note lines", () => {
   const HOUR = 3_600_000;
   const BUCKET_MIN = 180;
 
-  function seriesOf(costs: number[]): Parameters<typeof client.whenChart>[0] {
+  function seriesOf(costs: number[]): Parameters<typeof limits.whenChart>[0] {
     return {
       bucketMinutes: BUCKET_MIN,
       buckets: costs.map((c, i) => ({
@@ -4741,7 +4758,7 @@ describe("the projection's chart, verdict and note lines", () => {
       windowMinutes: Math.round((NOW - START) / 60_000),
       sinceIso: new Date(START).toISOString(),
       generatedAt: new Date(NOW).toISOString(),
-    } as Parameters<typeof client.whenChart>[0];
+    } as Parameters<typeof limits.whenChart>[0];
   }
 
   /**
@@ -4787,7 +4804,7 @@ describe("the projection's chart, verdict and note lines", () => {
   }
 
   function drawnWith(projection: Projection | null, shading = true, band = false) {
-    return client.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]), {
+    return limits.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]), {
       reset: RESET,
       usedPct: 40,
       pace: paceOf(projection),
@@ -4947,7 +4964,7 @@ describe("the projection's chart, verdict and note lines", () => {
       ).length,
     ).toBe(0);
     // And the note lines still speak, from the same stale payload.
-    expect(client.paceNotes(paceOf(stale))[0]!.textContent).toContain("while running");
+    expect(limits.paceNotes(paceOf(stale))[0]!.textContent).toContain("while running");
   });
 
   test("the headroom and the night bands never stack on the same pixels", () => {
@@ -4997,7 +5014,7 @@ describe("the projection's chart, verdict and note lines", () => {
     // option says.
     expect(shaded(chartWith(null), "0.05")).toBe(0);
 
-    const noUnderlay = client.whenChart(seriesOf([5, 5, 5, 5]), {
+    const noUnderlay = limits.whenChart(seriesOf([5, 5, 5, 5]), {
       reset: RESET,
       usedPct: 40,
       pace: paceOf(null),
@@ -5089,7 +5106,7 @@ describe("the projection's chart, verdict and note lines", () => {
     // dashed lines". Splitting the band into two rows would claim the chart drew
     // two marks; a plain block would put a solid swatch beside a dashed-edged
     // area. Hence the third, composite shape — still ONE row.
-    const legend = client.whenLegend(drawnWith(withBand(), true, true).marks)!;
+    const legend = limits.whenLegend(drawnWith(withBand(), true, true).marks)!;
     const rows = [...legend.querySelectorAll(".recent-legend-row")];
     expect(rows.filter((r) => r.textContent!.includes("likely range")).length).toBe(1);
     const row = rows.find((r) => r.textContent!.includes("likely range"))!;
@@ -5106,9 +5123,9 @@ describe("the projection's chart, verdict and note lines", () => {
   });
 
   /** Every band artefact on a chart: the fill, the two dashed edges, the key row. */
-  function bandArtefacts(drawn: NonNullable<ReturnType<typeof client.whenChart>>) {
+  function bandArtefacts(drawn: NonNullable<ReturnType<typeof limits.whenChart>>) {
     const node = drawn.node as HTMLElement;
-    const legend = client.whenLegend(drawn.marks);
+    const legend = limits.whenLegend(drawn.marks);
     return {
       edges: paths(node).filter((p) => p.el.getAttribute("stroke-dasharray") === "1 2").length,
       fills: paths(node).filter((p) => p.el.getAttribute("opacity") === "0.22").length,
@@ -5204,13 +5221,13 @@ describe("the projection's chart, verdict and note lines", () => {
       p10: p.points.map(([t, pct]) => [t, pct - 0.1] as [number, number]),
       p90: p.points.map(([t, pct]) => [t, pct + 0.1] as [number, number]),
     };
-    expect(client.formatWhen(pinched, 1000)).toBe("lands ~44% at reset");
+    expect(limits.formatWhen(pinched, 1000)).toBe("lands ~44% at reset");
     // Reversed ends are ordered at the format site rather than trusted from the
     // payload — free, and `likely 78–44%` would be the worse failure.
     const banded = withBand({ emptyAt: null, landing: 44 });
     const swapped: Projection = { ...banded, p10: banded.p90, p90: banded.p10 };
-    expect(client.formatWhen(swapped, 1000)).toBe(client.formatWhen(banded, 1000));
-    expect(client.formatWhen(swapped, 1000)).toMatch(/likely \d+–\d+%$/);
+    expect(limits.formatWhen(swapped, 1000)).toBe(limits.formatWhen(banded, 1000));
+    expect(limits.formatWhen(swapped, 1000)).toMatch(/likely \d+–\d+%$/);
   });
 
   test("the widened verdict reaches the rendered card, not just formatWhen", () => {
@@ -5218,7 +5235,7 @@ describe("the projection's chart, verdict and note lines", () => {
     // it delegates every note line to, and the one that actually builds the
     // element. What is being checked is that the longer sentence survives the
     // pill + text-node assembly rather than only the string helper.
-    const notes = client.paceNotes(paceOf(withBand({ emptyAt: null, landing: 92 })));
+    const notes = limits.paceNotes(paceOf(withBand({ emptyAt: null, landing: 92 })));
     const verdict = notes[notes.length - 1]!;
     expect(verdict.className).toBe("limit-note");
     expect(verdict.querySelector(".pace-pill")).not.toBeNull();
@@ -5230,7 +5247,7 @@ describe("the projection's chart, verdict and note lines", () => {
     const empty = Date.parse("2026-08-03T17:33:00.000Z");
     const p = projectionOf({ emptyAt: empty, status: "over" });
     const remaining = Math.round((RESET - NOW) / 1000);
-    const text = client.formatWhen(p, remaining);
+    const text = limits.formatWhen(p, remaining);
     // A weekday and a wall-clock time, plus how much of the window it costs you.
     expect(text).toMatch(/^empty ~\w+ \d{2}:\d{2} · \d/);
     expect(text).toContain("before the reset");
@@ -5243,10 +5260,10 @@ describe("the projection's chart, verdict and note lines", () => {
     // "Sat 14:00" three hours from now reads as a week away.
     const soon = new Date(NOW);
     soon.setHours(soon.getHours() + 3);
-    expect(client.formatWhen(p(soon.getTime()), rem)).toContain("today ");
+    expect(limits.formatWhen(p(soon.getTime()), rem)).toContain("today ");
     const tomorrow = new Date(NOW);
     tomorrow.setDate(tomorrow.getDate() + 1);
-    expect(client.formatWhen(p(tomorrow.getTime()), rem)).toContain("tomorrow ");
+    expect(limits.formatWhen(p(tomorrow.getTime()), rem)).toContain("tomorrow ");
   });
 
   test("formatWhen says `next` for the weekday seven days out", () => {
@@ -5256,7 +5273,7 @@ describe("the projection's chart, verdict and note lines", () => {
     const rem = Math.round((RESET - NOW) / 1000);
     const week = new Date(NOW);
     week.setDate(week.getDate() + 7);
-    const text = client.formatWhen(projectionOf({ emptyAt: week.getTime() }), rem);
+    const text = limits.formatWhen(projectionOf({ emptyAt: week.getTime() }), rem);
     const weekday = week.toLocaleDateString(undefined, { weekday: "short" });
     expect(text).toContain(`next ${weekday} `);
   });
@@ -5266,7 +5283,7 @@ describe("the projection's chart, verdict and note lines", () => {
     // this is the ≥100% card — and "empty ~today 15:38", printed at 15:38, is a
     // prediction about the past.
     const rem = Math.round((RESET - NOW) / 1000);
-    const text = client.formatWhen(projectionOf({ emptyAt: NOW, status: "over" }), rem);
+    const text = limits.formatWhen(projectionOf({ emptyAt: NOW, status: "over" }), rem);
     expect(text).toStartWith(`empty since ${localHm(new Date(NOW))}`);
     expect(text).not.toContain("~");
   });
@@ -5275,13 +5292,13 @@ describe("the projection's chart, verdict and note lines", () => {
     // `formatCountdown` answers "now" at or under 30 seconds, and
     // "· now before the reset" is not a sentence.
     const p = projectionOf({ emptyAt: NOW + 20 * HOUR, status: "over" });
-    const text = client.formatWhen(p, Math.round((NOW + 20 * HOUR - NOW) / 1000) + 20);
+    const text = limits.formatWhen(p, Math.round((NOW + 20 * HOUR - NOW) / 1000) + 20);
     expect(text).not.toContain("before the reset");
     expect(text).toStartWith("empty ~");
   });
 
   test("formatWhen keeps the unclamped landing when the window never empties", () => {
-    expect(client.formatWhen(projectionOf({ emptyAt: null, landing: 349 }), 1000)).toBe(
+    expect(limits.formatWhen(projectionOf({ emptyAt: null, landing: 349 }), 1000)).toBe(
       "lands ~349% at reset",
     );
   });
@@ -5292,18 +5309,18 @@ describe("the projection's chart, verdict and note lines", () => {
     const p = withBand({ emptyAt: null, landing: 92 });
     const hi = p.p90![p.p90!.length - 1]![1];
     const lo = p.p10![p.p10!.length - 1]![1];
-    expect(client.formatWhen(p, 1000)).toBe(
+    expect(limits.formatWhen(p, 1000)).toBe(
       `lands ~92% at reset · likely ${Math.round(lo)}–${Math.round(hi)}%`,
     );
     // Without the fields — every card but the weekly one, and any older server —
     // the sentence is exactly what it was.
-    expect(client.formatWhen(projectionOf({ emptyAt: null, landing: 92 }), 1000)).toBe(
+    expect(limits.formatWhen(projectionOf({ emptyAt: null, landing: 92 }), 1000)).toBe(
       "lands ~92% at reset",
     );
     // And NOT on the `empty ~…` branch: that names an instant, and a percentage
     // range is not a spread on a clock time.
     const emptying = withBand({ emptyAt: NOW + 20 * HOUR, status: "over" });
-    expect(client.formatWhen(emptying, Math.round((RESET - NOW) / 1000))).not.toContain("likely");
+    expect(limits.formatWhen(emptying, Math.round((RESET - NOW) / 1000))).not.toContain("likely");
   });
 
   test("an empty projection path falls back to the straight-line lines", () => {
@@ -5311,16 +5328,16 @@ describe("the projection's chart, verdict and note lines", () => {
     // it is a throw inside `renderLimits` that takes the whole overview down.
     // `project()` always returns the anchor, so this is version skew.
     const broken = projectionOf({ points: [], emptyAt: NOW + HOUR });
-    const [rates, verdict] = client.paceNotes(paceOf(broken));
+    const [rates, verdict] = limits.paceNotes(paceOf(broken));
     expect(rates!.textContent).toBe("0.7%/h now (≈ $8.00/h) · 0.8%/h to spare");
     expect(verdict!.textContent).toContain("lands ~92% at reset");
     // And called directly it still answers rather than throwing: `landing` needs
     // no anchor, so it is the one figure a pathless projection can still print.
-    expect(client.formatWhen(broken, 1000)).toBe(`lands ~${Math.round(broken.landing)}% at reset`);
+    expect(limits.formatWhen(broken, 1000)).toBe(`lands ~${Math.round(broken.landing)}% at reset`);
   });
 
   test("the projection's note lines are $/RUNNING hour, and say what they know", () => {
-    const [rates, verdict] = client.paceNotes(paceOf(projectionOf()));
+    const [rates, verdict] = limits.paceNotes(paceOf(projectionOf()));
     expect(rates!.textContent).toBe("≈ $12.40/h while running · $8.10/h to spare");
     // The risk this clause exists to cover: the card would otherwise read as a
     // measurement of the week ahead rather than a projection off four weeks of
@@ -5336,7 +5353,7 @@ describe("the projection's chart, verdict and note lines", () => {
     // The 5-hour and Fable cards, and any weekly window before the status line
     // first reports 1%. Structural, not literal: `now` vs `avg` and the inline
     // $/h both depend on the basis.
-    const [rates, verdict] = client.paceNotes(paceOf(null));
+    const [rates, verdict] = limits.paceNotes(paceOf(null));
     expect(rates!.textContent).toBe("0.7%/h now (≈ $8.00/h) · 0.8%/h to spare");
     expect(verdict!.querySelector(".pace-pill")!.className).toBe("pace-pill tight");
     expect(verdict!.textContent).toContain("lands ~92% at reset");
@@ -5360,7 +5377,7 @@ describe("the projection's chart, verdict and note lines", () => {
       allowanceTokensPerHour: null,
       recentTokensPerHour: null,
     };
-    const [rates, verdict] = client.paceNotes(bare);
+    const [rates, verdict] = limits.paceNotes(bare);
     expect(rates!.textContent).toBe("0%/h avg · 0.8%/h to spare");
     expect(rates!.textContent).not.toContain("NaN");
     expect(verdict!.textContent).toContain("lands ~0% at reset");
@@ -8219,9 +8236,14 @@ describe("the subagent sheet", () => {
 // lands — lived only in a browser. Two of the defects this suite now pins were
 // found by loading the page, not by reading the code.
 describe("drawWeeklyPctOverlay", () => {
+  // Two modules: the overlay is the by-model panel's, the label it has to match
+  // is shared — one string in `webshared.ts` read by this overlay AND by the
+  // weekly card's key, which is the whole point of the assertion below.
   let client: typeof import("../src/webclient");
+  let shared: typeof import("../src/webshared");
   beforeAll(async () => {
     client = await import("../src/webclient");
+    shared = await import("../src/webshared");
   });
 
   const HOUR = 3_600_000;
@@ -8361,7 +8383,7 @@ describe("drawWeeklyPctOverlay", () => {
     // ending at the reset is 5 h out, i.e. an even burn of 100 × 163/168.
     const late = draw({ startMs: RESET - 12 * HOUR, n: 12, perCol: 10, gaugePct: 90 });
     const lbl = late.querySelector(".series-even-lbl")!;
-    expect(lbl.textContent).toBe(client.EVEN_BURN_LABEL);
+    expect(lbl.textContent).toBe(shared.EVEN_BURN_LABEL);
     // In the anchored segment's own <g>, not floating over the whole chart.
     expect((lbl.parentNode as SVGElement).tagName).toBe("g");
     expect((lbl.parentNode as SVGElement).querySelectorAll(".series-even").length).toBe(1);

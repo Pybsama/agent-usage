@@ -1,4 +1,5 @@
-// The handful of browser helpers BOTH `webclient.ts` and `agentsheet.ts` need.
+// The handful of browser helpers BOTH `webclient.ts` and an extracted module
+// need.
 //
 // It exists because of the one-way import rule the extracted modules live by
 // (see the header of `liveview.ts`): `agentsheet.ts` must not import from the
@@ -11,6 +12,21 @@
 // So: one definition, imported by both, and no cycle in either direction. Same
 // resolution `el` got when the live panel was lifted out — it just landed in
 // `liveview.ts` because the live panel was the only other caller at the time.
+//
+// `svgEl`, `RecentModelSeries` and `EVEN_BURN_LABEL` landed here on the same
+// terms when the limits panel was lifted into `limitspanel.ts`: the SVG helper
+// builds every chart on the page (the by-model series, concurrency, the daily
+// bars, the timeline) as well as the cards' burn-up charts, the series envelope
+// is what both the limits cards and the by-model panel are handed, and the even-
+// burn caption is drawn by the weekly card's key AND by the by-model panel's
+// overlay, which stayed in `webclient.ts`. Leaving any of them in `webclient.ts`
+// and importing it back into `limitspanel.ts` would have been the one cycle this
+// file exists to prevent.
+
+// `import type` only, and it has to stay that way: a VALUE import from store.ts
+// drags `bun:sqlite` into the browser bundle. `verbatimModuleSyntax` makes the
+// erasure a syntax guarantee rather than an optimization.
+import type { ModelSeriesBucket, ModelUsage } from "./store";
 
 /** Fetch JSON, turning a non-2xx into a rejection carrying the URL and status. */
 export async function getJSON<T>(url: string): Promise<T> {
@@ -68,6 +84,14 @@ export const MAIN_LOOP_LABEL = "main loop";
  */
 export const MAIN_AGENT = "main";
 
+/**
+ * What the 0→100% diagonal is called, on BOTH charts that draw one — the weekly
+ * card's key mark (`limitspanel.ts`) and the series panel's in-plot caption
+ * (`webclient.ts`). The docs' claim is that the two say the same thing, so they
+ * read from one string.
+ */
+export const EVEN_BURN_LABEL = "even burn to the reset";
+
 /** A lone high surrogate at the very end — the half of an emoji a slice can leave. */
 export const LONE_HIGH_SURROGATE_END = /[\uD800-\uDBFF]$/;
 
@@ -78,3 +102,30 @@ export const LONE_HIGH_SURROGATE_END = /[\uD800-\uDBFF]$/;
  * a guard, because both halves of the pair get orphaned.
  */
 export const LONE_LOW_SURROGATE_START = /^[\uDC00-\uDFFF]/;
+
+// The server's `/api/recent-series` envelope: store.ts's `RecentModelSeries`
+// (imported above as its parts) plus the window fields it wraps them in.
+export interface RecentModelSeries {
+  bucketMinutes: number;
+  buckets: ModelSeriesBucket[];
+  /** Window totals per model, cost-desc — the server owns model ordering. */
+  models: ModelUsage[];
+  /**
+   * Resolved window label: minutes as a string (e.g. "60"), "weekly", or
+   * "fivehour" — the limit tokens only when a live snapshot anchored the span,
+   * so `fivehour` without one comes back as "300".
+   */
+  window: string;
+  /** Resolved window span in minutes (weekly resolves to the elapsed span). */
+  windowMinutes: number;
+  /** Window start — the partial-first-bucket boundary. */
+  sinceIso: string;
+  /** Server clock at query time — the right edge / freshness-shading anchor. */
+  generatedAt: string;
+}
+
+export function svgEl(tag: string, attrs: Record<string, string> = {}): SVGElement {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
+}
