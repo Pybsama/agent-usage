@@ -303,7 +303,12 @@ grows. The other four:
   that PR.
 - **`attach` is a glyph** — `❯_`, ~26px against ~60px for the word, with the
   sentence kept as the link's `aria-label` and tooltip. It is a control, not
-  information.
+  information. **On a phone (≤560px) it is not drawn at all**: it opens a `ttyd`
+  terminal, which a 393px screen with no real keyboard cannot use, so the
+  control cannot do the thing it offers — and a control that fails when pressed
+  costs the line it sits on as well as the press. The rule is one
+  `.live-attach { display: none }` in the phone block; the desktop chip is
+  untouched. See [the phone layout](./dashboard.md#phone-layout-portrait--560px).
 
 Measured with `scripts/measure-live-row.ts` (headless Chrome against the running
 dashboard, a fixed **six-session** corpus, defects = starved identity cell +
@@ -854,7 +859,11 @@ inside the row's own 6px and lands at 26px, level with the dot; `.live-say` is a
 *sibling* of the row, so the same 20px would put it at 20px — 6px **left** of the
 dot it is meant to line up under, which is a left edge that steps outward on the
 one line that is prose. Measured at 393px, when a parent-level sentence still
-existed: dot x=51, sentence x=51.
+existed: dot x=51, sentence x=51. Both **34px and 26px are measured from the
+block's own edge and are unchanged**; the absolute pair is not — the full-bleed
+frame moved every x on this panel 13px left, so the dot is now at 38 and the
+indented lines with it (see [the phone
+layout](./dashboard.md#the-live-panel-is-full-bleed-and-only-the-live-panel)).
 
 **Clamped to two lines**, which is the one place this departs from every other
 prose cell on the panel. Those are all one clipped line because they *share* a

@@ -2470,7 +2470,11 @@ export const stylesheet = `
        * The document was 748px wide in a 393px viewport — the page scrolled
          sideways and every panel was half off-screen.
        * On a live row, .live-rail alone measured 329px inside a row whose
-         content box is 311px. Both other cells were therefore squeezed to
+         content box is 311px — a PRE-FULL-BLEED box, like every figure in this
+         section: the frame rules below have since moved 26px of panel padding
+         and border into the row, and the same box measures 337px now (the
+         chain at 393px today is .live-row 369 -> .live-parent 357 -> a subagent
+         row 337). Both other cells were therefore squeezed to
          WIDTH 0: .live-main (twisty, dot, project, title, model, age — which
          session this is) and .live-marks (what it is doing). The row rendered
          as four money columns and nothing else.
@@ -2482,8 +2486,10 @@ export const stylesheet = `
 
      THE ONE-TRACK RAIL DOES NOT RETIRE THIS BLOCK (live-row v3). The rail is
      83.1px now, which a phone can afford — but ".live-main"'s own floor is
-     402.2px (see its note above) against a 331px row, so the identity cell still
-     does not fit on one line at 393px and this stacking is still what puts the
+     402.2px (see its note above) against a 357px row — the full-bleed frame
+     below widened it from 331, and the floor still overruns it by 45px — so the
+     identity cell still does not fit on one line at 393px and this stacking is
+     still what puts the
      project, the title and the money on lines a phone can read. What the cut
      changes here is only the rail's own track list, below.
 
@@ -2585,6 +2591,99 @@ export const stylesheet = `
       mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
     }
 
+    /* ----------------------------------------------- the live panel's frame --
+       FULL BLEED, AND ONLY THIS PANEL. Measured at 393px: main's 12px each
+       side, the panel's 12px each side and the panel's 1px border are 50px of
+       screen spent on frame, and ".live-row"'s text column is 343px inside a
+       393px viewport. The reasoning, the prices and the acceptance numbers are
+       in docs/dashboard.md; what is here is what a reader of the RULES needs.
+
+       (0,3,0), BOTH PARENTS NAMED, and that is not decoration. On the overview
+       the panel is a direct child of ".row-top", where
+       ".row-top > .panel, .row2 > .panel { margin: 0 … }" already declares
+       margin at (0,2,0) — a bare ".live-panel" is (0,1,0), LOSES silently, and
+       no guard in this repo can see it; (0,2,0) would merely tie and win on
+       source order.
+       ".layout > " IS BELT AND BRACES, NOT A LIVE PATH: repaintLive's
+       "?? layout" host is unreachable today (refreshLive returns early on
+       "location.hash", and the overview always builds a ".row-top"). It is
+       named so the pair below cannot half-fire if that changes. The quoted
+       rule's OWN ".row2 > " arm is deliberately NOT copied — this panel does
+       not mount there, and a third parent would be a claim nothing makes.
+
+       THE TRADE: the ".live-parent" hover background is inset 12px with the
+       rows rather than running to the glass, and losing the card is what makes
+       the row separator below necessary. */
+    .row-top > .panel.live-panel, .layout > .panel.live-panel {
+      margin-inline: -12px; border-inline: 0; border-radius: 0; padding-inline: 0;
+    }
+    /* AND THE 12px GOES BACK ON THE PANEL'S SIX REAL CHILDREN — exactly what
+       renderLivePanel appends — as MARGIN, through the CHILD combinator, under
+       the SAME TWO PARENTS. All three are load-bearing.
+
+       MARGIN, because this layout is accepted against ".live-row"'s
+       clientWidth, which INCLUDES padding while ".live-row" has none of its
+       own: a padding inset would leave the harness reading 393px at every inset
+       value and the gated number could never move. As margin it measures true —
+       343px -> 369px, which is +26 and NOT the 24px this rule hands back.
+       Main's 24px is a trade (the negative margin spends it, this buys it
+       back); the gain is the panel's OWN frame, 24px of padding + 2px of
+       border.
+
+       CHILD COMBINATOR, because ".live-row" also occurs INSIDE
+       "details.live-fold" — the fold's ghosts — and a descendant selector
+       insets those a second time, 12px inside a fold already inset 12px. It is
+       also what keeps ".muted" (the empty-group and unmapped-sender notes) from
+       reaching a ".muted" on any other panel.
+
+       SAME TWO PARENTS as its partner, which is why this list is ten and not
+       five: the two rules are a MATCHED PAIR, and a bare ".live-panel > " arm
+       would inset the children of a panel that never full-bled. */
+    .row-top > .panel.live-panel > .panel-head,
+    .row-top > .panel.live-panel > .live-host,
+    .row-top > .panel.live-panel > .live-row,
+    .row-top > .panel.live-panel > .live-fold,
+    .row-top > .panel.live-panel > .muted,
+    .layout > .panel.live-panel > .panel-head,
+    .layout > .panel.live-panel > .live-host,
+    .layout > .panel.live-panel > .live-row,
+    .layout > .panel.live-panel > .live-fold,
+    .layout > .panel.live-panel > .muted { margin-inline: 12px; }
+
+    /* THE ROW SEPARATOR, DECLARED HERE BECAUSE NOTHING ELSE DECLARES ONE.
+       ".live-row"'s only base declaration is a border-radius; on a desktop the
+       panel's card plus the hover fill is what tells one row from the next, and
+       full bleed takes the card away. Without this the rows separate by hover
+       alone — which a phone has no pointer for, and which in light theme is
+       barely a tint. Between consecutive rows and between the last row and the
+       fold (the seams INSIDE one list), never under a ".live-host" header,
+       which announces the list below it; the fold's own ghosts get it too.
+       AND THE ROW'S 6px RADIUS GOES WITH IT, which is not tidying. That radius
+       shapes NOTHING on any other screen — ".live-row" has no background, no
+       border and no clip — but give the box a top border and it wakes up:
+       Chrome curls the hairline down 6px at each end and the seam reads as the
+       top of a card that is not there. Seen on the page before this was here.
+       SAME TWO PARENTS AS THE PAIR ABOVE, for the pair's own reason. This rule
+       is the third member of a set with ONE mount condition: the hairline is
+       what the dropped card leaves behind, so it must fire exactly where the
+       card is dropped. Under a bare ".live-panel" it would also fire on a panel
+       that never full-bled, and the look it draws there is the one this whole
+       block removes — a card WITH row hairlines inside it. The arms are
+       otherwise unchanged; the parents are the only thing added. */
+    .row-top > .panel.live-panel > .live-row + .live-row,
+    .row-top > .panel.live-panel > .live-row + .live-fold,
+    .row-top > .panel.live-panel .live-fold > .live-row + .live-row,
+    .layout > .panel.live-panel > .live-row + .live-row,
+    .layout > .panel.live-panel > .live-row + .live-fold,
+    .layout > .panel.live-panel .live-fold > .live-row + .live-row {
+      border-top: 1px solid var(--border); border-radius: 0;
+    }
+
+    /* The attach chip opens a ttyd terminal, which a 393px screen cannot use —
+       docs/dashboard.md carries the argument. Scoped rather than bare: the chip
+       is only drawn in here, so a page-wide selector claimed more than it meant. */
+    .live-panel .live-attach { display: none; }
+
     /* ------------------------------------------------- the live panel's row --
        Four lines, in the order the questions get asked:
          line 1   which session is this, and how long has it been like that
@@ -2613,7 +2712,7 @@ export const stylesheet = `
 
     /* .live-main WRAPS TOO, and stacking the three cells was not enough
        without it: the identity cell still had to fit the project AND the title
-       on one 331px line. The title is elastic and the project shrinks to
+       on one 357px line. The title is elastic and the project shrinks to
        nothing — deliberately, see the .live-proj note above, because on a
        desktop the TITLE is the scarce one. On a phone that inverts, and rows
        rendered as "claud…" and "claude-…": two different sessions,
@@ -2638,27 +2737,34 @@ export const stylesheet = `
     .live-main .live-title:empty { display: none; }
     /* Everything that is not the project or the title stays on line 1, and the
        age carries its "% ctx" with it: the two are ONE flex item here
-       (".live-when" — see its rule on the desktop sheet), ordered after the
-       attach control and pushed right by the auto margin, so line 1 ends
-       "working 10m · 75% ctx".
+       (".live-when" — see its rule on the desktop sheet), ordered last and
+       pushed right by the auto margin, so line 1 ends "working 10m · 75% ctx".
+       IT USED TO BE ORDERED AFTER THE ATTACH CHIP, which shared this selector.
+       The chip is display:none at this width (see the frame section above), so
+       ".live-when" is the only order-1 item left and the shared selector would
+       now be a rule about a box that is not rendered.
        THEY HAVE TO BE ONE ITEM. As two, this line's own wrap split them: a long
-       project ("meadow-contribution-beregning" is 190px of a 331px line) left
+       project ("meadow-contribution-beregning" is 190px of the 357px line the
+       full-bleed frame leaves, and was 190 of 331 when this was written) left
        no room for both, and flex breaks lines by item — so the age stayed put
        and "% ctx" wrapped alone onto a line between the project and the title.
        An orphaned percentage says nothing on its own; ordering cannot fix it,
        because the two were never adjacent across the break. Grouped, the pair
        moves down together and stays right-aligned on its own line. */
-    .live-main .live-attach, .live-main .live-when { order: 1; }
-    .live-main .live-when { margin-left: auto; }
+    .live-main .live-when { order: 1; margin-left: auto; }
     /* The model is a fact the drill-down carries, and on a phone it costs a
        fifth of the identity line to say the same thing on every row. */
     .live-main .live-model { display: none; }
 
     /* The 20px indents below clear the TWISTY COLUMN — its 12px box plus the
        row's 8px gap, the same 20px the panel's own left edge arithmetic counts
-       (see the .live-main note above). Measured at 393px: the twisty sits at
-       x=31, the dot at x=51, and every indented line starts at x=51 — level
-       with the dot, and 16px short of the project name at x=67.
+       (see the .live-main note above). RE-MEASURED at 393px after the frame
+       section above took the panel full bleed, which moved every absolute x on
+       this panel 13px left (main's 12px + the panel's 1px border, all of which
+       the panel now spans): the twisty sits at x=18, the dot at x=38, and every
+       indented line starts at x=38 — level with the dot, and 16px short of the
+       project name at x=54. The relations are what this rule is about and none
+       of them moved; the previous record read 31 / 51 / 51 / 67.
        Level with the DOT and not with the project on purpose: the project is
        the only variable-width thing on line 1, so indenting to it would give
        the panel a left edge that moved from row to row. */
@@ -2692,8 +2798,9 @@ export const stylesheet = `
        is the one string here allowed to WRAP rather than ellipsise. It is the
        hook's own words — "Claude needs your permission to use Bash (rm -rf
        node_modules)" — and it shares .live-marks with the compacting chip and
-       the honesty markers, which on a 331px line left it as "Claude needs your
-       permission…": the half that says something is wrong, without the half
+       the honesty markers, which on a 357px line (331 when this was measured,
+       before the full-bleed frame) left it as "Claude needs your permission…":
+       the half that says something is wrong, without the half
        that says what. A clipped tool tail costs a detail; a clipped permission
        prompt costs the trip to the laptop the phone was meant to save. */
     .live-attn-msg {
@@ -2702,7 +2809,7 @@ export const stylesheet = `
     }
 
     /* The subagent rows, one size down. Their desktop indent is 36px, which is
-       11% of a 331px row spent before the first character; 20px is the same
+       10% of a 357px row spent before the first character; 20px is the same
        column the other indents here use, so the tree lines up with them.
        The elbow narrows with it, and 12px is MEASURED CLEARANCE rather than a
        proportion: .live-kid::before draws the vertical at left:13px, so the
@@ -2731,7 +2838,9 @@ export const stylesheet = `
        twisty column is 12px + the row's 8px gap + 6px of row padding = 26px at
        every width, so the desktop value is already the phone value and the
        override is deleted rather than retuned. Measured at 393px, when that
-       case still existed: dot x=51, sentence x=51.
+       case still existed: dot x=51, sentence x=51 — a pair of absolute x's the
+       full-bleed frame above has since moved to 38, together and by the same
+       13px. The equality is the record; the origin is not.
        THE CHILD'S 14px IS KEPT — and it is the LIVE rule, not the fallback — and
        is right for the same arithmetic done
        correctly: ".live-kid > .live-say" is a child of ".live-kid" (20px here,
@@ -2754,38 +2863,67 @@ export const stylesheet = `
        premise — "three order-0 cells, 31px of slack, one chip" — was measured
        before live-row v3 PR 2, which put four nowrap cells and a prose twisty on
        a delegating "main loop" row.
-       RE-MEASURED ON THE REAL PAGE AT 393px, live-row v3 PR 4 fix round, with
+       RE-MEASURED ON THE REAL PAGE AT 393px, phone full-bleed fix round, with
        the harness's own corpus (bun run scripts/measure-live-row.ts
-       --dump-fixture, then drive /api/live with it). The previous numbers here
-       were stale by the deleted prose twisty and its gap, ~33px: the row's
-       content box runs x=51 to x=362 (311px), and on the widest model
-       ("Opus 5 (1M context)") the cells are "main loop" 57.3 ending at 122, the
-       model 106.6 ending at 237, and "12 tools" 58.8 ending at 304 — 58px short
-       of the edge, of which the 8px gap leaves 50 for a "waiting on 2" that
-       wants 81.5. IT WRAPS, and the row goes 29px -> 49px.
+       --dump-fixture, then drive /api/live with it). The frame section above
+       widened this row by 26px and moved every x on it 13px left, so all of
+       these are new: the row's content box runs x=38 to x=375 (337px), and on
+       the widest model ("Opus 5 (1M context)") the cells are "main loop" 57.3
+       ending at 109.3, the model 106.6 ending at 224, and "12 tools" 58.8
+       ending at 290.8 — 84px short of the edge, of which the 8px gap leaves 76
+       for a "waiting on 2" that wants 81.5. IT STILL WRAPS, by 5.5px, and the
+       row goes 28.5px -> 49px. (It was 50 against 81.5 before, so the panel
+       bought back a fifth of that gap and not the wrap.)
        ON THE SHORT MODEL IT FITS: "Fable 5" is 38.2px, so the same row ends with
-       "waiting on 3" at x=325 against 362 — 37px to spare, one line, 29px tall.
+       "waiting on 3" at x=312.1 against 375 — 63px to spare, one line, 28.5px.
        So the wrap is a property of the long model label, not of the two chips.
-       THE WRAP IS ACCEPTED, not tuned away. Fitting the second chip on the long
-       label means cutting the model to ~19% (≈61px, "Opus 5 (1M…") on every
-       phone row, all the time, to save 20px of height on the delegating ones —
-       and the model is the cell that tells a Fable loop over Opus finders apart.
-       Nothing
+       THE WRAP IS ACCEPTED, not tuned away — and the price of tuning it away
+       was re-measured here, by sweeping the cap on the real row rather than
+       deriving it. 30% (101.1px, the model ellipsised) puts both chips on line
+       1 at 28.5px; 31% (104.5px) is 49px again. So fitting the second chip
+       means cutting the model on every phone row, all the time, to save 20.5px
+       of height on the delegating ones — and the model is the cell that tells a
+       Fable loop over Opus finders apart. (On the 311px row it took ~19%; full
+       bleed made this trade cheaper without making it worth taking.) Nothing
        overflows and nothing is unreadable: the document stays 393px wide
        (measured, not assumed), both chips render whole, and the wrapped chip is
        directly under the count it belongs beside. Agent rows absorb their own
        chip on line 1 without wrapping at the same width — the roomiest in the
-       corpus is "opus-finder / opus-5 / running 18m / 9 tools" ending at x=315
-       with 47px to spare, and the TIGHTEST is "opus-implementer / opus-5 /
-       running 36m / 41 tools", which lands on x=362, the content edge itself,
-       with nothing left. It fits; it is one wider type name from not fitting,
-       and the failure there is the same accepted wrap.
-       WHAT THE CAP STILL BUYS is the FIRST chip. Measured at 393px with a
-       longer name ("Claude Opus 5 (1M context) preview", 190px natural): the
-       cap ellipsises it to 124px and "12 tools" stays on line 1; with
-       "max-width: none" the model renders whole and BOTH chips drop to line 2.
-       At the shipped name the cap does not bind at all (40% of the 311px
-       content box is 124px, the model is 107px) — it binds only on the long
+       corpus is "opus-finder / opus-5 / running 5m / 9 tools" ending at x=~297
+       with ~78px to spare, and the TIGHTEST is "opus-implementer / opus-5 /
+       running 23m / 41 tools", which ends at x=~348 with ~27px left. It fits,
+       and it is one wider type name from not fitting — the failure there is the
+       same accepted wrap.
+       ROUNDED ON PURPOSE, these two. They are sums of the corpus's own strings
+       rather than properties of the sheet, and the age is the part of that
+       corpus that moves: it is rendered from a fixed offset (scripts/
+       measure-live-row.ts dates each agent "N ms ago"), so a retuned offset
+       rewrites the string and every x after it. This very row has already moved
+       for that reason — the previous record had it flush against the content
+       edge with nothing left, of which 26px is this panel's new width and the
+       rest is a shorter age string in the corpus since. A tenth of a pixel here
+       is precision the corpus does not have.
+       WHAT THE CAP STILL BUYS IS HEADROOM, NOT A LINE — and full bleed is what
+       demoted it. Measured at 393px with a longer name ("Claude Opus 5 (1M
+       context) preview", 190.4px natural): the cap ellipsises it to 134.8px and
+       the row is unchanged, "12 tools" ending at 318.9. With "max-width: none"
+       the model renders whole at 190.4 and "12 tools" ends at 374.5 against a
+       375 edge — inside it by half a pixel. ON THE 311px ROW THAT SAME
+       COUNTERFACTUAL DROPPED BOTH CHIPS TO LINE 2; the 26px this panel gained
+       turned a wrap into a near miss.
+       AND NEITHER DOES ANY CAP VALUE, which this note used to imply the
+       opposite of by presenting 30% as the alternative that works while
+       rejecting "none" for its half pixel. Re-measured on the same row in the
+       fix round, by sweeping the cap live: at 30% the second chip does come up
+       to line 1, and it ends at x=374.7 against that same 375 edge — 0.3px
+       inside it, less room than the counterfactual just rejected. So the trade
+       is half a pixel against three tenths of one; NO cap value buys the second
+       chip a line it has any margin on. That is an additional reason not to
+       take it, not the reason: the reason is still that it cuts the model on
+       every phone row to save 20.5px on the delegating ones. The honest case
+       for the cap as shipped is 55.6px of headroom on the widest label.
+       At the shipped name the cap does not bind at all (40% of the 337px
+       content box is 134.8px, the model is 106.6px) — it binds only on the long
        names, which is what a max-width is for.
        IT IS A MAX-WIDTH AND NOT A SHRINK FACTOR, which is the whole reason this
        rule looks the way it does: a wrapping flex container WRAPS BEFORE IT
@@ -2797,8 +2935,10 @@ export const stylesheet = `
        including the short-model ones that never had a problem (measured: model
        box 107px -> 399px at 560). A max-width binds only on the rows that
        overflow: measured, "Opus 5 (1M context)" renders whole and untouched at
-       both widths, and only the longer name ellipsises, at 124px on a 393
-       screen and not at all on a 560 one. The percentage resolves against the
+       both widths, and only the longer name ellipsises, at 134.8px on a 393
+       screen and not at all on a 560 one (40% of that row's 504px content box
+       is 201.6, over the 190.4 the label wants). The percentage resolves
+       against the
        row's own content box, so the cap loosens exactly as the screen widens.
        The model is the right cell to cut: the type names the row, the chips are
        eight and twelve characters and are this row's news, and the model is the

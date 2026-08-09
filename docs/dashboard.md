@@ -530,6 +530,12 @@ portrait, 393 CSS px. Measured there in headless Chrome before any of this:
 | `.live-main` (twisty, dot, project, title, model, age) | **width 0** |
 | `.live-marks` (what the session is doing) | **width 0** |
 
+Read that `311px` as **a row's content box**, measured inside the row's own
+padding — it is not the same box as the `343px` and `369px` further down, which
+are `.live-row`'s **text column** (its `clientWidth`, the width every line of a
+block is drawn in). The chain at 393px today, measured: `.live-row` **369** →
+`.live-parent`'s content **357** → a subagent row's content **337**.
+
 That is the whole bug: the rail's four fixed tracks (`12ch 11ch 13ch 8ch`) were
 wider than a phone, so flexbox paid them first and crushed both other cells to
 nothing. A live row rendered as four money columns and no session identity. The
@@ -558,8 +564,9 @@ line per row.
 does **not** retire this block, and the arithmetic says why — `.live-main`'s own
 floor is **402.2px** (twisty 12 + dot 8 + a 12ch title 90.7 + the model pill at
 its 20ch ceiling 124.6 + `working 46m` 68.3 + `100% ctx` 50.6 + six 8px gaps)
-against a 331px row at 393px of screen. The identity cell still does not fit on
-one line, so the stacking is still what makes the panel readable there. What the
+against a **357px** row at 393px of screen — full-bleed (below) widened it from
+331, and the floor still overruns it by 45px. The identity cell still does not fit
+on one line, so the stacking is still what makes the panel readable there. What the
 cut changed here is only the phone rail's own track list, which shrank with the
 desktop's: `test/stylesheet.test.ts` now asserts the two declare the **same
 number of tracks**, whatever that number is, rather than pinning either to four.
@@ -576,11 +583,12 @@ Two decisions worth knowing:
   blocked on, and clipped to `Claude needs your permission…` it costs the trip to
   the laptop the phone was meant to save.
 
-**Landscape (852px) and every desktop width are untouched**, and that is verified
-rather than asserted: when this block landed, a live row at 852px and 1440px
-measured cells `178/235/329` and `594/408/329` with `flex-wrap: nowrap` and the
-rail's four fixed tracks — the same as the sheet without this block. At 393px the
-same row measured `331/331/331`, `wrap`, and four fractional tracks.
+**Landscape (852px) and every desktop width are untouched** — by this whole
+block, the full-bleed rules of the next subsection included — and that is
+verified rather than asserted: when this block landed, a live row at 852px and
+1440px measured cells `178/235/329` and `594/408/329` with `flex-wrap: nowrap`
+and the rail's four fixed tracks — the same as the sheet without this block. At
+393px the same row measured `331/331/331`, `wrap`, and four fractional tracks.
 
 Those `329`s are **history now**: live-row v3 cut the rail to one 12ch track, so
 the third number is `83` at every desktop width and the 246px it freed went to
@@ -589,9 +597,99 @@ nothing above 560px* — is unchanged, and the current numbers for it are whatev
 `scripts/measure-live-row.ts` prints (it reports `main` and `rail` per row at
 three panel widths, a 560px viewport, and a 393x852 phone).
 
+### The live panel is full-bleed, and only the live panel
+
+The frame costs more than the frame is worth on this one panel. At 393px,
+`main`'s 12px each side, `.panel`'s 12px each side and the panel's 1px border
+are **50px** of the screen: measured, `.live-row`'s text column was **343px**
+inside a 393px viewport. The live panel takes it back — it spans the glass
+edge to edge, with no side border and no corner radius — and the 12px goes back
+on the panel's own children. Measured after: `.live-row` clientWidth **369px**,
+document still 393px.
+
+That is **+26px, not the 24px the inset hands back**, and the difference is
+worth being exact about. `main`'s 24px is a trade — the panel's negative margin
+spends it and the children's margin buys the same 24px back — so what is
+actually gained is the panel's *own* frame: 24px of side padding plus 2px of
+side border. The panel head still starts at **x=12**; a row's text starts at
+**x=18** (`.live-parent`'s own 6px of padding inside the 12px inset), its state
+dot at **x=38** and its project name at **x=54**.
+
+The panel keeps its **1px top and bottom borders, now running the full width of
+the glass**, and that is intended rather than left over: they are what closes the
+band top and bottom once the side border and the radius are gone.
+
+Only this panel, and that is the point. The two paddings live on `main` and
+`.panel` inside the phone block and are global there, so dropping them would
+full-bleed every panel on every route; the live panel earns it because it is
+the panel a phone is opened for, and its content is a list of rows rather than
+a chart with its own margins. Everything below it on the overview is still a
+rounded card inset 12px, which is what the two layers read as: a band you scan
+and cards you stop at.
+
+Three things follow, and are the price:
+
+- **Rows separate with a hairline, which this block has to draw itself.** The
+  base sheet declares no separator at all — `.live-row`'s only declaration is a
+  border-radius, and on a desktop it is the panel's card plus the hover fill
+  that tell one row from the next. So the phone block adds
+  `border-top: 1px solid var(--border)` between **consecutive rows**, between the
+  **last row and the idle fold** that follows it, and between the fold's own
+  **ghost rows** — the seams inside one list. Not under a `.live-host` header,
+  which announces the list below it. The hairlines and the `.live-parent` hover
+  background are inset 12px with the rows rather than running to the glass.
+  Its three arms carry the **same two parents** as the matched pair below, for
+  the same reason: the hairline is what the dropped card leaves behind, so a
+  panel that never full-bled would otherwise get a card *with* hairlines in it.
+- **The attach chip is gone at this width**
+  (`.live-panel .live-attach { display: none }` — scoped to the panel it is
+  drawn in, not the page). It opens a `ttyd` terminal (live-attach Tier 1) — a
+  full-screen desktop terminal emulator on a 393px screen with no keyboard worth
+  the name — so the control cannot do the thing it offers, and a control that
+  fails when pressed costs the line it sits on *and* the press. The desktop chip
+  is untouched.
+- **No `env(safe-area-inset-*)`.** It resolves to 0 without `viewport-fit=cover`
+  in the meta tag, which the dashboard does not carry, and the left/right insets
+  only fire in landscape — which is above this breakpoint and still the known
+  gap below.
+
+Two selector facts that a refactor can undo silently, so they are written down.
+The full-bleed rule is `.row-top > .panel.live-panel, .layout > .panel.live-panel`
+— **(0,3,0), both parents named**. A bare `.live-panel` is (0,1,0) and loses to
+`.row-top > .panel { margin: 0 }` (0,2,0) higher in the sheet, silently, with no
+guard in the repo able to see it; (0,2,0) would merely tie and win on source
+order. The `.layout > ` arm is **belt and braces, not a live path**: `refreshLive`
+returns early on `location.hash`, and the only route that repaints this panel —
+the overview — always builds a `.row-top` and appends the panel to it, so
+`repaintLive`'s `?? layout` fallback host is unreachable today. It is named so
+the pair cannot half-fire if that stops being true. The quoted rule's own
+`.row2 > ` arm is deliberately **not** copied: the live panel does not mount in
+`.row2`, and a third parent would be a claim about a mount point nothing makes.
+
+And the inset is `margin-inline` on **direct children**, under the **same two
+parents** (`.row-top > .panel.live-panel > .panel-head`, `> .live-host`,
+`> .live-row`, `> .live-fold`, `> .muted`, and the `.layout > ` copy of all five
+— exactly what `renderLivePanel` appends). Margin because `.live-row` has no
+padding of its own and `clientWidth` includes padding, so a padding inset would
+leave the harness reading 393px at any inset value. The child combinator because
+`.live-row` occurs *inside* `details.live-fold` too, and a descendant selector
+insets the fold's ghosts a second time (verified on the page: ghosts at
+`l=24, w=345` instead of `l=12, w=369`). The two parents because the two rules
+are a **matched pair** — one takes 12px off each side, the other puts it back —
+and a pair whose halves have different mount conditions can half-fire, leaving a
+never-full-bled panel's children inset 12px inside 12px.
+`test/stylesheet.test.ts` finds all three rules by **declaration**, not by
+selector: the substitution that breaks this silently is `margin-inline` →
+`padding-inline`, and both selectors survive it. What it then asserts is the
+**whole arm**, comma-split and whitespace-normalised — `includes` let a
+mutation pass delete both panel-level hairline arms (the fold-ghost arm
+contains the same text) and rename `.live-panel` to `.live-panelz`, with the
+suite green both times.
+
 ### Known gap: landscape and the 561–747px band
 
-Untouched is not the same as fine. **iPhone 15 landscape is 852px, and there the
+Untouched — the claim two subsections up, about the whole `@media` block — is
+not the same as fine. **iPhone 15 landscape is 852px, and there the
 project name is gone.** Measured against the acceptance corpus at 852px:
 `.live-proj` is **width 0** on two rows of three and 11.2px on the third, and
 `.live-title` is cut to its 12ch floor (90.7px). `.live-main` gets 178px, and the

@@ -243,6 +243,114 @@ describe("the phone layout (portrait, <= 560px)", () => {
     // a long figure widens the row past the screen.
     expect(tracks(rail![1]!).every((t) => t.startsWith("minmax(0,"))).toBe(true);
   });
+
+  // FULL BLEED IS A MATCHED PAIR, and only one of its two halves is visible to
+  // every other guard in this file. The panel pulls 12px off each side
+  // (`margin-inline: -12px`) and its own children put the same 12px back
+  // (`margin-inline: 12px`); half-fired, the rows either sit against the glass
+  // or 12px inside 12px, and the selectors all still exist so the required-
+  // selector test above stays green either way.
+  //
+  // NAMED BY DECLARATION, THEREFORE, not by selector — the same shape as the
+  // series-head pair further down this file, and for the same reason. The
+  // substitution this is really guarding is `margin-inline` -> `padding-inline`,
+  // which the sheet's own comment argues against and which no structural check
+  // can see: `.live-row` has no padding of its own and `clientWidth` INCLUDES
+  // padding, so the one number the phone layout is accepted against
+  // (`.live-row` clientWidth, 369px at 393) would read 393 at every inset value
+  // and stop moving.
+  //
+  // AND THE ARMS ARE COMPARED WHOLE, not with `includes`. The first version of
+  // these three guards asked whether the selector list CONTAINED a string, and
+  // a mutation pass walked straight through it: deleting both panel-level arms
+  // of the hairline rule left the fold-ghost arm, whose text contains
+  // `.live-row + .live-row` too, and 33 tests stayed green. `includes` is also
+  // blind to a rename that EXTENDS a name — `.live-panelz` contains
+  // `.live-panel` — and to a descendant selector standing in for a child one.
+  // So each arm is normalised and matched as a whole token below.
+  const phoneRules = [...phoneBlocks.join("\n").matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+    sel: m[1]!.trim(),
+    body: m[2]!,
+  }));
+
+  /**
+   * A selector list's arms, one per comma, whitespace-normalised: runs of
+   * whitespace collapsed and combinators tightened, so `.a > .b` and `.a>.b`
+   * compare equal and a descendant `.a .b` still does not. `RULES` is comment-
+   * stripped, so an arm here is a selector and never prose.
+   */
+  const armsOf = (sel: string): string[] =>
+    sel.split(",").map((a) => a.trim().replace(/\s+/g, " ").replace(/\s*([>+~])\s*/g, "$1"));
+
+  /** The arms sitting under `prefix`, with the prefix removed. */
+  const under = (arms: string[], prefix: string): string[] =>
+    arms.filter((a) => a.startsWith(prefix)).map((a) => a.slice(prefix.length));
+
+  /** The one phone rule carrying `decl` — named by its declaration, as above. */
+  const phoneRuleWith = (decl: RegExp, selHint = /./) => {
+    const hits = phoneRules.filter((r) => decl.test(r.body) && selHint.test(r.sel));
+    expect(hits.length).toBe(1);
+    return hits[0]!;
+  };
+
+  // The two parents every rule of the set names. BOTH, for both rules, is the
+  // half-firing this section is about: `.layout > ` is the unreachable-today
+  // mount the sheet names so that a future one cannot get the panel's negative
+  // margin without its children's positive one, or vice versa. Deleting all
+  // five `.layout > ` arms from the child rule used to leave 33 green.
+  const PARENTS = [".row-top>.panel.live-panel", ".layout>.panel.live-panel"];
+
+  test("the live panel full-bleeds with a NEGATIVE margin-inline, under both parents", () => {
+    // `-12px` cannot be matched by the positive pattern below and vice versa:
+    // `\s*` cannot step over the minus sign.
+    const rule = phoneRuleWith(/margin-inline:\s*-12px/);
+    // Exact and complete: these two arms, nothing else. A third parent here
+    // without a third parent below is the half-fire in its other direction.
+    expect(armsOf(rule.sel).sort()).toEqual([...PARENTS].sort());
+  });
+
+  test("and its own children put the same 12px back, as margin, under both parents", () => {
+    const rule = phoneRuleWith(/margin-inline:\s*12px/);
+    const arms = armsOf(rule.sel);
+    const [rowTop, layout] = PARENTS.map((p) => under(arms, p + ">"));
+    // PARITY, not a list: which children get the 12px back is the sheet's to
+    // decide, but the two parents must hand it back to the SAME set — that is
+    // what makes the pair a pair. `.live-row` and `.live-fold` are spelled out
+    // because they are the two the accepted measurement is taken on.
+    expect(rowTop!.length).toBeGreaterThan(0);
+    expect(rowTop!.sort()).toEqual(layout!.sort());
+    expect(rowTop).toContain(".live-row");
+    expect(rowTop).toContain(".live-fold");
+    // No unparented arm: a bare `.live-panel > .live-row` would inset the
+    // children of a panel that never full-bled, which is the sheet's own
+    // argument for spelling the parents out.
+    expect(arms.length).toBe(rowTop!.length + layout!.length);
+  });
+
+  test("consecutive rows separate with a hairline once the card is gone", () => {
+    // The third rule of the set, and the one whose absence is a LOOK rather
+    // than a layout: `.live-row`'s only base declaration is a border-radius, so
+    // with the panel's card dropped the rows separate by hover fill alone —
+    // which a phone has no pointer for.
+    // The selector hint is only how the rule is FOUND — the phone blocks hold a
+    // second `border-top: 1px solid var(--border)` (the limits strip's divider)
+    // — and every assertion below is on whole arms.
+    const rule = phoneRuleWith(/border-top:\s*1px solid var\(--border\)/, /\.live-row/);
+    const arms = armsOf(rule.sel);
+    for (const parent of PARENTS) {
+      // THREE SEAMS, ASSERTED SEPARATELY, because they are three different
+      // absences: two rows in the same list, the last row against the idle
+      // fold, and the fold's own ghosts. Any one of them can be deleted alone.
+      expect(arms).toContain(`${parent}>.live-row+.live-row`);
+      expect(arms).toContain(`${parent}>.live-row+.live-fold`);
+      expect(arms).toContain(`${parent} .live-fold>.live-row+.live-row`);
+    }
+    // AND THE RADIUS GOES TO 0 WITH IT. Not tidying and not inferable from the
+    // border: `.live-row`'s 6px radius shapes nothing until the box has a
+    // border, and then Chrome curls the hairline down 6px at each end into the
+    // corner of a card that is not there. Seen on the page; likeliest deletion.
+    expect(rule.body).toMatch(/border-radius:\s*0/);
+  });
 });
 
 /**
