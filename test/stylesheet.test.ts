@@ -230,6 +230,21 @@ describe("the phone layout (portrait, <= 560px)", () => {
   });
 });
 
+/**
+ * True when `cls` STARTS a selector of its own somewhere in the sheet.
+ *
+ * The anchoring is the whole point and is shared by both class guards below:
+ * the class must begin a selector, so deleting its own rule cannot be satisfied
+ * by a descendant selector (`.panel .series-hit { … }`) or by a mention inside a
+ * comment. Two byte-identical copies of this regex is one copy too many —
+ * tightening one and not the other would leave a guard that looks strict and is
+ * not.
+ */
+const hasRule = (cls: string): boolean => {
+  const esc = cls.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[,{}])\\s*\\.${esc}\\s*(?:,[^{}]*)?\\{`).test(RULES);
+};
+
 describe("classes the charts emit exist as rules", () => {
   // `drawXAxis` / `drawDaySeparators` / `drawWeeklyPctOverlay` (webclient.ts)
   // name these in `svgEl` attributes — plain strings, which tsc cannot check
@@ -262,12 +277,66 @@ describe("classes the charts emit exist as rules", () => {
     "series-pace-lbl",
     "series-axis-r",
     "series-fresh",
+    // The hover furniture and the quiet-hours wash (PR 3). `.series-hit` is the
+    // one whose missing rule is INVISIBLE rather than ugly: without
+    // `fill: transparent` the rect is unpainted, unhittable, and the readout
+    // simply never fires over the empty plot.
+    "series-hit",
+    "series-cross",
+    "series-dark",
   ]) {
     test(`.${cls} is a rule, not just a mention`, () => {
-      // Same anchoring the phone block uses: the class must START a selector, so
-      // deleting its own rule cannot be satisfied by a descendant selector.
-      const esc = cls.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      expect(new RegExp(`(^|[,{}])\\s*\\.${esc}\\s*(?:,[^{}]*)?\\{`).test(RULES)).toBe(true);
+      expect(hasRule(cls)).toBe(true);
     });
   }
+});
+
+describe("classes the series panel's chrome emits exist as rules", () => {
+  // The HTML half of the same problem, and PR 3 is why there is one: the four
+  // window stats moved out of `.stat-row` — which styles itself out of the
+  // shared `.card` system — into a bare `<span class="series-stats">` in the
+  // panel head, and the readout is a bare `<div>` above the chart. Both are
+  // unstyled 16px body text if their rule goes missing, and `.series-readout`
+  // additionally loses the reserved `min-height` that keeps the chart from
+  // reflowing under the pointer.
+  for (const cls of ["series-stats", "series-stat", "series-readout"]) {
+    test(`.${cls} is a rule, not just a mention`, () => {
+      expect(hasRule(cls)).toBe(true);
+    });
+  }
+
+  // Class existence is NOT enough for the head, which is why these two go
+  // further and name the declarations. The strip shrinks instead of wrapping
+  // only because of a PAIR of declarations, and deleting either one puts the
+  // panel head back at 39-49.5px (measured 1101-1350px) with every class still
+  // present — so a `hasRule("series-head")` guard stays green through the
+  // regression it is supposed to catch. Mutation-checked: each declaration
+  // deleted in turn fails exactly one of these.
+  const rules = [...RULES.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+    sel: m[1]!.trim(),
+    body: m[2]!,
+  }));
+  const declared = (selHas: (sel: string) => boolean, decl: RegExp) =>
+    rules.some((r) => selHas(r.sel) && decl.test(r.body));
+
+  test("a head that HAS a strip declares flex-wrap: nowrap", () => {
+    // Without it the head keeps the base rule's flex-wrap:wrap and the strip
+    // drops to a second line — line-breaking is decided on the hypothetical
+    // main size, before min-width:0 and the ellipsis can shrink anything.
+    expect(
+      declared(
+        (s) => s.includes(":has(.series-stats)") && !s.includes("h2"),
+        /flex-wrap:\s*nowrap/,
+      ),
+    ).toBe(true);
+  });
+
+  test("and pins its title at flex: none", () => {
+    // Without it the nowrap lands on the TITLE instead of the strip's tail:
+    // "By model over time" squeezed to 135px and broke over two lines, which is
+    // the same tall head by another route.
+    expect(
+      declared((s) => s.includes(":has(.series-stats)") && s.includes("h2"), /flex:\s*none/),
+    ).toBe(true);
+  });
 });

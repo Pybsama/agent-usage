@@ -55,6 +55,9 @@ import {
 } from "./group";
 import {
   cacheHitRatio,
+  columnFacts,
+  cumPctAt,
+  darkSpansIn,
   dayAxisTicks,
   evenBurnPct,
   fillingFlags,
@@ -63,14 +66,17 @@ import {
   fmtPct,
   msgsPerMin,
   outputShare,
-  rateNow,
+  rateNowSpanMinutes,
+  rateNowTrailing,
   settledIndices,
   smoothedPerHour,
   smoothingSpanMinutes,
   smoothingWindowBuckets,
   sumSettled,
+  weekBasisAt,
   weeklyOverlayFor,
   weekSegments,
+  DARK_SHADING_MAX_BUCKET_MINUTES,
   type BucketComponents,
   type DayAxis,
   type WeekSegment,
@@ -1173,6 +1179,12 @@ const WHEN_W = 400;
  * weight — a key whose swatch is darker than the band is a key to a different
  * chart, and 0.05 is faint enough that a literal repeated three lines apart
  * drifts without anyone seeing it.
+ *
+ * ONE MORE COPY LIVES OUTSIDE THIS FILE and cannot be interpolated into it: the
+ * by-model chart shades its quiet hours from the stylesheet instead
+ * (`.series-dark { opacity: .05 }`, the `<style>` literal in server.ts), which
+ * has no compiler and no import. Changing this value means changing that rule in
+ * the same sitting, or the same night is two different greys on one page.
  */
 const DARK_OPACITY = 0.05;
 /** Opacity of the per-bucket spend columns, shared with the key for that reason. */
@@ -3278,6 +3290,13 @@ function renderSeriesPanel(
   // Window and metric (Cost/Tokens) both live in the shared header bar now.
   const head = el("div", { class: "series-head" });
   head.append(el("h2", { style: "margin:0" }, opts.heading ?? "By model over time"));
+  // The four window stats, right-aligned beside the title (`margin-left:auto`
+  // inside the head's existing flex row). Filled at the bottom of this function,
+  // where the settled set they average over is computed — the element is
+  // created here only so it lands BETWEEN the title and the Expand button. Left
+  // empty on the error and no-data paths below, where it renders as nothing.
+  const statsStrip = el("span", { class: "series-stats" });
+  head.append(statsStrip);
   if (opts.expandable !== false) addExpandToggle(head, panel, "series", "By model over time");
   panel.append(head);
 
@@ -3361,7 +3380,9 @@ function renderSeriesPanel(
     style: `width:${W}px;max-width:100%;height:auto;overflow:visible`,
   });
 
-  const fmtTick = (v: number) => (overviewMetric === "cost" ? formatUsd(v) : formatTokens(v));
+  // The metric's own units — the left axis ticks, and every figure the hover
+  // readout quotes below.
+  const fmtMetric = (v: number) => (overviewMetric === "cost" ? formatUsd(v) : formatTokens(v));
   for (const t of ticks) {
     const y = padT + plotH - (t / max) * plotH;
     svg.append(
@@ -3374,10 +3395,42 @@ function renderSeriesPanel(
       }),
     );
     const label = svgEl("text", { x: String(padL - 5), y: String(y + 3), "text-anchor": "end" });
-    label.textContent = fmtTick(t);
+    label.textContent = fmtMetric(t);
     svg.append(label);
   }
   drawDaySeparators(svg, { dayAxis, padL, padT, plotH, step });
+
+  // Where a column sits in TIME rather than in the index — the quiet-hours
+  // shading is the one mark on this chart that arrives as epoch ranges, and it
+  // must not be quantised to whole columns (a night ends partway through an
+  // hourly bucket and the shading says so).
+  const bucketMs = data.bucketMinutes * 60_000;
+  const gridFromMs = bucketStarts[0]!;
+  const gridToMs = bucketStarts[cols - 1]! + bucketMs;
+  const xAtMs = (ms: number) => padL + ((ms - gridFromMs) / (gridToMs - gridFromMs)) * plotW;
+
+  // The hours this account normally does not work, from the weekly window's
+  // projection (`Projection.dark` — merged epoch ranges, computed server-side
+  // off four weeks of hourly spend). Same reading as the limit cards' burn-up
+  // charts: it is what stops a flat stretch of columns reading as a stall.
+  // Drawn under everything, clipped to the grid, and off above 12h buckets
+  // where a night is a fraction of one column (see `darkSpansIn`).
+  const darkSpans =
+    data.bucketMinutes <= DARK_SHADING_MAX_BUCKET_MINUTES
+      ? darkSpansIn(lim?.snapshot?.sevenDay?.pace?.projection?.dark, gridFromMs, gridToMs)
+      : [];
+  for (const [from, to] of darkSpans) {
+    const x0 = xAtMs(from);
+    svg.append(
+      svgEl("rect", {
+        class: "series-dark",
+        x: x0.toFixed(1),
+        y: String(padT),
+        width: (xAtMs(to) - x0).toFixed(1),
+        height: String(plotH),
+      }),
+    );
+  }
 
   // Trailing ~10 min "still filling in": a bucket qualifies when its end reaches
   // past (generatedAt − 10 min). Shade the region and dim its columns so the
@@ -3402,6 +3455,22 @@ function renderSeriesPanel(
       }),
     );
   }
+
+  // The hover surface, UNDER the columns: the readout below is driven off the
+  // pointer's x whatever it is over, and a mousemove only reaches the <svg> if
+  // something painted is under the cursor. `fill: transparent` is painted (and
+  // hit-tested); `fill: none` is not. Under the columns rather than over them so
+  // the per-column <title> still fires where a bucket is wide enough to hit —
+  // this rect only has to cover the empty plot between and above them.
+  svg.append(
+    svgEl("rect", {
+      class: "series-hit",
+      x: String(padL),
+      y: String(padT),
+      width: String(plotW),
+      height: String(plotH),
+    }),
+  );
 
   buckets.forEach((b, i) => {
     const total = colTotals[i]!;
@@ -3466,32 +3535,20 @@ function renderSeriesPanel(
   // panel drew before. Either way it is a neutral foreground stroke, never a
   // model color, so it reads as "a different kind of thing" from the columns.
   //
-  // The smoothing below feeds BOTH the fallback line and the `$/h now` tile, so
-  // it is computed either way.
   // The dense grid floors the oldest slot below `sinceIso`, so its first bucket
   // covers less than a full span — a partial edge that would understate the
   // smoothed rate and mis-weight the stat denominators. Detect it once and
   // exclude it consistently from BOTH the smoothing input and the settled set.
   const sinceMs = Date.parse(data.sinceIso);
   const dropFirst = firstBucketPartial(bucketStarts[0]!, sinceMs);
-  // Rolling per-hour rate, smoothed over ≥1 bucket spanning ~15 min. In the 24h
-  // view (30-min buckets) this is a single bucket — no cross-bucket smoothing —
-  // so the caption reflects the true span, not a hardcoded 15 (item 1).
-  const winBuckets = smoothingWindowBuckets(data.bucketMinutes);
-  const smoothed = smoothedPerHour(
-    colTotals,
-    data.bucketMinutes,
-    winBuckets,
-    dropFirst,
-  );
   // The settled columns (not still-filling, not the partial edge) drive both the
-  // line's solid/dim split below and the stat row — one boundary, one story.
+  // line's solid/dim split below and the header stats — one boundary, one story.
   const settled = settledIndices(filling, dropFirst);
   const lastSettledIdx = settled.length ? settled[settled.length - 1]! : -1;
 
   // Rate label: "$1.20/h" in Cost mode, "1.2M tok/h" in Tokens mode — the same
   // `tok/h` unit convention paceNotes uses (item 4), never a bare "1.2M/h".
-  // Used by the fallback line AND the "$/h now" tile, so it lives out here.
+  // Used by the fallback line AND the header's now-rate, so it lives out here.
   const fmtRate = (v: number) =>
     overviewMetric === "cost" ? `${formatUsd(v)}/h` : `${formatTokens(v)} tok/h`;
 
@@ -3501,13 +3558,17 @@ function renderSeriesPanel(
   const overlay = weeklyOverlayFor(lim, overviewMetric, data.windowMinutes);
   // The clause the `.series-note` uses to describe whichever line got drawn.
   let lineNote: string;
+  // Kept for the hover readout, which quotes the level the drawn line SHOWS at
+  // the hovered column rather than re-deriving one (see `cumPctAt`).
+  let segments: WeekSegment[] | null = null;
 
   if (overlay) {
+    segments = weekSegments(bucketStarts, colTotals, {
+      ...overlay,
+      bucketMinutes: data.bucketMinutes,
+    });
     drawWeeklyPctOverlay(svg, {
-      segments: weekSegments(bucketStarts, colTotals, {
-        ...overlay,
-        bucketMinutes: data.bucketMinutes,
-      }),
+      segments,
       startsMs: bucketStarts,
       bucketMinutes: data.bucketMinutes,
       lastSettledIdx,
@@ -3533,6 +3594,15 @@ function renderSeriesPanel(
         ? pace.allowanceUSDPerHour
         : pace.allowanceTokensPerHour
       : null;
+
+    // Rolling per-hour rate, smoothed over ≥1 bucket spanning ~15 min. In the
+    // 24h view (30-min buckets) this is a single bucket — no cross-bucket
+    // smoothing — so the caption reflects the true span, not a hardcoded 15
+    // (item 1). Computed HERE and nowhere else: it is the fallback line's own
+    // series, and the header's now-rate has its own, wider trailing window
+    // (`rateNowTrailing`) rather than this line's last point.
+    const winBuckets = smoothingWindowBuckets(data.bucketMinutes);
+    const smoothed = smoothedPerHour(colTotals, data.bucketMinutes, winBuckets, dropFirst);
 
     // Right axis spans both the smoothed line's peak and the reference line, so
     // neither ever clips off the top. Null points (an excluded partial first
@@ -3619,6 +3689,128 @@ function renderSeriesPanel(
     H,
     step,
   });
+
+  // --- Crosshair + shared readout ----------------------------------------
+  // At the ≤7d rung a column is ~4 px wide (169 of them across a half-row
+  // panel), and a per-column <title> is unreachable at that size: the pointer
+  // has to rest inside one 4px target for the browser's own delay, and the
+  // tooltip then covers the columns either side of it. So the hovered column's
+  // detail is written into ONE line above the chart, driven off the pointer's x
+  // rather than off which element is under it — the columns' own <title>s stay
+  // for the wide-bucket windows, where they are hittable.
+  //
+  // The line is RESERVED (it holds its height while empty), so moving the
+  // pointer across the plot never reflows the chart under it.
+  const readout = el("div", { class: "series-readout" });
+  // Names the metric the readout will actually quote — under Tokens this line
+  // promised a cost it then never printed.
+  const READOUT_IDLE = `Hover a column for its ${
+    overviewMetric === "cost" ? "cost" : "tokens"
+  }, share and model split.`;
+  readout.textContent = READOUT_IDLE;
+  panel.append(readout);
+
+  const cross = svgEl("line", {
+    class: "series-cross",
+    y1: String(padT),
+    y2: String(padT + plotH),
+    x1: "0",
+    x2: "0",
+    // Hidden by opacity rather than `display`, so the first move only has to
+    // move the line rather than lay it out. The value lives HERE and not in the
+    // sheet: a CSS `opacity` declaration outranks a presentation attribute, so
+    // one there would pin the crosshair permanently visible.
+    opacity: "0",
+  });
+  svg.append(cross);
+
+  const showColumn = (i: number) => {
+    const cx = (padL + i * step + step / 2).toFixed(1);
+    cross.setAttribute("x1", cx);
+    cross.setAttribute("x2", cx);
+    cross.setAttribute("opacity", "0.55");
+    const b = buckets[i]!;
+    // "Of the week" only where this column's own week has an absolute level
+    // (`weekBasisAt`) — a rebased older segment is another week's spend against
+    // this week's allowance. The settled set and the partial-edge flag come in
+    // too, so the readout's denominators are the header stats' denominators.
+    const f = columnFacts(colTotals, i, {
+      budget: overlay && weekBasisAt(segments, i) ? overlay.budget : null,
+      settled,
+      dropFirst,
+    });
+    const parts = [
+      bucketTimeLabel(new Date(b.start), data.bucketMinutes, data.windowMinutes),
+      fmtMetric(f.value),
+    ];
+    // The same word the caption under the chart uses for this edge — the
+    // columns there are FADED, never "shaded" (which is the quiet-hours mark).
+    // Early in the line, not last: the readout is one ellipsised row, so a
+    // trailing clause is the first thing a narrow panel cuts, and this one
+    // qualifies every number after it.
+    if (filling[i]) parts.push("faded: still filling in");
+    // Two decimals under 0.1%, where one would print every hour of a week as
+    // "0.0% of the week" — with a floor at <0.01%, below which two decimals
+    // print "0.00%" and say even less than the floor does.
+    if (f.sharePct !== null)
+      parts.push(
+        `${
+          f.sharePct <= 0
+            ? "0%"
+            : f.sharePct < 0.01
+            ? "<0.01%"
+            : f.sharePct < 0.1
+            ? `${f.sharePct.toFixed(2)}%`
+            : `${f.sharePct.toFixed(1)}%`
+        } of the ${f.basis}`,
+      );
+    // The running total is the window's, plus — where the cumulative line is
+    // drawn — the level that line is AT here, so the readout and the curve
+    // cannot quote two different weeks.
+    const cum = segments ? cumPctAt(segments, i) : null;
+    // `week at N%` stays on the partial edge — the cumulative overlay draws
+    // EVERY column, that one included, so the level under the cursor is real.
+    // The running total does not: `columnFacts` returns null there, because the
+    // panel counts that bucket nowhere, and printing the sum that starts after
+    // it put "$0.00 so far" beside the column's own non-zero value. Naming the
+    // edge is the honest reading of a missing number.
+    const weekAt = cum === null ? "" : ` · week at ${cum.toFixed(1)}%`;
+    parts.push(
+      f.running === null
+        ? `partial oldest bucket${weekAt}`
+        : `${fmtMetric(f.running)} so far${weekAt}`,
+    );
+    const split = order
+      .filter((m) => {
+        const u = b.models[m.model];
+        return !!u && metricVal(u) > 0;
+      })
+      .map((m) => `${modelLabel(m.model)} ${fmtMetric(metricVal(b.models[m.model]!))}`);
+    parts.push(split.length ? split.join(", ") : "idle");
+    readout.textContent = parts.join(" · ");
+  };
+  const clearColumn = () => {
+    cross.setAttribute("opacity", "0");
+    readout.textContent = READOUT_IDLE;
+  };
+  svg.addEventListener("mousemove", (ev) => {
+    // Client x → viewBox units through the SVG's MEASURED box, not through `W`:
+    // below CHART_MIN_WIDTH the sheet scales the whole SVG to fit, and a pointer
+    // mapped against the unscaled width would read the wrong column.
+    const box = svg.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return;
+    const vx = ((ev.clientX - box.left) / box.width) * W;
+    // Guarded on y as well as x, over the SAME rect as `.series-hit`. The
+    // listener is on the root <svg>, which extends past the plot to hold the
+    // x-axis furniture (and `overflow: visible` lets marks paint outside it), so
+    // an x-only guard handed a full readout to a pointer resting on the weekday
+    // labels below the chart, with a crosshair drawn over columns it was not on.
+    const vy = ((ev.clientY - box.top) / box.height) * H;
+    const i = Math.floor((vx - padL) / step);
+    if (i < 0 || i >= cols || vy < padT || vy > padT + plotH) clearColumn();
+    else showColumn(i);
+  });
+  svg.addEventListener("mouseleave", clearColumn);
   panel.append(svg);
 
   panel.append(
@@ -3632,6 +3824,13 @@ function renderSeriesPanel(
       `${opts.heading ? "" : `${seriesWindowLabel()} · `}${
         data.bucketMinutes % 60 === 0 ? `${data.bucketMinutes / 60}h` : `${data.bucketMinutes}-min`
       } buckets · ${lineNote} · ` +
+        // The quiet-hours bands are the only mark on this chart with no other
+        // key, and only named when some were actually drawn — the clause is a
+        // reading of the rendering, not a claim about the payload. SHADED is
+        // theirs and FADED is the right edge's; the two marks mean opposite
+        // things (a night that cost nothing vs. rows that have not landed yet)
+        // and must never trade words.
+        (darkSpans.length ? "shaded columns = hours you rarely work · " : "") +
         // "shaded edge" outlived its pitch: at 60-min buckets the still-filling
         // rect is ONE column — 6.07 units on the half-width panel, measured
         // 2026-08-08. Points at the columns' own dimming (opacity .45) instead
@@ -3641,12 +3840,19 @@ function renderSeriesPanel(
     ),
   );
 
-  // --- PR 2 stat row -----------------------------------------------------
+  // --- The four window stats, in the panel HEADER ------------------------
+  // They were four `.stat-row` tiles under the chart: 83 px of tiles plus their
+  // 10 px margin, measured on the running dashboard at 1600px, to say four
+  // numbers. As one line beside the title they say the same four, and the
+  // panel's content height goes 454 px → 378 px (the readout above the chart
+  // costs 17 px of that back).
+  //
   // Rates over the SETTLED set (computed above): the trailing still-filling
   // buckets — and the partial oldest bucket, if any — are excluded before
-  // averaging, so neither can drag messages/min or $/h now. Ratios (cache-hit,
-  // output-share) are scale-free so the exclusion barely moves them, but all
-  // four share the one settled set to keep a single consistent story.
+  // averaging, so neither can drag messages/min or the now-rate. Ratios
+  // (cache-hit, output-share) are scale-free so the exclusion barely moves
+  // them, but all four share the one settled set to keep a single consistent
+  // story.
   const totals = sumSettled(
     buckets.map<BucketComponents>((b) => ({
       input: b.input,
@@ -3658,22 +3864,39 @@ function renderSeriesPanel(
     settled,
     data.bucketMinutes,
   );
-  // "$/h now" = the smoothed line's value at the newest SETTLED bucket — the
-  // same figure the line's solid end shows. When there's no settled bucket it's
-  // null → "—", like the other three tiles (never a still-filling fallback).
-  const nowRate = rateNow(smoothed, settled);
-  const statRow = el("div", { class: "stat-row" });
-  statRow.append(
-    statCard("Cache hit", fmtPct(cacheHitRatio(totals)), "cache-read share of reads"),
-    statCard("Output share", fmtPct(outputShare(totals)), "of total tokens"),
-    statCard("Msgs/min", fmtMsgsPerMin(msgsPerMin(totals)), "settled window"),
-    statCard(
-      overviewMetric === "cost" ? "$/h now" : "tok/h now",
-      nowRate === null ? "—" : fmtRate(nowRate),
-      "smoothed, last settled",
-    ),
-  );
-  panel.append(statRow);
+  // The "now" rate over a FIXED trailing 3 h of settled columns, not over the
+  // last settled bucket: at the ≤7d rung a bucket is a whole hour, and on the
+  // real week the two forms disagree by ≥3x on 24 of the 126 hours that had a
+  // burn at all. `RATE_NOW_SPAN_MINUTES` carries that measurement and
+  // `rateNowTrailing` the wide-bucket guard.
+  const nowRate = rateNowTrailing(colTotals, settled, data.bucketMinutes);
+  const nowSpan = rateNowSpanMinutes(data.bucketMinutes, settled.length);
+  // THE NOW-RATE LEADS, AND THE ORDER IS LOAD-BEARING. The strip shrinks rather
+  // than wraps (see the sheet), so between ~1101 and ~1300px the LAST stat is
+  // ellipsised — and with the now-rate last that read "$12.8…", a truncated
+  // dollar figure that parses as a complete one. Nothing marks it as clipped.
+  // With msgs/min last the tail degrades harmlessly: "3.1 msgs/mi…" is visibly
+  // an unfinished word, and the one stat whose number must not be misread is the
+  // one that never gets cut.
+  for (const [text, tip] of [
+    [
+      // " now" carries the whole meaning of this stat: the other three are
+      // window figures, and a bare "$12.80/h" beside them reads as a fourth one
+      // rather than as a current rate. The span it averages stays in the title.
+      nowRate === null ? "—" : `${fmtRate(nowRate)} now`,
+      nowRate === null
+        ? "no settled bucket yet"
+        : `${overviewMetric === "cost" ? "$" : "tokens"} per hour over the last ${
+            nowSpan >= 60 && nowSpan % 60 === 0 ? `${nowSpan / 60} h` : `${nowSpan} min`
+          } of settled buckets`,
+    ],
+    [`${fmtPct(cacheHitRatio(totals))} cache`, "cache-read share of all reads, settled buckets"],
+    [`${fmtPct(outputShare(totals))} output`, "output share of all tokens, settled buckets"],
+    [`${fmtMsgsPerMin(msgsPerMin(totals))} msgs/min`, "over the settled buckets"],
+  ] as const) {
+    if (statsStrip.childNodes.length) statsStrip.append(" · ");
+    statsStrip.append(el("span", { class: "series-stat", title: tip }, text));
+  }
   // Forward the WHOLE bag, not just the width: this fires synchronously on the
   // first measurement, so dropping `heading`/`expandable`/`fraction` here would
   // turn the project tab's panel back into an overview panel the moment it

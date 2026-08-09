@@ -398,6 +398,58 @@ copy of the chart**, which is passed no limits at all — an account-wide gauge
 says nothing about one project's series, and anchoring one project's columns to
 it would have the line claim that project alone had consumed the whole week.
 
+*Four window stats sit in the panel head*, right-aligned beside the title —
+`$3.68/h now · 99.99% cache · 1% output · 3.0 msgs/min`, each with its own tooltip.
+They were a four-tile row under the chart until it cost more height than it was
+worth (83 px of tiles plus their margin, against a 220 px chart), so the panel's
+content went 454 px → 378 px when they moved up. The strip shrinks rather than
+wraps, so its **last** stat is the one that gets ellipsised between ~1101 and
+~1300 px — which is why the now-rate leads and `msgs/min` trails: a clipped
+`3.1 msgs/mi…` is visibly unfinished, where a clipped `$12.8…` reads as a
+complete dollar figure. All four average over the **settled** columns only —
+never the still-filling tail, never a partial oldest bucket. The **now-rate** is
+the spend over a fixed trailing
+**3 hours**, not over the last settled bucket: since the ≤7d rung became hourly
+that bucket is one hour of wall clock, and replaying every hour of a real week
+the two forms disagree by ≥3x on 24 of the 126 hours that were burning at all —
+**≥ $1/h over the trailing three**, the threshold the comparison was measured at
+— worst case $0.00/h against $37.96/h. A bucket wider than three hours — the 30d
+and longer windows — keeps the last settled bucket, since there is nothing
+narrower to average.
+
+*Hovering the plot* moves a crosshair to the column under the pointer and writes
+that column into **one reserved line above the chart**: bucket time, its cost,
+its share, the running total, the level the cumulative line is at there, and the
+per-model split. The share is *of the week* only where that column's own week
+has an absolute level — the anchored current week — and *of the window*
+otherwise, including the rebased older segment a 7-day window straddling a reset
+shows on its left; it and the `week at N%` clause appear and disappear together.
+Both denominators are the **settled** ones the four header stats use, so a
+column's share does not shrink as the still-filling tail lands and the running
+total never counts a dropped partial oldest bucket. Hovering *that* bucket —
+drawn and hoverable, but counted in no stat — gets its own value and no derived
+figures at all: `$100.00 · partial oldest bucket`, rather than a share of a
+denominator it is not in. The line is reserved and single-line on purpose — the
+chart must not reflow under the pointer. The per-column `<title>` tooltips
+survive for the wide-bucket windows, but at 169 hourly columns a ~4 px hover
+target is not a control anyone can use, which is what the readout is for.
+
+*The pale vertical bands are the hours you rarely work* — the same
+`projection.dark` ranges the limit cards' burn-up charts shade, so a flat stretch
+of columns reads as a night rather than as a stall. Those ranges only ever span
+the **current weekly limit window** (that is the window the burn-up chart draws),
+while this grid is a trailing window ending now, so the pattern — 168 hour-of-week
+flags, and periodic by construction — is **tiled by whole weeks** to cover the
+whole visible grid before being clipped to it. Without the tiling the older third
+of a 7-day chart went unshaded while identical later nights were banded. The one
+known imprecision: an exact 168 h shift drifts by an hour across a DST boundary
+inside the grid. On at the hourly rung and below, off at the 30d window's daily
+buckets and above, where a night is a fraction of one column. The project page's
+Stats tab has **no** bands at all — it is passed no limits (`lim: null`), so
+there is no projection to read them from. Two different marks, two different
+words, and they never trade: columns are **shaded** because nobody was working,
+and **faded** because their rows have not all landed yet.
+
 A window picked here is
 the window on the front page and vice versa (one `overviewWindow` key), but a
 click here only refetches this project — the overview's four all-projects panels

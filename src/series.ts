@@ -533,17 +533,268 @@ export function msgsPerMin(t: SettledTotals): number | null {
 }
 
 /**
- * The "now" rate: the smoothed line's value at the newest SETTLED bucket — the
- * same figure the overlay's right edge (pre-shading) shows. `null` when there
- * is no settled bucket (item 6: the tile then reads "—" like the others, rather
- * than falling back to a still-filling bucket's depressed value).
+ * The span the "now" rate averages over. THREE HOURS, and it is not cosmetic:
+ * the ≤7d rung went to 60-min buckets (PR 1), so "the last settled bucket" —
+ * what this figure used to be — became one hour of wall clock, and the tile
+ * reported whichever hour the page happened to be loaded on.
+ *
+ * MEASURED on the real weekly series (169 hourly columns, 2026-08-09) by
+ * replaying every settled hour as if it were "now": of the 126 hours where
+ * there was a burn worth quoting at all (≥ $1/h over the trailing three), the
+ * two forms disagree by 3x or more on 24 of them, worst case $0.00/h against a
+ * real $37.96/h. The jump the figure makes from one hour to the next falls with
+ * it — median $9.65/h → $6.77/h, max $73.19/h → $27.50/h.
  */
-export function rateNow(
-  smoothed: (number | null)[],
+export const RATE_NOW_SPAN_MINUTES = 180;
+
+/**
+ * How many trailing buckets the "now" rate averages, and THE GUARD: a bucket
+ * wider than the span rounds to 0 and is floored back to 1, i.e. the last
+ * settled bucket alone.
+ *
+ * WHAT THE UNGUARDED FORM ACTUALLY DOES, since the obvious guess is wrong and a
+ * previous version of this comment made it: `round(180 / 1440)` is 0, and
+ * `settled.slice(-0)` is `slice(0)` — the WHOLE settled array, not an empty one
+ * (verified in bun: `[1,2,3].slice(-0)` → `[1,2,3]`). So the failure is not a
+ * visible $0.00/h; it is a PLAUSIBLE WRONG NUMBER — the 30d/1y rungs would
+ * quote the mean over the ENTIRE window and label it "now", with nothing on
+ * screen to say so. Measured on the real 30d window (2026-08-09, 31 daily
+ * columns, 29 of them settled): the unguarded form reads $17.08/h — the 29-day
+ * mean — against the $21.93/h the last settled day actually cost.
+ *
+ * `round` on the ladder's rungs (2/5/10/15/30/60/1440/10080) is exact at 180
+ * min for every sub-day rung — 90/36/18/12/6/3 buckets — and lands on the floor
+ * for the two above it.
+ */
+export function trailingRateBuckets(
+  bucketMinutes: number,
+  spanMinutes = RATE_NOW_SPAN_MINUTES,
+): number {
+  return Math.max(1, Math.round(spanMinutes / bucketMinutes));
+}
+
+/**
+ * The "now" rate: total over the trailing `RATE_NOW_SPAN_MINUTES` of SETTLED
+ * columns, per hour. `null` when there is no settled bucket at all (the header
+ * stat then reads "—" like the others, rather than falling back to a
+ * still-filling bucket's depressed value).
+ *
+ * Takes its columns off `settled` rather than off a slice of the grid, so the
+ * still-filling tail and a partial oldest bucket are excluded here exactly as
+ * they are everywhere else on this panel — and the divisor is the number of
+ * buckets actually taken, so a window holding fewer than the full span reports
+ * the rate over what it has instead of dividing three hours into one.
+ */
+export function rateNowTrailing(
+  colTotals: number[],
   settled: number[],
+  bucketMinutes: number,
+  spanMinutes = RATE_NOW_SPAN_MINUTES,
 ): number | null {
   if (settled.length === 0) return null;
-  return smoothed[settled[settled.length - 1]!] ?? null;
+  const take = settled.slice(-trailingRateBuckets(bucketMinutes, spanMinutes));
+  let sum = 0;
+  for (const i of take) sum += colTotals[i] ?? 0;
+  const hrs = (take.length * bucketMinutes) / 60;
+  return hrs > 0 ? sum / hrs : null;
+}
+
+/** The real span `rateNowTrailing` averaged over, in minutes — for the caption. */
+export function rateNowSpanMinutes(
+  bucketMinutes: number,
+  settledCount: number,
+  spanMinutes = RATE_NOW_SPAN_MINUTES,
+): number {
+  return (
+    Math.min(settledCount, trailingRateBuckets(bucketMinutes, spanMinutes)) * bucketMinutes
+  );
+}
+
+/** What the hover readout says about one column, before any formatting. */
+export interface ColumnFacts {
+  /** The hovered bucket's own total, in the metric's units. */
+  value: number;
+  /**
+   * Running total from the window's first COUNTED column through this one — or
+   * null for a `dropFirst` partial oldest bucket, which is counted nowhere else
+   * on the panel and so has no honest running total to quote. The caller words
+   * the null ("partial oldest bucket") rather than printing a number.
+   */
+  running: number | null;
+  /** `value` as a percentage of `basis`' denominator; null when it is 0. */
+  sharePct: number | null;
+  /**
+   * WHICH DENOMINATOR `sharePct` used, so the caller can word it rather than
+   * guess: the weekly budget when the panel has one (the same divisor the
+   * cumulative line uses, so "0.6% of the week" and the line agree), otherwise
+   * the visible window's own total.
+   */
+  basis: "week" | "window";
+}
+
+/**
+ * The hovered column's facts. One place for the two denominators, because the
+ * readout's share and the drawn line have to divide by the SAME budget — a
+ * readout quoting a share of the window beside a line measuring the week is two
+ * different percentages under one cursor.
+ *
+ * BOTH TOTALS ARE THE SETTLED ONES, matching the four header stats exactly: the
+ * window denominator sums only `settled`, so a column's share does not shrink
+ * from under the reader as the still-filling tail lands, and `running` starts
+ * past a `dropFirst` partial oldest bucket, which the panel excludes everywhere
+ * else. The hovered column itself is always quoted at its own value even when
+ * it is still filling — the readout's "faded: still filling in" clause is what
+ * flags that, not a missing number.
+ *
+ * THE DROPPED PARTIAL EDGE IS THE ONE COLUMN WITH NO DERIVED FIGURES. It is
+ * still drawn and still hoverable, but it is out of the running sum, out of the
+ * settled denominator and out of all four header stats — so quoting it like any
+ * other column printed its own value beside a running total that starts after
+ * it, plus a share of a denominator it is not in:
+ * `columnFacts([100,1,2,3], 0, {budget: null, settled: [1,2,3], dropFirst: true})`
+ * gave `{value: 100, running: 0, sharePct: 1666.67}`. It now returns its own
+ * value and nulls, which the readout words as "partial oldest bucket".
+ */
+export function columnFacts(
+  colTotals: number[],
+  i: number,
+  o: {
+    /**
+     * The weekly budget, or null for the window basis. Null is also the right
+     * answer for a column whose own week has no absolute level — see
+     * `weekBasisAt`, which the caller consults before passing one.
+     */
+    budget: number | null;
+    /** The settled column indices (`settledIndices`), the shared denominator. */
+    settled: number[];
+    /** True when the oldest bucket is a partial span excluded panel-wide. */
+    dropFirst: boolean;
+  },
+): ColumnFacts {
+  const value = colTotals[i] ?? 0;
+  if (o.dropFirst && i === 0) return { value, running: null, sharePct: null, basis: "window" };
+  let running = 0;
+  for (let k = o.dropFirst ? 1 : 0; k <= i && k < colTotals.length; k++) running += colTotals[k]!;
+  const week = o.budget !== null && o.budget > 0;
+  let denom = o.budget ?? 0;
+  if (!week) {
+    denom = 0;
+    for (const k of o.settled) denom += colTotals[k] ?? 0;
+  }
+  return {
+    value,
+    running,
+    sharePct: denom > 0 ? (value / denom) * 100 : null,
+    basis: week ? "week" : "window",
+  };
+}
+
+/**
+ * Whether column `i` may be quoted as a share "of the week" at all.
+ *
+ * Only the segments whose cumulative curve is an ABSOLUTE percentage qualify —
+ * the same test `cumPctAt` applies, so the readout's share and its "week at N%"
+ * clause appear and disappear together. A REBASED (`partial`) segment is an
+ * older week the window merely opens partway into: its own `used %` was never
+ * recorded, and dividing its columns by the CURRENT week's budget quotes one
+ * week's spend against another week's allowance. Measured on the live 7d window
+ * straddling a reset: 51 of 169 columns were reporting "% of the week" that way.
+ *
+ * A column in no segment at all (there should be none — `weekSegments` covers
+ * every index) falls back to the window basis rather than to a wrong week.
+ */
+export function weekBasisAt(segments: WeekSegment[] | null, i: number): boolean {
+  if (!segments) return false;
+  for (const s of segments) {
+    if (i < s.from || i > s.to) continue;
+    return !s.partial;
+  }
+  return false;
+}
+
+/**
+ * The cumulative line's own value at column `i` — the level the reader can see
+ * — or null for a column in a REBASED segment, whose curve was zeroed because
+ * that week's `used %` was never recorded (see `weekSegments`) and so means
+ * nothing as an absolute percentage.
+ */
+export function cumPctAt(segments: WeekSegment[], i: number): number | null {
+  for (const s of segments) {
+    if (i < s.from || i > s.to) continue;
+    return s.partial ? null : s.cum[i - s.from] ?? null;
+  }
+  return null;
+}
+
+/**
+ * The widest bucket the quiet-hours shading is drawn at. Above it — the 30d and
+ * longer windows, on 1440- and 10080-min buckets — a night is a fraction of one
+ * column, so the shading would be a wash over the whole plot that says nothing
+ * about any column in it.
+ *
+ * THE VALUE ITSELF IS UNREACHABLE on the shipped ladder: `seriesBucketMinutes`
+ * (routes.ts) only ever returns 2/5/10/15/30/60/1440/10080, so the boundary a
+ * reader can actually observe is "on at 60, off at 1440". 720 is the midpoint
+ * that states the INTENT (a bucket up to half a day can still hold a night) and
+ * keeps the rule correct for the `?bucket=` override, which is not restricted to
+ * the ladder.
+ */
+export const DARK_SHADING_MAX_BUCKET_MINUTES = 720;
+
+/**
+ * The projection's quiet hours (`Projection.dark`, already merged `[from, to)`
+ * epoch ranges), TILED ACROSS WHOLE WEEKS and then clipped to the visible
+ * window. Ranges outside it drop; one straddling an edge is cut at the edge.
+ * Undefined/empty in → empty out: an older server's payload carries no `dark`
+ * at all, and that is "no shading", never an error.
+ *
+ * WHY TILE. The payload spans only the CURRENT weekly limit window —
+ * `projection.dark` is built as `darkRanges(…, windowStartMs, resetMs)`
+ * (projection.ts), because its other consumer is the limit card's burn-up chart,
+ * which draws exactly that window. This chart's grid is a TRAILING window ending
+ * now, so on the 7d view everything older than the weekly window start had no
+ * shading at all: measured on the live dashboard, the first 63 of 169 hours —
+ * two whole nights — were unshaded while later, identical nights were shaded,
+ * under a caption promising "shaded columns = hours you rarely work".
+ *
+ * The model behind the ranges is weekly-periodic by construction (`darkHours`
+ * is 168 hour-of-week flags, `darkRanges` looks each hour up with `slotOfWeek`),
+ * so shifting a range by a whole week lands it on the same slots it came from.
+ * KNOWN IMPRECISION: tiling by an exact 168 h drifts by an hour across a DST
+ * boundary inside the grid, so a tiled night can sit an hour off its true local
+ * position there. Accepted — the bands are advisory background, and the
+ * alternative is shipping the 168 flags to the browser to re-index in its own
+ * zone, which `Projection.dark` exists specifically to avoid.
+ *
+ * Output is sorted and merged, for the same reason `darkRanges` merges:
+ * abutting rects render with hairline seams between them where one does not.
+ */
+export function darkSpansIn(
+  dark: Array<[number, number]> | undefined,
+  fromMs: number,
+  toMs: number,
+): Array<[number, number]> {
+  const clipped: Array<[number, number]> = [];
+  for (const [a, b] of dark ?? []) {
+    if (!(b > a)) continue;
+    // The whole-week shifts whose copy of [a, b) can still touch the grid; both
+    // ends are inclusive bounds on k, and an empty range simply never iterates.
+    const kLo = Math.ceil((fromMs - b) / WEEK_MS);
+    const kHi = Math.floor((toMs - a) / WEEK_MS);
+    for (let k = kLo; k <= kHi; k++) {
+      const lo = Math.max(a + k * WEEK_MS, fromMs);
+      const hi = Math.min(b + k * WEEK_MS, toMs);
+      if (hi > lo) clipped.push([lo, hi]);
+    }
+  }
+  clipped.sort((p, q) => p[0] - q[0]);
+  const out: Array<[number, number]> = [];
+  for (const [lo, hi] of clipped) {
+    const last = out[out.length - 1];
+    if (last && lo <= last[1]) last[1] = Math.max(last[1], hi);
+    else out.push([lo, hi]);
+  }
+  return out;
 }
 
 /**

@@ -1,24 +1,32 @@
 import { expect, test, describe } from "bun:test";
 import {
   cacheHitRatio,
+  columnFacts,
+  cumPctAt,
+  darkSpansIn,
   dayAxisTicks,
+  evenBurnPct,
   fillingFlags,
   firstBucketPartial,
   fmtMsgsPerMin,
   fmtPct,
   msgsPerMin,
   outputShare,
-  rateNow,
+  rateNowSpanMinutes,
+  rateNowTrailing,
   settledIndices,
   smoothedPerHour,
   smoothingSpanMinutes,
   smoothingWindowBuckets,
   sumSettled,
-  evenBurnPct,
+  trailingRateBuckets,
+  weekBasisAt,
   weeklyBudgetFor,
   weeklyOverlayFor,
   weekSegments,
   weekStartOf,
+  DARK_SHADING_MAX_BUCKET_MINUTES,
+  RATE_NOW_SPAN_MINUTES,
   WEEK_MS,
   WEEK_MINUTES,
   type BucketComponents,
@@ -155,13 +163,257 @@ describe("stat reducers", () => {
   });
 });
 
-describe("rateNow (item 6)", () => {
-  const smoothed = [null, 100, 200, 999];
-  test("value at the newest settled bucket", () => {
-    expect(rateNow(smoothed, [1, 2])).toBe(200); // last settled = index 2
+describe("rateNowTrailing: the now-rate over a fixed 3h", () => {
+  test("the bucket ladder's sub-day rungs all resolve to exactly 3 h", () => {
+    // 2/5/10/15/30/60 are `seriesBucketMinutes`' rungs for the ≤7d windows.
+    for (const [bucket, n] of [
+      [2, 90],
+      [5, 36],
+      [10, 18],
+      [15, 12],
+      [30, 6],
+      [60, 3],
+    ] as const) {
+      expect(trailingRateBuckets(bucket)).toBe(n);
+      expect(n * bucket).toBe(RATE_NOW_SPAN_MINUTES);
+    }
   });
+
+  test("THE GUARD: a bucket wider than the span keeps the last settled bucket", () => {
+    // Unguarded this is `round(180/1440) = 0` buckets — and `slice(-0)` is
+    // `slice(0)`, i.e. the WHOLE settled array, so the failure is a plausible
+    // wrong number rather than a visible $0.00/h: the 30d/1y views would quote
+    // the mean over the entire window as "now" ($17.08/h against the last
+    // settled day's $21.93/h, measured on the real 30d window 2026-08-09).
+    expect(trailingRateBuckets(1440)).toBe(1);
+    expect(trailingRateBuckets(10080)).toBe(1);
+    // $24 in the last settled day = $1/h, and the day before it is not averaged
+    // in — which is exactly what the unguarded whole-array form would do
+    // ($72 over 2 days = $1.50/h).
+    expect(rateNowTrailing([48, 24], [0, 1], 1440)).toBeCloseTo(1, 12);
+  });
+
+  test("one quiet hour cannot swing the figure by an order of magnitude", () => {
+    // THE REASON THIS EXISTS, as a made-up grid in the shape the real one had:
+    // hourly buckets, two busy hours and then a quiet one. Last-settled-bucket
+    // reads the quiet hour alone; the trailing 3 h reads what the last three
+    // hours actually cost. (The measurement itself is on the real week and
+    // lives in `RATE_NOW_SPAN_MINUTES`' docblock.)
+    const cols = [1, 1, 1, 4.62, 4.61, 0.1];
+    const settled = [0, 1, 2, 3, 4, 5];
+    expect(rateNowTrailing(cols, settled, 60)).toBeCloseTo(9.33 / 3, 6);
+    // The OLD form, expressed in this same function by shrinking the span to
+    // one bucket: the quiet hour alone, $0.10/h — 31x under the trailing 3 h.
+    expect(rateNowTrailing(cols, settled, 60, 60)).toBeCloseTo(0.1, 12);
+  });
+
+  test("only SETTLED columns count, and only the trailing ones of those", () => {
+    // Index 5 is still filling and index 0 is the partial oldest bucket: both
+    // are absent from `settled`, so neither reaches the sum or the divisor.
+    const cols = [99, 1, 2, 3, 4, 99];
+    expect(rateNowTrailing(cols, [1, 2, 3, 4], 60)).toBeCloseTo((2 + 3 + 4) / 3, 12);
+  });
+
+  test("a window shorter than the span divides by what it HAS", () => {
+    // Two settled hours, not three: $6 over 2 h is $3/h, never $2/h.
+    expect(rateNowTrailing([3, 3], [0, 1], 60)).toBeCloseTo(3, 12);
+    expect(rateNowSpanMinutes(60, 2)).toBe(120);
+    expect(rateNowSpanMinutes(60, 9)).toBe(180);
+    expect(rateNowSpanMinutes(1440, 9)).toBe(1440);
+  });
+
   test("→ null when there is no settled bucket (never a filling fallback)", () => {
-    expect(rateNow(smoothed, [])).toBeNull();
+    expect(rateNowTrailing([1, 2, 3], [], 60)).toBeNull();
+  });
+});
+
+describe("columnFacts: what the hover readout is told", () => {
+  const cols = [1, 2, 3, 4];
+  // Every column settled and no partial edge — the plain case the older
+  // assertions were written against.
+  const all = { settled: [0, 1, 2, 3], dropFirst: false };
+
+  test("the running total is inclusive of the hovered column", () => {
+    expect(columnFacts(cols, 2, { budget: null, ...all }).running).toBe(6);
+    expect(columnFacts(cols, 0, { budget: null, ...all }).running).toBe(1);
+    expect(columnFacts(cols, 3, { budget: null, ...all }).running).toBe(10);
+  });
+
+  test("with a weekly budget the share is OF THE WEEK — the line's own divisor", () => {
+    const f = columnFacts(cols, 3, { budget: 1000, ...all });
+    expect(f.basis).toBe("week");
+    expect(f.sharePct).toBeCloseTo(0.4, 12); // 4 of a 1000 budget
+  });
+
+  test("without one it falls back to the visible window's total", () => {
+    const f = columnFacts(cols, 3, { budget: null, ...all });
+    expect(f.basis).toBe("window");
+    expect(f.sharePct).toBeCloseTo(40, 12); // 4 of 10 in the window
+  });
+
+  test("a zero denominator is null, not a division by zero", () => {
+    expect(
+      columnFacts([0, 0], 1, { budget: null, settled: [0, 1], dropFirst: false }).sharePct,
+    ).toBeNull();
+    // a 0 budget is no budget
+    expect(columnFacts(cols, 1, { budget: 0, ...all }).basis).toBe("window");
+  });
+
+  test("the window denominator is the SETTLED total, not the whole grid", () => {
+    // Index 3 is still filling, so the four header stats never see it. If the
+    // readout's denominator did, a column's share would shrink under the reader
+    // as the tail landed: 3 of 10 (30%) drifting to 3 of 6 (50%) is the same
+    // column reported two ways within one refresh.
+    const f = columnFacts(cols, 2, { budget: null, settled: [0, 1, 2], dropFirst: false });
+    expect(f.basis).toBe("window");
+    expect(f.sharePct).toBeCloseTo(50, 12); // 3 of the settled 1+2+3
+  });
+
+  test("a still-filling column is still quoted at its OWN value", () => {
+    // Hovering the filling tail has to say something; the readout's "faded:
+    // still filling in" clause is what qualifies it, not a blank.
+    const f = columnFacts(cols, 3, { budget: null, settled: [0, 1, 2], dropFirst: false });
+    expect(f.value).toBe(4);
+    expect(f.running).toBe(10);
+    expect(f.sharePct).toBeCloseTo((4 / 6) * 100, 12);
+  });
+
+  test("dropFirst: the running total skips the partial oldest bucket", () => {
+    // The panel excludes that bucket from the line, the settled set and every
+    // stat — a running total that counted it would be the one figure on the
+    // page that did.
+    const f = columnFacts(cols, 2, { budget: null, settled: [1, 2, 3], dropFirst: true });
+    expect(f.running).toBe(5); // 2 + 3, never the dropped 1
+    expect(f.sharePct).toBeCloseTo((3 / 9) * 100, 12); // 2 + 3 + 4 settled
+  });
+
+  test("dropFirst: hovering the dropped column itself gets NO derived figures", () => {
+    // The column is still drawn and still hoverable. Quoting it like any other
+    // one printed its own value beside a running total that starts AFTER it,
+    // and a share of a denominator it is not in: this exact call returned
+    // {value: 100, running: 0, sharePct: 1666.67} — "$100.00 · $0.00 so far ·
+    // 1666.7% of the window" under one cursor.
+    const f = columnFacts([100, 1, 2, 3], 0, { budget: null, settled: [1, 2, 3], dropFirst: true });
+    expect(f.value).toBe(100); // its own value is the one honest figure
+    expect(f.running).toBeNull();
+    expect(f.sharePct).toBeNull();
+  });
+
+  test("dropFirst: a weekly budget does not resurrect the dropped column's share", () => {
+    // The week basis has a denominator that does not depend on the settled set,
+    // so an early return is the only thing keeping the share off this column.
+    const f = columnFacts([100, 1, 2, 3], 0, { budget: 1000, settled: [1, 2, 3], dropFirst: true });
+    expect(f.sharePct).toBeNull();
+    expect(f.running).toBeNull();
+  });
+});
+
+describe("weekBasisAt: which columns may be quoted 'of the week'", () => {
+  // A 7d window straddling a reset: an older REBASED segment, then the live one.
+  const segs = [
+    { weekStart: 0, weekEnd: 1, from: 0, to: 1, cum: [10, 20], offset: 0, anchored: false, partial: true },
+    { weekStart: 0, weekEnd: 1, from: 2, to: 3, cum: [5, 9], offset: 0, anchored: true, partial: false },
+  ];
+  test("a rebased segment's columns get the WINDOW basis, like `cumPctAt`", () => {
+    expect(weekBasisAt(segs, 0)).toBe(false);
+    expect(weekBasisAt(segs, 1)).toBe(false);
+    // The two agree column for column — the share and the "week at N%" clause
+    // appear and disappear together, never one without the other.
+    expect(cumPctAt(segs, 0)).toBeNull();
+  });
+  test("the anchored week's columns keep it", () => {
+    expect(weekBasisAt(segs, 2)).toBe(true);
+    expect(weekBasisAt(segs, 3)).toBe(true);
+  });
+  test("no segments, or a column outside them all, is not a week", () => {
+    expect(weekBasisAt(null, 0)).toBe(false);
+    expect(weekBasisAt([], 0)).toBe(false);
+    expect(weekBasisAt(segs, 9)).toBe(false);
+  });
+});
+
+describe("cumPctAt: the level the drawn line is at", () => {
+  const segs = [
+    { weekStart: 0, weekEnd: 1, from: 0, to: 1, cum: [10, 20], offset: 0, anchored: false, partial: true },
+    { weekStart: 0, weekEnd: 1, from: 2, to: 3, cum: [5, 9], offset: 0, anchored: true, partial: false },
+  ];
+  test("reads the segment's own curve at that column", () => {
+    expect(cumPctAt(segs, 2)).toBe(5);
+    expect(cumPctAt(segs, 3)).toBe(9);
+  });
+  test("a REBASED segment reports nothing — its level is not an absolute %", () => {
+    expect(cumPctAt(segs, 0)).toBeNull();
+    expect(cumPctAt(segs, 1)).toBeNull();
+  });
+  test("a column in no segment is null", () => {
+    expect(cumPctAt(segs, 9)).toBeNull();
+    expect(cumPctAt([], 0)).toBeNull();
+  });
+});
+
+describe("darkSpansIn: quiet hours clipped to the visible window", () => {
+  const H = 3600_000;
+  test("ranges outside the window drop; a straddling one is cut at the edge", () => {
+    const dark: Array<[number, number]> = [
+      [0, 2 * H], // wholly before
+      [4 * H, 6 * H], // straddles the left edge
+      [8 * H, 9 * H], // inside
+      [11 * H, 20 * H], // straddles the right edge
+      [30 * H, 31 * H], // wholly after
+    ];
+    expect(darkSpansIn(dark, 5 * H, 12 * H)).toEqual([
+      [5 * H, 6 * H],
+      [8 * H, 9 * H],
+      [11 * H, 12 * H],
+    ]);
+  });
+  test("a range touching an edge with zero width is dropped, not drawn", () => {
+    expect(darkSpansIn([[2 * H, 5 * H]], 5 * H, 9 * H)).toEqual([]);
+  });
+  test("an older server's payload carries no `dark` at all — that is no shading", () => {
+    expect(darkSpansIn(undefined, 0, H)).toEqual([]);
+    expect(darkSpansIn([], 0, H)).toEqual([]);
+  });
+  test("the shading rung stops below the 30d window's 1440-min buckets", () => {
+    // Pinned exactly, plus the boundary a reader can actually reach: the ladder
+    // (`seriesBucketMinutes`) only emits 2/5/10/15/30/60/1440/10080, so nothing
+    // on the overview ever lands between 60 and 1440 and the constant's own
+    // value is only observable through the `?bucket=` override.
+    expect(DARK_SHADING_MAX_BUCKET_MINUTES).toBe(720);
+    expect(60).toBeLessThanOrEqual(DARK_SHADING_MAX_BUCKET_MINUTES); // on at 60-min
+    expect(1440).toBeGreaterThan(DARK_SHADING_MAX_BUCKET_MINUTES); // off at 1440-min
+  });
+
+  // --- weekly tiling (the shading covered only the current weekly window) ----
+  const WEEK = 7 * 24 * H;
+  test("the pattern tiles BACKWARD: a grid older than the payload is still shaded", () => {
+    // The payload spans one weekly limit window. This grid ends inside it and
+    // reaches a week further back — where every column used to go unshaded
+    // under a caption promising the opposite (measured live: the first 63 of
+    // 169 hours, two whole nights).
+    const dark: Array<[number, number]> = [[100 * H, 108 * H]]; // one night in the live week
+    expect(darkSpansIn(dark, 100 * H - WEEK, 109 * H)).toEqual([
+      [100 * H - WEEK, 108 * H - WEEK], // the same night, one week earlier
+      [100 * H, 108 * H],
+    ]);
+  });
+  test("a tiled copy is clipped at the grid's edges exactly as the original is", () => {
+    const dark: Array<[number, number]> = [[100 * H, 108 * H]];
+    // Left edge cuts into last week's copy; right edge cuts into this week's.
+    expect(darkSpansIn(dark, 104 * H - WEEK, 102 * H)).toEqual([
+      [104 * H - WEEK, 108 * H - WEEK],
+      [100 * H, 102 * H],
+    ]);
+  });
+  test("a tiled copy that only TOUCHES an edge is dropped, like an untiled one", () => {
+    const dark: Array<[number, number]> = [[100 * H, 108 * H]];
+    // The grid starts exactly where last week's copy ends: zero width, no rect.
+    expect(darkSpansIn(dark, 108 * H - WEEK, 109 * H - WEEK)).toEqual([]);
+  });
+  test("abutting tiles merge, so no hairline seam is drawn between them", () => {
+    // A range covering a whole week: its copies meet end-to-end.
+    const dark: Array<[number, number]> = [[0, WEEK]];
+    expect(darkSpansIn(dark, -WEEK, WEEK)).toEqual([[-WEEK, WEEK]]);
   });
 });
 

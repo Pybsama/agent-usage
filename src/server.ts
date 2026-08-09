@@ -2174,9 +2174,62 @@ export const INDEX_HTML = `<!doctype html>
   .row-top > .panel, .row2 > .panel { margin: 0; min-width: 0; }
   .series-head { display: flex; justify-content: space-between; align-items: center;
     gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  /* The by-model panel's four window stats, as ONE line in the head instead of
+     a four-tile row under the chart. margin-left:auto pins them to the right of
+     the flex row whatever else is in it, so they sit beside the title with the
+     Expand button still last.
+     THE STRIP SHRINKS, IT DOES NOT WRAP. The head wraps, and a 303px strip no
+     longer fits beside the title somewhere under a 668px panel — so it dropped
+     to a second line and took the head from 22px to 49.5px at every viewport
+     from ~1101 to ~1350px (measured: 518-568px of panel). TWO declarations are
+     needed and neither alone is enough. min-width:0 + ellipsis let the strip
+     shrink past its content once it is on the line; but flex LINE-BREAKING is
+     decided on the hypothetical main size, BEFORE any shrinking, so on its own
+     it changes nothing — measured, still 49.5px. flex-wrap:nowrap on a head
+     that HAS a strip is what keeps them on one line; the title and the Expand
+     button cannot shrink below their own content, so the squeeze lands on the
+     strip's tail, which is the part that matters least. Scoped with :has() so
+     the concurrency panel's head — same class, title and button only — keeps
+     the wrapping it has always had.
+     The title is pinned at flex:none in the same breath, and measurement is why:
+     with only the nowrap it stopped WRAPPING and started SHRINKING instead —
+     "By model over time" squeezed to 135px and broke over two lines, which is
+     the same 39px head by another route. Nothing else in the head can give, so
+     the strip is the only thing that shrinks, which is the intent. */
+  .series-head:has(.series-stats) { flex-wrap: nowrap; }
+  .series-head:has(.series-stats) > h2 { flex: none; }
+  .series-stats { margin-left: auto; color: var(--muted); font-size: 11px;
+    font-variant-numeric: tabular-nums; min-width: 0; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  .series-stat { cursor: help; white-space: nowrap; }
+  /* The hover readout: ONE reserved line above the chart (min-height, so an
+     empty one still holds its space and the chart never moves under the
+     pointer), single-line and ellipsised rather than wrapping — a two-line
+     readout would reflow the panel on every column. */
+  .series-readout { color: var(--muted); font-size: 11px; margin: 0 0 2px;
+    min-height: 15px; line-height: 15px; white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
   .series-note { color: var(--muted); font-size: 11px; margin: 8px 0 0; }
   /* Trailing region where remote-host rows are still arriving (see PR 1). */
   .series-fresh { fill: var(--muted); opacity: .1; }
+  /* The hours this account normally does not work, from the weekly
+     projection's own model — same mark and same weight as the limit cards'
+     burn-up charts, so "night" looks like night on every chart on the page.
+     THE .05 IS A SECOND COPY of DARK_OPACITY (webclient.ts), which the
+     burn-up charts set as an attribute. It cannot be interpolated in — this
+     sheet is a template literal with no import of that module — so the two are
+     kept in step by hand: change one, change the other in the same sitting. */
+  .series-dark { fill: var(--fg); opacity: .05; pointer-events: none; }
+  /* The hover surface and the crosshair it drives. A transparent fill is
+     PAINTED, which is what makes the empty plot hit-testable at all (fill:none
+     is not); the crosshair itself must never take a hover, or it would swallow
+     the very column it is marking.
+     NO opacity declaration here, deliberately: the crosshair is shown and
+     hidden by its own presentation ATTRIBUTE, and a CSS declaration outranks a
+     presentation attribute — an opacity rule in here would pin the line
+     permanently visible at whatever this file says. */
+  .series-hit { fill: transparent; }
+  .series-cross { stroke: var(--fg); stroke-width: 1; pointer-events: none; }
   /* PR 2 burn-rate overlay: a smoothed $/h (or tokens/h) line drawn over the
      stacked columns on its own right-hand axis, plus a dotted pace reference. */
   .series-burn { fill: none; stroke: var(--fg); stroke-width: 1.6;
