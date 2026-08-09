@@ -19,7 +19,7 @@
 // bars, the timeline) as well as the cards' burn-up charts, the series envelope
 // is what both the limits cards and the by-model panel are handed, and the even-
 // burn caption is drawn by the weekly card's key AND by the by-model panel's
-// overlay, which stayed in `webclient.ts`. Leaving any of them in `webclient.ts`
+// overlay, now painted by `chartpaint.ts`. Leaving any of them in `webclient.ts`
 // and importing it back into `limitspanel.ts` would have been the one cycle this
 // file exists to prevent.
 

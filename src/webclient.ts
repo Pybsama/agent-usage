@@ -21,7 +21,6 @@ import {
   formatUsd,
   gutterTail,
   headline,
-  localHm,
   magnitudeTier,
   modelColor,
   modelLabel,
@@ -58,7 +57,6 @@ import {
   cumPctAt,
   darkSpansIn,
   dayAxisTicks,
-  evenBurnPct,
   fillingFlags,
   firstBucketPartial,
   fmtMsgsPerMin,
@@ -77,10 +75,17 @@ import {
   weekSegments,
   DARK_SHADING_MAX_BUCKET_MINUTES,
   type BucketComponents,
-  type DayAxis,
   type WeekSegment,
 } from "./series";
 import { countAxis } from "./concurrency";
+// The two halves of the hand-rolled SVG chart machinery, on the same one-way
+// terms as the panel modules below: neither imports anything from here.
+// `chartwidth.ts` is how wide a chart may lay itself out and the observer that
+// re-lays one out; `chartpaint.ts` is the marks the by-model and concurrency
+// charts paint in common. Nothing stayed behind in either case — see the notes
+// where the two sections used to be.
+import { bucketTimeLabel, drawDaySeparators, drawWeeklyPctOverlay, drawXAxis } from "./chartpaint";
+import { chartWidth, observeChartWidth, replaceChartPanel } from "./chartwidth";
 // The subagent DRILL-DOWN SHEET lives in its own module for the same reason the
 // live panel below does, and the dependency runs the same way: `agentsheet.ts`
 // imports nothing from here, and everything it needs from this file (the hash
@@ -111,7 +116,6 @@ import {
   type LimitWindow,
   type Limits,
   type Live,
-  type Projection,
 } from "./liveview";
 // The USAGE-LIMITS panel, on the same terms: its own module, importing nothing
 // from here. What stayed behind is `renderLimits`, `fableCard`,
@@ -140,13 +144,7 @@ import {
 // entry point is one route branch and the route-staleness guard.
 import { renderPipelinePage } from "./pipelineview";
 import { readPref, writePref } from "./pref";
-import {
-  attachSplitter,
-  detachSplitter,
-  isSplitDragging,
-  readSplit,
-  SPLIT_HANDLE_PX,
-} from "./split";
+import { attachSplitter, detachSplitter, isSplitDragging, readSplit } from "./split";
 // The SEARCH PALETTE, on the same terms as the sheet and the live panel: its own
 // module, importing nothing from here. What it needs from the entry point is
 // only that a navigation tears it down (`renderRoute` below) and that the 60s
@@ -483,204 +481,14 @@ function isScratchpad(p: string): boolean {
 // when the drill-down sheet was lifted out, except that those three are shared
 // rather than moved: they have callers on both sides of that split.
 
-// --- Chart width (charts are LAID OUT at the page width, never stretched) -----
-
-/**
- * Horizontal space the page spends outside a panel's content box, split into
- * the parts that scale differently when a panel only gets half the page (see
- * the CSS in styles.ts). For a full-width panel they add up to 82.
- */
-/** `main`'s 24px each side — spent once per page, however a row is split. */
-const CHART_MAIN_PADDING = 24 * 2;
-/** `.panel`'s own 16px padding each side plus its 1px border each side. */
-const CHART_PANEL_CHROME = 16 * 2 + 1 * 2;
-/**
- * The gap between the columns of the two 50/50 rows (`.row-top`, `.row2`) — and
- * the width of the divider that replaces it on a dragged row, which is why this
- * is `SPLIT_HANDLE_PX` and not another 16.
- */
-const CHART_COLUMN_GAP = SPLIT_HANDLE_PX;
-/**
- * Below this viewport width both 50/50 rows collapse to a single column (the
- * `max-width: 1100px` media queries), so a nominally half-width panel is in
- * fact full width and the `fraction` hint below must not be applied.
- */
-const CHART_ROW_COLLAPSE = 1100;
-
-/**
- * Below this the chart keeps the old behaviour — a fixed-width viewBox scaled
- * down by `max-width:100%` — instead of laying out into a plot too narrow to
- * hold its own gutters. Charts with a smaller natural width (see `renderChart`)
- * apply their own, lower floor to what they DRAW; this floor only governs how
- * much room a chart believes it has.
- */
-const CHART_MIN_WIDTH = 720;
-
-/**
- * How wide, in CSS px, a chart may lay itself out.
- *
- * The page has no max-width (layout 1C), so a chart drawn at a fixed size and
- * stretched to fill it magnifies its own labels: a 720-unit viewBox across a
- * 1600px column renders 10px axis text at 22px. Charts are laid out at the real
- * width instead — the viewBox is this many user units wide AND the SVG is this
- * many px wide, so one user unit is one pixel and text stays the size the CSS
- * says at every window width.
- *
- * `measured` is the container's real content width, which only exists AFTER the
- * panel is in the document: every panel in this file is built detached and
- * inserted later by a single `app.replaceChildren`, so `clientWidth` at build
- * time is 0 — the same hazard `applyPreviews` documents for
- * `getComputedTextLength`. So the first paint ESTIMATES from the viewport minus
- * the chrome above, and `observeChartWidth` feeds the real measurement back for
- * a relayout.
- *
- * The estimate is only exact for a FULL-WIDTH panel. `opts.fraction` is the
- * share of the page the panel's grid column gets (0.5 for one half of
- * `.row-top` / `.row2`); without it a half-width panel estimates ~2x its real
- * box and rebuilds itself on the observer's very first callback — on every
- * render and every 60s refresh. Even with it the estimate assumes the panel is
- * a direct child of `main` or of one of those rows; any other nesting shows up
- * as one extra relayout, never as a wrong chart.
- *
- * Idempotent by construction: `chartWidth(chartWidth(x)) === chartWidth(x)`,
- * because all it does to a positive measurement is floor it and raise it to
- * CHART_MIN_WIDTH, and both are already true of its own output. That is the
- * loop-safety argument — `observeChartWidth` compares the width it was laid out
- * for against `chartWidth(next measurement)`, so a chart re-measured at exactly
- * the width it was drawn at can never produce a different number, and a
- * relayout can never trigger another relayout at the same size.
- */
-function chartWidth(measured?: number, opts: { fraction?: number; gaps?: number } = {}): number {
-  // documentElement.clientWidth, not innerWidth: it excludes a classic
-  // scrollbar, which innerWidth counts as usable page width.
-  const viewport = document.documentElement.clientWidth || window.innerWidth;
-  const collapsed = viewport <= CHART_ROW_COLLAPSE;
-  const fraction = collapsed ? 1 : (opts.fraction ?? 1);
-  // The page padding and the inter-column gaps come off the width the columns
-  // SHARE; the panel's own chrome comes off this column's share of the rest.
-  //
-  // Equal columns can be counted from the fraction; a row split by a drag
-  // (split.ts) cannot — 0.4 of a two-column row rounds to 1/0.4 = 3 columns and
-  // subtracts a gap that isn't there, which is 16px of estimate error, four
-  // times CHART_WIDTH_EPSILON, and so a rebuild on every render. Such a caller
-  // states its gap count instead. The divider's own 16px column costs exactly
-  // what the 16px gap it replaced did, so the arithmetic is unchanged.
-  const gaps = collapsed ? 0 : (opts.gaps ?? Math.round(1 / fraction) - 1);
-  const shared = viewport - CHART_MAIN_PADDING - CHART_COLUMN_GAP * gaps;
-  const estimate = shared * fraction - CHART_PANEL_CHROME;
-  const raw = measured !== undefined && measured > 0 ? measured : estimate;
-  return Math.max(CHART_MIN_WIDTH, Math.floor(raw));
-}
-
-/** Ignore sub-pixel and near-nothing width changes; a relayout is not free. */
-const CHART_WIDTH_EPSILON = 4;
-/** Coalesce a window drag into one relayout per settled size. */
-const CHART_RESIZE_MS = 150;
-
-/**
- * Every observed panel's teardown (stop the observer, drop any queued relayout),
- * so a path that replaces a panel from OUTSIDE the observer can dispose it.
- * A WeakMap rather than a property: the entry dies with the detached node.
- */
-const chartObserverDisposers = new WeakMap<HTMLElement, () => void>();
-
-/** Stop `panel`'s width observer and cancel anything it had queued. */
-function disposeChartWidth(panel: HTMLElement): void {
-  const dispose = chartObserverDisposers.get(panel);
-  if (!dispose) return;
-  chartObserverDisposers.delete(panel);
-  dispose();
-}
-
-/**
- * Swap a chart panel for its relayout. EVERY path that replaces an observed
- * panel goes through here, because a live observer on a node that has left the
- * document is a stale relayout waiting to fire — and for the timeline that is
- * not cosmetic: its rebuild re-publishes the module-level hooks, so relayouting
- * a panel the user has already navigated away from repoints `rebuildTimeline`,
- * `paintTimelineBand`, `openAgentHook` and `paintAgentPreviews` at nodes in no
- * document at all, and the page in front of the user goes inert.
- */
-function replaceChartPanel(panel: HTMLElement, next: HTMLElement): void {
-  disposeChartWidth(panel);
-  panel.replaceWith(next);
-}
-
-/**
- * Re-lay `panel` out whenever the width available to it stops matching the
- * width it was built for.
- *
- * Two jobs, and the first one is not a resize at all: the panel was laid out
- * from a viewport ESTIMATE while detached, so the first callback after insertion
- * is the correction to the real container width, and it runs immediately — a
- * debounced correction is a visible flash of wrong-sized text. Every callback
- * after that is a real resize and is debounced.
- *
- * `relayout` must REPLACE the panel (its row count, bar geometry and text
- * fitting are all decided at build time; there is no honest way to re-stretch
- * one in place). That means the observer is watching a node that is about to
- * leave the document, so it disposes itself first and the replacement
- * re-registers by calling this again — a resize after a rebuild must still work.
- */
-function observeChartWidth(
-  panel: HTMLElement,
-  laidOutFor: number,
-  relayout: (width: number) => void,
-): void {
-  if (typeof ResizeObserver === "undefined") return; // no observer, no resize support
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let firstMeasurement = true;
-  const ro = new ResizeObserver((entries) => {
-    const entry = entries[entries.length - 1];
-    if (!entry) return;
-    // contentBoxSize is the padding-free inline size — `clientWidth` would
-    // include the panel's own 16px padding and over-report by 32.
-    const raw = entry.contentBoxSize?.[0]?.inlineSize ?? entry.contentRect.width;
-    // A panel with no box yet (detached, or an ancestor still display:none) has
-    // nothing to say, and must not consume the immediate-correction budget.
-    if (!Number.isFinite(raw) || raw <= 0) return;
-    const wasFirst = firstMeasurement;
-    firstMeasurement = false;
-    const next = chartWidth(raw);
-    // Height changes fire this observer too (the chart grows a row when "show
-    // all" drops the cap, the prompts panel opens a row above it), and they are
-    // none of its business. This observer watches WIDTH.
-    if (Math.abs(next - laidOutFor) <= CHART_WIDTH_EPSILON) {
-      // Back at the width we are already drawn for — and a relayout an earlier
-      // callback queued is now a relayout to a width that is no longer true.
-      // Drop it: dragging the window edge out and back inside the debounce
-      // window must end in nothing happening at all, not in a rebuild at the
-      // width the drag passed through.
-      clearTimeout(timer);
-      timer = undefined;
-      return;
-    }
-    const go = () => {
-      disposeChartWidth(panel);
-      // A debounced relayout outlives its panel: the user resizes, then within
-      // the debounce navigates (or another path rebuilds), and this fires on a
-      // node that is no longer in the document. `replaceWith` on a detached
-      // node is a silent no-op, but the timeline's relayout also re-publishes
-      // the module-level hooks — pointing them at a panel nobody can see is how
-      // the live page's prompt ◎ went dead. Nothing to re-lay out, so don't.
-      if (!panel.isConnected) return;
-      relayout(next);
-    };
-    if (wasFirst) {
-      go();
-      return;
-    }
-    clearTimeout(timer);
-    timer = setTimeout(go, CHART_RESIZE_MS);
-  });
-  const dispose = () => {
-    clearTimeout(timer);
-    timer = undefined;
-    ro.disconnect();
-  };
-  chartObserverDisposers.set(panel, dispose);
-  ro.observe(panel);
-}
+// The CHART-WIDTH machinery — how wide a chart may lay itself out, and the
+// ResizeObserver that re-lays one out when the width available to it changes —
+// lives in `chartwidth.ts` and comes back through the import above, on the same
+// one-way terms as the panel modules. Nothing was left behind: `chartWidth`
+// reads the viewport and the observer's only state is its own disposer map, so
+// there was no writer of page state to pin any of it here. `disposeChartWidth`,
+// the epsilon and the debounce interval stayed private to that file — only what
+// a panel here calls is exported.
 
 // --- Header (totals + unknown-model warning) ---------------------------------
 
@@ -1465,324 +1273,19 @@ function seriesWindowLabel(): string {
   return w ? `Last ${w.text}` : "Last 7d";
 }
 
-/**
- * Human label for a bucket's start time, keyed off the bucket's OWN
- * granularity (`bucketMinutes`), not the window span — a day/week bucket
- * still spans a multi-month window, but "Mon 02:00" is wrong for it either
- * way: the 02:00 is a UTC-floor artifact (buckets floor to UTC midnight, not
- * local midnight) and repeating the weekday for every column across months
- * is just noise. Only sub-day buckets (hour/2h/3h/etc.) actually vary by
- * time-of-day and benefit from a weekday to disambiguate which day.
- */
-function bucketTimeLabel(d: Date, bucketMinutes: number, windowMinutes: number): string {
-  if (bucketMinutes >= 1440) {
-    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  }
-  if (windowMinutes > 1440) {
-    return `${d.toLocaleDateString(undefined, { weekday: "short" })} ${localHm(d)}`;
-  }
-  return localHm(d);
-}
+// The marks the two charts below paint IN COMMON — `bucketTimeLabel`, the day
+// separators, the x-axis text and the cumulative weekly-budget overlay — live
+// in `chartpaint.ts` and are imported back above, on the one-way terms that
+// file's header states: each takes its geometry as an argument and appends to
+// the `<svg>` it is handed, so none of them reads or writes anything here.
+//
+// The two padding constants below did NOT go with them. `drawXAxis` takes
+// `padB` as an argument and never reads either name; the panels here that pass
+// one in are their only users, so they stay where their users are.
 
 /** Bottom padding an x-axis needs: one line of labels, or two with day furniture. */
 const X_AXIS_PAD_B = 18;
 const X_AXIS_PAD_B_DAYS = 30;
-
-/**
- * The day separators, drawn with the GRIDLINES rather than with the axis below.
- *
- * They are gridlines — a rule the full height of the plot — so they belong under
- * the bars and under the freshness shading, exactly where the horizontal ones
- * are. Called from both panels right after their gridline loop; `drawXAxis`
- * draws only the text, and is still called last.
- *
- * A separator sits on the day's leading EDGE (`i * step`), not a column centre.
- */
-function drawDaySeparators(
-  svg: SVGElement,
-  o: { dayAxis: DayAxis | null; padL: number; padT: number; plotH: number; step: number },
-): void {
-  if (!o.dayAxis) return;
-  for (const i of o.dayAxis.separators) {
-    svg.append(
-      svgEl("line", {
-        class: "series-daysep",
-        x1: String(o.padL + i * o.step),
-        y1: String(o.padT),
-        x2: String(o.padL + i * o.step),
-        y2: String(o.padT + o.plotH),
-      }),
-    );
-  }
-}
-
-/**
- * The x-axis TEXT of both overview charts, drawn once for the pair.
- *
- * They share the bucket ladder (`seriesBucketMinutes`, routes.ts), so they also
- * share the readability problem it now creates: a full week is 169 hourly
- * columns, and five quartile timestamps under them cannot tell Thursday from
- * Friday. With `dayAxis` (from `dayAxisTicks`) the axis becomes a weekday per
- * day and hour ticks on a second line, over the separators
- * `drawDaySeparators` has already laid down; without one it is the quartile
- * labels the charts have always had.
- */
-function drawXAxis(
-  svg: SVGElement,
-  o: {
-    startsMs: number[];
-    bucketMinutes: number;
-    windowMinutes: number;
-    dayAxis: DayAxis | null;
-    padL: number;
-    padB: number;
-    H: number;
-    step: number;
-  },
-): void {
-  const { padL, padB, H, step, dayAxis } = o;
-  const cols = o.startsMs.length;
-  if (!dayAxis) {
-    // Sparse x labels at the quartiles — five fit the main-column width without
-    // clutter (the old 400px rail only had room for first/middle/last).
-    const xIdx = new Set([0, 1, 2, 3, 4].map((q) => Math.round((q * (cols - 1)) / 4)));
-    for (const i of xIdx) {
-      const lbl = svgEl("text", {
-        x: String(padL + i * step + step / 2),
-        y: String(H - padB + 12),
-        "text-anchor": i === 0 ? "start" : i === cols - 1 ? "end" : "middle",
-      });
-      lbl.textContent = bucketTimeLabel(new Date(o.startsMs[i]!), o.bucketMinutes, o.windowMinutes);
-      svg.append(lbl);
-    }
-    return;
-  }
-  for (const d of dayAxis.days) {
-    const lbl = svgEl("text", {
-      class: "series-dayname",
-      x: String(padL + ((d.from + d.to) / 2) * step),
-      y: String(H - padB + 12),
-      "text-anchor": "middle",
-    });
-    lbl.textContent = new Date(d.startMs)
-      .toLocaleDateString(undefined, { weekday: "short" })
-      .toUpperCase();
-    svg.append(lbl);
-  }
-  for (const t of dayAxis.hourTicks) {
-    const lbl = svgEl("text", {
-      class: "series-hourtick",
-      x: String(padL + t.index * step),
-      y: String(H - padB + 24),
-      "text-anchor": "middle",
-    });
-    lbl.textContent = String(t.hour).padStart(2, "0");
-    svg.append(lbl);
-  }
-}
-
-/**
- * How much room the "even burn to the reset" caption needs, in viewBox units.
- *
- * Measured in the running dashboard with `getComputedTextLength()` on the real
- * `.series-even-lbl` rule (9.5px): 101.98 units, so 104 leaves ~1 unit of gutter
- * each side. Below that the caption is dropped rather than squeezed — it is
- * centred on its segment, and a segment narrower than the words would push them
- * over the reset seam and the right-axis ticks. Units cancel with
- * `DAY_NAME_MIN_UNITS`' reasoning: `W` is floored at `CHART_MIN_WIDTH` and
- * everything below that scales down together.
- */
-const EVEN_BURN_LBL_MIN_UNITS = 104;
-
-/**
- * The cumulative weekly-budget overlay: one line per weekly window, each rising
- * from where that week already stood to where it stands now, on a FIXED 0-100%
- * right axis (the columns keep their own left axis).
- *
- * Three marks per segment, in back-to-front order:
- *   * the even-burn diagonal — `100 × (t − weekStart) ÷ WEEK` — which is where
- *     the line would run if the week were spent at a constant rate;
- *   * the region where cumulative runs ABOVE that diagonal, shaded: time spent
- *     ahead of pace, which is the whole question the gauge answers in words;
- *   * the line itself, solid to the last settled bucket and dimmed/dashed across
- *     the still-filling tail, exactly as the burn line already splits.
- *
- * A ≤7d window can straddle a weekly reset, so each segment is drawn against
- * ITS OWN week: the line drops to 0 at the seam and starts over, and only the
- * current week's segment carries the gauge anchor — `weekSegments` (series.ts)
- * holds the full statement of that anchor and of its clamp.
- *
- * WHICH SEGMENTS ARE JUDGED. The diagonal and the shading are a comparison
- * against an ABSOLUTE position in the week, so they may only be drawn over a
- * curve that is itself absolute. The anchored segment is (the offset puts it
- * where the week really stands) and so is an older week the window happens to
- * open exactly at (it truly starts at 0). A `partial` segment is not: its curve
- * was rebased to 0 because that week's `used %` was never recorded, so a week
- * that ended over budget would read as far under pace. It gets its curve, dimmed
- * — and nothing to measure it against.
- *
- * Both endpoints of a judged segment's diagonal are read at a bucket's END,
- * because the cumulative line at column `i` already includes the whole of bucket
- * `i`; that makes the shaded region exactly the area between the two marks as
- * drawn. The endpoints are then extended half a column each way along that same
- * line, so the diagonal spans the segment's full width instead of stopping short
- * of both edges — and so a ONE-COLUMN segment draws a diagonal rather than a
- * zero-length line. `yR` clamps to 0-100, so a week already over budget — or a
- * gauge reporting over 100 — flattens along the top rather than escaping the
- * plot.
- *
- * Unlike the burn line this draws EVERY column, including a partial oldest
- * bucket (`firstBucketPartial`). That exclusion exists because a short bucket
- * averaged over a full span understates a RATE; a running sum has no such
- * distortion, and the gauge anchor absorbs whatever the edge holds.
- */
-export function drawWeeklyPctOverlay(
-  svg: SVGElement,
-  o: {
-    segments: WeekSegment[];
-    startsMs: number[];
-    bucketMinutes: number;
-    lastSettledIdx: number;
-    padL: number;
-    padR: number;
-    padT: number;
-    plotH: number;
-    W: number;
-    step: number;
-  },
-): void {
-  const { padL, padR, padT, plotH, W, step } = o;
-  const xAt = (i: number) => padL + i * step + step / 2;
-  const yR = (v: number) => padT + plotH - (Math.min(100, Math.max(0, v)) / 100) * plotH;
-  const bucketMs = o.bucketMinutes * 60_000;
-
-  for (const t of [25, 50, 75, 100]) {
-    const lbl = svgEl("text", {
-      class: "series-axis-r",
-      x: String(W - padR + 3),
-      y: String(yR(t) + 3),
-      "text-anchor": "start",
-    });
-    lbl.textContent = `${t}%`;
-    svg.append(lbl);
-  }
-
-  o.segments.forEach((seg, gi) => {
-    // One wrapper per segment so the de-emphasis multiplies into every mark at
-    // once instead of being repeated on six elements.
-    const g = svgEl("g");
-    if (!seg.anchored) g.setAttribute("opacity", seg.partial ? "0.45" : "0.75");
-
-    if (gi > 0) {
-      const x = padL + seg.from * step;
-      g.append(
-        svgEl("line", {
-          class: "series-seam",
-          x1: String(x),
-          y1: String(padT),
-          x2: String(x),
-          y2: String(padT + plotH),
-        }),
-      );
-    }
-
-    // A rebased curve carries no comparison — see the docblock. `weekSegments`
-    // only ever sets `partial` on an un-anchored segment, so this covers the
-    // anchored one without naming it.
-    const judged = !seg.partial;
-    const evenAtMs = (ms: number) => evenBurnPct(ms, seg.weekStart, seg.weekEnd);
-    const evenAt = (i: number) => evenAtMs(o.startsMs[i]! + bucketMs);
-    if (judged) {
-      g.append(
-        svgEl("line", {
-          class: "series-even",
-          x1: String(padL + seg.from * step),
-          y1: String(yR(evenAtMs(o.startsMs[seg.from]! + bucketMs / 2))),
-          x2: String(padL + (seg.to + 1) * step),
-          y2: String(yR(evenAtMs(o.startsMs[seg.to]! + bucketMs * 1.5))),
-        }),
-      );
-    }
-
-    const top: string[] = [];
-    const base: string[] = [];
-    let ahead = false;
-    for (let i = seg.from; i <= seg.to; i++) {
-      const c = seg.cum[i - seg.from]!;
-      const e = evenAt(i);
-      if (c > e) ahead = true;
-      top.push(`${xAt(i).toFixed(1)},${yR(c).toFixed(1)}`);
-      base.push(`${xAt(i).toFixed(1)},${yR(Math.min(c, e)).toFixed(1)}`);
-    }
-    // No zero-area polygon on a week that was never ahead of pace: an empty
-    // `<polygon>` is still an element, and one that ever lost its fill rule
-    // paints solid black (which is what the stylesheet guard is for).
-    if (judged && ahead && top.length > 1)
-      g.append(
-        svgEl("polygon", {
-          class: "series-ahead",
-          points: top.concat([...base].reverse()).join(" "),
-        }),
-      );
-
-    if (top.length === 1) {
-      // A ONE-COLUMN segment: the first bucket of every new week, so it is the
-      // anchored segment for a whole bucket after each reset. A 2-point polyline
-      // draws nothing, which would leave the overlay's whole point invisible —
-      // give it a column-wide tick at its level instead.
-      const y = yR(seg.cum[0]!).toFixed(1);
-      g.append(
-        svgEl("line", {
-          class:
-            seg.from > o.lastSettledIdx ? "series-cum series-cum-filling" : "series-cum",
-          x1: String((padL + seg.from * step + step * 0.2).toFixed(1)),
-          y1: y,
-          x2: String((padL + (seg.to + 1) * step - step * 0.2).toFixed(1)),
-          y2: y,
-        }),
-      );
-    } else {
-      const solid: string[] = [];
-      const tail: string[] = [];
-      for (let i = seg.from; i <= seg.to; i++) {
-        const s = top[i - seg.from]!;
-        if (i <= o.lastSettledIdx) solid.push(s);
-        if (i >= o.lastSettledIdx) tail.push(s);
-      }
-      if (solid.length > 1)
-        g.append(svgEl("polyline", { class: "series-cum", points: solid.join(" ") }));
-      if (tail.length > 1)
-        g.append(
-          svgEl("polyline", { class: "series-cum series-cum-filling", points: tail.join(" ") }),
-        );
-    }
-
-    // One caption, and it belongs to the ANCHORED segment (never "the last one",
-    // which is only the same thing while the columns run to now): mid-segment
-    // and BELOW the diagonal, the one placement that clears both the curve
-    // (cumulative sits above the diagonal whenever the week is ahead of pace)
-    // and the right-axis ticks. Early in a week the diagonal runs along the plot
-    // floor, where "below" would put the label on top of the x-axis labels — so
-    // it flips above the diagonal rather than leaving the plot.
-    if (seg.anchored && (seg.to - seg.from + 1) * step >= EVEN_BURN_LBL_MIN_UNITS) {
-      const mid = Math.round((seg.from + seg.to) / 2);
-      const dy = yR(evenAt(mid));
-      const below = dy + 12;
-      const lbl = svgEl("text", {
-        class: "series-even-lbl",
-        x: String(xAt(mid)),
-        y: String(
-          below <= padT + plotH - 3 ? below : Math.min(padT + plotH - 3, Math.max(padT + 9, dy - 5)),
-        ),
-        "text-anchor": "middle",
-      });
-      lbl.textContent = EVEN_BURN_LABEL;
-      g.append(lbl);
-    }
-
-    svg.append(g);
-  });
-}
 
 /**
  * `opts` is what the project page's Stats tab needs to reuse this panel as-is
@@ -1910,7 +1413,7 @@ function renderSeriesPanel(
 
   const svg = svgEl("svg", {
     viewBox: `0 0 ${W} ${H}`,
-    // width in px, and max-width as the belt: below CHART_MIN_WIDTH (and for the
+    // width in px, and max-width as the belt: below CHART_MIN_WIDTH (`chartwidth.ts`; and for the
     // one frame before the observer's correction lands) the SVG scales to fit
     // rather than pushing the page into horizontal scroll.
     style: `width:${W}px;max-width:100%;height:auto;overflow:visible`,
@@ -2332,7 +1835,7 @@ function renderSeriesPanel(
   };
   svg.addEventListener("mousemove", (ev) => {
     // Client x → viewBox units through the SVG's MEASURED box, not through `W`:
-    // below CHART_MIN_WIDTH the sheet scales the whole SVG to fit, and a pointer
+    // below `chartwidth.ts`'s CHART_MIN_WIDTH the sheet scales the whole SVG to fit, and a pointer
     // mapped against the unscaled width would read the wrong column.
     const box = svg.getBoundingClientRect();
     if (box.width <= 0 || box.height <= 0) return;
@@ -3200,8 +2703,8 @@ const CHART_MAX_BAR = 28;
 const CHART_MAX_STEP = CHART_MAX_BAR + 4;
 /**
  * The pre-existing floor on what this chart DRAWS (distinct from
- * CHART_MIN_WIDTH, which is how much room a chart believes it has). A chart
- * this narrow has already stopped responding to the page width.
+ * CHART_MIN_WIDTH in `chartwidth.ts`, which is how much room a chart believes
+ * it has, and is private to that file). A chart this narrow has already stopped responding to the page width.
  */
 const CHART_FLOOR_WIDTH = 320;
 

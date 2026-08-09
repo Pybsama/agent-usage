@@ -408,7 +408,7 @@ laid-out SVG.
 
 **Chart geometry.** The page has no max-width, so every chart is *laid out* at
 the width it actually has rather than drawn at a fixed size and stretched:
-`chartWidth()` (`src/webclient.ts`) is the one source of that width, the viewBox
+`chartWidth()` (`src/chartwidth.ts`) is the one source of that width, the viewBox
 and the SVG's px width are the same number, and 10px axis text therefore renders
 at 10px at every window size. Panels are built detached (a single
 `app.replaceChildren` inserts them), where `clientWidth` is 0, so the first paint

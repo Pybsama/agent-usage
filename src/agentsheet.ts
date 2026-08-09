@@ -2858,7 +2858,7 @@ function mountSheet(): void {
   // rule (see `openAgentSheet`) makes it a deliberate no-op for an open sheet.
   //
   // DEBOUNCED, on the same constant and for the same reason the chart's own
-  // resize path is (`observeChartWidth` in webclient.ts): a window drag fires
+  // resize path is (`observeChartWidth` in chartwidth.ts): a window drag fires
   // this dozens of times a second, and each call re-plans 892 steps and rebuilds
   // up to ~470 nodes. Coalesced into one repaint per settled size. No
   // leading-edge call — unlike the chart there is no first-measurement

@@ -20,11 +20,13 @@
 // the test process would hang. That work moved into `mount()`.
 //
 // AND IT IS NO LONGER ONE FILE'S SUITE. The limits cards, the pacing prose and
-// the burn-up chart moved to `limitspanel.ts`, so the describes below import
-// whichever of the three modules owns the thing under test — `limitspanel.ts`
-// for the cards and the chart, `webclient.ts` for the by-model panel and the
-// entry point's own state, `webshared.ts` for what both sides read. Where a
-// describe straddles the seam it takes two bindings, named for their modules.
+// the burn-up chart moved to `limitspanel.ts`, and the marks the by-model and
+// concurrency charts paint in common to `chartpaint.ts`, so the describes below
+// import whichever module owns the thing under test — `limitspanel.ts` for the
+// cards and the chart, `chartpaint.ts` for the weekly-budget overlay,
+// `webclient.ts` for the by-model panel and the entry point's own state,
+// `webshared.ts` for what both sides read. Where a describe straddles the seam
+// it takes two bindings, named for their modules.
 //
 // ONE SERVER-SIDE IMPORT, deliberately: `../src/limits` for `FABLE_MODEL_LIKE`.
 // The client may not import that module (it reaches `node:fs` through
@@ -8236,13 +8238,14 @@ describe("the subagent sheet", () => {
 // lands — lived only in a browser. Two of the defects this suite now pins were
 // found by loading the page, not by reading the code.
 describe("drawWeeklyPctOverlay", () => {
-  // Two modules: the overlay is the by-model panel's, the label it has to match
-  // is shared — one string in `webshared.ts` read by this overlay AND by the
-  // weekly card's key, which is the whole point of the assertion below.
-  let client: typeof import("../src/webclient");
+  // Two modules: the overlay is one of the marks `chartpaint.ts` paints for the
+  // by-model panel, the label it has to match is shared — one string in
+  // `webshared.ts` read by this overlay AND by the weekly card's key, which is
+  // the whole point of the assertion below.
+  let paint: typeof import("../src/chartpaint");
   let shared: typeof import("../src/webshared");
   beforeAll(async () => {
-    client = await import("../src/webclient");
+    paint = await import("../src/chartpaint");
     shared = await import("../src/webshared");
   });
 
@@ -8269,7 +8272,7 @@ describe("drawWeeklyPctOverlay", () => {
     const totals = Array.from({ length: o.n }, () => o.perCol);
     const weekStartMs = o.weekStartMs ?? RESET - WEEK;
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    client.drawWeeklyPctOverlay(svg, {
+    paint.drawWeeklyPctOverlay(svg, {
       segments: weekSegments(starts, totals, {
         budget: 1000,
         gaugePct: o.gaugePct,

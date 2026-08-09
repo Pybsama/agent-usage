@@ -1043,7 +1043,7 @@ export const stylesheet = `
   .when { display: block; width: 100%; overflow: visible; }
   .when-wrap { margin-top: 1px; }
   /* Weekday / hour ticks. Each cell's flex-grow is set inline to that period's
-     real share of the window (whenAxis in webclient.ts) — the window is
+     real share of the window (whenAxis in limitspanel.ts) — the window is
      reset-to-reset, so its first and last cells are PARTIAL and equal cells
      would drift off the gridlines. basis:0 so grow alone decides the widths. */
   .when-axis { display: flex; color: var(--muted); font-size: 9.5px;
@@ -1185,7 +1185,7 @@ export const stylesheet = `
      make the rule correct on its own if a class is ever set without them. */
   @media (min-width: 1101px) {
     /* The 16px is SPLIT_HANDLE_PX in split.ts and CHART_COLUMN_GAP in
-       webclient.ts — three spellings that must agree, because the handle
+       chartwidth.ts — three spellings that must agree, because the handle
        REPLACES the row's gap (hence gap:0) and the chart's width estimate is
        only unchanged while it costs exactly what that gap did. The sheet is a
        template literal but is written as literal CSS, so this one stays a
@@ -1294,7 +1294,7 @@ export const stylesheet = `
      doesn't fold the SVG's percentage max-width into intrinsic sizing would let
      a wide chart push its own column past 1fr and the whole page into horizontal
      scroll. The charts lay themselves out to fit (see chartWidth in
-     webclient.ts), so this should never bind — it just makes "should" not the
+     chartwidth.ts), so this should never bind — it just makes "should" not the
      only thing standing between the page and a scrollbar. */
   .row-top > .panel, .row2 > .panel { margin: 0; min-width: 0; }
   .series-head { display: flex; justify-content: space-between; align-items: center;

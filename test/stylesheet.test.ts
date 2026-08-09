@@ -261,7 +261,7 @@ const hasRule = (cls: string): boolean => {
 };
 
 describe("classes the charts emit exist as rules", () => {
-  // `drawXAxis` / `drawDaySeparators` / `drawWeeklyPctOverlay` (webclient.ts)
+  // `drawXAxis` / `drawDaySeparators` / `drawWeeklyPctOverlay` (chartpaint.ts)
   // name these in `svgEl` attributes — plain strings, which tsc cannot check
   // against a stylesheet that is itself a string. A typo ships an unstyled
   // `<text>`: 16px black serif over the bars, green through tsc and the whole
