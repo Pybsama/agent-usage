@@ -9,7 +9,7 @@
 // `--dump-fixture` writes the corpus below and exits without starting Chrome —
 // it is how the "load the page and look" pass drives the same rows this counts.
 //
-// WHY THIS EXISTS. The stylesheet is a template literal inside src/server.ts:
+// WHY THIS EXISTS. The stylesheet is a template literal in src/styles.ts:
 // `tsc` sees a string and 1900 tests never render it, so "the row clips" is not
 // a thing this repo can assert anywhere else (test/stylesheet.test.ts guards the
 // structure and says so itself). The live-row v3 prototype
@@ -633,7 +633,7 @@ const MEASURE = `
       // from being credited to its "main loop" row, and vice versa.
       // NO BACKTICKS IN HERE: this comment lives inside the MEASURE template
       // literal, and one would close it and break the whole rig (the same trap
-      // the stylesheet in src/server.ts documents for itself).
+      // the stylesheet in src/styles.ts documents for itself).
       const say = row.parentElement
         ? row.parentElement.querySelector(":scope > .live-say")
         : null;

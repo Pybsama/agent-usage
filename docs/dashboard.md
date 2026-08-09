@@ -538,7 +538,7 @@ sideways scroll was the same arithmetic elsewhere — `.tabs`
 header totals.
 
 The fix is one `@media (max-width: 560px)` block at the end of the sheet in
-`src/server.ts`. On a phone the live row stops being one flex line and becomes
+`src/styles.ts`. On a phone the live row stops being one flex line and becomes
 four: **identity** (dot, project, age) / **title** / **what it is doing** /
 **the money**. The rail stays a grid — the money still reads straight down the
 panel, which is the whole point of it — but its tracks become fractions of the

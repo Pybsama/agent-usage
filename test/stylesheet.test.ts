@@ -2,12 +2,27 @@ import { describe, expect, test } from "bun:test";
 import { INDEX_HTML } from "../src/server";
 
 /**
- * THE STYLESHEET HAS NO COMPILER. It is a ~1800-line template literal inside
- * `src/server.ts`: `tsc` sees a string and the full suite never renders it, so a
- * malformed rule ships green. That is not hypothetical — the repo's CLAUDE.md
- * records a stylesheet break on 2026-07-31 that `tsc` and 1115 tests could not
- * see, and the phone-layout block below was written twice because an orphaned
- * comment tail silently deleted an entire rule while the suite stayed green.
+ * THE STYLESHEET HAS NO COMPILER. It is a 2,800-line template literal, since
+ * 2026-08-09 in `src/styles.ts`: `tsc` sees a string and the full suite never
+ * renders it, so a malformed rule ships green. That is not hypothetical — the
+ * repo's CLAUDE.md records a stylesheet break on 2026-07-31 that `tsc` and 1115
+ * tests could not see, and the phone-layout block below was written twice
+ * because an orphaned comment tail silently deleted an entire rule while the
+ * suite stayed green.
+ *
+ * IT STILL READS THE SHEET OUT OF `INDEX_HTML`, NOT OUT OF `styles.ts`, AND
+ * THAT IS DELIBERATE — it was not repointed when the sheet moved. The division
+ * of labour with test/styles.test.ts is:
+ *   - test/styles.test.ts imports the MODULE. It guards the sheet's own
+ *     structure (braces, flatness, indentation-vs-brace-depth, selector
+ *     survival through Bun's CSS parser) and needs nothing but the string.
+ *   - this file, and test/server.test.ts, read the sheet AS SERVED. They are
+ *     the only coverage of the INTERPOLATION — that
+ *     `<style>${stylesheet}</style>` still puts the whole sheet on the page,
+ *     with both tags, and that the rules the page depends on survive the trip
+ *     through `server.ts`.
+ * Repointing either of them at `styles.ts` would delete that coverage, so the
+ * `INDEX_HTML` import above stays.
  *
  * These are structural guards, deliberately cheap and deliberately not a
  * substitute for loading the page. They check the two things that have actually

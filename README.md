@@ -79,8 +79,10 @@ The detail lives under [`docs/`](./docs); this README is the map.
 ## Layout
 
 - `src/` — flat modules, no framework. `store.ts` (SQLite + migrations),
-  `server.ts` (HTTP + HTML + CSS), `webclient.ts` (browser entry, bundled to
-  `/app.js`), `parse.ts`/`scan.ts`/`transcripts.ts` (ingest), `pricing.ts`
+  `server.ts` (HTTP + HTML), `styles.ts` (the dashboard stylesheet, one static
+  template literal interpolated into `server.ts`'s `<style>` tag),
+  `webclient.ts` (browser entry, bundled to `/app.js`),
+  `parse.ts`/`scan.ts`/`transcripts.ts` (ingest), `pricing.ts`
   (static price table — **edit prices here**).
 - `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hook events) + `*.ts` one-shot tools.

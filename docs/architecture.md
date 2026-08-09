@@ -19,6 +19,7 @@
 | `src/ratelimits.ts` | Parse/read realtime 5h/weekly usage-limit snapshots |
 | `src/pace.ts` | Burn rate vs. allowance for a limit window ("will it last?") |
 | `src/server.ts` | `Bun.serve` dashboard **wiring**: `StartServerOptions` → the live layer's long-lived objects, the ingest/reaper timers, the inline HTML shell. Re-exports the four modules below, so `main.ts` and the tests import from one place |
+| `src/styles.ts` | The dashboard **stylesheet**, one static template literal (2,800 lines) that `server.ts` interpolates into its `<style>` tag. Lifted verbatim out of `INDEX_HTML` on 2026-08-09, when three quarters of `server.ts` was CSS. It still has no compiler — `tsc` sees a string — so the guards stand in for one: `test/styles.test.ts` (braces, flatness, indentation-vs-brace-depth, selector survival through Bun's CSS parser), plus `test/stylesheet.test.ts` and `test/server.test.ts`, which read the sheet **as served** and are the only cover on the interpolation |
 | `src/http.ts` | The HTTP primitives every route is built from: the JSON envelope, the bounded-ingress preamble (`Content-Length` first, bounded drain on refusal), the query-param clamp |
 | `src/limits.ts` | Rate-limit + calibration arithmetic: the 5h/weekly windows, the estimated Fable gauge, the `?window=` vocabulary the recent/series/concurrency routes share |
 | `src/transcripts.ts` | Every on-demand read of a `.jsonl` file: source-key resolution, budgeted streaming, the prompt/tool/effort/agent collectors |

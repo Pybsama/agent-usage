@@ -196,7 +196,28 @@ the blocks the source declares and requires the parser to have produced exactly
 that many rules — the sheet lives in a template literal, so a comment that
 closes early leaks prose into the CSS, and the prose is then parsed as a
 selector that swallows the rule after it. That failure is invisible to `tsc` and
-to every other test here, and it has shipped once. Most of that file reaches for
+to every other test here, and it has shipped once. `test/styles.test.ts` guards
+the same sheet from the other end, against the module (`src/styles.ts`) rather
+than the served page: it counts braces outside strings and comments, asserts the
+sheet stays flat (no nesting, no `&`), requires each block's indentation to
+agree with its brace depth, and round-trips it through `Bun.build` to require
+every selector the source declares — keyed by its enclosing at-rule chain, so
+`.x` inside an `@media` is not the same thing as `.x` outside one — to survive
+as a selector in the output. Identity, not the count. Measured on this sheet
+(Bun 1.3.14), the three brace mutations fail in three different places, which is
+why there are three checks: deleting a **style rule's** `}` mid-sheet makes the
+build fail outright (`Unknown at-rule @keyframes`) and loses all 616 selectors;
+deleting the **very last** `}` is auto-closed at EOF and produces byte-identical
+output, visible only to the brace count; and **moving** an at-rule's `}` down
+past the rules that follow it leaves the count balanced, the sheet flat and
+every selector present — those rules have quietly become phone-only, and before
+the indentation check the whole suite stayed green (2347 pass, 0 fail) on it.
+The indentation check is the only one that does not read the braces, which is
+exactly why it is the one that sees a brace in the wrong place: the round-trip
+compares a source side walked out of the same broken sheet, so any damage both
+sides agree about — a deleted rule, a moved brace — is invisible to it. It
+catches loss introduced by the parse, not loss already committed in the source.
+Most of that file reaches for
 `src/liveview.ts` rather than `webclient.ts`, because that is where the panel
 lives — but the entry point is importable now too, and its last describe says
 so: importing `webclient.ts` used to paint a route and install two polling

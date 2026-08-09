@@ -31,7 +31,8 @@ launchd job (`com.rune.claude-usage-serve`), and a hand-started process is not i
 ## Layout
 
 - `src/` — flat modules, no framework. `store.ts` (SQLite + migrations), `server.ts`
-  (HTTP + HTML + CSS), `webclient.ts` (browser entry, bundled to `/app.js`),
+  (HTTP + HTML), `styles.ts` (the dashboard stylesheet, one static template
+  literal), `webclient.ts` (browser entry, bundled to `/app.js`),
   `parse.ts`/`scan.ts`/`transcripts.ts` (ingest), `pricing.ts` (static price table).
 - `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hooks) + `*.ts` one-shot tools.
@@ -43,9 +44,18 @@ separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
 
 ## Gotchas
 
-- **The stylesheet has no compiler.** The whole sheet is a template literal inside
-  `src/server.ts` (`<style>` … `</style>`, ~L857-2623). `tsc` and the full suite
-  cannot see a broken rule. After touching it, load the page and look.
+- **The stylesheet has no compiler.** The whole sheet is one static template
+  literal in `src/styles.ts`, interpolated into `server.ts`'s `<style>` tag.
+  `tsc` sees a string, so it cannot see a broken rule. Three guards do what it
+  cannot — `test/styles.test.ts` (braces, flat-sheet, indentation-vs-brace-depth,
+  selector survival through Bun's CSS parser), `test/stylesheet.test.ts`
+  (comment balance, named rules), and `test/server.test.ts`'s rule-count
+  invariant. **Indent two spaces per nesting level**: that is a load-bearing
+  convention, not a style preference — it is the only evidence in the file that
+  a `}` sits in the wrong place, since every other check reads the braces
+  themselves and a moved brace balances. None of them replace loading the page:
+  a dropped semicolon and a misspelled property still pass all three. After
+  touching it, load the page and look.
 - **`data/usage.db` is production.** `make backup` first; migrations are an ordered,
   gapless `user_version` list in `store.ts` (`pre-schema` phase exists for
   table-absence triggers) — append, never renumber.
