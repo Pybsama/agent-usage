@@ -417,6 +417,25 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
   test("records a point, refits, persists, and overrides the config seed", async () => {
     const d = mkdtempSync(join(tmpdir(), "claude-usage-cal-"));
     const calPath = join(d, "fable-calibration.json");
+    const codexDir = join(d, "codex", "2026", "08", "09");
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(
+      join(codexDir, "rollout.jsonl"),
+      JSON.stringify({
+        timestamp: nowIso,
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            primary: {
+              used_percent: 12,
+              window_minutes: 10080,
+              resets_at: nowSec + 6 * 86400,
+            },
+          },
+        },
+      }) + "\n",
+    );
     const r = await startServer({
       heartbeatPath: null,
       store,
@@ -426,6 +445,7 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
       rateLimitsDir: join(dir, "ratelimits"),
       fableWeeklyBudgetUSD: 0.1, // config seed: $0.05 spend => 50%
       calibrationPath: calPath,
+      codexSessionsDir: join(d, "codex"),
     });
     const b = `http://127.0.0.1:${r.port}`;
 
@@ -441,7 +461,9 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
       body: JSON.stringify({ pct: 25 }),
     });
     expect(post.status).toBe(200);
-    ({ fable } = await post.json());
+    const calibrated = await post.json();
+    ({ fable } = calibrated);
+    expect(calibrated.codex.usedPercentage).toBe(12);
     expect(fable.estimate.source).toBe("calibrated");
     expect(fable.estimate.budgetUSD).toBeCloseTo(0.2, 6);
     expect(fable.estimate.estimatedUsedPercentage).toBeCloseTo(25, 4);

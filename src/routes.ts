@@ -24,6 +24,7 @@
 
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { readCodexWeeklyUsage } from "./codex-usage";
 import {
   AgentProseReader,
   agentProseKey,
@@ -362,6 +363,8 @@ export interface ServerContext {
   readonly mainLoopByteBudget?: number;
   /** Snapshot dirs folded into the most-advanced-wins pool (local + synced remotes). */
   rateLimitsDirs: string[];
+  /** Local Codex rollout root; null/undefined keeps the optional card absent. */
+  readonly codexSessionsDir?: string | null;
   readonly fableWeeklyBudgetUSD?: number;
   readonly fableWeeklyOffsetUSD?: number;
   readonly weeklyWindowStartISO?: string;
@@ -525,6 +528,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     sourceBase,
     mainLoopByteBudget,
     rateLimitsDirs,
+    codexSessionsDir,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,
@@ -1560,16 +1564,20 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   });
   table.set("/api/limits", {
     GET: async (req, q) => {
+      const now = new Date();
       return json(
-        buildLimits(
-          store,
-          rateLimitsDirs,
-          new Date(),
-          fableWeeklyBudgetUSD,
-          fableWeeklyOffsetUSD,
-          weeklyWindowStartISO,
-          calibration(),
-        ),
+        {
+          ...buildLimits(
+            store,
+            rateLimitsDirs,
+            now,
+            fableWeeklyBudgetUSD,
+            fableWeeklyOffsetUSD,
+            weeklyWindowStartISO,
+            calibration(),
+          ),
+          codex: readCodexWeeklyUsage(codexSessionsDir, now),
+        },
       );
     },
   });
@@ -1635,15 +1643,20 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       );
       saveCalibrationHistory(calibrationPath, history);
       return json(
-        buildLimits(
-          store,
-          rateLimitsDirs,
-          now,
-          fableWeeklyBudgetUSD,
-          fableWeeklyOffsetUSD,
-          weeklyWindowStartISO,
-          history,
-        ),
+        {
+          ...buildLimits(
+            store,
+            rateLimitsDirs,
+            now,
+            fableWeeklyBudgetUSD,
+            fableWeeklyOffsetUSD,
+            weeklyWindowStartISO,
+            history,
+          ),
+          // A calibration response replaces the client's complete limits
+          // payload, so preserve the optional Codex card just like GET does.
+          codex: readCodexWeeklyUsage(codexSessionsDir, now),
+        },
       );
     },
   });

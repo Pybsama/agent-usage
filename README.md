@@ -53,6 +53,9 @@ not it.
 - **A dashboard** over the same DB: projects tree, session drill-down and agent
   sheet, live sessions across machines, realtime 5h/weekly limit gauges, ⌘K
   full-text search over transcript text.
+- **A local Codex weekly gauge (proof of concept)** sourced from the exact
+  seven-day quota snapshot Codex CLI persists under `~/.codex/sessions`, with
+  the latest session's token breakdown shown as context rather than cost.
 
 Reproduces `ccusage`'s per-day totals to the token on every settled day — see
 [Validation against ccusage](./docs/ingest.md#validation-against-ccusage).

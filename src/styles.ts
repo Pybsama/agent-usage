@@ -1298,15 +1298,18 @@ export const stylesheet = `
      third decorative line rather than as focus. */
   .split-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
   .split-handle:focus-visible::before { background: var(--accent); }
-  /* THE LIMITS BLOCK (layout 1D): one panel, three columns, full width under
+  /* THE LIMITS BLOCK (layout 1D): one panel, three or four columns, full width under
      the top row. Three readings from one snapshot, so one border and one
      heading — see renderLimits in webclient.ts, which also documents why the
      three chart KEYS did not merge with them.
-     The third column is wider: 5-hour draws ~20 fifteen-minute columns and
-     Fable draws no underlay, while weekly carries up to 169 hourly buckets of
-     a full week and is the one that reads worse narrow. */
+     The third column is wider: 5-hour and Codex are flat gauges, Fable draws
+     no underlay, while weekly carries up to 169 hourly buckets of a full week
+     and is the one that reads worse narrow. */
   .limits-panel .limit-cards { grid-template-columns: 1fr 1fr 1.35fr;
     gap: 0; margin: 0; }
+  .limits-panel.has-codex .limit-cards {
+    grid-template-columns: 1fr 1fr 1.35fr 1fr;
+  }
   /* A card here is a COLUMN, not a box: no border of its own, no background,
      just a rule between it and the next. This is the ONLY place a .limit-card
      is styled — see .limit-cards above for why there is no base variant. */
@@ -1315,7 +1318,8 @@ export const stylesheet = `
     padding-left: 18px; margin-left: 18px; }
   .limits-panel .limit-chev { display: none; }
   @media (max-width: 1100px) {
-    .limits-panel .limit-cards { grid-template-columns: 1fr 1fr; }
+    .limits-panel .limit-cards,
+    .limits-panel.has-codex .limit-cards { grid-template-columns: 1fr 1fr; }
     /* Two columns: the divider belongs to the second of each PAIR, and the
        cards on the second row need a rule above them instead. */
     .limits-panel .limit-card:nth-child(odd) { border-left: 0; padding-left: 0;
@@ -1331,7 +1335,8 @@ export const stylesheet = `
      Three full cards is ~1050px on a 393pt screen, which puts the third one
      two screens down; this is ~380px for all three. */
   @media (max-width: 560px) {
-    .limits-panel .limit-cards { grid-template-columns: 1fr; }
+    .limits-panel .limit-cards,
+    .limits-panel.has-codex .limit-cards { grid-template-columns: 1fr; }
     /* A FIXED first column, not auto: each card is its own grid, so an auto
        column is sized by that card's own number and "15% used" / "~17% used" /
        "45% used" start their sparks at three different x positions. 84px fits

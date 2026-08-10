@@ -160,6 +160,8 @@ export interface StartServerOptions {
    * Defaults to `DEFAULT_RATELIMITS_DIR`. Read fresh on each `/api/limits` hit.
    */
   rateLimitsDir?: string;
+  /** Codex CLI rollout root. Omitted disables the optional Codex usage card. */
+  codexSessionsDir?: string | null;
   /**
    * Calibration for the estimated Fable-5 weekly gauge (see
    * `SyncConfig.fableWeeklyBudgetUSD`). Omit to hide the estimated Fable gauge.
@@ -306,6 +308,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
   const fableWeeklyOffsetUSD = opts.fableWeeklyOffsetUSD;
   const weeklyWindowStartISO = opts.weeklyWindowStartISO;
+  const codexSessionsDir = opts.codexSessionsDir;
   const calibrationPath = opts.calibrationPath;
   // Tiny file, read fresh per hit (like the snapshots) so an edit or an rsynced
   // copy from another host is picked up without a restart.
@@ -732,6 +735,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     sourceBase,
     mainLoopByteBudget: opts.mainLoopByteBudget,
     rateLimitsDirs,
+    codexSessionsDir,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,

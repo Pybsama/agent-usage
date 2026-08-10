@@ -176,6 +176,24 @@ export interface LimitWindow {
  * its parts; `webclient.ts` imports all four back for the limits panel.
  */
 export interface Limits {
+  codex?: {
+    capturedAt: string;
+    ageSeconds: number;
+    stale: boolean;
+    usedPercentage: number;
+    resetsAt: number;
+    resetsInSeconds: number;
+    windowMinutes: number;
+    planType: string | null;
+    model: string | null;
+    tokens: {
+      input: number;
+      cachedInput: number;
+      output: number;
+      reasoningOutput: number;
+      total: number;
+    } | null;
+  } | null;
   snapshot: {
     host: string;
     capturedAt: string;

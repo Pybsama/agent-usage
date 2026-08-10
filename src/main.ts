@@ -564,6 +564,7 @@ async function serve(argv: string[]): Promise<void> {
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,
+    codexSessionsDir: `${homedir()}/.codex/sessions`,
     // Maps the raw `hostname -s` each live heartbeat carries onto this
     // dashboard's host labels; without it every machine shows up under its own
     // real hostname in the live panel (see `SyncConfig.hostAliases`).

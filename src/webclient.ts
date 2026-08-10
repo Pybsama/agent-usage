@@ -913,7 +913,35 @@ function renderLimits(l: Limits): HTMLElement {
       weeklyChart ? whenLegend(weeklyChart.marks) : null,
     ),
   );
-  // THE PHONE STRIP. Under 560px the three columns become three rows, and a
+  if (l.codex) {
+    wrap.classList.add("has-codex");
+    const c = l.codex;
+    const details: string[] = [];
+    if (c.tokens) {
+      details.push(
+        `latest session: ${formatTokens(c.tokens.input)} input · ` +
+          `${formatTokens(c.tokens.cachedInput)} cached · ` +
+          `${formatTokens(c.tokens.output)} output`,
+      );
+    }
+    const identity = [c.model ? modelLabel(c.model) : null, c.planType]
+      .filter(Boolean)
+      .join(" · ");
+    if (identity) details.push(identity);
+    if (c.stale) {
+      details.push(`snapshot ${formatRelative(c.capturedAt)} · waiting for Codex activity`);
+    }
+    cards.append(
+      limitCard({
+        label: "Codex · weekly",
+        corner: `resets ${formatCountdown(c.resetsInSeconds)}`,
+        usedPct: c.usedPercentage,
+        notes: details,
+        title: "Codex subscription usage reported by the local CLI rollout",
+      }),
+    );
+  }
+  // THE PHONE STRIP. Under 560px the columns become rows, and a
   // full card each is ~350px of a 393pt screen — the live panel, which is what
   // the phone is actually opened for, ends up a screen and a half down. So each
   // row collapses to its number, its chart squashed to a 34px spark, and its
