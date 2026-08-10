@@ -9,25 +9,11 @@
 # macOS minute multiplier costs nothing worth optimising.
 name: ci
 
-# PAUSED 2026-08-06. This is a PRIVATE repo, and private-repo Actions minutes are
-# billed; the account's billing is currently rejected ("recent account payments
-# have failed or your spending limit needs to be increased"), so every macOS job
-# fails at scheduling — a red X on every PR that says nothing about the diff. The
-# jobs below are unchanged and correct; only the triggers are cut.
-#
-# Re-enable by restoring the `push`/`pull_request` block below. That is the right
-# move once the repo is public (public repos get Actions free, billing state
-# irrelevant) or once billing is fixed, whichever lands first.
-#
-# UNTIL THEN THE GATE IS LOCAL: `make test` (pinned tsc + bun test) and `make
-# lint` on the exact commit being merged. Same two jobs, same commands — run
-# them, do not assume a green tick that no longer exists.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
-# on:
-#   push:
-#     branches: [main]
-#   pull_request:
 
 permissions:
   contents: read

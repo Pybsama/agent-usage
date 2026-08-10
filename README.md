@@ -11,6 +11,22 @@ every row to the machine it came from.
 
 No runtime dependencies, no framework — just Bun and the standard library.
 
+> [!WARNING]
+> `data/usage.db` contains verbatim prompt text, model prose, tool inputs and
+> tool results from your local Claude Code transcripts. The dashboard serves
+> that material over HTTP with no authentication. Keep it on localhost with
+> `--host 127.0.0.1` unless you have deliberately secured access to it; the
+> default bind address exposes it to every network interface.
+
+## Status and scope
+
+This is a personal tool published as-is, not a supported product. It is tightly
+coupled to macOS: its launchd deployment, maintenance scripts and CI checks rely
+on Apple and BSD utilities. The tested and required runtime is **Bun 1.3.14**;
+other Bun versions and operating systems are not supported. There is no support
+or compatibility promise, and this project is not affiliated with or endorsed
+by Anthropic.
+
 ## Quick start
 
 ```bash
@@ -18,7 +34,7 @@ bun install                        # dev types only (no runtime deps)
 
 bun run src/main.ts ingest         # scan ~/.claude/projects into data/usage.db
 bun run src/main.ts report         # per-project and per-day totals
-bun run src/main.ts serve          # dashboard on http://localhost:8787
+bun run src/main.ts serve --host 127.0.0.1  # dashboard on http://localhost:8787
 ```
 
 Day to day the Makefile is the interface:
