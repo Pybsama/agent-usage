@@ -2,6 +2,7 @@ import { expect, test, describe } from "bun:test";
 import {
   formatTokens,
   formatUsd,
+  usdCentsDrawn,
   formatRelative,
   formatCountdown,
   ymd,
@@ -172,6 +173,29 @@ describe("formatUsd", () => {
   });
   test("negatives keep the sign before the dollar", () => {
     expect(formatUsd(-3.2)).toBe("-$3.20");
+  });
+});
+
+describe("usdCentsDrawn", () => {
+  test("is the drawn string's own cents, including where x*100 is not", () => {
+    // THE WHOLE POINT: these three literals are where `Math.round(x * 100)`
+    // disagrees with what `formatUsd` puts on screen, because one rounds the
+    // binary double (0.145 * 100 === 14.499999999999998) and the other rounds
+    // the shortest decimal that round-trips. The live panel's fan-out chip sums
+    // a column of DRAWN figures, so it needs the drawn one.
+    for (const x of [0.145, 1.005, 8.575, 0.015, 2.675, 0, 0.004, 1234.567]) {
+      const drawn = Number(formatUsd(x).replace(/[$,]/g, ""));
+      expect(usdCentsDrawn(x)).toBe(Math.round(drawn * 100));
+    }
+    expect(usdCentsDrawn(0.145)).toBe(15); // and Math.round(0.145 * 100) is 14
+    expect(usdCentsDrawn(1.005)).toBe(101);
+    expect(usdCentsDrawn(8.575)).toBe(858);
+    expect(usdCentsDrawn(1234.567)).toBe(123457); // the separator is not a digit
+  });
+  test("signed, and non-finite is the zero formatUsd draws", () => {
+    expect(usdCentsDrawn(-3.2)).toBe(-320);
+    expect(usdCentsDrawn(NaN)).toBe(0);
+    expect(usdCentsDrawn(Infinity)).toBe(0);
   });
 });
 

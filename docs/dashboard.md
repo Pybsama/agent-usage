@@ -575,8 +575,9 @@ Since live-row v3 PR 4 there is a **fourth** line under most rows: the
 **sentence** (`.live-say` — what that session, loop or subagent last said), which
 is a line of its own at *every* width rather than something this block creates
 (the one exception is the attention-message trade below, which is this block's).
-All the phone query does to it is re-cut the indents to the 20px column
-everything else here uses. It stays **clamped to two lines**: 240 chars is ~4
+All the phone query does to it is re-cut the indents to the **36px** column
+everything else here uses (it was 20px until PR 4 widened the twisty; see below).
+It stays **clamped to two lines**: 240 chars is ~4
 lines at 393px, so this is the width the clamp was chosen for, and it is turned
 off wholesale by the panel head's **narration** toggle for a reader who wants one
 line per row.
@@ -605,13 +606,82 @@ flex line charged the row's 2px `row-gap`. `.live-marks:empty { display: none }`
 panel's six rows: 1351px → 1222px with the money moved → 1188px with the
 sentence traded → **1180px**.
 
+### A fan-out defaults CLOSED here (phone campaign PR 4)
+
+Every other rule in this section is CSS. This one cannot be: hiding the agent
+rows with `display: none` would leave the twisty saying "open" and the reader
+with no gesture that changes anything. So `renderLivePanel(l, lim, narrow)`
+takes the width as a **parameter**, `webclient.ts` reads `PHONE_MEDIA`
+(`webshared.ts` — the sheet's own query as a string, pinned against the
+stylesheet by `test/stylesheet.test.ts`) at both of its call sites (the route
+render and `repaintLive`, which is the 10s poll — one of the two alone would let
+every fan-out spring open by itself ten seconds later), and `liveRow` threads it
+into `liveTreeDefaultOpen`. The **click handler** reads the width again at the
+tap, so a rotation between a render and a tap cannot write a pin; and `mount()`
+repaints the panel on a `PHONE_MEDIA` change, so a rotation does not leave a
+desktop-shaped panel on a phone until the next successful poll. See
+[live-sessions.md](./live-sessions.md) for the mechanism, the two halves of the
+default, the keyboard route, and what a phone tap pins.
+
+**What a folded block puts on screen is the chip** —
+`●●○ 3 agents · 2 running · $16.81`, on the parent line: one pip per agent
+(accent for running, `--muted` for returned, and none at all above the 6-row
+cap), the words, and the hidden rows' own costs summed in whole cents. That chip
+is **not** a phone feature. It is drawn on any collapsed block at any width —
+which on a desktop is the ordinary sight for a fan-out that has entirely
+returned, since that is the desktop default. What PR 4 changed is how *often* a
+phone sees it, which is the reason it now says three things instead of one.
+
+Measured at 393×852 over the harness's six-row corpus, against the same corpus
+before this PR:
+
+| | before | after |
+|---|---|---|
+| panel, six rows summed | 1180px | **817px** |
+| tallest row (the open 3-agent fan-out) | 362px | **161px** |
+| rows fully visible, unscrolled | 2 | 2 |
+| rows in one 752px screen, scrolled | 3 | **5** |
+| defects, all five arms | 3/1/1/0/0 | 3/1/1/0/0 |
+
+**"Rows at rest" did not move, and it is not the rows' fault.** Three rows need
+454px below the chrome and the panel starts at **y=315** on this corpus, which
+leaves 437px — short by 17. The row heights above are already under what fits;
+what is over is the chrome, of which the page `<header>` alone is **212px**.
+That is the next section's subject, not this one's.
+
+**The twisty widens to 28px** at this width, with an **asymmetric** vertical
+padding/margin pair — 8px up (the row's own padding band at this width) and 1px
+down (the `row-gap` before the wrapped title's line): measured tap box
+**28 × 30px**, against 12 × 31 before. Symmetric 8px claimed 37px and 9px of it
+navigated instead of toggling, because `.live-main` wraps here and the
+overhanging box fell into the title's line — swept with `elementFromPoint`, dy
+0–28 toggled and dy 29–41 navigated. It is the only way to reach a session's
+subagents here now, and a 12px column on a device with no pointer is not one —
+which is also why it is a `role="button"` with `tabindex`, `aria-expanded` and
+an Enter/Space handler rather than a bare span — plus a `:focus-visible` ring, a
+repeat guard on a held Space, and focus that is carried across the panel's own
+repaints. See `docs/live-sessions.md` for the three measurements behind those.
+The 44px guideline is met on neither axis and cannot be on the horizontal —
+44px is 11% of a 393px screen spent before the state dot on every row. Every
+indent in this block is re-derived from the new column and moves 20 → **36px**
+(`.live-marks`, `.live-main .live-title`, `.live-kid`), which costs a subagent
+row's content box 337 → **321px** and adds no new wrap to the corpus.
+
+**And the tree rail goes**: `.live-kid::before` / `::after` (the vertical at
+`left: 13px` and its elbow) are `content: none` here. They drew containment
+across ~30px of a 393px screen for a relation the panel already states twice —
+the one indent step this block keeps, and the child row's own dot and type
+colour. The rules are untouched above 560px.
+
 **The rail is one track now** (live-row v3, see *The money rail* in
 [live-sessions.md](./live-sessions.md)): 83.1px, which a phone could afford. That
 does **not** retire this block, and the arithmetic says why — `.live-main`'s own
 floor is **402.2px** (twisty 12 + dot 8 + a 12ch title 90.7 + the model pill at
 its 20ch ceiling 124.6 + `working 46m` 68.3 + `100% ctx` 50.6 + six 8px gaps)
 against a **357px** row at 393px of screen — full-bleed (below) widened it from
-331, and the floor still overruns it by 45px. The identity cell still does not fit
+331, and the floor still overruns it by 45px. (Since PR 4 widened the twisty the
+phone's own floor is **418.2px**, 61px of overrun — the conclusion, harder.) The
+identity cell still does not fit
 on one line, so the stacking is still what makes the panel readable there. What the
 cut changed here is only the phone rail's own track list, which shrank with the
 desktop's: `test/stylesheet.test.ts` now asserts the two declare the **same
@@ -659,7 +729,10 @@ spends it and the children's margin buys the same 24px back — so what is
 actually gained is the panel's *own* frame: 24px of side padding plus 2px of
 side border. The panel head still starts at **x=12**; a row's text starts at
 **x=18** (`.live-parent`'s own 6px of padding inside the 12px inset), its state
-dot at **x=38** and its project name at **x=54**.
+dot at **x=54** and its project name at **x=70**. (Those two were 38 and 54
+until the phone campaign's PR 4 widened the twisty column from 12px to 28px;
+everything to the right of the control moved with it, together and by the same
+16px. The *relations* are what these numbers are about, and none of them moved.)
 
 The panel keeps its **1px top and bottom borders, now running the full width of
 the glass**, and that is intended rather than left over: they are what closes the

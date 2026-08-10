@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { INDEX_HTML } from "../src/server";
 
 /**
@@ -177,6 +178,39 @@ describe("the phone layout (portrait, <= 560px)", () => {
     const widths = [...RULES.matchAll(/@media\s*\(max-width:\s*(\d+)px\)/g)].map((m) => m[1]);
     expect([...new Set(widths)].sort()).toEqual(["1100", "560", "820"]);
     expect(phoneBlocks.length).toBe(5);
+  });
+
+  test("the JS half of the breakpoint is the sheet's own query, character for character", () => {
+    // `PHONE_MEDIA` in src/webshared.ts is what `renderLimits`, both
+    // `renderLivePanel` call sites and the twisty's tap-time default all ask
+    // `matchMedia`. Its comment has always CLAIMED to be "the JS half" of the
+    // rule the test above enforces, and until this fix round nothing tied the
+    // two together: retuning the sheet to 600px would have left the script
+    // folding fan-outs at 560 and the CSS laying them out at 600, with a 40px
+    // band where the panel is drawn one way and behaves the other. That band is
+    // exactly the sort of thing only a real device finds.
+    //
+    // THE SOURCE IS READ AS TEXT, not imported. `webshared.ts` is a browser
+    // module; importing it into a test that has no DOM registered is a cost
+    // this guard does not need to pay, and the failure it is written against is
+    // a LITERAL drifting from a literal.
+    const src = readFileSync(new URL("../src/webshared.ts", import.meta.url), "utf8");
+    const decl = /const PHONE_MEDIA = "([^"]+)"/.exec(src);
+    expect(decl).not.toBeNull();
+    const query = decl![1]!;
+    // The same shape the block-finder at the top of this describe uses, so the
+    // two cannot agree with each other while disagreeing with the sheet.
+    expect(RULES).toContain(`@media ${query}`);
+    // ONE ASSERTION, ON PURPOSE (fix round). This used to end with a second one —
+    // that `query`'s width is in the set of `max-width` widths the sheet
+    // declares — under the claim that it stopped the guard being satisfied by
+    // adding a SECOND phone query. It could not: the `toContain` above already
+    // puts that exact query in the sheet, and the width regex below it matches
+    // the very string `toContain` just found, so the set membership was true
+    // whenever the line before it passed. THE TEST THAT ACTUALLY CARRIES THE
+    // ONE-BREAKPOINT RULE is "560px is the one phone breakpoint, not a drifting
+    // family of them" above, which pins the whole width list by equality — a
+    // second phone query at 600px fails there, and only there.
   });
 
   test("the phone rail declares the same track list the desktop rail does", () => {
@@ -448,6 +482,44 @@ describe("classes the charts emit exist as rules", () => {
       expect(hasRule(cls)).toBe(true);
     });
   }
+});
+
+describe("classes the collapsed-fan-out chip emits exist as rules", () => {
+  // The `.series-hit` failure mode, one panel over (phone campaign PR 4). The
+  // pips are EMPTY spans: their whole appearance is `width`/`height`/
+  // `border-radius`/`background`, so a missing rule does not draw them badly —
+  // it draws NOTHING, on the chip that is now the ordinary sight on a phone
+  // (a fan-out defaults closed at <= 560px), and every DOM test in
+  // test/webclient.test.ts still passes because the nodes are all there.
+  // `.live-agents-pips` is the flex wrapper that gives them a box at all, and
+  // `.live-agents-cost` only loses its tabular figures — listed with them
+  // because the three are one chip and are deleted together or not at all.
+  for (const cls of ["live-agents-pips", "live-pip", "live-agents-cost"]) {
+    test(`.${cls} is a rule, not just a mention`, () => {
+      expect(hasRule(cls)).toBe(true);
+    });
+  }
+});
+
+describe("the twisty's focus ring", () => {
+  // THE SAME INVISIBLE-BY-ABSENCE PROBLEM AS THE PIPS, one control over. The
+  // twisty is `role="button"` + `tabindex="0"`, so it is REACHABLE by keyboard
+  // whether or not this rule exists — delete it and every DOM test still passes
+  // while a keyboard reader has no idea where they are. `hasRule` cannot cover
+  // it: that helper anchors on `.cls` followed by `,` or `{`, and this selector
+  // has a pseudo-class in between.
+  test("is a rule, with the accent outline the page's other controls carry", () => {
+    const m = /\.live-twisty:focus-visible\s*\{([^}]*)\}/.exec(RULES);
+    expect(m).not.toBeNull();
+    expect(m![1]).toContain("outline: 2px solid var(--accent)");
+    // NEGATIVE, and pinned rather than left to taste: this control sits at the
+    // left and top edges of `.live-main`, which clips (`overflow: hidden`). At a
+    // POSITIVE offset the ring is drawn outside that box on both of those sides
+    // and photographed at 393x852 with two of its four edges gone. A later tidy
+    // back to the `+1px` the other rings use would re-break it silently — no
+    // test but this one can see the difference.
+    expect(m![1]).toContain("outline-offset: -1px");
+  });
 });
 
 describe("classes the series panel's chrome emits exist as rules", () => {

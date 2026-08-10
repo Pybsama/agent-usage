@@ -52,6 +52,33 @@ export function formatUsd(n: number): string {
   return `${neg ? "-" : ""}$${s}`;
 }
 
+/**
+ * The whole cents `formatUsd` DRAWS for `n`, read back off its own output.
+ *
+ * For anything that has to add up a column of drawn money and stay equal to it —
+ * today that is the live panel's fan-out chip, which sums the agent rows it
+ * folds. The obvious `Math.round(n * 100)` is NOT that number: `toLocaleString`
+ * rounds the shortest decimal that round-trips ("0.145"), half away from zero,
+ * while `n * 100` rounds the binary double (0.145 * 100 === 14.499999999999998).
+ * Measured in this runtime — rail vs chip, per literal:
+ *   0.145 -> "$0.15" but round(x*100) = 14   (3 agents: rails $0.45, chip $0.42)
+ *   1.005 -> "$1.01" but round(x*100) = 100
+ *   8.575 -> "$8.58" but round(x*100) = 857
+ * `Number(n.toFixed(2)) * 100` does not fix it either — `toFixed` rounds the
+ * binary value too, and disagrees with `toLocaleString` in BOTH directions
+ * (0.015 -> "0.02" vs "0.01"; 2.675 -> "2.68" vs "2.67"). Only reading the
+ * drawn string is equal by construction, which is the property the chip needs.
+ *
+ * Non-finite is 0, because that is what `formatUsd` draws ("$0.00").
+ */
+export function usdCentsDrawn(n: number): number {
+  const s = formatUsd(n);
+  // The output is `[-]$1,234.50` — every remaining digit is a cent digit once
+  // the separator and the point are gone, so no second float parse is needed.
+  const cents = Number(s.replace(/\D/g, ""));
+  return s.startsWith("-") ? -cents : cents;
+}
+
 /** Relative "time ago" for an ISO timestamp, against `now` (default: real now). */
 export function formatRelative(iso: string, now: Date = new Date()): string {
   if (!iso) return "never";

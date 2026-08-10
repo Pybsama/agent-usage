@@ -257,10 +257,19 @@ gap right of the `% ctx` beside its age (phone campaign PR 3 — see [the phone
 layout](./dashboard.md#phone-layout-portrait--560px)). It keeps declaring the
 same track list, which `test/stylesheet.test.ts` still checks; the column it
 protects is the one the **subagent** rails draw, and those keep their own
-full-width line at that width. A session line has exactly one cost on it and
-nothing to line it up against, which is what makes the trade cheap: the full-width
-strip cost ~21.5px a row (129px across the harness's six) on the panel a phone
-has the least room for.
+full-width line at that width. A session line has exactly one cost **in the
+rail** and nothing to line it up against, which is what makes the trade cheap:
+the full-width strip cost ~21.5px a row (129px across the harness's six) on the
+panel a phone has the least room for.
+
+> **One exception since PR 4, and it is a fold rather than a second cost.** A
+> *collapsed* session line also carries the delegated figure on its
+> `●●○ 3 agents · 2 running · $16.81` chip. That is not a second money cell — it
+> is the agent rows' own rails, summed, standing in for the column the fold took
+> off the screen, and it is drawn inside `.live-marks`, not in the rail. It is
+> **not a share of the session's cost**: see [the subagent
+> tree](#the-subagent-tree) for why the two figures come from different
+> pipelines and must never be put in a part/whole sentence.
 
 Widths are measured, not guessed. A track's `ch` resolves against the **rail's**
 11px font while the cost cell renders at **13px/650**, so the widest figure on
@@ -478,13 +487,18 @@ and money** and nothing else.
 
 - **The twisty governs the agent rows only.** A collapsed block keeps its
   main-loop row (and therefore its model, count and sentence) and draws no
-  subagent rows; its `3 agents · 2 running` chip on the parent line is still what
-  says how much is hidden.
+  subagent rows; its `●●○ 3 agents · 2 running · $16.81` chip on the parent line
+  is still what says how much is hidden. **At ≤560px that is the default state**
+  — see the twisty section below.
 - **No twisty at zero agents** — a session that delegated to nothing gets
-  `liveTwistySlot`'s inert 12px, never an "expand 0 subagents" control. Its
+  `liveTwistySlot`'s inert column (12px on a desktop, **28px at ≤560px**, where
+  the slot inherits PR 4's widened control), never an "expand 0 subagents"
+  control. Its
   `.live-kids` carries a **`.solo`** marker class and the stylesheet drops
   `.live-kid`'s connector there: the rule and elbow are drawn at `left: 13px`, i.e.
-  descending *from the twisty*, and there is no twisty on that block. The **36px
+  descending *from the twisty*, and there is no twisty on that block. (At ≤560px
+  the connector is dropped on **every** block — see the phone layout — so there
+  the marker class is redundant rather than load-bearing.) The **36px
   indent stays** — it is what puts a solo session's three facts at the same x as a
   delegating session's. The class is what the sheet keys on rather than child
   count, because a *collapsed* block also renders exactly one `.live-kid` and
@@ -492,8 +506,9 @@ and money** and nothing else.
   twisty is drawn from** (`nests`), not on a second `agents.length === 0` written
   out beside it: "no twisty to descend from" is the twisty's own condition
   restated, and two expressions for it would agree only by ordering luck.
-- **`liveTreeDefaultOpen` keeps its meaning** (`agents.some(running)`) and now
-  governs only the agent rows; an agentless session is not affected by it.
+- **`liveTreeDefaultOpen` keeps its meaning** (`agents.some(running)`, or a flat
+  `false` on a phone — see the twisty section below) and now governs only the
+  agent rows; an agentless session is not affected by it.
 - **A folded ghost gets no `.live-kids` at all** — one line is what the fold is
   for. It is therefore the one row that still carries the **model pill** and the
   **tool-name tooltip** on the parent line: those branches were re-gated from
@@ -734,15 +749,124 @@ is history. Touching the twisty overrides that for as long as the session lives.
 The default is affordable only because expanding does no work — every agent row
 is already in the payload. Its **hit box is the full height of the row**, not
 the 15px of the glyph: everything else on that line navigates, so a press that
-lands a few pixels high used to cost the reader the page they were on.
+lands a few pixels high used to cost the reader the page they were on. (That is
+the **desktop** claim, and it does not survive into the ≤560px block, where
+`.live-main` wraps and the twisty owns line 1's band only — see the tap box
+below.)
+
+**On a phone (≤560px) every fan-out defaults CLOSED, whatever is running.** That
+is the one width-dependent decision this panel makes in script rather than in
+CSS — `renderLivePanel(l, lim, narrow)` takes the answer as a parameter,
+`webclient.ts` reads `PHONE_MEDIA` (`webshared.ts`, the sheet's own
+`(max-width: 560px)` as a string, pinned against the stylesheet's media list by
+`test/stylesheet.test.ts`) at both of its call sites, and `liveRow` threads it
+into `liveTreeExpanded`. Measured at 393×852 on the harness's six-row corpus,
+the change is **1180px of panel → 817px**, and the tallest row **362px →
+161px**. See [the phone layout](./dashboard.md#phone-layout-portrait--560px).
+
+**The render's width and the tap's width are read separately, and that is the
+mechanism.** The click handler deletes the reader's entry when a toggle lands on
+what an untouched block would draw *right now*, and "right now" has two
+dimensions that go stale differently:
+
+- **the agents** go stale on a poll, so that half lives in the DOM. `liveTwisty`
+  writes `data-twisty-default-wide` — the **desktop** answer for this render's
+  agents — and the handler reads it back rather than recomputing it from the
+  payload its closure was born with.
+- **the width** goes stale on a *rotation*, so that half is read at the click
+  (`phoneViewport()`), where the narrow answer is unconditionally closed.
+
+It shipped with one attribute carrying both, and a reader who rotated between a
+render and a tap wrote exactly the pins this rule exists to prevent — both
+directions executed by hand: phone → desktop pinned a block open forever, and
+desktop → phone wrote the `false` pin a phone is documented as unable to write.
+`test/webclient.test.ts` has a case per direction.
+
+**A crossing of the breakpoint repaints the panel** rather than waiting for a
+poll. `mount()` listens on the `PHONE_MEDIA` `MediaQueryList` and calls the same
+`repaintLive` the `+N more` toggle uses — no fetch, and not gated on
+`location.hash`, `document.hidden` or a fetch having succeeded, all four of
+which gate the 10 s poll. (It *is* gated on the panel being mounted, by
+`repaintLive`'s own `liveNode?.isConnected` check.) The limits strip's ARIA
+still waits for the next full render; that trade is stated in `renderLimits` and
+is unchanged.
+
+The **pin a phone can write is one-sided**: opening is against the default and is
+recorded, closing *is* the default and deletes. So the only entry a phone
+produces is `true` — true of a rotated reader too, since the width is read at
+the tap — it is not width-scoped, and it follows the reader to a desktop:
+invisible while anything is still running (open is the default there too),
+visible once everything has returned. Both of the clears below apply to it
+unchanged.
+
+**The twisty is a button to the keyboard and to AT.** `role="button"`,
+`tabindex="0"`, `aria-expanded` synced to the state it draws, an `aria-label`
+carrying the same sentence as the tooltip (the glyph is not a name), and an
+Enter/Space handler on the block that reaches the same toggle path as a click.
+Not a nicety since PR 4: with a phone's fan-outs folded by default this control
+is the **only** route to a session's agent rows, and a `<span>` with a click
+handler fires on neither key.
+
+Three details make it *usable* from a keyboard rather than merely reachable, all
+of them measured on the running panel:
+
+* **Focus survives every repaint.** `swapLivePanel` keeps the block and rebuilds
+  its children, so the focused twisty is destroyed and focus fell to `<body>` —
+  after a keyboard toggle *and* on every 10s poll while sitting on the control.
+  The swap now notes the focused twisty's **session** before it detaches and
+  re-focuses that session's control after. A session that left the payload gets
+  nothing back rather than having focus moved onto a neighbour.
+* **A held Space toggles once.** A native `<button>` activates Space on keyup;
+  this handler is on keydown, so `ev.repeat` is ignored — after `preventDefault`,
+  so a held key still cannot page the scrolling panel.
+* **`:focus-visible` draws the page's accent ring**, `outline-offset: -1px`
+  rather than the `+1px` the other rings use: the control sits at `.live-main`'s
+  left and top edges and that box clips, which cut two of the ring's four edges
+  at a positive offset (photographed at 393×852, both themes).
 
 A **collapsed** block keeps its `main loop` row and hides the subagent rows,
-plus one chip on the parent line: `3 agents · 2 running`, accented while anything
-runs and muted once nothing does. (Until live-uniform PR 2 collapsing took the
-main-loop row too, and the session's own model, count and sentence moved back up
-onto the parent line at a different x.) The chip is a **status indicator, not a
-second control** — it sits inside the parent row, so clicking it opens the session
-like the title beside it; the twisty is the only thing on the row that toggles.
+plus one chip on the parent line: `●●○ 3 agents · 2 running · $16.81`, accented
+while anything runs and muted once nothing does. (Until live-uniform PR 2
+collapsing took the main-loop row too, and the session's own model, count and
+sentence moved back up onto the parent line at a different x.) The chip is a
+**status indicator, not a second control** — it sits inside the parent row, so
+clicking it opens the session like the title beside it; the twisty is the only
+thing on the row that toggles. Default-closed on a phone is what puts it on
+screen most of the time, which is why it says three things rather than one:
+
+- **the pips** — one dot per agent, accent while it runs and **`--muted`** grey
+  once it has returned, so "2 of 3 still going" is read rather than subtracted.
+  The returned dot is `--muted` and not `--border` because a pip is a non-text
+  graphic carrying information: `--border` on `--panel` measures **1.33:1** in
+  dark and **1.36:1** in light, under WCAG's 3:1 floor, and below it `●●○`
+  degrades to `●●` — the chip reading as a *smaller* fan-out than it is.
+  `--muted` measures **5.61:1 / 4.93:1** and is the colour the chip already
+  speaks in when nothing is running.
+  **A fan-out over the 6-row cap draws no pips at all, by design**: capping the
+  run would be the chip claiming a fan-out is smaller than it is, so past the cap
+  the words carry it alone. `aria-hidden` — the words beside them say the same
+  thing.
+- **the words**, unchanged: `3 agents · 2 running`.
+- **the delegated cost** — the hidden rows' own `costUSD`, summed. It is a *fold*
+  of figures already on the page (each agent row draws its own in `.live-rail`),
+  not a new number. **Each row is rounded to whole cents before the sum**, so the
+  chip equals the column it stands in for: sum-then-round made three `$0.01` rows
+  read `$0.02` on the chip. The rounding is `formatUsd`'s **own output**
+  (`usdCentsDrawn`), not `Math.round(x * 100)`, which is a different rounding:
+  three agents at `0.145` drew `$0.15` on their rails and `$0.42` on the chip.
+  A **non-finite** cost is skipped rather than summed —
+  one `NaN` used to poison the reduce and erase the whole figure.
+  **Omitted entirely at zero**, never `$0.00` — an unpriced fan-out is the
+  ordinary reading (a host between ingests, an agent whose first status line has
+  not landed) and zero would be a claim. Rounding first is what makes that true
+  of a sub-cent fan-out too.
+  **It is not a share of the session's cost, and the tooltip does not say it
+  is.** It reads "the rows behind it cost $X in all". The parent rail's figure
+  comes off the **status-line heartbeat**; this sum is **ingested** per-agent
+  cost out of the transcripts — two pipelines with two lags, and no part/whole
+  relation between them. The tooltip used to claim one; measured on the real
+  panel the "part" was **$4.38** against a **$1.00** "whole", and a session whose
+  heartbeat carried no cost showed a delegated figure over a blank parent.
 
 The state behind it is a `Map<sessionId, boolean>`, and the map is the point:
 absent means *untouched, follow the default*, `true` and `false` mean the reader
@@ -787,7 +911,22 @@ twisty either, but still draws its `main loop` row (see the row shape above).
 **The twisty's column is on every session row**, though, whether or not that row
 has a control to put in it: a session with a tree gets the twisty, one without
 (including a folded ghost, and one between fan-out waves) gets an inert slot of
-the same 12px. Every session therefore starts at the same x and only real
+the same 12px — **28px at ≤560px**, where the twisty is the only way to reach a
+session's subagents at all and a 12px column is not a control a thumb can hit.
+The slot takes the width with it, so the panel keeps one left edge either way;
+the measured tap box there is **28 × 30px**, and every pixel of it toggles. The
+height is `align-self: stretch` over line 1's band plus an **asymmetric**
+padding/margin pair — **8px up, 1px down**. It shipped symmetric at 8px, a
+claimed 28 × 37, and the bottom 9px of that was a lie: `.live-main` **wraps** at
+this width, so the overhang reached into the wrapped line below, where
+`.live-main .live-title` is a later sibling and wins the hit test. Swept with
+`elementFromPoint` at 393px, a tap toggled to **dy=28** and **navigated from
+dy=29 to dy=41**. Upward there is nothing to collide with (the row's own padding
+band), so that half keeps its 8px; downward the box now stops at the 1px
+`row-gap`, i.e. the last pixel before the title's box. Not solved with a
+`z-index` — lifting the twisty over the title would lay an invisible bar across
+the title's own tap area on every wrapped row, which is the same defect pointing
+the other way. Every session therefore starts at the same x and only real
 children indent past it — the same rule the money rail applies to the right edge,
 and the same idiom the projects tree uses for its own twisty. While the column
 was conditional, a session that happened to be delegating sat 20px right of one
@@ -809,6 +948,15 @@ stays put at the twisty's column whatever the indent is — that is what makes i
 read as descending from the control — so the elbow's horizontal tick is what
 widens to reach the deeper rows.
 
+**None of that is drawn at ≤560px.** PR 4 sets `content: none` on both of
+`.live-kid`'s pseudo-elements there: the rule and its elbow spent ~30px of a
+393px screen restating a relation the panel already states twice — by the one
+indent step (36px at that width too), and by the child row's own dot and type
+colour. Three tellings of one relation is two too many where every pixel of the
+text column is contested, and the rail is the telling that costs a drawn line at
+the left edge of every row. The `.solo` marker above is therefore redundant *at
+that width only* — it is about a block with no twisty, this is about a screen.
+
 The block is also the **click target**, and that is not a detail. The panel is
 re-rendered every 10 s and `swapLivePanel` keeps the node of every session still
 present, copying the fresh children into it — so a block keeps the handler it
@@ -819,9 +967,10 @@ session rendered flat that later fans out would otherwise keep a "go to the
 session" handler and send every click on its new children to the parent. The
 handler routes **positively**, and **controls before links**, in this order:
 `[data-twisty]` opens or closes the session's tree (and navigates nowhere — it
-reads the state it is toggling off the element's own `data-twisty`, never
-recomputing it from the payload the block was born with, which the swap does not
-refresh), `[data-more]` toggles the cap,
+reads the state it is toggling off the element's own `data-twisty` and the
+default's agent half off `data-twisty-default-wide`, never recomputing either
+from the payload the block was born with, which the swap does not refresh; the
+default's *width* half it reads live, at the click), `[data-more]` toggles the cap,
 `[data-agent]` opens that agent's drill-down, `[data-parent-row]` opens the
 session, and anything else (a press that straddled a swap and released on the
 block itself) is **dropped**. The order is load-bearing: every branch matches
@@ -863,19 +1012,22 @@ parent-level **26px** (6px of row padding + the 12px twisty column + the 8px gap
 which lands exactly under the **state dot**) is kept in the sheet as the base of
 that cascade and as a **stated fallback**, not as a case anything renders today.
 
-**On a phone (≤560px) neither indent is re-cut** — the child's is `.live-kid`'s
-20px plus the same 14px, i.e. **34px**, and the parent-level fallback stays 26px.
-The two are measured from different origins and that is the whole trap, which is
-why the fallback's value is recorded rather than dropped: `.live-marks` is a
-*child* of the row, so its phone `padding-left: 20px` sits
-inside the row's own 6px and lands at 26px, level with the dot; `.live-say` is a
-*sibling* of the row, so the same 20px would put it at 20px — 6px **left** of the
-dot it is meant to line up under, which is a left edge that steps outward on the
-one line that is prose. Measured at 393px, when a parent-level sentence still
-existed: dot x=51, sentence x=51. Both **34px and 26px are measured from the
-block's own edge and are unchanged**; the absolute pair is not — the full-bleed
-frame moved every x on this panel 13px left, so the dot is now at 38 and the
-indented lines with it (see [the phone
+**On a phone (≤560px) the child's indent is the desktop's** since the phone
+campaign's PR 4 widened the twisty column there from 12px to 28px: every indent
+in that block is re-derived from it, so `.live-kid` is **36px** (28 + the row's
+8px gap) and the child's sentence is that plus the same 14px, i.e. **50px** —
+the same two numbers the desktop uses, arrived at independently. `.live-marks`
+and the title take the same 36px. The **parent-level fallback is not re-cut**,
+and the reason is now that *nothing renders it*: since live-uniform PR 2 no
+sentence exists at parent level. Were one emitted again it would want **42px**
+here (6px of row padding + 28 + 8) against the desktop's 26 — the two are
+measured from different origins, which is the trap this note exists for.
+`.live-marks` is a *child* of the row, so its `padding-left` sits inside the
+row's own 6px; `.live-say` is a *sibling*, so the same number lands 6px **left**
+of the dot it is meant to line up under, which is a left edge that steps outward
+on the one line that is prose. Measured at 393px: the twisty's box runs x=18–46,
+the parent dot and every indented line start at **x=54**, the child dot is at 54
+and its sentence's text at 62 (see [the phone
 layout](./dashboard.md#the-live-panel-is-full-bleed-and-only-the-live-panel)).
 
 **Clamped to two lines**, which is the one place this departs from every other

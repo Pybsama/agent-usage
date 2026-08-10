@@ -44,6 +44,44 @@ export function errorText(reason: unknown): string {
 }
 
 /**
+ * THE PHONE BREAKPOINT, spelled once for every place a script has to ask the
+ * question the stylesheet asks in CSS.
+ *
+ * It is `styles.ts`'s own `@media (max-width: 560px)` as a string, and
+ * `test/stylesheet.test.ts` refuses a second phone width in the sheet ("560px
+ * is the one phone breakpoint, not a drifting family of them") AND pins this
+ * constant against the sheet's own media list, so the two halves cannot drift
+ * apart silently.
+ *
+ * IT LIVES HERE RATHER THAN IN `webclient.ts` because `liveview.ts` reads it
+ * too — the live panel's twisty handler derives the block's default at TAP
+ * time, not at render time (see `liveRow`'s handler) — and `liveview.ts` may
+ * not import the entry point. This file is the no-cycle home the header above
+ * describes; it is the same resolution `getJSON` and `svgEl` got.
+ *
+ * Three callers today: `renderLimits` for the limits strip's ARIA, the two
+ * `renderLivePanel` call sites for the fan-out's default state, and the twisty
+ * handler for the tap-time default. Three copies of the literal is exactly how
+ * a fourth one gets written at 600.
+ */
+export const PHONE_MEDIA = "(max-width: 560px)";
+
+/**
+ * Is the viewport a phone's, by the sheet's own breakpoint? See `PHONE_MEDIA`.
+ *
+ * "NARROW" HERE MEANS A NARROW CSS VIEWPORT, not "a phone" — a desktop window
+ * dragged under 560px, or a zoomed-in one whose layout viewport falls under it,
+ * answers `true` and gets the phone's panel. That is accepted rather than
+ * worked around: it is exactly what the stylesheet does at the same width, and
+ * a JS half that disagreed with the CSS half about who is narrow would be worse
+ * than either answer. The word "phone" is kept because it is what the sheet's
+ * own block is called.
+ */
+export function phoneViewport(): boolean {
+  return window.matchMedia(PHONE_MEDIA).matches;
+}
+
+/**
  * What a subagent row is called when the store has no type for it — one spelling
  * shared by the gutter, the legend, the head summary, the tooltip and the drill-
  * down sheet's title, so the abbreviation the chart prints always has something

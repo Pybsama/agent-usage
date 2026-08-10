@@ -22,7 +22,7 @@
 // and stays with the poll loop in `webclient.ts`, which reaches back in through
 // `setLiveRepaint`.
 
-import { formatUsd, modelLabel } from "./format";
+import { formatUsd, modelLabel, usdCentsDrawn } from "./format";
 import { readPref, writePref } from "./pref";
 import {
   liveContextLeftPct,
@@ -39,6 +39,10 @@ import {
   MAX_SIGNAL_SKEW_MS,
   MAX_TOOL_RING,
 } from "./livestate";
+// The one width question this module asks, and it asks it in the CLICK HANDLER
+// rather than at render time — see `liveRow`'s twisty branch. It comes from
+// `webshared.ts` and not from `webclient.ts` because of the one-way rule above.
+import { phoneViewport } from "./webshared";
 
 // --- Payload types (mirrors of the server's JSON) ----------------------------
 
@@ -750,11 +754,20 @@ export function setLiveNarration(on: boolean): void {
  * The default costs nothing to be generous with because expansion does no work:
  * every agent row is already in the payload and already rendered by
  * `renderLivePanel`, so an open block fetches nothing an open block would not.
+ *
+ * `narrow` IS FORWARDED, NOT RE-DERIVED. This function's whole default half is
+ * `liveTreeDefaultOpen` below, and the width has to reach it: a widened
+ * `liveTreeExpanded` that called the one-argument form would answer "open" at
+ * phone width and undo the change it is part of.
  */
-export function liveTreeExpanded(sessionId: string, agents: LiveAgentRow[]): boolean {
+export function liveTreeExpanded(
+  sessionId: string,
+  agents: LiveAgentRow[],
+  narrow = false,
+): boolean {
   const chosen = liveTreeOpen.get(sessionId);
   if (chosen !== undefined) return chosen;
-  return liveTreeDefaultOpen(agents);
+  return liveTreeDefaultOpen(agents, narrow);
 }
 
 /**
@@ -763,11 +776,41 @@ export function liveTreeExpanded(sessionId: string, agents: LiveAgentRow[]): boo
  *
  * Split out because the toggle needs it too: a click that lands back on the
  * default deletes the entry instead of writing it, so an exact undo restores
- * "untouched" rather than pinning the block for the life of the session. It is
- * carried to the handler through the twisty's own `data-twisty-default` (this
- * render's answer), never recomputed from the closure's stale payload.
+ * "untouched" rather than pinning the block for the life of the session. Its
+ * WIDE arm is carried to the handler through the twisty's own
+ * `data-twisty-default-wide` (this render's desktop answer), never recomputed
+ * from the closure's stale payload; its NARROW arm is not carried at all,
+ * because the handler re-derives the width itself at tap time and the narrow
+ * answer is the constant `false`. See `toggleTwisty` in `liveRow`.
+ *
+ * A PHONE DEFAULTS CLOSED, WHATEVER IS RUNNING (the phone campaign's PR 4), and
+ * the argument is height rather than taste. Measured at 393x852 against
+ * `scripts/measure-live-row.ts --phone`: the corpus's two open fan-outs were
+ * 302px and 362px of a 752px screen, so ONE of them was most of the screen and
+ * the six-row panel summed to 1180px. A phone reader opens this panel to see
+ * WHICH sessions are alive, not what each one's third finder is running — and
+ * the collapsed chip beside the title says how many are behind it, which is the
+ * scan a thumb actually does. The reader's own tap still overrides it (see the
+ * persistence note in `liveRow`'s handler).
+ *
+ * `narrow` IS AN ARGUMENT, NOT A `matchMedia` CALL IN HERE, and that is the
+ * whole reason this function stays testable: one boolean is derived per render
+ * at the two `renderLivePanel` call sites in `webclient.ts` and threaded down,
+ * so a test pins the RENDER's width by passing it rather than by emulating a
+ * viewport. IT DEFAULTS TO TODAY'S ANSWER — every existing caller keeps the
+ * desktop behaviour it had, and a desktop render's answer is unchanged by
+ * construction.
+ *
+ * EXACTLY ONE CALLER IN `liveRow` PASSES IT: the tree decision, through
+ * `liveTreeExpanded`. `liveTwisty` makes a second, independent call and passes
+ * NOTHING, on purpose — what it writes into the DOM is the width-independent
+ * answer, and the handler recombines it with a fresh `phoneViewport()`. That
+ * asymmetry replaced a "both callers must pass the same value" rule, which was
+ * true of the render and silently false of a reader who rotated the phone
+ * between the render and the tap.
  */
-export function liveTreeDefaultOpen(agents: LiveAgentRow[]): boolean {
+export function liveTreeDefaultOpen(agents: LiveAgentRow[], narrow = false): boolean {
+  if (narrow) return false;
   return agents.some((a) => a.state === "running");
 }
 
@@ -894,11 +937,37 @@ function agentAge(a: LiveAgentRow, nowMs: number): string {
  * from agents that have long since finished. This element is rebuilt on every
  * render, so what it says is always this render's answer.
  *
- * It carries THE DEFAULT alongside the current state (`data-twisty-default`),
- * for the same staleness reason: the handler deletes the reader's entry when a
- * toggle lands back on what an untouched block would have drawn, and that
- * comparison has to be made against THIS render's agents rather than the ones
- * the closure was born with.
+ * It carries THE DEFAULT alongside the current state, for the same staleness
+ * reason: the handler deletes the reader's entry when a toggle lands back on
+ * what an untouched block would have drawn, and that comparison has to be made
+ * against THIS render's agents rather than the ones the closure was born with.
+ *
+ * BUT THE ATTRIBUTE IS `data-twisty-default-wide`, AND THE WIDTH IS NOT IN IT.
+ * It shipped as `data-twisty-default` — this render's EFFECTIVE default, phone
+ * answer included — and that made the attribute stale in a second dimension the
+ * agents' staleness argument does not cover: a rotation between the render and
+ * the tap writes exactly the pin the exact-undo rule exists to prevent. Both
+ * directions were executed. Rendered on a phone (default closed) and rotated to
+ * a desktop, a tap to open compares against "closed", is recorded as `true`,
+ * and pins forever-open a block whose default was open anyway. Rendered on a
+ * desktop (default open) and rotated to a phone, a tap to close compares
+ * against "open", and writes the `false` pin the phone is documented as being
+ * unable to write.
+ *
+ * So this element carries only the WIDTH-INDEPENDENT half — the desktop
+ * answer, `liveTreeDefaultOpen(agents)` — and the handler puts the width back
+ * on at TAP TIME (`phoneViewport()`), where the narrow default is
+ * unconditionally closed. What is stale-prone (the agents) is in the DOM; what
+ * is cheap and must be current (the viewport) is read at the click. Neither
+ * half is a render-time snapshot of the other's dimension.
+ *
+ * IT IS A BUTTON TO THE KEYBOARD AND TO AT, and since the phone campaign's PR 4
+ * that is not a nicety: at <= 560px a fan-out defaults CLOSED, so this control
+ * is the ONLY route to a session's agent rows — a bare `<span>` with a click
+ * handler would have made them unreachable without a pointer. `role="button"`,
+ * `tabindex="0"`, `aria-expanded` and the Enter/Space handler in `liveRow` are
+ * the four halves of one control. Same move `renderLimits` makes on the limits
+ * cards at the same width, for the same reason.
  *
  * The glyph matches the idle fold's summary marker (▸ / ▾) — the same gesture
  * one level down, so it should not look like a different one.
@@ -907,19 +976,32 @@ function agentAge(a: LiveAgentRow, nowMs: number): string {
  * six rows and a `+6 more`, so promising twelve rows would be a promise the
  * block does not keep.
  */
-function liveTwisty(expanded: boolean, agentCount: number, defaultOpen: boolean): HTMLElement {
+function liveTwisty(expanded: boolean, agentCount: number, defaultOpenWide: boolean): HTMLElement {
   const tw = el("span", { class: "live-twisty" }, expanded ? "▾" : "▸");
   tw.dataset.twisty = expanded ? "open" : "closed";
-  tw.dataset.twistyDefault = defaultOpen ? "open" : "closed";
+  tw.dataset.twistyDefaultWide = defaultOpenWide ? "open" : "closed";
+  tw.setAttribute("role", "button");
+  tw.setAttribute("tabindex", "0");
+  tw.setAttribute("aria-expanded", expanded ? "true" : "false");
   const subs = `${agentCount} subagent${agentCount === 1 ? "" : "s"}`;
   tw.title = expanded
     ? `collapse this session — its ${subs} become a count on this line`
     : `expand this session's ${subs}`;
+  // The tooltip is also the ACCESSIBLE NAME here. A `role="button"` whose only
+  // content is "▸" announces as "▸ button" — the glyph is the whole of its
+  // visible label, and it is not a word. `aria-label` rather than a visually
+  // hidden span: the title says the same thing to a pointer, so two spellings
+  // of one sentence would be the drift this file argues against everywhere else.
+  tw.setAttribute("aria-label", tw.title);
   return tw;
 }
 
 /**
- * The twisty's EMPTY SLOT: the same 12px column on a session that has no tree.
+ * The twisty's EMPTY SLOT: the same column on a session that has no tree — 12px
+ * on a desktop, and 28px at phone width, where PR 4 widened the control into a
+ * tap target and this slot inherits the widening (`.live-twisty.empty`
+ * overrides only `pointer-events`). "The same column" is the invariant; the
+ * number is the sheet's, and it is two numbers.
  *
  * Every parent line in this panel gets one of these two elements, and that is
  * the whole point. The twisty was appended CONDITIONALLY when it shipped, so a
@@ -962,14 +1044,17 @@ function liveTwistySlot(): HTMLElement {
 }
 
 /**
- * The collapsed block's one chip: `3 agents · 2 running`.
+ * The collapsed block's one chip: `●●○ 3 agents · 2 running · $16.81`.
  *
  * A STATUS INDICATOR, not a second control. The twisty toggles; this says what
  * is behind it, and a click on it navigates to the session like a click on the
  * title beside it — which is what the handler's positive routing does with any
  * target that is neither a control nor a child row, since it sits inside
  * `[data-parent-row]`. Two adjacent things that toggle, one of which also looks
- * like a label, is how a reader learns not to trust either.
+ * like a label, is how a reader learns not to trust either. THE PHONE CAMPAIGN
+ * DID NOT REVERSE THAT: PR 4 makes this chip the ordinary sight on a phone (a
+ * fan-out defaults closed there — see `liveTreeDefaultOpen`), which is a reason
+ * to make it say MORE, not a reason to make it a second control.
  *
  * TWO VOICES, and the split is the running count. While anything is still
  * running the chip is drawn in the accent the working dot uses — it is standing
@@ -977,22 +1062,105 @@ function liveTwistySlot(): HTMLElement {
  * nothing is, it drops to the muted/border pair: collapsed is the DEFAULT for a
  * fan-out that has entirely returned, so most of these chips are history, and
  * history in the panel's live colour would make every collapsed block look busy.
+ *
+ * THE PIPS ARE THE RUNNING SPLIT AS A SHAPE (phone PR 4): one dot per agent,
+ * accent for running and border for returned, ahead of the words. `2 running`
+ * of `3 agents` is two numbers a reader has to subtract; `●●○` is the same fact
+ * at a glance, in 21px for a three-agent fan-out (three 5px dots and two 3px
+ * gaps — 27px with the wrapper's own right margin), which is what a folded row
+ * has to spend. They are drawn only up to `LIVE_AGENT_ROW_MAX`, which is the
+ * number of agent rows an open block draws BEFORE its `+N more` — an expanded
+ * block goes to `LIVE_AGENT_EXPANDED_MAX` — because above the cap the dots stop
+ * being countable and a capped run of them would be the chip claiming a fan-out
+ * is smaller than it is. The words carry it from there, unchanged.
+ *
+ * THE COST IS THE HIDDEN ROWS' OWN, SUMMED (phone PR 4), and it is FOLDING
+ * rather than new vocabulary: every agent row already draws its `costUSD` in
+ * `.live-rail`, and closing the block takes those figures off the screen. Read
+ * it as "the rows behind this twisty cost this much, added up" and nothing
+ * else. Omitted entirely at zero: an unpriced fan-out (a host between ingests,
+ * an agent that has cost nothing yet) must not read `$0.00`, which is a claim
+ * rather than a blank.
+ *
+ * IT IS NOT A SHARE OF THE PARENT'S NUMBER, and the tooltip must never say it
+ * is. The chip once ended "$1.00 of this session's cost is theirs", and those
+ * two figures come from DIFFERENT SOURCES that are not in a part/whole
+ * relation: the parent rail's `sessionCostUSD` is the STATUS LINE's, delivered
+ * by the heartbeat, while this sum is INGESTED per-agent cost out of the
+ * transcripts. Measured on the real panel, the part exceeded the whole ($4.38
+ * of agents against a $1.00 session), and a session whose heartbeat carries no
+ * cost at all showed a delegated figure over a blank parent. Two lags, two
+ * pipelines, one arithmetic claim that holds only by luck.
+ *
+ * ROUNDED PER AGENT, THEN SUMMED — in whole cents, which is the unit the rows
+ * are read in. Summing first and rounding once made the chip disagree with the
+ * rows it folds: three agents drawn as `$0.01` each summed to `$0.02` on the
+ * chip, and a reader who opens the block to check finds three ones. Rounding
+ * each row the way `formatUsd` will draw it and adding the cents makes the chip
+ * EQUAL to the column it stands in for, by construction. It also fixes the
+ * `$0.00` the note above forbids: a fan-out of three tenth-of-a-cent agents
+ * used to be `> 0` and render as `$0.00`; in cents it is 0 and renders as
+ * nothing.
+ *
+ * AND "THE WAY `formatUsd` WILL DRAW IT" IS ITS OUTPUT, NOT AN ARITHMETIC COPY
+ * OF IT (fix round). This was `Math.round(a.costUSD * 100)`, which is a
+ * DIFFERENT rounding: three agents at 0.145 drew `$0.15` each on their rails and
+ * $0.42 on the chip, because `0.145 * 100` is 14.499999999999998 while
+ * `toLocaleString` rounds the shortest round-tripping decimal. `usdCentsDrawn`
+ * reads the cents back off the drawn string, so the equality this docblock
+ * claims is the one the reader can check by eye. See its note in `format.ts` for
+ * why `toFixed(2)` is not the fix either.
+ *
+ * NON-FINITE COSTS ARE SKIPPED, NOT SUMMED. One `NaN` in a payload poisons a
+ * `reduce` and the whole `> 0` gate goes false, so a single bad agent silently
+ * ERASED a $0.42 figure rather than mis-stating it — measured. The rest of the
+ * fan-out is still true, so the rest of the fan-out is what is drawn. (The wire
+ * type is `number` and the server derives it from `costForTokens`, so this is a
+ * guard against a payload gone wrong, not a second reading of the field. The
+ * agent row's own rail takes the same view: see `liveAgentRow`.)
  */
 function liveAgentsSummary(agents: LiveAgentRow[]): HTMLElement {
   const running = agents.filter((a) => a.state === "running").length;
   const many = agents.length !== 1;
-  const chip = el(
-    "span",
-    { class: running ? "live-agents-sum" : "live-agents-sum idle" },
-    `${agents.length} agent${many ? "s" : ""} · ${running} running`,
+  const chip = el("span", { class: running ? "live-agents-sum" : "live-agents-sum idle" });
+  if (agents.length <= LIVE_AGENT_ROW_MAX) {
+    // ONE WRAPPER, not N loose spans: the chip's own box is nowrap and its text
+    // is a sibling, so the pips need a single flex item of their own for the
+    // gap between them to be theirs rather than the chip's letter-spacing.
+    const pips = el("span", { class: "live-agents-pips" });
+    for (const a of agents) {
+      pips.append(el("span", { class: a.state === "running" ? "live-pip" : "live-pip done" }));
+    }
+    // `aria-hidden`: the words right beside it say the same thing, and a run of
+    // six unlabelled dots announced one by one is noise, not information.
+    pips.setAttribute("aria-hidden", "true");
+    chip.append(pips);
+  }
+  chip.append(`${agents.length} agent${many ? "s" : ""} · ${running} running`);
+  // Summed over EVERY agent, running and returned alike: what the closed block
+  // is hiding is all of them, and a returned agent's cost is the part of the
+  // total that is already final. In CENTS, per agent, for the reasons in the
+  // docblock — the chip has to equal the column of rows it folds.
+  const cents = agents.reduce(
+    (sum, a) => (Number.isFinite(a.costUSD) ? sum + usdCentsDrawn(a.costUSD) : sum),
+    0,
   );
+  const delegated = cents / 100;
+  if (cents > 0) {
+    chip.append(el("span", { class: "live-agents-cost" }, ` · ${formatUsd(delegated)}`));
+  }
   const see = many ? "see them as rows" : "see it as a row";
   chip.title =
-    running > 0
+    (running > 0
       ? `this session has ${running} of ${agents.length} subagent${many ? "s" : ""} ` +
         `still running — open the twisty to ${see}`
       : `this session's ${agents.length} subagent${many ? "s" : ""} ` +
-        `${many ? "have all returned" : "has returned"} — open the twisty to ${see}`;
+        `${many ? "have all returned" : "has returned"} — open the twisty to ${see}`) +
+    // WHAT THE FIGURE IS, NOT WHAT FRACTION OF ANYTHING IT IS. See the
+    // docblock: the parent's cost comes off the heartbeat and this comes out of
+    // the transcripts, so "of this session's cost" was a part/whole claim about
+    // two unrelated numbers — and the part was measured exceeding the whole.
+    (cents > 0 ? `. the ${many ? "rows" : "row"} behind it cost ${formatUsd(delegated)} in all` : "");
   return chip;
 }
 
@@ -1461,9 +1629,14 @@ function liveMainRow(
   row.append(liveRail());
   kid.append(row);
   // THE SENTENCE, under the row and INSIDE the same `.live-kid` — so it inherits
-  // the child column's indent (36px, 20px on a phone) and adds its own 14px on
-  // top of it, and the tree's own elbow at `left: 13px` runs down past it to the
-  // agent rows below rather than stopping at a gap.
+  // the child column's indent (36px at EVERY width since the phone campaign's
+  // PR 4, which re-derived the phone's own indent from the widened twisty and
+  // landed on the desktop's number; it was 20px there before) and adds its own
+  // 14px on top of it. On a desktop the tree's own elbow at `left: 13px` runs
+  // down past it to the agent rows below rather than stopping at a gap; at
+  // phone width there is no elbow to run — PR 4 dropped the rail in that block
+  // (`content: none` on both pseudo-elements), leaving the indent step and the
+  // child's own dot colour to say the same thing.
   //
   // ITS OWN `data-parent-row`, not the row's: the sentence is a SIBLING of the
   // row, so `closest()` from a click on it finds nothing the row carries. See
@@ -1656,10 +1829,19 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
   // as a session that has, one line up and one size down. Muting only the
   // parent gave two `$0.00`s in one column two different emphases, which reads
   // as a difference in the numbers rather than a difference in the rows.
+  //
+  // AND A NON-FINITE COST IS A ZERO HERE, which is the fix round making one
+  // story out of two. `formatUsd` already draws a `NaN` or a `null` as `$0.00`
+  // — it guards `Number.isFinite` on the way in — but `=== 0` was false for
+  // exactly those values, so the one row in the column with no real figure was
+  // the one drawn at full emphasis. The chip above skips them for the same
+  // reason, one level up (see `liveAgentsSummary`): the wire type is `number`,
+  // this is what both readers do when a payload disagrees.
+  const priced = Number.isFinite(a.costUSD) && a.costUSD !== 0;
   row.append(
     liveRail(
       railCell(
-        a.costUSD === 0 ? "live-cost live-kcost zero" : "live-cost live-kcost",
+        priced ? "live-cost live-kcost" : "live-cost live-kcost zero",
         formatUsd(a.costUSD),
         "this subagent's cost so far",
       ),
@@ -1765,10 +1947,108 @@ export function liveRow(
    * rows and to nothing else.
    */
   prevProject: string | null = null,
+  /**
+   * Is this render a PHONE render (<= 560px, the sheet's own breakpoint)?
+   * Derived once per render by `webclient.ts` and threaded down — see
+   * `liveTreeDefaultOpen`, which is the only thing on this row that reads it.
+   *
+   * EXACTLY ONE CALL SITE BELOW TAKES IT: the tree decision. `liveTwisty`'s
+   * `liveTreeDefaultOpen` call deliberately does not, because what it writes
+   * into the DOM has to survive a rotation — the handler recombines it with a
+   * live `phoneViewport()` at the tap. See `toggleTwisty`.
+   */
+  narrow = false,
 ): HTMLElement {
   const block = el("div", { class: "live-row" });
   block.dataset.session = s.sessionId;
   const sessionHash = "#/session/" + encodeURIComponent(s.sessionId);
+  /**
+   * THE TWISTY'S ONE TOGGLE PATH, shared by the pointer and the keyboard.
+   *
+   * A FUNCTION rather than two copies because the exact-undo rule below is the
+   * subtle part of this row and a second transcription of it is a second thing
+   * to keep true. Enter and Space reach it through `block.onkeydown`.
+   *
+   * IT READS THE STATE OFF THE ELEMENT rather than recomputing it from `s`:
+   * this closure holds the payload the block was born with, which the 10s swap
+   * does not refresh, so a default recomputed here would be derived from agents
+   * that may have finished several polls ago. The twisty is rebuilt every
+   * render, so what it says is always the current one.
+   *
+   * AN EXACT UNDO IS AN UNDO. Writing the new state unconditionally made the
+   * state one-way: collapse then re-open turned "untouched" into a standing
+   * `true`, and there was no gesture left that returned the block to following
+   * the default — so a block the reader opened once kept drawing its finished
+   * fan-out for days. When the new state equals what an untouched block would
+   * draw RIGHT NOW, the entry is DELETED instead.
+   *
+   * AND "RIGHT NOW" IS TWO READS, NOT ONE, which is the fix round's correction.
+   * The agents' half is `data-twisty-default-wide`, written by `liveTwisty` at
+   * the last render (see its note for why it cannot be recomputed here); the
+   * WIDTH's half is `phoneViewport()`, read at this instant, because a viewport
+   * can change between a render and a tap and a stale copy of it writes exactly
+   * the pins this rule exists to prevent. At phone width the default is closed
+   * whatever the agents are doing — that is `liveTreeDefaultOpen`'s narrow arm,
+   * restated here as the constant it is.
+   *
+   * ON A PHONE THE UNDO RULE IS THEREFORE ONE-SIDED, and it is a property of
+   * the default rather than of this function: an untouched fan-out is CLOSED at
+   * <= 560px, so a tap to OPEN is against the default and is recorded, while a
+   * tap to close IS the default and deletes the entry. THE ONLY PIN A PHONE CAN
+   * WRITE IS `true` — "I opened this one" — and with the width read at tap time
+   * that is now true of a rotated reader too. It is cleared by the same two
+   * things every other entry is: the session leaving the payload
+   * (`pruneLiveExpansion`) and the wave boundary below, which fires the first
+   * interval the fan-out reports no agents at all. Until then it FOLLOWS THE
+   * READER TO A DESKTOP, where it is invisible while anything is still running
+   * (open is the default there too) and visible once everything has returned.
+   */
+  const toggleTwisty = (twisty: HTMLElement): void => {
+    const want = twisty.dataset.twisty !== "open";
+    const def = phoneViewport() ? false : twisty.dataset.twistyDefaultWide === "open";
+    if (want === def) liveTreeOpen.delete(s.sessionId);
+    else liveTreeOpen.set(s.sessionId, want);
+    liveRepaint();
+  };
+  /**
+   * ENTER AND SPACE, on the one control this panel has.
+   *
+   * `role="button"` is a promise (`liveTwisty` makes it), and the promise
+   * includes the keys: a native `<button>` fires `click` on both, a `<span>`
+   * fires it on neither. Without this the twisty is pointer-only — and since
+   * PR 4 folded a phone's fan-outs by default it is the only route to a
+   * session's agent rows, so pointer-only would mean unreachable.
+   *
+   * ON THE BLOCK, not on the twisty: the twisty is rebuilt every render and the
+   * block is not (`swapLivePanel` keeps the node and replaces its contents), so
+   * a per-element listener would have to be re-attached four times a minute.
+   * That is the same reason `onclick` sits here.
+   *
+   * `preventDefault` ON SPACE is what stops the panel — a scroll container
+   * since the 460px cap — from paging down under the reader as they open a
+   * block.
+   */
+  block.onkeydown = (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const t = ev.target as HTMLElement | null;
+    if (!t || typeof t.closest !== "function") return;
+    const twisty = t.closest<HTMLElement>("[data-twisty]");
+    if (!twisty) return;
+    ev.preventDefault();
+    // HELD KEYS DO NOT FIRE A CONTROL. A native `<button>` activates Space on
+    // KEYUP, so holding it never repeats; this handler is on keydown (which is
+    // where Enter's own activation is), so an autorepeating Space would toggle
+    // the block at the OS repeat rate — tens of full panel repaints, ending on
+    // whichever parity the reader let go on. `ev.repeat` is the one-line
+    // equivalent of the native keyup rule.
+    //
+    // AFTER `preventDefault`, not before: a held Space that returned early
+    // without it would page the panel — a scroll container since the 460px cap —
+    // down under the reader on every repeat but the first, which is the exact
+    // default this handler exists to suppress.
+    if (ev.repeat) return;
+    toggleTwisty(twisty);
+  };
   block.onclick = (ev) => {
     const t = ev.target as HTMLElement | null;
     if (!t || typeof t.closest !== "function") return;
@@ -1779,26 +2059,12 @@ export function liveRow(
     // testing `[data-agent]` first would navigate away from a button whose only
     // job is to toggle. A control must never be a link, at any nesting depth.
     //
-    // THE PER-SESSION TWISTY (PR 4). It reads the state it is toggling off the
-    // ELEMENT rather than recomputing it from `s`: this closure holds the
-    // payload the block was born with, which the 10s swap does not refresh, so
-    // a default recomputed here would be derived from agents that may have
-    // finished several polls ago. The twisty itself is rebuilt every render.
-    //
-    // AN EXACT UNDO IS AN UNDO. Writing the new state unconditionally made the
-    // state one-way: collapse then re-open turned "untouched" into a standing
-    // `true`, and there was no gesture left that returned the block to
-    // following the default — so a block the reader opened once kept drawing
-    // its finished fan-out for days. When the new state equals what an
-    // untouched block would draw right now, the entry is DELETED instead.
-    // (`data-twisty-default` is this render's default, written by `liveTwisty`;
-    // recomputing it from `s` here would read agents that finished long ago.)
+    // THE PER-SESSION TWISTY (PR 4), whose whole rule lives in `toggleTwisty`
+    // above — the keyboard reaches the same function, and the exact-undo rule
+    // is stated once there.
     const twisty = t.closest<HTMLElement>("[data-twisty]");
     if (twisty) {
-      const want = twisty.dataset.twisty !== "open";
-      if (want === (twisty.dataset.twistyDefault === "open")) liveTreeOpen.delete(s.sessionId);
-      else liveTreeOpen.set(s.sessionId, want);
-      liveRepaint();
+      toggleTwisty(twisty);
       return;
     }
     if (t.closest("[data-more]")) {
@@ -1844,7 +2110,7 @@ export function liveRow(
   // fold's entire job, and a child row inside it would defeat it.
   const agents = sortLiveAgents(s.agents ?? []);
   const nests = !folded && agents.length > 0;
-  const tree = nests && liveTreeExpanded(s.sessionId, agents);
+  const tree = nests && liveTreeExpanded(s.sessionId, agents, narrow);
 
   // THE WAVE BOUNDARY, and both kinds of expansion state are reset on it.
   //
@@ -1898,6 +2164,12 @@ export function liveRow(
   // `.live-main` rather than as a fourth cell of the parent row so the
   // three-cell structure PR 3 established (who / what qualifies / the numbers)
   // is not widened by a control.
+  // `narrow` DELIBERATELY DOES NOT GO INTO THIS CALL, and that is the fix
+  // round's correction rather than an oversight. What the twisty writes into
+  // the DOM is the WIDTH-INDEPENDENT half of the default — the desktop answer —
+  // because the handler puts the width back on at tap time, where a rotation
+  // cannot have gone stale under it. See `liveTwisty` for the two pins the
+  // render-time version wrote, and `toggleTwisty` for the read that replaces it.
   main.append(
     nests ? liveTwisty(tree, agents.length, liveTreeDefaultOpen(agents)) : liveTwistySlot(),
   );
@@ -2341,8 +2613,11 @@ export function liveRow(
   // `.solo` MARKS A BLOCK WITH NO AGENTS, and it is a marker for the stylesheet
   // rather than a style in itself. `.live-kid`'s connector (`::before`/`::after`
   // at left:13px) is drawn as descending FROM THE TWISTY, and a session with no
-  // agents has no twisty — only `liveTwistySlot`'s inert 12px — so on that block
-  // the rule would hang off nothing. The class is what the sheet keys on because
+  // agents has no twisty — only `liveTwistySlot`'s inert column, 12px wide on a
+  // desktop and 28px at phone width since PR 4 — so on that block the rule
+  // would hang off nothing. (At phone width there is no connector to hang at
+  // all: PR 4 sets `content: none` on both pseudo-elements there, which makes
+  // this class redundant AT THAT WIDTH ONLY.) The class is what the sheet keys on because
   // CHILD COUNT CANNOT TELL THE TWO APART: a collapsed block with agents also
   // renders exactly one `.live-kid`, and there the connector is right. The 36px
   // indent stays either way — it is what puts a solo session's model, count and
@@ -2413,8 +2688,23 @@ export function liveRow(
  * still renders every 10s forever. Listing them flat buries the two sessions
  * that are actually doing something, so anything idle longer than 30 minutes
  * collapses into one expandable line per host.
+ *
+ * `narrow` IS THE PANEL'S ONE WIDTH-AWARE DECISION, and it is a PARAMETER
+ * rather than a `matchMedia` call in here (phone campaign PR 4). Everything
+ * else this panel does at phone width is CSS; the fan-out's default state
+ * cannot be, because a `display: none` on the agent rows would leave the twisty
+ * saying "open" and the reader with no gesture that changes anything. So the
+ * one boolean is derived at the two call sites in `webclient.ts` — the same
+ * `(max-width: 560px)` query `renderLimits` already reads, once per render, for
+ * the same reason it gives — and threaded through `liveRow` to
+ * `liveTreeDefaultOpen`. It DEFAULTS FALSE so every existing caller, the tests
+ * included, keeps the desktop answer it had.
  */
-export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement | null {
+export function renderLivePanel(
+  l: Live | null,
+  lim: Limits | null,
+  narrow = false,
+): HTMLElement | null {
   // Pruning happens HERE, above the guard, and against the whole payload: the
   // guard below is the normal overnight outcome, so anything pruned inside the
   // per-host loop is pruned only on the nights it doesn't matter.
@@ -2695,7 +2985,7 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
     // tree puts child lines between the two labels).
     let prevProject: string | null = null;
     for (const s of live) {
-      const block = liveRow(s, nowMs, lim, false, attachBase, prevProject);
+      const block = liveRow(s, nowMs, lim, false, attachBase, prevProject, narrow);
       panel.append(block);
       // A BLOCK WITH CHILD ROWS BREAKS THE RUN — and since live-uniform PR 2
       // every live block has them, so ON THIS ARM THE SUPPRESSION HAS STOOD
@@ -2757,7 +3047,11 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
       });
       let prevFoldedProject: string | null = null;
       for (const s of folded) {
-        fold.append(liveRow(s, nowMs, lim, true, attachBase, prevFoldedProject));
+        // Passed for uniformity rather than for effect: a folded ghost has
+        // `nests === false`, so it draws no twisty and never reaches the
+        // default. One call shape for both arms is cheaper to keep true than a
+        // second one that is right only while the fold stays flat.
+        fold.append(liveRow(s, nowMs, lim, true, attachBase, prevFoldedProject, narrow));
         prevFoldedProject = s.project ? projectLabel(s.project) : "—";
       }
       panel.append(fold);
@@ -2803,8 +3097,34 @@ export function renderLivePanel(l: Live | null, lim: Limits | null): HTMLElement
  * delete a row from the page. So a duplicated id is dropped from the keep map
  * entirely: both rows render fresh, both are clickable, and the only thing lost
  * is the element identity of a session the payload is already lying about.
+ *
+ * AND THE KEYBOARD'S PLACE SURVIVES IT TOO (phone PR 4 fix round). The BLOCK
+ * keeps its identity here; the twisty inside it does NOT — `replaceChildren`
+ * destroys the focused element, and a destroyed element takes focus to `<body>`.
+ * Measured on the real panel: after toggling a twisty with Enter, and again on
+ * EVERY 10s poll while merely sitting on one, `document.activeElement` was
+ * `BODY` — so a keyboard reader lost the panel four times a minute, and the one
+ * gesture that proves the control works (open it, then close it again) had to be
+ * re-Tabbed to. The twisty is the only control this panel has and since PR 4 the
+ * only route to a phone's agent rows, so this is the difference between "keyboard
+ * reachable" and "keyboard usable". Noted by SESSION rather than by element, for
+ * the same reason everything else here is: the element is gone by the time the
+ * new one exists, and the session id is what the two have in common. A session
+ * that left the payload gets no focus back — there is nothing to focus, and
+ * moving it to a neighbouring row would be a worse lie than dropping it.
  */
 export function swapLivePanel(oldPanel: HTMLElement, next: HTMLElement): void {
+  // Read BEFORE anything is detached: `activeElement` is `body` the moment the
+  // focused node leaves the document. `[data-twisty]` rather than `.live-twisty`
+  // is the same selector the block's click and key handlers route on — the empty
+  // slot carries the class but no attribute, no role and no tabindex, so it can
+  // never be the active element anyway.
+  const active = oldPanel.ownerDocument?.activeElement as HTMLElement | null;
+  const refocus =
+    active && typeof active.closest === "function" && oldPanel.contains(active)
+      ? (active.closest<HTMLElement>("[data-twisty]")?.closest<HTMLElement>("[data-session]")
+          ?.dataset.session ?? null)
+      : null;
   const keep = new Map<string, HTMLElement>();
   const seen = new Set<string>();
   for (const r of oldPanel.querySelectorAll<HTMLElement>(".live-row[data-session]")) {
@@ -2830,4 +3150,16 @@ export function swapLivePanel(oldPanel: HTMLElement, next: HTMLElement): void {
     fresh.replaceWith(existing);
   }
   oldPanel.replaceWith(next);
+  // AFTER the new panel is in the document: focusing a detached element is a
+  // no-op in every browser, and the kept blocks only rejoin the page on the line
+  // above. `preventScroll` because the caller restores `scrollTop` immediately
+  // after this returns (see `repaintLive`) — a focus that scrolled the panel
+  // would be undone one statement later anyway, and would fight the reader.
+  if (refocus !== null) {
+    for (const r of next.querySelectorAll<HTMLElement>(".live-row[data-session]")) {
+      if (r.dataset.session !== refocus) continue;
+      r.querySelector<HTMLElement>("[data-twisty]")?.focus({ preventScroll: true });
+      break;
+    }
+  }
 }

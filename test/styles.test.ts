@@ -25,8 +25,12 @@ import { stylesheet } from "../src/styles";
  *    rules between the old and new position are silently RE-SCOPED — swallowed
  *    into the preceding block. This is the quiet one.
  *
- * MEASURED on this sheet (2026-08-09, 616 unique selectors, 711 declared
- * instances, 682 blocks of which 21 are at-rules):
+ * MEASURED on this sheet (2026-08-10, 640 unique selectors, 736 declared
+ * instances, 692 blocks of which 21 are at-rules — re-counted in the phone
+ * campaign PR 4 fix round, where the previous record's 616/711/682 was found to
+ * be three PRs behind. These are the SIZE of the population the mutations below
+ * were run against, not thresholds: nothing fails when they move, which is
+ * exactly why they go stale, so re-count them whenever this header is edited):
  *  - an early or middle STYLE RULE `}` DELETED -> Bun.build fails; every
  *    selector goes missing. Caught by the round-trip (and by three others).
  *  - the very LAST `}` deleted     -> the block is auto-closed at EOF, the
@@ -321,7 +325,7 @@ describe("the extracted stylesheet is structurally intact", () => {
     //
     // Indentation is the only evidence in the file that is NOT derived from the
     // braces: it records where the author believed the rule lived. Two spaces
-    // per level, 680 of the sheet's 682 blocks open their own line, and on the
+    // per level, 690 of the sheet's 692 blocks open their own line, and on the
     // healthy sheet the two agree exactly. Under the mutation above the three
     // `.seg` rules sit at indent 2 while the walk has them at depth 1.
     //
@@ -357,7 +361,7 @@ describe("the extracted stylesheet is structurally intact", () => {
     // Cheap, and it protects the round-trip's arithmetic: if `.x::before` and a
     // legacy `.x:before` ever both appeared, normalize() would fold them into
     // one key and one of them could then go missing unnoticed. 0 collisions
-    // among 711 declared instances today.
+    // among 736 declared instances today.
     expect(new Set(SHEET.raw).size).toBe(new Set(SHEET.keys.map(bareSelector)).size);
   });
 

@@ -188,6 +188,8 @@ import {
   LONE_HIGH_SURROGATE_END,
   MAIN_AGENT,
   MAIN_LOOP_LABEL,
+  PHONE_MEDIA,
+  phoneViewport,
   svgEl,
   type RecentModelSeries,
 } from "./webshared";
@@ -941,7 +943,7 @@ function renderLimits(l: Limits): HTMLElement {
   // resize across 560px leaves the attributes stale until the next refresh —
   // the handlers below are viewport-independent, so the control itself keeps
   // working across the resize either way.
-  const phone = window.matchMedia("(max-width: 560px)").matches;
+  const phone = phoneViewport();
   if (phone)
     for (const card of openable) {
       card.setAttribute("role", "button");
@@ -3578,7 +3580,19 @@ async function renderRoute(): Promise<void> {
     // newer route below, and publishing the node before that check left
     // `liveNode` pointing at a detached panel, so the next refreshLive found
     // nothing connected and prepended a SECOND live panel.
-    const livePanel = renderLivePanel(liveData, limits);
+    // `phoneViewport()` READ HERE, at the render, and not stored: this is the
+    // full route render, and the panel's own repaint reads it again below
+    // (`repaintLive`). A rotation or a resize across 560px is picked up by the
+    // `PHONE_MEDIA` change listener in `mount()` — which repaints immediately
+    // and ungated — so this read never has to be the current one for long.
+    //
+    // WHAT IS STILL DEFERRED, said honestly: the twisty's own comparison. That
+    // one is not deferred at all — `toggleTwisty` in `liveview.ts` reads the
+    // width at the tap. And the LIMITS strip's ARIA still is: `renderLimits`
+    // sets its roles at render time and nothing repaints it on a crossing, so
+    // that trade (stated in its own comment) stands, unchanged and separate
+    // from this one.
+    const livePanel = renderLivePanel(liveData, limits, phoneViewport());
     topRow.append(
       ...(livePanel ? [livePanel] : []),
       // The other half of `.row-top`, and the overview owns `seriesError`.
@@ -6540,6 +6554,36 @@ export function mount(): void {
     if (!location.hash && !document.hidden) void refreshLive();
   }, LIVE_POLL_MS);
 
+  // CROSSING THE PHONE BREAKPOINT REPAINTS THE LIVE PANEL, which is the one
+  // panel on this page whose CONTENT — not just its layout — depends on the
+  // width: since the phone campaign's PR 4 a fan-out defaults closed at
+  // <= 560px, and that default is decided in JS at render time
+  // (`renderLivePanel`'s third argument). CSS re-lays-out on a rotation by
+  // itself; this decision cannot.
+  //
+  // WHY A LISTENER AND NOT "the next poll". The 10s poll is gated four ways —
+  // `location.hash` (the reader is on a drill-down), `document.hidden`, a
+  // failed `/api/live` fetch, and the panel not being mounted at all — so
+  // "stale until the next poll" is really "stale until the next SUCCESSFUL,
+  // UNGATED poll", which on a phone that rotated while reading a session is
+  // unbounded. This repaint is not gated on any of them: it repaints what is
+  // already on screen from the data already in hand.
+  //
+  // `repaintLive` RATHER THAN `refreshLive`: nothing about the payload changed,
+  // only the width that reads it, so this must not cost a request. It is the
+  // same path the `+N more` toggle and the narration switch take.
+  //
+  // MOUNTED-ONLY, and `repaintLive`'s own `liveNode?.isConnected` check is what
+  // enforces it — a rotation on a drill-down route builds a panel nothing is
+  // going to insert, and that check is exactly the guard that drops it. Stated
+  // here because the guard is one file away from the listener that needs it.
+  //
+  // `addEventListener` on the MediaQueryList, not `window.onresize`: it fires
+  // only on the crossing, which is the only moment the answer changes.
+  window.matchMedia(PHONE_MEDIA).addEventListener("change", () => {
+    repaintLive();
+  });
+
   // Coming back to the tab must not show a frozen panel for up to a full poll
   // period — a live dot that is 10s stale reads as fact, and after a long
   // background stretch the whole overview is stale too. Refresh both at once.
@@ -6593,7 +6637,13 @@ async function refreshLive(): Promise<void> {
  * click on `+N more` would freeze the live panel for the life of the page.
  */
 function repaintLive(): void {
-  const panel = renderLivePanel(liveData, limits);
+  // THE SECOND OF THE TWO CALL SITES, and it must ask the same question the
+  // first one does: this is the path a `+N more` click, the narration toggle
+  // and every 10s poll take, so a `renderLivePanel(liveData, limits)` here
+  // would repaint a phone's panel at the DESKTOP default ten seconds after the
+  // route render drew it folded, and the reader would watch every fan-out
+  // spring open by itself.
+  const panel = renderLivePanel(liveData, limits, phoneViewport());
   if (liveNode?.isConnected) {
     // Since the panel became a scroll container in the top row (the 460px cap
     // in styles.ts), the swap has a scroll position to lose: swapLivePanel ends

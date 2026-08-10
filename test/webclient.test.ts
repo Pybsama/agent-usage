@@ -2639,7 +2639,7 @@ describe("the per-session collapse twisty", () => {
     // this collapse "the default" and drop it.
     const first = paint(busy()); // one running agent — default open
     const second = poll(first, busy([finished("r-1"), finished("d-1")])); // all done now
-    expect(twisty("s1")!.dataset.twistyDefault).toBe("closed");
+    expect(twisty("s1")!.dataset.twistyDefaultWide).toBe("closed");
 
     click(twisty("s1")!); // open, against the CURRENT default
     expect(liveTreeOpen.get("s1")).toBe(true);
@@ -2679,7 +2679,11 @@ describe("the per-session collapse twisty", () => {
       finished("d-1"),
     ]));
     const chip = block("s1").querySelector<HTMLElement>(".live-agents-sum")!;
-    expect(chip.textContent).toBe("3 agents · 2 running");
+    // …and, since the phone campaign's PR 4, what the hidden rows COST: three
+    // agents at the fixture's own $0.42 each. It is a fold of figures already on
+    // the page (each agent row draws its own in `.live-rail`), which is why it
+    // can be summed into a chip without inventing a number.
+    expect(chip.textContent).toBe("3 agents · 2 running · $1.26");
     // Accented while anything is still running…
     expect(chip.classList.contains("idle")).toBe(false);
     // The chip is a status indicator, not a second control: clicking it opens
@@ -2690,8 +2694,168 @@ describe("the per-session collapse twisty", () => {
     // …and muted once nothing is.
     poll(first, busy([finished("d-1"), finished("d-2")]));
     const done = block("s1").querySelector<HTMLElement>(".live-agents-sum")!;
-    expect(done.textContent).toBe("2 agents · 0 running");
+    expect(done.textContent).toBe("2 agents · 0 running · $0.84");
     expect(done.classList.contains("idle")).toBe(true);
+  });
+
+  /**
+   * Collapse a fan-out and hand back its chip.
+   *
+   * The click is CONDITIONAL because the desktop default is not: a fan-out with
+   * anything running draws open and has to be closed, one that has entirely
+   * returned already draws closed and clicking it would OPEN it — and the chip
+   * this returns only exists on a closed block. An unconditional click made
+   * every all-finished case in this file dereference a null.
+   */
+  const collapsedChip = (agents: LiveAgentRow[]): HTMLElement => {
+    const first = paint(busy(agents));
+    if (twisty("s1")!.dataset.twisty === "open") {
+      click(twisty("s1")!);
+      poll(first, busy(agents)); // the repaint the toggle asks webclient for
+    }
+    return block("s1").querySelector<HTMLElement>(".live-agents-sum")!;
+  };
+
+  test("the chip draws one PIP per agent, coloured by what each is doing", () => {
+    // The running split as a shape, ahead of the words that say it in numbers
+    // (phone PR 4). The chip is the ordinary sight on a phone now — a fan-out
+    // defaults closed there — so what it says is what a phone reader gets.
+    const chip = collapsedChip([running("r-1"), running("r-2"), finished("d-1")]);
+    expect([...chip.querySelectorAll(".live-pip")].map((n) => n.className)).toEqual([
+      "live-pip",
+      "live-pip",
+      "live-pip done",
+    ]);
+    // The dots say the same thing the words beside them do, so they are not
+    // announced twice.
+    expect(chip.querySelector(".live-agents-pips")!.getAttribute("aria-hidden")).toBe("true");
+    // …and they add NOTHING to the chip's text: the pins on its `textContent`
+    // elsewhere in this file are pins on the words, not on the geometry.
+    expect(chip.textContent).toBe("3 agents · 2 running · $1.26");
+  });
+
+  test("…and stops drawing them past the row cap rather than capping the run", () => {
+    // A capped run of dots would be the chip claiming a fan-out is smaller than
+    // it is, which is the one thing this label must never do. Above the cap the
+    // words carry it alone.
+    const chip = collapsedChip(
+      Array.from({ length: LIVE_AGENT_ROW_MAX + 1 }, (_, i) => running(`r-${i}`)),
+    );
+    expect(chip.querySelectorAll(".live-pip").length).toBe(0);
+    expect(chip.textContent).toBe("7 agents · 7 running · $2.94");
+  });
+
+  test("an unpriced fan-out draws no cost at all, never a $0.00", () => {
+    // Zero is a CLAIM here — "these agents cost nothing" — and the ordinary
+    // reading is "nothing has priced them yet": a host between ingests, an agent
+    // whose first status line has not landed. Blank is the honest one.
+    const chip = collapsedChip([
+      { ...running("r-1"), costUSD: 0 },
+      { ...finished("d-1"), costUSD: 0 },
+    ]);
+    expect(chip.querySelector(".live-agents-cost")).toBeNull();
+    expect(chip.textContent).toBe("2 agents · 1 running");
+  });
+
+  test("the chip's tooltip says what the figure IS, and claims no share of the session", () => {
+    // UNPINNED UNTIL THE FIX ROUND, which is how it came to make an arithmetic
+    // claim nothing checks. It read "$1.26 of this session's cost is theirs" —
+    // a part/whole statement about two figures from DIFFERENT PIPELINES: the
+    // parent rail's cost comes off the status-line heartbeat, this sum is
+    // ingested per-agent cost out of the transcripts. On the real panel the
+    // "part" was measured at $4.38 against a $1.00 "whole", and a session whose
+    // heartbeat carries no cost showed a delegated figure over a blank parent.
+    // What is true is what the chip folds: the rows behind the twisty.
+    const chip = collapsedChip([running("r-1"), running("r-2"), finished("d-1")]);
+    expect(chip.title).toBe(
+      "this session has 2 of 3 subagents still running — open the twisty to see them as rows" +
+        ". the rows behind it cost $1.26 in all",
+    );
+    // …and no cost clause at all when there is no cost, rather than a "$0.00 of".
+    const free = collapsedChip([{ ...finished("d-1"), costUSD: 0 }]);
+    expect(free.title).toBe(
+      "this session's 1 subagent has returned — open the twisty to see it as a row",
+    );
+  });
+
+  test("the chip rounds each row before adding, so it EQUALS the rows it folds", () => {
+    // Measured mismatch: three agents drawn as `$0.01` each (the rail formats to
+    // two decimals) summed to `$0.02` on the chip, because the sum happened
+    // first and the rounding once. A reader who opens the block to check finds
+    // three ones and a chip that says two. Rounding per row into whole cents —
+    // the unit the column is read in — makes the chip equal that column by
+    // construction.
+    const cheap = [0.004, 0.004, 0.004].map((c, i) => ({ ...finished(`d-${i}`), costUSD: c }));
+    const chip = collapsedChip(cheap);
+    // Each row draws $0.00 (0.4 of a cent), so the chip draws nothing — where a
+    // sum-then-round said 0.012 > 0 and rendered the `$0.00` this chip's own
+    // rule forbids.
+    expect(chip.querySelector(".live-agents-cost")).toBeNull();
+
+    const half = [0.005, 0.005, 0.005].map((c, i) => ({ ...finished(`d-${i}`), costUSD: c }));
+    const rounded = collapsedChip(half);
+    expect(rounded.querySelector(".live-agents-cost")!.textContent).toBe(" · $0.03");
+  });
+
+  test("…and 'rounds it the way the rail does' means the rail's OWN rounding", () => {
+    // THE FIX ROUND'S BUG, and the reason the test above did not catch it: it
+    // used 0.005, where `Math.round(x * 100)` and `formatUsd` happen to agree.
+    // They do not agree in general. `formatUsd` goes through `toLocaleString`,
+    // which rounds the shortest decimal that round-trips ("0.145") half away from
+    // zero; `x * 100` rounds the BINARY double, and 0.145 * 100 is
+    // 14.499999999999998. Measured on the panel: three agents at 0.145 drew
+    // `$0.15` on their rails and `$0.42` on the chip — the exact "the chip
+    // disagrees with the rows it folds" defect this whole rule exists to stop,
+    // one carry lower.
+    //
+    // ASSERTED AGAINST THE DRAWN RAILS, not against a literal I computed: the
+    // claim is "the chip equals this column", so the column is what it is
+    // compared to. The three literals are the carries `x * 100` gets wrong
+    // (14.4999… / 100.4999… / 857.4999…).
+    for (const [cost, rails, chipText] of [
+      [0.145, "$0.15", " · $0.45"],
+      [1.005, "$1.01", " · $3.03"],
+      [8.575, "$8.58", " · $25.74"],
+    ] as const) {
+      // RUNNING agents, so the desktop default draws the block OPEN and the rows
+      // are on screen to be read; `collapsedChip` then closes it for the chip.
+      const agents = [0, 1, 2].map((i) => ({ ...running(`r-${i}`), costUSD: cost }));
+      // Open first, and read what the rows themselves say.
+      paint(busy(agents));
+      const drawn = [...block("s1").querySelectorAll(".live-kcost")].map((n) => n.textContent);
+      expect(drawn).toEqual([rails, rails, rails]);
+      document.body.replaceChildren();
+      liveTreeOpen.clear();
+      // …then fold it, and require the chip to be their sum, in cents.
+      const chip = collapsedChip(agents);
+      expect(chip.querySelector(".live-agents-cost")!.textContent).toBe(chipText);
+      document.body.replaceChildren();
+      liveTreeOpen.clear();
+    }
+  });
+
+  test("one non-finite cost costs the chip that agent, not the whole figure", () => {
+    // Measured: a single `NaN` poisoned the `reduce`, the `> 0` gate went false,
+    // and a real $0.42 DISAPPEARED off the chip rather than being mis-stated.
+    // The rest of the fan-out is still true, so the rest of the fan-out is what
+    // is drawn.
+    const chip = collapsedChip([
+      { ...running("r-1"), costUSD: Number.NaN },
+      finished("d-1"), // the fixture's own $0.42
+    ]);
+    expect(chip.textContent).toBe("2 agents · 1 running · $0.42");
+  });
+
+  test("…and the agent's own rail draws that agent muted rather than emphatic", () => {
+    // The other half of one story: `formatUsd` already prints a non-finite as
+    // `$0.00`, but the rail's zero test was `=== 0`, which is false for `NaN` —
+    // so the one row in the column with no real figure was the one drawn at full
+    // emphasis. Both readers of `costUSD` now treat a non-number as the muted
+    // zero it renders as.
+    paint(busy([{ ...running("r-1"), costUSD: Number.NaN }]));
+    const rail = block("s1").querySelector<HTMLElement>('[data-agent="r-1"] .live-kcost')!;
+    expect(rail.textContent).toBe("$0.00");
+    expect(rail.className).toBe("live-cost live-kcost zero");
   });
 
   test("a collapsed block keeps its main-loop row and hides only the agents", () => {
@@ -2715,7 +2879,7 @@ describe("the per-session collapse twisty", () => {
     expect(b.querySelector("[data-agent]")).toBeNull();
     // The chip on the parent line is what says how much is hidden.
     expect(b.querySelector<HTMLElement>(".live-marks .live-agents-sum")!.textContent).toBe(
-      "3 agents · 1 running",
+      "3 agents · 1 running · $1.26",
     );
     // The sentence and the count stayed on the main-loop row, at the child indent.
     expect(b.querySelector(":scope > .live-say")).toBeNull();
@@ -2735,6 +2899,316 @@ describe("the per-session collapse twisty", () => {
     expect(rails.map((r) => r.childElementCount)).toEqual([1, 1]);
     expect(b.querySelector<HTMLElement>(".live-parent")!.lastElementChild).toBe(rails[0]!);
     expect(b.querySelector<HTMLElement>(".live-krow.main")!.lastElementChild).toBe(rails[1]!);
+  });
+
+  // --- PHONE WIDTH (the phone campaign's PR 4) -----------------------------
+  //
+  // THE WIDTH IS TWO THINGS, and the fix round is what made that true. The
+  // RENDER's width is an ARGUMENT — `renderLivePanel`'s third parameter, read
+  // from `matchMedia` at the two call sites in `webclient.ts` and threaded
+  // down — so a render is pinned by passing a boolean. The TAP's width is an
+  // ENVIRONMENT: `toggleTwisty` calls `phoneViewport()` at the click, because a
+  // reader can rotate between the render and the tap and a render-time snapshot
+  // writes exactly the pins the exact-undo rule exists to prevent.
+  //
+  // So these cases set BOTH: `setWidth` drives happy-dom's own viewport (which
+  // its `matchMedia` answers against — verified) and the helpers pass the
+  // matching boolean. A case that set only one of them would be testing a
+  // reader who rotated, which is what the last two cases in this block do ON
+  // PURPOSE.
+  const setWidth = (px: number): void => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- happy-dom's own control surface
+    (window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } }).happyDOM.setViewport(
+      { width: px },
+    );
+  };
+  const PHONE_PX = 393; // iPhone 15/16 portrait, the campaign's own device
+  const DESKTOP_PX = 1024; // happy-dom's default, restated so the reset is explicit
+  afterEach(() => setWidth(DESKTOP_PX));
+
+  const paintNarrow = (l: Live): HTMLElement => {
+    setWidth(PHONE_PX);
+    const panel = renderLivePanel(l, null, true);
+    expect(panel).not.toBeNull();
+    document.body.replaceChildren(panel!);
+    return panel!;
+  };
+  const pollNarrow = (current: HTMLElement, l: Live): HTMLElement => {
+    setWidth(PHONE_PX);
+    const next = renderLivePanel(l, null, true);
+    expect(next).not.toBeNull();
+    swapLivePanel(current, next!);
+    return next!;
+  };
+
+  test("a phone defaults a RUNNING fan-out CLOSED — and the desktop does not", () => {
+    // THE DISCRIMINATOR, and the reason it is one assertion over two renders of
+    // ONE payload: a "phone" case that silently ran at desktop width would pass
+    // every other assertion in this block, because the desktop answer for a
+    // running fan-out (open) is what the panel has always given. The two arms
+    // must disagree, or the narrow arm is not narrow.
+    const payload = busy(); // one running agent, two finished
+    paintNarrow(payload);
+    expect(twisty("s1")!.dataset.twisty).toBe("closed");
+    expect(agentIds(block("s1")).length).toBe(0);
+    // …and the chip that says what is behind it, which is what default-closed
+    // puts on screen.
+    expect(block("s1").querySelector(".live-agents-sum")).not.toBeNull();
+
+    document.body.replaceChildren();
+    liveTreeOpen.clear();
+    setWidth(DESKTOP_PX);
+    paint(payload); // the SAME payload, desktop width
+    expect(twisty("s1")!.dataset.twisty).toBe("open");
+    expect(agentIds(block("s1")).length).toBe(3);
+  });
+
+  test("the twisty's own default says CLOSED at phone width, so a tap OPENS", () => {
+    // THE BROKEN VERSION THIS GUARDS. The handler deletes the reader's entry
+    // when a toggle lands back on the default, so the default it compares
+    // against has to be the PHONE's on a phone. Leave the width out of that
+    // comparison and a tap to open requests the default, the entry is DELETED,
+    // and the next repaint folds the row again — the control would visibly do
+    // nothing on the campaign's headline row.
+    //
+    // AND THE ATTRIBUTE IS THE WIDE ANSWER, deliberately: `liveTwisty` writes
+    // `data-twisty-default-wide` — what a DESKTOP would default this fan-out to
+    // — because the width is put back on at the tap. A running fan-out is open
+    // on a desktop, so "open" here beside a block drawn closed is the whole
+    // shape of the fix.
+    const first = paintNarrow(busy());
+    expect(twisty("s1")!.dataset.twistyDefaultWide).toBe("open");
+    expect(twisty("s1")!.dataset.twisty).toBe("closed");
+
+    click(twisty("s1")!);
+    expect(liveTreeOpen.get("s1")).toBe(true); // recorded, not deleted
+
+    // AND IT SURVIVES A REPAINT — the 10s poll, which is where the broken
+    // version undoes the tap.
+    const second = pollNarrow(first, busy());
+    expect(agentIds(block("s1")).length).toBe(3);
+    expect(twisty("s1")!.dataset.twisty).toBe("open");
+    pollNarrow(second, busy());
+    expect(agentIds(block("s1")).length).toBe(3);
+  });
+
+  test("closing at phone width IS the default, so nothing is pinned", () => {
+    // The other side of the same rule, and the reason the only pin a phone can
+    // write is `true`: a tap that closes a block the phone already draws closed
+    // is an exact undo, so the entry goes rather than being written as `false`.
+    const first = paintNarrow(busy());
+    click(twisty("s1")!); // open — recorded
+    expect(liveTreeOpen.get("s1")).toBe(true);
+    const second = pollNarrow(first, busy());
+    click(twisty("s1")!); // and closed again — back to untouched
+    expect(liveTreeOpen.has("s1")).toBe(false);
+    pollNarrow(second, busy());
+    expect(agentIds(block("s1")).length).toBe(0);
+  });
+
+  test("a phone's pin follows the reader to a DESKTOP and shows once the fan-out ends", () => {
+    // The persistence consequence, stated as a test rather than left to the
+    // PR body: the entry is not width-scoped. While something is running the
+    // desktop default is open too, so the pin is invisible; once everything has
+    // returned the desktop default is closed and the pin is what keeps the
+    // block open.
+    const first = paintNarrow(busy());
+    click(twisty("s1")!);
+    expect(liveTreeOpen.get("s1")).toBe(true);
+    setWidth(DESKTOP_PX);
+    poll(first, busy([finished("r-1"), finished("d-1"), finished("d-2")])); // desktop
+    expect(twisty("s1")!.dataset.twistyDefaultWide).toBe("closed");
+    expect(agentIds(block("s1")).length).toBe(3);
+  });
+
+  test("…and the wave boundary clears it, on a phone render like any other", () => {
+    // `pruneLiveExpansion` covers the session leaving the payload; this covers
+    // the fan-out ending while the session stays. Both are width-blind, which
+    // is what keeps a phone tap from outliving the thing it was about.
+    const first = paintNarrow(busy());
+    click(twisty("s1")!);
+    expect(liveTreeOpen.get("s1")).toBe(true);
+    const second = pollNarrow(first, busy([])); // one interval with no agents
+    expect(twisty("s1")).toBeNull();
+    expect(liveTreeOpen.has("s1")).toBe(false);
+    // The next wave starts closed again, like any untouched phone block.
+    pollNarrow(second, busy());
+    expect(twisty("s1")!.dataset.twisty).toBe("closed");
+  });
+
+  // --- ROTATION: the window between a render and a tap ----------------------
+  //
+  // Both of these were executed by hand on the real page before they were
+  // written down, and both wrote a pin the design says is impossible. The cause
+  // was one attribute: the twisty used to carry this render's EFFECTIVE default
+  // (width included), and the handler compared against it however long ago that
+  // render happened. The fix splits the comparison — the agents' half stays in
+  // the DOM (it is the half that goes stale on a poll), the width's half is
+  // read at the click.
+  //
+  // NEITHER CASE REPAINTS FIRST, on purpose. `mount()` now repaints the panel
+  // on a `PHONE_MEDIA` change, so in the ordinary run of things the render
+  // catches up within a frame — but the listener is one gate away from not
+  // firing (an unmounted panel, a route that is not the overview), and the
+  // handler must be right on its own. These pin the handler.
+
+  test("rotate phone -> desktop between the render and the tap: no forever-open pin", () => {
+    // The block was drawn CLOSED (phone) and is now being read on a DESKTOP,
+    // where a running fan-out's default is open. Tapping it open is therefore
+    // asking for the default — "untouched" — and must DELETE, not record.
+    // Against the shipped version this wrote `true`, pinning open a block whose
+    // default was open anyway: harmless until the fan-out finished, at which
+    // point the desktop default flips to closed and the block stayed open for
+    // the life of the tab.
+    paintNarrow(busy());
+    expect(twisty("s1")!.dataset.twisty).toBe("closed");
+    setWidth(DESKTOP_PX); // the reader turns the phone, or opens the laptop
+    click(twisty("s1")!);
+    expect(liveTreeOpen.has("s1")).toBe(false);
+  });
+
+  test("rotate desktop -> phone between the render and the tap: no `false` pin", () => {
+    // The mirror, and the one that falsified a documented invariant: "the only
+    // pin a phone can write is `true`". The block was drawn OPEN (desktop) and
+    // is now being read on a PHONE, where the default is closed — so closing it
+    // is an exact undo and must delete. Against the shipped version it wrote
+    // `false`, the pin the phone is documented as being unable to write, and
+    // the block then stayed folded through a whole new fan-out.
+    paint(busy()); // desktop render: a running fan-out opens
+    expect(twisty("s1")!.dataset.twisty).toBe("open");
+    setWidth(PHONE_PX);
+    click(twisty("s1")!);
+    expect(liveTreeOpen.has("s1")).toBe(false);
+  });
+
+  // --- KEYBOARD AND AT ------------------------------------------------------
+
+  test("the twisty is a button to the keyboard, and Enter/Space toggle it", () => {
+    // NOT A NICETY SINCE PR 4. A phone folds its fan-outs by default, so this
+    // control is the ONLY route to a session's agent rows — and it is a
+    // `<span>` with a click handler, which fires on neither key by itself. A
+    // pointer-only route to the panel's only hidden content is unreachable
+    // content.
+    const first = paintNarrow(busy());
+    const tw = twisty("s1")!;
+    expect(tw.getAttribute("role")).toBe("button");
+    expect(tw.getAttribute("tabindex")).toBe("0");
+    // The state, in the attribute AT sees — and it is the same fact
+    // `data-twisty` carries for the handler, so the two must never disagree.
+    expect(tw.getAttribute("aria-expanded")).toBe("false");
+    // The glyph is not a name: "▸ button" is what a bare `role="button"`
+    // announces here.
+    expect(tw.getAttribute("aria-label")).toBe(tw.title);
+
+    const key = (node: Element, k: string) =>
+      node.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+    key(tw, "Enter");
+    expect(liveTreeOpen.get("s1")).toBe(true);
+    const second = pollNarrow(first, busy());
+    expect(agentIds(block("s1")).length).toBe(3);
+    expect(twisty("s1")!.getAttribute("aria-expanded")).toBe("true");
+
+    // Space is the other half of the same promise, and it closes it again —
+    // back to the phone's own default, so nothing is pinned.
+    key(twisty("s1")!, " ");
+    expect(liveTreeOpen.has("s1")).toBe(false);
+    pollNarrow(second, busy());
+    expect(agentIds(block("s1")).length).toBe(0);
+  });
+
+  test("a held Space toggles ONCE, not at the OS repeat rate", () => {
+    // A native `<button>` activates Space on KEYUP, so holding it never repeats.
+    // This handler is on keydown, so without the `ev.repeat` guard a held key
+    // would toggle the block tens of times — each one a full panel repaint — and
+    // land on whichever parity the reader happened to release on. The repeats
+    // are still SWALLOWED (`defaultPrevented`), because the alternative is the
+    // panel — a scroll container — paging down under them.
+    paintNarrow(busy());
+    const tw = twisty("s1")!;
+    const press = (repeat: boolean) => {
+      const ev = new KeyboardEvent("keydown", {
+        key: " ",
+        repeat,
+        bubbles: true,
+        cancelable: true,
+      });
+      tw.dispatchEvent(ev);
+      return ev;
+    };
+    expect(press(false).defaultPrevented).toBe(true);
+    expect(liveTreeOpen.get("s1")).toBe(true); // the one toggle the reader meant
+    for (let i = 0; i < 9; i++) {
+      // Held: still swallowed (no page-down), but the state does not move — an
+      // odd number of repeats would otherwise have closed it again.
+      expect(press(true).defaultPrevented).toBe(true);
+    }
+    expect(liveTreeOpen.get("s1")).toBe(true);
+  });
+
+  test("focus survives the repaint the toggle asks for, and the 10s poll too", () => {
+    // MEASURED, on the real panel: `swapLivePanel` keeps the BLOCK's identity and
+    // `replaceChildren`s its contents, so the focused twisty is destroyed and
+    // `document.activeElement` fell to BODY — after a keyboard toggle, and again
+    // on EVERY poll while merely sitting on the control. A keyboard reader lost
+    // the panel four times a minute, and "open it, then close it again" needed a
+    // fresh Tab in between.
+    const first = paintNarrow(busy());
+    const before = twisty("s1")!;
+    before.focus();
+    expect(document.activeElement).toBe(before);
+
+    // 1. THE TOGGLE'S OWN REPAINT (Enter, then the swap `liveRepaint` stands in
+    //    for here — the file's `beforeEach` installs a no-op repaint).
+    before.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+    const second = pollNarrow(first, busy());
+    const after = twisty("s1")!;
+    expect(after).not.toBe(before); // the element really was rebuilt
+    expect(document.activeElement).toBe(after);
+    // …and it is the SAME SESSION's control, which is the claim that matters on
+    // a panel where rows reorder between polls.
+    expect(after.closest("[data-session]")!.getAttribute("data-session")).toBe("s1");
+
+    // 2. THE IDLE POLL: no gesture at all, just ten seconds passing.
+    const third = pollNarrow(second, busy());
+    expect(document.activeElement).toBe(twisty("s1")!);
+    expect(document.activeElement).not.toBe(after);
+
+    // 3. AND NOT WHERE THERE IS NOTHING TO FOCUS: the session leaves the payload,
+    //    so focus is dropped rather than moved onto a neighbouring row's control.
+    const other = live([session({ sessionId: "s2", agents: [agent({ agentId: "b" })] })]);
+    pollNarrow(third, other);
+    expect(document.querySelector('[data-session="s1"]')).toBeNull(); // really gone
+    const stranger = document.querySelector('[data-session="s2"] [data-twisty]');
+    expect(stranger).not.toBeNull();
+    expect(document.activeElement).not.toBe(stranger);
+  });
+
+  test("a repaint moves focus only when the twisty had it", () => {
+    // The guard's other side: `swapLivePanel` must not GRAB focus. A poll that
+    // focused the panel while the reader was typing in the search palette — or
+    // anywhere else on the page — would be a worse bug than the one above.
+    const first = paintNarrow(busy());
+    const elsewhere = document.createElement("input");
+    document.body.append(elsewhere);
+    elsewhere.focus();
+    expect(document.activeElement).toBe(elsewhere);
+    pollNarrow(first, busy());
+    expect(document.activeElement).toBe(elsewhere);
+    elsewhere.remove();
+  });
+
+  test("…and a key that is not Enter or Space does nothing at all", () => {
+    // The guard is on the KEY, not on the target: a row that swallowed every
+    // keydown would eat the page's own bindings (⌘K, `/`, Escape) whenever the
+    // focus ring happened to be inside the live panel.
+    paintNarrow(busy());
+    const tw = twisty("s1")!;
+    const ev = new KeyboardEvent("keydown", { key: "k", bubbles: true, cancelable: true });
+    tw.dispatchEvent(ev);
+    expect(liveTreeOpen.has("s1")).toBe(false);
+    expect(ev.defaultPrevented).toBe(false);
   });
 
   test("a folded ghost has no twisty — the fold wins", () => {
@@ -2818,17 +3292,43 @@ describe("the twisty's column is on every parent row", () => {
     expect(gutter("flat")!.classList.contains("empty")).toBe(true);
   });
 
-  test("the slot is not a control: no data-twisty, no glyph, aria-hidden", () => {
+  test("the slot is not a control: no data-twisty, no role, no tab stop", () => {
     // `data-twisty` is what the block's handler and every test above read as
     // "there is a tree here". A slot that carried it would be a control that
     // toggles nothing, and `twisty()` would start matching treeless blocks.
+    //
+    // AND THE THREE ATTRIBUTES PR 4 ADDED TO THE REAL CONTROL MUST NOT REACH IT
+    // (fix round). `liveTwisty` now writes `role="button"`, `tabindex="0"` and
+    // `data-twisty-default-wide`; `liveTwistySlot` is a separate function, so the
+    // way they arrive here is someone unifying the two. `tabindex` is the one
+    // with teeth: it would put a Tab stop on every treeless session — most of the
+    // panel, most of the time — that announces as a button and does nothing.
+    // (This replaces an assertion on `data-twisty-default`, an attribute that
+    // stopped existing when the width came off it and which therefore passed on
+    // every element in the document, including this one.)
     paint(live([session({ sessionId: "flat", toolName: "Read" })]));
     const slot = gutter("flat")!;
     expect(slot.dataset.twisty).toBeUndefined();
-    expect(slot.dataset.twistyDefault).toBeUndefined();
+    expect(slot.dataset.twistyDefaultWide).toBeUndefined();
+    expect(slot.getAttribute("role")).toBeNull();
+    expect(slot.getAttribute("tabindex")).toBeNull();
+    expect(slot.getAttribute("aria-label")).toBeNull();
     expect(slot.textContent).toBe("");
     expect(slot.getAttribute("aria-hidden")).toBe("true");
     expect(slot.title).toBe("");
+    // The CONTROL carries all four, on the same payload shape — so this test
+    // fails if the two functions are ever unified, rather than passing because
+    // nothing writes those attributes any more (which is how the assertion this
+    // replaced went vacuous).
+    paint(live([session({ sessionId: "nest", agents: [agent({ agentId: "ag-1" })] })]));
+    const control = twisty("nest")!;
+    expect(control.getAttribute("role")).toBe("button");
+    expect(control.getAttribute("tabindex")).toBe("0");
+    expect(control.dataset.twistyDefaultWide).toBeDefined();
+    // The slot's fourth inertness — `pointer-events: none`, which hands a click
+    // in this column back to the row — is a SHEET fact and is pinned on the
+    // parsed value in test/server.test.ts ("the stylesheet survives Bun's CSS
+    // parser…"), since jsdom/happy-dom do no layout.
   });
 
   test("a click in the empty column belongs to the row, and toggles nothing", () => {
@@ -3662,6 +4162,8 @@ describe("the client's entry seam", () => {
   /** Whatever the module's `#app` guard said on its way past. */
   const warnsAtImport: string[] = [];
   let intervals = 0;
+  /** Every request the stub below served — the rotation test asserts it doesn't move. */
+  let apiCalls = 0;
   const realSetInterval = globalThis.setInterval;
   const realFetch = globalThis.fetch;
   // happy-dom installs `localStorage` as an OWN property of `globalThis`, so the
@@ -3685,6 +4187,7 @@ describe("the client's entry seam", () => {
       },
     });
     globalThis.fetch = (async (input: RequestInfo | URL) => {
+      apiCalls++;
       const url = new URL(String(input), "http://localhost:8787/");
       const body = API[url.pathname];
       if (body === undefined) return new Response("not found", { status: 404 });
@@ -3839,6 +4342,56 @@ describe("the client's entry seam", () => {
     }
     expect(intervals).toBe(before);
     expect(added).toEqual([]);
+  });
+
+  test("crossing the phone breakpoint repaints the mounted panel, with no fetch", async () => {
+    // THE LISTENER `mount()` INSTALLS, executed rather than counted. The phone
+    // default is decided in JS at render time (`renderLivePanel`'s third
+    // argument), so CSS re-laying-out on a rotation is not enough — without this
+    // listener a reader who turns the phone keeps the desktop's answer until the
+    // next SUCCESSFUL, UNGATED poll, which on a drill-down or a hidden tab is
+    // unbounded.
+    //
+    // DRIVEN BY THE VIEWPORT, NOT BY A SYNTHETIC EVENT, and that is a measured
+    // choice: happy-dom's `matchMedia` returns a FRESH MediaQueryList per call
+    // (verified: `matchMedia(q) !== matchMedia(q)`), so dispatching `change` on
+    // one built here reaches no listener at all and would pass against a client
+    // that registered nothing. `happyDOM.setViewport` fires the real crossing on
+    // the object `mount()` actually subscribed to — verified the same way, by
+    // watching a listener on an earlier instance fire.
+    const app = await mounted();
+    const setViewport = (width: number): void =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- happy-dom's own control surface
+      (window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } })
+        .happyDOM.setViewport({ width });
+    const twistyState = (): string | undefined =>
+      app.querySelector<HTMLElement>('.live-row[data-session="s1"] [data-twisty]')?.dataset.twisty;
+    const callsBefore = apiCalls;
+    try {
+      // NO PRE-STATE ASSERTION, deliberately: this block's tests share ONE
+      // mounted document (the shell nodes are re-appended rather than rebuilt,
+      // and `mount()` is idempotent), so the panel arrives here in whatever state
+      // the previous test's twisty click left it — measured, it is CLOSED when
+      // the file runs whole and OPEN under `-t`. Both crossings below assert what
+      // the repaint PRODUCED, which is the listener's whole claim and is
+      // independent of where it started.
+      setViewport(393); // the reader turns the phone
+      expect(twistyState()).toBe("closed");
+      expect(document.querySelector('[data-agent="ag-1"]')).toBeNull();
+      // …and the chip that stands in for the folded rows is what they get.
+      expect(app.querySelector(".live-agents-sum")).not.toBeNull();
+
+      // Back again, because a one-way repaint would leave a rotated-back reader
+      // on the phone's layout until a poll landed.
+      setViewport(1024);
+      expect(twistyState()).toBe("open");
+      expect(document.querySelector('[data-agent="ag-1"]')).not.toBeNull();
+    } finally {
+      setViewport(1024);
+    }
+    // REPAINT, NOT REFRESH: nothing about the payload changed, only the width
+    // that reads it, so a rotation must not cost a request.
+    expect(apiCalls).toBe(callsBefore);
   });
 
   test("the hashchange route came up with the mount, and repaints on a change", async () => {
