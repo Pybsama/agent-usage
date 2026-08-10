@@ -556,7 +556,7 @@ const LIVE_FIXTURE: Live = {
         }),
         sess({
           sessionId: "00000005-0000-4000-8000-000000000005",
-          project: "/Users/rune/source/acme/meadow-contribution-beregning",
+          project: "/Users/rune/source/work/acme-billing-reconciliation-v2",
           title: "Rewrite the avgift rounding tests",
           model: "Opus 5 (1M context)",
           state: "needs-attention",

@@ -610,7 +610,7 @@ merge, and the count of merges it covers is flat from 2400 s to 5400 s.
 subject and the `gh pr merge`) derived their `repo` by different rules and 27
 `(session, PR)` groups in the production corpus disagreed — splitting one merge
 into a row holding the verdicts and a row holding the alarm. Repo keys are then
-canonicalized through `config.repoPaths`, so `example-org/meadow-e2e-tests` and the
+canonicalized through `config.repoPaths`, so `acme-org/acme-platform-e2e` and the
 checkout it names are one repo and not two.
 
 **A confirmation must match the SUBJECT, not just the `(#N)`.** `(#N)` is minted

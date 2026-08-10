@@ -372,7 +372,7 @@ export class SearchIndex {
     // pushed into this query (they must be — filtering AFTER sampling returns a
     // false empty whenever the sample happens to miss the filter), and a
     // project whose rows all predate the window then matches zero rows inside
-    // it. There is a real one in the live DB — `acme/meadow-web/.claude`, 144
+    // it. There is a real one in the live DB — `work/acme-web/.claude`, 144
     // rows, all at ids 16,893-17,375 against a table that reaches 264,979 —
     // where a 90-day cutoff turns genuine hits into an empty page and only a
     // second, unbounded pass recovers them. Letting FTS5 pick the boundary is

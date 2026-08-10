@@ -211,8 +211,8 @@ function requireConfig(path: string): SyncConfig {
  * What it fixes: `report --pipeline` without `--config` ran with an empty
  * `repoPaths`, so the ledger's repo ALIASES were empty and one real merge
  * recorded under two keys stayed two rows — `gh pr merge 313 --repo
- * example-org/meadow-e2e-tests` in one Bash block and its squash message composed in
- * `/Users/rune/source/acme/meadow-e2e-tests` in another split meadow#313 into a
+ * acme-org/acme-platform-e2e` in one Bash block and its squash message composed in
+ * `/Users/rune/source/work/acme-platform-e2e` in another split acme-platform-e2e#313 into a
  * phantom merged row plus a phantom composed-unconfirmed one. The same run also
  * read `data/usage.db` relative to the cwd rather than the configured database.
  * An INVALID default config is still loud: it is reported and then ignored,

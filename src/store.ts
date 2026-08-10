@@ -1052,7 +1052,7 @@ const COST_EPSILON = 1e-9;
  *     against a query-planner change;
  *   - the session DETAIL took `MAX(project)`, i.e. the alphabetically greatest
  *     path, which systematically prefers the deeper nested directory
- *     (`…/meadow-console/frontend` over `…/meadow-console`).
+ *     (`…/acme-console/frontend` over `…/acme-console`).
  *
  * Max cost is the rule a human would give: the project a session was ABOUT is
  * the one it burned its budget in. Tie-break on tokens, then on the project

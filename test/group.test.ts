@@ -48,7 +48,7 @@ describe("classifyProject", () => {
   test("charges a deep subdirectory to its repo root", () => {
     expect(
       classifyProject(
-        "/Users/rune/source/private/muninn/benchmarks/scratch/MEADOW-7588-knowledge-only-1776071956542",
+        "/Users/rune/source/private/muninn/benchmarks/scratch/ACME-7588-knowledge-only-1776071956542",
       ),
     ).toEqual({
       group: "source/private",
@@ -57,8 +57,8 @@ describe("classifyProject", () => {
     });
   });
 
-  test("keeps acme and private in separate groups", () => {
-    expect(classifyProject("/Users/rune/source/acme/meadow-api").group).toBe("source/acme");
+  test("keeps work and private in separate groups", () => {
+    expect(classifyProject("/Users/rune/source/work/acme-api").group).toBe("source/work");
     expect(classifyProject("/Users/rune/source/private/mimir").group).toBe("source/private");
   });
 
@@ -80,9 +80,9 @@ describe("classifyProject", () => {
   });
 
   test("the group directory used as a cwd stays in its group as (root)", () => {
-    expect(classifyProject("/Users/rune/source/acme")).toEqual({
-      group: "source/acme",
-      repoPath: "/Users/rune/source/acme",
+    expect(classifyProject("/Users/rune/source/work")).toEqual({
+      group: "source/work",
+      repoPath: "/Users/rune/source/work",
       repoLabel: "(root)",
     });
   });
@@ -135,7 +135,7 @@ describe("bucketFor", () => {
   });
 
   test("leaves unrelated repos alone", () => {
-    for (const name of ["muninn", "huginn", "meadow-api", "claude-usage"]) {
+    for (const name of ["muninn", "huginn", "acme-api", "claude-usage"]) {
       expect(bucketFor(name)).toBeNull();
     }
   });
@@ -263,7 +263,7 @@ describe("buildProjectTree", () => {
 
   test("group totals are the sum of the subtree, hosts unioned", () => {
     const tree = buildProjectTree([
-      p("/Users/rune/source/acme/meadow-api", {
+      p("/Users/rune/source/work/acme-api", {
         costUSD: 10,
         costThisWeek: 4,
         totalTokens: 100,
@@ -271,7 +271,7 @@ describe("buildProjectTree", () => {
         hosts: ["mini"],
         lastActivity: "2026-07-01T00:00:00.000Z",
       }),
-      p("/Users/rune/source/acme/meadow-web", {
+      p("/Users/rune/source/work/acme-web", {
         costUSD: 5,
         costThisWeek: 1,
         totalTokens: 50,
@@ -280,15 +280,15 @@ describe("buildProjectTree", () => {
         lastActivity: "2026-07-20T00:00:00.000Z",
       }),
     ]);
-    const acme = at(tree, ["source/acme"]);
-    expect(acme.costUSD).toBe(15);
-    expect(acme.costThisWeek).toBe(5);
-    expect(acme.totalTokens).toBe(150);
-    expect(acme.sessionCount).toBe(5);
-    expect(acme.count).toBe(2);
-    expect(acme.hosts.sort()).toEqual(["macpro", "mini"]);
+    const work = at(tree, ["source/work"]);
+    expect(work.costUSD).toBe(15);
+    expect(work.costThisWeek).toBe(5);
+    expect(work.totalTokens).toBe(150);
+    expect(work.sessionCount).toBe(5);
+    expect(work.count).toBe(2);
+    expect(work.hosts.sort()).toEqual(["macpro", "mini"]);
     // Most recent wins, so the group's dot/relative time reflects real activity.
-    expect(acme.lastActivity).toBe("2026-07-20T00:00:00.000Z");
+    expect(work.lastActivity).toBe("2026-07-20T00:00:00.000Z");
   });
 
   test("every project lands in exactly one node — nothing is lost or doubled", () => {
@@ -296,8 +296,8 @@ describe("buildProjectTree", () => {
       "/Users/rune/source/private/muninn",
       "/Users/rune/source/private/muninn/bots/jarvis",
       "/Users/rune/source/private/javrvis",
-      "/Users/rune/source/acme/meadow-api",
-      "/Users/rune/source/acme",
+      "/Users/rune/source/work/acme-api",
+      "/Users/rune/source/work",
       "/Users/rune/private/airthings/2026-01-06",
       "/private/tmp/claude-501/mdx-blog-treatment-wt/bots/jarvis",
       "/Users/rune/.claude/plugins/cache/x",
@@ -358,7 +358,7 @@ describe("expandableKeys", () => {
       p("/Users/rune/source/private/muninn"),
       p("/Users/rune/source/private/muninn/bots/jarvis"),
       p("/Users/rune/source/private/mimir"),
-      p("/Users/rune/source/acme/meadow-api"),
+      p("/Users/rune/source/work/acme-api"),
     ]);
 
   test("returns every node with children, at every depth", () => {
@@ -367,8 +367,8 @@ describe("expandableKeys", () => {
     // which holds its own root and bots/jarvis. Leaf repos are not expandable.
     const keys = expandableKeys(t);
     expect(keys.sort()).toEqual([
-      "g:source/acme",
       "g:source/private",
+      "g:source/work",
       "r:/Users/rune/source/private/muninn",
     ]);
   });
@@ -400,10 +400,10 @@ describe("sortTree", () => {
     const tree = buildProjectTree([
       p("/Users/rune/source/private/a", { costUSD: 1 }),
       p("/Users/rune/source/private/b", { costUSD: 9 }),
-      p("/Users/rune/source/acme/c", { costUSD: 5 }),
+      p("/Users/rune/source/work/c", { costUSD: 5 }),
     ]);
     const sorted = sortTree(tree, "costUSD", -1);
-    expect(sorted.map((n) => n.label)).toEqual(["source/private", "source/acme"]);
+    expect(sorted.map((n) => n.label)).toEqual(["source/private", "source/work"]);
     expect(sorted[0]!.children.map((n) => n.label)).toEqual(["b", "a"]);
   });
 

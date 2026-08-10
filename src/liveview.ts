@@ -1046,7 +1046,7 @@ function liveTwisty(expanded: boolean, agentCount: number, defaultOpenWide: bool
  * right of a session without them — and a reader does not measure an indent
  * against an absent baseline, they measure it against the row above. Two
  * unrelated projects on one host read as parent and child: `muninn` appeared to
- * be a subagent of `meadow-e2e-tests`, and the panel's own children sat 4px
+ * be a subagent of `acme-platform-e2e`, and the panel's own children sat 4px
  * further right than the "parent" it had invented.
  *
  * The indent was deliberate — an indented line was meant to say "something is
@@ -2248,7 +2248,8 @@ export function liveRow(
   // same specificity, later in source — hands the name straight back.
   const projEl = el("span", { class: repeatProj ? "live-proj repeat" : "live-proj" }, proj);
   // The FULL label in the tooltip, because the cell is capped in CSS now
-  // (`meadow-contribution-beregning` is 190px of nowrap, unshrinkable width and
+  // (`acme-billing-reconciliation-v2`, a stand-in for a real 30-character
+  // project name, is 205px of nowrap, unshrinkable width and
   // it took that width out of the title) and an ellipsised project name must
   // still be identifiable. Set unconditionally, then overwritten below for a
   // pending one — that row's tooltip has something more important to say, and
@@ -2488,7 +2489,8 @@ export function liveRow(
   //
   // Down in the phone block `.live-main` WRAPS. Line 1 carries the twisty, the
   // dot, the project and this trailing pair, and a long project
-  // (`meadow-contribution-beregning`, 190px) makes that line overflow 393px.
+  // (`acme-billing-reconciliation-v2`, a stand-in for a real 30-character
+  // project name, 205px) makes that line overflow 393px.
   // Flex breaks lines by item, so the two figures were split: the age stayed on
   // line 1 and `% ctx` wrapped alone onto a line of its own, between the project
   // and the title — an orphan figure with nothing beside it to say what it

@@ -106,7 +106,7 @@ export type RepoPaths = Record<string, string> | undefined;
  * TWO SOURCES, in order:
  *
  *   1. `repoPaths` in the config, which is the only way to resolve a GitHub
- *      `owner/repo` coordinate (`gh pr merge -R example-org/meadow-e2e-tests`) and
+ *      `owner/repo` coordinate (`gh pr merge -R acme-org/acme-platform-e2e`) and
  *      the only way to resolve a path that is right on the machine the transcript
  *      came from and wrong on the machine reading it.
  *   2. The key ITSELF, when it is an absolute path holding a `.git`. The

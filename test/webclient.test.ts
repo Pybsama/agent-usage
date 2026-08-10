@@ -1921,20 +1921,21 @@ describe("the honesty markers keep their place in the fifth cell", () => {
 describe("the project name is capped, and says so in its tooltip", () => {
   // The cell is nowrap and `flex: 0 0 auto` — it neither wraps nor shrinks — so
   // an uncapped one took unbounded width straight off the title beside it
-  // (`meadow-contribution-beregning` measured 190px). The ceiling is in CSS;
+  // (`acme-billing-reconciliation-v2`, a stand-in for a real 30-character
+  // project name, measured 205px). The ceiling is in CSS;
   // what this file can hold is that nothing is LOST to it.
   test("the full path is the tooltip, whatever the label got cut to", () => {
     paint(
       live([
         session({
           sessionId: "s1",
-          project: "/Users/rune/source/acme/meadow-contribution-beregning",
+          project: "/Users/rune/source/work/acme-billing-reconciliation-v2",
         }),
       ]),
     );
     const p = block("s1").querySelector<HTMLElement>(".live-proj")!;
-    expect(p.textContent).toBe("meadow-contribution-beregning");
-    expect(p.title).toBe("/Users/rune/source/acme/meadow-contribution-beregning");
+    expect(p.textContent).toBe("acme-billing-reconciliation-v2");
+    expect(p.title).toBe("/Users/rune/source/work/acme-billing-reconciliation-v2");
   });
 
   test("a pending project keeps saying it is provisional", () => {
@@ -3390,7 +3391,7 @@ describe("the twisty's column is on every parent row", () => {
     // subagents, so a nesting row started 20px (12 of column, 8 of the gap)
     // right of a flat one — and a reader measures an indent against the row
     // above, not against an absent baseline. On the live panel `muninn` (one
-    // subagent) rendered indented under `meadow-e2e-tests` (none), two
+    // subagent) rendered indented under `acme-platform-e2e` (none), two
     // unrelated projects, with muninn's own children only 4px further right
     // than the parent it had apparently acquired.
     paint(

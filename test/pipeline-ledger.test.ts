@@ -390,30 +390,30 @@ describe("one Bash block is one merge", () => {
   });
 
   test("`owner/repo` and its checkout path are one repo, via repoPaths", () => {
-    // Session 0773d604, meadow#313: the message was composed in the checkout
-    // and the merge ran with `--repo example-org/meadow-e2e-tests`, in two separate
+    // Session 0773d604, acme-platform-e2e#313: the message was composed in the checkout
+    // and the merge ran with `--repo acme-org/acme-platform-e2e`, in two separate
     // Bash blocks. Two keys, two rows, and the gates on only one of them.
     const comp = ev("squash-composed", 0, {
       prNumber: 313,
       toolUseId: "tu_a",
-      repo: "/Users/rune/source/acme/meadow-e2e-tests",
-      project: "/Users/rune/source/acme/meadow-e2e-tests",
+      repo: "/Users/rune/source/work/acme-platform-e2e",
+      project: "/Users/rune/source/work/acme-platform-e2e",
       quote: "NOJIRA Fiks flaky annullering-test (#313)",
     });
     const cmd = ev("merge-cmd", 6000, {
       prNumber: 313,
       mergeOk: 1,
       toolUseId: "tu_b",
-      repo: "example-org/meadow-e2e-tests",
-      project: "/Users/rune/source/acme/meadow-e2e-tests",
+      repo: "acme-org/acme-platform-e2e",
+      project: "/Users/rune/source/work/acme-platform-e2e",
     });
     const aliases = repoAliasMap({
-      "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests",
+      "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e",
     });
     expect(ledger({ merges: [comp, cmd] }).merges).toHaveLength(2);
     const l = ledger({ merges: [comp, cmd], repoAliases: aliases });
     expect(l.merges).toHaveLength(1);
-    expect(l.merges[0]!.repo).toBe("/Users/rune/source/acme/meadow-e2e-tests");
+    expect(l.merges[0]!.repo).toBe("/Users/rune/source/work/acme-platform-e2e");
     expect(l.merges[0]!.state).toBe("merged");
   });
 
@@ -458,7 +458,7 @@ describe("one Bash block is one merge", () => {
     });
     expect(two.merges.map((m) => m.repo).sort()).toEqual(["/huginn", "/mimir"]);
     // ...and a composition and a command far enough apart are not one merge
-    // either: meadow#313's two blocks are 98 minutes apart and are reconciled
+    // either: acme-platform-e2e#313's two blocks are 98 minutes apart and are reconciled
     // by the repo ALIASES instead (the test above), never by proximity.
     const far = ledger({
       merges: [
@@ -593,7 +593,7 @@ describe("one Bash block is one merge", () => {
     expect(l.merges).toHaveLength(2);
     expect(l.merges.map((m) => m.repo).sort()).toEqual(["/repoA", "/repoB"]);
     // ...and they are still ONE merge when the two names are two spellings of
-    // one checkout, which is what the aliases are for (meadow#313).
+    // one checkout, which is what the aliases are for (acme-platform-e2e#313).
     const one = ledger({
       merges: [cmd, comp],
       repoAliases: repoAliasMap({ "/repoB": "/repoA" }),
@@ -1414,8 +1414,8 @@ describe("merge confirmation from git", () => {
   });
 
   test("an owner/repo coordinate resolves only through the config", () => {
-    expect(resolveRepoPath("example-org/meadow-e2e-tests", undefined)).toBeNull();
-    expect(resolveRepoPath("example-org/meadow-e2e-tests", { "example-org/meadow-e2e-tests": "/x" })).toBe(
+    expect(resolveRepoPath("acme-org/acme-platform-e2e", undefined)).toBeNull();
+    expect(resolveRepoPath("acme-org/acme-platform-e2e", { "acme-org/acme-platform-e2e": "/x" })).toBe(
       "/x",
     );
     // A relative configured path is refused rather than resolved against a cwd
@@ -1461,7 +1461,7 @@ describe("merge confirmation from git", () => {
     const written: LedgerConfirm[] = [];
     const report = await new MergeConfirmRefresher(0).refresh({
       sink: { upsertMergeConfirm: (c) => written.push(c) },
-      repos: ["example-org/nope", join(dir, "not-a-checkout")],
+      repos: ["acme-org/nope", join(dir, "not-a-checkout")],
       repoPaths: undefined,
       sinceIso: at(0),
       runGit: async () => ({ ok: true, out: "" }),

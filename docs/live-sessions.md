@@ -429,9 +429,10 @@ tooltip at every width.
    in its tooltip) and may not wrap — an `Opus 5 (1M context)` breaking over two
    lines is what made the shipped row twice as tall as it needed to be. The
    **project name** is capped *and* allowed to shrink away: it used to be
-   `nowrap`, unshrinkable and unbounded, and `meadow-contribution-beregning` is
-   190px taken straight off the title. A ceiling alone did not fix that (`20ch`
-   of the inherited 14px is 186.6px — it cut 3px), so the cell gets `min-width:
+   `nowrap`, unshrinkable and unbounded, and `acme-billing-reconciliation-v2`, a
+   stand-in for a real 30-character project name, is 205px taken straight off
+   the title. A ceiling alone did not fix that (`20ch`
+   of the inherited 14px is 186.6px — it cut 18px), so the cell gets `min-width:
    0` too and contributes **nothing** to the row's minimum; the untruncated path
    is in its tooltip. The whole cell **clips** rather than overlapping, for the
    widths below where even that is not enough: the twisty column (12), the dot
@@ -932,7 +933,7 @@ and the same idiom the projects tree uses for its own twisty. While the column
 was conditional, a session that happened to be delegating sat 20px right of one
 that wasn't, and adjacent sibling sessions read as parent and child: on a real
 panel `muninn` rendered as an apparent subagent of the unrelated
-`meadow-e2e-tests`, its name 2px from its own children's and 20px from its
+`acme-platform-e2e`, its name 2px from its own children's and 20px from its
 siblings'. The slot carries no `data-twisty`, so it is invisible to the click
 routing below, and `pointer-events: none`, so a click in that column belongs to
 the row.
@@ -1512,4 +1513,3 @@ a macpro heartbeat's `capturedAt` sits 0.4 s from this host's receive clock —
 the same figure as a local session's, i.e. the two machines agree far inside
 `MAX_SIGNAL_SKEW_MS`. What sync lag delays is the **arrival** of both signals,
 which the panel already declares per host, not their agreement.
-

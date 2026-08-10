@@ -17,7 +17,7 @@
 //   1. Repo root — a path is charged to the first directory below its
 //      containing folder (`~/source/private/muninn/benchmarks/scratch/X` →
 //      `~/source/private/muninn`). The containing folder (`source/private`,
-//      `source/acme`, `private`, …) becomes the top-level group.
+//      `source/work`, `private`, …) becomes the top-level group.
 //   2. Name buckets — repos in the same group whose names match a bucket
 //      pattern merge into one node, so `javrvis`, `javrvis-users-table`,
 //      `jarvis-search-dashboard` and `presentation-jarvis` read as one
@@ -107,7 +107,7 @@ export interface Classification {
  * Decide which group and repo a project path belongs to.
  *
  * `~/source` is treated as a pure workspace holder and skipped, so the group is
- * the folder inside it (`source/private`, `source/acme`) rather than one giant
+ * the folder inside it (`source/private`, `source/work`) rather than one giant
  * "source". A path directly under the home dir groups by its first segment
  * (`~/private/airthings` → group "private"). Dot-directories, paths outside a
  * home dir (`/private/tmp/...` scratchpads, `/private/var/...` probes) and the
@@ -300,7 +300,7 @@ export function buildProjectTree(projects: GroupableProject[]): ProjectNode[] {
       // A repo that is ALSO a project in its own right (the common case: the
       // repo root was used as a cwd, and subdirectories were too) links to its
       // own detail page as well as expanding. Without this the biggest
-      // projects — muninn, meadow-api-claude — would be reachable only by
+      // projects — muninn, acme-api-claude — would be reachable only by
       // expanding and hunting for the "(root)" child.
       if (r.items.some((p) => p.project === r.repoPath)) r.node.project = r.repoPath;
       r.node.children = r.items.map((p) => {

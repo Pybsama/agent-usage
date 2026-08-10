@@ -317,7 +317,7 @@ export const filterSelectId = (key: keyof MergeFilters): string => `pipe-filter-
 
 /**
  * Repo options, labelled by last path segment — DISAMBIGUATED when two checkouts
- * share one. `~/source/private/muninn` and `~/source/acme/muninn` both read
+ * share one. `~/source/private/muninn` and `~/source/work/muninn` both read
  * "muninn", which is two identical-looking options that filter to different rows;
  * a colliding label takes its parent segment too ("private/muninn"). The full key
  * is on the option's tooltip either way, and the list is sorted by what the reader

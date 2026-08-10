@@ -108,7 +108,7 @@ const busy = {
 const blocked = {
   host,
   sessionId: uuid(2),
-  cwd: "/Users/rune/source/acme/meadow-contribution-beregning",
+  cwd: "/Users/rune/source/work/acme-billing-reconciliation-v2",
   model: "Opus 5",
   contextPct: 41,
   contextTokens: 410_000,
@@ -116,7 +116,7 @@ const blocked = {
   sessionDurationMs: 96 * 60_000,
   sessionName:
     "Debug the cross-repo E2E failure in billing-component after the CDM 4.4 bump",
-  zmxSession: "meadow-tab",
+  zmxSession: "acme-tab",
   capturedAt: now,
 };
 

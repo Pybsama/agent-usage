@@ -86,7 +86,7 @@ cp claude-usage.example.json claude-usage.json
   already an absolute path holding a `.git` resolves to itself.
 
   ```json
-  "repoPaths": { "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests" }
+  "repoPaths": { "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e" }
   ```
 
   Values must be **absolute** and are deliberately NOT resolved against the
@@ -347,4 +347,3 @@ off (fixed 2026-07-07):
 
 Disabling key expiry alone is **not** enough — the SSH check prompt comes back
 on its own 12-hour cycle even with non-expiring keys.
-

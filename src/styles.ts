@@ -1837,10 +1837,11 @@ export const stylesheet = `
   /* THE PROJECT NAME: capped, AND allowed to give way. It used to be nowrap
      "flex: 0 0 auto" with no ceiling at all — unbounded, unshrinkable width
      taken straight off the title beside it, and
-     "meadow-contribution-beregning" measured 190px, more than the title's
+     "acme-billing-reconciliation-v2", a stand-in for a real 30-character
+     project name, measured 205px, more than the title's
      whole 12ch floor.
      The ceiling alone was not the fix: 20ch resolves against this cell's
-     inherited 14px, which is 186.6px, so it cut that 190px name by 3px and left
+     inherited 14px, which is 186.6px, so it cut that 205px name by 18px and left
      the row's floor exactly where it was. The SHRINK is what actually bounds
      it — with "min-width: 0" (flex items default to a min-content floor, which
      for nowrap text is the whole string) this cell can be squeezed to nothing,
@@ -3009,7 +3010,8 @@ export const stylesheet = `
        (scripts/measure-live-row.ts --phone): 1351px of row became 1222px,
        i.e. 129px off six rows, ~21.5px a row.
        THE PRICE IS A RAGGED RIGHT EDGE on the longest project, recorded rather
-       than tuned away. On "meadow-contribution-beregning" the age + "% ctx"
+       than tuned away. On "acme-billing-reconciliation-v2", a stand-in for a
+       real 30-character project name, the age + "% ctx"
        pair was already wrapping to its own line before this change, so line 1
        now ends with the cost at x=375 and the when-strip one line below it ends
        at x=328. Accepted: the alternative is the rail's own line back.
@@ -3099,8 +3101,9 @@ export const stylesheet = `
        ".live-when" is the only order-1 item left and the shared selector would
        now be a rule about a box that is not rendered.
        THEY HAVE TO BE ONE ITEM. As two, this line's own wrap split them: a long
-       project ("meadow-contribution-beregning" is 190px of the 357px line the
-       full-bleed frame leaves, and was 190 of 331 when this was written) left
+       project ("acme-billing-reconciliation-v2", a stand-in for a real
+       30-character project name, is 205px of the 357px line the
+       full-bleed frame leaves, and was 205 of 331 when this was written) left
        no room for both, and flex breaks lines by item — so the age stayed put
        and "% ctx" wrapped alone onto a line between the project and the title.
        An orphaned percentage says nothing on its own; ordering cannot fix it,

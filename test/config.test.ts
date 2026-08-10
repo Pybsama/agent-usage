@@ -321,13 +321,13 @@ describe("parseConfig: repoPaths", () => {
     const cfg = parseConfig(
       JSON.stringify({
         repoPaths: {
-          "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests//",
+          "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e//",
           "/other/muninn": "/Users/rune/source/private/muninn",
         },
       }),
     );
     expect(cfg.repoPaths).toEqual({
-      "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests",
+      "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e",
       "/other/muninn": "/Users/rune/source/private/muninn",
     });
   });

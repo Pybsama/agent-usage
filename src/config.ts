@@ -185,7 +185,7 @@ export interface SyncConfig {
    * `merge_confirm` refresh (`src/merge-confirm.ts`).
    *
    *   "repoPaths": {
-   *     "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests",
+   *     "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e",
    *     "/Users/other/muninn": "/Users/rune/source/private/muninn"
    *   }
    *

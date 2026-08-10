@@ -555,14 +555,14 @@ describe("the page", () => {
     // different rows.
     expect(
       repoOptions([
-        "/Users/rune/source/acme/muninn",
+        "/Users/rune/source/work/muninn",
         "/Users/rune/source/private/muninn",
         "/Users/rune/source/private/huginn",
       ]),
     ).toEqual([
       { value: "/Users/rune/source/private/huginn", label: "huginn" },
-      { value: "/Users/rune/source/acme/muninn", label: "acme/muninn" },
       { value: "/Users/rune/source/private/muninn", label: "private/muninn" },
+      { value: "/Users/rune/source/work/muninn", label: "work/muninn" },
     ]);
   });
 
@@ -665,7 +665,7 @@ describe("the page", () => {
       payload({
         merges: [
           merge({
-            repo: "example-org/meadow-api",
+            repo: "acme-org/acme-api",
             gates: {
               "gate-review-floor": {
                 kind: "gate-review-floor",
@@ -683,7 +683,7 @@ describe("the page", () => {
     expect(text).toContain("(+157s)");
     // An owner/repo coordinate is left whole; a checkout PATH is cut to its last
     // segment (the other rows in this file are `/Users/…/muninn` → "muninn").
-    expect(text).toContain("example-org/meadow-api");
+    expect(text).toContain("acme-org/acme-api");
   });
 
   test("a floor stated by the campaign line carries its distance and its own quote", async () => {

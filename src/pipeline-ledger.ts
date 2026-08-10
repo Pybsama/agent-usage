@@ -410,8 +410,8 @@ export interface LedgerInput {
   /**
    * Repo key → the key it is an ALIAS of, from `config.repoPaths`. One real
    * merge is routinely recorded under two keys — `gh pr merge 313 --repo
-   * example-org/meadow-e2e-tests` in one Bash block and the squash message composed
-   * in `/Users/rune/source/acme/meadow-e2e-tests` in another — and keying on the
+   * acme-org/acme-platform-e2e` in one Bash block and the squash message composed
+   * in `/Users/rune/source/work/acme-platform-e2e` in another — and keying on the
    * raw string then splits it into two rows, one of which holds all the gates
    * and the other none. Applied before ANY keying, including `merge_confirm`'s.
    */
@@ -688,8 +688,8 @@ function repoAnchored(repo: string, aliases?: Map<string, string>): boolean {
  * checkout resolves to one canonical key.
  *
  * The corpus needs it because one real merge is recorded under two keys — `gh pr
- * merge 313 --repo example-org/meadow-e2e-tests` in one Bash block and the squash
- * message composed in `/Users/rune/source/acme/meadow-e2e-tests` in another. The
+ * merge 313 --repo acme-org/acme-platform-e2e` in one Bash block and the squash
+ * message composed in `/Users/rune/source/work/acme-platform-e2e` in another. The
  * CHECKOUT PATH is the canonical side, because it is what the majority of rows
  * already carry and what `merge_confirm` scrapes.
  */
