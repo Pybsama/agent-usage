@@ -251,6 +251,17 @@ which is the single failure this structure exists to prevent. That invariant —
 **a child row fills exactly the cost cell** — is what "still a grid" is protecting;
 it was never "four cells", which is why the cut did not break it.
 
+**On a phone (≤560px) the parent row's rail leaves the column** and rides at the
+end of line 1 instead, at its own content width, so the session's cost sits one
+gap right of the `% ctx` beside its age (phone campaign PR 3 — see [the phone
+layout](./dashboard.md#phone-layout-portrait--560px)). It keeps declaring the
+same track list, which `test/stylesheet.test.ts` still checks; the column it
+protects is the one the **subagent** rails draw, and those keep their own
+full-width line at that width. A session line has exactly one cost on it and
+nothing to line it up against, which is what makes the trade cheap: the full-width
+strip cost ~21.5px a row (129px across the harness's six) on the panel a phone
+has the least room for.
+
 Widths are measured, not guessed. A track's `ch` resolves against the **rail's**
 11px font while the cost cell renders at **13px/650**, so the widest figure on
 the row is sized in the narrowest font on it — the first cut of this rail gave
@@ -453,7 +464,9 @@ tooltip at every width.
    thing the row drops, and the attention message — the longest thing in the
    cell, and the one that wraps to its own line on a phone — is the right thing
    to lose first.
-3. **`.live-rail`** — the one money column above (four until live-row v3).
+3. **`.live-rail`** — the one money column above (four until live-row v3). On a
+   phone this cell is reordered onto line 1 beside the age and `% ctx`; only the
+   subagent rails still draw a column there.
 
 ### The row shape: every live session has a main-loop row
 
@@ -494,7 +507,7 @@ a ladder:
 | line | what is on it |
 |---|---|
 | 1 | `main loop`, the model, the **count** (`12 tools`), and then **either** the **wait** chip (`waiting on 4`, when there is a sentence) **or** one quiet cell saying why there is not |
-| 2 | **the sentence**, `.live-say`, when there is one |
+| 2 | **the sentence**, `.live-say`, when there is one — except at **≤560px on a row that draws an attention message**, where it gives that message the line (see [The sentence line](#the-sentence-line)) |
 
 **The count is emitted before the quiet cell, and that order is what makes the x
 uniform.** The quiet cell is the row's one elastic member (`flex: 1 1000 auto`),
@@ -853,8 +866,8 @@ that cascade and as a **stated fallback**, not as a case anything renders today.
 **On a phone (≤560px) neither indent is re-cut** — the child's is `.live-kid`'s
 20px plus the same 14px, i.e. **34px**, and the parent-level fallback stays 26px.
 The two are measured from different origins and that is the whole trap, which is
-why the fallback's value is recorded rather than dropped: `.live-marks` and
-`.live-rail` are *children* of the row, so their phone `padding-left: 20px` sits
+why the fallback's value is recorded rather than dropped: `.live-marks` is a
+*child* of the row, so its phone `padding-left: 20px` sits
 inside the row's own 6px and lands at 26px, level with the dot; `.live-say` is a
 *sibling* of the row, so the same 20px would put it at 20px — 6px **left** of the
 dot it is meant to line up under, which is a left edge that steps outward on the
@@ -873,6 +886,29 @@ chars — ~1 line at a 1006px panel and ~2 at 780px — so two lines is "the who
 sentence at every width this panel supports", and the clamp is the floor under a
 phone rather than a routine cut. The full text is in the line's own tooltip
 either way.
+
+**And on a phone a row that carries an attention message does not draw it**
+(phone campaign PR 3). Such a row already spends a line on `.live-attn-msg` —
+the hook's own words about what it is asking to run — and the session's own
+sentence is what it was thinking one tool call before it stopped. The phone
+block hides the second (`.live-row:has(.live-attn-msg) .live-kid:has(>
+.live-krow.main) > .live-say`), which is a **trade, not a saving**: the
+attention message is the reason to open this panel on a phone, and it takes the
+line. Only the session's own loop — a blocked session's **subagents** can still
+be running, and their sentences are about a different actor. Above 560px both
+lines are drawn, unchanged.
+
+**The gate is the message, not the red dot**, and that distinction is the rule's
+correctness rather than a detail. `attentionMessage` is a **designed nullable**
+(the capture hook and the heartbeat mirror both post attention stamps with no
+message), and the cell is rendered only when the state *and* the message are
+both there — so a rule keyed on `.live-dot.needs-attention` hid the sentence on
+blocked rows that had **nothing to put in its place**, leaving a red row that
+said neither what it last thought nor what it is asking for. Keyed on
+`.live-attn-msg`, the sentence gives way only to a message that is actually on
+the page. Measured at 393px on the harness's blocked row: **138px** with a
+message (sentence hidden), **154.8px** with the message nulled and everything
+else equal (sentence drawn).
 
 **The routing attribute is not cosmetic.** The block's click handler tests
 `[data-agent]` **first** and returns on the first match, and a sentence is a
@@ -917,7 +953,10 @@ x, in words rather than as a chip. "Every count still drawn" is true of counts;
 it was never true of the wait chip.
 
 The preference is stored (it survives a reload) and applied in one place,
-`liveSaid`, so nothing can draw a line behind its back.
+`liveSaid`, so nothing can draw a line behind its back — though one line is
+**suppressed** behind its back, in CSS only: at ≤560px a row carrying an
+attention message hides its `main loop` sentence (above). The line is rendered
+and then not displayed, which is why `liveSaid` is still the single renderer.
 
 **The narration log is gone.** Until PR 4 the `main loop` row carried a `▸`
 twisty that opened that session's last 50 sentences, newest first, each with the

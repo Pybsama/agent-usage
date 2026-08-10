@@ -136,9 +136,15 @@ const KEYFRAME_STEP = /^(from|to|-?\d+(\.\d+)?%)(\s*,\s*(from|to|-?\d+(\.\d+)?%)
  * Split a selector list on its TOP-LEVEL commas only. A plain
  * `prelude.split(",")` shreds `:is(a, b)`, `:not(a, b)` and `[data-x="a,b"]`
  * into fragments that match nothing and then report themselves missing. The
- * sheet happens to contain no such comma today (measured: 9 `:not(`, 7 `:has(`,
- * 0 `:is(`/`:where(`, 0 quoted commas — all single-argument), but the guard
- * should not quietly start lying the day one is added.
+ * sheet happens to contain no such comma today, but the guard should not quietly
+ * start lying the day one is added.
+ *
+ * RE-MEASURED, AND OVER SELECTORS THIS TIME: 9 `:not(`, 6 `:has(`, 0 `:is(` /
+ * `:where(`, 0 quoted commas — all single-argument. The previous record said 7
+ * `:has(` and was counted over the sheet's RAW TEXT, comments included, which is
+ * not the population this function walks (the same count over raw text reads 11
+ * today). The phone campaign's `.live-row:has(.live-attn-msg)` rule is what
+ * moved 4 to 6.
  */
 function splitSelectorList(prelude: string): string[] {
   const parts: string[] = [];

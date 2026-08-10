@@ -702,7 +702,10 @@ export const liveTreeOpen = new Map<string, boolean>();
  * turns off narration, not measurement — a reader who finds the model's prose
  * distracting still gets `12 tools`, which is the number the panel is scanned
  * for. It is read through `liveSaid`, the single place the payload's `said`
- * becomes a rendered line, so nothing can draw one behind its back.
+ * becomes a rendered line, so nothing can draw one behind its back. (One line
+ * is SUPPRESSED behind its back, and only in CSS: at <= 560px the phone block
+ * hides a `main loop` sentence on a row that draws an attention message, so the
+ * message can have the line. The line is still rendered; it is not displayed.)
  *
  * THE WAIT CHIP IS THE ONE THING THAT DOES GO, and the honest statement of this
  * promise names it. The chip is gated on the sentence in `liveMainRow` — the

@@ -2685,22 +2685,65 @@ export const stylesheet = `
     .live-panel .live-attach { display: none; }
 
     /* ------------------------------------------------- the live panel's row --
-       Four lines, in the order the questions get asked:
-         line 1   which session is this, and how long has it been like that
+       Three lines, in the order the questions get asked:
+         line 1   which session is this, how long it has been like that, and
+                  what it has cost
          line 2   what is it called
          line 3   what is it doing
-         line 4   the four figures
        .live-parent already lays its three cells out with flex, so giving it
-       "flex-wrap: wrap" and each cell a 100% basis is the whole mechanism.
-       (A row can be three lines when it has nothing to say on line 3 — an idle
-       session with no tool tail and no markers. Measured heights for the four
-       rows of the acceptance corpus: 130, 96, 100 and 80px.)
+       "flex-wrap: wrap" and ".live-marks" — the one cell that is still
+       full-width — a 100% basis is the whole mechanism. ".live-main" keeps the
+       desktop's own 0% basis and GROWS into what is left of line 1; the rail
+       settles beside it at its content width.
+       (A row can be two lines when it has nothing to say on line 3 — an idle
+       session with no tool tail and no markers. ".live-marks:empty" below is
+       what stops that costing anything.)
+
+       IT WAS FOUR LINES UNTIL THE MONEY JOINED LINE 1. This is the one full
+       telling of that move; the ".live-main" and ".live-rail" rules below point
+       back here rather than repeat it. The fourth line was the rail on a line
+       of its own: one figure, right-aligned, on the least urgent thing a live
+       panel says.
+       TWO DECLARATIONS MOVE IT, both on ".live-rail". (1) "order: 2", which
+       must sit at or above main's 0 and strictly BELOW ".live-marks"'s 3 —
+       liveRow appends marks unconditionally, so at "order: 4" the rail was
+       separated from main by a full-width cell even on rows with nothing in it.
+       (2) "flex: 0 0 auto" with "width: auto", which sizes the grid to the
+       figure (38.6-55.7px measured across the corpus) instead of to the screen.
+       A THIRD CHANGE WAS NEEDED AND LEFT NOTHING BEHIND: main's phone override
+       had to stop being "flex: 1 1 100%", because a wrapping flex container
+       breaks lines by HYPOTHETICAL size and at 100% main claims the line
+       whatever the rail's order is. What stands in its place is the desktop's
+       own "1 1 0%" written out again — see that rule's own note.
+       MEASURED at 393px over the harness's six-row corpus
+       (scripts/measure-live-row.ts --phone): 1351px of row became 1222px,
+       i.e. 129px off six rows, ~21.5px a row.
+       THE PRICE IS A RAGGED RIGHT EDGE on the longest project, recorded rather
+       than tuned away. On "meadow-contribution-beregning" the age + "% ctx"
+       pair was already wrapping to its own line before this change, so line 1
+       now ends with the cost at x=375 and the when-strip one line below it ends
+       at x=328. Accepted: the alternative is the rail's own line back.
+       AND 393 IS THE DESIGN POINT, not the floor. Measuring this block against
+       its pre-PR self at 320px, the per-row return spreads: two rows keep the
+       full 23.5px, the rest thin to 4-11.5px, and the worst pair drop to 6px
+       (73.5 vs 79.5) because line 1 no longer fits the cost beside the age and
+       the when-strip wraps to a line of its own, taking back most of what the
+       rail gave up. Nothing inverts — the panel total still falls, 1428.6 ->
+       1319.8, roughly 64% of the 171px that 393 saves. Measured, accepted, not
+       tuned for; see the known-gap note in docs/dashboard.md.
 
        THE PADDING IS SPLIT because these two rows are not the same size of
-       thing. A parent gets 8px, which is what puts the shortest row (80px)
-       comfortably past a 44px touch target without a min-height — an earlier
-       cut of this block carried "min-height: 44px" and it was INERT, since the
-       shortest row this layout can produce is already 80px. A subagent row
+       thing. A parent gets 8px, which is what keeps the shortest row past a
+       44px touch target without a min-height — an earlier cut of this block
+       carried "min-height: 44px" and it was INERT. THE FIGURE IT WAS INERT
+       AGAINST WAS 80px, from a four-row corpus that no longer exists, and this
+       block has since taken two lines off the row: re-measured at 393px on the
+       harness's six rows, the shortest ".live-parent" is 56px (the quiet idle
+       rows; the blocked one, which wraps an attention message, is 109.5). So
+       the margin over 44px is 12px rather than 36 — and the 8px is now LOAD
+       BEARING rather than merely sufficient: 56 less its own 16px of vertical
+       padding is a 40px content box, which is under the target on its own.
+       A subagent row
        keeps a tighter 4px: its base is 2px (see .live-krow above), and sharing
        the parent's selector silently gave it 8px — 12px taller per row, which
        across the twelve subagents a fanned-out session can draw is ~144px of
@@ -2719,8 +2762,23 @@ export const stylesheet = `
        indistinguishable, on the one panel whose job is to tell them apart.
        The project is the identity here — it is short, it is the folder you
        would attach to, and there are rarely more than a handful on screen. The
-       title is prose, and prose can have a line of its own. */
-    .live-main { flex: 1 1 100%; min-width: 0; flex-wrap: wrap; row-gap: 1px; }
+       title is prose, and prose can have a line of its own.
+
+       AND ITS BASIS IS 0% RATHER THAN 100%, which is where the money's line
+       went — see the row header above for the move. Say plainly what this
+       declaration is, though: "1 1 0%" is THE DESKTOP RULE'S OWN VALUE, written
+       out again, so deleting this fragment would change nothing. The phone
+       override it replaces ("1 1 100%") is what had to go, and it is spelled
+       out here because that is what a reader of this block will come looking
+       for.
+       THE PRICE IS PAID BY THE TITLE, and it is measured rather than guessed.
+       Main no longer gets the whole 357px line: at 393px it grows into
+       293.3-310.4px, and 2 of the corpus's 6 titles that fitted before now
+       ellipsise. A four-digit cost widens the rail to 68.6px and narrows main to
+       280.4px, and it is 4 of 6. An accepted trade — a truncated title is the
+       designed elastic behaviour of that cell (the harness reports it and never
+       counts it as a defect), ~21.5px of height on every row is not. */
+    .live-main { flex: 1 1 0%; min-width: 0; flex-wrap: wrap; row-gap: 1px; }
     /* AND THIS RULE ALSO UNDOES THE PROJECT-ONCE SUPPRESSION, which is not a
        side effect — it is the reason ".live-proj.repeat" is a cap in the desktop
        sheet rather than blanked text in liveRow. Same specificity as
@@ -2770,6 +2828,14 @@ export const stylesheet = `
        the panel a left edge that moved from row to row. */
     .live-marks { flex: 1 1 100%; max-width: 100%; min-width: 0; order: 3;
       padding-left: 20px; flex-wrap: wrap; row-gap: 1px; }
+    /* AND AN EMPTY ONE IS NOT A LINE, the same argument ".live-main
+       .live-title:empty" makes one screen up. liveRow appends this cell
+       unconditionally; with nothing in it the box is 0px tall, but it is still a
+       full-width flex line and the row's 2px "row-gap" is charged for it.
+       Measured on the harness's corpus at 393px: 4 of the 6 rows have nothing to
+       qualify (no compaction, no honesty marker, no agents summary, no attention
+       message), so this is 8px of the panel. */
+    .live-marks:empty { display: none; }
     .live-tool { max-width: 100%; }
 
     /* THE RAIL keeps being a grid — the money still reads straight down the
@@ -2785,11 +2851,28 @@ export const stylesheet = `
        would draw the cost at a quarter width against the left edge of a phone
        row that has nothing else on its line. The invariant is unchanged and is
        the reason this is still a grid: a subagent's cost lands in the same track
-       as its parent's. */
+       as its parent's.
+
+       AND IT IS NO LONGER A LINE OF ITS OWN: "order: 2" with "flex: 0 0 auto;
+       width: auto" makes it the second item on line 1, at its content width, so
+       the cost lands one 8px gap right of the "% ctx" the age already carries.
+       The move, the trap in its ordering and the measurement are told once, in
+       this block's row header above. (The 20px indent went with the line — it
+       lined a standalone rail up with ".live-marks", and there is no rail line
+       to indent now.)
+
+       THE TRACK LIST STAYS, and it is not vestigial under an auto width: the
+       one "minmax(0, 1fr)" track resolves to the cost's max-content here, and
+       it is what test/stylesheet.test.ts's rail-parity guard reads — the phone
+       rail must declare the same number of tracks the desktop rail does,
+       every one of them "minmax(0,". The alignment invariant it protects still
+       binds on the SUBAGENT rails, which keep their own full-width line (see
+       ".live-krow .live-rail" at the end of this block) and therefore still
+       read down a shared column. */
     .live-rail {
-      order: 4; flex: 1 1 100%; width: 100%;
+      order: 2; flex: 0 0 auto; width: auto;
       grid-template-columns: minmax(0, 1fr);
-      gap: 6px; padding-left: 20px; font-size: 11px;
+      gap: 6px; font-size: 11px;
     }
     .live-rail > * { overflow: hidden; text-overflow: ellipsis; }
     .live-rail .live-cost { font-size: 13px; }
@@ -2806,6 +2889,37 @@ export const stylesheet = `
     .live-attn-msg {
       flex: 1 1 100%; max-width: 100%;
       white-space: normal; overflow: visible; text-overflow: clip;
+    }
+    /* AND WHEN IT IS DRAWN IT TAKES THE SENTENCE'S LINE. A TRADE, NOT A SAVING:
+       the message wraps to a line of its own (the rule above), and the session's
+       own sentence — one or two lines of what it was thinking a tool call
+       earlier — gives that line back. What a stopped session needs from a phone
+       is the thing it is asking you to approve; "Clearing the stale build cache
+       before re-running the rounding suite." is the reason a permission prompt
+       exists, not the prompt. Measured at 393px on the harness's blocked row,
+       which was the corpus's second-tallest: 172px -> 138px.
+       THE GATE IS ".live-attn-msg", NOT THE RED DOT, and that is the whole
+       correctness of this rule rather than a nicety. "attentionMessage" is a
+       DESIGNED NULLABLE (see LiveSessionState in src/livestate.ts — the capture
+       hook and the heartbeat mirror both post attention stamps with no message),
+       and liveview only appends the cell "if (state === needs-attention &&
+       s.attentionMessage)". Gated on the dot, this rule fired on a blocked row
+       with nothing to replace the sentence: a red row saying neither what it
+       last thought nor what it is asking for. Gated on the cell, the trade is
+       exact by construction — the sentence gives way only to a message that is
+       actually on the page. ":has" on ".live-row" is safe as the parent's own
+       state here too, because ".live-attn-msg" is emitted in ONE place, the
+       session line's ".live-marks"; no subagent row can produce one.
+       ONLY THE SESSION'S OWN LOOP. ".live-kid:has(> .live-krow.main)" is the
+       "main loop" row's kid and nothing else: a blocked session can still have
+       agents running under it, and each of those rows is a DIFFERENT actor
+       whose sentence the parent's prompt says nothing about.
+       ":has" IS WHAT MAKES IT CSS: the message is on the parent line and the
+       sentence is two levels down a sibling subtree, so nothing else reaches
+       from one to the other short of a state class emitted on every block by
+       liveRow, for a rule that exists at one width. */
+    .live-row:has(.live-attn-msg) .live-kid:has(> .live-krow.main) > .live-say {
+      display: none;
     }
 
     /* The subagent rows, one size down. Their desktop indent is 36px, which is
@@ -2828,10 +2942,12 @@ export const stylesheet = `
        the same fallback.
        It shipped as "padding-left: 20px" on the argument that 20px is "the
        column everything else in this block uses", and that argument compares two
-       lengths measured from different origins: ".live-marks" and ".live-rail"
-       are CHILDREN of ".live-parent", so their 20px sits inside the row's own
-       6px padding and lands at 26px — level with the dot, exactly as their
-       comment says. ".live-say" is a SIBLING of the row, so its padding is
+       lengths measured from different origins: ".live-marks" is a CHILD of
+       ".live-parent", so its 20px sits inside the row's own
+       6px padding and lands at 26px — level with the dot, exactly as its
+       comment says. (".live-rail" carried the same 20px when it was a line of
+       its own; it is inline on line 1 now and declares no padding at all.)
+       ".live-say" is a SIBLING of the row, so its padding is
        measured from the block's edge: the same 20px put the sentence at 20px,
        i.e. 6px LEFT of the dot it was supposed to line up under, and the panel
        got a left edge that stepped outward on the one line that is prose. The
@@ -2852,7 +2968,10 @@ export const stylesheet = `
        Unclamped prose about what a session is doing would cost four lines per row
        on the panel with the least vertical room there is — the one string allowed
        to run long here is ".live-attn-msg", because a clipped permission prompt
-       costs the trip to the laptop the phone was meant to save. */
+       costs the trip to the laptop the phone was meant to save.
+       AND ON A BLOCKED ROW THE MAIN-LOOP COPY OF THIS LINE IS SUPPRESSED — see
+       the ".live-row:has(.live-attn-msg)" rule above. Only that copy: subagent
+       sentences on the same blocked row still draw, and still clamp here. */
     .live-kid > .live-say { padding-left: 14px; }
     /* THE MODEL IS WHAT GIVES WAY ON LINE 1, and without this cap nothing
        does. Every order-0 cell on this row inherits "flex: 0 0 auto" with

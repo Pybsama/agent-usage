@@ -678,7 +678,14 @@ describe("the subagent tree", () => {
     // is stopped at a permission prompt: its parent line says "waiting for
     // you", and a chip claiming it is waiting on the fan-out would be two
     // contradictory accounts of one blocked loop. The sentence is not a claim
-    // about now — it is a quotation carrying its own clock — so it still shows.
+    // about now — it is a quotation carrying its own clock — so it is still
+    // RENDERED, which is what this asserts.
+    // WHETHER IT IS SEEN IS A WIDTH QUESTION, and the answer is no at one width:
+    // the phone block (<= 560px) hides a `main loop` sentence on any row that
+    // draws an attention message, so the message can have the line. That is CSS
+    // and this suite has no stylesheet — the assertion below is about the DOM
+    // and is deliberately unchanged. See `.live-row:has(.live-attn-msg)` in
+    // src/styles.ts and its guard in test/stylesheet.test.ts.
     for (const state of ["needs-attention", "idle"] as const) {
       document.body.replaceChildren();
       paint(

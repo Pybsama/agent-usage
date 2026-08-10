@@ -545,19 +545,65 @@ header totals.
 
 The fix is one `@media (max-width: 560px)` block at the end of the sheet in
 `src/styles.ts`. On a phone the live row stops being one flex line and becomes
-four: **identity** (dot, project, age) / **title** / **what it is doing** /
-**the money**. The rail stays a grid — the money still reads straight down the
-panel, which is the whole point of it — but its tracks become fractions of the
-phone's width instead of character counts.
+three: **identity and money** (dot, project, age, `% ctx`, cost) / **title** /
+**what it is doing**. The rail stays a grid — the money still reads straight down
+the panel on the subagent rows, which is the whole point of it — but its track
+becomes a fraction of the phone's width instead of a character count.
 
-Since live-row v3 PR 4 there is a **fifth** line under most rows: the
+**The money was a fourth line until the phone campaign's PR 3**, and it was the
+cheapest ~21.5px on the panel: a full-width right-aligned strip carrying one
+number, on every row. `.live-rail` is now the second item on line 1 (`order: 2`, `flex:
+0 0 auto`, `width: auto`) and the cost lands one gap right of the `% ctx` the age
+already carries — `idle 28m · 67% ctx  $81.98`. **Two declarations move it**,
+both on `.live-rail`: the `order`, which has to sit **below `.live-marks`'s 3**
+(`liveRow` appends that cell unconditionally, so at `order: 4` an empty marks
+cell still stood between main and the money), and the `flex`/`width` pair that
+sizes the grid to the figure. A third change was needed and left nothing behind:
+`.live-main`'s phone override had to stop being `flex: 1 1 100%`, because a
+wrapping flex container breaks lines by *hypothetical* size and at `100%` main
+claims the line whatever the rail's order is — what stands in its place is the
+**desktop rule's own `1 1 0%`, restated**, so deleting that fragment would change
+nothing. Measured over the harness's six-row corpus at 393px: 1351px of row →
+1222px, i.e. 129px off six rows (~21.5px a row), no new defects. The price is on
+the title: main grows into 293–310px instead of the full 357px, and 2 of the 6
+corpus titles that fitted before now ellipsise (4 of 6 with a four-digit cost).
+**Subagent rails keep their own full-width line** (`.live-krow .live-rail`), so
+the alignment invariant — a child's cost in the same track as its parent's —
+still has a column to be read down.
+
+Since live-row v3 PR 4 there is a **fourth** line under most rows: the
 **sentence** (`.live-say` — what that session, loop or subagent last said), which
-is a line of its own at *every* width rather than something this block creates.
+is a line of its own at *every* width rather than something this block creates
+(the one exception is the attention-message trade below, which is this block's).
 All the phone query does to it is re-cut the indents to the 20px column
 everything else here uses. It stays **clamped to two lines**: 240 chars is ~4
 lines at 393px, so this is the width the clamp was chosen for, and it is turned
 off wholesale by the panel head's **narration** toggle for a reader who wants one
 line per row.
+
+**Where an attention message is drawn it takes that line and the sentence gives
+way** — a trade, not a saving. What a stopped session needs from a phone is the
+thing it is asking you to approve, not what it was thinking one tool call
+earlier, and the two were costing three lines between them. The rule is
+`.live-row:has(.live-attn-msg) .live-kid:has(> .live-krow.main) >
+.live-say { display: none }`: `:has` because the message is on the parent line
+and the sentence is two levels down a sibling subtree, and scoped to the
+`main loop` row's kid because a blocked session's **subagents** are different
+actors whose sentences its prompt says nothing about. **The gate is the message
+cell, not the red dot** — `attentionMessage` is a designed nullable, so a
+dot-gated rule hid the sentence on blocked rows with nothing to replace it (see
+*The sentence line* in [live-sessions.md](./live-sessions.md)). Measured: the
+corpus's blocked row 194px → 172px with the money moved → **138px** with the
+sentence given up, and 154.8px on the same row with the message nulled, where
+the sentence correctly stays.
+
+**And an empty `.live-marks` is not a line.** `liveRow` appends that cell
+unconditionally; with nothing in it the box is 0px tall but still a full-width
+flex line charged the row's 2px `row-gap`. `.live-marks:empty { display: none }`
+— the same move `.live-main .live-title:empty` already makes one rule up — takes
+**8px** off the corpus, which has nothing to qualify on 4 of its 6 rows. The
+panel's six rows: 1351px → 1222px with the money moved → 1188px with the
+sentence traded → **1180px**.
 
 **The rail is one track now** (live-row v3, see *The money rail* in
 [live-sessions.md](./live-sessions.md)): 83.1px, which a phone could afford. That
@@ -707,6 +753,17 @@ landscape was called a known gap; the current numbers at any width are whatever
 runs. **The phone arm's `852` is a height, not a width** — 393x852 is portrait,
 which is the case this block already covers; landscape 852px is still unmeasured
 and this gap is still open.
+
+**And below 393px the phone block's own savings thin out.** 393 is the width
+every number in this section is measured at, and it is the design point rather
+than the floor: re-measured at 320px against the pre-PR block, the per-row
+saving spreads from the full **23.5px** (two rows keep it) down to **6px** on
+the worst pair (73.5 vs 79.5, against 56 vs 79.5 at 393px). Line 1 no longer
+fits the cost beside the age on those rows, so the age + `% ctx` strip wraps to
+its own line and takes back most of what the money rail gave up. **Nothing
+inverts** — the panel total still falls, 1428.6px → 1319.8px, roughly 64% of
+the 171px that 393px saves. Measured and accepted, the same way landscape is:
+stated rather than tuned for.
 
 **561–747px has the original bug in full.** At 700px the document is 747px wide
 in a 700px viewport (so it scrolls sideways) and `.live-main` is 73px; at 561px

@@ -351,6 +351,42 @@ describe("the phone layout (portrait, <= 560px)", () => {
     // corner of a card that is not there. Seen on the page; likeliest deletion.
     expect(rule.body).toMatch(/border-radius:\s*0/);
   });
+
+  test("a blocked row's sentence gives way to a PRESENT attention message", () => {
+    // THE TRADE HAS TO BE EXACT, which is what this pins. `.live-say` is hidden
+    // on a phone only so that `.live-attn-msg` can have the line — so the rule
+    // is gated on the MESSAGE and not on the red dot. `attentionMessage` is a
+    // designed nullable (src/livestate.ts) and `liveview` appends the cell only
+    // `if (state === "needs-attention" && s.attentionMessage)`, so a
+    // dot-gated rule hid the sentence on blocked rows that had nothing to put in
+    // its place — a red row saying neither thing. Gated on the cell, "the
+    // sentence gives way to a message" is true by construction.
+    //
+    // FOUR EMITTED CLASSES ARE LOAD-BEARING HERE and a rename of any of them
+    // makes this rule silently inert, which is why they are spelled out: the
+    // renderer must keep emitting `live-attn-msg` (the message cell, liveRow),
+    // `live-kid` (the block that holds a loop's rows), `live-krow` + `main`
+    // together (the `main loop` row, which is what scopes this to the session's
+    // OWN sentence rather than its subagents'), and `live-say` (the sentence
+    // line itself). Fail here and the class list above is where to look.
+    //
+    // Anchored twice, and neither by `includes`: `phoneRuleWith` finds the rule
+    // by parsing brace-delimited rules out of the phone block (so the selector
+    // cannot be prose or a fragment of a longer one), and the arm list is then
+    // compared WHOLE — a descendant standing in for a child, or a second arm
+    // widening the rule, both fail. The `[,{}]`-boundary regex below is the same
+    // check in the required-selector test's own shape, on the raw block text.
+    const rule = phoneRuleWith(/display:\s*none/, /\.live-say/);
+    expect(armsOf(rule.sel)).toEqual([
+      ".live-row:has(.live-attn-msg) .live-kid:has(>.live-krow.main)>.live-say",
+    ]);
+    const esc = ".live-row:has(.live-attn-msg) .live-kid:has(> .live-krow.main) > .live-say"
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/ /g, "\\s*");
+    expect(new RegExp("(^|[,{}])\\s*" + esc + "\\s*\\{[^}]*display:\\s*none").test(
+      phoneBlocks.join("\n"),
+    )).toBe(true);
+  });
 });
 
 /**
