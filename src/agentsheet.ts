@@ -2631,6 +2631,12 @@ function clearInert(): void {
  * field unfocusable, chips unclickable, nothing on screen saying why. The sheet
  * is not the top layer while the palette is up, and a modal must not disable the
  * modal over it.
+ *
+ * THE WINDOW PICKER IS NOT CARVED OUT, mutually — see `applyPickerInert` in
+ * `webclient.ts`, which does not carve this sheet out either. Safe today only
+ * because the two cannot coexist (the picker's chip never renders on the routes
+ * this sheet opens from); if that ever changes, add each other's classes to
+ * both walks or the two modals inert each other.
  */
 function applyInert(): void {
   clearInert();

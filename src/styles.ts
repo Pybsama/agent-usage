@@ -1133,6 +1133,95 @@ export const stylesheet = `
   .window-bar-label { font-size: 12px; color: var(--muted); text-transform: uppercase;
     letter-spacing: .04em; font-weight: 600; }
   .window-bar-total { font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  /* --- THE PHONE'S WINDOW CONTROL: a chip, and the sheet it opens -----------
+     NOT IN THE PHONE BLOCK AT THE FOOT OF THIS SHEET, and that is deliberate
+     rather than an oversight: the chip and the sheet are RENDERED only at
+     phone width ("renderWindowBar" branches on "phoneViewport()", the same
+     "matchMedia" question the block below asks in CSS), so gating their looks
+     on the media query as well would be the same condition spelled twice —
+     and the second copy is the one that drifts. What IS in that block is the
+     header's own arrangement, which applies to markup the desktop also has.
+
+     ELEVEN STOPS IS A MENU, NOT A TOOLBAR at 393px: the eleven-button scale
+     measured 475px of content in a 367px box, so seven of its stops were
+     reachable only by a blind sideways swipe. The chip says which window is
+     on and opens a bottom sheet with the stops as rows a thumb can hit. */
+  .window-chip {
+    display: flex; align-items: center; gap: 6px; white-space: nowrap;
+    background: var(--panel2); border: 1px solid var(--border); color: var(--fg);
+    border-radius: 999px; padding: 3px 10px; font: inherit; font-size: 12px;
+    font-weight: 600; cursor: pointer;
+  }
+  .window-chip:hover { border-color: var(--accent); }
+  /* The same ring the live panel's twisty carries, at the POSITIVE offset that
+     control cannot use (it sits in a box that clips; this one does not). */
+  .window-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .window-chip-caret { color: var(--muted); font-size: 10px; }
+  /* Over the expanded panel (100) and under the agent sheet (200) and the
+     search palette (210) — ⌘K can be pressed with this open, and the palette
+     is then the thing on top. */
+  .wpick-scrim { position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 150; }
+  /* A BOTTOM SHEET, because the control that opens it is at the top of a screen
+     held at the bottom: rows within a thumb's reach beat rows under the chip.
+     It caps at 82vh and scrolls inside itself.
+     RE-MEASURED IN THE FIX ROUND, and the number it replaces was ~15% low:
+     eleven rows plus the two headings and the metric toggle is 598px on the
+     running page (natural 597, rendered 598.3 at 393x852), not the ~520 first
+     recorded here. The clause that hung off that figure is re-derived from the
+     real one rather than left standing: 598.3 is 82% of 730, so the CAP BINDS
+     ON ANY VIEWPORT SHORTER THAN ~730 CSS px — which is not "a small phone in
+     landscape" but every phone in landscape, an iPhone SE in portrait (667),
+     and a split-screen window (measured at 393x420: the sheet renders 344px,
+     scrolls inside itself, and leaves a 76px strip of scrim). At 852 it does
+     not bind: 82vh is 699. */
+  .wpick {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 151;
+    max-height: 82vh; overflow-y: auto; padding: 14px 12px 22px;
+    background: var(--panel); border-top: 1px solid var(--border);
+    border-radius: 14px 14px 0 0; box-shadow: 0 -12px 40px rgba(0, 0, 0, .45);
+  }
+  .wpick-head { color: var(--muted); font-size: 11px; text-transform: uppercase;
+    letter-spacing: .06em; font-weight: 600; margin: 0 0 6px; }
+  /* THE FIRST HEADING CARRIES THE WAY OUT. Escape needs a keyboard and the scrim
+     needs somewhere to tap that the sheet is not covering — on a 393x420
+     split-screen viewport the sheet's 82vh cap leaves a 76px strip, which was
+     the whole of the dismiss target. The ✕ is 44px square (the guideline this
+     sheet's own rows are sized against) and the negative margin is what stops a
+     44px control from costing the sheet 44px of height: in a flex row an item's
+     outer size is its MARGIN box, so -6px a side means the heading row is 32px
+     and the button overhangs 6px each way.
+     RE-CUT IN THE FINAL ROUND, FROM +-16px, AND THE NUMBER IS A CLEARANCE. At
+     -16 the margin box was 12px, the row stayed as short as its 16.5px text —
+     and the button's own box ran 13.7px past the row, 4.7px INTO the first
+     window in the list (measured at 393x852: ✕ 255-299, "Since the weekly
+     reset" from 294.3). The list is painted after the heading, so the row won
+     the overlap and the bottom 4.7px of the ✕ was dead — a 44px target that
+     answers on 39. There are only 9px under the row to overhang into (6px of
+     heading margin + the ".seg"'s own 3px inset), so the overhang has to be
+     small: at -6 the ✕ spans 262.8-306.8 and the first row starts at 309.8, 3px
+     clear, with the glyph still centred on the heading beside it (which is what
+     "align-items: center" promises and an asymmetric cut would break). It costs
+     the sheet 15.5px; see the height note above. */
+  .wpick-head-row { display: flex; align-items: center; justify-content: space-between; }
+  .wpick-close {
+    background: none; border: 0; color: var(--muted); cursor: pointer;
+    font: inherit; font-size: 15px; line-height: 1;
+    width: 44px; height: 44px; margin: -6px -12px -6px 0;
+  }
+  .wpick-close:hover { color: var(--fg); }
+  .wpick-close:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  /* The second heading ("Show") needs air above it; the first must not have any,
+     or the sheet opens with a gap over its own title. */
+  .wpick-list + .wpick-head { margin-top: 16px; }
+  /* THE ROWS ARE A ".seg", on purpose: "button.active" is the page's own
+     "this one is on" (the desktop scale, the tab strip, the metric toggle all
+     read that way, and so do the tests), so the picker inherits the state
+     styling rather than inventing a second vocabulary for the same fact. What
+     it changes is the axis and the hit area. */
+  .wpick-list { flex-direction: column; align-items: stretch; gap: 1px; }
+  .wpick-list button { text-align: left; padding: 10px; font-size: 13.5px; }
+  .wpick-list button.active { font-weight: 650; }
+  .wpick-metric button { padding: 8px 14px; font-size: 13px; }
   /* Recent usage + Delegation share one row and match heights: align-items
      stretch grows the shorter card to the taller. Collapses to a stack when the
      two would get too narrow side by side. gap:16px (not "0 16px") so the
@@ -1432,6 +1521,35 @@ export const stylesheet = `
      around. Own modifier, pill-shaped, same palette. */
   .live-reaper.alarm { color: var(--warn-fg); background: var(--warn-bg);
     border: 1px solid var(--warn); border-radius: 999px; padding: 1px 7px; }
+  /* THE PHONE'S REAPER CHIP AND THE LINE IT OPENS (phone campaign PR 5). A
+     healthy report is a whole wrapped line of the host header at 393px, and the
+     header is chrome above the first live row — so at that width the report
+     collapses to the word, and the tap reveals what a phone could never hover
+     for. Rendered only when "renderLivePanel" was called narrow, which is why
+     the looks are here and not in the media block: one condition, asked once,
+     in the renderer. "cursor: help" on the base rule is a hover cue on a
+     control that is now tapped, so it is overridden back to a pointer. */
+  /* THE PAIR IS THE TWISTY'S IDIOM, at this control's own numbers: the chip's
+     text box is 34 x 17px, which is under the 24px WCAG 2.2 floor on the short
+     axis, on a control that exists only on the device with no pointer. 5px of
+     vertical padding takes the hit box to 34 x 26.5 and the negative margin hands
+     the height straight back, so the host header stays the 21px line this PR cut
+     it to — in a flex row the item's outer size is its MARGIN box.
+     VERTICAL ONLY, and that is the twisty's bad-band lesson applied rather than
+     restated: horizontal padding here would overhang into the 8px gap between
+     this chip and the "synced host" caveat before it, and a hit box that reaches
+     past its own text is how a control starts answering for its neighbour. The
+     width is already over the floor, so there is nothing to buy. */
+  .live-reaper-tap { background: none; border: 0; font: inherit; font-size: 11px;
+    padding: 5px 0; margin: -5px 0; cursor: pointer; text-decoration: underline dotted;
+    text-underline-offset: 3px; }
+  .live-reaper-tap:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  /* A CLASS AND NOT THE "hidden" ATTRIBUTE, deliberately: "[hidden]"'s
+     "display: none" comes from the UA sheet, so any class rule here that set a
+     display would silently outrank it and the "closed" report would be open. */
+  .live-reaper-full { display: none; }
+  .live-reaper-full.open { display: block; color: var(--muted); font-size: 11.5px;
+    line-height: 1.45; margin: 0 0 6px; }
   /* THE FAMILY BLOCK (live-nesting PR 2). A session and everything it delegated
      to is ONE node: .live-row still carries data-session — it is what
      swapLivePanel keeps across the 10s poll, and what the single click handler
@@ -2425,6 +2543,17 @@ export const stylesheet = `
   @media (max-width: 560px) {
     .sp-palette { top: 0; width: 100vw; max-height: 100vh; height: 100%; border-radius: 0; }
     .search-open-kbd { display: none; }
+    /* AND THE WORD GOES WITH THE KEY CAP (phone campaign PR 5 fix round). The
+       header's second line is chip + window total + Pipeline + Search, and it
+       is the widest window label that decides whether that fits: measured at
+       360px with "Since reset" it ran 17.3px past the content edge and took a
+       THIRD header line — 126px of header and 215px of chrome above the first
+       live row, against a 200px gate. The word is 46px of a 76px pill and the
+       magnifier says the same thing; dropping it leaves ~34px of slack at 360,
+       which is what a four-digit total needs to stay on the line too. The
+       button keeps its own "aria-label" (server.ts), so the name does not
+       depend on the pill's text or on a "title" nothing can hover. */
+    .search-open-label { display: none; }
   }
 
   /* --- THE PIPELINE PAGE (#/pipeline, src/pipelineview.ts) -------------------
@@ -2582,19 +2711,109 @@ export const stylesheet = `
        this only catches a future row whose content is wider than anything in
        the corpus today. */
     body { overflow-x: hidden; }
-    header { padding: 10px 12px; gap: 8px 14px; }
+    /* "justify-content: flex-start" UNDOES THE BASE RULE'S "space-between",
+       and it is the other half of dissolving ".header-right" below: with the
+       group gone, its four children are the header's own flex items, and
+       space-between spread the chip, the two pills and the refresh dot evenly
+       across 369px — four unrelated things rather than one group. Left-packed
+       at a 14px gap is the grouping the box used to provide. It matters most on
+       the routes with NO totals row (session, pipeline), where that line is all
+       the header has. */
+    header { padding: 10px 12px; gap: 8px 14px; justify-content: flex-start; }
     main { padding: 12px 12px 48px; }
     .panel { padding: 12px; overflow-x: auto; }
 
     /* THE HEADER IS WHAT STANDS BETWEEN THE READER AND THE LIVE PANEL, and on
        a phone that is most of the complaint: with only the padding fixed, the
        first live row began 690px down an 852px screen. So the header keeps
-       what a glance needs (who, when, the four totals) and sheds what only a
-       sit-down session uses — the "activity window" caption above a control
-       whose own buttons say what it is. */
-    .header-right { gap: 10px 14px; width: 100%; }
-    .window-bar-label { display: none; }
-    .window-bar-total { margin-left: auto; }
+       what a glance needs (the four totals, the window's money) and sheds what
+       only a sit-down session uses — the "activity window" caption above a
+       control whose own buttons say what it is.
+
+       THE HEADER IS THREE LINES OF 212px, AND THIS TAKES IT TO TWO OF 90
+       (measured, 393x852, the corpus scripts/measure-live-row.ts injects; the
+       first record here said 89 and the harness says 90).
+       Three cuts, in the order they pay:
+
+         * THE APP'S OWN NAME GOES (42px + its 8px row gap). The page is the
+           only thing on a phone's screen; nothing on it is asking which app
+           this is. ".sub" goes with it ON THE OVERVIEW ONLY — see the rule
+           below, which is the fix round's correction — and both are HIDDEN
+           rather than removed, so "#sub" is still in the shell every desktop
+           width and test/webclient.test.ts read it out of.
+         * THE ELEVEN-STOP SCALE BECOMES A CHIP (62px -> 26px), which is a
+           render-time branch and not a rule in here: see ".window-chip" and
+           ".wpick" above, and "renderWindowBar" in webclient.ts. (26, not the
+           28 first recorded: the chip's border box measures 26px at both
+           labels, re-measured on the running page.)
+         * AND THE GROUP AROUND THE RIGHT-HAND FURNITURE DISSOLVES, below.
+
+       WHY "display: contents" EARNS ITS KEEP. ".header-right" exists to hold
+       the totals and the two pills against the header's right edge, which at
+       this width is a group of one line's worth of things spread over two:
+       ".hstats" is "width: 100%" (it must be — see the 4-up grid below), so
+       the pills can never share its line, and the chip outside the group can
+       never share the pills'. Dissolving the box makes all four direct
+       children of "header"'s own flex, where "order" puts the totals on their
+       own line and the chip beside the pills on the next — one line saved
+       (26px + 8px of gap), and the group's "gap: 20px" gives way to the
+       header's own 8px/14px, which is what this width wants anyway. */
+    .htitle h1 { display: none; }
+    /* AND THE CAPTION GOES ONLY ON THE OVERVIEW — the fix round's correction,
+       and the reason the rule above names the "h1" rather than the group.
+       "#sub" is not one caption. It is the overview's "mini · updated 2m ago",
+       which is the stamp this block is happy to spend (the refresh dot stays,
+       and it is the live half of the same fact); on the other three routes it is
+       the PAGE'S OWN IDENTITY — "claude-usage · mini" on a session, the project
+       name on a project page, "shipping pipeline" on the ledger. Hiding the
+       group everywhere took the session page's HOST off the phone entirely:
+       "d.hosts" has no second display site anywhere on that page (grepped), and
+       mini vs macpro is an invariant this dashboard is built around.
+       THE CLASS IS THE ROUTE, written by "renderRoute" on every entry (see its
+       "route-overview" toggle) — one class for four routes, because the question
+       is "is this the front page" and not "which page is this". */
+    body.route-overview .htitle { display: none; }
+    .header-right { display: contents; }
+    /* THE TOTALS LEAD, and everything else follows on one line after them:
+       money is what a glance is for, so it gets the line the thumb does not
+       have to scroll to. ".hstats" is "width: 100%", so it takes a row of its
+       own and pushes every higher "order" onto the next — which is the whole
+       ordering rule now that the group box is gone. Equal "order" on the other
+       three keeps them in document order: chip, Pipeline, Search. (It was four
+       until the fix round took the refresh dot out of the flow entirely, below —
+       "order" on an absolutely positioned box does nothing, and a declaration
+       that does nothing is worse than no declaration.)
+       (It used to be ".hnav, .search-open { order: 2 }" for a narrower reason:
+       inside the group, ".hnav" at the default 0 sat AHEAD of the totals and
+       ".search-open" at 2 sat behind them — one pill on each side — and that
+       cost 38px. Same fix, one level up.) */
+    .hstats { order: 1; }
+    .hwindow, .hnav, .search-open { order: 2; }
+    /* AND THE REFRESH DOT LEAVES THE FLOW ALTOGETHER — the fix round's second
+       correction, and it is worth 15-20px of the A1 gate. As a flex item the dot
+       is 8px of content plus the header's 14px column gap, and line 2 has no
+       slack to give: with the chip reading "Since reset" (the widest label the
+       control has, and the DEFAULT window) the dot wrapped to a third line.
+       MEASURED on the running page before this rule, chrome above row 1 against
+       a gate of 200: 215px at 360 and at 375, 195 at 393 — the design point
+       squeaked through and the two commoner phones did not.
+       ABSOLUTE, IN THE HEADER'S OWN PADDING BAND, which is the one place on this
+       header that never holds anything: the top-left 12px is the title's (hidden
+       here) and everything else starts below the 10px padding-top. It cannot
+       collide with the totals grid under it (which starts at y=10) or with the
+       chip's line, at any label, on any route — including the ones that clear
+       ".hstats" and have only one line. "header { position: relative }" is what
+       it resolves against; without that it would anchor to the viewport and
+       scroll away from the page it reports on. */
+    header { position: relative; }
+    .refresh-dot { position: absolute; top: 3px; right: 12px; }
+    /* AND AN EMPTY ONE IS NOT A FLEX ITEM. The session and pipeline routes
+       clear both of these ("setWindowBar(null)" and "hstats.replaceChildren()"),
+       and ".hstats" is "width: 100%" — so an empty one still claims a whole
+       flex line, of height 0 and a row gap, with the empty ".hwindow" pushing
+       the two pills a gap further right on the line below. Both are the header's
+       own children here, so they say so themselves. */
+    .hwindow:empty, .hstats:empty { display: none; }
     /* Four totals as a 4-up grid, not a wrapping flex row: at 28px of gap they
        wrapped 3 + 1, spending a whole line on ALL TIME. */
     .hstats {
@@ -2603,51 +2822,48 @@ export const stylesheet = `
     }
     .hstat .val { font-size: 13px; }
     .hstat .label { font-size: 9px; }
-    /* THE TWO PILLS TRAVEL TOGETHER, and they must be ordered or the header
-       grows a line. .hstats is width:100% just above, so it takes a row of its
-       own and everything before it in flex order is pushed onto a row before
-       that: .hnav at the default order:0 sat ahead of the totals and .search-open
-       at order:2 sat behind them, which put one pill on each side of the totals
-       and made the header 38px taller at 393px (measured, iPhone 15 portrait —
-       the same box the block above is written against). Same order value for
-       both, so document order keeps Pipeline left of Search, and both land on
-       the last row beside the refresh dot. */
-    .hnav, .search-open { order: 2; }
+    /* A BELT ON THE CAPTION, not the thing that hides it: at this width
+       "renderWindowBar" never builds a ".window-bar-label" at all. It is kept
+       for the one frame in which that is not true — a window dragged across
+       560px paints CSS first and re-renders on the "PHONE_MEDIA" listener — and
+       for a bar rendered wide and read narrow. */
+    .window-bar-label { display: none; }
+    /* The chip and its total are a pair, not a row: no "width: 100%" here (that
+       is what made the scale take a line of its own), so ".hwindow" shrinks to
+       the chip and shares the pills' line. */
+    .window-bar { flex-wrap: wrap; gap: 6px 10px; }
 
-    /* THE ORDERED SCALES SCROLL IN THEIR OWN BOX rather than wrapping. The
-       activity window measured 723px and the tab strip 423px; both are peers
-       in a fixed order (1h 3h 6h 12h 24h 7d 30d — Projects … MCP), and an
-       ordered scale broken over rows reads as several groups.
-       The tab strip needs "width: auto" as well as the overflow, because its
-       base rule is "width: fit-content": such a box sizes to its children and
-       never notices the parent it is overflowing, so it has to be told to take
-       the width it is given before it can be told to scroll inside it. */
-    .hwindow { width: 100%; }
-    .window-bar { width: 100%; flex-wrap: wrap; gap: 6px 10px; }
+    /* THE TAB STRIP SCROLLS IN ITS OWN BOX rather than wrapping: its stops are
+       an ordered set (Projects … MCP) and a set broken over rows reads as
+       several groups. It needs "width: auto" as well as the overflow, because
+       its base rule is "width: fit-content": such a box sizes to its children
+       and never notices the parent it is overflowing, so it has to be told to
+       take the width it is given before it can be told to scroll inside it.
+       ".seg" is here for the same reason and a different control — the header's
+       eleven-stop scale was the original subject and is now a chip, but the
+       pipeline page's own window segment is still a ".seg" at this width, as is
+       the picker's list of stops. */
     .seg { overflow-x: auto; max-width: 100%; }
     .seg button { flex: 0 0 auto; }
     .tabs { width: auto; max-width: 100%; overflow-x: auto; }
     .tab { flex: 0 0 auto; }
     .seg, .tabs { scrollbar-width: none; -webkit-overflow-scrolling: touch; }
     .seg::-webkit-scrollbar, .tabs::-webkit-scrollbar { display: none; }
-    /* AND A FADE AT THE RIGHT EDGE, because a scroll box with no scrollbar and
+    /* AND A FADE AT ITS RIGHT EDGE, because a scroll box with no scrollbar and
        no half-visible item is indistinguishable from a complete one. Measured
-       at 393px: the window scale is 475px of content in a 367px box (3m, 6m and
-       1y entirely off, with 30d ending 7px before the edge so nothing peeks)
-       and the tab strip is 421px (MCP entirely off). Overlay scrollbars on iOS
-       appear only DURING a scroll, so without this the only way to discover
-       either is a blind sideways swipe on something that looks finished.
+       at 393px: the tab strip is 421px of content in a 367px box (MCP entirely
+       off). Overlay scrollbars on iOS appear only DURING a scroll, so without
+       this the only way to discover the rest is a blind sideways swipe on
+       something that looks finished.
 
-       ONLY ON THE TWO THAT ACTUALLY OVERFLOW. CSS cannot ask "are you
-       scrollable", and the first version of this masked every ".seg" — which
-       put a fade over the word "Tokens" in the two-button Cost/Tokens control
-       beside it (112px of content in a 112px box). A fade there is a worse bug
-       than the one it fixes: it promises content that does not exist.
-       ":first-of-type" is the window scale because ".window-bar" holds exactly
-       two divs, the scale then Cost/Tokens, and only the first can overflow —
-       eleven options against two. If a third is ever added here, this selector
-       is the thing to revisit. */
-    .window-bar .seg:first-of-type, .tabs {
+       ONLY WHERE THE CONTENT ACTUALLY OVERFLOWS. CSS cannot ask "are you
+       scrollable", and an earlier version masked every ".seg" — which put a
+       fade over the word "Tokens" in the two-button Cost/Tokens control
+       (112px of content in a 112px box). A fade there is a worse bug than the
+       one it fixes: it promises content that does not exist. The window scale
+       used to be the other arm of this rule and is not on the page at this
+       width any more, which is why ".tabs" now stands alone. */
+    .tabs {
       -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
       mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
     }
@@ -2678,9 +2894,15 @@ export const stylesheet = `
     .row-top > .panel.live-panel, .layout > .panel.live-panel {
       margin-inline: -12px; border-inline: 0; border-radius: 0; padding-inline: 0;
     }
-    /* AND THE 12px GOES BACK ON THE PANEL'S SIX REAL CHILDREN — exactly what
+    /* AND THE 12px GOES BACK ON THE PANEL'S REAL CHILDREN — exactly what
        renderLivePanel appends — as MARGIN, through the CHILD combinator, under
        the SAME TWO PARENTS. All three are load-bearing.
+
+       THE LIST GREW BY ONE IN PR 5 and the photograph is why: the tapped-open
+       reaper report is a panel child like the rest, and while it was missing
+       from here it ran to the glass under a host header inset 12px. A child
+       appended by that renderer and not named here is a line against the edge,
+       every time.
 
        MARGIN, because this layout is accepted against ".live-row"'s
        clientWidth, which INCLUDES padding while ".live-row" has none of its
@@ -2702,11 +2924,13 @@ export const stylesheet = `
        would inset the children of a panel that never full-bled. */
     .row-top > .panel.live-panel > .panel-head,
     .row-top > .panel.live-panel > .live-host,
+    .row-top > .panel.live-panel > .live-reaper-full,
     .row-top > .panel.live-panel > .live-row,
     .row-top > .panel.live-panel > .live-fold,
     .row-top > .panel.live-panel > .muted,
     .layout > .panel.live-panel > .panel-head,
     .layout > .panel.live-panel > .live-host,
+    .layout > .panel.live-panel > .live-reaper-full,
     .layout > .panel.live-panel > .live-row,
     .layout > .panel.live-panel > .live-fold,
     .layout > .panel.live-panel > .muted { margin-inline: 12px; }

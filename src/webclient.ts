@@ -3407,31 +3407,415 @@ function windowTotal(): { costUSD: number; tokens: number } {
  */
 function renderWindowBar({ showTotal = true }: { showTotal?: boolean } = {}): HTMLElement {
   const bar = el("div", { class: "window-bar" });
+  // THE PHONE'S HALF OF THIS CONTROL IS A CHIP AND A SHEET (phone campaign
+  // PR 5). Eleven stops in a row is a toolbar, and at 393px it was 475px of
+  // content in a 367px box — seven of its eleven options reachable only by a
+  // blind sideways swipe past a fade. Eleven options is a MENU, so on a phone
+  // the scale becomes a chip that says which window is on and opens a sheet
+  // with the stops as rows; the metric toggle goes in the sheet with them,
+  // because it is the same kind of choice and the header has no line for it.
+  //
+  // A `matchMedia` BRANCH, not a second copy of the bar hidden in CSS. That is
+  // this codebase's own precedent — `phoneViewport()` is what `renderLivePanel`
+  // and the twisty already ask (webshared.ts, and the sheet's own breakpoint is
+  // pinned against it in test/stylesheet.test.ts) — and it means the eleven
+  // buttons, their eleven handlers and the sheet's whole DOM simply do not
+  // exist at desktop widths, rather than existing and being painted away.
+  //
+  // WHICH LEAVES ONE OBLIGATION, discharged in `mount()`: a bar rendered on one
+  // side of 560px and READ on the other is wrong until something re-renders it,
+  // so the `PHONE_MEDIA` listener that already repaints the live panel on a
+  // rotation repaints this bar too. It is why `setWindowBar` remembers what the
+  // route asked for instead of the four call sites each remembering.
+  if (phoneViewport()) {
+    bar.append(windowChip());
+    if (showTotal) bar.append(windowBarTotal());
+    return bar;
+  }
   bar.append(el("span", { class: "window-bar-label" }, "Activity window"));
   const seg = el("div", { class: "seg" });
-  const mk = (text: string, win: number | "weekly") => {
-    const b = el("button", win === overviewWindow ? { class: "active" } : {}, text);
-    b.onclick = () => void setOverviewWindow(win);
-    return b;
-  };
-  seg.append(mk("Since reset", "weekly"), ...OVERVIEW_WINDOWS.map((w) => mk(w.text, w.min)));
+  seg.append(
+    windowButton("Since reset", "weekly"),
+    ...OVERVIEW_WINDOWS.map((w) => windowButton(w.text, w.min)),
+  );
   bar.append(seg);
+  bar.append(metricSeg());
 
-  const metricSeg = el("div", { class: "seg" });
-  const mkMetric = (text: string, metric: OverviewMetric) => {
+  if (showTotal) bar.append(windowBarTotal());
+  return bar;
+}
+
+/**
+ * One stop on the scale — the desktop's segmented button and the phone sheet's
+ * row are the SAME element, and that is what keeps `button.active` meaning one
+ * thing on this page. `after` is the sheet's close: the picker has to come down
+ * on the click rather than when the four fetches land, which on a cold window
+ * is a second later.
+ */
+function windowButton(
+  text: string,
+  win: number | "weekly",
+  after?: (changes: boolean) => void,
+): HTMLElement {
+  const b = el("button", win === overviewWindow ? { class: "active" } : {}, text);
+  b.onclick = () => {
+    // Whether this pick will actually rebuild anything: `setOverviewWindow`
+    // returns early on the already-active window, so a callback that arms
+    // state for "the rebuild that follows" must know there won't be one.
+    after?.(win !== overviewWindow);
+    void setOverviewWindow(win);
+  };
+  return b;
+}
+
+/** The Cost/Tokens toggle, in the header bar at desktop and in the sheet on a phone. */
+function metricSeg(extraClass = "", after?: (changes: boolean) => void): HTMLElement {
+  const seg = el("div", { class: extraClass ? `seg ${extraClass}` : "seg" });
+  const mk = (text: string, metric: OverviewMetric) => {
     const b = el("button", metric === overviewMetric ? { class: "active" } : {}, text);
-    b.onclick = () => setOverviewMetric(metric);
+    b.onclick = () => {
+      // Same contract as `windowButton`: `setOverviewMetric` no-ops on the
+      // active metric, and the callback must not arm for a rebuild that
+      // will not come.
+      after?.(metric !== overviewMetric);
+      setOverviewMetric(metric);
+    };
     return b;
   };
-  metricSeg.append(mkMetric("Cost", "cost"), mkMetric("Tokens", "tokens"));
-  bar.append(metricSeg);
+  seg.append(mk("Cost", "cost"), mk("Tokens", "tokens"));
+  return seg;
+}
 
-  if (showTotal) {
-    const total = windowTotal();
-    const fmt = overviewMetric === "cost" ? formatUsd(total.costUSD) : formatTokens(total.tokens);
-    bar.append(el("span", { class: "window-bar-total" }, fmt));
+/** The trailing sum: the selected metric, totalled over the selected window. */
+function windowBarTotal(): HTMLElement {
+  const total = windowTotal();
+  const fmt = overviewMetric === "cost" ? formatUsd(total.costUSD) : formatTokens(total.tokens);
+  return el("span", { class: "window-bar-total" }, fmt);
+}
+
+/** The selected window in the scale's own short words — the chip's label. */
+function windowShortText(): string {
+  if (overviewWindow === "weekly") return "Since reset";
+  return OVERVIEW_WINDOWS.find((w) => w.min === overviewWindow)?.text ?? String(overviewWindow);
+}
+
+/**
+ * The phone's window control: a chip that names the selected window and opens
+ * the picker.
+ *
+ * A REAL `<button>`, which is the whole keyboard story: focusable, Enter and
+ * Space activate it natively, and Space activates on KEYUP so a held key cannot
+ * repeat the toggle. (The live panel's twisty needs `role`, `tabindex` and an
+ * `ev.repeat` guard for exactly that reason — it is a span inside a row whose
+ * clicks are delegated, and it could not be a button. This can, so it is.)
+ */
+function windowChip(): HTMLElement {
+  const chip = el(
+    "button",
+    {
+      type: "button",
+      class: "window-chip",
+      "aria-haspopup": "dialog",
+      "aria-expanded": "false",
+      // AN ACCESSIBLE NAME, NOT A `title`, and the fix round's own argument for
+      // the reaper chip one panel down applies here unchanged: `title` is a
+      // HOVER affordance, and this control is rendered at phone width only —
+      // where nothing hovers, so the prose was simply unread. There is no
+      // desktop half to keep it for; `renderWindowBar`'s other branch never
+      // builds this element. What a screen reader needs instead is the label
+      // plus the CURRENT VALUE, because the chip's own text ("7d") is an
+      // abbreviation with no subject. Rebuilt with the chip on every
+      // `setWindowBar`, so it cannot drift from the text beside it.
+      "aria-label": `Activity window: ${windowShortText()}`,
+    },
+    windowShortText(),
+  );
+  chip.append(el("span", { class: "window-chip-caret", "aria-hidden": "true" }, "▾"));
+  chip.onclick = () => {
+    if (windowPicker) closeWindowPicker();
+    else openWindowPicker(chip);
+  };
+  return chip;
+}
+
+/**
+ * The open picker: the scrim, the sheet, and the chip to give focus back to.
+ * Null when nothing is open, which is every desktop width.
+ */
+let windowPicker: { scrim: HTMLElement; sheet: HTMLElement; chip: HTMLElement } | null = null;
+/**
+ * Is the sheet up?
+ *
+ * Exported for the two REFRESH guards in `mount()` — the 60s overview tick and
+ * the visibilitychange handler — which both end in `renderRoute`, and therefore
+ * in `setWindowBar`, and therefore in this picker being taken down under the
+ * reader's thumb. It sits beside `isSearchPaletteOpen()` and `isSplitDragging()`
+ * in those lists and is the same kind of fact: a reader inside a dialog over the
+ * page is not the unattended page those refreshes exist for.
+ */
+export function isWindowPickerOpen(): boolean {
+  return windowPicker !== null;
+}
+/**
+ * `document.body`'s own overflow while THIS picker holds the scroll lock, or
+ * null when it does not.
+ *
+ * NULLABLE, WHICH IS THE SEARCH PALETTE'S PATTERN AND NOT THE ONE THIS SHIPPED
+ * WITH (`savedBodyOverflow` in searchpalette.ts; `agentsheet.ts` has the same
+ * shape). The string version restored unconditionally, and `closeWindowPicker`
+ * is called from places that have nothing to do with a reader dismissing a
+ * sheet — every `setWindowBar`, i.e. every route change and every rotation. So:
+ * open the picker, press ⌘K over it, rotate. The rotation's `setWindowBar` closes
+ * the picker out of order and stamps the saved "" over the lock the PALETTE now
+ * holds, and the page scrolls behind an open dialog's scrim.
+ *
+ * TWO CHANGES, ONE STORY — "only restore a lock you still hold". The restore is
+ * skipped outright while the palette is up, because the lock on the body is then
+ * the palette's and it will restore the outer value itself; and null says this
+ * picker holds no lock, so a second close cannot restore anything twice.
+ * ONLY THE FIRST OF THOSE IS BEHAVIOUR TODAY, said plainly because the mutation
+ * matrix says so: `closeWindowPicker` early-returns on `!windowPicker`, so the
+ * double-restore the null prevents is unreachable, and a mutation back to a
+ * plain string leaves the suite green. It is kept as the OWNERSHIP the guard
+ * above is reasoning about — the palette's own field has the same shape, and
+ * there the early return does not exist.
+ * KNOWN RESIDUE, stated rather than papered over: the palette captured "hidden"
+ * (this picker's own lock) when it opened over us, so ITS restore puts "hidden"
+ * back. The full reachable sequence, measured: open picker → ⌘K → resize across
+ * 560px (the rotation's `setWindowBar` closes the picker, restore correctly
+ * skipped) → Escape closes the palette, which writes back the "hidden" it
+ * captured — and the page is stuck unscrollable until a reload. That end state
+ * is the palette's saved value and pre-dates this PR — the real fix is one
+ * shared owner registry for all three dialogs, which is a refactor of three
+ * modules and not this fix round's. What this line owns is not making it worse
+ * from our side.
+ */
+let savedPickerOverflow: string | null = null;
+/**
+ * Everything this picker marked `inert`, to be un-marked on the way out.
+ *
+ * `aria-modal="true"` IS AN ANNOUNCEMENT, NOT AN ENFORCEMENT — `agentsheet.ts`
+ * says so at its own `applyInert`, and this sheet shipped with the announcement
+ * and none of the enforcement: Tab from the last row in the list walked straight
+ * out onto the Pipeline link, the Search button and every control on the page
+ * behind the scrim. The mechanism below is that module's, copied deliberately
+ * rather than improvised.
+ */
+let pickerInerted: Element[] = [];
+/**
+ * Set when a PICK — not Escape, not the scrim — closed the sheet, so the next
+ * bar rebuild puts focus on the chip that replaces the one the reader pressed
+ * through.
+ *
+ * WHY A FLAG AND NOT A `focus()` AT THE CLICK: a pick ends in
+ * `setOverviewWindow`, which awaits four fetches before `renderRoute` rebuilds
+ * the bar — so the chip that exists at click time is a node on its way out, and
+ * focusing it lands the reader on `<body>` a second later when it is replaced.
+ * (Measured on the page: Escape restored focus, a pick dropped it to BODY.)
+ * `closeWindowPicker`'s own `restoreFocus` still runs, which is what covers the
+ * pick that changes NOTHING — clicking the window already active returns early
+ * from `setOverviewWindow` and no rebuild ever comes. That is also why the
+ * picker only ARMS this flag when the pick changes the value: armed on a no-op
+ * it would survive unconsumed and put focus on the chip of whatever route
+ * rebuilds the bar next (measured before the guard: a project page navigation
+ * minutes after the pick).
+ */
+let focusChipOnRebuild = false;
+
+/**
+ * Escape closes the picker, and STOPS — `webclient.ts` binds Escape on `window`
+ * to collapse an expanded panel, and a reader dismissing a sheet has not asked
+ * for that as well. The same rule (and the same reason) as the search palette's
+ * own handler, one control down.
+ */
+function windowPickerKeydown(e: KeyboardEvent): void {
+  if (e.key !== "Escape" || !windowPicker) return;
+  e.stopPropagation();
+  e.preventDefault();
+  closeWindowPicker();
+}
+
+/**
+ * Put the picker up: a scrim over the page and a bottom sheet holding the
+ * eleven stops and the metric toggle.
+ *
+ * MOUNTED ON `document.body`, not inside `#hwindow`. Two reasons, both about
+ * inheritance rather than taste: the sheet is `position: fixed` and has no
+ * business being laid out inside a header that is itself being re-flowed, and
+ * the phone block's `.window-bar .seg` rules (the scroll box and its right-edge
+ * fade) would apply to the picker's own segments if they were descendants of
+ * the bar — a fade over the last window in the list, promising a twelfth.
+ */
+function openWindowPicker(chip: HTMLElement): void {
+  closeWindowPicker({ restoreFocus: false });
+  const scrim = el("div", { class: "wpick-scrim" });
+  scrim.onclick = () => closeWindowPicker();
+  const sheet = el("div", {
+    class: "wpick",
+    role: "dialog",
+    "aria-modal": "true",
+    "aria-label": "Activity window",
+  });
+  // WHAT A PICK DOES TO FOCUS, both endings: the chip on screen now (for the
+  // pick that changes nothing and rebuilds nothing — `restoreFocus` covers it)
+  // and the chip that replaces it (for the pick that refetches — the flag
+  // covers it). `changes` is what keeps the flag honest: armed for a no-op
+  // pick it would sit unconsumed and grab focus for the chip on whatever page
+  // rebuilds the bar next (measured: a project page, minutes later).
+  const close = (changes: boolean) => {
+    focusChipOnRebuild = changes;
+    closeWindowPicker();
+  };
+  const list = el("div", { class: "seg wpick-list" });
+  list.append(
+    // The long form of each stop, not the scale's abbreviation: a row has the
+    // width for "Last 3 hours" and a menu that says "3h" is a toolbar with more
+    // padding. `overviewScopeLabel` is the same phrase the panels head
+    // themselves with, so the sheet names the window the way the page does.
+    windowButton(overviewScopeLabel("weekly"), "weekly", close),
+    ...OVERVIEW_WINDOWS.map((w) => windowButton(overviewScopeLabel(w.min), w.min, close)),
+  );
+  // A VISIBLE WAY OUT, and on a phone it is the only reliable one. Escape needs
+  // a keyboard; the scrim needs somewhere to tap that the sheet is not covering,
+  // and the sheet is `bottom: 0` with a `max-height: 82vh` cap — on a
+  // 393x420 split-screen viewport that leaves a 76px strip, which is the whole
+  // of the dismiss target on the smallest screen this page is read on. The ✕
+  // sits in the first heading's row, where the search palette's own ✕ sits, and
+  // does exactly what Escape does.
+  const closeBtn = el(
+    "button",
+    { class: "wpick-close", type: "button", "aria-label": "Close" },
+    "✕",
+  );
+  closeBtn.onclick = () => closeWindowPicker();
+  sheet.append(
+    el("div", { class: "wpick-head wpick-head-row" }, el("span", {}, "Activity window"), closeBtn),
+    list,
+    el("div", { class: "wpick-head" }, "Show"),
+    metricSeg("wpick-metric", close),
+  );
+  document.body.append(scrim, sheet);
+  // See `savedPickerOverflow`: claimed only if this picker does not already hold
+  // it (`closeWindowPicker` above should have released it, and null says so).
+  if (savedPickerOverflow === null) savedPickerOverflow = document.body.style.overflow;
+  document.body.style.overflow = "hidden";
+  applyPickerInert(sheet, scrim);
+  document.addEventListener("keydown", windowPickerKeydown);
+  chip.setAttribute("aria-expanded", "true");
+  windowPicker = { scrim, sheet, chip };
+  // The selected row, so a keyboard arrives ON the current choice and a screen
+  // reader is told what the sheet is about. `preventScroll` — the sheet is a
+  // scroll box and starting it part-way down would hide its own heading.
+  sheet.querySelector<HTMLElement>("button.active")?.focus({ preventScroll: true });
+}
+
+/**
+ * Take it down. `restoreFocus` is false when the caller is about to re-render
+ * the bar (the chip is then a node that is on its way out of the document) or
+ * when a fresh open is replacing this one.
+ */
+function closeWindowPicker({ restoreFocus = true }: { restoreFocus?: boolean } = {}): void {
+  if (!windowPicker) return;
+  const { scrim, sheet, chip } = windowPicker;
+  windowPicker = null;
+  document.removeEventListener("keydown", windowPickerKeydown);
+  scrim.remove();
+  sheet.remove();
+  // BEFORE THE `focus()` BELOW: the chip is one of the nodes this marked, and an
+  // `inert` subtree cannot take focus. Unconditional, and it runs on every close
+  // path there is — scrim, Escape, a pick, a rotation, a route change — because
+  // this is the only teardown; `setWindowBar` calls it, and every one of those
+  // paths calls `setWindowBar` or this directly.
+  clearPickerInert();
+  if (savedPickerOverflow !== null) {
+    // Not while a dialog ABOVE this one holds the lock — see the field's note.
+    if (!isSearchPaletteOpen()) document.body.style.overflow = savedPickerOverflow;
+    savedPickerOverflow = null;
   }
-  return bar;
+  chip.setAttribute("aria-expanded", "false");
+  if (restoreFocus && chip.isConnected) chip.focus();
+}
+
+/**
+ * Mark everything OUTSIDE the sheet `inert`, level by level up to `<body>` —
+ * `agentsheet.ts`'s `applyInert`, with that function's reasoning and its two
+ * carve-outs.
+ *
+ * The scrim and the sheet are skipped for the obvious reason; the SEARCH PALETTE
+ * is skipped because ⌘K works with this sheet open and mounts on `document.body`
+ * too, so the walk finds it as a sibling — and a modal must not disable the modal
+ * above it. (That exact bug is on the record one control over: the palette went
+ * dead, field unfocusable, with nothing on screen saying why.) An `inert` somebody
+ * else set is left alone and never collected: it is not ours to clear.
+ *
+ * TWO KNOWN CONFINEMENTS, both deliberate. (1) This copies `applyInert`'s inert
+ * half but NOT its keydown Tab-cycle fallback — an engine without `inert`
+ * (happy-dom is one) gets the attributes and no focus containment. Chrome and
+ * Safari both have `inert`; the fallback is ~20 lines if it is ever needed.
+ * (2) This walk carves out only `.sp-*` — NOT the agent sheet — and the agent
+ * sheet's own walk carves out only `.sp-*` too. Today they provably cannot
+ * coexist: the agent sheet opens only from a session timeline, and the session
+ * route calls `setWindowBar(null)`, so no chip exists there. The day a window
+ * chip reaches a session or agent page, each modal will inert the other —
+ * exactly the palette bug above — and both walks need the other's class added.
+ */
+function applyPickerInert(sheet: HTMLElement, scrim: HTMLElement): void {
+  clearPickerInert();
+  let cur: Element | null = sheet;
+  while (cur && cur.parentElement) {
+    const parent: HTMLElement = cur.parentElement;
+    for (const sib of [...parent.children]) {
+      if (sib === cur || sib === scrim || sib === sheet) continue;
+      if (sib.classList.contains("sp-palette") || sib.classList.contains("sp-scrim")) continue;
+      if (sib.hasAttribute("inert")) continue;
+      sib.setAttribute("inert", "");
+      pickerInerted.push(sib);
+    }
+    if (parent === document.body) break;
+    cur = parent;
+  }
+}
+
+/** Drop every `inert` this picker put on. */
+function clearPickerInert(): void {
+  for (const n of pickerInerted) n.removeAttribute("inert");
+  pickerInerted = [];
+}
+
+/**
+ * Mount (or clear) the header's window bar, remembering WHAT was asked for.
+ *
+ * Every route already decided this — the overview gets the bar with its
+ * all-projects total, the project page gets it without one, and the session and
+ * pipeline pages get nothing — but the decision used to live only in the DOM
+ * that came out of it. It has to be recoverable, because the bar now renders
+ * differently on either side of 560px and a reader can cross that line without
+ * navigating (a rotation, a resize) — at which point something has to rebuild
+ * the bar the CURRENT route asked for, without knowing which route that is.
+ *
+ * Also the one place the picker is guaranteed to be taken down: a route change
+ * with the sheet open would otherwise leave a fixed-position menu over a page
+ * whose control no longer exists.
+ */
+let windowBarMount: { showTotal: boolean } | null = null;
+function setWindowBar(opts: { showTotal?: boolean } | null): void {
+  closeWindowPicker({ restoreFocus: false });
+  if (!opts) {
+    // Nothing to hand focus back TO on a route with no bar; dropping the flag
+    // here keeps it from firing on some later, unrelated rebuild.
+    focusChipOnRebuild = false;
+    windowBarMount = null;
+    hwindow.replaceChildren();
+    return;
+  }
+  windowBarMount = { showTotal: opts.showTotal ?? true };
+  hwindow.replaceChildren(renderWindowBar(windowBarMount));
+  if (focusChipOnRebuild) {
+    focusChipOnRebuild = false;
+    // Absent at every desktop width, where the bar is a segmented scale and the
+    // reader never went through a sheet to get here.
+    hwindow.querySelector<HTMLElement>(".window-chip")?.focus();
+  }
 }
 
 /**
@@ -3477,6 +3861,24 @@ async function renderRoute(): Promise<void> {
   const session = hash.match(/^#\/session\/([^/]+)(?:\/agent\/([^/]+))?$/);
   const sessionId = session ? decodeURIComponent(session[1]!) : null;
   const agentId = session?.[2] ? decodeURIComponent(session[2]) : null;
+  // WHICH HEADER THE PHONE GETS, and it is a fix round's correction to PR 5.
+  // That PR hid `.htitle` outright at <= 560px — the app's own name AND the
+  // caption under it — on the argument that the page is the only thing on a
+  // phone's screen. True of the name; false of the caption, because `#sub` is
+  // not one caption. It is the overview's `mini · updated 2m ago` on ONE route
+  // and the page's own identity on the other three: `claude-usage · mini` on a
+  // session, the project name on a project page, `shipping pipeline` on the
+  // ledger. On the session page that string is the ONLY place the host appears
+  // (`d.hosts` has no second display site anywhere on the page), and mini vs
+  // macpro is an invariant this dashboard is built around — so at phone width a
+  // session read "which machine?" and had no answer.
+  //
+  // THE CLASS SAYS WHICH ROUTE, and the sheet decides what that costs: the
+  // phone block hides the `h1` on every route and the whole group only here.
+  // Set BEFORE the same-session fast path below, so a route that returns early
+  // still leaves the class agreeing with the page. Toggled rather than assigned,
+  // and idempotent — `renderRoute` also runs for background refreshes.
+  document.body.classList.toggle("route-overview", !session && !detail && hash !== "#/pipeline");
   // Back/Forward between two agents of the SAME session (or between an agent
   // and the bare session) is a selection change, not a navigation: rebuilding
   // the page would re-run four fetches, collapse every open prompt row and lose
@@ -3509,7 +3911,7 @@ async function renderRoute(): Promise<void> {
       // Header stats belong to the overview only — clear them so a detail/session
       // page never shows the previous page's totals.
       hstats.replaceChildren();
-      hwindow.replaceChildren();
+      setWindowBar(null);
       // Full-screen expansion is an overview-only mode, and its state is
       // module-level: leaving the overview must clear it, or Escape on this
       // page would trigger a pointless re-render (collapsing every open prompt
@@ -3531,7 +3933,7 @@ async function renderRoute(): Promise<void> {
     // controls claiming to scope the same page.
     if (hash === "#/pipeline") {
       hstats.replaceChildren();
-      hwindow.replaceChildren();
+      setWindowBar(null);
       expandedPanel = null;
       liveNode = null;
       sub.textContent = "shipping pipeline";
@@ -3544,12 +3946,22 @@ async function renderRoute(): Promise<void> {
       // the overview (same buttons, same storage keys), so the shared bar stays
       // in the header here rather than being cleared — minus its all-projects
       // total, see `renderWindowBar`.
-      hwindow.replaceChildren(renderWindowBar({ showTotal: false }));
+      setWindowBar({ showTotal: false });
       expandedPanel = null;
       liveNode = null;
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
+    // WHAT THE OVERVIEW'S BAR IS, recorded before the first await — the other
+    // three route branches call `setWindowBar` up here and this one cannot (its
+    // bar carries the all-projects total, which must not be stamped into the
+    // header of a page that superseded this load; see the call below the token
+    // check). But `windowBarMount` is not the DOM: it is what a rotation asks
+    // "which bar does the CURRENT route want", and until this line it still
+    // answered for the route we just left — so a phone turned while the twelve
+    // fetches were in flight rebuilt the previous page's bar (null on a session,
+    // total-less on a project page) over the overview.
+    windowBarMount = { showTotal: true };
     if (
       !summary || !projects || !models || !agentTypes ||
       !skillTags || !mcpTags || !limits || !calHistory || !recent || !series ||
@@ -3640,7 +4052,7 @@ async function renderRoute(): Promise<void> {
     // Below the guard, with the body: this bar carries the all-projects total,
     // and an aborted overview load must not stamp it into the header of the
     // project page that superseded it.
-    hwindow.replaceChildren(renderWindowBar()); // the shared window toggle sits in the header
+    setWindowBar({}); // the shared window toggle sits in the header
     app.replaceChildren(renderHeader(summary!), layout);
     liveNode = livePanel; // only now is it the node actually on screen
   } catch (err) {
@@ -3650,7 +4062,7 @@ async function renderRoute(): Promise<void> {
     // await, would otherwise survive as the setters' only path while an error
     // message is on screen. Take both away with the page.
     projectWindowHook = null;
-    hwindow.replaceChildren();
+    setWindowBar(null);
     app.replaceChildren(el("div", { class: "warn" }, `Error: ${String(err)}`));
   }
 }
@@ -3933,7 +4345,7 @@ async function renderDetail(project: string): Promise<void> {
   // the click is the bar's own active state. The real hook replaces it at the
   // end.
   projectWindowHook = () => {
-    hwindow.replaceChildren(renderWindowBar({ showTotal: false }));
+    setWindowBar({ showTotal: false });
   };
   // The second fetch is the project's REAL session count, and only happens on a
   // cold entry (a reload or a deep link straight to #/project/…). Coming from
@@ -4023,7 +4435,7 @@ async function renderDetail(project: string): Promise<void> {
   // text and scroll position on a control the reader may be clicking while
   // reading that very list.
   projectWindowHook = (changed) => {
-    hwindow.replaceChildren(renderWindowBar({ showTotal: false })); // repaint the active button
+    setWindowBar({ showTotal: false }); // repaint the active button
     // Cost↔Tokens is a redraw of data already held, and works just as well on
     // the detached node of a tab that isn't showing — so it never needs to be
     // deferred. A window change means different ROWS, so off-tab it is deferred
@@ -6537,8 +6949,17 @@ export function mount(): void {
   // under the reader's finger at the 60s tick snaps back to the stored ratio and
   // never reaches `pointerup`, which is where it would have been saved. A drag
   // takes a second or two; this defers the refresh by one tick at most.
+  // NOR WHILE THE WINDOW PICKER IS OPEN, which is the same argument as the
+  // palette's and a sharper failure than either: this refresh ends in
+  // `renderRoute`, `renderRoute` ends in `setWindowBar`, and `setWindowBar` is
+  // the one place the picker is guaranteed to come down. So a reader on a phone
+  // who opened the sheet and read down the eleven stops watched it vanish on the
+  // minute, mid-choice, with the page behind it unchanged.
   setInterval(() => {
-    if (!location.hash && !document.hidden && !isSearchPaletteOpen() && !isSplitDragging())
+    if (
+      !location.hash && !document.hidden && !isSearchPaletteOpen() && !isSplitDragging() &&
+      !isWindowPickerOpen()
+    )
       void refreshOverview();
   }, 60_000);
 
@@ -6554,12 +6975,17 @@ export function mount(): void {
     if (!location.hash && !document.hidden) void refreshLive();
   }, LIVE_POLL_MS);
 
-  // CROSSING THE PHONE BREAKPOINT REPAINTS THE LIVE PANEL, which is the one
-  // panel on this page whose CONTENT — not just its layout — depends on the
-  // width: since the phone campaign's PR 4 a fan-out defaults closed at
-  // <= 560px, and that default is decided in JS at render time
-  // (`renderLivePanel`'s third argument). CSS re-lays-out on a rotation by
-  // itself; this decision cannot.
+  // CROSSING THE PHONE BREAKPOINT REPAINTS THE LIVE PANEL AND THE HEADER'S
+  // WINDOW BAR — the two things on this page whose CONTENT, not just their
+  // layout, depends on the width. Since the phone campaign's PR 4 a fan-out
+  // defaults closed at <= 560px, and since PR 5 the eleven-stop scale is a chip
+  // and a sheet there; both are decided in JS at render time
+  // (`renderLivePanel`'s third argument, `renderWindowBar`'s `phoneViewport()`
+  // branch). CSS re-lays-out on a rotation by itself; these decisions cannot.
+  //
+  // ONE LISTENER FOR BOTH, rather than a second one beside it: they answer the
+  // same question at the same instant, and two subscriptions to one media query
+  // is how the two halves of a rotation end up one frame apart.
   //
   // WHY A LISTENER AND NOT "the next poll". The 10s poll is gated four ways —
   // `location.hash` (the reader is on a drill-down), `document.hidden`, a
@@ -6582,6 +7008,12 @@ export function mount(): void {
   // only on the crossing, which is the only moment the answer changes.
   window.matchMedia(PHONE_MEDIA).addEventListener("change", () => {
     repaintLive();
+    // ONLY IF A ROUTE HAS ONE UP: `windowBarMount` is null on the session and
+    // pipeline pages, and re-rendering there would put a control for four
+    // panels that are not on screen back into their header. Rebuilding it also
+    // takes the picker down, which is right — the chip it belongs to has just
+    // been replaced, and on the desktop side of the crossing there is no chip.
+    if (windowBarMount) setWindowBar(windowBarMount);
   });
 
   // Coming back to the tab must not show a frozen panel for up to a full poll
@@ -6590,9 +7022,12 @@ export function mount(): void {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden || location.hash) return;
     void refreshLive();
-    // Same carve-out as the 60s timer: the live panel's swap is local and
-    // harmless, the overview's rebuild is a page nobody is looking at.
-    if (!isSearchPaletteOpen()) void refreshOverview();
+    // Same carve-out as the 60s timer, and both halves of it: the live panel's
+    // swap is local and harmless, the overview's rebuild is a page nobody is
+    // looking at — and it would take an open dialog down with it. Coming BACK to
+    // a tab is exactly the moment a phone reader arrives with the sheet still
+    // up (rotating, or switching apps mid-choice).
+    if (!isSearchPaletteOpen() && !isWindowPickerOpen()) void refreshOverview();
   });
 }
 

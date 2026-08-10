@@ -649,6 +649,18 @@ export function liveStateRank(state: LiveSession["state"]): number {
 export const liveFoldOpen = new Set<string>();
 
 /**
+ * Which host groups have their REAPER REPORT tapped open — phone width only,
+ * where a healthy report is collapsed to a one-word chip and its prose (a
+ * `title`, which a touch screen cannot hover) is revealed as a line under the
+ * host header. Keyed by host name, pruned against every payload
+ * (`pruneLiveExpansion`), and a Set rather than a Map because the default here
+ * IS uniform: every report starts closed, so absent and closed mean the same
+ * thing — the same reasoning `liveFoldOpen` above rests on, and the reason
+ * `liveTreeOpen` below could not use it.
+ */
+export const liveReaperOpen = new Set<string>();
+
+/**
  * Which sessions have their subagent list expanded past the cap — the `+N more`
  * row's state, keyed by session id and pruned against every payload (see
  * `pruneLiveExpansion`).
@@ -869,6 +881,13 @@ export function pruneLiveExpansion(l: Live): void {
   for (const h of l.hosts) for (const s of h.sessions) present.add(s.sessionId);
   for (const id of liveAgentsExpanded) if (!present.has(id)) liveAgentsExpanded.delete(id);
   for (const id of [...liveTreeOpen.keys()]) if (!present.has(id)) liveTreeOpen.delete(id);
+  // The third set, on the same pass and for the same reason (phone campaign
+  // PR 5): a host whose group has left the payload can never draw its report
+  // again, so an entry for it is a leak — small, but the set is keyed on a name
+  // an unauthenticated `POST /api/reaper` can invent, which is exactly the
+  // shape of key that should not accumulate for the life of a tab.
+  const hosts = new Set(l.hosts.map((h) => h.host));
+  for (const host of liveReaperOpen) if (!hosts.has(host)) liveReaperOpen.delete(host);
   // THE NARRATION LOG'S STATE USED TO BE PRUNED HERE TOO — five containers, a
   // fetch guard and a re-fetch marker. All of it went with the log itself
   // (live-row v3 PR 4): the sentence is on every row now, so the twisty that
@@ -2914,19 +2933,86 @@ export function renderLivePanel(
         ),
       );
     }
+    // THE REAPER REPORT IS A TAP ON A PHONE, AND A LINE EVERYWHERE ELSE.
+    //
+    // Measured at 393x852: pill + synced caveat + this note wrapped the host
+    // header onto a SECOND line (35px against 21), twice — once per host — and
+    // the header is chrome above the first live row, which is the one budget
+    // the phone campaign is spending. The note is also the part of the header a
+    // reader almost never needs: a healthy sweep says so every ten seconds and
+    // has said nothing new since the panel was built.
+    //
+    // A WARN NOTE STILL SPEAKS FOR ITSELF, and that is the split. "no reaper" /
+    // "reaper stale" / a refused valve is exactly the state this note exists to
+    // surface — hiding it behind a tap would be hiding the one report worth the
+    // line — so the collapse is gated on `!note.warn`.
+    //
+    // AND THE `title` IS NOT REACHABLE ON A PHONE AT ALL. It is a hover
+    // affordance; a touch screen has no hover, so on this arm the prose behind
+    // it was simply unread. Tapping the chip reveals BOTH halves as a line
+    // under the header — the counts (`text`) and the explanation (`title`) —
+    // which is more than a phone reader had before, not less.
+    let reaperFull: HTMLElement | null = null;
     if (note) {
-      hostHead.append(
-        el(
-          "span",
+      if (narrow && !note.warn) {
+        const open = liveReaperOpen.has(h.host);
+        const chip = el(
+          "button",
           {
-            class: `live-reaper${note.warn ? " alarm" : ""}`,
-            title: note.title,
+            type: "button",
+            class: "live-reaper live-reaper-tap",
+            "aria-expanded": open ? "true" : "false",
+            // The accessible name a one-word label cannot carry on its own.
+            "aria-label": "reaper report for this host",
+            // WHICH HOST THIS CHIP BELONGS TO, for `swapLivePanel`'s refocus
+            // pass. The host header is NOT one of the nodes that keeps its
+            // identity across the 10s swap (only `.live-row[data-session]`
+            // blocks are), so the focused chip is destroyed and focus drops to
+            // `<body>` every ten seconds — the same defect the twisty had, on
+            // the panel's only other control. Keyed by host for the same reason
+            // the twisty is keyed by session: the element is gone by the time
+            // its replacement exists, and this is what the two have in common.
+            "data-reaper-host": h.host,
           },
-          note.text,
-        ),
-      );
+          "reaper",
+        );
+        reaperFull = el(
+          "div",
+          { class: open ? "live-reaper-full open" : "live-reaper-full" },
+          `${note.text} — ${note.title}`,
+        );
+        const host = h.host;
+        chip.onclick = (ev) => {
+          // The head is not a row, so nothing routes this click anywhere today
+          // — the same belt the narration toggle in the panel head wears, for
+          // the same reason.
+          ev.stopPropagation();
+          const nowOpen = !liveReaperOpen.has(host);
+          if (nowOpen) liveReaperOpen.add(host);
+          else liveReaperOpen.delete(host);
+          chip.setAttribute("aria-expanded", nowOpen ? "true" : "false");
+          reaperFull!.classList.toggle("open", nowOpen);
+        };
+        hostHead.append(chip);
+      } else {
+        hostHead.append(
+          el(
+            "span",
+            {
+              class: `live-reaper${note.warn ? " alarm" : ""}`,
+              title: note.title,
+            },
+            note.text,
+          ),
+        );
+      }
     }
     panel.append(hostHead);
+    // MODULE STATE, NOT DOM STATE, is what makes the open report survive: this
+    // panel is rebuilt and swapped every 10 seconds, so a report held open by a
+    // `hidden` flag on the node would close itself under the reader within one
+    // poll. Same resolution the per-session twisty's map already has.
+    if (reaperFull) panel.append(reaperFull);
 
     if (!h.sessions.length) {
       // The empty group's body, and it names WHY the group is here. A group with
@@ -3120,11 +3206,21 @@ export function swapLivePanel(oldPanel: HTMLElement, next: HTMLElement): void {
   // slot carries the class but no attribute, no role and no tabindex, so it can
   // never be the active element anyway.
   const active = oldPanel.ownerDocument?.activeElement as HTMLElement | null;
-  const refocus =
-    active && typeof active.closest === "function" && oldPanel.contains(active)
-      ? (active.closest<HTMLElement>("[data-twisty]")?.closest<HTMLElement>("[data-session]")
-          ?.dataset.session ?? null)
-      : null;
+  const inPanel = active && typeof active.closest === "function" && oldPanel.contains(active);
+  const refocus = inPanel
+    ? (active.closest<HTMLElement>("[data-twisty]")?.closest<HTMLElement>("[data-session]")
+        ?.dataset.session ?? null)
+    : null;
+  // AND THE PANEL'S OTHER CONTROL, keyed by host (phone campaign PR 5 fix
+  // round). The reaper chip lives in a `.live-host` header, and no host header
+  // survives this swap — the keep map is `.live-row[data-session]` only — so a
+  // reader who tapped a report open and left focus on the chip lost it on the
+  // next poll, four times a minute, exactly as the twisty did before PR 4's fix
+  // round. A host that left the payload gets nothing back, for the same reason:
+  // there is no chip to focus and a neighbouring host's would be a lie.
+  const refocusHost = inPanel
+    ? (active.closest<HTMLElement>("[data-reaper-host]")?.dataset.reaperHost ?? null)
+    : null;
   const keep = new Map<string, HTMLElement>();
   const seen = new Set<string>();
   for (const r of oldPanel.querySelectorAll<HTMLElement>(".live-row[data-session]")) {
@@ -3159,6 +3255,17 @@ export function swapLivePanel(oldPanel: HTMLElement, next: HTMLElement): void {
     for (const r of next.querySelectorAll<HTMLElement>(".live-row[data-session]")) {
       if (r.dataset.session !== refocus) continue;
       r.querySelector<HTMLElement>("[data-twisty]")?.focus({ preventScroll: true });
+      break;
+    }
+  }
+  // WALKED, NOT SELECTED, and that is the same rule `agentsheet.ts` states at
+  // `focusOriginatingBar`: a host name is payload-supplied text, and building
+  // `[data-reaper-host="…"]` out of one is how a quote in the data becomes a
+  // thrown SyntaxError. There are at most a handful of hosts.
+  if (refocusHost !== null) {
+    for (const b of next.querySelectorAll<HTMLElement>("[data-reaper-host]")) {
+      if (b.dataset.reaperHost !== refocusHost) continue;
+      b.focus({ preventScroll: true });
       break;
     }
   }

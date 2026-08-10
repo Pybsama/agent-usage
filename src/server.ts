@@ -957,7 +957,13 @@ export const INDEX_HTML = `<!doctype html>
 </head>
 <body>
 <header>
-  <div>
+  <!-- NAMED so the phone block can take the whole title group away in one rule
+       (styles.ts, "<= 560px"): the page is the only thing on a phone's screen
+       and does not need its own name, but the group is CSS-HIDDEN rather than
+       removed — test/webclient.test.ts binds "#sub" out of this shell, the
+       project page still writes the project name into it, and every desktop
+       width still shows both lines. -->
+  <div class="htitle">
     <h1>Claude Usage</h1>
     <div class="sub" id="sub">loading…</div>
   </div>
@@ -965,9 +971,18 @@ export const INDEX_HTML = `<!doctype html>
   <div class="header-right">
     <a class="hnav" href="#/pipeline"
        title="The shipping-pipeline ledger: merges, gates, reviews and campaigns">Pipeline</a>
+    <!-- THE WORD IS A SPAN so the phone block can drop it (styles.ts, the
+         palette's own "<= 560px" block, beside the ⌘K cap it already hides
+         there): at 360px the header's second line is chip + total + Pipeline +
+         Search and it overflowed by 17px on the widest window label, which cost
+         a whole third line. A magnifier is the one icon a touch screen does not
+         need a caption for. "aria-label" so the name survives the cut without
+         falling back to "title", which is a hover affordance no phone has. -->
     <button class="search-open" id="searchOpen" type="button"
+            aria-label="Search transcripts"
             title="Search transcripts (⌘K, or / anywhere on the page)">
-      <span class="search-open-icon" aria-hidden="true">⌕</span>Search<span class="search-open-kbd">⌘K</span>
+      <span class="search-open-icon" aria-hidden="true">⌕</span><span
+        class="search-open-label">Search</span><span class="search-open-kbd">⌘K</span>
     </button>
     <div class="hstats" id="hstats"></div>
     <div class="refresh-dot" id="refreshDot" title="Refreshing…"></div>

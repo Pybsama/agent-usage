@@ -5,6 +5,7 @@
 //   bun run scripts/measure-live-row.ts [--base http://127.0.0.1:8787]
 //                                       [--port 9223] [--json out.json] [--keep]
 //                                       [--hide-chips] [--narration-off] [--phone]
+//                                       [--window weekly|<minutes>]
 //   bun run scripts/measure-live-row.ts --dump-fixture /tmp/live.json
 //
 // `--dump-fixture` writes the corpus below and exits without starting Chrome —
@@ -128,6 +129,28 @@ const narrationOff = process.argv.includes("--narration-off");
 // The phone arm runs in EVERY run — the panel widths are what its numbers are
 // read against — and this flag only drops the others.
 const phoneOnly = process.argv.includes("--phone");
+// THE WINDOW THE HEADER IS MEASURED AT — `weekly` (`Since reset`, the widest
+// chip label there is) or any of the scale's own minute values. Unset means the
+// client's stored default, `7d`. See `writePrefs`, which is what writes it.
+// VALIDATED HERE, because the client will not: `loadOverviewWindow` falls back
+// to 7d for any value off the scale, so a typo (`--window weeekly`, `--window
+// 90`) would silently measure the default and report it as the asked-for run.
+// A wrong value is a usage error (scripts/argv.ts doctrine), not a default.
+// The minute list mirrors OVERVIEW_WINDOWS in src/webclient.ts — update both.
+const windowPref = optionalArg("--window");
+const KNOWN_WINDOWS = new Set([
+  "weekly", "60", "180", "360", "720", "1440", "10080", "43200", "129600",
+  "259200", "525600",
+]);
+if (windowPref && !KNOWN_WINDOWS.has(windowPref)) {
+  console.error(
+    `--window ${windowPref} is not on the scale (weekly or one of: ${[...KNOWN_WINDOWS].slice(1).join(", ")})`,
+  );
+  process.exit(1);
+}
+// What the tables and JSON carry: a `--window weekly` run must be tellable
+// apart from a default one, or "both labels measured" is not reproducible.
+const windowLabel = windowPref ?? "7d (default)";
 
 // THE PHONE'S VISIBLE HEIGHT, and the one number here that is not measured.
 // WHERE 752 COMES FROM: the phone arm's own 852 CSS px less ~100 for Safari's
@@ -915,6 +938,13 @@ interface RunResult {
    * number belonged to. `<width>-<mode>` distinguishes them by construction.
    */
   key: string;
+  /**
+   * The activity window the run was measured under — `--window`'s value, or
+   * "7d (default)" when unset. Carried per arm so a `--window weekly` JSON is
+   * distinguishable from a default one; the header's chip label (and so its
+   * wrap behaviour and height) depends on it.
+   */
+  window: string;
   mode: "panel" | "viewport" | "phone";
   target: number;
   viewport: string;
@@ -1058,6 +1088,17 @@ try {
         ? `localStorage.setItem("liveNarration", "0")`
         : `localStorage.removeItem("liveNarration")`,
     );
+    // AND THE ACTIVITY WINDOW, because the HEADER is part of what the phone arm
+    // measures and the window's own label is the widest thing in it. At the
+    // stored default (`7d`) the chip is 47px; at `weekly` it reads `Since reset`
+    // and is 99px, which is the label the header's second line either fits or
+    // does not — the PR 5 fix round found the dot wrapping to a third line at
+    // 360/375px on exactly that arm, at 215px of chrome against a 200px gate.
+    // Left alone (not written) when the flag is absent, so an ordinary run still
+    // measures the default the reader most often has.
+    if (windowPref) {
+      await cdp.eval(`localStorage.setItem("overviewWindow", ${JSON.stringify(windowPref)})`);
+    }
   }
 
   async function writeSplit(frac: number): Promise<void> {
@@ -1076,7 +1117,9 @@ try {
    */
   async function measure(
     viewportPinned: boolean,
-  ): Promise<Omit<RunResult, "label" | "key" | "mode" | "target" | "viewport" | "splitPref">> {
+  ): Promise<
+    Omit<RunResult, "label" | "key" | "window" | "mode" | "target" | "viewport" | "splitPref">
+  > {
     const m = await cdp.eval<{
       error?: string;
       panelPx: number;
@@ -1175,6 +1218,7 @@ try {
       results.push({
         label: `${target}px PANEL`,
         key: `${target}px-panel`,
+        window: windowLabel,
         mode: "panel",
         target,
         viewport: `${VW}x${VH}`,
@@ -1197,6 +1241,7 @@ try {
     results.push({
       label: "560px VIEWPORT (phone block)",
       key: "560px-vp",
+      window: windowLabel,
       mode: "viewport",
       target: 560,
       viewport: "560x900",
@@ -1235,6 +1280,7 @@ try {
   results.push({
     label: "393px PHONE (iPhone 14 Pro)",
     key: "393px-phone",
+    window: windowLabel,
     mode: "phone",
     target: 393,
     viewport: "393x852 @3x mobile",
@@ -1253,7 +1299,7 @@ try {
   for (const r of results) {
     console.log(
       `${r.label}  ·  viewport ${r.viewport}  ·  ${r.splitPref}  ·  ` +
-      `narration ${narrationOff ? "OFF" : "on"}  ·  ` +
+      `narration ${narrationOff ? "OFF" : "on"}  ·  window ${r.window}  ·  ` +
         `panel measured ${r.achievedPanelPx}px  ·  document ${r.documentPx}px`,
     );
     // THE HEIGHT HALF, printed before the clip table because it is what the

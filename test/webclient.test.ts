@@ -44,6 +44,7 @@ import {
   liveAgentsExpanded,
   liveAttachUrl,
   liveFoldOpen,
+  liveReaperOpen,
   liveTreeOpen,
   LIVE_NARRATION_PREF,
   renderLivePanel,
@@ -3081,6 +3082,124 @@ describe("the per-session collapse twisty", () => {
     expect(liveTreeOpen.has("s1")).toBe(false);
   });
 
+  // --- THE HOST HEADER'S REAPER REPORT (the phone campaign's PR 5) ----------
+  //
+  // A HEALTHY REPORT IS A WHOLE WRAPPED LINE of the host header at 393px, and
+  // the host header is chrome above the first live row — the one budget this
+  // campaign is spending. So on a phone it collapses to a one-word chip whose
+  // tap reveals BOTH halves (the counts and the `title` prose a touch screen
+  // can never hover for), and everywhere else it is the line it always was.
+
+  /** A payload whose host reported a sweep `agoMs` ago — the healthy arm. */
+  const swept = (agoMs: number): Live => {
+    const l = live([session({ sessionId: "s1" })]);
+    l.hosts[0]!.lastReaperIso = new Date(NOW_MS - agoMs).toISOString();
+    l.hosts[0]!.reaperExamined = 3;
+    l.hosts[0]!.reaperReaped = 0;
+    l.hosts[0]!.toldIdleAfterSeconds = 86_400;
+    return l;
+  };
+
+  test("a phone collapses a HEALTHY reaper report to a tap; a desktop keeps the line", () => {
+    // THE DISCRIMINATOR IS THE PAIR, as everywhere else in this block: a "phone"
+    // case that silently ran wide would pass every assertion below except the
+    // desktop one, which asserts the opposite of it on the same payload.
+    liveReaperOpen.clear();
+    const narrow = paintNarrow(swept(60_000));
+    const chip = narrow.querySelector<HTMLElement>(".live-reaper-tap")!;
+    expect(chip).not.toBeNull();
+    expect(chip.tagName).toBe("BUTTON"); // focusable, Enter/Space, no ev.repeat guard needed
+    expect(chip.textContent).toBe("reaper");
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    const full = narrow.querySelector<HTMLElement>(".live-reaper-full")!;
+    expect(full).not.toBeNull();
+    expect(full.classList.contains("open")).toBe(false);
+    // BOTH HALVES ARE IN IT. The counts are what the desktop line says; the
+    // prose is what the desktop only shows on hover, and is the half a phone
+    // could not reach at all before this.
+    expect(full.textContent).toContain("3 checked");
+    expect(full.textContent).toContain("pid sweep");
+
+    const wide = paint(swept(60_000));
+    expect(wide.querySelector(".live-reaper-tap")).toBeNull();
+    expect(wide.querySelector(".live-reaper-full")).toBeNull();
+    expect(wide.querySelector<HTMLElement>(".live-reaper")!.textContent).toContain("3 checked");
+  });
+
+  test("a WARN report keeps its line even on a phone", () => {
+    // The one report worth the pixels it costs. `live()` builds a host with no
+    // sweep at all and sessions that DO send hook events, which is exactly the
+    // "no reaper" warn note — a machine whose killed sessions nothing can
+    // retire. Hiding that behind a tap would be hiding the only state this note
+    // exists to surface.
+    liveReaperOpen.clear();
+    const panel = paintNarrow(live([session({ sessionId: "s1" })]));
+    expect(panel.querySelector(".live-reaper-tap")).toBeNull();
+    const note = panel.querySelector<HTMLElement>(".live-reaper.alarm")!;
+    expect(note).not.toBeNull();
+    expect(note.textContent).toBe("no reaper");
+  });
+
+  test("the tap survives the 10s swap, and the host leaving clears it", () => {
+    // MODULE STATE, NOT DOM STATE, and this is why: the panel is rebuilt and
+    // swapped every ten seconds, so a report held open by a flag on the node
+    // closes itself under the reader within one poll — the same failure the
+    // per-session twisty's map exists to prevent.
+    liveReaperOpen.clear();
+    const first = paintNarrow(swept(60_000));
+    click(first.querySelector<HTMLElement>(".live-reaper-tap")!);
+    expect(liveReaperOpen.has("mini")).toBe(true);
+    expect(first.querySelector(".live-reaper-full")!.classList.contains("open")).toBe(true);
+    const next = pollNarrow(first, swept(70_000));
+    expect(next.querySelector(".live-reaper-full")!.classList.contains("open")).toBe(true);
+    expect(next.querySelector(".live-reaper-tap")!.getAttribute("aria-expanded")).toBe("true");
+
+    // …and the entry does not outlive the host. The key is a name an
+    // unauthenticated `POST /api/reaper` can invent, so it must not accumulate.
+    const elsewhere = swept(60_000);
+    elsewhere.hosts[0]!.host = "macpro";
+    pollNarrow(next, elsewhere);
+    expect(liveReaperOpen.has("mini")).toBe(false);
+  });
+
+  test("and the CHIP's focus survives the swap too, keyed by host", () => {
+    // THE TWISTY'S DEFECT, ON THE PANEL'S OTHER CONTROL (PR 5 fix round). No
+    // `.live-host` header survives `swapLivePanel` — its keep map is
+    // `.live-row[data-session]` and nothing else — so the focused chip is
+    // destroyed on every 10s poll and `document.activeElement` falls to BODY,
+    // four times a minute, on the control a phone reader has just tapped.
+    liveReaperOpen.clear();
+    const two = (): Live => {
+      const l = swept(60_000);
+      const second = JSON.parse(JSON.stringify(l.hosts[0]!)) as (typeof l.hosts)[number];
+      second.host = "macpro";
+      l.hosts.push(second);
+      return l;
+    };
+    const first = paintNarrow(two());
+    const chips = () => [...document.querySelectorAll<HTMLElement>("[data-reaper-host]")];
+    // TWO HOSTS, because "keyed by host" is the claim: a refocus that took the
+    // first chip on the panel would pass with one.
+    expect(chips().map((c) => c.dataset.reaperHost)).toEqual(["macpro", "mini"]);
+    const before = chips().find((c) => c.dataset.reaperHost === "mini")!;
+    before.focus();
+    expect(document.activeElement).toBe(before);
+
+    const second = pollNarrow(first, two());
+    const after = chips().find((c) => c.dataset.reaperHost === "mini")!;
+    expect(after).not.toBe(before); // the header really was rebuilt
+    expect(document.activeElement).toBe(after);
+
+    // AND NOT ONTO A NEIGHBOUR when the host leaves the payload: the remaining
+    // chip is focusable and must not be handed a focus that was never its.
+    const gone = swept(60_000);
+    gone.hosts[0]!.host = "macpro";
+    pollNarrow(second, gone);
+    const stranger = chips();
+    expect(stranger.length).toBe(1);
+    expect(document.activeElement).not.toBe(stranger[0]!);
+  });
+
   // --- KEYBOARD AND AT ------------------------------------------------------
 
   test("the twisty is a button to the keyboard, and Enter/Space toggle it", () => {
@@ -4174,6 +4293,8 @@ describe("the client's entry seam", () => {
   // Whatever `setInterval` handed back — a `number` under the DOM lib, a
   // `Timeout` under bun's — narrowed to what `clearInterval` will take.
   const timerIds: Parameters<typeof clearInterval>[0][] = [];
+  /** The two polling callbacks `mount()` installs, keyed by their period. */
+  const tickFns = new Map<number, () => void>();
   /** The five nodes the shell's HTML provides, retained across the body wipes. */
   const shell: HTMLElement[] = [];
 
@@ -4199,6 +4320,11 @@ describe("the client's entry seam", () => {
     // they are cleared in `afterAll` so a 10s poll cannot outlive the file.
     globalThis.setInterval = ((fn: TimerHandler, ms?: number, ...rest: unknown[]) => {
       intervals++;
+      // KEPT, NOT JUST COUNTED (PR 5 fix round): the 60s tick's own guard list is
+      // what stops a background refresh tearing down an open dialog, and the only
+      // way to assert a guard is to RUN the callback. Waiting 60s of wall clock
+      // for the real timer is not a test; calling the function this hands back is.
+      if (typeof fn === "function") tickFns.set(ms ?? 0, fn as () => void);
       const id = realSetInterval(fn, ms, ...rest);
       timerIds.push(id);
       return id;
@@ -4392,6 +4518,329 @@ describe("the client's entry seam", () => {
     // REPAINT, NOT REFRESH: nothing about the payload changed, only the width
     // that reads it, so a rotation must not cost a request.
     expect(apiCalls).toBe(callsBefore);
+  });
+
+  test("at phone width the window scale is a chip and a picker (the campaign's PR 5)", async () => {
+    // ELEVEN STOPS IS A MENU, NOT A TOOLBAR at 393px — the scale measured 475px
+    // of content in a 367px box, so seven of its options were reachable only by
+    // a blind sideways swipe. This is that repair, driven end to end: the same
+    // `matchMedia` question `renderLivePanel` asks, so the viewport is what
+    // decides it, exactly as on the device.
+    const app = await mounted();
+    const setViewport = (width: number): void =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- happy-dom's own control surface
+      (window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } })
+        .happyDOM.setViewport({ width });
+    const bar = document.getElementById("hwindow")!;
+    try {
+      // THE DESKTOP ARM FIRST, on the same mounted page: eleven buttons in a
+      // segment, the active one named. A phone arm that silently ran wide would
+      // pass everything below it and this is what makes that impossible.
+      expect(bar.querySelectorAll(".seg button").length).toBe(13); // 11 stops + Cost/Tokens
+      expect(bar.querySelector(".window-chip")).toBeNull();
+
+      // The crossing itself repaints the bar — the listener `mount()` installs,
+      // which until PR 5 only repainted the live panel. Without it a reader who
+      // rotates keeps a control the width has outgrown.
+      setViewport(393);
+      const chip = bar.querySelector<HTMLElement>(".window-chip")!;
+      expect(chip).not.toBeNull();
+      expect(chip.tagName).toBe("BUTTON"); // Enter/Space for free, Space on keyup
+      expect(chip.textContent).toContain("7d"); // the stored default, named
+      expect(bar.querySelector(".seg")).toBeNull(); // …and the scale is gone
+      // The money stays: it is what a glance is for.
+      expect(bar.querySelector(".window-bar-total")).not.toBeNull();
+
+      // …and the sheet it opens carries the whole scale plus the metric toggle.
+      click(chip);
+      const sheet = document.querySelector<HTMLElement>(".wpick")!;
+      expect(sheet).not.toBeNull();
+      expect(chip.getAttribute("aria-expanded")).toBe("true");
+      expect(sheet.querySelectorAll(".wpick-list button").length).toBe(11);
+      expect(sheet.querySelectorAll(".wpick-metric button").length).toBe(2);
+      // `button.active` MEANS ONE THING ON THIS PAGE — the desktop scale, the
+      // tab strip and this sheet all say "on" that way, which is also what the
+      // pin at the top of this block reads.
+      expect(sheet.querySelector<HTMLElement>(".wpick-list button.active")!.textContent).toBe(
+        "Last 7 days",
+      );
+
+      // A pick drives the SAME path the desktop buttons drive, and takes the
+      // sheet down on the click rather than when the four fetches land.
+      const before = apiCalls;
+      click(
+        [...sheet.querySelectorAll<HTMLElement>(".wpick-list button")].find(
+          (b) => b.textContent === "Last 24 hours",
+        )!,
+      );
+      expect(document.querySelector(".wpick")).toBeNull();
+      await settle(() => apiCalls >= before + 4);
+      expect(apiCalls).toBeGreaterThanOrEqual(before + 4);
+      await settle(() => bar.querySelector(".window-chip")?.textContent?.includes("24h") === true);
+      expect(bar.querySelector(".window-chip")!.textContent).toContain("24h");
+
+      // Escape closes it, and STOPS — the window-level Escape collapses an
+      // expanded panel, which a reader dismissing a sheet has not asked for.
+      click(bar.querySelector<HTMLElement>(".window-chip")!);
+      expect(document.querySelector(".wpick")).not.toBeNull();
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(document.querySelector(".wpick")).toBeNull();
+      expect(document.querySelector(".wpick-scrim")).toBeNull();
+
+      // Back to the desktop: the scale returns, and the picker cannot be left
+      // hanging over a page whose chip no longer exists.
+      setViewport(1024);
+      expect(bar.querySelectorAll(".seg button").length).toBe(13);
+      expect(document.querySelector(".wpick")).toBeNull();
+      expect(app.querySelector(".layout")).not.toBeNull(); // the page is still the page
+    } finally {
+      setViewport(1024);
+      // The window this test moved is persisted, and every later test in this
+      // block mounts the same module: put it back.
+      const seg = bar.querySelector<HTMLElement>(".seg");
+      const back = [...(seg?.querySelectorAll<HTMLElement>("button") ?? [])].find(
+        (b) => b.textContent === "7d",
+      );
+      if (back) click(back);
+      await settle(
+        () => document.querySelector("#hwindow .seg button.active")?.textContent === "7d",
+      );
+    }
+  });
+
+  // ---------------------------------------------------------- the fix round --
+  // Four defects the PR's own acceptance pass could not see, because each of
+  // them needs a SECOND event after the gesture: a poll, a rebuild, a Tab.
+
+  test("a detail route keeps the header subtitle a phone needs — the HOST", async () => {
+    // `.htitle { display: none }` at <= 560px hid `#sub` with the app's name, and
+    // `#sub` is not one caption: on a session page it is `<project> · <hosts>`,
+    // and `d.hosts` has no second display site anywhere on that page (grepped).
+    // mini vs macpro is an invariant this repo is built around, so a phone reader
+    // could not tell which machine a session ran on. The sheet's rule is now
+    // scoped by a class this writes; here is the class, on all three routes.
+    const app = await mounted();
+    const sub = document.getElementById("sub")!;
+    expect(document.body.classList.contains("route-overview")).toBe(true);
+
+    location.hash = "#/session/" + encodeURIComponent(SESSION);
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => app.querySelector(".back") !== null);
+    expect(document.body.classList.contains("route-overview")).toBe(false);
+    // The whole point: the payload's host, on screen, at phone width.
+    expect(sub.textContent).toContain("mini");
+
+    location.hash = "#/project/" + encodeURIComponent(PROJECT);
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => app.textContent!.includes("All projects"));
+    expect(document.body.classList.contains("route-overview")).toBe(false);
+    expect(sub.textContent).toBe(PROJECT);
+
+    location.hash = "";
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => document.body.classList.contains("route-overview"));
+    expect(document.body.classList.contains("route-overview")).toBe(true);
+    // …and the overview is BACK ON SCREEN before this test yields. The class is
+    // set at the top of `renderRoute` and the page is painted twelve fetches
+    // later, so returning here on the class alone leaves a render in flight that
+    // lands inside whichever test runs next — and that render ends in
+    // `setWindowBar`, which is exactly what the next test is about.
+    await settle(() => document.querySelector(".layout") !== null);
+  });
+
+  test("a background refresh cannot take the open picker down", async () => {
+    // THE 60s TICK ENDS IN `renderRoute`, `renderRoute` ends in `setWindowBar`,
+    // and `setWindowBar` is the one place the picker is guaranteed to come down —
+    // so before the guard, a reader on a phone reading down the eleven stops
+    // watched the sheet vanish on the minute, mid-choice. Same for the
+    // visibilitychange handler, which is the moment a reader COMES BACK to a tab
+    // they left with the sheet open.
+    const setViewport = (width: number): void =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- happy-dom's own control surface
+      (window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } })
+        .happyDOM.setViewport({ width });
+    await mounted();
+    const bar = document.getElementById("hwindow")!;
+    try {
+      setViewport(393);
+      // Drain first: a render still in flight from an earlier test would end in
+      // `setWindowBar` and close the sheet for a reason that is not the tick.
+      await settle(() => false);
+      click(bar.querySelector<HTMLElement>(".window-chip")!);
+      expect(document.querySelector(".wpick")).not.toBeNull();
+
+      const tick = tickFns.get(60_000)!;
+      expect(typeof tick).toBe("function"); // the callback, not a stub of it
+      tick();
+      await settle(() => false); // give any refresh it DID start time to land
+      expect(document.querySelector(".wpick")).not.toBeNull();
+      expect(document.querySelector(".wpick-scrim")).not.toBeNull();
+
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settle(() => false);
+      expect(document.querySelector(".wpick")).not.toBeNull();
+    } finally {
+      document.querySelector(".wpick-close")?.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
+      );
+      setViewport(1024);
+    }
+  });
+
+  test("the sheet marks the page inert, and hands it back on every close path", async () => {
+    // `aria-modal="true"` IS AN ANNOUNCEMENT, NOT AN ENFORCEMENT (agentsheet.ts
+    // says so at its own `applyInert`): without this, Tab from the last row walked
+    // out onto the Pipeline link and every control behind the scrim. Driven in
+    // headless Chrome as well — from the sheet's last control, Tab reaches
+    // `<body>` and then comes back to the sheet's ✕; it never lands on page
+    // content.
+    const setViewport = (width: number): void =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- happy-dom's own control surface
+      (window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } })
+        .happyDOM.setViewport({ width });
+    await mounted();
+    const bar = document.getElementById("hwindow")!;
+    const app = document.getElementById("app")!;
+    try {
+      setViewport(393);
+      const open = () => click(bar.querySelector<HTMLElement>(".window-chip")!);
+      const marked = () =>
+        [...document.body.children].filter((n) => n.hasAttribute("inert")).length;
+
+      open();
+      const sheet = document.querySelector<HTMLElement>(".wpick")!;
+      const scrim = document.querySelector<HTMLElement>(".wpick-scrim")!;
+      expect(app.hasAttribute("inert")).toBe(true);
+      expect(sheet.hasAttribute("inert")).toBe(false);
+      expect(scrim.hasAttribute("inert")).toBe(false);
+      // Everything on the page except the sheet and its scrim.
+      expect(marked()).toBe(document.body.childElementCount - 2);
+
+      // …and each close path gives it all back. The ✕ is a close path of its
+      // own — the only touch dismiss on a split-screen viewport, where the
+      // scrim is a 76px strip (measured at 393x420).
+      document.querySelector<HTMLElement>(".wpick-close")!.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
+      );
+      expect(document.querySelector(".wpick")).toBeNull();
+      expect(marked()).toBe(0);
+
+      open();
+      expect(marked()).toBeGreaterThan(0);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(marked()).toBe(0);
+
+      open();
+      expect(marked()).toBeGreaterThan(0);
+      document.querySelector<HTMLElement>(".wpick-scrim")!.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true }),
+      );
+      expect(marked()).toBe(0);
+
+      // AND THE ROTATION, which is the close path nobody presses: `setWindowBar`
+      // takes the picker down when the bar is rebuilt, and an `inert` left behind
+      // there is a dead page with no dialog on it to explain why.
+      open();
+      expect(marked()).toBeGreaterThan(0);
+      setViewport(1024);
+      expect(document.querySelector(".wpick")).toBeNull();
+      expect(marked()).toBe(0);
+    } finally {
+      setViewport(1024);
+    }
+  });
+
+  test("closing the picker does not stamp over a dialog that outranks it", async () => {
+    // THE SCROLL LOCK IS RE-ENTRANT and this picker is closed by things that are
+    // not a reader dismissing it — every `setWindowBar`, i.e. every route change
+    // and every rotation. So: open the sheet (it locks the body), press ⌘K over
+    // it (the palette locks the body too, and saves what it found — "hidden"),
+    // then rotate. The rotation's `setWindowBar` closes the picker OUT OF ORDER,
+    // and restoring its own saved "" there unlocks the page behind an open
+    // dialog's scrim. The field is nullable now — the search palette's own
+    // pattern — and the restore is skipped while that palette is up.
+    const setViewport = (width: number): void =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- happy-dom's own control surface
+      (window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } })
+        .happyDOM.setViewport({ width });
+    const palette = await import("../src/searchpalette");
+    await mounted();
+    const bar = document.getElementById("hwindow")!;
+    try {
+      setViewport(393);
+      await settle(() => false);
+      click(bar.querySelector<HTMLElement>(".window-chip")!);
+      expect(document.querySelector(".wpick")).not.toBeNull();
+      expect(document.body.style.overflow).toBe("hidden");
+
+      palette.openSearchPalette();
+      expect(palette.isSearchPaletteOpen()).toBe(true);
+      expect(document.body.style.overflow).toBe("hidden");
+
+      setViewport(1024); // the rotation, which rebuilds the bar and closes us
+      expect(document.querySelector(".wpick")).toBeNull();
+      // THE ASSERTION: the palette is still up, so the page behind it is still
+      // locked. Before the fix this read "".
+      expect(palette.isSearchPaletteOpen()).toBe(true);
+      expect(document.body.style.overflow).toBe("hidden");
+    } finally {
+      palette.closeSearchPalette({ restoreFocus: false });
+      // AND THE RESIDUE THIS TEST DELIBERATELY CREATES IS SWEPT UP HERE, which
+      // is also the honest record of what is NOT fixed: the palette saved
+      // "hidden" when it opened over the picker, so its own close puts "hidden"
+      // back and the body stays locked with no dialog on screen. That is the
+      // palette's saved value and pre-dates this PR; the real answer is one
+      // shared owner registry for all three dialogs (picker, palette, agent
+      // sheet), which is a refactor of three modules. Left as a `document.body`
+      // reset here rather than left for the next describe to trip over.
+      document.body.style.overflow = "";
+      setViewport(1024);
+    }
+  });
+
+  test("a pick leaves focus on the chip that replaced the one it went through", async () => {
+    // Escape restored focus and a PICK did not: the chip a reader pressed through
+    // is destroyed by the rebuild the pick causes, and a destroyed element takes
+    // focus to `<body>`. Measured on the page before the fix, and the same defect
+    // the twisty had at every 10s poll.
+    const setViewport = (width: number): void =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- happy-dom's own control surface
+      (window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } })
+        .happyDOM.setViewport({ width });
+    await mounted();
+    const bar = document.getElementById("hwindow")!;
+    try {
+      setViewport(393);
+      const chip = bar.querySelector<HTMLElement>(".window-chip")!;
+      // THE ACCESSIBLE NAME IS THE VALUE, and it is rebuilt with the chip so it
+      // cannot drift from the text beside it. The `title` is gone: it is a hover
+      // affordance on a control that exists only where nothing hovers.
+      expect(chip.getAttribute("aria-label")).toBe("Activity window: 7d");
+      expect(chip.getAttribute("title")).toBeNull();
+
+      click(chip);
+      click(
+        [...document.querySelectorAll<HTMLElement>(".wpick-list button")].find(
+          (b) => b.textContent === "Last 24 hours",
+        )!,
+      );
+      await settle(() => bar.querySelector(".window-chip")?.textContent?.includes("24h") === true);
+      const fresh = bar.querySelector<HTMLElement>(".window-chip")!;
+      expect(fresh.textContent).toContain("24h");
+      expect(fresh.getAttribute("aria-label")).toBe("Activity window: 24h");
+      // The one that matters: not `<body>`, and not the detached node either.
+      expect(document.activeElement).toBe(fresh);
+    } finally {
+      setViewport(1024);
+      const seg = bar.querySelector<HTMLElement>(".seg");
+      const back = [...(seg?.querySelectorAll<HTMLElement>("button") ?? [])].find(
+        (b) => b.textContent === "7d",
+      );
+      if (back) click(back);
+      await settle(
+        () => document.querySelector("#hwindow .seg button.active")?.textContent === "7d",
+      );
+    }
   });
 
   test("the hashchange route came up with the mount, and repaints on a change", async () => {

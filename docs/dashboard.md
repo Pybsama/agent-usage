@@ -301,7 +301,9 @@ segments colored by model), sorted biggest-first, click-through to the project
 detail. This is the project dimension the OpenTelemetry
 metrics lack, so it complements rather than duplicates
 [the live time-series view](./otel-grafana.md). A window toggle (**Since reset**
-default / **1h** / **24h** / **7d**) and a Cost/Tokens toggle sit in the header; a
+default / **1h** / **24h** / **7d**) and a Cost/Tokens toggle sit in the header
+— at **≤ 560px** both are behind a chip that opens a picker instead, see
+[Phone layout](#phone-layout-portrait--560px); a
 shared color legend maps segments to models (how each color is picked: below).
 **Since reset** spans usage since the last weekly limit reset — the same window as the *Weekly · all models* gauge (the
 server resolves the reset instant from the rate-limit snapshot, falling back to a
@@ -346,8 +348,10 @@ under the cursor. Rows are focusable and open on Enter.
 
 **Stats** is the front page's own window and Cost/Tokens selection, applied to
 one project: the same `Since reset · 1h · 3h · 6h · 12h · 24h · 7d · 30d · 3m ·
-6m · 1y` bar stays in the header, driving three panels that are all about the
-same span — **Activity** (the window's cost and tokens, the models that ran, and
+6m · 1y` bar stays in the header — at **≤ 560px** it is the same chip and picker
+the overview gets, minus the all-projects total, see
+[Phone layout](#phone-layout-portrait--560px) — driving three panels that are all
+about the same span — **Activity** (the window's cost and tokens, the models that ran, and
 their split as one stacked bar), the front page's stacked **by model over time**
 chart scoped to this project (server-chosen bucket size, stated under it), and a
 **Model split** ranked by whichever metric is selected.
@@ -540,8 +544,10 @@ That is the whole bug: the rail's four fixed tracks (`12ch 11ch 13ch 8ch`) were
 wider than a phone, so flexbox paid them first and crushed both other cells to
 nothing. A live row rendered as four money columns and no session identity. The
 sideways scroll was the same arithmetic elsewhere — `.tabs`
-(`width: fit-content`, 423px), the activity-window scale (723px), the four
-header totals.
+(`width: fit-content`, 423px), the activity-window scale (723px, **pre-campaign**
+— that control is a chip and a picker at this width now, and the scale itself
+measured 475px in a 367px box by the time PR 5 replaced it), the four header
+totals.
 
 The fix is one `@media (max-width: 560px)` block at the end of the sheet in
 `src/styles.ts`. On a phone the live row stops being one flex line and becomes
@@ -647,7 +653,8 @@ before this PR:
 454px below the chrome and the panel starts at **y=315** on this corpus, which
 leaves 437px — short by 17. The row heights above are already under what fits;
 what is over is the chrome, of which the page `<header>` alone is **212px**.
-That is the next section's subject, not this one's.
+That is *The header is a chip and two lines* below, which spent it and turned
+"2 at rest" into **3**.
 
 **The twisty widens to 28px** at this width, with an **asymmetric** vertical
 padding/margin pair — 8px up (the row's own padding band at this width) and 1px
@@ -712,6 +719,199 @@ the third number is `83` at every desktop width and the 246px it freed went to
 nothing above 560px* — is unchanged, and the current numbers for it are whatever
 `scripts/measure-live-row.ts` prints (it reports `main` and `rail` per row at
 three panel widths, a 560px viewport, and a 393x852 phone).
+
+### The header is a chip and two lines (phone campaign PR 5)
+
+The page `<header>` was **212px of an 852px screen** — a quarter of the device
+spent above the panel the phone is opened for — and the chrome above the first
+live row was **315px**, which is why *A fan-out defaults CLOSED here* could shrink
+every row and still leave only two of them visible at rest. Measured at 393×852
+over the harness's corpus, before and after:
+
+| | before | after |
+|---|---|---|
+| page `<header>` | 212px | **90px** |
+| chrome above row 1 (`.live-row` at y=) | 315px | **179px** |
+| rows fully visible, unscrolled | 2 | **3** |
+| rows in one 752px screen, scrolled | 5 | 5 |
+| defects, all five arms | 3/1/1/0/0 | 3/1/1/0/0 |
+| desktop `<header>` (1440px) | 118px | 118px |
+
+Three lines became two, by three cuts:
+
+- **The app's own name goes** (42px, plus the header's 8px row gap). The page is
+  the only thing on a phone's screen; nothing on it is asking which app this is,
+  and `.sub` ("who and when") is a caption on a name that is no longer there —
+  **on the overview**; on the other three routes `#sub` is the page's own
+  identity and stays, see *What the fix round changed* below.
+  Both are **CSS-hidden, not removed** — `#sub` stays in the shell that
+  `test/webclient.test.ts` binds out of, the project page still writes the
+  project name into it, and every desktop width still shows both lines. The
+  wrapper carries a class (`.htitle`) that exists only so one rule can take the
+  group away; hiding `h1` and `.sub` separately leaves the empty wrapper holding
+  the row gap.
+- **The eleven-stop window scale becomes a chip and a picker**, below.
+- **The right-hand group dissolves** — `.header-right { display: contents }`, so
+  the totals, the two pills and the refresh dot become direct children of the
+  header's own flex. That is what lets the chip share a line with the pills:
+  `.hstats` is `width: 100%` (it must be — four totals at 28px of gap wrapped
+  3 + 1 and spent a whole line on ALL TIME), so inside the group the pills could
+  never share the totals' line and the chip outside it could never share the
+  pills'. `order: 1` on the totals and `order: 2` on the other four then put the
+  money on the first line — what a glance is for — and everything else on the
+  second. **The refresh dot needs the `order` too**: at the default `0` an 8px
+  invisible dot starts a line of its own above the totals.
+
+**The scale is a chip that opens a sheet.** Eleven stops in a row is a toolbar,
+and at 393px it was **475px of content in a 367px box** — seven of its options
+(`3m`, `6m`, `1y` entirely; `30d` ending 7px short) reachable only by a blind
+sideways swipe past a right-edge fade. Eleven options is a *menu*: the chip names
+the selected window (`7d ▾`) and opens a bottom sheet whose rows are the stops in
+their long form (`Last 24 hours` — a row has the width for it, and a menu that
+says `24h` is a toolbar with more padding), with the **Cost/Tokens** toggle under
+a second heading. The trailing **window total** stays in the header beside the
+chip: it is money, and money is what a glance is for.
+
+- **A `matchMedia` branch, not a second copy hidden in CSS** —
+  `renderWindowBar` asks `phoneViewport()` (`webshared.ts`, the same question
+  `renderLivePanel` asks and the one `test/stylesheet.test.ts` pins against the
+  sheet's own query). At desktop widths the eleven buttons, their handlers and
+  the sheet's whole DOM do not exist rather than existing and being painted away.
+- **Which puts an obligation on the crossing**, discharged by the `PHONE_MEDIA`
+  listener `mount()` already installs for the live panel: it repaints the window
+  bar too, so a rotation cannot leave a chip on a desktop or a scale on a phone.
+  `setWindowBar` is what makes that possible — the route's choice (bar with the
+  all-projects total / bar without it / no bar at all) is remembered rather than
+  living only in the DOM it produced. It is also the one place the picker is
+  guaranteed to come down, so a route change cannot strand a sheet over a page
+  whose chip is gone.
+- **The rows are a `.seg`**, so `button.active` means on this control what it
+  means on the desktop scale, the tab strip and the metric toggle — the sheet
+  inherits the page's "this one is on" rather than inventing a second one.
+- **The chip is a real `<button>`**: focusable, Enter and Space activate it
+  natively (and Space on *keyup*, so a held key cannot repeat the toggle — the
+  live panel's twisty needs `role`, `tabindex` and an `ev.repeat` guard for
+  exactly that reason, being a span inside a row whose clicks are delegated).
+  The sheet opens with focus on the current choice, closes on Escape (stopping
+  the event, so the window-level Escape does not also collapse an expanded
+  panel), on the scrim, and on any pick — **on the click**, not when the four
+  fetches land, which on a cold window is a second later.
+- **The sheet mounts on `document.body`**, not inside `#hwindow`: it is
+  `position: fixed` and has no business being laid out inside a header that is
+  itself reflowing, and as a descendant of `.window-bar` it would inherit this
+  block's `.seg` scroll box and its right-edge fade — a fade over the last
+  window in the list, promising a twelfth.
+
+**The chip lands on two routes**, which is where `renderWindowBar` is mounted
+from: the overview (with the total) and the **project page** (without it — that
+total sums *all* projects and is null outright on a deep link, so a figure there
+would be a wrong number). The session and pipeline pages clear the header bar and
+always did; the picker is not on them.
+
+**And the host header becomes a one-line section label.** It was 35px — two
+wrapped lines — per host: the host pill, the `synced host — costs up to ~3 min
+behind` caveat that qualifies the money under it, and the **reaper report**
+(`reaper 47s ago · 3 checked · 0 reaped`). The first two stay; the report
+collapses to the word **`reaper`**, and tapping it reveals both its counts and
+the prose that lives in its `title` — which on a touch screen was unreachable,
+since `title` is a hover affordance. **A warn report keeps its line** (`no
+reaper`, `reaper stale`, a refused valve): that is the one state the note exists
+to surface, and hiding it behind a tap would hide the only report worth the
+pixels. The open state is module state (`liveReaperOpen`, keyed by host and
+pruned against every payload) rather than a flag on the node, because the panel
+is rebuilt and swapped every 10 s — a DOM flag closes the report under the
+reader within one poll. **Re-measured in the fix round, and the first record of
+it here was wrong**: rendering each header both ways on the running page at
+393×852 gives `macpro` (pill + `synced host` caveat + report) **35px as a line
+and 20.5px as a chip**, and `mini` (pill + report, no caveat) **20.5px either
+way** — the second host never wrapped, so the saving is **~14px in total, on one
+host**, not "the same again on the second". The chip is also a real tap target
+(34 × 26.5px measured, against a 34 × 17 text box) and keeps its keyboard focus
+across the panel's 10 s swap — both in
+[live-sessions.md](./live-sessions.md#rollout-forwarding-and-the-reaper).
+
+**What went with the scale**: the `.window-bar .seg:first-of-type` right-edge
+fade, whose subject is no longer on the page at this width — `.tabs` (421px of
+content in a 367px box, `MCP` entirely off) is the only overflowing scroll box
+left and now stands alone in that rule. `.seg`'s own scroll rules stay: the
+pipeline page's window segment is still one at this width, and so is the picker's
+list.
+
+#### What the fix round changed
+
+**A detail route keeps its subtitle.** Hiding `.htitle` outright took `#sub`
+with it, and `#sub` is not one caption: it is the overview's
+`mini · updated 2m ago` on one route and the **page's own identity** on the other
+three — `claude-usage · mini` on a session, the project path on a project page,
+`shipping pipeline` on the ledger. On the session page that string is the **only
+place the host is printed** (`d.hosts` has no second display site on that page),
+and mini vs macpro is an invariant this dashboard is built around. So the phone
+block hides the `h1` at every width and the whole group only under
+`body.route-overview`, a class `renderRoute` writes on every entry. **Accepted
+with it**: the overview's `updated <relative>` stamp goes with the app's name at
+this width — the refresh dot in the corner is the live half of the same fact.
+The session header measures 49px, the project page's 83px (its subtitle is the
+full project path, as on the desktop).
+
+**The refresh dot and the word `Search` leave the second line.** The dot is 8px
+of invisible furniture plus a 14px column gap, and the header's second line —
+chip + window total + Pipeline + Search — had no slack: with the chip reading
+**`Since reset`** (the widest label, and the *default* window) the dot wrapped to
+a third line. Two structural fixes rather than tuning: the dot is
+`position: absolute` in the header's own padding band (`header` gains
+`position: relative`), and the pill's caption is dropped at this width beside the
+`⌘K` cap that already goes — 46px of a 76px pill, on a control whose magnifier
+says the same thing (the button carries its own `aria-label`, so the accessible
+name does not go with the text). Measured on the running page, chrome above the
+first live row, **gate ≤ 200**:
+
+| chip label | 360px | 375px | 393px |
+|---|---|---|---|
+| `7d` before | 179 | 179 | 179 |
+| `Since reset` before | **215** | **215** | 195 |
+| `7d` after | **179** | **179** | **179** |
+| `Since reset` after | **179** | **179** | **179** |
+
+(The header itself is 90px in all six. At 360 with `Since reset` the second line
+now ends 28px inside the content edge, which is the slack a four-digit total
+needs.)
+
+**Chrome above row 1 is corpus- and width-dependent**, and every number in this
+section is the 393px phone arm against the harness's fixed corpus. The panel's
+own summary line and the first host header both wrap with what is running, and
+with how wide the screen is: the same harness run reports **160px** on its 560px
+*viewport* arm and **179px** on the phone, from one payload. (Driven against the
+live payload at 393px this round it also read 179 — but that is this minute's
+sessions, which is exactly why `scripts/measure-live-row.ts` injects a corpus.)
+Compare like with like: same arm, same corpus.
+
+**The picker survives the page's own refreshes.** The 60s overview tick and the
+`visibilitychange` handler both end in `renderRoute` → `setWindowBar`, which is
+the one place the picker is guaranteed to come down — so an open sheet vanished
+on the minute, mid-choice. `isWindowPickerOpen()` now sits beside
+`isSearchPaletteOpen()` and `isSplitDragging()` in both guard lists.
+
+**And it behaves like a modal.** `aria-modal="true"` is an announcement, not an
+enforcement: the page behind the scrim is marked `inert` level by level up to
+`<body>` — `agentsheet.ts`'s mechanism, including its carve-out for the search
+palette, which ⌘K can put *above* this sheet — and every close path clears it
+(scrim, Escape, the ✕, a pick, a rotation, a route change). A **✕ in the first
+heading** (44 × 44px) is the visible way out: on a 393×420 split-screen viewport
+the sheet's 82vh cap leaves a **76px** strip of scrim, which was the whole of the
+touch dismiss. A **pick** now leaves focus on the chip that *replaced* the one it
+went through (the rebuild destroys the original, and a destroyed element takes
+focus to `<body>`; Escape always restored it and a pick did not). The chip's
+`title` is gone in favour of `aria-label="Activity window: 7d"`, rebuilt with the
+chip: `title` is a hover affordance and this control exists only where nothing
+hovers — the same argument the reaper chip's own tap is built on. And the sheet
+is **598px** of content, not the ~520 first recorded here, so its 82vh cap binds
+below ~730 CSS px of viewport rather than only in landscape.
+
+**Not done, with a reason**: arrow-key navigation inside the sheet. Tab reaches
+every row, the sheet traps focus, and nothing on this page claims arrow-key list
+navigation — the search palette's ↑↓ is its own contract and says so in its
+footer. Adding a second, undocumented one here would be a keyboard vocabulary
+with one speaker.
 
 ### The live panel is full-bleed, and only the live panel
 

@@ -1220,6 +1220,37 @@ attention-worthy events off the page, and the pid reaper that removes sessions
 which died without saying so, are in [live-hooks.md](./live-hooks.md) — start
 with its [Setup, in order](./live-hooks.md#setup-in-order) checklist.
 
+**What the panel shows of it** is a note on each **host header**, beside the host
+pill and the `synced host` caveat: `reaper 47s ago · 3 checked · 0 reaped` while
+the sweep is healthy, and an amber `no reaper` / `reaper stale — last pass 4h
+ago` / `valve refused` when it is not, each with the explanation in its `title`.
+**On a phone (≤ 560px) a healthy report is collapsed to the word `reaper` and
+opens on a tap**, which reveals the counts *and* the `title` prose a touch screen
+can never hover for; a warn report keeps its line at every width. The host header
+is chrome above the first live row, which is the budget the phone layout is
+spending — see *The header is a chip and two lines* in
+[dashboard.md](./dashboard.md#phone-layout-portrait--560px). The tap state lives
+in `liveReaperOpen` (`liveview.ts`), keyed by host and pruned against every
+payload, so it survives the panel's 10 s swap and does not outlive the host.
+
+**What it saves is one wrapped line on the host that has a caveat**, and the
+first record of it here overclaimed. Re-measured at 393×852 by rendering each
+header both ways on the running page: `macpro` (pill + `synced host — costs up
+to ~3 min behind` + the report) is **35px as a line and 20.5px as a chip**, and
+`mini` (pill + the report, no caveat) is **20.5px either way** — it never
+wrapped. So the saving is ~14px in total, on one host, not "the same again on
+the second".
+
+**The chip is a real tap target** (fix round): 5px of vertical padding takes its
+hit box to a measured **34 × 26.5px** — over the 24px WCAG 2.2 floor on both axes,
+where the bare text box was 34 × 17 — and a matching negative margin hands the
+height back to the flex line, so the header stays 20.5px. Vertical only: a
+horizontal pad would overhang into the 8px gap before the caveat beside it. Its
+**keyboard focus survives the 10 s swap**, keyed by host (`data-reaper-host`,
+read by `swapLivePanel`) — no host header keeps its identity across that swap, so
+before this the focused chip was destroyed and focus fell to `<body>` four times
+a minute, the same defect the twisty had.
+
 ## Live subagents (`agents[]`)
 
 Each live session carries the subagents it has recently been running, rendered

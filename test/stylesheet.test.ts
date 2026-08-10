@@ -355,6 +355,13 @@ describe("the phone layout (portrait, <= 560px)", () => {
     expect(rowTop!.sort()).toEqual(layout!.sort());
     expect(rowTop).toContain(".live-row");
     expect(rowTop).toContain(".live-fold");
+    // AND THE REAPER REPORT, BY NAME (fix round). Parity is symmetric, so
+    // deleting BOTH arms of a child leaves the two lists equal and this test
+    // green — which is exactly what happened to this one: the tapped-open report
+    // is a panel child appended by `renderLivePanel`, it ran to the glass under a
+    // host header inset 12px, and only the screenshot pass saw it. Membership is
+    // the assertion that survives a symmetric deletion.
+    expect(rowTop).toContain(".live-reaper-full");
     // No unparented arm: a bare `.live-panel > .live-row` would inset the
     // children of a panel that never full-bled, which is the sheet's own
     // argument for spelling the parents out.
@@ -384,6 +391,124 @@ describe("the phone layout (portrait, <= 560px)", () => {
     // border, and then Chrome curls the hairline down 6px at each end into the
     // corner of a card that is not there. Seen on the page; likeliest deletion.
     expect(rule.body).toMatch(/border-radius:\s*0/);
+  });
+
+  // THE HEADER'S ARRANGEMENT IS A MEASUREMENT, and none of these three rules
+  // can be seen by any other guard in this file: delete any one of them and the
+  // sheet still parses, every selector still exists, and the header silently
+  // grows a line — 42px for the title, 36px for the pills' row, and the phone
+  // campaign's whole A1 gate (chrome above the first live row) is spent on it.
+  // The numbers below were measured at 393x852 against the corpus
+  // scripts/measure-live-row.ts injects: 212px of header before PR 5, 90px
+  // after, first live row 315px -> 179px.
+  test("the app's own name is hidden at phone width, not just unstyled", () => {
+    // `.htitle` is a class on a div in INDEX_HTML that exists ONLY so these rules
+    // have something to name — pinned on the HTML side too, one assertion down,
+    // because a rename there makes both of them silently inert.
+    const rule = phoneRules.find((r) => armsOf(r.sel).includes(".htitle h1"));
+    expect(rule).toBeDefined();
+    expect(rule!.body).toMatch(/display:\s*none/);
+    expect(INDEX_HTML).toContain('class="htitle"');
+  });
+
+  test("…but the CAPTION only on the overview, so a session keeps its host", () => {
+    // THE FIX ROUND'S CORRECTION, and the reason the rule above names the `h1`.
+    // `#sub` is the overview's `mini · updated 2m ago` on ONE route and the
+    // page's own identity on the other three — `claude-usage · mini` on a
+    // session, where it is the ONLY place the host is printed. Hiding the whole
+    // group took mini/macpro off the phone entirely, on a dashboard whose
+    // per-host split is an invariant.
+    // BOTH HALVES ARE ASSERTED: the arm (a rule that hid `.htitle` unscoped
+    // would take the caption back off every route) and the declaration.
+    const rule = phoneRules.find((r) => armsOf(r.sel).includes("body.route-overview .htitle"));
+    expect(rule).toBeDefined();
+    expect(rule!.body).toMatch(/display:\s*none/);
+    // …and nothing hides `.htitle` unconditionally at this width, which is the
+    // shape the deleted rule had.
+    expect(phoneRules.some((r) => armsOf(r.sel).includes(".htitle"))).toBe(false);
+  });
+
+  test("the refresh dot is out of the flow, so it cannot cost a header line", () => {
+    // MEASURED (fix round, on the running page): as a flex item the 8px dot plus
+    // the header's 14px column gap wrapped to a line of its own whenever the chip
+    // read `Since reset` — chrome above the first live row 215px at 360 and 375,
+    // against this campaign's 200px gate. Absolutely positioned in the header's
+    // own padding band it costs nothing at any label, on any route.
+    // THE PAIR IS THE POINT: `position: absolute` without a positioned ancestor
+    // anchors to the VIEWPORT and the dot scrolls away from the page it reports
+    // on, so `header { position: relative }` is asserted with it.
+    const dotRules = phoneRules.filter((r) => armsOf(r.sel).includes(".refresh-dot"));
+    expect(dotRules.length).toBe(1);
+    expect(dotRules[0]!.body).toMatch(/position:\s*absolute/);
+    // …and it is not ALSO in the `order` group, where the declaration would be
+    // inert (an absolutely positioned box is out of flow and `order` orders
+    // nothing). That is where it used to live, so the tidy is a real one.
+    expect(dotRules[0]!.body).not.toMatch(/order:/);
+    const header = phoneRules.find(
+      (r) => armsOf(r.sel).includes("header") && /position:\s*relative/.test(r.body),
+    );
+    expect(header).toBeDefined();
+  });
+
+  test("and the word SEARCH goes with the ⌘K cap at this width", () => {
+    // The other 46px of the same line. The header's second line is chip + window
+    // total + Pipeline + Search; with the word in the pill it ran 17.3px past the
+    // content edge at 360px on the widest window label. The button keeps its own
+    // `aria-label` in INDEX_HTML, so the accessible name does not go with the
+    // text — pinned here because the two halves ship in different files.
+    const rule = phoneRules.find((r) => armsOf(r.sel).includes(".search-open-label"));
+    expect(rule).toBeDefined();
+    expect(rule!.body).toMatch(/display:\s*none/);
+    expect(INDEX_HTML).toContain('class="search-open-label"');
+    expect(INDEX_HTML).toContain('aria-label="Search transcripts"');
+  });
+
+  test("an EMPTY header group is not a flex line", () => {
+    // The session and pipeline routes clear both of these (`setWindowBar(null)`,
+    // `hstats.replaceChildren()`), and `.hstats` is `width: 100%` — so an empty
+    // one still claims a whole flex line, of height 0 plus a row gap, with the
+    // empty `.hwindow` pushing the two pills a gap further right on the line
+    // below. Both arms, because either alone leaves half the defect.
+    const rule = phoneRules.find((r) => armsOf(r.sel).includes(".hstats:empty"));
+    expect(rule).toBeDefined();
+    expect(armsOf(rule!.sel).sort()).toEqual([".hstats:empty", ".hwindow:empty"]);
+    expect(rule!.body).toMatch(/display:\s*none/);
+  });
+
+  test("the right-hand group dissolves, so the chip can share the pills' line", () => {
+    // `display: contents` is the whole one-line saving: with the box in place,
+    // `.hstats` is `width: 100%` inside it and the pills can never share the
+    // totals' line, while the chip outside it can never share the pills'.
+    const rule = phoneRules.find((r) => armsOf(r.sel).includes(".header-right"));
+    expect(rule).toBeDefined();
+    expect(rule!.body).toMatch(/display:\s*contents/);
+  });
+
+  test("…and the three freed children are ordered totals-first, everything-else-after", () => {
+    // WITHOUT THE `order` PAIR the header is three lines again: `.hstats` is
+    // `width: 100%`, so it takes a row of its own and pushes every higher `order`
+    // onto the next.
+    // THE REFRESH DOT IS NO LONGER ON THE SECOND LIST, and that is a fix-round
+    // change rather than a slip: it is `position: absolute` here now (its own
+    // test above), and `order` on an out-of-flow box is a declaration that does
+    // nothing. It shipped in this list because at the default `0` the dot started
+    // a line ABOVE the totals; taking it out of the flow is the stronger fix and
+    // this list follows it.
+    const first = phoneRules.find((r) => /order:\s*1/.test(r.body));
+    expect(first).toBeDefined();
+    expect(armsOf(first!.sel)).toEqual([".hstats"]);
+    const rest = phoneRules.find((r) => /order:\s*2/.test(r.body));
+    expect(rest).toBeDefined();
+    expect(armsOf(rest!.sel).sort()).toEqual([".hnav", ".hwindow", ".search-open"].sort());
+  });
+
+  test("the phone's window bar is a pair, not a row of its own", () => {
+    // The negative half of the same measurement, and the one a tidy would undo:
+    // `.window-bar { width: 100% }` is what made the eleven-stop scale take a
+    // line to itself, and re-adding it would put the chip back on one — with
+    // every selector still present and every other guard still green.
+    const rule = phoneRuleWith(/flex-wrap:\s*wrap/, /^\.window-bar$/);
+    expect(rule.body).not.toMatch(/width:\s*100%/);
   });
 
   test("a blocked row's sentence gives way to a PRESENT attention message", () => {
@@ -519,6 +644,122 @@ describe("the twisty's focus ring", () => {
     // back to the `+1px` the other rings use would re-break it silently — no
     // test but this one can see the difference.
     expect(m![1]).toContain("outline-offset: -1px");
+  });
+});
+
+describe("the phone's window chip and the sheet it opens", () => {
+  // THE PIPS' FAILURE MODE, two controls over (phone campaign PR 5). These
+  // classes are rendered only at phone width, by a `matchMedia` branch in
+  // `renderWindowBar` — so every DOM test in test/webclient.test.ts passes with
+  // the rules missing, and what ships is an unstyled `<button>` where the
+  // window control used to be and eleven unstyled rows lying flat on the page
+  // instead of a sheet over it.
+  // `.wpick-list` and `.wpick-metric` JOINED THE LIST IN THE FIX ROUND, and they
+  // are the two that were missing: the list rule is what turns the eleven stops
+  // from a `.seg`'s horizontal strip into rows a thumb can hit (`flex-direction:
+  // column` plus the 10px padding), and without the metric rule the Cost/Tokens
+  // pair keeps the desktop's cramped hit area at the bottom of a sheet. Both are
+  // rendered only at phone width, so every DOM test passes without them.
+  for (const cls of [
+    "window-chip",
+    "window-chip-caret",
+    "wpick",
+    "wpick-scrim",
+    "wpick-head",
+    "wpick-list",
+  ]) {
+    test(`.${cls} is a rule, not just a mention`, () => {
+      expect(hasRule(cls)).toBe(true);
+    });
+  }
+
+  test(".wpick-metric styles the sheet's Cost/Tokens pair", () => {
+    // NOT IN THE LOOP ABOVE, and the reason is the loop's own strictness rather
+    // than an exception to it: `hasRule` demands the class be followed by `,` or
+    // `{`, and this class's only rule is a DESCENDANT one (`.wpick-metric
+    // button`) — the extra class exists to give those two buttons the sheet's
+    // hit area, not to style a box. Same failure it guards against (a rename in
+    // `metricSeg("wpick-metric", …)` leaves an unstyled pair at the foot of the
+    // sheet, with every DOM test green), asserted at the shape the sheet has.
+    expect(/(?:^|[,{}])\s*\.wpick-metric\s+button\s*\{/.test(RULES)).toBe(true);
+  });
+
+  test("the sheet has a VISIBLE way out, at a real touch size", () => {
+    // Escape needs a keyboard and the scrim needs somewhere to tap that the sheet
+    // is not covering: measured at 393x420 (a split-screen phone) the sheet's
+    // 82vh cap leaves a 76px strip, which was the whole of the dismiss target.
+    // The ✕'s box is asserted because a `.wpick-close` with no size is a 15px
+    // glyph — present, styled, and still not a target.
+    const m = /(?:^|[,{}])\s*\.wpick-close\s*\{([^}]*)\}/.exec(RULES);
+    expect(m).not.toBeNull();
+    expect(m![1]).toMatch(/width:\s*44px/);
+    expect(m![1]).toMatch(/height:\s*44px/);
+    // …and the row that holds it, or the ✕ sits under the heading instead of
+    // beside it.
+    expect(hasRule("wpick-head-row")).toBe(true);
+  });
+
+  test("the sheet is FIXED and over the page, or it is not a sheet", () => {
+    // The one declaration whose absence is a different page rather than an ugly
+    // one: without `position: fixed` the picker is laid out in the document
+    // flow at the foot of `<body>`, below every panel, and a reader who taps the
+    // chip sees nothing happen at all.
+    const m = /(?:^|[,{}])\s*\.wpick\s*\{([^}]*)\}/.exec(RULES);
+    expect(m).not.toBeNull();
+    expect(m![1]).toMatch(/position:\s*fixed/);
+    // Above the expanded panel (100) and below the search palette (210), which
+    // ⌘K can put over this.
+    const z = /z-index:\s*(\d+)/.exec(m![1]!);
+    expect(z).not.toBeNull();
+    expect(Number(z![1])).toBeGreaterThan(100);
+    expect(Number(z![1])).toBeLessThan(210);
+  });
+
+  test("the chip carries the focus ring the page's other controls carry", () => {
+    // Same reasoning as `.live-twisty:focus-visible` above: the chip is a real
+    // `<button>`, so it is REACHABLE by keyboard whether or not this rule
+    // exists, and every DOM test passes while a keyboard reader has no idea
+    // where they are. `hasRule` cannot see it — the pseudo-class sits between
+    // the class and the brace.
+    const m = /\.window-chip:focus-visible\s*\{([^}]*)\}/.exec(RULES);
+    expect(m).not.toBeNull();
+    expect(m![1]).toContain("outline: 2px solid var(--accent)");
+  });
+});
+
+describe("the phone's reaper report opens by CLASS, not by attribute", () => {
+  test("it is display:none closed, and display:block open", () => {
+    // THE TRAP THIS PINS: the obvious implementation hides the revealed report
+    // with the `hidden` attribute, whose `display: none` comes from the UA
+    // sheet — so ANY class rule here that sets a display silently outranks it
+    // and the report ships permanently open. Both halves are asserted because
+    // the pair is what makes the toggle a toggle.
+    const closed = /(?:^|[,{}])\s*\.live-reaper-full\s*\{([^}]*)\}/.exec(RULES);
+    expect(closed).not.toBeNull();
+    expect(closed![1]).toMatch(/display:\s*none/);
+    const open = /(?:^|[,{}])\s*\.live-reaper-full\.open\s*\{([^}]*)\}/.exec(RULES);
+    expect(open).not.toBeNull();
+    expect(open![1]).toMatch(/display:\s*block/);
+  });
+
+  test("and the chip is a TAP TARGET, without growing the line it sits on", () => {
+    // 34 x 17px is under the 24px WCAG 2.2 floor on the short axis, on a control
+    // that exists only on the device with no pointer. The padding buys the height
+    // (measured with `elementFromPoint`: 35 x 27) and the NEGATIVE MARGIN hands it
+    // straight back to the layout, so the host header stays the 20.5px line this
+    // PR cut it to — in a flex row an item's outer size is its MARGIN box.
+    // BOTH HALVES, because either alone is a different bug: padding without the
+    // margin grows the header (the chrome this campaign is spending), and margin
+    // without the padding is a negative-margin box with nothing to give back.
+    // VERTICAL ONLY is asserted too — horizontal padding here overhangs into the
+    // 8px gap before the `synced host` caveat, which is the twisty's own bad-band
+    // lesson pointing sideways.
+    const m = /(?:^|[,{}])\s*\.live-reaper-tap\s*\{([^}]*)\}/.exec(RULES);
+    expect(m).not.toBeNull();
+    const pad = /padding:\s*(\d+)px\s+0/.exec(m![1]!);
+    expect(pad).not.toBeNull();
+    expect(Number(pad![1])).toBeGreaterThanOrEqual(4); // 17 + 2*4 = 25 >= 24
+    expect(m![1]).toMatch(new RegExp(`margin:\\s*-${pad![1]}px\\s+0`));
   });
 });
 
