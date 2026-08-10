@@ -14,6 +14,7 @@ import {
   effortTooltipLine,
   effortVerdict,
   firstLine,
+  formatCountdown,
   formatDurationMinutes,
   formatRelative,
   formatRowEffort,
