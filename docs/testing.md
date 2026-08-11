@@ -2,6 +2,15 @@
 
 > Part of the [claude-usage docs](../README.md#documentation).
 
+`test/codex-ingest.test.ts` uses a sanitized structurally realistic golden
+rollout. It covers repeat/increase and component-specific reset accounting,
+the explicit subagent-history ownership boundary, distinct native token facts,
+relocation/remapping, truncated-tail recovery, forced full-rescan idempotence,
+NULL/unpriced unknown models, native-only CLI and `startServer` ingest, and a
+query-for-query migration 6→7 comparison over the existing Claude fixture
+corpus. Structural sanitation rejects private/home path shapes and requires any
+retained prose to be an explicit sanitized placeholder.
+
 ```bash
 make test      # type-check, then run the suite
 bun test       # the suite alone
@@ -329,4 +338,3 @@ manual acceptance pass, not part of `make test` — it needs a browser and a liv
 server — and the live-row and phone layout work is expected to run it and paste
 its table. `docs/dashboard.md`
 ("Working on this sheet") documents what each arm measures and why.
-

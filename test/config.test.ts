@@ -7,6 +7,7 @@ import {
   knownHostsFromConfig,
   loadConfig,
   parseConfig,
+  codexRootDir,
   rootsFromConfig,
   remoteRootDir,
   localRootDir,
@@ -19,6 +20,7 @@ describe("parseConfig", () => {
       JSON.stringify({
         db: "data/usage.db",
         localRoot: "/Users/rune/.claude/projects",
+        codexRoot: "/Users/rune/.codex/sessions",
         localHost: "mac",
         remotes: [
           { host: "macpro", sshTarget: "macpro:.claude/projects/", root: "data/remote/macpro" },
@@ -26,6 +28,7 @@ describe("parseConfig", () => {
       }),
     );
     expect(cfg.db).toBe("data/usage.db");
+    expect(cfg.codexRoot).toBe("/Users/rune/.codex/sessions");
     expect(cfg.localHost).toBe("mac");
     expect(cfg.remotes).toHaveLength(1);
     expect(cfg.remotes[0]!.sshTarget).toBe("macpro:.claude/projects/");
@@ -70,6 +73,9 @@ describe("parseConfig", () => {
       /remotes must be an array/,
     );
     expect(() => parseConfig(JSON.stringify({ db: 5 }))).toThrow(/db must be a string/);
+    expect(() => parseConfig(JSON.stringify({ codexRoot: 5 }))).toThrow(
+      /codexRoot must be a string/,
+    );
   });
 
   test("parses fableWeeklyBudgetUSD and rejects non-positive/invalid values", () => {
@@ -244,6 +250,11 @@ describe("root resolution", () => {
     expect(localRootDir({ localRoot: "/x/y", remotes: [] })).toBe("/x/y");
   });
 
+  test("codexRootDir defaults to ~/.codex/sessions", () => {
+    expect(codexRootDir({ remotes: [] })).toMatch(/\/\.codex\/sessions$/);
+    expect(codexRootDir({ codexRoot: "/x/codex", remotes: [] })).toBe("/x/codex");
+  });
+
   test("rootsFromConfig yields local (with host) + remote roots", () => {
     const roots = rootsFromConfig({
       localRoot: "/local/projects",
@@ -380,6 +391,7 @@ describe("absolutizeConfig / loadConfig", () => {
         JSON.stringify({
           db: "data/usage.db",
           localRoot: "rel/projects",
+          codexRoot: "rel/codex",
           remotes: [
             { host: "macpro", sshTarget: "x:/", root: "data/remote/macpro" },
             // No `root` at all: the `data/remote/<host>` DEFAULT is absolutized
@@ -393,6 +405,7 @@ describe("absolutizeConfig / loadConfig", () => {
     expect(cfg.baseDir).toBe("/base");
     expect(cfg.db).toBe("/base/data/usage.db");
     expect(cfg.localRoot).toBe("/base/rel/projects");
+    expect(cfg.codexRoot).toBe("/base/rel/codex");
     expect(cfg.remotes.map((r) => r.root)).toEqual([
       "/base/data/remote/macpro",
       "/base/data/remote/other",

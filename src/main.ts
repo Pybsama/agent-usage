@@ -6,10 +6,11 @@
 //                              [--host H] [--interval M] [roots...]
 //   bun run src/main.ts sync   [--config <path>] [--db <path>]
 //
-// `ingest` scans the given roots (default ~/.claude/projects) and upserts
-// per-message rows into a SQLite DB (default data/usage.db); it is idempotent
-// and reports how many new rows landed. With `--config` it ingests the local
-// tree plus each configured remote tree, attributing rows per host.
+// `ingest` scans the given Claude roots (default ~/.claude/projects) plus the
+// local Codex rollout root (default ~/.codex/sessions), and upserts Claude
+// messages plus native Codex session/turn facts into a SQLite DB (default
+// data/usage.db). With `--config` it also
+// ingests each configured remote Claude tree, attributing rows per host.
 // `report` prints per-project and per-day totals straight from the DB. `serve`
 // starts the web dashboard, running an incremental ingest on startup and every
 // --interval minutes so it stays current. `sync` rsync-pulls each configured
@@ -20,6 +21,7 @@ import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { makeScanner, type RootConfig } from "./scan";
+import { CodexRolloutScanner } from "./codex-ingest";
 import { MAIN_SESSION_AGENT, shortHostname, SqliteStore } from "./store";
 import { MergeConfirmRefresher } from "./merge-confirm";
 import {
@@ -35,6 +37,7 @@ import {
 import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
 import {
   DEFAULT_CONFIG_PATH,
+  codexRootDir,
   knownHostsFromConfig,
   loadConfig,
   remoteRootDir,
@@ -275,12 +278,18 @@ function ingest(argv: string[]): void {
   }
   const before = store.count();
   makeScanner(store).scan(roots);
+  new CodexRolloutScanner(store).scan(codexRootDir(cfg));
   const after = store.count();
+  const codex = store.codexCounts();
   store.close();
 
   console.log(`Ingested into ${dbPath} (default host: ${store.host})`);
   console.log(`Roots: ${describeRoots(roots)}`);
-  console.log(`Rows: ${num(after)} total, ${num(after - before)} new`);
+  console.log(`Codex root: ${codexRootDir(cfg)}`);
+  console.log(`Claude message rows: ${num(after)} total, ${num(after - before)} new`);
+  console.log(
+    `Codex native rows: ${num(codex.sessions)} sessions, ${num(codex.turns)} turns`,
+  );
 }
 
 /**
@@ -452,8 +461,9 @@ export const IDLE_INGEST_LOG_MS = 60 * 60_000;
  *
  * The tick runs once a minute (the serve plist's `--interval 1`) and used to
  * log unconditionally, so the deployed job wrote ~1,440 lines a day whose
- * overwhelming majority read `ingest: 0 new rows`; the log this replaces had
- * reached 39,000 lines, in which every line that meant something was buried.
+ * overwhelming majority read `ingest: 0 new Claude message rows`; the log this
+ * replaces had reached 39,000 lines, in which every line that meant something
+ * was buried.
  *
  * So: a tick that ingested nothing prints nothing — EXCEPT once an hour, which
  * is the difference between "the loop is running and there is no work" and "the
@@ -479,7 +489,7 @@ export function makeIngestLogger(
     if (added === 0 && lastLoggedMs !== null && at - lastLoggedMs < idleMs) return;
     lastLoggedMs = at;
     log(
-      `[${new Date(at).toISOString()}] ingest: ${num(added)} new rows ` +
+      `[${new Date(at).toISOString()}] ingest: ${num(added)} new Claude message rows ` +
         `(${num(total())} total)`,
     );
   };
@@ -564,7 +574,7 @@ async function serve(argv: string[]): Promise<void> {
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,
-    codexSessionsDir: `${homedir()}/.codex/sessions`,
+    codexSessionsDir: codexRootDir(cfg),
     // Maps the raw `hostname -s` each live heartbeat carries onto this
     // dashboard's host labels; without it every machine shows up under its own
     // real hostname in the live panel (see `SyncConfig.hostAliases`).
@@ -603,6 +613,7 @@ async function serve(argv: string[]): Promise<void> {
     `Ingesting ${describeRoots(roots)} every ${interval} min` +
       (interval === 0 ? " (once, loop disabled)" : ""),
   );
+  console.log(`Ingesting Codex rollouts from ${codexRootDir(cfg)}`);
 
   const shutdown = () => {
     console.log("\nShutting down…");
@@ -651,11 +662,17 @@ function sync(argv: string[]): void {
   const store = openStore(resolveDb(db, cfg, dbExplicit), cfg);
   const before = store.count();
   makeScanner(store).scan(roots);
+  new CodexRolloutScanner(store).scan(codexRootDir(cfg));
   const after = store.count();
+  const codex = store.codexCounts();
   store.close();
 
   console.log(`Ingested roots: ${describeRoots(roots)}`);
-  console.log(`Rows: ${num(after)} total, ${num(after - before)} new`);
+  console.log(`Ingested Codex root: ${codexRootDir(cfg)}`);
+  console.log(`Claude message rows: ${num(after)} total, ${num(after - before)} new`);
+  console.log(
+    `Codex native rows: ${num(codex.sessions)} sessions, ${num(codex.turns)} turns`,
+  );
 }
 
 function main(): void {

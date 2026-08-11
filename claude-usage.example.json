@@ -1,6 +1,7 @@
 {
   "db": "data/usage.db",
   "localRoot": "/Users/rune/.claude/projects",
+  "codexRoot": "/Users/rune/.codex/sessions",
   "localHost": "mac",
   "fableWeeklyBudgetUSD": 1434,
   "fableWeeklyOffsetUSD": 1098,

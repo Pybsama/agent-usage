@@ -64,6 +64,7 @@ import {
 } from "./aggregate";
 import { costForTokens, priceForModel, type TokenCounts } from "./pricing";
 import { sanitizeOneLine } from "./heartbeat";
+import type { CodexRolloutRecord } from "./codex-types";
 
 /** This machine's short hostname (domain stripped) — the default `host`. */
 export function shortHostname(): string {
@@ -111,6 +112,7 @@ CREATE TABLE IF NOT EXISTS messages (
   timestamp      TEXT    NOT NULL,
   local_date     TEXT    NOT NULL,
   model          TEXT    NOT NULL,
+  provider       TEXT    NOT NULL DEFAULT 'claude',
   host           TEXT    NOT NULL,
   project        TEXT    NOT NULL,
   session_id     TEXT,
@@ -155,6 +157,54 @@ CREATE TABLE IF NOT EXISTS cursors (
   mtime_ms    REAL    NOT NULL,
   open_skills TEXT
 );
+
+-- Codex-native metadata and accounting. Migration 7 prepares messages as the
+-- future cross-provider seam, but PR1 writes Codex only here. These tables also
+-- retain facts that do not map one-to-one onto Claude's token vocabulary
+-- (cached input and reasoning output are subsets, not additions).
+CREATE TABLE IF NOT EXISTS codex_sessions (
+  session_id       TEXT PRIMARY KEY,
+  source_file      TEXT NOT NULL UNIQUE,
+  timestamp        TEXT NOT NULL,
+  cwd              TEXT NOT NULL,
+  git_branch       TEXT,
+  git_commit       TEXT,
+  git_repository   TEXT,
+  model_provider   TEXT NOT NULL,
+  context_window   INTEGER,
+  parent_thread_id TEXT,
+  depth            INTEGER,
+  agent_path       TEXT,
+  agent_nickname   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_codex_sessions_parent
+  ON codex_sessions(parent_thread_id);
+
+CREATE TABLE IF NOT EXISTS codex_turns (
+  session_id               TEXT NOT NULL,
+  turn_id                  TEXT NOT NULL,
+  epoch                    INTEGER NOT NULL,
+  timestamp                TEXT NOT NULL,
+  started_at               TEXT,
+  completed_at             TEXT,
+  status                   TEXT NOT NULL,
+  cwd                      TEXT NOT NULL,
+  model                    TEXT NOT NULL,
+  model_provider           TEXT NOT NULL,
+  context_window           INTEGER,
+  reasoning_effort         TEXT,
+  input_tokens             INTEGER NOT NULL,
+  cached_input_tokens      INTEGER NOT NULL,
+  cache_write_input_tokens INTEGER NOT NULL,
+  output_tokens            INTEGER NOT NULL,
+  reasoning_output_tokens  INTEGER NOT NULL,
+  total_tokens             INTEGER NOT NULL,
+  cost_usd                 REAL,
+  pricing_version          TEXT,
+  PRIMARY KEY (session_id, turn_id, epoch),
+  FOREIGN KEY (session_id) REFERENCES codex_sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_codex_turns_timestamp ON codex_turns(timestamp);
 
 -- agentId -> subagent-type links, keyed by the Agent/Task tool_use id. The
 -- launch line contributes agent_type (and the skill span it happened inside,
@@ -1324,11 +1374,11 @@ export class SqliteStore
     // merge hosts.
     this.upsertStmt = this.db.query(
       `INSERT INTO messages
-         (message_id, request_id, timestamp, local_date, model, host,
+         (message_id, request_id, timestamp, local_date, model, provider, host,
           project, session_id, source_file,
           input, output, cache_read, cache_write_5m, cache_write_1h, agent_id)
        VALUES
-         ($message_id, $request_id, $timestamp, $local_date, $model, $host,
+         ($message_id, $request_id, $timestamp, $local_date, $model, 'claude', $host,
           $project, $session_id, $source_file,
           $input, $output, $cache_read, $cache_write_5m, $cache_write_1h,
           $agent_id)
@@ -1336,6 +1386,7 @@ export class SqliteStore
          timestamp = excluded.timestamp,
          local_date = excluded.local_date,
          model = excluded.model,
+         provider = 'claude',
          host = excluded.host,
          project = excluded.project,
          session_id = excluded.session_id,
@@ -1551,6 +1602,12 @@ export class SqliteStore
       phase: "post-schema",
       run: (s) => s.migrateReviewRunMarkersVersion(),
     },
+    {
+      version: 7,
+      name: "message-provider",
+      phase: "post-schema",
+      run: (s) => s.migrateMessageProvider(),
+    },
   ];
 
   /**
@@ -1584,10 +1641,10 @@ export class SqliteStore
     let lastVersion = 0;
     let sawPostSchema = false;
     for (const m of SqliteStore.MIGRATIONS) {
-      if (m.version <= lastVersion) {
+      if (m.version !== lastVersion + 1) {
         throw new Error(
           `migration "${m.name}" has version ${m.version}, which does not ` +
-            `follow ${lastVersion}: MIGRATIONS must be strictly ascending, ` +
+            `follow ${lastVersion}: MIGRATIONS must be strictly ascending and gapless, ` +
             `because the stamp advances through an unbroken prefix of it.`,
         );
       }
@@ -1854,6 +1911,30 @@ export class SqliteStore
         return true;
       }
       this.db.exec("ALTER TABLE review_run ADD COLUMN markers_version INTEGER");
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return true;
+  }
+
+  /**
+   * Seventh upgrade: add the smallest cross-provider discriminator to the
+   * durable usage seam. The DEFAULT is load-bearing: every historical row is a
+   * Claude transcript row, so SQLite backfills it as claude without re-reading
+   * files, changing host labels, or changing any token/accounting field.
+   */
+  private migrateMessageProvider(): boolean {
+    if (this.hasColumn("messages", "provider")) return true;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.hasColumn("messages", "provider")) {
+        this.db.exec(
+          "ALTER TABLE messages ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude'",
+        );
+      }
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
@@ -2324,6 +2405,200 @@ export class SqliteStore
       $verdict_quote: run.verdictQuote,
       $markers_version: run.markersVersion,
     });
+  }
+
+  // --- Codex rollout store --------------------------------------------------
+
+  /**
+   * The rollout file currently recorded as owning `sessionId`, or null.
+   *
+   * `syncCodexRollout` prunes a session's stale turns by `session_id`, which is
+   * correct ONLY under the invariant that one session belongs to one file —
+   * the schema states it (`session_id` primary key, `source_file` unique) but
+   * cannot enforce it against the filesystem. Two rollouts claiming one id
+   * would take turns deleting each other's rows, permanently, since each one's
+   * cursor is written immediately afterwards. The scanner uses this to tell a
+   * RELOCATION (the old file is gone; the takeover is legitimate and the prune
+   * should run) from a genuine CONFLICT (both files are still there), and
+   * refuses the latter instead of silently resolving it.
+   */
+  codexSessionSourceFile(sessionId: string): string | null {
+    const row = this.db
+      .query("SELECT source_file FROM codex_sessions WHERE session_id = ?")
+      .get(sessionId) as { source_file: string } | null;
+    return row?.source_file ?? null;
+  }
+
+  /**
+   * Atomically synchronize the prompt-free facts derived from one Codex
+   * rollout. The file is authoritative for its own rows: replacement/shrink
+   * removes stale epochs, while guarded UPSERTs make an identical full rescan
+   * produce zero SQLite row changes. PR1 intentionally does not project these
+   * facts into the Claude-only messages/aggregate seam.
+   *
+   * The stale-turn prune below is scoped by `session_id`, so a caller reaching
+   * this directly must first establish that no OTHER live rollout owns that id
+   * — see `codexSessionSourceFile`. `CodexRolloutScanner` is the only caller
+   * today and does exactly that.
+   */
+  syncCodexRollout(rollout: CodexRolloutRecord): void {
+    const { session, turns } = rollout;
+    this.assertStorableKey("codex_sessions.source_file", session.sourceFile);
+
+    const sessionUpsert = this.db.query(
+      `INSERT INTO codex_sessions
+         (session_id, source_file, timestamp, cwd, git_branch, git_commit,
+          git_repository, model_provider, context_window, parent_thread_id,
+          depth, agent_path, agent_nickname)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(session_id) DO UPDATE SET
+         source_file = excluded.source_file,
+         timestamp = excluded.timestamp,
+         cwd = excluded.cwd,
+         git_branch = excluded.git_branch,
+         git_commit = excluded.git_commit,
+         git_repository = excluded.git_repository,
+         model_provider = excluded.model_provider,
+         context_window = excluded.context_window,
+         parent_thread_id = excluded.parent_thread_id,
+         depth = excluded.depth,
+         agent_path = excluded.agent_path,
+         agent_nickname = excluded.agent_nickname
+       WHERE codex_sessions.source_file IS NOT excluded.source_file
+          OR codex_sessions.timestamp IS NOT excluded.timestamp
+          OR codex_sessions.cwd IS NOT excluded.cwd
+          OR codex_sessions.git_branch IS NOT excluded.git_branch
+          OR codex_sessions.git_commit IS NOT excluded.git_commit
+          OR codex_sessions.git_repository IS NOT excluded.git_repository
+          OR codex_sessions.model_provider IS NOT excluded.model_provider
+          OR codex_sessions.context_window IS NOT excluded.context_window
+          OR codex_sessions.parent_thread_id IS NOT excluded.parent_thread_id
+          OR codex_sessions.depth IS NOT excluded.depth
+          OR codex_sessions.agent_path IS NOT excluded.agent_path
+          OR codex_sessions.agent_nickname IS NOT excluded.agent_nickname`,
+    );
+    const turnUpsert = this.db.query(
+      `INSERT INTO codex_turns
+         (session_id, turn_id, epoch, timestamp, started_at, completed_at,
+          status, cwd, model, model_provider, context_window, reasoning_effort,
+          input_tokens, cached_input_tokens, cache_write_input_tokens,
+          output_tokens, reasoning_output_tokens, total_tokens, cost_usd,
+          pricing_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+       ON CONFLICT(session_id, turn_id, epoch) DO UPDATE SET
+         timestamp = excluded.timestamp,
+         started_at = excluded.started_at,
+         completed_at = excluded.completed_at,
+         status = excluded.status,
+         cwd = excluded.cwd,
+         model = excluded.model,
+         model_provider = excluded.model_provider,
+         context_window = excluded.context_window,
+         reasoning_effort = excluded.reasoning_effort,
+         input_tokens = excluded.input_tokens,
+         cached_input_tokens = excluded.cached_input_tokens,
+         cache_write_input_tokens = excluded.cache_write_input_tokens,
+         output_tokens = excluded.output_tokens,
+         reasoning_output_tokens = excluded.reasoning_output_tokens,
+         total_tokens = excluded.total_tokens,
+         cost_usd = NULL,
+         pricing_version = NULL
+       WHERE codex_turns.timestamp IS NOT excluded.timestamp
+          OR codex_turns.started_at IS NOT excluded.started_at
+          OR codex_turns.completed_at IS NOT excluded.completed_at
+          OR codex_turns.status IS NOT excluded.status
+          OR codex_turns.cwd IS NOT excluded.cwd
+          OR codex_turns.model IS NOT excluded.model
+          OR codex_turns.model_provider IS NOT excluded.model_provider
+          OR codex_turns.context_window IS NOT excluded.context_window
+          OR codex_turns.reasoning_effort IS NOT excluded.reasoning_effort
+          OR codex_turns.input_tokens IS NOT excluded.input_tokens
+          OR codex_turns.cached_input_tokens IS NOT excluded.cached_input_tokens
+          OR codex_turns.cache_write_input_tokens IS NOT excluded.cache_write_input_tokens
+          OR codex_turns.output_tokens IS NOT excluded.output_tokens
+          OR codex_turns.reasoning_output_tokens IS NOT excluded.reasoning_output_tokens
+          OR codex_turns.total_tokens IS NOT excluded.total_tokens
+          OR codex_turns.cost_usd IS NOT NULL
+          OR codex_turns.pricing_version IS NOT NULL`,
+    );
+    const expectedTurnKeys = new Set(turns.map((t) => `${t.turnId}\u0000${t.epoch}`));
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      // A replaced file may now name a different session. Native child rows
+      // cascade. Conversely, a session relocated from file A to file B is
+      // updated in place, so the old source loses ownership without leaving
+      // stale turn facts behind.
+      this.db.run(
+        "DELETE FROM codex_sessions WHERE source_file = ? AND session_id <> ?",
+        [session.sourceFile, session.sessionId],
+      );
+      sessionUpsert.run(
+        session.sessionId,
+        session.sourceFile,
+        session.timestamp,
+        session.cwd,
+        session.gitBranch,
+        session.gitCommit,
+        session.gitRepository,
+        session.modelProvider,
+        session.contextWindow,
+        session.parentThreadId,
+        session.depth,
+        session.agentPath,
+        session.agentNickname,
+      );
+
+      const existingTurns = this.db
+        .query("SELECT turn_id, epoch FROM codex_turns WHERE session_id = ?")
+        .all(session.sessionId) as Array<{ turn_id: string; epoch: number }>;
+      const deleteTurn = this.db.query(
+        "DELETE FROM codex_turns WHERE session_id = ? AND turn_id = ? AND epoch = ?",
+      );
+      for (const old of existingTurns) {
+        if (!expectedTurnKeys.has(`${old.turn_id}\u0000${old.epoch}`)) {
+          deleteTurn.run(session.sessionId, old.turn_id, old.epoch);
+        }
+      }
+
+      for (const t of turns) {
+        turnUpsert.run(
+          t.sessionId,
+          t.turnId,
+          t.epoch,
+          t.timestamp,
+          t.startedAt,
+          t.completedAt,
+          t.status,
+          t.cwd,
+          t.model,
+          t.modelProvider,
+          t.contextWindow,
+          t.reasoningEffort,
+          t.inputTokens,
+          t.cachedInputTokens,
+          t.cacheWriteInputTokens,
+          t.outputTokens,
+          t.reasoningOutputTokens,
+          t.totalTokens,
+        );
+      }
+
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+
+  codexCounts(): { sessions: number; turns: number } {
+    const sessions = this.db.query("SELECT COUNT(*) AS n FROM codex_sessions").get() as {
+      n: number;
+    };
+    const turns = this.db.query("SELECT COUNT(*) AS n FROM codex_turns").get() as {
+      n: number;
+    };
+    return { sessions: sessions.n, turns: turns.n };
   }
 
   // --- CursorStore -----------------------------------------------------------

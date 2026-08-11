@@ -134,11 +134,13 @@ describe("usage ingest", () => {
   test("reports row counts and is idempotent on a second run", () => {
     const db = join(dir, "cli.db");
     const first = cli("ingest", "--db", db, root);
-    expect(first.out).toContain(`Rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`);
+    expect(first.out).toContain(
+      `Claude message rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`,
+    );
 
     const second = cli("ingest", "--db", db, root);
     expect(second.code).toBe(0);
-    expect(second.out).toContain(`Rows: ${FIXTURE_ROW_COUNT} total, 0 new`);
+    expect(second.out).toContain(`Claude message rows: ${FIXTURE_ROW_COUNT} total, 0 new`);
 
     // "0 new" is NOT evidence the cursors were persisted: message-id dedup
     // makes a full re-read report 0 new just as happily, which is exactly how a
@@ -194,7 +196,9 @@ describe("config + positional roots", () => {
     const r = cli("ingest", "--db", db, "--config", cfg, root);
     expectNoErrors(r.err);
     expect(r.code).toBe(0);
-    expect(r.out).toContain(`Rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`);
+    expect(r.out).toContain(
+      `Claude message rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`,
+    );
 
     const store = new SqliteStore(db);
     expect(store.hostHistogram()).toEqual([{ host: "mini", messages: FIXTURE_ROW_COUNT }]);
@@ -519,7 +523,7 @@ describe("makeIngestLogger (the quiet serve tick)", () => {
     // The first tick after a restart always speaks — a human is looking then.
     h.log(0);
     expect(h.lines).toHaveLength(1);
-    expect(h.lines[0]).toContain("ingest: 0 new rows (1,000 total)");
+    expect(h.lines[0]).toContain("ingest: 0 new Claude message rows (1,000 total)");
 
     // 59 minutes of once-a-minute idle ticks: silence. This is the 39,000-line
     // log the change exists for — at the deployed `--interval 1` the old
@@ -549,7 +553,7 @@ describe("makeIngestLogger (the quiet serve tick)", () => {
     h.advance(60_000);
     h.log(7);
     expect(h.lines).toHaveLength(2);
-    expect(h.lines[1]).toContain("ingest: 7 new rows");
+    expect(h.lines[1]).toContain("ingest: 7 new Claude message rows");
     // The work line counts as the hourly heartbeat: an idle tick right after it
     // is still quiet.
     h.advance(60_000);

@@ -2371,6 +2371,12 @@ describe("schema versioning and migrations", () => {
     ).toThrow(/strictly ascending/);
     expect(() =>
       check([
+        { version: 1, name: "a", phase: "pre-schema" },
+        { version: 3, name: "gap", phase: "pre-schema" },
+      ]),
+    ).toThrow(/gapless/);
+    expect(() =>
+      check([
         { version: 1, name: "a", phase: "post-schema" },
         { version: 2, name: "b", phase: "pre-schema" },
       ]),

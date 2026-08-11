@@ -72,6 +72,7 @@ import {
   type WeeklyGaugeRecord,
 } from "./weeklygauge";
 import { SearchIndex } from "./search";
+import { CodexRolloutScanner } from "./codex-ingest";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
 // Import-invisible moves. `src/main.ts` reads `DEFAULT_CALIBRATION_PATH` from
@@ -153,14 +154,14 @@ export interface StartServerOptions {
   mainLoopByteBudget?: number;
   /** Minutes between incremental ingests. 0 disables the recurring loop. */
   intervalMinutes?: number;
-  /** Called after each ingest with the number of new rows (for logging). */
+  /** Called after each ingest with the number of new Claude message rows. */
   onIngest?: (added: number) => void;
   /**
    * Directory of per-host rate-limit snapshot files (see `ratelimits.ts`).
    * Defaults to `DEFAULT_RATELIMITS_DIR`. Read fresh on each `/api/limits` hit.
    */
   rateLimitsDir?: string;
-  /** Codex CLI rollout root. Omitted disables the optional Codex usage card. */
+  /** Codex CLI rollout root. Omitted disables Codex ingest and the usage card. */
   codexSessionsDir?: string | null;
   /**
    * Calibration for the estimated Fable-5 weekly gauge (see
@@ -279,10 +280,11 @@ export interface RunningServer {
 export function runIngest(
   store: SqliteStore,
   roots: Array<string | RootConfig>,
+  codexSessionsDir?: string | null,
 ): number {
-  if (!roots.length) return 0;
   const before = store.count();
-  makeScanner(store).scan(roots);
+  if (roots.length) makeScanner(store).scan(roots);
+  if (codexSessionsDir) new CodexRolloutScanner(store).scan(codexSessionsDir);
   return store.count() - before;
 }
 
@@ -780,10 +782,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // events and still owes those finishes a writer.
   let timer: ReturnType<typeof setInterval> | undefined;
   const tick = () => {
-    if (roots.length) {
+    if (roots.length || codexSessionsDir) {
       const startedMs = Date.now();
       try {
-        const added = runIngest(store, roots);
+        const added = runIngest(store, roots, codexSessionsDir);
         // Recorded BEFORE the callback: `onIngest` is the caller's logging, and
         // how long that takes is not how long the ingest took.
         ingestStats.lastDurationMs = Date.now() - startedMs;

@@ -75,6 +75,8 @@ export interface SyncConfig {
   db?: string;
   /** Local transcript root (default `~/.claude/projects`), absolute after `loadConfig`. */
   localRoot?: string;
+  /** Local Codex rollout root (default `~/.codex/sessions`), absolute after load. */
+  codexRoot?: string;
   /** Host label for local rows (default this machine's short hostname). */
   localHost?: string;
   /** Remote machines to pull + ingest. */
@@ -225,6 +227,9 @@ export function parseConfig(text: string): SyncConfig {
   }
   if (o.localRoot !== undefined && typeof o.localRoot !== "string") {
     throw new Error("config.localRoot must be a string");
+  }
+  if (o.codexRoot !== undefined && typeof o.codexRoot !== "string") {
+    throw new Error("config.codexRoot must be a string");
   }
   if (o.localHost !== undefined && typeof o.localHost !== "string") {
     throw new Error("config.localHost must be a string");
@@ -468,6 +473,7 @@ export function parseConfig(text: string): SyncConfig {
     // directory. Only `loadConfig` (which knows the path) can fill this in.
     db: o.db as string | undefined,
     localRoot: o.localRoot as string | undefined,
+    codexRoot: o.codexRoot as string | undefined,
     localHost: o.localHost as string | undefined,
     remotes,
     fableWeeklyBudgetUSD: o.fableWeeklyBudgetUSD as number | undefined,
@@ -481,7 +487,7 @@ export function parseConfig(text: string): SyncConfig {
 }
 
 /**
- * Resolve every path a config carries — `db`, `localRoot`, `remotes[].root`
+ * Resolve every path a config carries — `db`, `localRoot`, `codexRoot`, `remotes[].root`
  * INCLUDING its `data/remote/<host>` default — to an absolute path against
  * `baseDir`, and record that base on the result.
  *
@@ -507,6 +513,7 @@ export function absolutizeConfig(cfg: SyncConfig, baseDir: string): SyncConfig {
     baseDir,
     db: cfg.db === undefined ? undefined : abs(cfg.db),
     localRoot: cfg.localRoot === undefined ? undefined : abs(cfg.localRoot),
+    codexRoot: cfg.codexRoot === undefined ? undefined : abs(cfg.codexRoot),
     remotes: cfg.remotes.map((r) => ({
       ...r,
       root: abs(r.root ?? `data/remote/${r.host}`),
@@ -543,6 +550,11 @@ export function remoteRootDir(remote: RemoteConfig): string {
 /** The local transcript root for a config (default `~/.claude/projects`). */
 export function localRootDir(cfg: SyncConfig): string {
   return cfg.localRoot ?? `${homedir()}/.claude/projects`;
+}
+
+/** The local Codex rollout root for a config (default `~/.codex/sessions`). */
+export function codexRootDir(cfg?: SyncConfig | null): string {
+  return cfg?.codexRoot ?? `${homedir()}/.codex/sessions`;
 }
 
 /**

@@ -10,11 +10,13 @@
 | `src/group.ts` | Folder/repo/name grouping for the dashboard Projects tree |
 | `src/parse.ts` | One JSONL line → a `UsageRow` (or null) |
 | `src/scan.ts` | Recursive incremental scanner + dedup |
+| `src/codex-ingest.ts` | Codex rollout scanner: explicit turn association, cumulative-snapshot deltas and reset epochs |
+| `src/codex-types.ts` | Prompt-free durable Codex session/turn/accounting records |
 | `src/pipeline-markers.ts` | The shipping-pipeline **marker contract**: the gate phrases and command shapes (versioned constants, one place), plus the two extractors behind `pipeline_event` / `review_run`. The other end of the contract is claude-skills' `global/CLAUDE.md` — see [ingest](./ingest.md#shipping-pipeline-markers-pipeline_event--review_run) |
 | `src/pipeline-ledger.ts` | The shipping-pipeline **ledger**: what the marker events MEAN together — the calibrated gate-association rule (window + direction weight, with the measurements, as an exact per-kind assignment), merge deduplication by Bash BLOCK and then by `(repo, PR)`, the subject-matched git confirmation, the review join, the campaign cards, the compliance counts and the markdown report. Pure: rows in, ledger out. The two rules SQL can express are views in `store.ts` (`pipeline_merge_event`, `pipeline_gate_event`) — see [ingest](./ingest.md#the-ledger-pipeline_merge_event--pipeline_gate_event--merge_confirm) |
 | `src/merge-confirm.ts` | Confirms a composed squash message against the repo's own `git log` — the one part of the ledger that shells out, and the only writer of `merge_confirm`. Owns its rate limit and single-flight guard so a page load can trigger it without blocking a request; resolves repo keys through `config.repoPaths`; **never** runs `git fetch` |
 | `src/aggregate.ts` | Day / project / grand-total / unknown-model views |
-| `src/store.ts` | SQLite per-message store + cursor persistence + query helpers |
+| `src/store.ts` | SQLite Claude message store with a migration-7 provider discriminator, native-only Codex session/turn tables, cursor persistence + query helpers |
 | `src/format.ts` | Token/cost formatting, date buckets, chart scaling (shared, tested) |
 | `src/ratelimits.ts` | Parse/read realtime 5h/weekly usage-limit snapshots |
 | `src/pace.ts` | Burn rate vs. allowance for a limit window ("will it last?") |
@@ -48,4 +50,3 @@
 | `scripts/reap-sessions.sh` | **Pid reaper** (every 60 s under launchd on a push-only host): read the session registry, ask the OS which claude pids are still alive, POST `gone` for the dead and a pass report to `/api/reaper`. The dashboard host runs the same sweep in-process |
 | `deploy/install-capture-scripts.sh` | Host-agnostic installer for the status-line captures; **prints** the Notification hook snippet (run it on every machine) |
 | `deploy/*.plist` | launchd templates for the sync + serve + push jobs, and the **reaper** job for a push-only host |
-

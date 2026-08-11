@@ -55,6 +55,49 @@
   grand total. Attribution is a turn-shaped heuristic, the same one the
   built-in `/usage` insights use, not an exact meter.
 
+### Codex rollout accounting
+
+The same `ingest`, `serve`, and `sync` paths also scan
+`~/.codex/sessions/**/*.jsonl` (override the local path with `codexRoot` in
+`claude-usage.json`). A rollout is identified by the **first**
+`session_meta.payload.id`; observed subagent rollouts may later embed a second
+parent/CLI `session_meta`, which does not replace the file owner.
+
+Codex `event_msg.payload.type = token_count` rows are cumulative snapshots.
+They are never summed. While a `task_started` event makes its explicit
+`payload.turn_id` active, each accepted snapshot is compared with the preceding
+cumulative baseline. An identical snapshot contributes nothing. If any
+component decreases, a session-level epoch begins: each decreased component
+contributes its new value as the first value of that component's new epoch,
+while unchanged/increasing components contribute `max(0, current - previous)`.
+The baseline then advances to the whole new snapshot, so no component is
+negative and monotonic components are not billed again. A snapshot without an
+active explicit turn still advances that baseline but is not attributed to a
+turn. `last_token_usage` is not used: the cumulative delta path is deterministic
+for completed, aborted, and incomplete turns and does not infer lifecycle safety.
+
+Observed subagent rollouts declare `payload.subagent_history_start_ordinal` on
+their owning `session_meta`. Entries before that explicit ordinal are embedded
+parent CLI history and do not create child lifecycle/accounting rows or advance
+the child's baseline. Parsing starts at the boundary; rollouts without the
+field conservatively retain ordinary whole-file behavior. Ancestry is never
+inferred from file paths.
+
+`codex_sessions` stores timestamp/cwd/git/provider metadata plus native
+ancestry (`parent_thread_id`, depth, agent path and nickname) directly from the
+rollout—there is no filename/path parent heuristic. `codex_turns` stores the
+turn lifecycle, raw model id, context window, reasoning effort, reset epoch and
+five separate counters: input, cached input, cache-write input, output, and
+reasoning output. Cached input is a subset of input and reasoning output a
+subset of output in observed rollouts. PR1 keeps every Codex fact native-only:
+it does not project turns into `messages`, so existing unfiltered store, API,
+report, and dashboard aggregates remain Claude-only and unchanged. PR2 will
+add provider-aware shared aggregates without double-counting subset counters.
+
+Pricing is deliberately absent until a versioned Codex price source is added:
+`cost_usd` and `pricing_version` are NULL and unknown raw model ids are retained.
+They are unpriced, not assigned a zero-dollar price.
+
 ## Ingest and report
 
 ```bash
@@ -62,15 +105,17 @@ bun install            # dev types only (no runtime deps)
 ```
 
 
-`ingest` scans the transcripts and upserts one row per de-duplicated message
-into a SQLite DB (default `data/usage.db`, override with `--db`). It is
-idempotent — cursors (file offset/size/mtime) are persisted in the DB, so a
-re-run reads only appended bytes and inserts 0 new rows when nothing changed.
+`ingest` scans both trees and upserts one Claude row per de-duplicated message
+plus native Codex session/turn facts into a SQLite DB (default `data/usage.db`,
+override with `--db`). It is idempotent — cursors (file offset/size/mtime) are
+persisted in the DB, so a re-run reads only changed bytes/files and changes no
+durable rows when nothing changed. CLI counts label Claude message rows and
+Codex native session/turn rows separately.
 Rows whose source file has since aged off disk — Claude Code deletes
 transcripts after `cleanupPeriodDays` — are **never** deleted from the DB.
 
 ```bash
-# Scan ~/.claude/projects into data/usage.db
+# Scan ~/.claude/projects and ~/.codex/sessions into data/usage.db
 bun run src/main.ts ingest
 
 # Custom DB path and/or explicit roots
@@ -108,13 +153,15 @@ machine-readable version (`claudeusage_ingest_last_success_timestamp_seconds`).
 
 ### Storage
 
-Per-message rows are keyed on `(message_id, request_id)` with `timestamp`,
-`model`, `host` (this machine's short hostname by default), `project`,
+Claude per-message rows are keyed on `(message_id, request_id)` with `timestamp`,
+raw `model`, `provider` (migration 7 adds `DEFAULT 'claude'`), `host` (this
+machine's short hostname by default), `project`,
 `source_file` and the split token fields. On a key conflict the newer-timestamp
 row wins (latest-occurrence dedup — see
 [Why dedup keeps the latest occurrence](#why-dedup-keeps-the-latest-occurrence)). Day/project aggregates
 are derived on read (SQL views + pricing-aware query helpers), bucketing days in
-**local time** to match ccusage.
+**local time** to match ccusage. In PR1, all `messages` writes are Claude writes;
+Codex accounting is durable only in `codex_sessions` and `codex_turns`.
 
 ### Backups
 

@@ -5,6 +5,12 @@
 > [session drill-down](./session-drilldown.md), [live sessions](./live-sessions.md).
 
 Routes are dispatched from a `Map` keyed on path, then on method (`src/routes.ts`).
+Migration 7 adds the durable `messages.provider` discriminator with a
+`DEFAULT 'claude'`, but PR1 writes only Claude transcript rows to `messages`.
+Codex facts, including nullable `cost_usd` / `pricing_version`, live only in
+`codex_sessions` and `codex_turns`. Existing unfiltered API and dashboard
+queries therefore remain Claude-only and query-for-query unchanged. PR2 will
+introduce provider-aware shared aggregates and API exposure.
 Two consequences worth stating, because one of them changed: an **unknown path is
 `404 {"error":"not found"}`**, and a **known path asked with a method it does not
 implement is `405 {"error":"method not allowed"}`** with an `Allow` header naming

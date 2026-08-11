@@ -1,10 +1,11 @@
 # claude-usage
 
-Track Claude Code token usage and cost per project by parsing the local
-transcripts under `~/.claude/projects/**/*.jsonl`. A dependency-free Bun +
-TypeScript core library turns raw JSONL into de-duplicated per-message usage
-rows and derived day/project/model aggregates, over a SQLite store, with an
-`ingest`/`report`/`serve` CLI and a web dashboard. It also collects
+Track Claude Code and Codex CLI token usage by parsing the local transcripts
+under `~/.claude/projects/**/*.jsonl` and rollouts under
+`~/.codex/sessions/**/*.jsonl`. A dependency-free Bun +
+TypeScript core library turns Claude JSONL into de-duplicated per-message usage
+rows and Codex rollouts into native session/turn facts, over a SQLite store,
+with an `ingest`/`report`/`serve` CLI and a web dashboard. It also collects
 **across machines**: one dashboard host gathers the others' transcripts over
 Tailscale (rsync-pull, or push from sources that can't run sshd) and attributes
 every row to the machine it came from.
@@ -32,7 +33,7 @@ by Anthropic.
 ```bash
 bun install                        # dev types only (no runtime deps)
 
-bun run src/main.ts ingest         # scan ~/.claude/projects into data/usage.db
+bun run src/main.ts ingest         # scan Claude + Codex trees into data/usage.db
 bun run src/main.ts report         # per-project and per-day totals
 bun run src/main.ts serve --host 127.0.0.1  # dashboard on http://localhost:8787
 ```
@@ -64,12 +65,20 @@ not it.
 - **Project attribution by `cwd`**, normalized to the nearest repo root, not the
   lossy dash-encoded directory name.
 - **Incremental** rescans via persisted per-file cursors (offset + size + mtime).
+- **Codex-native cumulative accounting**: rollout `token_count` snapshots are
+  differenced component by component, repeats add nothing, and a counter
+  decrease opens a new non-negative epoch without rebilling components that
+  remained monotonic. Native session/turn ancestry and
+  input, cached-input, cache-write, output and reasoning-output facts remain
+  separate in SQLite; no prompt or reasoning text is copied by this adapter.
+  These native facts do not enter the Claude message aggregates yet; the next
+  provider-aware aggregate change will expose them through the shared views.
 - **Subagent, skill and MCP attribution**: every row carries the agent it ran
   as, the skill/slash-command span it was part of, and the MCP servers it hit.
 - **A dashboard** over the same DB: projects tree, session drill-down and agent
   sheet, live sessions across machines, realtime 5h/weekly limit gauges, ⌘K
   full-text search over transcript text.
-- **A local Codex weekly gauge (proof of concept)** sourced from the exact
+- **A local Codex weekly gauge** sourced from the exact
   seven-day quota snapshot Codex CLI persists under `~/.codex/sessions`, with
   the latest session's token breakdown shown as context rather than cost.
 
@@ -101,7 +110,8 @@ The detail lives under [`docs/`](./docs); this README is the map.
   `server.ts` (HTTP + HTML), `styles.ts` (the dashboard stylesheet, one static
   template literal interpolated into `server.ts`'s `<style>` tag),
   `webclient.ts` (browser entry, bundled to `/app.js`),
-  `parse.ts`/`scan.ts`/`transcripts.ts` (ingest), `pricing.ts`
+  `parse.ts`/`scan.ts`/`transcripts.ts` (Claude ingest),
+  `codex-ingest.ts` (Codex rollout ingest), `pricing.ts`
   (static price table — **edit prices here**).
 - `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hook events) + `*.ts` one-shot tools.

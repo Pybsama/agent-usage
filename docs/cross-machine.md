@@ -23,6 +23,7 @@ cp claude-usage.example.json claude-usage.json
 {
   "db": "data/usage.db",
   "localRoot": "/Users/rune/.claude/projects",
+  "codexRoot": "/Users/rune/.codex/sessions",
   "localHost": "mac",
   "fableWeeklyBudgetUSD": 1434,
   "fableWeeklyOffsetUSD": 1098,
@@ -36,6 +37,9 @@ cp claude-usage.example.json claude-usage.json
 
 - `localRoot` / `localHost` — this machine's tree and its host label (default:
   `~/.claude/projects` and this machine's short hostname).
+- `codexRoot` — this machine's Codex rollout tree (default:
+  `~/.codex/sessions`). Codex rollouts are local-only in the current sync
+  contract; `remotes[]` still mirrors Claude transcript trees.
 - `fableWeeklyBudgetUSD` (optional) — calibration for the **estimated Fable
   weekly gauge** (see [rate limits](./rate-limits.md#the-separate-fable-weekly-limit)): `$` at Anthropic's 100%. Omit to hide that gauge.
 - `fableWeeklyOffsetUSD` (optional) — two-point calibration offset: `$` our model
@@ -99,7 +103,8 @@ cp claude-usage.example.json claude-usage.json
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).
 
-**Every relative path in this file — `db`, `localRoot`, `remotes[].root`, and the
+**Every relative path in this file — `db`, `localRoot`, `codexRoot`,
+`remotes[].root`, and the
 `data/remote/<host>` default — resolves against the config file's own directory,
 never the process working directory.** The stored ingest cursors and
 `messages.source_file` keys are derived from those roots, so their meaning has to
