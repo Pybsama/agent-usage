@@ -149,6 +149,21 @@ export interface Pace {
 }
 export interface LimitWindow {
   usedPercentage: number;
+  /**
+   * `usedPercentage` refined to one decimal — DERIVED (spend-interpolated
+   * between two of the whole-percent steps the status line reports), never
+   * reported. Clamped into `[round(usedPercentage), round(usedPercentage) + 0.9]`
+   * — rounded because `usedPercentage` is not integral by type (the status line
+   * has produced `7.000000000000001`) and because `round` is what a card prints
+   * and colors from, so a reader may use this in place of the integer without
+   * the two contradicting each other.
+   *
+   * `null` whenever there was nothing honest to refine with: below the
+   * low-gauge floor, at a full 100, before this window's first recorded step, on
+   * a reading the record disagrees with, and on every window but `sevenDay`. See
+   * `interpolateGaugePct` (weeklygauge.ts) and `docs/rate-limits.md`.
+   */
+  usedPercentageFine: number | null;
   resetsAt: number;
   resetsInSeconds: number;
   /**

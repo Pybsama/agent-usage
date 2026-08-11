@@ -1339,10 +1339,17 @@ export const stylesheet = `
     .limits-panel.has-codex .limit-cards { grid-template-columns: 1fr; }
     /* A FIXED first column, not auto: each card is its own grid, so an auto
        column is sized by that card's own number and "15% used" / "~17% used" /
-       "45% used" start their sparks at three different x positions. 84px fits
-       the widest of them at the sizes set below. */
+       "45% used" start their sparks at three different x positions. Measured in
+       the page at 393px (20px/700 + a 10px unit, tabular-nums), widest first:
+       "~100% used" 87.2px on the Fable card, "99.9% used" 80.3px, "94% used"
+       61.4px. So 88px, and the binding case is the Fable card's "~", not the
+       decimal — the 84 this replaces did not fit "~100% used" either.
+       "99.9% used" is the widest the weekly card's one-decimal reading can
+       reach BECAUSE interpolateGaugePct returns null at a reported 100 rather
+       than clamping there; if that ever becomes a clamp, the string is
+       "100.0% used" at 93.2px and this column is 5px short. */
     .limits-panel .limit-card { display: grid;
-      grid-template-columns: 84px 1fr 14px; column-gap: 10px;
+      grid-template-columns: 88px 1fr 14px; column-gap: 10px;
       row-gap: 2px; align-items: center; cursor: pointer; }
     /* Both halves of the divider swap direction here, and they have to be set
        on the SAME selector that set them: the sibling-combinator rule above is

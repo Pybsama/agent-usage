@@ -51,6 +51,7 @@ import {
   setLiveNarration,
   setLiveRepaint,
   swapLivePanel,
+  type LimitWindow,
   type Live,
   type LiveAgentRow,
   type LiveSaid,
@@ -9417,5 +9418,55 @@ describe("drawWeeklyPctOverlay", () => {
     // ~13 units against the caption's measured 104.
     const svg = draw({ startMs: RESET - WEEK - 98 * HOUR, n: 100, perCol: 10, gaugePct: 5 });
     expect(svg.querySelector(".series-even-lbl")).toBeNull();
+  });
+});
+
+// --- The weekly gauge's one-decimal reading ----------------------------------
+//
+// Printed wherever the payload carries one. The digit is DERIVED
+// (`interpolateGaugePct`, weeklygauge.ts) and the integer is reported, so the
+// two must never disagree — including about color, which is why the ramp keeps
+// reading the integer.
+describe("the card's used-% resolution", () => {
+  let limits: typeof import("../src/limitspanel");
+  beforeAll(async () => {
+    limits = await import("../src/limitspanel");
+  });
+
+  const win = (usedPercentage: number, usedPercentageFine: number | null): LimitWindow => ({
+    usedPercentage,
+    usedPercentageFine,
+    resetsAt: 0,
+    resetsInSeconds: 3600,
+    windowStartSec: 0,
+    estimate: null,
+    pace: null,
+  });
+  const shown = (w: LimitWindow): string =>
+    limits.windowCard("Weekly · all models", w).querySelector(".limit-pct")!.textContent!;
+
+  test("prints the refinement when the window carries one", () => {
+    expect(shown(win(94, 94.3))).toBe("94.3% used");
+  });
+
+  test("keeps the integer when it does not", () => {
+    // Every card but the weekly one, and the weekly one below the low-gauge
+    // floor or before its first tick of the week.
+    expect(shown(win(94, null))).toBe("94% used");
+  });
+
+  test("holds the decimal place on a whole-numbered refinement", () => {
+    // Not "94" — a big number that grows and drops a digit as spend arrives
+    // reads as a rendering bug, not as precision.
+    expect(shown(win(94, 94))).toBe("94.0% used");
+  });
+
+  test("ramps on the INTEGER, so color cannot lead the reported gauge", () => {
+    // 49.9 is under the warn mark and 50 is not: the card that reports 50 must
+    // be amber whatever its decimal says, and the one reporting 49 must not.
+    const amber = limits.windowCard("w", win(50, 50.4)).querySelector(".limit-pct") as HTMLElement;
+    const plain = limits.windowCard("w", win(49, 49.9)).querySelector(".limit-pct") as HTMLElement;
+    expect(amber.style.color).toBe("var(--warn)");
+    expect(plain.style.color).toBe("");
   });
 });

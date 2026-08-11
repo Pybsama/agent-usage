@@ -131,6 +131,7 @@ import {
   recordCalibrationPoint,
   saveCalibrationHistory,
 } from "./calibrate";
+import { interpolateGaugePct, type WeeklyGaugeRecord } from "./weeklygauge";
 import { MERGE_CONFIRM_STALE_CAVEAT } from "./merge-confirm";
 import {
   buildPipelineLedger,
@@ -373,6 +374,14 @@ export interface ServerContext {
   readonly calibrationPath?: string;
   /** The calibration history, re-read per hit so an rsynced copy lands without a restart. */
   calibration: () => CalibrationHistory | null;
+  /**
+   * The seven-day gauge's tick record, or null where it is not configured
+   * (tests) — the source of `usedPercentageFine`. A value, not a thunk like
+   * `calibration`: `sampleWeeklyGauge` mutates this very object in place on the
+   * tick that writes, so the reference never goes stale and there is nothing to
+   * re-read.
+   */
+  readonly weeklyGauge: WeeklyGaugeRecord | null;
   heartbeats: HeartbeatStore;
   hostResolver: HostResolver;
   reaperReports: ReaperReports;
@@ -536,6 +545,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     weeklyWindowStartISO,
     calibrationPath,
     calibration,
+    weeklyGauge,
     heartbeats,
     hostResolver,
     reaperReports,
@@ -553,6 +563,20 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // Bound under the name the `/` handler already used — see `makeRoutes`' note
   // about the bodies being unchanged.
   const INDEX_HTML = ctx.indexHtml;
+
+  // The weekly gauge's one-decimal refinement, handed to `buildLimits` by both
+  // of its call sites. Bound here rather than inlined twice so `/api/limits` and
+  // the calibrate POST — which returns a complete replacement payload — cannot
+  // drift into disagreeing about how precise the gauge is.
+  //
+  // This is the caller's half of the injection `buildLimits` documents: the
+  // record lives with the routes because `weeklygauge.ts` imports
+  // `weeklyWindowFor` from `limits.ts`, so limits cannot import it back.
+  const finePct = (
+    windowStartISO: string,
+    reportedPct: number,
+    spendSince: (basisISO: string) => number,
+  ) => interpolateGaugePct(weeklyGauge, windowStartISO, reportedPct, spendSince);
 
   // Cached `metricsRows()` result — the expensive full-table GROUP BY (see
   // METRICS_CACHE_MS). Only the SQL rollup is cached; the Prometheus text and
@@ -1589,6 +1613,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
             fableWeeklyOffsetUSD,
             weeklyWindowStartISO,
             calibration(),
+            finePct,
           ),
           codex: readCodexWeeklyUsage(codexSessionsDir, now),
         },
@@ -1666,6 +1691,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
             fableWeeklyOffsetUSD,
             weeklyWindowStartISO,
             history,
+            finePct,
           ),
           // A calibration response replaces the client's complete limits
           // payload, so preserve the optional Codex card just like GET does.

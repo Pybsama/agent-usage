@@ -866,6 +866,24 @@ export function buildLimits(
   fableWeeklyOffsetUSD?: number,
   weeklyWindowStartISO?: string,
   calibration?: CalibrationHistory | null,
+  /**
+   * The weekly gauge refined to one decimal (`interpolateGaugePct`,
+   * weeklygauge.ts), or omitted to leave `usedPercentageFine` null and every
+   * card on the reported integer it shows today.
+   *
+   * INJECTED rather than imported because `weeklygauge.ts` imports
+   * `weeklyWindowFor` from this module, and reaching back for its interpolator
+   * would be this repo's first import cycle. The callback keeps the record — a
+   * file, re-read per hit by the route — on the caller's side of that line;
+   * this module supplies only what it alone knows: the window's effective
+   * start, the reported integer, and how to measure spend from an arbitrary
+   * basis (which after a mid-window counter reset is not the window start).
+   */
+  weeklyFinePct?: (
+    windowStartISO: string,
+    reportedPct: number,
+    spendSince: (basisISO: string) => number,
+  ) => number | null,
 ) {
   // Fold every host's snapshots into one most-advanced-wins pool: the limit is
   // account-wide, so whichever machine carries the furthest-along payload is
@@ -935,6 +953,14 @@ export function buildLimits(
      * windows that do not have one. See the `sevenDay` call site.
      */
     projectionFor?: (w: RateWindow, costBudgetUSD: number) => Projection | null,
+    /**
+     * This window's reported percentage refined to one decimal, or null to ship
+     * the integer alone. Only `sevenDay` passes one: the tick record it is
+     * interpolated from exists for the weekly gauge and nothing else, and the
+     * 5-hour window steps roughly every 15 minutes anyway — a decimal there
+     * would be refining a number that is about to move on its own.
+     */
+    finePct?: number | null,
   ) => {
     if (!w || w.resetsAt <= nowSec) return null;
     const estimate = usage
@@ -947,6 +973,7 @@ export function buildLimits(
     const elapsedForBurn = Math.min(windowSeconds - resetsInSeconds, nowSec - windowStartSec);
     return {
       usedPercentage: w.usedPercentage,
+      usedPercentageFine: finePct ?? null,
       resetsAt: w.resetsAt,
       resetsInSeconds,
       windowStartSec,
@@ -1082,6 +1109,28 @@ export function buildLimits(
             const b = band(ctx, projection);
             return b.lo.length > 0 ? { ...projection, p10: b.lo, p90: b.hi } : projection;
           },
+          /**
+           * Guarded on the SAME condition `win()` drops a window for. Arguments
+           * are evaluated before the call, so without this a stale snapshot
+           * whose reset has passed would pay for the interpolation — including
+           * the week-long query below — and then have the result thrown away.
+           *
+           * The spend callback answers the ordinary basis from `total`, which
+           * is `store.usageSince(weeklyStartIso)` a few lines up: the two are
+           * the same string in every run not opened by a counter reset, and
+           * re-asking cost a measured 8-38 ms of GROUP BY on a 16 ms endpoint,
+           * twice per request. Only a reset run's basis reaches the DB.
+           */
+          weeklyFinePct && snap.sevenDay && snap.sevenDay.resetsAt > nowSec
+            ? weeklyFinePct(
+                weeklyStartIso,
+                snap.sevenDay.usedPercentage,
+                (basisISO) =>
+                  basisISO === weeklyStartIso
+                    ? total.costUSD
+                    : store.usageSince(basisISO).costUSD,
+              )
+            : null,
         ),
       }
     : null;

@@ -70,6 +70,9 @@ separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
   set is spelled once, in the Makefile's `SHELL_SRC`.
 - Rate-limit percentages come **only** from the status-line JSON blob
   (`rate_limits.five_hour` / `.seven_day`), never from transcripts. Account-wide;
-  there is no separate Fable-5 bucket.
+  there is no separate Fable-5 bucket. One exception, and it is derived rather
+  than reported: `sevenDay.usedPercentageFine` refines that whole-percent integer
+  to one decimal by interpolating transcript-derived spend between two of its
+  steps (`interpolateGaugePct`, see `docs/rate-limits.md`).
 - `claude-usage.json` is the real (gitignored) sync config; commit changes to
   `claude-usage.example.json` instead.

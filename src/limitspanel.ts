@@ -66,6 +66,16 @@ export function limitCard(opts: {
   label: string;
   corner?: Node | string;
   usedPct?: number | null;
+  /**
+   * `usedPct` refined to one decimal (`LimitWindow.usedPercentageFine`). When
+   * present it REPLACES the integer in the big number — and only there: the
+   * amber/red ramp still reads the integer, so a card cannot change color a
+   * tenth of a percent before or after the gauge it is drawn from says so.
+   *
+   * Null on every card whose window ships no refinement, which is all of them
+   * but the weekly one.
+   */
+  usedPctFine?: number | null;
   approx?: boolean; // "~48%" — estimated, not measured
   value?: string; // plain value body instead of percentage + bar
   /** Where the current burn rate lands at the reset, drawn as a ghost segment. */
@@ -99,10 +109,17 @@ export function limitCard(opts: {
     );
   } else {
     const used = Math.round(opts.usedPct);
+    // One decimal where the window carried one, the integer everywhere else.
+    // `toFixed(1)` rather than the raw number so a refinement that lands on a
+    // whole value still reads "94.0" — a big number that drops and regrows a
+    // digit as spend arrives is a worse gauge than either form on its own.
+    const fine = opts.usedPctFine;
+    const shown =
+      fine === null || fine === undefined ? String(used) : fine.toFixed(1);
     const pct = el(
       "div",
       { class: "limit-pct" },
-      `${opts.approx ? "~" : ""}${used}`,
+      `${opts.approx ? "~" : ""}${shown}`,
       el("span", { class: "unit" }, "% used"),
     );
     // The number itself turns amber/red past the shared thresholds (the bar
@@ -1347,6 +1364,7 @@ export function windowCard(
     label,
     corner: w ? `resets ${formatCountdown(w.resetsInSeconds)}` : undefined,
     usedPct: w ? w.usedPercentage : null,
+    usedPctFine: w?.usedPercentageFine ?? null,
     projectedPct: w?.pace?.projectedEndPercentage ?? null,
     tickFraction: w?.pace?.elapsedFraction ?? null,
     chart: when ?? null,

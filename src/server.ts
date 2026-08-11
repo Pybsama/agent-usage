@@ -743,6 +743,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     weeklyWindowStartISO,
     calibrationPath,
     calibration,
+    weeklyGauge,
     heartbeats,
     hostResolver,
     reaperReports,

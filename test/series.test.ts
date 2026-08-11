@@ -663,6 +663,7 @@ describe("dayAxisTicks", () => {
 /** A `sevenDay` window carrying just the fields the overlay reads. */
 const sevenDay = (estimate: LimitWindow["estimate"]): LimitWindow => ({
   usedPercentage: 75,
+  usedPercentageFine: null,
   resetsAt: 0,
   resetsInSeconds: 0,
   windowStartSec: 0,

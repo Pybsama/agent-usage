@@ -937,5 +937,100 @@ the tick is skipped: an I/O blip says nothing about the contents, and renaming a
 intact record out from under its own filename would turn it into an operator
 chore.
 
-Nothing reads it yet: the multi-week sawtooth it exists for needs two weeks of
-it recorded before there is anything honest to draw.
+The multi-week sawtooth it was built for still needs two weeks of it recorded
+before there is anything honest to draw. It has one reader in the meantime.
+
+### The one-decimal weekly reading (`usedPercentageFine`)
+
+`Weekly · all models` prints its gauge to one decimal — `94.3% used` — where the
+record can supply one. The digit is **derived, not reported**: Anthropic
+publishes this percentage as a whole number and there is no finer figure to
+un-round (see [The first day](#the-first-day-why-a-young-weekly-curve-waits-for-10-)).
+
+**Why the card's own estimate cannot supply it.** The obvious source is the
+`≈ $5,001.67 · 7.9B tok left of ~$5,103.75 (est.)` line, and it is circular:
+`estimateLimit` *defines* that budget as `spent ÷ (usedPct/100)`, so dividing
+spend back into it returns the reported integer at any precision you like.
+Measured on the production payload of 2026-08-11, $102.08 spent against a
+$5 103.75 estimated budget is **2.0000 %**, and the gauge read 2.
+
+So the extra digit needs a `$ per percentage point` that does **not** move with
+the current integer — which is exactly what this file records: the measured
+spend at the instant each 1 % step was first reported. Anchored at the last such
+step,
+
+```
+pct = anchor.pct + (spend_now − anchor.spentUSD) ÷ (anchor.spentUSD / anchor.pct)
+```
+
+reading exactly the reported integer at the tick and climbing with real spend
+after it. Spend is measured from the run's own `spendBasis`, so a run opened by a
+mid-window counter reset interpolates against post-reset spend like everything
+else in that run.
+
+**What it is worth.** Replaying the 2026-08-04 window's 19 real ticks (81 % →
+99 %) through *this* estimator — not a fit, the shipped anchor rule — and
+carrying each reading to the spend at which the next step was actually reported:
+**mean |error| 0.200 pp, worst 0.600 pp**, and the reading is in the step's upper
+half **17 times out of 18**. So the tenths digit carries signal — but it is an
+estimate worth a few tenths, not ±0.05, and **two decimals would be fabricated**.
+One is the ceiling.
+
+(An earlier draft of this section quoted mean 0.31 / worst 0.88. Those came from
+an OLS fit of pct on spend across all 19 points, which is a *different*
+estimator from the one that ships — a distinction worth keeping, because the
+numbers are the thing a future tuning pass will be defended against.)
+
+**Where it saturates.** `$/pp` is the anchor's *cumulative* average, so inside a
+step that burns faster than the week's average the reading reaches the ceiling
+early and stays there. Measured over the same run: the card reads exactly
+`reported + 0.9` for **18.3 % of the run's spend**, and in the largest step
+(96 → 97, $58.30) for **half the step**. During those stretches the digit is
+saying "near the next step" and nothing finer — correct, but not precise, and
+that is the honest cost of the clamp.
+
+Six properties keep it from ever contradicting the number it refines:
+
+* **A floor of 10 %** — literally `PROJECTION_MIN_USED_PCT`, shared rather than
+  copied, because it is the same fact: both quantities divide by the reported
+  integer, and below 10 that rounding is worth more than the digit it would be
+  spent on. Under the floor, and before the week's first recorded step, the card
+  shows the integer exactly as it always has.
+* **Clamped into `[reported, reported + 0.9]`.** The record is written by the
+  ingest tick and the snapshot is read per request, so either can be a step ahead
+  of the other; the clamp makes the decimal a refinement in both directions
+  rather than a second opinion.
+* **Withheld entirely at a reported 100.** A full gauge has no next step to
+  interpolate toward. Clamping instead would print `100.0 %` as a constant for
+  the rest of the week — the same fabricated reading the next bullet exists to
+  refuse — and `reported + 0.9` would be `100.9 %`, a share of a bounded
+  allowance larger than the allowance.
+* **Refused rather than clamped when the anchor is more than one step stale**
+  (`FINE_PCT_MAX_ANCHOR_LAG`). This is the **recorder gap**: the anchor is the
+  highest step at or below the reported integer *however far below*, so a tick
+  loop that is down from 2 % to 10 % anchors on a cheap early point — the open
+  week really does hold `(1, $23.15)` — and extrapolates to ~15 against a
+  reported 10. Clamped, that prints a hard `10.9`, and then `11.9`, `12.9`… for
+  the whole gap. Refused before spend is even measured, since nothing can rescue
+  it. Cheap in practice: the deployed recorder ticks every 60 s
+  (`--interval 1`), neither recorded week is missing a step inside its recorded band, and the
+  fastest real step took 19 minutes — so a lag of 2 needs ~40 minutes of
+  recorder downtime and self-heals on the next tick.
+* **Refused when the raw figure overshoots by more than 3 pp**
+  (`FINE_PCT_MAX_DISAGREEMENT`) — the second failure, which distance cannot see:
+  `anchor.spentUSD` is frozen at record time while `spendNow` is measured live,
+  so a re-pricing or back-fill moves one half of the pair and not the other (a
+  5 % `pricing.ts` uplift is ~$150 across a full week's anchor, ~4 pp of gauge).
+  Note this one is **not** slack everywhere: `$/pp` is a cumulative average and
+  is much less stable near the floor, so a week that starts light and then opens
+  a heavy campaign can trip it in the 10–25 % band and fall back to the integer.
+  That is the intended degradation — the withheld reading would have been a
+  clamped `reported + 0.9` anyway.
+* **The amber/red ramp still reads the integer**, so a card cannot change color a
+  tenth of a percent before or after the gauge says so.
+
+It rides on `snapshot.sevenDay.usedPercentageFine` (`null` on every other window
+— the 5-hour gauge steps every ~15 minutes anyway, and the Fable gauge's budget
+never passes through the status line). `src/limits.ts` cannot import the
+interpolator, because `weeklygauge.ts` already imports `weeklyWindowFor` from it;
+`buildLimits` takes it as an injected callback and `routes.ts` supplies it.

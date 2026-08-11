@@ -27,7 +27,7 @@ import { existsSync, readFileSync, renameSync } from "node:fs";
 import { WINDOW_MATCH_TOLERANCE_SECONDS } from "./calibrate";
 import { writeJsonAtomic } from "./jsonfile";
 import { bestSnapshot, isFrozenBlob, readSnapshotsFrom } from "./ratelimits";
-import { weeklyWindowFor } from "./limits";
+import { PROJECTION_MIN_USED_PCT, weeklyWindowFor } from "./limits";
 import type { SqliteStore } from "./store";
 
 /** One reading: the gauge said `pct`%, and we had spent `spentUSD` by then. */
@@ -204,6 +204,167 @@ export function recordGaugePoint(
   if (resetsAtISO) run!.resetsAt = resetsAtISO;
   run!.points.push(point);
   return point;
+}
+
+/**
+ * How far past the reported integer an interpolation may run. A tick is only
+ * recorded when a status line fires, so an idle machine (or a missed refresh)
+ * can leave the record a step behind while spend keeps arriving; without a
+ * ceiling the card would claim a percent the gauge has not reported crossing.
+ * 0.9 is the largest value that still cannot round to the next integer.
+ */
+const FINE_PCT_MAX_OVERRUN = 0.9;
+
+/**
+ * How many steps below the reported integer the anchor may sit. 1, i.e. the
+ * reported step itself or the one under it — the two states that occur in a
+ * healthy system, since the record is written by the ingest tick and the
+ * snapshot read per request, so either can be one step ahead of the other.
+ *
+ * THE RECORDER GAP is what this refuses. The anchor is the highest step at or
+ * below the reported integer *however far below*, and `$/pp` is that step's
+ * CUMULATIVE average — so a tick loop that is down from 2 % to 10 % (asleep,
+ * launchd stopped, status line quiet) anchors on a cheap early point and
+ * extrapolates wildly: against the open week's real `(1, $23.15)`, a reported 10
+ * at $350 of spend computes 15.1. Clamping that is worse than refusing it,
+ * because a clamped value still looks like a measurement: it prints a hard
+ * `10.9`, and then `11.9`, `12.9`, … for every step until a fresh point lands —
+ * a digit documented as worth a few tenths, emitted as a fabricated constant.
+ *
+ * NOT a threshold on how far the raw figure overshoots, which was the first
+ * shape of this guard and was wrong. Overshoot is normal: `$/pp` is a weekly
+ * average, so any step that burns faster than average overshoots by
+ * construction, and the real record's 96 → 97 step ($58.30 against a $34.74
+ * average) overshoots by 1.68 — the worst in that window. A magnitude threshold
+ * tight enough to catch the gap also cuts the digit off partway through ordinary
+ * expensive steps, which makes it flicker between `96.9%` and `96%`. Distance
+ * separates the two cases cleanly; magnitude does not.
+ */
+const FINE_PCT_MAX_ANCHOR_LAG = 1;
+
+/**
+ * How far past the reported integer the RAW figure may land before the reading
+ * is refused rather than clamped, GIVEN an adjacent anchor. This is the second
+ * failure the clamp hides, and distance cannot see it: `anchor.spentUSD` is
+ * frozen at record time while `spentNow` is measured live, so anything that
+ * re-prices or back-fills rows inside the anchor's span moves one half of the
+ * pair and not the other. A 5 % `pricing.ts` uplift is ~$150 across a full
+ * week's anchor — about 4 pp of gauge — from an anchor that is perfectly
+ * adjacent.
+ *
+ * 3 is chosen against what the real record actually contains, and the margin is
+ * NOT uniform across the week. Measured on `data/weekly-gauge.json`:
+ *
+ *   * over the 2026-08-04 window's 81 → 99 band, the adjacent-anchor overshoot
+ *     spans 0.39 - 1.68, and an anchor one step behind reaches at most 1.84;
+ *   * near the floor it is much looser, because `$/pp` is a CUMULATIVE average
+ *     and at 10 % that average rests on a handful of steps. The open week's
+ *     `(1, $23.15) → (2, $94.43)` is an adjacent-anchor overshoot of 3.08 — over
+ *     this threshold — and although those two points are themselves below the
+ *     floor, the same instability lives just above it.
+ *
+ * So in the 10-25 % band a week that starts light and then opens a heavy
+ * campaign can trip this and show the integer. That is the intended
+ * degradation, not a defect: the reading it withholds would have been a clamped
+ * `reported + 0.9`. Do not read "backstop against a mis-priced pair" as "never
+ * fires in normal use" — high in the week it does not, low in the week it can.
+ */
+const FINE_PCT_MAX_DISAGREEMENT = 3;
+
+/**
+ * The weekly gauge to ONE DECIMAL, or null when there is nothing honest to
+ * interpolate from.
+ *
+ * The digit is DERIVED. Anthropic publishes this gauge quantised to whole
+ * percent, so there is no finer figure to un-round, and the card's own
+ * "left of ~$5,103.75 (est.)" cannot supply one either — `estimateLimit`
+ * defines that budget as `spent ÷ (usedPct/100)`, so dividing spend back into
+ * it returns the reported integer at any precision. The extra digit therefore
+ * comes from a `$ per percentage point` that does NOT move with the current
+ * integer: the spend measured at the instant each 1% step was first reported,
+ * which is what this file has been recording all along.
+ *
+ *   pct = anchor.pct + (spend_now − anchor.spentUSD) ÷ (anchor.spentUSD / anchor.pct)
+ *
+ * The derivation, the circularity it sidesteps, what the digit is worth and
+ * where it saturates are measured in `docs/rate-limits.md` ("The one-decimal
+ * weekly reading") rather than repeated here.
+ *
+ * Three rules keep it from contradicting the integer it refines, and they are
+ * the part a reader of THIS function needs in front of them:
+ *
+ *   * clamped into `[reported, reported + FINE_PCT_MAX_OVERRUN]`, in both
+ *     directions, since the record can lag the snapshot by up to a tick;
+ *   * refused outright — never clamped, which would emit a fabricated constant
+ *     — when the anchor is more than `FINE_PCT_MAX_ANCHOR_LAG` steps stale, or
+ *     when the raw figure overshoots by more than `FINE_PCT_MAX_DISAGREEMENT`;
+ *   * refused at a reported 100 outright, rather than capped there — see the
+ *     guard for why a cap is the wrong shape.
+ *
+ * Spend arrives as a callback for the same reason as in `recordGaugePoint`: the
+ * instant to measure from is the RUN's `spendBasis`, which after a mid-window
+ * counter reset is not the window start, and only this function knows which run
+ * it picked. It also lets the caller answer cheaply — `buildLimits` already
+ * holds the spend for the ordinary basis and hands it back without a second
+ * week-long query.
+ */
+export function interpolateGaugePct(
+  record: WeeklyGaugeRecord | null,
+  windowStartISO: string,
+  reportedPct: number,
+  spendSince: (basisISO: string) => number,
+): number | null {
+  // ROUNDED FIRST, and everything below works from `reported` rather than the
+  // argument. `usedPercentage` is NOT an integer by type: `parseWindow`
+  // (ratelimits.ts) accepts whatever number the status line put there and
+  // neither rounds nor clamps it, and a real snapshot on disk carries
+  // `"used_percentage": 7.000000000000001` — one ULP off, from the producer's
+  // own `ratio * 100`. At magnitude 100 that same arithmetic gives
+  // `99.99999999999999`, which is under 100 by less than a ULP and would sail
+  // through a `>= 100` gate into a clamp whose ceiling is `reported + 0.9`,
+  // printing "100.9% used" beside a bar pinned at 100. Rounding here closes that
+  // whole class rather than the one instance of it, and it is the CORRECT round
+  // regardless: `limitCard` colors and sizes from `Math.round(usedPct)`, so a
+  // digit derived from any other integer could disagree with the card it sits on.
+  const reported = Math.round(reportedPct);
+  if (!record || !(reported >= PROJECTION_MIN_USED_PCT)) return null;
+  // A FULL gauge has no next step to interpolate toward, so there is no digit to
+  // add — `reported + anything` is a share of a bounded allowance larger than
+  // the allowance, and clamping it to a flat 100 instead would print "100.0%"
+  // as a constant for the rest of the week, which is the same fabricated-reading
+  // failure `FINE_PCT_MAX_ANCHOR_LAG` exists to refuse. The card says "100%".
+  if (reported >= 100) return null;
+  const run = latestRun(record.weeks, windowStartISO);
+  if (!run) return null;
+  // The most advanced step AT OR BELOW what the gauge is reporting now. Not
+  // simply the last point: the record is written by the ingest tick and the
+  // snapshot is read per request, so either can be a step ahead of the other,
+  // and anchoring above the reported integer would extrapolate from a step the
+  // card is not showing.
+  let anchor: WeeklyGaugePoint | null = null;
+  for (const p of run.points) {
+    if (p.pct > reported || !(p.pct > 0) || !(p.spentUSD > 0)) continue;
+    if (!anchor || p.pct > anchor.pct) anchor = p;
+  }
+  if (!anchor) return null;
+  // A stale anchor is refused before any spend is measured — the reading cannot
+  // be rescued, so it must not cost a query either.
+  if (reported - anchor.pct > FINE_PCT_MAX_ANCHOR_LAG) return null;
+  const spentNow = spendSince(run.spendBasis);
+  // Spend below the anchor's means the two are not measuring the same thing
+  // (a re-priced DB, a re-ingest, an operator's window clamp landing between
+  // the two reads). Refuse rather than print a decimal that runs backwards.
+  if (!(spentNow >= anchor.spentUSD)) return null;
+  const usdPerPct = anchor.spentUSD / anchor.pct;
+  const fine = anchor.pct + (spentNow - anchor.spentUSD) / usdPerPct;
+  // Refused BEFORE the clamp, never after it: clamping a raw figure that has run
+  // far past the ceiling does not recover a reading, it prints `reported + 0.9`
+  // and keeps printing it.
+  if (fine > reported + FINE_PCT_MAX_DISAGREEMENT) return null;
+  const clamped = Math.min(Math.max(fine, reported), reported + FINE_PCT_MAX_OVERRUN);
+  // One decimal, fixed at the source, so every reader of the payload shows the
+  // same digit and none of them has to know what the honest precision is.
+  return Math.round(clamped * 10) / 10;
 }
 
 /**

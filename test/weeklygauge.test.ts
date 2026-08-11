@@ -16,6 +16,7 @@ import {
   emptyGaugeRecord,
   loadWeeklyGaugeRecord,
   parseWeeklyGaugeRecord,
+  interpolateGaugePct,
   recordGaugePoint,
   sampleWeeklyGauge,
   saveWeeklyGaugeRecord,
@@ -555,5 +556,209 @@ describe("sampleWeeklyGauge", () => {
     expect(weeks).toHaveLength(1);
     expect(weeks[0]!.points.map((p) => p.pct)).toEqual([40, 41]);
     store.close();
+  });
+});
+
+describe("interpolateGaugePct", () => {
+  const START = "2026-08-04T10:00:00.000Z";
+  /** A run whose $/pp is exactly 10: the arithmetic is checkable by eye. */
+  const run = (points: WeeklyGaugePoint[]): WeeklyGaugeRecord => ({
+    weeks: [{ windowStart: START, resetsAt: null, spendBasis: START, points }],
+  });
+  const at = (pct: number, spentUSD: number): WeeklyGaugePoint => ({
+    at: `2026-08-0${Math.min(9, 4 + Math.floor(pct / 40))}T00:00:00.000Z`,
+    pct,
+    spentUSD,
+  });
+
+  test("reads the reported integer exactly at the tick", () => {
+    const rec = run([at(40, 400), at(41, 410)]);
+    expect(interpolateGaugePct(rec, START, 41, () => 410)).toBe(41);
+  });
+
+  test("climbs with spend between two ticks", () => {
+    const rec = run([at(40, 400), at(41, 410)]);
+    // $/pp = 410/41 = 10, so $5 past the anchor is half a step.
+    expect(interpolateGaugePct(rec, START, 41, () => 415)).toBe(41.5);
+    expect(interpolateGaugePct(rec, START, 41, () => 412)).toBe(41.2);
+  });
+
+  test("never contradicts the reported integer in either direction", () => {
+    const rec = run([at(40, 400), at(41, 410)]);
+    // The record LAGS the snapshot (the tick that would append 42 has not run
+    // yet): the anchor is the 41 step, but the floor is what the gauge says.
+    expect(interpolateGaugePct(rec, START, 42, () => 415)).toBe(42);
+    // And it may not run into the next integer when spend has moved past the
+    // last recorded step (an idle machine, a missed refresh) — up to the point
+    // where the overshoot stops being lag and becomes disagreement, which is
+    // refused instead of pinned (see the disagreement case below).
+    expect(interpolateGaugePct(rec, START, 41, () => 425)).toBe(41.9);
+    expect(interpolateGaugePct(rec, START, 41, () => 900)).toBeNull();
+  });
+
+  test("a NON-INTEGER reported value cannot push the reading over 100", () => {
+    // `usedPercentage` is not an integer by type: `parseWindow` passes whatever
+    // the status line sent, unrounded and unclamped, and a real snapshot on
+    // disk carries 7.000000000000001. The same producer arithmetic at magnitude
+    // 100 gives 99.99999999999999, which is under 100 by less than a ULP — so a
+    // bare `>= 100` gate lets it through to a clamp whose ceiling is
+    // `reported + 0.9`, and the card prints "100.9% used" beside a bar pinned
+    // at 100.
+    const rec = run([at(98, 980), at(99, 990)]);
+    for (const reported of [99.99999999999999, 99.9, 99.5, 100.4]) {
+      expect(interpolateGaugePct(rec, START, reported, () => 1100)).toBeNull();
+    }
+    // Below the round-to-100 boundary it still refines, off the ROUNDED step —
+    // the same integer `limitCard` colors and sizes from, so the digit cannot
+    // disagree with the card it sits on.
+    expect(interpolateGaugePct(rec, START, 99.4, () => 995)).toBe(99.5);
+    // And ordinary float noise is absorbed rather than refused.
+    expect(interpolateGaugePct(run([at(40, 400)]), START, 40.000000000000006, () => 405)).toBe(40.5);
+  });
+
+  test("the output is ALWAYS inside [round(reported), min(+0.9, 99.9)]", () => {
+    // The invariant itself, fuzzed — not a sample of cases. The 100.9 leak
+    // survived two reviews precisely because every test passed whole numbers.
+    const rec = run([at(10, 100), at(50, 505), at(98, 980), at(99, 990)]);
+    for (let r = 95; r <= 101; r += 0.1) {
+      for (const spend of [0, 500, 990, 991, 1000, 1050, 1200, 5000]) {
+        const v = interpolateGaugePct(rec, START, r, () => spend);
+        if (v === null) continue;
+        const step = Math.round(r);
+        expect(v).toBeGreaterThanOrEqual(step);
+        expect(v).toBeLessThanOrEqual(Math.min(step + 0.9, 99.9));
+        expect(Math.round(v * 10)).toBe(v * 10); // one decimal, exactly
+      }
+    }
+  });
+
+  test("withholds the digit at a full gauge rather than capping it", () => {
+    // The clamp ceiling alone would emit 100.9 — a share of a bounded allowance
+    // larger than the allowance — beside a bar pinned at 100 saying otherwise.
+    // Capping to a flat 100 is the other wrong answer: `toFixed(1)` renders it
+    // "100.0% used", a constant for the rest of the week AND the widest string
+    // the card can produce (93.2px against an 88px column at 393px).
+    const rec = run([at(99, 990), at(100, 1000)]);
+    expect(interpolateGaugePct(rec, START, 100, () => 1005)).toBeNull();
+    expect(interpolateGaugePct(rec, START, 100, () => 1000)).toBeNull();
+    // 99 still refines — the withholding is about a FULL gauge, not about the
+    // top of the range.
+    expect(interpolateGaugePct(rec, START, 99, () => 995)).toBe(99.5);
+  });
+
+  test("refuses a reading the record disagrees with, rather than pinning it", () => {
+    // A recorder gap: the anchor is an early cheap step, so its cumulative $/pp
+    // is a fraction of the week's and the raw figure lands far past the
+    // ceiling. Clamping would emit a hard `reported + 0.9` — and then 11.9,
+    // 12.9, … for the whole gap — which is a fabricated constant wearing the
+    // shape of a measurement.
+    // ...and it must cost nothing, since nothing can rescue it.
+    let queried = 0;
+    expect(
+      interpolateGaugePct(run([at(1, 23.15)]), START, 10, () => {
+        queried++;
+        return 350;
+      }),
+    ).toBeNull();
+    expect(queried).toBe(0);
+    // A re-priced DB is the other half, and distance cannot see it: the anchor
+    // is perfectly adjacent, but live spend has been inflated against a record
+    // frozen at capture time.
+    expect(interpolateGaugePct(run([at(40, 400)]), START, 40, () => 440)).toBeNull();
+    // Ordinary lag is NOT disagreement: one whole step behind, at the top of
+    // that step, still refines.
+    expect(interpolateGaugePct(run([at(40, 400), at(41, 410)]), START, 42, () => 424)).toBe(42.4);
+    // Nor is an expensive step. The real record's 96->97 costs 1.68x the
+    // weekly average, which a magnitude-only guard cut off partway through.
+    expect(interpolateGaugePct(run([at(96, 3334.9)]), START, 96, () => 3393.19)).toBe(96.9);
+  });
+
+  test("is gated below the low-gauge floor", () => {
+    const rec = run([at(5, 50), at(9, 90)]);
+    expect(interpolateGaugePct(rec, START, 9, () => 95)).toBeNull();
+    // The floor is inclusive — 10 is the first refined reading.
+    expect(interpolateGaugePct(run([at(10, 100)]), START, 10, () => 105)).toBe(10.5);
+  });
+
+  test("refuses when there is nothing sound to anchor on", () => {
+    expect(interpolateGaugePct(null, START, 50, () => 500)).toBeNull();
+    // No run for this window.
+    expect(interpolateGaugePct(run([at(40, 400)]), "2026-07-01T10:00:00.000Z", 50, () => 500))
+      .toBeNull();
+    // A 0% point is not a divisor, and it is the only point there is.
+    expect(interpolateGaugePct(run([at(0, 0)]), START, 50, () => 500)).toBeNull();
+    // Spend below the anchor's: the two reads are not measuring the same thing
+    // (a re-priced DB, a re-ingest) — an integer beats a decimal running
+    // backwards.
+    expect(interpolateGaugePct(run([at(40, 400)]), START, 40, () => 399)).toBeNull();
+  });
+
+  test("anchors at or below the reported integer, never above it", () => {
+    // The record is AHEAD of the snapshot (a per-hit snapshot read served while
+    // the ingest tick has already appended 42). Anchoring on 42 would
+    // extrapolate from a step the card is not showing, so 41 is the anchor and
+    // the answer stays inside [41, 41.9].
+    const rec = run([at(40, 400), at(41, 410), at(42, 460)]);
+    expect(interpolateGaugePct(rec, START, 41, () => 415)).toBe(41.5);
+  });
+
+  test("measures spend from the RUN's basis, not the window start", () => {
+    // A mid-window counter reset opens a second run based at the previous
+    // run's last capture — its percentages are about spend since THAT instant.
+    const basis = "2026-08-06T00:00:00.000Z";
+    // `latestRun` picks by the newest READING, so the reset run's point must be
+    // the later one — which is exactly what it is in life.
+    const rec: WeeklyGaugeRecord = {
+      weeks: [
+        {
+          windowStart: START,
+          resetsAt: null,
+          spendBasis: START,
+          points: [{ at: "2026-08-05T23:00:00.000Z", pct: 90, spentUSD: 900 }],
+        },
+        {
+          windowStart: START,
+          resetsAt: null,
+          spendBasis: basis,
+          points: [{ at: "2026-08-06T01:00:00.000Z", pct: 20, spentUSD: 200 }],
+        },
+      ],
+    };
+    const bases: string[] = [];
+    // $/pp on the reset run is 200/20 = 10, so $205 is 20.5 — the pre-reset
+    // run's 900 would have produced something else entirely.
+    expect(
+      interpolateGaugePct(rec, START, 20, (b) => {
+        bases.push(b);
+        return 205;
+      }),
+    ).toBe(20.5);
+    expect(bases).toEqual([basis]);
+  });
+
+  test("replays the production window it was fitted on", () => {
+    // The 2026-08-04 window's real ticks (81% -> 99%, `data/weekly-gauge.json`).
+    // At each tick the reading is the integer; carried forward to the spend at
+    // which the NEXT step was reported, it lands in that step's upper half —
+    // which is the whole point, and the only property worth pinning: the digit
+    // has to move most of the way across a step over the spend that step took.
+    const real: [number, number][] = [
+      [81, 2854.063888], [82, 2867.85], [83, 2904.17], [84, 2932.13], [85, 2966.89],
+      [86, 2999.93], [87, 3026.61], [88, 3063.54], [89, 3101.92], [90, 3122.85],
+      [91, 3144.77], [92, 3173.07], [93, 3210.15], [94, 3251.15], [95, 3294.60],
+      [96, 3334.90], [97, 3393.19], [98, 3410.66], [99, 3443.96],
+    ];
+    const rec = run(real.map(([p, s]) => at(p, s)));
+    for (const [pct, spent] of real) {
+      expect(interpolateGaugePct(rec, START, pct, () => spent)).toBe(pct);
+    }
+    let inUpperHalf = 0;
+    for (let i = 0; i < real.length - 1; i++) {
+      const shown = interpolateGaugePct(rec, START, real[i]![0], () => real[i + 1]![1])!;
+      expect(shown).toBeGreaterThanOrEqual(real[i]![0]);
+      expect(shown).toBeLessThanOrEqual(real[i]![0] + 0.9);
+      if (shown - real[i]![0] >= 0.5) inUpperHalf++;
+    }
+    expect(inUpperHalf).toBeGreaterThanOrEqual(17); // 17 of 18, measured on the shipped rule
   });
 });
