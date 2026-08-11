@@ -108,3 +108,37 @@ export type SearchKind = (typeof SEARCH_KINDS)[number];
 export function isSearchKind(v: string): v is SearchKind {
   return (SEARCH_KINDS as readonly string[]).includes(v);
 }
+
+/**
+ * How the surviving sessions are ORDERED — the one thing about a search a reader
+ * may want to change without changing what it matches.
+ *
+ * `rank` is bm25: the session whose best matching line scored best comes first,
+ * which is the right default for "where did I discuss X". `recent` orders by
+ * `latestMatch` descending — newest session first — which is the right answer
+ * for "what did I do about X most recently", a question the rank order answers
+ * only by accident.
+ *
+ * IT IS A SORT, NOT A FILTER. Both orders see exactly the same candidate rows
+ * and the same facets; only `ORDER BY` on the folded sessions differs. That is
+ * why it is not in `filters` on the client and why it does not make an empty
+ * answer ambiguous the way a chip does.
+ *
+ * WHAT `recent` INHERITS FROM THE BOUND: the candidate scan takes the newest
+ * `SEARCH_CANDIDATE_LIMIT` INDEXED matching rows (see `SEARCH_CANDIDATE_LIMIT`
+ * and the scan comment in `search.ts`), so on an `approximate` answer "newest
+ * first" means newest within that window. Insertion order is near-chronological
+ * and not chronological — a batch-synced host appends week-old rows after
+ * today's — so a session whose rows were indexed late can be ordered ahead of
+ * one indexed earlier only on its own timestamp, which is what `latestMatch`
+ * is. The window is the approximation; the order within it is exact.
+ */
+export const SEARCH_SORTS = ["rank", "recent"] as const;
+export type SearchSort = (typeof SEARCH_SORTS)[number];
+
+/** Relevance, i.e. what every caller that says nothing gets. */
+export const SEARCH_DEFAULT_SORT: SearchSort = "rank";
+
+export function isSearchSort(v: string): v is SearchSort {
+  return (SEARCH_SORTS as readonly string[]).includes(v);
+}

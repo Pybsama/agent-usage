@@ -78,6 +78,7 @@ function answer(over: Partial<SearchResponse> = {}): SearchResponse {
     approximate: false,
     candidates: 417,
     candidateLimit: 500,
+    sort: "rank",
     sessions: [hit({ sessionId: "s-1" })],
     ...over,
   };
@@ -206,6 +207,9 @@ afterEach(() => {
   // starts from a palette that has never been used, or one case's picked project
   // silently narrows the next one's requests.
   resetSearchPaletteFacets();
+  // The sort is state that outlives the whole PAGE (it is persisted), and
+  // clearing it in the case bodies is a cleanup a failing assertion skips.
+  localStorage.removeItem("searchSort");
   globalThis.fetch = realFetch;
 });
 
@@ -326,6 +330,12 @@ describe("hit counts", () => {
     expect(matchesLabel(answer({ approximate: true, candidates: 500 }))).toBe(
       "500+ matching lines — ranked the newest 500",
     );
+    // Not "ranked" when it wasn't: under `sort=recent` the same capped window
+    // was ordered by date, and calling that a ranking claims the top row won on
+    // relevance.
+    expect(
+      matchesLabel(answer({ approximate: true, candidates: 500, sort: "recent" })),
+    ).toBe("500+ matching lines — took the newest 500");
   });
 
   test("the rows say so too", () => {
@@ -342,6 +352,22 @@ describe("searchUrl", () => {
     );
     expect(searchUrl("a b", { project: "/Users/rune/x" })).toBe(
       "/api/search?q=a+b&project=%2FUsers%2Frune%2Fx",
+    );
+  });
+
+  test("the default sort is spelled as its ABSENCE", () => {
+    // The URL is the palette's request identity (`wantedUrl`), compared as a
+    // string against `shownUrl` and the in-flight set. A `sort=rank` in it would
+    // make the answer already on screen a miss and re-issue every search.
+    expect(searchUrl("hardening", { sort: "rank" })).toBe("/api/search?q=hardening");
+    expect(searchUrl("hardening", { sort: null })).toBe("/api/search?q=hardening");
+    expect(searchUrl("hardening", { sort: "recent" })).toBe(
+      "/api/search?q=hardening&sort=recent",
+    );
+    // Last, after the facets — the order is what the pinned strings above and
+    // the pool-URL comparison both depend on.
+    expect(searchUrl("hardening", { kind: "user", sort: "recent" })).toBe(
+      "/api/search?q=hardening&kind=user&sort=recent",
     );
   });
 });
@@ -627,6 +653,331 @@ describe("the palette", () => {
     );
   });
 
+  test("the sort chips reorder the answer and say so", async () => {
+    const f = deferredFetch();
+    openSearchPalette();
+    type("hardening");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=hardening", answer());
+    await sleep(5);
+    // The default is pressed before anything is clicked: one of the two is
+    // always on, since there is no unsorted state to reach.
+    expect(chipLabels()).toContain("best match");
+    expect(chipNamed("best match").getAttribute("aria-pressed")).toBe("true");
+    expect(chipNamed("newest").getAttribute("aria-pressed")).toBe("false");
+
+    chipNamed("newest").click();
+    await sleep(5);
+    expect(f.calls).toContain("/api/search?q=hardening&sort=recent");
+
+    f.resolve("sort=recent", answer({ sort: "recent", sessions: [hit({ sessionId: "s-1" })] }));
+    await sleep(5);
+    expect(chipNamed("newest").getAttribute("aria-pressed")).toBe("true");
+    expect(chipNamed("best match").getAttribute("aria-pressed")).toBe("false");
+    // The status line names the order, because the choice PERSISTS: the reader
+    // who meets a newest-first list tomorrow did not click anything today.
+    expect(statusText()).toContain("newest first");
+    expect(localStorage.getItem("searchSort")).toBe("recent");
+
+    // Re-clicking the active chip is not a toggle back to "unsorted" — and the
+    // URL is unchanged, so it is deduped against what is on screen and issues
+    // no second row request.
+    const before = f.calls.length;
+    chipNamed("newest").click();
+    await sleep(5);
+    expect(f.calls.slice(before)).not.toContain("/api/search?q=hardening&sort=recent");
+    expect(chipNamed("newest").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  test("the chips are the QUERY's, not the order's — a sort switch cannot take one away", async () => {
+    // A response carries the top 30 sessions, so a pool derived from a
+    // newest-first answer is derived from a DIFFERENT 30: measured against the
+    // live corpus, `hardening` offered eight project chips ranked and four by
+    // date, and five projects lost the only control that could narrow to them.
+    // So the pool keeps its own (canonical-order) request, the way it already
+    // does under a narrowing facet.
+    const f = deferredFetch();
+    openSearchPalette();
+    type("hardening");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve(
+      "q=hardening",
+      answer({
+        sessions: [
+          hit({ sessionId: "a", project: "/x/alpha", host: "mini" }),
+          hit({ sessionId: "b", project: "/x/beta", host: "macpro" }),
+        ],
+      }),
+    );
+    await sleep(5);
+    expect(chipLabels()).toContain("beta");
+
+    chipNamed("newest").click();
+    await sleep(5);
+    // ONE request. The pool for this query is already cached from the answer
+    // above, so the reorder costs the rows and nothing else.
+    expect(f.calls).toContain("/api/search?q=hardening&sort=recent");
+    expect(f.pendingCount()).toBe(1);
+
+    // The newest-first answer holds only alpha — and must NOT be allowed to
+    // shrink the chip row to it.
+    f.resolve(
+      "sort=recent",
+      answer({
+        sort: "recent",
+        sessions: [hit({ sessionId: "a", project: "/x/alpha", host: "mini" })],
+      }),
+    );
+    await sleep(5);
+    expect(chipLabels()).toContain("beta");
+    expect(chipLabels()).toContain("macpro");
+
+    // A NEW QUERY under the sort is where the pool's own request appears: two go
+    // out, and only the canonical-order one may paint chips.
+    type("hardened");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    expect(f.calls).toContain("/api/search?q=hardened&sort=recent");
+    expect(f.calls).toContain("/api/search?q=hardened");
+    f.resolve(
+      "q=hardened&sort=recent",
+      answer({
+        query: "hardened",
+        sort: "recent",
+        sessions: [hit({ sessionId: "a", project: "/x/alpha", host: "mini" })],
+      }),
+    );
+    await sleep(5);
+    f.resolve(
+      "/api/search?q=hardened",
+      answer({
+        query: "hardened",
+        sessions: [
+          hit({ sessionId: "a", project: "/x/alpha", host: "mini" }),
+          hit({ sessionId: "c", project: "/x/gamma", host: "macpro" }),
+        ],
+      }),
+    );
+    await sleep(5);
+    expect(chipLabels()).toContain("gamma");
+    // The ROWS are still the newest-first answer's — the pool request paints
+    // chips only.
+    expect(rows()).toHaveLength(1);
+    expect(statusText()).toContain("newest first");
+  });
+
+  test("resetting the palette does not leave the old order in flight", async () => {
+    // `resetSearchPaletteFacets` clears the filters by re-running the search, so
+    // it must drop the sort BEFORE that run: otherwise the request that goes out
+    // still carries `sort=recent`, is still the wanted URL when it lands, and
+    // paints newest-first rows under a chip row that repainted as "best match".
+    const f = deferredFetch();
+    openSearchPalette();
+    type("hardening");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=hardening", answer());
+    await sleep(5);
+    chipNamed("newest").click();
+    await sleep(5);
+    f.resolve("sort=recent", answer({ sort: "recent" }));
+    await sleep(5);
+
+    resetSearchPaletteFacets();
+    await sleep(5);
+    expect(f.calls[f.calls.length - 1]).not.toContain("sort=");
+    expect(chipNamed("best match").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  test("a failed pool refresh keeps the chips it had", async () => {
+    // THE PRE-FEATURE BEHAVIOUR, deliberately returned to. Four review rounds
+    // went into deciding WHICH held pools were safe to drop on a failure, and
+    // every rule was wrong in a way only a repro found — `q` alone, then
+    // same-or-wider `kind` (backwards: `any` is the union), then the failed URL
+    // (wiped a pool the reader had returned to), then the wanted URL (wiped the
+    // pool the rows on screen came from, permanently). The chips are stale, as
+    // stale as they were before the sort gave the pool its own request, and the
+    // next keystroke replaces them; a stale chip naming a project this query
+    // cannot match is a real, PRE-EXISTING cost that this PR does not make
+    // worse and does not undertake to fix.
+    const f = deferredFetch();
+    openSearchPalette();
+    type("hardening");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=hardening", answer({ sessions: [hit({ sessionId: "a", project: "/x/alpha" })] }));
+    await sleep(5);
+    chipNamed("newest").click();
+    await sleep(5);
+    f.resolve("sort=recent", answer({ sort: "recent" }));
+    await sleep(5);
+    expect(chipLabels()).toContain("alpha");
+
+    type("hardened");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=hardened&sort=recent", answer({ query: "hardened", sort: "recent" }));
+    f.reject("/api/search?q=hardened", 503);
+    await sleep(5);
+    expect(chipLabels()).toContain("alpha");
+    // No retry, no poller: the failure costs exactly one request.
+    const after = f.calls.length;
+    await sleep(120);
+    expect(f.calls.length).toBe(after);
+
+    // The next keystroke is what replaces them.
+    type("hardenedx");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=hardenedx&sort=recent", answer({ query: "hardenedx", sort: "recent" }));
+    f.resolve(
+      "/api/search?q=hardenedx",
+      answer({ query: "hardenedx", sessions: [hit({ sessionId: "c", project: "/x/gamma" })] }),
+    );
+    await sleep(5);
+    expect(chipLabels()).toContain("gamma");
+    expect(chipLabels()).not.toContain("alpha");
+  });
+
+  test("narrowing while the pool's URL is in flight as ROWS still refreshes the chips", async () => {
+    // The pool request must NOT dedupe against `inFlight`. `settle` drops an
+    // answer whose URL is no longer `wantedUrl` before it can feed the pool, so
+    // a row request that stops being wanted — the reader clicks a chip while it
+    // is in flight, which is the ordinary way to narrow a search — never becomes
+    // the pool, and a skip on that URL means nothing asks again. The chip row
+    // then keeps the PREVIOUS query's projects, which return no rows here.
+    const f = deferredFetch();
+    openSearchPalette();
+    type("harden");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=harden", answer({ sessions: [hit({ sessionId: "a", project: "/x/alpha" })] }));
+    await sleep(5);
+    expect(chipLabels()).toContain("alpha");
+
+    // `hardening`'s ROW request is out, and it is also the pool URL.
+    type("hardening");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    // …and the reader narrows before it lands, so that answer is about to be
+    // dropped as unwanted.
+    chipNamed("alpha").click();
+    await sleep(5);
+    expect(f.calls.filter((u) => u === "/api/search?q=hardening")).toHaveLength(2);
+
+    f.resolve(
+      "/api/search?q=hardening",
+      answer({ query: "hardening", sessions: [hit({ sessionId: "c", project: "/x/gamma" })] }),
+    );
+    f.resolve(
+      "/api/search?q=hardening",
+      answer({ query: "hardening", sessions: [hit({ sessionId: "c", project: "/x/gamma" })] }),
+    );
+    await sleep(5);
+    expect(chipLabels()).toContain("gamma");
+  });
+
+  test("the same pool URL out twice is matched by ISSUE, not by URL", async () => {
+    // Type forward and back and the same pool URL is genuinely out twice. A
+    // handler that recognized itself by URL let the STALE copy claim the state —
+    // it ran the drop and spent the retry — and then refused the FRESH copy's
+    // success by the same comparison, leaving the chip row empty with a good
+    // answer for that exact URL already in hand.
+    const f = deferredFetch();
+    openSearchPalette();
+    type("hardening");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=hardening", answer());
+    await sleep(5);
+    chipNamed("newest").click();
+    await sleep(5);
+    f.resolve("sort=recent", answer({ sort: "recent" }));
+    await sleep(5);
+
+    type("hardened"); // pool request #1 for ?q=hardened — held
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    type("hardenedx");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    type("hardened"); // pool request #2 for the SAME url
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+
+    // The stale copy fails first; it owns nothing, so it must not spend the
+    // retry or empty the row on the fresh copy's behalf…
+    f.reject("/api/search?q=hardened", 503);
+    await sleep(5);
+    // …and the fresh copy's answer must still be accepted.
+    f.resolve(
+      "/api/search?q=hardened",
+      answer({ query: "hardened", sessions: [hit({ sessionId: "z", project: "/x/zeta" })] }),
+    );
+    await sleep(5);
+    expect(chipLabels()).toContain("zeta");
+  });
+
+  test("a pool answer for a query deleted below the floor paints nothing", async () => {
+    const f = deferredFetch();
+    openSearchPalette();
+    type("hardening");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=hardening", answer());
+    await sleep(5);
+    chipNamed("newest").click();
+    await sleep(5);
+    f.resolve("sort=recent", answer({ sort: "recent" }));
+    await sleep(5);
+
+    type("hardened");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    // The reader deletes their way out of the query while its pool request is
+    // still out; the answer must not repaint chips for a search that is gone.
+    type("ha");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve(
+      "/api/search?q=hardened",
+      answer({ query: "hardened", sessions: [hit({ sessionId: "z", project: "/x/zeta" })] }),
+    );
+    await sleep(5);
+    expect(chipLabels()).not.toContain("zeta");
+    expect(emptyText()).toContain("at least 3 characters");
+  });
+
+  test("a failed sort switch says which order the kept rows are in", async () => {
+    // The rows survive a failed request on purpose. What must not survive is the
+    // chip claiming an order those rows do not have, with nothing to correct it.
+    const f = deferredFetch();
+    openSearchPalette();
+    type("hardening");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=hardening", answer());
+    await sleep(5);
+    chipNamed("newest").click();
+    await sleep(5);
+    f.reject("sort=recent", 503);
+    await sleep(5);
+    expect(rows()).toHaveLength(1);
+    expect(statusText()).toContain("ordered by best match");
+
+    // AND IT STOPS SAYING IT once the rows are current again. Switching back
+    // issues nothing (that URL is already on screen), so without a repaint the
+    // red failure line outlived the mismatch it described.
+    chipNamed("best match").click();
+    await sleep(5);
+    expect(statusText()).not.toContain("Search failed");
+    expect(statusText()).toContain("1 session");
+  });
+
+  test("sorting is not a filter: an empty answer under it is not blamed on chips", async () => {
+    // `anyFilter()` drives the empty state's copy and its Clear-filters button.
+    // A sort narrows nothing, so an empty answer while it is on is a genuine
+    // no-hits answer — offering "clear filters" there is an undo for something
+    // the reader never did.
+    const f = deferredFetch();
+    openSearchPalette();
+    type("hardening");
+    await sleep(SEARCH_DEBOUNCE_MS + 10);
+    f.resolve("q=hardening", answer());
+    await sleep(5);
+    chipNamed("newest").click();
+    await sleep(5);
+    f.resolve("sort=recent", answer({ sort: "recent", sessions: [] }));
+    await sleep(5);
+    expect(emptyText()).toBe("No sessions match “hardening”.");
+    expect(document.querySelector(".sp-empty .sp-chip")).toBeNull();
+  });
+
   test("a response for a closed palette paints nothing", async () => {
     const f = deferredFetch();
     openSearchPalette();
@@ -760,6 +1111,15 @@ describe("the palette", () => {
     expect(statusText()).toContain("no usage rows");
     expect(location.hash).toBe("");
     expect(isSearchPaletteOpen()).toBe(true);
+
+    // AND THE EXPLANATION SURVIVES A CLICK THAT CHANGES NOTHING. Clicking the
+    // already-active sort chip issues no request (that URL is on screen), and
+    // the repaint that clears a stale FAILURE message from this same line must
+    // not take this one with it — it answers a click the reader just made, and
+    // the click they make next is often on a chip while still reading it.
+    chipNamed("best match").click();
+    await sleep(5);
+    expect(statusText()).toContain("no usage rows");
   });
 });
 

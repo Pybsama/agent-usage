@@ -247,8 +247,41 @@ session**: project, host pill, when it last matched, the server's `snippet()` of
 the best-ranked line and that session's hit count, ordered by bm25. **Chips**
 narrow by `kind` (typed prompts / model prose / tool paths), by project and by
 host, and are derived from the results rather than from a full project list —
-this dashboard knows ~90 projects and a given search concerns four of them. The
-field debounces **100 ms** and refuses to send anything under the API's 3-character
+this dashboard knows ~90 projects and a given search concerns four of them.
+
+A **sort** row sits above them — *best match* (bm25, the default) and *newest*
+(`latestMatch` descending, `sort=recent` on the route). It is a sort and not a
+facet in four visible ways: it never changes which sessions the query can match,
+an empty answer under it is *not* blamed on filters (no "clear filters" undo for
+something the reader did not do), **it never changes the chip row**, and it is
+the one piece of palette state **persisted across reloads**
+(`localStorage: searchSort`) — the chips are per-question and survive only a
+close. Because it persists, the status line spells the order out
+(`… · newest first · …`): the reader who meets a newest-first list is often not
+the one who chose it. The order applies to the folded sessions, so on a capped
+(`approximate`) answer it means *newest within the 500-row candidate window* —
+the status line says "took the newest 500" there rather than "ranked".
+
+The chip row costs a second request under a non-default sort, for the same reason
+it does under a narrowing facet: a response carries the top 30 sessions, so a
+pool derived from a newest-first answer is derived from a *different* 30 — on the
+live corpus `hardening` offered eight project chips ranked and four by date, and
+the host row can disappear entirely (it is drawn only when the pool holds more
+than one host). So the pool keeps its own canonical-order request — roughly one per
+settled query, since it does not dedupe against the rows' in-flight set and can
+duplicate a rows request for the same URL — and a `sort`-carrying answer never
+feeds it.
+
+Two consequences of the persistence, stated because neither is obvious: the
+preference is written when the chip is clicked, not when the answer arrives, so a
+sort switch whose request fails still changes what the *next* page load searches
+(the rows on screen stay ranked and say so); and the order is spelled out only
+once an answer with sessions is on screen, since both the status line and the
+chip row are painted from an answer — an empty result, or the moment ⌘K opens,
+names no order. A failed *pool* refresh keeps the chips it had, exactly as it did
+before this sort existed; they are stale until the next keystroke.
+
+The field debounces **100 ms** and refuses to send anything under the API's 3-character
 floor, so a request whose only answer is `reason` is never made. Measured in
 headless Chrome against the live corpus (521 MB DB, 265k indexed rows): last
 keystroke to painted rows **115–143 ms**, of which the debounce is 100.

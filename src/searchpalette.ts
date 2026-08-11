@@ -39,15 +39,19 @@
 
 import { formatRelative } from "./format";
 import { el, projectLabel } from "./liveview";
+import { readPref, writePref } from "./pref";
 import type { SearchResult, SearchSessionHit } from "./search";
 import {
   capQuery,
+  isSearchSort,
   SEARCH_CANDIDATE_LIMIT,
+  SEARCH_DEFAULT_SORT,
   SEARCH_KINDS,
   SEARCH_MIN_QUERY_CHARS,
   SNIPPET_MARK_CLOSE,
   SNIPPET_MARK_OPEN,
   type SearchKind,
+  type SearchSort,
 } from "./searchshared";
 import { getJSON, LONE_HIGH_SURROGATE_END } from "./webshared";
 
@@ -145,23 +149,66 @@ export function hitsLabel(hits: number, approximate: boolean): string {
  * The footer's account of the whole answer: how much of the corpus this ranking
  * actually saw. Approximate reads "500+ matching lines" — the cap, not the
  * count, because past the cap the count is unknown.
+ *
+ * IT SAYS "ranked" ONLY WHEN THE ANSWER WAS RANKED. Under `sort=recent` the
+ * capped window is the same 500 newest-indexed lines, but calling that a ranking
+ * would tell a reader the top row won on relevance when it won on date — and it
+ * is the sampled answer, the one where the caveat matters, that would say it.
  */
 export function matchesLabel(res: SearchResult): string {
   if (res.approximate)
-    return `${res.candidateLimit}+ matching lines — ranked the newest ${res.candidateLimit}`;
+    return `${res.candidateLimit}+ matching lines — ${
+      res.sort === "recent" ? "took" : "ranked"
+    } the newest ${res.candidateLimit}`;
   const n = res.candidates;
   return `${n} matching line${n === 1 ? "" : "s"}`;
 }
 
-/** The request URL for one query + facet state. Exported for the test that pins it. */
+/**
+ * The order the answer came back in, for the status line — and only when it is
+ * not the default.
+ *
+ * The chips already show it, but the preference PERSISTS across reloads (see
+ * `SEARCH_SORT_PREF`), so the reader who meets a newest-first list is often not
+ * the one who chose it: they opened ⌘K a day later and got a top row that is not
+ * the best match, with nothing in the sentence under the field to say why.
+ *
+ * Read off the RESPONSE and not off `sortMode`. Today the two cannot disagree —
+ * an answer is accepted only when its URL is the wanted one, and the wanted URL
+ * encodes `sortMode` — so this is not a race being fixed but a rule being kept:
+ * the status line describes the ANSWER, like every other clause in it
+ * (`matchesLabel`, the session count), and the server echoes `sort` precisely so
+ * a client never has to describe rows from its own intentions.
+ */
+export function sortLabel(sort: SearchSort): string {
+  return sort === "recent" ? "newest first" : "";
+}
+
+/**
+ * The request URL for one query + facet + sort state. Exported for the test that
+ * pins it.
+ *
+ * THE DEFAULT SORT IS OMITTED, and that is load-bearing rather than tidy: the
+ * URL is this palette's request IDENTITY (see `wantedUrl`), so a `sort=rank`
+ * that appeared in it would make every already-answered URL from before this
+ * option a miss — the dedupe against `shownUrl`, the `inFlight` set and the
+ * facet pool's key all compare strings. Spelling the default as its absence
+ * keeps "the search I ran a moment ago" one URL, not two.
+ */
 export function searchUrl(
   q: string,
-  f: { kind?: SearchKind | null; project?: string | null; host?: string | null } = {},
+  f: {
+    kind?: SearchKind | null;
+    project?: string | null;
+    host?: string | null;
+    sort?: SearchSort | null;
+  } = {},
 ): string {
   const p = new URLSearchParams({ q });
   if (f.kind) p.set("kind", f.kind);
   if (f.project) p.set("project", f.project);
   if (f.host) p.set("host", f.host);
+  if (f.sort && f.sort !== SEARCH_DEFAULT_SORT) p.set("sort", f.sort);
   return `/api/search?${p.toString()}`;
 }
 
@@ -226,6 +273,28 @@ const filters: { kind: SearchKind | null; project: string | null; host: string |
 };
 
 /**
+ * Result ORDER — relevance or newest-first. NOT part of `filters`, deliberately:
+ * it narrows nothing, so it must not make an empty answer read as filtered
+ * ("no sessions match … with the active filters" plus a Clear filters button, for
+ * a query that genuinely has no hits in either order), and "Clear filters" must
+ * not silently put the order back.
+ *
+ * PERSISTED, unlike the chips. The facets are per-question and survive only a
+ * close (see `closeSearchPalette`); the order is a reader's standing preference —
+ * someone who searches their transcripts by date wants that tomorrow too — and
+ * it is the one piece of palette state that costs nothing to be wrong about,
+ * since it changes no result's membership. Read through `pref.ts`, so blocked
+ * storage is a default and not a throw.
+ */
+const SEARCH_SORT_PREF = "searchSort";
+let sortMode: SearchSort = readStoredSort();
+
+function readStoredSort(): SearchSort {
+  const raw = readPref(SEARCH_SORT_PREF);
+  return raw !== null && isSearchSort(raw) ? raw : SEARCH_DEFAULT_SORT;
+}
+
+/**
  * The project/host values the chips offer, and the URL they were derived from.
  *
  * Derived from results rather than from a projects endpoint on purpose: the
@@ -249,6 +318,15 @@ let facetPoolUrl: string | null = null;
 /** The pool request in flight, if any. Tracked apart from `inFlight`: it paints
  *  chips only, and must never be mistaken for the answer the rows come from. */
 let poolInFlightUrl: string | null = null;
+
+/**
+ * Issue counter for pool requests — their identity, since the URL is not one.
+ *
+ * The same pool URL can be out twice (type forward, then back), and a handler
+ * that recognized itself by URL let the stale copy claim the state and the fresh
+ * copy be discarded. Only the newest issue may touch `facetPool`.
+ */
+let poolSeq = 0;
 
 /** Keyboard selection into the result list, as an index into `shown.sessions`. */
 let selIdx = -1;
@@ -444,14 +522,48 @@ function clearFilters(): void {
  * OFF. The app never calls this: the persistence is the feature.
  */
 export function resetSearchPaletteFacets(): void {
+  // THE SORT GOES FIRST, before `clearFilters` — which ends in `runSearch()`,
+  // and a `runSearch` under the old `sortMode` issues a request this reset is
+  // about to contradict: the chips repaint as "best match" while the in-flight
+  // `sort=recent` answer is still the wanted URL, is accepted on arrival, and
+  // leaves newest-first rows under a default-pressed chip row. That is the
+  // permanent controls-disagree-with-the-page state `wantedUrl` exists to
+  // prevent, reached through the reset itself.
+  //
+  // `clearFilters` deliberately does NOT touch the sort (it is not a filter, and
+  // the app's Clear-filters button must not reorder the list). Here the point is
+  // the opposite one: the sort is persisted, so without this reset a case that
+  // picks "newest" leaves every later case in the file searching by date.
+  sortMode = SEARCH_DEFAULT_SORT;
   clearFilters();
   facetPool = { projects: [], hosts: [] };
   facetPoolUrl = null;
+  // AND THE POOL REQUEST IN FLIGHT. Nulling `facetPoolUrl` alone leaves
+  // `ensureFacetPool` returning early on `url === poolInFlightUrl` for a request
+  // whose answer this reset has already decided to ignore — so the next query
+  // asks for no pool at all and the chip row stays empty. `closeSearchPalette`
+  // clears both; a reset that clears one is the half-state.
+  poolInFlightUrl = null;
   paintFacets();
 }
 
+/**
+ * Is the status line currently reporting a FAILED request?
+ *
+ * Not the same question as "is it a warning": `activate` puts a warning there
+ * too (the no-drill-down explanation for an `exists: false` row), and that one
+ * is an answer to a click the reader just made, not a stale request report. The
+ * only thing allowed to clear it is another action of theirs.
+ *
+ * Set by the failure branch of `settle` and cleared by every other painter, so
+ * that `runSearch`'s already-shown branch can wipe a failure message that has
+ * outlived its cause without wiping anything else.
+ */
+let statusIsFailure = false;
+
 /** The one line under the field: what was searched, how much of it was seen. */
 function paintStatus(text: string, cls = ""): void {
+  statusIsFailure = false;
   if (!statusNode) return;
   statusNode.className = `sp-status${cls ? " " + cls : ""}`;
   statusNode.replaceChildren(text);
@@ -463,7 +575,10 @@ function paintAnswerStatus(res: SearchResponse): void {
     paintStatus(res.reason ?? "");
     return;
   }
-  paintStatus(`${n} session${n === 1 ? "" : "s"} · ${matchesLabel(res)}`);
+  const order = sortLabel(res.sort);
+  paintStatus(
+    [`${n} session${n === 1 ? "" : "s"}`, order, matchesLabel(res)].filter(Boolean).join(" · "),
+  );
 }
 
 // --- Facets ------------------------------------------------------------------
@@ -493,9 +608,45 @@ function chip(label: string, active: boolean, title: string, onPick: () => void)
   return b;
 }
 
+/** What each sort actually orders by, as the chip's tooltip says it. */
+const SORT_CHIPS: Array<{ value: SearchSort; label: string; title: string }> = [
+  {
+    value: "rank",
+    label: "best match",
+    title: "Most relevant first (the session whose best matching line scored highest)",
+  },
+  { value: "recent", label: "newest", title: "Most recent first, by the session's newest match" },
+];
+
+/** The chip's own label, so prose about the order cannot spell it a third way. */
+function sortChipLabel(sort: SearchSort): string {
+  return SORT_CHIPS.find((c) => c.value === sort)?.label ?? sort;
+}
+
 function paintFacets(): void {
   if (!facetsNode) return;
   const rows: HTMLElement[] = [];
+
+  // SORT FIRST IN THE ROW ORDER, above the narrowing chips: it is the control
+  // that changes what the list on screen IS rather than which sessions can be in
+  // it, and it is the one a reader goes looking for after reading the top row
+  // and finding it is not the newest.
+  const sortRow = el("div", { class: "sp-facet-row" });
+  sortRow.append(el("span", { class: "sp-facet-label" }, "sort"));
+  for (const s of SORT_CHIPS)
+    sortRow.append(
+      // NOT A TOGGLE, unlike every other chip here: the two are exclusive and one
+      // is always on, so clicking the active one is a no-op rather than a way to
+      // reach an "unsorted" state that does not exist. `runSearch` then dedupes
+      // the re-click against `shownUrl` and issues nothing — unless nothing is
+      // on screen for that URL, i.e. the last request failed, where the same
+      // click is a retry.
+      chip(s.label, sortMode === s.value, s.title, () => {
+        sortMode = s.value;
+        writePref(SEARCH_SORT_PREF, s.value);
+      }),
+    );
+  rows.push(sortRow);
 
   const kindRow = el("div", { class: "sp-facet-row" });
   kindRow.append(el("span", { class: "sp-facet-label" }, "kind"));
@@ -575,43 +726,141 @@ function poolFrom(res: SearchResponse): { projects: string[]; hosts: string[] } 
  * `kind` is in it because it changes which projects can match at all (a search
  * for a path term under `kind=user` has different projects than under `paths`),
  * while `project`/`host` are the two the chips exist to undo.
+ *
+ * `sort` is NOT in it, and that costs a request rather than saving one — the
+ * mistake this replaces went the other way. A response carries the top `limit`
+ * (30) sessions, so the pool is derived from THOSE 30, and the two orders do not
+ * agree on which 30 they are: measured against the live corpus, `hardening`
+ * offered eight project chips under `rank` and four under `recent`, and five
+ * projects lost the only control that could narrow to them. The host row can
+ * vanish outright the same way (`paintFacets` draws it only when the pool holds
+ * more than one host). Chips that reshuffle when a SORT is toggled are the exact
+ * "the filter applied and there is nothing on screen that says so" class the
+ * `facetPoolUrl` machinery was built to end.
+ *
+ * So the pool is the query's, in the canonical order, and `sort=recent` pays the
+ * same second request a narrowing facet does — one per settled query, which is
+ * what this comment's neighbour already calls the price of a correct chip row.
  */
 function poolUrlFor(q: string): string {
   return searchUrl(q, { kind: filters.kind });
 }
 
-/** Whether a request URL carried either narrowing facet. */
-function urlNarrows(url: string): boolean {
+/**
+ * Whether an answer for `url` may be used as the chip pool.
+ *
+ * A narrowing facet disqualifies it for the reason the pool exists (a filtered
+ * answer holds one project, and refreshing from it takes away every way back),
+ * and so does a non-default `sort`, for the reason on `poolUrlFor`: its top 30
+ * are a different 30. Both are "this answer is not the pool answer", which is
+ * why it is one predicate and not two.
+ */
+function isPoolAnswer(url: string): boolean {
   const p = new URLSearchParams(url.slice(url.indexOf("?") + 1));
-  return p.has("project") || p.has("host");
+  return !p.has("project") && !p.has("host") && !p.has("sort");
+}
+
+/**
+ * The pool URL the palette's CURRENT state asks for, or null when the field is
+ * below the floor and there is no query to have chips for.
+ *
+ * The counterpart of `wantedUrl` for the chip row, and it exists for the same
+ * reason: a pool answer must be checked against what is wanted AT THE MOMENT IT
+ * ARRIVES, not against what was wanted when it was sent.
+ */
+function wantedPoolUrl(): string | null {
+  if (!paletteInput) return null;
+  const q = capQuery(paletteInput.value);
+  return q.length < SEARCH_MIN_QUERY_CHARS ? null : poolUrlFor(q);
 }
 
 /**
  * Make sure the chips belong to the query on screen.
  *
- * Called only when a narrowing facet is up — with none, the answer the rows come
- * from IS the pool answer and `runSearch` uses it directly. Under a filter the
- * pool needs a request of its own, and one per settled query is what a correct
- * chip row costs: the alternative (derive the pool from the filtered answer) can
- * only ever return the project already picked, which is the bug this replaces.
+ * Called only when a narrowing facet or a non-default sort is up — with neither,
+ * the answer the rows come from IS the pool answer and `runSearch` uses it
+ * directly. Otherwise the pool needs a request of its own, and roughly one per
+ * settled query is what a correct chip row costs: the alternative (derive the
+ * pool from the filtered answer) can only ever return the project already
+ * picked, which is the bug this replaces.
+ *
+ * ROUGHLY, because this request is tracked apart from `inFlight` and does not
+ * dedupe against it: with `sort=recent` up, `poolUrlFor(q)` is exactly what a
+ * switch back to `rank` asks for as a ROW request, so the two can be out at
+ * once. DELIBERATELY, now — deduping against `inFlight` was tried and is a
+ * correctness bug: `settle` drops an answer whose URL is no longer `wantedUrl`
+ * BEFORE it reaches the `isPoolAnswer` branch, so a row request that stops being
+ * wanted (the reader clicks a chip while it is in flight — the ordinary way to
+ * narrow a search) never feeds the pool, and the skip means nothing asks again.
+ * Reproduced in headless Chrome: the chip row kept the PREVIOUS query's projects,
+ * two of which return zero sessions for the query on screen. One duplicate query
+ * is the price of a chip row that cannot silently belong to another search.
+ *
+ * THE ANSWER IS MATCHED BY REQUEST IDENTITY, not by URL. The same pool URL can
+ * genuinely be out twice (type forward, then back), and comparing URLs let the
+ * STALE copy's failure claim the slot: it ran the drop, spent the retry budget,
+ * and then the FRESH copy's success was refused by the same comparison and
+ * thrown away — chips empty with a good answer for that exact URL already in
+ * hand. `poolSeq` is the identity; only the newest issue owns the state.
+ *
  */
 function ensureFacetPool(q: string): void {
   const url = poolUrlFor(q);
   if (url === facetPoolUrl || url === poolInFlightUrl) return;
   poolInFlightUrl = url;
+  const seq = ++poolSeq;
   void getJSON<SearchResponse>(url).then(
     (res) => {
-      if (poolInFlightUrl !== url) return; // a later query already asked for another
+      if (seq !== poolSeq) return; // superseded — a later issue owns the chips
       poolInFlightUrl = null;
       if (!resultsNode?.isConnected) return;
+      // STILL WANTED? The chips are the QUERY's, and this answer is one query's.
+      // Without the check, deleting back below the 3-character floor while a
+      // pool request is out repaints the chip row for a query that is no longer
+      // in the field — offering project chips for a search the reader abandoned.
+      // (Reachable on the plain unfiltered path since the sort took its own pool
+      // request; before that it needed an active facet.)
+      if (wantedPoolUrl() !== url) return;
       facetPool = poolFrom(res);
       facetPoolUrl = url;
       paintFacets();
     },
     () => {
-      // A failed pool refresh keeps the chips it had — they are stale, not
-      // wrong-headed, and the rows (which have their own request) are unaffected.
-      if (poolInFlightUrl === url) poolInFlightUrl = null;
+      // A SUPERSEDED FAILURE OWNS NOTHING — including the in-flight slot. This
+      // guard is what keeps a stale copy from clearing `poolInFlightUrl` on
+      // behalf of the newer request that now holds it, which would let the next
+      // `runSearch` issue a duplicate for a URL already out. It no longer
+      // protects the CHIPS: nothing here drops them any more (below).
+      if (seq !== poolSeq) return;
+      poolInFlightUrl = null;
+      // A FAILED POOL REFRESH KEEPS THE CHIPS IT HAD, which is what this module
+      // did before the sort was added and is where it has been returned to.
+      //
+      // The alternative was tried across four review rounds and did not converge.
+      // Dropping "chips that cannot match" needs a rule for which held pool is
+      // still good, and every rule was wrong in a way only a repro found: `q`
+      // alone kept a `user` pool across a switch to `paths` (disjoint sets); the
+      // "same-or-wider kind" repair had the inclusion backwards (`any` is the
+      // UNION, so an `any` chip is precisely the one that can have no rows under
+      // a kind); comparing the failed URL wiped a pool the reader had just
+      // returned to; comparing the WANTED url wiped a pool the rows on screen
+      // came from, permanently, because the retry it relied on was for a URL
+      // nobody wanted any more. Each fix re-opened the wound on the other side.
+      //
+      // So the honest position: the chips are stale, exactly as stale as they
+      // were before this feature existed, and the next keystroke replaces them.
+      // A stale chip can name a project this query has no rows in — that is a
+      // real cost, it is pre-existing, and it is not this PR's to fix.
+      //
+      // STATED EXACTLY, because "same as before" is one path too generous: the
+      // sort gave the UNFILTERED path a pool request of its own, which it did
+      // not have before (`ensureFacetPool` used to be reachable only under a
+      // narrowing facet). So `sort=recent` with no chips on, rows for query B
+      // answering while B's pool 503s, is a NEW way to reach query A's chips
+      // over query B's rows. What it is not is a new KIND of state: the next
+      // keystroke replaces the pool, and clicking a stale chip lands on the
+      // empty state with its Clear filters button, exactly as it did under a
+      // facet before this PR.
     },
   );
 }
@@ -679,12 +928,24 @@ function runSearch(): void {
     paintStatus("");
     return;
   }
-  const url = searchUrl(q, filters);
+  const url = searchUrl(q, { ...filters, sort: sortMode });
   wantedUrl = url;
   // The chips belong to the query, not to the answer that happened to build
   // them: under a narrowing facet they need their own unfiltered request.
   if (url !== poolUrlFor(q)) ensureFacetPool(q);
   if (url === shownUrl) {
+    // AND THE STATUS GOES BACK TO DESCRIBING THOSE ROWS. This branch is reached
+    // by returning to a state already on screen — including the one a FAILED
+    // request leaves: switch the sort, the request 503s, switch back, and
+    // nothing is issued, so without this repaint the red "Search failed — still
+    // showing the last answer, ordered by best match" stayed over rows that were
+    // once again current and correctly labelled, until a keystroke cleared it.
+    //
+    // ONLY OVER A FAILURE REPORT. The other thing that writes here is
+    // `activate`, explaining why an `exists: false` row does not open — and an
+    // unconditional repaint erased that explanation on the next click of a chip
+    // that changes nothing, which is the click a reader makes while reading it.
+    if (shown && statusIsFailure) paintAnswerStatus(shown);
     syncBusy();
     return;
   }
@@ -733,7 +994,7 @@ function settle(url: string, res: SearchResponse | null, err: unknown): void {
     // second half of the staleness bug: a chip clicked while an unfiltered
     // request was out used to make its answer look filtered and skip the
     // refresh, so the pool kept the query before last.
-    if (!urlNarrows(url)) {
+    if (isPoolAnswer(url)) {
       facetPool = poolFrom(res);
       facetPoolUrl = url;
     }
@@ -752,13 +1013,24 @@ function settle(url: string, res: SearchResponse | null, err: unknown): void {
     // pasted at a reader — the query is already in the field above it and the
     // percent-encoded path is noise they cannot act on. The console keeps the
     // whole thing for whoever is debugging.
+    //
+    // AND IT NAMES THE ORDER THOSE KEPT ROWS ARE IN when the chips now claim the
+    // other one. A sort switch whose request fails leaves "newest" pressed over
+    // a list that is still ranked, and the pressed chip is then the only thing
+    // on screen saying anything about the order — while being wrong about it.
+    const keptOrder = shown && shown.sort !== sortMode ? shown.sort : null;
     console.warn(`search failed: ${url}`, err);
     paintStatus(
-      shownUrl
+      keptOrder
+        ? `Search failed — still showing the last answer, ordered by ${sortChipLabel(keptOrder)}. Keep typing to retry.`
+        : shownUrl
         ? "Search failed — still showing the last answer. Keep typing to retry."
         : "Search failed. Keep typing to retry.",
       "sp-status-warn",
     );
+    // The flag `paintStatus` just cleared: this is the ONE message that may be
+    // wiped by returning to a state already on screen (see `runSearch`).
+    statusIsFailure = true;
   }
   syncBusy();
 }
@@ -1032,6 +1304,10 @@ export function closeSearchPalette(opts: { restoreFocus?: boolean } = {}): void 
   wantedUrl = null;
   inFlight.clear();
   poolInFlightUrl = null;
+  // Nothing is painted, so nothing on that line is a failure report. Kept in
+  // step here rather than relying on the next open's `runSearch` reaching
+  // `paintStatus("")` — that is true today only because the field opens empty.
+  statusIsFailure = false;
   selIdx = -1;
   if (wasOpen && opts.restoreFocus !== false) restoreFocusTo?.focus?.();
   restoreFocusTo = null;

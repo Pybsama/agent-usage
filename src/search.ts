@@ -46,9 +46,11 @@ export * from "./searchshared";
 import {
   capQuery,
   SEARCH_CANDIDATE_LIMIT,
+  SEARCH_DEFAULT_SORT,
   SNIPPET_MARK_CLOSE,
   SNIPPET_MARK_OPEN,
   type SearchKind,
+  type SearchSort,
 } from "./searchshared";
 
 /**
@@ -197,6 +199,13 @@ export interface SearchOptions {
   from?: string;
   to?: string;
   /**
+   * Order of the returned sessions — `rank` (bm25, the default) or `recent`
+   * (`latestMatch` descending). See `SearchSort`. It orders the fold and NOT
+   * the scan: both values look at the same candidate rows, so switching it
+   * cannot change which sessions can appear, only which `limit` of them do.
+   */
+  sort?: SearchSort;
+  /**
    * Sessions to return (post-ranking). Defaults to
    * `SEARCH_DEFAULT_SESSION_LIMIT`; the CEILING (`SEARCH_MAX_SESSION_LIMIT`) is
    * the HTTP contract and is applied by the route, so an in-process caller can
@@ -264,6 +273,13 @@ export interface SearchResult {
    */
   candidates: number;
   candidateLimit: number;
+  /**
+   * The order `sessions` is in, echoed back. Carried for the same reason
+   * `query` and `match` are: the caller may have sent nothing, or something the
+   * route rejected into the default, and a client that labels the order it is
+   * showing should label the one it GOT.
+   */
+  sort: SearchSort;
   sessions: SearchSessionHit[];
 }
 
@@ -279,6 +295,7 @@ export interface SearchResult {
 export function emptySearchResult(
   query: string,
   match: string | null = null,
+  sort: SearchSort = SEARCH_DEFAULT_SORT,
 ): SearchResult {
   return {
     query,
@@ -286,6 +303,7 @@ export function emptySearchResult(
     approximate: false,
     candidates: 0,
     candidateLimit: SEARCH_CANDIDATE_LIMIT,
+    sort,
     sessions: [],
   };
 }
@@ -323,7 +341,8 @@ export class SearchIndex {
   search(opts: SearchOptions): SearchResult {
     const query = capQuery(opts.q);
     const match = buildMatchExpression(query);
-    const empty = emptySearchResult(query, match);
+    const sort = opts.sort ?? SEARCH_DEFAULT_SORT;
+    const empty = emptySearchResult(query, match, sort);
     if (match === null) return empty;
 
     const clauses: string[] = [];
@@ -488,8 +507,29 @@ export class SearchIndex {
     // Floor of 1 only; the ceiling is the route's (`SEARCH_MAX_SESSION_LIMIT`
     // via `clampInt`), which is where the HTTP contract lives.
     const limit = Math.max(1, Math.round(opts.limit ?? SEARCH_DEFAULT_SESSION_LIMIT));
+    // Lower bm25 is better; ISO UTC timestamps compare lexically, which is what
+    // the fold above already relies on.
+    //
+    // RANK IS THE TIEBREAK UNDER `recent`, not the other way round: two sessions
+    // whose newest matching line landed in the same millisecond (a synced pair,
+    // or one session's rows split across two projects) would otherwise come back
+    // in Map insertion order, i.e. in candidate-scan order, which is stable but
+    // means nothing to a reader. Under `rank` no second key is needed — bm25 is
+    // a float over the whole doclist and ties are vanishingly rare.
+    //
+    // THE SORT IS AFTER THE FOLD AND BEFORE THE SLICE, which is what makes
+    // `recent` honest at the default limit: it returns the 30 most recent
+    // sessions of the candidate set, not the 30 best-ranked ones re-ordered by
+    // date (which is what sorting the sliced list would give, and which shows a
+    // reader a "newest" list whose newest session is missing).
+    const byRank = (a: [string, Acc], b: [string, Acc]): number => a[1].best.rank - b[1].best.rank;
     const ranked = [...bySession.entries()]
-      .sort((a, b) => a[1].best.rank - b[1].best.rank)
+      .sort(
+        sort === "recent"
+          ? (a, b) =>
+              a[1].latest === b[1].latest ? byRank(a, b) : a[1].latest < b[1].latest ? 1 : -1
+          : byRank,
+      )
       .slice(0, limit);
 
     // Snippets and the usage-table probe are asked for the SURVIVING sessions
@@ -503,6 +543,7 @@ export class SearchIndex {
       approximate,
       candidates: candidates.length,
       candidateLimit: SEARCH_CANDIDATE_LIMIT,
+      sort,
       sessions: ranked.map(([sessionId, v]) => ({
         sessionId,
         project: v.best.project,

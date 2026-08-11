@@ -166,6 +166,51 @@ beforeAll(async () => {
     );
   }
 
+  // s-sort-old / s-sort-new — the pair that separates the two ORDERS, on a term
+  // nothing else in this fixture carries. bm25 rewards a short document, so the
+  // OLDER session's bare mention outranks the newer one's mention inside a
+  // sentence: by rank the old one is first, by date the new one is. Without a
+  // pair whose two orders disagree, a `sort=recent` assertion passes on a
+  // server that ignores the parameter entirely.
+  store.upsertText(
+    text({
+      sessionId: "s-sort-old",
+      kind: "assistant",
+      text: "sortterm",
+      timestamp: "2026-07-20T08:00:00.000Z",
+    }),
+  );
+  store.upsertText(
+    text({
+      sessionId: "s-sort-new",
+      kind: "assistant",
+      text: "sortterm mentioned once inside a much longer sentence of unrelated words",
+      timestamp: "2026-08-05T08:00:00.000Z",
+    }),
+  );
+
+  // s-tie-short / s-tie-long — the SAME `latestMatch` to the millisecond, so the
+  // recency sort has to fall through to rank. Written short-first on purpose:
+  // the candidate scan is rowid DESCENDING, so scan order (and therefore Map
+  // insertion order) puts the LONG one first, and a missing tiebreak shows up as
+  // that order surviving.
+  store.upsertText(
+    text({
+      sessionId: "s-tie-short",
+      kind: "assistant",
+      text: "tieterm",
+      timestamp: "2026-08-06T12:00:00.000Z",
+    }),
+  );
+  store.upsertText(
+    text({
+      sessionId: "s-tie-long",
+      kind: "assistant",
+      text: "tieterm buried in a much longer line of words that dilute the score",
+      timestamp: "2026-08-06T12:00:00.000Z",
+    }),
+  );
+
   // A row with NO session_id — the column is nullable, and a null one has no
   // drill-down to link to, so grouping must drop it rather than emit
   // `sessionId: null`.
@@ -426,6 +471,64 @@ describe("SearchIndex.search", () => {
     expect(index.search({ q: "store.ts", limit: 1 }).sessions.length).toBe(1);
   });
 
+  test("sort=recent orders by latestMatch, and the limit is applied AFTER it", () => {
+    // The two orders DISAGREE on this pair by construction (see the fixture):
+    // the older session ranks better, so an implementation that ignored `sort`
+    // would return the same list for both and fail here.
+    const ranked = index.search({ q: "sortterm" });
+    expect(ranked.sort).toBe("rank");
+    expect(ranked.sessions.map((s) => s.sessionId)).toEqual(["s-sort-old", "s-sort-new"]);
+
+    const recent = index.search({ q: "sortterm", sort: "recent" });
+    expect(recent.sort).toBe("recent");
+    expect(recent.sessions.map((s) => s.sessionId)).toEqual(["s-sort-new", "s-sort-old"]);
+
+    // THE ORDER IS THE ONLY THING THAT CHANGED. Same candidate scan, same
+    // sessions, same counts — a sort that quietly changed membership would be a
+    // filter wearing a sort's label.
+    expect([...recent.sessions.map((s) => s.sessionId)].sort()).toEqual(
+      [...ranked.sessions.map((s) => s.sessionId)].sort(),
+    );
+    expect(recent.candidates).toBe(ranked.candidates);
+
+    // AND THE SLICE IS AFTER THE SORT. `limit: 1` under `recent` must be the
+    // NEWEST session, not the best-ranked one re-labelled — sorting a sliced
+    // list would hand back a "newest first" page whose newest session had been
+    // cut before it could be ordered. This is the assertion that catches it:
+    // under `rank` the same limit keeps the OTHER session.
+    expect(index.search({ q: "sortterm", sort: "recent", limit: 1 }).sessions[0]!.sessionId).toBe(
+      "s-sort-new",
+    );
+    expect(index.search({ q: "sortterm", limit: 1 }).sessions[0]!.sessionId).toBe("s-sort-old");
+
+    // WHAT THE KEY IS, pinned as a value rather than as an order: the session's
+    // newest MATCHING row — not its last activity, and not the row that ranked
+    // best. s-alpha talked until 10:10 but last named `store.ts` at 10:05, and
+    // 10:05 is what it carries. (The ORDER is pinned by the `sortterm` pair
+    // above; these two sessions happen to agree in both orders, so the list
+    // below would not catch a sort that was ignored.)
+    const multi = index.search({ q: "store.ts", sort: "recent" });
+    expect(multi.sessions.map((s) => s.sessionId)).toEqual(["s-beta", "s-alpha"]);
+    expect(multi.sessions.map((s) => s.latestMatch)).toEqual([
+      "2026-08-02T09:00:00.000Z",
+      "2026-08-01T10:05:00.000Z",
+    ]);
+  });
+
+  test("an exact tie on latestMatch falls back to rank, not to scan order", () => {
+    // Two sessions whose newest match is the same instant — a synced pair, or
+    // one session's rows split across projects. Without the tiebreak they come
+    // back in Map insertion order, which is candidate-scan order: stable, and
+    // meaningless to a reader.
+    const tied = index.search({ q: "tieterm", sort: "recent" });
+    expect(tied.sessions.map((s) => s.latestMatch)).toEqual([
+      "2026-08-06T12:00:00.000Z",
+      "2026-08-06T12:00:00.000Z",
+    ]);
+    expect(tied.sessions.map((s) => s.sessionId)).toEqual(["s-tie-short", "s-tie-long"]);
+    expect(tied.sessions[0]!.rank).toBeLessThan(tied.sessions[1]!.rank);
+  });
+
   test("a row with no session_id is dropped, not grouped under null", () => {
     // `message_text.session_id` is nullable, and `sessionId: null` in a result
     // row becomes a drill-down link to nowhere.
@@ -509,6 +612,45 @@ describe("GET /api/search", () => {
     const r = await get("/api/search?q=store.ts&kind=tool");
     expect(r.status).toBe(400);
     expect(String(r.body.error)).toContain("user, assistant, paths");
+  });
+
+  test("an unknown sort is refused, and a known one reorders the answer", async () => {
+    const bad = await get("/api/search?q=sortterm&sort=oldest");
+    expect(bad.status).toBe(400);
+    expect(String(bad.body.error)).toContain("rank, recent");
+
+    const dflt = await get("/api/search?q=sortterm");
+    expect(dflt.body.sort).toBe("rank");
+    expect((dflt.body.sessions as Array<{ sessionId: string }>).map((s) => s.sessionId)).toEqual([
+      "s-sort-old",
+      "s-sort-new",
+    ]);
+
+    const recent = await get("/api/search?q=sortterm&sort=recent");
+    expect(recent.status).toBe(200);
+    expect(recent.body.sort).toBe("recent");
+    expect((recent.body.sessions as Array<{ sessionId: string }>).map((s) => s.sessionId)).toEqual([
+      "s-sort-new",
+      "s-sort-old",
+    ]);
+
+    // `sort=` is "the default", the same way `kind=` is "any" — an HTML select's
+    // empty option must not 400.
+    expect((await get("/api/search?q=sortterm&sort=")).status).toBe(200);
+  });
+
+  test("the below-floor envelope echoes the sort it was asked for", async () => {
+    // The type-ahead sends its first two characters WITH the reader's chosen
+    // order, and the client labels the order it got back. An envelope that
+    // answered those with the default would have the chips disagree with the
+    // status line for exactly as long as the field is under the floor — and
+    // this is the response every search is guaranteed to see first.
+    const r = await get("/api/search?q=so&sort=recent");
+    expect(r.status).toBe(200);
+    expect(r.body.sort).toBe("recent");
+    expect(r.body.sessions).toEqual([]);
+    // Still validated BEFORE the floor check: a bad sort is a 400 even here.
+    expect((await get("/api/search?q=so&sort=nope")).status).toBe(400);
   });
 
   test("the punctuation inputs are 200s over the wire too", async () => {

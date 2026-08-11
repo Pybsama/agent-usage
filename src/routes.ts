@@ -148,11 +148,13 @@ import {
   capQuery,
   emptySearchResult,
   isSearchKind,
+  isSearchSort,
   parseSearchBound,
   SEARCH_DEFAULT_SESSION_LIMIT,
   SEARCH_KINDS,
   SEARCH_MAX_SESSION_LIMIT,
   SEARCH_MIN_QUERY_CHARS,
+  SEARCH_SORTS,
   type SearchIndex,
 } from "./search";
 
@@ -719,11 +721,22 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // which then failed the closed-set check and 400d where `project=` was
       // quietly ignored).
       if (!searchIndex) return json({ error: "search index unavailable" }, 503);
+      // `sort` is validated BEFORE the short-query exit, because the empty
+      // envelope echoes it: a type-ahead sends its first two characters with
+      // whatever order the reader picked, and an envelope that answered those
+      // with `sort: "rank"` would have the client's chips disagree with the
+      // response for exactly as long as the field is under the floor. An
+      // unknown value is a 400 for the same reason an unknown `kind` is — the
+      // alternative is silently searching in an order nobody asked for.
+      const sortRaw = q.get("sort") || undefined;
+      if (sortRaw !== undefined && !isSearchSort(sortRaw)) {
+        return json({ error: `sort must be one of ${SEARCH_SORTS.join(", ")}` }, 400);
+      }
       const raw = capQuery(q.get("q") ?? "");
       if (raw.length < SEARCH_MIN_QUERY_CHARS) {
         return json({
           generatedAt: new Date().toISOString(),
-          ...emptySearchResult(raw),
+          ...emptySearchResult(raw, null, sortRaw),
           reason: `q must be at least ${SEARCH_MIN_QUERY_CHARS} characters`,
         });
       }
@@ -764,6 +777,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
             host: q.get("host") || undefined,
             from,
             to,
+            sort: sortRaw,
             limit: clampInt(
               q.get("limit"),
               SEARCH_DEFAULT_SESSION_LIMIT,
