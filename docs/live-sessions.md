@@ -649,8 +649,10 @@ that cell and shared a flex line with the model, the chips and the rail — bein
 the only elastic member there, it was the one that gave way. It is **brighter**
 than the quiet cell beside it (opacity `.92` against `.5`): the cell is a
 placeholder, and this is the one thing on the row a reader is meant to read. It
-does not ellipsise on one line; it **clamps at two** and keeps its full text in
-its own tooltip.
+does not ellipsise on one line; since live-uniform PR 4 it renders as a block
+**clamped to the reader's chosen depth** (default 8 rendered lines — see [the
+sentence line](#the-sentence-line)) and keeps its full source text in its own
+tooltip.
 
 **The sentence's tooltip is the line's other half.** Three things live only
 there: the sentence's own clock (`3m ago`), the full text the clamp cut, and
@@ -1031,14 +1033,47 @@ the parent dot and every indented line start at **x=54**, the child dot is at 54
 and its sentence's text at 62 (see [the phone
 layout](./dashboard.md#the-live-panel-is-full-bleed-and-only-the-live-panel)).
 
-**Clamped to two lines**, which is the one place this departs from every other
-prose cell on the panel. Those are all one clipped line because they *share* a
-line with the money rail; this one owns its line, and a sentence you cannot
-finish reading is the feature not happening. The server caps the text at 240
-chars — ~1 line at a 1006px panel and ~2 at 780px — so two lines is "the whole
-sentence at every width this panel supports", and the clamp is the floor under a
-phone rather than a routine cut. The full text is in the line's own tooltip
-either way.
+**Rendered as a block, clamped to a depth you choose** (live-uniform PR 4). This
+is the one place the panel departs from every other prose cell on it: those are
+all one clipped line because they *share* a line with the money rail; this one
+owns its line, and a sentence you cannot finish reading is the feature not
+happening.
+
+The 240-char cap and the two-line clamp it used to wear were **co-designed** —
+240 characters was about two rendered lines, which is exactly why the clamp was
+two. Both are gone. The server caps at **1000** chars and 16 lines, and the
+client renders a small markdown subset into real elements: headings, `**bold**`,
+`` `code` ``, fenced blocks, bullets and `---`. Everything else the corpus
+carries is ≤2.1% *and* harmless as plain text, so numbered lists, tables,
+blockquotes and nested lists are deliberately **not** built.
+
+**Links render as labels, never as links.** 13.6% of drawn messages carry
+`[text](url)`, so leaving the syntax raw is debris — but a panel polling every
+10 seconds is not a place for model-authored click targets. The label renders
+with a dotted underline, the URL goes to the tooltip, and nothing navigates.
+
+**Model text is never assigned as HTML.** Every leaf the renderer emits is a text
+node, the same contract `el()` holds, which is why this renders *a* markdown
+rather than accepting *any*.
+
+**The depth is a preference** — `liveSayLines`, stored beside `liveNarration`,
+cycling `2 → 4 → 8 → all` from a switch in the panel head and defaulting to
+**8**. It counts **rendered** lines, not source ones: consecutive prose lines are
+one paragraph and a soft break is a space, so a model's hard-wrapped paragraph
+folds by what it looks like rather than by how it was typed. A sentence that
+overflows the depth fades at its last line and grows a **`▾ more`** control that
+opens *that row only*; the head switch moves the default for every row and drops
+the per-row overrides with it. Measured over 200 real sentences at the shipped
+renderer: median 1 rendered line, p90 9.1, and **12.0%** run past the default
+depth. The full source text is in the line's own tooltip either way.
+
+**A turn that was a payload and nothing else draws one chip.** 19.8% of drawn
+messages open with a fenced block and **18.0%** are a fenced block with no prose
+under it at all; the server skips the leading fences to *find* the sentence, and
+what it dropped is stated as `⟨json 812 B⟩` rather than silently discarded. When
+there was no prose under it the row reads `⟨json 812 B⟩ no prose in this turn`
+instead of eight lines of JSON — see [what was
+skipped](#what-was-skipped-and-why-the-server-does-the-skipping).
 
 **And on a phone a row that carries an attention message does not draw it**
 (phone campaign PR 3). Such a row already spends a line on `.live-attn-msg` —
@@ -1080,6 +1115,38 @@ live **tool name** the sentence displaced. Neither the clock nor the count
 guesses: a stamp this server cannot verify is *dropped* rather than clamped, and
 a null count renders as **no clause at all**, never `0 calls since`. A saturated
 ring reads `64 or more calls since` rather than a confident 64.
+
+### What was skipped, and why the server does the skipping
+
+A turn that opens `` ```json `` … `` ``` `` and *then* says *"No unread emails
+worth notifying about"* has its sentence **underneath** the payload. So the
+sanitizer drops the leading fenced blocks before either cap runs, and the order
+is the whole reason this lives server-side: cap first and the 1000-character
+budget is spent on JSON, truncating away the only prose the turn contained.
+
+- **Only a *leading* run is skipped.** A turn that opens with prose keeps its
+  code block exactly as written — the block is content the reader can see the
+  point of. Blank lines between two opening blocks are part of the run.
+- **An unterminated leading fence consumes the turn**: it is one open code block,
+  there is no sentence under it, and the row is the chip.
+- **What went is stated, never silently dropped.** `said.skipped` is
+  `{ lang, bytes }[]`, `bytes` counts the block's *content* in UTF-8 (the fence
+  lines are markup), and `lang` is the info string's first word — `""` for a
+  fence that labelled itself with nothing, which the chip draws as `⟨40 B⟩`.
+- **`[]` and `null` are different answers.** `[]` is "the skip ran and found
+  nothing to drop", which every row this server serves now says; `null` means the
+  skip did not run at all, and is only true of a server older than this PR.
+- **The list is bounded at 4 entries**, and the bytes past the bound are folded
+  into the last one with its `lang` cleared rather than dropped — an undercount
+  with nothing on the row to say so is the silent truncation this codebase
+  refuses everywhere else. It never fires on real data: the longest leading run
+  in the drawn corpus is **one** block.
+- **An agent's walk keeps going.** A payload-only turn ends the main loop's row —
+  it has only one candidate — but a subagent reader is already walking backwards
+  through its own transcript, and an agent's older *prose* beats its newest
+  *payload*. The blob is remembered and served only if the walk exhausts.
+  Measured at 2,905 simulated live instants across 581 agent transcripts, this
+  changes which window rung the walk needs on **none** of them.
 
 ### Narration, on and off
 
@@ -1370,7 +1437,7 @@ on the production database, **0.09 %** of sessions disagree that way. The
 exposure it widens is recorded as a deliberate acceptance in
 [api.md's privacy note](./api.md#privacy-note), and
 bounded exactly as `said` already is — the two go through the *same function*: one
-`sanitizeProse` pass at 240 chars and 16 lines, no second copy. Since the prose
+`sanitizeProse` pass at 1000 chars and 16 lines, no second copy. Since the prose
 payload that pass **keeps the newlines** (it strips the C0 *and C1* controls, the
 BIDI overrides and the zero-width set — ZWSP, soft hyphen, word joiner, BOM —
 folds U+2028/U+2029/U+0085 to real newlines so the line cap counts what a browser

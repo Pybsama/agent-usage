@@ -23,6 +23,7 @@ import {
   TAIL_FIRST_BYTES,
   TAIL_RETRY_BYTES,
   type AgentProseTarget,
+  type AgentSentence,
 } from "../src/agent-prose";
 import { tailScan } from "../src/transcripts";
 
@@ -106,6 +107,7 @@ describe("sanitizeProse", () => {
     expect(cut("Line one.\n\nLine two.")).toEqual({
       text: "Line one.\n\nLine two.",
       truncated: false,
+      skipped: [],
     });
   });
 
@@ -141,14 +143,23 @@ describe("sanitizeProse", () => {
   });
 
   test("the char cap keeps the ellipsis inside itself", () => {
-    const long = cut("x".repeat(500))!;
+    // SIZED OFF THE CONSTANT, not off the number it happened to hold: this
+    // assertion was `"x".repeat(500)` against a 240 cap and silently stopped
+    // testing anything the moment PR 4 raised it to 1000 — 500 characters no
+    // longer reach the cap at all, so the "it was cut" assertions below were
+    // being made about a text that was never cut.
+    const long = cut("x".repeat(SENTENCE_MAX_CHARS * 2))!;
     expect(long.text.length).toBe(SENTENCE_MAX_CHARS);
     expect(long.text.endsWith("…")).toBe(true);
     expect(long.truncated).toBe(true);
     // The boundary itself is kept whole rather than ellipsized — and a text that
     // was not cut says so, which is the flag's whole job.
     const exact = cut("y".repeat(SENTENCE_MAX_CHARS))!;
-    expect(exact).toEqual({ text: "y".repeat(SENTENCE_MAX_CHARS), truncated: false });
+    expect(exact).toEqual({
+      text: "y".repeat(SENTENCE_MAX_CHARS),
+      truncated: false,
+      skipped: [],
+    });
   });
 
   test("the line cap bounds what the char cap cannot", () => {
@@ -164,11 +175,16 @@ describe("sanitizeProse", () => {
   test("the cut never splits an astral pair", () => {
     // Emoji are routine in model prose and `slice` counts UTF-16 units: a cut
     // between the surrogates ships a lone high half that renders as U+FFFD.
-    const out = cut("x".repeat(238) + "\u{1f44d} tail")!.text;
-    expect(out).toBe("x".repeat(238) + "…");
+    // The pair straddles the cut: `limit` is `max - 1`, so filling to two
+    // characters short of it puts the high half exactly ON the boundary.
+    const pad = SENTENCE_MAX_CHARS - 2;
+    const out = cut("x".repeat(pad) + "\u{1f44d} tail")!.text;
+    expect(out).toBe("x".repeat(pad) + "…");
     expect(/[\ud800-\udbff]/.test(out)).toBe(false);
     // A pair that ends BEFORE the cut is untouched.
-    expect(cut("\u{1f44d}" + "x".repeat(300))!.text.startsWith("\u{1f44d}")).toBe(true);
+    expect(
+      cut("\u{1f44d}" + "x".repeat(SENTENCE_MAX_CHARS + 60))!.text.startsWith("\u{1f44d}"),
+    ).toBe(true);
   });
 
   test("the cut walks back off each dangling construct", () => {
@@ -193,7 +209,7 @@ describe("sanitizeProse", () => {
       ["ok **see [plan](http://x)", "ok…", 20],
     ];
     for (const [input, expected, max] of cases) {
-      expect(cut(input, max)).toEqual({ text: expected, truncated: true });
+      expect(cut(input, max)).toEqual({ text: expected, truncated: true, skipped: [] });
     }
     // AND THE HONEST EDGE: a cut that is nothing BUT a dangling construct walks
     // back to nothing — and then falls back to the BLIND slice rather than to
@@ -202,6 +218,7 @@ describe("sanitizeProse", () => {
     expect(cut("**see [plan](http://x)", 20)).toEqual({
       text: "**see [plan](http:/…",
       truncated: true,
+      skipped: [],
     });
   });
 
@@ -287,7 +304,7 @@ describe("sanitizeProse", () => {
     // walking backwards" and served an OLDER line whose stale `atIso` the
     // `toolsSince` ring then counted against. Both producers call this one
     // function, so the fallback fixes both.
-    const opened = cut("[" + "a".repeat(300))!;
+    const opened = cut("[" + "a".repeat(SENTENCE_MAX_CHARS + 60))!;
     expect(opened).not.toBeNull();
     expect(opened.truncated).toBe(true);
     expect(opened.text.length).toBe(SENTENCE_MAX_CHARS);
@@ -321,31 +338,45 @@ describe("sanitizeProse", () => {
     // `**` inside a code block corrupts the block's content: in there it is
     // text, not markup. So the cut is left exactly as it fell and `truncated`
     // is what tells a renderer to close the block itself.
-    expect(cut("```\n**bold text here x", 20)).toEqual({
-      text: "```\n**bold text her…",
+    //
+    // EVERY INPUT HERE OPENS WITH A LINE OF PROSE (`x\n`), and since
+    // live-uniform PR 4 that is load-bearing rather than cosmetic: a fence in
+    // the FIRST position is now dropped whole by the leading-fence skip, so
+    // these inputs would never reach the walk-back at all without it and the
+    // test would be asserting the skip's behaviour under the walk-back's name.
+    // The prefix costs two characters, so each `max` is two higher than the
+    // number that frames the case, and each expectation is `x\n` + what it was.
+    // The skip's own contract is pinned in its own describe block below.
+    expect(cut("x\n```\n**bold text here x", 22)).toEqual({
+      text: "x\n```\n**bold text her…",
       truncated: true,
+      skipped: [],
     });
     // CommonMark's other fence spelling is protected on exactly the same path.
-    expect(cut("~~~\n**bold text here x", 20)).toEqual({
-      text: "~~~\n**bold text her…",
+    expect(cut("x\n~~~\n**bold text here x", 22)).toEqual({
+      text: "x\n~~~\n**bold text her…",
       truncated: true,
+      skipped: [],
     });
     // A shorter run does not close a longer opener, and text after a run makes
     // it code content rather than a closing fence. Inline markup following both
     // therefore remains literal code and is never walked off.
-    expect(cut("````\n```\n**bold code content x", 25)).toEqual({
-      text: "````\n```\n**bold code con…",
+    expect(cut("x\n````\n```\n**bold code content x", 27)).toEqual({
+      text: "x\n````\n```\n**bold code con…",
       truncated: true,
+      skipped: [],
     });
-    expect(cut("```js\n```not-a-close\n**bold code x", 30)).toEqual({
-      text: "```js\n```not-a-close\n**bold c…",
+    expect(cut("x\n```js\n```not-a-close\n**bold code x", 32)).toEqual({
+      text: "x\n```js\n```not-a-close\n**bold c…",
       truncated: true,
+      skipped: [],
     });
     // A CLOSED fence above the cut changes nothing: the walk-back applies
     // normally to the prose after it.
-    expect(cut("```\nx\n```\nrun `bun te", 20)).toEqual({
-      text: "```\nx\n```\nrun…",
+    expect(cut("x\n```\nx\n```\nrun `bun te", 22)).toEqual({
+      text: "x\n```\nx\n```\nrun…",
       truncated: true,
+      skipped: [],
     });
   });
 
@@ -370,11 +401,14 @@ describe("sanitizeProse", () => {
     // The other half of the same asymmetry: content inside an INDENTED open
     // fence is code, and the walk-back must leave it alone exactly as it leaves
     // the unindented case alone.
-    expect(cut("    ```\n**bold text here x", 20)).toEqual({
-      text: "    ```\n**bold text…",
+    // Prefixed for the reason the block above states: a first-position fence is
+    // the SKIP's case now, not the walk-back's.
+    expect(cut("x\n    ```\n**bold text here x", 22)).toEqual({
+      text: "x\n    ```\n**bold text…",
       truncated: true,
+      skipped: [],
     });
-    expect(cut("```\n**bold text here x", 20)!.text).toBe("```\n**bold text her…");
+    expect(cut("x\n```\n**bold text here x", 22)!.text).toBe("x\n```\n**bold text her…");
     // And the closing-fence protection reaches both spellings at any depth —
     // `~~~…` is no more a closer than ` ``…` is.
     expect(cut("a\n    ```\nxy\n    ```\nmore", 240, 4)!.text).toBe("a\n    ```\nxy…\n    ```");
@@ -390,6 +424,7 @@ describe("sanitizeProse", () => {
     expect(cut("\t".repeat(130) + "real content", 240)).toEqual({
       text: "real content",
       truncated: false,
+      skipped: [],
     });
     expect(cut(" ".repeat(250) + "real content", 240)!.text).toBe("real content");
     // Long content behind a long indent is cut normally, not nulled.
@@ -402,6 +437,7 @@ describe("sanitizeProse", () => {
     expect(cut(" ".repeat(239) + "x", 240)).toEqual({
       text: " ".repeat(239) + "x",
       truncated: false,
+      skipped: [],
     });
   });
 
@@ -422,10 +458,12 @@ describe("sanitizeProse", () => {
     }
     // AN OPEN fence's last line is an OPENER, not a closer, and an opener's info
     // string is the one place the mark may go — so this branch is gated on
-    // `hasOpenFence` and appends normally here.
-    expect(cut("```\nmore", 240, 1)!.text).toBe("```…");
+    // `hasOpenFence` and appends normally here. Prefixed with a prose line since
+    // PR 4, for the leading-fence skip's sake: without it the fence is in first
+    // position, the skip takes the whole turn, and there is no mark to place.
+    expect(cut("x\n```\nmore", 240, 2)!.text).toBe("x\n```…");
     // Everywhere else the mark is the final character, which is the common case.
-    expect(cut("x".repeat(500))!.text.endsWith("…")).toBe(true);
+    expect(cut("x".repeat(SENTENCE_MAX_CHARS * 2))!.text.endsWith("…")).toBe(true);
   });
 
   test("a balanced closing fence is served intact — it is not a dangling backtick", () => {
@@ -453,20 +491,184 @@ describe("sanitizeProse", () => {
     //
     // Both classes below are real corpus shapes, reduced. They pin the CURRENT
     // intended output, so a later blob-handling PR that changes it changes this.
-    const payload = cut('[{"id":"19f94ff83fa962a7","source":"email","sender":"' + "x".repeat(400), 240)!;
+    //
+    // AN EXPLICIT CAP, ASSERTED AGAINST ITSELF. These rows pass their own `max`
+    // so the inputs stay readable, and the length assertions therefore belong to
+    // THAT number rather than to `SENTENCE_MAX_CHARS` — which they were spelled
+    // as while the two happened to be equal, and which broke the moment PR 4
+    // raised the shipped cap without changing anything these rows test.
+    const CAP = 240;
+    const payload = cut(
+      '[{"id":"19f94ff83fa962a7","source":"email","sender":"' + "x".repeat(400),
+      CAP,
+    )!;
     expect(payload.truncated).toBe(true);
-    expect(payload.text.length).toBe(SENTENCE_MAX_CHARS);
+    expect(payload.text.length).toBe(CAP);
     expect(payload.text.startsWith('[{"id":')).toBe(true);
     // ...and it really is dangling: an unclosed `[` on the served line.
     expect(payload.text).not.toContain("]");
 
-    const bold = cut("**" + "y".repeat(400), 240)!;
+    const bold = cut("**" + "y".repeat(400), CAP)!;
     expect(bold.truncated).toBe(true);
     expect(bold.text.startsWith("**y")).toBe(true);
     expect((bold.text.match(/\*\*/g) ?? []).length).toBe(1);
 
-    // The shipped repro from the first round is the same mechanism, kept.
-    expect(cut("[" + "a".repeat(300))!.text.startsWith("[a")).toBe(true);
+    // The shipped repro from the first round is the same mechanism, kept — at
+    // the shipped cap, so it has to be long enough to reach it.
+    expect(cut("[" + "a".repeat(SENTENCE_MAX_CHARS + 60))!.text.startsWith("[a")).toBe(true);
+  });
+});
+
+/**
+ * THE LEADING-FENCE SKIP (live-uniform PR 4), which is a SELECTION rule and not
+ * a rendering one — which is the whole reason it lives on this side of the wire.
+ *
+ * The case it exists for: 19.8% of the messages this panel draws open with a
+ * fenced block, and 18.0% of everything it draws is a fenced block and NOTHING
+ * else. Capping before the skip spends the whole 1000-character budget on JSON
+ * and truncates away the only prose the turn contained; skipping first means the
+ * caps bind on what the reader is actually going to read.
+ */
+describe("sanitizeProse — the leading-fence skip", () => {
+  const cut = (raw: unknown, max = SENTENCE_MAX_CHARS, lines = SENTENCE_MAX_LINES) =>
+    sanitizeProse(raw, max, lines);
+
+  test("a payload ahead of the prose is dropped, and the prose is what is served", () => {
+    // The corpus shape this rule was written from, reduced: a tool-ish JSON
+    // dump, then the sentence that says what it meant.
+    expect(cut('```json\n[{"id":1}]\n```\nNo unread emails worth notifying about.')).toEqual({
+      text: "No unread emails worth notifying about.",
+      truncated: false,
+      skipped: [{ lang: "json", bytes: 10 }],
+    });
+  });
+
+  test("a turn that is nothing but a payload is an EMPTY sentence, not a null", () => {
+    // The chip case, and the reason `text: ""` had to become legal: the row
+    // draws `⟨json 11 B⟩ no prose in this turn` instead of eight lines of JSON.
+    // A null here would draw NO row at all, which is the 18.0% regression PR 1
+    // accepted as temporary.
+    expect(cut('```json\n[{"id":1}]\n```')).toEqual({
+      text: "",
+      truncated: false,
+      skipped: [{ lang: "json", bytes: 10 }],
+    });
+    // AND GENUINELY NOTHING IS STILL NULL — the other half of the contract, and
+    // the reason every caller's null branch stays exactly where it was.
+    expect(cut("   ")).toBeNull();
+    expect(cut("")).toBeNull();
+  });
+
+  test("an unterminated leading fence consumes the turn", () => {
+    // There is no sentence under an open block: the turn IS the block. This is
+    // the case that makes the empty-text result reachable from real data, and
+    // it is why a leading fence never reaches the walk-back any more.
+    const r = cut("```sh\nmake test\nand it never closes")!;
+    expect(r.text).toBe("");
+    expect(r.skipped).toEqual([{ lang: "sh", bytes: 29 }]);
+  });
+
+  test("only a LEADING fence is skipped — a heading in front of one protects it", () => {
+    // The rule is positional, and deliberately so: a turn that opens with prose
+    // is a turn whose sentence is already the first thing in it, and dropping
+    // its code block would be deleting content the reader can see the point of.
+    const r = cut("## Result\n\n```json\n[1]\n```\ntrailing words")!;
+    expect(r.skipped).toEqual([]);
+    expect(r.text).toBe("## Result\n\n```json\n[1]\n```\ntrailing words");
+  });
+
+  test("blank lines between blocks are part of the run, and each block is itemised", () => {
+    const r = cut("```json\n[1]\n```\n\n```sh\nls\n```\n\nthen the sentence")!;
+    expect(r.text).toBe("then the sentence");
+    expect(r.skipped).toEqual([
+      { lang: "json", bytes: 3 },
+      { lang: "sh", bytes: 2 },
+    ]);
+  });
+
+  test("a fence with no info string reports an empty lang, not a guess", () => {
+    const r = cut("```\nraw\n```\nthe words")!;
+    expect(r.skipped).toEqual([{ lang: "", bytes: 3 }]);
+    expect(r.text).toBe("the words");
+  });
+
+  test("the closer must match the opener's character and width", () => {
+    // `hasOpenFence`'s rule, restated in the skip because the two MUST agree
+    // about which lines are fences — a disagreement is a block that one of them
+    // thinks is closed and the other thinks is open.
+    // A 3-tilde run does not close a 4-tilde opener, so the block runs on.
+    expect(cut("~~~~\nbody\n~~~\nstill code")!.text).toBe("");
+    // ...and a matching-or-longer run of the SAME character does close it.
+    expect(cut("~~~\nbody\n~~~~\nprose after")!.text).toBe("prose after");
+    // A backtick run never closes a tilde block.
+    expect(cut("~~~\nbody\n```\nstill code")!.text).toBe("");
+  });
+
+  test("a backtick fence whose info string holds a backtick is not a fence", () => {
+    // CommonMark forbids backticks in a backtick fence's info string, and the
+    // capture excludes them for a reason worth pinning: read as a fence, a line
+    // of ORDINARY PROSE containing ``` and a backtick would open a block that
+    // swallows the sentence under it.
+    const r = cut("```a`b\nthis is not code\n```\nnor is this")!;
+    expect(r.skipped).toEqual([]);
+    expect(r.text.startsWith("```a`b")).toBe(true);
+  });
+
+  test("the skip runs BEFORE the caps, so the payload never spends the budget", () => {
+    // The ordering claim, made falsifiable. With a payload larger than the whole
+    // character cap in front of it, the sentence still arrives whole — which is
+    // only true if the skip ran first.
+    const r = cut("```json\n" + "9".repeat(SENTENCE_MAX_CHARS * 2) + "\n```\nthe real sentence")!;
+    expect(r.text).toBe("the real sentence");
+    expect(r.truncated).toBe(false);
+    expect(r.skipped).toEqual([{ lang: "json", bytes: SENTENCE_MAX_CHARS * 2 }]);
+  });
+
+  test("the itemised list is bounded, and the bytes past the bound are not lost", () => {
+    // Never fires on real data — the drawn corpus's longest leading run is ONE
+    // block — so this is purely the unauthenticated-route bound.
+    // Six blocks of one byte each: FOUR named entries and one aggregate, so the
+    // bound itemises four rather than three. (A first version folded the
+    // overflow INTO the fourth entry, which lost that block's own language to
+    // describe blocks five and six.)
+    const src = Array.from({ length: 6 }, (_, i) => `\`\`\`l${i}\nx\n\`\`\``).join("\n") + "\ntail";
+    const r = cut(src)!;
+    expect(r.text).toBe("tail");
+    expect(r.skipped!.length).toBe(5);
+    expect(r.skipped!.slice(0, 4)).toEqual([
+      { lang: "l0", bytes: 1 },
+      { lang: "l1", bytes: 1 },
+      { lang: "l2", bytes: 1 },
+      { lang: "l3", bytes: 1 },
+    ]);
+    // The fifth is the aggregate: the two that went past the bound, with a
+    // cleared `lang` saying it is not one block of one kind.
+    expect(r.skipped![4]).toEqual({ lang: "", bytes: 2 });
+    // Nothing is silently dropped: the totals still add up to every byte skipped.
+    expect(r.skipped!.reduce((n, b) => n + b.bytes, 0)).toBe(6);
+  });
+
+  test("a long info string is bounded rather than served whole", () => {
+    // Model-authored text with nothing upstream capping it, landing in a chip
+    // about eight characters wide.
+    const r = cut("```" + "z".repeat(200) + "\nx\n```\nwords")!;
+    expect(r.skipped![0]!.lang.length).toBeLessThanOrEqual(16);
+    // AND THE BOUND DOES NOT SPLIT AN ASTRAL PAIR. `slice` counts UTF-16 units,
+    // so a cut between the surrogates ships a lone half that renders as U+FFFD
+    // in the chip — the same rule `cutProse` applies to the sentence, which this
+    // path did not have until review found it. Eight emoji is 16 units, so the
+    // bound lands exactly between the halves of the eighth.
+    const emoji = cut("```x" + "\u{1f600}".repeat(8) + "\nb\n```\nwords")!;
+    const lang = emoji.skipped![0]!.lang;
+    expect(/[\ud800-\udbff]$/.test(lang)).toBe(false);
+    expect(lang.length).toBeLessThanOrEqual(16);
+  });
+
+  test("bytes are the CONTENT's, in UTF-8, and exclude the fence lines", () => {
+    // A three-byte character, so a byte count and a character count disagree and
+    // the assertion can tell which one is being made.
+    const r = cut("```txt\n€\n```\nafter")!;
+    expect(r.skipped).toEqual([{ lang: "txt", bytes: 3 }]);
   });
 });
 
@@ -602,7 +804,18 @@ describe.skipIf(!existsSync(PROD_DB))("sanitizeProse over the production corpus"
       for (const [key, s] of read.sentences) {
         // The result key is `session\u0000agent` — see `agentProseKey`.
         seen.push({ where: `agent ${key.slice(key.indexOf("\u0000") + 1)}`, text: s.text, truncated: s.truncated });
-        expect(s.skipped).toBeNull();
+        // AN ARRAY ON EVERY REAL ROW, AND NOT NECESSARILY AN EMPTY ONE. This
+        // asserted `null` before PR 4, and flipping it mechanically to `[]`
+        // would have been wrong in the other direction: these are REAL agent
+        // transcripts, some of which genuinely open with a payload, so pinning
+        // `[]` would fail on exactly the rows the skip exists for. What is
+        // unconditional is the SHAPE, plus the one implication that keeps an
+        // empty sentence legible.
+        expect(Array.isArray(s.skipped)).toBe(true);
+        expect(s.skipped!.every((b) => typeof b.lang === "string" && b.bytes >= 0)).toBe(true);
+        // A BLANK ROW IS THE ONE OUTPUT THIS READER MUST NEVER PRODUCE: an empty
+        // sentence is legal only when there is a chip to draw in its place.
+        if (!s.text) expect(s.skipped!.length).toBeGreaterThan(0);
       }
     } finally {
       db.close();
@@ -782,12 +995,169 @@ describe("AgentProseReader", () => {
     expect(s.text.includes("\n")).toBe(true);
     expect(s.text.length).toBeLessThanOrEqual(SENTENCE_MAX_CHARS);
     expect(s.text.split("\n").length).toBeLessThanOrEqual(SENTENCE_MAX_LINES);
-    expect(s.text.endsWith("…")).toBe(true);
-    expect(s.truncated).toBe(true);
-    // Always null in this PR — the field lands with the shape so nothing has to
-    // migrate when the leading-fence skip starts filling it.
-    expect(s.skipped).toBeNull();
+    // AND IT NOW ARRIVES WHOLE, which is what the cap raise bought and is worth
+    // pinning as a behaviour rather than losing as a deleted assertion. This
+    // same fixture — a real agent's multi-paragraph closing report — was cut at
+    // 240 and carried the mark; at 1000 it fits, so `truncated` is false and
+    // there is no ellipsis. If a later change re-truncates it, that is a
+    // regression in the thing this PR exists to fix and this row says so.
+    expect(s.text.length).toBeGreaterThan(240);
+    expect(s.truncated).toBe(false);
+    // AND THE ELLIPSIS IS NOT ASSERTED EITHER WAY, which this fixture is a good
+    // argument for: its 701 characters of real agent prose END IN `…` that the
+    // MODEL wrote, so "no mark was added" and "the text does not end in `…`" are
+    // different claims and only the first one is true. `truncated` is the flag
+    // precisely because the mark is indistinguishable from the model's own
+    // punctuation — a draft of this row asserted the second and failed.
+    // `[]` AND NOT `null` SINCE PR 4: the skip ran on this turn and found
+    // nothing to drop, which is a different answer from "the skip did not run".
+    expect(s.skipped).toEqual([]);
     expect(Number.isFinite(Date.parse(s.atIso))).toBe(true);
+  });
+
+  test("an agent sentence past the cap is still cut, and says so", async () => {
+    // The other side of the raise: 1000 is a bigger ceiling, not the absence of
+    // one, and 61.6% of what the panel draws is still over it. Built here rather
+    // than leaned out of the shared fixture, whose report now fits whole.
+    const file = transcript("long.jsonl", [
+      JSON.stringify({
+        type: "assistant",
+        isSidechain: true,
+        sessionId: SESSION,
+        agentId: AGENT,
+        timestamp: "2026-08-07T10:00:00.000Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "para one.\n\n" + "z".repeat(SENTENCE_MAX_CHARS * 2) }],
+        },
+      }),
+    ]);
+    const s = (await new AgentProseReader().read([target({ file })])).sentences.get(
+      agentProseKey(SESSION, AGENT),
+    )!;
+    expect(s.text.length).toBe(SENTENCE_MAX_CHARS);
+    expect(s.truncated).toBe(true);
+    expect(s.text.endsWith("…")).toBe(true);
+    expect(s.skipped).toEqual([]);
+  });
+
+  /**
+   * THE PAYLOAD-ONLY TURN, which is the one place the two producers deliberately
+   * differ and was the largest untested behaviour in live-uniform PR 4.
+   *
+   * The main loop has exactly one candidate — its newest assistant line — so a
+   * payload-only turn IS its row, and the chip is the whole of what it can say.
+   * An agent reader is already walking backwards through its own transcript, so
+   * it keeps walking: an agent's older PROSE beats its newest PAYLOAD, and the
+   * blob is served only if the walk finds nothing else.
+   */
+  const sidechain = (text: string, timestamp: string, uuid: string): string =>
+    JSON.stringify({
+      type: "assistant",
+      isSidechain: true,
+      sessionId: SESSION,
+      agentId: AGENT,
+      uuid,
+      timestamp,
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    });
+
+  test("a payload-only agent turn keeps the walk going, and older prose wins", async () => {
+    const file = transcript("blobwalk.jsonl", [
+      sidechain("Reading the four candidate files.", "2026-08-07T10:00:00.000Z", "u1"),
+      sidechain('```json\n[{"id":1}]\n```', "2026-08-07T11:00:00.000Z", "u2"),
+    ]);
+    const s = (await new AgentProseReader().read([target({ file })])).sentences.get(
+      agentProseKey(SESSION, AGENT),
+    )!;
+    expect(s.text).toBe("Reading the four candidate files.");
+    // AND IT CARRIES THE OLDER LINE'S OWN STAMP, which is the honest half of
+    // this trade and the thing `toolsSince` counts against: the row says what
+    // the agent last SAID, at the moment it said it, not at the moment of the
+    // payload turn that followed. That is the same rule the walk has always
+    // applied to a tool call, which is also not prose.
+    expect(s.atIso).toBe("2026-08-07T10:00:00.000Z");
+    expect(s.skipped).toEqual([]);
+  });
+
+  test("the blob is served when the walk finds nothing but payloads", async () => {
+    const file = transcript("blobonly.jsonl", [
+      sidechain('```json\n[{"id":1}]\n```', "2026-08-07T10:00:00.000Z", "u1"),
+      sidechain("```sh\nmake test\n```", "2026-08-07T11:00:00.000Z", "u2"),
+    ]);
+    const s = (await new AgentProseReader().read([target({ file })])).sentences.get(
+      agentProseKey(SESSION, AGENT),
+    )!;
+    // The NEWEST payload, since that is the one the walk met first.
+    expect(s.text).toBe("");
+    expect(s.atIso).toBe("2026-08-07T11:00:00.000Z");
+    expect(s.skipped).toEqual([{ lang: "sh", bytes: 9 }]);
+  });
+
+  test("a blob found at one rung survives the ladder widening past it", async () => {
+    // The regression this guards: the blob is deliberately NOT a hit, so it
+    // widens the window. A first version returned `sentence: null` when the
+    // wider read then failed, throwing away a chip the first rung already had —
+    // a row that drew nothing where the old code drew the payload. Here the
+    // widening simply finds no more prose and the blob is spent at the end.
+    const filler32 = Array.from({ length: 20 }, (_, i) => filler(2048, i));
+    const file = transcript("blobrung.jsonl", [
+      ...filler32,
+      sidechain('```json\n[{"id":1}]\n```', "2026-08-07T11:00:00.000Z", "u9"),
+    ]);
+    const r = await new AgentProseReader().read([target({ file })]);
+    const s = r.sentences.get(agentProseKey(SESSION, AGENT))!;
+    expect(s.text).toBe("");
+    expect(s.skipped).toEqual([{ lang: "json", bytes: 10 }]);
+  });
+
+  test("a blob survives a WIDER RUNG'S READ ERROR, all the way out of read()", async () => {
+    // THE FIX THAT WAS DEAD CODE ONCE. `scan` carried the blob past the error,
+    // and `readOne` then overwrote it with null unconditionally — so the served
+    // output was byte-identical to not having the fix at all, and the shipped
+    // test above passed because it exercises the no-error widening path. The
+    // rungs are stubbed because a real EACCES mid-ladder is not something a test
+    // can arrange, and the controls below are what make the stub trustworthy.
+    const file = transcript("rungerr.jsonl", [
+      sidechain("anything at all", "2026-08-07T10:00:00.000Z", "u1"),
+    ]);
+    const t = target({ file });
+    const blob = {
+      text: "",
+      atIso: "2026-08-07T11:00:00.000Z",
+      skipped: [{ lang: "json", bytes: 10 }],
+      truncated: false,
+    };
+    const prose = {
+      text: "real prose",
+      atIso: "2026-08-07T10:00:00.000Z",
+      skipped: [],
+      truncated: false,
+    };
+    const served = async (plan: unknown[]): Promise<AgentSentence | undefined> => {
+      const reader = new AgentProseReader() as unknown as {
+        scanOnce: () => Promise<unknown>;
+        read: (t: AgentProseTarget[]) => Promise<{ sentences: Map<string, AgentSentence> }>;
+      };
+      let i = 0;
+      reader.scanOnce = async () => plan[Math.min(i++, plan.length - 1)];
+      return (await reader.read([t])).sentences.get(agentProseKey(SESSION, AGENT));
+    };
+    const miss = { sentence: null, blob: null, wholeFile: false, errored: false };
+    // TREATMENT: a chip this process really read beats a blank row.
+    expect(
+      await served([{ ...miss, blob }, { ...miss, errored: true }]),
+    ).toMatchObject({ text: "", skipped: [{ lang: "json", bytes: 10 }] });
+    // CONTROL A — nothing found and the ladder errors: still nothing. Without
+    // this the assertion above would also pass on a reader that always answers.
+    expect(await served([miss, { ...miss, errored: true }])).toBeUndefined();
+    // CONTROL B — real prose at the wider rung still beats a rung-1 blob, which
+    // is the whole reason a blob does not end the ladder.
+    expect((await served([{ ...miss, blob }, { ...miss, sentence: prose }]))!.text).toBe(
+      "real prose",
+    );
+    // CONTROL C — an error on the FIRST rung has no blob to fall back to.
+    expect(await served([{ ...miss, errored: true }])).toBeUndefined();
   });
 
   test("control characters and BIDI overrides never reach the field", async () => {
@@ -811,7 +1181,7 @@ describe("AgentProseReader", () => {
     // paragraph break between them is the one thing that now survives.
     expect(s.text).toBe("done reversed\n\nwith gaps");
     expect(s.truncated).toBe(false);
-    expect(s.skipped).toBeNull();
+    expect(s.skipped).toEqual([]);
   });
 
   test("a sentence only reachable by the 128 KB retry is found on the second rung", async () => {

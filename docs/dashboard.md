@@ -616,10 +616,13 @@ is a line of its own at *every* width rather than something this block creates
 (the one exception is the attention-message trade below, which is this block's).
 All the phone query does to it is re-cut the indents to the **36px** column
 everything else here uses (it was 20px until PR 4 widened the twisty; see below).
-It stays **clamped to two lines**: 240 chars is ~4
-lines at 393px, so this is the width the clamp was chosen for, and it is turned
-off wholesale by the panel head's **narration** toggle for a reader who wants one
-line per row.
+It stays **clamped to the reader's chosen depth** — the same `liveSayLines`
+preference the panel uses at every width (default 8 rendered lines), with no
+phone-specific override, since a width that silently used a different depth would
+make the head's own label wrong on the device it matters most on. It was a
+two-line clamp against a 240-char cap until live-uniform PR 4 raised the cap to
+1000 and made the depth a preference. It is still turned off wholesale by the
+panel head's **narration** toggle for a reader who wants one line per row.
 
 **Where an attention message is drawn it takes that line and the sentence gives
 way** — a trade, not a saving. What a stopped session needs from a phone is the

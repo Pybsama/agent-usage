@@ -185,13 +185,19 @@ const CALIBRATE_MAX_BYTES = 1024;
  * two caps, and the day they diverged the panel would cut one row's prose at a
  * different width than the row below it for no reason a reader could see.
  *
- * STILL 240, AND STILL SHARED, after the prose payload. The two corpora were
- * re-measured for that PR and disagree about how much prose there is (an agent's
- * newest line is over 240 chars 99.6% of the time against the loop's 89.0%, and
- * five times longer at the median) while agreeing about everything the cap
- * governs — the number of LINES inside the cut is 8 at the 90th percentile for
- * both. What differs is the tail this cap is already cutting off; what is shared
- * is the column it is cut to fit. One cap.
+ * STILL SHARED, AND NO LONGER 240 — it is `SENTENCE_MAX_CHARS`, which
+ * live-uniform PR 4 raised to **1000** when the renderer landed. The value lives
+ * in `agent-prose.ts` and this alias exists only so the two producers cannot
+ * drift; reading a number out of it here is what made this comment wrong once,
+ * so it names the constant instead.
+ *
+ * THE SHARING IS THE PART THAT SURVIVES ITS ORIGINAL ARGUMENT. The two corpora
+ * were re-measured for the prose payload and disagree about how much prose there
+ * is (an agent's newest line was over 240 chars 99.6% of the time against the
+ * loop's 89.0%, and five times longer at the median) while agreeing about
+ * everything the cap governs — the number of LINES inside the cut was 8 at the
+ * 90th percentile for both. What differs is the tail the cap is cutting off;
+ * what is shared is the column it is cut to fit. One cap.
  */
 const SAID_MAX_CHARS = SENTENCE_MAX_CHARS;
 /**
@@ -2206,11 +2212,27 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // JSONL, defaulting to `""` (`parse.ts`). Unparseable drops the whole
           // field, so a consumer doing `Date.parse(said.atIso)` never gets NaN.
           //
-          // `skipped` is null on every row this PR serves — the field ships with
-          // the shape, and the leading-fence skip that fills it is a later PR.
+          // `skipped` IS LIVE SINCE live-uniform PR 4 and is now an array on
+          // every row this server serves — `[]` where the turn opened with
+          // prose, one entry where it opened with a payload. `null` survives on
+          // the wire type only as "a server that predates the skip", which this
+          // one is not.
+          //
+          // AN EMPTY `text` IS A SENTENCE HERE, and the test below must not be
+          // `cut.text ? …`. A turn that is a fenced payload and nothing else —
+          // 18.0% of what this panel draws — comes back with empty text and one
+          // skipped block, and the row draws that block as a chip. Testing the
+          // text would send `said: null` for exactly the rows the chip exists
+          // for, which is the regression PR 1 accepted as temporary and this PR
+          // is here to end.
           said:
             prose && cut !== null && Number.isFinite(Date.parse(prose.atIso))
-              ? { text: cut.text, atIso: prose.atIso, skipped: null, truncated: cut.truncated }
+              ? {
+                  text: cut.text,
+                  atIso: prose.atIso,
+                  skipped: cut.skipped,
+                  truncated: cut.truncated,
+                }
               : null,
         });
       }
@@ -2508,8 +2530,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // the text now carries its own NEWLINES: the sanitizer stopped
           // flattening them (88.3% of the loop's newest lines have one), so the
           // shape had to grow the flag that says the text was cut and the field
-          // the fence-skip will fill. `skipped` is `null` on every row here and
-          // will be until that PR; `truncated` is live today.
+          // the fence-skip fills. BOTH ARE LIVE SINCE live-uniform PR 4:
+          // `skipped` is an array on every row this server serves (`[]` where
+          // the turn opened with prose), and a row whose turn was a payload and
+          // nothing else arrives with an EMPTY `text` beside a non-empty
+          // `skipped` — see the memo above, which is where both are set.
           said,
           // How many MAIN-LOOP tool calls this server has seen at or after the
           // instant of `said` — the honesty counter beside the narration. A

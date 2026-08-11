@@ -44,10 +44,15 @@ import {
   liveAgentsExpanded,
   liveAttachUrl,
   liveFoldOpen,
+  liveProseFragment,
   liveReaperOpen,
+  liveSayOpen,
   liveTreeOpen,
   LIVE_NARRATION_PREF,
+  LIVE_SAY_LINES_PREF,
+  measureLiveClamps,
   renderLivePanel,
+  resetLiveSayLines,
   setLiveNarration,
   setLiveRepaint,
   swapLivePanel,
@@ -437,7 +442,7 @@ describe("the subagent tree", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "Dispatching the finders.", atIso: NOW_ISO },
+          said: { text: "Dispatching the finders.", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsThisTurn: 12,
           toolName: "Bash",
           toolSummary: "bun test",
@@ -530,11 +535,16 @@ describe("the subagent tree", () => {
         }),
       ]);
 
-    const first = paint(withSaid({ text: "Verification done. Now implementing.", atIso: NOW_ISO }));
+    const first = paint(withSaid({ text: "Verification done. Now implementing.", atIso: NOW_ISO, skipped: [], truncated: false }));
     const said = block("s1").querySelector<HTMLElement>(".live-kid > .live-say")!;
     expect(said.textContent).toBe("Verification done. Now implementing.");
-    // NOTHING PRECEDES A SENTENCE ON ITS LINE: the node's only child is the text.
-    expect(said.childElementCount).toBe(0);
+    // NOTHING PRECEDES A SENTENCE ON ITS LINE. Since PR 4 the line's one child
+    // is the CLIP that holds the rendered prose (the fold control is added only
+    // where the text actually overflows), so "nothing precedes it" is now a
+    // statement about the clip's first element rather than about the line having
+    // no elements at all.
+    expect(said.childElementCount).toBe(1);
+    expect(said.firstElementChild!.className).toContain("live-say-clip");
     // ...and the row above it has no quiet cell while it is talking — two
     // accounts of the same loop on two adjacent lines is what this replaced.
     expect(block("s1").querySelector(".live-krow.main .live-tool")).toBeNull();
@@ -546,11 +556,12 @@ describe("the subagent tree", () => {
     expect(block("s1").querySelector(".live-krow.main .live-tool.idle")).not.toBeNull();
   });
 
-  test("the payload's prose shape renders unchanged, and its newlines reach the tooltip", () => {
-    // CLIENT TOLERANCE FOR THE PROSE PAYLOAD, asserted rather than assumed. The
-    // server's `said` grew two fields and stopped flattening newlines, and this
-    // end was not changed at all — so this test is the claim that it did not
-    // need to be, and the record of what the payload change LOOKS like here.
+  test("the payload's prose structure is RENDERED, and the raw text stays in the tooltip", () => {
+    // WHAT THIS TEST USED TO SAY, and why it changed. Between PR 1 and PR 4 the
+    // server kept the newlines and this end did nothing with them, so this row
+    // asserted the text node arrived verbatim under a 2-line clamp — the stated
+    // resting state, debris and all. PR 4 is the renderer, so the same payload
+    // now becomes real elements and `textContent` is no longer the source text.
     paint(
       live([
         session({
@@ -558,7 +569,7 @@ describe("the subagent tree", () => {
           said: {
             text: "Ran the suite:\n\n- 2330 pass\n- 0 fail",
             atIso: NOW_ISO,
-            skipped: null,
+            skipped: [],
             truncated: true,
           },
           toolsSince: 0,
@@ -567,15 +578,24 @@ describe("the subagent tree", () => {
       ]),
     );
     const say = block("s1").querySelector<HTMLElement>(".live-kid > .live-say")!;
-    // THE TEXT NODE CARRIES THE NEWLINES and the row draws exactly what it drew
-    // before: `.live-say` sets no `white-space`, so the default collapses them
-    // for rendering and the 2-line clamp is untouched. The extra fields are
-    // ignored end-to-end — nothing here reads them until the renderer PR.
-    expect(say.textContent).toBe("Ran the suite:\n\n- 2330 pass\n- 0 fail");
-    expect(say.childElementCount).toBe(0);
-    // ...and the ONE place they show through today: a `title` attribute does not
-    // collapse whitespace, so the hover box is multi-line the moment the server
-    // stops flattening. Intended, and the reason it is pinned here.
+    const clip = say.querySelector<HTMLElement>(".live-say-clip")!;
+    // A paragraph and a two-item list — the bullets are BULLETS now, not two
+    // lines that begin with a hyphen.
+    expect(clip.querySelector("p")!.textContent).toBe("Ran the suite:");
+    expect([...clip.querySelectorAll("li")].map((n) => n.textContent)).toEqual([
+      "2330 pass",
+      "0 fail",
+    ]);
+    // AND EVERY LEAF IS A TEXT NODE, which is the contract that makes rendering
+    // another machine's model output safe at all.
+    for (const leaf of clip.querySelectorAll("*")) {
+      for (const child of leaf.childNodes) {
+        expect(child.nodeType === 1 || child.nodeType === 3).toBe(true);
+      }
+    }
+    // THE TOOLTIP STILL CARRIES THE SOURCE, verbatim and with its newlines: the
+    // rendered block is what the row shows, and the raw line is what the hover
+    // box quotes — so nothing the renderer decides can hide what was said.
     expect(say.title).toContain("Ran the suite:\n\n- 2330 pass\n- 0 fail");
   });
 
@@ -588,7 +608,7 @@ describe("the subagent tree", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "Now implementing.", atIso: new Date(NOW_MS - 180_000).toISOString() },
+          said: { text: "Now implementing.", atIso: new Date(NOW_MS - 180_000).toISOString(), skipped: [], truncated: false },
           toolsSince: 12,
           toolName: "Bash",
           toolSummary: "bun test",
@@ -616,7 +636,7 @@ describe("the subagent tree", () => {
         live([
           session({
             sessionId: "s1",
-            said: { text: "Dispatching the finders.", atIso: NOW_ISO },
+            said: { text: "Dispatching the finders.", atIso: NOW_ISO, skipped: [], truncated: false },
             toolsThisTurn,
             toolName: null,
             agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
@@ -650,7 +670,7 @@ describe("the subagent tree", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "Dispatching the finders.", atIso: NOW_ISO },
+          said: { text: "Dispatching the finders.", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsThisTurn,
           toolName: null,
           agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
@@ -695,7 +715,7 @@ describe("the subagent tree", () => {
           session({
             sessionId: "s1",
             state,
-            said: { text: "Waiting for your call on the migration.", atIso: NOW_ISO },
+            said: { text: "Waiting for your call on the migration.", atIso: NOW_ISO, skipped: [], truncated: false },
             toolsSince: 0,
             toolName: null,
             agents: [agent({ agentId: "ag-1" })],
@@ -723,7 +743,7 @@ describe("the subagent tree", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "Finders dispatched; reading the schema meanwhile.", atIso: NOW_ISO },
+          said: { text: "Finders dispatched; reading the schema meanwhile.", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsThisTurn: 12,
           toolName: "Read",
           agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
@@ -749,7 +769,7 @@ describe("the subagent tree", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "Dispatching the finders.", atIso: NOW_ISO },
+          said: { text: "Dispatching the finders.", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsThisTurn: -1,
           toolName: null,
           agents: [agent({ agentId: "ag-1" }), agent({ agentId: "ag-2" })],
@@ -822,7 +842,7 @@ describe("the subagent tree", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "   ", atIso: NOW_ISO },
+          said: { text: "   ", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsSince: 4,
           toolName: "Bash",
           toolSummary: "bun test",
@@ -919,7 +939,7 @@ describe("the subagent tree", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "Measuring what the live payload actually costs.", atIso: NOW_ISO },
+          said: { text: "Measuring what the live payload actually costs.", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsSince: 3,
           toolsThisTurn: 12,
           toolName: "Bash",
@@ -964,7 +984,7 @@ describe("the subagent tree", () => {
     const s = (id: string, agents: LiveAgentRow[]) =>
       session({
         sessionId: id,
-        said: { text: `${id} is saying something.`, atIso: NOW_ISO },
+        said: { text: `${id} is saying something.`, atIso: NOW_ISO, skipped: [], truncated: false },
         toolsThisTurn: 12,
         toolName: "Bash",
         agents,
@@ -1112,7 +1132,7 @@ describe("the subagent tree", () => {
         session({
           sessionId: "s1",
           state: "idle",
-          said: { text: "All green — handing back.", atIso: NOW_ISO },
+          said: { text: "All green — handing back.", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsSince: 2,
           toolName: "Bash",
           toolSummary: "make test",
@@ -1136,7 +1156,7 @@ describe("the subagent tree", () => {
         session({
           sessionId: "s1",
           state: "needs-attention",
-          said: { text: "Waiting for your call on the migration.", atIso: NOW_ISO },
+          said: { text: "Waiting for your call on the migration.", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsSince: 0,
           toolName: null,
           agents: [agent({ agentId: "ag-1" })],
@@ -1163,7 +1183,7 @@ describe("the subagent tree", () => {
         live([
           session({
             sessionId: "s1",
-            said: { text: "Now implementing.", atIso },
+            said: { text: "Now implementing.", atIso, skipped: [], truncated: false },
             toolsSince: null,
             toolName: null,
             agents: [agent({ agentId: "ag-1" })],
@@ -1324,7 +1344,7 @@ describe("the subagent tree", () => {
     expect(cell.title).not.toContain("rows below");
 
     // THE WAIT CHIP, same block, same collapse, with a sentence to gate it on.
-    const third = poll(second, s({ text: "Fanning out two finders.", atIso: NOW_ISO }));
+    const third = poll(second, s({ text: "Fanning out two finders.", atIso: NOW_ISO, skipped: [], truncated: false }));
     expect(agentIds(block("s1")).length).toBe(0);
     const chip = block("s1").querySelector<HTMLElement>(".live-krow.main .live-since.wait")!;
     expect(chip.textContent).toBe("waiting on 2");
@@ -1336,7 +1356,7 @@ describe("the subagent tree", () => {
 
     // OPEN IT AGAIN and the original wording is back, because it is true again.
     click(twisty("s1")!);
-    poll(third, s({ text: "Fanning out two finders.", atIso: NOW_ISO }));
+    poll(third, s({ text: "Fanning out two finders.", atIso: NOW_ISO, skipped: [], truncated: false }));
     expect(agentIds(block("s1")).length).toBe(2);
     expect(
       block("s1").querySelector<HTMLElement>(".live-krow.main .live-since.wait")!.title,
@@ -1596,7 +1616,7 @@ describe("the subagent tree", () => {
       stateSinceIso: new Date(NOW_MS - 2 * 60 * 60_000).toISOString(),
       toolName: "Bash",
       toolSummary: "sleep 1",
-      said: { text: "Sleeping for a second before the next check.", atIso: NOW_ISO },
+      said: { text: "Sleeping for a second before the next check.", atIso: NOW_ISO, skipped: [], truncated: false },
       toolsSince: 2,
       toolsThisTurn: 12,
       agents: [agent({ agentId: "ag-1" })],
@@ -2340,7 +2360,10 @@ describe("the model pill, the ctx figure and the panel head", () => {
     const head = panel.querySelector<HTMLElement>(".panel-head")!;
     expect(head.querySelector(".live-head-burn")).toBeNull();
     expect(head.querySelector(".live-head-reset")).toBeNull();
-    expect(head.textContent).toBe("Live sessions1 working · 1 open · narration on");
+    // The depth switch rides beside the narration toggle and is drawn only while
+    // narration is on (PR 4) — a control for how many lines of prose to draw
+    // says nothing at all when no prose is drawn.
+    expect(head.textContent).toBe("Live sessions1 working · 1 open · narration on · 8 lines");
   });
 });
 
@@ -2503,7 +2526,7 @@ describe("the per-session collapse twisty", () => {
         toolName: "Bash",
         toolSummary: "bun test",
         toolsThisTurn: 12,
-        said: { text: "Fanning out the reviewers.", atIso: NOW_ISO },
+        said: { text: "Fanning out the reviewers.", atIso: NOW_ISO, skipped: [], truncated: false },
         toolsSince: 1,
         agents,
       }),
@@ -3534,13 +3557,13 @@ describe("the uniform sentence line", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "Fanning out two reviewers.", atIso: NOW_ISO },
+          said: { text: "Fanning out two reviewers.", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsSince: 3,
           toolsThisTurn: 12,
           agents: [
             agent({
               agentId: "ag-1",
-              said: { text: "Reading livestate.ts before I judge the guard.", atIso: NOW_ISO },
+              said: { text: "Reading livestate.ts before I judge the guard.", atIso: NOW_ISO, skipped: [], truncated: false },
               toolsSince: 2,
               toolCount: 9,
             }),
@@ -3563,7 +3586,9 @@ describe("the uniform sentence line", () => {
     for (const line of lines) {
       expect(line.parentElement!.className).toBe("live-kid");
       expect(line.previousElementSibling!.classList.contains("live-krow")).toBe(true);
-      expect(line.childElementCount).toBe(0); // nothing precedes a sentence
+      // Nothing precedes a sentence: the line's one child is its clip (PR 4).
+      expect(line.childElementCount).toBe(1);
+      expect(line.firstElementChild!.className).toContain("live-say-clip");
     }
   });
 
@@ -3577,9 +3602,9 @@ describe("the uniform sentence line", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "Fanning out two reviewers.", atIso: NOW_ISO },
+          said: { text: "Fanning out two reviewers.", atIso: NOW_ISO, skipped: [], truncated: false },
           agents: [
-            agent({ agentId: "ag-1", said: { text: "Reading livestate.ts.", atIso: NOW_ISO } }),
+            agent({ agentId: "ag-1", said: { text: "Reading livestate.ts.", atIso: NOW_ISO, skipped: [], truncated: false } }),
           ],
         }),
       ]),
@@ -3605,7 +3630,7 @@ describe("the uniform sentence line", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "Measuring the payload.", atIso: NOW_ISO },
+          said: { text: "Measuring the payload.", atIso: NOW_ISO, skipped: [], truncated: false },
           agents: [],
         }),
       ]),
@@ -3627,7 +3652,7 @@ describe("the uniform sentence line", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "The loop's own words.", atIso: NOW_ISO },
+          said: { text: "The loop's own words.", atIso: NOW_ISO, skipped: [], truncated: false },
           agents: [
             agent({ agentId: "ag-1", said: null, toolCount: 9 }),
             agent({ agentId: "ag-2", toolCount: 4 }), // a payload predating the field
@@ -3660,7 +3685,7 @@ describe("the uniform sentence line", () => {
             agents: [
               agent({
                 agentId: "ag-1",
-                said: { text: "Reading the guard.", atIso: NOW_ISO },
+                said: { text: "Reading the guard.", atIso: NOW_ISO, skipped: [], truncated: false },
                 toolsSince,
               }),
             ],
@@ -3687,12 +3712,12 @@ describe("the uniform sentence line", () => {
       live([
         session({
           sessionId: "s1",
-          said: { text: "The loop is busy too.", atIso: NOW_ISO },
+          said: { text: "The loop is busy too.", atIso: NOW_ISO, skipped: [], truncated: false },
           toolsSince: 64,
           agents: [
             agent({
               agentId: "ag-1",
-              said: { text: "Grinding through the fixtures.", atIso: NOW_ISO },
+              said: { text: "Grinding through the fixtures.", atIso: NOW_ISO, skipped: [], truncated: false },
               toolsSince: 64,
             }),
           ],
@@ -3712,12 +3737,514 @@ describe("the uniform sentence line", () => {
     const long = "A ".repeat(120) + "end.";
     paint(
       live([
-        session({ sessionId: "s1", said: { text: long, atIso: NOW_ISO }, agents: [] }),
+        session({ sessionId: "s1", said: { text: long, atIso: NOW_ISO, skipped: [], truncated: false }, agents: [] }),
       ]),
     );
     const line = block("s1").querySelector<HTMLElement>(".live-say")!;
     expect(line.textContent).toBe(long);
     expect(line.title).toContain(long);
+  });
+});
+
+/**
+ * THE MARKDOWN RENDERER (live-uniform PR 4).
+ *
+ * The vocabulary is small and every item in it was chosen from a measurement of
+ * what the panel actually draws, so this suite is one row per construct plus the
+ * two contracts that make rendering another machine's model output safe: every
+ * leaf is a text node, and a link renders as a LABEL and never as an anchor.
+ */
+describe("the narration renderer", () => {
+  /** Render into a detached host and hand back the element for querying. */
+  const render = (src: string): HTMLElement => {
+    const host = document.createElement("div");
+    host.appendChild(liveProseFragment(src));
+    return host;
+  };
+
+  test("a heading becomes one weighted line, not six sizes", () => {
+    // 34.8% of drawn messages carry a heading. The LEVEL is deliberately
+    // dropped: this is a row on a panel, not a page.
+    const h = render("### Verdict on the shape\n\nand the rest");
+    expect(h.querySelector(".say-h")!.textContent).toBe("Verdict on the shape");
+    expect(h.querySelector("p")!.textContent).toBe("and the rest");
+    // A `#` with no space is a real thing models write (`#1`, a colour) and is
+    // NOT a heading.
+    expect(render("#1 is the culprit").querySelector(".say-h")).toBeNull();
+  });
+
+  test("bullets become a list, and consecutive prose lines become one paragraph", () => {
+    const h = render("Ran it:\n- one\n- two");
+    expect([...h.querySelectorAll("li")].map((n) => n.textContent)).toEqual(["one", "two"]);
+    // THE SOFT BREAK IS A SPACE, which is CommonMark's rule and the model's own
+    // intent when it hard-wraps its prose. This is also why the fold's depth
+    // counts RENDERED lines rather than source ones: 16 wrapped lines of one
+    // paragraph are three lines on screen, and a depth that counted `\n` would
+    // fold a sentence that visibly fits.
+    expect(render("alpha\nbeta\ngamma").querySelectorAll("p").length).toBe(1);
+    expect(render("alpha\nbeta\ngamma").querySelector("p")!.textContent).toBe("alpha beta gamma");
+    // A blank line is a real paragraph break.
+    expect(render("alpha\n\nbeta").querySelectorAll("p").length).toBe(2);
+  });
+
+  test("a fence becomes a <pre>, and an unterminated one is marked as cut", () => {
+    const closed = render("look:\n```js\nconst x = 1;\n```\ndone");
+    expect(closed.querySelector("pre")!.textContent).toBe("const x = 1;");
+    expect(closed.querySelector("pre")!.classList.contains("cut")).toBe(false);
+    // AN UNTERMINATED FENCE IS A TRUNCATED ONE — it stays code and SAYS it was
+    // cut, rather than being mashed into a paragraph. A cut can only ever be at
+    // the end, so there is nothing after it to swallow.
+    const open = render("look:\n```sh\nmake test\nmake lint");
+    expect(open.querySelector("pre")!.classList.contains("cut")).toBe(true);
+    expect(open.querySelector("pre")!.textContent).toBe("make test\nmake lint");
+    // The closer must match the opener's character and width — the same rule the
+    // server's skip and `hasOpenFence` count by.
+    expect(render("x\n~~~~\nbody\n~~~\nmore").querySelector("pre")!.textContent).toContain("~~~");
+  });
+
+  test("inline markup resolves, and bold recurses into code", () => {
+    const h = render("Ran **2330 pass** in `src/routes.ts` — see *that*.");
+    expect(h.querySelector("strong")!.textContent).toBe("2330 pass");
+    expect(h.querySelector("code")!.textContent).toBe("src/routes.ts");
+    expect(h.querySelector("em")!.textContent).toBe("that");
+    // `**`routes.ts`**` is a real and common shape: a flat pass renders it as
+    // bold text with the backticks still in it, which looks exactly like the
+    // leak this renderer exists to remove.
+    const nested = render("**`routes.ts:188`**");
+    expect(nested.querySelector("strong code")!.textContent).toBe("routes.ts:188");
+    expect(nested.textContent).not.toContain("`");
+    // Code spans are LEAVES: their content is literal by definition.
+    expect(render("`**not bold**`").querySelector("code")!.textContent).toBe("**not bold**");
+    expect(render("`**not bold**`").querySelector("strong")).toBeNull();
+  });
+
+  test("a link renders as a LABEL and never as a link", () => {
+    // 13.6% of drawn messages carry `[text](url)`, so leaving the syntax raw is
+    // debris — but a panel polling every 10 seconds is not a place for
+    // model-authored click targets, on an unauthenticated route carrying another
+    // machine's output. The label renders, the URL goes to the tooltip.
+    const h = render("See [the plan](https://example.com/x) for the rest.");
+    expect(h.querySelector("a")).toBeNull();
+    const label = h.querySelector<HTMLElement>(".say-link")!;
+    expect(label.textContent).toBe("the plan");
+    expect(label.title).toBe("https://example.com/x");
+    expect(h.textContent).not.toContain("](");
+  });
+
+  test("a rule becomes an <hr>, and the unbuilt vocabulary stays plain text", () => {
+    expect(render("a\n\n---\n\nb").querySelector("hr")).not.toBeNull();
+    // EXPLICITLY NOT BUILT — numbered lists, tables, blockquotes, nested lists.
+    // All are <=2.1% AND harmless as plain text, which is the pair that decides
+    // it; ``` and --- are neither, which is why they are in.
+    // ...and "plain text" is asserted, not just "no element": the point of the
+    // carve-out is that the syntax is HARMLESS left as written, which is only
+    // true if the characters actually survive. (Consecutive lines join with a
+    // space, so a numbered list arrives as one run-on paragraph — which is the
+    // shape the 1.4% measurement was taken against.)
+    expect(render("1. first\n2. second").querySelector("ol")).toBeNull();
+    expect(render("1. first\n2. second").textContent).toBe("1. first 2. second");
+    expect(render("| a | b |").querySelector("table")).toBeNull();
+    expect(render("| a | b |").textContent).toBe("| a | b |");
+    expect(render("> quoted").querySelector("blockquote")).toBeNull();
+    expect(render("> quoted").textContent).toBe("> quoted");
+  });
+
+  test("EVERY LEAF IS A TEXT NODE — model text is never assigned as HTML", () => {
+    // The contract that makes this safe at all. The server strips controls and
+    // BIDI on the way out; this end is what makes `<script>` render as
+    // characters rather than parse.
+    const hostile = "<script>alert(1)</script> **<img src=x onerror=y>**";
+    const h = render(hostile);
+    expect(h.querySelector("script")).toBeNull();
+    expect(h.querySelector("img")).toBeNull();
+    expect(h.textContent).toContain("<script>alert(1)</script>");
+    for (const node of h.querySelectorAll("*")) {
+      for (const child of node.childNodes) {
+        expect(child.nodeType === 1 || child.nodeType === 3).toBe(true);
+      }
+    }
+  });
+});
+
+/**
+ * THE FOLD: the depth preference, the per-row override, and the measured clamp.
+ *
+ * `measureLiveClamps` is exercised DIRECTLY because happy-dom has no layout —
+ * `scrollHeight` is 0 for everything, which is exactly the "cannot measure"
+ * case the function is written to leave alone. The heights are stubbed so the
+ * decision it makes is testable without a browser; the browser pass that
+ * confirms the real geometry is the acceptance rig, not this file.
+ */
+describe("the sentence fold", () => {
+  const tall = Array.from({ length: 14 }, (_, i) => `- finding ${i + 1}`).join("\n");
+  const withTall = () =>
+    live([
+      session({
+        sessionId: "s1",
+        said: { text: tall, atIso: NOW_ISO, skipped: [], truncated: false },
+        agents: [],
+      }),
+    ]);
+  /** Give a clip a fake geometry, since happy-dom lays nothing out. */
+  const stub = (clip: HTMLElement, full: number, box: number): void => {
+    Object.defineProperty(clip, "scrollHeight", { value: full, configurable: true });
+    Object.defineProperty(clip, "clientHeight", { value: box, configurable: true });
+  };
+
+  test("the default depth clamps and carries its own line count", () => {
+    const panel = paint(withTall());
+    const clip = panel.querySelector<HTMLElement>(".live-say-clip")!;
+    expect(clip.classList.contains("clamped")).toBe(true);
+    // The sheet owns the arithmetic; the client owns the depth.
+    expect(clip.style.getPropertyValue("--say-lines")).toBe("8");
+    // No control until something has MEASURED an overflow — a clamp that turns
+    // out to fit must not leave a control that reveals nothing.
+    expect(panel.querySelector(".live-say-more")).toBeNull();
+  });
+
+  test("measuring adds the control only where the text really overflows", () => {
+    const panel = paint(withTall());
+    const clip = panel.querySelector<HTMLElement>(".live-say-clip")!;
+    stub(clip, 270, 133);
+    measureLiveClamps(panel);
+    expect(clip.classList.contains("clamped")).toBe(true);
+    expect(panel.querySelector(".live-say-more")!.textContent).toBe("▾ more");
+    // ...and where it does NOT overflow, the clamp is REMOVED rather than left
+    // to fade a sentence that fits.
+    const p2 = paint(withTall());
+    const c2 = p2.querySelector<HTMLElement>(".live-say-clip")!;
+    stub(c2, 100, 133);
+    measureLiveClamps(p2);
+    expect(c2.classList.contains("clamped")).toBe(false);
+    expect(p2.querySelector(".live-say-more")).toBeNull();
+    // A 2px TOLERANCE: a box whose content matches it to within sub-pixel
+    // rounding (11.5px x 1.45 is 16.675px) must not grow a permanent control.
+    const p3 = paint(withTall());
+    const c3 = p3.querySelector<HTMLElement>(".live-say-clip")!;
+    stub(c3, 134, 133);
+    measureLiveClamps(p3);
+    expect(p3.querySelector(".live-say-more")).toBeNull();
+  });
+
+  test("an unmeasurable DOM is left clamped rather than told it fits", () => {
+    // happy-dom reports 0 for both, which is the same answer a real browser
+    // gives before first layout. Stripping the clamp there would show the whole
+    // sentence for one frame on every poll; leaving it shows text with a control
+    // one measurement away, which is the safe failure.
+    const panel = paint(withTall());
+    const clip = panel.querySelector<HTMLElement>(".live-say-clip")!;
+    expect(clip.scrollHeight).toBe(0);
+    measureLiveClamps(panel);
+    expect(clip.classList.contains("clamped")).toBe(true);
+  });
+
+  test("the control opens THAT row only, and its state survives the poll", () => {
+    const panel = paint(withTall());
+    const clip = panel.querySelector<HTMLElement>(".live-say-clip")!;
+    stub(clip, 270, 133);
+    measureLiveClamps(panel);
+    panel.querySelector<HTMLElement>(".live-say-more")!.click();
+    const after = paint(withTall());
+    const openClip = after.querySelector<HTMLElement>(".live-say-clip")!;
+    expect(openClip.classList.contains("clamped")).toBe(false);
+    expect(after.querySelector(".live-say-more")!.textContent).toBe("▴ fewer lines");
+    expect(liveSayOpen.has("s1")).toBe(true);
+    // Clicking again folds it back.
+    after.querySelector<HTMLElement>(".live-say-more")!.click();
+    expect(liveSayOpen.has("s1")).toBe(false);
+  });
+
+  test("an expanded row whose sentence got SHORT loses its control and its state", () => {
+    // The fold key outlives the sentence: it is pruned by the session leaving
+    // the payload, while the text is replaced every 10s poll. So a row expanded
+    // when it ran to thirty lines would otherwise keep a "▴ fewer lines" control
+    // after the loop's next line is two words — a control that folds nothing.
+    const panel = paint(withTall());
+    const clip = panel.querySelector<HTMLElement>(".live-say-clip")!;
+    stub(clip, 270, 133);
+    measureLiveClamps(panel);
+    panel.querySelector<HTMLElement>(".live-say-more")!.click();
+    expect(liveSayOpen.has("s1")).toBe(true);
+    // Next poll: the same session, a two-word sentence.
+    const next = paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "ok", atIso: NOW_ISO, skipped: [], truncated: false },
+          agents: [],
+        }),
+      ]),
+    );
+    const shortClip = next.querySelector<HTMLElement>(".live-say-clip")!;
+    expect(shortClip.classList.contains("was-open")).toBe(true);
+    // A one-line box against an eight-line depth: nothing to fold.
+    stub(shortClip, 19, 19);
+    measureLiveClamps(next);
+    expect(next.querySelector(".live-say-more")).toBeNull();
+    expect(liveSayOpen.has("s1")).toBe(false);
+  });
+
+  test("the fold state is pruned when its session leaves the payload", () => {
+    liveSayOpen.add("s1");
+    liveSayOpen.add("ghost-session");
+    liveSayOpen.add("ag-1");
+    paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "still here", atIso: NOW_ISO, skipped: [], truncated: false },
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    // BOTH KINDS OF KEY are swept: a sentence's fold key is its session's id on
+    // a `main loop` row and its AGENT's on a subagent row, so a present-set of
+    // session ids alone would forget every expanded agent sentence each poll.
+    expect(liveSayOpen.has("s1")).toBe(true);
+    expect(liveSayOpen.has("ag-1")).toBe(true);
+    expect(liveSayOpen.has("ghost-session")).toBe(false);
+    liveSayOpen.clear();
+  });
+
+  test("the head's depth switch cycles, persists, and drops the per-row overrides", () => {
+    liveSayOpen.add("s1");
+    const panel = paint(withTall());
+    const depth = [...panel.querySelectorAll<HTMLElement>(".panel-head button")].find((b) =>
+      /lines/.test(b.textContent ?? ""),
+    )!;
+    expect(depth.textContent).toBe("8 lines");
+    depth.click();
+    expect(localStorage.getItem(LIVE_SAY_LINES_PREF)).toBe("all");
+    // THE OVERRIDES GO WITH IT: they are exceptions to a default, and once the
+    // reader moves the default they are answers to a question nobody is asking.
+    expect(liveSayOpen.size).toBe(0);
+    // "all" means no clamp at all.
+    const wide = paint(withTall());
+    expect(wide.querySelector(".live-say-clip")!.classList.contains("clamped")).toBe(false);
+    // RESTORE THE MODULE'S OWN COPY, not just the storage behind it. The depth
+    // is a module-scope `let` read once at import, so clearing `localStorage`
+    // alone would leave every test below this one running at "all" — and it
+    // would pass, silently, until one of them asserted a clamp.
+    localStorage.removeItem(LIVE_SAY_LINES_PREF);
+    resetLiveSayLines();
+    expect(paint(withTall()).querySelector(".live-say-clip")!.classList.contains("clamped")).toBe(
+      true,
+    );
+  });
+});
+
+/**
+ * THE BLOB CHIP: what a turn that was a payload and nothing else looks like.
+ *
+ * 18.0% of everything this panel draws is a fenced block with no prose under it.
+ * Before this PR those rows drew the payload itself, eight lines of JSON on the
+ * rows with the least to say; the skip removes it server-side and the chip is
+ * what says so, because "stated as a chip, never silently dropped" is the rule.
+ */
+describe("the skipped-payload chip", () => {
+  test("a payload-only turn is ONE chip and a plain statement", () => {
+    const panel = paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: {
+            text: "",
+            atIso: NOW_ISO,
+            skipped: [{ lang: "json", bytes: 812 }],
+            truncated: false,
+          },
+          agents: [],
+        }),
+      ]),
+    );
+    const clip = panel.querySelector<HTMLElement>(".live-say-clip")!;
+    expect(clip.querySelector(".say-blob")!.textContent).toBe("⟨json 812 B⟩");
+    expect(clip.textContent).toContain("no prose in this turn");
+    // AN EMPTY SENTENCE IS STILL A SENTENCE when there is a chip to draw: the
+    // row exists, which is the whole point of the skip.
+    expect(panel.querySelectorAll(".live-say").length).toBe(1);
+  });
+
+  test("a chip precedes the sentence it was hiding, on the same line", () => {
+    const panel = paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: {
+            text: "No unread emails worth notifying about.",
+            atIso: NOW_ISO,
+            skipped: [{ lang: "json", bytes: 2048 }],
+            truncated: false,
+          },
+          agents: [],
+        }),
+      ]),
+    );
+    const first = panel.querySelector<HTMLElement>(".live-say-clip p")!;
+    // Inside the first paragraph rather than above it: a chip on its own line
+    // would cost a line of the depth on every skipped row.
+    expect(first.firstElementChild!.className).toBe("say-blob");
+    expect(first.firstElementChild!.textContent).toBe("⟨json 2.0 KB⟩");
+    expect(first.textContent).toContain("No unread emails worth notifying about.");
+  });
+
+  test("an unlabelled block says its size and does not guess a language", () => {
+    const panel = paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "", atIso: NOW_ISO, skipped: [{ lang: "", bytes: 40 }], truncated: false },
+          agents: [],
+        }),
+      ]),
+    );
+    expect(panel.querySelector(".say-blob")!.textContent).toBe("⟨40 B⟩");
+  });
+
+  test("the tooltip says the server cut the text — the one reader of `truncated`", () => {
+    // The field was write-only until review found it: the renderer decides
+    // `pre.cut` from the TEXT (strictly better — a sentence can be truncated by
+    // the line cap with every fence closed), so the flag's real consumer is the
+    // hover box, where it saves the reader parsing an ellipsis the model may
+    // well have typed itself.
+    const say = (truncated: boolean): string => {
+      const panel = paint(
+        live([
+          session({
+            sessionId: "s1",
+            said: { text: "Ran the suite…", atIso: NOW_ISO, skipped: [], truncated },
+            agents: [],
+          }),
+        ]),
+      );
+      return panel.querySelector<HTMLElement>(".live-say")!.title;
+    };
+    expect(say(true)).toContain("cut short by the server");
+    // ...and an untruncated sentence ending in the model's OWN ellipsis does not
+    // claim to have been cut.
+    expect(say(false)).not.toContain("cut short");
+  });
+
+  test("a drag that selected text does not navigate the panel away", () => {
+    // The sentence used to be a two-line clamp; it is now a block containing
+    // `<code>` and a scrollable `<pre>` — content whose whole purpose invites
+    // selection. Without the guard, mousedown-drag-mouseup inside the prose
+    // fires a click on `.live-say[data-parent-row]` and routes the page away
+    // mid-copy.
+    const panel = paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "path is src/routes.ts", atIso: NOW_ISO, skipped: [], truncated: false },
+          agents: [agent({ agentId: "ag-1" })],
+        }),
+      ]),
+    );
+    const before = location.hash;
+    const sel = { isCollapsed: false };
+    const orig = globalThis.getSelection;
+    (globalThis as { getSelection?: unknown }).getSelection = () => sel;
+    try {
+      panel.querySelector<HTMLElement>(".live-say")!.click();
+      expect(location.hash).toBe(before);
+      // ...AND THE GUARD SITS BELOW THE CONTROLS, which is the half that was
+      // wrong first. Chrome does not collapse a selection on mousedown over a
+      // button, so with the guard at the top of the handler the exact sequence
+      // it exists for — select a path, then reach for the twisty or "▾ more" —
+      // had its first click eaten. A control must still fire while text is
+      // selected.
+      const twisty = panel.querySelector<HTMLElement>("[data-twisty]");
+      if (twisty) {
+        const openBefore = liveTreeOpen.get("s1");
+        twisty.click();
+        expect(liveTreeOpen.get("s1")).not.toBe(openBefore);
+      }
+      // A collapsed selection is an ordinary click and still routes.
+      sel.isCollapsed = true;
+      panel.querySelector<HTMLElement>(".live-say")!.click();
+      expect(location.hash).not.toBe(before);
+    } finally {
+      (globalThis as { getSelection?: unknown }).getSelection = orig;
+      location.hash = before;
+    }
+  });
+
+  test("the chip shares a line with a paragraph or a heading, and not with a list", () => {
+    const chipWith = (text: string): HTMLElement => {
+      const panel = paint(
+        live([
+          session({
+            sessionId: "s1",
+            said: {
+              text,
+              atIso: NOW_ISO,
+              skipped: [{ lang: "json", bytes: 9 }],
+              truncated: false,
+            },
+            agents: [],
+          }),
+        ]),
+      );
+      return panel.querySelector<HTMLElement>(".live-say-clip")!;
+    };
+    // A paragraph and a heading both take inline content, so the chip goes
+    // INSIDE and costs no line of the depth.
+    expect(chipWith("plain words").querySelector("p")!.firstElementChild!.className).toBe(
+      "say-blob",
+    );
+    expect(chipWith("## A heading").querySelector(".say-h")!.firstElementChild!.className).toBe(
+      "say-blob",
+    );
+    // A LIST cannot host it — a bare span prepended to a `<ul>` would sit
+    // outside every `<li>` — so the chips get their own line and that is what
+    // the markup says. Bullets lead 39.7% of served sentences and headings
+    // 36.2%, so this branch is the common case rather than the edge, which is
+    // what an earlier `nodeName === "P"` test got wrong.
+    const list = chipWith("- one\n- two");
+    expect(list.firstElementChild!.className).toBe("say-blobs");
+    expect(list.querySelector("ul")).not.toBeNull();
+    expect(list.querySelector("li")!.querySelector(".say-blob")).toBeNull();
+  });
+
+  test("two chips keep the order the server sent them in", () => {
+    const panel = paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: {
+            text: "words",
+            atIso: NOW_ISO,
+            skipped: [
+              { lang: "json", bytes: 1 },
+              { lang: "sh", bytes: 2 },
+            ],
+            truncated: false,
+          },
+          agents: [],
+        }),
+      ]),
+    );
+    // Inserting each chip before `firstChild` rather than before a fixed anchor
+    // reverses the run; this is the row that catches it.
+    expect([...panel.querySelectorAll(".say-blob")].map((n) => n.textContent)).toEqual([
+      "⟨json 1 B⟩",
+      "⟨sh 2 B⟩",
+    ]);
+  });
+
+  test("a blank sentence with NOTHING skipped still draws no line at all", () => {
+    // The other half of the contract, and the reason `liveSaid`'s trim test
+    // stays: an empty sentence is legal only when there is a chip in its place.
+    const panel = paint(
+      live([
+        session({
+          sessionId: "s1",
+          said: { text: "   ", atIso: NOW_ISO, skipped: [], truncated: false },
+          agents: [],
+        }),
+      ]),
+    );
+    expect(panel.querySelector(".live-say")).toBeNull();
   });
 });
 
@@ -3728,19 +4255,19 @@ describe("the narration preference", () => {
     live([
       session({
         sessionId: "s1",
-        said: { text: "Fanning out two reviewers.", atIso: NOW_ISO },
+        said: { text: "Fanning out two reviewers.", atIso: NOW_ISO, skipped: [], truncated: false },
         toolsThisTurn: 12,
         agents: [
           agent({
             agentId: "ag-1",
-            said: { text: "Reading livestate.ts.", atIso: NOW_ISO },
+            said: { text: "Reading livestate.ts.", atIso: NOW_ISO, skipped: [], truncated: false },
             toolCount: 9,
           }),
         ],
       }),
       session({
         sessionId: "s2",
-        said: { text: "Measuring the payload.", atIso: NOW_ISO },
+        said: { text: "Measuring the payload.", atIso: NOW_ISO, skipped: [], truncated: false },
         toolsThisTurn: 3,
         agents: [],
       }),

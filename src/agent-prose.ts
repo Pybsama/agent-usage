@@ -36,16 +36,35 @@ import { mapPool, PREVIEW_CONCURRENCY, resolveSourceFile, tailScan } from "./tra
  * Cap for a sentence on `/api/live`, whoever said it — the main loop (`said`)
  * or one of its subagents.
  *
- * Twice the tool tail's 120 (`TOOL_SUMMARY_MAX_CHARS`, `events.ts`) because the
- * two are different kinds of string: a tail is one scalar out of `tool_input`
- * and is already a fragment, while this is prose that has to survive being cut
- * and still read as a sentence. Held here rather than in `heartbeat.ts` since
- * nothing on the INGRESS side produces it — it is a display contract of the
- * panel, applied on the way out — and here rather than in `routes.ts`, where it
- * started, so the two sentences cannot end up capped differently: an agent's
- * line and its loop's line sit in the same column, one indented under the other.
+ * Held here rather than in `heartbeat.ts` since nothing on the INGRESS side
+ * produces it — it is a display contract of the panel, applied on the way out —
+ * and here rather than in `routes.ts`, where it started, so the two sentences
+ * cannot end up capped differently: an agent's line and its loop's line sit in
+ * the same column, one indented under the other.
+ *
+ * 1000 SINCE THE RENDERER (live-uniform PR 4), UP FROM 240, and the raise is the
+ * renderer's PR rather than the payload's because the two numbers were
+ * CO-DESIGNED and only ever made sense together. 240 was "about two rendered
+ * lines at this width", which is exactly why the shipped clamp was two lines:
+ * the cap existed to fit a cell that shared its line with the money rail. The
+ * prose owns its own line now and renders as a block, so the binding constraint
+ * moved from "how much fits beside the rail" to "how much a reader will read",
+ * which is what the depth preference governs on the client.
+ *
+ * MEASURED, over the 3,053 messages the panel actually draws (newest assistant
+ * line per session, 30 days): 88.1% exceed 240 characters and 61.6% exceed 1000.
+ * So the old cap bound on essentially everything and this one still bounds the
+ * majority — it is a ceiling on a pathological turn, not a promise that the
+ * whole message arrives. What the reader gets past it is the drill-down, which
+ * is where an untruncated message has always lived.
+ *
+ * THE PAYLOAD BOUND IS PER POLL AND IS UNCHANGED IN SHAPE: `MAX_AGENTS_PER_POLL`
+ * (32) bounds agent prose at `32 x cap` for the whole response, plus one
+ * sentence per live session. At 1000 that is ~32 KB of agent prose and ~1 KB per
+ * live session — accepted deliberately, and stated here so the next raise has to
+ * argue with a number.
  */
-export const SENTENCE_MAX_CHARS = 240;
+export const SENTENCE_MAX_CHARS = 1000;
 
 /**
  * How many LINES one sentence may carry — the companion bound to the char cap,
@@ -66,6 +85,30 @@ export const SENTENCE_MAX_CHARS = 240;
  * ONE. A cap tight enough to bind routinely (8 lines would cut 4.5% of main-loop
  * and 9.4% of agent sentences) is a rendering decision, and rendering is the
  * renderer's PR.
+ *
+ * STILL 16 AT CAP 1000, AND IT NOW EARNS ITS KEEP (live-uniform PR 4). Every
+ * figure above was measured inside the 240-char cut, where this cap was very
+ * nearly inert. Re-measured THROUGH THE SHIPPED PIPELINE — this cap, the raised
+ * char cap and the leading-fence skip together, over the 3,064 messages the
+ * panel draws — source lines run p50 6, p90 14, p99 23, deepest 46, and this cap
+ * is the DECIDING bound on **6.7%** of served sentences.
+ *
+ * AND "DECIDING" IS THE SAME SET AS "REMOVES CONTENT" HERE, measured rather than
+ * assumed: over the same corpus the cap changes the served text on 204 sentences
+ * and is the bound that fired on 204 — the same 6.7%. Review suggested the two
+ * differed (that it removed content from ~31% while deciding only 6.7%); running
+ * both counts says they do not, so the single figure stands for both readings.
+ *
+ * THAT NUMBER WAS WRONG ONCE AND THE WAY IT WAS WRONG IS WORTH KEEPING. The
+ * first measurement said 12.3%, taken by counting lines in `raw.slice(0, 1000)`
+ * — the cut WITHOUT the fence skip that ships in the same diff. It described a
+ * sanitizer that does not exist, and it was out by nearly 2x because the skip
+ * removes whole code blocks before this cap ever counts a line. Measure the
+ * pipeline, not a stage of it.
+ *
+ * It is deliberately NOT raised alongside the char cap: 16 is already twice the
+ * depth the client defaults to drawing, and the reader's route to whatever lies
+ * past it is the drill-down, not a taller panel.
  */
 export const SENTENCE_MAX_LINES = 16;
 
@@ -82,11 +125,18 @@ export const SENTENCE_MAX_LINES = 16;
  *     wants to draw a fade, a "…more", or close an open code fence needs to know
  *     that the text stops rather than ends, and the ellipsis inside the text is
  *     not something a renderer should have to parse back out.
- *   * `skipped` — ALWAYS `null` today, and deliberately shipped early. The
- *     leading-fence skip (drop a turn's opening code block and say what was
- *     dropped) is a later PR in this campaign; landing its field now means the
- *     client's payload type, the docs and the tests describe one shape from here
- *     on, instead of every consumer learning a second one in three weeks.
+ *   * `skipped` — the leading code blocks this sanitizer dropped in order to
+ *     FIND the sentence, in the order they appeared. LIVE SINCE live-uniform
+ *     PR 4; it shipped as a permanent `null` one PR earlier so the shape would
+ *     not have to migrate. `null` still means "the skip did not run" and `[]`
+ *     means "it ran and found nothing to drop" — the two are not the same
+ *     answer, and every row this server serves now says `[]` rather than `null`.
+ *
+ * A SENTENCE MAY BE EMPTY, AND ONLY WHEN `skipped` IS NOT (live-uniform PR 4).
+ * `text: "", skipped: [{lang: "json", bytes: 230}]` is the 18.0% of drawn turns
+ * that are a payload and nothing else: the row draws one chip saying what the
+ * turn was instead of eight lines of JSON, and the caller may NOT treat the
+ * empty string as "no sentence". Every other empty result is still `null`.
  */
 export interface LiveSentence {
   /** Sanitized prose, newlines preserved, capped by BOTH bounds above. */
@@ -110,19 +160,46 @@ export interface LiveSentence {
    */
   atIso: string;
   /**
-   * Code blocks dropped ahead of the text, newest-first — `null` until the
-   * fence-skip PR populates it, and `null` is not the same as `[]`: `[]` will
-   * mean "the skip ran and found nothing to drop".
+   * Code blocks dropped ahead of the text, in the order they appeared — see the
+   * header above for why `null` and `[]` are different answers.
    */
-  skipped: { lang: string; bytes: number }[] | null;
+  skipped: SkippedBlock[] | null;
   /** Content was removed at the end: a cap fired, or a walk-back did. */
   truncated: boolean;
+}
+
+/**
+ * ONE DROPPED CODE BLOCK, as the row's chip renders it: `⟨json 230 B⟩`.
+ *
+ * `lang` is the opening fence's info string, first word only, and `""` when the
+ * fence carried none — the chip then reads `⟨230 B⟩`, which is the honest thing
+ * to say about a block that did not label itself. It is NOT trusted as a
+ * language: it is model-authored text that goes into a text node like everything
+ * else here, and it is bounded (`SKIPPED_LANG_MAX_CHARS`) because nothing
+ * upstream bounds it.
+ *
+ * `bytes` is the UTF-8 size of the block's CONTENT — the fence lines themselves
+ * are markup this panel invented no reader for and are not counted. It is what
+ * the chip's "230 B" means, and the reason it is bytes rather than characters is
+ * that the number's whole job is to say how much data was there.
+ */
+export interface SkippedBlock {
+  lang: string;
+  bytes: number;
 }
 
 /** What `sanitizeProse` made of one raw string, before a stamp is attached. */
 export interface ProseCut {
   text: string;
   truncated: boolean;
+  /**
+   * The leading code blocks the skip dropped, in the order they appeared.
+   *
+   * ALWAYS AN ARRAY HERE, never `null`: this function always runs the skip, so
+   * "did not run" is not one of its answers. The `| null` lives on the WIRE
+   * (`LiveSentence.skipped`), where it describes a server that predates PR 4.
+   */
+  skipped: SkippedBlock[];
 }
 
 /**
@@ -173,7 +250,7 @@ const PROSE_CONTROLS =
  * (PARAGRAPH SEPARATOR) and U+0085 (NEL) are the fix round's addition, and they
  * are not pedantry: a browser breaks on U+2028 even under `white-space: normal`,
  * so 40 of them counted as ONE line against `SENTENCE_MAX_LINES` and then drew
- * 40 rows — defeating the line cap and the client's two-line clamp at once.
+ * 40 rows — defeating the line cap and the client's depth clamp at once.
  * Folded FIRST, so the cap counts the lines that will actually be rendered.
  */
 const LINE_BREAKS = /\r\n?|[\u0085\u2028\u2029]/g;
@@ -228,6 +305,151 @@ const BARE_FENCE_LINE = /^[ ]*(?:`{3,}[^`]*|~{3,}[^~]*)$/;
 
 /** A trailing run of one or two backticks — see `walkBackLine`'s fifth rule. */
 const TRAILING_TICKS = /`{1,2}$/;
+
+/**
+ * A fence line and its info string — `hasOpenFence`'s regex, VERBATIM.
+ *
+ * Shared rather than re-spelled, and that is the whole point: `hasOpenFence`
+ * decides whether the cut ended inside a block and this decides which block the
+ * skip drops, so a line the two disagree about is a block one of them thinks is
+ * closed and the other thinks is open. Both read `[ ]*` and a run of 3+ (NOT
+ * CommonMark's `[ ]{0,3}` — see `BARE_FENCE_LINE` for why all the fence-shaped
+ * rules here agree on that), and both apply the backtick rule below.
+ */
+const FENCE_LINE = /^[ ]*(`{3,}|~{3,})(.*)$/;
+
+/**
+ * Is this a fence OPENER, and what did it call itself?
+ *
+ * BACKTICKS ARE FORBIDDEN IN A BACKTICK FENCE'S INFO STRING, so ` ```a`b ` is
+ * ordinary prose and not an opener — `hasOpenFence` says exactly this, in these
+ * words, and the rule is repeated here rather than referenced because getting it
+ * wrong is silent: read as a fence, a line of prose containing three backticks
+ * would open a block that swallows the sentence underneath it. Tilde info
+ * strings have no analogue and take anything.
+ *
+ * `lang` is the info string's FIRST WORD, because CommonMark's info string is
+ * free text and only its first word has ever meant a language.
+ */
+function fenceOpener(line: string): { char: string; width: number; lang: string } | null {
+  const m = FENCE_LINE.exec(line);
+  if (!m) return null;
+  const run = m[1]!;
+  const rest = m[2]!;
+  const char = run[0]!;
+  if (char === "`" && rest.includes("`")) return null;
+  return { char, width: run.length, lang: rest.trim().split(/\s+/)[0] ?? "" };
+}
+
+/** Does this line CLOSE a block opened by `char` at `width`? */
+function fenceCloses(line: string, char: string, width: number): boolean {
+  const m = FENCE_LINE.exec(line);
+  if (!m) return false;
+  const run = m[1]!;
+  // Same character, no shorter than the opener, and nothing but spaces after —
+  // `hasOpenFence`'s closer test, restated for the same reason as the opener's.
+  return run[0] === char && run.length >= width && /^[ ]*$/.test(m[2]!);
+}
+
+/**
+ * How many dropped blocks one sentence reports, and how long a `lang` may be.
+ *
+ * FOUR IS FOUR MORE THAN THE CORPUS NEEDS, and that is the point of stating it:
+ * over the 3,053 messages the panel draws, 603 lead with a fence and **not one**
+ * leads with two — the maximum observed run is 1. So this bound never fires on
+ * real data and exists only so a hostile or pathological turn cannot put an
+ * unbounded array on an unauthenticated route.
+ *
+ * BLOCKS PAST THE BOUND ARE STILL SKIPPED — the skip is how the sentence is
+ * found — and their bytes are still reported, as ONE EXTRA aggregate entry with
+ * an empty `lang`. So the array is at most `SKIPPED_MAX + 1` long and the chip
+ * row reads `⟨json 2 B⟩ ⟨sh 1 B⟩ ⟨yaml 4 B⟩ ⟨txt 3 B⟩ ⟨9 B⟩`. The aggregate is a
+ * separate entry rather than a fold into the last named one, which is what a
+ * first draft did: folding lost the FOURTH block's language to describe blocks
+ * five and six, so a bound of four itemised three.
+ *
+ * The `lang` bound is the same argument at the other scale: an info string is
+ * model-authored text with nothing upstream capping it, and it lands in a chip
+ * about eight characters wide. It is cut with the same astral-pair guard the
+ * text cut uses — `slice` counts UTF-16 units, and a lone surrogate half renders
+ * as U+FFFD in the chip exactly as it would in the sentence.
+ */
+const SKIPPED_MAX = 4;
+const SKIPPED_LANG_MAX_CHARS = 16;
+
+/** Cut to `n` UTF-16 units without splitting a surrogate pair. See `cutProse`. */
+function sliceWhole(s: string, n: number): string {
+  if (s.length <= n) return s;
+  const cut = s.slice(0, n);
+  const lead = cut.charCodeAt(cut.length - 1);
+  return lead >= 0xd800 && lead <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+/**
+ * Drop the code blocks a turn OPENS with, and say what they were.
+ *
+ * WHY THIS IS NOT A RENDERER'S JOB, which is the whole argument for doing it
+ * here: `` ```json\n[…]\n``` `` followed by *"No unread emails worth notifying
+ * about"* has its sentence UNDERNEATH the payload, so a cap applied before the
+ * skip spends all 1000 characters on JSON and truncates away the only prose in
+ * the turn. The skip therefore runs BEFORE both caps, and the caps then bind on
+ * the prose the reader is actually going to read. Measured on the drawn corpus:
+ * 19.8% of turns open with a fence, and 18.0% of all drawn turns are a fenced
+ * block and NOTHING else.
+ *
+ * BLANK LINES BETWEEN BLOCKS ARE PART OF THE RUN, so `` ``` ``/blank/`` ``` ``
+ * is two skipped blocks rather than one block and a paragraph of nothing. Any
+ * other content stops the skip cold — including a heading, which is why a turn
+ * that opens `## Result` keeps its heading and its fence exactly as written.
+ *
+ * AN UNTERMINATED LEADING FENCE CONSUMES THE REST, and that is correct rather
+ * than lossy: the turn is one open code block, there is no sentence under it to
+ * find, and what the row draws is the chip. This is the case that makes the
+ * empty-`text`-with-non-empty-`skipped` result reachable, and it is why that
+ * result is a contract rather than an accident.
+ *
+ * THE COUNTED BYTES ARE THE CONTENT'S, not the block's: the fence lines are
+ * markup, and a reader asking "how much data was there" is not asking about
+ * three backticks. Counted on the text as it stands AFTER normalization, so the
+ * number describes what this server would have served, not what was on disk.
+ */
+function skipLeadingFences(text: string): { text: string; skipped: SkippedBlock[] } {
+  const lines = text.split("\n");
+  const skipped: SkippedBlock[] = [];
+  let i = 0;
+  for (;;) {
+    // Blank lines only count as part of the run if a fence follows them, so the
+    // index is advanced on a COPY until one does.
+    let j = i;
+    while (j < lines.length && !lines[j].trim()) j++;
+    if (j >= lines.length) break;
+    const open = fenceOpener(lines[j]!);
+    if (!open) break;
+    const lang = sliceWhole(open.lang, SKIPPED_LANG_MAX_CHARS);
+    j++;
+    const body: string[] = [];
+    while (j < lines.length) {
+      if (fenceCloses(lines[j]!, open.char, open.width)) {
+        j++;
+        break;
+      }
+      body.push(lines[j]!);
+      j++;
+    }
+    const bytes = new TextEncoder().encode(body.join("\n")).length;
+    if (skipped.length < SKIPPED_MAX) skipped.push({ lang, bytes });
+    else {
+      // PAST THE BOUND, THE BYTES STILL COUNT, in one extra aggregate entry —
+      // see `SKIPPED_MAX`. Dropping them would make the chip row an undercount
+      // with nothing on the row to say so, which is the silent truncation this
+      // codebase refuses everywhere else it caps a list.
+      if (skipped.length === SKIPPED_MAX) skipped.push({ lang: "", bytes: 0 });
+      skipped[SKIPPED_MAX]!.bytes += bytes;
+    }
+    i = j;
+  }
+  return { text: lines.slice(i).join("\n").replace(/^\n+/, ""), skipped };
+}
 
 /**
  * A last line that is one or two backticks and NOTHING else: what a char cut
@@ -424,6 +646,21 @@ export function sanitizeProse(
     .replace(/^\n+/, "");
   text = rtrimEdge(text);
   if (!text) return null;
+  // THE LEADING-FENCE SKIP RUNS BEFORE BOTH CAPS, and the order is the whole
+  // reason it lives on this side of the wire — see `skipLeadingFences`. A turn
+  // that opens with a payload has its sentence UNDER that payload, so capping
+  // first spends the budget on JSON and truncates away the only prose there was.
+  const lead = skipLeadingFences(text);
+  text = lead.text;
+  const skipped = lead.skipped;
+  // NOTHING BUT CODE IS A RESULT, NOT A NULL (live-uniform PR 4): 18.0% of drawn
+  // turns are a fenced block and nothing else, and the row draws a chip for them
+  // rather than eight lines of payload. Null stays reserved for "this actor has
+  // said nothing at all" — which, now that the skip can empty the text, has to
+  // be tested against BOTH halves rather than against the text alone.
+  if (!text) {
+    return skipped.length ? { text: "", truncated: false, skipped } : null;
+  }
   let truncated = false;
   const lines = text.split("\n");
   if (lines.length > maxLines) {
@@ -464,8 +701,17 @@ export function sanitizeProse(
     // distinction — see `walkBackAll`.
     text = walkBackAll(text, false) || text;
   }
-  if (!text) return null;
-  return { text: truncated ? appendTruncationMark(text) : text, truncated };
+  // Unreachable from the caps above (the blind slice floors them), and kept as
+  // the same belt-and-braces it has always been — but it must now answer the
+  // chip case too, or a turn whose payload was skipped and whose remaining prose
+  // somehow vanished would lose the one thing left to say about it. `truncated`
+  // is CARRIED rather than hardcoded false: reaching here means a cap or a
+  // walk-back consumed real prose, and a payload saying nothing was cut while
+  // the prose is gone is the branch lying on the one path it exists to cover.
+  if (!text) {
+    return skipped.length ? { text: "", truncated, skipped } : null;
+  }
+  return { text: truncated ? appendTruncationMark(text) : text, truncated, skipped };
 }
 
 /**
@@ -1061,9 +1307,16 @@ export class AgentProseReader {
       // exactly what the `statSync` catch above already does; the read side was
       // the half that did not.
       this.cache.delete(path);
+      // THE SENTENCE STILL COMES OUT, and this is where the blob-on-error fix
+      // actually lands. `scan` carries a payload chip found at a narrow rung
+      // past a wider rung's read failure — but this branch used to overwrite it
+      // with `null` unconditionally, so that carry was dead code and the served
+      // output was byte-identical to not having it. What is dropped on an error
+      // is the MEMO (above), never the answer: a chip this process really read
+      // is better than a blank row, and `errored` already stops it being cached.
       // NOT counted as a file read either: `filesRead` is "files actually
       // opened", and this one was not.
-      return { sentence: null, cached: false, opened: false, retried };
+      return { sentence, cached: false, opened: false, retried };
     }
     this.remember(path, { mtimeMs, size, agentId: t.agentId, sentence });
     return { sentence, cached: false, opened: true, retried };
@@ -1099,11 +1352,28 @@ export class AgentProseReader {
     path: string,
     t: AgentProseTarget,
   ): Promise<{ sentence: AgentSentence | null; retried: boolean; errored: boolean }> {
+    // THE BLOB SURVIVES A WIDER RUNG'S FAILURE. A read error stops the ladder (a
+    // wider window on an unreadable file is a second error, not a second
+    // chance), and a first draft returned `sentence: null` there — which threw
+    // away a payload chip rung 1 had already found, because the ONLY reason the
+    // ladder widened was that the blob is not a hit. Net effect was a row that
+    // drew nothing where the old code drew the payload. The blob is carried
+    // across rungs and spent if the ladder ends for any reason.
+    let blob: AgentSentence | null = null;
     for (const [i, bytes] of this.rungs.entries()) {
       const pass = await this.scanOnce(path, t, bytes);
-      if (pass.errored) return { sentence: null, retried: i > 0, errored: true };
+      blob = blob ?? pass.blob;
+      if (pass.errored) return { sentence: blob, retried: i > 0, errored: true };
+      // A BLOB IS NOT A HIT FOR THE LADDER'S PURPOSES (live-uniform PR 4), and
+      // this is the load-bearing half of "keep walking". `scanOnce` returns the
+      // payload-only turn it rejected, and if THAT ended the ladder here the
+      // rule would be inverted: an agent whose newest line is a JSON blob would
+      // stop at 32 KB and draw a chip, when the prose that justifies the whole
+      // "keep walking" argument is one rung further out. So only real prose,
+      // the whole file, or the last rung ends it — and the blob is spent at
+      // exactly that point and not before.
       if (pass.sentence || pass.wholeFile || i === this.rungs.length - 1) {
-        return { sentence: pass.sentence, retried: i > 0, errored: false };
+        return { sentence: pass.sentence ?? blob, retried: i > 0, errored: false };
       }
     }
     // Unreachable: `rungs` always holds at least the first window.
@@ -1115,13 +1385,25 @@ export class AgentProseReader {
     path: string,
     t: AgentProseTarget,
     bytes: number,
-  ): Promise<{ sentence: AgentSentence | null; wholeFile: boolean; errored: boolean }> {
+  ): Promise<{
+    sentence: AgentSentence | null;
+    /** The newest payload-only turn this pass rejected — see `scan`. */
+    blob: AgentSentence | null;
+    wholeFile: boolean;
+    errored: boolean;
+  }> {
     // A BOX rather than a bare `let`, for the reason `collectAgentPromptPreview`
     // needs an `as string` on its result: TypeScript narrows a `let` to its
     // initializer and does not un-narrow it for an assignment made inside a
     // callback, so the honest spelling of "the callback filled this in" is a
     // field, not a cast.
-    const out: { sentence: AgentSentence | null } = { sentence: null };
+    // `blob` is the SECOND box, and it is the fence-skip's whole cost on this
+    // side (live-uniform PR 4). See the rejection below for why an agent's
+    // payload-only turn is not allowed to end the walk on its own.
+    const out: { sentence: AgentSentence | null; blob: AgentSentence | null } = {
+      sentence: null,
+      blob: null,
+    };
     const scan = await tailScan(path, bytes, (line) => {
       const entry = parseEntry(line) as any;
       if (!entry) return false;
@@ -1173,12 +1455,45 @@ export class AgentProseReader {
       // cannot be parsed simply is not the sentence: the walk goes on to an
       // older one that can.
       if (typeof atIso !== "string" || !Number.isFinite(Date.parse(atIso))) return false;
-      // `skipped` is null here and everywhere else in this PR — the field lands
-      // with the shape so nothing has to migrate when the fence-skip fills it.
-      out.sentence = { text: one.text, atIso, skipped: null, truncated: one.truncated };
+      const found: AgentSentence = {
+        text: one.text,
+        atIso,
+        skipped: one.skipped,
+        truncated: one.truncated,
+      };
+      // A PAYLOAD-ONLY TURN DOES NOT END AN AGENT'S WALK (live-uniform PR 4),
+      // and this is the one place the two producers deliberately differ. The
+      // main loop's row has exactly one candidate — the newest assistant line —
+      // so its chip is the whole of what it can say. An agent reader is already
+      // walking backwards through its own transcript, and an agent's OLDER PROSE
+      // IS MORE USEFUL THAN ITS NEWEST PAYLOAD: "reading the four candidate
+      // files" beats `⟨json 812 B⟩` on a row whose whole job is to say what that
+      // agent is doing. So the blob is REMEMBERED (newest wins — the first one
+      // this backwards scan meets) and the walk continues; it is served only if
+      // the walk exhausts without finding prose, which is the difference between
+      // "this agent has said nothing but data" and "this agent's last line
+      // happened to be data".
+      //
+      // MEASURED, because rejecting more candidates is exactly what moves the
+      // window ladder (`rungs` above says so in as many words — "raising the cap
+      // does not change which entry the walk lands on; rejecting more candidates
+      // does"). Over 581 agent transcripts active in 14 days, at 2,905 simulated
+      // LIVE INSTANTS rather than at end-of-file: the rung this rule needs is
+      // unchanged on **every one of them** (0 changed). The ladder is untouched
+      // by this PR, and that is a measurement rather than an assumption.
+      if (!found.text) {
+        if (!out.blob) out.blob = found;
+        return false;
+      }
+      out.sentence = found;
       return true;
     });
-    return { sentence: out.sentence, wholeFile: scan.wholeFile, errored: scan.errored };
+    return {
+      sentence: out.sentence,
+      blob: out.blob,
+      wholeFile: scan.wholeFile,
+      errored: scan.errored,
+    };
   }
 
   /** Insert-or-refresh, evicting the least recently used entry past the bound. */

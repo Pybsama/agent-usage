@@ -249,28 +249,51 @@ export interface Limits {
  * `text` CAN NOW CONTAIN NEWLINES (the prose payload). The server stopped
  * flattening them — `sanitizeProse` in `agent-prose.ts` — because 88.3% of the
  * loop's newest lines and 99.6% of a subagent's carry one and the collapse was
- * destroying the structure before this end ever saw it. What that changed HERE,
- * with no renderer work at all: `.live-say` is a text node under a 2-line clamp,
- * so the on-row line is unchanged, and the line's `title` is an attribute where
- * newlines are NOT collapsed, so the hover box is now multi-line. Both are
- * intended; the row's own rendering of the structure is the renderer's PR.
+ * destroying the structure before this end ever saw it. THIS IS THE PR THAT
+ * RENDERS IT: `.live-say` is no longer a text node under a two-line clamp — it
+ * holds a `.live-say-clip` of real block elements built by `liveProseFragment`,
+ * clamped to the reader's chosen depth. The line's `title` still carries the
+ * SOURCE text, where newlines are not collapsed because an attribute does not
+ * collapse them, so the hover box remains the place the raw line survives
+ * whatever the renderer decided.
  *
- * `skipped` AND `truncated` ARE OPTIONAL HERE AND REQUIRED ON THE WIRE, which is
- * the one place this file's "required and `| null`" rule is deliberately not
- * applied. That rule exists so a field `routes.ts` stops emitting fails a
- * fixture rather than a reader, and it is worth its cost for fields something
- * RENDERS. Nothing on this end reads these two yet: making them required today
- * would put `skipped: null, truncated: false` into 33 payload fixtures to
- * describe fields no code path touches. The renderer PR that consumes
- * `truncated` makes them required in the same diff that gives them meaning.
+ * `skipped` AND `truncated` ARE REQUIRED SINCE live-uniform PR 4, which is the
+ * diff that gave them meaning — they shipped OPTIONAL for one PR precisely so
+ * this file's "required and `| null`" rule would not put `skipped: null,
+ * truncated: false` into 33 fixtures describing fields no code path touched.
+ *
+ * WHAT EACH IS ACTUALLY READ FOR, stated exactly, because an earlier draft of
+ * this paragraph claimed the renderer "closes an open fence on `truncated`" and
+ * it does not — `liveProseFragment` infers an unterminated fence from the TEXT,
+ * which is strictly better information (a sentence can be truncated by the line
+ * cap with every fence closed, and the flag cannot tell those apart):
+ *
+ *   * `skipped` draws the blob chips, and its emptiness decides whether an empty
+ *     `text` is a sentence at all (`liveSaid`).
+ *   * `truncated` is the TOOLTIP's, and only the tooltip's: it is what lets the
+ *     hover box say the server cut this text rather than leaving the reader to
+ *     parse an ellipsis that the model may well have typed itself. That is a
+ *     small consumer, and it is a real one — the field was write-only until this
+ *     was noticed in review.
+ *
+ * `text` MAY BE EMPTY, AND ONLY WHEN `skipped` IS NOT. A turn that was a code
+ * block and nothing else — 18.0% of what this panel draws — arrives as
+ * `{ text: "", skipped: [{lang: "json", bytes: 230}] }` and renders as one chip.
+ * `liveSaid` is the single place that judgement is made; nothing else may test
+ * `said.text` for emptiness and conclude there is no sentence.
  */
 export interface LiveSaid {
   text: string;
   atIso: string;
-  /** Fenced blocks the server dropped ahead of the text. Always null today. */
-  skipped?: { lang: string; bytes: number }[] | null;
+  /**
+   * Fenced blocks the server dropped ahead of the text, in the order they
+   * appeared. `[]` means the skip ran and found nothing; `null` means the skip
+   * did not run at all, which is only true of a server older than PR 4 and is
+   * why the field is nullable rather than merely possibly-empty.
+   */
+  skipped: { lang: string; bytes: number }[] | null;
   /** The server cut this text short — a cap fired, or a markup walk-back did. */
-  truncated?: boolean;
+  truncated: boolean;
 }
 // Mirrors the /api/live envelope (server.ts + livestate.ts). The LIVE layer is
 // the only panel that isn't retrospective: it is fed by status-line heartbeats
@@ -337,7 +360,8 @@ export interface LiveSession {
   toolSummary?: string | null;
   /**
    * The last thing this session's main loop SAID — the model's own words,
-   * server-sanitized and capped at 240 chars, its newlines now preserved (see
+   * server-sanitized and capped at `SENTENCE_MAX_CHARS` (1000), its newlines preserved and
+   * RENDERED since live-uniform PR 4 (see
    * `LiveSaid`) — with the instant it wrote them.
    *
    * Served for EVERY live session the server does not judge FOLDED (live-row v3
@@ -491,7 +515,7 @@ export interface LiveAgentRow {
   toolCount: number | null;
   /**
    * The last thing THIS SUBAGENT said, as the model wrote it —
-   * server-sanitized and capped at 240 chars, its newlines preserved since the
+   * server-sanitized and capped at `SENTENCE_MAX_CHARS` (1000), its newlines rendered since the
    * prose payload (see `LiveSaid`), with the instant it wrote it (live-row v3
    * PR 4).
    *
@@ -921,6 +945,15 @@ export function pruneLiveExpansion(l: Live): void {
   // shape of key that should not accumulate for the life of a tab.
   const hosts = new Set(l.hosts.map((h) => h.host));
   for (const host of liveReaperOpen) if (!hosts.has(host)) liveReaperOpen.delete(host);
+  // THE FOURTH SET (live-uniform PR 4), and it is keyed by BOTH kinds of id: a
+  // sentence's fold key is its session's id on a `main loop` row and its agent's
+  // on a subagent row, so the present-set it is swept against has to hold both
+  // or every expanded agent sentence would be forgotten on the next poll.
+  const sayKeys = new Set(present);
+  for (const h of l.hosts) {
+    for (const s of h.sessions) for (const a of s.agents ?? []) sayKeys.add(a.agentId);
+  }
+  for (const key of liveSayOpen) if (!sayKeys.has(key)) liveSayOpen.delete(key);
   // THE NARRATION LOG'S STATE USED TO BE PRUNED HERE TOO — five containers, a
   // fetch guard and a re-fetch marker. All of it went with the log itself
   // (live-row v3 PR 4): the sentence is on every row now, so the twisty that
@@ -1242,16 +1275,18 @@ function liveAgentsSummary(agents: LiveAgentRow[]): HTMLElement {
  * would do nothing at all. Each sentence therefore carries its OWN owner's
  * attribute, written here rather than by the caller.
  *
- * The text is appended as a TEXT NODE: it is model-authored prose arriving over
- * an unauthenticated route from another machine. The server sanitizes it and
- * caps it at 240 chars; this end renders it as characters and never as markup.
+ * EVERY LEAF IS A TEXT NODE: it is model-authored prose arriving over an
+ * unauthenticated route from another machine. The server sanitizes it and caps
+ * it at `SENTENCE_MAX_CHARS` (1000 since live-uniform PR 4); this end turns a
+ * small markdown subset into real ELEMENTS and never assigns it as markup — see
+ * `liveProseFragment`, which is where that contract lives.
  *
- * IT MAY NOW CONTAIN NEWLINES (the prose payload), and this function does not
- * yet do anything with them — the text node collapses them under the sheet's
- * 2-line clamp exactly as it collapsed the spaces they used to be. The `title`
- * below is the one place they show through today, because an attribute does NOT
- * collapse whitespace: the hover box goes multi-line. Deliberate, and the reason
- * the field became a shape (`LiveSaid`) rather than staying two strings.
+ * ITS NEWLINES ARE STRUCTURE NOW, not whitespace: the renderer splits on them to
+ * find paragraphs, bullets and fences. The `title` below carries the SOURCE
+ * text, which is the one place the raw line survives whatever the renderer
+ * decided — and it is multi-line because an attribute does not collapse
+ * whitespace. That is the reason the field became a shape (`LiveSaid`) rather
+ * than staying two strings.
  *
  * THE TOOLTIP IS THE LINE'S OTHER HALF, carrying what the line itself cannot:
  * the sentence's own CLOCK (a quotation with no timestamp is a claim about now,
@@ -1270,6 +1305,14 @@ function liveAgentsSummary(agents: LiveAgentRow[]): HTMLElement {
 interface SentenceOwner {
   /** `data-agent="<id>"`, or `data-parent-row` for the session and its loop. */
   agentId?: string;
+  /**
+   * This sentence's own fold key — the id `liveSayOpen` remembers it under.
+   *
+   * SUPPLIED BY THE CALLER because this function cannot derive it: an agent row
+   * has an `agentId` and a `main loop` row has nothing but its session, so the
+   * one identity both rows can offer comes from where they are built.
+   */
+  foldKey: string;
   /** "this session's own loop" / "this subagent" — the tooltip's subject. */
   who: string;
   /** Calls at or after the sentence: `toolsSince` on either payload, or null. */
@@ -1283,7 +1326,106 @@ function liveSentence(
   owner: SentenceOwner,
   nowMs: number,
 ): HTMLElement {
-  const line = el("div", { class: "live-say" }, said.text);
+  const line = el("div", { class: "live-say" });
+  // The fold key on the LINE as well as on the control, because the control does
+  // not exist yet on a clamped row — `measureLiveClamps` builds it, and this is
+  // where it reads which row it is building for.
+  line.dataset.sayKey = owner.foldKey;
+  // THE CLIP IS A SEPARATE ELEMENT FROM THE LINE, and it has to be: the fold
+  // control sits inside `.live-say` (so it inherits the row's indent and the
+  // hover) but OUTSIDE the clipped box (so it does not get clipped along with
+  // the text it exists to reveal).
+  const clip = el("div", { class: "live-say-clip" });
+  const skipped = said.skipped ?? [];
+  // ONE EXPRESSION FOR "NO TEXT", shared with `liveSaid` — which declares itself
+  // the single place that judgement is made, and then disagreed with this line:
+  // it admitted a sentence on `text.trim()` while this tested `!text`, so a
+  // `"   "` beside a non-empty `skipped` passed the gate and took the PROSE
+  // branch, rendering a blank paragraph with a chip and no "no prose" label. The
+  // server's `rtrimEdge` makes it unreachable today; the wire type admits an
+  // older server, and two spellings of one rule is how it becomes reachable.
+  if (!saidHasText(said)) {
+    // THE BLOB ROW: this turn was a payload and nothing else. One chip and a
+    // plain statement, deliberately NOT eight lines of JSON — 18.0% of what this
+    // panel draws lands here, and rendering the payload would spend most of the
+    // panel on the rows with the least to say.
+    const p = el("p", {});
+    for (const b of skipped) p.appendChild(liveSayBlob(b, true));
+    p.appendChild(el("span", { class: "live-tool" }, " no prose in this turn"));
+    clip.appendChild(p);
+  } else {
+    const md = liveProseFragment(said.text);
+    if (skipped.length) {
+      // THE SKIPPED PAYLOAD, STATED IN FRONT OF THE SENTENCE IT WAS HIDING.
+      // "What was skipped is stated as a chip, never silently dropped" is the
+      // rule.
+      //
+      // IT GOES INSIDE THE FIRST BLOCK WHEN THAT BLOCK TAKES INLINE CONTENT — a
+      // paragraph or a heading — so it shares their line instead of costing one
+      // of the depth. When the sentence opens with a LIST, a CODE BLOCK or a
+      // RULE it cannot: prepending to a `<ul>` would put a bare span outside any
+      // `<li>`, so the chips get their own leading line and that is stated
+      // rather than pretended. A first draft used `nodeName === "P"` alone and
+      // silently took the bare-sibling path for headings too, which is the
+      // common case rather than the edge — measured on what the panel draws,
+      // bullets lead 40.9% of messages and headings 34.8%.
+      const chips = el("div", { class: "say-blobs" });
+      for (const b of skipped) chips.appendChild(liveSayBlob(b, false));
+      const first = md.firstChild as HTMLElement | null;
+      const inlineHost =
+        first && (first.nodeName === "P" || (first as HTMLElement).className === "say-h");
+      if (inlineHost) {
+        // Against a FIXED anchor, not against `firstChild`: re-reading the first
+        // child each time inserts every chip ahead of the previous one and
+        // reverses the run.
+        const anchor = first!.firstChild;
+        while (chips.firstChild) first!.insertBefore(chips.firstChild, anchor);
+      } else {
+        md.insertBefore(chips, first);
+      }
+    }
+    clip.appendChild(md);
+  }
+  line.appendChild(clip);
+  // THE DEPTH AS A CUSTOM PROPERTY, not as a computed px height: the sheet
+  // multiplies it by the line height, so the clamp and the fade that has to line
+  // up with it agree by construction. (It IS an inline style — an earlier
+  // version of this comment said "an attribute rather than an inline style",
+  // which is the opposite of the line under it.)
+  //
+  // THE ARITHMETIC IS NOT STATED ONLY ONCE, and pretending otherwise would be
+  // the comment lying: `measureLiveClamps` has to decide whether an OPEN row
+  // would overflow, and an open row has no clamped box to read, so it recomputes
+  // `depth * 1.45 * fontSize` in JS. Those two constants are a second copy of
+  // the sheet's. They are load-bearing in both places and there is no cheap way
+  // to ask CSS for "the height this box would have had" — so the duplication is
+  // accepted and named here, rather than left for the next reader to discover
+  // by changing one of them.
+  const depth = liveSayLines();
+  const open = liveSayOpen.has(owner.foldKey);
+  if (depth !== Infinity) {
+    clip.style.setProperty("--say-lines", String(depth));
+    // AN OPEN ROW IS MARKED, NOT CLAMPED, so `measureLiveClamps` can check it
+    // too. The fold key outlives the sentence — it is pruned by the session
+    // leaving the payload, while the text is replaced every 10s poll — so a row
+    // expanded when it ran to thirty lines would otherwise keep its "▴ fewer
+    // lines" control after the loop's next line is two words: a control that
+    // folds nothing, which is exactly what the fade's own rule forbids.
+    clip.classList.add(open ? "was-open" : "clamped");
+  }
+  // THE FOLD CONTROL IS BUILT ONLY WHERE IT MEANS SOMETHING, which is here for
+  // an already-open row and in `measureLiveClamps` for one that turns out to
+  // overflow. The rejected alternative was to build it always and hide it,
+  // which is cheaper to measure and WRONG in a way that does not show on
+  // screen: `hidden` keeps an element in `textContent`, so every reader of
+  // `.live-say`'s text — this repo's own tests included — would silently get
+  // "…the sentence.▾ more". A control that is not offered should not be in the
+  // document.
+  if (open) {
+    const less = el("button", { type: "button", class: "live-say-more" }, "▴ fewer lines");
+    less.dataset.sayMore = owner.foldKey;
+    line.appendChild(less);
+  }
   if (owner.agentId !== undefined) line.dataset.agent = owner.agentId;
   else line.dataset.parentRow = "";
   const clauses: string[] = [];
@@ -1312,8 +1454,132 @@ function liveSentence(
     );
   }
   for (const t of owner.tail ?? []) clauses.push(t);
-  line.title = `${clauses.join(" — ")}: “${said.text}”`;
+  // THE TOOLTIP QUOTES WHAT THERE IS TO QUOTE. On a blob row there is no
+  // sentence, so quoting `said.text` would hover an empty pair of quotation
+  // marks over the one row whose whole content is "there were no words here";
+  // it says what the payload was instead.
+  const quoted = said.text
+    ? `: “${said.text}”${said.truncated ? " (cut short by the server)" : ""}`
+    : skipped.length
+      ? `: ${skipped.map((b) => `${b.lang || "data"}, ${liveSayBytes(b.bytes)}`).join(" + ")}, no prose`
+      : "";
+  line.title = `${clauses.join(" — ")}${quoted}`;
   return line;
+}
+
+/** `230 B` / `1.4 KB` — the chip's own size label. */
+function liveSayBytes(n: number): string {
+  return n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`;
+}
+
+/**
+ * ONE DROPPED CODE BLOCK, as a chip: `⟨json 230 B⟩`.
+ *
+ * `standalone` is whether this chip IS the row (a payload-only turn) or merely
+ * precedes a sentence, and it changes only the tooltip — the two cases are the
+ * same fact about the same block, and giving them two shapes would make the
+ * reader learn the difference twice.
+ */
+function liveSayBlob(b: { lang: string; bytes: number }, standalone: boolean): HTMLElement {
+  const chip = el(
+    "span",
+    { class: "say-blob" },
+    `⟨${b.lang ? `${b.lang} ` : ""}${liveSayBytes(b.bytes)}⟩`,
+  );
+  chip.title = standalone
+    ? "this turn was a data payload and no prose — open the session to read it"
+    : "a data payload came before this sentence and is not shown here";
+  return chip;
+}
+
+/**
+ * DECIDE WHICH SENTENCES ACTUALLY OVERFLOW, in ONE forced layout for the panel.
+ *
+ * WHY THIS IS NOT PER ROW. The obvious spelling is a `requestAnimationFrame` per
+ * sentence that reads its own `scrollHeight` and adds a class — which is what the
+ * prototype did, and it interleaves a READ and a WRITE per row on a panel that
+ * repaints every 10 seconds. Reading a geometry property after a style write
+ * forces layout, so N sentences cost N layouts. Here every read happens first
+ * and every write second, so the whole panel costs one.
+ *
+ * CLAMP ONLY WHAT OVERFLOWS. A two-line sentence under an eight-line depth must
+ * not grow a fade and a "▾ more" for nothing, and the only moment `scrollHeight`
+ * is the real unclamped height is before the class goes on — which is why the
+ * clamp is applied in `liveSentence` and REMOVED here when it turns out to be
+ * unnecessary, rather than added here. That ordering also means a browser that
+ * never runs this pass (or a test DOM with no layout) shows the clamped-but-
+ * unfaded shape, which is the safe failure: text hidden with a control to
+ * reveal it, never text silently cut with no control at all.
+ *
+ * A 2px TOLERANCE, because a clamped box whose content is exactly the clamp
+ * height differs from it by sub-pixel rounding on fractional line heights
+ * (11.5px x 1.45 is 16.675px) and would otherwise grow a permanent "▾ more" that
+ * reveals nothing.
+ *
+ * THE WRITE PASS BUILDS THE CONTROL, and that is deliberate rather than a
+ * shortcut: creating an element does not force layout, only READING geometry
+ * does, so building here costs nothing the batching was protecting. What it buys
+ * is that a row which does not overflow has no control in its DOM at all — see
+ * `liveSentence` for why a hidden one was the wrong answer.
+ */
+export function measureLiveClamps(root: ParentNode): void {
+  const clips = [...root.querySelectorAll<HTMLElement>(".live-say-clip.clamped, .live-say-clip.was-open")];
+  if (!clips.length) return;
+  // READ PASS, ALL OF IT BEFORE ANY WRITE. `scrollHeight` is 0 in a DOM with no
+  // layout engine (happy-dom, in this repo's tests); those rows are left exactly
+  // as rendered rather than being told they do not overflow, which would strip
+  // the clamp in a real browser that merely had not laid out yet.
+  //
+  // AN OPEN ROW HAS NO CLAMPED BOX TO COMPARE AGAINST — it is rendered full
+  // height on purpose — so its limit is computed from the same two numbers the
+  // sheet uses: the depth it would have been clamped to, times a 1.45 line.
+  const measured = clips.map((c) => {
+    const open = c.classList.contains("was-open");
+    const depth = Number(c.style.getPropertyValue("--say-lines")) || 8;
+    const fontPx = parseFloat(getComputedStyle(c).fontSize) || 11.5;
+    return {
+      clip: c,
+      open,
+      full: c.scrollHeight,
+      box: open ? depth * 1.45 * fontPx : c.clientHeight,
+    };
+  });
+  // WRITE PASS. Building an element does not force layout — only reading
+  // geometry does — so creating the control here costs nothing the batching was
+  // protecting, and it buys a DOM with no control on a row that does not need one.
+  for (const m of measured) {
+    if (!m.full || !m.box) continue;
+    const line = m.clip.parentElement as HTMLElement | null;
+    if (!line) continue;
+    const fits = m.full <= m.box + 2;
+    if (fits) {
+      // Nothing behind the control: drop the clamp, drop any control, and — for
+      // a row the reader had opened — forget the override, since the sentence it
+      // was made about is gone and a stale entry would re-open the next long one
+      // by itself.
+      m.clip.classList.remove("clamped");
+      if (m.open) {
+        line.querySelector(".live-say-more")?.remove();
+        if (line.dataset.sayKey) liveSayOpen.delete(line.dataset.sayKey);
+      }
+      continue;
+    }
+    if (m.open || line.querySelector(".live-say-more")) continue;
+    const key = line.dataset.sayKey;
+    if (!key) continue;
+    const more = el("button", { type: "button", class: "live-say-more" }, "▾ more");
+    more.dataset.sayMore = key;
+    line.appendChild(more);
+  }
+}
+
+/**
+ * Does this sentence have prose in it? The one spelling of "not blank", shared
+ * by `liveSaid` below and by `liveSentence`'s blob branch — see that branch for
+ * the divergence this exists to prevent.
+ */
+function saidHasText(said: LiveSaid): boolean {
+  return said.text.trim().length > 0;
 }
 
 /**
@@ -1340,7 +1606,279 @@ function liveSentence(
  */
 function liveSaid(said: LiveSaid | null | undefined): LiveSaid | null {
   if (!liveNarrationOn()) return null;
-  return said && said.text.trim() ? said : null;
+  if (!said) return null;
+  // A PAYLOAD-ONLY TURN IS A SENTENCE (live-uniform PR 4), and this is the one
+  // place that judgement is made. `text` is empty and `skipped` is not: the row
+  // draws `⟨json 230 B⟩ no prose in this turn` rather than nothing at all, which
+  // is 18.0% of what this panel draws. The trim test above still governs
+  // everything else, so a genuinely blank sentence is still no sentence.
+  if (saidHasText(said)) return said;
+  return said.skipped && said.skipped.length ? said : null;
+}
+
+// --- The narration block (live-uniform PR 4) ---------------------------------
+
+/**
+ * HOW MANY LINES OF A SENTENCE ARE DRAWN before it folds — a preference, stored
+ * beside `liveNarration` and read the same way.
+ *
+ * THE LITERAL TOKEN IS STORED, not a number, so `"all"` round-trips without a
+ * sentinel: a `99` in storage would have to be decoded back into "no clamp" on
+ * the way out, and the first reader to forget would clamp at 99 lines.
+ *
+ * DEFAULT 8, WHICH IS THE PRODUCT CALL, AND THE CORPUS SAYS IT FOLDS THE
+ * MAJORITY. Measured as RENDERED lines — which is what this clamps, and a
+ * different quantity from the server's line cap — over 200 real drawn sentences
+ * through the shipped renderer at a 1006px panel: p50 9.5 lines, p90 12.7, and
+ * **54.5%** run past eight. So on most rows the reader sees eight lines and a
+ * "▾ more", not the whole sentence.
+ *
+ * THAT IS THE CHOICE, NOT A MISS. The alternative to folding the majority is a
+ * panel whose ordinary state is one session per screen: the same corpus puts the
+ * median sentence at ~159px, so a depth generous enough to show p90 whole is
+ * ~212px of row before the identity line. Eight lines is where a sentence still
+ * reads as a paragraph and four sessions still fit on a laptop; everything past
+ * it is one click away per row, or one switch away for every row.
+ *
+ * IT IS NOT THE SERVER'S LINE CAP, and the two count different things: that one
+ * is 16 SOURCE lines (`SENTENCE_MAX_LINES`), this one is 8 RENDERED lines, and a
+ * hard-wrapped paragraph is many of the first and few of the second.
+ *
+ * A MODULE-SCOPE LET refreshed only by the control, for `liveNarrationOn`'s
+ * reason: the panel repaints every 10 s and this is read once per sentence.
+ */
+export const LIVE_SAY_LINES_PREF = "liveSayLines";
+const SAY_LINE_STEPS = ["2", "4", "8", "all"] as const;
+const SAY_LINES_DEFAULT = "8";
+let sayLinesToken: string = readSayLinesPref();
+
+function readSayLinesPref(): string {
+  const stored = readPref(LIVE_SAY_LINES_PREF);
+  // An unknown token is the default rather than a thrown error or a NaN clamp:
+  // storage is shared with other tabs and other versions of this app, and the
+  // honest answer to "8x" is the default, not a panel that draws nothing.
+  return stored !== null && (SAY_LINE_STEPS as readonly string[]).includes(stored)
+    ? stored
+    : SAY_LINES_DEFAULT;
+}
+
+/** The clamp depth in lines, or `Infinity` for "all". */
+export function liveSayLines(): number {
+  return sayLinesToken === "all" ? Infinity : Number(sayLinesToken);
+}
+
+/** The stored token, for the head control's label. */
+export function liveSayLinesToken(): string {
+  return sayLinesToken;
+}
+
+/** Advance to the next depth, wrapping — the head control's one gesture. */
+export function cycleLiveSayLines(): void {
+  const i = SAY_LINE_STEPS.indexOf(sayLinesToken as (typeof SAY_LINE_STEPS)[number]);
+  sayLinesToken = SAY_LINE_STEPS[(i + 1) % SAY_LINE_STEPS.length]!;
+  writePref(LIVE_SAY_LINES_PREF, sayLinesToken);
+}
+
+/**
+ * Re-read the stored depth into the module's own copy.
+ *
+ * FOR THE TESTS, and it exists because the alternative bit: this value is a
+ * module-scope `let` read once at import (`liveNarrationOn`'s pattern), so a
+ * suite that clicks the head control leaves every LATER test in the file running
+ * at whatever depth it landed on — clearing `localStorage` does not undo it,
+ * because nothing re-reads. That is a silent cross-test dependency: it passes
+ * until someone adds an assertion about clamping below the offending test.
+ */
+export function resetLiveSayLines(): void {
+  sayLinesToken = readSayLinesPref();
+}
+
+/**
+ * Which individual sentences the reader has expanded past the global depth.
+ *
+ * PER ROW, AND IT OVERRIDES THE HEAD RATHER THAN REPLACING IT: the head switch
+ * sets the DEFAULT depth for every row, and this set is the rows that have been
+ * opened out of it one at a time. A Set and not a Map because the default here
+ * IS uniform — every sentence starts at the global depth, so absent and folded
+ * mean the same thing (the distinction `liveTreeOpen` needs a Map for does not
+ * arise).
+ *
+ * Pruned in `pruneLiveExpansion` with the rest of the per-session state, for the
+ * same reason: `swapLivePanel` replaces every child on every poll, so state that
+ * is not pruned against the payload outlives the row it was about.
+ */
+export const liveSayOpen = new Set<string>();
+
+/**
+ * A `[label](url)`, a `**bold**` run, a `` `code` `` span or an `*em*` run,
+ * appended to `parent` as ELEMENTS AND TEXT NODES — never as HTML.
+ *
+ * RECURSIVE INTO bold/em, NOT INTO CODE. ``**`routes.ts:188`**`` is a real and
+ * common shape (the model bolds a file reference it has already backticked), and
+ * a flat pass renders it as bold text with the backticks still in it — which
+ * looks exactly like the leak this whole change removes. A code span's content
+ * is literal by definition, so it stays a leaf.
+ *
+ * `[label](url)` IS FIRST IN THE ALTERNATION so a bolded link resolves as a link
+ * rather than leaving its bracket text in the output.
+ */
+function liveProseInline(parent: Node, text: string): void {
+  const re = /(\[[^\]\n]+\]\([^)\s]+\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*\s][^*]*\*)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    let node: HTMLElement;
+    if (tok.startsWith("[")) {
+      // THE LABEL, NEVER A LINK. 13.6% of drawn messages carry `[text](url)`, so
+      // leaving the syntax raw is debris — but a panel polling every 10 seconds
+      // is not a place for model-authored click targets, and this is an
+      // unauthenticated route carrying another machine's model output. The label
+      // renders, the URL goes to the tooltip, and nothing navigates.
+      const split = tok.indexOf("](");
+      node = el("span", { class: "say-link" });
+      node.title = tok.slice(split + 2, -1);
+      liveProseInline(node, tok.slice(1, split));
+    } else if (tok.startsWith("**")) {
+      node = el("strong", {});
+      liveProseInline(node, tok.slice(2, -2));
+    } else if (tok.startsWith("`")) {
+      node = el("code", {});
+      node.textContent = tok.slice(1, -1);
+    } else {
+      node = el("em", {});
+      liveProseInline(node, tok.slice(1, -1));
+    }
+    parent.appendChild(node);
+    last = m.index + tok.length;
+  }
+  if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
+}
+
+/**
+ * THE MARKDOWN SUBSET THE CORPUS ASKED FOR, as a fragment of real elements.
+ *
+ * THE VOCABULARY IS DELIBERATELY SMALL and every item in it was measured on the
+ * text this function actually RECEIVES — after the leading-fence skip, which is
+ * not the same corpus as the raw message and matters for exactly one item:
+ *
+ *     construct        in the raw drawn message   in the served sentence
+ *     `**bold**`                 42.5%                    33.8%
+ *     `- bullet`                 40.9%                    39.7%
+ *     `# heading`                36.2%                    36.2%
+ *     `` `code` ``               25.4%                    24.6%
+ *     ``` fence                  21.1%                     1.3%
+ *     `[link](url)`              14.6%                    14.5%
+ *     `---`                      13.4%                    13.4%
+ *
+ * THE FENCE ROW IS THE INTERESTING ONE and it is why this table is here rather
+ * than the raw column alone: the skip takes the LEADING block, which is where
+ * almost all of them were, so fenced rendering serves 1.3% of sentences and not
+ * 21.1%. It stays in the vocabulary anyway — a fence that survives the skip is
+ * one the model put UNDER its prose, which is the case where the block is the
+ * point, and `` ``` `` is debris rather than harmless text if left unrendered.
+ *
+ * EXPLICITLY NOT BUILT: numbered lists (1.4%), tables (1.4%), blockquotes
+ * (0.3%), nested lists (0.0%) — all rare AND harmless as plain text, which is
+ * the pair that decides it. `` ``` `` and `---` are neither, which is why they
+ * are in.
+ *
+ * MODEL TEXT IS NEVER ASSIGNED AS HTML. Every leaf here is a text node, the same
+ * contract `el()` holds, and it is the reason this renders markdown rather than
+ * accepting any. The server sanitizes controls and BIDI on the way out; this end
+ * is what makes `<script>` render as five characters.
+ *
+ * AN UNTERMINATED FENCE IS A TRUNCATED ONE (`truncated` says so, and the text's
+ * ellipsis is not a parsing surface). It renders as code with the cut marked
+ * rather than being mashed into a paragraph — a cut can only ever be at the end,
+ * so there is nothing after it to swallow.
+ */
+export function liveProseFragment(text: string): DocumentFragment {
+  const out = document.createDocumentFragment();
+  const lines = text.split("\n");
+  let i = 0;
+  let para: HTMLElement | null = null;
+  let list: HTMLElement | null = null;
+  const flush = (): void => {
+    para = null;
+    list = null;
+  };
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (/^[ ]*(?:`{3,}|~{3,})/.test(line)) {
+      flush();
+      const open = /^[ ]*(`{3,}|~{3,})/.exec(line)![1]!;
+      const char = open[0]!;
+      const width = open.length;
+      i++;
+      const buf: string[] = [];
+      let closed = false;
+      while (i < lines.length) {
+        const m = /^[ ]*(`{3,}|~{3,})[ ]*$/.exec(lines[i]!);
+        if (m && m[1]![0] === char && m[1]!.length >= width) {
+          i++;
+          closed = true;
+          break;
+        }
+        buf.push(lines[i]!);
+        i++;
+      }
+      const pre = el("pre", closed ? {} : { class: "cut" });
+      pre.textContent = buf.join("\n").replace(/\s+$/, "");
+      out.appendChild(pre);
+      continue;
+    }
+    if (/^[ ]*-{3,}[ ]*$/.test(line)) {
+      flush();
+      out.appendChild(el("hr", {}));
+      i++;
+      continue;
+    }
+    if (!line.trim()) {
+      flush();
+      i++;
+      continue;
+    }
+    const h = /^#{1,6}[ ]+(.*)$/.exec(line);
+    if (h) {
+      // ONE WEIGHT FOR EVERY HEADING LEVEL. This is a sentence on a panel row,
+      // not a document: six sizes of heading inside eight lines of text is the
+      // markdown pretending the row is a page. The level is dropped and what
+      // survives is "this line is a heading", which is what it was for.
+      flush();
+      const head = el("div", { class: "say-h" });
+      liveProseInline(head, h[1]!);
+      out.appendChild(head);
+      i++;
+      continue;
+    }
+    const li = /^[ ]*[-*][ ]+(.*)$/.exec(line);
+    if (li) {
+      para = null;
+      if (!list) {
+        list = el("ul", {});
+        out.appendChild(list);
+      }
+      const item = el("li", {});
+      liveProseInline(item, li[1]!);
+      list.appendChild(item);
+      i++;
+      continue;
+    }
+    list = null;
+    if (!para) {
+      para = el("p", {});
+      out.appendChild(para);
+    } else {
+      // A soft line break inside one paragraph is a SPACE, which is what
+      // CommonMark says and what the model meant by wrapping its own prose.
+      para.appendChild(document.createTextNode(" "));
+    }
+    liveProseInline(para, line);
+    i++;
+  }
+  return out;
 }
 
 /**
@@ -1698,6 +2236,10 @@ function liveMainRow(
       liveSentence(
         said,
         {
+          // The loop's sentence folds under the SESSION's id: it is the one row
+          // on the block that has no id of its own, and `pruneLiveExpansion`
+          // already prunes session keys against the payload.
+          foldKey: s.sessionId,
           who: "this session's own loop",
           since: s.toolsSince,
           // THE LIVE TOOL, and the wait, as trailing clauses — the two things the
@@ -1955,6 +2497,8 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
         agentSaid,
         {
           agentId: a.agentId,
+          // An agent's own id, which is what `pruneLiveExpansion` sweeps it by.
+          foldKey: a.agentId,
           who: "this subagent",
           since: a.toolsSince,
           tail: running && a.toolName ? [`now on ${a.toolName}`] : [],
@@ -2119,6 +2663,20 @@ export function liveRow(
       toggleTwisty(twisty);
       return;
     }
+    // THE FOLD CONTROL, AND IT MUST BE TESTED BEFORE `[data-parent-row]` BELOW.
+    // The control is drawn INSIDE `.live-say`, which carries its owner's routing
+    // attribute — so `closest` matches both, and whichever branch runs first
+    // wins. Tested after the twisty and before the routing branches, exactly
+    // where this handler's stated rule puts it: "CONTROLS FIRST, then links. A
+    // control must never be a link, at any nesting depth."
+    const sayMore = t.closest<HTMLElement>("[data-say-more]");
+    if (sayMore?.dataset.sayMore) {
+      const key = sayMore.dataset.sayMore;
+      if (liveSayOpen.has(key)) liveSayOpen.delete(key);
+      else liveSayOpen.add(key);
+      liveRepaint();
+      return;
+    }
     if (t.closest("[data-more]")) {
       if (liveAgentsExpanded.has(s.sessionId)) liveAgentsExpanded.delete(s.sessionId);
       else liveAgentsExpanded.add(s.sessionId);
@@ -2131,6 +2689,24 @@ export function liveRow(
     // route the page behind it to the session's drill-down, and the reader would
     // come back from the terminal to a page they never navigated.
     if (t.closest("[data-attach]")) return;
+    // A DRAG THAT SELECTED TEXT IS NOT A CLICK — and it goes HERE, below every
+    // control and above every navigation branch, which is the whole subtlety.
+    // This row became worth selecting in live-uniform PR 4: the sentence used to
+    // be a two-line clamp and is now an eight-line block of `<code>` spans and a
+    // scrollable `<pre>` — paths, commands and error strings a reader copies.
+    // Without it, mousedown in the prose, drag, mouseup fires a click on
+    // `.live-say[data-parent-row]` and navigates the panel away mid-copy.
+    //
+    // ABOVE THE CONTROLS IS WHERE IT DOES NOT GO, and a first version put it
+    // there. Chrome does NOT collapse a selection on mousedown over a button, so
+    // the exact sequence this guard exists for — select a path out of the
+    // sentence, then reach for the twisty or "▾ more" — had its first click
+    // eaten. Verified with real `Input.dispatchMouseEvent`, not synthetic
+    // `.click()`, which collapses nothing and cannot see the bug.
+    // (`pipelineview.ts` gets away with the guard at the top because its handler
+    // is navigation-only. This one is not, and the ordering rule stated at the
+    // head of this handler — CONTROLS FIRST, then links — governs it too.)
+    if (globalThis.getSelection?.()?.isCollapsed === false) return;
     const agent = t.closest<HTMLElement>("[data-agent]");
     if (agent?.dataset.agent) {
       location.hash = sessionHash + "/agent/" + encodeURIComponent(agent.dataset.agent);
@@ -2930,6 +3506,44 @@ export function renderLivePanel(
     liveRepaint();
   };
   counts.append(narration);
+  // THE DEPTH SWITCH, beside the toggle it depends on and hidden with it: a
+  // control that sets how many lines of narration are drawn says nothing at all
+  // while narration is off, and leaving it there would be the panel offering a
+  // setting with no visible effect. It CYCLES rather than offering four buttons
+  // — the head is the one place on this panel that is not a row and it has ~40px
+  // to spend — and its label says the CURRENT depth while its tooltip says what
+  // the click will do, which is the opposite of the narration toggle beside it
+  // for a reason: that one is binary, so "what it will do" and "what is on" are
+  // the same word; this one has four states and needs to show which it is in.
+  if (liveNarrationOn()) {
+    counts.append(" · ");
+    const token = liveSayLinesToken();
+    const next = SAY_LINE_STEPS[(SAY_LINE_STEPS.indexOf(token as never) + 1) % SAY_LINE_STEPS.length]!;
+    const depth = el(
+      "button",
+      {
+        type: "button",
+        class: "live-narr-toggle",
+        title:
+          `each sentence is clamped to ${token === "all" ? "no limit" : `${token} lines`} — ` +
+          `click for ${next === "all" ? "all of it" : `${next} lines`}. A row that overflows ` +
+          "draws its own control to open just that one",
+      },
+      token === "all" ? "all lines" : `${token} lines`,
+    );
+    depth.onclick = (ev) => {
+      ev.stopPropagation();
+      cycleLiveSayLines();
+      // THE PER-ROW OVERRIDES GO WITH IT. They are exceptions to a default, and
+      // when the reader moves the default the exceptions are answers to a
+      // question that is no longer being asked — leaving them means switching to
+      // "all lines" and finding rows that are still individually expanded, with
+      // a "▴ fewer lines" control that folds them BELOW everything around them.
+      liveSayOpen.clear();
+      liveRepaint();
+    };
+    counts.append(depth);
+  }
   head.append(el("h2", {}, "Live sessions"), counts);
   panel.append(head);
 
@@ -3187,6 +3801,22 @@ export function renderLivePanel(
         `unmapped sender${l.unaliasedHosts.length > 1 ? "s" : ""}: ${l.unaliasedHosts.join(", ")} — add config.hostAliases`,
       ),
     );
+  }
+  // THE CLAMP MEASUREMENT, SCHEDULED HERE RATHER THAN AT THE CALL SITES. This
+  // panel is built in one place and inserted in two (`webclient.ts`'s route
+  // render and its 10s repaint), and both append synchronously — so a frame
+  // later the tree is in the document and `scrollHeight` means something, which
+  // it does not at this line. Scheduling it here is what keeps the two call
+  // sites from having to know the sentence has a measured state at all.
+  //
+  // `isConnected` IS THE GUARD, not an optimization: `renderLivePanel`'s result
+  // is dropped on the floor by some callers (a panel built for a payload that
+  // was replaced before the frame ran), and measuring a detached tree reads
+  // zeroes and would strip every clamp on the page it never joined.
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => {
+      if (panel.isConnected) measureLiveClamps(panel);
+    });
   }
   return panel;
 }

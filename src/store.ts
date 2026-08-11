@@ -4167,12 +4167,21 @@ export class SqliteStore
    *
    * Only the WINNERS' text is fetched, by rowid, and CLIPPED to 4096 BYTES:
    * unclipped, this join materialized 470 KB-1.17 MB per request at panel scale
-   * to deliver ≤240 chars of survivors. The clip goes through BLOB rather than
-   * `substr(text, …)` because SQLite's TEXT string functions stop at the first
-   * NUL, which would truncate a NUL-bearing line instead of leaving that NUL
-   * for the caller's sanitizer to turn into a space (no corpus row holds one;
-   * this keeps a contract, it does not chase a case). 4096 bytes is ≥1024 chars
-   * at UTF-8's worst, so a sequence cut in half is always past the 240 cap.
+   * to deliver a few hundred chars of survivors. The clip goes through BLOB
+   * rather than `substr(text, …)` because SQLite's TEXT string functions stop at
+   * the first NUL, which would truncate a NUL-bearing line instead of leaving
+   * that NUL for the caller's sanitizer to turn into a space (no corpus row
+   * holds one; this keeps a contract, it does not chase a case).
+   *
+   * 4096 IS NOW A ~4x MARGIN, NOT A ~17x ONE, and it survived the raise on a
+   * measurement rather than on its original arithmetic. That arithmetic was
+   * "4096 bytes is ≥1024 chars at UTF-8's worst, so a cut sequence is always
+   * past the 240 cap"; live-uniform PR 4 raised the cap to 1000 and added a
+   * leading-fence skip, so the clip now has to hold a payload the reader never
+   * sees PLUS 1000 chars of the prose underneath it. Re-measured over the 3,053
+   * messages the panel draws: **0** rows deliver less prose than the cap would
+   * take, and the largest leading block is 6,365 B against a 8 KB ingest
+   * ceiling. Raise this the next time either number moves.
    *
    * The key is `timestamp ! zero-padded id`, and the id is read back off the
    * END of the string (`substr(…, -19)`), so the decode depends on neither the

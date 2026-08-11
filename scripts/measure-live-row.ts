@@ -35,12 +35,14 @@
 // ellipsis, and counting it would report every healthy panel as broken. It is
 // measured and printed, never added up.
 //
-// NEITHER IS THE SENTENCE'S TWO-LINE CLAMP, on exactly the same logic, and the
+// NEITHER IS THE SENTENCE'S DEPTH CLAMP, on exactly the same logic, and the
 // `clamp` column exists so that exemption is a measured number rather than an
-// unexamined one. `-webkit-line-clamp: 2` is the sentence's designed elastic
-// behaviour — it cuts in HEIGHT, the full text is in the line's own tooltip,
-// and the corpus deliberately carries a 240-character (cap-length) sentence so
-// the column is exercised at every width. Reported for eyes; never summed. A
+// unexamined one. Since live-uniform PR 4 that clamp is a max-height on
+// `.live-say-clip` at the reader's chosen depth (default 8 rendered lines) — it
+// cuts in HEIGHT, the row grows its own "more" control when it engages, the full
+// source text is in the line's own tooltip, and the corpus deliberately carries
+// a cap-length sentence (built from `SENTENCE_MAX_CHARS`, not typed) so the
+// column is exercised at every width. Reported for eyes; never summed. A
 // HORIZONTAL clip on the same node is a different thing — that is the layout
 // failing rather than the design engaging — and it still counts.
 //
@@ -101,6 +103,61 @@ export {};
 import { optionalArg } from "./argv";
 import type { Live, LiveHost, LiveSession } from "../src/liveview";
 import { SPLIT_MAX, SPLIT_MIN, clampSplit } from "../src/split";
+import { SENTENCE_MAX_CHARS, SENTENCE_MAX_LINES } from "../src/agent-prose";
+
+/**
+ * A sentence of EXACTLY `SENTENCE_MAX_CHARS`, built rather than typed.
+ *
+ * The literal it replaces was 240 characters and was captioned "exactly
+ * SENTENCE_MAX_CHARS, the longest string the server can ever serve" — true when
+ * written and false the moment live-uniform PR 4 raised the cap to 1000, which
+ * left the clamp column measuring a sentence 24% of the size it claims. Built
+ * from the constant, it cannot drift again.
+ *
+ * REAL SHAPE, not padding: blocks and newlines, because the depth clamp counts
+ * RENDERED lines and a single run-on paragraph folds to a handful of them. The
+ * tail is trimmed to land on the cap exactly, then given the server's own
+ * ellipsis, since a cap-length sentence is a cut one by definition.
+ */
+function capLengthSentence(): string {
+  // BOTH CAPS, NOT ONE. `sanitizeProse` applies `SENTENCE_MAX_LINES` BEFORE the
+  // char cap, so the longest string the server can put in this field is the
+  // longest that satisfies both \u2014 and a first version of this function honoured
+  // only the char cap and produced 19 lines, a shape no row can ever hold. The
+  // lines are therefore long rather than numerous.
+  const lines = [
+    "--overnight already exists and does most of this, so before adding a flag:",
+    "",
+    "- what it skips is the handoff pause, never the closing gate itself, and",
+    "  the difference is the whole question a reader of this row has to answer",
+    "- whether the split check still halts an unattended run at its own next",
+    "  merge, which is the part the flag would quietly change for every repo",
+    "- the ledger parses these phrases, so a wording change is a code change",
+    "  in `pipeline-markers.ts` and has to land in the same sitting as the skill",
+    "- and the closing gate has to enumerate every landed PR with its reviewer",
+    "  mechanism, which is the line that makes an unattended run auditable",
+    "- measured over the last four campaigns, the pause cost 11 minutes total",
+    "  against the 40 it saves when a reviewer disagrees with the plan's frame",
+  ];
+  let out = lines.join("\n");
+  // Land on the cap EXACTLY: pad the last line if short, trim it if long, then
+  // give it the server's own ellipsis, since a cap-length sentence is a cut one.
+  if (out.length < SENTENCE_MAX_CHARS - 1) {
+    out += "x".repeat(SENTENCE_MAX_CHARS - 1 - out.length);
+  }
+  out = out.slice(0, SENTENCE_MAX_CHARS - 1) + "\u2026";
+  // ASSERTED, NOT HOPED. This fixture's whole job is to be the biggest thing the
+  // panel can be asked to draw; one that quietly is not makes every clamp number
+  // in the table below a measurement of the wrong question.
+  const lineCount = out.split("\n").length;
+  if (out.length !== SENTENCE_MAX_CHARS || lineCount > SENTENCE_MAX_LINES) {
+    throw new Error(
+      `capLengthSentence: ${out.length} chars / ${lineCount} lines \u2014 the server caps at ` +
+        `${SENTENCE_MAX_CHARS} / ${SENTENCE_MAX_LINES}, so this fixture is not a shape it can serve`,
+    );
+  }
+  return out;
+}
 
 const base = optionalArg("--base") ?? "http://127.0.0.1:8787";
 const cdpPort = Number(optionalArg("--port") ?? 9223);
@@ -255,7 +312,7 @@ const LIVE_FIXTURE: Live = {
               "disagree in one place only, and I have written that up rather than " +
               "changing either.",
             atIso: iso(1_690_000),
-            skipped: null,
+            skipped: [],
             truncated: false,
           },
           toolsSince: null,
@@ -287,7 +344,7 @@ const LIVE_FIXTURE: Live = {
               "PR, then I will re-run the ledger backfill and check the two tables " +
               "agree.",
             atIso: iso(90_000),
-            skipped: null,
+            skipped: [],
             truncated: false,
           },
           toolsSince: 7,
@@ -314,7 +371,7 @@ const LIVE_FIXTURE: Live = {
                   "captured before the panel had painted. Lengthening the waits " +
                   "fixed it.",
                 atIso: iso(120_000),
-                skipped: null,
+                skipped: [],
                 truncated: false,
               },
               toolsSince: 4,
@@ -344,7 +401,7 @@ const LIVE_FIXTURE: Live = {
               said: {
                 text: "Re-running the suite with the fixture the reviewer asked for.",
                 atIso: iso(300_000),
-                skipped: null,
+                skipped: [],
                 truncated: false,
               },
               toolsSince: 64,
@@ -411,7 +468,7 @@ const LIVE_FIXTURE: Live = {
               "Now let me check whether the read-side age-out really fires for an " +
               "agent that has gone quiet.",
             atIso: iso(45_000),
-            skipped: null,
+            skipped: [],
             truncated: false,
           },
           toolsSince: 3,
@@ -433,7 +490,7 @@ const LIVE_FIXTURE: Live = {
               said: {
                 text: "The cold-ring guard is the half that was missing; measuring it now.",
                 atIso: iso(60_000),
-                skipped: null,
+                skipped: [],
                 truncated: false,
               },
               toolsSince: 2,
@@ -481,7 +538,7 @@ const LIVE_FIXTURE: Live = {
               "Restarting the dashboard, then I will diff v2 against v3 on the same " +
               "window.",
             atIso: iso(3_700_000),
-            skipped: null,
+            skipped: [],
             truncated: false,
           },
           toolsSince: 0,
@@ -524,13 +581,14 @@ const LIVE_FIXTURE: Live = {
           // a tool tail. It is a treeless session, so its sentence goes on the
           // PARENT line at 26px.
           //
-          // AND IT CARRIES THE CAP-LENGTH SENTENCE — EXACTLY 240 CHARACTERS,
+          // AND IT CARRIES THE CAP-LENGTH SENTENCE — exactly
           // `SENTENCE_MAX_CHARS`, the longest string the server can ever serve
-          // in this field. Without one in the corpus the two-line clamp was
-          // never exercised at any width and the harness's clamp column would
-          // have been all zeroes on every arm, which is the same blindness as
-          // not measuring it. (Count it before editing this string; a 239 or a
-          // 241 measures a different question.)
+          // in this field, BUILT FROM THE CONSTANT (`capLengthSentence`) rather
+          // than typed. Without one in the corpus the depth clamp is never
+          // exercised at any width and the harness's clamp column is all zeroes
+          // on every arm, which is the same blindness as not measuring it — and
+          // a hand-typed literal delivers exactly that the first time the cap
+          // moves, which is what happened at 240.
           //
           // AND IT CARRIES THE REAL SHAPE OF ONE, since the prose payload's fix
           // round. A 240-character sentence is a CUT one by definition, so it
@@ -538,21 +596,45 @@ const LIVE_FIXTURE: Live = {
           // it has newlines in it, because 88.3% of main-loop sentences and
           // 99.6% of agent ones do now that `sanitizeProse` stops flattening
           // them. The first version of this fixture was patched mechanically —
-          // `skipped: null, truncated: false` appended, one line, no breaks —
+          // `skipped: [], truncated: false` appended, one line, no breaks —
           // and `dashboard.md` bills this corpus as "the exact wire shape",
           // which it then was not: the clamp column was measuring a paragraph
           // the server cannot produce.
           said: {
-            text:
-              "--overnight already exists and does most of this, so before adding a flag:\n\n" +
-              "- what it skips: the handoff pause or the closing gate\n" +
-              "- whether the split check still halts an unattended run at its own next\n" +
-              "  merge, which is the whole question\u2026",
+            text: capLengthSentence(),
             atIso: iso(920_000),
-            skipped: null,
+            skipped: [],
             truncated: true,
           },
           toolsSince: 1,
+        }),
+        // THE PAYLOAD-ONLY ROW (live-uniform PR 4), which is 18.0% of what this
+        // panel draws and could not be produced by this corpus at all until the
+        // skip shipped. It earns its place on WIDTH, not novelty: the chip is a
+        // "white-space: nowrap" element with its own border and margin sitting
+        // where prose would otherwise wrap, so it is a real contributor on a
+        // 393px row and the one row shape whose sentence cannot ellipsise.
+        sess({
+          sessionId: "00000009-0000-4000-8000-000000000009",
+          // A SHORT project on purpose: this row is here to measure the CHIP,
+          // and reusing the corpus's one already-clipping project name would
+          // score the same identity defect twice and say nothing new about it.
+          project: "/Users/rune/source/private/mimir",
+          title: "Reconcile the September invoice batch",
+          model: "Opus 5 (1M context)",
+          contextPct: 22,
+          sessionCostUSD: 0.61,
+          burnPerHour: 2.1,
+          toolName: "Bash",
+          toolSummary: "jq . batch.json",
+          toolsThisTurn: 4,
+          said: {
+            text: "",
+            atIso: iso(60_000),
+            skipped: [{ lang: "json", bytes: 8124 }],
+            truncated: false,
+          },
+          toolsSince: 2,
         }),
         sess({
           sessionId: "00000005-0000-4000-8000-000000000005",
@@ -576,7 +658,7 @@ const LIVE_FIXTURE: Live = {
           said: {
             text: "Clearing the stale build cache before re-running the rounding suite.",
             atIso: iso(130_000),
-            skipped: null,
+            skipped: [],
             truncated: false,
           },
           toolsSince: 0,
@@ -643,7 +725,7 @@ const SHIM = `
  * this panel to read.
  *
  * AND ONE THING IS MEASURED BUT NOT COUNTED: `sayOverflow`, the sentence running
- * past its two-line clamp. See the note beside it — the clamp is the sentence's
+ * past its depth clamp. See the note beside it — the clamp is the sentence's
  * designed elastic behaviour, the same exemption the title's ellipsis and the
  * launch label's already get, so it is reported for eyes rather than scored.
  * A horizontal clip on the same node still counts.
@@ -719,21 +801,29 @@ const MEASURE = `
       // win as five new defects.
       const projClipped = !!proj && !proj.classList.contains("repeat") && clipped(proj);
       const tailClipped = clipped(tail);
-      const sayClipped = clipped(say);
-      // THE CLAMP, REPORTED AND NEVER COUNTED — the sentence running past its
-      // second line. It is measured on the VERTICAL axis because that is the
-      // axis the clamp works on: "-webkit-line-clamp: 2" cuts the box at two
-      // lines, so a longer sentence overflows in HEIGHT, not in width, and the
-      // horizontal check above cannot see it at all.
-      // WHY IT IS NOT A DEFECT: the two-line clamp is the sentence's DESIGNED
+      // THE CLIP IS THE MEASURED NODE, NOT ".live-say" (live-uniform PR 4). The
+      // clamp moved onto a child — ".live-say-clip.clamped" carries the
+      // max-height and the overflow, while ".live-say" declares neither — so
+      // both checks below read the clip when there is one. Measuring the old
+      // node did not FAIL, which is the dangerous part: a block with visible
+      // overflow has scrollHeight === clientHeight, so the clamp column printed
+      // 0 on every row at every width and looked like a clean panel.
+      const clip = say ? say.querySelector(":scope > .live-say-clip") : null;
+      const sayBox = clip || say;
+      const sayClipped = clipped(sayBox);
+      // THE CLAMP, REPORTED AND NEVER COUNTED — the sentence running past the
+      // reader's chosen depth. Measured on the VERTICAL axis because that is the
+      // axis the clamp works on: the clip's max-height cuts the box at
+      // "--say-lines" lines, so a longer sentence overflows in HEIGHT, not in
+      // width, and the horizontal check above cannot see it at all.
+      // WHY IT IS NOT A DEFECT: the depth clamp is the sentence's DESIGNED
       // elastic behaviour, exactly as the ellipsis is the title's and the launch
       // label's — those are already reported-not-counted here for the same
-      // reason. The 240-char server cap is ~1 line at 1006px and ~2 at 780px, so
-      // the clamp is the floor under a phone rather than a routine cut, and the
-      // full text is in the line's own tooltip whatever it does. What IS a
-      // defect is a HORIZONTAL clip, which means the layout failed rather than
+      // reason. The row grows its own "more" control when it engages, and the
+      // full source text is in the line's own tooltip whatever it does. What IS
+      // a defect is a HORIZONTAL clip, which means the layout failed rather than
       // the design engaging: that is "sayClipped" above and it still counts.
-      const sayOverflow = !!say && say.scrollHeight > say.clientHeight + 1;
+      const sayOverflow = !!sayBox && sayBox.scrollHeight > sayBox.clientHeight + 1;
       if (starved) defects++;
       if (projClipped) defects++;
       if (tailClipped) defects++;
@@ -1360,7 +1450,7 @@ try {
           `${pad(row.hasTail ? (row.tailClipped ? "CLIPPED" : "ok") : "—", 10)}` +
           `${pad(row.hasSay ? (row.sayClipped ? "CLIPPED" : "ok") : "—", 10)}` +
           // REPORTED, NEVER SUMMED — the clamp doing its job, not a failure.
-          `${pad(row.hasSay ? (row.sayOverflow ? "over-2ln" : "fits") : "—", 10)}` +
+          `${pad(row.hasSay ? (row.sayOverflow ? "folded" : "fits") : "—", 10)}` +
           `${pad(row.titleEllipsis || row.labelEllipsis ? "ellipsis" : "ok", 10)}` +
           `${pad(row.chips ? String(row.chips) : "—", 6)}`,
       );

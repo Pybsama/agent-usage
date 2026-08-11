@@ -1253,10 +1253,51 @@ export const stylesheet = `
   .row-top:has(> :only-child) { grid-template-columns: 1fr; }
   /* The one cost of pairing two variable-height panels: a burst of sessions
      would otherwise stretch the row — and with it the chart — to whatever LIVE
-     is that minute. It scrolls inside itself instead. The cap is generous
-     enough that the common 2-4 sessions never reach it, and only applies where
-     the pairing exists: on a narrow screen the row is a stack and the panel is
-     free to be as tall as it likes. */
+     is that minute. It scrolls inside itself instead. It only applies where the
+     pairing exists: on a narrow screen the row is a stack and the panel is free
+     to be as tall as it likes.
+
+     STILL 460 AFTER THE RENDERER (live-uniform PR 4), AND THE PROMISE THIS CAP
+     USED TO CARRY IS RETIRED RATHER THAN RESTATED. It read "generous enough that
+     the common 2-4 sessions never reach it". That is no longer true and cannot
+     be made true at any cap worth paying for, so it goes.
+
+     MEASURED, this branch, real sentences from the drawn corpus at the default
+     depth of 8, 1600x1000 desktop:
+
+         sessions      1     2     3     4     6     8
+         panel       418   490   563   637  1050  1331
+                    fits  SCROLL ...
+
+     The panel scrolls at TWO. The campaign's plan predicted exactly this ("three
+     sessions at the default then exceed the cap on their own, so the panel's
+     ordinary state becomes a scroll box") and required this constant to be
+     decided rather than defaulted. The decision is: ACCEPT THE SCROLLER.
+
+     WHY NOT RAISE IT. Holding four sessions needs ~640px, +180px on the row that
+     sets where everything below it starts — a permanent cost to every reader at
+     every moment, to buy the minority of minutes when four sessions are live AND
+     all of them are talking. The reader who wants the old density has a better
+     lever than a constant: the depth switch in the panel head goes to 2.
+
+     WHAT THE RENDERER DID *NOT* COST, measured as an A/B so it is a comparison
+     rather than an assertion — one fixture of identical ONE-LINE sentences,
+     driven against the shipped build on :8787 and this branch on :8798:
+
+         sessions      1     2     3     4     5     6     7     8
+         before      418   418   418   463   560   657   753   850
+         after       418   418   418   418   445   519   592   666
+
+     Per line of text the rows got SHORTER, and the mechanism is this rule's own
+     predecessor: under "-webkit-line-clamp: 2" on a "-webkit-box" a one-line
+     sentence still occupied two lines of height — 42px per ".live-say" before
+     against 19px after. So the scrolling above is bought by sentences that are
+     genuinely longer now, not by the renderer wasting space.
+
+     ON THE TWO FIGURES THAT LOOK LIKE THEY DISAGREE: 418 is the panel's
+     clientHeight and 420 its border-box — the 2px is this panel's own border, so
+     a row held open to "min-height: 420px" reports 418 of usable content. At the
+     cap the same 2px makes it 458 against 460. */
   .row-top .live-panel { max-height: 460px; overflow-y: auto; }
   @media (max-width: 1100px) {
     .row-top { grid-template-columns: 1fr; }
@@ -2033,26 +2074,25 @@ export const stylesheet = `
      sits right of where the session's identity is, so the tree still reads as a
      tree when every row is talking.
 
-     CLAMPED TO TWO LINES, not held to one, and this is the one place the sentence
-     departs from every other prose cell on the panel. Those are all one clipped
-     line because they SHARE a line with the money rail; this one owns its line,
-     and a sentence you cannot finish reading is the feature not happening. The
-     server caps the text at 240 chars, which is ~1 line at a 1006px panel and ~2
-     at 780px — so two lines is "the whole sentence, at every width this panel
-     supports", and the clamp is the floor under a phone rather than a routine
-     cut. MEASURED with the acceptance corpus: at 780px the shipped sentences ran
-     to 2 lines and were whole; at 393px the longest reached the clamp.
+     NOT HELD TO ONE LINE, and this is the one place the sentence departs from
+     every other prose cell on the panel. Those are all one clipped line because
+     they SHARE a line with the money rail; this one owns its line, and a
+     sentence you cannot finish reading is the feature not happening.
 
-     THE CLAMP IS THE SAME DECLARATION TRIPLE THIS SHEET ALREADY USES TWICE
-     (".srow-title", ".opening-body.clamped") — "-webkit-box" plus the
-     orientation plus the count, with the unprefixed "line-clamp" beside it. What
-     it does NOT copy is ".srow-title"'s reserved height: that list upgrades its
-     titles after paint and has to hold the space, while here reserving two lines
-     for every row would double the panel's height to protect against a reflow
-     that a 10 s poll causes anyway. A row whose sentence grows from one line to
-     two shifts the rows below it — the same class of reflow as a row appearing,
-     which the block-identity swap already makes safe (a straddling click is
-     dropped, never misrouted).
+     THE CLAMP IS NOT HERE ANY MORE (live-uniform PR 4). It was
+     "-webkit-line-clamp: 2" on this rule, co-designed with a 240-char server cap
+     that was worth about two rendered lines. Both numbers moved together: the
+     cap is 1000 and the depth is a reader preference (default 8) applied to
+     ".live-say-clip" — see that rule below for why a line-clamp could not
+     survive the sentence becoming a block of paragraphs, lists and code. This
+     element is now the clip's container and owns only the indent, the colour and
+     the hover.
+
+     A row whose sentence grows shifts the rows below it — the same class of
+     reflow as a row appearing, which the block-identity swap already makes safe
+     (a straddling click is dropped, never misrouted). Nothing here reserves the
+     space against it: reserving the full depth for every row would multiply the
+     panel's height to protect against a reflow a 10 s poll causes anyway.
 
      "overflow-wrap: anywhere" for the reason the deleted narration log needed it:
      2.8% of the corpus's prose lines carry a token wider than this column (a
@@ -2075,11 +2115,119 @@ export const stylesheet = `
      carrying a comment about work it is not doing is worse than none. */
   .live-say { padding: 0 6px 2px 26px; margin-top: -1px; font-size: 11.5px;
     line-height: 1.45; color: var(--fg); opacity: .92; cursor: pointer;
-    overflow-wrap: anywhere;
-    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
-    line-clamp: 2; overflow: hidden; }
+    overflow-wrap: anywhere; }
   .live-kid > .live-say { padding-left: 14px; }
   .live-say:hover { background: var(--panel2); }
+  /* THE CLAMP MOVED OFF ".live-say" AND ONTO THE CLIP (live-uniform PR 4), and
+     the mechanism changed with it. The old rule was the "-webkit-box" triple
+     this sheet uses twice elsewhere, which clamps LINES of an inline formatting
+     context — correct for a text node and useless the moment the sentence became
+     a block of paragraphs, lists and <pre>: "-webkit-box" makes block children
+     into box items, so a two-paragraph sentence clamped to eight "lines" would
+     have shown eight PARAGRAPHS.
+
+     SO THE CLAMP IS A HEIGHT, in the unit a line is worth here: "--say-lines"
+     times "1.45em". The em is the clip's own font-size (11.5px), so the two
+     numbers cannot drift apart the way a hard-coded px height would. The custom
+     property is set by "liveSentence", which is also what decides whether the
+     class goes on at all — the sheet owns the arithmetic, the client owns the
+     depth.
+
+     THE FADE IS A MASK, NOT A GRADIENT OVERLAY. An ::after with a background
+     gradient would need the panel's background colour to fade INTO, which is
+     "--panel" normally and "--panel2" while the row is hovered — two colours,
+     one of which changes on a pseudo-class the fade cannot see. A mask fades to
+     transparent instead, so it is right on both backgrounds and on whatever the
+     next theme makes them. The last line is the only one masked: the stop is
+     placed at "1.45em" from the bottom, one line's worth.
+
+     "overflow: hidden" AND NOT "auto" ON THIS AXIS: a clipped sentence must not
+     grow its own VERTICAL scrollbar. The panel is already a scroll container
+     (the 460px cap below) and a second, nested, 8-line scroller inside each row
+     is exactly the shape the fold control exists to avoid. A fenced block inside
+     the clip DOES take "overflow-x: auto" (see ".live-say-clip pre"), and that
+     is not this rule contradicting itself: code is the one content here that
+     must not be re-wrapped, so the horizontal scroller is the alternative to
+     breaking the lines it is showing. */
+  .live-say-clip.clamped { max-height: calc(var(--say-lines, 8) * 1.45em);
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.45em), transparent);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 1.45em), transparent); }
+  /* THE BLOCK ELEMENTS THE RENDERER EMITS. Margins are collapsed to near-zero
+     on purpose: this is a row on a panel, not an article, and a browser's
+     default 1em paragraph margin would make a three-paragraph sentence twice
+     the height of its own text. */
+  .live-say-clip p { margin: 0; }
+  .live-say-clip p + p, .live-say-clip ul, .live-say-clip pre,
+  .live-say-clip .say-h { margin: 3px 0 0; }
+  .live-say-clip ul { padding-left: 14px; }
+  .live-say-clip li { margin: 0; }
+  /* A HEADING IS A WEIGHT, NOT A SIZE. Six heading sizes inside an eight-line
+     row is the markdown pretending the row is a page; what the reader needs is
+     "this line introduces the rest", which weight says in the space available.
+
+     WEIGHT AND NOTHING ELSE, and the two declarations that used to sit beside it
+     were both inert: "color: var(--fg)" is what ".live-say" already sets, and
+     "opacity: 1" cannot escape ".live-say"'s own ".92" — an ancestor's opacity
+     composites the whole subtree, so a child cannot be brighter than its parent.
+     They were removed rather than explained, on this sheet's own rule 60 lines
+     up: an inert declaration carrying a comment about work it is not doing is
+     worse than none. */
+  .live-say-clip .say-h { font-weight: 600; }
+  /* THE MONO STACK IS SPELLED OUT, not "var(--mono)", because THIS SHEET HAS NO
+     SUCH TOKEN — it writes the stack literally in all twelve places that need it
+     (".prompt-body", ".opening-body", ".run-t", ".step-t", ".step-what",
+     ".step-path", ".pc-n/.pc-t", ".pc-text", ".md code", ".md-pre", ".file-p",
+     ".session-id").
+
+     WHAT AN UNDEFINED var() ACTUALLY DOES, stated correctly because the first
+     version of this warning got it wrong AND the rule 26 lines below it then
+     fell into the trap anyway: a var() naming a property nothing defines is
+     invalid at computed-value time, and "font-family" is INHERITED — so it does
+     not fall back to the initial value, it silently takes the PARENT's. Here
+     that is ".live-say"'s proportional stack, which looks like ordinary prose
+     rather than like the broken serif the old note predicted. It fails in the
+     direction nobody notices, which is why it is worth a paragraph. */
+  .live-say-clip code { font-size: 10.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: var(--panel2); border-radius: 3px; padding: 0 3px; }
+  .live-say-clip pre { font-size: 10.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    line-height: 1.45; background: var(--panel2); border-radius: 4px;
+    padding: 4px 6px; margin-bottom: 0; overflow-x: auto; white-space: pre; }
+  /* AN UNTERMINATED FENCE IS A TRUNCATED ONE, said in the margin rather than by
+     inventing a closing fence the model never wrote. The border is on the side
+     the text runs out of, and it is the accent so it reads as "there is more"
+     rather than as an error. (This comment named the fence with three backticks
+     once. THIS SHEET IS ONE TEMPLATE LITERAL: three backticks end it, and the
+     file stops being CSS from that character on.) */
+  .live-say-clip pre.cut { border-bottom: 2px solid var(--accent); }
+  .live-say-clip hr { border: 0; border-top: 1px solid var(--border);
+    margin: 4px 0; }
+  /* A LINK'S LABEL, WHICH IS NOT A LINK. 13.6% of drawn messages carry
+     "[text](url)", so leaving the syntax raw is debris — but a panel polling
+     every 10 seconds is not a place for model-authored click targets. The label
+     is underlined so the reader can see it WAS one, dotted so it does not
+     promise a click, and the URL is in the title. */
+  .live-say-clip .say-link { text-decoration: underline dotted;
+    text-underline-offset: 2px; }
+  /* THE DROPPED PAYLOAD, as a chip in front of the sentence it was hiding — or
+     as the whole row, when the turn had no prose at all (18.0% of what this
+     panel draws). Monospace because it is a size and a language, not prose. */
+  .say-blob { font-size: 10px; color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 3px; padding: 0 4px; margin-right: 5px;
+    white-space: nowrap; }
+  /* THE FOLD CONTROL. A button because it does something and a keyboard has to
+     reach it; styled as the quietest thing on the row because it is an
+     affordance rather than content. It exists only on rows that actually
+     overflow — "measureLiveClamps" builds it — so it is never a control that
+     reveals nothing. */
+  .live-say-more { display: block; margin-top: 1px; padding: 0;
+    background: none; border: 0; font: inherit; font-size: 10.5px;
+    color: var(--muted); cursor: pointer; }
+  .live-say-more:hover { color: var(--fg); }
   /* "probably finished" is a HINT and is styled like one: no colour of its own,
      no weight, and gone from the row after a few minutes. */
   /* The honesty markers (live-agents v2 PR 6): "inferred" and "no hooks".
@@ -3358,12 +3506,18 @@ export const stylesheet = `
        widths since PR 4), so it lands at 50px against a child dot at 36+6=42 —
        8px right of its own dot, the same relation the desktop has at the same
        two numbers. One x per nesting level, on a phone too.
-       THE TWO-LINE CLAMP IS THE SAME HERE, and it binds rather than idles: 240
-       chars is ~4 lines at 393px, so this is the width the clamp was chosen for.
-       Unclamped prose about what a session is doing would cost four lines per row
-       on the panel with the least vertical room there is — the one string allowed
-       to run long here is ".live-attn-msg", because a clipped permission prompt
-       costs the trip to the laptop the phone was meant to save.
+       THE DEPTH CLAMP IS THE SAME HERE, and it binds harder than anywhere else:
+       a phone is where a sentence is most expensive in rows and where the same
+       text wraps to the most lines. It used to be a two-line clamp chosen for
+       this width (240 chars was ~4 lines at 393px); since live-uniform PR 4 the
+       cap is 1000 and the clamp is the reader's own depth (default 8), applied
+       by ".live-say-clip.clamped" with no phone-specific override — the depth is
+       a preference, and a width that silently used a different one would make
+       the head's own label wrong on the device it matters most on. Unclamped
+       prose about what a session is doing would cost the panel with the least
+       vertical room there is every row it has — the one string allowed to run
+       long here is ".live-attn-msg", because a clipped permission prompt costs
+       the trip to the laptop the phone was meant to save.
        AND ON A BLOCKED ROW THE MAIN-LOOP COPY OF THIS LINE IS SUPPRESSED — see
        the ".live-row:has(.live-attn-msg)" rule above. Only that copy: subagent
        sentences on the same blocked row still draw, and still clamp here. */

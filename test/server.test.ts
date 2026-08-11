@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 // Parsed, not string-matched: see the stylesheet test at the foot of this file.
 import { Window } from "happy-dom";
+import { SENTENCE_MAX_CHARS } from "../src/agent-prose";
 import { UsageScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
 import {
@@ -5261,7 +5262,10 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     prose("said-dirty", "p-dirty", "Line one.\n\n\tLine two ‮reversed‬  after.");
     // The cap is 240 with the ellipsis INSIDE it, so a cut line is never longer
     // than the contract and never reads as a whole one.
-    prose("said-long", "p-long", "x".repeat(900));
+    // SIZED OFF THE CAP, not off a number that was once bigger than it: this was
+    // `repeat(900)` against a 240 cap and stopped testing truncation entirely
+    // when PR 4 raised the cap to 1000.
+    prose("said-long", "p-long", "x".repeat(SENTENCE_MAX_CHARS * 2));
     // Prose that sanitizes to NOTHING is the same null as no prose at all —
     // both mean "nothing was said", and the panel falls to the tool tail.
     prose("said-blank", "p-blank", "  \n\t‪  ");
@@ -5286,12 +5290,14 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     );
 
     // THE DOCUMENTED SHAPE, in full, on a row that was not cut: four fields, and
-    // `skipped` is `null` on every row this PR serves — the field ships with the
-    // shape so nothing has to migrate when the leading-fence skip fills it.
+    // `skipped` is `[]` since live-uniform PR 4 made the leading-fence skip live
+    // — "the skip ran and found nothing to drop", which is deliberately a
+    // different answer from the `null` this field shipped as for one PR ("the
+    // skip did not run"). No row this server serves says `null` any more.
     expect(byId.get("said-yes").said).toEqual({
       text: "Rebuilt the index and re-ran the suite.",
       atIso,
-      skipped: null,
+      skipped: [],
       truncated: false,
     });
     // THE NEWLINE REACHES THE CLIENT. Before the prose payload this read
@@ -5303,10 +5309,10 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     // "leading indentation is kept" promise for tab-indented prose.
     expect(byId.get("said-dirty").said.text).toBe("Line one.\n\n  Line two reversed after.");
     const long = byId.get("said-long").said;
-    expect(long.text.length).toBe(240);
+    expect(long.text.length).toBe(SENTENCE_MAX_CHARS);
     expect(long.text.endsWith("…")).toBe(true);
     expect(long.truncated).toBe(true);
-    expect(long.skipped).toBeNull();
+    expect(long.skipped).toEqual([]);
     // Explicit null, never a missing key or an empty string: a client reading
     // `said?.text` and one reading `said === null` must agree.
     expect(byId.get("said-blank").said).toBeNull();
@@ -5323,7 +5329,7 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(byId.get("said-solo").said).toEqual({
       text: "This session has no subagents.",
       atIso: soloIso,
-      skipped: null,
+      skipped: [],
       truncated: false,
     });
     // The honesty counter rides the same gate: meaningless without a sentence
