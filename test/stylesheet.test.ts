@@ -463,6 +463,23 @@ describe("the phone layout (portrait, <= 560px)", () => {
     expect(INDEX_HTML).toContain('aria-label="Search transcripts"');
   });
 
+  test("this block says NOTHING about the home pill, which is why a phone keeps it", () => {
+    // THIS WIDTH IS WHY THE PILL EXISTS — a phone has no Escape and no H, so the
+    // pill is the only way back to the front page — and this block is where a
+    // header control gets switched off to buy a line (the two rules above do
+    // exactly that to the Search pill's word and cap). The pill is a house and
+    // nothing else at every width precisely so that this block has no part of it
+    // to hide: no arm here may name it or anything inside it.
+    for (const r of phoneRules) {
+      expect(armsOf(r.sel).filter((a) => /\.hhome/.test(a))).toEqual([]);
+    }
+    // …and the shape that keeps it true, on the HTML side: one child, no word,
+    // no cap. A label added back here is what would put a rule in this block.
+    expect(INDEX_HTML).toContain('class="hhome-icon"');
+    expect(INDEX_HTML).not.toContain("hhome-label");
+    expect(INDEX_HTML).not.toContain("hhome-kbd");
+  });
+
   test("an EMPTY header group is not a flex line", () => {
     // The session and pipeline routes clear both of these (`setWindowBar(null)`,
     // `hstats.replaceChildren()`), and `.hstats` is `width: 100%` — so an empty
@@ -644,6 +661,59 @@ describe("the twisty's focus ring", () => {
     // back to the `+1px` the other rings use would re-break it silently — no
     // test but this one can see the difference.
     expect(m![1]).toContain("outline-offset: -1px");
+  });
+});
+
+describe("the header's home pill", () => {
+  // THE PILL IS THE PAGE'S ONLY WAY BACK TO THE FRONT PAGE IN ONE MOVE, and the
+  // rule below is the only thing that keeps it off the page it leads to. No DOM
+  // test can see either half: the pill is static HTML in the shell (so it is
+  // present on every route whatever this file says), and `route-overview` is
+  // written by `renderRoute` on every entry — so with this rule deleted the
+  // overview grows a control offering to take the reader where they already are,
+  // and the suite stays green.
+  test("is hidden on the route it leads to, by the class renderRoute writes", () => {
+    const m = /body\.route-overview \.hhome\s*\{([^}]*)\}/.exec(RULES);
+    expect(m).not.toBeNull();
+    expect(m![1]).toMatch(/display:\s*none/);
+    // …and NOTHING NAMES `.hhome` UNSCOPED, which is the shape a tidy would
+    // reach for and which would take the control off the three routes that need
+    // it. Compared arm by arm rather than by substring, so the scoped rule above
+    // — and any later `.hhome-…` part — cannot answer for it.
+    const arms = [...RULES.matchAll(/([^{}]+)\{[^{}]*\}/g)].flatMap((m) =>
+      m[1]!.split(",").map((a) => a.trim().replace(/\s+/g, " ")),
+    );
+    expect(arms).not.toContain(".hhome");
+  });
+
+  test("takes the pill shape of the two controls beside it", () => {
+    // Not cosmetic: `.hnav` and `.search-open` are the header's two other
+    // controls that GO somewhere, and a third that went somewhere in a different
+    // shape would read as a different kind of thing. It gets the shape by
+    // carrying `.hnav` in the shell rather than by a rule of its own — so the
+    // class list is what this pins, and the shared rule is asserted with it.
+    expect(INDEX_HTML).toContain('class="hnav hhome"');
+    expect(/\.search-open,\s*\.hnav\s*\{/.test(RULES)).toBe(true);
+    // The house rides the search icon's rule, by arm. Without it the glyph draws
+    // at body size in a pill built for 15px.
+    expect(/\.search-open-icon,\s*\.hhome-icon\s*\{/.test(RULES)).toBe(true);
+  });
+
+  test("is a LINK, and says where it goes without a hoverable title", () => {
+    // THE POINTER HALF HAS NO JS AT ALL — the pill is an anchor in the shell and
+    // `mount()` binds nothing to it, which is what makes it work on a page whose
+    // client has not booted. Delete the `href` and it is a dead <span> in an <a>
+    // suit: unfocusable, unclickable, and invisible to every DOM test in the
+    // suite, because no test builds this shell.
+    const tag = /<a class="hnav hhome"[^>]*>/.exec(INDEX_HTML);
+    expect(tag).not.toBeNull();
+    expect(tag![0]).toContain('href="#"');
+    // The pill is a glyph, so its accessible name cannot come from its text. It
+    // leads with the WORD a voice-control reader would say ("click Home") rather
+    // than with the sentence, which is the tooltip's job.
+    expect(tag![0]).toContain('aria-label="Home"');
+    // …and the shortcut is named in the one place a pointer reader can find it.
+    expect(tag![0]).toContain("press H");
   });
 });
 

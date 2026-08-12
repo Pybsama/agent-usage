@@ -239,6 +239,42 @@ byte-identically to a rebuilt one, which is the whole reason the stamp is read a
 shown; the fix it names is `make backup && make backfill-pipeline ARGS="--force
 --rebuild"`.
 
+**Home (H).** Every subpage carries a **`⌂`** pill in the header, and bare **`H`** does
+the same thing from any subpage where the reader is not typing. Both go to the overview
+in one move — which is the point: `.back` on each page is a **one-step-up** link (an
+agent sheet closes to its session, a session goes to its *project*, a project to all
+projects), so the front page was two or three Escapes away from a drilled-in agent, and a
+phone, which has no Escape at all, had no way home but the browser's own Back. The route
+change tears an open agent sheet down on its way past (`resetAgentSelection`), so one key
+is enough from the deepest page there is. Not ⌘H — that is *hide the window* on macOS.
+Two things it deliberately is **not**: on the overview itself `H` is a no-op (the hash is
+already empty, so nothing even fires) — the overview's own modes, an expanded panel and
+the phone's window picker, are Escape's and their own ✕'s; and on a phone with an agent
+sheet open the sheet is **modal**, the header is `inert` behind it, so the reader closes
+the sheet first and *then* taps home. Two gestures there, one everywhere else.
+
+The pill is **absent on the overview**, by the `route-overview` class `renderRoute` writes
+on `<body>`: a control offering to take the reader where they already are is noise, and
+its presence is the page's own answer to "how do I get out of here". (An unrecognized
+hash — `#/nope` — renders the overview and so also drops the pill, while the URL keeps
+saying `#/nope`. `H` still works there, because that hash does change.)
+
+It is a **house and nothing else at every width**, and that is a measurement rather than a
+taste. The pill joins a group that already wraps to a second header line when it runs out
+of room, so widening it moves that wrap *right*. Swept at 1px resolution on the running
+page, with the discarded variants rebuilt as real DOM: the session and pipeline headers
+stay one line at every desktop width with or without it, and the **project page** — the
+one that still carries the eleven-stop window scale — is the binding case. The width at
+which its header first fits on **one** line is **1303** with no pill, **1354** with the
+house alone, **1378** with a bare `H` key cap beside it, and **1417** with the word
+`Home`. So the house costs a 40px header line over 1303–1353 (51px of width) and the word
+would have cost it over 1303–1416 (114px) — through 1366 and 1400, which are ordinary
+laptop widths. So the name and the shortcut live in `aria-label` and `title`,
+where they cost no layout. The phone block therefore has **nothing to say about this
+control** — there is no word to take away, which is what keeps a rule in that block from
+ever switching off the only way home a phone has — and it is 31×25px to the thumb, the
+box the Search pill beside it already has.
+
 **Search (⌘K).** A type-ahead palette over the `GET /api/search` route below —
 `src/searchpalette.ts`, its own module for the same reason `agentsheet.ts` and
 `liveview.ts` are — opened from the header button, from **⌘K/Ctrl-K**, or from a

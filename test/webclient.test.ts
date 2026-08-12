@@ -5179,6 +5179,118 @@ describe("the client's entry seam", () => {
     await settle(() => document.querySelector(".layout") !== null);
   });
 
+  test("H is the way home from a subpage, and is not a key while the reader types", async () => {
+    // WHAT IT REPLACES is a chain of one-step-UP controls: `.back` on a session
+    // page goes to its PROJECT, not to the front page, so the overview was two
+    // or three Escapes away from a drilled-in agent. The header's home pill is
+    // the pointer half and needs no JS (it is an `<a href="#">` in the shell);
+    // this key is the half that can be deleted without anything else noticing.
+    const app = await mounted();
+    location.hash = "#/session/" + encodeURIComponent(SESSION);
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => app.querySelector(".back") !== null);
+    const onSession = location.hash;
+
+    // AN `h` TYPED INTO A FIELD IS AN `h` — the whole class of them, not just
+    // the palette's query. The project page's session filter is an `input`, and
+    // a `contenteditable` is the one a tag check alone would miss; all four arms
+    // of the guard are exercised because a tidy can narrow it to one.
+    for (const make of [
+      () => document.createElement("input"),
+      () => document.createElement("textarea"),
+      () => document.createElement("select"),
+      () => {
+        const n = document.createElement("div");
+        n.setAttribute("contenteditable", "true");
+        // happy-dom derives `isContentEditable` from the attribute; assert it,
+        // because a false here would make this arm pass for the wrong reason.
+        return n;
+      },
+    ]) {
+      const field = make();
+      document.body.append(field);
+      if (field.tagName === "DIV") expect(field.isContentEditable).toBe(true);
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "h", bubbles: true }));
+      expect(location.hash).toBe(onSession);
+      // THE BINDING ONE SCREEN UP IS THE SAME GUARD, and until this line nothing
+      // covered it: narrowing `/`'s copy to `tag === "INPUT"` left the whole file
+      // green, so a tidy of the pair would have shipped a palette that opens on a
+      // `/` typed into a textarea. The two are read and edited together; they are
+      // asserted together.
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "/", bubbles: true }));
+      // CLEAN UP BEFORE ASSERTING, because the failure this catches poisons the
+      // file if it is left standing: an open palette keeps a CAPTURE-phase
+      // document keydown listener and a scroll lock, and an assertion that
+      // throws never reaches a line after it. Measured with the guard narrowed
+      // to `INPUT`: every later test in this file went to its 1s settle ceiling
+      // and the run stopped looking like a failure and started looking like a
+      // hang. Escape is the palette's own door, and a no-op when it is shut.
+      const strayPalette = document.querySelector(".sp-palette") !== null;
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      expect(strayPalette).toBe(false);
+      field.remove();
+    }
+
+    // …and a MODIFIED h belongs to the system or the browser, not to this page:
+    // ⌘H hides the window on macOS.
+    for (const mod of ["metaKey", "ctrlKey", "altKey"] as const) {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "h", bubbles: true, [mod]: true }));
+      expect(location.hash).toBe(onSession);
+    }
+
+    // A HELD KEY IS ONE REQUEST. Harmless today (the second write is a no-op),
+    // but the sheet's own bare-letter bindings guard `repeat` and this is the
+    // same class of key.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "h", bubbles: true, repeat: true }));
+    expect(location.hash).toBe(onSession);
+
+    // The key itself. Both cases, because a shifted `H` is the same request.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "H", bubbles: true }));
+    expect(location.hash).toBe("");
+    // …and the overview is back on screen before this test yields, for the
+    // reason the route test above records: a render left in flight lands inside
+    // whichever test runs next.
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => document.body.classList.contains("route-overview"));
+    await settle(() => document.querySelector(".layout") !== null);
+  });
+
+  test("…and H does not navigate out from under an open search palette", async () => {
+    // THE PALETTE GUARD IS THE ONLY LOCK ON THIS DOOR, and nothing else in the
+    // suite can see it: `paletteKeydown` stops only the keys it handles (Escape,
+    // Tab, the arrows, Enter), so an `h` from anywhere in the dialog that is not
+    // its text field — the ✕, a result row the Tab cycle reached — arrives at
+    // this binding like any other. A reader inside a dialog is not asking to
+    // leave the page underneath it.
+    const app = await mounted();
+    location.hash = "#/session/" + encodeURIComponent(SESSION);
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => app.querySelector(".back") !== null);
+    const onSession = location.hash;
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }),
+    );
+    await settle(() => document.querySelector(".sp-palette") !== null);
+    expect(document.querySelector(".sp-palette")).not.toBeNull();
+
+    // `document` for a target, which is exactly the case the typing guard cannot
+    // answer: no tag, no `isContentEditable`, and the palette still up.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "h", bubbles: true }));
+    expect(location.hash).toBe(onSession);
+    expect(document.querySelector(".sp-palette")).not.toBeNull();
+
+    // …and the same key one Escape later is the way home again, which is what
+    // makes the guard a guard rather than a deletion.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle(() => document.querySelector(".sp-palette") === null);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "h", bubbles: true }));
+    expect(location.hash).toBe("");
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => document.body.classList.contains("route-overview"));
+    await settle(() => document.querySelector(".layout") !== null);
+  });
+
   test("a background refresh cannot take the open picker down", async () => {
     // THE 60s TICK ENDS IN `renderRoute`, `renderRoute` ends in `setWindowBar`,
     // and `setWindowBar` is the one place the picker is guaranteed to come down —

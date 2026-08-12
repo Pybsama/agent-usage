@@ -6974,6 +6974,34 @@ export function mount(): void {
       openSearchPalette();
       return;
     }
+    // H IS THE WAY HOME, and it is the keyboard half of the header's home pill.
+    // Bare, like `/` above and like the agent sheet's own J/K/T — and guarded
+    // the same way, because an `h` typed into a field is an `h`. It needs no
+    // route check: the overview's own hash is the empty one this writes, so
+    // pressing it there is a no-op that does not even fire `hashchange`.
+    // WHAT IT REPLACES is two or three Escapes — an open agent sheet, then the
+    // session, then its project — each of which was a separate one-step-up
+    // control. The route change tears the sheet down on its way past
+    // (`resetAgentSelection`), so one key is enough from the deepest page there
+    // is. Not ⌘H: that is "hide the window" on macOS, which is the browser's.
+    if ((e.key === "h" || e.key === "H") && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat) {
+      const t = e.target as HTMLElement | null;
+      const tag = t?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || t?.isContentEditable) return;
+      // AND NOT OUT FROM UNDER AN OPEN PALETTE, which is a second lock on the
+      // same door rather than a restatement of it. The palette's own field is
+      // focused on open, so the typing guard above covers the ordinary case —
+      // but its Tab cycle reaches the ✕ and the result rows, and `paletteKeydown`
+      // stops only the keys it handles (Escape, Tab, the arrows, Enter), so an
+      // `h` pressed from a focused row would otherwise navigate the page out
+      // from under the dialog. A reader inside a dialog is not asking to leave
+      // the page. (`hashchange` does close the palette, so nothing is stranded
+      // either way — this is about the gesture, not about cleanup.)
+      if (isSearchPaletteOpen()) return;
+      e.preventDefault();
+      location.hash = "";
+      return;
+    }
     // The palette owns Escape while it is up, and it says so by STOPPING the
     // event on `document` — which is why this line normally never runs during an
     // open palette. The state check is the second lock on the same door: it

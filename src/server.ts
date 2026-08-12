@@ -976,6 +976,30 @@ export const INDEX_HTML = `<!doctype html>
   </div>
   <div class="hwindow" id="hwindow"></div>
   <div class="header-right">
+    <!-- THE WAY BACK TO THE FRONT PAGE, and it exists only when there is one:
+         "renderRoute" writes "route-overview" on the body and the sheet hides
+         this pill there. Until it, every subpage had one-step-UP links only
+         (".back" goes agent sheet -> session -> project), so the overview was
+         two or three Escapes away from a drilled-in agent and a phone, which
+         has no Escape at all, had nothing to press.
+         THE HOUSE ALONE, AT EVERY WIDTH, and that is a measurement rather than
+         a taste: this pill joins a group that already wraps to a second header
+         line when it runs out of room, so widening it moves that wrap RIGHT.
+         Swept on the running page at 1px resolution, with the discarded
+         variants rebuilt as real DOM. The session and pipeline headers are one
+         line at every desktop width either way; the PROJECT page, the one that
+         still carries the eleven-stop window scale, is the binding case. The
+         width at which its header first fits on ONE line: 1303 with no pill at
+         all, 1354 with the house alone, 1378 with a bare "H" cap beside it,
+         1417 with the word "Home". So the house costs a 40px header line over
+         1303-1353 (51px of width) and the word would have cost it over
+         1303-1416 (114px) — through 1366 and 1400, which are ordinary laptop
+         widths. The name and the shortcut moved into the attributes, where they
+         cost no layout at all.
+         (No backticks: this file is one template literal.) -->
+    <a class="hnav hhome" href="#" aria-label="Home"
+       title="Home — back to the overview (press H)"><span
+        class="hhome-icon" aria-hidden="true">⌂</span></a>
     <a class="hnav" href="#/pipeline"
        title="The shipping-pipeline ledger: merges, gates, reviews and campaigns">Pipeline</a>
     <!-- THE WORD IS A SPAN so the phone block can drop it (styles.ts, the

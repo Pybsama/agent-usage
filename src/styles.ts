@@ -2598,12 +2598,22 @@ export const stylesheet = `
     cursor: pointer; white-space: nowrap;
   }
   .search-open:hover, .hnav:hover { color: var(--fg); border-color: var(--accent); }
-  .search-open-icon { font-size: 15px; line-height: 1; }
+  .search-open-icon, .hhome-icon { font-size: 15px; line-height: 1; }
   /* The shortcut hint reads as a KEY CAP, not as a second word in the label. */
   .search-open-kbd {
     font-size: 10px; border: 1px solid var(--border); border-radius: 4px;
     padding: 0 4px; color: var(--muted); background: var(--bg);
   }
+  /* AND THE HOME PILL IS NOT ON THE PAGE IT LEADS TO. The class is the route —
+     "renderRoute"'s "route-overview" toggle, the same one the phone block reads
+     for the caption — so a control that says "go back" is absent exactly where
+     there is nothing to go back from, and its presence is the page's own answer
+     to "how do I get out of here".
+     THE ONE RULE THE PILL HAS. It is a house and nothing else at every width
+     (server.ts's own note carries the sweep that decided that), so there is no
+     label to hide, no cap to drop, and nothing for the phone block to say about
+     it — it takes its whole shape from ".search-open, .hnav" above. */
+  body.route-overview .hhome { display: none; }
   /* THE TOP LAYER OF THE PAGE, and it has to be: ⌘K opens over whatever is
      already up, and the two things that can be are .panel-expanded (100) with
      its backdrop (99) and the AGENT SHEET (.agent-scrim 200 / .agent-sheet 201,
@@ -2715,6 +2725,14 @@ export const stylesheet = `
        button keeps its own "aria-label" (server.ts), so the name does not
        depend on the pill's text or on a "title" nothing can hover. */
     .search-open-label { display: none; }
+    /* AND THE HOME PILL NEEDS NO RULE HERE, which is the whole reason it is the
+       house alone at every width (see the shell's own note in server.ts): there
+       is no word to take away and no cap to hide, so the control a phone reader
+       depends on cannot be switched off by a rule in this block. Measured on the
+       running page: 31x25px — the Search pill's own box beside it, and over the
+       24px short-axis floor the sheet's other phone-only tap target is built to
+       (see ".live-reaper-tap") — and it costs the header 0px on every subpage at
+       360 and at 393. */
   }
 
   /* --- THE PIPELINE PAGE (#/pipeline, src/pipelineview.ts) -------------------
