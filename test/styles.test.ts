@@ -354,7 +354,7 @@ describe("the extracted stylesheet is structurally intact", () => {
       .filter((l) => /\{[^{}]*\{/.test(l));
     expect(midline).toEqual([
       "  @media (max-width: 1100px) { .row2 { grid-template-columns: 1fr; } }",
-      "  @media (min-width: 1101px) { .row-top { min-height: 420px; } }",
+      "  @media (min-width: 1101px) { .row-top { min-height: var(--row-top-h, 460px); } }",
     ]);
   });
 

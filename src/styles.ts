@@ -1237,14 +1237,30 @@ export const stylesheet = `
      in the overview, horizontal or vertical, top-of-page or between rows. */
   .row-top { display: grid; grid-template-columns: 1fr 1fr; gap: 16px;
     align-items: stretch; margin-bottom: 16px; }
-  /* A FLOOR, because the row is now sized by the live panel and the live panel
-     is short when nothing much is running: one session and a subagent is
-     ~325px, which left the by-model chart with ~250px of plot against the ~420
-     it had when the limits block set the height. The floor costs the live panel
-     some slack on a quiet afternoon and costs nothing at all on a busy one —
-     it binds from below only. Not applied to the stacked layout, where neither
-     panel is holding the other up. */
-  @media (min-width: 1101px) { .row-top { min-height: 420px; } }
+  /* A FLOOR AND A CAP THAT ARE THE SAME NUMBER, which is what this rule and the
+     live panel's "max-height" below add up to, and it replaced the plain
+     "min-height: 420px" that stood here.
+     The floor's original job was to stop a quiet afternoon (one session and a
+     subagent is ~325px) from shrinking the by-model chart beside it. It now also
+     has to be a number the chart can be sized against BEFORE it is inserted
+     ("chartFillHeight", chartwidth.ts, can only correct an estimate, not invent
+     one): against a floor alone the estimate is a guess about how much live text
+     there happens to be this minute — wrong on every quiet day, and wrong is a
+     rebuild of the panel on every render and every 60s refresh. Capping the live
+     panel at the same variable makes the row 460 in every state that matters,
+     so the estimate is arithmetic.
+
+     STILL A FLOOR RATHER THAN A HEIGHT, and that is the difference between a
+     tight fit and an overlap. A definite height cannot be exceeded, only
+     overflowed: at a narrow split the text around the chart takes 244-331px,
+     the chart cannot go under its own 220 floor, and a panel needing 464-551px
+     would have hung out of a 460px row and over the limits block. As a minimum,
+     the row simply grows those few px on the rare states that need it.
+
+     WHAT IT COSTS: a quiet afternoon's row is 460 rather than 420, +40px on
+     everything below. The chart spends all 40. Not applied to the stacked
+     layout, where neither panel is holding the other up. */
+  @media (min-width: 1101px) { .row-top { min-height: var(--row-top-h, 460px); } }
   /* No live panel (nothing beating, or it hasn't arrived yet — repaintLive
      prepends into this row): the chart is the ONLY child and takes the whole
      row rather than sitting in half of one beside a gap. :has() so the row
@@ -1296,9 +1312,17 @@ export const stylesheet = `
 
      ON THE TWO FIGURES THAT LOOK LIKE THEY DISAGREE: 418 is the panel's
      clientHeight and 420 its border-box — the 2px is this panel's own border, so
-     a row held open to "min-height: 420px" reports 418 of usable content. At the
-     cap the same 2px makes it 458 against 460. */
-  .row-top .live-panel { max-height: 460px; overflow-y: auto; }
+     a row held open to 420px reports 418 of usable content. At the cap the same
+     2px makes it 458 against 460.
+
+     THE CAP IS NOW THE SAME VARIABLE THE ROW'S FLOOR READS rather than a second
+     spelling of 460, so the drag that moves "--row-top-h" moves this with it and
+     there is no number to keep in sync. It is the CAP half of the pair described
+     up at ".row-top": the floor stops the row shrinking below 460 and this stops
+     LIVE stretching it above — a length rather than a percentage, because the
+     row's height is no longer definite and a percentage of an indefinite height
+     computes to "none", which is the cap not existing at all. */
+  .row-top .live-panel { max-height: var(--row-top-h, 460px); overflow-y: auto; }
   @media (max-width: 1100px) {
     .row-top { grid-template-columns: 1fr; }
     .row-top .live-panel { max-height: none; overflow-y: visible; }
@@ -1306,6 +1330,12 @@ export const stylesheet = `
        between two full-width panels. The custom properties set on the row by
        split.ts are simply never read down here. */
     .split-handle { display: none; }
+    /* Nor a height: down here the row is two content-sized panels, one above the
+       other, and "--row-top-h" is not read by any rule. Hidden rather than
+       removed, so a window dragged back over the breakpoint has its divider
+       again without waiting for a render. Its 16px goes back to being the row's
+       own margin, which the rule below only zeroes in the desktop query. */
+    .row-handle { display: none; }
   }
   /* THE DRAGGABLE SPLIT (split.ts). The divider is a real grid item in a third,
      fixed-width column, so the row's gap goes to 0 and the handle IS the gap —
@@ -1339,6 +1369,34 @@ export const stylesheet = `
      third decorative line rather than as focus. */
   .split-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
   .split-handle:focus-visible::before { background: var(--accent); }
+  /* THE DRAGGABLE ROW HEIGHT (rowheight.ts), the same divider turned 90 degrees:
+     it sits AFTER the row rather than inside it, spans the page, and REPLACES
+     the row's 16px bottom margin — so the rhythm between the top row and the
+     limits block is 16px whether the divider is there or not. The 16 is
+     ROW_HANDLE_PX in rowheight.ts, which carries the pointer back here.
+     Only in the desktop query, because that is where the row has a height at
+     all; below 1101px the handle is hidden above and the margin comes back. */
+  @media (min-width: 1101px) {
+    .row-top.is-row-sized { margin-bottom: 0; }
+    /* AND THE PANEL BELOW GIVES UP ITS OWN TOP MARGIN, which is not a second
+       helping of the same rule. Those two 16s used to COLLAPSE into one gap;
+       the handle between them is a box, and a box between two margins stops
+       them collapsing — measured 32px of gap under the row, where every other
+       gap on this page is 16. */
+    .row-handle + .panel { margin-top: 0; }
+  }
+  /* Same treatment as .split-handle, on the other axis: the hit area is the
+     whole 16px band, the visible line is 2px through the middle of it, and the
+     line only appears on approach so the divider reads as the gap it replaced. */
+  .row-handle { height: 16px; cursor: row-resize; position: relative;
+    touch-action: none; }
+  .row-handle::before { content: ""; position: absolute; left: 0; right: 0;
+    top: 50%; height: 2px; transform: translateY(-50%); border-radius: 1px;
+    background: transparent; transition: background .12s ease; }
+  .row-handle:hover::before { background: var(--border); }
+  .row-handle.dragging::before { background: var(--accent); }
+  .row-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .row-handle:focus-visible::before { background: var(--accent); }
   /* THE LIMITS BLOCK (layout 1D): one panel, three or four columns, full width under
      the top row. Three readings from one snapshot, so one border and one
      heading — see renderLimits in webclient.ts, which also documents why the
@@ -1477,6 +1535,15 @@ export const stylesheet = `
     min-height: 15px; line-height: 15px; white-space: nowrap; overflow: hidden;
     text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
   .series-note { color: var(--muted); font-size: 11px; margin: 8px 0 0; }
+  /* THE CHART IS A BLOCK, and this is arithmetic rather than taste: an SVG is
+     inline by default, so it sits on a text baseline and the line box around it
+     is ~5px taller than the chart — 5px of nothing under every plot, and 5px
+     that "chartFillHeight" (chartwidth.ts) cannot see, because it adds up the
+     children's own boxes and the gap belongs to the line box between them. With
+     the gap gone the panel's measured height is what its children add up to, to
+     within the pixel the fill's own floor gives up, which is what lets the row
+     hold a panel of the height it asked for. */
+  .series-chart { display: block; }
   /* Trailing region where remote-host rows are still arriving (see PR 1). */
   .series-fresh { fill: var(--muted); opacity: .1; }
   /* The hours this account normally does not work, from the weekly
@@ -1755,8 +1822,10 @@ export const stylesheet = `
      cap moved because of it.
 
      ONE APPROXIMATION IS ACCEPTED HERE AND IS NAMED RATHER THAN LEFT SILENT:
-     ".row-top .live-panel" is "max-height: 460px; overflow-y: auto", so a panel
-     with more rows than fit draws a scrollbar — and a CLASSIC (non-overlay)
+     ".row-top .live-panel" is "max-height: var(--row-top-h, 460px); overflow-y:
+     auto", so a panel with more rows than fit draws a scrollbar (and a reader
+     who has DRAGGED the row taller postpones that, without changing any of the
+     width arithmetic here) — and a CLASSIC (non-overlay)
      scrollbar takes ~15px out of P before any of this arithmetic sees it. That
      is ~10px of main's share at the cap below, which is more than the ~4px of
      slack the cap leaves: on a machine set to "always show scrollbars", a full

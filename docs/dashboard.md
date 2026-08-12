@@ -595,6 +595,140 @@ itself is checked by driving headless Chrome over CDP; see the PR for what was
 measured.
 
 
+## The top row has a draggable height, and the chart fills it (`src/rowheight.ts`)
+
+On the desktop layout `.row-top` is **460px tall by default** — a `min-height`
+on the row and a `max-height` on the live panel, both reading
+`var(--row-top-h, 460px)` inside the `min-width: 1101px` query. The pair is what
+makes 460 a number the chart can be sized against: the floor stops the row
+shrinking below it, the cap stops LIVE stretching it above. It is a floor rather
+than a fixed height on purpose — at a narrow split the text around the chart
+takes 244–331px and the chart cannot go below its own 220 floor, so a panel
+needing 464–551px would have hung out of a fixed 460px row and over the limits
+block. As a minimum, the row grows those few px instead.
+
+LIVE scrolls inside its share; **By model over time** *fills* its share — the
+chart takes the row height less the panel's chrome, **306px** at the default row
+against the 220px it used to be fixed at.
+
+**The row's bottom edge is a divider you can drag** — the horizontal twin of the
+column split, and the same shape: **drag** to resize, **double-click** back to
+460, or focus it and use **↑ / ↓** (20px a press). Stored in `localStorage` under
+`rowTopHeight` through `pref.ts`.
+
+- **Stops at 380 / 900px.** The floor is not a taste figure:
+  `CHART_FILL_MIN_HEIGHT` (220) plus `SERIES_PANEL_CHROME_HEIGHT` (154) is 374,
+  and under that the by-model panel cannot hold its own contents — the chart has
+  nothing left to give back, so the overflow spills past the panel's border. The
+  ceiling is about the rest of the page: this row decides where the limits block
+  starts.
+- **Both panels grow.** Dragging down buys LIVE more sessions before it scrolls
+  *and* a taller chart, up to `CHART_FILL_MAX_HEIGHT` (640, reached at a 794px
+  row); past that the drag is buying LIVE alone.
+- **The divider sits AFTER the row, not in it.** Inside a two-column grid it
+  would be a third item — an implicit second grid row, 16px of handle under LIVE
+  and nothing under the chart. It replaces the row's 16px bottom margin
+  (`.row-top.is-row-sized { margin-bottom: 0 }`), so the page's rhythm is the
+  same either way.
+- **`fillTo` is a function, not a number, and it reads the LAID-OUT height.** The
+  observer asks at every measurement: baked in at build time, the first rebuild
+  after a drag would put the chart back at the row's old height. It calls
+  `rowHeightNow` (the inline custom property, written on every pointermove) and
+  not `readRowHeight` (`localStorage`, written once at `pointerup`) — asked the
+  stored value mid-drag, the observer was told nothing had changed and
+  *cancelled* the relayout it had queued, and a 900→380 drag ended with a 640px
+  chart in a 380px row.
+- **The drag tells the chart; no observer can.** `applyRowHeight` calls
+  `refitFillingCharts`, and this is the one mechanism here that took three tries.
+  The panel is fitted so its chrome plus its chart come to exactly the row's
+  height, and the row is a `min-height` whose tallest child is that panel — so a
+  drag to a SHORTER row moves no box at all, and a `ResizeObserver` on the panel,
+  on the row, or on both, never fires. Measured: every shrinking drag was a no-op
+  on screen until the next 60s refresh rebuilt the page and it jumped by the
+  whole accumulated delta. The trigger for a fill is not "a box moved" but "the
+  target moved", and only the drag knows that. Each panel still debounces, so a
+  gesture is one rebuild.
+- **`CHART_HEIGHT_EPSILON` is 2, not 8**, and tighter than the width's for a
+  reason that only exists on this axis: the row cannot move unless the chart
+  follows, so a drag the chart declines is a drag that does nothing at all. At 8,
+  nudging the divider 5px moved the stored height and the ARIA value and left the
+  row where it was.
+- The 60s refresh is **skipped while either divider is being dragged**
+  (`isRowResizing`, beside `isSplitDragging`): it ends in a `renderRoute` that
+  would replace the element holding pointer capture.
+- Nothing of this below 1101px — the handle is `display: none`, no rule reads
+  `--row-top-h`, and the row's own margin comes back.
+
+- **The estimate comes first, the measurement corrects it.** `seriesChartHeight`
+  subtracts `SERIES_PANEL_CHROME_HEIGHT` (154: border, padding, head, legend,
+  reserved readout, caption and their margins, measured over CDP) from the row
+  height, before the panel exists to be measured. After insertion
+  `chartFillHeight` measures the real chrome and redraws once if the text wrapped
+  differently — at 1280px the caption takes a third line and the chart comes back
+  at ~290 instead of 306. Same estimate-then-correct contract as `chartWidth`,
+  and the same idempotence argument: the chrome does not depend on the chart, so
+  the second measurement returns the height already drawn and the observer stops.
+- **The viewBox is divided by the scale the browser renders at.** A chart is laid
+  out at `chartWidth()`, which floors at `CHART_MIN_WIDTH` (720), so in a
+  narrower column the SVG is a 720-unit viewBox held to `max-width: 100%` and
+  `height: auto` shrinks its *height* by the same factor. Without the division,
+  asking for the 306 that fits gives the reader 278px of chart at 1440 and 206 at
+  1101 — 28px and 100px of the fill unspent, on the widths most likely to be
+  used. `chartFillHeight` reads the factor off the page (`rendered / drawnAt`),
+  which is width-only and so survives the rebuild.
+- **`CHART_FILL_MAX_HEIGHT` (640) is in RENDERED pixels**, applied before that
+  division; `clampChartHeight`'s own ceiling is four times it, the viewBox needed
+  to render 640 at the smallest scale the layout can produce (~0.25). Applied to
+  the viewBox instead, the cap bit at `640 × scale` on screen: measured, a 1101px
+  window with the split at its clamp drew a 200px chart and left 48.8px of the
+  panel empty at the *default* row height.
+- **Two models of "available height" were wrong before this one.**
+  `clientHeight - scrollHeight` is never positive (the spec floors `scrollHeight`
+  at `clientHeight`), and `offsetHeight - chartHeight` reads the grid's *stretch*
+  as chrome exactly when the panel has room to grow. What works is summing the
+  other children's boxes and margins — see `panelChromeHeight`.
+- **The chart is `display: block`.** An inline SVG sits on a text baseline, which
+  put ~5px of nothing under the plot and 5px the child-sum arithmetic could not
+  see; the panel's measured box is now what its children add up to, to within the
+  pixel `clampChartHeight`'s floor gives up (it floors rather than rounds, so a
+  fitted panel can never come out taller than the row).
+- **Only where something is holding the panel open.** Below 1100px the row is a
+  stack of two content-sized panels and the chart keeps its natural 220px; the
+  project page's Stats tab is the same. Expanded (`.panel-expanded`, `position:
+  fixed; inset: 16px`) fills to the viewport, where `CHART_FILL_MAX_HEIGHT` (640)
+  is what decides — **and on a display taller than ~830px it leaves the rest of
+  the expanded panel blank** (92px at 1440×900, 632px at 2560×1440). That is the
+  ceiling doing what it says rather than a defect, and it is still strictly
+  better than the 220-in-a-968px-box it replaced; raising it is a separate
+  question about how tall a bar chart stays readable. That question is asked of
+  `matchMedia`, the way
+  `phoneViewport` asks it, and not of `clientWidth`: media queries measure the
+  viewport *with* a classic scrollbar and `clientWidth` measures it without, and
+  every width in the ~15px between them (1101–1115) laid out in two columns while
+  the JS called it stacked — the chart left at 220 in a 460px row, on every
+  machine that shows classic scrollbars.
+- **What the floor cost:** a quiet afternoon's row used to be 420px and is now
+  460 unless dragged. The chart spends the 40. The row had already reached 460
+  whenever LIVE had anything to say, since that was the live panel's own cap.
+
+`test/chartheight.test.ts` covers the fill arithmetic and the settling;
+`test/rowheight.test.ts` covers the clamp, a junk or hostile stored height,
+idempotent attach, `rowHeightNow` vs the stored value, and — with a stubbed
+`ResizeObserver` so the registration path is reachable at all — that applying a
+height re-fits the chart. That last one is the test the blocker above went
+through a full review without, so it is the one to keep honest.
+Both files' numbers came from CDP measurements of the running dashboard, and only
+loading the page checks those; the drag gesture itself is likewise driven in
+headless Chrome, see the PR.
+
+**The acceptance to run after touching any of this** is dead space, not panel
+height: sum the panel's non-chart children, subtract them and the chart's
+*rendered* height from the panel's box, and the remainder should be under a
+pixel. A harness that compares the panel to the row instead reports a perfect fit
+while the chart renders 100px short — that is how the downscale above survived
+the first round of measurement.
+
+
 ## Phone layout (portrait, ≤ 560px)
 
 The dashboard is built for a laptop and has one phone-shaped reader: an iPhone in
@@ -1129,7 +1263,7 @@ divider left walks under. It did *not* clear it while the marks cap was 31 %
 (that cap was derived at a 780px panel — half the window, with the page padding
 and the split handle not subtracted — and sat above its own ceiling at 768px);
 re-deriving at the real 768 gave 30 %, which is what the sheet carries. A panel
-that overflows its 460px `max-height` and draws a *classic* scrollbar spends
+that overflows the 460px row and draws a *classic* scrollbar spends
 those 6px and more, which is stated in the sheet and not corrected for. A px
 floor on the live column was
 considered for live-row v3 and **refused**: `clampSplit` is width-unaware by
@@ -1189,9 +1323,9 @@ Neither is total scroll, which also includes the chrome above row 1.
 px (852 less Safari's bars, and conservative, since those bars collapse on
 scroll), at rest and as the best scrollable run of consecutive rows. The panel
 arms get no such count, and the reason is worth knowing: they run at 1600x1000,
-where `.row-top .live-panel` is `max-height: 460px; overflow-y: auto` — the panel
-scrolls inside its own box, so a count against a 752px phone screen would be
-against neither that screen nor that box.
+where the row is 460px tall and `.row-top .live-panel` is `max-height: 100%;
+overflow-y: auto` — the panel scrolls inside its own box, so a count against a
+752px phone screen would be against neither that screen nor that box.
 
 `--phone` runs the 393px arm alone — the other four arms and the 1600x1000 probe
 that solves the split fraction for them are all skipped; without it every arm

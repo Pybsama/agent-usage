@@ -86,7 +86,14 @@ import { countAxis } from "./concurrency";
 // charts paint in common. Nothing stayed behind in either case — see the notes
 // where the two sections used to be.
 import { bucketTimeLabel, drawDaySeparators, drawWeeklyPctOverlay, drawXAxis } from "./chartpaint";
-import { chartWidth, observeChartWidth, replaceChartPanel } from "./chartwidth";
+import {
+  CHART_FILL_MIN_HEIGHT,
+  CHART_ROW_COLLAPSE,
+  chartWidth,
+  clampChartHeight,
+  observeChartWidth,
+  replaceChartPanel,
+} from "./chartwidth";
 // The subagent DRILL-DOWN SHEET lives in its own module for the same reason the
 // live panel below does, and the dependency runs the same way: `agentsheet.ts`
 // imports nothing from here, and everything it needs from this file (the hash
@@ -145,6 +152,7 @@ import {
 // entry point is one route branch and the route-staleness guard.
 import { renderPipelinePage } from "./pipelineview";
 import { readPref, writePref } from "./pref";
+import { attachRowResizer, isRowResizing, rowHeightNow, seriesChartHeight } from "./rowheight";
 import { attachSplitter, detachSplitter, isSplitDragging, readSplit } from "./split";
 // The SEARCH PALETTE, on the same terms as the sheet and the live panel: its own
 // module, importing nothing from here. What it needs from the entry point is
@@ -1382,6 +1390,14 @@ export function renderSeriesPanel(
     expandable?: boolean;
     error?: string | null;
     width?: number;
+    height?: number;
+    /**
+     * The border-box height the layout is holding open for this panel, ASKED
+     * rather than stored: the reader can drag it (`rowheight.ts`) and the
+     * observer re-reads it at every measurement. `undefined` means nothing is
+     * holding the panel open and the chart keeps its natural height.
+     */
+    fillTo?: () => number | undefined;
     fraction?: number;
     gaps?: number;
   } = {},
@@ -1456,7 +1472,25 @@ export function renderSeriesPanel(
   // every render — including the 60s refresh — pays an immediate rebuild. On the
   // project page's Stats tab it is full-width, hence the caller-supplied share.
   const W = chartWidth(opts.width, { fraction: opts.fraction ?? 0.5, gaps: opts.gaps });
-  const H = 220;
+  // Tall as the box the layout is holding open for the panel, not a constant.
+  // On the overview this panel is stretched to the top row's height, and at the
+  // shipped 460px row that left 81px of nothing under the caption — a chart
+  // drawn at 220 in a panel with 306 to give. That row is now the reader's to
+  // drag, and the chart follows it.
+  //
+  // THREE WAYS TO ARRIVE HERE, in the order they are tried: a height a previous
+  // render MEASURED (the relayout below), a height ESTIMATED from the box the
+  // caller says this panel will be stretched to, and — for a panel nobody is
+  // stretching, which is the project page's Stats tab — the natural height,
+  // unchanged from before any of this. The estimate exists so the common case
+  // paints right the first time; `chartFillHeight` corrects it against the real
+  // chrome after insertion, the same estimate-then-correct shape `chartWidth`
+  // has always used, and for the same reason: nothing has been measured yet
+  // because nothing has been inserted yet.
+  const fillTo = opts.fillTo?.();
+  const H = clampChartHeight(
+    opts.height ?? (fillTo === undefined ? CHART_FILL_MIN_HEIGHT : seriesChartHeight(fillTo)),
+  );
   const padL = 44;
   // Wider than PR 1's 6px: the right-hand overlay hangs its own tick labels off
   // the right edge — `25%…100%` on the cumulative path, `$/h` (or tokens/h)
@@ -1475,6 +1509,9 @@ export function renderSeriesPanel(
   const plotH = H - padT - padB;
 
   const svg = svgEl("svg", {
+    // Only for `display: block` (styles.ts): an inline SVG carries a baseline
+    // gap under it that the height arithmetic above cannot account for.
+    class: "series-chart",
     viewBox: `0 0 ${W} ${H}`,
     // width in px, and max-width as the belt: below CHART_MIN_WIDTH (`chartwidth.ts`; and for the
     // one frame before the observer's correction lands) the SVG scales to fit
@@ -2008,12 +2045,21 @@ export function renderSeriesPanel(
     if (statsStrip.childNodes.length) statsStrip.append(" · ");
     statsStrip.append(el("span", { class: "series-stat", title: tip }, text));
   }
-  // Forward the WHOLE bag, not just the width: this fires synchronously on the
+  // Forward the WHOLE bag, not just the size: this fires synchronously on the
   // first measurement, so dropping `heading`/`expandable`/`fraction` here would
   // turn the project tab's panel back into an overview panel the moment it
   // mounted.
-  observeChartWidth(panel, W, (w) =>
-    replaceChartPanel(panel, renderSeriesPanel(data, lim, { ...opts, width: w })),
+  //
+  // The fourth argument is what opts this panel — alone among the four charts —
+  // into filling the height it was given as well as the width it was given. It
+  // carries `H`, the height this render actually drew at, so the observer's
+  // comparison is against the drawing rather than against what the caller asked
+  // for and the clamp may have refused.
+  observeChartWidth(
+    panel,
+    W,
+    (w, h) => replaceChartPanel(panel, renderSeriesPanel(data, lim, { ...opts, width: w, height: h })),
+    opts.fillTo && { chart: svg, drawnAt: H, to: opts.fillTo },
   );
   return panel;
 }
@@ -3912,6 +3958,26 @@ let currentSessionId: string | null = null;
  */
 const ROW_TOP_SPLIT_KEY = "splitRowTop";
 
+/**
+ * Is the overview's top row a STACK of two full-width panels rather than two
+ * columns? Stacked, both panels are sized by their own content, so there is no
+ * box for the chart to fill and no height to pass it.
+ *
+ * ASKED OF `matchMedia`, THE WAY `phoneViewport` ASKS, and not of
+ * `clientWidth` — that was this function's first draft and it disagrees with the
+ * sheet by exactly the width of a CLASSIC scrollbar. Media queries measure the
+ * viewport WITH the scrollbar; `documentElement.clientWidth` measures it
+ * without. On Windows, on Linux, and on a Mac set to "always show scrollbars",
+ * that is ~15px of disagreement, and every width in it (measured: 1101-1115)
+ * laid the row out in two columns with a definite height while this function
+ * called it stacked — so the chart was told nothing was holding it open and
+ * kept its natural 220 in a 460px row. The pre-PR dead space, in a row 40px
+ * taller than before, on a whole class of machine.
+ */
+function rowTopStacked(): boolean {
+  return window.matchMedia(`(max-width: ${CHART_ROW_COLLAPSE}px)`).matches;
+}
+
 async function renderRoute(): Promise<void> {
   // NOTHING ABOUT THE SEARCH PALETTE HAPPENS HERE, and that is the fix rather
   // than an omission. This function used to open with `closeSearchPalette()`, on
@@ -4086,6 +4152,34 @@ async function renderRoute(): Promise<void> {
       // every 60s refresh, which is the rebuild `fraction` exists to prevent.
       renderSeriesPanel(series!, limits, {
         error: seriesError,
+        // ...and the BOX IT WILL BE STRETCHED TO, which is the row's own
+        // definite height (styles.ts). The chart takes what is left of it after
+        // the panel's chrome. Three boxes are possible and only one of them is
+        // the row:
+        //   * EXPANDED, where `.panel-expanded` is `position: fixed; inset:
+        //     16px` and the box is the viewport less those two 16s. It is the
+        //     one place the fill has real room, and the one place the reader
+        //     asked for it by pressing a button, so it is also where
+        //     CHART_FILL_MAX_HEIGHT does the deciding;
+        //   * STACKED, below 1100px, where the row is two content-sized panels
+        //     one above the other: no box to fill, and the chart's natural
+        //     height is the right answer;
+        //   * the top row, which is every other moment.
+        //
+        // A FUNCTION, NOT A NUMBER, since the row's height became the reader's
+        // to drag: the observer asks again at every measurement, so a dragged
+        // row is answered with the height it has now rather than the height it
+        // had when this panel was built. Baked in as a number, the first
+        // rebuild after a drag would resize the chart back to the old row —
+        // and `rowHeightNow` rather than `readRowHeight` for the same reason
+        // one step finer, since the stored height is a drag behind the laid-out
+        // one for the whole of the gesture.
+        fillTo: () =>
+          expandedPanel === "series"
+            ? window.innerHeight - 32
+            : rowTopStacked()
+              ? undefined
+              : rowHeightNow(),
         // The chart is the RIGHT column, so its share is what the divider did
         // NOT give to LIVE. One gap between the two columns either way — with a
         // divider it is the handle's own 16px column (see `chartWidth`).
@@ -4108,6 +4202,12 @@ async function renderRoute(): Promise<void> {
       renderConcurrencyPanel(concurrency!),
       renderOverviewBody(projects!, models!, agentTypes!, skillTags!, mcpTags!),
     );
+    // The row's bottom edge, draggable (`rowheight.ts`). AFTER the append, not
+    // before: the divider inserts itself after the row, and a row with no parent
+    // has nowhere to put it. Attached whatever the width — the sheet hides it
+    // below 1101px, the same way the column divider is hidden, so a window
+    // dragged back over the breakpoint does not need a render to get it back.
+    attachRowResizer(topRow);
     const hist = renderFableHistory(calHistory ?? []);
     if (hist) layout.append(hist);
     // A dimmed backdrop behind whichever panel is full-screen (see
@@ -7040,10 +7140,10 @@ export function mount(): void {
   // reason: this refresh exists to keep an UNATTENDED page current, and neither
   // a hidden tab nor a reader typing into a dialog over the page is that page.
   // Rebuilding four charts behind a scrim on the minute is work nobody sees.
-  // NOR WHILE A DIVIDER IS BEING DRAGGED, for a stronger reason than the two
-  // above: `renderRoute` builds a NEW row and a new handle, and removing the
+  // NOR WHILE EITHER DIVIDER IS BEING DRAGGED, for a stronger reason than the
+  // two above: `renderRoute` builds a NEW row and new handles, and removing the
   // captured one from the document releases pointer capture — so a drag still
-  // under the reader's finger at the 60s tick snaps back to the stored ratio and
+  // under the reader's finger at the 60s tick snaps back to the stored value and
   // never reaches `pointerup`, which is where it would have been saved. A drag
   // takes a second or two; this defers the refresh by one tick at most.
   // NOR WHILE THE WINDOW PICKER IS OPEN, which is the same argument as the
@@ -7055,7 +7155,7 @@ export function mount(): void {
   setInterval(() => {
     if (
       !location.hash && !document.hidden && !isSearchPaletteOpen() && !isSplitDragging() &&
-      !isWindowPickerOpen()
+      !isRowResizing() && !isWindowPickerOpen()
     )
       void refreshOverview();
   }, 60_000);
