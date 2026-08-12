@@ -18,6 +18,13 @@
 //   * a non-reviewer subagent whose report states a findings count, which is not
 //     a review run.
 //
+// One file is the exception to "written for this suite": `pr119.jsonl` is two
+// entries of session ca087aa2 copied VERBATIM out of the corpus — the compound
+// `gh pr create … && gh pr merge --squash --subject "… (#119)"` that the round-6
+// audit found reported as silently unreviewed, with its real tool_result beside
+// it. A hand-written approximation of that command is exactly what the bug got
+// past; the real bytes cannot be wrong about the shape.
+//
 // Every number in the phrase-shape comments came from the local transcript
 // corpus (see `PIPELINE_CORPUS_MEASURED`); the ones that are cheap to re-take
 // are listed in the PR body rather than asserted here, because this suite has to
@@ -40,6 +47,7 @@ import {
   isReviewLaunchPrompt,
   isReviewerTranscriptHead,
   parseVerdict,
+  subjectPrNumber,
   type PipelineEvent,
   type PipelineEventKind,
 } from "../src/pipeline-markers";
@@ -90,18 +98,31 @@ describe("pipeline marker events", () => {
       "s-squash:squash-composed",
       "s-typed:review-typed",
       "s-typedtag:review-typed",
+      "s-verbwins:merge-cmd",
     ]);
     const one = (uuid: string, kind: string) =>
       ship.find((e) => e.uuid === uuid && e.kind === kind)!;
 
-    // A BARE `gh pr merge` names no PR: null, for the view to resolve from the
-    // session or flag — never a number guessed out of the rest of the command.
+    // A BARE `gh pr merge` names no PR, and this one is out of the ONE scope
+    // that may read a number elsewhere in the command: there is no `gh pr create`
+    // beside it, so it is not the create&&merge shape and its number stays null
+    // for the view to resolve. (Inside that shape the merge's own `--subject`
+    // supplies it — `s-verbwins` below and `subjectPrNumber`. Nowhere else does
+    // the extractor take a number out of the rest of the command.)
     expect(one("s-merge", "merge-cmd")).toMatchObject({
       prNumber: null,
       toolUseId: "tu_bare",
       repo: CU,
       host: "h",
       markersVersion: PIPELINE_MARKERS_VERSION,
+    });
+    // ...and where BOTH sources exist, the VERB wins — the subject is a fallback
+    // for a verb that named nothing, never a correction of one that did. Asserted
+    // on the EVENT and not just the regex: the precedence is a ternary in
+    // `pipelineEventsFromEntry`, and a swapped one reads `(#999)` here.
+    expect(one("s-verbwins", "merge-cmd")).toMatchObject({
+      prNumber: 113,
+      toolUseId: "tu_verbwins",
     });
     // The result half is a DIFFERENT entry, joined on tool_use_id. Its own text
     // says nothing ("(Bash completed with no output)" is 50 of 211 real merge
@@ -237,6 +258,45 @@ describe("pipeline marker events", () => {
     expect(enumerated.map((e) => `${e.kind}:${e.seq}`).sort()).toEqual([
       "gate-closing:1",
       "gate-review-floor:2",
+    ]);
+  });
+
+  test("a create&&merge compound takes its PR number from the squash subject", () => {
+    // THE REAL INCIDENT, verbatim: `pr119.jsonl` is the two transcript entries
+    // of session ca087aa2 (2026-08-08), which opened and squash-merged
+    // claude-usage #119 in ONE Bash call — `gh pr create … && gh pr merge
+    // --squash --delete-branch --subject "… (#119)"`. The bare merge verb
+    // numbered the row NULL, which is the merge's identity downstream: the
+    // round-6 audit reported this docs-only merge as silently unreviewed, and an
+    // unnumbered merge cannot be git-confirmed, cannot fold with the composition
+    // of its own squash message, and cannot take a review that names its PR.
+    const inc = inSession("ca087aa2-acc7-46eb-bb25-5320c6e0aa0c");
+    const merge = inc.find((e) => e.kind === "merge-cmd")!;
+    expect(merge).toMatchObject({
+      prNumber: 119,
+      toolUseId: "toolu_011TRkuSZxcRbc48mzW9UWMy",
+      repo: CU,
+      markersVersion: PIPELINE_MARKERS_VERSION,
+    });
+    // ...and the confirmation carries it too: `merge-ok` copies the command's
+    // resolved number through `PipelineScanState`, so the pair agrees. (The
+    // result is where the canonical `…/pull/119` URL is, and it arrives an entry
+    // too late to number the command — see `subjectPrNumber`.)
+    const ok = inc.find((e) => e.kind === "merge-ok")!;
+    expect(ok).toMatchObject({
+      prNumber: 119,
+      toolUseId: "toolu_011TRkuSZxcRbc48mzW9UWMy",
+    });
+    expect(ok.quote).toContain("/pull/119");
+    // The whole entry, so a future rule cannot quietly add a row here: the PR
+    // body composed into the same command states the CI-paused clause, which is
+    // the session stating it (a `--body` argument publishes, a docs write does
+    // not), and the "Review skipped: docs-only" inside that same argument is
+    // NOT a triviality event — prose kinds come from assistant text only.
+    expect(keysOf(inc)).toEqual([
+      "7f15bc68-0cd0-4e42-9848-e5e83b62baa1:ci-paused",
+      "7f15bc68-0cd0-4e42-9848-e5e83b62baa1:merge-cmd",
+      "d5170d72-232e-40d1-8c26-01cb2fb8e375:merge-ok",
     ]);
   });
 
@@ -407,6 +467,143 @@ describe("the phrase shapes themselves", () => {
     expect(GH_PR_MERGE_RE.test('gh pr create --body "Land with: gh pr merge 999"')).toBe(
       false,
     );
+  });
+
+  test("...and when it does not, a create&&merge compound reads its own --subject", () => {
+    // `verbAt` is the offset of the VERB, exactly as the extractor computes it.
+    const at = (cmd: string) => cmd.indexOf("gh pr merge");
+    const pr = (cmd: string) => subjectPrNumber(cmd, at(cmd));
+    // THE SCOPE, spelled once: a `gh pr create` at command position earlier in
+    // the same compound command. Only there is a subject-borne `(#N)` the number
+    // of the PR being merged rather than something the subject merely mentions.
+    const created = (merge: string) => pr(`gh pr create --title "T" --body "B" && ${merge}`);
+
+    // The incident shape: the PR is created and merged in one command, so the
+    // merge verb has no number and the subject is the only thing that does.
+    expect(created('gh pr merge --squash --subject "T (#119)"')).toBe(119);
+    // OUT OF SCOPE — an unnumbered merge with no `gh pr create` beside it stays
+    // NULL however its subject reads. A trailing `(#N)` is routinely a REFERENCE
+    // (a revert, a follow-up, an issue), and a merge row wearing another PR's
+    // number is worse than one wearing none: it folds with that PR's events and
+    // `confirmMerge` scrapes git history for the wrong commit.
+    expect(pr('gh pr merge --squash --subject "Follow up on the ledger (#118)"')).toBeNull();
+    expect(pr("gh pr merge --squash --subject='Land the ledger (#118)'")).toBeNull();
+    // ...and the create must PRECEDE the merge and be a command, not prose in an
+    // argument beside it.
+    expect(pr('gh pr merge --squash --subject "T (#119)" && gh pr create --title "T"')).toBeNull();
+    expect(
+      pr('gh pr merge --squash --body "then run gh pr create" --subject "T (#119)"'),
+    ).toBeNull();
+
+    // IN SCOPE, and still only the merge's OWN `--subject` — never a `--subject`
+    // that is merely TEXT INSIDE another argument's quoted value. Both orders,
+    // because the flag scan is positional: the body-then-subject order is the
+    // one a regex for the first `--subject` in the stage gets wrong (it answered
+    // 42 here), and the subject-then-body order is the one that hid it.
+    expect(
+      created(
+        'gh pr merge --squash --body "docs mention --subject \'Land the thing (#42)\' here" --subject "Real subject (#150)"',
+      ),
+    ).toBe(150);
+    expect(
+      created(
+        'gh pr merge --squash --body "we now read --subject=Foo(#42) off the stage" --subject "Real subject (#150)"',
+      ),
+    ).toBe(150);
+    expect(
+      created('gh pr merge --squash --subject "T (#119)" --body "closes #98, follows (#97)"'),
+    ).toBe(119);
+    // An earlier stage's `--title` and a LATER merge's subject are both outside
+    // this merge's own stage.
+    expect(pr('gh pr create --title "Earlier (#5)" && gh pr merge --squash')).toBeNull();
+    expect(
+      created('gh pr merge --squash && gh pr merge 7 --squash --subject "Second (#7)"'),
+    ).toBeNull();
+    // ...and the subject must be a SUBJECT: `SQUASH_SUBJECT_RE`'s shape, so a
+    // shell substitution, a body-shaped paragraph and a numberless title are all
+    // null rather than a guess.
+    expect(created('gh pr merge --squash --subject "$SUBJ"')).toBeNull();
+    expect(created('gh pr merge --squash --subject "No number at all"')).toBeNull();
+    expect(created(`gh pr merge --squash --subject "${"x".repeat(120)} (#3)"`)).toBeNull();
+    expect(created("gh pr merge --squash --delete-branch")).toBeNull();
+    // An ESCAPED inner quote ends the value early (the scan reads the same
+    // quoting model the ledger's confirm side reads, which knows no escapes), so
+    // the truncated value is not subject-shaped and the merge stays NULL. Pinned
+    // because that is the SAFE direction and the alternative — unescaping — would
+    // start numbering merges from a value the two sides disagree about.
+    expect(created('gh pr merge --squash --subject "Fix the \\"quote\\" bug (#77)"')).toBeNull();
+    // Single quotes and `--subject=` are the same argument, in scope.
+    expect(created("gh pr merge --squash --subject='Land the ledger (#118)'")).toBe(118);
+    // The four real unnumbered merges in the corpus, unchanged: no subject at all.
+    expect(created('gh pr merge --squash --body "$(pbpaste)"')).toBeNull();
+  });
+
+  test("the scope gate reads command position through QUOTES, not through text", () => {
+    const at = (cmd: string) => cmd.indexOf("gh pr merge");
+    const pr = (cmd: string) => subjectPrNumber(cmd, at(cmd));
+
+    // Command position is a CHARACTER CLASS, and a quoted argument can contain
+    // every character in it. Both shapes below satisfied the gate on a `gh pr
+    // create` that is TEXT — an embedded newline and an embedded `;` — and each
+    // numbered the merge from a reference-shaped subject, which is the exact
+    // outcome the scope exists to refuse.
+    expect(
+      pr(
+        'echo "checklist:\ngh pr create --fill\n" && gh pr merge --squash --subject "Revert the ledger change (#118)"',
+      ),
+    ).toBeNull();
+    expect(
+      pr(
+        `echo 'run this; gh pr create later' && gh pr merge --squash --subject "Revert the ledger change (#118)"`,
+      ),
+    ).toBeNull();
+    // The space-preceded prose case, which the character class already rejected.
+    expect(
+      pr('gh pr merge --squash --body "then run gh pr create" --subject "T (#119)"'),
+    ).toBeNull();
+    // ...and a create that really is at command position still opens the scope,
+    // quoted arguments of its own included.
+    expect(
+      pr('gh pr create --title "T; and more" && gh pr merge --squash --subject "T (#119)"'),
+    ).toBe(119);
+    expect(
+      pr('echo "starting" ;gh pr create --fill && gh pr merge --squash --subject "T (#119)"'),
+    ).toBe(119);
+  });
+
+  test("the subject is bounded by the merge's own STAGE, separator glued or not", () => {
+    const at = (cmd: string) => cmd.indexOf("gh pr merge");
+    const pr = (cmd: string) => subjectPrNumber(cmd, at(cmd));
+    const created = (merge: string) => pr(`gh pr create -t T && ${merge}`);
+
+    // A second merge GLUED to its separator was invisible to the old
+    // token-equality bound, so this merge took the second one's subject and
+    // answered 7 — a strict regression against the regex the scan replaced,
+    // which consumed the separator characters.
+    expect(
+      created('gh pr merge --squash&&gh pr merge 7 --squash --subject "Second (#7)"'),
+    ).toBeNull();
+    expect(
+      created('gh pr merge --squash;gh pr merge 7 --squash --subject "Second (#7)"'),
+    ).toBeNull();
+    // ...and glued on the OTHER side, where the second verb's `gh` rode inside
+    // the token the old scan spent its opening skip on.
+    expect(created('gh pr merge&&gh pr merge 7 --squash --subject "Second (#7)"')).toBeNull();
+    // The spaced form, which already worked, stays working.
+    expect(
+      created('gh pr merge --squash && gh pr merge 7 --squash --subject "Second (#7)"'),
+    ).toBeNull();
+    // A later NON-merge stage is out of reach for the same reason — the bound is
+    // the stage, not the next merge verb.
+    expect(created('gh pr merge --squash && echo --subject "Fake (#42)"')).toBeNull();
+    expect(created('gh pr merge --squash\necho --subject "Fake (#42)"')).toBeNull();
+    expect(created('gh pr merge --squash | tee log --subject "Fake (#42)"')).toBeNull();
+    // ...but a CONTINUED line is one stage, which is how a long merge command is
+    // written, and an unquoted `$(…)` does not end one either.
+    expect(created('gh pr merge --squash \\\n  --subject "T (#119)"')).toBe(119);
+    expect(created('gh pr merge --squash --body $(pbpaste) --subject "T (#119)"')).toBe(119);
+    // A `&&` inside the subject's own quoted value is text, not a break.
+    expect(created('gh pr merge --squash --subject "Fold A && B into one (#119)"')).toBe(119);
   });
 
   /**

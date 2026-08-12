@@ -627,13 +627,234 @@ export const GATE_MARKS = {
 const CAMPAIGN_TOTAL_RE = /\bPR\s*\d+\s*(?:\/|\s+of\s+)\s*(\d+)\b/i;
 
 /**
- * A `--subject "…"` in a merge command's quote — the merge's own claim about
- * which commit it is about to write, and the only subject a `merge-cmd` row has.
- * Absent from two thirds of them (the subject is routinely a shell substitution
- * or read from a file), which is why the confirm rule below can only REQUIRE a
- * subject match when there is a subject to match.
+ * The merge VERB as the three words it is — spelled once, and read both as the
+ * locator regexes derived from it (where the scan below starts) and as the span
+ * the scan skips before it looks at anything.
+ *
+ * Deliberately NOT the contract regex: that one is `GH_PR_MERGE_RE` in
+ * `pipeline-markers.ts`, which also captures the number, and which cannot live
+ * here (this module is the one the markers module imports, not the other way
+ * round). What IS mirrored is its COMMAND-POSITION anchor, because the ledger
+ * needs the same rule for the same reason — see `MERGE_VERB_AT_CMD_RE`.
  */
-const MERGE_SUBJECT_FLAG_RE = /--subject[= ]\s*(?:"([^"]*)"|'([^']*)'|(\S+))/;
+const MERGE_VERB = ["gh", "pr", "merge"] as const;
+/** The verb starting exactly at the offset a caller handed in. */
+const MERGE_VERB_HERE_RE = new RegExp(`^${MERGE_VERB.join("\\s+")}`);
+/**
+ * The verb at COMMAND POSITION — line start, or after `;` `&&` `||` `|` `(`
+ * `` ` `` — the same anchor `GH_PR_MERGE_RE` spells, mirrored rather than
+ * imported.
+ *
+ * Used only when no `verbAt` was handed in, i.e. by the ledger's own confirm
+ * side over a stored 512-byte quote. Taking the FIRST literal `gh pr merge` in
+ * that window instead took PROSE: a quote whose ~64-byte lead reads "…the row a
+ * gh pr merge writes" made the real verb look like a SECOND merge, the walk
+ * stopped on it, and the subject was lost — which drops `confirmMerge` back to
+ * `(repo, prNumber)` alone, exactly the reuse class the subject comparison
+ * exists to catch. Latent when found (0 of the 746 stored quotes are affected)
+ * and wrong regardless.
+ */
+const MERGE_VERB_AT_CMD_RE = new RegExp(
+  `(?:^|[\\n;&|(\`])[ \\t]*${MERGE_VERB.join("\\s+")}`,
+);
+
+/** Whitespace, the token separator of the scan below. */
+const WS_RE = /\s/;
+
+/** Shell metacharacters that END one command stage and begin the next. */
+const STAGE_BREAK_CHARS = ";&|";
+
+/**
+ * `text` with the CONTENTS of every quoted span — and its quote characters —
+ * replaced by spaces, LENGTH PRESERVED, so an offset found in the mask is an
+ * offset in the original.
+ *
+ * Same quoting model as `nextToken` below (a quote runs to the next occurrence
+ * of the same character; an unterminated one runs to the end), spelled once so
+ * the two cannot drift.
+ *
+ * ONLY SOUND ON A WHOLE COMMAND, which is why this is exported for
+ * `subjectPrNumber` (handed the extractor's whole command) and NOT used by this
+ * module's own confirm side: the mask reads quote state left to right from byte
+ * 0, so pointed at a stored 512-byte WINDOW it reads the closing quote of a
+ * truncated string as an opening one and blanks the real command after it.
+ *
+ * Masking can only REMOVE text, never manufacture a command position — spaces
+ * are not separators — so every caller's failure direction is a missed match.
+ */
+export function maskQuotedSpans(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i]!;
+    if (c === '"' || c === "'") {
+      const close = text.indexOf(c, i + 1);
+      const end = close < 0 ? text.length : close + 1;
+      out += " ".repeat(end - i);
+      i = end;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
+/**
+ * Does this raw argument token carry a stage break — a `;`, `&` or `|` outside
+ * quotes? `--squash&&gh` does; `--subject "a && b (#1)"` does not.
+ *
+ * `(` and `` ` `` are deliberately NOT in the set even though they open a
+ * command position: `--body $(pbpaste)` does not END the merge's arguments, and
+ * treating it as a break would drop a `--subject` written after it.
+ */
+function opensNewStage(raw: string): boolean {
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!;
+    if (c === '"' || c === "'") {
+      const close = raw.indexOf(c, i + 1);
+      // Unterminated: everything after it is quoted text, not shell syntax.
+      if (close < 0) return false;
+      i = close;
+      continue;
+    }
+    if (STAGE_BREAK_CHARS.includes(c)) return true;
+  }
+  return false;
+}
+
+/**
+ * One shell-ish argument token of `text` starting at `at`, as a raw span.
+ *
+ * Quote-aware only for the BOUNDARY: a quoted region cannot end a token, which
+ * is the whole point — `--body "… --subject 'x (#42)' …"` is ONE token, so the
+ * `--subject` inside it is text and not a flag. The VALUE rule is
+ * `argValue` below and is deliberately dumber.
+ */
+function nextToken(text: string, at: number): { start: number; end: number } | null {
+  let i = at;
+  while (i < text.length && WS_RE.test(text[i]!)) i++;
+  if (i >= text.length) return null;
+  const start = i;
+  while (i < text.length && !WS_RE.test(text[i]!)) {
+    const c = text[i]!;
+    if (c === '"' || c === "'") {
+      const close = text.indexOf(c, i + 1);
+      // An unterminated quote runs to the end — the token, and the scan, stop
+      // there rather than pretending the rest is a separate argument.
+      if (close < 0) return { start, end: text.length };
+      i = close + 1;
+      continue;
+    }
+    i++;
+  }
+  return { start, end: i };
+}
+
+/**
+ * The VALUE a flag's argument token carries: the first quoted segment when it
+ * opens with a quote, and the bare word otherwise. Null when a quote never
+ * closes.
+ *
+ * This is the pre-existing `--subject[= ]\s*(?:"([^"]*)"|'([^']*)'|(\S+))`
+ * reading, kept deliberately: it knows nothing about backslash escapes, so
+ * `--subject "Fix the \"quote\" bug (#77)"` yields `Fix the \` — not
+ * subject-shaped, so the merge stays unnumbered and unmatched. That is the SAFE
+ * direction for both readers, and the alternative (unescaping) would start
+ * numbering merges from a value the confirm side reads differently.
+ */
+function argValue(raw: string): string | null {
+  const q = raw[0];
+  if (q !== '"' && q !== "'") return raw;
+  const close = raw.indexOf(q, 1);
+  return close < 0 ? null : raw.slice(1, close);
+}
+
+/**
+ * The `--subject "…"` of ONE merge — the merge's own claim about which commit it
+ * is about to write, and the only subject a `merge-cmd` row has. Absent from two
+ * thirds of them (the subject is routinely a shell substitution or read from a
+ * file), which is why the confirm rule below can only REQUIRE a subject match
+ * when there is a subject to match.
+ *
+ * THE SCAN IS POSITIONAL, and that is the fix it exists for. A regex for the
+ * first `--subject` in the command takes one that is TEXT INSIDE another
+ * argument — `gh pr merge --squash --body "docs mention --subject 'Land the
+ * thing (#42)'" --subject "Real subject (#150)"` answered 42 — so `--subject` is
+ * honoured only as a whole, unquoted argument token.
+ *
+ * ...AND IT IS BOUNDED BY THE MERGE'S OWN STAGE. The walk starts after the verb
+ * and stops at the first STAGE BREAK — an unquoted `;`/`&`/`|`, or a newline
+ * that is not a `\` continuation — so nothing a later stage says is read as this
+ * merge's argument. The bound this replaces was "the next `gh pr merge` token",
+ * which was both too narrow in two directions and too wide in one: it could not
+ * see a merge glued to its separator (`--squash&&gh pr merge 7 --subject "…"`
+ * handed this merge the SECOND one's subject), and it let a `--subject` in a
+ * later NON-merge stage through (`&& echo --subject "Fake (#42)"`). A stage
+ * break precedes every second merge verb, so the narrower rule is subsumed
+ * rather than merely repaired. (3 of the corpus's 757 merge-bearing Bash blocks
+ * carry two merge verbs, and over the 746 stored quotes the stage bound finds
+ * the same 182 subjects the old bound did, 746 agreements of 746.)
+ *
+ * EXPORTED for `pipeline-markers.ts`, which reads the same argument to number a
+ * merge whose verb carries no number (`subjectPrNumber`). What sharing this
+ * buys, exactly: ONE rule for which token is the subject and what its value is,
+ * for two facts about the same merge — its commit subject here, its PR number
+ * there — so a merge cannot be confirmed against a subject it was numbered from
+ * a different reading of. What it does NOT buy is the same INPUT: the markers
+ * side hands in the whole command with the verb offset its contract regex found,
+ * while this side hands in a stored 512-byte quote and lets `verbAt` default to
+ * `MERGE_VERB_AT_CMD_RE` — the same command-position rule, over a window whose
+ * lead may be prose. The dependency runs markers → ledger, as `CAMPAIGN_SKILL`
+ * already does, because this module imports only `stripWorktree` (a string
+ * function, from a module that imports nothing of this pipeline) and so cannot
+ * close a cycle.
+ */
+export function mergeSubjectArg(text: string, verbAt?: number): string | null {
+  let at = verbAt;
+  if (at === undefined) {
+    const m = MERGE_VERB_AT_CMD_RE.exec(text);
+    if (!m) return null;
+    // The offset of the VERB, not of the match: the anchor CONSUMES the
+    // separator it hangs off, the same way `GH_PR_MERGE_RE`'s caller unpicks it.
+    at = m.index + m[0].indexOf("gh");
+  }
+  // The verb itself, skipped by LENGTH rather than by counting three tokens —
+  // otherwise `gh pr merge&&gh pr merge 7 …` spends its whole opening skip on
+  // the glued token and never sees the second merge at all.
+  const verb = MERGE_VERB_HERE_RE.exec(text.slice(at));
+  let prevEnd = at + (verb ? verb[0].length : 0);
+  let wantValue = false;
+  for (let tok = nextToken(text, prevEnd); tok; tok = nextToken(text, tok.end)) {
+    if (endsTheStage(text, prevEnd, tok.start)) return null;
+    const raw = text.slice(tok.start, tok.end);
+    if (opensNewStage(raw)) return null;
+    if (wantValue) return argValue(raw);
+    if (raw === "--subject") wantValue = true;
+    else if (raw.startsWith("--subject=")) return argValue(raw.slice("--subject=".length));
+    prevEnd = tok.end;
+  }
+  return null;
+}
+
+/**
+ * Does the whitespace GAP between two tokens end the stage? A newline does —
+ * unless the line was CONTINUED (`\` last on it), which is how a long
+ * `gh pr merge … \` is written across lines. The exception is not a nicety:
+ * measured 2026-08-12, 25 of the 182 subject-bearing stored quotes (13.7%) state
+ * their `--subject` on a continued line, and a rule that broke on any newline
+ * would drop every one of them.
+ */
+function endsTheStage(text: string, from: number, to: number): boolean {
+  const nl = text.indexOf("\n", from);
+  if (nl < 0 || nl >= to) return false;
+  // A second newline in the same gap is a blank line: nothing continues it.
+  const next = text.indexOf("\n", nl + 1);
+  if (next >= 0 && next < to) return true;
+  // The gap up to the newline is whitespace by construction, so what remains
+  // after trimming it is the previous TOKEN's last character.
+  return !text.slice(0, nl).replace(/[ \t]+$/, "").endsWith("\\");
+}
 
 /**
  * Milliseconds of an ISO instant, or NaN. Every caller must check: a malformed
@@ -894,14 +1115,17 @@ function dedupeMerges(
     const block = blockRepo(cmd, comp, anchored);
     const repo = canon(block.repo);
     const prNumber = cmd?.prNumber ?? comp?.prNumber ?? null;
-    const subjectFlag = cmd ? MERGE_SUBJECT_FLAG_RE.exec(cmd.quote) : null;
+    // The stored quote is a 512-byte window around the verb, so `mergeSubjectArg`
+    // is left to find the verb itself — see its header for what the two callers
+    // do and do not share.
+    const subjectArg = cmd ? mergeSubjectArg(cmd.quote) : null;
     const row: MergeRow = {
       key: `${repo}\x1f${prNumber ?? bk}`,
       ev,
       repo,
       prNumber,
       mergeOk: list.some((e) => !!e.mergeOk),
-      subject: comp?.quote ?? subjectFlag?.[1] ?? subjectFlag?.[2] ?? subjectFlag?.[3] ?? null,
+      subject: comp?.quote ?? subjectArg ?? null,
       via: cmd ? "merge-cmd" : "squash-composed",
       repoExplicit: block.explicit,
     };

@@ -37,12 +37,15 @@ import {
   truncateMessageText,
   type ParseContext,
 } from "./parse";
-// The campaign skill's NAME, from the ledger — one spelling for the marker that
-// records an invocation and for the query that reads the skill tags. The
-// dependency runs this way round on purpose: the ledger is pure and imports
-// nothing, and a second string literal here is exactly the kind of drift the
-// version stamp at the top of this file exists to prevent.
-import { CAMPAIGN_SKILL } from "./pipeline-ledger";
+// The campaign skill's NAME and the `--subject` argument reader, from the ledger
+// — one spelling for the marker that records an invocation and for the query
+// that reads the skill tags, and one rule for which token of a merge command is
+// its subject. The dependency runs this way round on purpose: the ledger's only
+// import is `stripWorktree` from `./project`, which imports nothing of this
+// pipeline, so nothing here can close a cycle — and a second spelling of either
+// rule is exactly the kind of drift the version stamp at the top of this file
+// exists to prevent.
+import { CAMPAIGN_SKILL, maskQuotedSpans, mergeSubjectArg } from "./pipeline-ledger";
 import { normalizeProject } from "./project";
 
 /**
@@ -78,8 +81,22 @@ import { normalizeProject } from "./project";
  * commit's history and a branch's naming convention, and the campaign skill is
  * matched case-insensitively with a `plugin:`/scoped prefix allowed. The stamp
  * also reaches `review_run` from this version on.
+ *
+ * 6 — the merge-NUMBER round, and the second one to change `merge-cmd` (v3 was
+ * the first): a merge whose verb carries no number takes it from the merge's own
+ * `--subject`, which the squash convention ends in `(#N)` — but ONLY in the
+ * `gh pr create … && gh pr merge …` shape, and NULL everywhere else
+ * (`subjectPrNumber`, whose header states the scope and why).
+ * It was NULL for every `gh pr create … && gh pr merge --squash …` compound —
+ * the shape a pre-campaign housekeeping merge lands in, and the shape the
+ * round-6 audit caught reported as silently unreviewed (claude-usage #119,
+ * session ca087aa2, 2026-08-08, checked in verbatim as `pr119.jsonl`). The
+ * number is the merge's IDENTITY downstream: without it the row cannot be
+ * git-confirmed (`confirmMerge` returns null on a null number), cannot FOLD with
+ * the composition of its own squash message — measured on the fixture, one merge
+ * rendered as two ledger rows — and cannot take a review that names its PR.
  */
-export const PIPELINE_MARKERS_VERSION = 5;
+export const PIPELINE_MARKERS_VERSION = 6;
 
 /**
  * The other end of the contract, pinned to a commit. Grep for this string when a
@@ -110,6 +127,41 @@ export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ b1f080f
  * - 42 of the 211 quotes taken from byte 0 did not contain the merge verb, which
  *   is what `quoteAround` fixes; 61 of the commands lead with a `cd /abs/path`
  *   that names a repo other than the session's own.
+ *
+ * MERGE NUMBERS — swept for v6 on 2026-08-12 over the local tree alone
+ * (`~/.claude/projects`; the other host's rsync'd tree is not on the machine
+ * that took this): 26,833 files walked, 19,007 of them MAIN transcripts (7,826
+ * subagent), 757 Bash blocks carrying a command-position merge verb, 746 stored
+ * `merge-cmd` events.
+ * - THE PREDICATE THOSE TWO COUNTS USE, spelled out because they were quoted at
+ *   three different values while this landed (19,698 / 18,997 main, 757 / 775
+ *   blocks): a MAIN transcript is one the backfill's own file-level predicate
+ *   does not call a subagent transcript, and a MERGE BLOCK is a `Bash` tool_use
+ *   whose command — truncated to `MAX_MARKER_TEXT_LEN` and with heredoc BODIES
+ *   STRIPPED, exactly as the extractor sees it — matches `GH_PR_MERGE_RE`.
+ *   Re-measured with that rule: 19,007 and 757. Leaving the heredoc bodies in
+ *   gives 775, which is what the other number counted — a plan document quoting
+ *   `gh pr merge` inside `cat > plan.md <<'EOF'` is a file write, not a merge.
+ * - 7 of the 746 carry NO PR number, and 3 of those 7 are `gh pr create … && gh
+ *   pr merge …` compounds — the shape `subjectPrNumber` is SCOPED to. The other
+ *   4 are `gh pr merge --squash --body "$(pbpaste)"`.
+ * - 0 of the 7 state a `--subject` at all, so the rule changes 0 rows in this
+ *   tree whatever its scope: re-scanned into scratch databases, the 746 rows and
+ *   their 7 nulls come out identical on main, on this rule's first cut and on
+ *   the scoped one. Its live evidence is the incident it was written for,
+ *   session ca087aa2's claude-usage #119, which is on the other machine and is
+ *   checked in as a verbatim fixture.
+ * - 3 of the 7 could be numbered only from the paired result's `…/pull/N`, and
+ *   deliberately are not — see `subjectPrNumber` for why that number could never
+ *   reach the `merge-cmd` row.
+ * - 171 of the NUMBERED commands also carry a subject-borne `(#N)`. It agrees
+ *   with the verb's own number 171 times out of 171, which is the whole safety
+ *   argument for reading it when the verb is silent.
+ * - The `--subject` READER changed with the rule — a positional argument scan
+ *   (`mergeSubjectArg`) in place of a first-match regex, then a scan bounded by
+ *   the merge's own command STAGE rather than by the next merge verb — and the
+ *   ledger's own use of it is unmoved by either step: over the 746 stored quotes
+ *   all three readings find the same 182 subjects and agree on 746 of 746.
  *
  * SQUASH COMPOSITIONS — 126 of 126 real ones write the message into a HEREDOC
  * (`pbcopy <<'EOF'`, or `cat > file <<'EOF'` in the same command). The
@@ -800,9 +852,11 @@ const HEREDOC_OPEN_RE = /<<[-~]?[ \t]*(['"]?)([A-Za-z_]\w*)\1/g;
  *   composed exactly that way.
  * - the number must FOLLOW THE VERB, not be "the first number anywhere": the
  *   standard form is `gh pr merge 113 --squash --subject "… (#113)"`, and a
- *   looser rule would pull digits out of the subject or a `--repo` argument. A
- *   bare `gh pr merge` (current branch) leaves the number NULL for the view to
- *   resolve — which is the honest state, not a guess.
+ *   looser rule would pull digits out of a `--body`'s prose or a `--repo`
+ *   argument. A bare `gh pr merge` (current branch) names no number HERE; the
+ *   one other place the command may state it is its own `--subject`, which
+ *   `subjectPrNumber` reads — in ONE scoped shape, and nothing else reads it at
+ *   all.
  *
  * Callers must strip heredoc BODIES first (`withoutHeredocBodies`): a plan
  * document written with `cat > plan.md <<'EOF' … gh pr merge 113 … EOF` is a
@@ -810,6 +864,102 @@ const HEREDOC_OPEN_RE = /<<[-~]?[ \t]*(['"]?)([A-Za-z_]\w*)\1/g;
  */
 export const GH_PR_MERGE_RE =
   /(?:^|[\n;&|(`])[ \t]*gh\s+pr\s+merge(?:\s+(?:#?(\d+)\b|\S*?\/pull\/(\d+)\b))?/;
+
+/**
+ * `gh pr create`, at COMMAND POSITION — the same anchor the merge verb uses, for
+ * the same reason (this repo composes PR bodies that name the command). It is
+ * the SCOPE GATE of `subjectPrNumber` below, and nothing else reads it.
+ *
+ * Matched against a QUOTE-MASKED view of the text, and that is not optional:
+ * command position is a character class, and a `\n` or `;` INSIDE a quoted
+ * argument is in it. `echo "checklist:\ngh pr create --fill\n" && gh pr merge
+ * --squash --subject "Revert the ledger change (#118)"` therefore passed the
+ * gate on a create that never ran, and numbered the merge 118 — the reference-
+ * shaped subject the scope exists to refuse. `maskQuotedSpans` blanks quoted
+ * spans without moving any offset, and can only remove a match, never invent
+ * one, so the gate's failure direction stays NULL.
+ */
+const GH_PR_CREATE_RE = /(?:^|[\n;&|(`])[ \t]*gh\s+pr\s+create\b/;
+
+/**
+ * The PR number a numberless `gh pr merge` states in its own `--subject` — but
+ * ONLY in the create&&merge shape, and null everywhere else.
+ *
+ * THE SEMANTICS, in one sentence: a `merge-cmd` takes its number from the verb's
+ * own argument; failing that, from the merge's own `--subject` when the same
+ * compound command also ran `gh pr create` before it; and otherwise it stays
+ * NULL, which is the honest state rather than a guess.
+ *
+ * WHY IT IS NEEDED. `gh pr merge` with no number argument merges the current
+ * branch, and that is how every `gh pr create … && gh pr merge …` compound lands
+ * a PR the session just opened. The number was then NULL on the row, and the
+ * ledger keys a merge's IDENTITY on it: `(repo, PR)` is what folds a merge with
+ * the composition of its own squash message (unnumbered, the fixture's one merge
+ * renders as TWO ledger rows, the second a phantom `composed-unconfirmed`),
+ * `confirmMerge` refuses a null number outright, and a review that names `#N`
+ * associates by number before it falls back to time. Gate association is by
+ * session and time, so a null number does not by itself raise the
+ * silently-unreviewed alarm the round-6 audit saw on claude-usage #119 — that
+ * session is not on this machine and its alarm was not replayable here; what is
+ * reproducible is everything above, and the row rendering as `—` where its PR
+ * belongs.
+ *
+ * WHY THE SCOPE. A subject's trailing `(#N)` is only reliably THIS merge's PR
+ * when the subject was freshly composed for a PR the same command just opened:
+ * `gh pr create` beside it is exactly that evidence, and it is the shape the
+ * incident has. An unnumbered merge standing alone routinely carries a subject
+ * whose `(#N)` is a REFERENCE — a revert of, a follow-up to, an issue — and a
+ * row wearing another PR's number is worse than one wearing none: it folds with
+ * that PR's events and `confirmMerge` goes looking through git history for the
+ * wrong commit. Measured 2026-08-12 over the whole local corpus (19,007 main
+ * transcripts, 757 command-position merge blocks — the predicate behind both
+ * counts is on `PIPELINE_CORPUS_MEASURED`): 7 merges are unnumbered, 3 of
+ * them are create&&merge compounds, and 0 of the 7 state a `--subject` at all —
+ * so the scope costs this tree nothing and the rule's whole live evidence is the
+ * checked-in `pr119.jsonl` fixture, which is in scope.
+ *
+ * WHY THE SUBJECT AND NOT THE RESULT. `gh pr create` prints the canonical
+ * `…/pull/N` URL, and it reaches the transcript — but in the tool_RESULT, one
+ * entry later. `merge-cmd` is written when the COMMAND is seen and rows are
+ * insert-if-absent, so a number learned from the result can only ever land on
+ * the `merge-ok` row, whose `pr_number` the ledger compares for nothing (the
+ * view reads it as EXISTS). Resolving there would be a column written and never
+ * read. Measured 2026-08-12: 3 of the 7 unnumbered merges in the local tree
+ * could be numbered only that way.
+ *
+ * WHY THE GATE IS REPO-BLIND, and what that costs. It asks only whether a
+ * command-position `gh pr create` ran earlier in the SAME command, never in
+ * which repository: `cd /a && gh pr create && cd /b && gh pr merge --squash
+ * --subject "… (#N)"` numbers a /b merge from an /a create. The number would
+ * still have to be subject-shaped and the row is keyed on the merge's own repo,
+ * so the failure is a wrong number on the right row; 0 commands of that shape
+ * exist in the corpus.
+ *
+ * WHY IT IS SAFE INSIDE THE SCOPE. The subject is read as a whole ARGUMENT TOKEN
+ * of the merge's OWN STAGE (`mergeSubjectArg` — never text inside a `--body`,
+ * never an earlier `gh pr create --title`, never anything after the next `&&`,
+ * `;`, `|` or uncontinued newline, a later merge included), and
+ * the value must be a squash SUBJECT: `SQUASH_SUBJECT_RE`, one short line ending
+ * in `(#N)`, the same shape the composed-message rule requires. Where both
+ * sources exist they agree: 171 of the corpus's numbered merges also carry a
+ * subject-borne `(#N)`, and it matches the verb's number 171 times out of 171.
+ * The residual the scope does not close is a create&&merge whose subject ends in
+ * a reference rather than in the number of the PR it just created — untestable
+ * against this corpus (0 instances) and, by the squash convention that composes
+ * that subject, not the shape the message is written in.
+ */
+export function subjectPrNumber(command: string, verbAt: number): number | null {
+  // THE SCOPE GATE, and it reads what runs BEFORE the merge: `gh pr merge …
+  // && gh pr create …` creates a PR the merge cannot have been merging. Masked
+  // BEFORE slicing, so the quote state is read from the start of the command
+  // and not from the middle of one — see `GH_PR_CREATE_RE`. The mask preserves
+  // length, so `verbAt` still points at the verb.
+  if (!GH_PR_CREATE_RE.test(maskQuotedSpans(command).slice(0, verbAt))) return null;
+  const subject = mergeSubjectArg(command, verbAt);
+  if (subject === null) return null;
+  const s = SQUASH_SUBJECT_RE.exec(subject.trim());
+  return s ? Number(s[1]) : null;
+}
 
 /**
  * A failure the pipe swallowed. Merges are run piped (`gh pr merge … 2>&1 |
@@ -1289,7 +1439,6 @@ export function pipelineEventsFromEntry(
     const merge = GH_PR_MERGE_RE.exec(outside);
     if (merge) {
       const pr = merge[1] ?? merge[2];
-      const prNumber = pr ? Number(pr) : null;
       // The offset of the VERB, not of the match. `GH_PR_MERGE_RE` opens by
       // CONSUMING the separator it hangs off, so `merge.index` on
       // `cd /repo && gh pr merge 3` points at the SECOND `&` — and the `before`
@@ -1299,6 +1448,10 @@ export function pipelineEventsFromEntry(
       // 25 stored merges with that command shape recorded the wrong repo, which
       // then split one merge into two ledger rows.
       const verbAt = merge.index + merge[0].indexOf("gh");
+      // ...and the number, from the verb when it has one and otherwise from the
+      // merge's own `--subject` — see `subjectPrNumber` for why the paired
+      // result's `/pull/N` is NOT the third source it looks like.
+      const prNumber = pr ? Number(pr) : subjectPrNumber(outside, verbAt);
       const repo = mergeRepo(outside, verbAt, ctx, project());
       // Remembered for the result half — see `PipelineScanState`.
       if (id) state.pendingMerges.set(id, { prNumber, repo });

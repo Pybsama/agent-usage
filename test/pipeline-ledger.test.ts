@@ -321,6 +321,60 @@ describe("merge dedup and state", () => {
     expect(l.merges).toHaveLength(2);
     expect(new Set(l.merges.map((m) => m.repo))).toEqual(new Set(["/repo", "/mimir"]));
   });
+
+  // The COMMAND side of the subject comparison, which had no test at all: with
+  // `mergeSubjectArg` neutered at its call site in `dedupeMerges`, every one of
+  // these still passed, because every other case in this file states its subject
+  // through a `squash-composed` quote. What the ledger reads off a `merge-cmd`
+  // is the command's own `--subject`, parsed out of the stored quote.
+  describe("a merge command's own --subject reaches the confirmation", () => {
+    /** A commit that reused the number — the class the subject comparison catches. */
+    const reused = (subject: string): LedgerConfirm[] => [
+      { project: "/repo", prNumber: 150, sha: "cb14882", subject, confirmedAt: at(0) },
+    ];
+    const cmdQuote = (quote: string) => ev("merge-cmd", 0, { prNumber: 150, mergeOk: 1, quote });
+
+    test("a git commit with a DIFFERENT subject does not confirm the command", () => {
+      const l = ledger({
+        merges: [cmdQuote('gh pr merge --squash --subject "Land the ledger (#150)"')],
+        confirms: reused("Some older commit that minted the same number (#150)"),
+      });
+      expect(l.merges[0]!.confirm).toBeNull();
+    });
+
+    test("...including when the stored quote's lead is PROSE naming the verb", () => {
+      // The stored quote is a 512-byte window centred on the verb, so its ~64
+      // leading bytes are whatever ran before — and a session that discusses the
+      // pipeline writes the verb in prose. Taking the FIRST literal `gh pr
+      // merge` in that window made the real verb look like a second merge, the
+      // walk stopped short, the subject was lost, and the confirmation was
+      // accepted on `(repo, prNumber)` alone.
+      const l = ledger({
+        merges: [
+          cmdQuote(
+            'echo "…the row a gh pr merge writes" && gh pr merge --squash --subject "Land the ledger (#150)"',
+          ),
+        ],
+        confirms: reused("Some older commit that minted the same number (#150)"),
+      });
+      expect(l.merges[0]!.confirm).toBeNull();
+    });
+
+    test("...and the matching commit still confirms it, prose lead or not", () => {
+      // The other direction, so that "reads no subject at all" cannot pass the
+      // two tests above by refusing everything.
+      for (const quote of [
+        'gh pr merge --squash --subject "Land the ledger (#150)"',
+        'echo "…the row a gh pr merge writes" && gh pr merge --squash --subject "Land the ledger (#150)"',
+      ]) {
+        const l = ledger({
+          merges: [cmdQuote(quote)],
+          confirms: reused("Land the ledger   (#150)"),
+        });
+        expect(l.merges[0]!.confirm?.sha).toBe("cb14882");
+      }
+    });
+  });
 });
 
 describe("one Bash block is one merge", () => {

@@ -293,7 +293,7 @@ gates on one line, and `kind` is what keeps them apart.
 
 | `kind` | Source | Carries |
 |---|---|---|
-| `merge-cmd` | a `gh pr merge` **Bash** `tool_use`, at command position | `pr_number` when it follows the verb (a bare merge leaves it NULL), `repo` (below) |
+| `merge-cmd` | a `gh pr merge` **Bash** `tool_use`, at command position | `pr_number` — from the verb's own argument, else (in the create&&merge shape only) from the merge's `--subject` (below); `repo` (below) |
 | `merge-ok` | that command's non-error `tool_result`, with no failure signature in its text | the same `tool_use_id`, so the two halves join like `agent_links`' do — never by time proximity |
 | `squash-composed` | a squash-subject-shaped line **opening a heredoc body**, in a command that pbcopies | `pr_number` from the `(#NNN)` suffix, and `repo` like a merge's |
 | `gate-review-floor`, `gate-split-check`, `gate-campaign`, `gate-closing` | assistant **prose** | the matched line, capped at 512 B; `gate-campaign` also the `PR N/M` index |
@@ -311,6 +311,35 @@ Two columns to read carefully:
   `cd /abs/path &&` when there is one, and otherwise the entry's own project.
   Real merges run as `cd <repo> && gh pr merge …` from a session whose cwd is a
   worktree or another repo, so the entry's project alone is often the wrong answer.
+- **`pr_number` on a `merge-cmd` row has two sources, both in the command
+  itself, and the second one is SCOPED.** The verb's own argument first
+  (`gh pr merge 113 …`), and it always wins. When there is none — `gh pr merge
+  --squash` merges the *current branch* — the merge's own `--subject`, which the
+  squash convention ends in `(#N)`, is read **only if the same compound command
+  ran `gh pr create` before it** (`subjectPrNumber`, markers v6): that is the
+  create&&merge shape, where the subject was composed for a PR the command itself
+  just opened. A bare unnumbered merge stays **NULL**, because a subject's
+  trailing `(#N)` is just as often a *reference* (a revert, a follow-up, an
+  issue) and a row wearing another PR's number folds with that PR's events and
+  sends `confirmMerge` after the wrong commit — the honest state, not a guess.
+  Inside the scope the `--subject` is taken as a whole argument **token** of the
+  merge's own **stage** (`mergeSubjectArg`, shared with the ledger's confirm
+  side), so a `--subject` that is text inside a `--body`, an earlier
+  `gh pr create --title`, or anything after the next `&&`/`;`/`|`/uncontinued
+  newline — a later merge included — cannot supply it, and the value must still
+  be subject-*shaped*. The scope gate looks for `gh pr create` at command
+  position on a **quote-masked** view of the text, since `\n` and `;` are both
+  command position and both legal inside a quoted argument; it does not ask which
+  *repository* that create was for. Measured 2026-08-12 over the local corpus
+  (19,007 main transcripts and 757 merge blocks — heredoc bodies stripped, the
+  extractor's own predicate; 775 with them left in — over 746 stored rows): 7 rows are
+  unnumbered, 3 of them create&&merge, **0** state a `--subject` at all — so the
+  rule changes no row in this tree and its evidence is the checked-in `pr119`
+  fixture. Where both sources exist they agree on 171 of 171 corpus merges. The
+  canonical `…/pull/N` URL that `gh pr create` prints is deliberately **not** a
+  third source: it arrives in the tool_*result*, one entry after the `merge-cmd`
+  row is written, so it could only ever land on `merge-ok` — whose `pr_number`
+  the ledger reads for nothing.
 - **`pr_number` on a `gate-campaign` row is the campaign INDEX** from `PR 3/6` —
   the third PR of *this campaign*, not GitHub's #3. Never join it against a
   merge's `pr_number`.
