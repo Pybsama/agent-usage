@@ -93,6 +93,12 @@ export interface Projection {
    * projection reads as a night rather than as a stalled model. Only the server
    * can compute it — the profile behind it is four weeks of hourly spend.
    *
+   * NOT the field to read: `Limits.quietHours` carries the same ranges outside
+   * this block, so it survives the quantisation gate that withholds the whole
+   * projection for the first 48 h of a quiet week — where this copy is simply
+   * not there. This one is the FALLBACK, for a payload written before that field
+   * existed.
+   *
    * EPOCHS rather than the model's own 168 hour-of-week SLOT flags, so that a
    * browser in a different zone from the server shades the same instants
    * instead of the same array indices (a Los Angeles browser against an Oslo
@@ -209,6 +215,19 @@ export interface Limits {
       total: number;
     } | null;
   } | null;
+  /**
+   * The hours this account normally does not work, as merged `[startMs, endMs)`
+   * EPOCH ranges across the weekly window — the same ranges as
+   * `Projection.dark`, and the same reading (a flat stretch is a night, not a
+   * stalled model), but shipped outside the projection so the quantisation gate
+   * cannot take them: they do not depend on the gauge.
+   *
+   * Prefer this over `snapshot.sevenDay.pace.projection?.dark`, which is only
+   * present in the states the gate lets a curve through. **Optional**: absent on
+   * a payload written by an older server, and `[]` on any window without a live
+   * `sevenDay`. Missing and empty both mean "no shading", never an error.
+   */
+  quietHours?: Array<[number, number]>;
   snapshot: {
     host: string;
     capturedAt: string;

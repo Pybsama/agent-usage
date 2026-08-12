@@ -256,6 +256,12 @@ the window start like both learners. It rides on the payload because only the
 server can compute it (the profile behind it is four weeks of hourly spend,
 which no route carries) and because it is what the chart shades: see below.
 
+The **same ranges also ship top-level as `quietHours`**, and that is the field
+the charts read. Nothing about which hours are dark depends on the gauge, so the
+shading has no business waiting on the quantisation gate below — `quietHours` is
+computed in `buildLimits` outside it, and `projection.dark` survives only as the
+fallback for a payload written before the field existed.
+
 **Ranges rather than the model's own 168 hour-of-week slot flags**, and that is
 a correctness fix, not a size one. The flags are indexed in LOCAL time, so a
 client re-deriving the index shades the same array positions rather than the
@@ -409,12 +415,21 @@ which reads as precision — while the **pre-existing straight line keeps its
 pre-existing error**, stated as such. It is a rule about not making the first day
 *look* more certain than it is, not a rule that makes it certain.
 
-**And it costs the shading.** `dark` ships inside the same `projection` block, so
-a gated window loses the night bands on its weekly chart too — and that loss is
-quantisation-*independent*: whether an hour is one you normally work is a fact
-about your calendar, not about what the gauge rounded to. It is pure cost,
-bundled only because it travels in the same object. Bounding how long the card
-can be without it is precisely the job of the age escape below.
+**It used to cost the shading, and no longer does.** `dark` ships inside the
+`projection` block, so a gated window lost the night bands too — on the weekly
+chart and the overview's by-model series, the two that read *this* window's
+projection, for the first two days of every quiet week. (The Fable chart was
+never affected: its projection is gated on nothing but a live weekly window and
+carries its own copy of the ranges.) That loss was quantisation-*independent*:
+whether an hour is one you normally work is a fact about your calendar, not about
+what the gauge rounded to, and it was paid only because the ranges travelled in
+the same object.
+They now ship **top-level as `quietHours`**, computed in `buildLimits` outside
+this gate, and every chart reads that field first and falls back to
+`projection.dark` only for version skew. So the gate costs the curve, the band
+and the clock verdict — the three things it is actually arguing about. (The two
+copies are computed by different call sites off the same hourly series, window
+start and reset; `test/limits.test.ts` pins them identical so they cannot drift.)
 
 **Why not carry the previous window's settled budget instead** (the other
 candidate — a settled window's final `costUSD / used %` is a far better `$/pp`
@@ -448,8 +463,8 @@ reading is a single-point Desktop calibration, and it carries the matching floor
 
 A floor on the percentage alone has a hole in it: a **quiet week never clears
 it**. A week heading for 8 % would sit under 10 % for all seven days and draw no
-curve — and, worse, no night shading — on exactly the weeks where the answer is
-least alarming. So the gate is a disjunction, not a floor:
+curve on exactly the weeks where the answer is least alarming. So the gate is a
+disjunction, not a floor:
 
 ```
 usedPct >= PROJECTION_MIN_USED_PCT || elapsedHours >= PROJECTION_AGE_ESCAPE_HOURS
@@ -460,8 +475,16 @@ which buckets the `$/pp` error by window *age* rather than by gauge reading:
 median 9.6 % (max 57.5 %) in the first 24 h, 3.0 % (8.4 %) at 24-48 h, then
 **1.0 % (max 3.5 %) past 48 h**, whatever the gauge says. Past that age the
 quantisation has stopped being the dominant term, which was the whole condition
-the floor was standing in for — so age is a sufficient ticket on its own, and the
-worst case for the shading is bounded at two days rather than a week.
+the floor was standing in for — so age is a sufficient ticket on its own.
+
+The escape was argued for twice over when it landed: a quiet week with no curve
+*and* no shading. Only the first half survives — `quietHours` ships outside the
+gate now, so the shading no longer waits on the **gauge** (it still needs a live
+`snapshot.sevenDay`, which is what fixes the window it is computed across; with
+an expired reset and no fresh capture it is `[]`, and the by-model series draws
+no bands until the next status-line refresh) — and 48 h is kept rather than
+retuned, because it is read off where the divisor's error settles and that
+measurement has not moved.
 
 Age is measured against the window start the curve is actually built over
 (`windowStartMs`), not `resetsAt − 7 d`: an out-of-band `weeklyWindowStartISO`

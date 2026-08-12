@@ -1090,8 +1090,10 @@ describe("the weekly window's hour-by-hour projection", () => {
   // --- the age escape --------------------------------------------------------
   //
   // The floor keys on percent alone, so without this a genuinely quiet week —
-  // one heading for 8% — would never draw a curve OR its night shading for the
-  // whole seven days. The fixture's $/pp error is bucketed by window AGE too
+  // one heading for 8% — would never draw a curve for the whole seven days. (It
+  // cost the night shading too until `quietHours` left the block; that half of
+  // the case is gone, and the escape stands on the curve alone.) The fixture's
+  // $/pp error is bucketed by window AGE too
   // (median 9.6% in the first 24 h, 3.0% at 24-48 h, 1.0% after), so age is its
   // own sufficient ticket and the two conditions are OR'd.
   test("a week past the escape age draws its curve however low the gauge reads", () => {
@@ -1101,8 +1103,8 @@ describe("the weekly window's hour-by-hour projection", () => {
       expect(proj).not.toBeNull();
       expect(proj!.points[0]![1]).toBeCloseTo(pct, 6);
       expect(proj!.points.length).toBeGreaterThan(1);
-      // The shading is the half of this block that is quantisation-independent,
-      // and getting it back is most of why the escape exists.
+      // The projection keeps filling its own `dark` — the field a rolled-back
+      // client still reads, and the copy `quietHours` is pinned equal to.
       expect(proj!.dark.length).toBeGreaterThan(0);
     }
   });
@@ -1182,6 +1184,93 @@ describe("the weekly window's hour-by-hour projection", () => {
     expect(without.projection).toBeNull();
     const strip = (p: typeof with_) => ({ ...p, projection: null });
     expect(strip(with_)).toEqual(strip(without));
+  });
+});
+
+// --- the nights, outside the gate --------------------------------------------
+//
+// `quietHours` exists because the gate above used to take the shading with it:
+// `Projection.dark` shipped inside the block, so a week under 10% and under 48 h
+// old lost its nights on the two charts that read this window's projection (the
+// weekly burn-up and the overview's by-model series — the Fable card has its own
+// ungated projection and kept them). Nothing about which hours are dark depends
+// on the gauge — it is four weeks of hourly spend and a $/h threshold — so the
+// loss was collateral, and this block is what pins it as fixed.
+describe("quiet hours ship outside the projection", () => {
+  let d: string;
+  let s: SqliteStore;
+
+  beforeAll(() => {
+    d = mkdtempSync(join(tmpdir(), "cu-quiet-"));
+    s = projStore(d, "quiet.db");
+  });
+  afterAll(() => {
+    s.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a window the gate silences still ships its nights", () => {
+    // The exact state that lost them: 1% on a 30 h-old window fails BOTH halves
+    // of the gate. No curve — and the nights all the same.
+    const body = buildLimits(s, [projSnapshotDir(d, 1, YOUNG_HOURS)], PROJ_NOW, 0.1);
+    expect(body.snapshot!.sevenDay!.pace!.projection).toBeNull();
+    expect(body.quietHours.length).toBeGreaterThan(0);
+    // And they cover THIS window, not some other one. The bounds are the hour
+    // GRID the profile was learned on, which is why they are floored and why the
+    // last range may end up to an hour past the reset: `darkRanges` walks whole
+    // buckets from `floorHour(windowStart)`, and the window's own edges sit at
+    // :01 (`PROJ_NOW` is 12:01). The charts clip to their own axis.
+    const resetMs = (PROJ_NOW_SEC + (168 - YOUNG_HOURS) * 3600) * 1000;
+    const startMs = resetMs - SEVEN_DAY_SECONDS * 1000;
+    for (const [from, to] of body.quietHours) {
+      expect(to).toBeGreaterThan(from);
+      expect(from).toBeGreaterThanOrEqual(startMs - HOUR);
+      expect(to).toBeLessThanOrEqual(resetMs + HOUR);
+    }
+  });
+
+  test("the payload's copy and the projection's are the same ranges", () => {
+    // Two call sites compute them (`buildLimits` for the field, `project()` for
+    // its own `dark`) off the same hourly series, window start and reset. They
+    // are one claim about the account, so they must never disagree — a renderer
+    // preferring one over the other is the whole design.
+    const body = buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW, 0.1);
+    const proj = body.snapshot!.sevenDay!.pace!.projection!;
+    expect(body.quietHours).toEqual(proj.dark);
+    expect(body.quietHours.length).toBeGreaterThan(0);
+  });
+
+  test("they agree across an out-of-band reset, where the window is narrowed", () => {
+    // The equality above cannot see the one way these two CAN disagree: both
+    // read `weeklyStartSec`, and with no `weeklyWindowStartISO` that is the
+    // derived `resetsAt − 7 d`, so a call site that wrongly used the derived
+    // start would still match. `weeklyWindowStartISO` clamps the accounting
+    // window forward, `project()` builds its curve from the clamped start, and
+    // this field must be anchored there too — otherwise it shades hours the
+    // window does not contain and the copies drift.
+    const narrowed = new Date(PROJ_NOW_MS - 30 * HOUR).toISOString();
+    const body = buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW, 0.1, 0, narrowed);
+    const proj = body.snapshot!.sevenDay!.pace!.projection!;
+    expect(body.quietHours).toEqual(proj.dark);
+    expect(body.quietHours.length).toBeGreaterThan(0);
+    // And it is the NARROWED window they cover, not the derived seven days:
+    // nothing may be shaded more than an hour before the clamp (`darkRanges`
+    // walks whole buckets from `floorHour(windowStart)`).
+    const clampMs = Date.parse(narrowed);
+    for (const [from] of body.quietHours) expect(from).toBeGreaterThanOrEqual(clampMs - HOUR);
+  });
+
+  test("the Fable curve's copy agrees too, since the rhythm is account-level", () => {
+    const body = buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW, 40, 10);
+    expect(body.fable.estimate!.pace!.projection!.dark).toEqual(body.quietHours);
+  });
+
+  test("no live weekly window is an empty list, never a missing field", () => {
+    // Without a snapshot the window start is a trailing seven days that moves
+    // every hour: `weeklyHourly()` would build five weeks against a cache key
+    // nothing asks for twice, for a chart that is not drawn. `[]` because every
+    // renderer already treats empty as "no shading".
+    expect(buildLimits(s, [], PROJ_NOW, 0.1).quietHours).toEqual([]);
   });
 });
 

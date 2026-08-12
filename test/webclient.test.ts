@@ -57,6 +57,7 @@ import {
   setLiveRepaint,
   swapLivePanel,
   type LimitWindow,
+  type Limits,
   type Live,
   type LiveAgentRow,
   type LiveSaid,
@@ -75,6 +76,7 @@ import { FABLE_MODEL_LIKE } from "../src/limits";
 // to restate the server's hour-of-week indexing and this file pinned the two
 // copies together. The payload ships epoch ranges now, so there is no second
 // definition to keep in step — and no zone in which the client can disagree.
+import type { RecentModelSeries } from "../src/webshared";
 import type { RowEffort } from "../src/format";
 import type { TimelineSpan } from "../src/store";
 
@@ -5792,6 +5794,227 @@ describe("whenChart's model filter", () => {
   });
 });
 
+// --- the wiring, not the chart ------------------------------------------------
+//
+// The chart tests above hand `whenChart` a `dark` array directly, which checks
+// the drawing and NOTHING about how a payload reaches it. A review proved the
+// gap empirically: deleting `dark: l.quietHours` from the weekly card, and
+// reverting the series panel to read `projection.dark`, both left the whole
+// suite green — the exact regression this change exists to prevent, invisible.
+// So these two drive the REAL render functions with a real payload, in the state
+// that matters: `projection: null` (the quantisation gate fired) and
+// `quietHours` present.
+describe("quiet hours reach the charts from the payload", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const START = Date.parse("2026-07-28T10:00:00.000Z");
+  const RESET = Date.parse("2026-08-04T10:00:00.000Z");
+  const NOW = Date.parse("2026-08-03T18:00:00.000Z");
+  const HOUR_ = 3_600_000;
+  /** A night inside the window, well clear of both ends. */
+  const NIGHT: [number, number] = [START + 20 * HOUR_, START + 26 * HOUR_];
+
+  function series(bucketMinutes = 60): RecentModelSeries {
+    const n = Math.floor((NOW - START) / (bucketMinutes * 60_000));
+    return {
+      bucketMinutes,
+      buckets: Array.from({ length: n }, (_, i) => ({
+        start: new Date(START + i * bucketMinutes * 60_000).toISOString(),
+        // Both families in every bucket: the Fable card draws the SAME series
+        // through `modelFilter`, so a fixture of pure Opus spend leaves it a
+        // zero-cost week and no chart at all to shade.
+        models: {
+          "claude-opus-5": { tokens: 1000, costUSD: 5 },
+          "claude-fable-5": { tokens: 500, costUSD: 1 },
+        },
+        messages: 1,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+      })),
+      models: [],
+      window: "weekly",
+      windowMinutes: Math.round((NOW - START) / 60_000),
+      sinceIso: new Date(START).toISOString(),
+      generatedAt: new Date(NOW).toISOString(),
+    } as unknown as RecentModelSeries;
+  }
+
+  /** The gated weekly window: a gauge under the floor, and NO projection. */
+  function gatedLimits(quietHours?: Array<[number, number]>): Limits {
+    const pace = {
+      elapsedSeconds: Math.round((NOW - START) / 1000),
+      elapsedFraction: (NOW - START) / (RESET - START),
+      remainingSeconds: Math.round((RESET - NOW) / 1000),
+      avgPctPerHour: 0.05,
+      allowancePctPerHour: 5,
+      recentPctPerHour: 0.05,
+      basis: "recent" as const,
+      projectedEndPercentage: 4,
+      averageProjectedEndPercentage: 4,
+      exhaustsInSeconds: null,
+      status: "ok" as const,
+      allowanceUSDPerHour: 10,
+      recentUSDPerHour: 1,
+      allowanceTokensPerHour: null,
+      recentTokensPerHour: null,
+      projection: null,
+    };
+    return {
+      quietHours,
+      snapshot: {
+        host: "mini",
+        capturedAt: new Date(NOW - 60_000).toISOString(),
+        ageSeconds: 60,
+        stale: false,
+        modelId: "claude-opus-5",
+        modelDisplay: "Opus 5",
+        fiveHour: null,
+        sevenDay: {
+          usedPercentage: 3,
+          usedPercentageFine: null,
+          resetsAt: Math.round(RESET / 1000),
+          resetsInSeconds: Math.round((RESET - NOW) / 1000),
+          windowStartSec: Math.round(START / 1000),
+          estimate: {
+            costBudgetUSD: 1000,
+            costRemainingUSD: 970,
+            tokenBudget: 1_000_000,
+            tokenRemaining: 970_000,
+          },
+          pace,
+        },
+      },
+      fable: { windowStart: new Date(START).toISOString(), alignedToLimit: true } as Limits["fable"],
+    } as Limits;
+  }
+
+  /**
+   * A projection carrying `dark` — the field an OLDER server shipped the ranges
+   * in, and the one every renderer keeps as its fallback.
+   *
+   * TWO ranges, against `NIGHT`'s one, and both at different hours-of-week from
+   * it. Counting is then enough to say WHICH source was read, on both renderers
+   * and without pixel arithmetic — and it survives `darkSpansIn`'s weekly
+   * tiling, which makes any two ranges an equal number of local days apart
+   * indistinguishable on the series grid.
+   */
+  const OTHER: Array<[number, number]> = [
+    [START + 50 * HOUR_, START + 52 * HOUR_],
+    [START + 70 * HOUR_, START + 72 * HOUR_],
+  ];
+
+  function withProjection(l: Limits, dark: Array<[number, number]>): Limits {
+    l.snapshot!.sevenDay!.pace!.projection = {
+      points: [
+        [NOW, 3],
+        [RESET, 40],
+      ],
+      landing: 40,
+      emptyAt: null,
+      status: "ok",
+      ratePerRunningHour: 12,
+      sparePerRunningHour: 8,
+      dark,
+    } as Projection;
+    return l;
+  }
+
+  const nights = (node: HTMLElement) =>
+    [...node.querySelectorAll<SVGRectElement>("svg.when rect")].filter(
+      (r) => r.getAttribute("opacity") === "0.05",
+    ).length;
+  const bands = (node: HTMLElement) => node.querySelectorAll(".series-dark").length;
+
+  test("the weekly card shades a gated window from `quietHours`", () => {
+    const withRanges = client.renderLimits(gatedLimits([NIGHT]), series()) as HTMLElement;
+    // The control is the SAME payload minus the field — which is what the card
+    // saw before this change, since the projection it used to read is null here.
+    const without = client.renderLimits(gatedLimits(), series()) as HTMLElement;
+    expect(nights(withRanges)).toBeGreaterThan(0);
+    expect(nights(without)).toBe(0);
+    // And no band: the gate withheld the projection, so there is nothing to draw
+    // one around. This is the pairing the whole change turns on — shading back,
+    // band still gone.
+    expect(withRanges.textContent).toContain("hours you rarely work");
+    expect(withRanges.textContent).not.toContain("likely range");
+  });
+
+  test("the by-model series shades a gated window from `quietHours`", () => {
+    const panel = client.renderSeriesPanel(series(), gatedLimits([NIGHT])) as HTMLElement;
+    const bare = client.renderSeriesPanel(series(), gatedLimits()) as HTMLElement;
+    expect(panel.querySelectorAll(".series-dark").length).toBeGreaterThan(0);
+    expect(bare.querySelectorAll(".series-dark").length).toBe(0);
+    // The note is a reading of what was drawn, so it moves with the bands.
+    expect(panel.querySelector(".series-note")!.textContent).toContain("hours you rarely work");
+    expect(bare.querySelector(".series-note")!.textContent).not.toContain("hours you rarely work");
+  });
+
+  // --- the OTHER direction of version skew ----------------------------------
+  //
+  // A cached `app.js` against a rolled-back server, or a client newer than the
+  // payload it is handed: no `quietHours`, but a live projection still carrying
+  // `dark`. Both renderers must fall back rather than lose every night — and
+  // both must PREFER the top-level field when they have it, or the change is
+  // structurally undone while still looking green. The first round pinned this
+  // on `whenChart` and left the series panel open: deleting its fallback, and
+  // separately inverting its precedence, both passed.
+  test("an old payload's `projection.dark` still shades both charts", () => {
+    const old = withProjection(gatedLimits(), OTHER);
+    expect(nights(client.renderLimits(old, series()) as HTMLElement)).toBe(OTHER.length);
+    expect(bands(client.renderSeriesPanel(series(), old) as HTMLElement)).toBe(OTHER.length);
+  });
+
+  test("`quietHours` wins over `projection.dark` on both charts", () => {
+    // Distinct instants in the two fields, so "which one was read" is a count.
+    const both = withProjection(gatedLimits([NIGHT]), OTHER);
+    expect(nights(client.renderLimits(both, series()) as HTMLElement)).toBe(1);
+    expect(bands(client.renderSeriesPanel(series(), both) as HTMLElement)).toBe(1);
+  });
+
+  test("the Fable card reads the shared field too, not its own projection", () => {
+    // Latent rather than live — the Fable chart only draws when there is a live
+    // weekly window, which is exactly when its own ungated projection carries an
+    // identical copy, so today the two sources agree by construction. The wiring
+    // is pinned anyway because the comment on it CLAIMS they can never disagree,
+    // and an unpinned claim is the kind that quietly stops being true.
+    const l = gatedLimits([NIGHT]);
+    l.fable = {
+      ...l.fable,
+      fableCostUSD: 40,
+      estimate: {
+        budgetUSD: 400,
+        source: "config",
+        estimatedUsedPercentage: 10,
+        estimatedRemainingUSD: 360,
+        pace: {
+          ...l.snapshot!.sevenDay!.pace!,
+          projection: {
+            points: [
+              [NOW, 10],
+              [RESET, 30],
+            ],
+            landing: 30,
+            emptyAt: null,
+            status: "ok",
+            ratePerRunningHour: 2,
+            sparePerRunningHour: 4,
+            dark: OTHER,
+          } as Projection,
+        },
+      },
+    } as Limits["fable"];
+    const cards = [...(client.renderLimits(l, series()) as HTMLElement).querySelectorAll<HTMLElement>(
+      ".limit-card",
+    )];
+    const fable = cards.find((c) => c.textContent?.includes("Fable"))!;
+    expect(nights(fable)).toBe(1);
+  });
+});
+
 // --- the five-hour card's hour grid ------------------------------------------
 describe("whenChart's hour grid", () => {
   let limits: typeof import("../src/limitspanel");
@@ -6505,6 +6728,73 @@ describe("the projection's chart, verdict and note lines", () => {
     ).toBe(0);
     // And the note lines still speak, from the same stale payload.
     expect(limits.paceNotes(paceOf(stale))[0]!.textContent).toContain("while running");
+  });
+
+  // --- the nights without a curve --------------------------------------------
+  //
+  // The state this pair exists for: the first 48 h of a week under 10%, where
+  // the server withholds the projection (`PROJECTION_MIN_USED_PCT`) but ships
+  // `quietHours` all the same. The chart used to read the ranges off the
+  // projection alone, so those two days had no nights on any of the three charts
+  // that draw them.
+  function shadeRects(node: HTMLElement) {
+    return [...node.querySelectorAll<SVGRectElement>("rect")].filter(
+      (r) => r.getAttribute("opacity") === "0.05",
+    );
+  }
+
+  test("`dark` shades a chart that has no projection at all", () => {
+    const from = NOW + 30 * HOUR;
+    const to = from + 3 * HOUR;
+    const drawn = limits.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5]), {
+      reset: RESET,
+      usedPct: 40,
+      pace: paceOf(null),
+      shading: true,
+      dark: [[from, to]],
+      underlay: true,
+    })!;
+    const node = drawn.node as HTMLElement;
+    const bands = shadeRects(node);
+    expect(bands.length).toBe(1);
+    const span = RESET - START;
+    expect(Number(bands[0]!.getAttribute("x"))).toBeCloseTo(((from - START) / span) * 400, 6);
+    // The key names what was drawn, and a shaded chart with no key row is a mark
+    // no reader can identify.
+    expect(drawn.marks.some((m) => m.kind === "shading")).toBe(true);
+    // Still no curve: the gate withheld the projection, and nothing here may
+    // draw one in its place.
+    expect(projPath(node)).toBeUndefined();
+  });
+
+  test("`dark` wins over the projection's own copy", () => {
+    // They carry identical ranges in production (`test/limits.test.ts` pins
+    // that), so the preference is only ever visible when they differ — which is
+    // exactly the version-skew case: a payload whose `quietHours` is fresh and
+    // whose projection is whatever the gate allowed. Distinct instants here so
+    // the winner is unambiguous.
+    const opt = NOW + 30 * HOUR;
+    const proj = NOW + 50 * HOUR;
+    const node = limits.whenChart(seriesOf([5, 5, 5, 5, 5, 5, 5, 5]), {
+      reset: RESET,
+      usedPct: 40,
+      pace: paceOf(projectionOf({ dark: [[proj, proj + HOUR]] })),
+      shading: true,
+      dark: [[opt, opt + HOUR]],
+      underlay: true,
+    })!.node as HTMLElement;
+    const bands = shadeRects(node);
+    expect(bands.length).toBe(1);
+    const span = RESET - START;
+    expect(Number(bands[0]!.getAttribute("x"))).toBeCloseTo(((opt - START) / span) * 400, 6);
+  });
+
+  test("no `dark` falls back to the projection's copy", () => {
+    // A cached `app.js` against a rolled-back server, or the reverse. Either way
+    // the older field is still read, and the shading survives version skew.
+    const from = NOW + 30 * HOUR;
+    const node = chartWith(projectionOf({ dark: [[from, from + HOUR]] }));
+    expect(shadeRects(node).length).toBe(1);
   });
 
   test("the headroom and the night bands never stack on the same pixels", () => {

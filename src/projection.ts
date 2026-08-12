@@ -508,9 +508,11 @@ export function darkHours(
  * `darkHours`' slot flags projected onto a real span: merged `[startMs, endMs)`
  * ranges covering every hour bucket in [fromMs, toMs) whose slot is dark.
  *
- * This is the payload shape (`Projection.dark`) and `darkHours` is the model
- * artifact behind it — see that field for why the boolean array must not leave
- * the server. Walked on the same `floorHour` grid the profile was learned on,
+ * This is the payload shape — `Limits.quietHours`, and `Projection.dark` behind
+ * it as the version-skew fallback (`buildLimits` calls this a second time so the
+ * ranges outlive the projection's quantisation gate) — and `darkHours` is the
+ * model artifact behind THAT: see `Projection.dark` for why the boolean array
+ * must not leave the server. Walked on the same `floorHour` grid the profile was learned on,
  * so a range covers exactly the buckets that were measured, and stepped by
  * `HOUR_MS` in epoch space with `slotOfWeek` doing the local-time lookup — so a
  * DST weekend shifts the slot, never the arithmetic.

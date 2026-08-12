@@ -565,7 +565,13 @@ export const FABLE_MODEL_PREFIX = "claude-fable";
  * The operational guidance (recalibrate / set fableWeeklyBudgetUSD) stays a
  * visible note line — tooltips never fire on touch devices.
  */
-function fableCard(f: Limits["fable"], weekly: LimitWindow | null): HTMLElement {
+function fableCard(
+  f: Limits["fable"],
+  weekly: LimitWindow | null,
+  quietHours: Limits["quietHours"],
+  /** The shared weekly series — `renderLimits`' own, injectable for its tests. */
+  series: RecentModelSeries | null = weeklySeries,
+): HTMLElement {
   const share = Math.round(f.costShare * 100);
   const est = f.estimate;
   let card: HTMLElement;
@@ -603,12 +609,18 @@ function fableCard(f: Limits["fable"], weekly: LimitWindow | null): HTMLElement 
   // `limitspanel.ts`'s `fableChartSuppressed`.
   const chart =
     est && weekly && !fableChartSuppressed(f)
-      ? whenChart(weeklySeries, {
+      ? whenChart(series, {
           reset: weekly.resetsAt * 1000,
           usedPct: est.estimatedUsedPercentage,
           pace: est.pace,
           modelFilter: FABLE_MODEL_PREFIX,
           shading: true,
+          // The ranges are ACCOUNT-level — whether you were at the keyboard is
+          // not a per-model fact — so this card shades the same nights as the
+          // weekly one, off the same top-level field. Its own projection carries
+          // an identical copy and is ungated; reading the shared field anyway is
+          // what keeps the two cards from ever disagreeing.
+          dark: quietHours,
           underlay: false,
         })
       : null;
@@ -787,7 +799,22 @@ const STALE_SECONDS = 15 * 60;
  * three, so hoisting just those buys a line and costs a rule about which marks
  * are hoistable. Each column keeps its own.
  */
-function renderLimits(l: Limits): HTMLElement {
+/**
+ * EXPORTED, and `series` INJECTABLE, for `test/webclient.test.ts` — neither is
+ * used by anything else in the bundle, and the default keeps every caller here
+ * reading exactly as it did.
+ *
+ * The reason is specific rather than general "testability": the two lines that
+ * hand each card its quiet-hour ranges live inside this function, and a review
+ * proved that deleting them left the whole suite green — the chart's own tests
+ * pass `dark` by hand, so they check `whenChart` and never the wiring into it.
+ * With CI paused, `make test` is the only gate there is, so the gate has to be
+ * able to see a payload go through the real render path.
+ */
+export function renderLimits(
+  l: Limits,
+  series: RecentModelSeries | null = weeklySeries,
+): HTMLElement {
   const wrap = el("div", { class: "panel limits-panel" });
   const head = el("div", { class: "limits-head" });
   head.append(el("h2", {}, "Usage limits"));
@@ -843,11 +870,15 @@ function renderLimits(l: Limits): HTMLElement {
   // there, and a key row cannot name a mark the chart skipped.
   const weekly = s.sevenDay;
   const weeklyChart = weekly
-    ? whenChart(weeklySeries, {
+    ? whenChart(series, {
         reset: weekly.resetsAt * 1000,
         usedPct: weekly.usedPercentage,
         pace: weekly.pace,
         shading: true,
+        // From the payload's top level, NOT from `weekly.pace.projection`: this
+        // is the card the quantisation gate silences, and the shading is the
+        // half of that block the gate was never about.
+        dark: l.quietHours,
         underlay: true,
         // The ONLY card that asks for the band, matching the only payload that
         // carries it (`src/limits.ts` splices `band()` onto the weekly
@@ -906,7 +937,7 @@ function renderLimits(l: Limits): HTMLElement {
       fiveChart?.node ?? null,
       fiveChart ? whenLegend(fiveChart.marks) : null,
     ),
-    fableCard(l.fable, weekly),
+    fableCard(l.fable, weekly, l.quietHours, series),
     windowCard(
       "Weekly · all models",
       weekly,
@@ -1342,7 +1373,8 @@ const X_AXIS_PAD_B_DAYS = 30;
  *     fires synchronously on mount whenever the measurement differs from the
  *     estimate.
  */
-function renderSeriesPanel(
+/** Exported for `test/webclient.test.ts` only — see `renderLimits`' note. */
+export function renderSeriesPanel(
   data: RecentModelSeries,
   lim: Limits | null,
   opts: {
@@ -1479,15 +1511,23 @@ function renderSeriesPanel(
   const gridToMs = bucketStarts[cols - 1]! + bucketMs;
   const xAtMs = (ms: number) => padL + ((ms - gridFromMs) / (gridToMs - gridFromMs)) * plotW;
 
-  // The hours this account normally does not work, from the weekly window's
-  // projection (`Projection.dark` — merged epoch ranges, computed server-side
-  // off four weeks of hourly spend). Same reading as the limit cards' burn-up
-  // charts: it is what stops a flat stretch of columns reading as a stall.
-  // Drawn under everything, clipped to the grid, and off above 12h buckets
-  // where a night is a fraction of one column (see `darkSpansIn`).
+  // The hours this account normally does not work (`quietHours` — merged epoch
+  // ranges, computed server-side off four weeks of hourly spend). Same reading
+  // as the limit cards' burn-up charts: it is what stops a flat stretch of
+  // columns reading as a stall. Drawn under everything, clipped to the grid, and
+  // off above 12h buckets where a night is a fraction of one column (see
+  // `darkSpansIn`).
+  //
+  // The projection's identical copy is the fallback and not the source, for the
+  // reason `whenChart` reads them in the same order: `projection` is withheld
+  // for the first 48 h of a quiet week and this chart drew no nights at all in
+  // that window, on a panel that has no curve for the gate to be protecting.
+  const quiet = lim?.quietHours?.length
+    ? lim.quietHours
+    : lim?.snapshot?.sevenDay?.pace?.projection?.dark;
   const darkSpans =
     data.bucketMinutes <= DARK_SHADING_MAX_BUCKET_MINUTES
-      ? darkSpansIn(lim?.snapshot?.sevenDay?.pace?.projection?.dark, gridFromMs, gridToMs)
+      ? darkSpansIn(quiet, gridFromMs, gridToMs)
       : [];
   for (const [from, to] of darkSpans) {
     const x0 = xAtMs(from);

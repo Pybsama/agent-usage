@@ -546,8 +546,16 @@ export interface WhenChartOptions {
    * One request, two curves.
    */
   modelFilter?: string;
-  /** Shade the hours you normally do not work (needs `pace.projection.dark`). */
+  /** Shade the hours you normally do not work (needs ranges — `dark` below). */
   shading?: boolean;
+  /**
+   * The quiet-hour ranges to shade, `[startMs, endMs)` epochs — the payload's
+   * top-level `quietHours`, which is present whether or not the window cleared
+   * the projection's quantisation gate. Falls back to `pace.projection.dark`
+   * when absent (an older server, a cached `app.js`), which carries the same
+   * ranges but only in the states that gate lets a curve through.
+   */
+  dark?: Array<[number, number]>;
   /**
    * Draw the P10–P90 uncertainty band under the projection (needs
    * `pace.projection.p10` / `.p90`, which only the WEEKLY payload carries).
@@ -697,11 +705,11 @@ export function whenChart(
 
   const marks: WhenMark[] = [];
 
-  // The hours you normally do not work, from the projection's four-week profile.
-  // This is what stops the flat stretches in the curve reading as a stalled
-  // model: they are nights, and the shading says the model KNOWS they are
-  // nights. Drawn under the gridlines and everything else — it is a background,
-  // and the curve stays the reading.
+  // The hours you normally do not work, from the four-week profile. This is what
+  // stops the flat stretches in the curve reading as a stalled model: they are
+  // nights, and the shading says the model KNOWS they are nights. Drawn under
+  // the gridlines and everything else — it is a background, and the curve stays
+  // the reading.
   //
   // Whole window, not just the future: the same rhythm explains last Tuesday's
   // plateau in the measured curve as explains next Tuesday's in the projection.
@@ -709,12 +717,24 @@ export function whenChart(
   // The ranges arrive as EPOCHS (`[startMs, endMs)`), already merged by the
   // server. They used to arrive as 168 hour-of-week slot flags for this function
   // to re-index in the BROWSER's zone, which shaded the wrong instants whenever
-  // the two zones differed — see `Projection.dark`. `?? []` rather than a
-  // subscript, because a cached `app.js` against a rolled-back server would
-  // otherwise throw here and take the whole overview render with it.
+  // the two zones differed — see `Projection.dark`.
+  //
+  // `opts.dark` FIRST and the projection's copy only as a fallback: the two
+  // carry identical ranges, but the payload's top-level `quietHours` survives
+  // the projection's quantisation gate and `proj.dark` does not, so preferring
+  // the projection would keep the first 48 h of a quiet week unshaded for no
+  // reason. `?? []` at the end rather than a subscript, because a cached
+  // `app.js` against a rolled-back server would otherwise throw here and take
+  // the whole overview render with it.
+  //
+  // LENGTH, not nullishness, decides whether the first source won. `??` would
+  // let an EMPTY `quietHours` beat a projection that has real ranges — which is
+  // harmless only for as long as the one state producing `[]` (no live
+  // `sevenDay`) is also a state with no projection at all. That is a
+  // coincidence, not a design, and the failure it hides is silent.
   const darkPx: Array<[number, number]> = [];
   if (opts.shading) {
-    for (const [from, to] of proj?.dark ?? []) {
+    for (const [from, to] of opts.dark?.length ? opts.dark : (proj?.dark ?? [])) {
       const left = Math.max(0, x(from));
       const right = Math.min(WHEN_W, x(to));
       if (right <= left) continue;

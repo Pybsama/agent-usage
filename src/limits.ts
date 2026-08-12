@@ -21,6 +21,9 @@ import type { RateLimitGaugeInput } from "./metrics";
 import { computePace, MIN_RECENT_SECONDS, type RecentUsageSlice } from "./pace";
 import {
   band,
+  darkHours,
+  darkRanges,
+  hourProfile,
   localDaysBefore,
   PROFILE_DAYS,
   project,
@@ -98,12 +101,17 @@ export const FIVE_HOUR_SECONDS = 5 * 3600;
  * high-confidence precisely where the divisor behind it is least trustworthy.
  * The pre-existing straight line keeps its pre-existing error, stated as such.
  *
- * WHAT IT COSTS. The weekly chart's night shading rides in the same block
- * (`Projection.dark`), so a gated window loses the shading too — and that loss
- * is quantisation-INDEPENDENT (an instant is dark or not regardless of what the
- * gauge rounded to), pure cost, bundled only because it ships inside the
- * projection. It is what bounds how long this gate may last, which is why the
- * age escape exists.
+ * WHAT IT COSTS — and this used to be more. The weekly chart's night shading
+ * rides in the same block (`Projection.dark`), so a gated window lost the
+ * shading too, on the two charts that read THIS window's projection: the weekly
+ * burn-up and the overview's by-model series. (Not the Fable card, whose own
+ * projection is ungated and carries its own copy — measured on `main` in the
+ * gated state, it kept every night.) Quantisation-INDEPENDENT collateral either
+ * way — an instant is dark or not regardless of what the gauge rounded to —
+ * paid only because it shipped inside the projection. `buildLimits` now serves
+ * the same ranges top-level as `quietHours`, outside this gate entirely, and
+ * the charts prefer that field — so what the gate costs today is the curve, the
+ * band and the clock verdict, which is what it was always arguing about.
  *
  * NOT applied to the Fable gauge, whose `usdPerPct` is `(budgetUSD −
  * offsetUSD) / 100` from a configured or calibrated budget and never passes
@@ -123,9 +131,15 @@ export const PROJECTION_MIN_USED_PCT = 10;
  * gauge reads — the escape hatch out of `PROJECTION_MIN_USED_PCT`.
  *
  * Without it the gate is a percent test and nothing else, so a genuinely quiet
- * week — one heading for 8% — would never clear it at all: no curve and, worse,
- * no night shading (see above) for its entire seven days, on the weeks where the
- * answer is least alarming and the model is under no strain to produce it.
+ * week — one heading for 8% — would never clear it at all: no curve for its
+ * entire seven days, on the weeks where the answer is least alarming and the
+ * model is under no strain to produce it.
+ *
+ * That case is now HALF the argument it was written with. The other half — "and,
+ * worse, no night shading for the whole week" — went away when `quietHours` left
+ * this block (see above), and the escape is kept on the curve alone rather than
+ * retuned: 48 h is where the fixture says quantisation stops dominating, which
+ * is a fact about the divisor and not about what the payload happens to bundle.
  *
  * 48 h is read off the SAME fixture replay as the floor, whose $/pp error table
  * is bucketed by window AGE rather than by gauge reading: median 9.6% / max
@@ -1234,8 +1248,49 @@ export function buildLimits(
         }
       : null;
 
+  /**
+   * The hours you normally do not work, over this weekly window — SHIPPED
+   * OUTSIDE THE PROJECTION, which is the whole point of the field.
+   *
+   * `Projection.dark` carries the same ranges, but a projection is withheld for
+   * the first 48 h of a week whose gauge reads under 10% (see
+   * `PROJECTION_MIN_USED_PCT`), and the shading went with it — so every Monday
+   * and Tuesday the two charts reading THIS window's projection lost their
+   * nights: the weekly burn-up and the overview's by-model series. (The Fable
+   * card kept its own: its projection is gated on nothing but a live weekly
+   * window.) That loss was never what the gate is FOR. The gate is about a
+   * whole-percent divisor read off the status line; an instant is dark or not
+   * regardless of what the gauge rounded to, and this computation never touches
+   * `usedPercentage` at all.
+   *
+   * TOP-LEVEL rather than on `snapshot.sevenDay`, because that is what it is:
+   * one account-level rhythm over the accounting window, read by three charts
+   * and owned by no gauge. Renderers prefer it and fall back to
+   * `projection.dark` — a cached `app.js` against a rolled-back server.
+   *
+   * Recomputed rather than lifted out of `project()`, which still fills its own
+   * `dark` from the same three calls on the same inputs: 0.05 ms against a 16 ms
+   * endpoint, and it keeps `project()` self-contained. `test/limits.test.ts`
+   * pins the two to be identical so they cannot drift.
+   *
+   * Guarded on a LIVE weekly window, exactly like `warmWindowHourly` and the
+   * Fable projection: without `snap.sevenDay` the window start is a trailing
+   * seven days that moves every hour, so `weeklyHourly()` would build five weeks
+   * against a cache key nothing asks for twice. Empty, not absent, in that state
+   * — "no shading" is already every renderer's empty-array path.
+   */
+  const quietHours: Array<[number, number]> =
+    snapshot?.sevenDay && weeklyResetSec
+      ? darkRanges(
+          darkHours(hourProfile(weeklyHourly(), weeklyStartSec * 1000)),
+          weeklyStartSec * 1000,
+          weeklyResetSec * 1000,
+        )
+      : [];
+
   return {
     snapshot,
+    quietHours,
     fable: {
       windowStart: weeklyStartIso,
       /** True when the window is pinned to the real limit reset, not a guess. */

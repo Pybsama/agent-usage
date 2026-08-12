@@ -471,9 +471,13 @@ chart must not reflow under the pointer. The per-column `<title>` tooltips
 survive for the wide-bucket windows, but at 169 hourly columns a ~4 px hover
 target is not a control anyone can use, which is what the readout is for.
 
-*The pale vertical bands are the hours you rarely work* — the same
-`projection.dark` ranges the limit cards' burn-up charts shade, so a flat stretch
-of columns reads as a night rather than as a stall. Those ranges only ever span
+*The pale vertical bands are the hours you rarely work* — the same top-level
+`quietHours` ranges the limit cards' burn-up charts shade (falling back to
+`projection.dark`, their identical in-projection copy, on a payload from an older
+server), so a flat stretch of columns reads as a night rather than as a stall.
+Reading the top-level field is what keeps the bands drawn through the first two
+days of a quiet week, when the projection itself is withheld — see
+[rate-limits.md](./rate-limits.md#the-first-day-why-a-young-weekly-curve-waits-for-10-). Those ranges only ever span
 the **current weekly limit window** (that is the window the burn-up chart draws),
 while this grid is a trailing window ending now, so the pattern — 168 hour-of-week
 flags, and periodic by construction — is **tiled by whole weeks** to cover the
@@ -483,7 +487,7 @@ known imprecision: an exact 168 h shift drifts by an hour across a DST boundary
 inside the grid. On at the hourly rung and below, off at the 30d window's daily
 buckets and above, where a night is a fraction of one column. The project page's
 Stats tab has **no** bands at all — it is passed no limits (`lim: null`), so
-there is no projection to read them from. Two different marks, two different
+there is no payload to read them from. Two different marks, two different
 words, and they never trade: columns are **shaded** because nobody was working,
 and **faded** because their rows have not all landed yet.
 
