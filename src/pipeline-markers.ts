@@ -149,7 +149,7 @@ export const PIPELINE_MARKERS_VERSION = 7;
  * gate phrase changes in claude-skills: it is the one place that says WHICH
  * revision of `global/CLAUDE.md` the phrases below were transcribed from.
  */
-export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ b1f080f";
+export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ dce7721";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus

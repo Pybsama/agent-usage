@@ -3116,9 +3116,67 @@ export const stylesheet = `
       mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
     }
 
+    /* ------------------------------------------- every OTHER panel's frame --
+       THE LIVE PANEL'S BLEED, TAKEN FOR THE REST OF THE PAGE. Measured at
+       393px: a card's content column runs 25..368 — 343px — where a live row
+       runs 12..381. The panel escapes main's padding with a negative margin
+       and drops its own side border, keeping its 12px of padding as the
+       inset, and the column becomes 369: +26, which is main's 24 freed by the
+       negative margin plus the 2px of border. Nothing is traded here — the
+       panel's own padding stays, which is what makes this rule two
+       declarations shorter than the live panel's pair below. The
+       background and the top and bottom hairlines stay, so consecutive panels
+       still read as separate bands.
+
+       A DESCENDANT SELECTOR, NOT A PARENT LIST: panels mount under six
+       different boxes today (".layout", ".row-top", ".row2", the overview
+       body's wrapper, "details.stats-fold", "main" itself — read off the
+       running page at 393px), and a list of six is what the seventh renderer
+       is not added to.
+
+       WHAT WINS THE CASCADE IS THE EXCLUSIONS, NOT "main". ":not()" carries
+       its argument's specificity, so the three of them alone are (0,4,0) —
+       already past ".row-top > .panel, .row2 > .panel { margin: 0 }" (0,2,0)
+       above, which a bare ".panel" (0,1,0) would lose to silently. Verified
+       against a browser rather than argued: with "main " stripped the rule
+       still resolves margin-inline to -12px. "main " is SCOPE — every .panel
+       today is inside <main id="app">, and the palette and the agent sheet
+       that mount on <body> render none, so this keeps the bleed off the first
+       one that does.
+         * ".live-panel" is DEFENSIVE, not load-bearing today: its own pair
+           below declares the same three values, so removing this would change
+           nothing rendered. It is here so a future third mount parent cannot
+           give that panel this rule's bleed without its children's inset —
+           the half-fire the pair guards against.
+         * ".pipe-camp" is a campaign CARD in a list, where the box is the item
+           boundary rather than page furniture.
+         * ".panel-expanded" is "position: fixed; inset: 16px" over a backdrop,
+           and margins on a fixed box feed its inset equation — bleeding it
+           would move the modal off its inset, not widen the page.
+
+       ONE THING A FUTURE ROW LAYOUT CAN BREAK: a bled panel is 393 wide
+       inside a ".row-top" of 369, so the row measures 12px of overflow it
+       does not paint (both axes compute "visible" today, is-row-sized
+       included). An "overflow: hidden" or "auto" added to ".row-top" or
+       ".layout" would clip that 12px off every panel's right edge. */
+    main .panel:not(.live-panel):not(.pipe-camp):not(.panel-expanded) {
+      margin-inline: -12px; border-inline: 0; border-radius: 0;
+    }
+    /* AND THE STATS FOLD'S SUMMARY GOES WITH THEM. It is not a ".panel" — it
+       is the session page's heading for the panels inside the fold, and a
+       rule line plus some air is what stands in for the box it does not draw
+       (see "details.stats-fold > summary" above). Left inset it drew a
+       hairline 12..381 directly above a panel running 0..393, which reads as
+       a card edge that gave up halfway. Margin out, padding back, so the
+       hairline reaches the glass and the words do not move. */
+    details.stats-fold > summary { margin-inline: -12px; padding-inline: 12px; }
+
     /* ----------------------------------------------- the live panel's frame --
-       FULL BLEED, AND ONLY THIS PANEL. Measured at 393px: main's 12px each
-       side, the panel's 12px each side and the panel's 1px border are 50px of
+       FULL BLEED, AND FURTHER THAN THE RULE ABOVE GOES — that one bleeds the
+       frame, this one also hands the inset to the panel's own children, which
+       is what a row separator reaching the glass needs. Measured at 393px:
+       main's 12px each side, the panel's 12px each side and its 1px border
+       are 50px of
        screen spent on frame, and ".live-row"'s text column is 343px inside a
        393px viewport. The reasoning, the prices and the acceptance numbers are
        in docs/dashboard.md; what is here is what a reader of the RULES needs.
@@ -3167,9 +3225,12 @@ export const stylesheet = `
        also what keeps ".muted" (the empty-group and unmapped-sender notes) from
        reaching a ".muted" on any other panel.
 
-       SAME TWO PARENTS as its partner, which is why this list is ten and not
-       five: the two rules are a MATCHED PAIR, and a bare ".live-panel > " arm
-       would inset the children of a panel that never full-bled. */
+       SAME TWO PARENTS as its partner, which is why this list is twelve arms
+       and not six: the two rules are a MATCHED PAIR, and a bare
+       ".live-panel > " arm would inset the children of a panel that never
+       full-bled. (It said "ten and not five" until a review counted them: the
+       list grew by one child in PR 5 — the reaper report, named above — and
+       the count sentence did not grow with it.) */
     .row-top > .panel.live-panel > .panel-head,
     .row-top > .panel.live-panel > .live-host,
     .row-top > .panel.live-panel > .live-reaper-full,

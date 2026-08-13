@@ -701,6 +701,11 @@ function renderCampaigns(
   wrap.append(el("h2", { class: "pipe-section" }, `Campaigns (${campaigns.length})`));
   if (!campaigns.length) {
     wrap.append(
+      // NOT `pipe-camp`, though the phone sheet's full-bleed exclusion would
+      // read as an argument for it: that class means "a campaign card is on
+      // the page" and the suite counts it as one. So this note bleeds on a
+      // phone while the cards it stands in for do not — which is right anyway,
+      // a page-level note is not an item in a list of none.
       el("div", { class: "panel muted" }, "No campaign sessions match this window and filters."),
     );
     return wrap;

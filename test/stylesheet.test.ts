@@ -334,10 +334,92 @@ describe("the phone layout (portrait, <= 560px)", () => {
   // five `.layout > ` arms from the child rule used to leave 33 green.
   const PARENTS = [".row-top>.panel.live-panel", ".layout>.panel.live-panel"];
 
+  // THE BLEED IS EXACTLY THREE RULES, and this assertion is what the hinted
+  // lookups below cost if it is not here. Until every panel bled, `-12px` was
+  // unique in the whole block and `phoneRuleWith`'s own "exactly one" carried
+  // this for free; hinted, each lookup only enforces uniqueness WITHIN its
+  // hint, and a further bleed rule under any other selector slips through.
+  // That is not hypothetical — a reviewer inserted `details.stats-fold .panel
+  // { margin-inline: -12px }` into the phone block and the suite stayed green.
+  // The three: the live panel, every other panel, and the stats fold's summary
+  // (which is not a panel but heads them, so its hairline has to reach the
+  // glass with theirs). A fourth is a decision, not a typo, and it belongs in
+  // this list before it belongs in the sheet.
+  /**
+   * The INLINE (left and right) margin values a rule's body sets, in source
+   * order — which is the only part of a margin that can bleed a box past its
+   * parent's padding.
+   *
+   * WHY NOT A REGEX ON THE DECLARATION TEXT. Two rounds of this guard were one,
+   * and each of them shipped a hole a reviewer walked through: `margin-inline:
+   * -12px` alone missed the `margin-left`/`margin-right` pair, and
+   * `margin[a-z-]*:\s*-12px` missed `margin: 0 -12px` — the older and likelier
+   * spelling of the same bleed, which bled `.pipe-camp` and `.card` green. It
+   * also read `margin: -12px 0`, a purely VERTICAL pull-up, as a bleed, and a
+   * guard that fails on the wrong thing gets its selector pinned into the list
+   * by whoever hits it, which sanctions a real bleed on that selector later.
+   * So the shorthand is unpacked by position instead: 1 value is all four
+   * sides, 2 and 3 put the inline pair second, 4 is top/right/bottom/left.
+   *
+   * KNOWN LIMIT, stated rather than papered over: a value reached through a
+   * custom property (`margin-inline: var(--x)`) is invisible here, and so is
+   * anything outside a literal `@media (max-width: 560px)` block — the whole
+   * file's extractor takes that header verbatim (see `phoneBlocks`), and a
+   * bleed added to the 820px or 1100px block would apply on a phone unseen.
+   */
+  const inlineMargins = (body: string): string[] => {
+    const out: string[] = [];
+    for (const m of body.matchAll(
+      /(?:^|;)\s*(margin(?:-inline(?:-start|-end)?|-left|-right)?)\s*:\s*([^;}]+)/g,
+    )) {
+      const prop = m[1]!;
+      const vals = m[2]!.trim().split(/\s+/);
+      if (prop === "margin") {
+        if (vals.length === 1) out.push(vals[0]!);
+        else if (vals.length < 4) out.push(vals[1]!);
+        else out.push(vals[1]!, vals[3]!);
+      } else if (prop === "margin-inline") {
+        out.push(vals[0]!, vals[1] ?? vals[0]!);
+      } else {
+        out.push(vals[0]!);
+      }
+    }
+    return out;
+  };
+
+  test("nothing else in the phone block bleeds", () => {
+    // EVERY ARM OF EVERY BLEEDING RULE, through `armsOf` like the rest of this
+    // file — the first draft of this test read `sel.split(",")[0]`, and a
+    // reviewer bled `.pipe-camp` and `.card` by hanging them off the stats
+    // fold rule as extra arms, with this file's 65 tests still green: every
+    // campaign card and stat tile full-bleed, the two exclusions above
+    // defeated from a rule that never names them.
+    // Normalised and sorted for the same reason its neighbours are: an arm
+    // reorder and a tightened `>` are edits with no behaviour, and a guard
+    // that fails on them is a guard people learn to edit around.
+    // ANY negative inline margin, not `-12px` specifically: the magnitude is
+    // this sheet's business, and `-13px` is as much a bleed as `-12px`.
+    const bleeds = phoneRules.filter((r) =>
+      inlineMargins(r.body).some((v) => v.startsWith("-")),
+    );
+    expect(bleeds.flatMap((r) => armsOf(r.sel)).sort()).toEqual([
+      ".layout>.panel.live-panel",
+      ".row-top>.panel.live-panel",
+      "details.stats-fold>summary",
+      "main .panel:not(.live-panel):not(.pipe-camp):not(.panel-expanded)",
+    ]);
+  });
+
   test("the live panel full-bleeds with a NEGATIVE margin-inline, under both parents", () => {
     // `-12px` cannot be matched by the positive pattern below and vice versa:
-    // `\s*` cannot step over the minus sign.
-    const rule = phoneRuleWith(/margin-inline:\s*-12px/);
+    // `\s*` cannot step over the minus sign. The hint is only how the rule is
+    // FOUND: since every panel bleeds, `-12px` alone matches three rules (the
+    // test above enumerates them), and this is the one that names the parents
+    // the matched pair depends on. Hinted on the
+    // COMPOUND `.panel.live-panel`, which the other rule cannot contain (it
+    // spells the exclusion `.panel:not(.live-panel)`) — an arm-order hint
+    // would fail opaquely on the reorder the sorted assertion below allows.
+    const rule = phoneRuleWith(/margin-inline:\s*-12px/, /\.panel\.live-panel/);
     // Exact and complete: these two arms, nothing else. A third parent here
     // without a third parent below is the half-fire in its other direction.
     expect(armsOf(rule.sel).sort()).toEqual([...PARENTS].sort());
@@ -391,6 +473,33 @@ describe("the phone layout (portrait, <= 560px)", () => {
     // border, and then Chrome curls the hairline down 6px at each end into the
     // corner of a card that is not there. Seen on the page; likeliest deletion.
     expect(rule.body).toMatch(/border-radius:\s*0/);
+  });
+
+  test("and every other panel bleeds too, at a specificity that beats the row rules", () => {
+    // The companion rule: same three declarations, no children to inset. Found
+    // by the arm that is NOT the live panel's.
+    const rule = phoneRuleWith(/margin-inline:\s*-12px/, /^main /);
+    // ONE ARM, EXACTLY THIS ONE, and no other guard in this file can see it:
+    //   * the three `:not()`s are the panels that must NOT bleed — the live
+    //     one (it has its own pair, above), the pipeline's campaign cards (the
+    //     box is the item boundary) and an expanded panel (`position: fixed`,
+    //     where a margin moves the modal off its inset). They are also what
+    //     WINS the cascade: `:not()` carries its argument's specificity, so
+    //     they alone are (0,4,0), past `.row-top > .panel, .row2 > .panel
+    //     { margin: 0 }` (0,2,0), which a bare `.panel` would lose to;
+    //   * `main ` is scope, not specificity (measured: stripping it changes
+    //     nothing that renders) — it keeps the bleed off the first `.panel`
+    //     something mounts outside `<main>`, the way the palette and the agent
+    //     sheet already mount on `<body>`.
+    expect(armsOf(rule.sel)).toEqual([
+      "main .panel:not(.live-panel):not(.pipe-camp):not(.panel-expanded)",
+    ]);
+    expect(rule.body).toMatch(/border-inline:\s*0/);
+    expect(rule.body).toMatch(/border-radius:\s*0/);
+    // AND NO `padding-inline: 0`: that is the live panel's extra step, and it
+    // is paid for by the child rule that hands the 12px back. Here it would
+    // put every panel's text against the glass.
+    expect(rule.body).not.toMatch(/padding-inline/);
   });
 
   // THE HEADER'S ARRANGEMENT IS A MEASUREMENT, and none of these three rules

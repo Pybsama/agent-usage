@@ -1123,7 +1123,11 @@ navigation — the search palette's ↑↓ is its own contract and says so in it
 footer. Adding a second, undocumented one here would be a keyboard vocabulary
 with one speaker.
 
-### The live panel is full-bleed, and only the live panel
+### Every panel is full-bleed on the phone
+
+The live panel got here first and still goes furthest, so it is described
+first; the rule that took the rest of the page with it is below, under *It used
+to be only this panel*.
 
 The frame costs more than the frame is worth on this one panel. At 393px,
 `main`'s 12px each side, `.panel`'s 12px each side and the panel's 1px border
@@ -1148,13 +1152,75 @@ The panel keeps its **1px top and bottom borders, now running the full width of
 the glass**, and that is intended rather than left over: they are what closes the
 band top and bottom once the side border and the radius are gone.
 
-Only this panel, and that is the point. The two paddings live on `main` and
-`.panel` inside the phone block and are global there, so dropping them would
-full-bleed every panel on every route; the live panel earns it because it is
-the panel a phone is opened for, and its content is a list of rows rather than
-a chart with its own margins. Everything below it on the overview is still a
-rounded card inset 12px, which is what the two layers read as: a band you scan
-and cards you stop at.
+**It used to be only this panel, and it is not any more.** The original
+argument was that the live panel earns the bleed because it is the panel a
+phone is opened for, and that the cards below it read as a second layer — a
+band you scan and cards you stop at. On the phone that reading did not survive
+contact: the cards below read as a *narrower page*, not as a different kind of
+thing. So since 2026-08-13 every panel bleeds, by one companion rule in the
+same block:
+
+```css
+main .panel:not(.live-panel):not(.pipe-camp):not(.panel-expanded) {
+  margin-inline: -12px; border-inline: 0; border-radius: 0;
+}
+```
+
+Measured at 393px, before and after: every panel's head sat at **x=25** and its
+box ran **12..381** (369px wide); now it is **x=12** and **0..393**, which is
+the live panel's own column exactly. `document.scrollWidth` stays 393. The
+by-model legend, which wrapped to two lines, fits on one.
+
+Three things that rule does *not* do, each for its own reason:
+
+- **It keeps `padding-inline`.** The live panel drops its padding and hands the
+  12px back on its children (below) because it needs the row separator to reach
+  the glass; nothing else here has rows, so the plain padding is the same inset
+  with no per-child list to maintain.
+- **It excludes `.pipe-camp`**, the pipeline page's campaign cards. Those are a
+  *list of items* where the box is the item boundary rather than page furniture.
+  The list's **empty state** is a plain `.panel` and so bleeds: giving it
+  `.pipe-camp` for symmetry was tried and reverted, because that class means
+  "a campaign card is on the page" and `test/pipelineview.test.ts` counts it as
+  one.
+- **It excludes `.panel-expanded`**, which is `position: fixed; inset: 16px`
+  over a backdrop. Margins on a fixed box feed its inset equation, so a bleed
+  there moves the modal off its inset instead of widening anything.
+
+**The exclusions are also what wins the cascade, and `main ` is not.** `:not()`
+carries its argument's specificity, so the three of them alone are (0,4,0) —
+already past `.row-top > .panel, .row2 > .panel { margin: 0 }` (0,2,0) higher
+in the sheet, which a bare `.panel` (0,1,0) would lose to silently on exactly
+the two panels the overview cares most about. Measured, not argued: with
+`main ` stripped the rule still resolves `margin-inline` to `-12px`. `main ` is
+**scope** — every `.panel` today is inside `<main id="app">`, and the search
+palette and the agent sheet mount on `<body>` and render none, so it keeps the
+bleed off the first one that does. `test/stylesheet.test.ts` asserts the arm
+verbatim, and separately enumerates **every arm of every rule in the phone
+block that sets a negative *inline* margin** — three rules, four arms, sorted
+and whitespace-normalised. Each of those words was bought with a green suite
+and a reviewer walking through the hole: a hinted lookup enforces uniqueness
+only within its own hint (a fourth bleed rule got past it); a version reading
+each rule's *first* arm let `.pipe-camp, .card` be bled from a second arm of a
+third rule; and matching the declaration *text* missed `margin: 0 -12px`, the
+older and likelier spelling, while flagging `margin: -12px 0`, which is a
+vertical pull-up and no bleed at all. The guard now unpacks the shorthand by
+position and asks only whether an inline side is negative. Two limits it still
+has, written down rather than papered over: a margin reached through a custom
+property is invisible to it, and so is a bleed added to the 820px or 1100px
+media block, which would apply on a phone — the extractor takes the
+`@media (max-width: 560px)` header verbatim.
+
+**Two things it deliberately leaves inset, and one it does not reach.** The
+session page's opening-prompt box and its stat tiles, the pipeline's summary
+tiles and the project page's session rows are `.card`/`.opening`/`.srow`, never
+`.panel` — cards in a list, by the same argument as `.pipe-camp`, so those
+pages read as bled sections *containing* inset cards. The project page has no
+`.panel` at all, so this rule is vacuous there. What it does reach by an added
+rule is `details.stats-fold > summary`: it is not a panel, but it is the
+session page's heading *for* panels, and its `border-top` is the rule line that
+stands in for the card it does not draw — left inset it drew a hairline
+`12..381` straight above a panel running `0..393`.
 
 Three things follow, and are the price:
 
@@ -1207,9 +1273,14 @@ insets the fold's ghosts a second time (verified on the page: ghosts at
 are a **matched pair** — one takes 12px off each side, the other puts it back —
 and a pair whose halves have different mount conditions can half-fire, leaving a
 never-full-bled panel's children inset 12px inside 12px.
-`test/stylesheet.test.ts` finds all three rules by **declaration**, not by
+`test/stylesheet.test.ts` finds all three rules by **declaration** first, not by
 selector: the substitution that breaks this silently is `margin-inline` →
-`padding-inline`, and both selectors survive it. What it then asserts is the
+`padding-inline`, and both selectors survive it. (Since every panel bleeds, the
+negative-margin declaration no longer picks out one rule on its own, so that
+lookup carries a selector hint as well — on the compound `.panel.live-panel`,
+which the companion rule cannot contain because it spells the exclusion
+`.panel:not(.live-panel)`. Not on which arm comes first: the assertion that
+follows sorts the arms, so an order hint would fail on a reorder it permits.) What it then asserts is the
 **whole arm**, comma-split and whitespace-normalised — `includes` let a
 mutation pass delete both panel-level hairline arms (the fold-ghost arm
 contains the same text) and rename `.live-panel` to `.live-panelz`, with the

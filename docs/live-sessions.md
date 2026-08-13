@@ -1031,7 +1031,7 @@ of the dot it is meant to line up under, which is a left edge that steps outward
 on the one line that is prose. Measured at 393px: the twisty's box runs x=18–46,
 the parent dot and every indented line start at **x=54**, the child dot is at 54
 and its sentence's text at 62 (see [the phone
-layout](./dashboard.md#the-live-panel-is-full-bleed-and-only-the-live-panel)).
+layout](./dashboard.md#every-panel-is-full-bleed-on-the-phone)).
 
 **Rendered as a block, clamped to a depth you choose** (live-uniform PR 4). This
 is the one place the panel departs from every other prose cell on it: those are
