@@ -73,6 +73,9 @@ describe("pipeline marker events", () => {
   test("a merge-shaped session yields one row per marker, tool ids and all", () => {
     const ship = inSession("p_ship");
     expect(keysOf(ship)).toEqual([
+      "s-apostrophe:merge-cmd",
+      "s-apostrophecd:merge-cmd",
+      "s-apostrophecreate:merge-cmd",
       "s-block:merge-cmd",
       "s-block:squash-composed",
       "s-blockok:merge-ok",
@@ -83,6 +86,8 @@ describe("pipeline marker events", () => {
       "s-compressed:ci-paused",
       "s-compressed:gate-campaign",
       "s-compressed:gate-split-check",
+      "s-elision:gate-review-floor",
+      "s-elision:triviality",
       "s-enum:gate-closing",
       "s-enum:gate-review-floor",
       "s-fail:merge-cmd",
@@ -91,8 +96,12 @@ describe("pipeline marker events", () => {
       "s-gate:gate-split-check",
       "s-gplaunch:review-launch",
       "s-launch:review-launch",
+      "s-maskgate:merge-cmd",
+      "s-maskverb:merge-cmd",
       "s-merge:merge-cmd",
       "s-mergeok:merge-ok",
+      "s-possessive:gate-review-floor",
+      "s-possessive:triviality",
       "s-skill:campaign-skill",
       "s-skilltyped:campaign-skill",
       "s-squash:squash-composed",
@@ -179,6 +188,32 @@ describe("pipeline marker events", () => {
       prNumber: 114,
       quote: "Record what the shipping pipeline did (#114)",
     });
+  });
+
+  test("a quoted string cannot open the create scope, escapes and all", () => {
+    // `maskQuoted` desynced on a BACKSLASH-ESCAPED quote: it closed the span
+    // at the `\"` and re-opened at the next one, so the ` ; gh pr create --fill `
+    // that is TEXT inside one double-quoted argument came out unmasked, satisfied
+    // the create&&merge scope gate, and numbered this merge 118 off a
+    // reference-shaped subject. 69 of the corpus's 771 merge-bearing commands
+    // contain a real `\"`, so this is the fail-OPEN direction on a live shape.
+    expect(inSession("p_ship").find((e) => e.uuid === "s-maskgate")).toMatchObject({
+      kind: "merge-cmd",
+      toolUseId: "tu_maskgate",
+      prNumber: null,
+    });
+  });
+
+  test("the merge VERB is located on the masked view, not on the raw command", () => {
+    // `GH_PR_MERGE_RE.exec(outside)` ran on the RAW command, so the first match
+    // could be a merge verb inside a quoted string — command position is a
+    // character class and an embedded newline is in it. The row was then written
+    // for the fake verb, took the fake `--subject`'s number (42), and the real
+    // `gh pr merge --squash` at the end of the command was never seen at all.
+    const masked = inSession("p_ship").find((e) => e.uuid === "s-maskverb")!;
+    expect(masked).toMatchObject({ kind: "merge-cmd", prNumber: null });
+    // ...and the quote is centred on the REAL verb: the last stage, not the echo.
+    expect(masked.quote.endsWith("gh pr merge --squash")).toBe(true);
   });
 
   test("a reviewer is one by AGENT TYPE or by the shape of its brief", () => {
@@ -288,16 +323,163 @@ describe("pipeline marker events", () => {
       toolUseId: "toolu_011TRkuSZxcRbc48mzW9UWMy",
     });
     expect(ok.quote).toContain("/pull/119");
-    // The whole entry, so a future rule cannot quietly add a row here: the PR
-    // body composed into the same command states the CI-paused clause, which is
+    // The whole session, so a future rule cannot quietly add a row here: the PR
+    // body composed into the merge command states the CI-paused clause, which is
     // the session stating it (a `--body` argument publishes, a docs write does
     // not), and the "Review skipped: docs-only" inside that same argument is
-    // NOT a triviality event — prose kinds come from assistant text only.
+    // NOT a triviality event — prose kinds come from assistant text only. The
+    // 1b9c27f9 entry is where this session really states it, 106 s later.
     expect(keysOf(inc)).toEqual([
+      "1b9c27f9-b7d9-4578-864c-0714995763ac:ci-paused",
+      "1b9c27f9-b7d9-4578-864c-0714995763ac:triviality",
       "7f15bc68-0cd0-4e42-9848-e5e83b62baa1:ci-paused",
       "7f15bc68-0cd0-4e42-9848-e5e83b62baa1:merge-cmd",
       "d5170d72-232e-40d1-8c26-01cb2fb8e375:merge-ok",
     ]);
+  });
+
+  test("a gate phrase introduced by a LABEL mid-line is a stated gate", () => {
+    // THE REAL R6-3 STATEMENT, verbatim: the third entry of `pr119.jsonl` is the
+    // assistant turn 106 s after the merge above, and it states the exemption in
+    // the middle of a bulleted landing summary — `… squash-merged. Gate: review
+    // skipped: docs-only; CI paused — review is the only gate.`
+    //
+    // The line-opening anchor reached a phrase that opened a LINE or a SENTENCE
+    // and no further, so this compliant session minted NO triviality event and
+    // the round-6 audit reported claude-usage #119 as silently unreviewed. A
+    // labelled clause boundary (`. Gate: `) is the shape it was missing.
+    const triv = inSession("ca087aa2-acc7-46eb-bb25-5320c6e0aa0c").filter(
+      (e) => e.kind === "triviality",
+    );
+    expect(triv).toHaveLength(1);
+    expect(triv[0]!.quote).toContain("Gate: review skipped: docs-only");
+    expect(triv[0]!.markersVersion).toBe(PIPELINE_MARKERS_VERSION);
+  });
+
+  test("...but QUOTING the rule is not stating it", () => {
+    // The other direction, and the whole risk of widening an anchor: the ledger
+    // is a compliance record, so a session that PASTES the rule it is about to
+    // widen must not thereby certify itself. `rulequote.jsonl` is the exact
+    // `global/CLAUDE.md` sentence, the skill-text restatement and the docs-page
+    // phrasing, all in assistant prose in a session that merged nothing.
+    const quoting = inSession("p_rulequote");
+    expect(quoting.filter((e) => e.kind === "triviality")).toEqual([]);
+    // The review-floor row that the FIRST of those lines mints is pre-existing
+    // and deliberately untouched here (the phrase opens the line, bolded, after
+    // a bullet — a shape no anchor can tell from a statement). It is inert: the
+    // session has no merge, so no ledger row counts it. The `q-clause` line is
+    // the same shape and mints the same one row — what it must NOT mint is the
+    // triviality row its quoted exemption asks for (see the clause-guard test).
+    expect(keysOf(quoting)).toEqual([
+      "q-clause:gate-review-floor",
+      "q-rule:gate-review-floor",
+      "q-single:gate-review-floor",
+    ]);
+  });
+
+  test("a gate phrase inside a CODE SPAN is pasted, not stated", () => {
+    // The backtick-parity guard, which had no test of its own: neutering
+    // `insideCode` to `false` left the whole suite green while it was suppressing
+    // three real corpus false positives. `q-span` is that corpus shape — a
+    // session pasting another session's R6-3 statement into its report, inside an
+    // inline span whose OPENING backtick is on the line before. Parity is counted
+    // across the whole prose for exactly this reason.
+    expect(inSession("p_rulequote").filter((e) => e.uuid === "q-span")).toEqual([]);
+  });
+
+  test("...and inside a FENCE, whatever the fence's width", () => {
+    // Parity alone reads a THREE-backtick fence correctly by accident (3 is odd)
+    // and a FOUR-backtick one not at all: the opener and the closer cancel, so
+    // every line between them counts as ordinary prose and the same paste minted.
+    // A fence line is now a fence line by its own shape, not by its parity.
+    expect(inSession("p_rulequote").filter((e) => e.uuid === "q-fence")).toEqual([]);
+  });
+
+  test("the inline clause guard reads the whole prefix, not one character", () => {
+    // The review floor's exemption is re-scanned MID-line inside a line that has
+    // already matched as a review-floor gate, and its opener excluded a quotation
+    // mark ONE character back. `the rule says " review skipped: docs-only"` —
+    // a space inside the quotes — walked straight past it and minted the
+    // triviality row the quotation is a record OF, on a session that reviewed
+    // nothing. The guard now asks whether an unbalanced quote is open at all.
+    const clause = inSession("p_rulequote").filter((e) => e.uuid === "q-clause");
+    expect(clause.map((e) => e.kind)).toEqual(["gate-review-floor"]);
+  });
+
+  test("a merge whose command carries an apostrophe is still a merge", () => {
+    // The masked verb locator LOST the row when the mask desynced: `don't` opens
+    // a single-quoted span `sh` never closes and no escape may close, so the mask
+    // blanked the rest of the command — the real `gh pr merge` included — and
+    // `exec` on it found nothing. A lost merge row is fail-OPEN for compliance:
+    // the merge is not unreviewed in the ledger, it is not there at all, so no
+    // gate is ever asked for. The raw command is the fallback, which is the exact
+    // reading this locator replaced and is only reached when the mask lost it.
+    const apo = inSession("p_ship").find((e) => e.uuid === "s-apostrophe");
+    expect(apo).toMatchObject({
+      kind: "merge-cmd",
+      toolUseId: "tu_apostrophe",
+      // No number on the verb and no `gh pr create` in scope, so the honest null.
+      prNumber: null,
+    });
+    expect(apo!.quote).toContain("gh pr merge --squash");
+    // ...and the fallback reading is the WHOLE reading, not just the verb: the
+    // `cd` before the desync still aims the row, and the verb's own number is
+    // still the number. A desynced mask is unreadable, not partly readable.
+    expect(inSession("p_ship").find((e) => e.uuid === "s-apostrophecd")).toMatchObject({
+      kind: "merge-cmd",
+      toolUseId: "tu_apostrophecd",
+      prNumber: 3,
+      repo: MIMIR,
+    });
+    // ...including the create&&merge scope gate, whose own mask is desynced by
+    // the same apostrophe: read on the masked view the `gh pr create` is blanked
+    // and this merge is NULL, which is a second row of the same fail-to-NULL the
+    // subject rule exists to close. On the fallback path the raw command is the
+    // reading — see the N8 note in `subjectPrNumber`.
+    expect(inSession("p_ship").find((e) => e.uuid === "s-apostrophecreate")).toMatchObject({
+      kind: "merge-cmd",
+      toolUseId: "tu_apostrophecreate",
+      prNumber: 9,
+    });
+  });
+
+  test("...but a quoted merge is still not a merge, mask or no mask", () => {
+    // THE REGRESSION THE FALLBACK SHIPPED WITH: it fired whenever the mask found
+    // NOTHING, and a command whose only command-position verb sits inside a
+    // quoted string is exactly that case — the mask blanks it correctly, the
+    // masked exec is null, and the raw exec then re-read the very text the mask
+    // had just removed. Three proven shapes, each minting a PHANTOM merge of a
+    // PR that was never merged (999, one aimed at mimir by a quoted `cd`, and a
+    // plan line appended to a file). The fallback now asks whether the mask
+    // DESYNCED — an unterminated quote — not whether it found anything.
+    const ship = inSession("p_ship");
+    expect(ship.filter((e) => e.toolUseId === "tu_quotedverb")).toEqual([]);
+    expect(ship.filter((e) => e.toolUseId === "tu_quotedcd")).toEqual([]);
+    expect(ship.filter((e) => e.toolUseId === "tu_quotedplan")).toEqual([]);
+  });
+
+  test("a possessive or an elision does not open a quote either", () => {
+    // `quoteOpenBefore`'s apostrophe exemption read `\w'\w` only, so a plural
+    // possessive (`sessions'`) and an elision (`'90s`) counted as an OPEN quote
+    // and KILLED the exemption stated behind them — fail-to-NULL, which is the
+    // missing-triviality-row-reads-as-silently-unreviewed class this whole round
+    // exists to remove. Both lines are real statements and both must mint.
+    const kinds = (uuid: string) =>
+      inSession("p_ship")
+        .filter((e) => e.uuid === uuid)
+        .map((e) => e.kind)
+        .sort();
+    expect(kinds("s-possessive")).toEqual(["gate-review-floor", "triviality"]);
+    expect(kinds("s-elision")).toEqual(["gate-review-floor", "triviality"]);
+  });
+
+  test("...while a real single-quoted quotation still guards", () => {
+    // The other direction of the same widening: a `'` that OPENS a quotation is
+    // preceded by a space and followed by a word, and the exemption must not
+    // reach it. `- **Review floor:** the rule says 'review skipped: docs-only'`
+    // is the single-quoted twin of `q-clause` and mints the floor row only.
+    const single = inSession("p_rulequote").filter((e) => e.uuid === "q-single");
+    expect(single.map((e) => e.kind)).toEqual(["gate-review-floor"]);
   });
 
   test("a merge verb that is not a command yields nothing", () => {
@@ -561,6 +743,27 @@ describe("the phrase shapes themselves", () => {
     expect(
       pr('gh pr merge --squash --body "then run gh pr create" --subject "T (#119)"'),
     ).toBeNull();
+    // ...and the ESCAPED inner quote, which desynced the mask itself: the span
+    // closed at the `\"` and re-opened at the next one, so the middle of ONE
+    // double-quoted argument came out unmasked and its `; gh pr create --fill`
+    // read as a command. Shell has no escapes inside SINGLE quotes, so the
+    // single-quoted twin stays one span for the opposite reason.
+    expect(
+      pr(
+        'echo "a \\" ; gh pr create --fill \\" b" && gh pr merge --squash ' +
+          '--subject "Revert the ledger change (#118)"',
+      ),
+    ).toBeNull();
+    // ...and only inside DOUBLE quotes. A backslash is an ordinary character
+    // inside single quotes, so `'it\'` closes at its own quote and everything
+    // after it is command again — taught escapes here, the span would run to the
+    // end of the string and mask the real `gh pr create` out of existence.
+    expect(
+      pr(
+        `echo 'it\\' && gh pr create --fill && gh pr merge --squash ` +
+          `--subject "T (#119)"`,
+      ),
+    ).toBe(119);
     // ...and a create that really is at command position still opens the scope,
     // quoted arguments of its own included.
     expect(
@@ -602,8 +805,40 @@ describe("the phrase shapes themselves", () => {
     // written, and an unquoted `$(…)` does not end one either.
     expect(created('gh pr merge --squash \\\n  --subject "T (#119)"')).toBe(119);
     expect(created('gh pr merge --squash --body $(pbpaste) --subject "T (#119)"')).toBe(119);
+    // ...INCLUDING a substitution that runs a pipeline of its own. `$(…)` is one
+    // WORD to the shell however many stage characters it contains, and reading
+    // the `|` inside `$(git log | head -1)` as the end of the merge's arguments
+    // dropped a subject that is plainly there — the fail-to-NULL direction.
+    expect(
+      created('gh pr merge --squash --body $(git log | head -1) --subject "Real (#9)"'),
+    ).toBe(9);
+    expect(
+      created('gh pr merge --squash --body `git log | head -1` --subject "Real (#9)"'),
+    ).toBe(9);
+    expect(
+      created('gh pr merge --squash --body $(printf "%s" "$(git log | head -1)") --subject "Real (#9)"'),
+    ).toBe(9);
+    // A REDIRECTION is not a stage break either — `2>&1` is one token whose `&`
+    // is part of the redirect operator, and merges are routinely run piped with
+    // one attached.
+    expect(created('gh pr merge --squash 2>&1 --subject "Real (#9)"')).toBe(9);
+    expect(created('gh pr merge --squash >/dev/null --subject "Real (#9)"')).toBe(9);
+    expect(created('gh pr merge --squash 2>/dev/null --subject "Real (#9)"')).toBe(9);
+    expect(created('gh pr merge --squash <in.txt --subject "Real (#9)"')).toBe(9);
+    // ...but a redirect does not smuggle a real break past the bound: the pipe
+    // after it still ends the stage.
+    expect(created('gh pr merge --squash 2>&1 | tee log --subject "Fake (#42)"')).toBeNull();
+    expect(created('gh pr merge --squash $(echo x) && echo --subject "Fake (#42)"')).toBeNull();
     // A `&&` inside the subject's own quoted value is text, not a break.
     expect(created('gh pr merge --squash --subject "Fold A && B into one (#119)"')).toBe(119);
+    // An UNTERMINATED substitution runs to the end of the text and ENDS the
+    // scan, which is intentional and is the fail-to-NULL direction: the rest of
+    // the command is inside a word the shell never closed, so nothing after it
+    // is an argument of this merge. All three openers, pinned so a later
+    // widening of `substitutionEnd` cannot quietly start reading them.
+    expect(created('gh pr merge --squash --body $(git log --subject "Real (#9)"')).toBeNull();
+    expect(created('gh pr merge --squash --body `git log --subject "Real (#9)"')).toBeNull();
+    expect(created(`gh pr merge --squash --body $(echo it's) --subject "Real (#9)"`)).toBeNull();
   });
 
   /**
@@ -632,6 +867,90 @@ describe("the phrase shapes themselves", () => {
     ["gate-closing", "1. **Closing gate:** PR #77 — code-reviewer, empirical pass.", true],
     ["triviality", "- **Review floor:** review skipped: docs-only — one log line.", true],
     ["triviality", "Review skipped: docs-only wiki page.", true],
+    // ...and the R6-3 shape: a LABELLED clause, mid-line, after a long bulleted
+    // prose run. This is the real claude-usage #119 statement (`pr119.jsonl`),
+    // and it is what a false silentUnreviewed alarm was raised on.
+    [
+      "triviality",
+      "- **PR #119 landed** (pre-campaign): the dangling docs/live-hooks.md " +
+        "payload-contract section, own branch, squash-merged. Gate: review skipped: " +
+        "docs-only; CI paused — review is the only gate. Main clean.",
+      true,
+    ],
+    ["triviality", "Landed on main. Merge gate: review skipped: docs-only.", true],
+    ["gate-review-floor", "Squashed and merged. Gate: review floor satisfied — three finders.", true],
+    // ...without opening the self-certification hole. A label introduces the
+    // phrase; it does not introduce a QUOTE of the phrase, and the rule text this
+    // ledger is a record of is the most-pasted string in the corpus.
+    [
+      "triviality",
+      "…gets a real review before merge, or one stated triviality line " +
+        '("review skipped: docs-only").',
+      false,
+    ],
+    [
+      "triviality",
+      'The skill text says the same thing another way: Gate: "review skipped: ' +
+        'docs-only" is what a compliant session writes.',
+      false,
+    ],
+    // A label is SHORT and it is a label: a running sentence that happens to end
+    // in a colon does not introduce a gate statement.
+    [
+      "triviality",
+      "The paragraph in the skill that mandates the exemption reads as follows: " +
+        "review skipped: docs-only.",
+      false,
+    ],
+    // ...and SHORT is not enough either. The label is an ALLOWLIST of gate words,
+    // because "at most two short words and a colon" is every label anyone writes:
+    // each line below minted an event off the first draft of it, on all six
+    // kinds, and a `Note:`/`Example:`/`TODO:` in front of the rule text is what a
+    // session pasting the rule writes — the self-certification direction this
+    // whole widening ships a guard for.
+    ["triviality", "Note: review skipped: docs-only", false],
+    ["triviality", "Example: review skipped: docs-only", false],
+    ["triviality", "TODO: review skipped: docs-only", false],
+    ["triviality", "Wrong: review skipped: docs-only", false],
+    ["triviality", "Skill text: review skipped: docs-only", false],
+    ["triviality", "The old rule read. Note: review skipped: docs-only.", false],
+    ["gate-split-check", "Note: split check: 2 PRs this session / ~3h — continuing.", false],
+    ["gate-review-floor", "Note: review floor satisfied — three finders.", false],
+    ["gate-campaign", "Example: campaign gate PR 2/6: reviewed by three opus-finders.", false],
+    ["gate-closing", "Fixture: closing gate: PR #77 — code-reviewer, empirical pass.", false],
+    ["ceremony-check", "TODO: ceremony check: 11 lines of behavior, ~90 of prose.", false],
+    // ...while a label made of gate words still opens one, including the single
+    // event the widening was measured to GAIN over the corpus (`Pipeline:`) and
+    // a two-word label whose second word carries the allowlisted one.
+    ["gate-split-check", "Pipeline: split check — 1st PR this session, continuing.", true],
+    ["gate-review-floor", "**Floor:** review floor satisfied — three finders.", true],
+    ["gate-review-floor", "Merge gate: review floor satisfied (4 rounds, empirical).", true],
+    ["triviality", "Campaign gate: review skipped: docs-only.", true],
+    ["triviality", "Gate: review skipped: docs-only.", true],
+    ["triviality", "Gate check: review skipped: docs-only.", true],
+    ["gate-split-check", "Status check: split check: 2 PRs / ~3h — continuing.", true],
+    // ...and ONE allowlisted word of two is not enough, which is what "at least
+    // one" bought back for free: a paste-intro label needs only to park a gate
+    // word beside its own (`Example merge:`, `Wrong gate:`, `Quoted gate:`,
+    // `Fixture check:`), and each of these mints off the beside-rule. EVERY word
+    // of the label must be one the mandated statements use.
+    ["triviality", "Example merge: review skipped: docs-only", false],
+    ["triviality", "Wrong gate: review skipped: docs-only", false],
+    ["triviality", "Quoted gate: review skipped: docs-only", false],
+    ["triviality", "Fixture check: review skipped: docs-only", false],
+    // The BOLDED label branch is the same rule or it is the same hole: `**Note:**`
+    // minted where the bare `Note:` no longer did, which is one asterisk pair away
+    // from the shape the allowlist refuses.
+    ["triviality", "**Note:** review skipped: docs-only", false],
+    ["triviality", "- **Example:** review skipped: docs-only", false],
+    ["gate-review-floor", "**Merge gate:** review floor satisfied (4 rounds).", true],
+    ["gate-review-floor", "- **Gate:** review floor satisfied — three finders.", true],
+    // A BLOCKQUOTE is a quotation in markdown's own syntax, and it costs 0 of the
+    // corpus's gate events (measured 2026-08-13, all six kinds, 117 events: none
+    // opens with `>`). The label made the blockquoted shape newly mintable, which
+    // is what forced the decision rather than the other way round.
+    ["triviality", "> Gate: review skipped: docs-only", false],
+    ["triviality", "> review skipped: docs-only", false],
     // A ceremony check is about CHANGE SIZE and says nothing about review; it
     // must not land as a triviality statement, which is the review floor's
     // stated exemption.

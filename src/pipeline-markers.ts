@@ -45,7 +45,7 @@ import {
 // pipeline, so nothing here can close a cycle — and a second spelling of either
 // rule is exactly the kind of drift the version stamp at the top of this file
 // exists to prevent.
-import { CAMPAIGN_SKILL, maskQuotedSpans, mergeSubjectArg } from "./pipeline-ledger";
+import { CAMPAIGN_SKILL, maskQuoted, mergeSubjectArg } from "./pipeline-ledger";
 import { normalizeProject } from "./project";
 
 /**
@@ -95,8 +95,54 @@ import { normalizeProject } from "./project";
  * git-confirmed (`confirmMerge` returns null on a null number), cannot FOLD with
  * the composition of its own squash message — measured on the fixture, one merge
  * rendered as two ledger rows — and cannot take a review that names its PR.
+ *
+ * 7 — the round-6 audit round: four extraction holes found on the ledger's own
+ * first audit run, one per failure direction.
+ * - GATE PROSE, fail-to-NULL: a mandated gate line stated MID-SENTENCE after a
+ *   label (`… squash-merged. Gate: review skipped: docs-only; …`) minted no
+ *   event, because the anchor reached a phrase that opened a line or a sentence
+ *   and no further. That is the R6-3 case — claude-usage #119, session ca087aa2,
+ *   a compliant docs-only merge reported as SILENTLY UNREVIEWED (`GATE_LABEL`).
+ * - GATE PROSE, fail-OPEN, and the reason the widening ships with a guard rather
+ *   than alone: a session PASTING the rule (`… or one stated triviality line
+ *   ("review skipped: docs-only")`, the `global/CLAUDE.md` sentence verbatim)
+ *   minted a triviality event off the quotation marks. The tail budget and the
+ *   inline-clause opener now refuse to cross one (`PHRASE_TAIL`, `clauseRe`).
+ * - MERGE COMMANDS, fail-OPEN, twice: `maskQuoted` desynced on a
+ *   backslash-escaped quote, so text inside ONE argument satisfied the
+ *   create&&merge scope gate; and the verb itself was located on the RAW
+ *   command, so a `gh pr merge` inside a quoted string could take the row (and
+ *   its subject's number) from the real merge beside it.
+ * - MERGE SUBJECTS, fail-to-NULL: the stage bound read a `|` inside `$(…)` and
+ *   the `&` of a `2>&1` as the end of the merge's own arguments
+ *   (`substitutionEnd`, `REDIRECT_TOKEN_RE`).
+ * ...and the review round on top of it, still v7 because v7 has never been
+ * deployed — the serve job runs v6 and no stored row carries a 7 — so these are
+ * changes to an unreleased shape rather than a new one:
+ * - the LABEL is an ALLOWLIST of gate words, not "two short words" (which is
+ *   `Note:`/`Example:`/`TODO:`/`Skill text:`, i.e. how a paste of the rule is
+ *   introduced — 18 proven shapes across all six kinds, `GATE_LABEL_WORD`), and
+ *   EVERY word of it must be one, in the bolded branch too: "at least one of
+ *   two" is the same hole with an extra word in it (`Example merge:`, `Wrong
+ *   gate:`, `**Note:**`);
+ * - a BLOCKQUOTE marker no longer opens a gate, markdown's own syntax for
+ *   someone else's words costing 0 of the corpus's 117 gate events (`LINE_OPEN`);
+ * - the inline-clause guard reads the whole prefix for an OPEN quote rather than
+ *   one character of it (`quoteOpenBefore`), which `… says " review skipped:
+ *   docs-only"` walked straight past — and reads a word-final `sessions'` and an
+ *   elided `'90s` as English rather than as an opening quote, which is the
+ *   fail-to-NULL half of the same guard;
+ * - a FENCE line is a fence by its own shape (`FENCE_LINE_RE`), since a
+ *   four-backtick fence's opener and closer cancel out of the parity guard;
+ * - and the verb locator falls back to the RAW command when the mask DESYNCED —
+ *   an apostrophe in a bare word (`echo don't && gh pr merge`) blanks the merge
+ *   and LOSES the row, and a merge with no row is asked for no gate at all,
+ *   which is the fail-open direction wearing a missing-data face. Gated on the
+ *   desync and not on "the mask found nothing": the second fired on a correctly
+ *   masked `echo "\ngh pr merge 999 --squash"` too, minting phantom merges of
+ *   PRs nobody merged.
  */
-export const PIPELINE_MARKERS_VERSION = 6;
+export const PIPELINE_MARKERS_VERSION = 7;
 
 /**
  * The other end of the contract, pinned to a commit. Grep for this string when a
@@ -128,25 +174,34 @@ export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ b1f080f
  *   is what `quoteAround` fixes; 61 of the commands lead with a `cd /abs/path`
  *   that names a repo other than the session's own.
  *
- * MERGE NUMBERS — swept for v6 on 2026-08-12 over the local tree alone
+ * MERGE NUMBERS — RE-SWEPT WHOLE on 2026-08-13 over the local tree alone
  * (`~/.claude/projects`; the other host's rsync'd tree is not on the machine
- * that took this): 26,833 files walked, 19,007 of them MAIN transcripts (7,826
- * subagent), 757 Bash blocks carrying a command-position merge verb, 746 stored
- * `merge-cmd` events.
- * - THE PREDICATE THOSE TWO COUNTS USE, spelled out because they were quoted at
- *   three different values while this landed (19,698 / 18,997 main, 757 / 775
- *   blocks): a MAIN transcript is one the backfill's own file-level predicate
- *   does not call a subagent transcript, and a MERGE BLOCK is a `Bash` tool_use
- *   whose command — truncated to `MAX_MARKER_TEXT_LEN` and with heredoc BODIES
- *   STRIPPED, exactly as the extractor sees it — matches `GH_PR_MERGE_RE`.
- *   Re-measured with that rule: 19,007 and 757. Leaving the heredoc bodies in
- *   gives 775, which is what the other number counted — a plan document quoting
- *   `gh pr merge` inside `cat > plan.md <<'EOF'` is a file write, not a merge.
- * - 7 of the 746 carry NO PR number, and 3 of those 7 are `gh pr create … && gh
+ * that took this). THREE POPULATIONS, and the reconciliation is the point: the
+ * v6 round quoted them at five different values (19,698 / 18,997 main; 757 /
+ * 775 / 799 blocks; 746 / 751 rows) with the predicate stated for none, so every
+ * number below names the population it is OF.
+ * - FILES: 26,938 walked, 19,104 of them MAIN transcripts (7,834 subagent). A
+ *   main transcript is one the backfill's own file-level predicate does not call
+ *   a subagent transcript.
+ * - MERGE-BEARING BLOCKS — 771. A `Bash` tool_use whose command, truncated to
+ *   `MAX_MARKER_TEXT_LEN` and with heredoc BODIES STRIPPED exactly as the
+ *   extractor sees it, matches `GH_PR_MERGE_RE`. Leaving the bodies in gives
+ *   811, which is what the "799" counted — a plan document quoting `gh pr merge`
+ *   inside `cat > plan.md <<'EOF'` is a file write, not a merge. 762 of the 771
+ *   are in a main transcript, which is the only half that can become a row.
+ * - STORED `merge-cmd` ROWS — 751 (the v6 sweep's 746, plus a week of merges).
+ *   Fewer than the 762 because a uuid REPLAYED by a resumed or forked transcript
+ *   is one row, not two.
+ * - THE SHAPES THE v7 COMMAND FIXES READ, counted over the 751 stored quotes
+ *   (the 512-byte window, which is what a reader of this table can re-count):
+ *   42 carry a `\"`, 448 a redirect token, 36 a `$(… | …)`. Over the 771 blocks
+ *   whole rather than their windows: 69, 517 and 36. They are COMMON, and the
+ *   readings are nonetheless identical — see the agreement line below.
+ * - 7 of the 751 carry NO PR number, and 3 of those 7 are `gh pr create … && gh
  *   pr merge …` compounds — the shape `subjectPrNumber` is SCOPED to. The other
  *   4 are `gh pr merge --squash --body "$(pbpaste)"`.
  * - 0 of the 7 state a `--subject` at all, so the rule changes 0 rows in this
- *   tree whatever its scope: re-scanned into scratch databases, the 746 rows and
+ *   tree whatever its scope: re-scanned into scratch databases, the rows and
  *   their 7 nulls come out identical on main, on this rule's first cut and on
  *   the scoped one. Its live evidence is the incident it was written for,
  *   session ca087aa2's claude-usage #119, which is on the other machine and is
@@ -160,8 +215,9 @@ export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ b1f080f
  * - The `--subject` READER changed with the rule — a positional argument scan
  *   (`mergeSubjectArg`) in place of a first-match regex, then a scan bounded by
  *   the merge's own command STAGE rather than by the next merge verb — and the
- *   ledger's own use of it is unmoved by either step: over the 746 stored quotes
- *   all three readings find the same 182 subjects and agree on 746 of 746.
+ *   ledger's own use of it is unmoved by any of it: over the 751 stored quotes
+ *   every reading finds the same 187 subjects and agrees on 751 of 751, while 39
+ *   of the 751 MASKS differ between v6 and v7.
  *
  * SQUASH COMPOSITIONS — 126 of 126 real ones write the message into a HEREDOC
  * (`pbcopy <<'EOF'`, or `cat > file <<'EOF'` in the same command). The
@@ -593,6 +649,70 @@ export function isReviewerTranscriptHead(firstLine: string): boolean {
 // --- The phrase shapes -----------------------------------------------------
 
 /**
+ * The words a gate LABEL may be made of. An ALLOWLIST, and that is the whole
+ * rule: "a short label" is not a shape, it is every label anyone writes.
+ *
+ * The first draft of `GATE_LABEL` admitted any one or two words of at most 12
+ * letters before a colon, which is `Note:`, `Example:`, `TODO:`, `Wrong:`,
+ * `Rule:`, `Fixture:`, `Skill text:` — 18 proven shapes across all six gate
+ * kinds, every one of them the way a session INTRODUCES A PASTE of the rule.
+ * That is the self-certification direction: a ledger whose gate events can be
+ * minted by quoting the gate is not a record of anything.
+ *
+ * The list is the vocabulary the mandated statements themselves use (`Gate:`,
+ * `Merge gate:`, `Floor:`, `Campaign gate:`, `Closing gate:`, `Pipeline:`,
+ * `Status:`) plus `review`, which is in it because one gate's NAME labels
+ * another's statement: `- **Review floor:** review skipped: docs-only` is the
+ * exemption's own worked example in `global/CLAUDE.md`, and with the label an
+ * allowlist that line needs `review` to be in it. (`Review gate:` becomes
+ * mintable with it. The local corpus has 0 lines of that shape, so this is a
+ * boundary decision rather than a measured gain.) Its boundary is deliberate and
+ * documented in `docs/ingest.md`: a compliant session that invents a label
+ * outside this vocabulary mints nothing, which is the fail-to-NULL direction,
+ * and the fix is a word in this list rather than a widening of the shape.
+ */
+const GATE_LABEL_WORD = String.raw`gate|floor|check|merge|pipeline|campaign|closing|status|review`;
+
+/** One or two allowlisted words — the label's whole vocabulary, spelled once. */
+const GATE_LABEL_WORDS =
+  String.raw`(?:${GATE_LABEL_WORD})(?:[ \t]+(?:${GATE_LABEL_WORD}))?`;
+
+/**
+ * A short LABEL that INTRODUCES the phrase — `Gate:`, `Merge gate:`,
+ * `**Floor:**`. One or two words, EVERY one of them a `GATE_LABEL_WORD`, and
+ * then a colon: a label rather than a running sentence that happens to end in
+ * one ("the paragraph reads as follows: review skipped: …" is prose about the
+ * rule, and its "as follows" would qualify on word count alone — what keeps it
+ * out is the allowlist, and behind that, that this may only appear where
+ * `LINE_OPEN` already allows a gate to start).
+ *
+ * EVERY WORD, not "at least one". The first cut of the allowlist let any short
+ * word stand BESIDE an allowlisted one, which hands the whole self-certification
+ * hole straight back: a paste-intro label only has to park a gate word next to
+ * its own, and `Example merge:`, `Wrong gate:`, `Quoted gate:` and `Fixture
+ * check:` all minted through it. The two-word form is kept because the mandated
+ * vocabulary uses it (`Merge gate:`, `Campaign gate:`, `Gate check:`, `Status
+ * check:`, `Review floor:`) — and it costs the corpus nothing: 0 of the local
+ * tree's gate events are lost by it.
+ *
+ * ...AND THE BARE WORD IN `LINE_OPEN` MAY NOT STAND IN FRONT OF IT, which is the
+ * same hole through the other slot: `Example merge:` matched with `Example` in
+ * the optional short-word position and `merge:` as the whole label. The two are
+ * alternatives now — a line opens with a LABEL or with one bare adjective, never
+ * with both.
+ *
+ * Added in markers v7 for the R6-3 miss: the mandated statement is routinely the
+ * LAST clause of a landing summary, introduced by a label — `… own branch,
+ * squash-merged. Gate: review skipped: docs-only; CI paused — review is the only
+ * gate.` (claude-usage #119, session ca087aa2, checked in as `pr119.jsonl`).
+ * With only the line- and sentence-opening anchors that compliant session minted
+ * NO triviality event, and the round-6 audit raised a false silentUnreviewed
+ * alarm on it.
+ */
+const GATE_LABEL =
+  String.raw`(?:[*_]{0,3}${GATE_LABEL_WORDS}[*_]{0,3}[ \t]{0,2}:[*_]{0,3}[ \t]+)`;
+
+/**
  * How a mandated gate line may OPEN, in markdown.
  *
  * Not `^phrase:` — that has 0% recall (see `PIPELINE_CORPUS_MEASURED`). Real
@@ -605,22 +725,54 @@ export function isReviewerTranscriptHead(firstLine: string): boolean {
  *   **Merge gate:** review floor satisfied (4 rounds …)
  *   Post-land split check: 1 PR landed, ~1¼ hours in — no handoff needed.
  *   Left untouched: … . Split check closed at 3 PRs — campaign done.
+ *   - **PR #119 landed** …, squash-merged. Gate: review skipped: docs-only; …
  *
- * So, in order: optional indent, optional blockquote/bullet/NUMBERED-list/heading
- * marker, an optional short bolded LABEL (`**Merge gate:**`), an optional single
- * short word (`Post-land`), and an optional emphasis run — and then the phrase
- * must OPEN what is left. The last alternative lets the phrase open a SENTENCE
- * rather than a line, because a compliant statement is routinely the second
- * clause of a landing summary.
+ * So, in order: optional indent, optional bullet/NUMBERED-list/heading marker,
+ * an optional short bolded LABEL (`**Merge gate:**`), then EITHER a `GATE_LABEL`
+ * or a single short bare word (`Post-land`) but never both, and an optional
+ * emphasis run — and then the phrase must OPEN what is left. The second
+ * alternative lets the phrase open a SENTENCE rather than a line, because a
+ * compliant statement is routinely the second clause of a landing summary;
+ * `GATE_LABEL` rides on both, because the last clause of that summary is as
+ * often labelled as bare.
  *
  * The numbered-list opener is not optional politeness: the CLOSING gate is BY
  * SPEC a numbered enumeration, so without `\d{1,3}[.)]` the one gate that always
  * appears as a list scored zero.
  *
+ * NO BLOCKQUOTE MARKER (v7). `>` used to be allowed beside the bullet, and a
+ * blockquote is markdown's own syntax for "these are someone else's words" — the
+ * same class as the backtick and the quotation mark the other two v7 guards
+ * refuse. It came out when the label made `> Gate: review skipped: docs-only`
+ * newly mintable; the bare `> review skipped: docs-only` had been minting since
+ * v1. It costs NOTHING: of the 117 gate events in the local corpus (all six
+ * kinds, swept 2026-08-13) not one opens with a `>`.
+ *
  * That anchor is the whole precision story for prose kinds; without it the
- * phrase matches every paragraph that merely discusses the rule.
+ * phrase matches every paragraph that merely discusses the rule. Note what the
+ * label does NOT admit: a quotation. `GATE_LABEL` ends in whitespace and only an
+ * emphasis run may follow it, so `Gate: "review skipped: docs-only" is what a
+ * compliant session writes` — the shape of every paste of the rule text — is
+ * still not a session stating it. See `PHRASE_TAIL` for the other half of that.
+ *
+ * THE BOLDED-LABEL BRANCH IS ALLOWLISTED TOO (`[*_]{1,3}…[*_]{1,3}:?`). It took
+ * any 24 characters between two emphasis runs, so `**Note:** review skipped:
+ * docs-only` minted where the bare `Note:` no longer did — the same paste-intro
+ * hole one asterisk pair away, and a documented gap rather than a fixed one
+ * until it was measured: applying `GATE_LABEL_WORDS` to it keeps the real corpus
+ * statements it carries (`**Merge gate:** review floor satisfied …`) and costs
+ * the local tree 0 events.
+ *
+ * The single short BARE word after it (`Post-land split check: …`) is
+ * deliberately NOT allowlisted: it carries no colon, so it cannot introduce a
+ * quotation of the phrase — it is an adjective on a phrase that still has to
+ * open where a gate may open and end in its own `PHRASE_TAIL`.
  */
-const LINE_OPEN = String.raw`(?:^[ \t]{0,8}(?:>[ \t]{0,2})?(?:[-*+][ \t]+|\d{1,3}[.)][ \t]+|#{1,6}[ \t]+)?[ \t]{0,4}(?:[*_]{1,3}[^\n*_]{0,24}[*_]{1,3}:?[ \t]+)?(?:[A-Za-z][A-Za-z-]{0,11}[ \t]+)?|[.;!?][ \t]+)(?:[*_]{1,3})?`;
+const LINE_OPEN =
+  String.raw`(?:^[ \t]{0,8}(?:[-*+][ \t]+|\d{1,3}[.)][ \t]+|#{1,6}[ \t]+)?[ \t]{0,4}` +
+  String.raw`(?:[*_]{1,3}${GATE_LABEL_WORDS}[ \t]{0,2}:?[*_]{1,3}:?[ \t]+)?` +
+  String.raw`(?:${GATE_LABEL}|[A-Za-z][A-Za-z-]{0,11}[ \t]+)?|[.;!?][ \t]+${GATE_LABEL}?)` +
+  String.raw`(?:[*_]{1,3})?`;
 
 /**
  * ...and how it may END. Three alternatives, each a real corpus shape:
@@ -639,18 +791,91 @@ const LINE_OPEN = String.raw`(?:^[ \t]{0,8}(?:>[ \t]{0,2})?(?:[-*+][ \t]+|\d{1,3
  * sentence ABOUT the rule, and the intervening words are what tell them apart.
  * The 40-character budget on 1 and 2 is what separates a statement from a
  * sentence that merely begins with the phrase and runs on.
+ *
+ * NO QUOTATION MARK MAY BE SPENT OUT OF THAT BUDGET (v7). A phrase whose colon
+ * or em dash is only reached by crossing a `"`, `'` or backtick is a phrase
+ * being QUOTED, not stated: `… or one stated triviality line ("review skipped:
+ * docs-only")` — the exact sentence in claude-skills' `global/CLAUDE.md`, and
+ * the single most-pasted string in this corpus — reached its colon that way and
+ * minted a triviality event for any session that pasted the rule it is a record
+ * of. Real statements put their colon or dash straight after the phrase or after
+ * a status word, never on the far side of a quotation.
  */
-const PHRASE_TAIL = String.raw`[*_]{0,3}(?:[^\n:]{0,40}?:|[^\n:]{0,40}?[—–]|[ \t]{0,3}(?:not[ \t]+)?(?:satisfied|closed|skipped)\b)`;
+const PHRASE_TAIL = String.raw`[*_]{0,3}(?:[^\n:"'\`]{0,40}?:|[^\n:"'\`]{0,40}?[—–]|[ \t]{0,3}(?:not[ \t]+)?(?:satisfied|closed|skipped)\b)`;
 
 /** A gate phrase, anchored the tolerant way. Case-insensitive by construction. */
 function gateRe(phrase: string): RegExp {
   return new RegExp(LINE_OPEN + "(?:" + phrase + ")" + PHRASE_TAIL, "i");
 }
 
-/** The same phrase, unanchored — for finding it as a CLAUSE inside a line. */
+/**
+ * The same phrase, unanchored — for finding it as a CLAUSE inside a line that
+ * has ALREADY matched as the gate it rides on (see `CAMPAIGN_INLINE_CLAUSES` and
+ * `REVIEW_FLOOR_INLINE_CLAUSES`; it is never run on an arbitrary line).
+ *
+ * The opener excludes quotation marks for the same reason `PHRASE_TAIL` does
+ * (v7): a review-floor line that QUOTES the exemption — `- **Review floor:** …
+ * or one stated triviality line ("review skipped: docs-only")`, which is the
+ * rule text verbatim — otherwise minted a triviality row off the `"` in front of
+ * the phrase. Between the two guards, the pasted rule mints nothing while
+ * `**Review floor: one-line triviality statement** — #413 …`, a real corpus
+ * statement, still does.
+ *
+ * THE CHARACTER CLASS IS ONE CHARACTER DEEP, which is not the question: `the
+ * rule says " review skipped: docs-only"` puts a SPACE inside the quotation and
+ * walks straight past it. `quoteOpenBefore` below is the actual guard and the
+ * class stays as a cheap pre-filter.
+ */
 function clauseRe(phrase: string): RegExp {
-  return new RegExp(String.raw`(?:^|[^\w-])(?:` + phrase + ")" + PHRASE_TAIL, "i");
+  return new RegExp(String.raw`(?:^|[^\w-"'\`])(?:` + phrase + ")" + PHRASE_TAIL, "i");
 }
+
+/**
+ * Is a `"` or `'` still OPEN at offset `at` of `line`? The other half of the
+ * clause guard — the same question `PHRASE_TAIL` asks on the far side of the
+ * phrase, asked over the whole prefix rather than one character of it.
+ *
+ * A `'` between two word characters is an APOSTROPHE, not a quote: "the
+ * ledger's own review skipped: docs-only" is a statement, and counting the
+ * possessive would refuse it — the fail-to-NULL direction, and the exact failure
+ * (a missing triviality row reading as a silently unreviewed merge) this whole
+ * round exists to fix. Backticks are not counted here at all: they are handled
+ * across LINES by `insideCode`, since a code span routinely opens on an earlier
+ * one, and this guard only ever sees a single line.
+ *
+ * ...AND `\w'\w` IS NOT THE WHOLE OF ENGLISH. Two more shapes lost real
+ * statements to it: the PLURAL POSSESSIVE, whose apostrophe is word-final
+ * (`- **Review floor:** both sessions' review skipped: docs-only.`), and the
+ * ELISION, whose apostrophe leads (`since the '90s, review skipped:
+ * docs-only.`). Both now read as apostrophes — but only WHILE NO QUOTE IS OPEN,
+ * which is what keeps the widening from eating a real closing quote: inside an
+ * open `'…'` a `'` after a word is that quotation ending, and `the rule says
+ * 'review skipped: docs-only'` must still guard. The in-word case needs no such
+ * condition, since a quotation never opens or closes in the middle of a word.
+ */
+function quoteOpenBefore(line: string, at: number): boolean {
+  let dq = 0;
+  let sq = 0;
+  for (let i = 0; i < at; i++) {
+    const c = line[i]!;
+    if (c === '"') {
+      dq++;
+      continue;
+    }
+    if (c !== "'") continue;
+    const prev = line[i - 1] ?? "";
+    const next = line[i + 1] ?? "";
+    const inWord = WORD_CHAR_RE.test(prev) && WORD_CHAR_RE.test(next);
+    // `sessions' ` and `'90s`, read as English only while no quotation is open.
+    const englishHere =
+      sq % 2 === 0 && ((WORD_CHAR_RE.test(prev) && !next.trim()) || /[0-9]/.test(next));
+    if (!inWord && !englishHere) sq++;
+  }
+  return dq % 2 === 1 || sq % 2 === 1;
+}
+
+/** A letter or digit — the two neighbours that make a `'` a possessive. */
+const WORD_CHAR_RE = /[A-Za-z0-9]/;
 
 const SPLIT_CHECK_PHRASE = String.raw`split\s+check`;
 const TRIVIALITY_PHRASE = String.raw`review\s+skipped|triviality(?:\s+line)?`;
@@ -866,6 +1091,18 @@ export const GH_PR_MERGE_RE =
   /(?:^|[\n;&|(`])[ \t]*gh\s+pr\s+merge(?:\s+(?:#?(\d+)\b|\S*?\/pull\/(\d+)\b))?/;
 
 /**
+ * The merge verb this command really runs, located on the QUOTE-MASKED view —
+ * and on the raw text only when the mask DESYNCED. The whole reasoning is at the
+ * call site; this is the one place the two views are chosen between.
+ */
+function commandPositionMerge(command: string): RegExpExecArray | null {
+  const { masked, unterminated } = maskQuoted(command);
+  return (
+    GH_PR_MERGE_RE.exec(masked) ?? (unterminated ? GH_PR_MERGE_RE.exec(command) : null)
+  );
+}
+
+/**
  * `gh pr create`, at COMMAND POSITION — the same anchor the merge verb uses, for
  * the same reason (this repo composes PR bodies that name the command). It is
  * the SCOPE GATE of `subjectPrNumber` below, and nothing else reads it.
@@ -875,7 +1112,7 @@ export const GH_PR_MERGE_RE =
  * argument is in it. `echo "checklist:\ngh pr create --fill\n" && gh pr merge
  * --squash --subject "Revert the ledger change (#118)"` therefore passed the
  * gate on a create that never ran, and numbered the merge 118 — the reference-
- * shaped subject the scope exists to refuse. `maskQuotedSpans` blanks quoted
+ * shaped subject the scope exists to refuse. `maskQuoted` blanks quoted
  * spans without moving any offset, and can only remove a match, never invent
  * one, so the gate's failure direction stays NULL.
  */
@@ -911,8 +1148,8 @@ const GH_PR_CREATE_RE = /(?:^|[\n;&|(`])[ \t]*gh\s+pr\s+create\b/;
  * whose `(#N)` is a REFERENCE — a revert of, a follow-up to, an issue — and a
  * row wearing another PR's number is worse than one wearing none: it folds with
  * that PR's events and `confirmMerge` goes looking through git history for the
- * wrong commit. Measured 2026-08-12 over the whole local corpus (19,007 main
- * transcripts, 757 command-position merge blocks — the predicate behind both
+ * wrong commit. Measured 2026-08-13 over the whole local corpus (19,104 main
+ * transcripts, 771 command-position merge blocks — the predicate behind both
  * counts is on `PIPELINE_CORPUS_MEASURED`): 7 merges are unnumbered, 3 of
  * them are create&&merge compounds, and 0 of the 7 state a `--subject` at all —
  * so the scope costs this tree nothing and the rule's whole live evidence is the
@@ -954,7 +1191,21 @@ export function subjectPrNumber(command: string, verbAt: number): number | null 
   // BEFORE slicing, so the quote state is read from the start of the command
   // and not from the middle of one — see `GH_PR_CREATE_RE`. The mask preserves
   // length, so `verbAt` still points at the verb.
-  if (!GH_PR_CREATE_RE.test(maskQuotedSpans(command).slice(0, verbAt))) return null;
+  //
+  // N8, decided with the locator's fallback above: on a DESYNCED mask this gate
+  // reads the RAW command. The two readings have to agree, and they are the same
+  // question — a mask that ran off the end blanks the `gh pr create` exactly as
+  // it blanks the merge verb, so `echo it's && gh pr create --fill && gh pr
+  // merge --squash --subject "Compound (#9)"` would take the row from the raw
+  // text and then number it NULL off the mask. That is a second copy of the
+  // fail-to-NULL this rule exists to close, on a command that really ran; the
+  // desync is a property of the MASK, not evidence about the command. What it
+  // costs is the quoted-create hole the mask closed (`echo "; gh pr create"`
+  // satisfying the scope) reopening on desynced commands only — and the number
+  // still has to be a squash SUBJECT of the merge's own stage to be read at all.
+  const view = maskQuoted(command);
+  const before = (view.unterminated ? command : view.masked).slice(0, verbAt);
+  if (!GH_PR_CREATE_RE.test(before)) return null;
   const subject = mergeSubjectArg(command, verbAt);
   if (subject === null) return null;
   const s = SQUASH_SUBJECT_RE.exec(subject.trim());
@@ -1113,6 +1364,37 @@ export function newPipelineScanState(): PipelineScanState {
 
 /** A trimmed quote, cut the same way the searchable-text sink cuts its corpus. */
 const quote = (s: string) => truncateMessageText(s.trim(), PIPELINE_QUOTE_MAX_BYTES);
+
+/**
+ * A FENCE line — three or more backticks, optionally indented, with nothing but
+ * an info string after them. It toggles fenced state and resets the parity run,
+ * because a fence's own width is not a parity signal: a THREE-backtick fence
+ * reads correctly by accident (3 is odd) and a FOUR-backtick one reads as
+ * nothing at all, its opener and closer cancelling so that every line between
+ * them counts as ordinary prose. That is a proven paste shape — the same R6-3
+ * statement, fenced wide so its inner backticks survive.
+ */
+const FENCE_LINE_RE = /^[ \t]{0,3}`{3,}[^`]*$/;
+
+/**
+ * Backticks in `s`. Their PARITY before a match is the third quotation guard
+ * (v7, with `PHRASE_TAIL` and `clauseRe`): an odd count means the match sits
+ * inside a markdown code SPAN, and a gate phrase inside one is PASTED, not
+ * stated. Fenced BLOCKS are `FENCE_LINE_RE`'s half of the same job.
+ *
+ * Counted across the whole prose rather than per line, because the spans that
+ * matter wrap: the corpus's three new false positives are a session pasting the
+ * R6-3 statement into its own report, twice inside an inline span whose opening
+ * backtick is on an earlier line. Measured over the corpus, the guard costs 0
+ * real events and takes exactly those three; the failure mode it accepts is a
+ * message with an unbalanced backtick, which suppresses gates after it (until
+ * the next fence line, which resets the run).
+ */
+function countTicks(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 96) n++;
+  return n;
+}
 
 /**
  * The 512 bytes of `text` AROUND the match at character offset `at`.
@@ -1350,11 +1632,28 @@ export function pipelineEventsFromEntry(
   const prose = assistantTextFromEntry(obj)?.slice(0, MAX_MARKER_TEXT_LEN);
   if (prose) {
     const lines = prose.split("\n");
+    // Backticks seen in the lines BEFORE the current one — see `insideCode`.
+    let ticksBefore = 0;
+    // ...and whether a FENCE is open, which parity cannot answer — see
+    // `FENCE_LINE_RE`. A fence line is neither prose nor part of the parity run.
+    let inFence = false;
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
+      if (FENCE_LINE_RE.test(line)) {
+        inFence = !inFence;
+        ticksBefore = 0;
+        continue;
+      }
+      if (inFence) continue;
+      const ticksHere = ticksBefore;
+      ticksBefore += countTicks(line);
       if (!line.trim()) continue;
+      /** Is the match at `at` inside a markdown code span? */
+      const insideCode = (at: number) =>
+        (ticksHere + countTicks(line.slice(0, at))) % 2 === 1;
       for (const marker of PROSE_GATE_MARKERS) {
-        if (!marker.re.test(line)) continue;
+        const hit = marker.re.exec(line);
+        if (!hit || insideCode(hit.index)) continue;
         let prNumber: number | null = null;
         if (marker.kind === "gate-campaign") {
           const m = CAMPAIGN_PR_RE.exec(line);
@@ -1372,7 +1671,10 @@ export function pipelineEventsFromEntry(
               ? REVIEW_FLOOR_INLINE_CLAUSES
               : null;
         for (const clause of inline ?? []) {
-          if (clause.re.test(line)) push(clause.kind, i, quote(line));
+          const c = clause.re.exec(line);
+          if (c && !insideCode(c.index) && !quoteOpenBefore(line, c.index)) {
+            push(clause.kind, i, quote(line));
+          }
         }
       }
       // The compressed campaign line's third clause needs no special case: the
@@ -1382,7 +1684,9 @@ export function pipelineEventsFromEntry(
       // line, and a quote cut at 512 bytes from the front showed everything
       // except the sentence that produced the row.
       const ciLine = CI_PAUSED_RE.exec(line);
-      if (ciLine) push("ci-paused", i, quoteAround(line, ciLine.index));
+      if (ciLine && !insideCode(ciLine.index)) {
+        push("ci-paused", i, quoteAround(line, ciLine.index));
+      }
     }
   }
 
@@ -1436,8 +1740,49 @@ export function pipelineEventsFromEntry(
     const command = raw.slice(0, MAX_MARKER_TEXT_LEN);
     const { outside, bodies } = splitHeredocs(command);
 
-    const merge = GH_PR_MERGE_RE.exec(outside);
+    // THE VERB IS LOCATED ON A QUOTE-MASKED VIEW, exactly as the scope gate
+    // inside `subjectPrNumber` reads command position on one, and for the same
+    // reason: command position is a character class, and a quoted argument may
+    // contain every character in it. `gh pr create --fill && echo "\ngh pr merge
+    // --subject 'Fake subject (#42)'" && gh pr merge --squash` matched the verb
+    // INSIDE the echo string, wrote the row for it, took the fake subject's
+    // number, and never saw the real merge at the end of the command at all.
+    //
+    // The raw exec first is a pre-filter, not a second reading: masking only
+    // ever REMOVES text, so a command with no command-position merge in the raw
+    // text can have none in the mask either, and the overwhelming majority of
+    // Bash blocks in a transcript never pay for the mask. The mask preserves
+    // LENGTH, so every offset taken from it — the quote window, `mergeRepo`'s
+    // `cd` search, `subjectPrNumber`'s scan — indexes the original.
+    //
+    // ...AND THE RAW EXEC IS THE FALLBACK WHEN THE MASK DESYNCED, because that
+    // miss direction is not benign either. When the mask loses a merge it loses
+    // the whole ROW, and a merge with no row is not an unreviewed merge in the
+    // ledger — it is not a merge at all, so no gate is ever asked for it and
+    // nothing counts it anywhere. `echo don't && gh pr merge --squash` is the
+    // proven shape: `sh` has no escape inside single quotes, so the apostrophe
+    // opens a span the mask must run to the end of the text, blanking the real
+    // merge behind it.
+    //
+    // THE GATE IS `unterminated`, NOT "the mask found nothing", and the
+    // difference is a whole class of phantom rows. A command whose only
+    // command-position verb sits INSIDE a balanced quotation is also a mask that
+    // found nothing — it is the case the mask exists for — and falling back
+    // there re-reads the very text the mask removed: `echo "\ngh pr merge 999
+    // --squash"` minted a merge of #999, the same string with a `cd` in it
+    // aimed the phantom at another repo, and `echo "Step 4:\ngh pr merge 998 …"
+    // >> plan.md` minted #998 for a line appended to a file. So the fallback is
+    // reached only where a quote ran off the end of the text, which is the one
+    // state in which the masked view is not a reading of this command at all.
+    const merge = GH_PR_MERGE_RE.test(outside) ? commandPositionMerge(outside) : null;
     if (merge) {
+      // ...and the number comes off that same match, so a number that is itself
+      // inside quotes (`gh pr merge "113"`) is no number: 0 of the corpus's 751
+      // stored merge commands have that shape, and the honest NULL is the same
+      // failure direction as the rest of this rule. On the DESYNCED path the
+      // match is the raw one and its number is the raw text's — see N8 in
+      // `subjectPrNumber`: a desynced mask is unreadable, not half-readable, and
+      // the command behind it is a real command that really ran.
       const pr = merge[1] ?? merge[2];
       // The offset of the VERB, not of the match. `GH_PR_MERGE_RE` opens by
       // CONSUMING the separator it hangs off, so `merge.index` on

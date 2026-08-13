@@ -12,6 +12,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
+import { makeScanner } from "../src/scan";
 import { PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 import {
   buildPipelineLedger,
@@ -1646,5 +1647,50 @@ describe("merge confirmation from git", () => {
     release();
     expect((await first).throttled).toBeNull();
     expect(runs).toBe(1);
+  });
+});
+
+/**
+ * THE R6-3 CASE, END TO END: the real bytes of session ca087aa2 through the live
+ * scanner into a real store, and out the other side as the ledger row the round-6
+ * audit misread. Nothing here is constructed — `pr119.jsonl` is the compound
+ * `gh pr create … && gh pr merge --squash --subject "… (#119)"`, its tool_result,
+ * and the assistant turn 106 s later that states the exemption mid-sentence.
+ *
+ * Both halves had to land for the row to come out right: markers v6 gave the
+ * merge its NUMBER (#148), and markers v7 gives the session its TRIVIALITY event
+ * — without which this docs-only merge reported as `silentUnreviewed`, the one
+ * direction this ledger must not be wrong in.
+ */
+describe("the #119 incident, scanned", () => {
+  test("the merge row is exempt (floorStatedBy 'skip'), not silently unreviewed", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-pr119-"));
+    try {
+      const store = new SqliteStore(join(dir, "p.db"), { host: "mini" });
+      makeScanner(store, (p) => p === "/Users/rune/source/private/claude-usage").scan([
+        { dir: join(import.meta.dir, "fixtures", "pipeline"), host: "mini" },
+      ]);
+      const l = buildPipelineLedger(store.pipelineLedgerInput("2026-08-08T00:00:00.000Z"));
+      // ONE row for the merge, wearing its own number — the fold that markers v6
+      // bought (unnumbered, this merge rendered as two rows, the second a
+      // phantom `composed-unconfirmed`).
+      const rows = l.merges.filter((m) => m.prNumber === 119);
+      expect(rows).toHaveLength(1);
+      const row = rows[0]!;
+      expect(row.state).toBe("merged");
+      expect(row.repo).toBe("/Users/rune/source/private/claude-usage");
+      // THE FIX: the exemption is associated, so the row is a stated decision.
+      expect(row.floorStatedBy).toBe("skip");
+      expect(row.gates["triviality"]).toBeTruthy();
+      expect(row.silentUnreviewed).toBe(false);
+      expect(l.compliance.silentUnreviewed).toBe(0);
+      // ...and the gate is the one the session really stated, 106 s after the
+      // merge — inside the asymmetric after-window, which is why it associates.
+      expect(row.gates["triviality"]!.quote).toContain("Gate: review skipped: docs-only");
+      expect(row.gates["triviality"]!.deltaSec).toBe(106);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

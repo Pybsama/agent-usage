@@ -651,7 +651,7 @@ const MERGE_VERB_HERE_RE = new RegExp(`^${MERGE_VERB.join("\\s+")}`);
  * gh pr merge writes" made the real verb look like a SECOND merge, the walk
  * stopped on it, and the subject was lost — which drops `confirmMerge` back to
  * `(repo, prNumber)` alone, exactly the reuse class the subject comparison
- * exists to catch. Latent when found (0 of the 746 stored quotes are affected)
+ * exists to catch. Latent when found (0 of the 751 stored quotes are affected)
  * and wrong regardless.
  */
 const MERGE_VERB_AT_CMD_RE = new RegExp(
@@ -669,27 +669,82 @@ const STAGE_BREAK_CHARS = ";&|";
  * replaced by spaces, LENGTH PRESERVED, so an offset found in the mask is an
  * offset in the original.
  *
- * Same quoting model as `nextToken` below (a quote runs to the next occurrence
- * of the same character; an unterminated one runs to the end), spelled once so
- * the two cannot drift.
+ * A double-quoted span runs to the next `"` THAT IS NOT BACKSLASH-ESCAPED; a
+ * single-quoted one runs to the next `'`, full stop, because `sh` has no escape
+ * inside single quotes. Both run to the end of the text when they never close.
+ *
+ * THE ESCAPE HALF IS NOT A REFINEMENT — it is the difference between a mask that
+ * is desynced and one that is not, and it fails OPEN. `echo "a \" ; gh pr create
+ * --fill \" b" && gh pr merge --squash --subject "Revert the ledger change
+ * (#118)"` is one double-quoted argument, one `&&`, and one merge; masked
+ * without escapes it closes at the `\"`, re-opens at the next one, and hands
+ * `subjectPrNumber`'s scope gate a ` ; gh pr create --fill ` at command
+ * position that no shell ever ran — numbering the merge 118 off a
+ * reference-shaped subject, which is the exact class the scope exists to refuse.
+ * 69 of the corpus's 771 merge-bearing commands contain a real `\"` (2026-08-13,
+ * the extractor's own predicate — `PIPELINE_CORPUS_MEASURED` names the three
+ * populations these counts used to get quoted against interchangeably).
+ *
+ * ...AND ITS CALLER MUST SURVIVE A DESYNC THIS CANNOT FIX. A single quote has
+ * no escape in `sh`, so an apostrophe in a bare word (`echo don't && gh pr merge
+ * …`) opens a span that runs to the end of the text and blanks a real command
+ * behind it. That is why the verb locator in `pipeline-markers.ts` falls back to
+ * the raw command when the mask DESYNCED: losing the row loses the merge from
+ * the ledger entirely, which is worse than reading it unmasked. Which span ran
+ * off is not knowable from the masked string — a blanked span and a run of real
+ * spaces are the same characters — so `maskQuoted` below reports it, and the
+ * fallback is gated on that answer rather than on "the mask found nothing"
+ * (which is ALSO what a correctly-masked quoted command looks like: `echo "\ngh
+ * pr merge 999 --squash"` minted a phantom merge of a PR nobody merged).
  *
  * ONLY SOUND ON A WHOLE COMMAND, which is why this is exported for
- * `subjectPrNumber` (handed the extractor's whole command) and NOT used by this
- * module's own confirm side: the mask reads quote state left to right from byte
- * 0, so pointed at a stored 512-byte WINDOW it reads the closing quote of a
+ * `pipeline-markers.ts` (handed the extractor's whole command) and NOT used by
+ * this module's own confirm side: the mask reads quote state left to right from
+ * byte 0, so pointed at a stored 512-byte WINDOW it reads the closing quote of a
  * truncated string as an opening one and blanks the real command after it.
  *
  * Masking can only REMOVE text, never manufacture a command position — spaces
  * are not separators — so every caller's failure direction is a missed match.
+ *
+ * WHERE IT DELIBERATELY DIVERGES FROM `nextToken` BELOW, which used to be the
+ * same model spelled once: the token scan still ends a token at an escaped
+ * quote. The two answer different questions and fail in the same direction from
+ * opposite rules — the mask decides WHAT IS COMMAND (so it must swallow the
+ * whole quoted argument, or text becomes a command), the token scan decides
+ * WHERE THIS MERGE'S ARGUMENTS END (so a value it cannot read cleanly must end
+ * the scan, and `argValue`'s escape-blind reading, pinned by its own test, is
+ * what makes an escaped subject NULL rather than half-read).
+ *
+ * IT RETURNS ITS DESYNC SIGNAL WITH THE MASK, because the caller cannot
+ * re-derive it: a blanked span and a run of real spaces are the same characters.
+ * `unterminated` is true when a quote opened a span that never closed — exactly
+ * when the mask blanked the rest of the text on a guess — and it is a property
+ * of THIS scan's rules (single quotes take no escape, double quotes do), so it
+ * is spelled here rather than beside the caller that branches on it.
  */
-export function maskQuotedSpans(text: string): string {
+export function maskQuoted(text: string): { masked: string; unterminated: boolean } {
   let out = "";
   let i = 0;
+  let unterminated = false;
   while (i < text.length) {
     const c = text[i]!;
     if (c === '"' || c === "'") {
-      const close = text.indexOf(c, i + 1);
-      const end = close < 0 ? text.length : close + 1;
+      let j = i + 1;
+      let closed = false;
+      while (j < text.length) {
+        if (c === '"' && text[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (text[j] === c) {
+          j++;
+          closed = true;
+          break;
+        }
+        j++;
+      }
+      if (!closed) unterminated = true;
+      const end = Math.min(j, text.length);
       out += " ".repeat(end - i);
       i = end;
       continue;
@@ -697,18 +752,74 @@ export function maskQuotedSpans(text: string): string {
     out += c;
     i++;
   }
-  return out;
+  return { masked: out, unterminated };
 }
 
 /**
+ * The end of the command SUBSTITUTION starting at `at` (`$(…)` or a backtick
+ * pair), or null when nothing starts there.
+ *
+ * A substitution is ONE word to the shell however many stage characters,
+ * newlines and quotes it contains, so both the token scan and the stage test
+ * have to jump it whole. `--body $(git log | head -1) --subject "Real (#9)"`
+ * otherwise reads the `|` as the end of the merge's arguments and answers NULL
+ * for a subject that is plainly there — the fail-to-NULL direction, found in the
+ * round-6 audit's extractor review (FD1).
+ *
+ * `$(` NESTS and quotes inside it are still quotes, so both are tracked;
+ * backticks do not nest (`sh` requires `\``-escaping to nest them) and are read
+ * as a flat pair. Unterminated either way runs to the end of the text, which
+ * ends the scan rather than pretending the rest is arguments.
+ */
+function substitutionEnd(text: string, at: number): number | null {
+  const c = text[at]!;
+  if (c === "`") {
+    const close = text.indexOf("`", at + 1);
+    return close < 0 ? text.length : close + 1;
+  }
+  if (c !== "$" || text[at + 1] !== "(") return null;
+  let depth = 0;
+  let i = at + 1;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '"' || ch === "'") {
+      const close = text.indexOf(ch, i + 1);
+      i = close < 0 ? text.length : close + 1;
+      continue;
+    }
+    if (ch === "(") depth++;
+    else if (ch === ")" && --depth === 0) return i + 1;
+    i++;
+  }
+  return text.length;
+}
+
+/**
+ * A token that is nothing but a REDIRECTION — `2>&1`, `>/dev/null`, `<in.txt`,
+ * `&>log`, `2>>err`. Optional source fd (or `&` for both), the operator, an
+ * optional `&`-duplication target, and an optional glued file word that may not
+ * itself contain a stage character.
+ *
+ * It exists because `&` is in `STAGE_BREAK_CHARS` and `2>&1` is not a stage
+ * break: merges in this corpus are routinely run as `gh pr merge … 2>&1 | tail
+ * -3`, and reading the redirect as the end of the arguments dropped the
+ * `--subject` of anything written after it (FD2, the fail-to-NULL twin of the
+ * substitution case above). The trailing character class is what keeps
+ * `2>&1|tee` a break: a real break glued to a redirect is still a break.
+ */
+const REDIRECT_TOKEN_RE = /^(?:\d+|&)?(?:>>?|<)(?:&\d*-?)?[^\s;&|]*$/;
+
+/**
  * Does this raw argument token carry a stage break — a `;`, `&` or `|` outside
- * quotes? `--squash&&gh` does; `--subject "a && b (#1)"` does not.
+ * quotes? `--squash&&gh` does; `--subject "a && b (#1)"`, `$(git log | head -1)`
+ * and `2>&1` do not.
  *
  * `(` and `` ` `` are deliberately NOT in the set even though they open a
  * command position: `--body $(pbpaste)` does not END the merge's arguments, and
  * treating it as a break would drop a `--subject` written after it.
  */
 function opensNewStage(raw: string): boolean {
+  if (REDIRECT_TOKEN_RE.test(raw)) return false;
   for (let i = 0; i < raw.length; i++) {
     const c = raw[i]!;
     if (c === '"' || c === "'") {
@@ -716,6 +827,11 @@ function opensNewStage(raw: string): boolean {
       // Unterminated: everything after it is quoted text, not shell syntax.
       if (close < 0) return false;
       i = close;
+      continue;
+    }
+    const sub = substitutionEnd(raw, i);
+    if (sub !== null) {
+      i = sub - 1;
       continue;
     }
     if (STAGE_BREAK_CHARS.includes(c)) return true;
@@ -730,6 +846,10 @@ function opensNewStage(raw: string): boolean {
  * is the whole point — `--body "… --subject 'x (#42)' …"` is ONE token, so the
  * `--subject` inside it is text and not a flag. The VALUE rule is
  * `argValue` below and is deliberately dumber.
+ *
+ * Command SUBSTITUTIONS bound a token the same way, and for the same reason:
+ * `$(git log | head -1)` is one word, whitespace and pipe and all. See
+ * `substitutionEnd`.
  */
 function nextToken(text: string, at: number): { start: number; end: number } | null {
   let i = at;
@@ -744,6 +864,11 @@ function nextToken(text: string, at: number): { start: number; end: number } | n
       // there rather than pretending the rest is a separate argument.
       if (close < 0) return { start, end: text.length };
       i = close + 1;
+      continue;
+    }
+    const sub = substitutionEnd(text, i);
+    if (sub !== null) {
+      i = sub;
       continue;
     }
     i++;
@@ -792,9 +917,16 @@ function argValue(raw: string): string | null {
  * handed this merge the SECOND one's subject), and it let a `--subject` in a
  * later NON-merge stage through (`&& echo --subject "Fake (#42)"`). A stage
  * break precedes every second merge verb, so the narrower rule is subsumed
- * rather than merely repaired. (3 of the corpus's 757 merge-bearing Bash blocks
- * carry two merge verbs, and over the 746 stored quotes the stage bound finds
- * the same 182 subjects the old bound did, 746 agreements of 746.)
+ * rather than merely repaired. (5 of the corpus's 771 merge-bearing Bash blocks
+ * carry two merge verbs; over the 751 stored quotes the stage bound finds 187
+ * subjects and agrees with the pre-v7 reading 751 times of 751 — re-measured
+ * 2026-08-13, and it agreed 746 of 746 on the smaller sweep it landed against.)
+ *
+ * WHAT IS NOT A STAGE BREAK, both added in markers v7 after the round-6 audit
+ * found them reading NULL over a subject that is plainly present: a stage
+ * character inside a command SUBSTITUTION (`--body $(git log | head -1)`, see
+ * `substitutionEnd`) and one inside a REDIRECTION token (`2>&1`, see
+ * `REDIRECT_TOKEN_RE`). Both are one word to the shell.
  *
  * EXPORTED for `pipeline-markers.ts`, which reads the same argument to number a
  * merge whose verb carries no number (`subjectPrNumber`). What sharing this

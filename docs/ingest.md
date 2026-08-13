@@ -327,15 +327,52 @@ Two columns to read carefully:
   side), so a `--subject` that is text inside a `--body`, an earlier
   `gh pr create --title`, or anything after the next `&&`/`;`/`|`/uncontinued
   newline — a later merge included — cannot supply it, and the value must still
-  be subject-*shaped*. The scope gate looks for `gh pr create` at command
+  be subject-*shaped*. Two things are **not** stage breaks (markers v7, both
+  fail-to-NULL before it): a `;`/`&`/`|` inside a command **substitution**
+  (`--body $(git log | head -1)`) and one inside a **redirection** token
+  (`gh pr merge --squash 2>&1 --subject "…"`) — each is one word to the shell.
+  The scope gate looks for `gh pr create` at command
   position on a **quote-masked** view of the text, since `\n` and `;` are both
   command position and both legal inside a quoted argument; it does not ask which
-  *repository* that create was for. Measured 2026-08-12 over the local corpus
-  (19,007 main transcripts and 757 merge blocks — heredoc bodies stripped, the
-  extractor's own predicate; 775 with them left in — over 746 stored rows): 7 rows are
+  *repository* that create was for. **The verb itself is located on that same
+  masked view** (v7): on the raw command the first match could be a `gh pr merge`
+  *inside* a quoted string, which took the row, took the fake `--subject`'s
+  number, and hid the real merge beside it. And the mask understands
+  backslash-escaped quotes inside double quotes (v7) — without that it desynced
+  at a `\"` and exposed the middle of one quoted argument as command position,
+  which satisfied this scope gate on a `gh pr create` that never ran. Masking
+  only ever removes text and preserves length, so the *scope* reading fails
+  toward NULL and every offset still indexes the original — but both readings
+  fall back to the **raw** command when the mask **desynced**, i.e. when a quote
+  opened a span that never closed (v7): `sh` has no escape inside single quotes,
+  so an apostrophe in a bare word (`echo don't && gh pr merge …`) blanks the rest
+  of the command, and losing the row loses the merge from the ledger entirely,
+  gates and all. The gate is the *desync*, not "the mask found nothing" — a
+  command whose only command-position verb sits inside a **balanced** quotation
+  is also a mask that found nothing, and falling back there re-read the text the
+  mask had just removed and minted **phantom merges**: `echo "\ngh pr merge 999
+  --squash"`, the same string with a `cd` in it (aiming the phantom at another
+  repo), and `echo "Step 4:\ngh pr merge 998 …" >> plan.md`. On the desynced path
+  the raw text is the whole reading — verb, number, `cd` and the create&&merge
+  scope gate alike — because a desynced mask is unreadable rather than
+  half-readable and the command behind it really ran.
+  **Three populations, re-measured whole 2026-08-13** over the local corpus,
+  because they were quoted against each other at five values while v6 and v7
+  landed: **26,938 files** walked (19,104 main transcripts, 7,834 subagent);
+  **771 merge-bearing Bash blocks** under the extractor's own predicate — the
+  command truncated to the marker cap with heredoc *bodies stripped* — of which
+  762 are in a main transcript (811 with the bodies left in, which is what the
+  "799" counted); and **751 stored `merge-cmd` rows**, fewer than the 762 because
+  a uuid replayed by a resumed transcript is one row. Of the 751: 7 are
   unnumbered, 3 of them create&&merge, **0** state a `--subject` at all — so the
-  rule changes no row in this tree and its evidence is the checked-in `pr119`
-  fixture. Where both sources exist they agree on 171 of 171 corpus merges. The
+  subject rule changes no row in this tree and its evidence is the checked-in
+  `pr119` fixture. The shapes the v7 command fixes repair are *common* — over
+  the 751 stored quotes, 448 carry a redirect token, 36 a `$(… | …)` and 42 a
+  `\"` (69 of the 771 whole commands do) — and the readings are nonetheless
+  **identical**: 751 of 751 agreeing on the same 187 subjects and 0
+  rows changing `pr_number`, `repo` or `quote`, while 39 of the 751 masks now
+  differ. What the fixes close is therefore reachable rather than realised: the
+  proven commands are in `test/pipeline-markers.test.ts`. Where both sources exist they agree on 171 of 171 corpus merges. The
   canonical `…/pull/N` URL that `gh pr create` prints is deliberately **not** a
   third source: it arrives in the tool_*result*, one entry after the `merge-cmd`
   row is written, so it could only ever land on `merge-ok` — whose `pr_number`
@@ -373,16 +410,68 @@ that define them:
    invocations is and no injected attachment, tool result or queue operation is —
    and by anchoring the bare shape to the start of the trimmed content, because
    "you type `/code-review`" is a sentence in the injected CLAUDE.md itself.
-3. **Prose gates are shape-anchored**: the phrase must *open* a line (or a
-   sentence), markdown tolerantly — optional bullet/blockquote/**numbered-list**/
-   heading marker, an optional short bolded label, an optional single short word,
-   optional `**` runs — and then end in a colon, an em dash, or an immediate
-   `satisfied`/`not satisfied`/`closed`. So `- **Review floor:** …`,
-   `**Review floor**: PASSED — …`, `- **Split check: 3 PRs / ~2h** —`,
-   `1. **Closing gate:** …`, `**Merge gate:** review floor satisfied (…)` and
+3. **Prose gates are shape-anchored**: the phrase must *open* a line, a
+   sentence, or a short **label** (`… squash-merged. Gate: review skipped:
+   docs-only`, markers **v7**), markdown tolerantly — optional
+   bullet/**numbered-list**/heading marker, an optional short bolded
+   label, an optional single short word, optional `**` runs — and then end in a
+   colon, an em dash, or an immediate `satisfied`/`not satisfied`/`closed`. So
+   `- **Review floor:** …`, `**Review floor**: PASSED — …`,
+   `- **Split check: 3 PRs / ~2h** —`, `1. **Closing gate:** …`,
+   `**Merge gate:** review floor satisfied (…)` and
    `Post-land split check: 1 PR landed — …` all count, while a paragraph that
    merely discusses the rule does not. A literal `^review floor:` matcher scores
-   **0%**. `ci-paused` is the one exception to the line-opening rule — the
+   **0%**. The label opener was the R6-3 miss: a compliant docs-only merge
+   (claude-usage #119, session `ca087aa2`, checked in verbatim as
+   `test/fixtures/pipeline/…/pr119.jsonl`) stated its exemption as the last
+   clause of a bulleted landing summary, minted no `triviality` event, and the
+   round-6 audit reported it **silently unreviewed**.
+   **The label is an allowlist**, not a shape: one or two words, **every one of
+   them** `gate`, `floor`, `check`, `merge`, `pipeline`, `campaign`, `closing`,
+   `status` or `review`. "At most two short words and a colon" is every label
+   anyone writes — `Note:`, `Example:`, `TODO:`, `Wrong:`, `Rule:`, `Fixture:`,
+   `Skill text:` — and each of those minted a gate event on all six kinds off the
+   first draft of it, which is precisely how a session *introduces a paste* of
+   the rule. *Every* word, because "at least one of two" is the same hole with an
+   extra word in it: `Example merge:`, `Wrong gate:`, `Quoted gate:` and `Fixture
+   check:` all minted through the beside-rule. For the same reason the single
+   short bare word the opener allows (`Post-land split check: …`) may no longer
+   stand in *front* of a label — a line opens with a label or with one bare
+   adjective, never both — and the **bolded**-label branch (`**Merge gate:**`)
+   takes the same allowlist, which is what stops `**Note:** review skipped:
+   docs-only` from minting where the bare `Note:` no longer does. `review` is in
+   the list because one gate's name labels another's statement: `- **Review
+   floor:** review skipped: docs-only` is the exemption's own worked example.
+   Measured over the local corpus, every one of these narrowings costs **0**
+   events. The boundary is deliberate and it fails toward NULL: a compliant
+   session that invents a label outside this vocabulary mints nothing, and the
+   fix is a word added to the list rather than a widening of the shape.
+   **Four quotation guards keep the widening from certifying a paste** (all
+   v7), because these phrases' most-pasted source is the rule this table is a
+   record of: the tail budget may not cross a `"`, `'` or backtick (so
+   `… or one stated triviality line ("review skipped: docs-only")` — the
+   `global/CLAUDE.md` sentence verbatim — is not a statement); the mid-line
+   clause rescan is refused whenever a `"` or `'` is still **open** anywhere
+   earlier on the line (one character of lookbehind missed `the rule says
+   " review skipped: docs-only"`) — where an apostrophe is *English* and not a
+   quote in three shapes, the in-word possessive (`the ledger's`), the word-final
+   plural (`both sessions' review skipped: docs-only`) and the elision
+   (`since the '90s, review skipped: docs-only`), the last two only while no
+   quotation is open, so `the rule says 'review skipped: docs-only'` still
+   guards; a match
+   whose **backtick parity** over the preceding prose is odd sits inside a code
+   span and is skipped; and a **fence** line — three or more backticks — toggles
+   fenced state by its own shape, since a four-backtick fence's opener and closer
+   cancel and leave the parity of everything between them untouched. A
+   **blockquote** marker was dropped from the opener in the same round for the
+   same reason: `>` is markdown's own "someone else's words", and of the local
+   corpus's 117 gate events not one opens with it.
+   Measured over the local corpus, the widening plus the guards is **+1 event**
+   (one real `gate-split-check` — `Pipeline: split check — 1st PR this session`)
+   and **−1** (a `triviality` false positive: a review-floor line mentioning "the
+   triviality-extraction follow-up" from behind an unbalanced `"`), and the
+   session that pasted the #119 line into a report three times mints nothing
+   from it. `ci-paused` is the one exception to the line-opening rule — the
    mandated form is a clause inside another gate line ("… CI paused — review is
    the only gate") — and it demands that clause's **consequence** within 60
    characters (*is/are the only gate*, *the merge gate is*), not merely the word
