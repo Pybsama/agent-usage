@@ -6065,6 +6065,27 @@ describe("quiet hours reach the charts from the payload", () => {
     expect(bare.querySelector(".series-note")!.textContent).not.toContain("hours you rarely work");
   });
 
+  test("the by-model axis tops out a step above its columns, not a rung above", () => {
+    // The RENDERED surface the axis change is for. Nothing else in the suite
+    // reads a tick label off a chart, so the whole path from `chartScale` to
+    // the axis text was unpinned — a reviewer landed three separate wiring
+    // mutations that passed all 2614 tests.
+    //
+    // $131.47 columns — the real peak week that started this. Rounding the STEP
+    // draws $40s to a $160 top; rounding the TOP draws niceMax(131.47) = $150
+    // and ticks of $37.50. So this pins the change itself, not merely that some
+    // labels appear. (A $32.90 fixture does NOT: 40 is a rung, so both roundings
+    // agree there — the first version of this test proved nothing.)
+    const s = series();
+    for (const b of s.buckets) b.models = { "claude-opus-5": { tokens: 1000, costUSD: 131.47 } };
+    const panel = client.renderSeriesPanel(s, gatedLimits()) as HTMLElement;
+    const labels = [...panel.querySelectorAll("svg.series-chart text[text-anchor=end]")].map(
+      (t) => t.textContent,
+    );
+    expect(labels).toEqual(["$0.00", "$40.00", "$80.00", "$120.00", "$160.00"]);
+    expect(new Set(labels).size).toBe(labels.length);
+  });
+
   // --- the OTHER direction of version skew ----------------------------------
   //
   // A cached `app.js` against a rolled-back server, or a client newer than the

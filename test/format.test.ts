@@ -10,6 +10,7 @@ import {
   weekStartStr,
   monthStartStr,
   niceMax,
+  NICE_RUNGS,
   chartScale,
   barHeights,
   prepSessionHours,
@@ -238,26 +239,129 @@ describe("local-date boundary helpers", () => {
 });
 
 describe("niceMax", () => {
-  test("rounds up to 1/2/2.5/5 * 10^k", () => {
+  test("rounds up to a rung * 10^k", () => {
     expect(niceMax(0)).toBe(1);
-    expect(niceMax(0.8)).toBe(1);
-    expect(niceMax(1.4)).toBe(2);
+    expect(niceMax(0.8)).toBe(0.8); // 8 is a rung now, so 0.8 rounds to itself
+    expect(niceMax(0.81)).toBe(1);
+    expect(niceMax(1.4)).toBe(1.5);
     expect(niceMax(2.1)).toBe(2.5);
-    expect(niceMax(4)).toBe(5);
-    expect(niceMax(7)).toBe(10);
+    expect(niceMax(4)).toBe(4);
+    expect(niceMax(7)).toBe(8);
     expect(niceMax(42)).toBe(50);
-    expect(niceMax(1250)).toBe(2000);
+    expect(niceMax(1250)).toBe(1500);
+  });
+  test("no rung is more than 4/3 above the one below it", () => {
+    // The bound the whole ladder exists for: `chartScale` rounds the tick STEP
+    // up to a rung, so the gap between two rungs IS the axis headroom.
+    for (let v = 1; v < 10; v += 0.001) {
+      const r = niceMax(v);
+      expect(r).toBeGreaterThanOrEqual(v);
+      expect(r / v).toBeLessThanOrEqual(4 / 3 + 1e-9);
+    }
+  });
+  test("a rung rounds to itself, in every decade", () => {
+    // `frac <= r`, not `frac < r`. Get that boundary wrong and every axis whose
+    // peak lands exactly on a rung jumps a whole rung of headroom — which the
+    // sweep above cannot see, since `v += 0.001` never lands on one.
+    for (const r of NICE_RUNGS) {
+      for (const k of [-3, -2, -1, 0, 1, 2, 3, 6]) {
+        // Scale by dividing, not by multiplying with a negative power: `1.5 *
+        // 10 ** -1` is 0.15000000000000002, which is genuinely ABOVE the rung
+        // and correctly rounds to 0.2. `1.5 / 10` is the double a real
+        // `peak / tickCount` produces.
+        const v = k >= 0 ? r * 10 ** k : r / 10 ** -k;
+        expect(niceMax(v) / v).toBeCloseTo(1, 9);
+      }
+    }
+  });
+  test("every rung's ticks stay evenly spaced through formatTokens", () => {
+    // Why 1.75 and 3.5 are not rungs: `formatTokens` keeps one decimal, so a
+    // 1.75M step draws 1.8M / 3.5M / 5.3M / 7M — gridlines that are evenly
+    // spaced in geometry and visibly uneven in text. Nothing else in the suite
+    // renders a tick label, so without this the ladder's stated constraint is
+    // unpinned (a reviewer's mutation adding 1.75 passed all 2611 tests).
+    //
+    // `formatTokens` at 1e6 and NOT `formatUsd`: two decimals represent every
+    // rung exactly at the dollar scale, so a USD arm here would pass for any
+    // ladder whatsoever — including one containing 1.75. Below a cent the same
+    // check FAILS for 1.2, 1.5 and 2.5, which is a limit of `formatUsd` rather
+    // than of the ladder (see `chartScale`'s note), so there is no scale at
+    // which a USD arm would carry weight.
+    const parse = (s: string) => {
+      const m = /^([\d.]+)([kMB]?)$/.exec(s)!;
+      return Number(m[1]) * { "": 1, k: 1e3, M: 1e6, B: 1e9 }[m[2]!]!;
+    };
+    for (const rung of NICE_RUNGS) {
+      const drawn = [1, 2, 3, 4].map((i) => parse(formatTokens(rung * 1e6 * i)));
+      const gaps = drawn.slice(1).map((v, i) => v - drawn[i]!);
+      for (const g of gaps) expect(g / gaps[0]!).toBeCloseTo(1, 6);
+    }
   });
 });
 
 describe("chartScale", () => {
   test("produces tickCount+1 evenly spaced ticks up to a nice max", () => {
     const { max, ticks } = chartScale([3, 7, 42], 4);
-    expect(max).toBe(50);
-    expect(ticks).toEqual([0, 12.5, 25, 37.5, 50]);
+    expect(max).toBe(48);
+    expect(ticks).toEqual([0, 12, 24, 36, 48]);
   });
   test("empty data yields a max of 1", () => {
     expect(chartScale([], 2)).toEqual({ max: 1, ticks: [0, 0.5, 1] });
+  });
+  test("the axis top clears the peak but never wastes a quarter of the plot", () => {
+    // The by-model chart's $131 week used to draw a $200 top and leave 34% of
+    // the plot empty (measurements per window: the PR body). Sweeping six
+    // decades — past the token charts' 1e6-1e9 range, not just the dollar
+    // charts' — pins the RULES rather than those four numbers.
+    //
+    // `step` is checked to be a rung ITSELF, which is what separates rounding
+    // the step from rounding the top: top-rounding also clears the peak and
+    // also stays under 25% on this ladder, so without this assertion the whole
+    // change reverts green (a reviewer proved it).
+    const isRung = (v: number) => {
+      const frac = v / 10 ** Math.floor(Math.log10(v));
+      return NICE_RUNGS.some((r) => Math.abs(frac - r) < 1e-9);
+    };
+    for (const tickCount of [3, 4]) {
+      for (let peak = 1e-3; peak < 1e9; peak *= 1.017) {
+        const { max, ticks } = chartScale([peak], tickCount);
+        // `1 - 1e-12`: `step * tickCount` can land an ulp under the peak.
+        // Demonstrated: `chartScale([0.030000000000000002], 3).max === 0.03`,
+        // short by 3.5e-18. Sub-femto-pixel, but exact `>=` would be flaky —
+        // this sweep's own steps happen to miss it, a ulp-adjacent scan does not.
+        expect(max).toBeGreaterThanOrEqual(peak * (1 - 1e-12));
+        expect(1 - peak / max).toBeLessThanOrEqual(0.25 + 1e-9);
+        expect(ticks.length).toBe(tickCount + 1);
+        expect(ticks[0]).toBe(0);
+        expect(ticks[tickCount]).toBe(max);
+        const step = ticks[1]!;
+        expect(isRung(step)).toBe(true);
+        for (let i = 1; i <= tickCount; i++) {
+          expect((ticks[i]! - ticks[i - 1]!) / step).toBeCloseTo(1, 6);
+        }
+      }
+    }
+  });
+  test("labels are distinct wherever the formatter can tell ticks apart", () => {
+    // The bound, and the known hole below it. A step under half a cent labels
+    // two gridlines `$0.00`, which this change makes slightly more reachable
+    // (4706 -> 5488 of 18379 real sessions) and does NOT cause: `formatUsd`'s
+    // two decimals do. Flooring the step at a cent was tried and reverted — it
+    // draws a $0.003 session's tallest bar at 7.5% of the plot. Recorded here so
+    // the next reader knows the hole is known, measured and deliberate.
+    expect(chartScale([0.0262], 4).ticks.map(formatUsd)).toEqual([
+      "$0.00",
+      "$0.01",
+      "$0.02",
+      "$0.02",
+      "$0.03",
+    ]);
+    for (let peak = 0.05; peak < 1e4; peak *= 1.013) {
+      expect(new Set(chartScale([peak], 4).ticks.map(formatUsd)).size).toBe(5);
+    }
+    for (let peak = 1e3; peak < 1e10; peak *= 1.013) {
+      expect(new Set(chartScale([peak], 4).ticks.map(formatTokens)).size).toBe(5);
+    }
   });
 });
 

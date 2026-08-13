@@ -270,10 +270,12 @@ export function concurrencyBuckets(
 }
 
 /**
- * An integer axis for a count chart: `chartScale`'s "nice" 1/2/2.5/5 ladder
- * happily returns 2.5 as a tick, which is meaningless for "agents at once". This
+ * An integer axis for a count chart: `chartScale`'s "nice" ladder happily
+ * returns 1.2 or 2.5 as a tick, which is meaningless for "agents at once". This
  * picks a whole-number step from a 1/2/5/10… ladder so every tick — and the axis
- * top — is an integer, and the top is never below `peak`.
+ * top — is an integer, and the top is never below `peak`. `chartScale` rounds
+ * the step too; the ladders differ, and that difference is why these stay two
+ * functions (`NICE_RUNGS` contains 1.2 and 2.5).
  */
 export function countAxis(peak: number, tickCount = 4): { max: number; ticks: number[] } {
   const top = Number.isFinite(peak) && peak > 0 ? Math.ceil(peak) : 1;

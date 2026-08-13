@@ -339,23 +339,40 @@ export function modelShortLabel(model: string): string {
 
 // --- Chart scaling (hand-rolled SVG bars, no chart library) -------------------
 
-/** Round `v` up to a "nice" 1/2/2.5/5 * 10^k value for a clean axis top. */
+/**
+ * The rungs `niceMax` rounds up to, per decade. Wider than the classic
+ * 1/2/2.5/5, whose 1→2, 2.5→5 and 5→10 gaps each cost up to HALF the plot in
+ * headroom — and on real data routinely did: a $131 peak week drew a $200 axis
+ * top and left 34% of the by-model chart empty. No gap here exceeds 4/3, so the
+ * worst case is 25%. (Measurements per window: the PR body.)
+ *
+ * Every rung must also survive the tick formatters at the scales these charts
+ * actually draw, which is why 1.75 and 3.5 are absent where 1.5 and 3 are
+ * present: `formatTokens` keeps one decimal, so a 1.75M step prints 1.8M / 3.5M
+ * / 5.3M / 7M — visibly uneven gridlines on a linear axis. `test/format.test.ts`
+ * pins that. It cannot hold all the way down: at `formatUsd`'s own resolution a
+ * 1.2-cent step rounds to $0.01/$0.02/$0.04/$0.05, which is a limit of two
+ * decimals rather than of the ladder (see `chartScale`).
+ */
+export const NICE_RUNGS = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+
+/** Round `v` up to the nearest `NICE_RUNGS` * 10^k value. */
 export function niceMax(v: number): number {
   if (!Number.isFinite(v) || v <= 0) return 1;
   const exp = Math.floor(Math.log10(v));
   const pow = Math.pow(10, exp);
   const frac = v / pow;
-  let niceFrac: number;
-  if (frac <= 1) niceFrac = 1;
-  else if (frac <= 2) niceFrac = 2;
-  else if (frac <= 2.5) niceFrac = 2.5;
-  else if (frac <= 5) niceFrac = 5;
-  else niceFrac = 10;
-  return niceFrac * pow;
+  // The `??` is a guard on `Math.log10` drift (subnormals can push `frac` past
+  // the last rung), not a ladder rung of its own.
+  return (NICE_RUNGS.find((r) => frac <= r) ?? 10) * pow;
 }
 
 export interface ChartScale {
-  /** Axis top (a nice round number >= max data value). */
+  /**
+   * Axis top: `tickCount` nice steps, so >= the peak and not NECESSARILY a rung
+   * itself (`chartScale([3,7,42], 4).max` is 48; about half of all tops do land
+   * on a rung anyway).
+   */
   max: number;
   /** Evenly spaced tick values from 0 to `max`, inclusive. */
   ticks: number[];
@@ -364,12 +381,32 @@ export interface ChartScale {
 /**
  * Compute an axis top and tick values for a set of bar values. `tickCount` is
  * the number of intervals (so `ticks.length === tickCount + 1`).
+ *
+ * The nice number is the tick STEP, not the axis top — the same choice
+ * `countAxis` in `concurrency.ts` makes, for the same reason: rounding the TOP
+ * throws away every rung finer than `tickCount`, so a peak a hair over a rung
+ * jumps the whole axis to the next one. Ticks are `step * i` rather than
+ * `max / tickCount * i` so the top tick is exactly `max` in floating point.
+ *
+ * BELOW ABOUT $0.05 THIS AXIS IS UNREADABLE, and always has been: `formatUsd`
+ * prints two decimals, so a step under half a cent labels several gridlines
+ * `$0.00`. Rounding the step reaches a little further into that range than
+ * rounding the top did — over the 18379 sessions in `data/usage.db`, drill-down
+ * charts with a duplicated label go from 4706 to 5488. Flooring the step at a
+ * cent was tried and reverted: it makes a $0.003 session draw its tallest bar at
+ * 7.5% of the plot, trading a cosmetic label fault for the exact geometry fault
+ * this function exists to fix. The real fix is more decimals on a small axis,
+ * in the tick formatter, and it is not this change.
  */
 export function chartScale(values: number[], tickCount = 4): ChartScale {
   const peak = values.reduce((m, v) => (v > m ? v : m), 0);
-  const max = niceMax(peak);
+  // An empty (or all-zero) chart keeps the unit axis it has always drawn: with
+  // no data there is no detail to win, and 0..1 reads better than 0..tickCount.
+  const step = peak > 0 ? niceMax(peak / tickCount) : 1 / tickCount;
+  const max = peak > 0 ? step * tickCount : 1;
   const ticks: number[] = [];
-  for (let i = 0; i <= tickCount; i++) ticks.push((max / tickCount) * i);
+  for (let i = 0; i < tickCount; i++) ticks.push(step * i);
+  ticks.push(max);
   return { max, ticks };
 }
 
