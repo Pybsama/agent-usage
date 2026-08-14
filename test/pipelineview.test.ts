@@ -138,6 +138,7 @@ function campaign(over: Partial<PipelineCampaign> = {}): PipelineCampaign {
         agentType: "opus-implementer",
         dispatches: 3,
         models: ["claude-opus-5"],
+        modelTokens: { "claude-opus-5": 1_200_000 },
         totalTokens: 1_200_000,
         costUSD: 12.5,
       },

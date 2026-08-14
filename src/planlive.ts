@@ -27,6 +27,7 @@
 // down over a wiki directory is a large one.
 
 import { PlanDirCache } from "./plandir";
+import type { PlanCorpus } from "./planrollup";
 import {
   attributeSessions,
   buildLegs,
@@ -62,6 +63,24 @@ export type PlanLiveStore = Pick<
   | "planDispatches"
   | "sessionsWithImplementerDispatch"
 >;
+
+/**
+ * How long the tick's ATTRIBUTION refresh may take before the tick log says so.
+ *
+ * Its own budget, not the rollup's: the steady state measured on the production
+ * corpus is ~90 ms (88-96 ms over six passes — see `refresh`), and 500 ms is
+ * five and a half times that, so borrowing `PLAN_ROLLUP_BUDGET_MS` for this term
+ * meant a refresh could go 8× slow and the line would blame the rollup's budget
+ * (observed: "index 750 ms, rollup 371 ms, OVER the 500 ms budget"). 150 ms is
+ * ~1.6× the steady state: wide enough for a busy host's ordinary jitter, narrow
+ * enough that a doubling is a line rather than a silence. The BOOT refresh is
+ * documented expected-high — roughly 0.1-1 s, and a RANGE rather than bounds
+ * because what dominates it is the page cache: two restarts on 2026-08-15 logged
+ * 105 ms and 106 ms with the cache warm from the process just killed, against
+ * ~0.9-1.0 s cold on the same corpus. It is exempted by the caller, not by the
+ * constant.
+ */
+export const PLAN_INDEX_BUDGET_MS = 150;
 
 export interface LivePlanIndexOptions {
   /** The mimir `plans/` directory. Absent/empty turns the whole surface off. */
@@ -136,10 +155,10 @@ export class LivePlanIndex {
   /** Bumped whenever the live set moves — the second half of a snapshot's `key`. */
   private liveGeneration = 0;
   /**
-   * How long the last refresh took. PR 3 SURFACE, not a consumer yet: the tick's
-   * own duration line (`ingestStats.lastDurationMs`) is taken before this refresh
-   * runs, and `/metrics` is where this term is going. Kept rather than dropped
-   * because the number is free here and unrecoverable afterwards.
+   * How long the last refresh took — read by the tick log (`src/server.ts`),
+   * which is the one place this term is visible at all: the tick's own duration
+   * (`ingestStats.lastDurationMs`) is taken BEFORE the warm calls run, so a
+   * regression in here would not move the ingest gauge by a millisecond.
    */
   lastDurationMs: number | null = null;
 
@@ -152,21 +171,53 @@ export class LivePlanIndex {
    * Is a plan directory CONFIGURED? Deliberately not "is the surface usable" —
    * a configured directory that is missing or empty answers true here and null
    * to every lookup, which is the right shape for the caller this exists for
-   * (the tick, deciding whether the host has the feature at all). PR 3 surface,
-   * like `lastDurationMs`: nothing reads it yet.
+   * (the tick, deciding whether the host has the feature at all, and the tick
+   * log, which stays silent on a host that has no plans directory).
    */
   get configured(): boolean {
     return this.planDir !== null;
   }
 
-  /** How many plan files the last refresh read. PR 3 surface — see `lastDurationMs`. */
+  /** How many plan files the last refresh read — the tick log's first count. */
   get planCount(): number {
     return this.plans.length;
   }
 
-  /** How many sessions the last refresh attributed. PR 3 surface — see `lastDurationMs`. */
+  /** How many sessions the last refresh attributed — the tick log's second count. */
   get attributedCount(): number {
     return this.attribution.size;
+  }
+
+  /**
+   * THE WARM CORPUS, handed to the plan ROLLUP (`src/planrollup.ts`) on the same
+   * tick that built it — the plan files, their slugs, and the session→plan map.
+   *
+   * It exists so there is ONE attribution on the host. The rollup could read the
+   * directory and run the anchored match itself, and then a second
+   * `PlanDirCache`, a second 152k-row scan and a second answer to "which plan is
+   * this session on" would be a minute apart from these — the live strip saying
+   * `leg 2 of 2` about a plan whose page says three. Null when the surface is
+   * off (no `planDir`) or the directory held no plan files at the last refresh,
+   * which is the same "absence is off" rule the rest of this module follows.
+   *
+   * WHERE THE TWO CAN STILL DIFFER, stated precisely because "they cannot
+   * disagree" would be too strong. The rollup EXTENDS this map (into its own
+   * copy — this one is never mutated) with title attributions for sessions the
+   * ledger names as merging and this map has never seen, so a plan's page can
+   * count a leg the strip does not know about. And a live session attributed
+   * between two ticks moves the leg universe for both readers at different
+   * instants: they can disagree by one leg for up to the tick interval, 60 s as
+   * deployed. What is ruled out is the thing worth ruling out — a SECOND
+   * attribution, computed by different code, disagreeing about which plan a
+   * session is on and staying wrong indefinitely.
+   *
+   * The maps are handed out BY REFERENCE and are safe to hold: `publish`
+   * replaces all of this state wholesale and never mutates it in place, so a
+   * reader keeps a consistent snapshot of the refresh it read.
+   */
+  corpus(): PlanCorpus | null {
+    if (!this.planDir || !this.plans.length) return null;
+    return { plans: this.plans, slugs: this.slugs, attribution: this.attribution };
   }
 
   /**
@@ -184,9 +235,10 @@ export class LivePlanIndex {
    * runs on the BOOT tick, before the server has served anything: it parses all
    * 178 plan files (the mtime cache starts empty, so an unchanged `plans/`
    * directory costs a `readdir` and ~180 `stat`s only from the second refresh
-   * on) and pays whatever the OS page cache is missing. Measured 106-174 ms with
-   * the database already in the file cache, and 905 ms once on a genuinely cold
-   * cache straight after process start. It is on the tick and inside the
+   * on) and pays whatever the OS page cache is missing. Roughly 0.1-1 s,
+   * corpus- and page-cache-dependent (~105 ms warm vs ~1 s cold, measured
+   * 2026-08-15 — the same figures the header docblock quotes; keep the two in
+   * sync). It is on the tick and inside the
    * try/catch either way, so the cost lands on ingest and never on a request —
    * but "90 ms" is the steady state, not the boot.
    *

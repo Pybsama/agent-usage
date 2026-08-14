@@ -402,6 +402,202 @@ export function seedExtraLeg(store: SqliteStore): void {
   });
 }
 
+// ---------------------------------------------------------------------------
+// PR 3's additions: merges (so a plan has PRs at all), and a plan whose only
+// activity is MONTHS old. Both live in their own exported functions rather than
+// in `seedPlanStore`, so `/api/live`'s tests and `planlive.test.ts` see exactly
+// the rows they saw before.
+// ---------------------------------------------------------------------------
+
+/** The repo a test maps in `repoUrls` — its PRs link. */
+export const LINKED_REPO = "/Users/rune/source/private/claude-usage";
+/** The repo NOTHING maps — its PRs render as unlinked numbers, and must. */
+export const UNLINKED_REPO = "/Users/someone-else/unmapped-checkout";
+
+/**
+ * Two merges for `EXEC`, one per repo — the pair the PR-link rules need.
+ *
+ * `merge-cmd` + `merge-ok` on the same `tool_use_id` is what `pipeline_event`'s
+ * view reads as a CONFIRMED merge (`state: "merged"`), which is the same shape
+ * the real extractor writes for `gh pr merge`.
+ */
+export function seedPlanMerges(store: SqliteStore): void {
+  const merge = (opts: {
+    at: string;
+    prNumber: number;
+    repo: string;
+    toolUseId: string;
+    sessionId?: string;
+  }): void => {
+    for (const kind of ["merge-cmd", "merge-ok"] as const) {
+      store.upsertPipelineEvent({
+        sessionId: opts.sessionId ?? EXEC,
+        uuid: `${opts.toolUseId}-${kind}`,
+        toolUseId: opts.toolUseId,
+        seq: 0,
+        timestamp: opts.at,
+        project: opts.repo,
+        kind,
+        prNumber: kind === "merge-cmd" ? opts.prNumber : null,
+        repo: opts.repo,
+        quote: `gh pr merge ${opts.prNumber} --squash`,
+        markersVersion: 5,
+      });
+    }
+  };
+  merge({ at: "2026-08-14T09:45:00.000Z", prNumber: 41, repo: LINKED_REPO, toolUseId: "tu-41" });
+  merge({ at: "2026-08-14T10:45:00.000Z", prNumber: 42, repo: UNLINKED_REPO, toolUseId: "tu-42" });
+}
+
+/**
+ * A merge with NO PR NUMBER — a bare `gh pr merge` on the current branch.
+ *
+ * On `LINKED_REPO`, deliberately: the repo IS in `repoUrls`, so this row is the
+ * one that separates "the operator owes this repo an entry" from "this merge
+ * never carried a number to link". 14 of the production ledger's 1,065 merges
+ * are this shape (measured 2026-08-14, full-corpus window), and one of them is
+ * plan-attributed.
+ */
+export const NUMBERLESS_TOOL_USE = "tu-bare";
+
+export function seedNumberlessMerge(store: SqliteStore): void {
+  for (const kind of ["merge-cmd", "merge-ok"] as const) {
+    store.upsertPipelineEvent({
+      sessionId: EXEC,
+      uuid: `${NUMBERLESS_TOOL_USE}-${kind}`,
+      toolUseId: NUMBERLESS_TOOL_USE,
+      seq: 0,
+      timestamp: "2026-08-14T10:50:00.000Z",
+      project: LINKED_REPO,
+      kind,
+      prNumber: null,
+      repo: LINKED_REPO,
+      quote: "gh pr merge --squash",
+      markersVersion: 5,
+    });
+  }
+}
+
+/**
+ * Two MERGE-BEARING legs of the slated plan whose dispatches ran on different
+ * models with wildly different token weights — the census fold's ordering test.
+ *
+ * `CampaignCensusRow.models` is documented "most tokens first", and a fold that
+ * appends missing models in LEG order puts leg 1's 210-token model ahead of leg
+ * 2's 2.1-million-token one.
+ */
+export const CENSUS_SMALL = "census-small-0001";
+export const CENSUS_BIG = "census-big-000001";
+export const CENSUS_SMALL_MODEL = "claude-haiku-4-5";
+export const CENSUS_BIG_MODEL = "claude-opus-4-8";
+
+export function seedCensusFoldLegs(store: SqliteStore): void {
+  const leg = (opts: {
+    sessionId: string;
+    at: string;
+    agentId: string;
+    model: string;
+    tokens: number;
+    toolUseId: string;
+    prNumber: number;
+  }): void => {
+    seedSession(store, {
+      sessionId: opts.sessionId,
+      slug: SLATED_SLUG,
+      startedAt: opts.at,
+      endedAt: new Date(Date.parse(opts.at) + 3_600_000).toISOString(),
+      refs: 4,
+      title: orchestrateTitle(SLATED_SLUG),
+    });
+    store.upsert(
+      row({
+        messageId: `${opts.agentId}-m`,
+        sessionId: opts.sessionId,
+        timestamp: opts.at,
+        agentId: opts.agentId,
+        model: opts.model,
+        input: opts.tokens,
+      }),
+    );
+    store.upsertAgentType({ agentId: opts.agentId, agentType: "opus-implementer" });
+    store.upsertLink({
+      toolUseId: `${opts.agentId}-t`,
+      agentId: opts.agentId,
+      description: "Implement PR 1: the join",
+    });
+    for (const kind of ["merge-cmd", "merge-ok"] as const) {
+      store.upsertPipelineEvent({
+        sessionId: opts.sessionId,
+        uuid: `${opts.toolUseId}-${kind}`,
+        toolUseId: opts.toolUseId,
+        seq: 0,
+        timestamp: new Date(Date.parse(opts.at) + 600_000).toISOString(),
+        project: LINKED_REPO,
+        kind,
+        prNumber: kind === "merge-cmd" ? opts.prNumber : null,
+        repo: LINKED_REPO,
+        quote: `gh pr merge ${opts.prNumber} --squash`,
+        markersVersion: 5,
+      });
+    }
+  };
+  // The SMALL model runs FIRST, so leg order and token order disagree.
+  leg({
+    sessionId: CENSUS_SMALL,
+    at: "2026-08-11T09:00:00.000Z",
+    agentId: "census-small-a1",
+    model: CENSUS_SMALL_MODEL,
+    tokens: 200,
+    toolUseId: "tu-51",
+    prNumber: 51,
+  });
+  leg({
+    sessionId: CENSUS_BIG,
+    at: "2026-08-12T09:00:00.000Z",
+    agentId: "census-big-a1",
+    model: CENSUS_BIG_MODEL,
+    tokens: 2_000_000,
+    toolUseId: "tu-52",
+    prNumber: 52,
+  });
+}
+
+/** A plan whose only leg ran 200 days ago — the window default's own test. */
+export const ANCIENT_SLUG = "demo-ancient-campaign-plan";
+export const ANCIENT = "ancient-session-001";
+/** When that leg ran. Relative to NOW, so the test does not age into a pass. */
+export const ANCIENT_AT = new Date(Date.now() - 200 * 86_400_000);
+
+export function writeAncientPlanFile(dir: string): void {
+  writeFileSync(join(dir, `${ANCIENT_SLUG}.mdx`), slatedPlan("The ancient campaign plan", 2));
+}
+
+/**
+ * Seed it. It exists to catch ONE defect and it is a silent one: calling
+ * `parsePipelineSince` unconditionally gives `/api/plans` the pipeline route's
+ * 14-day default with no error and no caveat, and this plan is the row that
+ * disappears when that happens.
+ */
+export function seedAncientLeg(store: SqliteStore): void {
+  const startedAt = ANCIENT_AT.toISOString();
+  const endedAt = new Date(ANCIENT_AT.getTime() + 3_600_000).toISOString();
+  seedSession(store, {
+    sessionId: ANCIENT,
+    slug: ANCIENT_SLUG,
+    startedAt,
+    endedAt,
+    refs: 4,
+    title: orchestrateTitle(ANCIENT_SLUG),
+  });
+  seedDispatch(store, {
+    sessionId: ANCIENT,
+    agentId: "ancient-a1",
+    at: new Date(ANCIENT_AT.getTime() + 600_000).toISOString(),
+    type: "opus-implementer",
+    description: "Implement PR 1: the ancient one",
+  });
+}
+
 /**
  * Harvest `LATE`'s title — called AFTER the index has been warmed, which is the
  * state the race leaves the index in.

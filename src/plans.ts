@@ -23,6 +23,9 @@
 // rule they justify, and `test/plans.test.ts` pins all seven by name.
 
 import { PIPELINE_RULES_STANDARDIZED, type MergeState } from "./pipeline-ledger";
+// TYPE-ONLY, and it must stay that way: a value import here would put
+// `bun:sqlite` in the browser bundle. See "the `/api/plans` body" below.
+import type { CampaignCensusRow } from "./store";
 
 // ---------------------------------------------------------------- the constants
 
@@ -256,6 +259,218 @@ export interface PlanRow {
    * extractor looks for did not exist yet (trap 6).
    */
   preStandard: boolean;
+}
+
+// ------------------------------------------------------- the `/api/plans` body
+//
+// THE PAYLOAD TYPES LIVE HERE, not beside the builder that fills them
+// (`src/planrollup.ts`), and the reason is a bundle: `planrollup.ts` VALUE-imports
+// `UNLINKED_AGENT` from `./store`, so anything importing it can drag `bun:sqlite`
+// into `/app.js`, which does not resolve in a browser. `src/plansview.ts` (PR 4)
+// reads this payload, and it reads its shape from here. The builder re-exports
+// every name below, so a server-side caller need not know they moved.
+//
+// `test/planrollup.test.ts` guards the rule at declaration level: this file's
+// only `./store` import may be an `import type`.
+
+/** The oldest window `/api/plans` will answer for — see `PLANS_DEFAULT_DAYS`. */
+export const PLANS_MAX_DAYS = 3650;
+
+/**
+ * The window with no `?since` at all: the FULL CORPUS.
+ *
+ * Spelled as its own constant because the trap is real and silent.
+ * `parsePipelineSince(undefined, now)` returns now − 14 days
+ * (`PIPELINE_DEFAULT_DAYS`), so an unconditional call would delete this decision
+ * without erroring — the page would show the last fortnight's plans and nothing
+ * would say so. The route therefore calls the parser ONLY when `?since` is
+ * present, and `test/routes.test.ts` pins the absent case against a plan whose
+ * activity is months old.
+ */
+export const PLANS_DEFAULT_DAYS: number | null = null;
+
+/**
+ * WHAT `?since` DOES, in one sentence the payload carries so the page can print
+ * it rather than guess.
+ *
+ * The memo is a FULL-CORPUS rollup and `?since` is a FILTER over it, at PLAN
+ * granularity. A plan with no leg and no merge in the window is hidden; a plan
+ * that has one is shown WHOLE — its legs, PRs, cost, tokens and span are its
+ * entire history, not the window's slice. The alternative (memoizing per-merge
+ * rows and re-aggregating per request) buys a windowed cost column at the price
+ * of re-running the leg grouping, the round reading and the census fold inside
+ * the request, which is the budget this route does not have.
+ */
+export const PLANS_WINDOW_CAVEAT =
+  "`since` selects which PLANS are shown (those with a leg or a merge in the " +
+  "window). Every count, cost, token total and span on a shown plan is its " +
+  "FULL history, not the window's slice.";
+
+/** One merged PR of a plan, plus the link `repoUrls` could or could not build. */
+export interface PlanRollupPr extends PlanPr {
+  /**
+   * `https://github.com/<owner>/<repo>/pull/<n>`, or **null**.
+   *
+   * Null whenever `config.repoUrls` has no entry for the merge's canonical repo
+   * key, or the merge carries no PR number (a bare `gh pr merge` on the current
+   * branch). The client renders an unlinked number in both cases and must not
+   * guess: a wrong link on an audit page is worse than no link. The two cases
+   * are counted APART — see `PlansPayload.totals.unlinkedPrs`.
+   */
+  url: string | null;
+}
+
+/** One plan's row: the plan file, everything that worked it, everything it landed. */
+export interface PlanRollupRow {
+  slug: string;
+  title: string;
+  description: string;
+  tags: string[];
+  /** `plan_status` frontmatter, or null on the plans that predate it. */
+  planStatus: string | null;
+  statusNote: string | null;
+  relPath: string;
+  /** The muninn reader link, or null with no configured `muninnUrl`. */
+  url: string | null;
+  mtimeIso: string;
+  /** The PR ordinals the plan's own slate names, and the greatest of them. */
+  slate: number[];
+  total: number | null;
+
+  /** Every attributed session, oldest first — see `PlanRow.legs`. */
+  legs: PlanRow["legs"];
+  prs: PlanRollupPr[];
+
+  firstAt: string | null;
+  lastAt: string | null;
+  activeHours: number;
+  /** Hours from the first leg's start to the last leg's end, overlaps included. */
+  spanHours: number;
+  costUSD: number;
+  totalTokens: number;
+
+  merges: number;
+  landed: number;
+  mergeUnconfirmed: number;
+  handovers: number;
+  concurrentLegs: number;
+  buildLegs: number;
+  findings: number;
+  maxRounds: number;
+  backlog: boolean;
+  preStandard: boolean;
+
+  hosts: string[];
+  projects: string[];
+  /**
+   * The per-agent-type census — from the RESTRICTED `campaignUsage` call, so it
+   * covers this plan's MERGE-BEARING legs only. See `PlansPayload.censusScope`.
+   *
+   * FOLDED ACROSS THOSE LEGS by agent type, `modelTokens` summed and `models`
+   * re-sorted from the sum — so the row's "most tokens first" is the plan's
+   * ordering and not the first leg's.
+   */
+  census: CampaignCensusRow[];
+  /** How many of `legs` the census above covers. Never more than `legs.length`. */
+  censusLegs: number;
+}
+
+/** The `GET /api/plans` body. */
+export interface PlansPayload {
+  /** When this RESPONSE was built. See `refreshedAt` for the data's own age. */
+  generatedAt: string;
+  /**
+   * When the warm rollup last finished rebuilding on the ingest tick, or null.
+   *
+   * Stamped when the build ENDS, not when it starts: the build is ~370 ms and
+   * the field is the data's age, so a start stamp is that age plus a lie the
+   * size of the number the same payload reports as `refreshMs`.
+   */
+  refreshedAt: string | null;
+  /**
+   * How long that rebuild took, in ms — the tick-budget term. **Null when the
+   * last refresh THREW**: the rows below are the previous build's, and no
+   * duration describes them any more (`refreshError` says what happened).
+   */
+  refreshMs: number | null;
+  /**
+   * The last refresh failed, and this is the error — otherwise null.
+   *
+   * Carried in the payload because the alternative is invisibility: `refresh`
+   * swallows the throw (right: a stale rollup is a small wrong, taking the
+   * ingest loop down is a large one) and keeps serving the last good rows, so
+   * without this field a rollup failing every tick renders as a perfectly
+   * healthy page whose data is quietly hours old.
+   */
+  refreshError: string | null;
+  /**
+   * A `planDir` is configured on this host — a CONFIG fact, not a data one.
+   *
+   * Deliberately not "there are plans to show": `refreshedAt` answers that, and
+   * conflating the two would tell an operator whose plans directory has been
+   * renamed or unmounted that the feature is switched off. `configured: true`
+   * with `refreshedAt: null` and an empty list is exactly that state, and it is
+   * the one worth being able to see.
+   */
+  configured: boolean;
+  /** The effective window start, or **null** for the full corpus (the default). */
+  since: string | null;
+  /** The ceiling `since` is clamped to, in days. */
+  maxDays: number;
+  /** What `since` does — see `PLANS_WINDOW_CAVEAT`. */
+  windowCaveat: string;
+  /** Which legs the per-plan `census` covers — see `PlanRollupRow.census`. */
+  censusScope: "merge-bearing-legs";
+  muninnUrl: string | null;
+  /**
+   * The window reaches back past the day the gate phrases were standardized, so
+   * a client must caveat any review-shaped number over it. Always true for the
+   * full-corpus default; carried anyway so the page reads one field.
+   */
+  preStandardization: boolean;
+  rulesStandardized: string;
+  rulesStandardizedDate: string;
+  /** The verdict-clustering gap the `inferred` round source was read with. */
+  roundGapMin: number;
+  /** Sums over the plans in THIS response — recomputed when `since` filters. */
+  totals: {
+    plans: number;
+    executed: number;
+    backlog: number;
+    legs: number;
+    handovers: number;
+    merges: number;
+    landed: number;
+    mergeUnconfirmed: number;
+    findings: number;
+    costUSD: number;
+    totalTokens: number;
+    /**
+     * Merges carrying a PR NUMBER that `config.repoUrls` cannot link — the
+     * operator's backlog, and the count `unlinkedRepos` names the repos for.
+     *
+     * Deliberately NOT "every PR with no url": a merge with no number
+     * (`numberlessMerges`) is unlinkable whatever the operator does, and
+     * counting it here put a fully-configured repo on a to-do list that nothing
+     * could ever clear.
+     */
+    unlinkedPrs: number;
+    /**
+     * Merges with no PR number at all — a bare `gh pr merge` on the current
+     * branch. 14 of the production ledger's 1,065 merges (2026-08-14). Not a
+     * config gap and never linkable; kept as its own count so the information
+     * survives being separated from `unlinkedPrs`.
+     */
+    numberlessMerges: number;
+  };
+  /**
+   * The repo keys this response holds NUMBERED merges for that
+   * `config.repoUrls` cannot link, sorted — the operator's to-do list, and the
+   * reason `unlinkedPrs` is not a mystery. A COUNT and a list of names; never a
+   * coverage percentage.
+   */
+  unlinkedRepos: string[];
+  plans: PlanRollupRow[];
 }
 
 // -------------------------------------------------------------- the slug rules

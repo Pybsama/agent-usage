@@ -72,7 +72,8 @@ import {
   type WeeklyGaugeRecord,
 } from "./weeklygauge";
 import { SearchIndex } from "./search";
-import { LivePlanIndex } from "./planlive";
+import { LivePlanIndex, PLAN_INDEX_BUDGET_MS } from "./planlive";
+import { PLAN_ROLLUP_BUDGET_MS, PlanRollupIndex } from "./planrollup";
 import { CodexRolloutScanner } from "./codex-ingest";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
@@ -211,6 +212,12 @@ export interface StartServerOptions {
    */
   repoPaths?: Record<string, string>;
   /**
+   * `config.repoUrls` — repo key → `owner/repo`, the ONLY source of PR links on
+   * `/api/plans`. Omitted, every PR number renders unlinked; nothing guesses a
+   * coordinate. See `SyncConfig.repoUrls`.
+   */
+  repoUrls?: Record<string, string>;
+  /**
    * `config.planDir` — the mimir `plans/` directory the live strip joins
    * against. OMITTED IS THE FEATURE OFF: no index is built, the tick does no
    * plan work, and every `/api/live` session carries `plan: null`. mimir lives
@@ -301,6 +308,75 @@ export function runIngest(
   return store.count() - before;
 }
 
+/** What one tick knows about the two plan refreshes. See `planTickLine`. */
+export interface PlanTickState {
+  planCount: number;
+  attributedCount: number;
+  /** Rows in the warm rollup — `PlanRollupIndex.planCount`. */
+  rowCount: number;
+  indexMs: number | null;
+  rollupMs: number | null;
+  /** `PlanRollupIndex.lastError`: the last refresh THREW, and this is why. */
+  rollupError: string | null;
+  /** The first refresh in this process — a cold build, and not an overrun. */
+  boot: boolean;
+}
+
+/**
+ * The `[plans]` tick line, or **null** when this tick has nothing to say.
+ *
+ * QUIET BY DEFAULT, which is what makes it readable: a line a minute for the
+ * life of the process is a line nobody reads. It prints on the first refresh, on
+ * every tick where a count moved (a plan file added, a session newly
+ * attributed), on an overrun, and on a FAILURE. A host with no `planDir` never
+ * gets here at all.
+ *
+ * THREE THINGS THIS FUNCTION EXISTS TO GET RIGHT, all of them regressions the
+ * one-line version shipped with:
+ *
+ *   * TWO BUDGETS, NOT ONE. The index's steady state is ~90 ms and the rollup's
+ *     is ~370 ms, so one constant cannot bound both — and applying the rollup's
+ *     500 ms to the index printed "index 750 ms, rollup 371 ms, OVER the 500 ms
+ *     budget" about a rollup that was 130 ms inside its own.
+ *   * NAME THE TERM THAT CROSSED. The reader's next question after "over
+ *     budget" is "which half", and the line had the two numbers in it but
+ *     attributed neither.
+ *   * THE BOOT TICK IS NOT AN OVERRUN. The first refresh parses every plan file
+ *     against an empty mtime cache and whatever the page cache is missing
+ *     (roughly ~1 s index / 0.4-1.4 s rollup on the production corpus,
+ *     page-cache-dependent); it is
+ *     documented expected-high and prints via the counts-changed path anyway.
+ *
+ * It is pure and returns the memo key beside the line so the caller cannot
+ * dedupe on a different string than the one it printed.
+ */
+export function planTickLine(
+  s: PlanTickState,
+  lastCounts: string,
+): { line: string; counts: string } | null {
+  const counts =
+    `${s.planCount} plans, ${s.attributedCount} sessions attributed, ${s.rowCount} rows`;
+  const notes: string[] = [];
+  if (!s.boot) {
+    if ((s.indexMs ?? 0) > PLAN_INDEX_BUDGET_MS) {
+      notes.push(`index over its ${PLAN_INDEX_BUDGET_MS} ms budget`);
+    }
+    if ((s.rollupMs ?? 0) > PLAN_ROLLUP_BUDGET_MS) {
+      notes.push(`rollup over its ${PLAN_ROLLUP_BUDGET_MS} ms budget`);
+    }
+  }
+  // A FAILING REFRESH ALWAYS PRINTS. The counts do not move when a refresh
+  // throws — the warm payload is still the last good one — so a dedupe on the
+  // counts alone kept a rollup that failed every tick for an hour completely
+  // silent outside the one stderr line the throw itself wrote.
+  if (s.rollupError !== null) notes.push(`rollup FAILED: ${s.rollupError}`);
+  if (counts === lastCounts && !notes.length) return null;
+  const line =
+    `[plans] ${counts} (index ${s.indexMs ?? "—"} ms, rollup ${s.rollupMs ?? "—"} ms` +
+    `${notes.length ? `, ${notes.join("; ")}` : ""})`;
+  return { line, counts };
+}
+
 /** `loadWeeklyGaugeRecord`, degraded to an empty cache when the read fails. */
 function tryLoadWeeklyGauge(path: string): WeeklyGaugeRecord {
   try {
@@ -345,6 +421,16 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // false, `refresh` returns immediately, every lookup is null), so the tick has
   // one shape on every host — including the tests, none of which configure one.
   const planIndex = new LivePlanIndex({ planDir: opts.planDir, muninnUrl: opts.muninnUrl });
+  // ...and the PLAN ROLLUP the page reads (`GET /api/plans`), warmed on the same
+  // tick off the same attribution — see `LivePlanIndex.corpus`. Inert on the same
+  // condition: no `planDir` means no corpus, which means no rollup and a payload
+  // that says `configured: false` rather than an error.
+  const planRollup = new PlanRollupIndex({
+    planDir: opts.planDir,
+    muninnUrl: opts.muninnUrl,
+    ...(opts.repoUrls ? { repoUrls: opts.repoUrls } : {}),
+    ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
+  });
 
   // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
   // capture dir, plus the synced snapshot subdir under every remote transcript
@@ -770,6 +856,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     attachBases,
     ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
     planIndex,
+    planRollup,
     applyDerived,
     applyReap,
     queueAgentFinish,
@@ -793,6 +880,32 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         (err) => json({ error: String(err?.message ?? err) }, 500),
       ),
   });
+
+  // THE PLAN TICK'S OWN LINE, and the only place either plan refresh is
+  // visible: `ingestStats.lastDurationMs` is taken before the warm calls run, so
+  // a rollup that doubled in cost would not move a single number `/metrics`
+  // publishes.
+  let lastPlanLine = "";
+  let planTicked = false;
+  const logPlanTick = (): void => {
+    if (!planIndex.configured) return;
+    const out = planTickLine(
+      {
+        planCount: planIndex.planCount,
+        attributedCount: planIndex.attributedCount,
+        rowCount: planRollup.planCount,
+        indexMs: planIndex.lastDurationMs,
+        rollupMs: planRollup.lastDurationMs,
+        rollupError: planRollup.lastError,
+        boot: !planTicked,
+      },
+      lastPlanLine,
+    );
+    planTicked = true;
+    if (!out) return;
+    lastPlanLine = out.counts;
+    console.log(out.line);
+  };
 
   // Startup + recurring incremental ingest.
   //
@@ -845,9 +958,18 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // `planIndex`.
     //
     // Its cost is NOT in `ingestStats.lastDurationMs`, which was taken above
-    // before any of these warm calls ran; `LivePlanIndex.lastDurationMs` is
-    // where this term is readable, and `/metrics` is where PR 3 will put it.
+    // before any of these warm calls ran; the two `lastDurationMs` fields below
+    // are where these terms are readable, and `logPlanTick` is what makes them
+    // visible without attaching a profiler.
     planIndex.refresh(store);
+    // ...and the ROLLUP the plan page is served from, off the attribution that
+    // call just built (`corpus()`), so the two surfaces cannot disagree and the
+    // plan files are read once between them. ~370 ms on the production corpus
+    // against a 500 ms budget; it runs here for the same reason everything else
+    // on this tick does — the first tick is synchronous, before the first
+    // request, so the cold build lands in startup rather than in a page load.
+    planRollup.refresh(store, planIndex.corpus());
+    logPlanTick();
     // ...and then the one thing on this tick that WRITES something no rebuild
     // could reproduce: the seven-day gauge's percentage, paired with the spend
     // it was reported against (see `weeklygauge.ts`). Here rather than on a

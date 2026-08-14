@@ -1279,8 +1279,8 @@ the sync job's writes. In the steady state it costs **~90 ms** (measured
 number this repo quotes for it — `src/planlive.ts` and `docs/architecture.md` say
 the same. The **first** refresh in a process is not that number: it parses all
 178 plan files (the mtime cache starts empty) and pays whatever the page cache is
-missing — 106-174 ms with the database already in the file cache, and 905 ms once
-on a genuinely cold one. It runs on the boot tick, before the server serves
+missing — roughly 0.1-1 s, corpus- and page-cache-dependent (~105 ms warm vs
+~1 s cold, measured 2026-08-15). It runs on the boot tick, before the server serves
 anything, and inside the tick's try/catch either way.
 
 The plan files are re-read per tick but re-*parsed* only when their mtime moves.
@@ -1290,6 +1290,17 @@ tick landing at the route's `await` — the per-agent sentence read — cannot r
 a payload half-built, and two concurrent polls cannot renumber each other's legs.
 A poll that moves neither the generation nor the live set gets the same snapshot
 object back, caches filled, and costs a map lookup and no query at all.
+
+The same tick then builds the plan **rollup** the plan page is served from
+(`src/planrollup.ts`, `GET /api/plans`) off the attribution this refresh just
+produced — one attribution per host, so the strip and the page cannot disagree
+about how many legs a plan has, and the plan files are read once between them.
+That half costs **~370 ms** on the production corpus against a 500 ms budget
+(measured 2026-08-14; the ledger, the per-session aggregates, the dispatch labels
+and a restricted `campaignUsage` census), and neither half is in
+`ingestStats.lastDurationMs` — that is taken before the warm calls run, which is
+why the tick prints a `[plans]` line when a count moves or either refresh runs
+over budget.
 
 A **configured directory holding no plan files** skips the corpus query outright
 rather than scanning 281k rows a minute to attribute sessions to zero slugs.

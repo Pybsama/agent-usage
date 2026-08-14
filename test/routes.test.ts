@@ -7,10 +7,19 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { seriesBucketMinutes } from "../src/routes";
+import { LivePlanIndex } from "../src/planlive";
+import {
+  filterPlansSince,
+  PlanRollupIndex,
+  PLANS_MAX_DAYS,
+  type PlansPayload,
+} from "../src/planrollup";
 import { startServer, type RunningServer } from "../src/server";
 import { SqliteStore } from "../src/store";
 import {
+  ANCIENT_SLUG,
   EXEC,
+  LINKED_REPO,
   NOSTEP,
   OVERSTEP,
   READER,
@@ -19,7 +28,11 @@ import {
   SLATELESS_SLUG,
   STALEROUND,
   STALEROUND_SLUG,
+  UNLINKED_REPO,
+  seedAncientLeg,
+  seedPlanMerges,
   seedPlanStore,
+  writeAncientPlanFile,
   writePlanDir,
 } from "./plan-fixture";
 
@@ -189,7 +202,7 @@ describe("GET /api/live: the plan strip", () => {
     expect(s!.plan).toBeNull();
   });
 
-  test("no `planDir` turns the surface off rather than half on", async () => {
+  test("no `planDir` turns the live surface off rather than half on", async () => {
     const s = await liveSession(EXEC, unconfiguredBase);
     expect(s).toBeDefined();
     // The KEY is present and null — a client that reads `s.plan` gets the same
@@ -197,5 +210,168 @@ describe("GET /api/live: the plan strip", () => {
     // second branch for an unconfigured host.
     expect(s!.plan).toBeNull();
     expect("plan" in s!).toBe(true);
+  });
+});
+
+// `GET /api/plans`, END TO END: the same discipline as the live-strip block
+// above — a real store, real plan files, a real server, and the JSON a client
+// actually receives. What this can get wrong is the WIRING (a rollup never
+// warmed on the tick, a window silently defaulted to a fortnight, a PR link
+// guessed), and none of that is visible to a test of the pure builder.
+describe("GET /api/plans: the rollup route", () => {
+  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plans-route-"));
+  let store: SqliteStore;
+  let running: RunningServer;
+  let unconfigured: RunningServer;
+  let base = "";
+  let planDir = "";
+
+  beforeAll(async () => {
+    store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
+    seedPlanStore(store);
+    seedPlanMerges(store);
+    seedAncientLeg(store);
+    planDir = writePlanDir(dir);
+    writeAncientPlanFile(planDir);
+    running = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      // The tick still runs ONCE, synchronously, before the first request — the
+      // property the whole memo rests on, exercised rather than worked around.
+      intervalMinutes: 0,
+      planDir,
+      muninnUrl: "http://muninn.test:3010",
+      repoUrls: { [LINKED_REPO]: "RuneLind/claude-usage" },
+    });
+    base = `http://127.0.0.1:${running.port}`;
+    unconfigured = await startServer({
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+  });
+
+  afterAll(() => {
+    running.stop();
+    unconfigured.stop();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const plans = async (query = "", from = base): Promise<PlansPayload> =>
+    (await (await fetch(`${from}/api/plans${query}`)).json()) as PlansPayload;
+
+  test("the route serves the warm rollup: one row per plan file, links and all", async () => {
+    const p = await plans();
+    expect(p.configured).toBe(true);
+    expect(p.refreshedAt).not.toBeNull();
+    expect(p.plans.length).toBe(7);
+    const row = p.plans.find((r) => r.slug === SLATED_SLUG)!;
+    expect(row.merges).toBe(2);
+    expect(row.prs.find((pr) => pr.repo === LINKED_REPO)!.url).toBe(
+      "https://github.com/RuneLind/claude-usage/pull/41",
+    );
+    // No `repoUrls` entry → an unlinked number. Never a guessed coordinate.
+    expect(row.prs.find((pr) => pr.repo === UNLINKED_REPO)!.url).toBeNull();
+    expect(p.unlinkedRepos).toEqual([UNLINKED_REPO]);
+  });
+
+  test("NO `?since` MEANS THE FULL CORPUS — not `parsePipelineSince`'s 14 days", async () => {
+    // THE TRAP THIS PIN EXISTS FOR. `parsePipelineSince(undefined, now)` returns
+    // now − 14 days, so calling it unconditionally would give this route the
+    // pipeline page's fortnight silently: no error, no caveat, just every plan
+    // older than two weeks missing from a page about plans. The ancient plan's
+    // only leg ran 200 days ago and it is here.
+    const p = await plans();
+    expect(p.since).toBeNull();
+    expect(p.plans.map((r) => r.slug)).toContain(ANCIENT_SLUG);
+    expect(p.maxDays).toBe(PLANS_MAX_DAYS);
+    // ...and it is exactly what a 14-day window WOULD have dropped, so the two
+    // answers are distinguishable rather than accidentally equal.
+    const fortnight = await plans(
+      `?since=${new Date(Date.now() - 14 * 86_400_000).toISOString()}`,
+    );
+    expect(fortnight.plans.map((r) => r.slug)).not.toContain(ANCIENT_SLUG);
+  });
+
+  test("`?since` composes with the memo: the same answer as a cold build", async () => {
+    // The memo is a FULL-CORPUS rollup and `?since` is a filter over it, so the
+    // windowed response must equal what a from-scratch build of the same store
+    // filtered to the same instant produces. Built here through the tick's own
+    // path (`LivePlanIndex.refresh` → `corpus()` → `PlanRollupIndex.refresh`).
+    const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const warm = await plans(`?since=${encodeURIComponent(since)}`);
+    const index = new LivePlanIndex({ planDir, muninnUrl: "http://muninn.test:3010" });
+    const cold = new PlanRollupIndex({
+      muninnUrl: "http://muninn.test:3010",
+      repoUrls: { [LINKED_REPO]: "RuneLind/claude-usage" },
+    });
+    index.refresh(store);
+    cold.refresh(store, index.corpus());
+    const expected = filterPlansSince(cold.payload(), since);
+    expect(warm.plans).toEqual(expected.plans);
+    expect(warm.totals).toEqual(expected.totals);
+    expect(warm.since).toBe(since);
+    expect(warm.plans.map((r) => r.slug)).not.toContain(ANCIENT_SLUG);
+    // ...and two warm requests are the same answer, which is what makes the
+    // filter a filter rather than a rebuild.
+    expect((await plans(`?since=${encodeURIComponent(since)}`)).plans).toEqual(warm.plans);
+  });
+
+  test("an unparseable `?since` is a 400, and a prehistoric one is clamped", async () => {
+    const bad = await fetch(`${base}/api/plans?since=2026-99-99`);
+    expect(bad.status).toBe(400);
+    const wide = await plans("?since=1970-01-01");
+    // Clamped to now − `maxDays`, and compared with a tolerance rather than
+    // `>=`: the route takes its own `Date.now()` and this line takes another one
+    // milliseconds later, so an exact comparison is a clock race that fails
+    // whenever the two land on different milliseconds.
+    const floorMs = Date.now() - PLANS_MAX_DAYS * 86_400_000;
+    expect(Math.abs(Date.parse(wide.since!) - floorMs)).toBeLessThan(10_000);
+  });
+
+  test("the LARGEST representable `?since` returns nothing — it is not read as ancient", async () => {
+    // The clamp compared ISO STRINGS, and the expanded-year form (`+275760-…`)
+    // begins with a `+`, which sorts below every digit — so the largest instant
+    // there is looked older than the floor, was clamped to it, and the narrowest
+    // possible window answered with the ENTIRE corpus. Compared as instants it
+    // is what it says it is: a window starting after everything.
+    const p = await plans("?since=%2B275760-09-13");
+    expect(Date.parse(p.since!)).toBeGreaterThan(Date.now());
+    expect(p.plans).toEqual([]);
+    expect(p.totals.plans).toBe(0);
+  });
+
+  test("the served JSON carries no percentage", async () => {
+    // Same invariant as `planrollup.test.ts`, asserted on the WIRE: the guard
+    // has to hold for what a client parses, not only for what a builder returns.
+    const raw = await (await fetch(`${base}/api/plans`)).text();
+    const offenders: string[] = [];
+    const walk = (value: unknown, path: string): void => {
+      if (Array.isArray(value)) return value.forEach((v, i) => walk(v, `${path}[${i}]`));
+      if (value && typeof value === "object") {
+        for (const [k, v] of Object.entries(value)) {
+          if (/percent|pct|ratio|share|coverage/i.test(k)) offenders.push(`${path}.${k}`);
+          walk(v, `${path}.${k}`);
+        }
+      }
+    };
+    walk(JSON.parse(raw), "$");
+    expect(offenders).toEqual([]);
+  });
+
+  test("no `planDir` answers 200 with `configured: false`, not an error", async () => {
+    // Absence is the per-host off switch (macpro has no mimir checkout), so the
+    // page renders an explanation rather than a failed fetch.
+    const p = await plans("", `http://127.0.0.1:${unconfigured.port}`);
+    expect(p.configured).toBe(false);
+    expect(p.plans).toEqual([]);
+    expect(p.refreshedAt).toBeNull();
   });
 });

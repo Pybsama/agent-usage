@@ -2089,6 +2089,13 @@ export function renderPipelineMarkdown(
 }
 
 /**
+ * The last instant that is still ordered correctly by a plain string compare.
+ * Past it, `Date#toISOString` switches to the expanded-year form — see
+ * `parsePipelineSince`, which is the only place this is used.
+ */
+const MAX_SORTABLE_ISO = "9999-12-31T23:59:59.999Z";
+
+/**
  * `--since` / `?since=` as an instant — ONE parser, shared by the CLI and the
  * route.
  *
@@ -2105,6 +2112,17 @@ export function renderPipelineMarkdown(
  *
  * Throws `RangeError` — a report silently covering the wrong window is worse
  * than an error, because its numbers look exactly as authoritative.
+ *
+ * WHAT COMES BACK IS ALWAYS STRING-SORTABLE against a stored timestamp, which is
+ * a contract and not an accident: every consumer compares it as a STRING —
+ * SQLite's `timestamp >= ?` in `pipelineLedgerInput`, `filterPlansSince`'s plan
+ * filter, `preStandardization`. ISO 8601's expanded-year form breaks that
+ * (`+275760-09-13` starts with a `+`, which sorts below every digit), so the
+ * largest instant JavaScript can represent read as older than every row in the
+ * database and the narrowest possible window returned the entire corpus at three
+ * separate layers. Anything past `MAX_SORTABLE_ISO` therefore comes back AS that
+ * ceiling — still after every row, so the window still selects nothing, and now
+ * it says so in a form the comparisons can read.
  */
 export function parsePipelineSince(raw: string | undefined, nowMs: number): string {
   if (raw === undefined) {
@@ -2130,7 +2148,11 @@ export function parsePipelineSince(raw: string | undefined, nowMs: number): stri
   if (!Number.isFinite(at)) {
     throw new RangeError(`since ${since} is not a date (use YYYY-MM-DD or an ISO instant)`);
   }
-  return new Date(at).toISOString();
+  const iso = new Date(at).toISOString();
+  // The expanded-year ceiling — see the docblock. Only the UPPER end needs it: a
+  // negative year renders as `-000900-…`, which sorts below every stored row,
+  // and "older than everything" is what an ancient `since` should mean.
+  return iso.startsWith("+") ? MAX_SORTABLE_ISO : iso;
 }
 
 /**

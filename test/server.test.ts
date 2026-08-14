@@ -30,10 +30,13 @@ import {
   MAIN_LOOP_AGENT,
   resolveSourceFile,
   newestFileMtimeMs,
+  planTickLine,
   startServer,
   toolSummary,
   type RunningServer,
 } from "../src/server";
+import { PLAN_INDEX_BUDGET_MS } from "../src/planlive";
+import { PLAN_ROLLUP_BUDGET_MS } from "../src/planrollup";
 import type { UsageRow } from "../src/parse";
 import { costForTokens } from "../src/pricing";
 import {
@@ -7874,6 +7877,67 @@ describe("resolveSourceFile", () => {
   });
 });
 
+describe("the [plans] tick line", () => {
+  const state = {
+    planCount: 178,
+    attributedCount: 279,
+    rowCount: 178,
+    indexMs: 90,
+    rollupMs: 370,
+    rollupError: null as string | null,
+    boot: false,
+  };
+  const counts = "178 plans, 279 sessions attributed, 178 rows";
+
+  test("quiet when nothing moved and both refreshes are inside their budgets", () => {
+    expect(planTickLine(state, counts)).toBeNull();
+    // ...and it does print the first time it sees these counts.
+    expect(planTickLine(state, "")?.line).toBe(
+      "[plans] 178 plans, 279 sessions attributed, 178 rows (index 90 ms, rollup 370 ms)",
+    );
+  });
+
+  test("the line names WHICH term went over, and against which budget", () => {
+    // The defect: one constant (the ROLLUP's 500 ms) was applied to both terms,
+    // so a 750 ms index refresh — 8× its own ~90 ms steady state — printed
+    // "index 750 ms, rollup 371 ms, OVER the 500 ms budget", blaming a budget
+    // the rollup was comfortably inside.
+    const line = planTickLine({ ...state, indexMs: 750, rollupMs: 371 }, counts)!.line;
+    expect(line).toContain(`index over its ${PLAN_INDEX_BUDGET_MS} ms budget`);
+    expect(line).not.toContain(`${PLAN_ROLLUP_BUDGET_MS} ms budget`);
+    const both = planTickLine({ ...state, indexMs: 750, rollupMs: 900 }, counts)!.line;
+    expect(both).toContain(`index over its ${PLAN_INDEX_BUDGET_MS} ms budget`);
+    expect(both).toContain(`rollup over its ${PLAN_ROLLUP_BUDGET_MS} ms budget`);
+  });
+
+  test("the BOOT tick's cold build is not reported as an overrun", () => {
+    // The first refresh in a process parses all 178 plan files against an empty
+    // mtime cache and a cold page cache — measured 905 ms (index) and 1.4 s
+    // (rollup) on the production corpus, documented as expected. The line still
+    // prints, via the counts-changed path; it just does not cry budget.
+    const boot = planTickLine({ ...state, indexMs: 905, rollupMs: 1424, boot: true }, "")!;
+    expect(boot.line).toContain("index 905 ms, rollup 1424 ms");
+    expect(boot.line).not.toContain("budget");
+    // A later tick at the same cost is a real overrun and says so.
+    expect(planTickLine({ ...state, indexMs: 905, rollupMs: 1424 }, boot.counts)!.line).toContain(
+      "budget",
+    );
+  });
+
+  test("a FAILED refresh always prints, however still the counts are", () => {
+    // The failure mode this exists for: `refresh` swallows the throw (right —
+    // the ingest loop must survive it), the counts do not move because the warm
+    // payload is the last good one, and the deduped log therefore printed
+    // nothing at all while the rollup failed every tick for an hour.
+    const failed = planTickLine(
+      { ...state, rollupMs: null, rollupError: "SqliteError: database is locked" },
+      counts,
+    )!;
+    expect(failed.line).toContain("rollup FAILED: SqliteError: database is locked");
+    expect(failed.line).toContain("rollup — ms");
+  });
+});
+
 describe("GET /api/pipeline", () => {
   // The shipping-pipeline ledger over HTTP. The fixture scanner above does not
   // wire the pipeline sinks (they are opt-in, per `makeScanner`), so this seeds
@@ -7996,6 +8060,18 @@ describe("GET /api/pipeline", () => {
     expect((inside.body as any).since).toBe(at(-3600));
   });
 
+  test("an EXPANDED-YEAR ?since= is compared as an instant, not as a string", async () => {
+    // The clamp compared two ISO strings, and ISO 8601's expanded-year form
+    // starts with `+`, which sorts BELOW every digit. So the largest instant
+    // JavaScript can represent read as older than the floor, got clamped to it,
+    // and the widest possible window answered with the whole 90 days — the exact
+    // inverse of the clamp's job. `Date.parse` compares the instants.
+    const r = await get("/api/pipeline?since=%2B275760-09-13");
+    expect(r.status).toBe(200);
+    expect(Date.parse((r.body as any).since)).toBeGreaterThan(Date.now());
+    expect((r.body as any).merges).toEqual([]);
+  });
+
   test("a rolled-over ?since= is a 400 too, exactly as the CLI rejects it", async () => {
     const r = await get("/api/pipeline?since=2026-99-99");
     expect(r.status).toBe(400);
@@ -8097,6 +8173,8 @@ describe("GET /api/pipeline", () => {
         agentType: "opus-implementer",
         dispatches: 1,
         models: ["claude-opus-4-8"],
+        // The per-model weights `models` is ordered by — see `CampaignCensusRow`.
+        modelTokens: { "claude-opus-4-8": 1050 },
         totalTokens: 1050,
         costUSD: expect.any(Number),
       },

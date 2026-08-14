@@ -706,10 +706,60 @@ describe("agent-type attribution", () => {
       "agentType",
       "costUSD",
       "dispatches",
+      // The weights `models` is sorted by, carried so a FOLD across sessions can
+      // re-sort rather than concatenate two orderings (`src/planrollup.ts`).
+      "modelTokens",
       "models",
       "totalTokens",
     ]);
+    expect(byType.get("Explore")?.modelTokens ?? s1.census[0]!.modelTokens).toEqual(
+      Object.fromEntries(
+        (byType.get("Explore") ?? s1.census[0]!).models.map((m) => [
+          m,
+          expect.any(Number) as unknown as number,
+        ]),
+      ),
+    );
     expect(store.campaignUsage([]).size).toBe(0);
+    store.close();
+  });
+
+  test("campaignUsage models[] breaks a token tie by NAME", () => {
+    // The tiebreak is contract, not decoration: `src/planrollup.ts` re-sorts
+    // this same field from the summed `modelTokens` when it folds a plan's
+    // legs, and the two sorts must agree or one census row disagrees with
+    // itself across a fold. NOTE this pin cannot go red on the tiebreak alone:
+    // SQLite's GROUP BY scan hands `slot.models` back name-ordered already, so
+    // the store's tiebreak is belt to that incidental order's braces — the
+    // reachable tie lives in the fold, pinned in `test/planrollup.test.ts`.
+    // This test states the contract and would catch a sort that breaks BOTH.
+    const store = new SqliteStore(join(dir, "tie.db"), { host: "h" });
+    // The zeta row sorts FIRST on every incidental key (messageId, timestamp),
+    // so an insertion-stable sort yields z-then-a and only the name tiebreak
+    // can produce a-then-z.
+    store.upsert(
+      row({
+        messageId: "1z",
+        timestamp: "2026-07-03T10:00:00.000Z",
+        agentId: "a1",
+        input: 500,
+        model: "claude-zeta-9",
+      }),
+    );
+    store.upsert(
+      row({
+        messageId: "2a",
+        timestamp: "2026-07-03T10:00:01.000Z",
+        agentId: "a1",
+        input: 500,
+        model: "claude-alpha-9",
+      }),
+    );
+    store.upsertLink({ toolUseId: "t1", agentType: "opus-finder", agentId: "a1" });
+    const census = store.campaignUsage(["s1"]).get("s1")!.census;
+    const finder = census.find((c) => c.agentType === "opus-finder")!;
+    expect(finder.modelTokens["claude-zeta-9"]).toBe(finder.modelTokens["claude-alpha-9"]!);
+    expect(finder.models).toEqual(["claude-alpha-9", "claude-zeta-9"]);
     store.close();
   });
 

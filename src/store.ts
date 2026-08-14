@@ -770,6 +770,16 @@ export interface CampaignCensusRow {
   dispatches: number;
   /** The models these dispatches ran on, most tokens first. Usually one. */
   models: string[];
+  /**
+   * The WEIGHTS `models` is sorted by: tokens per model.
+   *
+   * Carried rather than derived-and-discarded because this row gets FOLDED —
+   * `src/planrollup.ts` merges one plan's census across several sessions — and a
+   * fold that has only the two orderings can concatenate them but cannot sort
+   * the result. It did concatenate, in leg order, which put a 200-token model
+   * ahead of a 2M-token one on a field documented "most tokens first".
+   */
+  modelTokens: Record<string, number>;
   totalTokens: number;
   costUSD: number;
 }
@@ -3162,7 +3172,14 @@ export class SqliteStore
       get(sessionId).census.push({
         agentType,
         dispatches: dispatchCounts.get(key) ?? 0,
-        models: [...slot.models.entries()].sort((a, b) => b[1] - a[1]).map(([m]) => m),
+        // Ties broken by NAME, which is not decoration: `src/planrollup.ts`
+        // re-sorts this same field from the summed weights when it folds a
+        // plan's legs, and two equal-token models ordered by insertion here and
+        // by name there made one row disagree with itself across a fold.
+        models: [...slot.models.entries()]
+          .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+          .map(([m]) => m),
+        modelTokens: Object.fromEntries(slot.models),
         totalTokens: slot.totals.totalTokens,
         costUSD: slot.totals.costUSD,
       });

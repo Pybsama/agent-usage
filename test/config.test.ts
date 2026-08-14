@@ -384,6 +384,65 @@ describe("parseConfig: repoPaths", () => {
   });
 });
 
+describe("parseConfig: repoUrls", () => {
+  test("maps a repo key — in either spelling — to an owner/repo coordinate", () => {
+    const cfg = parseConfig(
+      JSON.stringify({
+        repoUrls: {
+          "/Users/rune/source/private/muninn": "RuneLind/muninn",
+          "acme-org/acme-platform-e2e": "acme-org/acme-platform-e2e",
+        },
+      }),
+    );
+    expect(cfg.repoUrls).toEqual({
+      "/Users/rune/source/private/muninn": "RuneLind/muninn",
+      "acme-org/acme-platform-e2e": "acme-org/acme-platform-e2e",
+    });
+  });
+
+  test("absent is the default, and it means UNLINKED PR numbers, not an error", () => {
+    // The expected common case: of the corpus's 55 distinct merge repo keys only
+    // 6 are already coordinates. A missing entry renders a bare PR number, and
+    // nothing anywhere guesses `RuneLind/<dirname>`.
+    expect(parseConfig("{}").repoUrls).toBeUndefined();
+  });
+
+  test("the map itself must be an object", () => {
+    expect(() => parseConfig(JSON.stringify({ repoUrls: "x" }))).toThrow(
+      /repoUrls must be an object/,
+    );
+    expect(() => parseConfig(JSON.stringify({ repoUrls: ["x"] }))).toThrow(
+      /repoUrls must be an object/,
+    );
+    expect(() => parseConfig(JSON.stringify({ repoUrls: null }))).toThrow(
+      /repoUrls must be an object/,
+    );
+  });
+
+  test("a value that is not `owner/repo` is refused at load", () => {
+    // A URL here would produce `https://github.com/https://github.com/x/pull/3`
+    // on every PR of that repo — a dead link the page cannot recognize as one.
+    for (const bad of [
+      "https://github.com/RuneLind/muninn",
+      "/Users/rune/source/private/muninn",
+      "muninn",
+      "RuneLind/muninn/extra",
+      "",
+      7,
+    ]) {
+      expect(() => parseConfig(JSON.stringify({ repoUrls: { a: bad } }))).toThrow(
+        /repoUrls\["a"\] must be a GitHub "owner\/repo" coordinate/,
+      );
+    }
+  });
+
+  test("the map has a null prototype, so `constructor` is not a coordinate", () => {
+    const cfg = parseConfig(JSON.stringify({ repoUrls: { "/a": "o/r" } }));
+    expect(Object.getPrototypeOf(cfg.repoUrls!)).toBeNull();
+    expect(cfg.repoUrls!["constructor"]).toBeUndefined();
+  });
+});
+
 describe("parseConfig: planDir and muninnUrl", () => {
   test("both parse, and both are absent by default", () => {
     const cfg = parseConfig(

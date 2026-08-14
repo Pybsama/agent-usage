@@ -584,6 +584,10 @@ async function serve(argv: string[]): Promise<void> {
     liveAttach: cfg?.liveAttach,
     // The shipping-pipeline ledger's repo-key aliases (see `SyncConfig.repoPaths`).
     repoPaths: cfg?.repoPaths,
+    // ...and the repo-key → `owner/repo` map the plan page's PR links are built
+    // from (see `SyncConfig.repoUrls`). Absent, every PR number is unlinked —
+    // which is the common case, and never a guessed coordinate.
+    repoUrls: cfg?.repoUrls,
     // The mimir plan directory the live strip joins against, and muninn's base
     // URL for its reader link (see `SyncConfig.planDir`/`muninnUrl`). Both
     // absent on a host with no mimir checkout, which turns the strip off rather

@@ -1,0 +1,793 @@
+// ONE ROW PER PLAN — the `GET /api/plans` payload, and the warm state it is
+// served from.
+//
+// `src/plans.ts` is the pure join, `src/plandir.ts` reads the mimir directory
+// and `src/planlive.ts` holds the warm corpus attribution the ingest tick
+// rebuilds. This module is the fourth piece: it takes that attribution, joins
+// the shipping-pipeline ledger to it, and folds the result into the payload the
+// plan page reads. It holds NO cache of its own beyond the finished payload —
+// the plan files are read once per tick by `PlanDirCache` (in `planlive.ts`)
+// and this module is handed the records.
+//
+// WHY THE WHOLE THING IS BUILT ON THE INGEST TICK. Its inputs are all
+// ingest-written (`messages`, `message_text`, `session_meta`, `agent_links`,
+// `pipeline_event`, `review_run`), so it is at most one tick stale — one MINUTE
+// as deployed — and building it costs ~370 ms, which is not a number a request
+// may pay. The same argument and the same call site as `warmWindowHourly` and
+// `LivePlanIndex.refresh`: the first tick runs synchronously before the server
+// answers anything, so the cold build lands in startup rather than in a request.
+//
+// TWO PROHIBITIONS THIS FILE EXISTS UNDER, both from the plan's route budget:
+//
+//   * NO `git` IN THE REQUEST PATH, and none on the tick either. A PR link needs
+//     `owner/repo`, which `config.repoPaths` cannot supply (it maps a repo key to
+//     a CHECKOUT PATH), so the link comes from a new `config.repoUrls` map and
+//     from nowhere else. A repo with no entry renders an UNLINKED PR number; a
+//     guessed `RuneLind/<dir>` URL is never emitted. Unlinked is the common case,
+//     not the exceptional one — 49 of the corpus's 55 distinct merge repo keys
+//     are checkout paths, and only 6 are already coordinates.
+//   * EVERY COUNT IS A COUNT. This payload carries no percentage, which is what
+//     keeps it compatible with `PIPELINE_PRECISION_BAR_MET` without restating
+//     it: a client cannot render a compliance percentage off numbers that are
+//     not there. `test/planrollup.test.ts` walks the whole payload and asserts
+//     it.
+
+import {
+  attributeSessions,
+  buildPlanRows,
+  hoursBetween,
+  muninnPlanUrl,
+  PLAN_ROUND_GAP_MIN,
+  PLANS_MAX_DAYS,
+  PLANS_WINDOW_CAVEAT,
+  type PlanAttribution,
+  type PlanMerge,
+  type PlanRecord,
+  type PlanRollupPr,
+  type PlanRollupRow,
+  type PlanRow,
+  type PlanSessionFacts,
+  type PlansPayload,
+} from "./plans";
+import { stripWorktree } from "./project";
+import {
+  PIPELINE_RULES_STANDARDIZED,
+  PIPELINE_RULES_STANDARDIZED_DATE,
+  buildPipelineLedger,
+  repoAliasMap,
+  type PipelineMerge,
+} from "./pipeline-ledger";
+import type { CampaignCensusRow, CampaignUsage, SqliteStore } from "./store";
+import { UNLINKED_AGENT } from "./store";
+
+// ---------------------------------------------------------------- the window
+//
+// THE WINDOW CONSTANTS AND THE PAYLOAD TYPES LIVE IN `src/plans.ts` and are
+// re-exported here. They moved for a bundle reason, stated at their declaration:
+// this module value-imports `UNLINKED_AGENT` from `./store`, and PR 4's
+// `src/plansview.ts` renders `PlansPayload` in a browser that has no
+// `bun:sqlite`. Re-exported rather than relocated-and-forgotten so that every
+// server-side importer — the route, the server, the tests — keeps reading one
+// module for "the /api/plans payload".
+export {
+  PLANS_DEFAULT_DAYS,
+  PLANS_MAX_DAYS,
+  PLANS_WINDOW_CAVEAT,
+  type PlanRollupPr,
+  type PlanRollupRow,
+  type PlansPayload,
+} from "./plans";
+
+/**
+ * The oldest window `/api/plans` will answer for is `PLANS_MAX_DAYS` — and,
+ * because the default IS the maximum, that is the window the warm rollup is
+ * built over.
+ *
+ * `/api/pipeline` clamps at 90 days for a reason that does not apply here: its
+ * numbers are scored against gate phrases that did not exist before
+ * `PIPELINE_RULES_STANDARDIZED`, so a year-long window reports 666 "silently
+ * unreviewed" merges that are simply pre-rules. A PLAN is not scored — it is
+ * counted — and a plan built in June is exactly the row this page exists to
+ * show. So the default is the full corpus, and the ceiling is a bound on the
+ * ledger read rather than a bound on meaning: ten years is longer than the
+ * corpus and longer than this dashboard will run.
+ */
+
+/**
+ * How long the tick's rollup refresh may take before the tick log says so.
+ *
+ * The ROLLUP's own budget. The attribution refresh beside it is bounded by
+ * `PLAN_INDEX_BUDGET_MS` (`src/planlive.ts`), which is a quarter of this: their
+ * steady states are ~370 ms and ~90 ms, and one constant across both let an
+ * 8×-slow index print a line blaming this number.
+ */
+export const PLAN_ROLLUP_BUDGET_MS = 500;
+
+// -------------------------------------------------------------- the PR links
+
+/** `owner/repo`, which is the only thing a GitHub PR URL can be built from. */
+const OWNER_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+/**
+ * `config.repoUrls`, keyed **exactly the way the ledger keys a MERGE**.
+ *
+ * The ledger canonicalizes every merge's repo before the row reaches this module
+ * — `stripWorktree` first, then `repoAliasMap` (`buildPipelineLedger`'s `canon`,
+ * `src/pipeline-ledger.ts`) — so a `repoUrls` entry keyed any other way is
+ * SILENTLY INERT: the entry exists, the config validates, and every PR of that
+ * repo renders unlinked with nothing to say why. This function is that
+ * canonicalization applied to the config keys, and it is the same two steps in
+ * the same order rather than a paraphrase of them. Three key shapes it therefore
+ * accepts as one key:
+ *
+ *   * `…/muninn/` — a trailing slash, which `parseConfig` strips off every
+ *     `repoPaths` VALUE (`src/config.ts`) and shells' tab-completion adds.
+ *   * `…/muninn/.claude/worktrees/agent-7` — a worktree copy, which the ledger
+ *     folds onto its checkout before ANY keying.
+ *   * `example-org/meadow-e2e-tests` — the coordinate spelling of a repo whose
+ *     canonical key is the checkout path (that is what `repoAliasMap` is).
+ *
+ * DUPLICATES RESOLVE BY WHICH KEY IS CANONICAL, not by which came first. Two
+ * config keys naming one repo with two different coordinates is an operator
+ * error either way, but "first wins" made the answer depend on the order the
+ * operator's JSON happens to be typed in, which is not a rule anybody can
+ * reason about; an entry whose key IS the canonical key beats one that merely
+ * canonicalizes onto it. Both spellings then resolve to that one coordinate, so
+ * the map cannot answer two different things about one repository.
+ *
+ * WHERE CANONICALITY CANNOT DECIDE, first still wins, and only two degenerate
+ * shapes get there: two keys that are each self-canonical and collide only after
+ * `stripWorktree` (two worktree paths off one checkout), and two distinct alias
+ * keys pointing at one canonical with no canonical-keyed entry to beat them.
+ * Both are one repo written twice with no spelling that outranks the other, so
+ * the tie is arbitrary rather than resolvable — the claim above is that JSON
+ * order does not decide a duplicate a canonical key COULD have decided.
+ *
+ * Done ONCE, at construction: config does not change under a running process.
+ */
+export function canonicalRepoUrls(
+  repoUrls?: Record<string, string>,
+  repoPaths?: Record<string, string>,
+): Map<string, string> {
+  const aliases = repoAliasMap(repoPaths);
+  const entries = Object.entries(repoUrls ?? {}).map(([key, coordinate]) => {
+    const own = stripWorktree(key);
+    return { own, canonical: aliases.get(own) ?? own, coordinate };
+  });
+  const out = new Map<string, string>();
+  const claim = (key: string, coordinate: string): void => {
+    if (!out.has(key)) out.set(key, coordinate);
+  };
+  // Pass 1: the entries that are already canonical. Pass 2: the alias-keyed ones
+  // fill whatever is still unclaimed. The two passes ARE the precedence rule.
+  for (const e of entries) if (e.own === e.canonical) claim(e.canonical, e.coordinate);
+  for (const e of entries) claim(e.canonical, e.coordinate);
+  // ...and the raw key too, for the merges whose repo the aliases do not
+  // canonicalize at all (the common case: a checkout path that is its own key).
+  // With the WINNING coordinate, so one repo has one answer under both spellings.
+  for (const e of entries) claim(e.own, out.get(e.canonical) ?? e.coordinate);
+  return out;
+}
+
+/**
+ * The PR's URL, or null — and null is a normal answer, not a failure.
+ *
+ * NEVER GUESSED. The one thing this function may not do is turn
+ * `/Users/rune/source/private/muninn` into `RuneLind/muninn`: 35 of the corpus's
+ * 49 path-shaped repo keys name directories that no longer exist and 3 more name
+ * directories that are not git checkouts at all (measured 2026-08-14), and a
+ * plausible-looking link to somebody else's repository is the worst output an
+ * audit page can have.
+ */
+export function planPrUrl(
+  repoUrls: ReadonlyMap<string, string>,
+  repo: string,
+  prNumber: number | null,
+): string | null {
+  if (prNumber === null) return null;
+  const coordinate = repoUrls.get(repo);
+  if (!coordinate || !OWNER_REPO_RE.test(coordinate)) return null;
+  return `https://github.com/${coordinate}/pull/${prNumber}`;
+}
+
+// ------------------------------------------------------------ the pure build
+
+/** Everything `buildPlansRollup` needs, already fetched. */
+export interface PlansRollupInput {
+  plans: readonly PlanRecord[];
+  attribution: ReadonlyMap<string, PlanAttribution>;
+  facts: ReadonlyMap<string, PlanSessionFacts>;
+  mergesBySession: ReadonlyMap<string, readonly PlanMerge[]>;
+  verdictTimesBySession: ReadonlyMap<string, readonly string[]>;
+  /** `campaignUsage` over the MERGE-BEARING attributed sessions — see below. */
+  census: ReadonlyMap<string, CampaignUsage>;
+  muninnUrl: string | null;
+  repoUrls: ReadonlyMap<string, string>;
+  /** `config.planDir` is set on this host — see `PlansPayload.configured`. */
+  configured: boolean;
+  refreshedAt: string;
+  refreshMs: number;
+}
+
+/**
+ * The full-corpus payload — one row per plan file, backlog rows included.
+ *
+ * WHICH NUMBERS COME FROM WHICH QUERY, stated here because the plan required it
+ * to be stated somewhere a reader will find:
+ *
+ *   * `costUSD`, `totalTokens`, the span, and EVERY leg come from
+ *     `planSessionAggregates` over the FULL attributed set. 118 of today's 279
+ *     attributed sessions merge nothing and carry 18.3% of the $14,308
+ *     plan-attributed spend (re-derived 2026-08-14), and they are real legs —
+ *     `a82ed10a` is leg 1 of `claude-usage-live-panel-phone`, the row that has
+ *     to render "5 PRs, 2 legs".
+ *   * `census` alone comes from `campaignUsage`, restricted to the
+ *     MERGE-BEARING attributed sessions (161 of 279). That call is the
+ *     unbounded `IN`-query the pipeline route's 90-day clamp exists to contain
+ *     and the single biggest term in this build, so it is asked only about the
+ *     sessions a census is worth having for. `censusLegs` says how many legs it
+ *     covered, so a page can never present a partial census as a whole one.
+ */
+export function buildPlansRollup(input: PlansRollupInput): PlansPayload {
+  const rows = buildPlanRows({
+    plans: input.plans,
+    attribution: input.attribution,
+    facts: input.facts,
+    mergesBySession: input.mergesBySession,
+    verdictTimesBySession: input.verdictTimesBySession,
+  });
+
+  const plans = rows.map((row) => toRollupRow(row, input));
+  return {
+    generatedAt: input.refreshedAt,
+    refreshedAt: input.refreshedAt,
+    refreshMs: input.refreshMs,
+    refreshError: null,
+    // The INDEX's flag, plumbed through — not `true` because a rollup exists.
+    // The two are configured apart in one real case and one test one: a
+    // `PlanRollupIndex` built with no `planDir` and handed a corpus by the tick
+    // reported "this host has a plans directory" about a host that has none.
+    configured: input.configured,
+    since: null,
+    maxDays: PLANS_MAX_DAYS,
+    windowCaveat: PLANS_WINDOW_CAVEAT,
+    censusScope: "merge-bearing-legs",
+    muninnUrl: input.muninnUrl,
+    preStandardization: true,
+    rulesStandardized: PIPELINE_RULES_STANDARDIZED,
+    rulesStandardizedDate: PIPELINE_RULES_STANDARDIZED_DATE,
+    roundGapMin: PLAN_ROUND_GAP_MIN,
+    ...summarize(plans),
+    plans,
+  };
+}
+
+function toRollupRow(row: PlanRow, input: PlansRollupInput): PlanRollupRow {
+  const prs: PlanRollupPr[] = row.prs.map((pr) => ({
+    ...pr,
+    url: planPrUrl(input.repoUrls, pr.repo, pr.prNumber),
+  }));
+
+  // The census, folded across the plan's merge-bearing legs. Merging by agent
+  // type rather than concatenating: a campaign that ran over three sessions
+  // dispatched `opus-implementer` in all three, and three rows called the same
+  // thing is a list, not a census.
+  //
+  // `models` IS RE-SORTED FROM THE SUMMED WEIGHTS, not appended to. Appending
+  // each leg's missing models in LEG order put a 200-token model from leg 1
+  // ahead of a 2M-token one from leg 2 on a field `CampaignCensusRow` documents
+  // as "most tokens first" — which is why the row carries `modelTokens` at all.
+  const byType = new Map<string, CampaignCensusRow>();
+  let censusLegs = 0;
+  for (const leg of row.legs) {
+    const u = input.census.get(leg.sessionId);
+    if (!u) continue;
+    censusLegs++;
+    for (const r of u.census) {
+      const prev = byType.get(r.agentType);
+      if (!prev) {
+        // The accumulator is PROTOTYPE-LESS: its keys are model names read out
+        // of transcripts, and `prev.modelTokens["constructor"] ?? 0` on an
+        // ordinary object reads a function, not a number. `JSON.stringify`
+        // serializes a null-prototype object exactly the same way.
+        byType.set(r.agentType, {
+          ...r,
+          models: [...r.models],
+          modelTokens: Object.assign(Object.create(null) as Record<string, number>, r.modelTokens),
+        });
+        continue;
+      }
+      prev.dispatches += r.dispatches;
+      prev.totalTokens += r.totalTokens;
+      prev.costUSD += r.costUSD;
+      for (const [model, tokens] of Object.entries(r.modelTokens)) {
+        prev.modelTokens[model] = (prev.modelTokens[model] ?? 0) + tokens;
+      }
+    }
+  }
+  for (const r of byType.values()) {
+    r.models = Object.entries(r.modelTokens)
+      .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+      .map(([m]) => m);
+  }
+
+  const hosts = [...new Set(row.legs.map((l) => l.host))].sort();
+  const projects = [...new Set(row.legs.map((l) => l.project))].sort();
+  return {
+    slug: row.slug,
+    title: row.plan.title,
+    description: row.plan.description,
+    tags: row.plan.tags,
+    planStatus: row.plan.planStatus,
+    statusNote: row.plan.statusNote,
+    relPath: row.plan.relPath,
+    url: muninnPlanUrl(input.muninnUrl, row.slug),
+    mtimeIso: row.plan.mtimeIso,
+    slate: row.plan.slate,
+    total: row.plan.total,
+    legs: row.legs,
+    prs,
+    firstAt: row.firstAt,
+    lastAt: row.lastAt,
+    activeHours: row.activeHours,
+    // WALL-CLOCK span, which `activeHours` deliberately is not: two legs running
+    // in parallel for an hour are two active hours and one hour of calendar, and
+    // a plan page that showed only the sum would say a one-evening campaign took
+    // two days.
+    spanHours: row.firstAt && row.lastAt ? hoursBetween(row.firstAt, row.lastAt) : 0,
+    costUSD: row.costUSD,
+    totalTokens: row.totalTokens,
+    merges: row.merges,
+    landed: row.landed,
+    mergeUnconfirmed: row.mergeUnconfirmed,
+    handovers: row.handovers,
+    concurrentLegs: row.concurrentLegs,
+    buildLegs: row.buildLegs,
+    findings: row.findings,
+    maxRounds: row.maxRounds,
+    backlog: row.backlog,
+    preStandard: row.preStandard,
+    hosts,
+    projects,
+    census: [...byType.values()].sort(
+      (a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens,
+    ),
+    censusLegs,
+  };
+}
+
+/** The response-level counts, over whichever plans the response actually holds. */
+function summarize(
+  plans: readonly PlanRollupRow[],
+): Pick<PlansPayload, "totals" | "unlinkedRepos"> {
+  const unlinked = new Set<string>();
+  let unlinkedPrs = 0;
+  let numberlessMerges = 0;
+  const totals = {
+    plans: plans.length,
+    executed: 0,
+    backlog: 0,
+    legs: 0,
+    handovers: 0,
+    merges: 0,
+    landed: 0,
+    mergeUnconfirmed: 0,
+    findings: 0,
+    costUSD: 0,
+    totalTokens: 0,
+    unlinkedPrs: 0,
+    numberlessMerges: 0,
+  };
+  for (const p of plans) {
+    if (p.backlog) totals.backlog++;
+    else totals.executed++;
+    totals.legs += p.legs.length;
+    totals.handovers += p.handovers;
+    totals.merges += p.merges;
+    totals.landed += p.landed;
+    totals.mergeUnconfirmed += p.mergeUnconfirmed;
+    totals.findings += p.findings;
+    totals.costUSD += p.costUSD;
+    totals.totalTokens += p.totalTokens;
+    for (const pr of p.prs) {
+      // A MERGE WITH NO NUMBER IS NOT A CONFIG GAP. `planPrUrl` answers null for
+      // both "no `repoUrls` entry" and "this merge carries no PR number" (a bare
+      // `gh pr merge` on the current branch), and counting the second here put
+      // fully-configured repos on an operator to-do list nothing could ever
+      // clear: 14 of the production ledger's 1,065 merges are numberless, two of
+      // them in muninn, which is the docs' own example of a linked repo.
+      if (pr.prNumber === null) {
+        numberlessMerges++;
+        continue;
+      }
+      if (pr.url !== null) continue;
+      unlinkedPrs++;
+      unlinked.add(pr.repo);
+    }
+  }
+  totals.unlinkedPrs = unlinkedPrs;
+  totals.numberlessMerges = numberlessMerges;
+  return { totals, unlinkedRepos: [...unlinked].sort() };
+}
+
+/**
+ * `?since` applied to the warm payload — the whole of what a request computes.
+ *
+ * A plan is kept when it has ACTIVITY in the window: a leg that ended at or
+ * after `since`, or a merge that landed at or after it. A backlog plan (no legs
+ * at all) has no activity and is therefore hidden by any window — which is the
+ * honest reading of "what happened since X" and is why the unfiltered default is
+ * the full corpus, where the backlog is exactly what a plan page should show.
+ *
+ * `since === null` returns the payload UNCHANGED, object identity included: the
+ * default case must not pay a copy of 178 rows.
+ */
+export function filterPlansSince(payload: PlansPayload, sinceIso: string | null): PlansPayload {
+  if (sinceIso === null) return payload;
+  // AS INSTANTS. ISO strings sort chronologically only while both sides have a
+  // four-digit year: the expanded-year form (`+275760-09-13`) begins with a `+`,
+  // which is below every digit, so every plan in the corpus compared as NEWER
+  // than the largest instant there is and a window starting after everything
+  // returned all 178 rows. The same defect as the route's own clamp, one layer
+  // down and reached only once that clamp stopped hiding it. `Date.parse` per
+  // row is ~570 parses on the production corpus: under 0.1 ms of a request
+  // measured in tenths.
+  const sinceMs = Date.parse(sinceIso);
+  const plans = payload.plans.filter(
+    (p) =>
+      (p.lastAt !== null && Date.parse(p.lastAt) >= sinceMs) ||
+      p.prs.some((pr) => Date.parse(pr.mergedAt) >= sinceMs),
+  );
+  return {
+    ...payload,
+    since: sinceIso,
+    preStandardization: sinceMs < Date.parse(PIPELINE_RULES_STANDARDIZED),
+    ...summarize(plans),
+    plans,
+  };
+}
+
+/**
+ * The payload a host with no `planDir` — or a configured one whose directory
+ * holds no plan files — answers with. `configured` separates the two; both are a
+ * 200 with an empty list, because absence is this surface's off switch and a
+ * failed fetch is not an explanation a page can render.
+ */
+export function emptyPlansPayload(
+  now: Date,
+  muninnUrl: string | null,
+  configured = false,
+): PlansPayload {
+  return {
+    generatedAt: now.toISOString(),
+    refreshedAt: null,
+    refreshMs: null,
+    refreshError: null,
+    configured,
+    since: null,
+    maxDays: PLANS_MAX_DAYS,
+    windowCaveat: PLANS_WINDOW_CAVEAT,
+    censusScope: "merge-bearing-legs",
+    muninnUrl,
+    preStandardization: true,
+    rulesStandardized: PIPELINE_RULES_STANDARDIZED,
+    rulesStandardizedDate: PIPELINE_RULES_STANDARDIZED_DATE,
+    roundGapMin: PLAN_ROUND_GAP_MIN,
+    ...summarize([]),
+    plans: [],
+  };
+}
+
+// -------------------------------------------------------------- the warm half
+
+/**
+ * The warm corpus attribution `LivePlanIndex` rebuilt on this tick — the half of
+ * the rollup's input that is already paid for.
+ *
+ * Handed over rather than recomputed: re-reading the plan directory and
+ * re-running the anchored match would be a second `PlanDirCache`, a second
+ * 152k-row scan and a second answer to "which plan is this session on", and the
+ * two could disagree — the live strip would then say `leg 2 of 2` about a plan
+ * whose page says three.
+ */
+export interface PlanCorpus {
+  plans: readonly PlanRecord[];
+  slugs: readonly string[];
+  attribution: ReadonlyMap<string, PlanAttribution>;
+}
+
+/** The store surface the rollup reads. Named so a test can hand it a fake. */
+export type PlanRollupStore = Pick<
+  SqliteStore,
+  | "pipelineLedgerInput"
+  | "sessionTitles"
+  | "planSessionAggregates"
+  | "planDispatches"
+  | "planVerdictTimes"
+  | "campaignUsage"
+>;
+
+export interface PlanRollupOptions {
+  /** `config.planDir`, for the payload's `configured` flag — see `PlansPayload`. */
+  planDir?: string | null;
+  muninnUrl?: string | null;
+  /** `config.repoUrls` — repo key → `owner/repo`. See `canonicalRepoUrls`. */
+  repoUrls?: Record<string, string>;
+  /** `config.repoPaths`, for canonicalizing both the ledger and `repoUrls`. */
+  repoPaths?: Record<string, string>;
+}
+
+/**
+ * THE MEMO: the full-corpus rollup, rebuilt on the ingest tick and filtered per
+ * request.
+ *
+ * ONE INSTANCE PER SERVER, built in `startServer` beside `LivePlanIndex` and
+ * shared by the tick and the `/api/plans` handler. It holds one immutable
+ * payload; `refresh` replaces it wholesale, so a request that has already read
+ * the reference finishes against a consistent object however the tick lands —
+ * the same discipline `LivePlanSnapshot` enforces for the live strip, arrived at
+ * here for free because the payload is built and never mutated.
+ */
+export class PlanRollupIndex {
+  private readonly configured: boolean;
+  private readonly muninnUrl: string | null;
+  private readonly repoUrls: Map<string, string>;
+  private readonly repoPaths?: Record<string, string>;
+  private warm: PlansPayload | null = null;
+
+  /**
+   * How long the last refresh took, for the tick log. Null until one runs — and
+   * null AGAIN after one throws, because the last refresh then has no duration
+   * and the previous one's does not describe the rows being served.
+   */
+  lastDurationMs: number | null = null;
+  /**
+   * Why the last refresh threw, or null.
+   *
+   * The state this exists to make visible: `refresh` swallows the throw and the
+   * warm payload keeps serving, so before this field a rollup failing on every
+   * single tick looked exactly like a healthy one — the counts did not move (the
+   * old payload's), the tick log dedupes on the counts, and the only evidence
+   * was one stderr line however many hours ago. Read by the tick log, which
+   * forces its line when this is set, and carried into the payload as
+   * `refreshError` so a page can say the same thing.
+   */
+  lastError: string | null = null;
+  /** How many plan rows the warm payload holds. */
+  get planCount(): number {
+    return this.warm?.plans.length ?? 0;
+  }
+
+  constructor(opts: PlanRollupOptions = {}) {
+    this.configured = !!opts.planDir;
+    this.muninnUrl = opts.muninnUrl || null;
+    this.repoUrls = canonicalRepoUrls(opts.repoUrls, opts.repoPaths);
+    if (opts.repoPaths) this.repoPaths = opts.repoPaths;
+  }
+
+  /**
+   * Rebuild the whole rollup. Called from the ingest tick, never from a request.
+   *
+   * A null corpus (no `planDir`, or a configured directory holding no plan
+   * files) DROPS the warm payload rather than leaving a stale one: absence is
+   * the off switch, and a page that keeps rendering yesterday's plans after the
+   * wiki was unmounted is the one failure mode worse than an empty page.
+   *
+   * A throw is logged and swallowed, exactly as `LivePlanIndex.refresh` does it:
+   * a stale rollup is a small wrong and taking the ingest loop down over it is a
+   * large one. It is RECORDED as well as logged (`lastError`), because swallowed
+   * and invisible are not the same thing — see that field.
+   */
+  refresh(store: PlanRollupStore, corpus: PlanCorpus | null): void {
+    if (!corpus || !corpus.plans.length) {
+      this.warm = null;
+      this.lastDurationMs = null;
+      this.lastError = null;
+      return;
+    }
+    const startedMs = Date.now();
+    try {
+      const built = buildPlansRollup(
+        readPlansRollupInput(store, corpus, {
+          muninnUrl: this.muninnUrl,
+          repoUrls: this.repoUrls,
+          configured: this.configured,
+          // The ledger's own alias map, from the same config key `/api/pipeline`
+          // passes it: without it one real merge is recorded under two repo keys
+          // and the plan counts it twice.
+          ...(this.repoPaths ? { repoPaths: this.repoPaths } : {}),
+          refreshedAt: new Date(startedMs).toISOString(),
+          refreshMs: 0,
+        }),
+      );
+      this.lastDurationMs = Date.now() - startedMs;
+      this.lastError = null;
+      // The build's own duration and the instant it FINISHED, written onto the
+      // payload it produced — the acceptance number this PR is measured against,
+      // readable from the route instead of only from a log line. Both are
+      // assigned after the fact because the build cannot know either while it is
+      // running, and `refreshedAt` is the data's age: stamped at the start it is
+      // wrong by exactly the `refreshMs` printed beside it.
+      this.warm = {
+        ...built,
+        refreshedAt: new Date().toISOString(),
+        refreshMs: this.lastDurationMs,
+      };
+    } catch (err) {
+      console.error("plan rollup refresh failed:", err);
+      this.lastError = String((err as Error)?.message ?? err);
+      // The previous build's duration described the previous build. This one
+      // did not finish, so there is no duration to report — and reporting the
+      // old one is how a rollup that has failed for an hour reads as healthy.
+      this.lastDurationMs = null;
+      if (this.warm) this.warm = { ...this.warm, refreshMs: null };
+    }
+  }
+
+  /** The warm payload, or the off/not-yet-built one. Never null. */
+  payload(now = new Date()): PlansPayload {
+    if (!this.warm) {
+      return { ...emptyPlansPayload(now, this.muninnUrl, this.configured), refreshError: this.lastError };
+    }
+    // Only `generatedAt` and the failure state move per request: everything else
+    // is the memo, handed out by reference. `filterPlansSince` is what a windowed
+    // request pays.
+    return { ...this.warm, generatedAt: now.toISOString(), refreshError: this.lastError };
+  }
+}
+
+/**
+ * The store half: the ledger, the per-session aggregates, the labels, the
+ * verdicts and the restricted census.
+ *
+ * THE WINDOW IS `PLANS_MAX_DAYS`, not the request's. The rollup is built once
+ * per tick over the widest window the route will ever answer for, and `?since`
+ * filters it — so the ledger read here is the only one, whatever a client asks.
+ */
+export function readPlansRollupInput(
+  store: PlanRollupStore,
+  corpus: PlanCorpus,
+  opts: {
+    muninnUrl: string | null;
+    repoUrls: ReadonlyMap<string, string>;
+    repoPaths?: Record<string, string>;
+    /** `config.planDir` is set — see `PlansPayload.configured`. */
+    configured?: boolean;
+    refreshedAt: string;
+    refreshMs: number;
+    nowMs?: number;
+  },
+): PlansRollupInput {
+  const nowMs = opts.nowMs ?? Date.now();
+  const sinceIso = new Date(nowMs - PLANS_MAX_DAYS * 86_400_000).toISOString();
+  const ledger = buildPipelineLedger(
+    store.pipelineLedgerInput(sinceIso, opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
+  );
+
+  // THE ATTRIBUTION IS THE WARM ONE, EXTENDED — never recomputed. The warm map
+  // decides every session that has path references (their titles were fetched
+  // for it), so the only sessions it can be missing are ones with NO references
+  // at all: a session that merged the plan's PRs and never re-opened the file.
+  // For those the title is the whole signal, which is `attributeSessions`' own
+  // rule for a reference-less session (a title hit attributes with `refs: 0`).
+  //
+  // ...and that rule is APPLIED BY `attributeSessions`, through the
+  // `extraSessionIds` parameter it has for exactly this case, rather than
+  // re-implemented here. The re-implementation was four lines and identical
+  // today; it was also a second copy of "which plan is this session on", which
+  // is the one thing this whole module exists to have only one of. An empty
+  // `refs` map is not a shortcut: these are by construction the sessions with no
+  // path references at all.
+  const missing = new Set<string>();
+  for (const m of ledger.merges) {
+    if (m.sessionId && !corpus.attribution.has(m.sessionId)) missing.add(m.sessionId);
+  }
+  // ONE `sessionTitles` CALL, over the superset. The titles of the warm
+  // attribution's sessions are needed below for `facts` and the extras' are
+  // needed here, and asking twice over overlapping id sets is one unbounded
+  // `IN`-query per tick more than the build needs.
+  const titles = store.sessionTitles([...new Set([...corpus.attribution.keys(), ...missing])]);
+  // A COPY: the live index's map is handed out by reference and read by every
+  // poll, and the rollup's ledger extension must not appear in it (see
+  // `LivePlanIndex.corpus`, which says how far the two may drift).
+  const attribution = new Map(corpus.attribution);
+  if (missing.size) {
+    const extra = attributeSessions({
+      refs: new Map(),
+      titles,
+      slugs: corpus.slugs,
+      extraSessionIds: missing,
+    });
+    for (const [sessionId, a] of extra) attribution.set(sessionId, a);
+  }
+
+  const sessionIds = [...attribution.keys()];
+  const aggregates = store.planSessionAggregates(sessionIds);
+  const dispatches = store.planDispatches(sessionIds);
+  const verdictTimesBySession = store.planVerdictTimes(sessionIds);
+
+  const facts = new Map<string, PlanSessionFacts>();
+  for (const [sessionId, agg] of aggregates) {
+    facts.set(sessionId, {
+      sessionId,
+      title: titles.get(sessionId) ?? null,
+      project: agg.project,
+      host: agg.host,
+      startedAt: agg.startedAt,
+      endedAt: agg.endedAt,
+      costUSD: agg.costUSD,
+      totalTokens: agg.totalTokens,
+      dispatches: {},
+      labels: [],
+    });
+  }
+  for (const d of dispatches) {
+    const f = facts.get(d.sessionId);
+    if (!f) continue;
+    const type = d.agentType ?? UNLINKED_AGENT;
+    f.dispatches[type] = (f.dispatches[type] ?? 0) + 1;
+    if (d.description) {
+      f.labels.push({ at: d.at, agentType: d.agentType, description: d.description });
+    }
+  }
+
+  const mergesBySession = new Map<string, PlanMerge[]>();
+  for (const m of ledger.merges) {
+    if (!m.sessionId || !attribution.has(m.sessionId)) continue;
+    const list = mergesBySession.get(m.sessionId) ?? [];
+    list.push(toPlanMerge(m));
+    mergesBySession.set(m.sessionId, list);
+  }
+
+  // THE RESTRICTED CENSUS — the biggest single term in this build, asked only
+  // about the sessions a census is FOR. Not the full attributed set: 118 of
+  // today's 279 attributed sessions merged nothing, and their spend is already
+  // in the plan's cost through the aggregates above.
+  //
+  // The whole warm build re-measured in-process on 2026-08-14 (three passes
+  // after the first, production corpus): 364-371 ms, of which `campaignUsage`
+  // 157-160, `planSessionAggregates` 85-86, `planDispatches` 83-84,
+  // `pipelineLedgerInput` 14-15, `sessionTitles` + `planVerdictTimes` 2, and
+  // ~22 ms of ledger folding. The FIRST pass in a process is a different shape
+  // entirely — roughly 0.4-1.4 s, most of it `planSessionAggregates` — which is
+  // why the boot tick is exempt from the log's budget line rather than smoothed
+  // into this average. A RANGE and not a figure, because what dominates it is
+  // what the page cache holds, not the code: two restarts on 2026-08-15 logged
+  // 379 ms and 384 ms with the cache warm from the process just killed, against
+  // 1424 ms cold on the same corpus.
+  const census = store.campaignUsage([...mergesBySession.keys()]);
+
+  return {
+    plans: corpus.plans,
+    attribution,
+    facts,
+    mergesBySession,
+    verdictTimesBySession,
+    census,
+    muninnUrl: opts.muninnUrl,
+    repoUrls: opts.repoUrls,
+    configured: opts.configured ?? true,
+    refreshedAt: opts.refreshedAt,
+    refreshMs: opts.refreshMs,
+  };
+}
+
+/** One ledger merge, as `src/plans.ts`'s structural subset of it. */
+function toPlanMerge(m: PipelineMerge): PlanMerge {
+  return {
+    sessionId: m.sessionId,
+    repo: m.repo,
+    prNumber: m.prNumber,
+    timestamp: m.timestamp,
+    state: m.state,
+    mode: m.mode,
+    reviewed: m.reviewed,
+    unreviewed: m.unreviewed,
+    silentUnreviewed: m.silentUnreviewed,
+    findings: m.review.findings,
+    empirical: m.review.empirical,
+    indexInSession: m.indexInSession,
+    campaignIndex: m.campaignIndex,
+    subject: m.confirm?.subject ?? null,
+  };
+}

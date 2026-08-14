@@ -15,6 +15,10 @@
   "repoPaths": {
     "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e"
   },
+  "repoUrls": {
+    "acme-org/acme-platform-e2e": "acme-org/acme-platform-e2e",
+    "/Users/rune/source/private/muninn": "RuneLind/muninn"
+  },
   "planDir": "/Users/rune/source/private/mimir/plans",
   "muninnUrl": "http://example-mini:3010",
   "remotes": [

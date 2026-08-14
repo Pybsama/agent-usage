@@ -1147,6 +1147,26 @@ describe("the shared since parser", () => {
     const iso = parsePipelineSince(undefined, Date.parse("2026-08-07T00:00:00Z"));
     expect(iso).toBe("2026-07-24T00:00:00.000Z");
   });
+
+  test("an expanded-year instant comes back STRING-SORTABLE", () => {
+    // Everything downstream of this parser compares the value it returns as a
+    // STRING against 4-digit-year timestamps: SQLite's `timestamp >= ?` in
+    // `pipelineLedgerInput`, the rollup's plan filter, the route's own floor. ISO
+    // 8601's expanded-year form starts with `+`, which sorts BELOW every digit,
+    // so `+275760-09-13` — the largest instant JavaScript has — read as OLDER
+    // than every row in the database and the narrowest window there is returned
+    // the whole corpus at all three layers.
+    const iso = parsePipelineSince("+275760-09-13", 0);
+    expect(iso).toBe("9999-12-31T23:59:59.999Z");
+    expect(iso > "2026-08-14T00:00:00.000Z").toBe(true);
+    // The clamp is a CEILING on the representation, not on the window: an
+    // ordinary instant is untouched, to the millisecond.
+    expect(parsePipelineSince("2026-08-14T09:41:02.123Z", 0)).toBe("2026-08-14T09:41:02.123Z");
+    // The other end needs nothing: a negative year sorts below every row, which
+    // is what "older than everything" should do, and both routes clamp it to
+    // their floor anyway.
+    expect(parsePipelineSince("-000900-01-01T00:00:00Z", 0)).toBe("-000900-01-01T00:00:00.000Z");
+  });
 });
 
 describe("markdown report", () => {

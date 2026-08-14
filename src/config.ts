@@ -204,6 +204,37 @@ export interface SyncConfig {
    */
   repoPaths?: Record<string, string>;
   /**
+   * Shipping-pipeline ledger: repo key → the GitHub `owner/repo` its PRs live
+   * under, for the plan page's PR LINKS (`GET /api/plans`).
+   *
+   *   "repoUrls": {
+   *     "/Users/rune/source/private/muninn": "RuneLind/muninn",
+   *     "acme-org/acme-platform-e2e": "acme-org/acme-platform-e2e"
+   *   }
+   *
+   * A SECOND MAP RATHER THAN A REUSE OF `repoPaths`, because that one cannot
+   * answer this question: it resolves a repo key to a CHECKOUT PATH, and a PR
+   * URL needs a coordinate. Measured over the corpus on 2026-08-14: 55 distinct
+   * merge repo keys, of which only 6 are already `owner/repo` — the other 49 are
+   * paths, 35 of them naming directories that no longer exist and 3 naming ones
+   * that exist without a `.git` (`/private/tmp`, a wiki data directory). The
+   * alternative — asking `git remote get-url` — is a subprocess, which the
+   * route's budget forbids outright.
+   *
+   * The KEY is the merge's repo key, in either of its spellings: entries are
+   * canonicalized through the same `repoPaths` alias map the ledger uses, so a
+   * coordinate key and its checkout-path twin both resolve. The VALUE must be
+   * `owner/repo` and nothing else — not a URL, not a path.
+   *
+   * A repo with NO entry renders an unlinked PR number, and that is the expected
+   * common case rather than a misconfiguration — see the key census above, and
+   * `PlansPayload.unlinkedRepos`, which names the repos an entry would help.
+   * A guessed `RuneLind/<dirname>` URL is
+   * never emitted, here or anywhere downstream — a plausible link to somebody
+   * else's repository is worse than no link on a page that audits merges.
+   */
+  repoUrls?: Record<string, string>;
+  /**
    * The mimir `plans/` directory on THIS machine — the plan surfaces' source of
    * plan files.
    *
@@ -487,6 +518,29 @@ export function parseConfig(text: string): SyncConfig {
     }
   }
 
+  // `repoUrls` is the plan page's PR-link resolver: repo key → `owner/repo`.
+  // Validated to that shape and to nothing else — a URL (`https://github.com/…`)
+  // or a path here would produce `https://github.com/https://github.com/x/pull/3`
+  // on every PR of that repo, which is a dead link the page has no way to
+  // recognize. Null-prototype for the same reason `repoPaths` has one: the key
+  // came out of a transcript.
+  let repoUrls: Record<string, string> | undefined;
+  if (o.repoUrls !== undefined) {
+    if (!o.repoUrls || typeof o.repoUrls !== "object" || Array.isArray(o.repoUrls)) {
+      throw new Error("config.repoUrls must be an object");
+    }
+    repoUrls = Object.create(null) as Record<string, string>;
+    for (const [k, v] of Object.entries(o.repoUrls as Record<string, unknown>)) {
+      if (typeof v !== "string" || !/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(v)) {
+        throw new Error(
+          `config.repoUrls["${k}"] must be a GitHub "owner/repo" coordinate ` +
+            `(e.g. "RuneLind/muninn"), not a URL or a path`,
+        );
+      }
+      repoUrls[k] = v;
+    }
+  }
+
   const remotes: RemoteConfig[] = ((o.remotes as unknown[]) ?? []).map((r, i) => {
     if (!r || typeof r !== "object") {
       throw new Error(`config.remotes[${i}] must be an object`);
@@ -553,6 +607,7 @@ export function parseConfig(text: string): SyncConfig {
     liveAttach,
     notifyCommand,
     repoPaths,
+    repoUrls,
     planDir: o.planDir as string | undefined,
     muninnUrl,
   };

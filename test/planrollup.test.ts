@@ -1,0 +1,594 @@
+// The plan ROLLUP: the payload `GET /api/plans` serves, built through the real
+// store and the real plan files rather than from hand-written props.
+//
+// The discipline this campaign works under is "render the real payload and
+// mutate your own fix": a `PlansPayload` typed by hand here would let
+// `readPlansRollupInput` be deleted with the suite green. So every assertion
+// below runs off `test/plan-fixture.ts` — a seeded `SqliteStore` and six written
+// plan files — through `LivePlanIndex.refresh` → `corpus()` →
+// `PlanRollupIndex.refresh`, which is the exact path the ingest tick takes.
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { LivePlanIndex } from "../src/planlive";
+import {
+  canonicalRepoUrls,
+  filterPlansSince,
+  planPrUrl,
+  PlanRollupIndex,
+  PLANS_MAX_DAYS,
+  type PlanRollupStore,
+  type PlansPayload,
+} from "../src/planrollup";
+import { SqliteStore, type CampaignUsage } from "../src/store";
+import { emptyTotals } from "../src/aggregate";
+import {
+  ANCIENT_SLUG,
+  CENSUS_BIG_MODEL,
+  CENSUS_SMALL_MODEL,
+  EXEC,
+  LINKED_REPO,
+  PRIOR,
+  SLATED_SLUG,
+  UNLINKED_REPO,
+  seedAncientLeg,
+  seedCensusFoldLegs,
+  seedNumberlessMerge,
+  seedPlanMerges,
+  seedPlanStore,
+  writeAncientPlanFile,
+  writePlanDir,
+} from "./plan-fixture";
+
+describe("planPrUrl: the link, and the guess that must never happen", () => {
+  test("a mapped repo links; the SAME repo under its other spelling links too", () => {
+    // `repoPaths` is what makes `example-org/meadow-e2e-tests` and the checkout path
+    // one repo to the ledger, and the ledger canonicalizes BEFORE the merge
+    // reaches this map. A `repoUrls` entry written against either spelling has
+    // to survive that, or the config would be silently ineffective.
+    const urls = canonicalRepoUrls(
+      { "example-org/meadow-e2e-tests": "example-org/meadow-e2e-tests" },
+      { "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests" },
+    );
+    expect(planPrUrl(urls, "/Users/rune/source/acme/meadow-e2e-tests", 313)).toBe(
+      "https://github.com/example-org/meadow-e2e-tests/pull/313",
+    );
+    expect(planPrUrl(urls, "example-org/meadow-e2e-tests", 313)).toBe(
+      "https://github.com/example-org/meadow-e2e-tests/pull/313",
+    );
+  });
+
+  test("an unmapped repo is UNLINKED — never guessed from the directory name", () => {
+    const urls = canonicalRepoUrls({ "/Users/rune/source/private/muninn": "RuneLind/muninn" });
+    expect(planPrUrl(urls, "/Users/rune/source/private/muninn", 436)).toBe(
+      "https://github.com/RuneLind/muninn/pull/436",
+    );
+    // The defect this whole map exists to prevent: the prototype emitted
+    // `RuneLind/<basename>` for every repo it did not know, which is a plausible
+    // link to somebody else's repository on a page that audits merges.
+    expect(planPrUrl(urls, "/Users/rune/source/private/huginn", 12)).toBeNull();
+    expect(planPrUrl(urls, "/Users/other/muninn", 12)).toBeNull();
+  });
+
+  test("no PR number, or a value that is not owner/repo, is null rather than a broken href", () => {
+    const urls = canonicalRepoUrls({ a: "o/r" });
+    expect(planPrUrl(urls, "a", null)).toBeNull();
+    // `parseConfig` refuses these, so this is the second line of the same rule:
+    // the function may not build an href out of anything but a coordinate.
+    expect(planPrUrl(new Map([["a", "https://github.com/o/r"]]), "a", 3)).toBeNull();
+    expect(planPrUrl(new Map([["a", "/Users/x/r"]]), "a", 3)).toBeNull();
+  });
+
+  test("the CANONICAL key wins over an alias key, whatever the JSON order", () => {
+    // Both entries name one repo: `coord/one` canonicalizes ONTO `/checkout`,
+    // and `/checkout` IS the canonical key. The one that is already canonical
+    // wins — the alternative rule ("first wins") makes the answer depend on
+    // `Object.entries` order, i.e. on how the operator's JSON happens to be
+    // typed, which is not a rule anybody can reason about.
+    const paths = { "coord/one": "/checkout" };
+    const aliasFirst = canonicalRepoUrls(
+      { "coord/one": "coord/one", "/checkout": "other/two" },
+      paths,
+    );
+    const canonicalFirst = canonicalRepoUrls(
+      { "/checkout": "other/two", "coord/one": "coord/one" },
+      paths,
+    );
+    expect(aliasFirst.get("/checkout")).toBe("other/two");
+    expect(canonicalFirst.get("/checkout")).toBe("other/two");
+    // ...and one repo resolves to ONE coordinate whichever spelling is asked.
+    expect(aliasFirst.get("coord/one")).toBe("other/two");
+    expect(canonicalFirst.get("coord/one")).toBe("other/two");
+  });
+
+  test("a key with a trailing slash is the same key — `repoPaths` values are trimmed", () => {
+    // `parseConfig` strips trailing slashes off every `repoPaths` VALUE
+    // (`src/config.ts`), and the ledger keys merges by the trimmed path. A
+    // `repoUrls` key written with the slash the shell's tab-completion adds was
+    // silently inert: the entry existed, and every PR of that repo rendered
+    // unlinked.
+    const urls = canonicalRepoUrls({ "/Users/rune/source/private/muninn/": "RuneLind/muninn" });
+    expect(planPrUrl(urls, "/Users/rune/source/private/muninn", 436)).toBe(
+      "https://github.com/RuneLind/muninn/pull/436",
+    );
+  });
+
+  test("a worktree key folds onto its checkout, exactly as the ledger folds a merge", () => {
+    // The ledger canonicalizes `<root>/.claude/worktrees/<id>` onto `<root>`
+    // BEFORE any keying (`stripWorktree`, `src/pipeline-ledger.ts`), so a
+    // `repoUrls` key copied out of a worktree path has to fold the same way or
+    // the map is not the parity its docblock claims.
+    const urls = canonicalRepoUrls({
+      "/Users/rune/source/private/muninn/.claude/worktrees/agent-7": "RuneLind/muninn",
+    });
+    expect(planPrUrl(urls, "/Users/rune/source/private/muninn", 436)).toBe(
+      "https://github.com/RuneLind/muninn/pull/436",
+    );
+  });
+});
+
+describe("the payload types live in the browser-safe module", () => {
+  test("`src/plans.ts` value-imports nothing from `./store`", () => {
+    // PR 4's `src/plansview.ts` renders `PlansPayload` in the BROWSER. A
+    // value-level `import { X } from "./store"` anywhere in its type home drags
+    // `bun:sqlite` into `/app.js`, which does not resolve in a browser — and
+    // `src/planrollup.ts` (the tick-side builder) has exactly that import for
+    // `UNLINKED_AGENT`, which is why the types moved.
+    //
+    // A DECLARATION-LEVEL guard, like `test/stylesheet.test.ts`'s: the bundle
+    // check cannot see it, because a type-only import is erased either way and
+    // a value import would only fail at PR 4's first `bun build`.
+    // EVERY form that survives to runtime, not just `import`: `export { X } from
+    // "./store";` re-exports a VALUE and drags the same `bun:sqlite` in, and a
+    // bare `import "./store";` drags it in for the side effect alone — both slid
+    // past an `^import…from` anchor untouched. The `type` keyword must sit
+    // directly after the keyword: an inline `{ type X }` specifier is erased too,
+    // but a mixed list (`{ type X, Y }`) is not, and this file has no reason to
+    // write either.
+    const src = readFileSync(new URL("../src/plans.ts", import.meta.url), "utf8");
+    expect(src).not.toMatch(/^import\s+"\.\/store";/m);
+    const storeImports = [...src.matchAll(/^(?:import|export)\s+(type\s+)?[^;]*?from\s+"\.\/store";/gm)];
+    expect(storeImports.length).toBeGreaterThan(0);
+    for (const m of storeImports) expect(m[1]).toBe("type ");
+    // ...and the payload types are actually here, not re-exported from a module
+    // that is not (a guard that passes on an empty file is not a guard).
+    for (const decl of ["interface PlansPayload", "interface PlanRollupRow", "interface PlanRollupPr"]) {
+      expect(src).toContain(decl);
+    }
+  });
+});
+
+describe("the rollup, built the way the ingest tick builds it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-"));
+  let store: SqliteStore;
+  let index: LivePlanIndex;
+  let rollup: PlanRollupIndex;
+  let payload: PlansPayload;
+  let planDir = "";
+
+  beforeAll(() => {
+    store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
+    seedPlanStore(store);
+    seedPlanMerges(store);
+    seedAncientLeg(store);
+    planDir = writePlanDir(dir);
+    writeAncientPlanFile(planDir);
+    index = new LivePlanIndex({ planDir, muninnUrl: "http://muninn.test:3010" });
+    rollup = new PlanRollupIndex({
+      planDir,
+      muninnUrl: "http://muninn.test:3010",
+      repoUrls: { [LINKED_REPO]: "RuneLind/claude-usage" },
+    });
+    index.refresh(store);
+    rollup.refresh(store, index.corpus());
+    payload = rollup.payload();
+  });
+
+  afterAll(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("one row per plan FILE, backlog rows included", () => {
+    // Seven files, and the row set is the file set — a plan nothing has executed
+    // is the backlog, which is half of what a plan page is for.
+    expect(payload.plans.length).toBe(7);
+    expect(payload.configured).toBe(true);
+    expect(payload.totals.plans).toBe(7);
+    expect(payload.totals.backlog + payload.totals.executed).toBe(7);
+    expect(payload.plans.map((p) => p.slug)).toContain(ANCIENT_SLUG);
+  });
+
+  test("the plan file's own frontmatter, slate and muninn link ride along", () => {
+    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    expect(row.title).toBe("The live strip demo plan");
+    expect(row.planStatus).toBe("ready");
+    expect(row.slate).toEqual([1, 2, 3]);
+    expect(row.total).toBe(3);
+    expect(row.url).toBe(`http://muninn.test:3010/wiki?wiki=mimir&page=${SLATED_SLUG}`);
+    expect(row.relPath).toBe(`plans/${SLATED_SLUG}.mdx`);
+  });
+
+  test("every attributed session is a leg, and the merges land on the leg that made them", () => {
+    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    // PRIOR planned, EXEC built, LATE is the third (titleless at seed time, so
+    // it is attributed by path references alone).
+    expect(row.legs.length).toBeGreaterThanOrEqual(2);
+    expect(row.handovers).toBeGreaterThanOrEqual(1);
+    expect(row.merges).toBe(2);
+    expect(row.landed).toBe(2);
+    expect(row.mergeUnconfirmed).toBe(0);
+    const execLeg = row.legs.find((l) => l.sessionId === EXEC)!;
+    expect(row.prs.every((pr) => pr.legIndex === execLeg.index)).toBe(true);
+  });
+
+  test("a repo with no `repoUrls` entry renders an unlinked number, and says so", () => {
+    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    const linked = row.prs.find((p) => p.repo === LINKED_REPO)!;
+    const unlinked = row.prs.find((p) => p.repo === UNLINKED_REPO)!;
+    expect(linked.url).toBe("https://github.com/RuneLind/claude-usage/pull/41");
+    expect(linked.prNumber).toBe(41);
+    // The number survives; only the link is missing. A page can still say "#42".
+    expect(unlinked.url).toBeNull();
+    expect(unlinked.prNumber).toBe(42);
+    expect(payload.totals.unlinkedPrs).toBe(1);
+    expect(payload.unlinkedRepos).toEqual([UNLINKED_REPO]);
+  });
+
+  test("the census covers the MERGE-BEARING legs; cost and span cover all of them", () => {
+    // The plan's route budget: `campaignUsage` is the unbounded IN-query, so it
+    // is asked only about sessions that merged something — while cost, tokens
+    // and the legs themselves come from the full attributed set, because 102
+    // corpus sessions merge nothing and are still real legs.
+    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    expect(row.censusLegs).toBe(1);
+    expect(row.legs.length).toBeGreaterThan(row.censusLegs);
+    expect(row.census.map((c) => c.agentType).sort()).toEqual(["opus-finder", "opus-implementer"]);
+    // ...and the non-merging legs are still in the money.
+    const legsCost = row.legs.reduce((a, l) => a + l.costUSD, 0);
+    expect(row.costUSD).toBeCloseTo(legsCost, 10);
+    expect(row.costUSD).toBeGreaterThan(row.legs.find((l) => l.sessionId === EXEC)!.costUSD);
+  });
+
+  test("NOT ONE PERCENTAGE anywhere in the payload", () => {
+    // `PIPELINE_PRECISION_BAR_MET` says the ledger's compliance numbers may not
+    // be rendered as percentages. This payload stays compatible with that rule
+    // by carrying no ratio at all: a client cannot divide what is not there.
+    const offenders: string[] = [];
+    const walk = (value: unknown, path: string): void => {
+      if (Array.isArray(value)) {
+        value.forEach((v, i) => walk(v, `${path}[${i}]`));
+        return;
+      }
+      if (value && typeof value === "object") {
+        for (const [k, v] of Object.entries(value)) {
+          if (/percent|pct|ratio|share|coverage/i.test(k)) offenders.push(`${path}.${k}`);
+          walk(v, `${path}.${k}`);
+        }
+      }
+    };
+    walk(JSON.parse(JSON.stringify(payload)), "$");
+    expect(offenders).toEqual([]);
+  });
+
+  test("`?since` filters PLANS and leaves every per-plan number whole", () => {
+    const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const windowed = filterPlansSince(payload, since);
+    // The ancient plan's only leg ran 200 days ago: it drops out of a 30-day
+    // window, and so does every backlog plan (no activity is not activity).
+    expect(windowed.plans.map((p) => p.slug)).not.toContain(ANCIENT_SLUG);
+    expect(payload.plans.map((p) => p.slug)).toContain(ANCIENT_SLUG);
+    expect(windowed.since).toBe(since);
+    expect(windowed.totals.plans).toBe(windowed.plans.length);
+    // ...and a plan that IS shown is shown whole — byte for byte the same row.
+    const before = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    const after = windowed.plans.find((p) => p.slug === SLATED_SLUG)!;
+    expect(after).toBe(before);
+  });
+
+  test("`?since` compares INSTANTS, not ISO strings — an expanded year selects nothing", () => {
+    // Called with a RAW string, deliberately: `parsePipelineSince` clamps the
+    // expanded-year form to `9999-12-31T23:59:59.999Z` before either route
+    // reaches this function, so the route path cannot exercise the compare and
+    // a test that went through it would pin the parser instead. This function is
+    // exported and the parser is not its contract.
+    //
+    // ISO 8601's expanded-year form starts with a `+`, which sorts BELOW every
+    // digit, so a string compare read the largest instant JavaScript can
+    // represent as older than every plan in the corpus: the narrowest window
+    // there is returned every row, and `preStandardization` flipped to true on a
+    // window that starts 273 millennia after the rules were standardized.
+    const windowed = filterPlansSince(payload, "+275760-09-13T00:00:00.000Z");
+    expect(payload.plans.length).toBeGreaterThan(0);
+    expect(windowed.plans).toEqual([]);
+    expect(windowed.totals.plans).toBe(0);
+    expect(windowed.preStandardization).toBe(false);
+  });
+
+  test("the memo is one build: two payloads share their rows", () => {
+    // The property the request budget rests on. `payload()` copies the envelope
+    // (so `generatedAt` can move) and hands out the SAME row objects, and
+    // `filterPlansSince` filters them rather than rebuilding.
+    const again = rollup.payload();
+    expect(again.plans[0]).toBe(payload.plans[0]);
+    expect(again.refreshedAt).toBe(payload.refreshedAt);
+    expect(again.refreshMs).toBe(payload.refreshMs);
+    expect(typeof payload.refreshMs).toBe("number");
+  });
+
+  test("no corpus means no rollup — absence is the off switch, not a stale page", () => {
+    const off = new PlanRollupIndex({ muninnUrl: null });
+    off.refresh(store, null);
+    const empty = off.payload();
+    // No `planDir` at all: the feature is off, and the flag says so.
+    expect(empty.configured).toBe(false);
+    expect(empty.plans).toEqual([]);
+    expect(empty.refreshedAt).toBeNull();
+    expect(empty.maxDays).toBe(PLANS_MAX_DAYS);
+    // A CONFIGURED index whose directory is emptied drops what it had, rather
+    // than serving yesterday's plans after the wiki was unmounted.
+    const dropped = new PlanRollupIndex({ planDir });
+    dropped.refresh(store, index.corpus());
+    expect(dropped.payload().plans.length).toBe(7);
+    dropped.refresh(store, null);
+    expect(dropped.payload().plans).toEqual([]);
+    // ...and it still says CONFIGURED, which is the honest report of a plans
+    // directory that has been emptied, renamed or unmounted: the operator sees
+    // "configured, nothing there" rather than "feature off".
+    expect(dropped.payload().configured).toBe(true);
+    expect(dropped.payload().refreshedAt).toBeNull();
+  });
+});
+
+describe("the operator's to-do list, the census fold and the configured flag", () => {
+  // Its own store: these rows change the slated plan's merge and leg counts,
+  // and the describe above pins those.
+  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-2-"));
+  let store: SqliteStore;
+  let index: LivePlanIndex;
+  let payload: PlansPayload;
+
+  beforeAll(() => {
+    store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
+    seedPlanStore(store);
+    seedPlanMerges(store);
+    seedNumberlessMerge(store);
+    seedCensusFoldLegs(store);
+    const planDir = writePlanDir(dir);
+    index = new LivePlanIndex({ planDir, muninnUrl: null });
+    index.refresh(store);
+    const rollup = new PlanRollupIndex({
+      planDir,
+      repoUrls: { [LINKED_REPO]: "RuneLind/claude-usage" },
+    });
+    rollup.refresh(store, index.corpus());
+    payload = rollup.payload();
+  });
+
+  afterAll(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a NUMBERLESS merge is not an unlinked repo — the to-do list stays finishable", () => {
+    // `planPrUrl` returns null for BOTH "no `repoUrls` entry" and "this merge
+    // carries no PR number", and the to-do list conflated them: one bare
+    // `gh pr merge` in a fully configured repo kept that repo on the operator's
+    // list forever, with nothing they could add to clear it.
+    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    const bare = row.prs.find((pr) => pr.prNumber === null)!;
+    expect(bare.repo).toBe(LINKED_REPO);
+    expect(bare.url).toBeNull();
+    // The repo IS configured, so it is NOT on the list...
+    expect(payload.unlinkedRepos).toEqual([UNLINKED_REPO]);
+    // ...and only the merge nothing could link because of CONFIG is counted.
+    expect(payload.totals.unlinkedPrs).toBe(1);
+    // The information is not lost, it is just a different fact.
+    expect(payload.totals.numberlessMerges).toBe(1);
+  });
+
+  test("the folded census keeps `models` most-tokens-first across legs", () => {
+    // `CampaignCensusRow.models` is documented "most tokens first"
+    // (`src/store.ts`). The fold appended each leg's missing models in LEG
+    // order, so a 200-token model from an earlier leg outranked a 2M-token one
+    // from a later leg on the row a page would print.
+    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    const impl = row.census.find((c) => c.agentType === "opus-implementer")!;
+    expect(impl.models.slice(0, 2)).toEqual([CENSUS_BIG_MODEL, CENSUS_SMALL_MODEL]);
+    expect(impl.modelTokens[CENSUS_BIG_MODEL]).toBeGreaterThan(
+      impl.modelTokens[CENSUS_SMALL_MODEL]!,
+    );
+  });
+
+  test("`configured` is the INDEX's flag, not a constant the builder writes", () => {
+    // A `PlanRollupIndex` with no `planDir` that is nevertheless handed a corpus
+    // reported `configured: true` — `buildPlansRollup` hardcoded it — so the
+    // one payload field that says "this host has a plans directory" was a lie
+    // whenever the two were configured apart.
+    const unconfigured = new PlanRollupIndex({ muninnUrl: null });
+    unconfigured.refresh(store, index.corpus());
+    expect(unconfigured.payload().plans.length).toBeGreaterThan(0);
+    expect(unconfigured.payload().configured).toBe(false);
+  });
+});
+
+describe("a refresh that THROWS, and the two queries it should not repeat", () => {
+  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-3-"));
+  let store: SqliteStore;
+  let index: LivePlanIndex;
+  let planDir = "";
+
+  beforeAll(() => {
+    store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
+    seedPlanStore(store);
+    seedPlanMerges(store);
+    planDir = writePlanDir(dir);
+    index = new LivePlanIndex({ planDir, muninnUrl: null });
+    index.refresh(store);
+  });
+
+  afterAll(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** The real store, with one method counted and one made slow or broken. */
+  const spyStore = (over: Partial<PlanRollupStore> = {}): PlanRollupStore & { titleCalls: number } => {
+    const spy = {
+      titleCalls: 0,
+      pipelineLedgerInput: (...a: Parameters<SqliteStore["pipelineLedgerInput"]>) =>
+        store.pipelineLedgerInput(...a),
+      sessionTitles: (ids: string[]) => {
+        spy.titleCalls++;
+        return store.sessionTitles(ids);
+      },
+      planSessionAggregates: (ids: string[]) => store.planSessionAggregates(ids),
+      planDispatches: (ids: string[]) => store.planDispatches(ids),
+      planVerdictTimes: (ids: string[]) => store.planVerdictTimes(ids),
+      campaignUsage: (ids: string[]) => store.campaignUsage(ids),
+      ...over,
+    };
+    return spy as PlanRollupStore & { titleCalls: number };
+  };
+
+  test("a failed refresh SAYS SO instead of advertising the last success", () => {
+    // Swallowing the throw is right — taking the ingest loop down over a stale
+    // rollup is the larger wrong — but the index then kept reporting the last
+    // successful `refreshedAt`/`lastDurationMs`, and the tick log is deduped on
+    // the counts, so a rollup failing every single tick printed NOTHING. The
+    // only evidence was one stderr line an hour of ticks ago.
+    const rollup = new PlanRollupIndex({ planDir });
+    rollup.refresh(store, index.corpus());
+    const good = rollup.payload();
+    expect(rollup.lastError).toBeNull();
+    expect(good.refreshError).toBeNull();
+
+    rollup.refresh(
+      spyStore({
+        campaignUsage: () => {
+          throw new Error("database disk image is malformed");
+        },
+      }),
+      index.corpus(),
+    );
+    expect(rollup.lastError).toContain("database disk image is malformed");
+    // The duration is the honest one: there is no last duration, because the
+    // last refresh did not finish.
+    expect(rollup.lastDurationMs).toBeNull();
+    const stale = rollup.payload();
+    expect(stale.refreshError).toContain("database disk image is malformed");
+    // The rows are still served — a stale page beats a blank one — but nothing
+    // in the payload claims they are fresh.
+    expect(stale.plans.length).toBe(good.plans.length);
+    expect(stale.refreshMs).toBeNull();
+
+    // ...and a refresh that works again clears it.
+    rollup.refresh(store, index.corpus());
+    expect(rollup.lastError).toBeNull();
+    expect(rollup.payload().refreshError).toBeNull();
+  });
+
+  test("`sessionTitles` is asked ONCE per refresh, and `refreshedAt` is stamped when the build ENDS", () => {
+    const spy = spyStore({
+      // 40 ms of build, so "stamped at the start" and "stamped at the end" are
+      // distinguishable instants rather than the same millisecond.
+      planSessionAggregates: (ids: string[]) => {
+        const until = Date.now() + 40;
+        while (Date.now() < until) {
+          /* the build is synchronous; so is this */
+        }
+        return store.planSessionAggregates(ids);
+      },
+    });
+    const rollup = new PlanRollupIndex({ planDir });
+    const startedMs = Date.now();
+    rollup.refresh(spy, index.corpus());
+    const payload = rollup.payload();
+    // Two calls over overlapping id sets is one query too many: the second is a
+    // superset of the first.
+    expect(spy.titleCalls).toBe(1);
+    expect(rollup.lastDurationMs).toBeGreaterThanOrEqual(40);
+    // `refreshedAt` says when the rollup was rebuilt. Stamped at the START it
+    // is off by the build's own duration — the one number it is measured with.
+    expect(Date.parse(payload.refreshedAt!) - startedMs).toBeGreaterThanOrEqual(35);
+  });
+
+  test("the folded `models` breaks a token tie by NAME", () => {
+    // The store's own tiebreak is unreachable through its public API (SQLite's
+    // GROUP BY scan already yields models name-ordered), so THIS is the layer
+    // where a tie is real: the fold's accumulator keys are in leg-encounter
+    // order, and the zeta model arrives a whole leg before the alpha one.
+    // Deleting the name tiebreak from the fold's re-sort must turn this red.
+    const tied = (sid: string, model: string): [string, CampaignUsage] => [
+      sid,
+      {
+        totals: emptyTotals(),
+        census: [
+          {
+            agentType: "opus-implementer",
+            dispatches: 1,
+            models: [model],
+            modelTokens: { [model]: 500 },
+            totalTokens: 500,
+            costUSD: 1,
+          },
+        ],
+      },
+    ];
+    const rollup = new PlanRollupIndex({ planDir });
+    rollup.refresh(
+      spyStore({
+        // PRIOR is the earlier leg of `SLATED_SLUG`, EXEC the later — so the
+        // zeta model enters the accumulator a whole leg before the alpha one.
+        campaignUsage: () =>
+          new Map([tied(PRIOR, "claude-zeta-9"), tied(EXEC, "claude-alpha-9")]),
+      }),
+      index.corpus(),
+    );
+    const row = rollup.payload().plans.find((p) => p.slug === SLATED_SLUG)!;
+    const impl = row.census.find((c) => c.agentType === "opus-implementer")!;
+    expect(impl.modelTokens["claude-zeta-9"]).toBe(impl.modelTokens["claude-alpha-9"]!);
+    expect(impl.models).toEqual(["claude-alpha-9", "claude-zeta-9"]);
+  });
+
+  test("a model literally named `constructor` folds as a NUMBER, not a prototype member", () => {
+    // `modelTokens` keys are transcript-derived model names. On a
+    // prototype-inheriting accumulator, `prev.modelTokens["constructor"] ?? 0`
+    // reads Object's constructor function and the sum concatenates into a
+    // string, silently mis-ranking the model. The fold's `Object.create(null)`
+    // accumulator is the fix; reverting it must turn this red. "constructor"
+    // must first appear in the LATER leg — as an own key from leg 1 even the
+    // broken copy reads a number, and nothing fails.
+    const leg = (sid: string, model: string, tokens: number): [string, CampaignUsage] => [
+      sid,
+      {
+        totals: emptyTotals(),
+        census: [
+          {
+            agentType: "opus-implementer",
+            dispatches: 1,
+            models: [model],
+            modelTokens: { [model]: tokens },
+            totalTokens: tokens,
+            costUSD: 1,
+          },
+        ],
+      },
+    ];
+    const rollup = new PlanRollupIndex({ planDir });
+    rollup.refresh(
+      spyStore({
+        campaignUsage: () =>
+          new Map([leg(PRIOR, "claude-normal-1", 500), leg(EXEC, "constructor", 2_000_000)]),
+      }),
+      index.corpus(),
+    );
+    const row = rollup.payload().plans.find((p) => p.slug === SLATED_SLUG)!;
+    const impl = row.census.find((c) => c.agentType === "opus-implementer")!;
+    expect(typeof impl.modelTokens["constructor"]).toBe("number");
+    expect(impl.modelTokens["constructor"]).toBe(2_000_000);
+    expect(impl.models).toEqual(["constructor", "claude-normal-1"]);
+  });
+});

@@ -100,6 +100,12 @@ import type { ReaperReports } from "./reaper";
 import type { LivePlanIndex } from "./planlive";
 import type { LivePlanStrip } from "./plans";
 import {
+  filterPlansSince,
+  PLANS_DEFAULT_DAYS,
+  PLANS_MAX_DAYS,
+  type PlanRollupIndex,
+} from "./planrollup";
+import {
   agentLiveState,
   agentToolsSinceAnchor,
   agentWindowMs,
@@ -409,6 +415,13 @@ export interface ServerContext {
    * branch on the feature being configured.
    */
   readonly planIndex: LivePlanIndex;
+  /**
+   * The warm plan ROLLUP (`GET /api/plans`), rebuilt on the ingest tick off the
+   * same attribution `planIndex` holds. Always present as an OBJECT — an
+   * unconfigured host gets one whose payload says `configured: false` — so the
+   * route has no branch for the feature being off.
+   */
+  readonly planRollup: PlanRollupIndex;
   applyDerived: (
     rec: HeartbeatRecord,
     next: LiveSessionState,
@@ -1557,8 +1570,19 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // to prevent: sessions scored against gate phrases that did not exist.
         // Clamped rather than 400'd, because `since` is also how a reader asks
         // for "everything you have" and the honest answer to that is the floor.
-        const floorIso = new Date(Date.now() - PIPELINE_MAX_DAYS * 86_400_000).toISOString();
-        if (sinceIso < floorIso) sinceIso = floorIso;
+        //
+        // COMPARED AS INSTANTS, never as strings. ISO 8601's expanded-year form
+        // starts with a `+`, which sorts below every digit, so
+        // `?since=+275760-09-13` — the largest instant JavaScript can represent
+        // — read as older than the floor and got clamped to it: the narrowest
+        // window there is answered with the whole 90 days, which is the exact
+        // inverse of what this clamp is for. `parsePipelineSince` now clamps
+        // that form to `MAX_SORTABLE_ISO` upstream, so nothing can reach this
+        // line with one and it has no test of its own; kept as a `Date.parse`
+        // rather than reverted, because a string compare here would be correct
+        // only for as long as that upstream ceiling holds.
+        const floorMs = Date.now() - PIPELINE_MAX_DAYS * 86_400_000;
+        if (Date.parse(sinceIso) < floorMs) sinceIso = new Date(floorMs).toISOString();
       } else {
         const days = clampInt(q.get("days"), PIPELINE_DEFAULT_DAYS, 1, PIPELINE_MAX_DAYS);
         sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
@@ -1629,6 +1653,68 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         campaigns,
         merges: ledger.merges,
       });
+    },
+  });
+  table.set("/api/plans", {
+    GET: async (req, q) => {
+      // ONE ROW PER PLAN, served from the memo the ingest tick built (see
+      // `src/planrollup.ts`). What this handler does is parse a window, filter
+      // and serialize.
+      //
+      // THE WARM-REQUEST FIGURE, MEASURED ONCE AND QUOTED HERE — `docs/api.md`
+      // and `docs/architecture.md` point at this comment rather than carrying
+      // their own number, because four places had four different ranges.
+      // Re-measured 2026-08-14 over HTTP against the production corpus (178
+      // plans, a 506 KB body, 20 requests through a scratch server on a copy of
+      // the live database): **p50 0.95 ms, p95 1.56 ms, worst 2.54 ms**, against
+      // a 150 ms budget. A `?since` request is cheaper, not dearer: it
+      // serializes fewer rows. It is that cheap
+      // because the memo is handed out by reference and `?since` filters the
+      // rows rather than rebuilding them. What it does NOT do is read the plan
+      // directory, build a ledger, run an `IN`-query or spawn a subprocess; all
+      // four are on the tick, and the first tick is synchronous, before the
+      // first request is served.
+      //
+      // `parsePipelineSince` IS CALLED ONLY WHEN `?since` IS PRESENT, and that
+      // condition is the whole window decision. Its `undefined` branch returns
+      // now − 14 days (`PIPELINE_DEFAULT_DAYS`), so an unconditional call would
+      // silently give this route the pipeline page's fortnight — no error, no
+      // caveat, just a plan list missing every campaign older than the last two
+      // weeks. The absent case takes the FULL CORPUS (`PLANS_DEFAULT_DAYS`,
+      // null), which is the default a page about plans wants: a plan built in
+      // June is exactly the row it exists to show.
+      const sinceParam = q.get("since");
+      let sinceIso: string | null =
+        PLANS_DEFAULT_DAYS === null
+          ? null
+          : new Date(Date.now() - PLANS_DEFAULT_DAYS * 86_400_000).toISOString();
+      if (sinceParam) {
+        try {
+          sinceIso = parsePipelineSince(sinceParam, Date.now());
+        } catch (e) {
+          return json({ error: (e as Error).message }, 400);
+        }
+        // Clamped to this route's OWN ceiling, not `/api/pipeline`'s 90 days:
+        // that clamp exists because ledger VERDICTS are meaningless before the
+        // gate phrases were standardized, and a plan's leg count is not a
+        // verdict. `?since=1970-01-01` is a legitimate way to ask for
+        // everything, and the honest answer to it is the floor the memo covers.
+        //
+        // AS INSTANTS, not as strings — the same defect, the same fix and the
+        // same unreachability as the clamp on `/api/pipeline` above: an
+        // expanded-year `?since=+275760-09-13` sorts BELOW "1" as a string, so
+        // the largest instant there is looked ancient, was clamped to the floor,
+        // and returned the entire corpus. `filterPlansSince` does carry a direct
+        // test of the compare, because it is exported and its callers are not
+        // required to have gone through the parser first.
+        const floorMs = Date.now() - PLANS_MAX_DAYS * 86_400_000;
+        if (Date.parse(sinceIso) < floorMs) sinceIso = new Date(floorMs).toISOString();
+      }
+      // A FILTER OVER THE MEMO, never a rebuild — see `PLANS_WINDOW_CAVEAT`,
+      // which the payload carries so the page can say what the window did rather
+      // than imply that the costs are windowed. They are not: a shown plan is
+      // shown whole.
+      return json(filterPlansSince(ctx.planRollup.payload(), sinceIso));
     },
   });
   table.set("/api/limits", {

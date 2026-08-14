@@ -99,6 +99,43 @@ cp claude-usage.example.json claude-usage.json
   An unresolvable repo is not an error — its merges stay "composed, unconfirmed"
   and the refresh report names it, so that state is never mistaken for
   "we looked and it was not there".
+- `repoUrls` (optional) — repo key → the GitHub **`owner/repo`** its PRs live
+  under, which is the ONLY source of PR links on the plan page (`GET /api/plans`).
+
+  ```json
+  "repoUrls": {
+    "acme-org/acme-platform-e2e": "acme-org/acme-platform-e2e",
+    "/Users/rune/source/private/muninn": "RuneLind/muninn"
+  }
+  ```
+
+  A second map rather than a reuse of `repoPaths`, because that one answers a
+  different question: it resolves a repo key to a **checkout path**, and a PR URL
+  needs a coordinate. Measured 2026-08-14: 55 distinct merge repo keys, only 6 of
+  them already coordinates — the other 49 are paths, 35 naming directories that
+  no longer exist and 3 naming ones that exist without a `.git`. The alternative
+  — asking `git remote get-url` — is a subprocess, which no request or ingest
+  tick is allowed to spawn.
+
+  The **key** is the merge's repo key, canonicalized exactly the way the ledger
+  canonicalizes a merge's repo — `stripWorktree` first, then the `repoPaths`
+  alias map — so all four of these are one key: a checkout path, that path with a
+  trailing slash, a `/.claude/worktrees/<id>` copy of it, and the `owner/repo`
+  coordinate of a repo `repoPaths` aliases. Where two keys name one canonical
+  repo, the entry whose key **is** the canonical key wins (not whichever came
+  first: that made the answer depend on the order the JSON happens to be typed
+  in). The **value** must be `owner/repo` — a URL or a path is refused at load,
+  because it would produce a dead `https://github.com/https://…` href on every PR
+  of that repo.
+
+  A repo with no entry renders an **unlinked PR number**, and that is the
+  expected common case rather than a misconfiguration: the payload lists the
+  repos it could not link (`unlinkedRepos`) so the gap is visible. That list
+  counts only merges that **carry a PR number**, so adding the entries it names
+  empties it; a bare `gh pr merge` with no number is unlinkable whatever the
+  config says and is counted apart (`totals.numberlessMerges`). A guessed
+  `RuneLind/<dirname>` URL is never emitted — a plausible link to somebody
+  else's repository is worse than no link on a page that audits merges.
 - `planDir` (optional) — the mimir `plans/` directory on **this** machine, the
   source of plan files for the plan↔session join (`src/plandir.ts`).
 
