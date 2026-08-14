@@ -1609,9 +1609,29 @@ export type MdBlock =
   | { t: "list"; ordered: boolean; start: number; items: MdSpan[][] }
   /** A fenced block. `lang` is its info string when it had one. */
   | { t: "pre"; v: string; lang?: string }
-  /** A run of `|`-prefixed lines — preformatted, so the columns still line up. */
-  | { t: "table"; v: string }
+  /**
+   * A run of `|`-prefixed lines. `v` is those lines VERBATIM and is always
+   * present; `grid` is present only when the run is actually a table (see
+   * `parseTable`). A run without a delimiter row keeps the old preformatted
+   * rendering, which is the failure mode that cannot hurt: the reader sees
+   * exactly what the model wrote.
+   */
+  | { t: "table"; v: string; grid?: MdTableGrid }
   | { t: "hr" };
+
+/** A column's alignment, from the delimiter row's colons. `null` = unstated. */
+export type MdAlign = "left" | "center" | "right" | null;
+
+/**
+ * A parsed pipe table. Every body row is padded or truncated to `head.length`,
+ * so `align[i]` addresses a column of every row and the renderer never has to
+ * ask whether a cell exists.
+ */
+export interface MdTableGrid {
+  head: MdSpan[][];
+  rows: MdSpan[][][];
+  align: MdAlign[];
+}
 
 /**
  * A URL, balancing ONE level of parentheses.
@@ -1723,6 +1743,153 @@ const MD_ORDERED = /^\s*(\d+)[.)]\s+(.*)$/;
 const MD_HR = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
 /** A table row, recognised by the leading pipe agent tables are always written with. */
 const MD_TABLE = /^\s*\|/;
+/** A delimiter cell: `-`, `--`, `:-`, `-:`, `:-:`. At least one dash, as GFM requires. */
+const MD_DELIM_CELL = /^:?-+:?$/;
+
+/**
+ * The most CELLS a pipe run may become before it is left preformatted.
+ *
+ * `MD_PARSE_MAX` bounds the input in CHARACTERS, and that stopped being enough
+ * the moment rows were padded to the header's width: cell count is
+ * `columns × rows`, which is quadratic in the input, so a 20,000-character
+ * report — exactly at the bound — can ask for millions of cells. Measured on
+ * this box (Bun 1.3.14, M-series): a header of 1,000 empty columns over the
+ * ~7,000 one-pipe lines that fit inside the bound is 7.0M cells and 381 ms in
+ * the parser alone, and 2,000 columns is 8.0M cells and 559 ms. Rendering is
+ * worse — 1M cells took 3.35 s and 2.2 GB of DOM, and the 8M case did not
+ * finish. That is the frozen tab `MD_PARSE_MAX` exists to prevent, arriving by
+ * a route it cannot see.
+ *
+ * 4,096 is 13.6x the largest real table in this corpus. Censused 2026-08-14
+ * over 1,701 transcript files: the AGENT PROSE this renderer actually sees —
+ * narration and reports, not tool output — holds 526 unique pipe runs, of
+ * which 522 (99.2%) become grids; the widest is 9 columns and the biggest 300
+ * cells (p99: 7 columns, 60 cells). So nothing a person has actually written
+ * comes near the budget, and the check is a multiply against a line count
+ * rather than any per-cell work: a run over budget costs nothing before it
+ * falls back.
+ *
+ * PER RUN, NOT PER DOCUMENT, and that is a deliberate limit rather than an
+ * oversight. Packing many budget-sized runs into one report defeats it — the
+ * densest shape found is ~37 columns, where a 19,716-character report (still
+ * inside `MD_PARSE_MAX`) yields 53 grids and 215,710 cells: 15 ms to parse,
+ * 98 ms to build and 439 ms to lay out. Real, but ~6x under the case this
+ * budget exists to stop, and nothing a model writes looks like it. A
+ * per-document counter would be the fix if that ever changes.
+ */
+const MD_TABLE_MAX_CELLS = 4_096;
+
+/**
+ * One `|` row's cells, trimmed, with the outer pipes' empty ends dropped.
+ *
+ * SPLITS ON EVERY UNESCAPED PIPE, INCLUDING INSIDE A CODE SPAN, which is GFM's
+ * rule and not an oversight: GFM says a pipe is escaped with `\|` "including
+ * inside other inline spans", and the cell split happens BEFORE any inline
+ * parse. Being code-span-aware instead reads better on `` `a|b` `` and then
+ * fails hard on the far commoner input — a cell holding ONE backtick, where the
+ * span never closes and every remaining pipe on the line is swallowed into a
+ * single cell. Splitting first has no such cliff, and it is what the model was
+ * writing for.
+ */
+function splitRow(line: string): string[] {
+  const cells: string[] = [];
+  let cur = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    // `\|` is a literal pipe in the cell. Every OTHER backslash is left alone —
+    // agent prose is full of Windows paths and regexes, and consuming their
+    // backslashes here would silently rewrite the text.
+    if (ch === "\\" && line[i + 1] === "|") {
+      cur += "|";
+      i++;
+      continue;
+    }
+    // A BACKSLASH PAIR, consumed together so the second one cannot escape the
+    // pipe after it: in `x\\| y` the `|` is a REAL cell boundary, where
+    // pairing-blind code had the second `\` eat it and merge two cells into
+    // one. Both characters are KEPT, per the rule above that every backslash
+    // other than `\|` is left exactly as written — resolving `\\` to one `\`
+    // would be inline-escape handling, which this parser does nowhere else.
+    if (ch === "\\" && line[i + 1] === "\\") {
+      cur += "\\\\";
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur);
+  // The leading and trailing pipes each manufacture one empty cell. Dropped by
+  // POSITION and only when empty, so a genuinely blank first column survives as
+  // long as the row was written with its outer pipes (which is how every table
+  // in this corpus is written).
+  if (cells.length > 1 && cells[0]!.trim() === "") cells.shift();
+  if (cells.length > 1 && cells[cells.length - 1]!.trim() === "") cells.pop();
+  return cells.map((c) => c.trim());
+}
+
+/**
+ * A `|` run as a grid, or `undefined` when it is not a table after all.
+ *
+ * THE DELIMITER ROW IS WHAT MAKES IT A TABLE, and its column count must match
+ * the header's — both are GFM's rules, and both are here for the same practical
+ * reason: agent prose contains plenty of pipe-prefixed text that is not tabular
+ * (an ASCII diagram, a shell pipeline pasted one command per line, a wrapped
+ * log). Rendering those as a one-column table would be strictly worse than the
+ * preformatted block they get today, so the fallback stays.
+ */
+function parseTable(lines: readonly string[]): MdTableGrid | undefined {
+  if (lines.length < 2) return undefined;
+  const head = splitRow(lines[0]!);
+  const delim = splitRow(lines[1]!);
+  if (delim.length !== head.length) return undefined;
+  if (!delim.every((c) => MD_DELIM_CELL.test(c))) return undefined;
+  // A HEADER THAT IS ITSELF A DELIMITER ROW is ASCII art, not a table — a box
+  // drawn with `|-----|-----|` twice over would otherwise render as a table
+  // whose column names are runs of dashes.
+  if (head.every((c) => MD_DELIM_CELL.test(c))) return undefined;
+  // BEFORE any `parseInline`, so an over-budget run costs one multiply rather
+  // than the millions of cells it asked for.
+  if (head.length * (lines.length - 1) > MD_TABLE_MAX_CELLS) return undefined;
+  const align = delim.map((c): MdAlign => {
+    const l = c.startsWith(":");
+    const r = c.endsWith(":");
+    return l && r ? "center" : r ? "right" : l ? "left" : null;
+  });
+  // PADDED to the header's width — a short row gets empty cells, per GFM,
+  // because a ragged <tr> makes the browser shift every later column left and
+  // one typo'd row would silently misalign the table under it.
+  //
+  // BUT AN OVERFLOW THAT WOULD DELETE TEXT SENDS THE WHOLE RUN BACK TO
+  // PREFORMATTED, and this is the one place this parser departs from GFM on
+  // purpose. GFM drops a long row's excess cells. Here the excess is not noise:
+  // the split is code-span-blind (see `splitRow`), so a cell holding `` `a|b` ``
+  // over-splits and the "excess" is real report text. Dropping it would delete
+  // characters off the screen — which this renderer never does, and which the
+  // preformatted block it replaced never did either. Measured on the real
+  // corpus (~/.claude/projects): 4 distinct runs take this path, every one of
+  // them from a code-span pipe, and each would otherwise have lost text AND
+  // shifted its remaining cells under the wrong headers. A count that grows
+  // with the corpus, not a constant — one of the four is the transcript of the
+  // session that wrote this line.
+  //
+  // Scoped to overflow that is actually LOSSY: trailing empty cells (a row
+  // written `| a | b ||`) truncate silently, since dropping "" deletes nothing.
+  const rows: MdSpan[][][] = [];
+  for (const line of lines.slice(2)) {
+    const cells = splitRow(line);
+    if (cells.length > head.length && cells.slice(head.length).some((c) => c !== ""))
+      return undefined;
+    cells.length = Math.min(cells.length, head.length);
+    while (cells.length < head.length) cells.push("");
+    rows.push(cells.map((c) => parseInline(c)));
+  }
+  return { head: head.map((c) => parseInline(c)), rows, align };
+}
 
 /**
  * Agent prose (a narration line, a final report) as a flat block list.
@@ -1771,7 +1938,9 @@ export function parseMarkdown(src: string): MdBlock[] {
   };
   const flushTable = (): void => {
     if (!table) return;
-    out.push({ t: "table", v: table.join("\n") });
+    const v = table.join("\n");
+    const grid = parseTable(table);
+    out.push(grid ? { t: "table", v, grid } : { t: "table", v });
     table = null;
   };
   for (const raw of src.split("\n")) {
@@ -1798,11 +1967,12 @@ export function parseMarkdown(src: string): MdBlock[] {
       continue;
     }
     if (MD_TABLE.test(line)) {
-      // A `|`-prefixed run, held as ONE preformatted block. Not parsed into a
-      // <table>: the header/alignment row is a grammar of its own and the sheet
-      // has no use for the cells. Rendered monospace and line-preserving it at
-      // least still lines up, where a joined paragraph made the zero-tool
-      // acceptance agent's table an unreadable run-on.
+      // A `|`-prefixed run, collected as ONE block and parsed in `flushTable`
+      // — which needs the whole run, since the SECOND line is what decides
+      // whether this is a table at all. A run with a delimiter row becomes a
+      // grid; one without keeps the preformatted rendering this block had
+      // before tables were parsed, which is still the right answer for the
+      // pipe-prefixed prose that is not tabular.
       flushPara();
       flushList();
       (table ??= []).push(line);

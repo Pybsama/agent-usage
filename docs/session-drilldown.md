@@ -287,8 +287,8 @@ Narration lines and the report card are rendered **markdown** — headings (four
 levels, four sizes), bold and italics (with markdown's tight-flanking rule, so
 `2 ** 3 ** 4` is arithmetic), inline code, fenced code with its info string kept,
 bullet and numbered lists that count from their own first number, links, pipe
-tables held preformatted so their columns still line up, and `---` rules. Single
-newlines inside a paragraph are KEPT as line breaks rather than folded into
+tables, and `---` rules. Single newlines inside a paragraph are KEPT as line
+breaks rather than folded into
 spaces, because a bare list of file paths is the commonest shape in this corpus
 and markdown's own rule collapses it onto one line. There is no markdown-to-HTML
 step anywhere in this app and there must not be: transcript prose is untrusted,
@@ -303,6 +303,46 @@ excluding `[` is what took a 100k-bracket report from a 5.4-second frozen tab to
 2.9 ms — and past 20,000 characters the renderer stops parsing and prints the
 tail verbatim, so a 100k report is bounded work on the main thread and still
 loses not one character.
+
+**A pipe table becomes a real table** — cells inline-parsed like any other
+prose, so code spans, bold and links work inside them, and the delimiter row's
+colons set per-column alignment. What makes it a table is that delimiter row,
+with a column count matching the header's: both are GFM's rules, and both are
+what keeps the pipe-prefixed prose that is *not* tabular (an ASCII diagram, a
+pasted shell pipeline) out of a bogus one-column table — such a run keeps the
+preformatted rendering tables used to get. A short row is padded to the header's
+width, since a ragged `<tr>` silently shifts every column under it. The split is
+on unescaped `|` and happens *before* any inline parse, which is GFM's rule and
+deliberately not code-span-aware: a cell holding one unbalanced backtick would
+otherwise swallow the rest of the line.
+
+**Nothing is ever deleted to make a row fit**, and this is the one place the
+parser departs from GFM on purpose. GFM drops a long row's excess cells; here
+the excess is not noise, because that code-span-blind split means a cell holding
+`` `a|b` `` over-splits and the "excess" is real report text. So a row that
+overflows *lossily* sends the whole run back to preformatted — measured over the
+real corpus (1,701 transcript files; 526 unique pipe runs in agent prose, of
+which 522 become grids), 4 distinct runs take that path, every one from a
+code-span pipe, and each would otherwise have lost characters **and** shifted
+its remaining cells under the wrong headers — a count that grows with the
+corpus rather than a constant. A trailing *empty* overflow cell
+still truncates, because dropping `""` deletes nothing. A run is also left
+preformatted past a 4,096-cell budget: `MD_PARSE_MAX` bounds characters, but
+padding rows to the header's width makes cell count `columns × rows`, which is
+quadratic — a 20,000-character report can ask for 7M cells and 381 ms in the
+parser alone. The budget is 13.6× the largest real table in the corpus (widest 9
+columns, biggest 300 cells).
+
+Note that the sheet's own data tables own the bare `table`/`th`/`td`/`tbody tr`
+selectors, so the markdown table's rules exist largely to *cancel* them — the
+header prints the model's own case rather than the data tables' caps and stays
+selectable (the base rule's `user-select: none` dropped the header row out of
+anything you copied), the table sizes to its content so a wide one can actually
+scroll in its wrapper, and neither the header nor a row claims with a cursor to
+be a control it is not. `test/stylesheet.test.ts` pins each of those. They are
+easy to miss because they are not written in the table's own rules at all —
+they arrive from bare-element selectors elsewhere in the sheet, which no
+structural guard can see and only loading the page catches.
 
 **The ribbon** is the strip under that header: one tick per step across the
 sheet's full width, coloured by what KIND of work it was (narration, bash,

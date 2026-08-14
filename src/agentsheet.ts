@@ -50,6 +50,7 @@ import {
   type Chapter,
   type ChapterStep,
   type MdSpan,
+  type MdTableGrid,
   type PromptWindow,
   type RowEffort,
 } from "./format";
@@ -541,8 +542,12 @@ export function renderMarkdown(src: string): DocumentFragment {
       frag.append(el("hr", { class: "md-hr" }));
       continue;
     }
+    if (b.t === "table" && b.grid) {
+      frag.append(renderTable(b.grid));
+      continue;
+    }
     if (b.t === "pre" || b.t === "table") {
-      const pre = el("pre", { class: b.t === "table" ? "md-pre md-table" : "md-pre" }, b.v);
+      const pre = el("pre", { class: b.t === "table" ? "md-pre md-pipes" : "md-pre" }, b.v);
       // The fence's info string, as an ATTRIBUTE the stylesheet prints in the
       // corner (`content: attr(data-lang)`). An attribute rather than a node so
       // it cannot be selected into a copy of the code, and CSS `content` renders
@@ -579,6 +584,46 @@ export function renderMarkdown(src: string): DocumentFragment {
 }
 
 const MD_HEADING_TAG = { 1: "h3", 2: "h4", 3: "h5", 4: "h6", 5: "h6", 6: "h6" } as const;
+
+/** A column's alignment as a CLASS, never an inline style — see `renderTable`. */
+const MD_ALIGN_CLASS = { left: "", center: " md-al-c", right: " md-al-r" } as const;
+
+/**
+ * A parsed pipe table as a real `<table>`, wrapped in its own scroller.
+ *
+ * THE WRAPPER IS LOAD-BEARING, not decoration: the sheet's report card is a
+ * fixed-width column with `overflow: hidden` (the same clip that ate a 228-char
+ * path — see `.md` in the stylesheet), and a table is the one block here whose
+ * min-content width can exceed it without any single long word in it. Scrolling
+ * the wrapper keeps the overflow reachable; scrolling the card would move the
+ * prose too.
+ *
+ * CELLS ARE SPAN RUNS, so `appendSpans` renders them and the file's standing
+ * invariant carries over unchanged: a cell holding `<script>` arrives as eight
+ * characters, because nothing here has a markup path either.
+ */
+function renderTable(grid: MdTableGrid): HTMLElement {
+  const table = el("table", { class: "md-table" });
+  const headRow = el("tr", {});
+  for (const [i, cell] of grid.head.entries()) {
+    const th = el("th", { class: `md-th${MD_ALIGN_CLASS[grid.align[i] ?? "left"]}` });
+    appendSpans(th, cell);
+    headRow.append(th);
+  }
+  table.append(el("thead", {}, headRow));
+  const body = el("tbody", {});
+  for (const cells of grid.rows) {
+    const tr = el("tr", {});
+    for (const [i, cell] of cells.entries()) {
+      const td = el("td", { class: `md-td${MD_ALIGN_CLASS[grid.align[i] ?? "left"]}` });
+      appendSpans(td, cell);
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+  table.append(body);
+  return el("div", { class: "md-tablewrap" }, table);
+}
 
 /** One block's inline runs, appended in order. Text arrives as text nodes. */
 function appendSpans(node: HTMLElement, spans: readonly MdSpan[]): void {

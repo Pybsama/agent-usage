@@ -2050,13 +2050,156 @@ describe("parseMarkdown", () => {
 
   // --- P6: tables and rules ---------------------------------------------------
 
-  test("a run of pipe rows is ONE preformatted block, line structure intact", () => {
+  /**
+   * A cell's spans as their literal texts — every span's `v` is marker-free by
+   * type, so this reads a cell without caring which spans it decomposed into.
+   * An EMPTY cell is `[]` and not `[""]`, which is how a padded row shows up.
+   */
+  const spansOf = (cell: readonly MdSpan[]): string[] => cell.map((s) => s.v);
+
+  test("a run of pipe rows is ONE block, parsed into a grid, source kept verbatim", () => {
     const src = "| Fil | Endring |\n|---|---|\n| format.ts | parser |\n| server.ts | css |";
     const blocks = parseMarkdown("before\n\n" + src + "\n\nafter");
     expect(blocks.map((b) => b.t)).toEqual(["p", "table", "p"]);
-    // Verbatim, so the columns still line up — where joining them into a
-    // paragraph made the zero-tool acceptance agent's table a run-on.
-    expect(blockText(blocks[1]!)).toBe(src);
+    const t = blocks[1] as Extract<MdBlock, { t: "table" }>;
+    // `v` survives the parse: it is what the renderer prints when there is no
+    // grid, and it is what `blockText` answers with either way.
+    expect(blockText(t)).toBe(src);
+    expect(t.grid!.head.map(spansOf)).toEqual([["Fil"], ["Endring"]]);
+    expect(t.grid!.rows.map((r) => r.map(spansOf))).toEqual([
+      [["format.ts"], ["parser"]],
+      [["server.ts"], ["css"]],
+    ]);
+  });
+
+  test("cells are INLINE-parsed, and the delimiter row's colons set alignment", () => {
+    const [t] = parseMarkdown("| a | b | c |\n| :-- | :-: | --: |\n| `x` | **y** | [p](https://e.test/p) |") as [
+      Extract<MdBlock, { t: "table" }>,
+    ];
+    expect(t.grid!.align).toEqual(["left", "center", "right"]);
+    // A cell is a span run, not a string — this is what lets the renderer reuse
+    // `appendSpans` and get code, bold and links inside cells for free.
+    const [code, bold, link] = t.grid!.rows[0]!;
+    expect(code![0]).toEqual({ t: "code", v: "x" });
+    expect(bold![0]!.t).toBe("strong");
+    expect(link![0]).toEqual({ t: "link", v: "p", href: "https://e.test/p" });
+  });
+
+  test("a pipe run WITHOUT a delimiter row is not a table — it stays preformatted", () => {
+    // The guard that keeps an ASCII diagram or a pasted shell pipeline from
+    // rendering as a bogus one-column table.
+    const src = "| just | some | pipes |\n| more | pipes | here |";
+    const [t] = parseMarkdown(src) as [Extract<MdBlock, { t: "table" }>];
+    expect(t.t).toBe("table");
+    expect(t.grid).toBeUndefined();
+    expect(blockText(t)).toBe(src);
+    // Same refusal when the delimiter row's width disagrees with the header's,
+    // which is GFM's rule and here catches a hand-edited table mid-typo.
+    const [narrow] = parseMarkdown("| a | b |\n|---|\n| 1 | 2 |") as [Extract<MdBlock, { t: "table" }>];
+    expect(narrow.grid).toBeUndefined();
+  });
+
+  test("a SHORT body row is padded to the header's width", () => {
+    const [t] = parseMarkdown("| a | b |\n|---|---|\n| 1 |\n| 1 | 2 |") as [
+      Extract<MdBlock, { t: "table" }>,
+    ];
+    // Every row is exactly as wide as the header, so `align[i]` addresses a
+    // column of all of them and a typo'd row cannot shift the ones below it.
+    expect(t.grid!.rows.map((r) => r.length)).toEqual([2, 2]);
+    expect(t.grid!.rows.map((r) => r.map(spansOf))).toEqual([
+      [["1"], []],
+      [["1"], ["2"]],
+    ]);
+  });
+
+  test("an overflow row that would LOSE text falls back — nothing is ever deleted", () => {
+    // THE REAL CORPUS CASE, verbatim from an agent report on this box: the
+    // status cell holds `|| undefined` in a code span, the code-span-blind
+    // split makes five cells out of three, and truncating to the header's
+    // width deleted "| undefined` on all five facets" off the screen.
+    const src = "| # | Item | Status |\n|---|---|---|\n| 6 | Empty `kind=` | done — `|| undefined` on all five facets |";
+    const [t] = parseMarkdown(src) as [Extract<MdBlock, { t: "table" }>];
+    expect(t.grid).toBeUndefined();
+    // Every character still on screen, which is the invariant that outranks
+    // GFM's drop-the-excess rule here.
+    expect(blockText(t)).toBe(src);
+    // The table above the bad row is not special-cased away either — the whole
+    // run goes back to preformatted, exactly as it rendered before tables were
+    // parsed at all.
+    expect(blockText(t)).toContain("| # | Item | Status |");
+  });
+
+  test("but a trailing EMPTY overflow cell truncates, because dropping it loses nothing", () => {
+    const [t] = parseMarkdown("| a | b |\n|---|---|\n| 1 | 2 ||") as [
+      Extract<MdBlock, { t: "table" }>,
+    ];
+    expect(t.grid!.rows.map((r) => r.map(spansOf))).toEqual([[["1"], ["2"]]]);
+  });
+
+  test("a cell-count blowup falls back instead of asking for millions of cells", () => {
+    // `MD_PARSE_MAX` bounds CHARACTERS; padding rows to the header's width made
+    // cell count `columns x rows`, which is quadratic in the input — so a
+    // report exactly at the character bound could still ask for 8M cells (381ms
+    // in the parser, 2.2GB of DOM at 1M cells). The budget is checked before
+    // any `parseInline`, so the refusal is a multiply.
+    const cols = 1000;
+    const src =
+      "|" + " |".repeat(cols) + "\n|" + "---|".repeat(cols) + "\n" + "|\n".repeat(20_000);
+    const t = performance.now();
+    const blocks = parseMarkdown(src.slice(0, MD_PARSE_MAX));
+    const ms = performance.now() - t;
+    expect(blocks.every((b) => b.t !== "table" || b.grid === undefined)).toBe(true);
+    // Was 381ms unguarded, on this box.
+    expect(ms).toBeLessThan(60);
+  });
+
+  test("the budget is nowhere near any real table — the widest in the corpus still parses", () => {
+    // Censused 2026-08-14 over 1,701 transcript files: 526 unique pipe runs in
+    // agent prose, widest 9 columns, biggest 300 cells. Both of these are at or
+    // above that and still grids, so the guard cannot be silently eating real
+    // tables.
+    const wide = "|" + " h |".repeat(9) + "\n|" + "---|".repeat(9) + "\n" +
+      ("|" + " v |".repeat(9) + "\n").repeat(30);
+    const [w] = parseMarkdown(wide) as [Extract<MdBlock, { t: "table" }>];
+    expect(w.grid!.head.length).toBe(9);
+    expect(w.grid!.rows.length).toBe(30);
+    const tall = "| a | b | c |\n|---|---|---|\n" + "| 1 | 2 | 3 |\n".repeat(200);
+    const [t] = parseMarkdown(tall) as [Extract<MdBlock, { t: "table" }>];
+    expect(t.grid!.rows.length).toBe(200);
+  });
+
+  test("a header that is itself a delimiter row is ASCII art, not a table", () => {
+    const [t] = parseMarkdown("|-----|-----|\n|-----|-----|\n|  a  |  b  |") as [
+      Extract<MdBlock, { t: "table" }>,
+    ];
+    expect(t.grid).toBeUndefined();
+  });
+
+  test("an escaped BACKSLASH does not escape the pipe after it", () => {
+    // `x\\| y` is a literal backslash and then a real cell boundary. Pairing
+    // blind, the second `\` ate the `|` and merged two cells into one.
+    const [t] = parseMarkdown("| a | b | c |\n|---|---|---|\n| x\\\\| y | z |") as [
+      Extract<MdBlock, { t: "table" }>,
+    ];
+    expect(t.grid!.rows[0]!.map(spansOf)).toEqual([["x\\\\"], ["y"], ["z"]]);
+  });
+
+  test("an escaped pipe is content; an unescaped one splits even inside a code span", () => {
+    const [t] = parseMarkdown("| a | b |\n|---|---|\n| x \\| y | `p\\|q` |") as [
+      Extract<MdBlock, { t: "table" }>,
+    ];
+    expect(t.grid!.rows[0]!.map(spansOf)).toEqual([["x | y"], ["p|q"]]);
+    // GFM splits the row BEFORE any inline parse, so an unescaped pipe inside
+    // backticks is a cell boundary. Asserted because the tempting alternative —
+    // a code-span-aware split — swallows the rest of the line whenever a cell
+    // holds one unbalanced backtick, which is the far commoner input. Given a
+    // header wide enough to hold the pieces, the split is what the reader sees;
+    // when it is NOT wide enough the run falls back rather than lose the tail
+    // (see the overflow test below).
+    const [bare] = parseMarkdown("| a | b | c |\n|---|---|---|\n| `p|q` | z |") as [
+      Extract<MdBlock, { t: "table" }>,
+    ];
+    expect(bare.grid!.rows[0]!.map(spansOf)).toEqual([["`p"], ["q`"], ["z"]]);
   });
 
   test("--- alone on a line is a rule, not a heading underline or a bullet", () => {

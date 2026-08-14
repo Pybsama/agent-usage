@@ -472,8 +472,11 @@ export const stylesheet = `
      or a 40-file list is taller than the viewport, so each gets its own
      max-height + overflow-y rather than being clipped by the sticky box. Two
      bounded rail scrollers beside the body's, and no third: nothing INSIDE the
-     feed scrolls (the one exception is a fetched call's output, .step-expand
-     .md-pre, which can be 100k characters on its own). */
+     feed scrolls VERTICALLY (the one exception is a fetched call's output,
+     .step-expand .md-pre and .step-expand .md-tablewrap, which can be 100k
+     characters on its own). A markdown table's wrapper scrolls HORIZONTALLY
+     wherever it appears, which is a different axis and does not move the
+     reader's place in the feed. */
   .agent-detail.story-layout { max-width: 1500px; }
   .story { display: grid; grid-template-columns: 190px minmax(0, 1fr) 270px;
     gap: 0 24px; }
@@ -561,8 +564,13 @@ export const stylesheet = `
   /* The ONE exception to "the body is the only scroller": a fetched call carries
      up to 100k chars of input and 100k of result, and letting a single grep dump
      push 30 screens between two step rows loses the run entirely. Bounded here
-     and nowhere else — the report card's own fences flow with the body. */
-  .step-expand .md-pre { max-height: 320px; overflow-y: auto; }
+     and nowhere else — the report card's own fences flow with the body.
+     THE TABLE WRAPPER IS ON THIS RULE FOR THE SAME REASON AND BY A DIFFERENT
+     ROUTE: a pipe run used to be a 'pre.md-pre' and so was clamped by this
+     selector for free. As a real table it is a 'div.md-tablewrap' with no
+     'md-pre' anywhere on it, and a 60-row table in an expanded Log step
+     measured 1720px unbounded where the same rows as a 'pre' measured 320px. */
+  .step-expand .md-pre, .step-expand .md-tablewrap { max-height: 320px; overflow-y: auto; }
   /* The report card: pinned at the top of the feed, clamped by HEIGHT rather
      than by characters — cutting rendered markdown at 2,000 source chars cuts
      inside fenced blocks, and a fence that never closes swallows the rest. */
@@ -634,7 +642,8 @@ export const stylesheet = `
      column from being pushed wide by a single path. */
   .md { font-size: 13.5px; line-height: 1.6; overflow-wrap: anywhere; }
   .md p { margin: 0 0 9px; }
-  .md p:last-child, .md .md-list:last-child, .md .md-pre:last-child { margin-bottom: 0; }
+  .md p:last-child, .md .md-list:last-child, .md .md-pre:last-child,
+    .md .md-tablewrap:last-child { margin-bottom: 0; }
   /* #-###### land as h3-h6 (the sheet's own h2 is the dialog's heading), so the
      sizes are restated here rather than inherited from the document's scale.
      FOUR DISTINCT SIZES: every level below ## used to render as one h5, which
@@ -669,13 +678,61 @@ export const stylesheet = `
     color: var(--muted); background: var(--panel2);
     border-radius: 0 5px 0 5px; pointer-events: none; }
   .md-pre[data-lang] { padding-top: 15px; }
-  /* A pipe table, held preformatted so its columns still line up. Not a code
-     block: no fence, no background, just the monospace and the line breaks that
-     make it readable at all. */
-  .md-table { background: none; border-style: dashed; overflow-x: auto;
+  /* A pipe run that is NOT a table (no delimiter row), held preformatted so its
+     columns still line up. Not a code block: no fence, no background, just the
+     monospace and the line breaks that make it readable at all. */
+  .md-pipes { background: none; border-style: dashed; overflow-x: auto;
     white-space: pre; overflow-wrap: normal; }
+  /* A real pipe table. THE WRAPPER SCROLLS, NOT THE TABLE: a table's own
+     'overflow' is ignored (it is not a block container), so the scroller has to
+     be a box around it — without one, a wide table pushed the report card's
+     grid column wide instead of scrolling, and the card's own 'overflow:
+     hidden' then clipped the right-hand columns away. */
+  .md-tablewrap { overflow-x: auto; margin: 0 0 9px; }
+  /* EVERY DECLARATION HERE UNDOES A BASE RULE, and each one was visible on the
+     page rather than deducible from this file — the dashboard's own data tables
+     own bare 'table', 'th', 'td' and 'tbody tr' selectors (see the top of this
+     sheet), and a markdown table is not one of those. In particular:
+       * 'width: auto' against 'table { width: 100% }'. The base rule pins the
+         table to its container, so it can never overflow and the wrapper's
+         scroller can never fire; cells compress and prose wraps instead. With
+         'auto' a small table stays small, a prose table fills and wraps, and
+         one whose min-content genuinely exceeds the card overflows into the
+         scroller — which is the behaviour the wrapper exists for.
+       * 'margin: 0' against 'table { margin-top: 8px }', which stacked on top
+         of the wrapper's own bottom margin. */
+  .md .md-table { border-collapse: collapse; font-size: 12px; width: auto; margin: 0; }
+  /* 'normal', against the '.md' default of 'anywhere': inside a cell, breaking
+     mid-word to satisfy a narrow column makes a table that is technically
+     narrower and unreadable. The wrapper above is what handles the width. */
+  .md .md-th, .md .md-td { border: 1px solid var(--border); padding: 4px 9px;
+    text-align: left; vertical-align: top; overflow-wrap: normal; }
+  /* 'text-transform: none' and 'color: inherit' undo the base 'th' rule, and
+     they are CORRECTNESS rather than taste: this cell holds the model's own
+     words, and the base rule renders 'Mutation' as 'MUTATION' — which also
+     mangles the identifiers and code spans that agent tables put in a header.
+     The sheet prints prose as written; that is the whole contract of the
+     markdown renderer feeding it. */
+  /* 'user-select: auto' is on this list for the same reason as the rest, and it
+     is the one whose absence is invisible until someone copies: the base rule
+     turns selection off so a sortable data-table header does not select on
+     drag, and with it inherited, selecting a report's table and pasting it gave
+     the body rows with NO column names. */
+  .md .md-th { font-weight: 650; background: var(--panel2); white-space: nowrap;
+    color: inherit; font-size: 12px; text-transform: none; letter-spacing: normal;
+    user-select: auto; }
+  /* NOT A CONTROL. The base 'th' and 'tbody tr' rules give a pointer cursor and
+     a hover highlight because the dashboard's tables are sortable and their
+     rows navigate; a table inside a report is text, and both promise a click
+     that does nothing. Same fix, and the same reason, as '.pipe-table th'. */
+  .md .md-th, .md .md-table tbody tr { cursor: default; }
+  .md .md-table tbody tr:hover { background: none; }
+  /* The delimiter row's colons, as classes rather than inline styles — the
+     renderer sets no 'style' attribute anywhere, and this keeps it that way. */
+  .md .md-al-c { text-align: center; }
+  .md .md-al-r { text-align: right; }
   /* Past MD_PARSE_MAX the tail is printed rather than parsed. Same treatment as
-     the table: the text is all there, it simply has no markup applied. */
+     .md-pipes above: the text is all there, it simply has no markup applied. */
   .md-tail { background: none; border-style: dashed; }
   .md pre code, .md-pre code { background: none; padding: 0; }
   /* --- The right rail's standing facts ------------------------------------ */
@@ -831,7 +888,8 @@ export const stylesheet = `
      25,700-char report a 540px porthole inside a 770px box that had nothing to
      scroll, and every "show more" reset the INNER scroller, losing the reader's
      place. (The other exception is a fetched call's output, .step-expand
-     .md-pre, which can be 100k characters on its own.) */
+     .md-pre and .step-expand .md-tablewrap, which can be 100k characters on
+     its own.) */
   .sheet-body .prompt-body { max-height: none; overflow: visible; }
   /* Centred, not left-pinned: the sheet is 95vw, so at 1500px the 900px column
      sat against the left edge under 511px of dead margin. */

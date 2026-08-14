@@ -9324,9 +9324,10 @@ describe("the subagent sheet", () => {
     const ols = [...host.querySelectorAll("ol")];
     expect(ols.map((o) => o.getAttribute("start"))).toEqual([null, "2"]);
 
-    // P6 — a pipe table is preformatted, and `---` is a rule.
+    // P6 — a pipe table is a real table, and `---` is a rule.
     host.replaceChildren(sheet.renderMarkdown("| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n\ntail"));
-    expect(host.querySelector("pre.md-table")!.textContent).toBe("| a | b |\n|---|---|\n| 1 | 2 |");
+    expect(host.querySelectorAll("table.md-table th").length).toBe(2);
+    expect([...host.querySelectorAll("table.md-table td")].map((n) => n.textContent)).toEqual(["1", "2"]);
     expect(host.querySelectorAll("hr.md-hr").length).toBe(1);
 
     // P7 — four levels are four tags, and a fence's info string survives.
@@ -9341,6 +9342,53 @@ describe("the subagent sheet", () => {
     lf.append(sheet.renderMarkdown("## Head\n\n- one\n- two"));
     host.replaceChildren(sheet.renderMarkdown("## Head\r\n\r\n- one\r\n- two"));
     expect(host.innerHTML).toBe(lf.innerHTML);
+  });
+
+  test("a table's cells keep their inline markup, their alignment and their scroller", () => {
+    const host = document.createElement("div");
+    host.append(
+      sheet.renderMarkdown(
+        "| Mutation | Result |\n| :-- | --: |\n| `x` → `y` | **1 fail** |\n| drop the guard | **3 fail** |",
+      ),
+    );
+    // The wrapper, not the table, is what scrolls — a <table> ignores its own
+    // `overflow`, so without this box a wide table pushes the card's column
+    // wide and the card's `overflow: hidden` clips the right-hand columns.
+    expect(host.querySelector(".md-tablewrap > table.md-table")).not.toBeNull();
+    // Cells are span runs through `appendSpans`, so code and bold work inside
+    // them — which is the whole point: the mutation matrix that prompted this
+    // is nothing but code spans and bold verdicts.
+    expect([...host.querySelectorAll("td code")].map((n) => n.textContent)).toEqual(["x", "y"]);
+    expect([...host.querySelectorAll("td strong")].map((n) => n.textContent)).toEqual([
+      "1 fail",
+      "3 fail",
+    ]);
+    // Alignment rides on CLASSES. The renderer sets no `style` attribute
+    // anywhere in the sheet and this is the one block that was tempted to.
+    const cells = [...host.querySelectorAll("tbody tr:first-child td")];
+    expect(cells.map((n) => n.className)).toEqual(["md-td", "md-td md-al-r"]);
+    expect(host.querySelectorAll("[style]").length).toBe(0);
+  });
+
+  test("a table cell cannot smuggle markup — the same contract every other block holds", () => {
+    const host = document.createElement("div");
+    host.append(sheet.renderMarkdown("| a | b |\n|---|---|\n| <script>x</script> | <img onerror=y> |"));
+    const tds = [...host.querySelectorAll("td")];
+    // Text nodes, and eight characters of `<script>` on screen. Asserted on the
+    // TABLE path specifically because it is the newest way into `appendSpans`.
+    expect(tds.map((n) => n.textContent)).toEqual(["<script>x</script>", "<img onerror=y>"]);
+    expect(host.querySelector("script")).toBeNull();
+    expect(host.querySelector("img")).toBeNull();
+  });
+
+  test("a pipe run that is not a table still renders preformatted, columns intact", () => {
+    const host = document.createElement("div");
+    const src = "| just | some | pipes |\n| more | pipes | here |";
+    host.append(sheet.renderMarkdown(src));
+    expect(host.querySelector("table")).toBeNull();
+    // `md-pipes`, the class the old `md-table` became when `md-table` moved to
+    // the real table. Same dashed, monospace, line-preserving treatment.
+    expect(host.querySelector("pre.md-pipes")!.textContent).toBe(src);
   });
 
   test("P1: a huge report is parsed to a bound and its tail printed verbatim", () => {

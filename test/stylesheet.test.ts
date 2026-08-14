@@ -991,3 +991,93 @@ describe("classes the series panel's chrome emits exist as rules", () => {
     ).toBe(true);
   });
 });
+
+/**
+ * The markdown table's rules against the sheet's OWN bare-element rules.
+ *
+ * NONE OF THESE WERE DEDUCIBLE FROM THE FILE, and that is why they are pinned.
+ * The dashboard's data tables own bare `table`, `th`, `td` and `tbody tr`
+ * selectors near the top of the sheet; a markdown table is a different thing
+ * that happens to use the same tags, so every one of them applies to it. Every
+ * declaration below cancels one, and each was found by LOADING THE PAGE — not
+ * because the guards are weak, but because none of this is written in the
+ * table's own rules: the three structural guards read braces, indentation and
+ * selector survival, and a property arriving from a bare-element selector two
+ * thousand lines away is invisible to all three. Each is mutation-checked by
+ * deletion:
+ *
+ *   * `text-transform: none` — without it `| Mutation |` renders as `MUTATION`,
+ *     which also mangles the identifiers agent tables put in a header row.
+ *   * `width: auto` — without it `table { width: 100% }` pins the table to its
+ *     container, so it can NEVER overflow and `.md-tablewrap`'s scroller can
+ *     never fire. Measured over CDP: with it, a 16-column table is 1831px in a
+ *     600px wrapper and scrolls; a 2-column one is 68px and does not stretch.
+ *   * `cursor: default` — the base `th` and `tbody tr` rules promise a sort
+ *     control and a navigable row. A table inside a report is text.
+ */
+describe("a markdown table cancels the data tables' bare-element rules", () => {
+  const rules = [...RULES.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+    sel: m[1]!.trim(),
+    body: m[2]!,
+  }));
+  const declared = (selHas: (sel: string) => boolean, decl: RegExp) =>
+    rules.some((r) => selHas(r.sel) && decl.test(r.body));
+  /**
+   * A class name matched WHOLE. `"…".includes(".md-table")` is also true of
+   * `.md-tablewrap`, so the substring form let `width: auto` move from the
+   * table to the wrapper — reverting the table to the base `width: 100%` and
+   * disabling the very scroller these tests exist to protect — with every
+   * assertion still green. Anchored on a word boundary, that mutation fails.
+   */
+  const sel = (cls: string) => (s: string) => new RegExp(`\\${cls}\\b(?!-)`).test(s);
+
+  test("the header cell prints the model's own case, not the data tables' caps", () => {
+    expect(declared(sel(".md-th"), /text-transform:\s*none/)).toBe(true);
+    // `color: inherit` for the same reason: the base rule mutes a th, and this
+    // cell is body text that happens to be bold.
+    expect(declared(sel(".md-th"), /color:\s*inherit/)).toBe(true);
+    // AND IT MUST BE SELECTABLE. The base rule sets `user-select: none` so a
+    // sortable data-table header does not select on drag; inherited here, it
+    // dropped the header row out of a copied selection entirely — you pasted a
+    // report's table and got the body rows with no column names. The one
+    // cancellation on this list whose absence is invisible until someone
+    // copies, which is exactly why it is pinned.
+    expect(declared(sel(".md-th"), /user-select:\s*auto/)).toBe(true);
+  });
+
+  test("the table sizes to its content, so the wrapper's scroller can actually fire", () => {
+    expect(declared(sel(".md-table"), /width:\s*auto/)).toBe(true);
+    // And the wrapper is what scrolls — a <table> is not a block container, so
+    // its own overflow is ignored and the box around it has to carry this.
+    expect(declared(sel(".md-tablewrap"), /overflow-x:\s*auto/)).toBe(true);
+  });
+
+  test("neither the header nor a row claims to be a control", () => {
+    expect(declared(sel(".md-th"), /cursor:\s*default/)).toBe(true);
+    expect(
+      declared((s) => sel(".md-table")(s) && s.includes("tbody tr") && !s.includes(":hover"), /cursor:\s*default/),
+    ).toBe(true);
+    expect(declared((s) => s.includes("tbody tr:hover"), /background:\s*none/)).toBe(true);
+  });
+
+  test("an expanded step BOUNDS a table's height, the way it bounds a fetched dump", () => {
+    // THE ONE FIX IN THIS AREA THAT SHIPPED UNGUARDED, caught by mutating the
+    // sheet rather than by reading it. `.step-expand .md-pre` used to clamp a
+    // pipe run for free, because a pipe run WAS a `pre.md-pre`; a real table is
+    // a `div.md-tablewrap` and matches nothing in that selector. Measured over
+    // CDP: a 60-row table in an expanded Log step is 1720px unbounded, and
+    // 320px with the wrapper on this rule.
+    //
+    // Deleting `.md-tablewrap` from that selector — reverting to exactly the
+    // 1720px state — left all four sheet suites green, so this assertion is the
+    // only thing standing between a later tidy of the selector list and ~1.7k px
+    // of table shoved between two step rows.
+    expect(
+      declared((s) => s.includes(".step-expand") && sel(".md-tablewrap")(s), /max-height:\s*320px/),
+    ).toBe(true);
+    // Both halves of the pair, so the two cannot silently diverge either.
+    expect(
+      declared((s) => s.includes(".step-expand") && sel(".md-pre")(s), /max-height:\s*320px/),
+    ).toBe(true);
+  });
+});
