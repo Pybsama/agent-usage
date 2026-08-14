@@ -2501,6 +2501,46 @@ export const stylesheet = `
      this shape exists for; only the two pseudo-elements go. */
   .live-kids.solo > .live-kid::before,
   .live-kids.solo > .live-kid::after { content: none; }
+  /* THE PLAN STRIP (plan-overview PR 2): which plan this session is executing,
+     which review round it is in, and which leg of how many.
+
+     A SIBLING OF ".live-parent", not a cell inside it, and not a ".live-kid".
+     The rows inside ".live-kids" are about ACTORS — the main loop, then each
+     subagent — while this is a fact about the SESSION, so it sits between the
+     session's own line and its loop's.
+
+     26px, WHICH IS THE STATE DOT'S x, and it is the same arithmetic
+     ".live-say"'s parent-level fallback states: 6px of row padding + the 12px
+     twisty column + the 8px gap. This line is a sibling of the row, so its
+     padding is measured from the block's edge — the mistake that rule records
+     (measuring a sibling's indent off a CHILD's number) is the one thing to
+     avoid here. Under the row's identity rather than under its title, whose x
+     moves with the project name.
+
+     ONE LINE AT EVERY WIDTH, and the ellipsis falls on the NAME. The
+     coordinates are the whole point of the strip and they are short and fixed
+     ("PR 2 of 6 · round 2 · leg 3 of 3", ~196px at 11px); the slug is the long,
+     compressible half, and a reader who needs it in full has the tooltip and the
+     link. Hence "flex: 0 1 auto" + "min-width: 0" on the name (the pair that
+     lets a flex item ellipsise below its content width) against
+     "flex: 0 0 auto" on the coordinates.
+
+     MUTED, and quieter than the sentence one line below it. This is provenance,
+     not narration: it says which slot of a plan the reader is looking at, and it
+     must not compete with the words the session is saying. The name brightens to
+     the accent only on hover, and only when it is a link. */
+  .live-plan { display: flex; align-items: baseline; gap: 6px;
+    padding: 0 6px 2px 26px; margin-top: -1px; font-size: 11px; line-height: 1.4;
+    color: var(--muted); }
+  .live-plan-name { flex: 0 1 auto; min-width: 0; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; font-weight: 600;
+    color: var(--muted); text-decoration: none; }
+  a.live-plan-name:hover { color: var(--accent); text-decoration: underline; }
+  /* The separator is the coordinates' own, not a text node between two cells: a
+     strip whose name has ellipsised must still read as one phrase, and a middle
+     dot in the flex gap would be a third item to size. */
+  .live-plan-coord { flex: 0 0 auto; white-space: nowrap; }
+  .live-plan-coord::before { content: "· "; }
   /* Tighter than the parent line it hangs under: six of these must not cost
      more vertical space than the six sessions above them. */
   .live-krow { padding: 2px 6px; }
@@ -3680,6 +3720,17 @@ export const stylesheet = `
        about a block with no twisty, and this one is about a screen. */
     .live-kid { padding-left: 36px; }
     .live-kid::before, .live-kid::after { content: none; }
+    /* THE PLAN STRIP'S INDENT IS RE-CUT HERE, and it is the override the
+       ".live-say" note below says would have to come back for a parent-level
+       line: this block's twisty column is 28px rather than 12, so a SIBLING of
+       ".live-parent" lands at 6 + 28 + 8 = 42px to sit under the state dot.
+       ".live-say" needs no such rule because nothing renders it at parent level;
+       this line is rendered there on every screen.
+       STILL ONE LINE. At 360px that leaves ~318px against ~196px of
+       coordinates, so the slug ellipsises to roughly 14 characters and the
+       reader keeps the whole of "PR 2 of 6 · round 2 · leg 3 of 3" — which is
+       the half a phone is looking at the panel for. */
+    .live-plan { padding-left: 42px; }
     .live-kdesc { flex: 1 1 100%; order: 2; padding-left: 14px; }
     /* THE SENTENCE LINE ON A PHONE — and the parent-level indent is NOT re-cut,
        which is doubly true now. Since live-uniform (PR #130) no sentence renders

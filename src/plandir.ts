@@ -34,17 +34,88 @@ const PLAN_FILE_RE = /\.mdx?$/;
  * spelling of the two.
  */
 export function readPlanDir(dir: string | null | undefined): PlanRecord[] {
-  if (!dir || !existsSync(dir)) return [];
-  let files: string[];
-  try {
-    files = readdirSync(dir).filter((f) => PLAN_FILE_RE.test(f));
-  } catch {
-    return [];
+  return new PlanDirCache().read(dir);
+}
+
+/**
+ * `readPlanDir` with the file parses kept between calls, keyed on mtime — the
+ * shape the ingest tick needs.
+ *
+ * The plan surfaces re-read the directory once a MINUTE for as long as the
+ * dashboard runs, and a plan file changes perhaps twice a day: parsing all 178
+ * of them every tick is ~5-30 ms of work to produce the same records again.
+ * `readdir` + one `stat` per file is what stays (a directory listing is the only
+ * way to see a NEW plan, and mtime is the only way to see an edited one); the
+ * `readFile` and the slate parse are what the cache removes.
+ *
+ * MTIME, NOT SIZE-AND-MTIME. Two writes inside one filesystem timestamp tick
+ * would be invisible — APFS timestamps are nanosecond-resolution, so that window
+ * is not one an editor can hit, and the cost of being wrong is a stale plan
+ * TITLE for one minute.
+ *
+ * The cache is pruned to what the directory currently holds on every read, so a
+ * deleted plan does not keep its parse alive for the life of the process.
+ */
+export class PlanDirCache {
+  private byPath = new Map<string, { mtimeMs: number; rec: PlanRecord }>();
+
+  read(dir: string | null | undefined): PlanRecord[] {
+    if (!dir || !existsSync(dir)) {
+      this.byPath.clear();
+      return [];
+    }
+    let files: string[];
+    try {
+      files = readdirSync(dir).filter((f) => PLAN_FILE_RE.test(f));
+    } catch {
+      // AN UNREADABLE DIRECTORY IS THE MISSING ONE, cache and all. A permissions
+      // change or an unmounted volume leaves `existsSync` true and `readdir`
+      // throwing, and this used to return `[]` while KEEPING the parses — the one
+      // exit of the two that did. Nothing downstream can tell the two states
+      // apart (both are "no plans"), so holding a directory's worth of records
+      // for a directory we can no longer list is memory with no reader.
+      this.byPath.clear();
+      return [];
+    }
+    const seen = new Set<string>();
+    const recs: PlanRecord[] = [];
+    for (const file of files) {
+      const path = join(dir, file);
+      seen.add(path);
+      let mtimeMs: number | null = null;
+      try {
+        mtimeMs = statSync(path).mtimeMs;
+      } catch {
+        // Unreadable now — fall through to `readPlanFile`, which answers null and
+        // drops the file rather than failing the batch.
+      }
+      const hit = mtimeMs === null ? undefined : this.byPath.get(path);
+      if (hit && hit.mtimeMs === mtimeMs) {
+        recs.push(hit.rec);
+        continue;
+      }
+      // ONE STAT PER MISS, not two: the mtime just taken is handed to the parse
+      // so the cache key and the record's `mtimeIso` come from the same syscall.
+      // Two stats were also two sources of truth — a write landing between them
+      // keyed the new parse to the OLDER timestamp, which is a stale record that
+      // never expires.
+      const rec = readPlanFile(dir, file, mtimeMs ?? undefined);
+      if (!rec) continue;
+      if (mtimeMs !== null) this.byPath.set(path, { mtimeMs, rec });
+      recs.push(rec);
+    }
+    for (const path of [...this.byPath.keys()]) if (!seen.has(path)) this.byPath.delete(path);
+    return dedupeBySlug(recs);
   }
+}
+
+/**
+ * ONE ROW PER SLUG — see `readPlanDir`. `.mdx` wins a duplicate, and the result
+ * is sorted by slug so it does not depend on `readdirSync` order.
+ */
+function dedupeBySlug(recs: readonly PlanRecord[]): PlanRecord[] {
   const bySlug = new Map<string, PlanRecord>();
-  for (const file of files) {
-    const rec = readPlanFile(dir, file);
-    if (!rec) continue;
+  for (const rec of recs) {
     const prev = bySlug.get(rec.slug);
     if (!prev || (!prev.relPath.endsWith(".mdx") && rec.relPath.endsWith(".mdx"))) {
       bySlug.set(rec.slug, rec);
@@ -59,12 +130,16 @@ export function readPlanDir(dir: string | null | undefined): PlanRecord[] {
  * `mtime` is carried on the record because PR 2 keys its slate cache on it: the
  * live strip reads ONE plan file per session and must not re-read the directory
  * on a 10-second poll.
+ *
+ * `mtimeMs` IS PASSED BY THE CACHE, which has already stat-ed the file to decide
+ * this parse was needed — see `PlanDirCache.read`. Omitted (the one-shot
+ * `readPlanDir` path), it stats for itself.
  */
-export function readPlanFile(dir: string, file: string): PlanRecord | null {
+export function readPlanFile(dir: string, file: string, mtimeMs?: number): PlanRecord | null {
   const path = join(dir, file);
   try {
     const raw = readFileSync(path, "utf8");
-    const mtime = statSync(path).mtime.toISOString();
+    const mtime = new Date(mtimeMs ?? statSync(path).mtimeMs).toISOString();
     return parsePlanFile(file, raw, mtime);
   } catch {
     return null;

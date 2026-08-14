@@ -72,6 +72,7 @@ import {
   type WeeklyGaugeRecord,
 } from "./weeklygauge";
 import { SearchIndex } from "./search";
+import { LivePlanIndex } from "./planlive";
 import { CodexRolloutScanner } from "./codex-ingest";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
@@ -210,6 +211,18 @@ export interface StartServerOptions {
    */
   repoPaths?: Record<string, string>;
   /**
+   * `config.planDir` — the mimir `plans/` directory the live strip joins
+   * against. OMITTED IS THE FEATURE OFF: no index is built, the tick does no
+   * plan work, and every `/api/live` session carries `plan: null`. mimir lives
+   * on one machine, so this is a per-host fact and not a default.
+   */
+  planDir?: string;
+  /**
+   * `config.muninnUrl` — the base the strip's reader link is built from. Absent,
+   * the strip still renders; it just has nothing to click.
+   */
+  muninnUrl?: string;
+  /**
    * Mirror file for the live heartbeat store, so a restart doesn't blank the
    * panel. Defaults to `DEFAULT_HEARTBEAT_PATH`; `null` disables persistence
    * (the tests, which must not read or write the repo's real `data/`).
@@ -326,6 +339,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // unPARSEable one is), so boot starts on an empty cache and the first tick
   // re-reads. A blocked read must not cost the dashboard its startup.
   const weeklyGauge = weeklyGaugePath ? tryLoadWeeklyGauge(weeklyGaugePath) : null;
+
+  // WHICH PLAN EACH LIVE SESSION IS EXECUTING, warmed on the ingest tick below.
+  // Constructed unconditionally and INERT without a `planDir` (`configured` is
+  // false, `refresh` returns immediately, every lookup is null), so the tick has
+  // one shape on every host — including the tests, none of which configure one.
+  const planIndex = new LivePlanIndex({ planDir: opts.planDir, muninnUrl: opts.muninnUrl });
 
   // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
   // capture dir, plus the synced snapshot subdir under every remote transcript
@@ -750,6 +769,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     eventBucket,
     attachBases,
     ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
+    planIndex,
     applyDerived,
     applyReap,
     queueAgentFinish,
@@ -816,6 +836,18 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // nothing itself, which makes it the host most dependent on the sync job's
     // out-of-process writes — exactly the case that most needs a re-warm.
     warmWindowHourly(store, rateLimitsDirs, new Date(), weeklyWindowStartISO);
+    // ...and the plan join the live strip reads, on the same argument, in the
+    // same place and OUTSIDE the roots guard for the same reason: the corpus
+    // attribution costs ~90 ms (measured 2026-08-14 — one number, quoted the
+    // same in `planlive.ts` and both docs pages) and its inputs move only when
+    // ingest (local or the sync job's) writes rows, so it belongs on this clock
+    // and not on the 10-second poll. Inert without a `planDir` — see
+    // `planIndex`.
+    //
+    // Its cost is NOT in `ingestStats.lastDurationMs`, which was taken above
+    // before any of these warm calls ran; `LivePlanIndex.lastDurationMs` is
+    // where this term is readable, and `/metrics` is where PR 3 will put it.
+    planIndex.refresh(store);
     // ...and then the one thing on this tick that WRITES something no rebuild
     // could reproduce: the seven-day gauge's percentage, paired with the spend
     // it was reported against (see `weeklygauge.ts`). Here rather than on a

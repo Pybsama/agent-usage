@@ -43,6 +43,11 @@ import {
 // rather than at render time — see `liveRow`'s twisty branch. It comes from
 // `webshared.ts` and not from `webclient.ts` because of the one-way rule above.
 import { phoneViewport } from "./webshared";
+// TYPE ONLY, and the rule is structural rather than stylistic: `plans.ts` is the
+// browser-safe half of the plan join (its fs half lives in `plandir.ts`
+// precisely so this import can exist), and taking the TYPE keeps even that out
+// of the bundle. The strip's rendering rules live here, in the renderer.
+import type { LivePlanStrip } from "./plans";
 
 // --- Payload types (mirrors of the server's JSON) ----------------------------
 
@@ -402,6 +407,24 @@ export interface LiveSession {
    * server always emits it, null or value, so the type says so.
    */
   said: LiveSaid | null;
+  /**
+   * WHICH PLAN this session is executing, and where in it — the strip under the
+   * row (`plan-overview · PR 2 of 6 · round 2 · leg 3 of 3`).
+   *
+   * OPTIONAL FOR THE CLIENT, NOT FOR THE SERVER, and the asymmetry is the point.
+   * `routes.ts` always emits the key — `plan: null` on a host with no `planDir`,
+   * which `docs/api.md` states and `test/routes.test.ts` pins with an `in` check
+   * — so the optionality is here for the OTHER readers of this type: a fixture, a
+   * replayed payload, an older server on the far end of a cross-machine sync.
+   * Both spellings mean the same thing to the renderer, which is what lets it
+   * have one branch instead of two.
+   *
+   * NULL IS THE COMMON ANSWER even where it is configured: the strip is gated on
+   * the session having dispatched an implementation-class subagent, so an ad-hoc
+   * session that implements directly shows nothing, and a session that merely
+   * read a plan file shows nothing by design.
+   */
+  plan?: LivePlanStrip | null;
   /**
    * How many MAIN-LOOP tool calls the server has seen at or after `said.atIso`
    * — the honesty counter beside the narration, since a sentence said a second
@@ -2548,6 +2571,88 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
  * straddles a swap releases on the block itself, matches no child selector, and
  * would navigate somewhere nobody clicked. A dropped click, never a wrong one.
  */
+/**
+ * THE STEP FRAGMENT, and its three cases are specified rather than improvised
+ * (Blocker 3): `PR 2 of 6` with both numbers, `PR 2` with a step alone, and
+ * NOTHING with neither — which is the majority, since only 51 of 178 plan files
+ * carry a slate at all and only about half the qualifying sessions ever dispatch
+ * a PR-numbered label. `round` and the leg pair render independently of this
+ * fragment for exactly that reason: gating them on a step would blank the strip
+ * for most of the sessions it exists for.
+ *
+ * A STEP PAST ITS TOTAL DROPS THE DENOMINATOR, and the argument is the READING
+ * rather than the frequency: a plan slate is what was foreseen, not a contract,
+ * so `PR 8 of 6` reads as a bug in the dashboard rather than as a plan that
+ * grew, while the bare `PR 8` is true in both worlds.
+ *
+ * IT IS RARE, AND UNDER THIS STRIP'S OWN GATE IT HAS NEVER FIRED — two different
+ * populations, both re-measured 2026-08-14, and they are stated apart because
+ * both happen to count 34 of something:
+ *
+ *   * Over the whole corpus attribution (278 sessions, no gate): 45 PLANS carry
+ *     a PR-numbered dispatch label, 34 of those PLANS are slated, and 1 —
+ *     `claude-hivemind-tier1-envelope-trust-execution` — has a label past its
+ *     slate's greatest ordinal.
+ *   * Over the sessions this strip can actually render (the 34 SESSIONS that
+ *     ever dispatched an implementer): 13 slated PLANS carry a PR-numbered
+ *     label and 0 overstep. The rule has never once changed what the live panel
+ *     drew.
+ *
+ * So it is kept for the READING and not for the frequency, which is why the
+ * fixture seeds an overstepping session (`OVERSTEP`) the corpus does not
+ * currently supply. (An earlier "16 of 53" recorded here does not reproduce by
+ * any of these methods.)
+ */
+function livePlanStepText(step: number | null, total: number | null): string | null {
+  if (step === null) return null;
+  return total !== null && step <= total ? `PR ${step} of ${total}` : `PR ${step}`;
+}
+
+/**
+ * THE PLAN STRIP: one compact line per session saying which plan it is
+ * executing, which review round it is in, and which leg of how many.
+ *
+ * PER SESSION, NOT ONE STRIP AT THE TOP OF THE PANEL — two machines can run
+ * campaigns at once, and a panel-level strip would have to pick one of them.
+ *
+ * THE SLUG IS THE VISIBLE NAME AND THE TITLE IS THE TOOLTIP. Plan titles are
+ * sentences ("Plan overview — one row per plan, and a live strip that says which
+ * step you are on"), which is right for a wiki page and wrong for a line that has
+ * to survive a 360px phone beside three coordinates. The slug is the name the
+ * reader typed into `/fable-orchestrate` anyway.
+ */
+function livePlanLine(plan: LivePlanStrip): HTMLElement {
+  const strip = el("div", { class: "live-plan" });
+  const coords = [
+    livePlanStepText(plan.step, plan.total),
+    plan.round === null ? null : `round ${plan.round}`,
+    `leg ${plan.leg} of ${plan.legs}`,
+  ].filter((p): p is string => p !== null);
+  // WHAT THE STRIP IS DERIVED FROM, said in the tooltip rather than on the line.
+  // Every number here is an attribution — the plan's own stop trigger is that a
+  // wrong one is worse than none — so the reader gets the plan's real title, how
+  // the session was identified, and the handover count that the leg pair alone
+  // does not say.
+  strip.title =
+    `${plan.title} — this session is leg ${plan.leg} of ${plan.legs}` +
+    (plan.handovers ? `, ${plan.handovers} of them after a handover` : "") +
+    `. Identified by this session's own opening prompt and the plan files it read, ` +
+    `one ingest tick behind (a minute).`;
+  // The reader link, when muninn's base URL is configured. Without one the strip
+  // still renders — a plan you cannot click is far more use than no plan — so
+  // this is two spellings of one cell rather than a feature gate.
+  const name = plan.url
+    ? el(
+        "a",
+        { class: "live-plan-name", href: plan.url, target: "_blank", rel: "noopener noreferrer" },
+        plan.slug,
+      )
+    : el("span", { class: "live-plan-name" }, plan.slug);
+  strip.append(name);
+  strip.append(el("span", { class: "live-plan-coord" }, coords.join(" · ")));
+  return strip;
+}
+
 export function liveRow(
   s: LiveSession,
   nowMs: number,
@@ -3256,6 +3361,16 @@ export function liveRow(
   // every session the fold did not take, and the session's own sentence branch
   // that stood here is GONE: `liveMainRow` draws it, once, for every one of them.
   if (folded) return block;
+
+  // THE PLAN STRIP, between the session's own line and its loop's. It is a fact
+  // about the SESSION — which plan, which round, which leg — so it sits above
+  // `.live-kids`, whose rows are all about actors (the main loop, then each
+  // subagent). A folded ghost never reaches this line, and the server sends it
+  // null for one anyway: the two agree by rule, not by luck.
+  //
+  // ABSENT IS THE COMMON CASE and draws nothing at all — no placeholder, no
+  // empty line — the same contract every optional cell on this panel keeps.
+  if (s.plan) block.append(livePlanLine(s.plan));
 
   // ONE `.live-kids` PER LIVE SESSION, always holding the main-loop row first.
   //

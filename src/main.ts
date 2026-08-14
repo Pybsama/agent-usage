@@ -584,6 +584,13 @@ async function serve(argv: string[]): Promise<void> {
     liveAttach: cfg?.liveAttach,
     // The shipping-pipeline ledger's repo-key aliases (see `SyncConfig.repoPaths`).
     repoPaths: cfg?.repoPaths,
+    // The mimir plan directory the live strip joins against, and muninn's base
+    // URL for its reader link (see `SyncConfig.planDir`/`muninnUrl`). Both
+    // absent on a host with no mimir checkout, which turns the strip off rather
+    // than guessing a path — `planDir` arrives ABSOLUTE, resolved against the
+    // config file's own directory by `absolutizeConfig`.
+    planDir: cfg?.planDir,
+    muninnUrl: cfg?.muninnUrl,
     // Off unless the config asks for it: forwards "needs a human" and "probably
     // finished" to a user command (see `SyncConfig.notifyCommand`).
     notifyCommand: cfg?.notifyCommand,

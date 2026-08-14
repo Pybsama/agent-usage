@@ -43,7 +43,7 @@ import {
   PIPELINE_ASSOC_WINDOW_SEC,
   repoAliasMap,
 } from "./pipeline-ledger";
-import type { PlanPathRow } from "./plans";
+import { PLAN_IMPLEMENTER_AGENT_TYPES, type PlanPathRow } from "./plans";
 import type {
   AgentLinkStore,
   AgentTypeStore,
@@ -3243,6 +3243,17 @@ export class SqliteStore
    * external-content table resolves through `content=message_text` and therefore
    * reports the content table's count whatever the index actually holds. Any
    * failure to read it answers "no" and the caller takes the slower, correct path.
+   *
+   * STILL NOT MEMOIZED, and PR 2 re-measured rather than assumed it. The plan
+   * called for a memo once this landed on the ingest tick (once a minute, for
+   * the life of the process) — but the pair costs 85 ms COLD and ~8 ms WARM on
+   * the production database, because `COUNT(*) FROM message_text` runs off a
+   * covering index and a tick that fires every minute never lets those pages go
+   * cold. A latch would buy 8 ms a minute and cost the one property this check
+   * exists for: the test that drops the mirroring trigger and writes an
+   * unindexed row is exactly the pre-backfill state a latched YES would keep
+   * answering through. The backfill is the event that invalidates the memo, in a
+   * process that runs for weeks.
    */
   private ftsIndexesEveryTextRow(): boolean {
     try {
@@ -3254,6 +3265,44 @@ export class SqliteStore
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Which of these sessions ever dispatched an IMPLEMENTATION-CLASS subagent —
+   * the live strip's rule-2 gate (`PLAN_IMPLEMENTER_AGENT_TYPES`).
+   *
+   * SESSION-LIFETIME, deliberately: it asks whether the session has EVER launched
+   * one, with no time window at all. The alternative on the table was
+   * `/api/live`'s own `agents` array, which is the same join with a 90-second
+   * recency filter on it — and that would make the strip appear and vanish
+   * through one campaign, since a fan-out that has returned leaves no live agent
+   * behind while the orchestrator writes the PR body. The caller latches the
+   * answer per session on top of this (see `LivePlanIndex`), so a campaign's
+   * strip is stable for as long as the session is.
+   *
+   * Same type resolution as `planDispatches` and `campaignUsage` —
+   * `COALESCE(agent_types.agent_type, AGENT_LINK_LATEST.agent_type)` — because
+   * 1,629 `agent_types` rows have no typed link row and a bare link join reads
+   * those dispatches as untyped.
+   */
+  sessionsWithImplementerDispatch(sessionIds: string[]): Set<string> {
+    const out = new Set<string>();
+    if (!sessionIds.length) return out;
+    const holes = sessionIds.map(() => "?").join(", ");
+    const types = PLAN_IMPLEMENTER_AGENT_TYPES.map(() => "?").join(", ");
+    for (const r of this.db
+      .query(
+        `SELECT DISTINCT m.session_id AS s
+           FROM messages m
+           LEFT JOIN agent_types t ON t.agent_id = m.agent_id
+           LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
+          WHERE m.agent_id IS NOT NULL AND m.session_id IN (${holes})
+            AND COALESCE(t.agent_type, l.agent_type) IN (${types})`,
+      )
+      .all(...([...sessionIds, ...PLAN_IMPLEMENTER_AGENT_TYPES] as never[])) as { s: string }[]) {
+      out.add(r.s);
+    }
+    return out;
   }
 
   /**

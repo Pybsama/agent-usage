@@ -112,6 +112,13 @@ cp claude-usage.example.json claude-usage.json
   the reader returns an empty list; it never throws and never guesses a path. A
   relative value resolves against the config file's directory like `db` and
   `localRoot`.
+
+  Set, it also arms the live panel's
+  [plan strip](./live-sessions.md#the-plan-strip-which-plan-which-round-which-leg):
+  the dashboard warms the plan↔session join on its **ingest tick** (beside
+  `warmWindowHourly`, outside the roots guard, so a pure remote receiver re-warms
+  too) and `/api/live` gains a `plan` field per session. Unset, that field is
+  emitted as `null` and the tick does no plan work at all.
 - `muninnUrl` (optional) — base URL of the muninn wiki reader, so a plan row can
   link to its plan.
 

@@ -97,6 +97,8 @@ import {
   type TokenBucket,
 } from "./events";
 import type { ReaperReports } from "./reaper";
+import type { LivePlanIndex } from "./planlive";
+import type { LivePlanStrip } from "./plans";
 import {
   agentLiveState,
   agentToolsSinceAnchor,
@@ -400,6 +402,13 @@ export interface ServerContext {
    * a checkout path in another, and without this the ledger reports two.
    */
   readonly repoPaths?: Record<string, string>;
+  /**
+   * The warm plan index (`config.planDir`), refreshed on the ingest tick and
+   * read once per live session. Always present as an OBJECT — a server with no
+   * `planDir` gets an inert one whose every lookup is null — so no route has to
+   * branch on the feature being configured.
+   */
+  readonly planIndex: LivePlanIndex;
   applyDerived: (
     rec: HeartbeatRecord,
     next: LiveSessionState,
@@ -611,6 +620,22 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // the activity span's `lastIso` — see `SAID_MEMO_NOTE` at the `/api/live`
   // batch, which is where the key's one accepted gap is stated.
   const saidMemo = new Map<string, { key: string; said: LiveSentence | null }>();
+  // WHICH PLAN EACH LIVE SESSION IS EXECUTING is memoized INSIDE the per-poll
+  // snapshot `LivePlanIndex.observeLive` hands out, not in a map here — see
+  // `LivePlanSnapshot`. There are two reasons it lives there instead:
+  //
+  // A MEMO KEYED ON MUTABLE STATE IS A MEMO THAT CAN OUTLIVE IT. This one was a
+  // `Map<sessionId, { key, plan }>` keyed on the index's generation and live
+  // set, both read off the index one row at a time — so an ingest tick landing
+  // at the route's `await` moved the key AND reshaped the answer halfway through
+  // a payload. A snapshot cannot: the object is frozen at the top of the poll,
+  // and its cache is scoped to it.
+  //
+  // ...AND ITS SIZE IS BOUNDED BY CONSTRUCTION, so the prune this map needed
+  // (`saidMemo`'s discipline: an unauthenticated ingress must not be able to
+  // grow a per-session map for the life of the process) is gone with it. The
+  // snapshot is rebuilt whenever the live set moves, so it can only ever hold
+  // entries for sessions that are on the panel right now.
   // Lazily built (and cached) browser bundle. The API tests never hit "/app.js"
   // so they never pay the bundle cost.
   let clientJs: string | null = null;
@@ -2244,6 +2269,35 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         const beating = new Set(live.map((r) => r.sessionId));
         for (const id of [...saidMemo.keys()]) if (!beating.has(id)) saidMemo.delete(id);
       }
+      // WHICH SESSIONS THIS PAYLOAD HOLDS, told to the plan index ONCE, before
+      // any row asks it anything — and taken back as a SNAPSHOT that the row loop
+      // reads and the index cannot reshape.
+      //
+      // TWO REASONS IT IS A SNAPSHOT AND NOT A CALL PER ROW. The leg count is a
+      // property of the PLAN, so a session resolving its legs on its own — corpus
+      // attribution plus itself — let two sessions on one plan report `leg 2 of
+      // 2` and `leg 3 of 3` in the same response. And this handler AWAITS the
+      // per-agent sentence read below before the row loop, while the ingest tick
+      // that rebuilds the index is a synchronous `setInterval`: reading mutable
+      // index state after that await meant a tick could drop the resolved live
+      // set mid-payload, push every row onto the unbatched per-session fallback
+      // the batch exists to replace, and grow the leg universe underneath rows
+      // already rendered. Two concurrent pollers did the same to each other.
+      //
+      // Every row below therefore asks THIS object and nothing else. An unchanged
+      // set at an unchanged generation gets the same object back, caches and all
+      // (see `observeLive`), which is the common case on a 10 s poll.
+      //
+      // FOLDED GHOSTS ARE IN THE SET DELIBERATELY, and it is a semantic choice
+      // rather than an oversight: a ghost's own strip is thrown away below
+      // (`folded ? null`), but it stays a LEG of its plan, because it is a real
+      // session that really worked the plan and the corpus attribution counts it
+      // as one the moment the next ingest tick runs. Dropping it would make a
+      // sibling's `leg 2 of 3` become `leg 2 of 2` because a tab went quiet for
+      // half an hour. It costs one entry in the batched `sessionTitles` and one
+      // in the batched gate query; it costs no `planDispatches`, because the
+      // `folded` check below runs above `snapshot.strip`.
+      const planSnapshot = ctx.planIndex.observeLive(store, live.map((r) => r.sessionId));
       // THE PER-AGENT VERDICTS, computed for every live session BEFORE the row
       // loop rather than inside it — because the per-agent sentence read below is
       // ONE capped pass over the whole poll, and it needs to know every agent
@@ -2447,6 +2501,20 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // ghost printing `12 tools` beside `idle 4h` would be narrating a turn
         // that ended hours ago.
         const said = folded ? null : (saidMemo.get(rec.sessionId)?.said ?? null);
+        // ...and WHICH PLAN this session is executing, read out of the poll's
+        // snapshot. Read here rather than in a pass of its own because it is
+        // per-row work with no cross-row cap to coordinate (unlike the agent
+        // sentences), and skipped entirely for a folded ghost on the same rule
+        // `said` follows: a folded block is one quiet line, and a plan strip on
+        // it would be the plan a tab left open for six hours WAS working on.
+        //
+        // THE FOLD IS CHECKED FIRST, not applied to the answer: a ghost's strip
+        // is discarded, so computing one costs a `planDispatches` to throw away.
+        // The ghost is still a leg of its plan — that half was decided at
+        // `observeLive`, where the reasoning is.
+        const plan: LivePlanStrip | null = folded
+          ? null
+          : planSnapshot.strip(store, rec.sessionId);
         byHost.set(rec.host, byHost.get(rec.host) ?? []);
         byHost.get(rec.host)!.push({
           sessionId: rec.sessionId,
@@ -2536,6 +2604,37 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // nothing else arrives with an EMPTY `text` beside a non-empty
           // `skipped` — see the memo above, which is where both are set.
           said,
+          // WHICH PLAN THIS SESSION IS EXECUTING, and where it has got to —
+          // `{ slug, title, url, step, total, round, leg, legs, handovers }` or
+          // null (see `LivePlanStrip` and `LivePlanIndex.observeLive`). NO `via`:
+          // under the agreement gate it could only ever say "both", and it is
+          // where the discriminator goes if the rule is ever widened.
+          //
+          // NULL IS THE COMMON ANSWER and is not a defect: this is a
+          // `/fable-orchestrate`-shaped surface, gated on the session having
+          // dispatched an implementation-class subagent, and only 34 SESSIONS of
+          // the corpus's 18,655 ever have (2026-08-14). A session that merely
+          // READ a plan file gets null, deliberately — a wrong attribution is
+          // worse than no strip, which is this feature's own stop trigger.
+          //
+          // FRESHNESS IS ONE INGEST TICK (1 minute as deployed), not the poll:
+          // every field is derived from ingested rows, and the join that produces
+          // them is warmed on the tick. See `planlive.ts`.
+          //
+          // ZERO DISK I/O IN THE REQUEST PATH, stated in the `AgentProseReader`
+          // form because this is the other surface that could have had some: the
+          // plan FILES are read on the ingest tick and mtime-cached there
+          // (`PlanDirCache`), never here, so nothing on this route stats or opens
+          // a file for the strip. THE PER-POLL BOUND IS A MAP LOOKUP — the
+          // snapshot is keyed on the warm generation and the live set, neither of
+          // which moves between two polls of an unchanged panel, and a poll that
+          // moves neither gets the same object and its filled caches back. The
+          // FIRST poll after an ingest tick pays, per non-folded session: one batched
+          // `sessionTitles` and one batched gate query for the whole payload
+          // (`observeLive`), then one `planDispatches` per session with a strip
+          // and one `planSessionAggregates` per PLAN — measured 5.5-12.4 ms per
+          // session, against a 90 ms tick-side refresh it does not repeat.
+          plan,
           // How many MAIN-LOOP tool calls this server has seen at or after the
           // instant of `said` — the honesty counter beside the narration. A
           // sentence twenty tool calls old reads exactly like a fresh one, and

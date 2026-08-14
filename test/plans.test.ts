@@ -21,6 +21,7 @@ import {
   planRefsBySession,
   planSlugFromTitle,
   reviewRounds,
+  roundForSession,
   roundOrdinalFromLabel,
   stepForSession,
   stepFromLabel,
@@ -295,7 +296,7 @@ describe("trap 4b — `step` gets its own extraction, not the round rule's strip
   const table: [string, number | null][] = [
     ["PR 4: weekly card", 4],
     // The dominant orchestrator label: the coordinate is NOT leading, and
-    // requiring leading position dropped availability from 16 of 33 sessions to 6.
+    // requiring leading position dropped availability from 17 of 34 sessions to 6.
     ["Implement PR 2 uniform row", 2],
     ["Review PR #18", null],
     ["Fix round PR428", null],
@@ -341,6 +342,64 @@ describe("trap 4b — `step` gets its own extraction, not the round rule's strip
     const b: DispatchLabel = { ...a, description: "Implement PR 3 route" };
     expect(stepForSession([a, b])).toBe(3);
     expect(stepForSession([b, a])).toBe(3);
+  });
+});
+
+describe("the live round belongs to the step, not to the session", () => {
+  // THE PRODUCTION DEFECT this pins (found in PR 2's review, on the live
+  // dashboard): the strip read `PR 2 of 6 · round 2` for this very session, and
+  // round 2 was PR 1's. The session dispatched `Fix round 2 PR 156` at 17:34 and
+  // then `Implement PR 2: live strip` at 18:02; the round was the newest labelled
+  // ordinal over the session's WHOLE life, so advancing the step left the
+  // previous PR's round behind on the line. A round is a coordinate *within* a
+  // step, so its candidates start where the current step does.
+  const implement = (at: string, description: string): DispatchLabel => ({
+    at,
+    agentType: "opus-implementer",
+    description,
+  });
+  const review = (at: string, description: string): DispatchLabel => ({
+    at,
+    agentType: "opus-finder",
+    description,
+  });
+
+  test("a round labelled BEFORE the newest step label does not survive it", () => {
+    const labels = [
+      review("2026-08-14T17:34:00.000Z", "Fix round 2 PR 156"),
+      implement("2026-08-14T18:02:00.000Z", "Implement PR 2: live strip"),
+    ];
+    expect(stepForSession(labels)).toBe(2);
+    expect(roundForSession(labels)).toBeNull();
+  });
+
+  test("...and a round labelled after it renders as itself", () => {
+    const labels = [
+      review("2026-08-14T17:34:00.000Z", "Fix round 2 PR 156"),
+      implement("2026-08-14T18:02:00.000Z", "Implement PR 2: live strip"),
+      review("2026-08-14T19:10:00.000Z", "Fix round 1 PR 157"),
+    ];
+    expect(roundForSession(labels)).toBe(1);
+  });
+
+  test("a round at the SAME instant as the step label is kept", () => {
+    // At-or-after, not after — the same tie rule the rest of this file runs on: a
+    // fan-out is launched inside one millisecond, so an equal `at` is the same
+    // wave and not a stale one.
+    const at = "2026-08-14T18:02:00.000Z";
+    expect(
+      roundForSession([
+        implement(at, "Implement PR 2: live strip"),
+        review(at, "Fix round 3 PR 157"),
+      ]),
+    ).toBe(3);
+  });
+
+  test("with no step label at all, the whole session's rounds stay candidates", () => {
+    // The majority shape — only 17 of 34 sessions ever number a PR — and the one
+    // the strip renders as `round 2 · leg 1 of 1`. Scoping to a step that does not
+    // exist would blank the round for most of the sessions that have one.
+    expect(roundForSession([review("2026-08-14T09:15:00.000Z", "Fix round 2: the axis")])).toBe(2);
   });
 });
 

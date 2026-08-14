@@ -1187,6 +1187,118 @@ than a live one, serving several hours of a loop's thinking over an
 unauthenticated port to a single caller. The route, its store method, its client
 cache and its five module-scope containers went with it.
 
+## The plan strip: which plan, which round, which leg
+
+A running campaign says what it is *doing* on every line of this panel and
+nothing about **where in a plan it is**. The strip is that line: one compact row
+between a session's own line and its `main loop` row, reading
+
+```
+demo-live-strip-plan · PR 2 of 3 · round 3 · leg 2 of 2
+```
+
+The slug links to the plan in muninn's wiki reader (`config.muninnUrl`); the
+plan's real title, its handover count and how the session was identified are in
+the tooltip, because the line has a 360px phone to fit inside. It is **per
+session, never one strip at the top**: two machines can run campaigns at once.
+
+**Every fragment is optional except the legs, and the nulls are the majority, not
+an error state.** `PR 2 of 3` needs the plan document to carry a slate — 51 of
+178 corpus plan files do — and `PR 2` alone is what the other 127 render. A step
+past its slate (`PR 5` against a slate of 2) drops the denominator rather than
+printing `PR 5 of 2`, which reads as a dashboard bug rather than as a plan that
+grew. That is a rule about the reading, not about the frequency: over the whole
+corpus attribution 1 of the 34 slated **plans** that carry a PR-numbered label
+oversteps it, and under this strip's own gate it has never fired at all (the 34
+**sessions** that ever dispatched an implementer cover 13 slated plans and 0
+oversteps, 2026-08-14). `round 3` needs a dispatch label that named a round. The
+round and the leg pair render **independently** of the step fragment, because
+half the qualifying sessions never number a PR (17 of those 34 sessions do,
+17 do not — an even split) and a strip gated on the step would be absent
+exactly when it is most useful.
+
+**The round belongs to the step, not to the session.** Only round labels
+dispatched *at or after* the newest PR-numbered label are candidates, so moving
+on to the next PR clears the previous one's round rather than carrying it along —
+the live dashboard read `PR 2 of 6 · round 2` on this campaign's own session,
+where round 2 was PR 1's. A session with no PR-numbered label at all keeps every
+round it has, since there is no step to scope to. Over the corpus the scoping
+changes one session of the 34 (9 carried a round before, 8 after), and it changes
+it the safe way: `30c3107a` **loses** a round that belonged to its previous step
+rather than gaining a corrected one. The same edge under-reports when a campaign
+re-dispatches an implementer for the PR it is already on — the round blanks until
+the next review wave is labelled. It is a correctness rule about the live moment,
+not a coverage lever.
+
+### How a live session is matched to a plan
+
+Three conditions, all required — the strip renders for a session that
+
+1. **names the plan in its own DB title** (`session_meta.title`, the harvested
+   first prompt — explicitly *not* the panel's `title`, which prefers Claude
+   Code's auto-generated session name), and
+2. **read that same plan file**: the strongest extension-anchored match over that
+   session's `message_text(kind='paths')` rows names the same slug, and
+3. **dispatched an implementation-class subagent** (`opus-implementer`) at some
+   point in its life. That query is session-lifetime and latched, deliberately
+   *not* `/api/live`'s own `agents[]`, which drops an agent quiet for 90 s — the
+   strip would appear and vanish through one campaign.
+
+**Both signals are required because one of them is not enough, and that is
+measured rather than cautious.** The design was "the title, else the path match";
+a hand-check of the ten most recent campaign sessions found one where the path
+match alone was wrong — a session whose subject was a *review of the
+orchestration skill*, which read one plan file six times while **writing** it and
+dispatched an implementer at work that landed elsewhere. Attributing it would
+have put "PR n · round r" on a plan the session was authoring. Requiring both
+signals costs coverage and is the safe direction: over the corpus (re-measured
+2026-08-14), 34 of 18,655 sessions have ever dispatched an implementer, the
+one-signal rule identifies a plan for 34 of them and this one for **12**. The 22
+that lose it opened with a prose prompt, or with a prompt long enough that
+`SESSION_TITLE_MAX` (120 chars) truncated before the path.
+
+A session that merely **read** a plan file therefore draws nothing, which is the
+point: a wrong attribution is worse than no strip.
+
+### Freshness: one ingest tick, not the poll
+
+Every field on the strip — the plan, the step, the round, the legs — is derived
+from `messages`, `message_text`, `session_meta` and `agent_links`, all of which
+are written by transcript **ingest**. Nothing on it comes from the hook path: a
+`Task` description reaches the hooks only as a transient `toolSummary`. So the
+strip is **at most one ingest tick old — one minute on the shipping host**, which
+passes `--interval 1`, and refreshing it on the 10-second poll would spend 60× the
+work to display the same answer.
+
+That is why the corpus-wide half of the join is warmed on the ingest tick beside
+`warmWindowHourly`, and outside the roots guard for the same reason that one is —
+a pure remote receiver ingests nothing itself and is the host most dependent on
+the sync job's writes. In the steady state it costs **~90 ms** (measured
+2026-08-14 over 178 plan files and 281,514 `message_text` rows; the FTS-narrowed
+`paths` scan is 11 ms of it and the anchored match 66-71 ms), and that is the
+number this repo quotes for it — `src/planlive.ts` and `docs/architecture.md` say
+the same. The **first** refresh in a process is not that number: it parses all
+178 plan files (the mtime cache starts empty) and pays whatever the page cache is
+missing — 106-174 ms with the database already in the file cache, and 905 ms once
+on a genuinely cold one. It runs on the boot tick, before the server serves
+anything, and inside the tick's try/catch either way.
+
+The plan files are re-read per tick but re-*parsed* only when their mtime moves.
+`/api/live` does not read the index directly at all: it names its live set once
+and takes back an immutable **snapshot** that its row loop reads, so an ingest
+tick landing at the route's `await` — the per-agent sentence read — cannot reshape
+a payload half-built, and two concurrent polls cannot renumber each other's legs.
+A poll that moves neither the generation nor the live set gets the same snapshot
+object back, caches filled, and costs a map lookup and no query at all.
+
+A **configured directory holding no plan files** skips the corpus query outright
+rather than scanning 281k rows a minute to attribute sessions to zero slugs.
+
+**No `planDir` in the config turns the surface off** — no index, no plan work on
+the tick, `plan: null` on every session. mimir lives on one machine; this is a
+per-host fact, not a default. With `planDir` set and `muninnUrl` absent the strip
+still renders, unlinked.
+
 ## Needs attention: the red dot
 
 The state machine above can tell a *busy* session from a *quiet* one. It cannot

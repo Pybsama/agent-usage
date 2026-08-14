@@ -53,6 +53,21 @@ export const PLAN_MIN_PATH_REFS = 3;
 export const PLAN_MAX_LABEL_ORDINAL = 20;
 
 /**
+ * The agent types that make a session an EXECUTOR of a plan rather than a reader
+ * of one — the live strip's rule-2 gate.
+ *
+ * `opus-implementer` and nothing else, and the narrowness is measured rather
+ * than cautious: only 34 SESSIONS of the corpus's 18,655 have ever dispatched
+ * one (re-measured 2026-08-14), which is the accepted resting scope of the strip
+ * (a `/fable-orchestrate`-shaped surface — an ad-hoc session that implements
+ * directly shows nothing). The obvious widenings are all wrong at this gate:
+ * `general-purpose` is 2,715 dispatches of everything from a grep to a build,
+ * and `code-reviewer`/`opus-finder` are review-class — a session that only
+ * reviewed someone else's diff did not execute the plan.
+ */
+export const PLAN_IMPLEMENTER_AGENT_TYPES = ["opus-implementer"] as const;
+
+/**
  * Minutes between reviewer verdicts below which they belong to the SAME review
  * round. A PR reviewed by a 5-finder fan-out is one round; the same PR sent back
  * after fixes is a second. Only the fallback — an explicit round LABEL always
@@ -392,10 +407,12 @@ export function planRefsBySession(
  *    structural argument as the path side's extension anchor, applied to the one
  *    place on the title side that had no anchor to lean on.
  *
- * This is the WEAKER signal by coverage — only 82 of 18,403 stored titles contain
- * a joinable slug, and `/api/live` shows Claude Code's auto-generated name rather
- * than this one — but it is the STRONGER signal per hit, because it is what the
- * user typed. Hence `attributeSessions` lets it win with zero path references.
+ * This is the WEAKER signal by coverage — only 83 of the 18,431 stored titles
+ * contain a joinable slug (re-measured 2026-08-14 against the production corpus
+ * and 178 plan files), and `/api/live` shows Claude Code's auto-generated name
+ * rather than this one — but it is the STRONGER signal per hit, because it is
+ * what the user typed. Hence `attributeSessions` lets it win with zero path
+ * references.
  */
 export function planSlugFromTitle(
   title: string | null | undefined,
@@ -685,10 +702,10 @@ const STEP_REVIEW_VERB = /\b(review\w*|verif\w*|fix|finder\w*)\b/i;
  *   above 20, and those are GitHub coordinates.
  * - **Position is deliberately NOT part of the rule.** The dominant orchestrator
  *   label is `Implement PR 2 uniform row`, where the coordinate is not leading;
- *   requiring leading position dropped availability from 16 of 33 sessions to 6.
+ *   requiring leading position dropped availability from 17 of 34 sessions to 6.
  *
  * The verb clause is a per-LABEL guard, not a coverage lever: at session level
- * `bound` and `verb+bound` both give 16 of 33.
+ * `bound` and `verb+bound` both give 17 of 34.
  */
 export function stepFromLabel(description: string): number | null {
   if (STEP_REVIEW_VERB.test(description)) return null;
@@ -699,7 +716,8 @@ export function stepFromLabel(description: string): number | null {
 /**
  * The step a session is on: the LATEST qualifying label by dispatch time. A
  * campaign dispatches many, and the newest is where it has got to. Null when no
- * label qualifies — which is the majority case (16 of 33 measured), and why PR 2
+ * label qualifies — an even split, not a corner: 17 of the 34 implementer
+ * sessions carry a step and 17 do not (measured 2026-08-14) — which is why PR 2
  * renders the step fragment as optional rather than as a blank.
  *
  * TIE-BROKEN IN JS, not in SQL. `planDispatches` orders by `at` alone and a
@@ -720,6 +738,116 @@ export function stepForSession(labels: readonly DispatchLabel[]): number | null 
     }
   }
   return best?.step ?? null;
+}
+
+/**
+ * The review round a session is on RIGHT NOW: the latest labelled ordinal by
+ * dispatch time.
+ *
+ * The live twin of `stepForSession`, and deliberately not `reviewRounds`. That
+ * one answers "how many rounds did this merge go through", folding in the
+ * time-clustered verdict fallback; asked of a whole running session it would
+ * count every review wave the session has ever launched — five PRs' worth of
+ * fan-outs reported as "round 12" on the PR being built now. The strip's
+ * question is smaller and has an exact answer or none: what did the orchestrator
+ * call the wave it is in.
+ *
+ * NO `prNumber` IS PASSED, and that is the live half of trap 4's rule. The
+ * coordinate-must-match-the-merge clause is scoped to the historical join
+ * (`RoundLabelContext.prNumber`); a running campaign has labelled rounds BEFORE
+ * its first merge — "PR 1, round 2" is the strip's most valuable moment — and
+ * there is nothing to match against. `roundOrdinalFromLabel`'s default context
+ * is exactly that, so the clause simply does not fire here.
+ *
+ * NULL FOR AN UNNUMBERED `fix round` LABEL, which `reviewRounds` counts as 1.
+ * "A round is happening" and "this is round 1" are different claims, and the
+ * strip renders an ordinal: printing `round 1` for the third unnumbered fix wave
+ * of the day would be the strip's only confident lie.
+ *
+ * Same tie-break as `stepForSession` and for the same reason: a fan-out is
+ * launched inside one millisecond, so on an equal `at` the greater ordinal wins
+ * rather than whichever row the query returned last.
+ *
+ * SCOPED TO THE STEP, which is the whole of what makes it "right now" rather
+ * than "at some point". A round is a coordinate INSIDE a PR, so only the labels
+ * at or after the newest step-bearing one are candidates: this session dispatched
+ * `Fix round 2 PR 156` at 17:34 and `Implement PR 2: live strip` at 18:02, and
+ * the live dashboard then read `PR 2 of 6 · round 2` — round 2 of the PR before
+ * it, on the line that says which PR this is. When the session has NO step label
+ * (half the population: 17 of the 34 sessions that have ever dispatched an
+ * implementer number a PR, 17 do not) every label stays a candidate, since
+ * scoping to a step that does not exist would blank the round for half the
+ * sessions that have one.
+ *
+ * THE KNOWN LIMITATION, stated because it is a real shape rather than a corner:
+ * a step label is any implement-shaped label, so RE-DISPATCHING one for the SAME
+ * PR — a second implementer on PR 2 after its first fix round — moves the step
+ * boundary past that round and blanks it. The strip then says `PR 2` with no
+ * round until the next review wave is labelled. It UNDER-REPORTS and never lies,
+ * which is the direction this whole surface is tuned in, and the alternative
+ * (scoping to the newest step label with a DIFFERENT ordinal) would resurrect
+ * the original defect whenever a campaign genuinely returns to an earlier PR.
+ * Over the corpus the scoping moves exactly one session, `30c3107a`, and it
+ * moves it the safe way: it LOSES a round that belonged to the previous step,
+ * rather than gaining a corrected one.
+ */
+export function roundForSession(labels: readonly DispatchLabel[]): number | null {
+  // At-or-AFTER, not after: an orchestrator that launches the next implement and
+  // a review wave in one fan-out writes both inside a millisecond, and the tie
+  // rule everywhere else here is that the same instant is the same wave.
+  let stepAt: string | null = null;
+  for (const l of labels) {
+    if (stepFromLabel(l.description) === null) continue;
+    if (stepAt === null || l.at > stepAt) stepAt = l.at;
+  }
+  let best: { at: string; round: number } | null = null;
+  for (const l of labels) {
+    if (stepAt !== null && l.at < stepAt) continue;
+    const round = roundOrdinalFromLabel(l.description);
+    if (round === null) continue;
+    if (best === null || l.at > best.at || (l.at === best.at && round > best.round)) {
+      best = { at: l.at, round };
+    }
+  }
+  return best?.round ?? null;
+}
+
+/**
+ * What a LIVE session says about the plan it is executing — the `/api/live`
+ * payload's `plan` field, and the whole of what the strip renders.
+ *
+ * Every ordinal here is nullable except the leg pair, and each null is a
+ * measured majority rather than an error state: `total` is absent for the 127 of
+ * 178 plan files that carry no slate at all (Blocker 3), `step` for the sessions
+ * whose dispatch labels never numbered a PR (17 of 34 carry one), and `round`
+ * until the first review wave is labelled. The renderer degrades per field —
+ * `PR 2 of 6`, `PR 2`, or no step fragment at all — and `leg`/`legs`/`round`
+ * render independently of that fragment, because the majority case has no
+ * bounded step and would otherwise render nothing.
+ */
+export interface LivePlanStrip {
+  slug: string;
+  /** The plan's own title, from frontmatter or its `# ` heading. */
+  title: string;
+  /** The muninn reader link, or null with no configured `muninnUrl`. */
+  url: string | null;
+  /** Which PR of the plan this session is building (`PR 2`), or null. */
+  step: number | null;
+  /** How many PRs the plan's own slate names, or null when it names none. */
+  total: number | null;
+  /** The review round the latest dispatch label states, or null. */
+  round: number | null;
+  /** This session's ordinal among the plan's legs, oldest first. */
+  leg: number;
+  /** How many legs the plan has had, this one included. */
+  legs: number;
+  /** How many of those legs began after everything before them had ended. */
+  handovers: number;
+  // NO `via` FIELD, and its absence is a decision rather than an omission: the
+  // shipped identification rule requires the title and the path match to name
+  // the SAME plan (see `LivePlanIndex.planFor` and the skip trigger it records),
+  // so a signal field could only ever say "both". If the rule is ever widened
+  // back to "title else path", this is where the discriminator goes.
 }
 
 // -------------------------------------------------------------- the plan parse

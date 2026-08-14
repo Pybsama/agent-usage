@@ -79,6 +79,28 @@ import { FABLE_MODEL_LIKE } from "../src/limits";
 import type { RecentModelSeries } from "../src/webshared";
 import type { RowEffort } from "../src/format";
 import type { TimelineSpan } from "../src/store";
+// THE PLAN STRIP'S TEST IMPORTS ITS OWN SERVER-SIDE MACHINERY, and the file's
+// "one server-side import" note above is now two: the strip is a JOIN, and a
+// renderer test that typed its input by hand would pin nothing about it. See the
+// describe at the foot of this file.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SqliteStore } from "../src/store";
+import { LivePlanIndex } from "../src/planlive";
+import {
+  EXEC,
+  NOSTEP,
+  OVERSTEP,
+  LATE,
+  READER,
+  SLATED_SLUG,
+  SLATELESS,
+  STALEROUND,
+  seedPlanStore,
+  titleTheLateSession,
+  writePlanDir,
+} from "./plan-fixture";
 
 beforeAll(() => {
   // A real origin, not `about:blank`: the assertions are all about `location.hash`.
@@ -10466,5 +10488,147 @@ describe("the card's used-% resolution", () => {
     const plain = limits.windowCard("w", win(49, 49.9)).querySelector(".limit-pct") as HTMLElement;
     expect(amber.style.color).toBe("var(--warn)");
     expect(plain.style.color).toBe("");
+  });
+});
+
+// THE PLAN STRIP, rendered from the REAL join rather than from a typed-out
+// `plan` object.
+//
+// The rule this campaign works under is "render the real payload and mutate your
+// own fix". A `plan: { step: 2, total: 6, … }` literal in a fixture would let
+// `planlive.ts` be deleted wholesale with every assertion below still green,
+// because nothing in the test would have executed a line of it. So the objects
+// under test come out of `LivePlanIndex` over a real store and a real
+// mimir-shaped plan directory — the same code path `/api/live` runs — and only
+// the surrounding session row (state, cost, model) is fixture.
+describe("the live panel's plan strip", () => {
+  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-strip-"));
+  let store: SqliteStore;
+  let index: LivePlanIndex;
+  /** The same index with no muninn base — the strip that has nothing to click. */
+  let linkless: LivePlanIndex;
+
+  beforeAll(() => {
+    store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
+    seedPlanStore(store);
+    const planDir = writePlanDir(dir);
+    index = new LivePlanIndex({ planDir, muninnUrl: "http://muninn.test:3010" });
+    index.refresh(store);
+    linkless = new LivePlanIndex({ planDir });
+    linkless.refresh(store);
+  });
+
+  afterAll(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** Render one session carrying whatever the real join says about it. */
+  function stripFor(sessionId: string, from: () => LivePlanIndex = () => index): HTMLElement | null {
+    const plan = from().observeLive(store, [sessionId]).strip(store, sessionId);
+    paint(live([session({ sessionId, plan })]));
+    return block(sessionId).querySelector<HTMLElement>(".live-plan");
+  }
+
+  function coordOf(sessionId: string): string {
+    const strip = stripFor(sessionId);
+    expect(strip).not.toBeNull();
+    return strip!.querySelector<HTMLElement>(".live-plan-coord")!.textContent ?? "";
+  }
+
+  test("a campaign session reads plan, step of total, round and leg", () => {
+    const strip = stripFor(EXEC);
+    expect(strip).not.toBeNull();
+    const name = strip!.querySelector<HTMLAnchorElement>("a.live-plan-name")!;
+    expect(name.textContent).toBe(SLATED_SLUG);
+    expect(name.getAttribute("href")).toBe(
+      `http://muninn.test:3010/wiki?wiki=mimir&page=${SLATED_SLUG}`,
+    );
+    expect(name.getAttribute("target")).toBe("_blank");
+    expect(strip!.querySelector<HTMLElement>(".live-plan-coord")!.textContent).toBe(
+      "PR 2 of 3 · round 3 · leg 2 of 2",
+    );
+    // The plan's real title and its handover count are the tooltip's, not the
+    // line's — the line has a 360px phone to fit inside.
+    expect(strip!.title).toContain("The live strip demo plan");
+    expect(strip!.title).toContain("leg 2 of 2");
+    expect(strip!.title).toContain("1 of them after a handover");
+  });
+
+  test("no slate: `PR 1` bare, with no denominator invented", () => {
+    // The majority case, and the one Blocker 3 is about: 127 of 178 corpus plan
+    // files name no PR ordinals at all.
+    expect(coordOf(SLATELESS)).toBe("PR 1 · leg 1 of 1");
+  });
+
+  test("a step past its slate drops the denominator, not the step", () => {
+    // `PR 5 of 2` reads as a bug in the dashboard; the plan grew. Rare (1 of the
+    // 34 slated plans with a PR-numbered label, 2026-08-14) and a reading rule
+    // rather than a frequency one — see `livePlanStepText`.
+    expect(coordOf(OVERSTEP)).toBe("PR 5 · leg 1 of 1");
+  });
+
+  test("no PR-numbered label: the round and the legs still render", () => {
+    // This is why the round and the leg pair are NOT gated on the step
+    // fragment — the majority of qualifying sessions never number a PR, and a
+    // strip that vanished with the step would be absent when it is most useful.
+    expect(coordOf(NOSTEP)).toBe("round 2 · leg 1 of 1");
+  });
+
+  test("moving to the next PR drops the previous PR's round from the line", () => {
+    // Rendered, because the line is where the defect was READ: `PR 2 of 3 ·
+    // round 2` on a session whose round 2 was PR 1's.
+    expect(coordOf(STALEROUND)).toBe("PR 2 of 3 · leg 1 of 1");
+  });
+
+  test("a session that only read the plan draws no strip at all", () => {
+    // The gate, seen from the renderer: no `plan`, no line — not an empty one.
+    expect(index.observeLive(store, [READER]).strip(store, READER)).toBeNull();
+    expect(stripFor(READER)).toBeNull();
+  });
+
+  test("without a muninn base the strip renders, unlinked", () => {
+    const strip = stripFor(EXEC, () => linkless);
+    expect(strip).not.toBeNull();
+    expect(strip!.querySelector("a.live-plan-name")).toBeNull();
+    expect(strip!.querySelector<HTMLElement>(".live-plan-name")!.textContent).toBe(SLATED_SLUG);
+    expect(strip!.querySelector<HTMLElement>(".live-plan-coord")!.textContent).toBe(
+      "PR 2 of 3 · round 3 · leg 2 of 2",
+    );
+  });
+
+  test("a leg the warm attribution has not seen yet is still counted", () => {
+    // THE RACE THIS EXISTS FOR: `session_meta.title` and the warm index are
+    // written by the same ingest tick, so a title can be harvested between two
+    // refreshes. The session is then identifiable (its title and its path
+    // references agree) while the corpus attribution — built at the last
+    // refresh — has never heard of it. Folding it into its plan's leg set
+    // explicitly is what keeps it from reading "leg 2 of 2" as the third leg.
+    titleTheLateSession(store);
+    const plan = index.observeLive(store, [LATE]).strip(store, LATE);
+    expect(plan).toMatchObject({ slug: SLATED_SLUG, step: 3, leg: 3, legs: 3, handovers: 2 });
+    expect(coordOf(LATE)).toBe("PR 3 of 3 · leg 3 of 3");
+  });
+
+  test("a folded ghost's strip is suppressed by the server, and by the fold here", () => {
+    // The server sends `plan: null` for a folded row (same rule as `said`), and
+    // the client's fold returns before the strip is appended. Both halves are
+    // restated because the two folds run on different clocks; this pins the
+    // client's.
+    const plan = index.observeLive(store, [EXEC]).strip(store, EXEC);
+    expect(plan).not.toBeNull();
+    paint(
+      live([
+        session({
+          sessionId: EXEC,
+          plan,
+          state: "idle",
+          stateSinceIso: new Date(NOW_MS - 6 * 3600_000).toISOString(),
+          lastActiveAtMs: NOW_MS - 6 * 3600_000,
+          sessionDurationMs: 8 * 3600_000,
+        }),
+      ]),
+    );
+    expect(document.querySelector(".live-plan")).toBeNull();
   });
 });
