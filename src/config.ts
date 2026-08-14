@@ -203,6 +203,87 @@ export interface SyncConfig {
    * so that state is never mistaken for "we looked".
    */
   repoPaths?: Record<string, string>;
+  /**
+   * The mimir `plans/` directory on THIS machine — the plan surfaces' source of
+   * plan files.
+   *
+   *   "planDir": "/Users/rune/source/private/mimir/plans"
+   *
+   * A PER-HOST FACT, and that is why it is config rather than a constant: mimir
+   * lives on the mini, macpro is producer-only, and the cross-machine sync
+   * carries transcripts rather than wikis. **Absent — or present and missing —
+   * turns every plan surface OFF** (`readPlanDir` returns `[]`); it never throws
+   * and never guesses a path, because a plan page with a wrong join is worse than
+   * no plan page.
+   *
+   * A relative value resolves against the CONFIG FILE'S directory, like `db` and
+   * `localRoot` and for the same reason: the answer must not depend on which
+   * shell started the process.
+   */
+  planDir?: string;
+  /**
+   * Base URL of the muninn wiki reader, for a plan row's link to its plan.
+   *
+   *   "muninnUrl": "http://example-mini:3010"
+   *
+   * muninn binds 127.0.0.1 and is published over Tailscale, so the tailnet name
+   * IS the address — a `localhost:3010` link is one the dashboard's actual reader
+   * (a phone in another room) cannot follow. That makes it a per-host fact and
+   * therefore config, never a literal in a view. Absent means plan rows render
+   * without a link, which is the degraded state, not an error.
+   *
+   * Validated like `liveAttach`'s values — http(s), no query or fragment, no
+   * control characters — because it ends up in an `href`.
+   */
+  muninnUrl?: string;
+}
+
+/**
+ * A config value that is going to end up in an `href`, parsed — or null if it is
+ * not one. Shared by `liveAttach`'s values and `muninnUrl`, which have the same
+ * job and must not drift into two different notions of "a safe base URL".
+ *
+ * PARSED, NOT PATTERN-MATCHED. This was `/^https?:\/\/\S+$/`, and a regex is the
+ * wrong tool for all three of the things that matter here:
+ *
+ *   * SCHEME CASE. URLs are case-insensitive in the scheme, so `HTTP://h` is a
+ *     perfectly good base — and the regex crashed startup over it. `new URL`
+ *     normalizes it, so it is now simply accepted.
+ *   * QUERY AND FRAGMENT. `\S+` happily admitted `http://h:7681/?foo=1`, which
+ *     the client turns into `http://h:7681/?foo=1/?arg=name` — an href that is
+ *     not a URL to anything. Refused here, where there is a config line to point
+ *     at, rather than silently producing a dead link on every row of that host.
+ *   * WHAT `\S` DOES NOT COVER. A literal NUL is not whitespace, so the regex
+ *     passed it — and `new URL` does NOT catch it either, which is worth stating
+ *     because it is the obvious assumption and it is wrong: the URL parser STRIPS
+ *     leading and trailing C0 controls and percent-encodes an embedded one, so
+ *     `"http://h:7681\0"` parses cleanly as `http:`. Since callers keep the
+ *     ORIGINAL string rather than the parser's serialization, that NUL would have
+ *     gone straight into an href. Hence the explicit control/whitespace refusal
+ *     ahead of the parse — the parser answers "is this a URL", not "is this the
+ *     string you think it is".
+ *
+ * The scheme allow-list stays the point of the exercise: a base is going into an
+ * href, and `javascript:` must never reach the page.
+ *
+ * Returns the value READY TO STORE — the original string with trailing slashes
+ * trimmed, never `u.href`. `new URL("http://h:7681")` normalizes to a trailing
+ * "/" of its own, so re-serializing hands the client a base it then turns into
+ * `//?arg=`. The trim lives here rather than at each call site because every call
+ * site needs exactly it and had its own copy.
+ */
+function parseHrefBase(value: unknown): string | null {
+  if (typeof value !== "string" || !value) return null;
+  if (/[\u0000-\u0020\u007f]/.test(value)) return null;
+  let u: URL;
+  try {
+    u = new URL(value);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  if (u.search || u.hash) return null;
+  return value.replace(/\/+$/, "");
 }
 
 /**
@@ -331,29 +412,9 @@ export function parseConfig(text: string): SyncConfig {
   // warns there. What is validated here is the value, which is worth doing
   // eagerly because it ends up in an href.
   //
-  // PARSED, NOT PATTERN-MATCHED. This was `/^https?:\/\/\S+$/`, and a regex is
-  // the wrong tool for all three of the things that matter here:
-  //
-  //   * SCHEME CASE. URLs are case-insensitive in the scheme, so `HTTP://h` is a
-  //     perfectly good base — and the regex crashed startup over it. `new URL`
-  //     normalizes it, so it is now simply accepted.
-  //   * QUERY AND FRAGMENT. `\S+` happily admitted `http://h:7681/?foo=1`, which
-  //     the client turns into `http://h:7681/?foo=1/?arg=name` — an href that is
-  //     not a URL to anything. Refused here, where there is a config line to
-  //     point at, rather than silently producing a dead link on every row of
-  //     that host.
-  //   * WHAT `\S` DOES NOT COVER. A literal NUL is not whitespace, so the regex
-  //     passed it — and `new URL` does NOT catch it either, which is worth
-  //     stating because it is the obvious assumption and it is wrong: the URL
-  //     parser STRIPS leading and trailing C0 controls and percent-encodes an
-  //     embedded one, so `"http://h:7681\0"` parses cleanly as `http:`. Since
-  //     the value kept below is the original string and not the parser's
-  //     serialization, that NUL would have gone straight into an href. Hence
-  //     the explicit control/whitespace refusal ahead of the parse — the parser
-  //     answers "is this a URL", not "is this the string you think it is".
-  //
-  // The scheme allow-list stays the point of the exercise: a base is going into
-  // an href, and `javascript:` must never reach the panel.
+  // WHY IT IS PARSED rather than pattern-matched — scheme case, query/fragment,
+  // and the NUL a `\S+` regex admits and `new URL` does not catch — is written
+  // once, at `parseHrefBase`. `muninnUrl` goes through the same function.
   let liveAttach: Record<string, string> | undefined;
   if (o.liveAttach !== undefined) {
     if (!o.liveAttach || typeof o.liveAttach !== "object" || Array.isArray(o.liveAttach)) {
@@ -365,28 +426,37 @@ export function parseConfig(text: string): SyncConfig {
     // through Object.prototype to a function that would then become a URL.
     liveAttach = Object.create(null) as Record<string, string>;
     for (const [k, v] of Object.entries(o.liveAttach as Record<string, unknown>)) {
-      let u: URL | null = null;
-      // No control character, no whitespace, anywhere in the string — checked
-      // BEFORE the parse, for the reason in the note above.
-      if (typeof v === "string" && v && !/[\u0000-\u0020\u007f]/.test(v)) {
-        try {
-          u = new URL(v);
-        } catch {
-          u = null;
-        }
-      }
-      if (!u || (u.protocol !== "http:" && u.protocol !== "https:") || u.search || u.hash) {
+      const base = parseHrefBase(v);
+      if (!base) {
         throw new Error(
           `config.liveAttach["${k}"] must be an http(s) base URL with no query or fragment ` +
             `(e.g. "http://example-mini:7681")`,
         );
       }
-      // The trailing-slash trim stays, and it is trimmed off the ORIGINAL string
-      // rather than off `u.href`: `new URL("http://h:7681")` normalizes to a
-      // trailing "/" of its own, so re-serializing would hand the client a base
-      // it then turns into `//?arg=`.
-      liveAttach[k] = (v as string).replace(/\/+$/, "");
+      liveAttach[k] = base;
     }
+  }
+
+  // `muninnUrl` ends up in an href exactly like a `liveAttach` value does — the
+  // plan row's link to its plan in muninn's wiki reader — so it goes through the
+  // same parser rather than a second, drifting copy of the rule.
+  let muninnUrl: string | undefined;
+  if (o.muninnUrl !== undefined) {
+    muninnUrl = parseHrefBase(o.muninnUrl) ?? undefined;
+    if (muninnUrl === undefined) {
+      throw new Error(
+        `config.muninnUrl must be an http(s) base URL with no query or fragment ` +
+          `(e.g. "http://example-mini:3010")`,
+      );
+    }
+  }
+
+  // `planDir` is a plain path and is absolutized against the config file's own
+  // directory (`absolutizeConfig`), unlike `repoPaths`: this one IS a location
+  // relative to the deployment, and the mimir checkout sits beside the other
+  // source trees the config already names.
+  if (o.planDir !== undefined && (typeof o.planDir !== "string" || !o.planDir)) {
+    throw new Error("config.planDir must be a non-empty string (the mimir plans/ directory)");
   }
 
   // `repoPaths` is the shipping-pipeline ledger's repo-key → checkout resolver.
@@ -483,13 +553,15 @@ export function parseConfig(text: string): SyncConfig {
     liveAttach,
     notifyCommand,
     repoPaths,
+    planDir: o.planDir as string | undefined,
+    muninnUrl,
   };
 }
 
 /**
- * Resolve every path a config carries — `db`, `localRoot`, `codexRoot`, `remotes[].root`
- * INCLUDING its `data/remote/<host>` default — to an absolute path against
- * `baseDir`, and record that base on the result.
+ * Resolve every path a config carries — `db`, `localRoot`, `codexRoot`, `planDir`,
+ * `remotes[].root` INCLUDING its `data/remote/<host>` default — to an absolute
+ * path against `baseDir`, and record that base on the result.
  *
  * ONE base, and it is the config file's own directory (`loadConfig` passes
  * `dirname(resolve(path))`), never the process cwd. The distinction is the whole
@@ -514,6 +586,7 @@ export function absolutizeConfig(cfg: SyncConfig, baseDir: string): SyncConfig {
     db: cfg.db === undefined ? undefined : abs(cfg.db),
     localRoot: cfg.localRoot === undefined ? undefined : abs(cfg.localRoot),
     codexRoot: cfg.codexRoot === undefined ? undefined : abs(cfg.codexRoot),
+    planDir: cfg.planDir === undefined ? undefined : abs(cfg.planDir),
     remotes: cfg.remotes.map((r) => ({
       ...r,
       root: abs(r.root ?? `data/remote/${r.host}`),

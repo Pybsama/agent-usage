@@ -43,6 +43,7 @@ import {
   PIPELINE_ASSOC_WINDOW_SEC,
   repoAliasMap,
 } from "./pipeline-ledger";
+import type { PlanPathRow } from "./plans";
 import type {
   AgentLinkStore,
   AgentTypeStore,
@@ -778,6 +779,33 @@ export interface CampaignUsage {
   /** The WHOLE session — main loop included, which the census excludes. */
   totals: Totals;
   census: CampaignCensusRow[];
+}
+
+/**
+ * One session's dispatch census AND its dispatch LABELS — the plan join's round
+ * and step source. The census half is resolved exactly the way `campaignUsage`
+ * and `agentTypeTotals` resolve it, so the plan page cannot invent a third
+ * vocabulary for what a dispatch was called.
+ */
+export interface PlanDispatchRow {
+  sessionId: string;
+  /** `COALESCE(agent_types.agent_type, AGENT_LINK_LATEST.agent_type)`. */
+  agentType: string | null;
+  /** The Task `description` the orchestrator wrote, when there was one. */
+  description: string | null;
+  /** The dispatched agent's first message — when it was launched. */
+  at: string;
+}
+
+/** One session's span and spend, for the plan join's leg rollups. */
+export interface PlanSessionAggregate {
+  sessionId: string;
+  project: string;
+  host: string;
+  startedAt: string;
+  endedAt: string;
+  costUSD: number;
+  totalTokens: number;
 }
 
 /**
@@ -2980,12 +3008,9 @@ export class SqliteStore
       ).map((r) => r.s),
     );
 
-    const sessionTitles = new Map<string, string>();
-    for (const r of bySession<{ s: string; title: string }>(
-      `SELECT session_id AS s, title FROM session_meta WHERE session_id IN (${holes})`,
-    )) {
-      sessionTitles.set(r.s, r.title);
-    }
+    // Through `sessionTitles`, not a second copy of its SQL: the two were
+    // byte-identical, and one definition is what keeps them that way.
+    const sessionTitles = this.sessionTitles(sessionIds);
 
     // The age of the rows this report is about to be built from — see
     // `MarkersVersionSpread`. Over the WINDOW rather than the whole table: a
@@ -3144,6 +3169,270 @@ export class SqliteStore
     }
     for (const u of out.values()) {
       u.census.sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
+    }
+    return out;
+  }
+
+  /**
+   * The `paths` rows that can possibly name a plan file — the plan join's input.
+   *
+   * NARROWED THROUGH FTS, and that is a performance decision that had to be
+   * bought with a semantics one. Measured on the real corpus: a per-slug `LIKE`
+   * scan is 19.6 s (unusable in any request path), a full `message_text` scan is
+   * ~150-800 ms, and `MATCH 'plans'` cuts 152k rows to ~6.7k and the join to
+   * ~55-70 ms.
+   *
+   * The narrowing is only SAFE because `src/plans.ts` matches an anchored token
+   * sequence (`" plans <slug> md"`): `MATCH 'plans'` returns every row containing
+   * the token `plans`, which is a superset of the rows an anchored match can hit,
+   * so narrowing cannot change an attribution. It is not safe for a bare-slug
+   * match — measured, that lost 13 sessions and reattributed 6 — which is why the
+   * `narrow: false` escape hatch exists at all: `test/plans.test.ts` and
+   * `scripts/plan-join-acceptance.ts` run BOTH and assert the maps are identical.
+   * Nothing on a request path should pass it.
+   *
+   * ...and "superset" is a claim about a FULLY BACKFILLED index. On a database
+   * whose `make backfill-search` never ran, `message_text_fts` is a strict SUBSET
+   * of `message_text` and the narrowed join silently loses attributions — the one
+   * failure the equality property was bought to prevent, arriving through the
+   * back door. So it is checked rather than assumed, on every call: the index's
+   * own row count (`message_text_fts_docsize`, 4 ms — a `COUNT(*)` on the FTS
+   * table itself reads THROUGH to the content table and always agrees, which is
+   * why it cannot be the check) against `message_text`'s (35 ms). A mismatch falls
+   * back to the full scan. Deliberately not memoized: the backfill is exactly the
+   * event that would invalidate a memo, in a process that runs for weeks.
+   *
+   * `kind='paths'` rows are main-loop only (`toolPathsFromEntry` drops
+   * isSidechain/isMeta) and already punctuation-normalized at ingest, so a
+   * SUBAGENT reading the plan file leaves no trace here. That is fine for
+   * `/fable-orchestrate`, where the main loop reads the plan, and it is
+   * load-bearing rather than incidental.
+   */
+  planPathRows(opts: { narrow?: boolean } = {}): PlanPathRow[] {
+    const narrow = opts.narrow !== false && this.ftsIndexesEveryTextRow();
+    return this.db
+      .query(
+        narrow
+          ? `SELECT mt.session_id AS sessionId, mt.text AS text, mt.timestamp AS timestamp
+               FROM message_text_fts f
+               JOIN message_text mt ON mt.id = f.rowid
+              WHERE message_text_fts MATCH 'plans'
+                AND mt.kind = 'paths' AND mt.session_id IS NOT NULL`
+          : `SELECT session_id AS sessionId, text, timestamp
+               FROM message_text
+              WHERE kind = 'paths' AND session_id IS NOT NULL`,
+      )
+      .all() as PlanPathRow[];
+  }
+
+  /**
+   * Rows in `message_text` — the corpus the plan join reads its path evidence
+   * from, and the acceptance script's vacuous-pass guard: zero of them makes every
+   * corpus assertion true and none of them a measurement.
+   */
+  messageTextRows(): number {
+    const r = this.db.query("SELECT COUNT(*) AS c FROM message_text").get() as { c: number } | null;
+    return r?.c ?? 0;
+  }
+
+  /**
+   * Does `message_text_fts` hold a row for every `message_text` row?
+   *
+   * The precondition of every FTS narrowing in here. Counted off the index's own
+   * `_docsize` shadow table, because `SELECT COUNT(*) FROM message_text_fts` on an
+   * external-content table resolves through `content=message_text` and therefore
+   * reports the content table's count whatever the index actually holds. Any
+   * failure to read it answers "no" and the caller takes the slower, correct path.
+   */
+  private ftsIndexesEveryTextRow(): boolean {
+    try {
+      const indexed = this.db.query("SELECT COUNT(*) AS c FROM message_text_fts_docsize").get() as {
+        c: number;
+      };
+      const stored = this.db.query("SELECT COUNT(*) AS c FROM message_text").get() as { c: number };
+      return indexed.c >= stored.c;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Per-session span and spend for the plan join's legs.
+   *
+   * Grouped by `(session, host, project, model)` and folded in JS because cost is
+   * per-model: the same fold `campaignUsage` does, minus the census. The project
+   * a session is displayed under is `dominantProject`'s rule (most money spent),
+   * so a `cd` mid-session cannot make a leg claim a different project than the
+   * session drill-down shows.
+   */
+  planSessionAggregates(sessionIds: string[]): Map<string, PlanSessionAggregate> {
+    const out = new Map<string, PlanSessionAggregate>();
+    if (!sessionIds.length) return out;
+    const holes = sessionIds.map(() => "?").join(", ");
+    const rows = this.db
+      .query(
+        `SELECT session_id AS sessionId, host, project, model,
+                MIN(timestamp) AS startedAt, MAX(timestamp) AS endedAt,
+                ${TOKEN_SUM_SQL}
+           FROM messages WHERE session_id IN (${holes})
+          GROUP BY sessionId, host, project, model`,
+      )
+      .all(...(sessionIds as never[])) as (Omit<GroupRow, "k"> & {
+      sessionId: string;
+      host: string;
+      project: string;
+      startedAt: string;
+      endedAt: string;
+    })[];
+
+    // Span and spend fold row by row; project and host are DOMINANCE questions
+    // over the whole session and are answered once, below, from the grouped rows —
+    // so they are not seeded here. (They were, from whichever row arrived first,
+    // and the second loop then overwrote both unconditionally: two values that
+    // could never be read, which is one place for a future edit to disagree with
+    // itself.)
+    const spans = new Map<
+      string,
+      { startedAt: string; endedAt: string; costUSD: number; totalTokens: number }
+    >();
+    const byProject = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const acc = spans.get(r.sessionId);
+      const cost = costForTokens(r.model, r);
+      const tokens = r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      if (!acc) {
+        spans.set(r.sessionId, {
+          startedAt: r.startedAt,
+          endedAt: r.endedAt,
+          costUSD: cost,
+          totalTokens: tokens,
+        });
+      } else {
+        acc.costUSD += cost;
+        acc.totalTokens += tokens;
+        if (r.startedAt < acc.startedAt) acc.startedAt = r.startedAt;
+        if (r.endedAt > acc.endedAt) acc.endedAt = r.endedAt;
+      }
+      const list = byProject.get(r.sessionId) ?? [];
+      list.push(r);
+      byProject.set(r.sessionId, list);
+    }
+    for (const [sessionId, list] of byProject) {
+      // The host a session is attributed to is where it spent the most, by the
+      // same argument `dominantProject` makes — a session whose rows arrived from
+      // two machines (an rsync of a copied tree) still belongs to one row on the
+      // page. Sorted first, so an exact cost tie resolves by name and not by
+      // insertion order.
+      const byHost = new Map<string, number>();
+      for (const r of list) byHost.set(r.host, (byHost.get(r.host) ?? 0) + costForTokens(r.model, r));
+      let bestHost = list[0]!.host;
+      let bestCost = -Infinity;
+      for (const [host, cost] of [...byHost].sort((a, b) => a[0].localeCompare(b[0]))) {
+        if (cost > bestCost) {
+          bestHost = host;
+          bestCost = cost;
+        }
+      }
+      out.set(sessionId, {
+        sessionId,
+        project: dominantProject(list),
+        host: bestHost,
+        ...spans.get(sessionId)!,
+      });
+    }
+    return out;
+  }
+
+  /** The harvested titles of a set of sessions — the plan join's title signal. */
+  sessionTitles(sessionIds: string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!sessionIds.length) return out;
+    const holes = sessionIds.map(() => "?").join(", ");
+    for (const r of this.db
+      .query(`SELECT session_id AS s, title FROM session_meta WHERE session_id IN (${holes})`)
+      .all(...(sessionIds as never[])) as { s: string; title: string }[]) {
+      out.set(r.s, r.title);
+    }
+    return out;
+  }
+
+  /**
+   * The dispatch census AND its description labels for a set of sessions — where
+   * the plan join reads `round` and `step` from.
+   *
+   * NOT a bare `messages ⋈ agent_links`. The type is
+   * `COALESCE(agent_types.agent_type, l.agent_type)` over the per-`agent_id`
+   * deduped `AGENT_LINK_LATEST` view, because 1,629 `agent_types` rows have no
+   * typed link row and a bare link join would report those dispatches as
+   * untyped. Same resolution as `campaignUsage`/`agentTypeTotals`, deliberately.
+   *
+   * One row per `(session, agent_id)`: the description is a property of the
+   * DISPATCH, and `at` is the dispatched agent's first message, which is the only
+   * launch time the schema carries.
+   *
+   * The type is spelled `COALESCE(t.agent_type, l.agent_type)` — the same three
+   * tokens `campaignUsage` (`:3104`) and the dispatch census (`:3145`) use. Both
+   * sides are functionally dependent on the group key (one `agent_types` row and
+   * one `AGENT_LINK_LATEST` row per `agent_id`), so wrapping each in `MAX()` was
+   * only noise that made a shared vocabulary look like a fourth one.
+   *
+   * The DESCRIPTION falls back over ALL of an agent's link rows, not just the
+   * latest. `AGENT_LINK_LATEST` is the newest row carrying any of type/skill/
+   * description, so a later type-only row hides an earlier row's label — and the
+   * label is the entire reason this query exists. No corpus row is in that state
+   * today; the fallback makes it structural instead of lucky.
+   *
+   * That fallback is the GREATEST ROWID with a description, not `MAX(description)`.
+   * SQLite's `MAX` over TEXT is lexicographic, so it answered "Round 2 fix wave"
+   * over a later "Implement PR 2 uniform row" on `R` > `I` — a label is a property
+   * of a dispatch in time, and the newest one carrying it is the answer.
+   *
+   * `ORDER BY at, m.agent_id` — `at` alone leaves a fan-out launched inside one
+   * millisecond in whatever order SQLite chose.
+   */
+  planDispatches(sessionIds: string[]): PlanDispatchRow[] {
+    if (!sessionIds.length) return [];
+    const holes = sessionIds.map(() => "?").join(", ");
+    return this.db
+      .query(
+        `SELECT m.session_id AS sessionId,
+                COALESCE(t.agent_type, l.agent_type) AS agentType,
+                COALESCE(MAX(l.description),
+                         (SELECT al.description FROM agent_links al
+                           WHERE al.agent_id = m.agent_id AND al.description IS NOT NULL
+                           ORDER BY al.rowid DESC LIMIT 1)) AS description,
+                MIN(m.timestamp) AS at
+           FROM messages m
+           LEFT JOIN agent_types t ON t.agent_id = m.agent_id
+           LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
+          WHERE m.agent_id IS NOT NULL AND m.session_id IN (${holes})
+          GROUP BY m.session_id, m.agent_id
+          ORDER BY at, m.agent_id`,
+      )
+      .all(...(sessionIds as never[])) as PlanDispatchRow[];
+  }
+
+  /**
+   * Reviewer VERDICT times per session — the plan join's round-clustering source.
+   *
+   * The fallback, not the rule: an explicit `round n` label always wins, and this
+   * only speaks for merges whose reviewers were dispatched unlabelled. Read from
+   * `review_run` (a verdict landed), never from the launches, so a reviewer that
+   * crashed does not manufacture a round.
+   */
+  planVerdictTimes(sessionIds: string[]): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    if (!sessionIds.length) return out;
+    const holes = sessionIds.map(() => "?").join(", ");
+    for (const r of this.db
+      .query(
+        `SELECT session_id AS s, timestamp FROM review_run
+          WHERE session_id IN (${holes}) ORDER BY timestamp`,
+      )
+      .all(...(sessionIds as never[])) as { s: string; timestamp: string }[]) {
+      const list = out.get(r.s) ?? [];
+      list.push(r.timestamp);
+      out.set(r.s, list);
     }
     return out;
   }
@@ -4870,4 +5159,63 @@ export class SqliteStore
   close(): void {
     this.db.close();
   }
+
+  /**
+   * A store bound to an existing database, opened READ-ONLY and WITHOUT running
+   * migrations — the shape a one-shot script needs against `data/usage.db`.
+   *
+   * The constructor cannot serve this: it opens with `create: true` and calls
+   * `migrate()`, and running migrations from an acceptance script against the
+   * production database is exactly the thing `make backup` exists to make
+   * deliberate. So the object is built without it, and the price is stated in the
+   * return TYPE rather than in a comment: only the query methods listed here are
+   * present, and every writer — whose prepared statements the constructor would
+   * have made — is unreachable through it instead of throwing at the first call.
+   *
+   * Read-only first, then read-write on failure, for the reason
+   * `scripts/backfill-search.ts:snapshotCursors` documents at length: a
+   * `readonly: true` connection cannot create the `-shm` file a WAL-headered
+   * database wants, so it fails outright on a copy taken without its sidecars.
+   * Read-only is the belt, not the guarantee — not opening a writer is.
+   *
+   * The fallback is fenced on the file EXISTING, because `{ readonly: true }`
+   * throws on a missing file too and `new Database(path)` then CREATES it: a
+   * script pointed at a typo'd path got an empty database and passed every corpus
+   * assertion against zero rows. A missing file is an argument error, not a
+   * sidecar problem.
+   */
+  static openReadOnly(path: string): ReadOnlyStore {
+    const store = Object.create(SqliteStore.prototype) as SqliteStore;
+    let db: Database;
+    try {
+      db = new Database(path, { readonly: true });
+    } catch (err) {
+      if (!existsSync(path)) throw new Error(`no database at ${path}`, { cause: err });
+      db = new Database(path);
+    }
+    (store as unknown as { db: Database }).db = db;
+    return store;
+  }
 }
+
+/**
+ * The read-only slice of `SqliteStore` — what `openReadOnly` can safely offer.
+ *
+ * Every member reads through `this.db` alone. Adding one here is a claim that it
+ * does; check before you do, because the object has no prepared statements and no
+ * host.
+ */
+export type ReadOnlyStore = Pick<
+  SqliteStore,
+  // NOT `db`: the connection is a writer's handle, `db.run` reaches every table,
+  // and including it made the whole point of this type — that a writer is
+  // unreachable rather than merely unused — a comment instead of a check.
+  | "close"
+  | "messageTextRows"
+  | "planPathRows"
+  | "planSessionAggregates"
+  | "sessionTitles"
+  | "planDispatches"
+  | "planVerdictTimes"
+  | "pipelineLedgerInput"
+>;

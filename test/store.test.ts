@@ -1,5 +1,5 @@
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner } from "../src/scan";
@@ -10,6 +10,7 @@ import {
   type DelegationRow,
 } from "../src/store";
 import { costForTokens } from "../src/pricing";
+import { PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 import type { MessageTextRecord, UsageRow } from "../src/parse";
 import { ftsIntegrityCheck } from "./fts-integrity";
 
@@ -2815,5 +2816,260 @@ describe("message_text and its FTS index", () => {
     expect(match(second, "second")).toEqual(["u2"]);
     ftsIntegrityCheck(second);
     second.close();
+  });
+});
+
+describe("the plan join's five queries", () => {
+  const PATHS = "Users rune source private mimir plans claude usage plan overview mdx";
+
+  function seeded(name: string) {
+    const store = new SqliteStore(join(dir, name), { host: "mini" });
+    // Two sessions of usage, one of them with a subagent.
+    store.upsert(row({ messageId: "m1", sessionId: "s1", timestamp: "2026-08-14T08:00:00.000Z" }));
+    store.upsert(
+      row({
+        messageId: "m2",
+        sessionId: "s1",
+        timestamp: "2026-08-14T09:00:00.000Z",
+        agentId: "a1",
+        input: 500,
+      }),
+    );
+    store.upsert(row({ messageId: "m3", sessionId: "s2", timestamp: "2026-08-14T10:00:00.000Z" }));
+    store.upsertSessionMeta({
+      sessionId: "s1",
+      title: "/fable-orchestrate plans/claude-usage-plan-overview.mdx — PR 1",
+      createdAt: "2026-08-14T08:00:00.000Z",
+    });
+    // A `paths` row that names a plan, and one that does not name any.
+    store.upsertText({
+      sessionId: "s1",
+      uuid: "u1",
+      kind: "paths",
+      project: "/p",
+      timestamp: "2026-08-14T08:10:00.000Z",
+      text: PATHS,
+    });
+    store.upsertText({
+      sessionId: "s2",
+      uuid: "u2",
+      kind: "paths",
+      project: "/p",
+      timestamp: "2026-08-14T10:10:00.000Z",
+      text: "Users rune source private claude usage src store ts",
+    });
+    // Prose that MENTIONS a plan path: `kind='paths'` is the join's contract, so
+    // this must not reach it however well it matches.
+    store.upsertText({
+      sessionId: "s2",
+      uuid: "u3",
+      kind: "assistant",
+      project: "/p",
+      timestamp: "2026-08-14T10:20:00.000Z",
+      text: PATHS,
+    });
+    return store;
+  }
+
+  test("planPathRows: narrowed and unnarrowed return the same `paths` rows that mention plans", () => {
+    const store = seeded("pj1.db");
+    const narrowed = store.planPathRows();
+    expect(narrowed.map((r) => r.sessionId)).toEqual(["s1"]);
+    expect(narrowed[0]!.text).toBe(PATHS);
+    // The unnarrowed arm is the superset the equality property is asserted
+    // against — it is why the escape hatch exists, and nothing on a request path
+    // should pass it.
+    const full = store.planPathRows({ narrow: false });
+    expect(full.map((r) => r.sessionId).sort()).toEqual(["s1", "s2"]);
+    // Neither arm returns the prose row, whatever it says.
+    expect(full.some((r) => r.sessionId === "s2" && r.text === PATHS)).toBe(false);
+    store.close();
+  });
+
+  test("planPathRows: a FTS index that never got its backfill falls back to the full scan", () => {
+    // `message_text_fts` is only a superset of the join's rows when every
+    // `message_text` row is indexed. On a database whose search backfill never ran
+    // it is a strict SUBSET, and the narrowed join then loses attributions in
+    // silence — which is exactly what the narrowing was allowed on the promise of
+    // never doing. Detected by row count, not by hope.
+    const store = seeded("pj1b.db");
+    const before = store.planPathRows();
+    expect(before.map((r) => r.sessionId)).toEqual(["s1"]);
+    // Drop the mirroring trigger and write a row the index therefore never sees —
+    // the shape a pre-backfill database is in.
+    store.db.exec("DROP TRIGGER message_text_ai");
+    store.upsertText({
+      sessionId: "s3",
+      uuid: "u4",
+      kind: "paths",
+      project: "/p",
+      timestamp: "2026-08-14T11:00:00.000Z",
+      text: PATHS,
+    });
+    expect(
+      (store.db.query("SELECT COUNT(*) c FROM message_text_fts_docsize").get() as { c: number }).c,
+    ).toBeLessThan(
+      (store.db.query("SELECT COUNT(*) c FROM message_text").get() as { c: number }).c,
+    );
+    expect(store.planPathRows().map((r) => r.sessionId).sort()).toEqual(["s1", "s2", "s3"]);
+    store.close();
+  });
+
+  test("planSessionAggregates: span and spend per session", () => {
+    const store = seeded("pj2.db");
+    const agg = store.planSessionAggregates(["s1", "s2", "missing"]);
+    expect(agg.get("s1")!.startedAt).toBe("2026-08-14T08:00:00.000Z");
+    expect(agg.get("s1")!.endedAt).toBe("2026-08-14T09:00:00.000Z");
+    expect(agg.get("s1")!.host).toBe("mini");
+    expect(agg.get("s1")!.totalTokens).toBe(620);
+    expect(agg.get("s1")!.costUSD).toBeGreaterThan(0);
+    expect(agg.has("missing")).toBe(false);
+    expect(store.planSessionAggregates([]).size).toBe(0);
+    store.close();
+  });
+
+  test("planSessionAggregates: one session spanning two hosts and two projects folds to the dominant one", () => {
+    // The fold both `dominantProject` and the host rule exist for — a `cd`
+    // mid-session, and rows that arrived from two machines. Without a case that
+    // actually spans them, the two loops were untested and a session could claim a
+    // different project than its own drill-down shows.
+    const store = new SqliteStore(join(dir, "pj2b.db"), { host: "mini" });
+    const at = (n: number) => `2026-08-14T1${n}:00:00.000Z`;
+    // The cheap project/host: many small rows.
+    store.upsert(row({ messageId: "c1", sessionId: "s9", timestamp: at(0), project: "/cheap", host: "macpro", input: 10 }));
+    store.upsert(row({ messageId: "c2", sessionId: "s9", timestamp: at(1), project: "/cheap", host: "macpro", input: 10 }));
+    // The expensive one: one big row, and it must win on MONEY, not row count.
+    store.upsert(row({ messageId: "e1", sessionId: "s9", timestamp: at(2), project: "/dear", host: "mini", input: 500_000 }));
+    const agg = store.planSessionAggregates(["s9"])!.get("s9")!;
+    expect(agg.project).toBe("/dear");
+    expect(agg.host).toBe("mini");
+    expect(agg.startedAt).toBe(at(0));
+    expect(agg.endedAt).toBe(at(2));
+    expect(agg.totalTokens).toBe(500_050);
+    store.close();
+  });
+
+  test("sessionTitles: only the sessions asked for", () => {
+    const store = seeded("pj3.db");
+    expect([...store.sessionTitles(["s1", "s2"]).keys()]).toEqual(["s1"]);
+    expect(store.sessionTitles([]).size).toBe(0);
+    store.close();
+  });
+
+  test("planDispatches: the type is agent_types COALESCEd over the link, not the link alone", () => {
+    const store = seeded("pj4.db");
+    // The state 1,629 corpus rows are in: a declared type with no typed link row.
+    store.upsertAgentType({ agentId: "a1", agentType: "opus-implementer" });
+    store.upsertLink({ toolUseId: "t1", agentId: "a1", description: "Implement PR 2 uniform row" });
+    const [d] = store.planDispatches(["s1", "s2"]);
+    expect(d).toMatchObject({
+      sessionId: "s1",
+      agentType: "opus-implementer",
+      description: "Implement PR 2 uniform row",
+      at: "2026-08-14T09:00:00.000Z",
+    });
+    expect(store.planDispatches([])).toEqual([]);
+    store.close();
+  });
+
+  test("planDispatches: the description survives a later link row that has none", () => {
+    // `AGENT_LINK_LATEST` is the newest link row carrying ANY of type/skill/
+    // description, so a later type-only row hides an earlier row's label. Zero
+    // corpus rows are in that state today; the coalesce makes it structural rather
+    // than lucky, since the label is the whole point of the query.
+    const store = seeded("pj4b.db");
+    store.upsertLink({ toolUseId: "t1", agentId: "a1", description: "Implement PR 2 uniform row" });
+    store.upsertLink({ toolUseId: "t2", agentId: "a1", agentType: "opus-implementer" });
+    const [d] = store.planDispatches(["s1"]);
+    expect(d).toMatchObject({
+      agentType: "opus-implementer",
+      description: "Implement PR 2 uniform row",
+    });
+    store.close();
+  });
+
+  test("planDispatches: the description fallback takes the LATEST label, not the greatest string", () => {
+    // `COALESCE(MAX(l.description), MAX(al.description))` reads the fallback with
+    // SQLite's MAX over TEXT, which is lexicographic: "Round 2 fix wave" beats
+    // "Implement PR 2 uniform row" on `R` > `I` however much later the second was
+    // written. The label is a property of a dispatch in time, so the newest row
+    // carrying one is the answer. Latent — no corpus agent has two labelled link
+    // rows today — and structural now.
+    const store = seeded("pj4c.db");
+    store.upsertLink({ toolUseId: "t1", agentId: "a1", description: "Round 2 fix wave" });
+    store.upsertLink({ toolUseId: "t2", agentId: "a1", description: "Implement PR 2 uniform row" });
+    // A later type-only row, so `AGENT_LINK_LATEST` carries no description at all
+    // and the fallback is the branch under test.
+    store.upsertLink({ toolUseId: "t3", agentId: "a1", agentType: "opus-implementer" });
+    const [d] = store.planDispatches(["s1"]);
+    expect(d).toMatchObject({
+      agentType: "opus-implementer",
+      description: "Implement PR 2 uniform row",
+    });
+    store.close();
+  });
+
+  test("openReadOnly refuses a missing path instead of CREATING a database there", () => {
+    // The read-write fallback (there for a WAL-headered copy without its sidecars)
+    // caught bun's "cannot open a file that is not there" too, and
+    // `new Database(path)` creates it. An acceptance script pointed at a typo'd
+    // `--db` therefore got a brand-new empty database and passed every corpus
+    // assertion against 0 rows.
+    const missing = join(dir, "not-here.db");
+    expect(() => SqliteStore.openReadOnly(missing)).toThrow(/no database/i);
+    expect(existsSync(missing)).toBe(false);
+    // The fallback itself still opens a file that DOES exist.
+    const real = join(dir, "ro.db");
+    new SqliteStore(real, { host: "mini" }).close();
+    const ro = SqliteStore.openReadOnly(real);
+    expect(ro.sessionTitles([]).size).toBe(0);
+    ro.close();
+  });
+
+  test("sessionTitles is the ONE definition the pipeline ledger reads titles through", () => {
+    const store = seeded("pj6.db");
+    store.upsertPipelineEvent({
+      sessionId: "s1",
+      uuid: "pe1",
+      toolUseId: "tu1",
+      seq: 0,
+      timestamp: "2026-08-14T09:30:00.000Z",
+      project: "/p",
+      kind: "merge-cmd",
+      prNumber: 156,
+      repo: "owner/repo",
+      quote: "gh pr merge 156 --squash",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+    });
+    const input = store.pipelineLedgerInput("2026-01-01T00:00:00.000Z", {});
+    const titles = input.sessionTitles!;
+    expect(titles).toEqual(store.sessionTitles([...titles.keys()]));
+    expect(titles.get("s1")).toBe(
+      "/fable-orchestrate plans/claude-usage-plan-overview.mdx — PR 1",
+    );
+    store.close();
+  });
+
+  test("planVerdictTimes: verdicts per session, in order", () => {
+    const store = seeded("pj5.db");
+    for (const [agentId, timestamp] of [
+      ["a1", "2026-08-14T09:30:00.000Z"],
+      ["a2", "2026-08-14T09:10:00.000Z"],
+    ] as const) {
+      store.upsertReviewRun({
+        agentId,
+        sessionId: "s1",
+        timestamp,
+        findingsCount: 0,
+        empirical: true,
+        verdictQuote: "clean",
+        markersVersion: PIPELINE_MARKERS_VERSION,
+      });
+    }
+    expect(store.planVerdictTimes(["s1", "s2"])).toEqual(
+      new Map([["s1", ["2026-08-14T09:10:00.000Z", "2026-08-14T09:30:00.000Z"]]]),
+    );
+    expect(store.planVerdictTimes([]).size).toBe(0);
+    store.close();
   });
 });

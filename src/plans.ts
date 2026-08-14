@@ -1,0 +1,1147 @@
+// The plan <-> session join, as a PURE derivation.
+//
+// The ledger records MERGES; the unit work is actually planned in is the PLAN —
+// a mimir `plans/<slug>.mdx` file. A plan built over three sessions and two
+// handovers shows up on the Pipeline page as three unrelated campaign cards.
+// This module is the join that makes those three read as one thing, plus the
+// label extractions (`step`, `round`) the live strip needs.
+//
+// WHY THIS FILE HAS NO DIRECT `node:*` AND NO `bun:sqlite` IMPORT. It imports
+// only `./pipeline-ledger`, which the browser bundle already carries
+// (`src/pipelineview.ts`); the same bar applies here, because `liveview.ts` and a
+// future `plansview.ts` take `import type` from THIS module. To be exact about
+// what that bar is: `pipeline-ledger.ts` reaches `node:fs`'s `existsSync`
+// TRANSITIVELY through `./project`, and the bundler stubs it — so the rule is
+// "nothing here forces a node builtin into the bundle that pipelineview.ts has
+// not already accepted", not "no node code is reachable". The `node:fs` half that
+// really is privileged — turning a mimir directory into `PlanRecord`s — lives in
+// `src/plandir.ts`. `parsePlanFile` below is the text half of that parse and
+// stays here, because text is not a file.
+//
+// Every rule in here was measured against the real corpus on 2026-08-14 and each
+// one is a defect that was found the hard way; the measurements are quoted at the
+// rule they justify, and `test/plans.test.ts` pins all seven by name.
+
+import { PIPELINE_RULES_STANDARDIZED, type MergeState } from "./pipeline-ledger";
+
+// ---------------------------------------------------------------- the constants
+
+/**
+ * How many times a session must reference a plan file before the PATH signal
+ * attributes it to that plan.
+ *
+ * THREE, and the value is the rule every attribution number derives from —
+ * measured over the corpus on 2026-08-14: refs >= 1 -> 345 sessions, >= 2 -> 296,
+ * **>= 3 -> 258**, >= 4 -> 233. A session that opened a plan once was reading it;
+ * a session that opened it three times was working it. (The corpus grows; the
+ * shape of the curve is the argument, not the last digit.)
+ *
+ * It governs the path signal ONLY. A TITLE hit attributes unconditionally (with
+ * `refs` possibly 0) — the user naming the plan in the opening prompt is stronger
+ * evidence than any number of reads — so the full attributed population is larger
+ * than the path-only one. Say which is which wherever either appears.
+ */
+export const PLAN_MIN_PATH_REFS = 3;
+
+/**
+ * The largest ordinal a `round n` / `PR n` LABEL may carry before it is read as a
+ * GitHub coordinate rather than a plan ordinal. 649 dispatch descriptions in the
+ * corpus carry a PR number above 20 (`Review PR #22`, `Fix gate findings on PR
+ * 414`); `Fix round PR428` was read as 428 review rounds, which is how this
+ * constant was found.
+ */
+export const PLAN_MAX_LABEL_ORDINAL = 20;
+
+/**
+ * Minutes between reviewer verdicts below which they belong to the SAME review
+ * round. A PR reviewed by a 5-finder fan-out is one round; the same PR sent back
+ * after fixes is a second. Only the fallback — an explicit round LABEL always
+ * wins (see `reviewRounds`).
+ */
+export const PLAN_ROUND_GAP_MIN = 12;
+
+/** A joinable slug needs at least this many hyphen-separated parts. */
+export const PLAN_SLUG_MIN_PARTS = 3;
+/** ...and at least this many characters. */
+export const PLAN_SLUG_MIN_CHARS = 14;
+
+// ------------------------------------------------------------------- the types
+
+/** One mimir plan file, parsed. `plandir.ts` reads them; this module derives. */
+export interface PlanRecord {
+  /** Filename without the `.md`/`.mdx` extension — the join key. */
+  slug: string;
+  /** `plans/<file>`, for display and for the mimir reader link. */
+  relPath: string;
+  title: string;
+  description: string;
+  tags: string[];
+  planStatus: string | null;
+  statusNote: string | null;
+  /** The PR ordinals the plan's own slate names, ascending. Often empty. */
+  slate: number[];
+  /**
+   * How many PRs the plan says it has, or **null** when it says nothing.
+   * Measured after the table gate below: only 51 of 178 plan files carry a slate
+   * in any of its spellings, so null is the majority case and the renderer must
+   * degrade to a bare `PR n`.
+   *
+   * The GREATEST ordinal, not the count. A plan that documents PRs 2-4 (its PR 1
+   * having shipped elsewhere) has four, and `slate.length` would render the very
+   * label it is the denominator of as "PR 4 of 3".
+   */
+  total: number | null;
+  mtimeIso: string;
+}
+
+/** One `message_text(kind='paths')` row, as the join reads it. */
+export interface PlanPathRow {
+  sessionId: string;
+  text: string;
+  timestamp: string;
+}
+
+/** One session's references to one plan. */
+export interface PlanRef {
+  slug: string;
+  refs: number;
+  firstAt: string;
+  lastAt: string;
+}
+
+/** Which signal attributed a session to its plan. */
+export type PlanSignal = "path" | "title";
+
+export interface PlanAttribution {
+  slug: string;
+  /** Path references. 0 is legal and means the TITLE carried the attribution. */
+  refs: number;
+  via: PlanSignal;
+}
+
+/** One subagent dispatch's description, in launch order. */
+export interface DispatchLabel {
+  at: string;
+  agentType: string | null;
+  description: string;
+}
+
+/** What the store knows about one session, folded. */
+export interface PlanSessionFacts {
+  sessionId: string;
+  title: string | null;
+  project: string;
+  host: string;
+  startedAt: string;
+  endedAt: string;
+  costUSD: number;
+  totalTokens: number;
+  /** Dispatch count by resolved agent type. */
+  dispatches: Record<string, number>;
+  labels: DispatchLabel[];
+}
+
+/** The merge fields this module needs — a structural subset of `PipelineMerge`. */
+export interface PlanMerge {
+  sessionId: string | null;
+  repo: string;
+  prNumber: number | null;
+  timestamp: string;
+  state: MergeState;
+  mode: "campaign" | "ad-hoc";
+  reviewed: boolean;
+  unreviewed: boolean;
+  silentUnreviewed: boolean;
+  findings: number;
+  empirical: boolean;
+  indexInSession: number;
+  campaignIndex: number | null;
+  subject: string | null;
+}
+
+/** One session's stint on a plan. */
+export interface PlanLeg {
+  index: number;
+  sessionId: string;
+  title: string | null;
+  host: string;
+  project: string;
+  startedAt: string;
+  endedAt: string;
+  hours: number;
+  costUSD: number;
+  totalTokens: number;
+  merges: number;
+  refs: number;
+  via: PlanSignal;
+  dispatches: Record<string, number>;
+  role: LegRole;
+  /** Hours from the LATEST end so far. Negative means the two overlapped. */
+  gapHours: number | null;
+  /** Started before everything ahead of it had finished — parallel work. */
+  concurrent: boolean;
+  /** Started after everything ahead of it had ended — a handover. */
+  handover: boolean;
+}
+
+/** One merge of one plan, with its review-round reading. */
+export interface PlanPr {
+  repo: string;
+  prNumber: number | null;
+  subject: string | null;
+  mergedAt: string;
+  state: MergeState;
+  mode: "campaign" | "ad-hoc";
+  legIndex: number;
+  indexInSession: number;
+  campaignIndex: number | null;
+  reviewed: boolean;
+  unreviewed: boolean;
+  silentUnreviewed: boolean;
+  findings: number;
+  empirical: boolean;
+  rounds: number;
+  roundsSource: RoundSource;
+}
+
+/** One plan's row: every session that worked it, and everything they landed. */
+export interface PlanRow {
+  slug: string;
+  plan: PlanRecord;
+  legs: PlanLeg[];
+  prs: PlanPr[];
+  firstAt: string | null;
+  lastAt: string | null;
+  activeHours: number;
+  costUSD: number;
+  totalTokens: number;
+  merges: number;
+  /**
+   * Merges the repo's own `git log` confirmed — `state === "merged"` and nothing
+   * else. `merge-unconfirmed` is NOT landed, however likely it is: the ledger
+   * keeps the two apart deliberately (`pipeline-ledger.ts`, the "200%" bug, where
+   * counting a state twice made a compliance percentage exceed its denominator),
+   * and 41 corpus merges are in it.
+   */
+  landed: number;
+  /** Merges whose `gh pr merge` succeeded but which no `git log` has confirmed. */
+  mergeUnconfirmed: number;
+  /** Legs that started after everything before them ended (trap 5). */
+  handovers: number;
+  /** Legs that overlapped something ahead of them. */
+  concurrentLegs: number;
+  buildLegs: number;
+  findings: number;
+  maxRounds: number;
+  /** Nothing has executed this plan — the backlog. */
+  backlog: boolean;
+  /**
+   * Every merge landed BEFORE the gate phrases were standardized, so an
+   * "unreviewed" count over them is NO DATA, not a violation: the phrase the
+   * extractor looks for did not exist yet (trap 6).
+   */
+  preStandard: boolean;
+}
+
+// -------------------------------------------------------------- the slug rules
+
+/**
+ * The ingest-time normalization of a `paths` row, re-implemented for the MATCH
+ * side of the join.
+ *
+ * `toolPathsFromEntry` (`src/parse.ts`) turns `/`, `.`, `-` and `_` into spaces
+ * and collapses whitespace runs BEFORE the row is stored, so
+ * `plans/claude-usage-live-agents.mdx` is on disk as
+ * `plans claude usage live agents mdx`. That ingest normalization — not FTS
+ * tokenization — is what the match has to agree with, and this function is the
+ * agreement.
+ */
+export function normalizePathText(text: string): string {
+  return text.replace(/[^A-Za-z0-9]+/g, " ").trim().toLowerCase();
+}
+
+/**
+ * Is this slug specific enough to be a join key at all?
+ *
+ * `index` matched 1038 sessions as a bare substring, which is what this rule
+ * exists to refuse. `yggdrasil-roadmap` (2 parts) is the known, deliberate
+ * exclusion — a real plan file that this rule makes unjoinable, listed in the
+ * test table rather than discovered later as a silent zero row.
+ */
+export function isJoinableSlug(slug: string): boolean {
+  return (
+    slug.split("-").filter(Boolean).length >= PLAN_SLUG_MIN_PARTS &&
+    slug.length >= PLAN_SLUG_MIN_CHARS
+  );
+}
+
+/**
+ * The anchor a `paths` row must contain for the session to have read this plan:
+ * `" plans <normalized slug> md"`.
+ *
+ * TWO properties, and both were review blockers.
+ *
+ * **Extension anchoring, not prefix suppression.** Nine slugs in `plans/` are
+ * strict prefixes of another, so a bare-substring match hands every child's
+ * session to its parent as well: measured, 43 sessions hit a prefix collision and
+ * the parent won or tied in 43 of 43, and `claude-usage-live-agents-nesting` —
+ * seven landed PRs — rendered as an EMPTY row. Suppressing the parent whenever a
+ * child matches is not the fix either: it is evidence-blind, flipped 8 of 260
+ * sessions to the wrong plan and inverted the spec-driven family. Anchoring on
+ * the extension instead makes the two STRUCTURALLY distinguishable —
+ * `plans claude usage live agents md` cannot occur inside
+ * `plans claude usage live agents nesting mdx` — so no suppression rule is
+ * needed at all.
+ *
+ * The trailing `md` is a PREFIX of both `md` and `mdx` (the normalization has
+ * already split the dot off), which is deliberate: three sessions work plans that
+ * were renamed `.md` -> `.mdx` mid-flight, and a `mdx`-only anchor loses them.
+ *
+ * **The leading space is the word boundary,** and callers must pad the row (see
+ * `pathTextHaystack`). FTS narrowing matches the TOKEN `plans`; a substring
+ * matcher does not, so `%plans %` is also satisfied by `workplans …` — 4 corpus
+ * rows do exactly that (re-measured 2026-08-14 over all 152,486 `paths` rows; the
+ * 7 quoted here before counted rows that ALSO contain the token).
+ * Without the boundary "the narrowed rows are a superset of
+ * the matched rows" is not a property, and the narrowed and unnarrowed joins are
+ * only equal by luck.
+ */
+export function planAnchor(slug: string): string {
+  return ` plans ${normalizePathText(slug)} md`;
+}
+
+/**
+ * The row text an anchor is matched against: lowercased and padded with one
+ * leading space, so `planAnchor`'s boundary is satisfied at position 0 too.
+ * Stored `paths` text has already had every whitespace run collapsed to a single
+ * space by `toolPathsFromEntry`, so one space is the whole boundary vocabulary.
+ */
+export function pathTextHaystack(text: string): string {
+  return ` ${text.toLowerCase()}`;
+}
+
+/** The anchor table for a set of slugs, unjoinable ones dropped. */
+export function planAnchors(slugs: Iterable<string>): { slug: string; anchor: string }[] {
+  const out: { slug: string; anchor: string }[] = [];
+  for (const slug of slugs) {
+    if (isJoinableSlug(slug)) out.push({ slug, anchor: planAnchor(slug) });
+  }
+  return out;
+}
+
+/**
+ * session -> the plans its tool paths named, strongest first.
+ *
+ * Order-independent and streaming: the caller decides whether the rows arrived
+ * from a full `message_text` scan or from the FTS-narrowed one, and the answer
+ * must be the same either way. `test/plans.test.ts` pins that (trap 2) and
+ * `scripts/plan-join-acceptance.ts` measures it over the corpus.
+ */
+export function planRefsBySession(
+  rows: Iterable<PlanPathRow>,
+  slugs: Iterable<string>,
+): Map<string, PlanRef[]> {
+  const anchors = planAnchors(slugs);
+  const bySession = new Map<string, Map<string, PlanRef>>();
+  for (const row of rows) {
+    if (!row.sessionId) continue;
+    const hay = pathTextHaystack(row.text);
+    for (const { slug, anchor } of anchors) {
+      if (!hay.includes(anchor)) continue;
+      let plans = bySession.get(row.sessionId);
+      if (!plans) bySession.set(row.sessionId, (plans = new Map()));
+      const prev = plans.get(slug);
+      if (!prev) {
+        plans.set(slug, { slug, refs: 1, firstAt: row.timestamp, lastAt: row.timestamp });
+      } else {
+        prev.refs++;
+        if (row.timestamp < prev.firstAt) prev.firstAt = row.timestamp;
+        if (row.timestamp > prev.lastAt) prev.lastAt = row.timestamp;
+      }
+    }
+  }
+  const out = new Map<string, PlanRef[]>();
+  for (const [sessionId, plans] of bySession) {
+    out.set(
+      sessionId,
+      [...plans.values()].sort((a, b) => b.refs - a.refs || a.slug.localeCompare(b.slug)),
+    );
+  }
+  return out;
+}
+
+/**
+ * The plan named in a session's TITLE, or null.
+ *
+ * Two spellings, in order:
+ *
+ * 1. **Extension-anchored path** — `plans/<slug>.md`/`.mdx` in the title, the
+ *    same structural anchor the path join uses, so a child slug in the title
+ *    cannot be read as its parent.
+ * 2. **A bare slug**, which is how `/fable-orchestrate <slug> — …` names it. The
+ *    LONGEST containing slug wins, never the first one the directory listing
+ *    happened to yield: `muninn-spec-driven-dev-loop` is contained in
+ *    `muninn-spec-driven-dev-loop-handover`, so directory order decided which of
+ *    the two a title meant. Length is the same structural disambiguation the
+ *    extension anchor performs on the path side.
+ *
+ *    ...and the containment needs a WORD BOUNDARY, which a bare `includes` does
+ *    not have: a title naming `claude-usage-live-agents-nesting-v2` contains the
+ *    `-nesting` slug as a strict prefix and was attributed to it. Both sides must
+ *    be a non-`[A-Za-z0-9-]` character or the string edge. This is the same
+ *    structural argument as the path side's extension anchor, applied to the one
+ *    place on the title side that had no anchor to lean on.
+ *
+ * This is the WEAKER signal by coverage — only 82 of 18,403 stored titles contain
+ * a joinable slug, and `/api/live` shows Claude Code's auto-generated name rather
+ * than this one — but it is the STRONGER signal per hit, because it is what the
+ * user typed. Hence `attributeSessions` lets it win with zero path references.
+ */
+export function planSlugFromTitle(
+  title: string | null | undefined,
+  slugs: Iterable<string>,
+): string | null {
+  if (!title) return null;
+  const known = new Set<string>();
+  for (const s of slugs) if (isJoinableSlug(s)) known.add(s);
+
+  for (const m of title.matchAll(/plans\/([A-Za-z0-9._-]+?)\.mdx?\b/g)) {
+    if (known.has(m[1]!)) return m[1]!;
+  }
+  let best: string | null = null;
+  for (const slug of known) {
+    if (!containsSlugAsToken(title, slug)) continue;
+    if (best === null || slug.length > best.length || (slug.length === best.length && slug < best)) {
+      best = slug;
+    }
+  }
+  return best;
+}
+
+/** Slug characters — what may NOT sit against a bare-slug title match. */
+const SLUG_CHAR = /[A-Za-z0-9-]/;
+
+/** Does `title` contain `slug` fenced by a non-slug character or a string edge? */
+function containsSlugAsToken(title: string, slug: string): boolean {
+  for (let i = title.indexOf(slug); i >= 0; i = title.indexOf(slug, i + 1)) {
+    const before = i === 0 ? "" : title[i - 1]!;
+    const after = title[i + slug.length] ?? "";
+    if (!SLUG_CHAR.test(before) && !SLUG_CHAR.test(after)) return true;
+  }
+  return false;
+}
+
+/**
+ * session -> its plan, from both signals.
+ *
+ * A title hit attributes with zero path references — the user naming the plan in
+ * the opening prompt is stronger evidence than any number of reads — but it does
+ * NOT overrule a conflicting path argmax that already clears
+ * `PLAN_MIN_PATH_REFS`. That exemption is for sessions BELOW the threshold, and
+ * reading it as an unconditional override misattributed 8 corpus sessions:
+ * `e6eb8ead`'s title names `muninn-hivemind-correlation-followups` while 22 path
+ * references name `claude-hivemind-reply-correlation`, and this plan's own stop
+ * trigger is that a wrong attribution is worse than none. So: when the argmax
+ * names a DIFFERENT plan at >= minRefs AND STRICTLY MORE references than the
+ * title's own plan, the path signal wins; the title attributes in every other
+ * case, including a tie, refs below the threshold and refs of 0.
+ *
+ * Ties inside the path signal break alphabetically so the answer does not depend
+ * on iteration order — which is exactly why a tie may not overrule the title: the
+ * winner would be a `localeCompare`, not evidence.
+ */
+export function attributeSessions(input: {
+  refs: ReadonlyMap<string, PlanRef[]>;
+  titles?: ReadonlyMap<string, string | null>;
+  slugs: Iterable<string>;
+  /** Sessions to consider even if they have no path refs (e.g. the ledger's). */
+  extraSessionIds?: Iterable<string>;
+  minRefs?: number;
+}): Map<string, PlanAttribution> {
+  const minRefs = input.minRefs ?? PLAN_MIN_PATH_REFS;
+  const slugs = [...input.slugs];
+  const sessionIds = new Set<string>(input.refs.keys());
+  for (const id of input.extraSessionIds ?? []) sessionIds.add(id);
+
+  const out = new Map<string, PlanAttribution>();
+  for (const sessionId of sessionIds) {
+    const list = input.refs.get(sessionId) ?? [];
+    const top = list[0];
+    const strongPath = top && top.refs >= minRefs ? top : null;
+    const fromTitle = planSlugFromTitle(input.titles?.get(sessionId) ?? null, slugs);
+    const titleRefs = list.find((r) => r.slug === fromTitle)?.refs ?? 0;
+    // STRICTLY out-refs, not merely "is a different slug". The argmax breaks ties
+    // with `localeCompare`, so on equal reference counts the old test handed the
+    // session to whichever slug sorts first — readdir alphabetics beating the name
+    // the user typed. A tie is not a stronger signal, so the title keeps it.
+    const pathBeatsTitle =
+      !!strongPath && strongPath.slug !== fromTitle && strongPath.refs > titleRefs;
+    if (fromTitle && !pathBeatsTitle) {
+      out.set(sessionId, { slug: fromTitle, refs: titleRefs, via: "title" });
+      continue;
+    }
+    if (strongPath) {
+      out.set(sessionId, { slug: strongPath.slug, refs: strongPath.refs, via: "path" });
+    }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------- the label rules
+
+/**
+ * A PLAN-review label: the `/plan-review-loop` reviewing a DOCUMENT, not a diff.
+ *
+ * ~25 distinct corpus labels are these (`Round 3 blind plan review`), and reading
+ * them as review rounds reports "round 5" on a plan that has landed nothing.
+ *
+ * The shape is `plan review` and NOTHING ELSE — deliberately not `blind`, which
+ * would also discard `Full-blind gate review round 5` and
+ * `Round 4: full-blind gate PR C`. Those are the fable-orchestrate gate on a
+ * DIFF, i.e. exactly the rounds this count should include.
+ */
+export function isPlanReviewLabel(description: string): boolean {
+  return /plan\s+review/i.test(description);
+}
+
+/** The first `PR <n>` coordinate in a label, or null. */
+export function prCoordinateInLabel(description: string): number | null {
+  const m = /PR\s*#?(\d+)/i.exec(description);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Context for reading a round label off a dispatch description.
+ *
+ * `prNumber` is the PR the label is being read FOR: a merge's own number
+ * historically, and **null for a session that has not merged yet**, which is the
+ * live case and the strip's most valuable moment ("PR 1, round 2" before there is
+ * anything to match against). 6 corpus round-labels sit in sessions with no merge
+ * at all — the historical shadow of exactly that case.
+ */
+export interface RoundLabelContext {
+  prNumber: number | null;
+}
+
+/**
+ * The review-round ordinal a dispatch label states, or null.
+ *
+ * Three rules, each a measured defect:
+ *
+ * - **Strip the PR coordinate before reading the ordinal.** `Fix round PR428` has
+ *   one number in it and it is a GitHub coordinate; reading `round\s*#?(\d+)` off
+ *   the raw string reported 428 review rounds.
+ * - **Bound the ordinal at `PLAN_MAX_LABEL_ORDINAL`**, for what the strip misses.
+ * - **Match the coordinate against the merge only when the coordinate cannot be a
+ *   PLAN ordinal** — that is, only above `PLAN_MAX_LABEL_ORDINAL`. This refines
+ *   the spec's coordinate-match clause, and the refinement is the measurement:
+ *   campaign labels write the plan's own ordinal (`PR2 fix round (opus)`,
+ *   `Round 4: full-blind gate PR 3`) while the merge carries GitHub's number, so
+ *   the two collide by construction. Unconditional matching discarded **37
+ *   distinct labels across 44 dispatches** — session `7495f3ce`, the
+ *   limit-projection build leg, rendered all six of its PRs as `rounds=1`. Above
+ *   20 there is no such collision: a coordinate that large is a GitHub number on
+ *   both sides, so a mismatch really is evidence of another PR, and that is where
+ *   the clause keeps its value. Still gated on `ctx.prNumber` being non-null,
+ *   which is the live case PR 2 needs.
+ */
+export function roundOrdinalFromLabel(
+  description: string,
+  ctx: RoundLabelContext = { prNumber: null },
+): number | null {
+  if (isPlanReviewLabel(description)) return null;
+  if (coordinateNamesAnotherPr(description, ctx)) return null;
+  const stripped = description.replace(/PR\s*#?\d+/gi, " ");
+  const m = /round\s*#?(\d+)/i.exec(stripped);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 1 && n <= PLAN_MAX_LABEL_ORDINAL ? n : null;
+}
+
+/**
+ * Is this label's `PR n` a GitHub coordinate for a DIFFERENT merge?
+ *
+ * Only above `PLAN_MAX_LABEL_ORDINAL`, and only when the merge has a number of its
+ * own — see `roundOrdinalFromLabel` for the 37-label measurement that scoped it.
+ */
+function coordinateNamesAnotherPr(description: string, ctx: RoundLabelContext): boolean {
+  const coordinate = prCoordinateInLabel(description);
+  return (
+    coordinate !== null &&
+    coordinate > PLAN_MAX_LABEL_ORDINAL &&
+    ctx.prNumber !== null &&
+    coordinate !== ctx.prNumber
+  );
+}
+
+/** A `fix round` label carrying no ordinal — evidence of a round without a number. */
+export function isUnnumberedFixRound(
+  description: string,
+  ctx: RoundLabelContext = { prNumber: null },
+): boolean {
+  if (roundOrdinalFromLabel(description, ctx) !== null) return false;
+  if (isPlanReviewLabel(description)) return false;
+  if (coordinateNamesAnotherPr(description, ctx)) return false;
+  return /\bfix round\b/i.test(description.replace(/PR\s*#?\d+/gi, " "));
+}
+
+/**
+ * Where a round count came from — the page must be able to say `~`.
+ *
+ * `assumed` is its own value on purpose. A REVIEWED merge had at least one round
+ * even when nothing named it, and folding that into the count while leaving the
+ * source at `none` desynced the two: 49 corpus PRs read "1 round, source none",
+ * which a renderer can present either as exact or as missing and neither is true.
+ */
+export type RoundSource = "labelled" | "inferred" | "assumed" | "none";
+
+export interface ReviewRoundInfo {
+  rounds: number;
+  /** From an explicit `round n` / `fix round` label. Exact. */
+  labelled: number;
+  /** From time-clustering verdicts. A proxy, never validated by hand. */
+  inferred: number;
+  source: RoundSource;
+}
+
+/**
+ * How many review rounds one merge went through.
+ *
+ * A round is a WAVE of reviewer dispatches, not a reviewer: a PR reviewed by a
+ * 5-finder fan-out is one round, and the same PR re-reviewed after fixes is two.
+ * An explicit label WINS; the clustering below is only the fallback for merges
+ * whose reviewers were dispatched unlabelled.
+ */
+export function reviewRounds(
+  verdictTimes: readonly string[],
+  labels: readonly DispatchLabel[],
+  ctx: RoundLabelContext = { prNumber: null },
+): ReviewRoundInfo {
+  const ordinals = new Set<number>();
+  let fixRounds = 0;
+  for (const l of labels) {
+    const n = roundOrdinalFromLabel(l.description, ctx);
+    if (n !== null) ordinals.add(n);
+    else if (isUnnumberedFixRound(l.description, ctx)) fixRounds++;
+  }
+  // A numbered "round 3" means three rounds happened. Unnumbered "fix round"
+  // labels count as ONE BETWEEN THEM — not one each, and deliberately not "one
+  // plus the round it is fixing", which the prototype assumed.
+  //
+  // Per WAVE rather than per DISPATCH, because a fix round is a fan-out: session
+  // f04e659e dispatched "A fix round" and "C fix round" as one round of fixes, and
+  // counting dispatches reported three rounds for merges that had one. A flat 1 is
+  // the simpler of the two available rules (the other being to time-cluster them
+  // like the verdict fallback below) and it costs nothing: genuinely separate
+  // waves leave verdicts minutes apart, which the clustering sees and `max` picks
+  // up. `Fix round PR428` must still yield 1 round — acceptance 7.
+  const labelled = ordinals.size ? Math.max(...ordinals) : fixRounds ? 1 : 0;
+
+  const times = [...verdictTimes].sort();
+  let inferred = 0;
+  let last = -Infinity;
+  for (const t of times) {
+    const ms = Date.parse(t);
+    if (!Number.isFinite(ms)) continue;
+    if (ms - last > PLAN_ROUND_GAP_MIN * 60_000) inferred++;
+    last = ms;
+  }
+  const rounds = Math.max(labelled, inferred);
+  return {
+    rounds,
+    labelled,
+    inferred,
+    source: labelled ? "labelled" : inferred ? "inferred" : "none",
+  };
+}
+
+/**
+ * Review verbs that make a `PR n` in a label a COORDINATE rather than a step.
+ *
+ * WORD-BOUNDED on both sides, and the two sides do different work. Unbounded, the
+ * pattern fired inside ordinary words: `Implement PR 3 prefix guard` and
+ * `Implement PR 5 fixes the axis` both contain `fix` and both had their step
+ * nulled. A leading `\b` alone fixes `prefix`; the inflections need the trailing
+ * one, which is why `review`/`verif`/`finder` carry a `\w*` — `Reviewer`,
+ * `reviews` and `verifies` are review labels and must still reject, while `fix`
+ * stays exact so `fixes` and `fixed` do not. `Implement PR 2 (fix the layout)`
+ * still nulls, which is the spec's rule and is deliberate.
+ */
+const STEP_REVIEW_VERB = /\b(review\w*|verif\w*|fix|finder\w*)\b/i;
+
+/**
+ * The plan STEP a dispatch label states — "which PR of the plan is being built".
+ *
+ * `step` gets its OWN extraction and deliberately not `round`'s. That rule works
+ * by DELETING the `PR <n>` token before reading an ordinal; applied here it would
+ * delete the only number `step` has and `step` would be permanently null. So:
+ *
+ * - **No review verb** (`review`, `verify`, `fix`, `finder`) anywhere in the
+ *   label — that is what rejects `Review PR #18`, the leak the bound alone
+ *   misses, and `Fix round PR428`.
+ * - **Bounded at `PLAN_MAX_LABEL_ORDINAL`** — 649 descriptions carry a PR number
+ *   above 20, and those are GitHub coordinates.
+ * - **Position is deliberately NOT part of the rule.** The dominant orchestrator
+ *   label is `Implement PR 2 uniform row`, where the coordinate is not leading;
+ *   requiring leading position dropped availability from 16 of 33 sessions to 6.
+ *
+ * The verb clause is a per-LABEL guard, not a coverage lever: at session level
+ * `bound` and `verb+bound` both give 16 of 33.
+ */
+export function stepFromLabel(description: string): number | null {
+  if (STEP_REVIEW_VERB.test(description)) return null;
+  const n = prCoordinateInLabel(description);
+  return n !== null && n >= 1 && n <= PLAN_MAX_LABEL_ORDINAL ? n : null;
+}
+
+/**
+ * The step a session is on: the LATEST qualifying label by dispatch time. A
+ * campaign dispatches many, and the newest is where it has got to. Null when no
+ * label qualifies — which is the majority case (16 of 33 measured), and why PR 2
+ * renders the step fragment as optional rather than as a blank.
+ *
+ * TIE-BROKEN IN JS, not in SQL. `planDispatches` orders by `at` alone and a
+ * fan-out is launched inside one millisecond, so `>=` on equal `at` took whichever
+ * row SQLite happened to return last and the answer moved between runs. Same
+ * instant means the same wave, so the greater ordinal wins: it is where the
+ * session has got to, and it does not depend on array order. (The query's ORDER BY
+ * carries `agent_id` as well now, so the rows are stable too — but the rule here
+ * is what makes the answer independent of them.)
+ */
+export function stepForSession(labels: readonly DispatchLabel[]): number | null {
+  let best: { at: string; step: number } | null = null;
+  for (const l of labels) {
+    const step = stepFromLabel(l.description);
+    if (step === null) continue;
+    if (best === null || l.at > best.at || (l.at === best.at && step > best.step)) {
+      best = { at: l.at, step };
+    }
+  }
+  return best?.step ?? null;
+}
+
+// -------------------------------------------------------------- the plan parse
+
+/**
+ * Hours between two ISO instants, floored at 0 — and **0 for anything
+ * unparsable**, which the floor alone does not give you: `Math.max(0, NaN)` is
+ * NaN, and one NaN leg turns a plan's whole `activeHours` into NaN.
+ */
+export function hoursBetween(a: string, b: string): number {
+  const ms = Date.parse(b) - Date.parse(a);
+  return Number.isFinite(ms) ? Math.max(0, ms / 3_600_000) : 0;
+}
+
+function stripMarkup(s: string): string {
+  return s
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\[\[([^\]|]*)(?:\|[^\]]*)?\]\]/g, "$1")
+    .replace(/\*\*/g, "")
+    .trim();
+}
+
+/**
+ * The PR ordinals a plan document's own slate names.
+ *
+ * THREE spellings, because one is not enough and four would be guessing. Measured
+ * across `plans/`: `### PR n —` headings alone reach 42 of 178 files; adding
+ * `**PR n — …**` bold leads and at-a-glance table rows reaches 51. Among plans
+ * that actually ran as campaigns it is 30 of 70 — and the plan-overview document
+ * itself has zero headings, because its slate is a table plus bold leads, which
+ * is precisely why the other two spellings are here.
+ *
+ * Broadening further is not the fix: the slate is genuinely ABSENT for the
+ * majority, so `total` is nullable and the renderer degrades.
+ *
+ * THE TABLE RULE IS GATED ON THE HEADER, all of it. Every table spelling — a bold
+ * leading cell, an explicit `| PR 1 — …` cell, a bare `| 1 — …` cell — only counts
+ * inside a table whose first header cell is `PR`, because that header is the only
+ * thing in a document that says "this column is PR ordinals". Ungated, the bold
+ * and explicit forms read other tables as slates: the real
+ * `muninn-factcheck-claim-retry.mdx` has a fact-check RESULTS table with one bold
+ * row (`| **2 — Bouncing practice duration** | **timeout** |`) and was given a
+ * slate of `[2]` and a `total` of 2 for a plan that names no PRs at all. Wall-clock
+ * tables (`| 08:00 | com.huginn.mimir-index |`) and findings tables
+ * (`| 14 — duplicate executor timeout logic |`) are the same shape.
+ *
+ * The table also has to CLOSE. `inSlateTable` used to survive until a non-table
+ * line, so a second table right after a real slate kept reading — its header
+ * starts with `|` like every other row. Any table row whose first cell is neither
+ * a number nor `PR` ends the slate; a `|---|` separator does not, and neither does
+ * a DASH-LESS ordinal (`| 2 | the strip |`). The close rule is "a foreign first
+ * cell", and a bare number is not foreign: reading it as one truncated a real
+ * slate to `[1]` and lost every PR written below that row. It contributes nothing
+ * of its own — an ordinal with no scope after it is as likely to be a count as a
+ * PR — so it is SKIPPED, which is what the close rule already claimed to do.
+ *
+ * A BLANK LINE closes the table, deliberately: a blank line ends a markdown table,
+ * so the rows after it are a different table and need their own `| PR |` header.
+ *
+ * Every line is trimmed ONCE, at the top. The header and row patterns were
+ * `^\|`-anchored while the close test used `trimStart`, so an indented table put
+ * the three rules on different lines from each other.
+ */
+export function parsePlanSlate(markdown: string): number[] {
+  const ordinals = new Set<number>();
+  const add = (raw: string | undefined) => {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 1 && n <= PLAN_MAX_LABEL_ORDINAL) ordinals.add(n);
+  };
+  /** `| PR | …` — the header that licenses reading a leading number as an ordinal. */
+  const SLATE_HEADER = /^\|\s*\*{0,2}PR\*{0,2}\s*\|/i;
+  /** `|---|---|`, which carries no cell of its own. */
+  const SEPARATOR_ROW = /^\|[\s:|-]*\|?\s*$/;
+  /** `| 1 — …`, `| **1 — …`, `| PR 1 — …` — a slate row's first cell. */
+  const SLATE_ROW = /^\|\s*\*{0,2}\s*(?:PR\s*#?)?(\d+)\s*[—–\-:]/i;
+  /** `| 2 | the strip |` — an ordinal first cell with no `— scope` after it. */
+  const BARE_ORDINAL_ROW = /^\|\s*\*{0,2}\s*(?:PR\s*#?)?\d+\s*\*{0,2}\s*\|/i;
+
+  let inSlateTable = false;
+  for (const raw of markdown.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("|")) {
+      const row = SLATE_ROW.exec(line);
+      if (SLATE_HEADER.test(line)) inSlateTable = true;
+      else if (row) {
+        if (inSlateTable) add(row[1]);
+      } else if (!SEPARATOR_ROW.test(line) && !BARE_ORDINAL_ROW.test(line)) inSlateTable = false;
+      continue;
+    }
+    inSlateTable = false;
+    // "### PR 1 — the join", "## PR 1: the join"
+    let m = /^#{2,4}\s+PR\s*(\d+)\s*[—–\-:]\s*\S/.exec(line);
+    if (m) add(m[1]);
+    // "**PR 1 — the join.**" as a paragraph lead
+    m = /^\*\*PR\s*(\d+)\s*[—–\-:]/.exec(line);
+    if (m) add(m[1]);
+  }
+  return [...ordinals].sort((a, b) => a - b);
+}
+
+/**
+ * Parse one plan file's TEXT into a record. The filename supplies the slug; the
+ * frontmatter supplies the metadata; the body supplies the slate.
+ *
+ * The title falls back to the first `# ` heading before it falls back to the
+ * filename: older `.md` plans predate the frontmatter convention, and printing
+ * the slug as the plan's name next to its own slug pill is twice the same string
+ * and neither of them a title.
+ */
+export function parsePlanFile(
+  filename: string,
+  raw: string,
+  mtimeIso: string,
+): PlanRecord {
+  const slug = filename.replace(/\.mdx?$/, "");
+  const fm = /^---\n([\s\S]*?)\n---/.exec(raw);
+  const front = fm ? fm[1]! : "";
+  const field = (k: string): string | null => {
+    const m = new RegExp(`^${k}:\\s*(.*)$`, "m").exec(front);
+    return m ? m[1]!.trim().replace(/^["']|["']$/g, "") : null;
+  };
+  const body = raw.replace(/^---\n[\s\S]*?\n---\n/, "");
+  const h1 = /^#\s+(.+)$/m.exec(body);
+  const tags = (field("tags") ?? "")
+    .replace(/^\[|\]$/g, "")
+    .split(",")
+    .map((t) => t.trim().replace(/^["']|["']$/g, ""))
+    .filter(Boolean);
+  const slate = parsePlanSlate(body);
+  return {
+    slug,
+    relPath: `plans/${filename}`,
+    title: stripMarkup(field("title") ?? h1?.[1] ?? slug),
+    description: stripMarkup(field("description") ?? ""),
+    tags,
+    planStatus: field("plan_status"),
+    statusNote: stripMarkup(field("status_note") ?? "") || null,
+    slate,
+    total: slate.length ? Math.max(...slate) : null,
+    mtimeIso,
+  };
+}
+
+/**
+ * The muninn reader link for a plan, or null with no configured base.
+ *
+ * muninn is tailscale-served (`http://example-mini:3010`) because port 3010 is
+ * 127.0.0.1-only — the tailnet name IS the address, which makes it a per-host
+ * fact and therefore config (`muninnUrl`), never a literal.
+ */
+export function muninnPlanUrl(base: string | null | undefined, slug: string): string | null {
+  if (!base) return null;
+  return `${base.replace(/\/+$/, "")}/wiki?wiki=mimir&page=${encodeURIComponent(slug)}`;
+}
+
+// --------------------------------------------------------------- the plan rows
+
+/** What one leg was doing. A LABEL on the leg, never a filter over legs. */
+export type LegRole = "plan" | "build" | "read";
+
+/**
+ * What kind of stint this session had on the plan.
+ *
+ * Execution evidence is a merge; planning evidence is either two planning-class
+ * dispatches or a session that lived in the file (>= 8 refs); anything else is a
+ * `read`.
+ *
+ * IT CLASSIFIES, IT DOES NOT ADMIT. This returned `null` for a `read` and
+ * `buildLegs` dropped those sessions, which cost the page real work: 49 of 277
+ * attributed sessions produced no leg at all and took **~$515 — 3.7% of
+ * plan-attributed spend** — off the plan rows with them. The plan's route-budget
+ * callout is explicit the other way: 102 attributed sessions merge nothing, carry
+ * 17.7% of the spend, "are real legs", and "keep the full attributed set for
+ * anything the page reports per plan" — `a82ed10a` is leg 1 of
+ * `claude-usage-live-panel-phone`, the row acceptance 1 requires to render two
+ * legs. Attribution is the admission rule; this is only the label on the row.
+ */
+export function legRole(input: {
+  merges: number;
+  dispatches: Readonly<Record<string, number>>;
+  refs: number;
+}): LegRole {
+  if (input.merges > 0) return "build";
+  const planners = (input.dispatches["Plan"] ?? 0) + (input.dispatches["Explore"] ?? 0);
+  if (planners >= 2 || input.refs >= 8) return "plan";
+  return "read";
+}
+
+/**
+ * Order a plan's sessions into legs, marking handovers.
+ *
+ * TRAP 5: "previous" is the LATEST END SO FAR, not the previous array slot. Legs
+ * are ordered by START, so a short session can open and close entirely inside a
+ * long one; comparing against the slot before it called that a handover and
+ * turned one long day of parallel work into thirteen of them. A leg that started
+ * after everything ahead of it had ENDED is a handover; one that overlaps
+ * anything is parallel.
+ *
+ * Every session handed in becomes a leg — see `legRole`. Unparsable timestamps are
+ * guarded rather than propagated: `Date.parse` returns NaN, `NaN < 0` is false but
+ * `gapHours !== null && !concurrent` was TRUE, so one bad row read as a handover
+ * and NaN-poisoned the plan's `activeHours` at the same time. An unreadable gap is
+ * `null` — the same value the first leg has, which is honest for both.
+ */
+export function buildLegs(
+  sessions: readonly (PlanSessionFacts & { merges: number; refs: number; via: PlanSignal })[],
+): PlanLeg[] {
+  const ordered = [...sessions].sort(
+    (a, b) => a.startedAt.localeCompare(b.startedAt) || a.sessionId.localeCompare(b.sessionId),
+  );
+  const legs: PlanLeg[] = [];
+  let latestEnd: string | null = null;
+  for (const s of ordered) {
+    const role = legRole({ merges: s.merges, dispatches: s.dispatches, refs: s.refs });
+    const rawGap =
+      latestEnd === null ? null : (Date.parse(s.startedAt) - Date.parse(latestEnd)) / 3_600_000;
+    const gapHours = rawGap !== null && Number.isFinite(rawGap) ? rawGap : null;
+    const concurrent = gapHours !== null && gapHours < 0;
+    legs.push({
+      index: legs.length + 1,
+      sessionId: s.sessionId,
+      title: s.title,
+      host: s.host,
+      project: s.project,
+      startedAt: s.startedAt,
+      endedAt: s.endedAt,
+      hours: hoursBetween(s.startedAt, s.endedAt),
+      costUSD: s.costUSD,
+      totalTokens: s.totalTokens,
+      merges: s.merges,
+      refs: s.refs,
+      via: s.via,
+      dispatches: s.dispatches,
+      role,
+      gapHours,
+      concurrent,
+      handover: gapHours !== null && !concurrent,
+    });
+    // ...and an unreadable END must not become the baseline every later leg is
+    // compared against, which would spread one bad row across the whole plan.
+    if (Number.isFinite(Date.parse(s.endedAt)) && (latestEnd === null || s.endedAt > latestEnd)) {
+      latestEnd = s.endedAt;
+    }
+  }
+  return legs;
+}
+
+/** Everything `buildPlanRows` needs, already fetched. */
+export interface PlanRowsInput {
+  plans: readonly PlanRecord[];
+  attribution: ReadonlyMap<string, PlanAttribution>;
+  facts: ReadonlyMap<string, PlanSessionFacts>;
+  mergesBySession: ReadonlyMap<string, readonly PlanMerge[]>;
+  verdictTimesBySession: ReadonlyMap<string, readonly string[]>;
+}
+
+/**
+ * A merge's review labels: the dispatches inside its association window.
+ *
+ * Asymmetric on purpose — a review is dispatched BEFORE the merge it gates (up to
+ * an hour before, for a fan-out that found things) and a closing statement can
+ * land minutes after.
+ */
+const LABEL_WINDOW_BEFORE_MS = 3_600_000;
+const LABEL_WINDOW_AFTER_MS = 600_000;
+/** Verdicts belonging to one merge — the ledger's own association window. */
+const VERDICT_WINDOW_BEFORE_MS = 1_200_000;
+const VERDICT_WINDOW_AFTER_MS = 600_000;
+
+/**
+ * Which merge each label belongs to — ONE owner per label, by nearest merge.
+ *
+ * A label belongs to the first merge AT OR AFTER it within `BEFORE`; failing that,
+ * to the last merge before it within `AFTER`; failing both, to no merge. Reviews
+ * are dispatched to gate the merge they precede, so the following merge is the
+ * primary claim and the after-window is only the dispatch-time skew of a merge
+ * that nothing follows closely.
+ *
+ * Two windows around each merge is NOT this rule, and clamping one edge of them
+ * does not become it. An hour is longer than a campaign's merge cadence, so:
+ * limit-projection merged #104 at 22:21 and #105 at 22:28, and #105 reached an
+ * hour back, swept up #104's labels and reported their max as its own. Clamping
+ * #105's lower edge to 22:21 leaves the clamp INCLUSIVE and leaves #104's
+ * ten-minute after-window overhanging it, so a label at 22:21 or at 22:24 was
+ * still counted by BOTH. Ownership has no edges to line up.
+ *
+ * The direction is measured, not assumed: agent-sheet-v3 merged #77 at 07:42 and
+ * #78 at 08:28, and `Fix round for PR #78` was dispatched at 07:49 — seven minutes
+ * after #77 merged and inside its after-window. It is #78's round, which is what
+ * "the first merge at or after it" says and what "the earlier merge keeps its
+ * after-window" gets wrong.
+ *
+ * UNPARSABLE timestamps take no part: a NaN merge owns nothing (rather than
+ * poisoning a running boundary, which used to blank the labels of every merge
+ * after it), and a NaN label is owned by nothing.
+ */
+function ownLabelsByMerge(
+  labels: readonly DispatchLabel[],
+  merges: readonly PlanMerge[],
+): Map<PlanMerge, DispatchLabel[]> {
+  const out = new Map<PlanMerge, DispatchLabel[]>();
+  const dated = merges
+    .map((m) => ({ m, at: Date.parse(m.timestamp) }))
+    .filter((x) => Number.isFinite(x.at))
+    .sort((a, b) => a.at - b.at);
+  if (!dated.length) return out;
+  for (const l of labels) {
+    const t = Date.parse(l.at);
+    if (!Number.isFinite(t)) continue;
+    const nextIdx = dated.findIndex((x) => x.at >= t);
+    const next = nextIdx === -1 ? null : dated[nextIdx]!;
+    const prev =
+      nextIdx === -1 ? dated[dated.length - 1]! : nextIdx > 0 ? dated[nextIdx - 1]! : null;
+    let owner: PlanMerge | null = null;
+    if (next && next.at - t <= LABEL_WINDOW_BEFORE_MS) owner = next.m;
+    else if (prev && t - prev.at <= LABEL_WINDOW_AFTER_MS) owner = prev.m;
+    if (!owner) continue;
+    const list = out.get(owner) ?? [];
+    list.push(l);
+    out.set(owner, list);
+  }
+  return out;
+}
+
+/** One row per plan, including the ones nothing has executed yet. */
+export function buildPlanRows(input: PlanRowsInput): PlanRow[] {
+  const bySlug = new Map<string, string[]>();
+  for (const [sessionId, a] of input.attribution) {
+    const list = bySlug.get(a.slug) ?? [];
+    list.push(sessionId);
+    bySlug.set(a.slug, list);
+  }
+
+  const rows: PlanRow[] = [];
+  for (const plan of input.plans) {
+    const sessionIds = bySlug.get(plan.slug) ?? [];
+    const sessions = sessionIds
+      .map((sessionId) => {
+        const f = input.facts.get(sessionId);
+        // No facts means no `messages` rows at all — a title harvested from a
+        // session whose usage never ingested. There is no span, no spend and no
+        // host to put on a leg, so there is nothing to roll up; 2 corpus sessions
+        // are in this state and they carry $0. This is the ONE drop left, and it
+        // is a data absence rather than a rule.
+        if (!f) return null;
+        const a = input.attribution.get(sessionId)!;
+        return {
+          ...f,
+          merges: (input.mergesBySession.get(sessionId) ?? []).length,
+          refs: a.refs,
+          via: a.via,
+        };
+      })
+      .filter((s): s is NonNullable<typeof s> => s !== null);
+
+    const legs = buildLegs(sessions);
+    const prs: PlanPr[] = [];
+    for (const leg of legs) {
+      const facts = input.facts.get(leg.sessionId)!;
+      const verdicts = input.verdictTimesBySession.get(leg.sessionId) ?? [];
+      const sessionMerges = [...(input.mergesBySession.get(leg.sessionId) ?? [])].sort((a, b) =>
+        a.timestamp.localeCompare(b.timestamp),
+      );
+      const labelsByMerge = ownLabelsByMerge(facts.labels, sessionMerges);
+      for (const m of sessionMerges) {
+        const at = Date.parse(m.timestamp);
+        const near = verdicts.filter((v) => {
+          const d = Date.parse(v) - at;
+          return d >= -VERDICT_WINDOW_BEFORE_MS && d <= VERDICT_WINDOW_AFTER_MS;
+        });
+        const labels = labelsByMerge.get(m) ?? [];
+        const rr = reviewRounds(near, labels, { prNumber: m.prNumber });
+        // A reviewed merge had at least one round even when nothing named it —
+        // recorded as its own SOURCE so no renderer can present it as exact.
+        const assumed = rr.rounds === 0 && m.reviewed;
+        prs.push({
+          repo: m.repo,
+          prNumber: m.prNumber,
+          subject: m.subject,
+          mergedAt: m.timestamp,
+          state: m.state,
+          mode: m.mode,
+          legIndex: leg.index,
+          indexInSession: m.indexInSession,
+          campaignIndex: m.campaignIndex,
+          reviewed: m.reviewed,
+          unreviewed: m.unreviewed,
+          silentUnreviewed: m.silentUnreviewed,
+          findings: m.findings,
+          empirical: m.empirical,
+          rounds: assumed ? 1 : rr.rounds,
+          roundsSource: assumed ? "assumed" : rr.source,
+        });
+      }
+    }
+    prs.sort((a, b) => a.mergedAt.localeCompare(b.mergedAt));
+
+    const lastAt = legs.reduce<string | null>(
+      (acc, l) => (acc === null || l.endedAt > acc ? l.endedAt : acc),
+      null,
+    );
+    rows.push({
+      slug: plan.slug,
+      plan,
+      legs,
+      prs,
+      firstAt: legs[0]?.startedAt ?? null,
+      lastAt,
+      activeHours: legs.reduce((a, l) => a + l.hours, 0),
+      costUSD: legs.reduce((a, l) => a + l.costUSD, 0),
+      totalTokens: legs.reduce((a, l) => a + l.totalTokens, 0),
+      merges: prs.length,
+      landed: prs.filter((p) => p.state === "merged").length,
+      mergeUnconfirmed: prs.filter((p) => p.state === "merge-unconfirmed").length,
+      handovers: legs.filter((l) => l.handover).length,
+      concurrentLegs: legs.filter((l) => l.concurrent).length,
+      buildLegs: legs.filter((l) => l.role === "build").length,
+      findings: prs.reduce((a, p) => a + p.findings, 0),
+      maxRounds: prs.reduce((a, p) => Math.max(a, p.rounds), 0),
+      backlog: legs.length === 0,
+      preStandard: prs.length > 0 && prs.every((p) => p.mergedAt < PIPELINE_RULES_STANDARDIZED),
+    });
+  }
+  return rows;
+}

@@ -384,6 +384,64 @@ describe("parseConfig: repoPaths", () => {
   });
 });
 
+describe("parseConfig: planDir and muninnUrl", () => {
+  test("both parse, and both are absent by default", () => {
+    const cfg = parseConfig(
+      JSON.stringify({
+        planDir: "/Users/rune/source/private/mimir/plans",
+        muninnUrl: "http://example-mini:3010/",
+      }),
+    );
+    expect(cfg.planDir).toBe("/Users/rune/source/private/mimir/plans");
+    // Trimmed, because the reader link appends `/wiki?…` to it.
+    expect(cfg.muninnUrl).toBe("http://example-mini:3010");
+    // Absence is the OFF switch for every plan surface — not a default path and
+    // not an error, because mimir is a per-host fact.
+    expect(parseConfig("{}").planDir).toBeUndefined();
+    expect(parseConfig("{}").muninnUrl).toBeUndefined();
+  });
+
+  test("planDir must be a non-empty string", () => {
+    expect(() => parseConfig(JSON.stringify({ planDir: 7 }))).toThrow(/planDir must be/);
+    expect(() => parseConfig(JSON.stringify({ planDir: "" }))).toThrow(/planDir must be/);
+  });
+
+  test("muninnUrl is validated like a liveAttach base — it ends up in an href", () => {
+    for (const bad of [
+      "example-mini:3010",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "http://example-mini:3010/?page=x",
+      "http://example-mini:3010/#frag",
+      "http://rune mini:3010",
+      "",
+      7,
+    ]) {
+      expect(() => parseConfig(JSON.stringify({ muninnUrl: bad }))).toThrow(
+        /muninnUrl must be an http\(s\) base URL/,
+      );
+    }
+    // A NUL is not whitespace and `new URL` accepts it — the explicit control
+    // refusal ahead of the parse is what catches it.
+    expect(() => parseConfig(JSON.stringify({ muninnUrl: "http://example-mini:3010 " }))).toThrow(
+      /muninnUrl must be an http\(s\) base URL/,
+    );
+    // Scheme case is a URL fact, not a crash.
+    expect(parseConfig(JSON.stringify({ muninnUrl: "HTTP://example-mini:3010" })).muninnUrl).toBe(
+      "HTTP://example-mini:3010",
+    );
+  });
+
+  test("a relative planDir resolves against the CONFIG FILE's directory", () => {
+    const cfg = absolutizeConfig(parseConfig(JSON.stringify({ planDir: "mimir/plans" })), "/base");
+    expect(cfg.planDir).toBe("/base/mimir/plans");
+    expect(
+      absolutizeConfig(parseConfig(JSON.stringify({ planDir: "/abs/plans" })), "/base").planDir,
+    ).toBe("/abs/plans");
+    expect(absolutizeConfig(parseConfig("{}"), "/base").planDir).toBeUndefined();
+  });
+});
+
 describe("absolutizeConfig / loadConfig", () => {
   test("resolves db, localRoot and remotes[].root against the given base", () => {
     const cfg = absolutizeConfig(

@@ -99,11 +99,36 @@ cp claude-usage.example.json claude-usage.json
   An unresolvable repo is not an error — its merges stay "composed, unconfirmed"
   and the refresh report names it, so that state is never mistaken for
   "we looked and it was not there".
+- `planDir` (optional) — the mimir `plans/` directory on **this** machine, the
+  source of plan files for the plan↔session join (`src/plandir.ts`).
+
+  ```json
+  "planDir": "/Users/rune/source/private/mimir/plans"
+  ```
+
+  A per-host fact, which is why it is config: mimir lives on the mini and macpro
+  is producer-only, and the cross-machine sync above carries transcripts, not
+  wikis. **Absent — or present and missing — turns every plan surface off** and
+  the reader returns an empty list; it never throws and never guesses a path. A
+  relative value resolves against the config file's directory like `db` and
+  `localRoot`.
+- `muninnUrl` (optional) — base URL of the muninn wiki reader, so a plan row can
+  link to its plan.
+
+  ```json
+  "muninnUrl": "http://example-mini:3010"
+  ```
+
+  muninn binds `127.0.0.1` and is published over Tailscale, so the tailnet name
+  *is* the address — a `localhost:3010` link is one the dashboard's actual reader
+  (a phone in another room) cannot follow. Validated like `liveAttach`'s values:
+  http(s), no query or fragment, no control characters, because it ends up in an
+  `href`. Absent means plan rows render without a link.
 - `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).
 
-**Every relative path in this file — `db`, `localRoot`, `codexRoot`,
+**Every relative path in this file — `db`, `localRoot`, `codexRoot`, `planDir`,
 `remotes[].root`, and the
 `data/remote/<host>` default — resolves against the config file's own directory,
 never the process working directory.** The stored ingest cursors and
