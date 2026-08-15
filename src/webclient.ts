@@ -444,6 +444,7 @@ interface Summary {
   host: string;
   generatedAt: string;
   allTime: Totals;
+  /** Served, and no longer read here — see `renderHeader` on the dropped stat. */
   today: Totals;
   thisWeek: Totals;
   thisMonth: Totals;
@@ -508,11 +509,23 @@ function isScratchpad(p: string): boolean {
 function renderHeader(s: Summary): HTMLElement {
   sub.textContent = `${s.host} · updated ${formatRelative(s.generatedAt)}`;
 
-  // Compact inline totals in the header bar (Today → All time), tokens in the
+  // Compact inline totals in the header bar (Week → All time), tokens in the
   // tooltip. "All time" is dimmed — it's context, not something you act on.
   // Week/Month are calendar-anchored (Monday-to-date / 1st-to-date), NOT
   // rolling 7d/30d windows — easy to misread against the Activity window
   // toggle's rolling "7d", so the span is spelled out in the tooltip.
+  //
+  // THERE IS NO "TODAY" STAT, and that is a width measurement rather than a
+  // taste: the overview's header fits on ONE line from 1750px with it and from
+  // 1655px without (swept at 1px on the running page, header height against its
+  // one-line height, then re-measured after the cut) — 95px, more than any nav
+  // pill in here costs, on the one route that carries totals at all.
+  // AND NOTHING ELSE ON THIS PAGE STATES TODAY'S SPEND NOW, which is the price
+  // that bought those 95px and is recorded rather than glossed: the 5-hour card
+  // is a ROLLING window, the by-model chart buckets hourly at the default 7d
+  // and only per-model at 30d, and the overview has no daily bars (they were
+  // deleted — see the note above `renderChart`'s caller). `/api/summary` still
+  // serves `today`, so a future site can read it; the header is not that site.
   const stat = (label: string, t: Totals, span: string, dim = false) =>
     el(
       "div",
@@ -521,7 +534,6 @@ function renderHeader(s: Summary): HTMLElement {
       el("div", { class: "val" }, formatUsd(t.costUSD)),
     );
   hstats.replaceChildren(
-    stat("Today", s.today, "Since midnight"),
     stat("Week", s.thisWeek, "Calendar week: Monday to today"),
     stat("Month", s.thisMonth, "Calendar month: 1st to today"),
     stat("All time", s.allTime, "All recorded usage", true),

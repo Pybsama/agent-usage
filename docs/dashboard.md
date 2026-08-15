@@ -126,8 +126,10 @@ the parent of ~77 benchmark scratch dirs. Such rows do both: the **twisty**
 expands, the **rest of the row** opens that project's detail page. Rows with
 nothing of their own to link to (groups, name buckets, repos whose root was
 never a cwd) toggle wherever you click. Totals on every group row are the
-sum of the subtree, and the whole tree reconciles to the flat total. The header bar carries compact today / week /
-month / all-time cost stats (tokens in the tooltip), with a visible warning
+sum of the subtree, and the whole tree reconciles to the flat total. The header bar carries compact week /
+month / all-time cost stats (tokens in the tooltip — there is no *today* stat:
+it cost 95px of the header's one-line threshold, 1750px with it against 1655px
+without, and no other surface on the overview states today's spend since), with a visible warning
 banner when the unknown-model (unpriced) bucket is non-empty. Above the tabs, a
 **realtime usage-limits** panel spans the full width under the live/by-model
 row (the **By model over time** half of that row is the same chart the project
@@ -1174,8 +1176,9 @@ Three lines became two, by three cuts:
 - **The right-hand group dissolves** — `.header-right { display: contents }`, so
   the totals, the two pills and the refresh dot become direct children of the
   header's own flex. That is what lets the chip share a line with the pills:
-  `.hstats` is `width: 100%` (it must be — four totals at 28px of gap wrapped
-  3 + 1 and spent a whole line on ALL TIME), so inside the group the pills could
+  `.hstats` is `width: 100%` (it must be — the totals at 28px of gap wrapped
+  3 + 1 and spent a whole line on ALL TIME, which is why they are a fixed N-up
+  grid here), so inside the group the pills could
   never share the totals' line and the chip outside it could never share the
   pills'. `order: 1` on the totals and `order: 2` on the other four then put the
   money on the first line — what a glance is for — and everything else on the

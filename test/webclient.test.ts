@@ -79,6 +79,11 @@ import { FABLE_MODEL_LIKE } from "../src/limits";
 import type { RecentModelSeries } from "../src/webshared";
 import type { RowEffort } from "../src/format";
 import type { TimelineSpan } from "../src/store";
+// THE SHEET, for one cross-check the stylesheet's own tests cannot make: the
+// phone `.hstats` grid's track count against the totals `renderHeader` actually
+// renders. test/stylesheet.test.ts reads the sheet but renders no header; this
+// file renders the header. The value only means something when both are here.
+import { stylesheet } from "../src/styles";
 // THE PLAN STRIP'S TEST IMPORTS ITS OWN SERVER-SIDE MACHINERY, and the file's
 // "one server-side import" note above is now two: the strip is a JOIN, and a
 // renderer test that typed its input by hand would pin nothing about it. See the
@@ -5696,6 +5701,37 @@ describe("the client's entry seam", () => {
     } finally {
       sheet.closeAgentSheet({ restoreFocus: false });
     }
+  });
+
+  // IT MUST NOT COME BEFORE "mount() boots and renders the overview", and the
+  // reason is that test's own, narrower than "shared state": it asserts
+  // `intervals === 2` and calls itself "the only place in the file where" the
+  // real live repaint can be established, because the file-level `beforeEach`
+  // puts a no-op back afterwards. Both facts hold for the FIRST `mount()` only,
+  // so the extra `mounted()` below it turns its twisty assertion red —
+  // reproduced twice while placing this. Last in the block is simply the
+  // position that cannot break anything.
+  test("the header totals are Week/Month/All time, and the phone grid has a track each", async () => {
+    await mounted();
+    const labels = [...document.querySelectorAll("#hstats .hstat .label")].map((e) =>
+      e.textContent!.trim(),
+    );
+    // NO "TODAY" — it cost 95px of the overview header's one-line threshold
+    // (1750px with it, 1655px without; swept at 1px on the running page).
+    // `renderHeader` carries the whole record, including what that bought and
+    // what it cost: no surface on the overview states today's spend now.
+    expect(labels).toEqual(["Week", "Month", "All time"]);
+
+    // AND THE PHONE BLOCK'S GRID KNOWS HOW MANY THERE ARE. `.hstats` is a fixed
+    // N-up grid under `<= 560px` — a flex row wrapped 3 + 1 there and spent a
+    // whole line on ALL TIME — so a track count that disagrees with this list is
+    // an empty column holding a third of a phone's width, and nothing else in
+    // the suite can see it: the sheet is a template literal `tsc` reads as a
+    // string, and the structural guards read braces rather than values. Both
+    // mutants were run: `repeat(4)` and a re-added Today each fail here alone.
+    const grid = stylesheet.match(/\.hstats\s*\{[^}]*grid-template-columns:\s*repeat\((\d+)/);
+    expect(grid).not.toBeNull();
+    expect(Number(grid![1])).toBe(labels.length);
   });
 });
 

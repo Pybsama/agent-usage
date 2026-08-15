@@ -3547,7 +3547,7 @@ export const stylesheet = `
     /* THE HEADER IS WHAT STANDS BETWEEN THE READER AND THE LIVE PANEL, and on
        a phone that is most of the complaint: with only the padding fixed, the
        first live row began 690px down an 852px screen. So the header keeps
-       what a glance needs (the four totals, the window's money) and sheds what
+       what a glance needs (the totals, the window's money) and sheds what
        only a sit-down session uses — the "activity window" caption above a
        control whose own buttons say what it is.
 
@@ -3572,7 +3572,7 @@ export const stylesheet = `
        WHY "display: contents" EARNS ITS KEEP. ".header-right" exists to hold
        the totals and the two pills against the header's right edge, which at
        this width is a group of one line's worth of things spread over two:
-       ".hstats" is "width: 100%" (it must be — see the 4-up grid below), so
+       ".hstats" is "width: 100%" (it must be — see the N-up grid below), so
        the pills can never share its line, and the chip outside the group can
        never share the pills'. Dissolving the box makes all four direct
        children of "header"'s own flex, where "order" puts the totals on their
@@ -3635,10 +3635,16 @@ export const stylesheet = `
        the two pills a gap further right on the line below. Both are the header's
        own children here, so they say so themselves. */
     .hwindow:empty, .hstats:empty { display: none; }
-    /* Four totals as a 4-up grid, not a wrapping flex row: at 28px of gap they
-       wrapped 3 + 1, spending a whole line on ALL TIME. */
+    /* The totals as an N-up grid, not a wrapping flex row: at 28px of gap the
+       four they used to be wrapped 3 + 1, spending a whole line on ALL TIME.
+       THREE COLUMNS SINCE "TODAY" LEFT THE ROW (webclient.ts's "renderHeader"
+       says why — it cost 95px of the desktop header's one-line threshold): a
+       fourth track here would be an empty column holding a third of the width
+       away from the three that are left. The count is pinned against the
+       rendered stat list in TEST/WEBCLIENT.TEST.TS — not in this sheet's own
+       tests, which read braces rather than values and stay green either way. */
     .hstats {
-      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 4px 8px; width: 100%;
     }
     .hstat .val { font-size: 13px; }
