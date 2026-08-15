@@ -43,6 +43,59 @@ export const stylesheet = `
        short of its --muted so "other" still reads as the quietest kind. */
     --k-say: #4c9aff; --k-bash: #bc8cff; --k-read: #56d4dd;
     --k-edit: #7ee787; --k-other: #7d868f; --k-err: #f85149;
+    /* THE PLAN TIMELINE's four inks (#/plans). Named for this page's meanings
+       rather than reused from the step palette above — the note there is that
+       one hue may not mean two things on one page, and the way to keep that
+       true is a name per meaning. The VALUES are three the sheet already
+       carries (--accent, --k-bash, --accent2) in both themes, so the contrast
+       they were measured at is the contrast here; only the names are new. A
+       plan's legs share a hue and differ in weight, because they are one body
+       of work — the handover rule and the merge tick carry the other two. */
+    --plan-build: #4c9aff; --plan-plan: #bc8cff;
+    --plan-hand: #bc8cff; --plan-tick: #7ee787;
+    /* Inks the plan page needed that no other surface has a name for, all
+       measured with the WCAG formula against the surface each one is actually
+       painted on (2026-08-15).
+
+       --status-proposed is the backlog's dot. It clears the 3:1 a non-text mark
+       owes its background — 8.13 dark / 3.16 light against --panel — but THAT
+       WAS NEVER THE QUESTION THIS COLOUR HAS TO ANSWER: the dot's job is to
+       separate "not started yet" from "will not be", so the comparison that
+       decides it is proposed against SUPERSEDED, and those two greys measure
+       1.45 dark / 1.56 light against each other. Nothing legible.
+       THE GREYS CANNOT FIX IT, which is why the fix is a shape (see
+       .pl-status-superseded). Widening the pair means moving one of them, and
+       in the light theme both directions are shut: lighter drops proposed under
+       the 3:1 floor it is already within 0.16 of, and darker walks it into
+       --muted. Going the other way — a darker superseded, which light has room
+       for — buys 2.5:1 by making "will not happen" the LOUDEST dot on the row,
+       since dark ink is what loud means on a light panel. So the second channel
+       is fill-vs-ring, which costs no contrast and reads the same in both
+       themes, and these two greys are left as the quiet pair they should be.
+
+       --accent-pill is --accent as INK ON --panel2, the one place this sheet
+       puts the accent in small text on its second surface: 5.48 dark / 5.12
+       light, where plain --accent measured 4.45 light and missed the 4.5 floor
+       the rest of the sheet is held to. Dark needs no change and says so by
+       repeating the value.
+
+       ...AND FOUR MORE OF EXACTLY THAT, because --accent was not the only token
+       that misses the floor once it is 11px text on --panel2. Measured on
+       --panel2 before this block existed: --muted 4.4999, --accent2 4.36,
+       --warn 4.17, --plan-plan 4.33 — all light, all under 4.5, and 4.4999 is
+       the one that says how this is missed (it rounds to "4.5" in any report
+       that prints two digits). Dark passes on all four (5.07 / 10.16 / 7.51 /
+       6.19) and repeats its value, as --accent-pill does.
+       THEY ARE SEPARATE TOKENS RATHER THAN A NUDGE TO THE FOUR BASE ONES
+       because each base token is spoken for: --plan-plan is documented as being
+       the same value as --k-bash, light --k-other as being the same value as
+       --muted, and both are identities a 2% darkening would quietly break. The
+       light values below are the smallest darkening of each hue that clears the
+       floor — 4.57 / 4.53 / 4.54 / 4.54 — so the pills keep their colours and
+       gain the contrast. */
+    --status-proposed: #a9b3bf; --accent-pill: #4c9aff;
+    --muted-pill: #8b949e; --accent2-pill: #7ee787;
+    --warn-pill: #f0a35e; --plan-plan-pill: #bc8cff;
   }
   @media (prefers-color-scheme: light) {
     :root {
@@ -52,6 +105,11 @@ export const stylesheet = `
       --warn-bg: #fff8c5; --warn-fg: #7d4e00;
       --k-say: #0969da; --k-bash: #8250df; --k-read: #1b7c83;
       --k-edit: #1a7f37; --k-other: #656d76; --k-err: #cf222e;
+      --plan-build: #0969da; --plan-plan: #8250df;
+      --plan-hand: #8250df; --plan-tick: #1a7f37;
+      --status-proposed: #848d97; --accent-pill: #0860c8;
+      --muted-pill: #646c75; --accent2-pill: #197c36;
+      --warn-pill: #926200; --plan-plan-pill: #7e4ed8;
     }
   }
   * { box-sizing: border-box; }
@@ -2754,10 +2812,11 @@ export const stylesheet = `
      one. */
   /* THE HEADER'S TWO PILLS SHARE ONE RULE, and they have to: they are the two
      things in this header that go somewhere, so a second shape for the same kind
-     of control would read as a second kind. .hnav (the Pipeline link, ~120 lines
-     down) used to re-declare all seven of these declarations plus a
-     byte-identical :hover, which is two places to change a border radius. It
-     keeps only its delta, beside its own section. */
+     of control would read as a second kind. .hnav is now THREE links, not the
+     one this note was written for — the house, Pipeline, and the plan
+     overview's glyph — and it used to re-declare all seven of these
+     declarations plus a byte-identical :hover, which is two places to change a
+     border radius. It keeps only its delta, beside its own section. */
   .search-open, .hnav {
     display: flex; align-items: center; gap: 6px;
     background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
@@ -2765,7 +2824,7 @@ export const stylesheet = `
     cursor: pointer; white-space: nowrap;
   }
   .search-open:hover, .hnav:hover { color: var(--fg); border-color: var(--accent); }
-  .search-open-icon, .hhome-icon { font-size: 15px; line-height: 1; }
+  .search-open-icon, .hhome-icon, .hplans-icon { font-size: 15px; line-height: 1; }
   /* The shortcut hint reads as a KEY CAP, not as a second word in the label. */
   .search-open-kbd {
     font-size: 10px; border: 1px solid var(--border); border-radius: 4px;
@@ -2892,6 +2951,24 @@ export const stylesheet = `
        button keeps its own "aria-label" (server.ts), so the name does not
        depend on the pill's text or on a "title" nothing can hover. */
     .search-open-label { display: none; }
+    /* AND THE PLANS PILL COMES OFF THE PHONE ALTOGETHER — the one control in
+       this header that a phone cannot afford. Measured on the running dashboard
+       with the WIDEST window label ("Since reset" — the widest, NOT the default:
+       loadOverviewWindow starts at 7d and only a stored preference reaches
+       this label, so the measurement is the worst case rather than the common
+       one), on the overview, where the header's second line is chip + total +
+       Pipeline + Plans + Search: 123px of header at 360 AND at 375 against 90
+       without it, i.e. the pill costs a whole third line on the two commonest
+       phones (393 fit either way). It is a subpage entry point, not a way OUT of
+       one — the house pill below is the control a reader can be stranded
+       without. THE COST IS STATED RATHER THAN SOFTENED: at <= 560px there is no
+       in-app link to "#/plans" anywhere, so reaching the page means typing or
+       bookmarking the URL.
+       THE ALTERNATIVE WAS MEASURED AND REJECTED: dropping the header's own
+       column gap from 14px to 6px at this width also fits, with every pill kept
+       at full size — but by 2px, which the next digit on the window total takes
+       back, and 8px is the padding that keeps a 25px-tall pill a tap target. */
+    .hplans { display: none; }
     /* AND THE HOME PILL NEEDS NO RULE HERE, which is the whole reason it is the
        house alone at every width (see the shell's own note in server.ts): there
        is no word to take away and no cap to hide, so the control a phone reader
@@ -2982,6 +3059,253 @@ export const stylesheet = `
     .pipe-census-row { grid-template-columns: minmax(0, 1fr) 4ch 8ch 9ch; }
     .pipe-census-model { display: none; }
     .pipe-controls { gap: 10px; }
+  }
+
+  /* --- THE PLANS PAGE (#/plans, src/plansview.ts) ---------------------------
+     One row per mimir plan file: identity on the left, the LEG TIMELINE in the
+     middle, five metrics on the right, and the detail tables underneath when a
+     row is opened. Every class here is prefixed ".pl-" so nothing in this
+     section can reach a rule the overview or the pipeline page owns — the two
+     pages share a header and nothing else.
+
+     THE TIMELINE IS THE LOAD-BEARING VISUAL and its three rules are geometry,
+     not decoration (src/plansview.ts carries the argument for each): a parallel
+     leg drops to a second LANE, a handover is a dotted rule spanning the whole
+     GAP, and every bar has a floor width so a 25-minute leg beside a six-hour
+     one stays countable. */
+  .pl-h1 { font-size: 20px; margin: 4px 0 0; }
+  .pl-tiles { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0 0; }
+  .pl-tile {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 12px; min-width: 92px;
+  }
+  .pl-tile-l { color: var(--muted); font-size: 9.5px; text-transform: uppercase;
+    letter-spacing: .05em; }
+  .pl-tile-v { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .pl-note-box { font-size: 11.5px; margin: 10px 0 0; max-width: 100ch; color: var(--muted); }
+  .pl-note-line { margin-top: 5px; }
+  .pl-dim { opacity: .75; }
+  .pl-caveat {
+    margin-top: 6px; padding: 6px 9px; border-radius: 6px;
+    background: var(--warn-bg); color: var(--warn-fg);
+  }
+
+  .pl-rows { display: flex; flex-direction: column; gap: 8px; margin: 14px 0 0; }
+  .pl-plan {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden;
+  }
+  .pl-plan.pl-open { border-color: var(--accent); }
+  /* A plan nothing has executed is still a ROW — the backlog is half of what
+     this page answers — but it is not the news, so it recedes rather than
+     disappearing. */
+  .pl-backlog { opacity: .72; }
+  /* Three tracks: identity, timeline, metrics. The timeline's is BOUNDED at both
+     ends — under ~200px the bars stop being separable, over ~320px the metrics
+     drift off the right edge of a wide window. Under 1100px the row stacks,
+     which is where the timeline gets the full width instead. */
+  .pl-head {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(200px, 320px) auto;
+    gap: 14px; align-items: center; padding: 10px 12px; cursor: pointer;
+  }
+  .pl-head:hover { background: var(--panel2); }
+  .pl-ident { min-width: 0; }
+  .pl-title { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    font-size: 13.5px; font-weight: 600; }
+  .pl-dot { width: 8px; height: 8px; border-radius: 50%; flex: none;
+    background: var(--muted); }
+  /* ONE RULE PER VALUE THE CORPUS ACTUALLY WRITES, and "proposed" is the one
+     that was missing: 45 of 177 rows carry it — the whole backlog story — and
+     they drew the anonymous fallback dot, identical to "superseded" and to a
+     plan with no plan_status at all. Its grey is LIGHTER than --muted on
+     purpose — proposed is work that has not started — but a lighter grey is
+     only HALF the separation from "will not be", and the shipped half: the two
+     greys measure 1.45:1 apart. The ring on superseded is the other half; the
+     token block's note has the numbers and why no grey can replace it.
+     (There was also a ".pl-status-inflight" here, spelled
+     without the hyphen, matching nothing: every corpus row spells it
+     "in-flight", and the class comes from plan_status lowercased with
+     everything outside [a-z-] stripped, so the two can never both occur.) */
+  .pl-status-shipped { background: var(--accent2); }
+  .pl-status-in-flight { background: var(--accent); }
+  .pl-status-proposed { background: var(--status-proposed); }
+  .pl-status-ready { background: var(--warn); }
+  .pl-status-blocked { background: var(--danger); }
+  /* SUPERSEDED IS THE ONE THAT IS NOT A FILL, and the ring is doing real work
+     rather than decorating: it is the only channel that separates it from the
+     other two quiet greys in BOTH themes. Filled, it was --muted against
+     proposed's --status-proposed at 1.45 dark / 1.56 light, and identical to
+     the anonymous fallback below — three meanings, one dot. The token block
+     above has the measurements and why no pair of greys can fix it.
+     "box-shadow: inset", not a border: the dot is 8px and the ring must not
+     change that, and an inset shadow cannot interact with box-sizing the way a
+     border can. 1.5px of ring leaves a 5px hole, which is legible at this size.
+     THE OTHER TWO STATES STAY FILLED so the ring means one thing. */
+  .pl-status-superseded {
+    background: transparent; box-shadow: inset 0 0 0 1.5px var(--muted);
+  }
+  /* NO plan_status AT ALL — an EXPLICIT rule, not the fallback it inherits.
+     .pl-dot own --muted was the fallback, so "no status was written" and
+     "superseded" painted the same dot and only the "title" told them apart; now
+     the ring above does. Written out even though it duplicates the fallback,
+     because a state that renders correctly by accident is one edit from not:
+     the corpus has no row in it today (all 177 carry a plan_status), which is
+     exactly the kind of case that regresses unseen. */
+  .pl-status-none { background: var(--muted); }
+  /* Two lines and then an ellipsis: the descriptions in the corpus run to a
+     paragraph, and a row whose height is set by its prose is a list that cannot
+     be scanned. */
+  .pl-desc {
+    color: var(--muted); font-size: 12px; margin-top: 2px;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    line-clamp: 2; overflow: hidden;
+  }
+  .pl-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; align-items: center; }
+  .pl-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 999px; padding: 1px 8px; font-size: 11px; color: var(--muted-pill);
+    white-space: nowrap;
+  }
+  /* THE BORDER KEEPS THE SEMANTIC TOKEN, THE INK TAKES THE PILL ONE. A 1px rule
+     is a non-text mark and owes 3:1; the 11px word inside it owes 4.5:1 and was
+     the half that missed, in light, on all four of these (see the token block).
+     Splitting them is what --accent-pill already does one line down, and it is
+     why the hues on this row still read as the same four colours. --pl-bad keeps
+     --danger for both: 4.66 dark / 4.59 light, the one that already cleared. */
+  .pl-pill.pl-ok { border-color: var(--accent2); color: var(--accent2-pill); }
+  .pl-pill.pl-warn { border-color: var(--warn); color: var(--warn-pill); }
+  .pl-pill.pl-bad { border-color: var(--danger); color: var(--danger); }
+  .pl-pill.pl-info { border-color: var(--accent); color: var(--accent-pill); }
+  .pl-pill.pl-violet { border-color: var(--plan-plan); color: var(--plan-plan-pill); }
+  .pl-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+  /* A SLUG PILL IS RECOVERABLE AT PHONE WIDTH. The longest corpus slug measured
+     355.8px in a 360px viewport and simply ran off the row: no ellipsis (a flex
+     container is not a block container, so "text-overflow" did nothing on the
+     base pill), and no title to fall back on. Inline-block gets the ellipsis;
+     the painter supplies the title. Both the meta row's slug and the foot's
+     relPath take it — they are the same pill. */
+  .pl-pill.pl-mono {
+    display: inline-block; max-width: 100%; overflow: hidden;
+    text-overflow: ellipsis; vertical-align: bottom;
+  }
+  .pl-metrics {
+    display: flex; gap: 12px; justify-content: flex-end; flex-wrap: wrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .pl-m { text-align: right; min-width: 52px; }
+  .pl-m-v { font-size: 15px; font-weight: 600; }
+  .pl-m-l { font-size: 9.5px; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .04em; }
+  .pl-m.pl-hot .pl-m-v { color: var(--warn); }
+
+  /* THE TIMELINE BOX. 52px is not a taste: lane 2 ends at 35px and the caption
+     sits on the bottom edge, so a shorter box puts the caption's text through
+     the parallel lane. */
+  .pl-tl { position: relative; height: 52px; }
+  .pl-tl-track {
+    position: absolute; left: 0; right: 0; top: 12px; height: 14px;
+    background: var(--panel2); border-radius: 4px;
+  }
+  .pl-tl-leg {
+    position: absolute; top: 12px; height: 14px; border-radius: 4px;
+    background: var(--plan-build); min-width: 3px;
+    box-shadow: 0 0 0 1px var(--panel);
+  }
+  .pl-tl-leg.pl-role-plan { background: var(--plan-plan); }
+  /* A READ leg is the same body of work, quieter — and the legs table says the
+     same thing in the way a pill can: the DEFAULT (muted) pill rather than the
+     violet one, because opacity on a border-and-text pill drops it under the
+     4.5:1 floor the rest of this sheet is measured against. The two encodings
+     have to agree; they disagreed for a whole PR. */
+  .pl-tl-leg.pl-role-read { background: var(--plan-plan); opacity: .55; }
+  /* A shared session's bar is HATCHED rather than recoloured: the hue already
+     carries the leg's role, and the marker has to be readable beside it without
+     taking that away. */
+  .pl-tl-leg.pl-shared {
+    background-image: repeating-linear-gradient(135deg,
+      rgba(255, 255, 255, .38) 0 2px, rgba(255, 255, 255, 0) 2px 5px);
+  }
+  /* The parallel lane. Thinner as well as lower, so the two lanes are separable
+     at a glance and the row does not read as two equal tracks. */
+  .pl-tl-leg.pl-lane2 { top: 28px; height: 7px; }
+  /* THE HANDOVER: a dotted rule spanning the gap, at bar height, with a small
+     arrowhead at the end it resumed in. A tick at the boundary was invisible at
+     row scale — and the gap is the thing worth seeing. */
+  .pl-tl-hand {
+    position: absolute; top: 18px; height: 0;
+    border-top: 2px dotted var(--plan-hand); opacity: .9;
+  }
+  .pl-tl-hand::after {
+    content: ""; position: absolute; right: -1px; top: -3px;
+    border-left: 5px solid var(--plan-hand); border-top: 4px solid transparent;
+    border-bottom: 4px solid transparent;
+  }
+  .pl-tl-tick {
+    position: absolute; top: 2px; width: 3px; height: 9px;
+    background: var(--plan-tick); border-radius: 1px;
+  }
+  /* The alarm mark, and the only red on this row: a merge that landed with no
+     review evidence and no stated floor. Taller and wider than the others so it
+     is found without being hunted for. */
+  .pl-tl-tick.pl-alarm { background: var(--danger); height: 11px; top: 0; width: 4px; }
+  .pl-tl-cap {
+    position: absolute; bottom: 0; left: 0; right: 0;
+    font-size: 9.5px; color: var(--muted); display: flex;
+    justify-content: space-between; gap: 6px;
+  }
+
+  /* --- the opened row -------------------------------------------------- */
+  .pl-body { border-top: 1px solid var(--border); padding: 12px; background: var(--panel2); }
+  /* The plan's own status_note, which runs to a paragraph on a shipped
+     campaign: quieter than the tables under it, because it is context and they
+     are the record. */
+  .pl-note-block { font-size: 12px; color: var(--muted); margin: 0 0 10px;
+    max-width: 110ch; }
+  .pl-cols2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+  .pl-sect > h3 {
+    font-size: 10px; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--muted); margin: 0 0 6px; font-weight: 600;
+  }
+  /* Wide content scrolls inside its own box; the page must never scroll
+     sideways. */
+  .pl-sect { overflow-x: auto; }
+  .pl-table { border-collapse: collapse; width: 100%; font-size: 11.5px; min-width: 320px; }
+  .pl-table th {
+    text-align: left; font-weight: 600; color: var(--muted); font-size: 10px;
+    text-transform: uppercase; letter-spacing: .04em; padding: 3px 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .pl-table td { padding: 4px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .pl-table tr:last-child td { border-bottom: none; }
+  .pl-table td.pl-r, .pl-table th.pl-r { text-align: right; font-variant-numeric: tabular-nums; }
+  .pl-trunc { max-width: 34ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* The join between two legs gets its own row rather than a cell: it is what
+     the page exists to make visible. */
+  .pl-note-row td { border-top: 1px dashed var(--border); }
+  .pl-note { font-size: 10.5px; color: var(--warn); padding: 2px 6px 4px; }
+  .pl-note-par { color: var(--plan-plan); }
+  .pl-empty { color: var(--muted); padding: 14px; text-align: center; }
+  .pl-steps { display: flex; gap: 3px; flex-wrap: wrap; }
+  .pl-step {
+    min-width: 26px; height: 20px; border-radius: 4px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--muted);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 10px; font-variant-numeric: tabular-nums;
+  }
+  .pl-step-done { background: var(--accent2); border-color: var(--accent2); color: var(--bg); }
+  .pl-census { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pl-foot { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  /* ONE WIDTH, AND IT IS THE SHEET'S EXISTING ONE (test/stylesheet.test.ts
+     pins the max-width list). 1100 is where the overview's top row already
+     stops being two columns, so this page's row and its two detail columns
+     collapse on the same crossing rather than introducing a third and a fourth
+     layout band nobody has looked at. Stacked, the timeline gets the row's full
+     width — more axis, not less, so none of the three rules above change. */
+  @media (max-width: 1100px) {
+    .pl-head { grid-template-columns: minmax(0, 1fr); }
+    .pl-metrics { justify-content: flex-start; }
+    .pl-cols2 { grid-template-columns: 1fr; }
   }
 
   /* ========================================================================

@@ -151,6 +151,8 @@ import {
 // palette: its own module, importing nothing from here. What it needs from the
 // entry point is one route branch and the route-staleness guard.
 import { renderPipelinePage } from "./pipelineview";
+// The PLANS page, on exactly the same terms — one route branch and the guard.
+import { renderPlansPage } from "./plansview";
 import { readPref, writePref } from "./pref";
 import { attachRowResizer, isRowResizing, rowHeightNow, seriesChartHeight } from "./rowheight";
 import { attachSplitter, detachSplitter, isSplitDragging, readSplit } from "./split";
@@ -3995,6 +3997,20 @@ async function renderRoute(): Promise<void> {
   // arrive percent-encoded, so `[^/]+` is the whole rule.
   const session = hash.match(/^#\/session\/([^/]+)(?:\/agent\/([^/]+))?$/);
   const sessionId = session ? decodeURIComponent(session[1]!) : null;
+  // `#/plans` AND `#/plans?…`. Both sites below used to compare the whole hash,
+  // so the first piece of page state mirrored into it (a facet, a filter) would
+  // have fallen through to the overview — the plans page's own teardown never
+  // run, and a back/forward silently landing on a different page. A prefix here
+  // is a route match; the query is the page's business.
+  //
+  // ONE NAMED MATCH PER OWN-BODY ROUTE, and `#/pipeline` gets it for the same
+  // reason rather than by symmetry: it too is read at two sites (the
+  // `route-overview` class and its own branch), it too owns its whole body, and
+  // its window control is a day count — the likeliest thing there is to end up
+  // in that hash. The first round fixed the defect on one route and left it on
+  // the identical one beside it, which is what a local match per site invites.
+  const plans = hash === "#/plans" || hash.startsWith("#/plans?");
+  const pipeline = hash === "#/pipeline" || hash.startsWith("#/pipeline?");
   const agentId = session?.[2] ? decodeURIComponent(session[2]) : null;
   // WHICH HEADER THE PHONE GETS, and it is a fix round's correction to PR 5.
   // That PR hid `.htitle` outright at <= 560px — the app's own name AND the
@@ -4013,7 +4029,14 @@ async function renderRoute(): Promise<void> {
   // Set BEFORE the same-session fast path below, so a route that returns early
   // still leaves the class agreeing with the page. Toggled rather than assigned,
   // and idempotent — `renderRoute` also runs for background refreshes.
-  document.body.classList.toggle("route-overview", !session && !detail && hash !== "#/pipeline");
+  // ...and every OWN-BODY route has to be in this condition, not just the first
+  // one: the class is what hides the Home pill and keeps the phone's caption, so
+  // a route missing from it renders the "go back to the overview" control on a
+  // page that is not the overview.
+  document.body.classList.toggle(
+    "route-overview",
+    !session && !detail && !pipeline && !plans,
+  );
   // Back/Forward between two agents of the SAME session (or between an agent
   // and the bare session) is a selection change, not a navigation: rebuilding
   // the page would re-run four fetches, collapse every open prompt row and lose
@@ -4066,13 +4089,28 @@ async function renderRoute(): Promise<void> {
     // here, and this page carries its own window control (a different window, in
     // days, over a different route), so leaving both bars up would be two
     // controls claiming to scope the same page.
-    if (hash === "#/pipeline") {
+    if (pipeline) {
       hstats.replaceChildren();
       setWindowBar(null);
       expandedPanel = null;
       liveNode = null;
       sub.textContent = "shipping pipeline";
       await renderPipelinePage(app, () => token !== routeReq);
+      return;
+    }
+    // `#/plans` — one row per mimir plan file. Same teardown as the pipeline
+    // page and for the same reason: it owns its whole body, and the header's
+    // window/metric bar scopes four all-projects panels that are not on screen
+    // here. `/api/plans` carries its own window (the full corpus by default),
+    // so leaving that bar up would be a control claiming to scope a page it
+    // does not reach.
+    if (plans) {
+      hstats.replaceChildren();
+      setWindowBar(null);
+      expandedPanel = null;
+      liveNode = null;
+      sub.textContent = "plan overview";
+      await renderPlansPage(app, () => token !== routeReq);
       return;
     }
     if (detail) {

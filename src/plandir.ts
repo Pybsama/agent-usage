@@ -19,6 +19,22 @@ import { parsePlanFile, type PlanRecord } from "./plans";
 const PLAN_FILE_RE = /\.mdx?$/;
 
 /**
+ * The directory's OWN index page, which is not one of the plans it indexes.
+ *
+ * `plans/index.md` is mimir's generated table of contents (`build-plans-index.ts`
+ * writes it). It rendered as a plan row — titled "Plans", no `plan_status`, no
+ * legs, permanently in the backlog — and added one to both the PLANS and BACKLOG
+ * tiles. It can never be anything else: `isJoinableSlug` (`src/plans.ts`) refuses
+ * `index` by the >= 3-parts rule, and for good reason — as a bare substring it
+ * matched 1,038 sessions.
+ *
+ * BY BASENAME, NOT BY SLUG LENGTH. `yggdrasil-roadmap` is also unjoinable and is
+ * a real plan file that must stay a row: the thing being excluded here is the
+ * directory's own furniture, not every short slug.
+ */
+const INDEX_FILE_RE = /^index\.mdx?$/i;
+
+/**
  * Read every plan file in a mimir `plans/` directory.
  *
  * Returns `[]` for a missing/unreadable directory, and skips an unreadable file
@@ -42,7 +58,7 @@ export function readPlanDir(dir: string | null | undefined): PlanRecord[] {
  * shape the ingest tick needs.
  *
  * The plan surfaces re-read the directory once a MINUTE for as long as the
- * dashboard runs, and a plan file changes perhaps twice a day: parsing all 178
+ * dashboard runs, and a plan file changes perhaps twice a day: parsing all 177
  * of them every tick is ~5-30 ms of work to produce the same records again.
  * `readdir` + one `stat` per file is what stays (a directory listing is the only
  * way to see a NEW plan, and mtime is the only way to see an edited one); the
@@ -66,7 +82,7 @@ export class PlanDirCache {
     }
     let files: string[];
     try {
-      files = readdirSync(dir).filter((f) => PLAN_FILE_RE.test(f));
+      files = readdirSync(dir).filter((f) => PLAN_FILE_RE.test(f) && !INDEX_FILE_RE.test(f));
     } catch {
       // AN UNREADABLE DIRECTORY IS THE MISSING ONE, cache and all. A permissions
       // change or an unmounted volume leaves `existsSync` true and `readdir`

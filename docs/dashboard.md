@@ -148,7 +148,7 @@ ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
 real dollars — like the built-in `/usage` insights' subagent list, but priced,
 all-time, and cross-machine; `(main session)` is the non-subagent remainder.
 
-**Pipeline (`#/pipeline`).** The header's one nav link opens the shipping-pipeline
+**Pipeline (`#/pipeline`).** The first of the header's two nav links opens the shipping-pipeline
 ledger of [`GET /api/pipeline`](./api.md) as a page — `src/pipelineview.ts`, its own
 module for the same reason `searchpalette.ts` and `liveview.ts` are. It is the
 artifact five pipeline audits produced by hand, live: four standing **compliance
@@ -239,6 +239,89 @@ byte-identically to a rebuilt one, which is the whole reason the stamp is read a
 shown; the fix it names is `make backup && make backfill-pipeline ARGS="--force
 --rebuild"`.
 
+**Plans (`#/plans`).** The header's **`▤`** pill opens
+[`GET /api/plans`](./api.md) as a page — `src/plansview.ts`, its own module on the
+same terms as `pipelineview.ts` (it imports nothing from `webclient.ts`, so it is
+DOM-tested against the real payload in `test/plansview.test.ts`). **One row per
+mimir plan file**, the unit work is actually planned in, including the 36 plans
+nothing has executed yet: the pipeline page can say "session 6df781f2 landed five
+PRs", and this one says *which plan* they belonged to.
+
+*A row* is identity on the left (status dot, title, description, slug, repos, the
+plan's slate size, how long ago, the mimir reader link), the **leg timeline** in the
+middle, and five metrics on the right — PRs landed, max review rounds, findings,
+cost, active hours. Clicking it opens the detail in place: the **legs** table (one
+row per session, with the handover or the parallel note on its own annotated row),
+the **merges** table (PR, subject, leg, rounds, findings, flags), the plan's **slate**
+beside what landed, and the **dispatch census**, which covers the plan's
+merge-bearing legs only and says so in its heading. Rows are ordered
+most-recently-worked first with the backlog in its own tier at the bottom, ordered by
+the plan file's mtime — the only "recent" a plan nothing has run has.
+
+*The timeline is the load-bearing visual*, and its three rules are geometry rather
+than decoration:
+
+- **A parallel leg drops to a second lane.** Two overlapping bars on one lane read as
+  one longer session, which is the misreading the row exists to prevent. Lanes are
+  packed greedily — "is this row free?" — so a leg that starts after everything ended
+  goes back to lane 1; three simultaneous legs still land in lane 2 (there is no third
+  lane, and the caption's `N parallel` count is what stays exact).
+- **A handover is a dotted rule spanning the gap**, from the last end to the next
+  start, so its width *is* the wait. A tick at the boundary was invisible at row scale
+  and said nothing about how long the work sat.
+- **Every leg has a floor width** (`PLAN_LEG_MIN_PCT`, 1.6% of the span). A 25-minute
+  planning leg beside a six-hour build leg is 3% of the axis; the floor keeps it
+  countable, and the bar still *starts* where the session did — with one exception, and
+  it has to be written down because it is what the other two rules point at: a floored
+  bar whose leg ends at the **axis end** is moved inward by up to its own floor width,
+  or it would overhang the track (eight corpus bars). Everything that points at a bar
+  points at its **drawn** start, and the lanes are packed on the **drawn** intervals
+  rather than on the times — otherwise the floor seats two sequential legs in one lane
+  as two overlapping boxes, which it did for six corpus legs.
+- **A handover rule has a floor too** (`PLAN_HANDOVER_MIN_PCT`, 0.6%), and it widens
+  *leftward* so the arrowhead stays on the bar. 40 of 101 rules drew under a pixel
+  before it and the shortest rounded to 0.00px — a handover the caption counted and
+  the axis did not show. The tooltip carries the real gap either way.
+
+Merge ticks sit above the track, and the **one red mark** is a silently-unreviewed
+merge. On the real corpus, 277 legs draw 36 second-lane bars, 101 handover rules and
+393 ticks. Three legs on two rows are still painted over by a same-lane neighbour, and
+that is the two-lane bound rather than the floor: those rows run three and four
+sessions at once.
+
+*Shared sessions are marked.* 39 merge-bearing corpus sessions reference two or more
+plans at the path threshold and the join gives each session to exactly one plan (the
+argmax), so a row fed by such a session carries a **`N shared sessions`** pill naming
+the others in its tooltip, and the leg's bar is hatched. It is a count of legs, never
+a fraction of the cost — the join does not know how the hours split. 54 of 177 rows
+carry it today. (The payload key is `otherPlans` / `otherPlanLegs`: the
+no-percentages guard walks every key against `/…|share|…/i`, and loosening a guard
+against fraction-shaped keys to admit a list of names is the worse trade.)
+
+*No data is not a violation.* A plan whose merges **all** predate the gate-phrase
+standardization (`preStandard` on the row) renders its review evidence as **no data**
+— in the pill, in the merge table's flag, and on the timeline, where the tick stays
+green. That last one is not a detail: the first cut of this page drew **73 red ticks**
+across rows whose own prose said "no data".
+
+*The page shows the whole corpus, and its note says only that.* The client fetches
+`/api/plans` with no query, so the note under the tiles describes what is on screen —
+every plan file, each row's counts being that plan's whole history — and no longer
+prints the route's `?since` caveat or branches on a window the reader cannot set. The
+parameter is real and stays documented in [`api.md`](./api.md); if a window control is
+ever added here, the sentence comes back with it.
+
+*It asserts nothing the row does not carry.* The slate strip fills its tiles from the
+**count** of landed merges and only names a merge per tile where the pairing is
+provable (ordinals exactly 1..n and no more merges than steps) — two corpus plans
+number their slates from 2, and 16 landed more merges than they have steps. A plan
+nothing has executed renders **—** for cost and hours as it already did for PRs, rounds
+and findings, rather than a measured `$0.00`. The merges table's `subject` column
+appears only when some merge in the table has one (71% of corpus merges do not). And
+`plans/index.md`, the directory's own generated contents page, is not a plan: it is
+excluded in `src/plandir.ts`, where it used to render as a permanently-backlogged row
+and add one to two tiles.
+
 **Home (H).** Every subpage carries a **`⌂`** pill in the header, and bare **`H`** does
 the same thing from any subpage where the reader is not typing. Both go to the overview
 in one move — which is the point: `.back` on each page is a **one-step-up** link (an
@@ -269,7 +352,15 @@ which its header first fits on **one** line is **1303** with no pill, **1354** w
 house alone, **1378** with a bare `H` key cap beside it, and **1417** with the word
 `Home`. So the house costs a 40px header line over 1303–1353 (51px of width) and the word
 would have cost it over 1303–1416 (114px) — through 1366 and 1400, which are ordinary
-laptop widths. So the name and the shortcut live in `aria-label` and `title`,
+laptop widths. **Re-swept when the plans pill was added** (2026-08-15, same rig, same
+page, both discarded variants rebuilt as real DOM): with the plans link *removed* the
+project header is one line from **1354** — the rig reproducing the figure above — from
+**1409** with the `▤` glyph, and from **1427** with the word `Plans`. The glyph costs
+55px of threshold against the word's 73, i.e. a second 40px header line between 1354 and
+1408 on the project page and nothing anywhere else; that is the same price the house was
+accepted at, in the same shape. The cheaper alternative — folding both nav links into
+one segmented pill — is a change to a shipped control and is not made here.
+So the name and the shortcut live in `aria-label` and `title`,
 where they cost no layout. The phone block therefore has **nothing to say about this
 control** — there is no word to take away, which is what keeps a rule in that block from
 ever switching off the only way home a phone has — and it is 31×25px to the thumb, the

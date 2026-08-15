@@ -1664,8 +1664,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // THE WARM-REQUEST FIGURE, MEASURED ONCE AND QUOTED HERE — `docs/api.md`
       // and `docs/architecture.md` point at this comment rather than carrying
       // their own number, because four places had four different ranges.
-      // Re-measured 2026-08-14 over HTTP against the production corpus (178
-      // plans, a 506 KB body, 20 requests through a scratch server on a copy of
+      // Re-measured 2026-08-14 over HTTP against the production corpus (then
+      // 178 plans; 177 once plans/index.md was excluded. A 506 KB body, 20 requests through a scratch server on a copy of
       // the live database): **p50 0.95 ms, p95 1.56 ms, worst 2.54 ms**, against
       // a 150 ms budget. A `?since` request is cheaper, not dearer: it
       // serializes fewer rows. It is that cheap

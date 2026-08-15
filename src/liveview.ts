@@ -2574,7 +2574,7 @@ function liveAgentRow(a: LiveAgentRow, nowMs: number): HTMLElement {
 /**
  * THE STEP FRAGMENT, and its three cases are specified rather than improvised
  * (Blocker 3): `PR 2 of 6` with both numbers, `PR 2` with a step alone, and
- * NOTHING with neither — which is the majority, since only 51 of 178 plan files
+ * NOTHING with neither — which is the majority, since only 51 of 177 plan files
  * carry a slate at all and only about half the qualifying sessions ever dispatch
  * a PR-numbered label. `round` and the leg pair render independently of this
  * fragment for exactly that reason: gating them on a step would blank the strip

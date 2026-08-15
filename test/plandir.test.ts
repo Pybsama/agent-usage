@@ -41,6 +41,26 @@ describe("readPlanDir", () => {
     });
   });
 
+  test("the directory's OWN index page is not one of the plans it indexes", () => {
+    // `plans/index.md` is mimir's generated table of contents. It rendered as a
+    // plan row titled "Plans" — permanently backlogged, with no status and no
+    // legs, because `index` is unjoinable by design (`isJoinableSlug`: it matched
+    // 1,038 sessions as a bare substring, which is what the >= 3-parts rule
+    // refuses). It also added one to the PLANS and BACKLOG tiles.
+    withDir((dir) => {
+      writeFileSync(join(dir, "index.md"), "---\ntitle: Plans\n---\n\n# Plans\n\n- a list\n");
+      writeFileSync(join(dir, "index.mdx"), "---\ntitle: Plans\n---\n\n# Plans\n");
+      writeFileSync(join(dir, "real-plan-file-here.mdx"), "# Real\n### PR 1 — a\n");
+      // ...and NOT a blanket short-slug rule: `yggdrasil-roadmap` is a real plan
+      // file that the join cannot key on, and it stays a row.
+      writeFileSync(join(dir, "yggdrasil-roadmap.mdx"), "# Roadmap\n");
+      expect(readPlanDir(dir).map((p) => p.slug)).toEqual([
+        "real-plan-file-here",
+        "yggdrasil-roadmap",
+      ]);
+    });
+  });
+
   test("a missing or unconfigured directory is empty, not an error", () => {
     expect(readPlanDir(undefined)).toEqual([]);
     expect(readPlanDir(null)).toEqual([]);

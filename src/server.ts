@@ -1156,6 +1156,29 @@ export const INDEX_HTML = `<!doctype html>
         class="hhome-icon" aria-hidden="true">⌂</span></a>
     <a class="hnav" href="#/pipeline"
        title="The shipping-pipeline ledger: merges, gates, reviews and campaigns">Pipeline</a>
+    <!-- THE PLANS PAGE, AND IT IS AN ICON BECAUSE THE HEADER IS MEASURED. The
+         sweep quoted above rejected the WORD "Home" for the pill beside it, so
+         a second nav WORD here would be the same change made twice. Re-swept at
+         1px on this branch, on the project page (still the binding case — it
+         carries the eleven-stop window scale), with both discarded variants
+         rebuilt as real DOM on the running page. The width at which its header
+         first fits on one line: 1354 with this link REMOVED — the same number
+         the pill above was measured at, which is the rig agreeing with the
+         earlier sweep — 1409 with the glyph, 1427 with the word "Plans". So
+         this costs 55px of threshold and the word would have cost 73.
+         WHAT THE 55px BUYS AND WHAT IT COSTS, stated rather than buried: the
+         project page's header takes a second 40px line between 1354 and 1408,
+         which includes 1366. That is the same price the house pill was accepted
+         at (51px) in the same shape, and the alternative that would be cheaper
+         — folding both nav links into one segmented pill — is a change to a
+         shipped control this PR does not otherwise touch. Every other route is
+         one line at every desktop width either way.
+         "aria-label" so the name survives for a screen reader, and the title
+         carries it for a pointer.
+         (No backticks: this file is one template literal.) -->
+    <a class="hnav hplans" href="#/plans" aria-label="Plans"
+       title="Plan overview — one row per plan, its legs and what it landed"><span
+        class="hplans-icon" aria-hidden="true">▤</span></a>
     <!-- THE WORD IS A SPAN so the phone block can drop it (styles.ts, the
          palette's own "<= 560px" block, beside the ⌘K cap it already hides
          there): at 360px the header's second line is chip + total + Pipeline +

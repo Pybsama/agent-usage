@@ -1204,7 +1204,7 @@ session, never one strip at the top**: two machines can run campaigns at once.
 
 **Every fragment is optional except the legs, and the nulls are the majority, not
 an error state.** `PR 2 of 3` needs the plan document to carry a slate — 51 of
-178 corpus plan files do — and `PR 2` alone is what the other 127 render. A step
+177 corpus plan files do — and `PR 2` alone is what the other 126 render. A step
 past its slate (`PR 5` against a slate of 2) drops the denominator rather than
 printing `PR 5 of 2`, which reads as a dashboard bug rather than as a plan that
 grew. That is a rule about the reading, not about the frequency: over the whole
@@ -1274,11 +1274,11 @@ That is why the corpus-wide half of the join is warmed on the ingest tick beside
 `warmWindowHourly`, and outside the roots guard for the same reason that one is —
 a pure remote receiver ingests nothing itself and is the host most dependent on
 the sync job's writes. In the steady state it costs **~90 ms** (measured
-2026-08-14 over 178 plan files and 281,514 `message_text` rows; the FTS-narrowed
+2026-08-14 over the corpus plan files (178 then; 177 after plans/index.md was excluded) and 281,514 `message_text` rows; the FTS-narrowed
 `paths` scan is 11 ms of it and the anchored match 66-71 ms), and that is the
 number this repo quotes for it — `src/planlive.ts` and `docs/architecture.md` say
-the same. The **first** refresh in a process is not that number: it parses all
-178 plan files (the mtime cache starts empty) and pays whatever the page cache is
+the same. The **first** refresh in a process is not that number: it parses every
+plan file (the mtime cache starts empty) and pays whatever the page cache is
 missing — roughly 0.1-1 s, corpus- and page-cache-dependent (~105 ms warm vs
 ~1 s cold, measured 2026-08-15). It runs on the boot tick, before the server serves
 anything, and inside the tick's try/catch either way.

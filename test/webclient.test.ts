@@ -4745,6 +4745,44 @@ describe("the client's entry seam", () => {
     ]),
     // The project page's own route (see the hashchange test below).
     "/api/sessions": { sessions: [] },
+    // The PLANS page's route. An EMPTY corpus deliberately: what this file tests
+    // is the entry point's wiring — the body class, the subtitle and the two
+    // header controls a route that owns its body has to take down — and the page
+    // itself is tested against the real rollup payload, built through the ingest
+    // tick's own path, in `test/plansview.test.ts`.
+    "/api/plans": {
+      generatedAt: NOW,
+      refreshedAt: NOW,
+      refreshMs: 12,
+      refreshError: null,
+      configured: true,
+      since: null,
+      maxDays: 3650,
+      windowCaveat: "a caveat",
+      censusScope: "merge-bearing-legs",
+      muninnUrl: null,
+      preStandardization: true,
+      rulesStandardized: NOW,
+      rulesStandardizedDate: "2026-07-30",
+      roundGapMin: 12,
+      totals: {
+        plans: 0,
+        executed: 0,
+        backlog: 0,
+        legs: 0,
+        handovers: 0,
+        merges: 0,
+        landed: 0,
+        mergeUnconfirmed: 0,
+        findings: 0,
+        costUSD: 0,
+        totalTokens: 0,
+        unlinkedPrs: 0,
+        numberlessMerges: 0,
+      },
+      unlinkedRepos: [],
+      plans: [],
+    },
     // …and the session drill-down's, for the effort-preference pair.
     "/api/session": {
       meta: { title: "the entry seam", createdAt: NOW },
@@ -5199,6 +5237,71 @@ describe("the client's entry seam", () => {
     // lands inside whichever test runs next — and that render ends in
     // `setWindowBar`, which is exactly what the next test is about.
     await settle(() => document.querySelector(".layout") !== null);
+  });
+
+  test("a page that owns its body takes down the header's two overview controls", async () => {
+    // `#/plans` and `#/pipeline` render their whole page into `#app`, and the
+    // header's window bar and totals scope FOUR all-projects panels that are not
+    // on screen there — a control claiming to scope a page it does not reach.
+    // Both are also in the `route-overview` condition, which is the class that
+    // hides the Home pill: a route missing from it offers "go back to the
+    // overview" ON a page that is not the overview. That condition was one
+    // route long before this PR, which is exactly how a second one gets missed.
+    const app = await mounted();
+    const sub = document.getElementById("sub")!;
+    const hstats = document.getElementById("hstats")!;
+    const hwindow = document.getElementById("hwindow")!;
+    expect(document.body.classList.contains("route-overview")).toBe(true);
+    expect(hwindow.childElementCount).toBeGreaterThan(0);
+
+    location.hash = "#/plans";
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => app.querySelector(".pl-page") !== null);
+    expect(app.querySelector(".pl-page")).not.toBeNull();
+    expect(document.body.classList.contains("route-overview")).toBe(false);
+    expect(sub.textContent).toBe("plan overview");
+    expect(hstats.childElementCount).toBe(0);
+    expect(hwindow.childElementCount).toBe(0);
+
+    // The sibling route the condition already covered, asserted with it so the
+    // two cannot drift apart.
+    location.hash = "#/pipeline";
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => sub.textContent === "shipping pipeline");
+    expect(document.body.classList.contains("route-overview")).toBe(false);
+
+    // A QUERY ON THE PLANS HASH IS STILL THE PLANS ROUTE. Both sites matched the
+    // string exactly, so the first facet or filter mirrored into the hash would
+    // have fallen through to the OVERVIEW — with the plans page's teardown never
+    // run, i.e. a back/forward that silently changes which page you are on.
+    location.hash = "#/plans?status=shipped";
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => app.querySelector(".pl-page") !== null);
+    expect(document.body.classList.contains("route-overview")).toBe(false);
+    expect(sub.textContent).toBe("plan overview");
+    expect(hwindow.childElementCount).toBe(0);
+
+    // ...AND THE SAME IS TRUE OF THE PIPELINE HASH, which was fixed on `#/plans`
+    // alone: `#/pipeline` was still compared as a whole string at both of its own
+    // sites, so the identical defect stayed on the identical route. Its window
+    // control is in days, and a day count mirrored into the hash is exactly the
+    // first thing that would put a query on it.
+    location.hash = "#/pipeline?days=30";
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => sub.textContent === "shipping pipeline");
+    expect(document.body.classList.contains("route-overview")).toBe(false);
+    expect(hstats.childElementCount).toBe(0);
+    expect(hwindow.childElementCount).toBe(0);
+
+    location.hash = "";
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => document.body.classList.contains("route-overview"));
+    expect(document.body.classList.contains("route-overview")).toBe(true);
+    // ...and the overview is back on screen with its bar before this test
+    // yields — see the note in the test above about a render left in flight.
+    await settle(() => document.querySelector(".layout") !== null);
+    await settle(() => hwindow.childElementCount > 0);
+    expect(hwindow.childElementCount).toBeGreaterThan(0);
   });
 
   test("H is the way home from a subpage, and is not a key while the reader types", async () => {
@@ -10556,7 +10659,7 @@ describe("the live panel's plan strip", () => {
   });
 
   test("no slate: `PR 1` bare, with no denominator invented", () => {
-    // The majority case, and the one Blocker 3 is about: 127 of 178 corpus plan
+    // The majority case, and the one Blocker 3 is about: 126 of 177 corpus plan
     // files name no PR ordinals at all.
     expect(coordOf(SLATELESS)).toBe("PR 1 · leg 1 of 1");
   });

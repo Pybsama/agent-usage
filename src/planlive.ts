@@ -217,7 +217,18 @@ export class LivePlanIndex {
    */
   corpus(): PlanCorpus | null {
     if (!this.planDir || !this.plans.length) return null;
-    return { plans: this.plans, slugs: this.slugs, attribution: this.attribution };
+    // `refs` RIDES ALONG rather than being recomputed downstream, for the same
+    // reason the attribution does: it is the map the attribution was resolved
+    // FROM, and the rollup's shared-session marker is a statement about that
+    // resolution ("this session also cleared the bar on another plan"). Derived
+    // a second time from a second scan it could disagree with the very
+    // attribution it annotates.
+    return {
+      plans: this.plans,
+      slugs: this.slugs,
+      attribution: this.attribution,
+      refs: this.refs,
+    };
   }
 
   /**
@@ -225,7 +236,7 @@ export class LivePlanIndex {
    * request.
    *
    * THE STEADY-STATE REFRESH IS ~90 ms on the production corpus (88-96 ms over
-   * six passes, 178 plan files and 281,514 `message_text` rows, re-measured
+   * six passes, 177 plan files and 281,514 `message_text` rows, re-measured
    * 2026-08-14) — the number `docs/architecture.md` and `docs/live-sessions.md`
    * quote. Its expensive half is `planPathRows` (11 ms warm) plus the anchored
    * match (66-71 ms); `sessionTitles` and `attributeSessions` are ~10 ms
@@ -233,7 +244,7 @@ export class LivePlanIndex {
    *
    * THE FIRST REFRESH IN A PROCESS IS NOT THAT NUMBER, and it is the one that
    * runs on the BOOT tick, before the server has served anything: it parses all
-   * 178 plan files (the mtime cache starts empty, so an unchanged `plans/`
+   * 177 plan files (the mtime cache starts empty, so an unchanged `plans/`
    * directory costs a `readdir` and ~180 `stat`s only from the second refresh
    * on) and pays whatever the OS page cache is missing. Roughly 0.1-1 s,
    * corpus- and page-cache-dependent (~105 ms warm vs ~1 s cold, measured

@@ -99,7 +99,7 @@ export function writePlanDir(parent: string): string {
   writeFileSync(join(dir, `${READER_SLUG}.mdx`), slatedPlan("The reader-only plan", 2));
   writeFileSync(join(dir, `${NOSTEP_SLUG}.mdx`), slatedPlan("The unlabelled plan", 2));
   writeFileSync(join(dir, `${STALEROUND_SLUG}.mdx`), slatedPlan("The stale-round plan", 3));
-  // NO SLATE, and that is the majority: 127 of 178 corpus plan files name no PR
+  // NO SLATE, and that is the majority: 126 of 177 corpus plan files name no PR
   // ordinals in any of the three spellings the parser reads.
   writeFileSync(
     join(dir, `${SLATELESS_SLUG}.mdx`),
@@ -450,6 +450,40 @@ export function seedPlanMerges(store: SqliteStore): void {
 }
 
 /**
+ * A THIRD merge for `EXEC`, BETWEEN the other two, that never landed.
+ *
+ * `merge-cmd` with no `merge-ok` and nothing in `git log` to confirm it is what
+ * the ledger reads as `merge-unconfirmed` (`pipeline-ledger.ts`) — the command
+ * ran and its result was lost across a scan increment. It sits at 10:15, between
+ * #41 (09:45) and #42 (10:45), because MID-SEQUENCE is the shape that matters:
+ * `prs` is merge ORDER, so an unlanded merge in the middle shifts every merge
+ * after it one step away from the slate step a positional pairing would give it.
+ *
+ * It is the production corpus's own shape, not a constructed one:
+ * `claude-usage-plan-overview` is slate 1..6 with #156 merged, #157
+ * merge-unconfirmed and #158 merged, and `claude-usage-post-narration-refactor`
+ * is the same with the gap at the end (measured 2026-08-15; those two are every
+ * slated row where `landed` and `prs.length` disagree).
+ */
+export const UNCONFIRMED_PR = 57;
+
+export function seedUnconfirmedMerge(store: SqliteStore): void {
+  store.upsertPipelineEvent({
+    sessionId: EXEC,
+    uuid: "tu-57-merge-cmd",
+    toolUseId: "tu-57",
+    seq: 0,
+    timestamp: "2026-08-14T10:15:00.000Z",
+    project: LINKED_REPO,
+    kind: "merge-cmd",
+    prNumber: UNCONFIRMED_PR,
+    repo: LINKED_REPO,
+    quote: `gh pr merge ${UNCONFIRMED_PR} --squash`,
+    markersVersion: 5,
+  });
+}
+
+/**
  * A merge with NO PR NUMBER — a bare `gh pr merge` on the current branch.
  *
  * On `LINKED_REPO`, deliberately: the repo IS in `repoUrls`, so this row is the
@@ -596,6 +630,211 @@ export function seedAncientLeg(store: SqliteStore): void {
     type: "opus-implementer",
     description: "Implement PR 1: the ancient one",
   });
+}
+
+// ---------------------------------------------------------------------------
+// PR 4's additions: the three shapes the PAGE renders that nothing above
+// produces — two legs that OVERLAP (the timeline's second lane), a session that
+// clears the path threshold on TWO plans (the shared-session marker), and a
+// plan whose only merge landed before the gate phrases were standardized (the
+// "no data, not a violation" rendering). Own functions, so `/api/live`'s tests
+// and `planlive.test.ts` keep seeing exactly the rows they saw before.
+// ---------------------------------------------------------------------------
+
+/**
+ * A plan file NOTHING has executed — the backlog, which is half of what the
+ * plans page answers and which no fixture above produced (every plan file in
+ * `writePlanDir` has a session).
+ */
+export const BACKLOG_SLUG = "demo-never-started-plan";
+
+export function writeBacklogPlanFile(dir: string): void {
+  writeFileSync(join(dir, `${BACKLOG_SLUG}.mdx`), slatedPlan("The plan nothing started", 3));
+}
+
+/** Two legs that ran at the same time, plus a 5-minute one — the lane + floor case. */
+export const PARALLEL_SLUG = "demo-parallel-legs-plan";
+/** The long leg: 09:00-15:00, and the one that merges. */
+export const PARALLEL_LONG = "parallel-long-00001";
+/** Starts INSIDE the long leg — concurrent, and the second lane's own case. */
+export const PARALLEL_SHORT = "parallel-short-0001";
+/**
+ * Five minutes of a six-hour span — 1.4% of the axis, under `PLAN_LEG_MIN_PCT`.
+ * Sequential (it starts after the other two have ended), so it is a HANDOVER as
+ * well as the floor's case.
+ */
+export const PARALLEL_TINY = "parallel-tiny-00001";
+/**
+ * A session that references TWO plans above `PLAN_MIN_PATH_REFS` — 6 refs to
+ * `PARALLEL_SLUG` and 4 to `SLATED_SLUG`. The argmax gives it to the parallel
+ * plan and the other reference set is what the shared marker names. 44 corpus
+ * sessions are in this state.
+ */
+export const SHARED_SESSION = "shared-session-0001";
+
+export function writeParallelPlanFile(dir: string): void {
+  writeFileSync(join(dir, `${PARALLEL_SLUG}.mdx`), slatedPlan("The parallel legs plan", 2));
+}
+
+export function seedParallelLegs(store: SqliteStore): void {
+  seedSession(store, {
+    sessionId: PARALLEL_LONG,
+    slug: PARALLEL_SLUG,
+    startedAt: "2026-08-12T09:00:00.000Z",
+    endedAt: "2026-08-12T15:00:00.000Z",
+    refs: 5,
+    title: orchestrateTitle(PARALLEL_SLUG),
+  });
+  seedDispatch(store, {
+    sessionId: PARALLEL_LONG,
+    agentId: "parallel-long-a1",
+    at: "2026-08-12T09:30:00.000Z",
+    type: "opus-implementer",
+    description: "Implement PR 1: the long one",
+  });
+  for (const kind of ["merge-cmd", "merge-ok"] as const) {
+    store.upsertPipelineEvent({
+      sessionId: PARALLEL_LONG,
+      uuid: `tu-61-${kind}`,
+      toolUseId: "tu-61",
+      seq: 0,
+      timestamp: "2026-08-12T14:00:00.000Z",
+      project: LINKED_REPO,
+      kind,
+      prNumber: kind === "merge-cmd" ? 61 : null,
+      repo: LINKED_REPO,
+      quote: "gh pr merge 61 --squash",
+      markersVersion: 5,
+    });
+  }
+  // OPENS AND CLOSES INSIDE the long leg — the case `buildLegs`' trap 5 is about
+  // and the one the second lane exists for.
+  seedSession(store, {
+    sessionId: PARALLEL_SHORT,
+    slug: PARALLEL_SLUG,
+    startedAt: "2026-08-12T10:00:00.000Z",
+    endedAt: "2026-08-12T11:30:00.000Z",
+    refs: 4,
+    title: orchestrateTitle(PARALLEL_SLUG),
+  });
+  // Five minutes, three hours after everything else ended.
+  seedSession(store, {
+    sessionId: PARALLEL_TINY,
+    slug: PARALLEL_SLUG,
+    startedAt: "2026-08-12T18:00:00.000Z",
+    endedAt: "2026-08-12T18:05:00.000Z",
+    refs: 4,
+    title: orchestrateTitle(PARALLEL_SLUG),
+  });
+}
+
+/** The two-plan session — seeded last, so both plans already exist. */
+export function seedSharedSession(store: SqliteStore): void {
+  seedSession(store, {
+    sessionId: SHARED_SESSION,
+    slug: PARALLEL_SLUG,
+    startedAt: "2026-08-12T12:00:00.000Z",
+    endedAt: "2026-08-12T13:00:00.000Z",
+    // NO TITLE: the attribution has to come from the path argmax alone, which is
+    // the signal the shared marker is a statement about.
+    refs: 6,
+  });
+  // ...and the SAME session reading the other plan, four times: above the
+  // threshold, below the argmax.
+  for (let i = 0; i < 4; i++) {
+    store.upsertText({
+      sessionId: SHARED_SESSION,
+      uuid: `${SHARED_SESSION}-other-${i}`,
+      kind: "paths",
+      project: "/Users/rune/source/private/claude-usage",
+      timestamp: "2026-08-12T12:10:00.000Z",
+      text: pathsText(SLATED_SLUG),
+    });
+  }
+}
+
+/**
+ * A session that reads the other plan TWICE — under `PLAN_MIN_PATH_REFS`.
+ *
+ * The bar is the whole meaning of the shared marker: every campaign session
+ * opens a handful of unrelated plan files while reading the wiki, so a marker
+ * read at "referenced at all" is on nearly every leg and says nothing. Dropping
+ * the threshold from 3 to 1 takes the production corpus's marker from 66
+ * sessions to 135 and ships green against every other fixture here — this is the
+ * leg that notices.
+ */
+export const WEAK_REF_SESSION = "weakref-session-001";
+
+export function seedWeakRefSession(store: SqliteStore): void {
+  seedSession(store, {
+    sessionId: WEAK_REF_SESSION,
+    slug: PARALLEL_SLUG,
+    startedAt: "2026-08-12T16:00:00.000Z",
+    endedAt: "2026-08-12T16:30:00.000Z",
+    refs: 5,
+  });
+  // Two references to a DIFFERENT plan: real reads, below the bar.
+  for (let i = 0; i < 2; i++) {
+    store.upsertText({
+      sessionId: WEAK_REF_SESSION,
+      uuid: `${WEAK_REF_SESSION}-other-${i}`,
+      kind: "paths",
+      project: "/Users/rune/source/private/claude-usage",
+      timestamp: "2026-08-12T16:10:00.000Z",
+      text: pathsText(SLATED_SLUG),
+    });
+  }
+}
+
+/**
+ * A plan whose only merge landed BEFORE the gate phrases were standardized.
+ *
+ * The row it produces is `preStandard: true` with a silently-unreviewed merge on
+ * it, which is the one case the page may not paint red: the phrase the
+ * extractor looks for did not exist on that date, so the absence is no data.
+ */
+export const PRESTANDARD_SLUG = "demo-pre-rules-campaign-plan";
+export const PRESTANDARD = "prestandard-sess-01";
+/** Comfortably before `PIPELINE_RULES_STANDARDIZED` (2026-07-29, Oslo). */
+export const PRESTANDARD_AT = "2026-06-10T09:00:00.000Z";
+
+export function writePreStandardPlanFile(dir: string): void {
+  writeFileSync(join(dir, `${PRESTANDARD_SLUG}.mdx`), slatedPlan("The pre-rules campaign", 2));
+}
+
+export function seedPreStandardMerge(store: SqliteStore): void {
+  seedSession(store, {
+    sessionId: PRESTANDARD,
+    slug: PRESTANDARD_SLUG,
+    startedAt: PRESTANDARD_AT,
+    endedAt: "2026-06-10T12:00:00.000Z",
+    refs: 4,
+    title: orchestrateTitle(PRESTANDARD_SLUG),
+  });
+  seedDispatch(store, {
+    sessionId: PRESTANDARD,
+    agentId: "prestandard-a1",
+    at: "2026-06-10T09:30:00.000Z",
+    type: "opus-implementer",
+    description: "Implement PR 1: the old one",
+  });
+  // NO gate event, NO reviewer verdict — the shape that reads as
+  // "silently unreviewed" everywhere the date is not consulted.
+  for (const kind of ["merge-cmd", "merge-ok"] as const) {
+    store.upsertPipelineEvent({
+      sessionId: PRESTANDARD,
+      uuid: `tu-71-${kind}`,
+      toolUseId: "tu-71",
+      seq: 0,
+      timestamp: "2026-06-10T11:00:00.000Z",
+      project: LINKED_REPO,
+      kind,
+      prNumber: kind === "merge-cmd" ? 71 : null,
+      repo: LINKED_REPO,
+      quote: "gh pr merge 71 --squash",
+      markersVersion: 5,
+    });
+  }
 }
 
 /**

@@ -43,6 +43,7 @@ import {
   type PlanAttribution,
   type PlanMerge,
   type PlanRecord,
+  type PlanRef,
   type PlanRollupPr,
   type PlanRollupRow,
   type PlanRow,
@@ -196,6 +197,8 @@ export function planPrUrl(
 export interface PlansRollupInput {
   plans: readonly PlanRecord[];
   attribution: ReadonlyMap<string, PlanAttribution>;
+  /** The reference map behind that attribution — see `PlanCorpus.refs`. */
+  refs: ReadonlyMap<string, PlanRef[]>;
   facts: ReadonlyMap<string, PlanSessionFacts>;
   mergesBySession: ReadonlyMap<string, readonly PlanMerge[]>;
   verdictTimesBySession: ReadonlyMap<string, readonly string[]>;
@@ -232,6 +235,7 @@ export function buildPlansRollup(input: PlansRollupInput): PlansPayload {
   const rows = buildPlanRows({
     plans: input.plans,
     attribution: input.attribution,
+    refs: input.refs,
     facts: input.facts,
     mergesBySession: input.mergesBySession,
     verdictTimesBySession: input.verdictTimesBySession,
@@ -342,6 +346,7 @@ function toRollupRow(row: PlanRow, input: PlansRollupInput): PlanRollupRow {
     mergeUnconfirmed: row.mergeUnconfirmed,
     handovers: row.handovers,
     concurrentLegs: row.concurrentLegs,
+    otherPlanLegs: row.otherPlanLegs,
     buildLegs: row.buildLegs,
     findings: row.findings,
     maxRounds: row.maxRounds,
@@ -420,7 +425,7 @@ function summarize(
  * the full corpus, where the backlog is exactly what a plan page should show.
  *
  * `since === null` returns the payload UNCHANGED, object identity included: the
- * default case must not pay a copy of 178 rows.
+ * default case must not pay a copy of 177 rows.
  */
 export function filterPlansSince(payload: PlansPayload, sinceIso: string | null): PlansPayload {
   if (sinceIso === null) return payload;
@@ -428,7 +433,7 @@ export function filterPlansSince(payload: PlansPayload, sinceIso: string | null)
   // four-digit year: the expanded-year form (`+275760-09-13`) begins with a `+`,
   // which is below every digit, so every plan in the corpus compared as NEWER
   // than the largest instant there is and a window starting after everything
-  // returned all 178 rows. The same defect as the route's own clamp, one layer
+  // returned all 177 rows. The same defect as the route's own clamp, one layer
   // down and reached only once that clamp stopped hiding it. `Date.parse` per
   // row is ~570 parses on the production corpus: under 0.1 ms of a request
   // measured in tenths.
@@ -494,6 +499,13 @@ export interface PlanCorpus {
   plans: readonly PlanRecord[];
   slugs: readonly string[];
   attribution: ReadonlyMap<string, PlanAttribution>;
+  /**
+   * session -> every plan its paths named, the map the attribution was resolved
+   * from. The rollup reads it for ONE thing: `PlanLeg.otherPlans`, the sessions
+   * that cleared the path bar on more than one plan and could only be given to
+   * one of them.
+   */
+  refs: ReadonlyMap<string, PlanRef[]>;
 }
 
 /** The store surface the rollup reads. Named so a test can hand it a fake. */
@@ -664,20 +676,24 @@ export function readPlansRollupInput(
     store.pipelineLedgerInput(sinceIso, opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
   );
 
-  // THE ATTRIBUTION IS THE WARM ONE, EXTENDED — never recomputed. The warm map
-  // decides every session that has path references (their titles were fetched
-  // for it), so the only sessions it can be missing are ones with NO references
-  // at all: a session that merged the plan's PRs and never re-opened the file.
-  // For those the title is the whole signal, which is `attributeSessions`' own
-  // rule for a reference-less session (a title hit attributes with `refs: 0`).
+  // THE ATTRIBUTION IS THE WARM ONE, EXTENDED — never recomputed. What the warm
+  // map is missing is an ATTRIBUTION, not references: a session lands here when
+  // nothing named a plan for it, which is almost always a session that merged the
+  // plan's PRs and never re-opened the file, but is ALSO a session whose reads
+  // all fell under `PLAN_MIN_PATH_REFS` (measured 2026-08-15: 478 merge sessions
+  // are unattributed and 23 of them do have path references, every one of those
+  // at 1 or 2). For all of them the title is the whole signal, which is
+  // `attributeSessions`' own rule for a session the path signal does not carry.
   //
   // ...and that rule is APPLIED BY `attributeSessions`, through the
   // `extraSessionIds` parameter it has for exactly this case, rather than
   // re-implemented here. The re-implementation was four lines and identical
   // today; it was also a second copy of "which plan is this session on", which
-  // is the one thing this whole module exists to have only one of. An empty
-  // `refs` map is not a shortcut: these are by construction the sessions with no
-  // path references at all.
+  // is the one thing this whole module exists to have only one of. THE EMPTY
+  // `refs` MAP IS THE POINT, not a shortcut: sub-threshold references are the
+  // one case where that function's documented rule is "the title attributes"
+  // anyway, so handing it the real map could not change an answer here — and
+  // handing it none says which signal this call is about.
   const missing = new Set<string>();
   for (const m of ledger.merges) {
     if (m.sessionId && !corpus.attribution.has(m.sessionId)) missing.add(m.sessionId);
@@ -760,6 +776,12 @@ export function readPlansRollupInput(
   return {
     plans: corpus.plans,
     attribution,
+    // The warm map, BY REFERENCE and never extended — and it needs no extending:
+    // it already holds the path references of EVERY session the corpus scan saw,
+    // including the ones the block above attributed by title (23 of today's 478
+    // have references, all under the threshold). What those sessions were missing
+    // was an attribution, not a reference set, so there is nothing to add here.
+    refs: corpus.refs,
     facts,
     mergesBySession,
     verdictTimesBySession,

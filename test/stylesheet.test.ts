@@ -804,8 +804,11 @@ describe("the header's home pill", () => {
     expect(INDEX_HTML).toContain('class="hnav hhome"');
     expect(/\.search-open,\s*\.hnav\s*\{/.test(RULES)).toBe(true);
     // The house rides the search icon's rule, by arm. Without it the glyph draws
-    // at body size in a pill built for 15px.
-    expect(/\.search-open-icon,\s*\.hhome-icon\s*\{/.test(RULES)).toBe(true);
+    // at body size in a pill built for 15px. The arm list is allowed to GROW —
+    // `.hplans-icon` joined it with the plans page's nav link, and every
+    // glyph-only pill in this header has the same problem to solve — but
+    // `.hhome-icon` has to stay in it, which is what the trailing group pins.
+    expect(/\.search-open-icon,\s*\.hhome-icon\s*(?:,[^{]*)?\{/.test(RULES)).toBe(true);
   });
 
   test("is a LINK, and says where it goes without a hoverable title", () => {
@@ -1079,5 +1082,82 @@ describe("a markdown table cancels the data tables' bare-element rules", () => {
     expect(
       declared((s) => s.includes(".step-expand") && sel(".md-pre")(s), /max-height:\s*320px/),
     ).toBe(true);
+  });
+});
+
+describe("the plan pill inks clear the text contrast floor in BOTH themes", () => {
+  // WHY THIS IS A TEST AND NOT A COMMENT. The sheet's contrast claims have been
+  // measured by hand and written down beside the value, and a hand measurement
+  // is checked exactly once — the review that produced this suite found the read
+  // pill's own comment asserting it cleared 4.5 while it measured 4.4999 on
+  // --panel2, which is the number that rounds to "4.5" in any report that prints
+  // two digits. Four inks were under the floor in the light theme; the tokens
+  // that fixed them are new, so this walks the served sheet and recomputes.
+  //
+  // ONLY THE FOUR PILL INKS, and only against --panel2, which is the surface
+  // `.pl-pill` paints itself. Generalising to every token/surface pair would
+  // score pairs the sheet never puts together.
+  const token = (name: string, theme: "dark" | "light"): string => {
+    // The light theme redefines its tokens inside the prefers-color-scheme
+    // block, so "last definition wins" is the dark value for `dark` and the
+    // light one for `light`.
+    const all = [...STYLE.matchAll(new RegExp(`--${name}:\\s*(#[0-9a-f]{6})`, "gi"))].map(
+      (m) => m[1]!.toLowerCase(),
+    );
+    if (all.length < 2) throw new Error(`--${name} is not defined in both themes`);
+    return theme === "dark" ? all[0]! : all.at(-1)!;
+  };
+  const luminance = (hex: string): number => {
+    const chan = (i: number): number => {
+      const s = parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16) / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * chan(0) + 0.7152 * chan(1) + 0.0722 * chan(2);
+  };
+  const contrast = (a: string, b: string): number => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi! + 0.05) / (lo! + 0.05);
+  };
+
+  test("the formula agrees with a known pair before it is trusted on the sheet", () => {
+    // Black on white is 21:1 exactly, and a mid grey on white is 4.6:1 — without
+    // this leg a broken luminance function passes everything below.
+    expect(contrast("#000000", "#ffffff")).toBeCloseTo(21, 6);
+    expect(contrast("#767676", "#ffffff")).toBeCloseTo(4.54, 2);
+  });
+
+  test("every ink `.pl-pill` uses is at least 4.5:1 on --panel2", () => {
+    // COLLECTED, NOT ASSERTED ONE BY ONE, and compared BEFORE any rounding —
+    // this assertion was itself written wrong first: `toFixed(3)` on both sides
+    // printed 4.4999 as "4.500" and passed the exact value that started this,
+    // which is the same rounding that put the wrong claim in the sheet.
+    const inks = ["muted-pill", "accent2-pill", "warn-pill", "plan-plan-pill", "accent-pill", "danger"];
+    const under: string[] = [];
+    for (const theme of ["dark", "light"] as const) {
+      const bg = token("panel2", theme);
+      for (const ink of inks) {
+        const ratio = contrast(token(ink, theme), bg);
+        if (ratio < 4.5) under.push(`${theme} --${ink} on --panel2 is ${ratio.toFixed(4)}:1`);
+      }
+    }
+    expect(under).toEqual([]);
+  });
+
+  test("a pill ink is its base token's hue, not a fresh colour", () => {
+    // The point of the split is contrast, not a repaint: the light values are
+    // the smallest darkening of each base that clears the floor, and dark
+    // repeats the base outright. A ratio between the two of more than 1.25:1
+    // would be a different colour wearing the same name.
+    for (const [pill, base] of [
+      ["muted-pill", "muted"],
+      ["accent2-pill", "accent2"],
+      ["warn-pill", "warn"],
+      ["plan-plan-pill", "plan-plan"],
+      ["accent-pill", "accent"],
+    ] as const) {
+      expect(token(pill, "dark")).toBe(token(base, "dark"));
+      const drift = contrast(token(pill, "light"), token(base, "light"));
+      expect(drift).toBeLessThan(1.25);
+    }
   });
 });

@@ -100,7 +100,7 @@ export interface PlanRecord {
   slate: number[];
   /**
    * How many PRs the plan says it has, or **null** when it says nothing.
-   * Measured after the table gate below: only 51 of 178 plan files carry a slate
+   * Measured after the table gate below: only 51 of 177 plan files carry a slate
    * in any of its spellings, so null is the majority case and the renderer must
    * degrade to a bare `PR n`.
    *
@@ -200,6 +200,31 @@ export interface PlanLeg {
   concurrent: boolean;
   /** Started after everything ahead of it had ended — a handover. */
   handover: boolean;
+  /**
+   * The OTHER plans this session's tool paths named at or above
+   * `PLAN_MIN_PATH_REFS`, sorted — a session is attributed to exactly ONE plan
+   * (the argmax), and this is what that choice cost.
+   *
+   * 39 merge-bearing corpus sessions reference two or more plans at the
+   * threshold and carry 21.1% of the ledger's plan-attributed merges (83 of 393,
+   * re-measured on the running dashboard 2026-08-15; the plan's own figures,
+   * 44 and 23.6%, predate the title-anchored join of #156), so a leg with a
+   * non-empty list is a leg whose hours and dollars were not spent on this plan
+   * alone. A page that shows a per-plan cost without saying so is
+   * quietly claiming the whole session. Empty on every leg the caller has no
+   * reference map for — the strip's `legsFor`, which fetches spans and nothing
+   * else — and empty is the honest value there: not "we checked and it is
+   * alone", but "nothing to mark", which renders the same as unmarked.
+   *
+   * NOT NAMED `sharedWith`, which is what the page calls it on screen. The
+   * payload guard walks every key against `/percent|pct|ratio|share|coverage/i`
+   * (`test/planrollup.test.ts`, the rule that keeps this route compatible with
+   * `PIPELINE_PRECISION_BAR_MET`), and `sharedWith` trips it. Loosening a guard
+   * against fraction-shaped keys to admit a field that is a list of names is a
+   * worse trade than one honest key name, so the KEY is `otherPlans` and the
+   * word "shared" lives in the label the reader sees.
+   */
+  otherPlans: string[];
 }
 
 /** One merge of one plan, with its review-round reading. */
@@ -248,6 +273,8 @@ export interface PlanRow {
   handovers: number;
   /** Legs that overlapped something ahead of them. */
   concurrentLegs: number;
+  /** Legs whose session also worked another plan — see `PlanLeg.otherPlans`. */
+  otherPlanLegs: number;
   buildLegs: number;
   findings: number;
   maxRounds: number;
@@ -354,6 +381,14 @@ export interface PlanRollupRow {
   mergeUnconfirmed: number;
   handovers: number;
   concurrentLegs: number;
+  /**
+   * How many of this plan's legs were worked by a session that ALSO referenced
+   * another plan at the path threshold — see `PlanLeg.otherPlans`, which names
+   * them per leg. A COUNT, never a fraction of the plan's cost: the join
+   * assigns a session to one plan and this says how often that choice was made
+   * on this row, not how much of the money belongs elsewhere.
+   */
+  otherPlanLegs: number;
   buildLegs: number;
   findings: number;
   maxRounds: number;
@@ -624,7 +659,7 @@ export function planRefsBySession(
  *
  * This is the WEAKER signal by coverage — only 83 of the 18,431 stored titles
  * contain a joinable slug (re-measured 2026-08-14 against the production corpus
- * and 178 plan files), and `/api/live` shows Claude Code's auto-generated name
+ * and 177 plan files), and `/api/live` shows Claude Code's auto-generated name
  * rather than this one — but it is the STRONGER signal per hit, because it is
  * what the user typed. Hence `attributeSessions` lets it win with zero path
  * references.
@@ -1032,8 +1067,8 @@ export function roundForSession(labels: readonly DispatchLabel[]): number | null
  * payload's `plan` field, and the whole of what the strip renders.
  *
  * Every ordinal here is nullable except the leg pair, and each null is a
- * measured majority rather than an error state: `total` is absent for the 127 of
- * 178 plan files that carry no slate at all (Blocker 3), `step` for the sessions
+ * measured majority rather than an error state: `total` is absent for the 126 of
+ * 177 plan files that carry no slate at all (Blocker 3), `step` for the sessions
  * whose dispatch labels never numbered a PR (17 of 34 carry one), and `round`
  * until the first review wave is labelled. The renderer degrades per field —
  * `PR 2 of 6`, `PR 2`, or no step fragment at all — and `leg`/`legs`/`round`
@@ -1089,7 +1124,7 @@ function stripMarkup(s: string): string {
  * The PR ordinals a plan document's own slate names.
  *
  * THREE spellings, because one is not enough and four would be guessing. Measured
- * across `plans/`: `### PR n —` headings alone reach 42 of 178 files; adding
+ * across `plans/`: `### PR n —` headings alone reach 42 of 177 files; adding
  * `**PR n — …**` bold leads and at-a-glance table rows reaches 51. Among plans
  * that actually ran as campaigns it is 30 of 70 — and the plan-overview document
  * itself has zero headings, because its slate is a table plus bold leads, which
@@ -1268,7 +1303,13 @@ export function legRole(input: {
  * `null` — the same value the first leg has, which is honest for both.
  */
 export function buildLegs(
-  sessions: readonly (PlanSessionFacts & { merges: number; refs: number; via: PlanSignal })[],
+  sessions: readonly (PlanSessionFacts & {
+    merges: number;
+    refs: number;
+    via: PlanSignal;
+    /** See `PlanLeg.otherPlans`. Absent means "not computed", which renders as unmarked. */
+    otherPlans?: readonly string[];
+  })[],
 ): PlanLeg[] {
   const ordered = [...sessions].sort(
     (a, b) => a.startedAt.localeCompare(b.startedAt) || a.sessionId.localeCompare(b.sessionId),
@@ -1300,6 +1341,7 @@ export function buildLegs(
       gapHours,
       concurrent,
       handover: gapHours !== null && !concurrent,
+      otherPlans: [...(s.otherPlans ?? [])],
     });
     // ...and an unreadable END must not become the baseline every later leg is
     // compared against, which would spread one bad row across the whole plan.
@@ -1317,6 +1359,47 @@ export interface PlanRowsInput {
   facts: ReadonlyMap<string, PlanSessionFacts>;
   mergesBySession: ReadonlyMap<string, readonly PlanMerge[]>;
   verdictTimesBySession: ReadonlyMap<string, readonly string[]>;
+  /**
+   * session -> every plan its tool paths named — the SAME map the attribution
+   * was resolved from. Optional: without it every leg's `otherPlans` is empty,
+   * which is what a caller that never computed references should render.
+   */
+  refs?: ReadonlyMap<string, PlanRef[]>;
+  /** The path threshold `refs` is read at. Defaults to `PLAN_MIN_PATH_REFS`. */
+  minRefs?: number;
+}
+
+/**
+ * The OTHER plans one session referenced at the threshold — see
+ * `PlanLeg.otherPlans`.
+ *
+ * READ AT `PLAN_MIN_PATH_REFS`, the same bar `attributeSessions` admits a path
+ * signal at, and not at "referenced at all": every campaign session opens a
+ * handful of unrelated plan files while reading the wiki, and marking a leg
+ * shared on one incidental read would mark nearly every leg — a marker that is
+ * always on says nothing. Measured: dropping the bar to 1 takes the marker from
+ * 66 corpus sessions to 135 (of 279 attributed). `test/plansview.test.ts` seeds a leg with two
+ * references to a second plan so that change cannot ship green.
+ *
+ * THE BAR IS >= THE ARGMAX'S OWN COUNT ON ANOTHER PLAN, NOT MORE THAN IT. A
+ * title-attributed session can be marked as sharing a plan its paths name MORE
+ * often than the one it is attributed to — that is not a bug: the title is the
+ * stronger signal for the attribution, and this list is what that choice cost.
+ * The argmax's own plan is excluded because a plan is never shared with itself.
+ */
+export function otherPlansForSession(
+  refs: readonly PlanRef[] | undefined,
+  slug: string,
+  /** TEST-ONLY PLUMBING. Production callers take `PLAN_MIN_PATH_REFS`; the
+   * parameter exists so a test can prove the bar is load-bearing without
+   * mutating the constant. Same for `PlanRowsInput.minRefs`. */
+  minRefs: number = PLAN_MIN_PATH_REFS,
+): string[] {
+  if (!refs) return [];
+  return refs
+    .filter((r) => r.slug !== slug && r.refs >= minRefs)
+    .map((r) => r.slug)
+    .sort();
 }
 
 /**
@@ -1414,6 +1497,7 @@ export function buildPlanRows(input: PlanRowsInput): PlanRow[] {
           merges: (input.mergesBySession.get(sessionId) ?? []).length,
           refs: a.refs,
           via: a.via,
+          otherPlans: otherPlansForSession(input.refs?.get(sessionId), plan.slug, input.minRefs),
         };
       })
       .filter((s): s is NonNullable<typeof s> => s !== null);
@@ -1479,6 +1563,7 @@ export function buildPlanRows(input: PlanRowsInput): PlanRow[] {
       mergeUnconfirmed: prs.filter((p) => p.state === "merge-unconfirmed").length,
       handovers: legs.filter((l) => l.handover).length,
       concurrentLegs: legs.filter((l) => l.concurrent).length,
+      otherPlanLegs: legs.filter((l) => l.otherPlans.length > 0).length,
       buildLegs: legs.filter((l) => l.role === "build").length,
       findings: prs.reduce((a, p) => a + p.findings, 0),
       maxRounds: prs.reduce((a, p) => Math.max(a, p.rounds), 0),
