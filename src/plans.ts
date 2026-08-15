@@ -2,9 +2,10 @@
 //
 // The ledger records MERGES; the unit work is actually planned in is the PLAN —
 // a mimir `plans/<slug>.mdx` file. A plan built over three sessions and two
-// handovers shows up on the Pipeline page as three unrelated campaign cards.
-// This module is the join that makes those three read as one thing, plus the
-// label extractions (`step`, `round`) the live strip needs.
+// handovers is three unrelated campaign cards to the ledger. This module is the
+// join that makes those three read as one thing — it is why the Plans page can
+// draw them inside one row's disclosure, which the Pipeline page could never do
+// — plus the label extractions (`step`, `round`) the live strip needs.
 //
 // WHY THIS FILE HAS NO DIRECT `node:*` AND NO `bun:sqlite` IMPORT. It imports
 // only `./pipeline-ledger`, which the browser bundle already carries
@@ -22,10 +23,10 @@
 // one is a defect that was found the hard way; the measurements are quoted at the
 // rule they justify, and `test/plans.test.ts` pins all seven by name.
 
-import { PIPELINE_RULES_STANDARDIZED, type MergeState } from "./pipeline-ledger";
+import { PIPELINE_RULES_STANDARDIZED, type CampaignCard, type MergeState } from "./pipeline-ledger";
 // TYPE-ONLY, and it must stay that way: a value import here would put
 // `bun:sqlite` in the browser bundle. See "the `/api/plans` body" below.
-import type { CampaignCensusRow } from "./store";
+import type { CampaignCensusRow, CampaignUsage } from "./store";
 
 // ---------------------------------------------------------------- the constants
 
@@ -177,6 +178,42 @@ export interface PlanMerge {
   subject: string | null;
 }
 
+/**
+ * ONE CAMPAIGN CARD — the ledger's `CampaignCard` joined to the spend half
+ * `store.campaignUsage` supplies, and the single input of `renderCampaignCard`.
+ *
+ * HERE and not in `pipelineview.ts` (where it was `PipelineCampaign`, now an
+ * alias of this) because a card is a field of the `/api/plans` payload and this
+ * file is that payload's browser-safe type home; not in `pipeline-ledger.ts`,
+ * which imports nothing at all and could not spell `census`.
+ */
+export interface CampaignCardData extends CampaignCard {
+  census: CampaignCensusRow[];
+  /** Null when the session's usage rows are not on this machine yet. */
+  totalTokens: number | null;
+  costUSD: number | null;
+}
+
+/**
+ * The join itself, in ONE place — `/api/pipeline` and the plans rollup both
+ * build cards, and two copies of it is the cheapest way to break the rule that
+ * a card reads the same on both.
+ *
+ * NULL AND NOT ZERO when `campaignUsage` has no entry (markers synced ahead of
+ * usage rows): "$0.00" would read as a campaign that cost nothing.
+ */
+export function campaignCardData(
+  card: CampaignCard,
+  usage: CampaignUsage | undefined,
+): CampaignCardData {
+  return {
+    ...card,
+    census: usage?.census ?? [],
+    totalTokens: usage?.totals.totalTokens ?? null,
+    costUSD: usage?.totals.costUSD ?? null,
+  };
+}
+
 /** One session's stint on a plan. */
 export interface PlanLeg {
   index: number;
@@ -225,6 +262,28 @@ export interface PlanLeg {
    * word "shared" lives in the label the reader sees.
    */
   otherPlans: string[];
+  /**
+   * This leg's CAMPAIGN CARD, when the session ran one — absent otherwise.
+   *
+   * THE CANONICAL STATEMENT of why the card rides here and rides WHOLE; every
+   * other mention (`docs/api.md`) points at this one.
+   *
+   * A leg IS a session and a campaign IS a session, so the card hangs off the
+   * leg rather than off the plan. Only `PlanRollupRow` legs carry it; the live
+   * strip's `legsFor` builds spans and nothing else.
+   *
+   * THE WHOLE CARD, not the fields the leg lacks: of the five keys that look
+   * like restatements only three are (`sessionId`, `sessionTitle` = `title`,
+   * `project`). A card's `startedAt`/`endedAt` are its FIRST and LAST MERGE
+   * while a leg's are the session's first and last usage row; its
+   * `totalTokens`/`costUSD` come from `store.campaignUsage` while a leg's come
+   * from `store.planSessionAggregates`. Their agreement is a property worth
+   * being able to check, not a definition — so the card keeps its own, and
+   * `#/plans` draws and `/api/pipeline` serves the same card byte for byte. `merges`
+   * is not a restatement either: the card counts CAMPAIGN-MODE merges of the
+   * session, the leg every merge of it attributed to this plan.
+   */
+  campaign?: CampaignCardData;
 }
 
 /** One merge of one plan, with its review-round reading. */
@@ -417,7 +476,7 @@ export interface PlansPayload {
   /**
    * When the warm rollup last finished rebuilding on the ingest tick, or null.
    *
-   * Stamped when the build ENDS, not when it starts: the build is ~370 ms and
+   * Stamped when the build ENDS, not when it starts: the build is ~390 ms and
    * the field is the data's age, so a start stamp is that age plus a lie the
    * size of the number the same payload reports as `refreshMs`.
    */
@@ -465,6 +524,13 @@ export interface PlansPayload {
   preStandardization: boolean;
   rulesStandardized: string;
   rulesStandardizedDate: string;
+  /**
+   * The LATER boundary that belongs to the compressed campaign line alone —
+   * `/api/pipeline` carries the same field for the same reason. A card whose
+   * `preStandardPhrase` is true has NO DATA about its campaign-line gates
+   * rather than a violation, and this is the date it prints.
+   */
+  campaignPhraseStandardizedDate: string;
   /** The verdict-clustering gap the `inferred` round source was read with. */
   roundGapMin: number;
   /** Sums over the plans in THIS response — recomputed when `since` filters. */
@@ -506,6 +572,33 @@ export interface PlansPayload {
    */
   unlinkedRepos: string[];
   plans: PlanRollupRow[];
+  /**
+   * THE CAMPAIGNS NO PLAN ROW SHOWS — every campaign card the ledger built
+   * that no rendered leg consumed, newest last-merge first. Usually that means
+   * the plan join could not attribute the session; it also catches a session
+   * attributed by title whose usage rows have not arrived yet (no leg to hang
+   * on), so the two lists partition the ledger's campaigns by construction.
+   *
+   * It exists because the cards moved here from `#/pipeline` and a card must
+   * not be able to lose its only surface in the move. Measured on the full
+   * production corpus 2026-08-15: 94 campaign sessions, 82 attributed to a plan
+   * (their cards hang off `PlanLeg.campaign`), **12 unattributed** — all of them
+   * between 2026-07-07 and 2026-07-25, before the campaign phrase existed, so
+   * every one carries `preStandardPhrase` and renders as no data rather than as
+   * a violation.
+   *
+   * FILTERED BY `?since` ON ITS OWN LAST MERGE (see `filterPlansSince` — NOT
+   * the rule a plan row takes, which also counts usage activity, and NOT the
+   * rule a leg card takes, which rides its row): a card whose last merge
+   * predates the window drops WHOLE, and a card that survives is shown whole —
+   * its counts are the session's entire campaign history, not the window's
+   * slice. Under a 14-day window this list is empty on today's corpus because
+   * the 12 last merged in July, not because every recent campaign has a plan.
+   *
+   * NOT narrowed by anything else the page offers: the facet chips filter plan
+   * rows, and a campaign with no plan row is not one.
+   */
+  unplannedCampaigns: CampaignCardData[];
 }
 
 // -------------------------------------------------------------- the slug rules

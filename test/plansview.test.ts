@@ -65,6 +65,10 @@ import { SqliteStore } from "../src/store";
 import { stylesheet } from "../src/styles";
 import {
   BACKLOG_SLUG,
+  CAMPAIGN,
+  CAMPAIGN_PR_A,
+  CAMPAIGN_PR_B,
+  CAMPAIGN_SLUG,
   FLOORED_PR,
   LABELLED_PR,
   LABELLED_SLUG,
@@ -76,10 +80,14 @@ import {
   PRESTANDARD_SLUG,
   REVIEWED_SLUG,
   SHARED_SESSION,
+  ORPHAN_CAMPAIGN,
+  ORPHAN_CAMPAIGN_AT,
   SLATED_SLUG,
   UNCONFIRMED_PR,
   UNLINKED_REPO,
   WEAK_REF_SESSION,
+  seedCampaignLeg,
+  seedOrphanCampaign,
   seedParallelLegs,
   seedPlanMerges,
   seedPlanStore,
@@ -89,11 +97,13 @@ import {
   seedUnconfirmedMerge,
   seedWeakRefSession,
   writeBacklogPlanFile,
+  writeCampaignPlanFile,
   writeParallelPlanFile,
   writePlanDir,
   writePreStandardPlanFile,
   writeReviewedPlanFiles,
 } from "./plan-fixture";
+import { campaignCard } from "./campaign-fixture";
 
 beforeAll(() => {
   GlobalRegistrator.register({ url: "http://localhost:8787/" });
@@ -117,11 +127,14 @@ beforeAll(() => {
   seedWeakRefSession(store);
   seedPreStandardMerge(store);
   seedReviewedRoundsLegs(store);
+  seedCampaignLeg(store);
+  seedOrphanCampaign(store);
   const planDir = writePlanDir(dir);
   writeParallelPlanFile(planDir);
   writePreStandardPlanFile(planDir);
   writeBacklogPlanFile(planDir);
   writeReviewedPlanFiles(planDir);
+  writeCampaignPlanFile(planDir);
   const index = new LivePlanIndex({ planDir, muninnUrl: "http://muninn.test:3010" });
   const rollup = new PlanRollupIndex({
     planDir,
@@ -876,12 +889,25 @@ describe("the facet chips", () => {
   });
 
   test("a fixed chip nothing in the corpus can satisfy is dropped, not shown dead", () => {
-    // No fixture plan has a campaign merge, so there is no `campaign merges`
-    // chip: a control whose only possible answer is the empty list is not a
-    // filter. The chips that DO have a row are all here.
+    // `no empirical pass` counts post-standardization rows only and matches
+    // none of them here, so the chip is dropped: a control whose only possible
+    // answer is the empty list is not a filter. The chips that DO have a row are
+    // all here — `campaign merges` among them since the fixture grew a campaign
+    // leg, which is the case this assertion used to stand in for.
     const shape = groups().find((g) => g.key === "shape")!;
-    expect(shape.facets.map((f) => f.key)).not.toContain("shape:campaign");
+    expect(shape.facets.map((f) => f.key)).toContain("shape:campaign");
     expect(shape.facets.map((f) => f.key)).toContain("shape:handover");
+    // THE DROP RULE ITSELF, over every group rather than over one chip that
+    // happens to be dead today: a chip is offered only where a row answers it.
+    for (const g of groups()) {
+      for (const f of g.facets) {
+        expect(planRowsMatching(payload.plans, groups(), new Set([f.key])).length).toBeGreaterThan(0);
+      }
+    }
+    // ...and the campaign chip really does select the campaign row and only it.
+    expect(
+      planRowsMatching(payload.plans, groups(), new Set(["shape:campaign"])).map((p) => p.slug),
+    ).toEqual([CAMPAIGN_SLUG]);
   });
 
   test("chips inside one group are OR'd", () => {
@@ -919,7 +945,7 @@ describe("the facet chips", () => {
     expect(counts.get("activity:landed")).toBe(
       payload.plans.filter((p) => p.landed > 0).length,
     );
-    expect(counts.get("activity:landed")).toBe(5);
+    expect(counts.get("activity:landed")).toBe(6);
     // ...while a chip in ANOTHER group is counted under the selection: nothing
     // that never started has a handover.
     expect(counts.get("shape:handover")).toBe(0);
@@ -999,7 +1025,7 @@ describe("the facet chips", () => {
     // The counts are LIVE: the other group's chips now count within the
     // selection, and the chip's own group does not.
     expect(chipCount(mount, "shape:handover")).toBe(0);
-    expect(chipCount(mount, "activity:landed")).toBe(5);
+    expect(chipCount(mount, "activity:landed")).toBe(6);
     // A zero-count chip is dead while unpressed — pressing it could only empty
     // the list — and the pressed one is never disabled, or there would be no
     // control left to clear it with.
@@ -1223,7 +1249,7 @@ describe("the URL is the filter state", () => {
     expect(shownSlugs(first).length).toBe(2);
     history.replaceState(null, "", oneChip);
     const back = await renderPage();
-    expect(shownSlugs(back).length).toBe(5);
+    expect(shownSlugs(back).length).toBe(6);
     expect(chip(back, "activity:landed").getAttribute("aria-pressed")).toBe("true");
     expect(chip(back, "shape:handover").getAttribute("aria-pressed")).toBe("false");
   });
@@ -1421,15 +1447,50 @@ describe("every derived number says what it is", () => {
     // and the standardization date — and a definition that hard-codes either is
     // the failure the window note already had once: prose about a value the
     // server has since changed.
-    const g = planGlossary({ roundGapMin: 47, rulesStandardizedDate: "2031-01-01" });
+    const g = planGlossary({
+      roundGapMin: 47,
+      rulesStandardizedDate: "2031-01-01",
+      campaignPhraseStandardizedDate: "2032-02-02",
+      unplannedCampaigns: [campaignCard({ preStandardPhrase: true })],
+    });
     expect(g.rounds).toContain("47 min");
     expect(g.silentNoData).toContain("2031-01-01");
+    // ...and the THIRD, which the campaign cards' no-data reading is drawn on.
+    // It is a clause about the cards in hand — see the test below.
+    expect(g.unplanned).toContain("2032-02-02");
     // The `~` estimate is never presented as a measurement: the plan's own
     // warning is that it has never been checked against a hand count.
     expect(g.rounds).toContain("ESTIMATE");
     expect(g.rounds).toContain("never been checked");
     // And the one that started all this says what a 0 is.
     expect(g.findings).toContain("did not say");
+  });
+
+  test("the `unplanned` definition READS THE CARDS instead of asserting a corpus fact", () => {
+    // "Every one of them predates <date>" was a fact about the corpus this page
+    // was built against, baked into a live tooltip: the moment one post-phrase
+    // campaign goes unattributed the definition is a lie, and nothing would say
+    // so. The count is read off the cards the payload actually carries — and
+    // there is no clause at all when there are none to count.
+    const base = {
+      roundGapMin: 47,
+      rulesStandardizedDate: "2031-01-01",
+      campaignPhraseStandardizedDate: "2032-02-02",
+    };
+    const pre = campaignCard({ preStandardPhrase: true });
+    const post = campaignCard({ preStandardPhrase: false });
+    expect(planGlossary({ ...base, unplannedCampaigns: [] }).unplanned).not.toContain("2032-02-02");
+    expect(planGlossary({ ...base, unplannedCampaigns: [post] }).unplanned).not.toContain(
+      "2032-02-02",
+    );
+    const mixed = planGlossary({ ...base, unplannedCampaigns: [pre, post, pre] }).unplanned;
+    expect(mixed).toContain("2 of the 3");
+    expect(mixed).toContain("2032-02-02");
+    // ...and the partition claim is bounded to the window it holds on: under
+    // `?since` a leg's card rides its plan row while an unplanned card is kept
+    // on its own last merge, so "every campaign is on one of the two" is only
+    // true on the default, full-corpus window.
+    expect(mixed).toContain("full corpus");
   });
 
   test("no number this page DERIVES is a percentage", async () => {
@@ -1469,5 +1530,157 @@ describe("every derived number says what it is", () => {
     // label instead — underlining a tile would underline its number too.
     expect(stylesheet).toContain(".pl-tile.pl-def, .pl-m.pl-def { text-decoration: none; }");
     expect(stylesheet).toContain(".pl-tile.pl-def .pl-tile-l, .pl-m.pl-def .pl-m-l {");
+  });
+});
+
+// ---------------------------------------------------------- the campaign cards
+//
+// THE FOLD'S OWN ACCEPTANCE RULE, on the fixture: NO CAMPAIGN LOSES ITS SURFACE.
+// The cards used to be drawn on `#/pipeline`, one per campaign session in the
+// window. They are here now — under the plan row whose leg IS that session — so
+// the campaigns the join cannot attribute would have gone with the move unless
+// something caught them. `unplannedCampaigns` is that something, and both halves
+// of the split are pinned here against the REAL rollup, not against props.
+describe("the campaign cards", () => {
+  test("the fixture really produces one card of each kind", () => {
+    // If this fails, everything below is testing a payload that never existed.
+    const campaignLeg = row(CAMPAIGN_SLUG).legs.find((l) => l.sessionId === CAMPAIGN)!;
+    expect(campaignLeg.campaign).toBeDefined();
+    expect(campaignLeg.campaign!.merges).toBe(2);
+    expect(campaignLeg.campaign!.campaignIndex).toBe(2);
+    // The TOTAL is re-read out of the gate line's own quote — the extractor
+    // stores the index in a column and leaves the total in the text.
+    expect(campaignLeg.campaign!.campaignTotal).toBe(4);
+    expect(campaignLeg.campaign!.closingGate).toBe(true);
+    expect(campaignLeg.campaign!.census.map((c) => c.agentType)).toEqual(["opus-implementer"]);
+    // ...and the unattributed one is in the payload's own list, exactly once.
+    expect(payload.unplannedCampaigns.map((c) => c.sessionId)).toEqual([ORPHAN_CAMPAIGN]);
+    // A leg-borne card is NEVER also in the unplanned list: the two are a
+    // partition of the ledger's campaigns, not two overlapping views of them.
+    const onRows = new Set(
+      payload.plans.flatMap((p) => p.legs.filter((l) => l.campaign).map((l) => l.sessionId)),
+    );
+    expect(onRows.has(CAMPAIGN)).toBe(true);
+    expect(onRows.has(ORPHAN_CAMPAIGN)).toBe(false);
+  });
+
+  test("a card's own numbers are the CARD's, not the leg's", () => {
+    // The reason the whole card rides on the leg instead of the five fields the
+    // leg is missing: two of the ones that look duplicated are different
+    // numbers. The card's span is its first and last MERGE; the leg's is the
+    // session's first and last usage row.
+    const leg = row(CAMPAIGN_SLUG).legs.find((l) => l.sessionId === CAMPAIGN)!;
+    expect(leg.campaign!.startedAt).toBe("2026-08-12T10:00:00.000Z");
+    expect(leg.campaign!.endedAt).toBe("2026-08-12T12:00:00.000Z");
+    expect(leg.startedAt).toBe("2026-08-12T08:00:00.000Z");
+    expect(leg.endedAt).toBe("2026-08-12T14:00:00.000Z");
+    // ...and the money agrees, which is the property worth being able to check:
+    // the card's comes from `campaignUsage` and the leg's from
+    // `planSessionAggregates`, two queries folded apart.
+    expect(leg.campaign!.totalTokens).toBe(leg.totalTokens);
+    expect(leg.campaign!.costUSD).toBeCloseTo(leg.costUSD, 10);
+  });
+
+  test("the plan row's disclosure draws the card, with the gate strip on it", async () => {
+    const mount = await renderPage();
+    const node = rowNode(mount, CAMPAIGN_SLUG);
+    // Closed, there is no card: the detail is built on the first click.
+    expect(node.querySelectorAll(".pipe-camp")).toHaveLength(0);
+    node.querySelector<HTMLElement>(".pl-head")!.click();
+    const cards = node.querySelectorAll(".pipe-camp");
+    expect(cards).toHaveLength(1);
+    // The section heading is the row's; the strip is the card's.
+    expect(node.textContent).toContain("Campaigns — 1 session");
+    const text = cards[0]!.textContent ?? "";
+    expect(text).toContain("PRs landed");
+    expect(text).toContain("2/2"); // Reviewed is 0/2 here; Floor stated is 2/2.
+    expect(text).toContain("Split check");
+    expect(text).toContain("Closing gate");
+    expect(text).toContain("stated");
+    expect(text).toContain("Dispatches by agent type");
+    expect(text).toContain("opus-implementer");
+    // NEVER the filter sentence: nothing on this page narrows a card, so a card
+    // here must not claim it is a whole-session reading of a filtered set.
+    expect(text).not.toContain("Whole-session numbers");
+  });
+
+  test("a plan with no campaign leg draws no card and no heading", async () => {
+    const mount = await renderPage();
+    const node = rowNode(mount, SLATED_SLUG);
+    node.querySelector<HTMLElement>(".pl-head")!.click();
+    expect(node.querySelectorAll(".pipe-camp")).toHaveLength(0);
+    expect(node.textContent).not.toContain("Campaigns —");
+  });
+
+  test("the Unplanned campaigns section renders NON-EMPTY, with its count", async () => {
+    const mount = await renderPage();
+    const section = mount.querySelector<HTMLElement>(".pl-unplanned")!;
+    expect(section).not.toBeNull();
+    expect(section.querySelector("h2")!.textContent).toBe("Unplanned campaigns (1)");
+    // A card, drawn by the SAME renderer as the one under a plan row.
+    expect(section.querySelectorAll(".pipe-camp")).toHaveLength(1);
+    expect(section.textContent).toContain("PRs landed");
+    expect(section.textContent).toContain("opus-finder");
+    // One line of prose saying what this is, and what does and does not narrow
+    // it — the chips above it filter plan rows, and this is not one.
+    expect(section.textContent).toContain("no plan file claims");
+    expect(section.textContent).toContain("do not narrow this list");
+    // The heading carries a definition, like every derived number on this page.
+    expect(section.querySelector("h2")!.classList.contains("pl-def")).toBe(true);
+  });
+
+  test("...and the empty state says so rather than disappearing", async () => {
+    const mount = await renderPage({ ...payload, unplannedCampaigns: [] });
+    const section = mount.querySelector<HTMLElement>(".pl-unplanned")!;
+    expect(section.querySelector("h2")!.textContent).toBe("Unplanned campaigns (0)");
+    expect(section.querySelectorAll(".pipe-camp")).toHaveLength(0);
+    expect(section.textContent).toContain("Every campaign the ledger sees is claimed by a plan");
+    // The note is the section's, not the card list's: what does and does not
+    // narrow this list is exactly what a reader looking at an empty one needs.
+    expect(section.textContent).toContain("do not narrow this list");
+  });
+
+  test("the empty state under a WINDOW says the window, not a global fact", async () => {
+    // "Every campaign the ledger sees is claimed by a plan file" is false under
+    // `?since`: on the production corpus 12 unplanned cards exist and a 14-day
+    // window shows none of them, because their last merge fell outside it. The
+    // section must not report a windowed absence as a corpus fact.
+    const mount = await renderPage({
+      ...payload,
+      since: "2026-08-14T00:00:00.000Z",
+      unplannedCampaigns: [],
+    });
+    const section = mount.querySelector<HTMLElement>(".pl-unplanned")!;
+    const text = section.textContent ?? "";
+    expect(text).toContain("in this window");
+    expect(text).not.toContain("Every campaign the ledger sees is claimed by a plan");
+    expect(section.textContent).toContain("do not narrow this list");
+  });
+
+  test("a chip narrows the plan rows and leaves the unplanned section alone", async () => {
+    // The section is not a plan row, so no chip can select or deselect it — and
+    // the section says that out loud rather than leaving the reader to infer it
+    // from a count that never moves.
+    const mount = await renderPage();
+    chip(mount, "activity:backlog").click();
+    expect(shownSlugs(mount)).toEqual([BACKLOG_SLUG]);
+    const section = mount.querySelector<HTMLElement>(".pl-unplanned")!;
+    expect(section.querySelector("h2")!.textContent).toBe("Unplanned campaigns (1)");
+    expect(section.querySelectorAll(".pipe-camp")).toHaveLength(1);
+  });
+
+  test("`?since` drops an unplanned card whole, on its LAST merge", async () => {
+    // The row rule, applied to a card: a window that opens after the campaign's
+    // last merge hides it; one that opens before keeps it, WHOLE.
+    const after = new Date(Date.parse(ORPHAN_CAMPAIGN_AT) + 60_000).toISOString();
+    const before = new Date(Date.parse(ORPHAN_CAMPAIGN_AT) - 60_000).toISOString();
+    expect(filterPlansSince(payload, after).unplannedCampaigns).toHaveLength(0);
+    const kept = filterPlansSince(payload, before).unplannedCampaigns;
+    expect(kept).toHaveLength(1);
+    // WHOLE: byte for byte the card the full-corpus payload carried.
+    expect(kept[0]).toBe(payload.unplannedCampaigns[0]);
+    const mount = await renderPage(filterPlansSince(payload, after));
+    const section = mount.querySelector<HTMLElement>(".pl-unplanned")!;
+    expect(section.querySelector("h2")!.textContent).toBe("Unplanned campaigns (0)");
   });
 });

@@ -34,6 +34,7 @@
 // the payload's own per-row flag for it and this page reads it before it colours
 // anything red.
 
+import { renderCampaignCard } from "./campaigncard";
 import { formatDurationMinutes, formatRelative, formatTokens, formatUsd, ymd } from "./format";
 import { el, projectLabel } from "./liveview";
 import type { PlanLeg, PlanRollupPr, PlanRollupRow, PlansPayload } from "./plans";
@@ -766,7 +767,9 @@ export type PlanTerm =
   | "slate"
   | "unconfirmed"
   | "merges"
-  | "lastRun";
+  | "lastRun"
+  | "campaign"
+  | "unplanned";
 
 /**
  * What every derived number on this page MEANS, in one place.
@@ -787,8 +790,26 @@ export type PlanTerm =
  * failure this page's `windowCaveat` note already had once.
  */
 export function planGlossary(
-  payload: Pick<PlansPayload, "roundGapMin" | "rulesStandardizedDate">,
+  payload: Pick<
+    PlansPayload,
+    | "roundGapMin"
+    | "rulesStandardizedDate"
+    | "campaignPhraseStandardizedDate"
+    | "unplannedCampaigns"
+  >,
 ): Record<PlanTerm, string> {
+  // READ OFF THE CARDS, not asserted about the corpus. "Every one of them
+  // predates <date>" was true of the 12 unplanned sessions this page was built
+  // against and would have gone on being printed after the first post-phrase
+  // campaign went unattributed. No cards, or none of them pre-phrase, and the
+  // clause is simply absent rather than vacuously true.
+  const cards = payload.unplannedCampaigns;
+  const preStandard = cards.filter((c) => c.preStandardPhrase).length;
+  const preStandardClause = preStandard
+    ? ` ${preStandard} of the ${cards.length} shown predate ` +
+      `${payload.campaignPhraseStandardizedDate}, so their campaign-line gates read "no data" ` +
+      "rather than as violations."
+    : "";
   return {
     showing:
       "How many plan rows the chips leave, out of every plan file in the directory. " +
@@ -896,6 +917,26 @@ export function planGlossary(
     lastRun:
       "When the most recent session attributed to this plan last emitted a usage row. A " +
       "plan nothing has executed has none, and sorts into its own tier at the bottom.",
+    campaign:
+      "One card per leg whose session ran as a CAMPAIGN — a fable-orchestrate run, which the " +
+      "ledger recognises from the compressed campaign gate line on its merges (or, failing " +
+      "that, from the skill span). Every number on a card is that SESSION's whole campaign " +
+      "history: its campaign-mode merges, how many of them were reviewed, whether the floor " +
+      "and the split check were stated, the findings across every verdict, and the session's " +
+      "own tokens, cost and subagent dispatches. It is not narrowed by anything on this page " +
+      "— a card under a plan row IS the whole leg. Cards used to live on the Pipeline page, " +
+      "which could not say which plan a campaign belonged to.",
+    unplanned:
+      "Campaign sessions the ledger sees that NO plan row shows — usually because the join " +
+      "found no plan for the session, by path references or by title; also a session claimed " +
+      "by title whose usage rows have not synced yet. They are here so that folding the " +
+      "cards into this page cannot make a campaign disappear: on the full corpus — this " +
+      "page's default window — every campaign is either under a plan row or in this " +
+      "section. The chips above filter PLAN ROWS and do not narrow this section. The window " +
+      "does, and it narrows the two halves by DIFFERENT rules: a leg's card rides its plan " +
+      "row, which is kept for a leg or a merge in the window, while a card here is kept on " +
+      "its own last merge and drops whole when that falls outside." +
+      preStandardClause,
   };
 }
 
@@ -1377,6 +1418,36 @@ function detailNode(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
       ),
     );
   }
+  // THE CAMPAIGN CARDS OF THIS ROW'S LEGS — the whole gate strip (Reviewed n/m,
+  // Floor stated, Split check, Findings, Closing gate, Tokens, Cost, the
+  // dispatch census) the Pipeline page used to carry, now under the plan the
+  // campaign was run for. Ordered by leg, which is oldest-first, so a plan built
+  // across two campaigns reads in the order it happened rather than in the
+  // ledger's newest-first one.
+  // `flatMap` and not `filter` + `l.campaign!`: the assertion was the only thing
+  // telling the compiler the two lines agree, and it would have gone on
+  // compiling if they stopped.
+  const campaignCards = row.legs.flatMap((l) => (l.campaign ? [l.campaign] : []));
+  if (campaignCards.length) {
+    body.append(
+      el(
+        "div",
+        { class: "pl-sect" },
+        define(
+          el(
+            "h3",
+            {},
+            `Campaigns — ${campaignCards.length} session${campaignCards.length === 1 ? "" : "s"}`,
+          ),
+          g.campaign,
+        ),
+        ...campaignCards.map((c) =>
+          renderCampaignCard(c, ctx.payload.campaignPhraseStandardizedDate),
+        ),
+      ),
+    );
+  }
+
   const foot = el("div", { class: "pl-foot" });
   if (row.url) {
     foot.append(
@@ -1670,6 +1741,69 @@ function facetsNode(
  * real and stays documented where it can be used, in `docs/api.md`; if a window
  * control is ever added HERE, the sentence comes back with it.
  */
+/**
+ * THE CAMPAIGNS NO PLAN FILE CLAIMS, below the plan rows.
+ *
+ * The section exists for one reason and the reason is the acceptance test of
+ * the whole fold: `#/pipeline` used to draw a card for every campaign session,
+ * and moving the cards under plan rows would have dropped every campaign the
+ * join cannot attribute. 12 of the corpus's 94 campaign sessions are in that
+ * state (all 2026-07-07 → 07-25, pre-standardization), so the section is not
+ * hypothetical.
+ *
+ * ALWAYS RENDERED, empty or not, and the empty state says what it means rather
+ * than disappearing: "no campaign is unclaimed" is a real and good answer, and a
+ * section that vanishes cannot distinguish it from a section that was never
+ * built.
+ *
+ * WHAT NARROWS IT, said on the section itself because the controls above it are
+ * about something else: the facet chips filter PLAN ROWS and a campaign with no
+ * plan row is not one, so they do not touch this list and neither do the tiles,
+ * which sum the shown rows. The window does narrow it (`filterPlansSince`), and
+ * today's page asks for no window at all. That note is rendered EMPTY OR NOT —
+ * an empty list is exactly where a reader needs to be told which controls could
+ * have emptied it.
+ *
+ * AND THE EMPTY SENTENCE IS WINDOW-AWARE, because the global one was false the
+ * moment a window was set: 12 unplanned cards exist on the corpus and a 14-day
+ * `?since` shows none of them (their last merge is older), so "every campaign
+ * the ledger sees is claimed by a plan file" would report a windowed absence as
+ * a fact about the corpus.
+ */
+function unplannedNode(payload: PlansPayload, g: Record<PlanTerm, string>): HTMLElement {
+  const cards = payload.unplannedCampaigns;
+  const wrap = el("div", { class: "pl-unplanned" });
+  wrap.append(
+    define(el("h2", { class: "pl-h2" }, `Unplanned campaigns (${cards.length})`), g.unplanned),
+  );
+  wrap.append(
+    el(
+      "div",
+      { class: "pl-note-line pl-dim" },
+      "Campaign sessions the ledger sees that no plan file claims — the join found no plan " +
+        "for the session, by path reference or by title. The chips above filter plan rows and " +
+        "do not narrow this list; the tiles do not count it.",
+    ),
+  );
+  if (!cards.length) {
+    wrap.append(
+      el(
+        "div",
+        { class: "pl-empty" },
+        payload.since
+          ? "No unclaimed campaign in this window — one whose last merge landed before it " +
+              "drops out whole, and is not counted here."
+          : "Every campaign the ledger sees is claimed by a plan file.",
+      ),
+    );
+    return wrap;
+  }
+  for (const c of cards) {
+    wrap.append(renderCampaignCard(c, payload.campaignPhraseStandardizedDate));
+  }
+  return wrap;
+}
+
 function noteNode(payload: PlansPayload): HTMLElement {
   const note = el("div", { class: "pl-note-box" });
   note.append(
@@ -1781,6 +1915,10 @@ export async function renderPlansPage(
   if (!rows.length) {
     page.append(tilesNode(rows, ctx.g), noteNode(payload));
     page.append(el("div", { class: "pl-empty" }, "The plan directory holds no plan files."));
+    // ...and the unplanned section STILL RENDERS here: with no plan files at
+    // all, every campaign the ledger sees is unclaimed, and that is exactly the
+    // state a page whose only content is "no plan files" would hide.
+    page.append(unplannedNode(payload, ctx.g));
     mount.replaceChildren(page);
     return;
   }
@@ -1809,7 +1947,19 @@ export async function renderPlansPage(
   const showing = define(el("div", { class: "pl-showing" }), ctx.g.showing);
   let facetBar: HTMLElement = el("div", { class: "pl-facets" });
   let tiles: HTMLElement = el("div", { class: "pl-tiles" });
-  page.append(facetBar, tiles, showing, noteNode(payload), rowsBox, filteredEmpty);
+  page.append(
+    facetBar,
+    tiles,
+    showing,
+    noteNode(payload),
+    rowsBox,
+    filteredEmpty,
+    // BELOW the rows and OUTSIDE the repaint: `paint` hides and shows rows and
+    // rebuilds the tiles and the chips, and this section is none of those — it
+    // is not a plan row, so no chip can narrow it and nothing here has to be
+    // rebuilt when one is pressed.
+    unplannedNode(payload, ctx.g),
+  );
 
   /**
    * Is anything the CHIPS offer actually selected?

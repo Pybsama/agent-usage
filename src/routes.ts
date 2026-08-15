@@ -98,7 +98,7 @@ import {
 } from "./events";
 import type { ReaperReports } from "./reaper";
 import type { LivePlanIndex } from "./planlive";
-import type { LivePlanStrip } from "./plans";
+import { campaignCardData, type LivePlanStrip } from "./plans";
 import {
   filterPlansSince,
   PLANS_DEFAULT_DAYS,
@@ -1596,7 +1596,14 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const ledger = buildPipelineLedger(
         store.pipelineLedgerInput(sinceIso, { repoPaths: ctx.repoPaths }),
       );
-      // The campaign cards' spend half. The ledger is pure and knows only marker
+      // The campaign cards' spend half. STILL BUILT AND STILL SERVED, though the
+      // Pipeline page stopped drawing them in the plan-overview campaign's PR 6:
+      // this is a route with consumers this repo does not own, `usage report
+      // --pipeline` reads the same ledger, and the join below is two queries for
+      // the whole set. Removing a payload field because one client stopped
+      // reading it is a breaking change bought for nothing.
+      //
+      // The ledger is pure and knows only marker
       // events, so tokens, cost and the dispatch census are joined HERE, from the
       // attribution tables the Agents tab already reads — two queries for the
       // whole set, not a pair per card. A session whose rows are all on the other
@@ -1604,15 +1611,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // card renders without a census rather than with zeros that read as "this
       // campaign dispatched nothing".
       const usage = store.campaignUsage(ledger.campaigns.map((c) => c.sessionId));
-      const campaigns = ledger.campaigns.map((c) => {
-        const u = usage.get(c.sessionId);
-        return {
-          ...c,
-          census: u?.census ?? [],
-          totalTokens: u?.totals.totalTokens ?? null,
-          costUSD: u?.totals.costUSD ?? null,
-        };
-      });
+      const campaigns = ledger.campaigns.map((c) => campaignCardData(c, usage.get(c.sessionId)));
       return json({
         generatedAt: new Date().toISOString(),
         since: sinceIso,
@@ -1667,8 +1666,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // Re-measured 2026-08-14 over HTTP against the production corpus (then
       // 178 plans; 177 once plans/index.md was excluded. A 506 KB body, 20 requests through a scratch server on a copy of
       // the live database): **p50 0.95 ms, p95 1.56 ms, worst 2.54 ms**, against
-      // a 150 ms budget. A `?since` request is cheaper, not dearer: it
-      // serializes fewer rows. It is that cheap
+      // a 150 ms budget. RE-MEASURED 2026-08-15 with the campaign cards folded
+      // in (the same 177 plans, now a 599 KB body — 82 cards on legs plus 12
+      // unplanned): **p50 1.5 ms, worst 1.8 ms over 12 requests**. The body grew
+      // ~18% and the request grew with it; the shape of the cost did not, since
+      // both halves are serialization. A `?since` request is cheaper, not
+      // dearer: it serializes fewer rows. It is that cheap
       // because the memo is handed out by reference and `?since` filters the
       // rows rather than rebuilding them. What it does NOT do is read the plan
       // directory, build a ledger, run an `IN`-query or spawn a subprocess; all

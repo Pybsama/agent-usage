@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buildPipelineLedger } from "../src/pipeline-ledger";
 import { LivePlanIndex } from "../src/planlive";
 import {
   canonicalRepoUrls,
@@ -26,19 +27,28 @@ import { SqliteStore, type CampaignUsage } from "../src/store";
 import { emptyTotals } from "../src/aggregate";
 import {
   ANCIENT_SLUG,
+  CAMPAIGN,
+  CAMPAIGN_SLUG,
   CENSUS_BIG_MODEL,
   CENSUS_SMALL_MODEL,
   EXEC,
+  FACTLESS_CAMPAIGN,
   LINKED_REPO,
+  ORPHAN_CAMPAIGN,
+  ORPHAN_CAMPAIGN_AT,
   PRIOR,
   SLATED_SLUG,
   UNLINKED_REPO,
   seedAncientLeg,
+  seedCampaignLeg,
   seedCensusFoldLegs,
+  seedFactlessCampaign,
   seedNumberlessMerge,
+  seedOrphanCampaign,
   seedPlanMerges,
   seedPlanStore,
   writeAncientPlanFile,
+  writeCampaignPlanFile,
   writePlanDir,
 } from "./plan-fixture";
 
@@ -173,8 +183,12 @@ describe("the rollup, built the way the ingest tick builds it", () => {
     seedPlanStore(store);
     seedPlanMerges(store);
     seedAncientLeg(store);
+    seedCampaignLeg(store);
+    seedOrphanCampaign(store);
+    seedFactlessCampaign(store);
     planDir = writePlanDir(dir);
     writeAncientPlanFile(planDir);
+    writeCampaignPlanFile(planDir);
     index = new LivePlanIndex({ planDir, muninnUrl: "http://muninn.test:3010" });
     rollup = new PlanRollupIndex({
       planDir,
@@ -192,12 +206,12 @@ describe("the rollup, built the way the ingest tick builds it", () => {
   });
 
   test("one row per plan FILE, backlog rows included", () => {
-    // Seven files, and the row set is the file set — a plan nothing has executed
+    // Eight files, and the row set is the file set — a plan nothing has executed
     // is the backlog, which is half of what a plan page is for.
-    expect(payload.plans.length).toBe(7);
+    expect(payload.plans.length).toBe(8);
     expect(payload.configured).toBe(true);
-    expect(payload.totals.plans).toBe(7);
-    expect(payload.totals.backlog + payload.totals.executed).toBe(7);
+    expect(payload.totals.plans).toBe(8);
+    expect(payload.totals.backlog + payload.totals.executed).toBe(8);
     expect(payload.plans.map((p) => p.slug)).toContain(ANCIENT_SLUG);
   });
 
@@ -250,6 +264,88 @@ describe("the rollup, built the way the ingest tick builds it", () => {
     const legsCost = row.legs.reduce((a, l) => a + l.costUSD, 0);
     expect(row.costUSD).toBeCloseTo(legsCost, 10);
     expect(row.costUSD).toBeGreaterThan(row.legs.find((l) => l.sessionId === EXEC)!.costUSD);
+  });
+
+  test("an unattributed campaign lands in `unplannedCampaigns`; an attributed one does not", () => {
+    // THE FOLD'S OWN GATE. The campaign cards moved off `#/pipeline` and onto
+    // this payload, and the only way a campaign could lose its surface in that
+    // move is a session no plan claims. Both halves are asserted together
+    // because they are one partition: a card is on a leg or in this list, never
+    // both and never neither.
+    // Newest LAST MERGE first, which is the ledger's own order: the orphan
+    // merged on the 11th and the factless one on the 10th.
+    expect(payload.unplannedCampaigns.map((c) => c.sessionId)).toEqual([
+      ORPHAN_CAMPAIGN,
+      FACTLESS_CAMPAIGN,
+    ]);
+    const onLegs = payload.plans.flatMap((p) =>
+      p.legs.filter((l) => l.campaign).map((l) => l.sessionId),
+    );
+    expect(onLegs).toEqual([CAMPAIGN]);
+    // The unplanned card is a WHOLE card: the ledger's fields joined to the
+    // spend half, including the census, which needed those session ids adding to
+    // the `campaignUsage` IN-list — they have no leg to be merge-bearing on.
+    const orphan = payload.unplannedCampaigns[0]!;
+    expect(orphan.merges).toBe(1);
+    expect(orphan.campaignIndex).toBe(3);
+    expect(orphan.campaignTotal).toBe(5);
+    expect(orphan.census.map((c) => c.agentType)).toEqual(["opus-finder"]);
+    expect(orphan.totalTokens).toBeGreaterThan(0);
+    // ...and the attributed card really is on the plan the join gave it.
+    const leg = payload.plans
+      .find((p) => p.slug === CAMPAIGN_SLUG)!
+      .legs.find((l) => l.sessionId === CAMPAIGN)!;
+    expect(leg.campaign!.merges).toBe(2);
+    expect(leg.campaign!.campaignTotal).toBe(4);
+  });
+
+  test("an ATTRIBUTED campaign with no usage rows still gets a surface", () => {
+    // THE HOLE THE PARTITION HAD. `FACTLESS_CAMPAIGN` is attributed (its title
+    // names the plan) and has no `messages` rows, so `buildPlanRows` drops it
+    // and there is no leg for its card to hang off. Splitting on "is this
+    // session attributed?" therefore put the card on NEITHER surface: not on a
+    // leg, not in `unplannedCampaigns`. The split is made on whether a leg
+    // actually TOOK the card instead, so the unclaimed one lands here.
+    expect(payload.unplannedCampaigns.map((c) => c.sessionId)).toContain(FACTLESS_CAMPAIGN);
+    // ...and it really has no leg anywhere, which is what makes it unclaimed.
+    const legIds = payload.plans.flatMap((p) => p.legs.map((l) => l.sessionId));
+    expect(legIds).not.toContain(FACTLESS_CAMPAIGN);
+  });
+
+  test("every ledger campaign is on exactly one surface — the partition, counted", () => {
+    // The invariant the fix is really about, asserted against the LEDGER rather
+    // than against a list written here: cards on legs plus unplanned cards is
+    // every campaign session the ledger found, with no id on both.
+    const ledger = buildPipelineLedger(
+      store.pipelineLedgerInput(
+        new Date(Date.now() - PLANS_MAX_DAYS * 86_400_000).toISOString(),
+        {},
+      ),
+    );
+    const onLegs = payload.plans.flatMap((p) =>
+      p.legs.flatMap((l) => (l.campaign ? [l.campaign.sessionId] : [])),
+    );
+    const unplanned = payload.unplannedCampaigns.map((c) => c.sessionId);
+    expect(ledger.campaigns.length).toBeGreaterThan(0);
+    expect(onLegs.length + unplanned.length).toBe(ledger.campaigns.length);
+    expect([...new Set([...onLegs, ...unplanned])].sort()).toEqual(
+      ledger.campaigns.map((c) => c.sessionId).sort(),
+    );
+  });
+
+  test("`?since` drops an unplanned card on its LAST merge, and keeps it whole", () => {
+    // The same rule a plan ROW takes: activity in the window keeps it, and what
+    // is kept is not sliced. A card's activity is its merges, so the date read
+    // is `endedAt` — keying on `startedAt` would hide a campaign that began
+    // before the window and merged inside it.
+    const after = new Date(Date.parse(ORPHAN_CAMPAIGN_AT) + 60_000).toISOString();
+    const before = new Date(Date.parse(ORPHAN_CAMPAIGN_AT) - 60_000).toISOString();
+    expect(filterPlansSince(payload, after).unplannedCampaigns).toHaveLength(0);
+    const kept = filterPlansSince(payload, before).unplannedCampaigns;
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toBe(payload.unplannedCampaigns[0]);
+    // `since === null` is the default and must not even copy the list.
+    expect(filterPlansSince(payload, null).unplannedCampaigns).toBe(payload.unplannedCampaigns);
   });
 
   test("NOT ONE PERCENTAGE anywhere in the payload", () => {
@@ -331,7 +427,7 @@ describe("the rollup, built the way the ingest tick builds it", () => {
     // than serving yesterday's plans after the wiki was unmounted.
     const dropped = new PlanRollupIndex({ planDir });
     dropped.refresh(store, index.corpus());
-    expect(dropped.payload().plans.length).toBe(7);
+    expect(dropped.payload().plans.length).toBe(8);
     dropped.refresh(store, null);
     expect(dropped.payload().plans).toEqual([]);
     // ...and it still says CONFIGURED, which is the honest report of a plans

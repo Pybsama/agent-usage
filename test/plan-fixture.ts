@@ -996,3 +996,230 @@ export function seedReviewedRoundsLegs(store: SqliteStore): void {
   });
   merge({ sessionId: LABELLED, at: "2026-08-13T11:45:00.000Z", prNumber: FLOORED_PR });
 }
+
+// ---------------------------------------------------------------------------
+// CAMPAIGNS — the two shapes the fold of the campaign cards into `#/plans` is
+// about, and neither existed here before: every merge in this fixture was
+// `mode: "ad-hoc"`, because `mode` is decided by the `gate-campaign` MARKER on
+// a merge (or, failing that, by the campaign skill span), and nothing seeded
+// one. So `test/plansview.test.ts` could assert that no fixture plan has a
+// campaign merge, which is exactly the corpus a page about campaign cards
+// cannot be tested against.
+
+/** A plan worked by a CAMPAIGN session: two merges under a `PR 2/4` gate line. */
+export const CAMPAIGN_SLUG = "demo-campaign-cards-plan";
+export const CAMPAIGN = "campaign-session-01";
+export const CAMPAIGN_PR_A = 91;
+export const CAMPAIGN_PR_B = 92;
+
+export function writeCampaignPlanFile(dir: string): void {
+  writeFileSync(join(dir, `${CAMPAIGN_SLUG}.mdx`), slatedPlan("The card-bearing campaign", 4));
+}
+
+/**
+ * The compressed campaign gate line, which is what makes a merge a CAMPAIGN
+ * merge — and, on a card, what supplies the `PR N/M` total (`campaignTotal` is
+ * re-read out of the quote, so the shape of this string is load-bearing).
+ */
+function campaignGate(
+  store: SqliteStore,
+  opts: { sessionId: string; at: string; index: number; total: number; uuid: string },
+): void {
+  store.upsertPipelineEvent({
+    sessionId: opts.sessionId,
+    uuid: opts.uuid,
+    toolUseId: `tu-${opts.uuid}`,
+    seq: 0,
+    timestamp: opts.at,
+    project: LINKED_REPO,
+    kind: "gate-campaign",
+    prNumber: opts.index,
+    repo: LINKED_REPO,
+    quote:
+      `campaign gate PR ${opts.index}/${opts.total}: reviewed by the code-reviewer agent, ` +
+      "incl. empirical; split check: 2 PRs / ~3h — continuing because the slate is short",
+    markersVersion: 5,
+  });
+}
+
+function seedMergePair(
+  store: SqliteStore,
+  opts: { sessionId: string; at: string; prNumber: number; toolUseId: string },
+): void {
+  for (const kind of ["merge-cmd", "merge-ok"] as const) {
+    store.upsertPipelineEvent({
+      sessionId: opts.sessionId,
+      uuid: `${opts.toolUseId}-${kind}`,
+      toolUseId: opts.toolUseId,
+      seq: 0,
+      timestamp: opts.at,
+      project: LINKED_REPO,
+      kind,
+      prNumber: kind === "merge-cmd" ? opts.prNumber : null,
+      repo: LINKED_REPO,
+      quote: `gh pr merge ${opts.prNumber} --squash`,
+      markersVersion: 5,
+    });
+  }
+}
+
+/**
+ * The ATTRIBUTED campaign: a session the plan join claims (four path references
+ * plus the harvested `/fable-orchestrate …` title), whose card therefore hangs
+ * off its leg on the plan row rather than landing in `unplannedCampaigns`.
+ *
+ * It dispatches an implementer so the card has a census to draw, and its
+ * closing gate is stated so the card's `Closing gate` reads "stated" rather than
+ * exercising only the pre-phrase no-data branch.
+ */
+export function seedCampaignLeg(store: SqliteStore): void {
+  seedSession(store, {
+    sessionId: CAMPAIGN,
+    slug: CAMPAIGN_SLUG,
+    startedAt: "2026-08-12T08:00:00.000Z",
+    endedAt: "2026-08-12T14:00:00.000Z",
+    refs: 4,
+    title: orchestrateTitle(CAMPAIGN_SLUG),
+  });
+  seedDispatch(store, {
+    sessionId: CAMPAIGN,
+    agentId: "campaign-a1",
+    at: "2026-08-12T08:30:00.000Z",
+    type: "opus-implementer",
+    description: "Implement PR 1: the first slice",
+  });
+  campaignGate(store, {
+    sessionId: CAMPAIGN,
+    at: "2026-08-12T09:59:30.000Z",
+    index: 1,
+    total: 4,
+    uuid: "gate-camp-91",
+  });
+  seedMergePair(store, {
+    sessionId: CAMPAIGN,
+    at: "2026-08-12T10:00:00.000Z",
+    prNumber: CAMPAIGN_PR_A,
+    toolUseId: "tu-91",
+  });
+  campaignGate(store, {
+    sessionId: CAMPAIGN,
+    at: "2026-08-12T11:59:30.000Z",
+    index: 2,
+    total: 4,
+    uuid: "gate-camp-92",
+  });
+  seedMergePair(store, {
+    sessionId: CAMPAIGN,
+    at: "2026-08-12T12:00:00.000Z",
+    prNumber: CAMPAIGN_PR_B,
+    toolUseId: "tu-92",
+  });
+  store.upsertPipelineEvent({
+    sessionId: CAMPAIGN,
+    uuid: "gate-closing-campaign",
+    toolUseId: "tu-gate-closing-campaign",
+    seq: 0,
+    timestamp: "2026-08-12T13:00:00.000Z",
+    project: LINKED_REPO,
+    kind: "gate-closing",
+    prNumber: null,
+    repo: LINKED_REPO,
+    quote: "closing gate: PR 91 reviewed by code-reviewer; PR 92 reviewed by code-reviewer",
+    markersVersion: 5,
+  });
+}
+
+/**
+ * The UNATTRIBUTED campaign — the one `unplannedCampaigns` exists for.
+ *
+ * NO plan reference and NO harvested title, so neither half of the join can
+ * claim it: not the path signal (zero references, and `PLAN_MIN_PATH_REFS` is
+ * three) and not the title signal (`attributeSessions` reads a slug out of the
+ * title, and there is none). That is the shape of all 12 of the production
+ * corpus's unattributed campaign sessions, which are July runs whose titles
+ * name no plan file.
+ */
+export const ORPHAN_CAMPAIGN = "orphan-campaign-001";
+export const ORPHAN_CAMPAIGN_PR = 93;
+/** Its merge time — what `?since` filters an unplanned card on (`endedAt`). */
+export const ORPHAN_CAMPAIGN_AT = "2026-08-11T10:00:00.000Z";
+
+export function seedOrphanCampaign(store: SqliteStore): void {
+  store.upsert(
+    row({
+      messageId: `${ORPHAN_CAMPAIGN}-a`,
+      sessionId: ORPHAN_CAMPAIGN,
+      timestamp: "2026-08-11T08:00:00.000Z",
+    }),
+  );
+  store.upsert(
+    row({
+      messageId: `${ORPHAN_CAMPAIGN}-b`,
+      sessionId: ORPHAN_CAMPAIGN,
+      timestamp: "2026-08-11T12:00:00.000Z",
+    }),
+  );
+  seedDispatch(store, {
+    sessionId: ORPHAN_CAMPAIGN,
+    agentId: "orphan-a1",
+    at: "2026-08-11T08:30:00.000Z",
+    type: "opus-finder",
+    description: "Review the diff",
+  });
+  campaignGate(store, {
+    sessionId: ORPHAN_CAMPAIGN,
+    at: "2026-08-11T09:59:30.000Z",
+    index: 3,
+    total: 5,
+    uuid: "gate-camp-93",
+  });
+  seedMergePair(store, {
+    sessionId: ORPHAN_CAMPAIGN,
+    at: ORPHAN_CAMPAIGN_AT,
+    prNumber: ORPHAN_CAMPAIGN_PR,
+    toolUseId: "tu-93",
+  });
+}
+
+/**
+ * The THIRD campaign shape, and the one the partition had a hole for: a session
+ * the plan join DOES attribute which has no `messages` rows at all.
+ *
+ * `buildPlanRows` drops such a session — no span, no spend, no host, so nothing
+ * to put on a leg — while the attribution map still holds it, so a split made on
+ * "is this session attributed?" put its card on neither surface. The live
+ * scenario is cross-machine sync lag: `pipeline_event` rows and `session_meta`
+ * arrive on their own tables, and a session whose usage rows are still on the
+ * other machine is exactly this. Two such sessions exist on the production
+ * corpus today (`9d91e207…`, `bb483504…`); neither happens to be a campaign,
+ * which is why the hole was invisible there.
+ *
+ * Seeded with a harvested `/fable-orchestrate …` title and NO usage rows: the
+ * title is the whole attribution signal (`readPlansRollupInput` hands the
+ * ledger's unattributed merge sessions to `attributeSessions` as
+ * `extraSessionIds`), and the absence of rows is the defect.
+ */
+export const FACTLESS_CAMPAIGN = "factless-campaign-1";
+export const FACTLESS_CAMPAIGN_PR = 94;
+export const FACTLESS_CAMPAIGN_AT = "2026-08-10T10:00:00.000Z";
+
+export function seedFactlessCampaign(store: SqliteStore): void {
+  store.upsertSessionMeta({
+    sessionId: FACTLESS_CAMPAIGN,
+    title: orchestrateTitle(CAMPAIGN_SLUG),
+    createdAt: "2026-08-10T08:00:00.000Z",
+  });
+  campaignGate(store, {
+    sessionId: FACTLESS_CAMPAIGN,
+    at: "2026-08-10T09:59:30.000Z",
+    index: 4,
+    total: 6,
+    uuid: "gate-camp-94",
+  });
+  seedMergePair(store, {
+    sessionId: FACTLESS_CAMPAIGN,
+    at: FACTLESS_CAMPAIGN_AT,
+    prNumber: FACTLESS_CAMPAIGN_PR,
+    toolUseId: "tu-94",
+  });
+}

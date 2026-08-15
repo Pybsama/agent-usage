@@ -10,8 +10,12 @@
 // WHAT THIS PAGE IS FOR. Five pipeline audits in a row were run by hand, each
 // one a multi-agent archaeology dig through transcripts, and each one produced
 // the same three artifacts: a table of every merge with its evidence, a card per
-// campaign, and three compliance numbers. `pipeline-ledger.ts` derives them;
-// this renders them. The rendering rules that matter:
+// campaign, and three compliance numbers. `pipeline-ledger.ts` derives them.
+// This page renders two of the three: the CARDS MOVED TO `#/plans` (a campaign
+// belongs to a plan, and this page could never say which), and what stands in
+// their place here is `renderCampaignPointer` — one line and a link, because the
+// header's plans pill is hidden at ≤560px and a phone reader who came for a card
+// would otherwise find the section simply gone. The rendering rules that matter:
 //
 //   * EVERY CELL CARRIES ITS EVIDENCE. A gate cell says how far from the merge
 //     its line was stated and holds the quote in its tooltip, because the
@@ -22,8 +26,9 @@
 //     unreviewed merges are a count, in danger ink, with the rows underneath it
 //     marked — one is a finding, and "3%" is not.
 
-import { formatTokens, formatUsd, localHm, ymd } from "./format";
-import { el, projectLabel } from "./liveview";
+import { utcTitle, whenLabel } from "./campaigncard";
+import { ymd } from "./format";
+import { el } from "./liveview";
 // GATE_MARKS is imported rather than re-spelled: its own header says it exists
 // so the CLI report and this page cannot invent two vocabularies for the same
 // three states. `pipeline-ledger.ts` has no imports at all — no `bun:sqlite`,
@@ -34,21 +39,22 @@ import {
   PIPELINE_DEFAULT_DAYS,
   PIPELINE_MAX_DAYS,
   type AssociableGateKind,
-  type CampaignCard,
   type PipelineCompliance,
   type PipelineMerge,
 } from "./pipeline-ledger";
+import type { CampaignCardData } from "./plans";
 import { readPref, writePref } from "./pref";
-import type { CampaignCensusRow } from "./store";
 import { errorText, getJSON } from "./webshared";
 
-/** A campaign card plus the spend half the route joins on (see `campaignUsage`). */
-export interface PipelineCampaign extends CampaignCard {
-  census: CampaignCensusRow[];
-  /** Null when the session's usage rows are not on this machine yet. */
-  totalTokens: number | null;
-  costUSD: number | null;
-}
+/**
+ * A campaign card plus the spend half the route joins on (see `campaignUsage`).
+ *
+ * AN ALIAS SINCE THE CARDS MOVED TO `#/plans`: the shape is one shape, shared
+ * with `/api/plans` (`CampaignCardData` in `src/plans.ts`, which is the browser-
+ * safe type home the plans payload needed), and this name is kept because
+ * `docs/api.md` and this route's consumers already read it.
+ */
+export type PipelineCampaign = CampaignCardData;
 
 /** The `GET /api/pipeline` envelope. */
 export interface PipelinePayload {
@@ -161,48 +167,6 @@ export function coverageBig(
 /** `-30s` / `+157s` — the signed distance that won a gate its row. */
 function signed(sec: number): string {
   return `${sec > 0 ? "+" : ""}${sec}s`;
-}
-
-/** A merge timestamp as local date + time, the way every other page shows one. */
-function whenLabel(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return `${ymd(d)} ${localHm(d)}`;
-}
-
-/**
- * The time half of the same, with the SAME guard. Its neighbour had it and this
- * one did not: an unparseable `endedAt` rendered "NaN:NaN" on a campaign card.
- */
-function hmLabel(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : localHm(d);
-}
-
-/**
- * WHICH CLOCK EACH SURFACE SPEAKS, since the two disagreed on screen: the page
- * reads in LOCAL time like every other date the dashboard shows ("23:43"), while
- * `report --pipeline` prints UTC because it is an audit artifact that gets pasted
- * between machines ("21:43"). The same merge under two vocabularies is a reader
- * comparing a page against a report and concluding the ledger is wrong, so every
- * local timestamp on this page carries the UTC instant in its tooltip. Said in
- * one sentence in docs/dashboard.md too.
- */
-function utcTitle(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : `${d.toISOString().slice(0, 16).replace("T", " ")} UTC`;
-}
-
-/**
- * A count that only exists once the machine has the session's usage rows. ONE
- * rule for both surfaces that print one — the card's totals and the census rows
- * under them — because they disagreed: a card said "—" where its own census said
- * "0" / "$0.00", which reads as a campaign that dispatched agents for free. The
- * census fields are non-null in `CampaignCensusRow` today, so this is the guard
- * for what arrives over the wire rather than a branch the type system can see.
- */
-function orDash(v: number | null | undefined, fmt: (n: number) => string): string {
-  return v === null || v === undefined ? "—" : fmt(v);
 }
 
 /** A repo key shortened for a cell: a checkout path becomes its last segment. */
@@ -532,185 +496,51 @@ function renderMergesTable(rows: PipelineMerge[], filters: MergeFilters, onClear
   return panel;
 }
 
-/** One census line: an agent type, how many of it ran, and what they cost. */
-function censusRow(row: CampaignCensusRow): HTMLElement {
-  return el(
-    "div",
-    { class: "pipe-census-row" },
-    el("span", { class: "pipe-census-type" }, row.agentType),
-    el("span", { class: "pipe-census-n" }, `×${row.dispatches}`),
-    // The model comes from the attribution the Agents tab already reads. There
-    // is no effort column here and there cannot be one: effort is never
-    // persisted (see store.campaignUsage), so it stays a drill-down fact.
-    el("span", { class: "pipe-census-model muted" }, row.models.join(", ")),
-    // Same null → "—" rule as the card's own totals above (`orDash`): "0" and
-    // "$0.00" are readings, and a missing reading must not look like one.
-    el("span", { class: "pipe-census-num" }, orDash(row.totalTokens, formatTokens)),
-    el("span", { class: "pipe-census-num" }, orDash(row.costUSD, formatUsd)),
-  );
-}
-
-/** A `k`/`v` pair of a campaign card's stat strip. */
-function stat(k: string, v: string, alarm = false, title = ""): HTMLElement {
-  return el(
-    "div",
-    title ? { class: "pipe-stat", title } : { class: "pipe-stat" },
-    el("div", { class: "k" }, k),
-    el("div", { class: alarm ? "v pipe-alarm" : "v" }, v),
-  );
-}
-
 /**
- * The label a campaign-line gate gets on a card that predates the phrase.
+ * WHERE THE CARDS WENT — one line, and a link.
  *
- * NO DATA, not a violation. The compressed "campaign gate PR N/M:" shape was
- * mandated a week after the rest of the rules, and campaigns older than that
- * wrote `**Pre-merge gate**` / `Landing gate:` instead — so rendering their
- * closing gate as "not stated" in danger ink invents a finding out of a phrase
- * that did not exist. Same sentence the CLI report writes for the same card.
+ * The cards used to be this page's third section. They are on `#/plans` now,
+ * one under the plan row whose leg is that campaign's session plus an
+ * "Unplanned campaigns" section for the ones no plan row shows, because a
+ * campaign belongs to a plan and this page could never say which. What is left
+ * here is a POINTER rather than nothing: the header's `▤` pill is the only
+ * other way to reach that page and it is hidden at ≤560px, so a phone reader
+ * who came looking for a card would otherwise find the section simply gone.
+ *
+ * It carries the COUNT the window found, unfiltered — the same number the
+ * section's heading used to print — so the line also answers "were there any?".
+ * The window is this page's; `#/plans` defaults to the full corpus, so it can
+ * only ever show more. RAN and not "merged": `ledger.campaigns` is every
+ * campaign SESSION in the window, including one whose merges are all
+ * `merge-unconfirmed`, which the ledger keeps apart from `merged` everywhere
+ * else on this page — so "merged" was a claim the count does not check.
+ *
+ * The link says WHERE, not just which page. 82 of the corpus's 94 cards are
+ * inside a collapsed plan-row disclosure and only 12 are in the Unplanned
+ * section, so a reader who arrives and sees a short list of unplanned cards
+ * would otherwise conclude the other 82 were lost in the move.
+ *
+ * `campaigns[]` STAYS IN THE PAYLOAD. `/api/pipeline` is a public route with
+ * consumers this repo does not own, and the ledger builds the cards either way.
  */
-const NO_PHRASE_DATA = "no data";
-
-/**
- * What the money on a card is counted over. SESSION-scoped, not window-scoped
- * (`store.campaignUsage`): a campaign is a session, and a card reading "3
- * dispatches" because the other nine ran twenty minutes before the window opened
- * would be a wrong number about the campaign it names. Worth one tooltip because
- * the tiles above it ARE window-scoped, and nothing on the card said so.
- */
-const SESSION_SCOPE_NOTE =
-  "Whole-session spend, not the window's slice — a campaign is a session.";
-
-function renderCampaignCard(
-  c: PipelineCampaign,
-  phraseDate: string,
-  filtered: boolean,
-): HTMLElement {
-  const panel = el("div", { class: "panel pipe-camp" });
-  const head = el("div", { class: "pipe-camp-head" });
-  const title = el(
-    "a",
-    { class: "pipe-camp-title", title: c.sessionTitle ?? c.project },
-    c.sessionTitle ?? projectLabel(c.project),
-  );
-  title.onclick = () => {
-    location.hash = "#/session/" + encodeURIComponent(c.sessionId);
-  };
-  head.append(title);
-  if (c.campaignIndex !== null) {
-    head.append(
-      el(
-        "span",
-        { class: "pill" },
-        `PR ${c.campaignIndex}${c.campaignTotal ? `/${c.campaignTotal}` : ""}`,
-      ),
-    );
-  }
-  if (c.ciPaused) {
-    head.append(
-      el("span", { class: "pill", title: "CI paused — review is the only gate" }, "CI paused"),
-    );
-  }
-  head.append(
-    el(
-      "span",
-      {
-        class: "pill muted",
-        title: `${c.sessionId} · ${utcTitle(c.startedAt)} → ${utcTitle(c.endedAt)}`,
-      },
-      `${whenLabel(c.startedAt)} → ${hmLabel(c.endedAt)}`,
-    ),
-  );
-  panel.append(head);
-
-  const stats = el("div", { class: "pipe-stats" });
-  // The floor number is PRINTED rather than suppressed on a pre-phrase card —
-  // the long-form floor still counts and still landed — but it carries the same
-  // caveat as the two no-data readings beside it: inside a campaign the
-  // compressed line IS the floor statement, so on such a card a low floor count
-  // is partly an absent channel rather than an absent statement.
-  const noPhrase = c.preStandardPhrase
-    ? `Campaign-line gates: no data before ${phraseDate}, when the compressed ` +
-      `"campaign gate PR N/M:" phrase was standardized. Long-form floors still counted.`
-    : "";
-  stats.append(
-    stat("PRs landed", String(c.merges)),
-    stat("Reviewed", `${c.reviewed}/${c.merges}`),
-    stat("Floor stated", `${c.reviewFloorStated}/${c.merges}`, false, noPhrase),
-    stat("Split check", `${c.splitCheckStated}/${c.merges}`),
-    stat("Findings", String(c.findings)),
-    c.preStandardPhrase
-      ? stat("Closing gate", NO_PHRASE_DATA, false, noPhrase)
-      : stat("Closing gate", c.closingGate ? "stated" : "not stated", !c.closingGate),
-    // Null rather than 0 when the session's usage rows have not reached this
-    // machine: "$0.00" would read as a campaign that cost nothing.
-    stat("Tokens", orDash(c.totalTokens, formatTokens), false, SESSION_SCOPE_NOTE),
-    stat("Cost", orDash(c.costUSD, formatUsd), false, SESSION_SCOPE_NOTE),
-  );
-  if (c.silentUnreviewed) {
-    stats.append(stat("Silently unreviewed", String(c.silentUnreviewed), true));
-  }
-  panel.append(stats);
-  // Said out loud on the card, not only in a tooltip: "no data" on its own reads
-  // as a bug, and the reader has to be told what channel is missing and why.
-  if (noPhrase) panel.append(el("div", { class: "pipe-note-line muted" }, noPhrase));
-  // WHOLE-SESSION NUMBERS, said whenever a filter is narrowing. Reproduced with
-  // repo=huginn on the 90-day corpus: the table dropped to one row while this
-  // card still read "PRs landed 6 · Silently unreviewed 2" — six merges across
-  // three repos, of which the reader could see one. The card is not re-derived
-  // from the filtered rows because it cannot be: `findings`, `closingGate` and
-  // the spend are session facts the ledger aggregates server-side, so a card
-  // built half from filtered rows and half from the payload would be one card
-  // about two populations. It says which one it is instead.
-  if (filtered) {
-    panel.append(
-      el(
-        "div",
-        { class: "pipe-note-line muted" },
-        "Whole-session numbers — a campaign is a session, so these are not narrowed " +
-          "by the filters above. The table is.",
-      ),
-    );
-  }
-
-  panel.append(el("div", { class: "pipe-census-head muted" }, "Dispatches by agent type"));
-  if (c.census.length) {
-    // No class: the census rows carry their own grid and this is only their
-    // container. A hook the sheet never styles is a hook that gets styled by
-    // accident later.
-    const list = el("div", {});
-    for (const row of c.census) list.append(censusRow(row));
-    panel.append(list);
-  } else {
-    panel.append(
-      el("div", { class: "pipe-empty muted" }, "No subagent dispatches recorded for this session."),
-    );
-  }
-  return panel;
-}
-
-/** The campaign section: one card per campaign session left by the filters. */
-function renderCampaigns(
-  campaigns: PipelineCampaign[],
-  phraseDate: string,
-  filtered: boolean,
-): HTMLElement {
-  // Likewise unclassed: the section's spacing is `.pipe-section`'s and each
-  // card is its own `.panel`, so this wrapper had a name and no rule.
+function renderCampaignPointer(n: number): HTMLElement {
   const wrap = el("div", {});
-  wrap.append(el("h2", { class: "pipe-section" }, `Campaigns (${campaigns.length})`));
-  if (!campaigns.length) {
-    wrap.append(
-      // NOT `pipe-camp`, though the phone sheet's full-bleed exclusion would
-      // read as an argument for it: that class means "a campaign card is on
-      // the page" and the suite counts it as one. So this note bleeds on a
-      // phone while the cards it stands in for do not — which is right anyway,
-      // a page-level note is not an item in a list of none.
-      el("div", { class: "panel muted" }, "No campaign sessions match this window and filters."),
-    );
-    return wrap;
-  }
-  for (const c of campaigns) wrap.append(renderCampaignCard(c, phraseDate, filtered));
+  wrap.append(el("h2", { class: "pipe-section" }, "Campaigns"));
+  const line = el(
+    "div",
+    { class: "panel muted" },
+    n === 1
+      ? "1 campaign session ran in this window. "
+      : `${n} campaign sessions ran in this window. `,
+  );
+  const link = el(
+    "a",
+    { class: "pipe-camp-link", href: "#/plans" },
+    "Campaign cards live on the Plans page — under the plan row that ran them, " +
+      "or in Unplanned campaigns →",
+  );
+  line.append(link);
+  wrap.append(line);
   return wrap;
 }
 
@@ -740,8 +570,7 @@ function renderNote(p: PipelinePayload): HTMLElement {
     `Since ${ymd(new Date(p.since))} · gates associated within ±${p.windowSec}s of the merge ` +
       `(after the merge counts ${p.afterPenalty}× its distance) · generated ` +
       `${whenLabel(p.generatedAt)}. The tiles above are the window's own numbers — ` +
-      `the filters below narrow the table, and which campaign cards are shown, ` +
-      `but never the numbers on a card or a tile.`,
+      `the filters below narrow the table and nothing else.`,
   );
   if (!p.precisionBarMet) {
     note.append(
@@ -804,13 +633,6 @@ export async function renderPipelinePage(
 
   const paint = (p: PipelinePayload) => {
     const rows = filterMerges(p.merges, filters);
-    const sessions = new Set(rows.map((m) => m.sessionId));
-    // "Ad-hoc only" means ad-hoc only, cards included. Session membership alone
-    // was not enough: `mode` is a per-MERGE fact, so a campaign session with one
-    // merge the extractor scored ad-hoc kept its card under the filter that asked
-    // for everything except campaigns.
-    const campaigns =
-      filters.mode === "ad-hoc" ? [] : p.campaigns.filter((c) => sessions.has(c.sessionId));
     const clear = () => {
       Object.assign(filters, NO_FILTERS);
       paint(p);
@@ -837,7 +659,7 @@ export async function renderPipelinePage(
       renderTiles(p),
       renderNote(p),
       renderMergesTable(rows, filters, clear),
-      renderCampaigns(campaigns, p.campaignPhraseStandardizedDate, anyFilterSet(filters)),
+      renderCampaignPointer(p.campaigns.length),
     );
     // Only this page's own controls are re-focused, and by a KNOWN id rather
     // than by echoing back whatever was focused — the ids are literals here, so

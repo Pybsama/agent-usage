@@ -1295,9 +1295,11 @@ The same tick then builds the plan **rollup** the plan page is served from
 (`src/planrollup.ts`, `GET /api/plans`) off the attribution this refresh just
 produced — one attribution per host, so the strip and the page cannot disagree
 about how many legs a plan has, and the plan files are read once between them.
-That half costs **~370 ms** on the production corpus against a 500 ms budget
-(measured 2026-08-14; the ledger, the per-session aggregates, the dispatch labels
-and a restricted `campaignUsage` census), and neither half is in
+That half costs **~390 ms** on the production corpus against a 500 ms budget
+(re-measured 2026-08-15 with the campaign cards folded into the payload — ~370 ms
+before them; the ledger, the per-session aggregates, the dispatch labels and a
+`campaignUsage` census over the merge-bearing legs plus the ledger's campaign
+sessions), and neither half is in
 `ingestStats.lastDurationMs` — that is taken before the warm calls run, which is
 why the tick prints a `[plans]` line when a count moves or either refresh runs
 over budget.

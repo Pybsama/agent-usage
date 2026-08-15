@@ -12,7 +12,7 @@
 // WHY THE WHOLE THING IS BUILT ON THE INGEST TICK. Its inputs are all
 // ingest-written (`messages`, `message_text`, `session_meta`, `agent_links`,
 // `pipeline_event`, `review_run`), so it is at most one tick stale — one MINUTE
-// as deployed — and building it costs ~370 ms, which is not a number a request
+// as deployed — and building it costs ~390 ms, which is not a number a request
 // may pay. The same argument and the same call site as `warmWindowHourly` and
 // `LivePlanIndex.refresh`: the first tick runs synchronously before the server
 // answers anything, so the cold build lands in startup rather than in a request.
@@ -35,11 +35,13 @@
 import {
   attributeSessions,
   buildPlanRows,
+  campaignCardData,
   hoursBetween,
   muninnPlanUrl,
   PLAN_ROUND_GAP_MIN,
   PLANS_MAX_DAYS,
   PLANS_WINDOW_CAVEAT,
+  type CampaignCardData,
   type PlanAttribution,
   type PlanMerge,
   type PlanRecord,
@@ -52,10 +54,12 @@ import {
 } from "./plans";
 import { stripWorktree } from "./project";
 import {
+  PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
   PIPELINE_RULES_STANDARDIZED,
   PIPELINE_RULES_STANDARDIZED_DATE,
   buildPipelineLedger,
   repoAliasMap,
+  type CampaignCard,
   type PipelineMerge,
 } from "./pipeline-ledger";
 import type { CampaignCensusRow, CampaignUsage, SqliteStore } from "./store";
@@ -74,6 +78,7 @@ export {
   PLANS_DEFAULT_DAYS,
   PLANS_MAX_DAYS,
   PLANS_WINDOW_CAVEAT,
+  type CampaignCardData,
   type PlanRollupPr,
   type PlanRollupRow,
   type PlansPayload,
@@ -99,7 +104,7 @@ export {
  *
  * The ROLLUP's own budget. The attribution refresh beside it is bounded by
  * `PLAN_INDEX_BUDGET_MS` (`src/planlive.ts`), which is a quarter of this: their
- * steady states are ~370 ms and ~90 ms, and one constant across both let an
+ * steady states are ~390 ms and ~90 ms, and one constant across both let an
  * 8×-slow index print a line blaming this number.
  */
 export const PLAN_ROLLUP_BUDGET_MS = 500;
@@ -202,7 +207,21 @@ export interface PlansRollupInput {
   facts: ReadonlyMap<string, PlanSessionFacts>;
   mergesBySession: ReadonlyMap<string, readonly PlanMerge[]>;
   verdictTimesBySession: ReadonlyMap<string, readonly string[]>;
-  /** `campaignUsage` over the MERGE-BEARING attributed sessions — see below. */
+  /**
+   * The ledger's campaign cards, ALL of them — attributed and not.
+   *
+   * `buildPlansRollup` splits them on CONSUMPTION, not on `attribution`: a
+   * card that a rendered leg picks up hangs off that leg, and every card no
+   * leg consumed goes into `unplannedCampaigns` — including an attributed
+   * session that `buildPlanRows` dropped for having no usage rows yet, which
+   * an attribution-keyed split made vanish from both pages.
+   */
+  campaigns: readonly CampaignCard[];
+  /**
+   * `campaignUsage` over the MERGE-BEARING attributed sessions — see below —
+   * unioned with EVERY ledger campaign session, so a card that ends up in
+   * `unplannedCampaigns` (whichever way it got there) still has a census.
+   */
   census: ReadonlyMap<string, CampaignUsage>;
   muninnUrl: string | null;
   repoUrls: ReadonlyMap<string, string>;
@@ -224,12 +243,17 @@ export interface PlansRollupInput {
  *     plan-attributed spend (re-derived 2026-08-14), and they are real legs —
  *     `a82ed10a` is leg 1 of `claude-usage-live-panel-phone`, the row that has
  *     to render "5 PRs, 2 legs".
- *   * `census` alone comes from `campaignUsage`, restricted to the
- *     MERGE-BEARING attributed sessions (161 of 279). That call is the
- *     unbounded `IN`-query the pipeline route's 90-day clamp exists to contain
- *     and the single biggest term in this build, so it is asked only about the
- *     sessions a census is worth having for. `censusLegs` says how many legs it
- *     covered, so a page can never present a partial census as a whole one.
+ *   * `census` alone comes from `campaignUsage`, over the MERGE-BEARING
+ *     attributed sessions PLUS every campaign session the ledger names — the
+ *     second half so an unplanned card has a census, since it is on no leg.
+ *     That call is the unbounded `IN`-query the pipeline route's 90-day clamp
+ *     exists to contain and the single biggest term in this build, so it is
+ *     asked only about the sessions a census is worth having for: 174 ids
+ *     against 162 merge-bearing ones, measured 2026-08-15. THE ROW FOLD IS
+ *     UNCHANGED BY THAT WIDENING — an ATTRIBUTED campaign session has
+ *     campaign-mode merges, so it is already merge-bearing and in the row set;
+ *     the 12 extra ids are the unattributed ones, which no row folds. `censusLegs` says how many legs the census covered, so a page
+ *     can never present a partial census as a whole one.
  */
 export function buildPlansRollup(input: PlansRollupInput): PlansPayload {
   const rows = buildPlanRows({
@@ -241,7 +265,29 @@ export function buildPlansRollup(input: PlansRollupInput): PlansPayload {
     verdictTimesBySession: input.verdictTimesBySession,
   });
 
-  const plans = rows.map((row) => toRollupRow(row, input));
+  // THE CARDS, JOINED TO THEIR SPEND ONCE and then handed to whichever surface
+  // claims them — `campaignCardData` is the same join `/api/pipeline` builds its
+  // `campaigns[]` with, so a card reads identically on both.
+  const cards = new Map<string, CampaignCardData>();
+  for (const c of input.campaigns) {
+    cards.set(c.sessionId, campaignCardData(c, input.census.get(c.sessionId)));
+  }
+
+  // THE PARTITION IS MADE ON CONSUMPTION, NOT ON ATTRIBUTION, and the difference
+  // is a card that used to vanish. Splitting on `attribution.has(sessionId)`
+  // assumes every attributed session is a leg; `buildPlanRows` drops an
+  // attributed session that has NO `messages` rows (no span, no spend, no host —
+  // 2 such sessions on the corpus today, and the live cause is cross-machine
+  // sync lag, where markers arrive before usage rows). Such a card was on no leg
+  // and in no list. So `toRollupRow` marks the ids the legs actually TAKE, and
+  // whatever is left over is unplanned — which makes "on a leg or in this list,
+  // never both and never neither" true by construction rather than by argument.
+  //
+  // Order is the ledger's, newest last-merge first, because the map preserves
+  // `input.campaigns`' order and the filter preserves the map's.
+  const consumed = new Set<string>();
+  const plans = rows.map((row) => toRollupRow(row, input, cards, consumed));
+  const unplannedCampaigns = [...cards.values()].filter((c) => !consumed.has(c.sessionId));
   return {
     generatedAt: input.refreshedAt,
     refreshedAt: input.refreshedAt,
@@ -260,17 +306,36 @@ export function buildPlansRollup(input: PlansRollupInput): PlansPayload {
     preStandardization: true,
     rulesStandardized: PIPELINE_RULES_STANDARDIZED,
     rulesStandardizedDate: PIPELINE_RULES_STANDARDIZED_DATE,
+    campaignPhraseStandardizedDate: PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
     roundGapMin: PLAN_ROUND_GAP_MIN,
     ...summarize(plans),
     plans,
+    unplannedCampaigns,
   };
 }
 
-function toRollupRow(row: PlanRow, input: PlansRollupInput): PlanRollupRow {
+function toRollupRow(
+  row: PlanRow,
+  input: PlansRollupInput,
+  cards: ReadonlyMap<string, CampaignCardData>,
+  consumed: Set<string>,
+): PlanRollupRow {
   const prs: PlanRollupPr[] = row.prs.map((pr) => ({
     ...pr,
     url: planPrUrl(input.repoUrls, pr.repo, pr.prNumber),
   }));
+  // THE CAMPAIGN CARD HANGS OFF THE LEG, because a leg is a session and so is a
+  // campaign. Copied onto a new leg object rather than assigned into the one
+  // `buildPlanRows` returned: that function is pure and its output is read by
+  // the tests that pin the join, and a rollup-only field mutated into it would
+  // make "the legs" mean two things depending on who asked.
+  const legs = row.legs.map((leg) => {
+    const c = cards.get(leg.sessionId);
+    if (!c) return leg;
+    // The other half of the partition: taking a card is what makes it claimed.
+    consumed.add(leg.sessionId);
+    return { ...leg, campaign: c };
+  });
 
   // The census, folded across the plan's merge-bearing legs. Merging by agent
   // type rather than concatenating: a campaign that ran over three sessions
@@ -329,7 +394,7 @@ function toRollupRow(row: PlanRow, input: PlansRollupInput): PlanRollupRow {
     mtimeIso: row.plan.mtimeIso,
     slate: row.plan.slate,
     total: row.plan.total,
-    legs: row.legs,
+    legs,
     prs,
     firstAt: row.firstAt,
     lastAt: row.lastAt,
@@ -443,12 +508,37 @@ export function filterPlansSince(payload: PlansPayload, sinceIso: string | null)
       (p.lastAt !== null && Date.parse(p.lastAt) >= sinceMs) ||
       p.prs.some((pr) => Date.parse(pr.mergedAt) >= sinceMs),
   );
+  // THE UNPLANNED CARDS ARE FILTERED ON THEIR LAST MERGE, and a card has two
+  // dates so it is worth saying which. A card's activity is its MERGES, so it is
+  // kept when `endedAt` — its last merge — landed at or after `since`: a
+  // campaign that started in June and merged yesterday is exactly the card a
+  // "since yesterday" reader wants, and keying on `startedAt` would drop it.
+  // Whole or not at all: a kept card's counts are the session's entire campaign
+  // history, never the window's slice, on the same terms as
+  // `PLANS_WINDOW_CAVEAT` states for a row.
+  //
+  // IT IS NOT THE SAME RULE THE ROW ABOVE TAKES, and the difference is visible
+  // rather than theoretical. A row is kept on `lastAt` (its last USAGE row) or
+  // on any merge in the window, and a LEG's card rides its row rather than being
+  // filtered itself. So two things follow, both deliberate: a leg card can
+  // predate the window and still be drawn, while an equally old unplanned card
+  // drops; and a session that merged 40 days ago but ran yesterday is kept as a
+  // row and would be dropped as an unplanned card. The alternative — filtering
+  // leg cards on their own merges — would draw a plan row whose Campaigns
+  // section had a hole in it, which is worse than either rule. THE PARTITION
+  // CLAIM ("every campaign is on one of the two surfaces") is therefore a
+  // statement about the DEFAULT, full-corpus window; under `?since` the two
+  // lists together can be short of the ledger's whole set.
+  const unplannedCampaigns = payload.unplannedCampaigns.filter(
+    (c) => Date.parse(c.endedAt) >= sinceMs,
+  );
   return {
     ...payload,
     since: sinceIso,
     preStandardization: sinceMs < Date.parse(PIPELINE_RULES_STANDARDIZED),
     ...summarize(plans),
     plans,
+    unplannedCampaigns,
   };
 }
 
@@ -477,9 +567,11 @@ export function emptyPlansPayload(
     preStandardization: true,
     rulesStandardized: PIPELINE_RULES_STANDARDIZED,
     rulesStandardizedDate: PIPELINE_RULES_STANDARDIZED_DATE,
+    campaignPhraseStandardizedDate: PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
     roundGapMin: PLAN_ROUND_GAP_MIN,
     ...summarize([]),
     plans: [],
+    unplannedCampaigns: [],
   };
 }
 
@@ -764,18 +856,39 @@ export function readPlansRollupInput(
   // after the first, production corpus): 364-371 ms, of which `campaignUsage`
   // 157-160, `planSessionAggregates` 85-86, `planDispatches` 83-84,
   // `pipelineLedgerInput` 14-15, `sessionTitles` + `planVerdictTimes` 2, and
-  // ~22 ms of ledger folding. The FIRST pass in a process is a different shape
+  // ~22 ms of ledger folding. RE-MEASURED 2026-08-15 with the campaign cards in
+  // (`campaignUsage` widened to the union with every ledger campaign session —
+  // 174 ids against 162, the same set as before in practice — plus the
+  // card join): four consecutive in-process refreshes at **401, 389, 389,
+  // 389 ms**, and the running dashboard's own `[plans]` line at **396 ms** —
+  // ~20 ms over the previous steady state, against the 500 ms budget. The FIRST
+  // pass in a process is a different shape
   // entirely — roughly 0.4-1.4 s, most of it `planSessionAggregates` — which is
   // why the boot tick is exempt from the log's budget line rather than smoothed
   // into this average. A RANGE and not a figure, because what dominates it is
   // what the page cache holds, not the code: two restarts on 2026-08-15 logged
   // 379 ms and 384 ms with the cache warm from the process just killed, against
   // 1424 ms cold on the same corpus.
-  const census = store.campaignUsage([...mergesBySession.keys()]);
+  //
+  // ...PLUS EVERY LEDGER CAMPAIGN SESSION, so that a card has a census wherever
+  // it ends up. A UNION and not a second predicate: the split between "on a leg"
+  // and "unplanned" is `buildPlansRollup`'s and is made on which cards the legs
+  // actually take, so re-deriving it here would be a second, subtly different
+  // answer to the same question — which is the defect this widening used to
+  // have (it asked `!attribution.has(…)`, and an ATTRIBUTED campaign session
+  // with no usage rows is unplanned all the same). Measured on the production
+  // corpus 2026-08-15: 174 ids in the union against 162 merge-bearing
+  // attributed ones and 94 ledger campaigns, i.e. 12 ids added, +7.4%.
+  const census = store.campaignUsage([
+    ...new Set([...mergesBySession.keys(), ...ledger.campaigns.map((c) => c.sessionId)]),
+  ]);
 
   return {
     plans: corpus.plans,
     attribution,
+    // EVERY card, not just the unattributed ones: the split is
+    // `buildPlansRollup`'s, made from which cards a rendered leg consumed.
+    campaigns: ledger.campaigns,
     // The warm map, BY REFERENCE and never extended — and it needs no extending:
     // it already holds the path references of EVERY session the corpus scan saw,
     // including the ones the block above attributed by title (23 of today's 478

@@ -4764,6 +4764,7 @@ describe("the client's entry seam", () => {
       preStandardization: true,
       rulesStandardized: NOW,
       rulesStandardizedDate: "2026-07-30",
+      campaignPhraseStandardizedDate: "2026-08-07",
       roundGapMin: 12,
       totals: {
         plans: 0,
@@ -4782,6 +4783,7 @@ describe("the client's entry seam", () => {
       },
       unlinkedRepos: [],
       plans: [],
+      unplannedCampaigns: [],
     },
     // …and the session drill-down's, for the effort-preference pair.
     "/api/session": {

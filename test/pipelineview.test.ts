@@ -12,17 +12,15 @@
 //     either value correctly. The alarm tile is a count under all of them —
 //     gating an alarm behind a measurement of its own precision is how an alarm
 //     gets turned off.
-//   * A CARD IS NOT NARROWED BY A FILTER, AND SAYS SO. The filters pick which
-//     rows and which cards are shown; the numbers on a card stay whole-session,
-//     because half of them (findings, closing gate, spend) are session facts
-//     that cannot be re-derived from a filtered row set.
-//   * NO DATA IS NOT ZERO. A campaign card older than the day the compressed
-//     campaign line was standardized reads "no data", never "not stated" in
-//     danger ink: the phrase did not exist, so the absence is a channel and not
-//     a finding.
-//   * NO EFFORT, ANYWHERE. Per-dispatch effort is never persisted, so no census
-//     row or tile may depend on it. Asserted against the rendered text, which is
-//     the only place a stray column would actually show up.
+//   * THE FILTERS NARROW THE TABLE AND NOTHING ELSE. They used to narrow the
+//     campaign cards too; the cards are on `#/plans` now (one under the plan row
+//     whose leg is that campaign's session), and what is left here is a POINTER
+//     line — pinned, because the header's plans pill is hidden at <=560px and
+//     that line is a phone reader's only route to a card from this page. The
+//     card's own display rules moved with it, to `test/campaigncard.test.ts`.
+//   * NO EFFORT, ANYWHERE. Per-dispatch effort is never persisted, so no tile
+//     may depend on it. Asserted against the rendered text, which is the only
+//     place a stray column would actually show up.
 //
 // HAPPY-DOM IS REGISTERED HERE, in this file, and unregistered in `afterAll` —
 // the same contract `webclient.test.ts` and `searchpalette.test.ts` document:
@@ -49,6 +47,7 @@ import {
   type AssociableGateKind,
   type PipelineMerge,
 } from "../src/pipeline-ledger";
+import { campaignCard } from "./campaign-fixture";
 
 beforeAll(() => {
   GlobalRegistrator.register({ url: "http://localhost:8787/" });
@@ -115,38 +114,13 @@ function merge(over: Partial<PipelineMerge> = {}): PipelineMerge {
   };
 }
 
+/**
+ * The card, from the shared factory — pinned to THIS file's `T` so a card and
+ * the merges beside it stay in one window. The page draws no cards any more;
+ * what still reads `campaigns[]` is the pointer's count.
+ */
 function campaign(over: Partial<PipelineCampaign> = {}): PipelineCampaign {
-  return {
-    sessionId: "sess-aaaaaaaa-1",
-    sessionTitle: "a campaign",
-    project: "/Users/rune/source/private/muninn",
-    startedAt: T,
-    endedAt: T,
-    merges: 2,
-    campaignIndex: 2,
-    campaignTotal: 4,
-    reviewFloorStated: 2,
-    splitCheckStated: 1,
-    reviewed: 2,
-    silentUnreviewed: 0,
-    findings: 7,
-    closingGate: true,
-    preStandardPhrase: false,
-    ciPaused: true,
-    census: [
-      {
-        agentType: "opus-implementer",
-        dispatches: 3,
-        models: ["claude-opus-5"],
-        modelTokens: { "claude-opus-5": 1_200_000 },
-        totalTokens: 1_200_000,
-        costUSD: 12.5,
-      },
-    ],
-    totalTokens: 2_000_000,
-    costUSD: 30,
-    ...over,
-  };
+  return campaignCard({ startedAt: T, endedAt: T, ...over });
 }
 
 function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
@@ -345,48 +319,26 @@ describe("the precision gate on coverage tiles", () => {
   });
 });
 
-describe("the two payload facts the ledger learned after this page", () => {
+describe("the payload facts the ledger learned after this page", () => {
   test("a mixed-marker-version window says so, in the server's own words", async () => {
+    // The ONLY test that pins `markersVersionCaveat` reaching the page at all,
+    // and it is unrelated to the campaign cards — it was deleted with the card
+    // block it happened to sit beside, and is restored here. Both directions,
+    // because a renderer that prints the caveat unconditionally is the other
+    // way to be wrong.
     const caveat = "Some rows below were extracted by an OLDER marker version (pipeline_event at v4";
     const { mount } = await mountPage(payload({ markersVersionCaveat: caveat }));
     expect(mount.textContent ?? "").toContain(caveat);
+    expect(mount.querySelector(".warn")?.textContent).toContain(caveat);
     // ...and a current window carries no such line at all.
     const clean = await mountPage(payload({ markersVersionCaveat: null }));
     expect(clean.mount.textContent ?? "").not.toContain("OLDER marker version");
-  });
-
-  test("a pre-phrase campaign card reads NO DATA, not a zero-count violation", async () => {
-    const { mount } = await mountPage(
-      payload({ campaigns: [campaign({ preStandardPhrase: true, closingGate: false })] }),
-    );
-    const text = mount.textContent ?? "";
-    expect(text).toContain("no data");
-    expect(text).toContain("no data before 2026-08-07");
-    // The absence is never painted as a finding, and the long-form floor count
-    // is still printed rather than suppressed.
-    expect(text).not.toContain("not stated");
-    // Scoped to the CARD — the page's own silently-unreviewed tile and alarm row
-    // are a different population and are still supposed to be in danger ink.
-    expect(mount.querySelectorAll(".pipe-camp .pipe-alarm")).toHaveLength(0);
-    expect(text).toContain("2/2");
-  });
-
-  test("a card AFTER the boundary still says not stated, in danger ink", async () => {
-    const { mount } = await mountPage(
-      payload({ campaigns: [campaign({ preStandardPhrase: false, closingGate: false })] }),
-    );
-    // Scoped to the CARD: the campaign-gate TILE has its own no-data caveat for
-    // the window, which is a different population and says so separately.
-    const card = mount.querySelector(".pipe-camp")!;
-    const text = card.textContent ?? "";
-    expect(text).toContain("not stated");
-    expect(text).not.toContain("no data before");
-    expect(card.querySelectorAll(".pipe-alarm").length).toBeGreaterThan(0);
+    expect(clean.mount.querySelector(".warn")).toBeNull();
   });
 });
 
 describe("the page", () => {
-  test("renders tiles, the merges table and a campaign card", async () => {
+  test("renders tiles, the merges table and the pointer to where the cards live", async () => {
     const { mount, urls } = await mountPage(payload());
     expect(urls).toEqual(["/api/pipeline?days=14"]);
     const text = mount.textContent ?? "";
@@ -401,11 +353,54 @@ describe("the page", () => {
     );
     expect(floorCell).toBeDefined();
     expect(floorCell!.getAttribute("title")).toContain("review floor:");
-    // The campaign card: PRs landed, findings, the dispatch census, the money.
-    expect(text).toContain("Dispatches by agent type");
-    expect(text).toContain("opus-implementer");
-    expect(text).toContain("×3");
-    expect(text).toContain("$30.00");
+    // NO CARD ON THIS PAGE ANY MORE — they are on `#/plans`, one under the plan
+    // row whose leg is the campaign's session. What is left is a POINTER, and
+    // it is pinned because the header's plans pill is hidden at <=560px: with
+    // this line gone a phone reader has no way from here to a card at all.
+    expect(mount.querySelectorAll(".pipe-camp")).toHaveLength(0);
+    expect(text).not.toContain("Dispatches by agent type");
+    const link = mount.querySelector<HTMLAnchorElement>(".pipe-camp-link")!;
+    expect(link).not.toBeNull();
+    expect(link.getAttribute("href")).toBe("#/plans");
+    expect(link.textContent).toContain("Plans page");
+    // WHERE, not just which page: 82 of the corpus's 94 cards sit inside a
+    // collapsed plan-row disclosure, so a reader who follows this link and sees
+    // only the Unplanned section would conclude the rest were lost.
+    expect(link.textContent).toContain("under the plan row that ran them");
+    expect(link.textContent).toContain("Unplanned campaigns");
+    // ...and the count the section's heading used to print rides with it, so
+    // the line still answers "were there any campaigns in this window?". RAN,
+    // not merged: `ledger.campaigns` counts a session whose merges are all
+    // `merge-unconfirmed` too, and "merged" claimed something the count does
+    // not check.
+    expect(text).toContain("1 campaign session ran in this window");
+  });
+
+  test("no campaign in the window still prints the line, plural and all", async () => {
+    // The zero case is the one a reader needs the sentence for: an empty
+    // Campaigns section with only a link reads as a page that failed to load
+    // something. The plural is asserted because it is hand-written.
+    const { mount } = await mountPage(payload({ campaigns: [] }));
+    expect(mount.textContent).toContain("0 campaign sessions ran in this window.");
+    expect(mount.querySelector(".pipe-camp-link")).not.toBeNull();
+  });
+
+  test("the pointer counts the window's campaigns and is never narrowed by a filter", async () => {
+    // The count is the PAYLOAD's, not the filtered rows': the cards it points
+    // at are whole-session objects on a page with its own (wider) window, so a
+    // number that shrank with this page's host filter would be a promise about
+    // the other page that this page cannot keep.
+    const { mount } = await mountPage(
+      payload({ campaigns: [campaign(), campaign({ sessionId: "sess-dddddddd-4" })] }),
+    );
+    expect(mount.textContent).toContain("2 campaign sessions ran in this window");
+    const host = [...mount.querySelectorAll("select")].find((s) =>
+      (s.textContent ?? "").includes("All hosts"),
+    )!;
+    host.value = "macpro";
+    host.dispatchEvent(new Event("change"));
+    expect(mount.textContent).toContain("2 campaign sessions ran in this window");
+    expect(mount.querySelector(".pipe-camp-link")).not.toBeNull();
   });
 
   test("coverage tiles are counts while the precision bar is unmet", async () => {
@@ -444,18 +439,17 @@ describe("the page", () => {
     expect(clean.mount.querySelectorAll("tr.pipe-alarm-row")).toHaveLength(0);
   });
 
-  test("a filter narrows the table and the cards, and can be cleared", async () => {
+  test("a filter narrows the table, and can be cleared", async () => {
     const { mount, urls } = await mountPage(payload());
     const host = [...mount.querySelectorAll("select")].find((s) =>
       (s.textContent ?? "").includes("All hosts"),
     )!;
     host.value = "macpro";
     host.dispatchEvent(new Event("change"));
-    // Only the ad-hoc macpro merge is left — and its session is not a campaign,
-    // so the campaign card goes with it rather than describing hidden rows.
+    // Only the ad-hoc macpro merge is left. THE TABLE is what the filters narrow
+    // now — the cards they also used to narrow are on `#/plans`.
     expect(mount.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(mount.textContent).toContain("#401");
-    expect(mount.textContent).not.toContain("Dispatches by agent type");
     // A filter change is CLIENT-SIDE: the route is asked once per window, not
     // once per keystroke on a control.
     expect(urls).toHaveLength(1);
@@ -475,46 +469,12 @@ describe("the page", () => {
     expect(mount.querySelectorAll("tbody tr")).toHaveLength(2);
   });
 
-  test("a filtered card keeps its whole-session numbers AND says that it has", async () => {
-    // THE HUGINN REPRO. One campaign session, six landed PRs across three repos
-    // (8 such multi-repo campaign sessions in the 90-day corpus). Filtering to
-    // one repo left the table with a single row under a card still reading "PRs
-    // landed 6 · Silently unreviewed 2" — six merges, one of them visible.
-    const shared = { sessionId: "sess-cccccccc-3", sessionTitle: "a three-repo campaign" };
-    const repos = ["/Users/rune/source/private/huginn", "/Users/rune/source/private/muninn"];
-    const p = payload({
-      merges: [
-        merge({ ...shared, repo: repos[0]!, prNumber: 95 }),
-        merge({ ...shared, repo: repos[1]!, prNumber: 318 }),
-        merge({ ...shared, repo: repos[1]!, prNumber: 319 }),
-      ],
-      campaigns: [campaign({ ...shared, merges: 3, reviewed: 3, reviewFloorStated: 3 })],
-    });
-    const { mount } = await mountPage(p);
-    const repo = [...mount.querySelectorAll("select")].find((s) =>
-      (s.textContent ?? "").includes("All repos"),
-    )!;
-    repo.value = repos[0]!;
-    repo.dispatchEvent(new Event("change"));
-
-    expect(mount.querySelectorAll("tbody tr")).toHaveLength(1);
-    // The card is still here — its session has a visible row — and its numbers
-    // are still the session's three, not the one row on screen. `findings`,
-    // `closingGate` and the spend are session facts aggregated server-side, so
-    // there is no honest way to re-derive the card from the filtered rows.
-    const card = mount.querySelector(".pipe-camp")!;
-    expect(card.textContent).toContain("3/3");
-    // What changes is that it SAYS SO, and only while a filter is narrowing.
-    expect(card.textContent).toContain("Whole-session numbers");
-    repo.value = "";
-    repo.dispatchEvent(new Event("change"));
-    expect(mount.querySelector(".pipe-camp")!.textContent).not.toContain("Whole-session numbers");
-  });
-
-  test("ad-hoc only means ad-hoc only — cards included", async () => {
-    // Mode is a per-MERGE fact, so a campaign session with one merge the
-    // extractor scored ad-hoc kept its card under the filter that asked for
-    // everything except campaigns.
+  test("`mode` still narrows the table, and only the table", async () => {
+    // It used to hide the campaign CARDS too ("ad-hoc only means ad-hoc only"),
+    // which mattered because `mode` is a per-MERGE fact and session membership
+    // alone kept a campaign session's card under an ad-hoc filter. With the
+    // cards on `#/plans` the filter is a row filter and nothing else, and the
+    // pointer beside it is deliberately unmoved — see the test above.
     const { mount } = await mountPage(
       payload({
         merges: [merge(), merge({ prNumber: 402, mode: "ad-hoc", campaignIndex: null })],
@@ -527,10 +487,10 @@ describe("the page", () => {
     mode.dispatchEvent(new Event("change"));
     expect(mount.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(mount.querySelectorAll(".pipe-camp")).toHaveLength(0);
-    // ...and "campaign only" keeps the card it describes.
     mode.value = "campaign";
     mode.dispatchEvent(new Event("change"));
-    expect(mount.querySelectorAll(".pipe-camp")).toHaveLength(1);
+    expect(mount.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(mount.querySelectorAll(".pipe-camp")).toHaveLength(0);
   });
 
   test("the select the reader is using keeps its focus across the repaint", async () => {
@@ -762,15 +722,6 @@ describe("the page", () => {
       since.getDate(),
     ).padStart(2, "0")}`;
     expect(mount.textContent).toContain(`Since ${local}`);
-  });
-
-  test("an unparseable endedAt is not NaN:NaN", async () => {
-    // Its neighbour `startedAt` had the guard and this one did not.
-    const { mount } = await mountPage(
-      payload({ campaigns: [campaign({ endedAt: "not-a-date" })] }),
-    );
-    expect(mount.textContent).not.toContain("NaN");
-    expect(mount.querySelector(".pipe-camp")!.textContent).toContain("not-a-date");
   });
 
   test("a route that has moved on is never painted over", async () => {

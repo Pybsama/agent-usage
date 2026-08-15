@@ -2961,9 +2961,10 @@ export const stylesheet = `
        without it, i.e. the pill costs a whole third line on the two commonest
        phones (393 fit either way). It is a subpage entry point, not a way OUT of
        one — the house pill below is the control a reader can be stranded
-       without. THE COST IS STATED RATHER THAN SOFTENED: at <= 560px there is no
-       in-app link to "#/plans" anywhere, so reaching the page means typing or
-       bookmarking the URL.
+       without. THE COST IS STATED RATHER THAN SOFTENED: at <= 560px the only
+       in-app link to "#/plans" left is the Pipeline page's campaign pointer
+       (".pipe-camp-link", which exists because the cards moved there), so from
+       anywhere else reaching the page means typing or bookmarking the URL.
        THE ALTERNATIVE WAS MEASURED AND REJECTED: dropping the header's own
        column gap from 14px to 6px at this width also fits, with every pill kept
        at full size — but by 2px, which the next digit on the window total takes
@@ -3026,8 +3027,22 @@ export const stylesheet = `
   .pipe-when { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .pipe-reviews { font-size: 11.5px; }
   .pipe-empty { padding: 6px 0 2px; }
-  .pipe-section { font-size: 13px; margin: 24px 0 0; color: var(--muted);
+  /* A page-level section heading, on BOTH pages. ".pl-h2" is the plans page's
+     and differs only in its top margin (28px, the air a page break wants next
+     to a row list) — declared together because the two surfaces show the same
+     kind of thing and must not look like two, which is the same argument that
+     keeps a card's ".pipe-camp" class across both. */
+  .pipe-section, .pl-h2 { font-size: 13px; margin: 24px 0 0; color: var(--muted);
     text-transform: uppercase; letter-spacing: .04em; }
+  /* Where the cards went. NO RULE, deliberately: it is an ordinary in-flow link
+     inside the panel, so it takes the base "a" colour and wraps with the
+     sentence in front of it rather than being a button-shaped thing on its own
+     line. It had "color: var(--accent)" (what "a" already gives it — the
+     element rule beats the parent ".muted" colour it would otherwise inherit)
+     and "white-space: nowrap", which contradicted the wrap this comment asks
+     for and, once the link text grew to name both places a card can be, pushed
+     the panel past a 393px viewport. The class stays on the element as this
+     page's only route to "#/plans" at <=560px, which the tests pin. */
   .pipe-camp-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
     margin-bottom: 10px; }
   .pipe-camp-title { font-size: 14px; font-weight: 650; cursor: pointer;
@@ -3431,6 +3446,18 @@ export const stylesheet = `
     .pl-metrics { justify-content: flex-start; }
     .pl-cols2 { grid-template-columns: 1fr; }
   }
+
+  /* --- the unplanned campaigns, below the rows -------------------------- */
+  /* The heading of a SECTION rather than of a panel, so it does not take the
+     ".panel h2" rule above (13px, margin 0 0 12px) — this one has no box around
+     it and needs the air a page-level break wants. Everything else about it is
+     ".pipe-section"'s and is declared WITH it above; only the top margin
+     differs, 28px against 24px, because this one breaks a list of rows rather
+     than following a table. The cards themselves are ".panel .pipe-camp" and
+     bring their own 16px margins, so this block sets no gap — and ".pl-unplanned"
+     needs no rule of its own: it had "margin-top: 4px", which collapsed under
+     the heading's own 28px and moved nothing. */
+  .pl-h2 { margin-top: 28px; }
 
   /* ========================================================================
      THE PHONE LAYOUT (portrait). One block rather than a rule tucked beside

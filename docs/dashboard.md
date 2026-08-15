@@ -152,8 +152,12 @@ all-time, and cross-machine; `(main session)` is the non-subagent remainder.
 ledger of [`GET /api/pipeline`](./api.md) as a page — `src/pipelineview.ts`, its own
 module for the same reason `searchpalette.ts` and `liveview.ts` are. It is the
 artifact five pipeline audits produced by hand, live: four standing **compliance
-tiles**, the **merges table** with every merge's evidence, and one **card per
-campaign**.
+tiles** and the **merges table** with every merge's evidence. The third artifact —
+one **card per campaign** — is on the **Plans page** now (a campaign belongs to a
+plan, and this page could never say which); what is left here is a one-line
+**pointer** carrying the window's campaign-session count and a link to `#/plans`,
+because the header's `▤` pill is hidden at ≤560px and a phone reader who came
+looking for a card would otherwise find the section simply gone.
 
 *The tiles* are the window's own numbers — merges landed, campaign gate line, split
 check by the 2nd PR, and **silently unreviewed**, which is the alarm the audits exist
@@ -202,31 +206,16 @@ refetch — the route does the windowing, and `indexInSession` and the split-che
 denominator are computed from each session's whole history server-side. **Host, repo
 and mode** are client-side; all three are offered from the window's own rows, and repo
 labels that collide (`private/muninn` vs `acme/muninn`) take a parent segment so two
-options are never one word. They narrow **which rows the table shows and which campaign
-cards appear** — they do **not** narrow the numbers on a card, which stay whole-session
-figures and say so on the card whenever a filter is active. (Reproduced with
-`repo=huginn`: one row in the table under a card still reading "PRs landed 6". `findings`,
-`closingGate` and the spend are session facts aggregated server-side, so a re-derived
-card would be one card about two populations.) `mode=ad-hoc` hides campaign cards
-outright. An empty result says the filters are why and offers **Clear filters**, and a
-filter the next window has never heard of is dropped rather than left narrowing the page
-from a control that shows nothing set.
-
-*Campaign cards* carry PRs landed, reviewed / floor stated / split check / closing
-gate, the findings across the reviews, the session's tokens and cost, and the
-**dispatch census by agent type** (`opus-implementer ×8 · claude-opus-5 · 199M ·
-$127.22`) joined from the same attribution the Agents tab reads. There is **no
-effort column and cannot be one**: per-dispatch effort is never persisted, so it
-stays a drill-down fact read from the transcript. A card whose merges predate the
-day the compressed campaign line was standardized (`preStandardPhrase` on the card,
-`campaignPhraseStandardizedDate` on the payload) reads its closing gate as **`no
-data`** rather than "not stated" in danger ink, and says on the card why — those
-campaigns wrote `**Pre-merge gate**` / `Landing gate:`, so a zero there is an absent
-*channel*, not an absent statement. The long-form floor count is still printed.
+options are never one word. They narrow **which rows the table shows and nothing else**
+— including the pointer's campaign count, which is the payload's and stays put, because
+the cards it points at live on a page with its own (wider) window. An empty result says
+the filters are why and offers **Clear filters**, and a filter the next window has never
+heard of is dropped rather than left narrowing the page from a control that shows
+nothing set.
 
 *Which clock each surface speaks.* The page reads in **local** time like every other
-date on this dashboard (the merges table's When column, the campaign cards, the `Since`
-date under the tiles); `usage report --pipeline` prints **UTC**, because it is an audit
+date on this dashboard (the merges table's When column, the campaign cards wherever they
+are drawn, the `Since` date under the tiles); `usage report --pipeline` prints **UTC**, because it is an audit
 artifact that gets pasted between machines. The same merge therefore reads `23:43` on
 the page and `21:43` in the report, so every local timestamp on the page carries the UTC
 instant in its tooltip.
@@ -253,8 +242,9 @@ middle, and five metrics on the right — PRs landed, max review rounds, finding
 cost, active hours. Clicking it opens the detail in place: the **legs** table (one
 row per session, with the handover or the parallel note on its own annotated row),
 the **merges** table (PR, subject, leg, rounds, findings, flags), the plan's **slate**
-beside what landed, and the **dispatch census**, which covers the plan's
-merge-bearing legs only and says so in its heading. Rows are ordered
+beside what landed, the **dispatch census**, which covers the plan's merge-bearing legs
+only and says so in its heading, and — on a plan worked by a campaign — the **campaign
+card** of each such leg. Rows are ordered
 most-recently-worked first with the backlog in its own tier at the bottom, ordered by
 the plan file's mtime — the only "recent" a plan nothing has run has.
 
@@ -297,6 +287,50 @@ a fraction of the cost — the join does not know how the hours split. 54 of 177
 carry it today. (The payload key is `otherPlans` / `otherPlanLegs`: the
 no-percentages guard walks every key against `/…|share|…/i`, and loosening a guard
 against fraction-shaped keys to admit a list of names is the worse trade.)
+
+*The campaign cards live here.* They were the Pipeline page's third artifact until they
+folded into this one: a campaign **is** a session and a session **is** a leg, so a card
+now hangs off the leg that ran it (`PlanLeg.campaign` in the payload) and is drawn in
+that plan row's disclosure. A card carries PRs landed, reviewed / floor stated / split
+check / closing gate, the findings across the reviews, the session's tokens and cost,
+and the **dispatch census by agent type** (`opus-implementer ×8 · claude-opus-5 · 199M ·
+$127.22`) joined from the same attribution the Agents tab reads. There is **no effort
+column and cannot be one**: per-dispatch effort is never persisted, so it stays a
+drill-down fact read from the transcript. A card whose merges predate the day the
+compressed campaign line was standardized (`preStandardPhrase` on the card,
+`campaignPhraseStandardizedDate` on the payload) reads its closing gate as **`no data`**
+rather than "not stated" in danger ink, and says on the card why — those campaigns wrote
+`**Pre-merge gate**` / `Landing gate:`, so a zero there is an absent *channel*, not an
+absent statement. The long-form floor count is still printed. A card carries **no
+"whole-session numbers" note at all** any more: that sentence existed for the Pipeline
+page's host/repo/mode filters, which narrowed the table under a card without narrowing
+the card, and that page draws no cards now. Here a card sits under the plan row whose
+leg **is** its session, so nothing can narrow it — the flag and its branch are gone
+rather than passed `false`. It renders from one function (`src/campaigncard.ts`, shared by
+the leg cards and the unplanned section; `#/pipeline` links to `#/plans` instead of
+drawing any) and keeps its `.pipe-camp` class — which is not decoration, it is what the phone sheet's full-bleed exclusion names.
+
+*...and **Unplanned campaigns (N)** below the rows is what keeps the fold honest.* Not
+every campaign has a plan: the join attributes a session by path references or by title,
+and 12 of the corpus's 94 campaign sessions clear neither (measured 2026-08-15; all of
+them ran 2026-07-07 → 07-25, before the campaign phrase existed, so every one renders
+its campaign-line gates as `no data`). Folding the cards under plan rows without this
+section would have deleted those 12 surfaces outright, so the section is the acceptance
+test made visible: **82 cards under rows + 12 unplanned = the ledger's 94**. The split
+is made on **consumption**, not attribution — the section holds every card no rendered
+leg picked up, which also catches a session attributed by title whose usage rows have
+not synced yet (it has no leg to hang on), so the two lists partition the ledger's
+campaigns by construction and not by luck. It is
+rendered whether or not it has entries — "every campaign the ledger sees is claimed by a
+plan" is a real answer, and a section that vanishes cannot be told apart from one that
+was never built. **The facet chips do not narrow it** (a campaign with no plan row is
+not a plan row) and neither do the tiles, and the section says both out loud rather than
+leaving the reader to infer it from a count that never moves. **`?since` does** narrow
+it, on the card's own clock rather than a plan row's (a row also counts usage activity,
+and a leg card rides its row): a card is kept when its **last merge** landed at
+or after the window opened, and a kept card is shown whole — its counts are the session's
+entire campaign history, never the window's slice. On the corpus, `?since` at 14 days
+leaves 0, at 30 days 6 and at 90 days all 12.
 
 *No data is not a violation.* A plan whose merges **all** predate the gate-phrase
 standardization (`preStandard` on the row) renders its review evidence as **no data**
@@ -1353,12 +1387,15 @@ Three things that rule does *not* do, each for its own reason:
   12px back on its children (below) because it needs the row separator to reach
   the glass; nothing else here has rows, so the plain padding is the same inset
   with no per-child list to maintain.
-- **It excludes `.pipe-camp`**, the pipeline page's campaign cards. Those are a
-  *list of items* where the box is the item boundary rather than page furniture.
-  The list's **empty state** is a plain `.panel` and so bleeds: giving it
-  `.pipe-camp` for symmetry was tried and reverted, because that class means
-  "a campaign card is on the page" and `test/pipelineview.test.ts` counts it as
-  one.
+- **It excludes `.pipe-camp`**, the campaign cards — on the **Plans page** since
+  they folded into it (under a plan row, and in the Unplanned campaigns section);
+  on the Pipeline page before that. Those are a *list of items* where the box is
+  the item boundary rather than page furniture. The Pipeline page's stand-in
+  **pointer line** is a plain `.panel` and so bleeds, as the old empty state did:
+  giving it `.pipe-camp` for symmetry was tried and reverted, because that class
+  means "a campaign card is on the page" and the suite counts it as one
+  (`test/campaigncard.test.ts` now pins the class itself, and
+  `test/pipelineview.test.ts` pins that page having none).
 - **It excludes `.panel-expanded`**, which is `position: fixed; inset: 16px`
   over a backdrop. Margins on a fixed box feed its inset equation, so a bleed
   there moves the modal off its inset instead of widening anything.

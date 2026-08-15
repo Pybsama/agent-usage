@@ -335,7 +335,7 @@ export interface PlanTickState {
  * one-line version shipped with:
  *
  *   * TWO BUDGETS, NOT ONE. The index's steady state is ~90 ms and the rollup's
- *     is ~370 ms, so one constant cannot bound both — and applying the rollup's
+ *     is ~390 ms, so one constant cannot bound both — and applying the rollup's
  *     500 ms to the index printed "index 750 ms, rollup 371 ms, OVER the 500 ms
  *     budget" about a rollup that was 130 ms inside its own.
  *   * NAME THE TERM THAT CROSSED. The reader's next question after "over
@@ -964,7 +964,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     planIndex.refresh(store);
     // ...and the ROLLUP the plan page is served from, off the attribution that
     // call just built (`corpus()`), so the two surfaces cannot disagree and the
-    // plan files are read once between them. ~370 ms on the production corpus
+    // plan files are read once between them. ~390 ms on the production corpus
     // against a 500 ms budget; it runs here for the same reason everything else
     // on this tick does — the first tick is synchronous, before the first
     // request, so the cold build lands in startup rather than in a page load.
