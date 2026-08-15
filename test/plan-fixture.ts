@@ -848,3 +848,151 @@ export function titleTheLateSession(store: SqliteStore): void {
     createdAt: "2026-08-14T12:00:00.000Z",
   });
 }
+
+// ---------------------------------------------------------------------------
+// The FACET fix round's additions: rows carrying REVIEW EVIDENCE.
+//
+// Every session above merges with no verdict and no round label at all, which
+// makes every fixture merge `silentUnreviewed` with `rounds: 0`. Three of the
+// chip predicates are about the other side of that line — a pre-standard row
+// whose merges WERE reviewed, and a row whose rounds are an ESTIMATE rather
+// than a stated label — and neither can be exercised by a corpus in which no
+// review ever happened. Both live in their own exported functions, like the
+// two blocks above, so `/api/live`'s and `planlive`'s tests see exactly the
+// rows they already saw.
+// ---------------------------------------------------------------------------
+
+/**
+ * Pre-standard, and REVIEWED: two verdicts, no round label.
+ *
+ * The row that separates "before the gate phrases existed" from "landed with no
+ * review evidence". `review — no data` used to be `preStandard && merges > 0`,
+ * which is every pre-standard row — 78 on the production corpus, of which only
+ * 39 carry a merge with no review evidence at all. This is one of the other 39.
+ *
+ * Its two verdicts are 13 minutes apart, one minute past `PLAN_ROUND_GAP_MIN`,
+ * so its rounds are INFERRED — the estimate the plan's own risk note says has
+ * never been checked against a hand count, and which the `2+ rounds` chip must
+ * therefore not count.
+ */
+export const REVIEWED_SLUG = "demo-reviewed-rounds-plan";
+export const REVIEWED = "reviewed-session-001";
+export const REVIEWED_PR = 81;
+
+/**
+ * Post-standard, reviewed, and its round is LABELLED: `Fix round 2`.
+ *
+ * The row the `2+ rounds` chip keeps once it counts stated rounds only.
+ */
+export const LABELLED_SLUG = "demo-labelled-rounds-plan";
+export const LABELLED = "labelled-session-01";
+export const LABELLED_PR = 82;
+/** The same session's second merge: a stated floor, no verdict — `unreviewed`. */
+export const FLOORED_PR = 83;
+
+export function writeReviewedPlanFiles(dir: string): void {
+  writeFileSync(join(dir, `${REVIEWED_SLUG}.mdx`), slatedPlan("The reviewed pre-rules plan", 1));
+  writeFileSync(join(dir, `${LABELLED_SLUG}.mdx`), slatedPlan("The labelled-round plan", 1));
+}
+
+export function seedReviewedRoundsLegs(store: SqliteStore): void {
+  const merge = (opts: { sessionId: string; at: string; prNumber: number }): void => {
+    for (const kind of ["merge-cmd", "merge-ok"] as const) {
+      store.upsertPipelineEvent({
+        sessionId: opts.sessionId,
+        uuid: `tu-${opts.prNumber}-${kind}`,
+        toolUseId: `tu-${opts.prNumber}`,
+        seq: 0,
+        timestamp: opts.at,
+        project: LINKED_REPO,
+        kind,
+        prNumber: kind === "merge-cmd" ? opts.prNumber : null,
+        repo: LINKED_REPO,
+        quote: `gh pr merge ${opts.prNumber} --squash`,
+        markersVersion: 5,
+      });
+    }
+  };
+  const verdict = (opts: {
+    sessionId: string;
+    agentId: string;
+    at: string;
+    findings: number;
+    empirical: boolean;
+  }): void => {
+    store.upsertReviewRun({
+      agentId: opts.agentId,
+      host: "mini",
+      sessionId: opts.sessionId,
+      timestamp: opts.at,
+      findingsCount: opts.findings,
+      empirical: opts.empirical,
+      verdictQuote: `Verdict: ${opts.findings} findings`,
+      markersVersion: 5,
+    });
+  };
+
+  seedSession(store, {
+    sessionId: REVIEWED,
+    slug: REVIEWED_SLUG,
+    startedAt: "2026-06-15T09:00:00.000Z",
+    endedAt: "2026-06-15T12:00:00.000Z",
+    refs: 4,
+    title: orchestrateTitle(REVIEWED_SLUG),
+  });
+  seedDispatch(store, {
+    sessionId: REVIEWED,
+    agentId: "reviewed-a1",
+    at: "2026-06-15T09:30:00.000Z",
+    type: "opus-implementer",
+    description: "Implement PR 1: the reviewed one",
+  });
+  merge({ sessionId: REVIEWED, at: "2026-06-15T11:00:00.000Z", prNumber: REVIEWED_PR });
+  // 13 minutes apart: one minute past the clustering gap, so two rounds are
+  // INFERRED from the times and nothing states them.
+  verdict({ sessionId: REVIEWED, agentId: "reviewed-r1", at: "2026-06-15T10:45:00.000Z", findings: 2, empirical: true });
+  verdict({ sessionId: REVIEWED, agentId: "reviewed-r2", at: "2026-06-15T10:58:00.000Z", findings: 1, empirical: false });
+
+  seedSession(store, {
+    sessionId: LABELLED,
+    slug: LABELLED_SLUG,
+    startedAt: "2026-08-13T09:00:00.000Z",
+    endedAt: "2026-08-13T12:00:00.000Z",
+    refs: 4,
+    title: orchestrateTitle(LABELLED_SLUG),
+  });
+  seedDispatch(store, {
+    sessionId: LABELLED,
+    agentId: "labelled-a1",
+    at: "2026-08-13T09:30:00.000Z",
+    type: "opus-implementer",
+    description: "Implement PR 1: the labelled one",
+  });
+  seedDispatch(store, {
+    sessionId: LABELLED,
+    agentId: "labelled-a2",
+    at: "2026-08-13T10:45:00.000Z",
+    type: "opus-finder",
+    description: "Fix round 2 — the second pass",
+  });
+  merge({ sessionId: LABELLED, at: "2026-08-13T11:00:00.000Z", prNumber: LABELLED_PR });
+  verdict({ sessionId: LABELLED, agentId: "labelled-r1", at: "2026-08-13T10:50:00.000Z", findings: 3, empirical: true });
+
+  // ...and a SECOND merge on the same session with a stated review floor and no
+  // verdict behind it: `unreviewed` without `silentUnreviewed`, which is the
+  // one flag pill whose tooltip had no definition of its own to point at.
+  store.upsertPipelineEvent({
+    sessionId: LABELLED,
+    uuid: "gate-floor-83",
+    toolUseId: "tu-gate-floor-83",
+    seq: 0,
+    timestamp: "2026-08-13T11:40:00.000Z",
+    project: LINKED_REPO,
+    kind: "gate-review-floor",
+    prNumber: null,
+    repo: LINKED_REPO,
+    quote: "review floor: reviewed by the code-reviewer agent, empirical pass included",
+    markersVersion: 5,
+  });
+  merge({ sessionId: LABELLED, at: "2026-08-13T11:45:00.000Z", prNumber: FLOORED_PR });
+}

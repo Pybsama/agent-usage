@@ -170,14 +170,15 @@ describe("the phone layout (portrait, <= 560px)", () => {
   });
 
   test("560px is the one phone breakpoint, not a drifting family of them", () => {
-    // Five blocks share it today (.sheet-stats, .limits-panel, .sp-palette,
-    // the Pipeline page's census grid, and the layout above). A sixth written
-    // at 600 or 480 would put two phone layouts in play at widths between them,
-    // which is the kind of thing only a real device catches — so the count is
-    // allowed to grow at THIS width and the width list is not.
+    // Six blocks share it today (.sheet-stats, .limits-panel, .sp-palette, the
+    // Pipeline page's census grid, the Plans page's facet chips, and the layout
+    // above). A seventh written at 600 or 480 would put two phone layouts in
+    // play at widths between them, which is the kind of thing only a real
+    // device catches — so the count is allowed to grow at THIS width and the
+    // width list is not.
     const widths = [...RULES.matchAll(/@media\s*\(max-width:\s*(\d+)px\)/g)].map((m) => m[1]);
     expect([...new Set(widths)].sort()).toEqual(["1100", "560", "820"]);
-    expect(phoneBlocks.length).toBe(5);
+    expect(phoneBlocks.length).toBe(6);
   });
 
   test("the JS half of the breakpoint is the sheet's own query, character for character", () => {
@@ -1141,6 +1142,96 @@ describe("the plan pill inks clear the text contrast floor in BOTH themes", () =
       }
     }
     expect(under).toEqual([]);
+  });
+
+  /** `color-mix(in srgb, a <pa>%, b)` — the one function the sheet's inks use. */
+  const mix = (a: string, b: string, pa: number): string => {
+    const chan = (hex: string, i: number): number => parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16);
+    return (
+      "#" +
+      [0, 1, 2]
+        .map((i) => Math.round(chan(a, i) * pa + chan(b, i) * (1 - pa)).toString(16).padStart(2, "0"))
+        .join("")
+    );
+  };
+
+  test("the plans page's FACET CHIP clears the floor pressed and unpressed", () => {
+    // The chips are the one new ink the plans page adds, and they are not a
+    // token — `.pl-chip` states `color-mix(in srgb, var(--muted) 85%, var(--fg))`
+    // inline, which the token walk above cannot see. That mix is not decoration:
+    // plain --muted measures exactly 4.500:1 on --panel2 in light, which is the
+    // floor itself and not a margin, so the chip label would have been the one
+    // piece of text on the bar sitting on the line. Recomputed here rather than
+    // asserted from a comment, for the reason this whole describe exists.
+    //
+    // BOTH STATES, because they are two different pairs: unpressed is the mix on
+    // --panel2, pressed is --fg on the filled --border. A guard that only knew
+    // the resting state would miss a pressed chip going unreadable, which is the
+    // state the reader is looking AT when they are using the control.
+    const declared = /\.pl-chip \{[^}]*color: color-mix\(in srgb, var\(--muted\) (\d+)%, var\(--fg\)\)/s.exec(
+      STYLE,
+    );
+    expect(declared).not.toBeNull();
+    const share = Number(declared![1]) / 100;
+    // THE PRESSED PAIR IS PARSED TOO, and that is the fix round's correction:
+    // this leg used to hard-code `--fg on --border` from the comment beside the
+    // rule, so changing what `.pl-chip.pl-on` actually paints — either half of
+    // it — left the guard passing on a colour it had never seen. Both halves
+    // now come out of the rule's own declarations, like the resting one.
+    const on = /\.pl-chip\.pl-on \{([^}]*)\}/s.exec(STYLE);
+    expect(on).not.toBeNull();
+    const decl = (body: string, prop: string): string => {
+      const m = new RegExp(`(?:^|;)\\s*${prop}:\\s*var\\(--([a-z0-9-]+)\\)`, "i").exec(body);
+      if (!m) throw new Error(`.pl-chip.pl-on declares no var() ${prop}`);
+      return m[1]!;
+    };
+    const onInk = decl(on![1]!, "color");
+    const onBg = decl(on![1]!, "background");
+    const under: string[] = [];
+    for (const theme of ["dark", "light"] as const) {
+      const rest = contrast(mix(token("muted", theme), token("fg", theme), share), token("panel2", theme));
+      const pressed = contrast(token(onInk, theme), token(onBg, theme));
+      if (rest < 4.5) under.push(`${theme} chip label is ${rest.toFixed(4)}:1 on --panel2`);
+      if (pressed < 4.5) under.push(`${theme} pressed chip is ${pressed.toFixed(4)}:1 on --${onBg}`);
+    }
+    expect(under).toEqual([]);
+    // ...and the mix is really doing the work: --muted alone does NOT clear the
+    // floor in light. Without this leg the test passes with the mix deleted.
+    expect(contrast(token("muted", "light"), token("panel2", "light"))).toBeLessThan(4.5);
+  });
+
+  test("the DISABLED chip is under the floor on purpose, and stays where it was put", () => {
+    // The third state, and the one with an EXEMPTION rather than a floor: WCAG
+    // 1.4.3 does not apply the contrast minimum to text that is part of an
+    // inactive control, and being visibly unavailable is what the state is for.
+    // So this does not assert 4.5 — it asserts the two things the exemption
+    // does not cover, both computed from the sheet rather than read off it:
+    // the text stays legible, and it stays clearly quieter than an ACTIVE chip,
+    // which is the claim the dimming makes.
+    //
+    // THE 1.75 FLOOR IS A MEASURED RUNG, not a standard. At the shipped .45 the
+    // composite is 2.22:1 dark and 1.86:1 light; dimming further to .40 puts
+    // light at 1.72 and fails here. There is no opacity that reaches 4.5 —
+    // .70 is still 2.85 in light — because the box's own background fades with
+    // its text, which is why the exemption is the argument and not a target.
+    //
+    // OPACITY COMPOSITES THE WHOLE BOX, background included, so the ink is not
+    // dimmed against --panel2 but against what --panel2 itself has become over
+    // the page's --bg. Getting that wrong overstates the ratio.
+    const empty = /\.pl-chip-empty \{[^}]*opacity:\s*\.?(\d+)/s.exec(STYLE);
+    expect(empty).not.toBeNull();
+    const alpha = Number(`0.${empty![1]}`);
+    const share = Number(
+      /\.pl-chip \{[^}]*color: color-mix\(in srgb, var\(--muted\) (\d+)%, var\(--fg\)\)/s.exec(STYLE)![1],
+    ) / 100;
+    for (const theme of ["dark", "light"] as const) {
+      const ink = mix(token("muted", theme), token("fg", theme), share);
+      const page = token("bg", theme);
+      const dimmed = contrast(mix(ink, page, alpha), mix(token("panel2", theme), page, alpha));
+      const active = contrast(ink, token("panel2", theme));
+      expect(dimmed).toBeGreaterThan(1.75);
+      expect(dimmed).toBeLessThan(active);
+    }
   });
 
   test("a pill ink is its base token's hue, not a fresh colour", () => {

@@ -3089,6 +3089,130 @@ export const stylesheet = `
     margin-top: 6px; padding: 6px 9px; border-radius: 6px;
     background: var(--warn-bg); color: var(--warn-fg);
   }
+  /* How many rows the chips left. Its own line rather than a tile: it is a fact
+     about the CONTROL, not one of the eight numbers about the corpus, and a
+     ninth tile would have read as one of them. */
+  .pl-showing { font-size: 11.5px; color: var(--muted); margin: 8px 0 0; }
+
+  /* --- THE FACET CHIPS ------------------------------------------------------
+     One row per group, wrapping — and under 560px each group becomes one
+     horizontally scrolling line instead, in the block at the end of this
+     section.
+
+     THAT BLOCK IS NOT A FOURTH WIDTH. 560px is the phone breakpoint this sheet
+     already has, and this is its sixth block; the width list the round-trip
+     guard pins is unchanged, which is what test/stylesheet.test.ts's 5 -> 6
+     count is saying. A breakpoint of the BAR's own is what was rejected:
+     "when do the chips stop fitting" depends on how many the corpus wrote, so
+     there is no width at which it has one answer.
+
+     THE INK IS .log-chip's, deliberately the same declaration rather than a new
+     token: --muted alone measures 4.50:1 on --panel2 in light, which IS the
+     floor, and the mix moves the right way in both themes at once (5.98:1 dark,
+     5.30:1 light — recomputed by test/stylesheet.test.ts, which now walks this
+     mix as well as the pill tokens). The pressed chip is the filled --border
+     the layout buttons, the page tabs and .log-chip.on already use — one look
+     for "this is the one that is on", at 10.96:1 dark / 10.88:1 light. */
+  .pl-facets { display: flex; flex-direction: column; gap: 6px; margin: 12px 0 0; }
+  .pl-fgroup { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .pl-fgroup-l {
+    font-size: 9.5px; text-transform: uppercase; letter-spacing: .05em;
+    color: var(--muted); min-width: 52px;
+  }
+  .pl-chip {
+    font: inherit; font-size: 11px; line-height: 1; padding: 4px 9px;
+    border-radius: 999px; cursor: pointer; background: var(--panel2);
+    border: 1px solid var(--border); flex-shrink: 0;
+    color: color-mix(in srgb, var(--muted) 85%, var(--fg));
+    display: inline-flex; align-items: baseline; gap: 5px;
+  }
+  /* The accent border is the LIGHT theme's half of "this one is on": the filled
+     --border reads as a clear press on dark, and at #d0d7de against a #eaeef2
+     chip it is a shade. The same accent ring .pl-plan.pl-open already uses on
+     this page, so "selected" looks like one thing. */
+  .pl-chip.pl-on {
+    background: var(--border); border-color: var(--accent); color: var(--fg); font-weight: 600;
+  }
+  /* NO OPACITY on the count — the same finding .log-chip carries: .8 over this
+     ink puts it under the floor, and the count is the number the chip exists to
+     state. It inherits the label's colour, which is measured above. */
+  .pl-chip-n { font-variant-numeric: tabular-nums; }
+  /* A chip whose live count is 0 UNDER THE CURRENT SELECTION. Dimmed rather
+     than hidden: the zero is news about the selection, and a bar whose chips
+     came and went as others were pressed would be unreadable.
+
+     IT IS UNDER THE 4.5 FLOOR AND THAT IS DELIBERATE, one rule under a comment
+     rejecting .8 for taking the count under it — the difference being that this
+     chip is DISABLED. WCAG 1.4.3 exempts text that is part of an inactive
+     control from the contrast minimum, and the exemption is the whole point of
+     the state: a disabled control has to be visibly unavailable, which is a
+     legibility claim about the OTHER chips. Measured with the guard in
+     test/stylesheet.test.ts, which recomputes the composite rather than trusting
+     this line: 2.22:1 dark / 1.86:1 light. Opacity fades the box's background
+     with its text, so no value reaches 4.5 anyway (.7 is still 2.85 in light) —
+     the guard holds this between a measured 1.75 floor and the resting ratio
+     instead. */
+  .pl-chip-empty { opacity: .45; cursor: default; }
+  /* The clear button's row. It is ALWAYS in the bar and only sometimes holds
+     the button, so pressing the first chip does not push the whole list down —
+     21px is the chip's own box, measured on the page (11px line-height, 4px
+     padding and a 1px border on each side). */
+  .pl-fclear { display: flex; min-height: 21px; }
+  .pl-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  /* ON A PHONE EACH GROUP IS ONE SCROLLING LINE, not several wrapped ones.
+     Re-measured at 360px on the real corpus after the clear row was reserved
+     (31 chips over 6 groups, the bar's own height read off the page): wrapped
+     it is 391px and the first plan row starts at 1052px — a reader who came to
+     look at plans gets a screen and a half of controls first. One line per
+     group is 183px and the first row starts at 844px, and the group with more
+     chips than the width says so by cutting one in half at the edge. The page
+     itself still never scrolls sideways (scrollWidth 360 = innerWidth 360): the
+     overflow is inside each group's own box, the same thing .pl-sect does for a
+     wide table. */
+  @media (max-width: 560px) {
+    .pl-fgroup { flex-wrap: nowrap; overflow-x: auto; }
+    .pl-fgroup-l { position: sticky; left: 0; background: var(--bg); z-index: 1; }
+  }
+  /* A filtered-out row. Written out even though the UA sheet already does it:
+     the rule is one "display: flex" on .pl-plan away from silently doing
+     nothing, and what it would leave behind is a filter that filters nothing. */
+  .pl-plan[hidden] { display: none; }
+
+  /* --- THE GLOSSARY AFFORDANCE ---------------------------------------------
+     A tooltip nobody knows is there explains nothing. Every derived number on
+     this page carries its definition (src/plansview.ts, planGlossary) and this
+     is what says so: a dotted underline and a help cursor.
+
+     TEXT-DECORATION RATHER THAN A BORDER, because half these sites are table
+     cells and headings where a border-bottom would fight the table's own rules.
+     On the two BLOCK sites — a tile and a row metric — the block takes the
+     cursor and its LABEL takes the underline, since underlining a whole tile
+     would put a line under the number too. */
+  .pl-def {
+    cursor: help; text-decoration: underline dotted; text-underline-offset: 3px;
+    text-decoration-thickness: 1px;
+  }
+  .pl-tile.pl-def, .pl-m.pl-def { text-decoration: none; }
+  .pl-tile.pl-def .pl-tile-l, .pl-m.pl-def .pl-m-l {
+    text-decoration: underline dotted; text-underline-offset: 2px;
+  }
+  /* A CHIP IS THE THIRD BLOCK SITE, and the one that also opts out of the help
+     CURSOR: it is a button, and a cursor saying "hover me for an explanation"
+     over a control whose click filters the page would be a lie about what the
+     click does. The pointer stays, and the mark goes on the count — which is
+     the derived number the definition is about. */
+  .pl-chip.pl-def { text-decoration: none; cursor: pointer; }
+  .pl-chip.pl-def .pl-chip-n {
+    text-decoration: underline dotted; text-underline-offset: 2px;
+  }
+  /* ...and the disabled chip takes its cursor back, since the rule above it
+     matches at the same specificity and would otherwise offer a pointer over a
+     control that cannot be pressed. */
+  .pl-chip.pl-chip-empty { cursor: default; }
+  /* The timeline's own marks are 3-14px boxes: they carry the same tooltips and
+     cannot wear an underline, so the cursor is the whole affordance there. The
+     caption underneath is where those counts are pointable and defined. */
+  .pl-tl-leg, .pl-tl-hand, .pl-tl-tick { cursor: help; }
 
   .pl-rows { display: flex; flex-direction: column; gap: 8px; margin: 14px 0 0; }
   .pl-plan {

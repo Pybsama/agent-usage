@@ -388,22 +388,566 @@ export function otherPlansOf(row: PlanRollupRow): string[] {
   return [...new Set(row.legs.flatMap((l) => l.otherPlans))].sort();
 }
 
+// -------------------------------------------------------------------- the facets
+
+/** One chip: a predicate over a plan row, plus the label and the hash token. */
+export interface PlanFacet {
+  /** `<group>:<value>` — what the hash carries. Unique across every group. */
+  key: string;
+  label: string;
+  test: (row: PlanRollupRow) => boolean;
+  /**
+   * What THIS chip's predicate does that its label cannot say, above the
+   * general definition of the count — the `specific` half of `define()`.
+   *
+   * It is a statement about the PREDICATE, not a definition of a number, which
+   * is why it lives here rather than in `planGlossary`: "rounds" means one
+   * thing on this page and the glossary says it once, but "this chip counts
+   * only the merges whose rounds were stated" is a fact about the filter. The
+   * two chips that narrow harder than their label suggests carry one.
+   */
+  note?: string;
+}
+
+/** One chip row. Chips inside it are OR'd; groups are AND'd — see `planRowMatches`. */
+export interface PlanFacetGroup {
+  key: string;
+  label: string;
+  facets: PlanFacet[];
+}
+
+/** How many repo chips the repo group offers, most merges first. */
+export const PLAN_REPO_FACETS = 8;
+
+/**
+ * The order the status chips take when the corpus writes them.
+ *
+ * The VALUES are data-derived (below) and this only orders them: a plan_status
+ * nobody has heard of still gets a chip, at the end, rather than a row that no
+ * combination of chips can reach. The list is the lifecycle's own order, which
+ * is not alphabetical and is what a reader scans for.
+ */
+const STATUS_ORDER = ["proposed", "ready", "in-flight", "shipped", "blocked", "superseded"];
+
+/** The status chip key for a row — the same normalization the status DOT takes. */
+function statusValue(row: PlanRollupRow): string {
+  return (row.planStatus ?? "").toLowerCase().trim();
+}
+
+/**
+ * The chip rows, built from the payload the page is about to render.
+ *
+ * TWO KINDS OF GROUP, and the split is deliberate. `status`, `repo` and `host`
+ * are DATA-DERIVED — whatever values the corpus actually writes — because a
+ * hard-coded list is a row the chips cannot reach the first time someone writes
+ * a new `plan_status` or lands in a new repo, and nothing would say so. The
+ * other three are FIXED predicates, because "2+ handovers" is a question, not a
+ * value, and no amount of reading the corpus produces it.
+ *
+ * A FIXED CHIP THAT MATCHES NOTHING IN THE WHOLE CORPUS IS DROPPED rather than
+ * shown disabled. It is not a filter — it is a control whose only possible
+ * answer is the empty list — and on a deployment that has never run a campaign,
+ * or never worked a plan on both machines, several of these would be exactly
+ * that. The live counts below are a different thing: a chip that matches nothing
+ * UNDER THE CURRENT SELECTION stays, dimmed, because that zero is news about the
+ * selection rather than about the corpus.
+ */
+export function planFacetGroups(rows: readonly PlanRollupRow[]): PlanFacetGroup[] {
+  const groups: PlanFacetGroup[] = [];
+
+  const statuses = [...new Set(rows.map(statusValue))];
+  statuses.sort((a, b) => {
+    // Unknown values sort after the lifecycle, and "" (no plan_status at all)
+    // after those: it is the absence of an answer, not one of the answers.
+    const rank = (s: string) => (s === "" ? 2 : STATUS_ORDER.includes(s) ? 0 : 1);
+    return rank(a) - rank(b) || STATUS_ORDER.indexOf(a) - STATUS_ORDER.indexOf(b) || a.localeCompare(b);
+  });
+  if (statuses.length > 1) {
+    groups.push({
+      key: "status",
+      label: "status",
+      facets: statuses.map((s) => ({
+        key: `status:${s}`,
+        label: s === "" ? "no status" : s,
+        test: (row: PlanRollupRow) => statusValue(row) === s,
+      })),
+    });
+  }
+
+  const fixed = (key: string, label: string, facets: PlanFacet[]): void => {
+    // See the note above: a chip no row in the corpus can satisfy is not shown.
+    const live = facets.filter((f) => rows.some((r) => f.test(r)));
+    if (live.length) groups.push({ key, label, facets: live });
+  };
+
+  fixed("shape", "shape", [
+    { key: "shape:handover", label: "handed over", test: (r) => r.handovers >= 1 },
+    { key: "shape:handover2", label: "2+ handovers", test: (r) => r.handovers >= 2 },
+    { key: "shape:parallel", label: "parallel sessions", test: (r) => r.concurrentLegs >= 1 },
+    { key: "shape:shared", label: "shared sessions", test: (r) => r.otherPlanLegs >= 1 },
+    { key: "shape:multirepo", label: "multi-repo", test: (r) => new Set(r.prs.map((p) => p.repo)).size > 1 },
+    { key: "shape:multihost", label: "both machines", test: (r) => r.hosts.length > 1 },
+    { key: "shape:campaign", label: "campaign merges", test: (r) => r.prs.some((p) => p.mode === "campaign") },
+  ]);
+
+  // THE ROUNDS CHIPS COUNT STATED ROUNDS ONLY, and that is the plan's own
+  // named risk being honoured rather than shipped: the clustered estimate "has
+  // never been validated against a hand count — do that before it is given a
+  // filter chip that implies precision". It has not been, so the chip does not
+  // imply it. Measured on the production corpus: the ungated chip returned 22
+  // rows for "2+ rounds" and 11 of them took their maximum from an inferred
+  // (`~`) source, i.e. half the answer was the unvalidated estimate.
+  //
+  // `pr.rounds` on a labelled merge, not `rr.labelled`: `rounds` is what the
+  // row's own cell prints, and a chip that disagreed with the number beside it
+  // would be a third answer to the same question.
+  const labelledRounds = (row: PlanRollupRow): number =>
+    row.prs.reduce((a, p) => (p.roundsSource === "labelled" ? Math.max(a, p.rounds) : a), 0);
+  const ROUNDS_NOTE =
+    "Counts only merges whose round count comes from the orchestrator's own ROUND LABELS. " +
+    "A round estimated by clustering verdict times (the `~` in a rounds cell) is left out: " +
+    "that estimate has never been checked against a hand count, and a filter chip would " +
+    "state a precision it does not have.";
+
+  fixed("review", "review", [
+    { key: "review:r2", label: "2+ rounds", test: (r) => labelledRounds(r) >= 2, note: ROUNDS_NOTE },
+    { key: "review:r3", label: "3+ rounds", test: (r) => labelledRounds(r) >= 3, note: ROUNDS_NOTE },
+    // THE ALARM CHIP CARRIES THE PAGE'S OWN GATE. `preStandard` means a missing
+    // review line is no data rather than a violation, and a chip that ignored
+    // that would hand the reader a list of "silently unreviewed" plans the rows
+    // underneath it all render as "no data" — the page disagreeing with its own
+    // filter. The pre-standard rows get their own chip beside it instead.
+    {
+      key: "review:silent",
+      label: "silently unreviewed",
+      test: (r) => !r.preStandard && r.prs.some((p) => p.silentUnreviewed),
+    },
+    // ...and the chip beside it is the rows that HAVE something missing, not
+    // every row from before the standardization. `preStandard` is
+    // `prs.length > 0 && every(…)` (src/plans.ts), so the old
+    // `preStandard && merges > 0` had a dead second clause and matched all 78
+    // pre-standard rows on the production corpus. Only 39 render the `no data`
+    // pill this chip's label names (most of the other 39 are fully reviewed;
+    // a handful carry a warn pill or only unconfirmed merges — still not this
+    // pill). What the reader asked for by pressing it is the 39 that do.
+    {
+      key: "review:nodata",
+      label: "review — no data",
+      test: (r) => r.preStandard && r.prs.some((p) => p.silentUnreviewed),
+      note:
+        "Plans carrying a merge with no review evidence, ALL of whose merges landed before " +
+        "the gate phrases were standardized — so the absence is no data rather than the " +
+        "alarm. A pre-standard plan whose merges were reviewed is not in it.",
+    },
+    // THE SAME GATE, and it was missing here: on the production corpus 45 of
+    // 45 matches were pre-standard rows, where the empirical pass did not yet
+    // exist to be claimed. The chip was reporting the absence of a rule as a
+    // breach of it — this page's founding misreading, in the one place the
+    // gate had not been applied. (It leaves the chip matching nothing on
+    // today's corpus, so the bar drops it, which is the correct answer: every
+    // merge landing since the standardization does claim one.)
+    {
+      key: "review:noempirical",
+      label: "no empirical pass",
+      test: (r) => !r.preStandard && r.merges > 0 && !r.prs.some((p) => p.empirical),
+      note:
+        "Plans whose merges all landed AFTER the gate phrases were standardized, and none " +
+        "of which claimed the empirical pass. Pre-standard plans are excluded: the pass was " +
+        "not mandated then, so its absence there is no data rather than a deficiency.",
+    },
+  ]);
+
+  fixed("activity", "activity", [
+    { key: "activity:landed", label: "has landed PRs", test: (r) => r.landed > 0 },
+    { key: "activity:backlog", label: "never started", test: (r) => r.backlog },
+    { key: "activity:unconfirmed", label: "merge unconfirmed", test: (r) => r.mergeUnconfirmed > 0 },
+    { key: "activity:slate", label: "has a slate", test: (r) => r.slate.length > 0 },
+  ]);
+
+  // The repo chips are the corpus's own, capped: the production ledger names
+  // 14 repo keys and a phone cannot hold that row.
+  //
+  // RANKED BY THE NUMBER THE CHIP SHOWS — plan ROWS, which is what every chip
+  // on this bar counts — and not by merge EVENTS, which is what it used to
+  // rank by. The two orders disagree on the real corpus (`/private/tmp` has 3
+  // merges from 1 plan, `yggdrasil` 2 from 2), so the bar was sorted by a
+  // number it does not print and read as mis-sorted by the one it does.
+  //
+  // THE CAP HAS A COST AND IT IS STATED RATHER THAN SOFTENED: this group,
+  // unlike `status` and `host`, does NOT reach every row. 4 merge-bearing rows
+  // on the production corpus are reachable by no repo chip (it was 5 under the
+  // merge ranking) — see docs/dashboard.md, where the data-derived claim is
+  // scoped to the two groups that really are complete.
+  const repoCounts = new Map<string, number>();
+  for (const r of rows) {
+    for (const repo of new Set(r.prs.map((pr) => pr.repo))) {
+      repoCounts.set(repo, (repoCounts.get(repo) ?? 0) + 1);
+    }
+  }
+  const repos = [...repoCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, PLAN_REPO_FACETS);
+  if (repos.length > 1) {
+    groups.push({
+      key: "repo",
+      label: "repo",
+      facets: repos.map(([repo]) => ({
+        key: `repo:${repo}`,
+        label: projectLabel(repo),
+        test: (row: PlanRollupRow) => row.prs.some((p) => p.repo === repo),
+      })),
+    });
+  }
+
+  const hosts = [...new Set(rows.flatMap((r) => r.hosts))].sort();
+  if (hosts.length > 1) {
+    groups.push({
+      key: "host",
+      label: "host",
+      facets: hosts.map((h) => ({
+        key: `host:${h}`,
+        label: h,
+        test: (row: PlanRollupRow) => row.hosts.includes(h),
+      })),
+    });
+  }
+
+  return groups;
+}
+
+/**
+ * Does this row survive the selection? OR within a group, AND across groups.
+ *
+ * The shape a reader expects from a faceted list, and the reason "shipped +
+ * blocked" returns both rather than nothing: two chips in one group are two
+ * answers to the same question. Two chips in DIFFERENT groups are two
+ * questions, and both have to hold.
+ *
+ * A KEY NO GROUP OFFERS IS IGNORED, not treated as a filter that matches
+ * nothing. Hashes are links people keep: a chip dropped from the bar (a repo
+ * that fell out of the top eight, a plan_status nothing writes any more) would
+ * otherwise turn every saved link naming it into a permanently empty page.
+ */
+export function planRowMatches(
+  row: PlanRollupRow,
+  groups: readonly PlanFacetGroup[],
+  selected: ReadonlySet<string>,
+): boolean {
+  for (const group of groups) {
+    const active = group.facets.filter((f) => selected.has(f.key));
+    if (!active.length) continue;
+    if (!active.some((f) => f.test(row))) return false;
+  }
+  return true;
+}
+
+/** The rows the selection leaves, in the order they came in. */
+export function planRowsMatching(
+  rows: readonly PlanRollupRow[],
+  groups: readonly PlanFacetGroup[],
+  selected: ReadonlySet<string>,
+): PlanRollupRow[] {
+  return rows.filter((row) => planRowMatches(row, groups, selected));
+}
+
+/**
+ * The number on each chip: how many rows it would leave, given the OTHER
+ * groups' current selection.
+ *
+ * ITS OWN GROUP IS EXCLUDED FROM THE BASE, and that is the whole design. A count
+ * computed under the full selection would read 0 on every unpressed chip in a
+ * group that has one pressed — "shipped" pressed, and "blocked" reading 0 when
+ * pressing it would show 6 more rows.
+ *
+ * WHAT THE NUMBER PROMISES DEPENDS ON THE GROUP, and the two readings are not
+ * the same sentence — the earlier version of this block claimed only the first
+ * and was wrong about half the chips on the bar:
+ *
+ *   * A chip in a group with NOTHING pressed narrows, so its count is the size
+ *     of the list a click would land on: an intersection preview.
+ *   * A chip in a group that already has one pressed is an ALTERNATIVE, because
+ *     chips inside a group are OR'd. Clicking it ADDS its rows to what is on
+ *     screen — pressing `blocked` (6) beside a pressed `shipped` (110) leaves
+ *     116, not 6.
+ *
+ * Both readings come out of the same base for the same reason: the group being
+ * counted is the one group left out of it. `docs/dashboard.md` says this in the
+ * same two halves.
+ */
+export function planFacetCounts(
+  rows: readonly PlanRollupRow[],
+  groups: readonly PlanFacetGroup[],
+  selected: ReadonlySet<string>,
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const group of groups) {
+    const others = groups.filter((g) => g.key !== group.key);
+    const base = rows.filter((row) => planRowMatches(row, others, selected));
+    for (const facet of group.facets) counts.set(facet.key, base.filter((r) => facet.test(r)).length);
+  }
+  return counts;
+}
+
+// ------------------------------------------------------------------- the hash
+
+/** The route this page lives on. The facets are its query. */
+export const PLANS_HASH = "#/plans";
+
+/**
+ * The selection as a URL — a view of this page is a link.
+ *
+ * ONE PARAM, `f`, holding the pressed chip keys comma-separated and sorted:
+ * `#/plans?f=repo%3Amuninn,status%3Ashipped`. Sorted so the same view is the
+ * same string (two readers who pressed the same two chips in the other order
+ * send each other the same link), and each key percent-encoded so a repo key
+ * with a slash or a comma in it cannot forge a second key. `webclient.ts`
+ * matches this route by PREFIX for exactly this reason.
+ */
+export function planFacetHash(selected: ReadonlySet<string>): string {
+  const keys = [...selected].sort();
+  return keys.length ? `${PLANS_HASH}?f=${keys.map(encodeURIComponent).join(",")}` : PLANS_HASH;
+}
+
+/**
+ * The selection a hash carries. Never throws.
+ *
+ * HAND-PARSED RATHER THAN `URLSearchParams`, which is not pedantry: that class
+ * decodes the value before this code can split it, so a `%2C` inside a key —
+ * exactly what the encoder writes to keep a comma out of the separator —
+ * becomes a separator on the way back. Split first, decode second.
+ *
+ * A malformed escape (`%zz`, from a hand-edited or truncated URL) makes
+ * `decodeURIComponent` throw, and the throw would be on the render path of the
+ * whole page: an unreadable token is dropped instead.
+ */
+export function planFacetSelection(hash: string): Set<string> {
+  const q = hash.indexOf("?");
+  if (q < 0) return new Set();
+  const out = new Set<string>();
+  for (const part of hash.slice(q + 1).split("&")) {
+    const eq = part.indexOf("=");
+    if (eq < 0 || part.slice(0, eq) !== "f") continue;
+    for (const token of part.slice(eq + 1).split(",")) {
+      if (!token) continue;
+      try {
+        out.add(decodeURIComponent(token));
+      } catch {
+        // Unreadable token, readable page.
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- the glossary
+
+/** Every derived number this page can define. See `planGlossary`. */
+export type PlanTerm =
+  | "showing"
+  | "chipCount"
+  | "plans"
+  | "executed"
+  | "backlog"
+  | "legs"
+  | "handovers"
+  | "landed"
+  | "findings"
+  | "cost"
+  | "rounds"
+  | "active"
+  | "silent"
+  | "silentNoData"
+  | "unreviewed"
+  | "empirical"
+  | "shared"
+  | "census"
+  | "handoverGap"
+  | "parallel"
+  | "slate"
+  | "unconfirmed"
+  | "merges"
+  | "lastRun";
+
+/**
+ * What every derived number on this page MEANS, in one place.
+ *
+ * WRITTEN BECAUSE `findings` WAS READ AS "DEFECTS IN THE CODE" ON FIRST SIGHT,
+ * and it is not: it is what the reviewers SAID, summed across a fan-out, not
+ * deduped and not adjudicated — so it scales with how wide the fan-out was at
+ * least as much as with how bad the code was, and a 0 means "found little OR
+ * did not say". A number whose name is a plain English word is exactly the kind
+ * that gets read as its plain English meaning, so every one of them on this
+ * page carries its definition and a visible mark that there is one to read.
+ *
+ * ONE OBJECT, not a title string at each site: the same number is on a tile, on
+ * a row and in a section heading, and three hand-written tooltips are three
+ * definitions that drift. It is a FUNCTION because two of the definitions quote
+ * the payload's own constants — the clustering gap and the standardization date
+ * — and a definition that hard-codes a number the server can change is the
+ * failure this page's `windowCaveat` note already had once.
+ */
+export function planGlossary(
+  payload: Pick<PlansPayload, "roundGapMin" | "rulesStandardizedDate">,
+): Record<PlanTerm, string> {
+  return {
+    showing:
+      "How many plan rows the chips leave, out of every plan file in the directory. " +
+      "Chips inside one group are OR'd; different groups are AND'd.",
+    chipCount:
+      "How many plan rows this chip would show, counted under the OTHER groups' current " +
+      "selection — its own group is deliberately left out of that base, or every unpressed " +
+      "chip beside a pressed one would read 0 while pressing it showed rows. What the " +
+      "number promises depends on where it is: in a group with nothing pressed it is the " +
+      "list a click lands on, but in a group that already has a chip pressed it is an " +
+      "ALTERNATIVE — chips inside one group are OR'd, so clicking it adds those rows to " +
+      "what is on screen rather than narrowing to them.",
+    plans:
+      "Plan documents in the mimir plan directory, matching the chips above — including " +
+      "the ones no session has executed yet.",
+    executed: "Plans at least one attributed session has worked. The rest are the backlog.",
+    backlog:
+      "Plans no session has executed. They are still rows: what has NOT been started is " +
+      "half of what this page answers. They report no cost and no hours rather than a " +
+      "measured zero.",
+    legs:
+      "Sessions that worked these plans, oldest first. A plan built across two handovers " +
+      "has three legs. A session that also worked another plan is counted once, here.",
+    handovers:
+      "Boundaries where work stopped in one session and resumed in a new one. Sessions " +
+      "that ran BESIDE each other are parallel, not handovers, and are counted separately.",
+    landed:
+      "Merges the ledger attributes to this plan and saw land. A merge the ledger saw " +
+      "commanded but never confirmed is counted apart, and a squash message composed with " +
+      "nothing landing is not counted at all.",
+    findings:
+      "Issues the REVIEWERS REPORTED, summed across every verdict on every merge of this " +
+      "plan. Three things it is not: (1) not confirmed-real — a finding later judged wrong " +
+      "or waived still counts; (2) not deduped across finders — a five-finder fan-out that " +
+      "all flag one bug reports it five times, so this grows with the width of the fan-out " +
+      "as much as with the state of the code; (3) not a cleanliness signal when low — a " +
+      "verdict with no parseable count contributes 0, so 0 means 'found little OR did not " +
+      "say'. To ask whether it was reviewed at all, read the review marks instead.",
+    cost:
+      "The full token cost of every session attributed to this plan — main loop and every " +
+      "subagent, priced from the static table. Not just the implementation: planning and " +
+      "review legs are in it. A session that also worked another plan is charged once, " +
+      "here, because the join gives a session to exactly one plan.",
+    rounds:
+      "The most review ROUNDS any single merge of this plan needed. A round is one WAVE of " +
+      "reviewers — a five-finder fan-out is round 1, sending the PR back after fixes is " +
+      "round 2. Taken from the orchestrator's own round labels where they exist; where they " +
+      "do not, ESTIMATED by clustering verdict times more than " +
+      `${payload.roundGapMin} min apart and marked "~". That estimate has never been ` +
+      'checked against a hand count. A "?" means the merge was reviewed but nothing named ' +
+      "a round: at least one.",
+    active:
+      "The sessions' own wall-clock, summed — NOT the calendar span. A plan handed over " +
+      "across three days can be six hours active. Overlapping legs are summed as they ran, " +
+      "so a plan with parallel sessions can be active for longer than it lasted.",
+    silent:
+      "Merges that landed with no review evidence AND no stated review floor in any form. " +
+      "The alarm this ledger exists to raise, and the one number here that must never be " +
+      "wrong in the quiet direction. A count, never a share.",
+    silentNoData:
+      "Merges with no stated review floor, all of them landing before " +
+      `${payload.rulesStandardizedDate}, when the gate phrases were standardized. Before ` +
+      "that date a missing gate line is NO DATA, not a violation — the phrase the extractor " +
+      "looks for did not exist yet — which is why this is not rendered as the alarm.",
+    unreviewed:
+      "Merges that landed with nothing this extractor can see as a review — no verdict, no " +
+      "typed `/code-review` — but whose session DID state a review floor somewhere. NOT the " +
+      "alarm, and the distinction is the point: the claim was made and only the evidence is " +
+      "missing. The alarm is the case beside it, where neither exists.",
+    empirical:
+      "A reviewer's verdict claimed the mandated empirical pass — that the changed code was " +
+      "executed against real data, not merely typechecked and unit-tested. It is the " +
+      "reviewer's CLAIM, recorded, not a check that the pass happened. Only merges landing " +
+      `after ${payload.rulesStandardizedDate} were asked for one, so its absence on a plan ` +
+      "whose merges all predate that is no data rather than a miss. (A `no empirical pass` " +
+      "chip exists but counts only post-standardization rows, and the bar drops it while " +
+      "nothing matches — zero rows on the corpus this was measured on.)",
+    shared:
+      "Legs whose session also referenced another plan often enough to clear the same " +
+      "threshold this plan was joined on. The join gives each session to exactly one plan, " +
+      "so these are the legs whose hours and money were not spent on this plan alone. A " +
+      "count of legs, never a split of the cost — the join does not know how it divided.",
+    census:
+      "Subagent dispatches folded by agent type, with what they cost. It covers this plan's " +
+      "MERGE-BEARING legs only — the heading says how many of the plan's legs that is — so " +
+      "it is not the whole plan's dispatch history.",
+    handoverGap:
+      "How long the work sat between one session stopping and the next resuming. Measured " +
+      "from the last usage row of the earlier leg to the first of the later one, so an idle " +
+      "editor and a night's sleep look the same to it.",
+    parallel:
+      "This leg's session overlapped in time with one ahead of it. Parallel work is not a " +
+      "handover: no time passed between them, and both are counted on the row.",
+    slate:
+      "The PR ordinals the plan file's own slate names, beside the count of merges that " +
+      "landed. It COUNTS; it does not identify which merge is which step unless the pairing " +
+      "is provable — ordinals exactly 1..n, no more merges than steps, and every merge " +
+      "landed. Anything else and the position of a merge says nothing about its step.",
+    unconfirmed:
+      "The ledger saw the merge command but never a confirmation that it landed. Counted " +
+      "apart from the landed merges rather than assumed either way.",
+    merges:
+      "Every merge the ledger attributes to this plan, landed or not — the landed ones, " +
+      "and the ones whose confirmation never arrived.",
+    lastRun:
+      "When the most recent session attributed to this plan last emitted a usage row. A " +
+      "plan nothing has executed has none, and sorts into its own tier at the bottom.",
+  };
+}
+
+/**
+ * Mark a node as carrying a definition: the tooltip AND the visible affordance.
+ *
+ * BOTH, ALWAYS, from one call — which is the point of the helper. A tooltip
+ * nobody knows is there explains nothing, and the sheet's `.pl-def` is what
+ * says it is there (a dotted underline and a help cursor). Two separate steps
+ * would eventually ship one without the other, and the one that goes missing is
+ * always the mark, because the author already knows the tooltip is there.
+ *
+ * A site with something SPECIFIC to say keeps it, above the definition: the
+ * shared pill names the other plans, the rounds cell names which source that
+ * number came from. The general definition follows a blank line.
+ */
+function define<T extends HTMLElement>(node: T, definition: string, specific = ""): T {
+  node.setAttribute("title", specific ? `${specific}\n\n${definition}` : definition);
+  node.classList.add("pl-def");
+  return node;
+}
+
 // ----------------------------------------------------------------- the painting
+
+/** What the painters below carry: the payload, and its glossary built once. */
+interface PlanCtx {
+  payload: PlansPayload;
+  g: Record<PlanTerm, string>;
+}
 
 function pill(text: string, cls = "", title = ""): HTMLElement {
   return el("span", { class: `pl-pill${cls ? ` ${cls}` : ""}`, ...(title ? { title } : {}) }, text);
 }
 
-function metric(value: string, label: string, cls = ""): HTMLElement {
-  return el(
-    "div",
-    { class: `pl-m${cls ? ` ${cls}` : ""}` },
-    el("div", { class: "pl-m-v" }, value),
-    el("div", { class: "pl-m-l" }, label),
+/** A pill whose number has a definition — the pill, plus the mark that says so. */
+function definedPill(text: string, cls: string, definition: string, specific = ""): HTMLElement {
+  return define(pill(text, cls), definition, specific);
+}
+
+function metric(value: string, label: string, definition: string, cls = ""): HTMLElement {
+  return define(
+    el(
+      "div",
+      { class: `pl-m${cls ? ` ${cls}` : ""}` },
+      el("div", { class: "pl-m-v" }, value),
+      el("div", { class: "pl-m-l" }, label),
+    ),
+    definition,
   );
 }
 
-function timelineNode(row: PlanRollupRow): HTMLElement {
+function timelineNode(row: PlanRollupRow, g: Record<PlanTerm, string>): HTMLElement {
   const tl = planTimeline(row);
   const box = el("div", { class: "pl-tl" }, el("div", { class: "pl-tl-track" }));
   if (!tl.bars.length) {
@@ -419,11 +963,14 @@ function timelineNode(row: PlanRollupRow): HTMLElement {
   // Rules FIRST, so a leg bar always paints over its own edge of the gap.
   for (const h of tl.handovers) {
     box.append(
-      el("div", {
-        class: "pl-tl-hand",
-        style: `left:${h.left.toFixed(3)}%;width:${h.width.toFixed(3)}%`,
-        title: h.title,
-      }),
+      define(
+        el("div", {
+          class: "pl-tl-hand",
+          style: `left:${h.left.toFixed(3)}%;width:${h.width.toFixed(3)}%`,
+        }),
+        g.handoverGap,
+        h.title,
+      ),
     );
   }
   for (const b of tl.bars) {
@@ -453,11 +1000,18 @@ function timelineNode(row: PlanRollupRow): HTMLElement {
       "div",
       { class: "pl-tl-cap" },
       el("span", {}, tl.from ? ymd(new Date(tl.from)) : "—"),
-      el(
-        "span",
-        {},
-        `${row.legs.length} leg${row.legs.length === 1 ? "" : "s"} · ` +
-          `${row.handovers} handover${row.handovers === 1 ? "" : "s"}${parallel}`,
+      // THE CAPTION IS WHERE THE AXIS'S NUMBERS ARE DEFINED. The bars, the
+      // dotted rules and the ticks each carry their own tooltip, but a 3px mark
+      // cannot wear a dotted underline — so the counts underneath them are the
+      // pointable version, and they carry the definitions of all three.
+      define(
+        el(
+          "span",
+          {},
+          `${row.legs.length} leg${row.legs.length === 1 ? "" : "s"} · ` +
+            `${row.handovers} handover${row.handovers === 1 ? "" : "s"}${parallel}`,
+        ),
+        `${g.legs}\n\n${g.handovers}${row.concurrentLegs ? `\n\n${g.parallel}` : ""}`,
       ),
       el("span", {}, tl.to ? ymd(new Date(tl.to)) : "—"),
     ),
@@ -465,7 +1019,7 @@ function timelineNode(row: PlanRollupRow): HTMLElement {
   return box;
 }
 
-function legsTable(row: PlanRollupRow): HTMLElement {
+function legsTable(row: PlanRollupRow, g: Record<PlanTerm, string>): HTMLElement {
   if (!row.legs.length) return el("div", { class: "pl-empty" }, "Never executed.");
   const body = el("tbody", {});
   for (const leg of row.legs) {
@@ -476,10 +1030,13 @@ function legsTable(row: PlanRollupRow): HTMLElement {
         el(
           "tr",
           { class: "pl-note-row" },
-          el(
-            "td",
-            { class: "pl-note", colspan: "6" },
-            `↳ handover — ${planDuration(leg.gapHours)} gap, work resumed in a new session`,
+          define(
+            el(
+              "td",
+              { class: "pl-note", colspan: "6" },
+              `↳ handover — ${planDuration(leg.gapHours)} gap, work resumed in a new session`,
+            ),
+            g.handoverGap,
           ),
         ),
       );
@@ -488,18 +1045,18 @@ function legsTable(row: PlanRollupRow): HTMLElement {
         el(
           "tr",
           { class: "pl-note-row" },
-          el("td", { class: "pl-note pl-note-par", colspan: "6" }, "↳ ran in parallel with the leg above"),
+          define(
+            el("td", { class: "pl-note pl-note-par", colspan: "6" }, "↳ ran in parallel with the leg above"),
+            g.parallel,
+          ),
         ),
       );
     }
     const shared = leg.otherPlans.length
-      ? el(
-          "span",
-          {
-            class: "pl-pill pl-violet",
-            title: `This session also referenced: ${leg.otherPlans.join(", ")}`,
-          },
-          "shared",
+      ? define(
+          el("span", { class: "pl-pill pl-violet" }, "shared"),
+          g.shared,
+          `This session also referenced: ${leg.otherPlans.join(", ")}`,
         )
       : null;
     const who = el("td", { class: "pl-trunc", title: leg.title ?? leg.sessionId }, leg.title ?? leg.sessionId);
@@ -544,8 +1101,8 @@ function legsTable(row: PlanRollupRow): HTMLElement {
         el("th", {}, "role"),
         el("th", {}, "session"),
         el("th", {}, "host · project"),
-        el("th", { class: "pl-r" }, "dur"),
-        el("th", { class: "pl-r" }, "PRs · cost"),
+        define(el("th", { class: "pl-r" }, "dur"), g.active),
+        define(el("th", { class: "pl-r" }, "PRs · cost"), `${g.landed}\n\n${g.cost}`),
       ),
     ),
     body,
@@ -567,7 +1124,9 @@ function prCell(pr: PlanRollupPr): HTMLElement {
   return el("td", {}, el("a", { href: pr.url, target: "_blank", rel: "noopener" }, label));
 }
 
-function prsTable(row: PlanRollupRow, roundGapMin: number): HTMLElement {
+function prsTable(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
+  const { g } = ctx;
+  const roundGapMin = ctx.payload.roundGapMin;
   if (!row.prs.length) {
     return el("div", { class: "pl-empty" }, "No merge in the ledger names this plan.");
   }
@@ -581,20 +1140,23 @@ function prsTable(row: PlanRollupRow, roundGapMin: number): HTMLElement {
     const flags: (HTMLElement | string)[] = [];
     if (pr.silentUnreviewed) {
       flags.push(
-        pill(
+        definedPill(
           row.preStandard ? "no data" : "silent",
           row.preStandard ? "" : "pl-bad",
-          row.preStandard
-            ? "This merge predates the gate-phrase standardization: no stated floor is no data."
-            : "Landed with no review evidence and no stated floor.",
+          row.preStandard ? g.silentNoData : g.silent,
         ),
       );
     } else if (pr.unreviewed) {
-      flags.push(pill("unreviewed", "pl-warn"));
+      // ITS OWN DEFINITION, not the alarm's. This pill used to carry `silent`
+      // — "no review evidence AND no stated review floor" — underneath its own
+      // sentence saying this is NOT that case, so the tooltip contradicted its
+      // first line. A definition that argues with the text above it is worse
+      // than no definition.
+      flags.push(definedPill("unreviewed", "pl-warn", g.unreviewed));
     }
-    if (pr.empirical) flags.push(pill("empirical", "pl-ok", "a verdict claimed the mandated empirical pass"));
+    if (pr.empirical) flags.push(definedPill("empirical", "pl-ok", g.empirical));
     if (pr.state !== "merged") {
-      flags.push(pill(pr.state, "", "the ledger saw the merge command but never a confirmation"));
+      flags.push(definedPill(pr.state, "", g.unconfirmed));
     }
     body.append(
       el(
@@ -605,22 +1167,23 @@ function prsTable(row: PlanRollupRow, roundGapMin: number): HTMLElement {
           ? [el("td", { class: "pl-trunc", title: pr.subject ?? "" }, pr.subject ?? "—")]
           : []),
         el("td", { class: "pl-r" }, `L${pr.legIndex}`),
-        el(
-          "td",
-          {
-            class: "pl-r",
-            title:
-              pr.roundsSource === "labelled"
-                ? "from the orchestrator's own round labels"
-                : pr.roundsSource === "inferred"
-                  ? `inferred by clustering verdict times more than ${roundGapMin} min apart`
-                  : pr.roundsSource === "assumed"
-                    ? "reviewed, but nothing named a round — at least one"
-                    : "no reviewer evidence",
-          },
-          `${pr.rounds}${pr.roundsSource === "inferred" ? "~" : pr.roundsSource === "assumed" ? "?" : ""}`,
+        define(
+          el(
+            "td",
+            { class: "pl-r" },
+            `${pr.rounds}${pr.roundsSource === "inferred" ? "~" : pr.roundsSource === "assumed" ? "?" : ""}`,
+          ),
+          g.rounds,
+          pr.roundsSource === "labelled"
+            ? "From the orchestrator's own round labels — this one is stated, not estimated."
+            : pr.roundsSource === "inferred"
+              ? `An ESTIMATE: verdict times more than ${roundGapMin} min apart were clustered ` +
+                "into rounds. Nothing in the transcript named these rounds."
+              : pr.roundsSource === "assumed"
+                ? "Reviewed, but nothing named a round — so this is a floor of one, not a count."
+                : "No reviewer evidence at all.",
         ),
-        el("td", { class: "pl-r" }, pr.findings ? String(pr.findings) : "—"),
+        define(el("td", { class: "pl-r" }, pr.findings ? String(pr.findings) : "—"), g.findings),
         el("td", {}, ...(flags.length ? interleave(flags) : ["—"])),
       ),
     );
@@ -637,8 +1200,8 @@ function prsTable(row: PlanRollupRow, roundGapMin: number): HTMLElement {
         el("th", {}, "PR"),
         ...(anySubject ? [el("th", {}, "subject")] : []),
         el("th", { class: "pl-r" }, "leg"),
-        el("th", { class: "pl-r", title: "review rounds; ~ inferred from verdict timing, ? assumed" }, "rnd"),
-        el("th", { class: "pl-r" }, "find"),
+        define(el("th", { class: "pl-r" }, "rnd"), g.rounds),
+        define(el("th", { class: "pl-r" }, "find"), g.findings),
         el("th", {}, "flags"),
       ),
     ),
@@ -703,7 +1266,7 @@ function slatePairs1To1(row: PlanRollupRow): boolean {
  * differ, because a `merge-unconfirmed` is not a landed PR. Both are on the
  * heading now, named apart.
  */
-function slateNode(row: PlanRollupRow): HTMLElement | null {
+function slateNode(row: PlanRollupRow, g: Record<PlanTerm, string>): HTMLElement | null {
   if (!row.slate.length) return null;
   const identified = slatePairs1To1(row);
   const steps = el("div", { class: "pl-steps" });
@@ -736,19 +1299,23 @@ function slateNode(row: PlanRollupRow): HTMLElement | null {
   return el(
     "div",
     { class: "pl-sect" },
-    el(
-      "h3",
-      {},
-      `Plan slate — ${row.slate.length} step${row.slate.length === 1 ? "" : "s"}, ` +
-        `${row.landed} landed` +
-        (row.mergeUnconfirmed ? `, ${row.mergeUnconfirmed} unconfirmed` : "") +
-        (extra > 0 ? `, ${extra} beyond the slate` : ""),
+    define(
+      el(
+        "h3",
+        {},
+        `Plan slate — ${row.slate.length} step${row.slate.length === 1 ? "" : "s"}, ` +
+          `${row.landed} landed` +
+          (row.mergeUnconfirmed ? `, ${row.mergeUnconfirmed} unconfirmed` : "") +
+          (extra > 0 ? `, ${extra} beyond the slate` : ""),
+      ),
+      `${g.slate}\n\n${g.landed}${row.mergeUnconfirmed ? `\n\n${g.unconfirmed}` : ""}`,
     ),
     steps,
   );
 }
 
-function detailNode(row: PlanRollupRow, payload: PlansPayload): HTMLElement {
+function detailNode(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
+  const { g } = ctx;
   const body = el("div", { class: "pl-body" });
   if (row.statusNote) body.append(el("div", { class: "pl-note-block" }, row.statusNote));
   body.append(
@@ -758,23 +1325,26 @@ function detailNode(row: PlanRollupRow, payload: PlansPayload): HTMLElement {
       el(
         "div",
         { class: "pl-sect" },
-        el(
-          "h3",
-          {},
-          `Legs — ${row.legs.length} session${row.legs.length === 1 ? "" : "s"}, ` +
-            `${row.handovers} handover${row.handovers === 1 ? "" : "s"}`,
+        define(
+          el(
+            "h3",
+            {},
+            `Legs — ${row.legs.length} session${row.legs.length === 1 ? "" : "s"}, ` +
+              `${row.handovers} handover${row.handovers === 1 ? "" : "s"}`,
+          ),
+          `${g.legs}\n\n${g.handovers}`,
         ),
-        legsTable(row),
+        legsTable(row, g),
       ),
       el(
         "div",
         { class: "pl-sect" },
-        el("h3", {}, `Merges — ${row.prs.length}`),
-        prsTable(row, payload.roundGapMin),
+        define(el("h3", {}, `Merges — ${row.prs.length}`), g.merges),
+        prsTable(row, ctx),
       ),
     ),
   );
-  const slate = slateNode(row);
+  const slate = slateNode(row, g);
   if (slate) body.append(slate);
   // The census is the per-agent-type dispatch fold, and it covers the plan's
   // MERGE-BEARING legs alone (`censusScope`) — so it says which legs, always.
@@ -783,19 +1353,23 @@ function detailNode(row: PlanRollupRow, payload: PlansPayload): HTMLElement {
       el(
         "div",
         { class: "pl-sect" },
-        el(
-          "h3",
-          {},
-          `Dispatches — ${row.censusLegs} of ${row.legs.length} leg${row.legs.length === 1 ? "" : "s"} ` +
-            "(the merge-bearing ones)",
+        define(
+          el(
+            "h3",
+            {},
+            `Dispatches — ${row.censusLegs} of ${row.legs.length} leg${row.legs.length === 1 ? "" : "s"} ` +
+              "(the merge-bearing ones)",
+          ),
+          g.census,
         ),
         el(
           "div",
           { class: "pl-census" },
           ...row.census.map((c) =>
-            pill(
+            definedPill(
               `${c.agentType} ×${c.dispatches} · ${formatUsd(c.costUSD)}`,
               "",
+              g.census,
               `${formatTokens(c.totalTokens)} tokens · ${c.models.join(", ")}`,
             ),
           ),
@@ -815,7 +1389,8 @@ function detailNode(row: PlanRollupRow, payload: PlansPayload): HTMLElement {
   return body;
 }
 
-function planRowNode(row: PlanRollupRow, payload: PlansPayload): HTMLElement {
+function planRowNode(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
+  const { payload, g } = ctx;
   const article = el("article", {
     class: `pl-plan${row.backlog ? " pl-backlog" : ""}`,
     "data-slug": row.slug,
@@ -857,15 +1432,21 @@ function planRowNode(row: PlanRollupRow, payload: PlansPayload): HTMLElement {
   // start at 1 rather than quietly picking one of the two.
   if (row.slate.length) {
     meta.append(
-      pill(
+      definedPill(
         `${row.slate.length}-step slate` +
           (row.total !== null && row.total !== row.slate.length ? ` (numbered to ${row.total})` : ""),
+        "",
+        g.slate,
       ),
     );
   }
-  meta.append(pill(row.lastAt ? formatRelative(row.lastAt) : "never run"));
-  if (row.handovers) meta.append(pill(`${row.handovers} handover${row.handovers > 1 ? "s" : ""}`, "pl-violet"));
-  if (row.concurrentLegs) meta.append(pill(`${row.concurrentLegs} parallel`, "pl-violet"));
+  meta.append(definedPill(row.lastAt ? formatRelative(row.lastAt) : "never run", "", g.lastRun));
+  if (row.handovers) {
+    meta.append(definedPill(`${row.handovers} handover${row.handovers > 1 ? "s" : ""}`, "pl-violet", g.handovers));
+  }
+  if (row.concurrentLegs) {
+    meta.append(definedPill(`${row.concurrentLegs} parallel`, "pl-violet", g.parallel));
+  }
   // THE SHARED-SESSION MARKER. 39 merge-bearing corpus sessions clear the path
   // threshold on more than one plan and a session is assigned to exactly one of
   // them, so these are the rows whose hours and dollars were not spent on this
@@ -875,17 +1456,26 @@ function planRowNode(row: PlanRollupRow, payload: PlansPayload): HTMLElement {
   const shared = otherPlansOf(row);
   if (shared.length) {
     meta.append(
-      pill(
+      definedPill(
         `${row.otherPlanLegs} shared session${row.otherPlanLegs === 1 ? "" : "s"}`,
         "pl-violet",
-        "A session attributed here also worked, at the same reference threshold: " +
-          `${shared.join(", ")}. Its cost and hours count once, on this plan.`,
+        g.shared,
+        `A session attributed here also worked, at the same reference threshold: ${shared.join(", ")}.`,
       ),
     );
   }
   if (row.hosts.length > 1) meta.append(pill(row.hosts.join(" + ")));
   const mark = reviewMark(row, payload.rulesStandardizedDate);
-  if (mark) meta.append(pill(mark.text, mark.tone === "bad" ? "pl-bad" : "", mark.title));
+  if (mark) {
+    meta.append(
+      definedPill(
+        mark.text,
+        mark.tone === "bad" ? "pl-bad" : "",
+        mark.tone === "bad" ? g.silent : g.silentNoData,
+        mark.title,
+      ),
+    );
+  }
   ident.append(meta);
 
   // A PLAN NOTHING RAN HAS NO MEASURED ZERO. PRs, rounds and findings already
@@ -896,14 +1486,19 @@ function planRowNode(row: PlanRollupRow, payload: PlansPayload): HTMLElement {
   const metrics = el(
     "div",
     { class: "pl-metrics" },
-    metric(row.landed ? String(row.landed) : "—", "PRs"),
-    metric(row.maxRounds ? String(row.maxRounds) : "—", "rounds", row.maxRounds >= 3 ? "pl-hot" : ""),
-    metric(row.findings ? String(row.findings) : "—", "findings"),
-    metric(ran ? formatUsd(row.costUSD) : "—", "cost"),
-    metric(planDuration(ran ? row.activeHours : null), "active"),
+    metric(row.landed ? String(row.landed) : "—", "PRs", g.landed),
+    metric(
+      row.maxRounds ? String(row.maxRounds) : "—",
+      "rounds",
+      g.rounds,
+      row.maxRounds >= 3 ? "pl-hot" : "",
+    ),
+    metric(row.findings ? String(row.findings) : "—", "findings", g.findings),
+    metric(ran ? formatUsd(row.costUSD) : "—", "cost", g.cost),
+    metric(planDuration(ran ? row.activeHours : null), "active", g.active),
   );
 
-  const head = el("div", { class: "pl-head" }, ident, el("div", {}, timelineNode(row)), metrics);
+  const head = el("div", { class: "pl-head" }, ident, el("div", {}, timelineNode(row, g)), metrics);
   article.append(head);
 
   // Expand in place rather than repainting the list: 177 rows is a repaint the
@@ -917,29 +1512,150 @@ function planRowNode(row: PlanRollupRow, payload: PlansPayload): HTMLElement {
       article.classList.remove("pl-open");
       return;
     }
-    detail = detailNode(row, payload);
+    detail = detailNode(row, ctx);
     article.append(detail);
     article.classList.add("pl-open");
   };
   return article;
 }
 
-function tilesNode(payload: PlansPayload): HTMLElement {
-  const t = payload.totals;
-  const tile = (label: string, value: string): HTMLElement =>
-    el("div", { class: "pl-tile" }, el("div", { class: "pl-tile-l" }, label), el("div", { class: "pl-tile-v" }, value));
+/**
+ * The eight headline tiles, summed over the rows CURRENTLY SHOWN.
+ *
+ * NOT `payload.totals`, which is what they used to read — and the difference is
+ * the whole reason the chips can be trusted: a tile that keeps saying "177
+ * plans, $4,000" while the list underneath it holds nine rows is a page
+ * contradicting itself, and the reader has no way to tell which half is
+ * answering their question. With nothing pressed the two agree exactly, and
+ * `test/plansview.test.ts` pins that against the server's own sums — which is
+ * what keeps this fold honest rather than merely consistent.
+ */
+export function planTileTotals(rows: readonly PlanRollupRow[]): {
+  plans: number;
+  executed: number;
+  backlog: number;
+  legs: number;
+  handovers: number;
+  landed: number;
+  findings: number;
+  costUSD: number;
+} {
+  const sum = (f: (r: PlanRollupRow) => number): number => rows.reduce((a, r) => a + f(r), 0);
+  return {
+    plans: rows.length,
+    executed: rows.filter((r) => !r.backlog).length,
+    backlog: rows.filter((r) => r.backlog).length,
+    legs: sum((r) => r.legs.length),
+    handovers: sum((r) => r.handovers),
+    landed: sum((r) => r.landed),
+    findings: sum((r) => r.findings),
+    costUSD: sum((r) => r.costUSD),
+  };
+}
+
+function tilesNode(rows: readonly PlanRollupRow[], g: Record<PlanTerm, string>): HTMLElement {
+  const t = planTileTotals(rows);
+  const tile = (label: string, value: string, definition: string): HTMLElement =>
+    define(
+      el(
+        "div",
+        { class: "pl-tile" },
+        el("div", { class: "pl-tile-l" }, label),
+        el("div", { class: "pl-tile-v" }, value),
+      ),
+      definition,
+    );
   return el(
     "div",
     { class: "pl-tiles" },
-    tile("plans", String(t.plans)),
-    tile("executed", String(t.executed)),
-    tile("backlog", String(t.backlog)),
-    tile("legs", String(t.legs)),
-    tile("handovers", String(t.handovers)),
-    tile("PRs landed", String(t.landed)),
-    tile("findings", String(t.findings)),
-    tile("cost", formatUsd(t.costUSD)),
+    tile("plans", String(t.plans), g.plans),
+    tile("executed", String(t.executed), g.executed),
+    tile("backlog", String(t.backlog), g.backlog),
+    tile("legs", String(t.legs), g.legs),
+    tile("handovers", String(t.handovers), g.handovers),
+    tile("PRs landed", String(t.landed), g.landed),
+    tile("findings", String(t.findings), g.findings),
+    tile("cost", formatUsd(t.costUSD), g.cost),
   );
+}
+
+/**
+ * The chip bar: one row per group, each chip carrying its LIVE count.
+ *
+ * Rebuilt on every paint rather than mutated, because both halves of a chip
+ * change: the pressed state and the number. `onToggle` is the only way state
+ * moves — this function reads the selection and never writes it.
+ */
+function facetsNode(
+  groups: readonly PlanFacetGroup[],
+  counts: ReadonlyMap<string, number>,
+  selected: ReadonlySet<string>,
+  countDefinition: string,
+  showClear: boolean,
+  onToggle: (key: string) => void,
+  onClear: () => void,
+): HTMLElement {
+  const bar = el("div", { class: "pl-facets" });
+  for (const group of groups) {
+    // `data-group` is not decoration: the bar is REBUILT on every toggle, and
+    // it is what lets each group's sideways scroll offset be carried across
+    // the swap (`paint`). Read off the node rather than built into a selector,
+    // for the same reason `data-facet` is.
+    const row = el(
+      "div",
+      { class: "pl-fgroup", "data-group": group.key },
+      el("span", { class: "pl-fgroup-l" }, group.label),
+    );
+    for (const facet of group.facets) {
+      const on = selected.has(facet.key);
+      const n = counts.get(facet.key) ?? 0;
+      // THE COUNT IS A DERIVED NUMBER AND CARRIES ITS DEFINITION, like every
+      // other number on this page — it was the last one that did not, and the
+      // hardest: its base is the OTHER groups' selection, which is the rule
+      // that puts "blocked 6" beside a pressed "shipped". The mark goes on the
+      // NUMBER rather than the button (the sheet opts `.pl-chip` out of the
+      // underline and keeps its pointer cursor): a chip is a control whose
+      // cursor already means "press me", so `help` there would be a lie about
+      // what a click does.
+      const chip = define(
+        el(
+          "button",
+          {
+            type: "button",
+            class: `pl-chip${on ? " pl-on" : ""}${!on && n === 0 ? " pl-chip-empty" : ""}`,
+            "aria-pressed": on ? "true" : "false",
+            "data-facet": facet.key,
+          },
+          el("span", { class: "pl-chip-l" }, facet.label),
+          el("span", { class: "pl-chip-n" }, String(n)),
+        ),
+        countDefinition,
+        facet.note,
+      );
+      // A ZERO-COUNT CHIP IS DISABLED ONLY WHILE IT IS UNPRESSED. Pressing one
+      // can only produce an empty list, so it is a dead control — but the same
+      // chip PRESSED with a count of 0 is the state a reader has to be able to
+      // click their way out of, and disabling it would trap them there with no
+      // control left to clear.
+      if (!on && n === 0) chip.disabled = true;
+      chip.onclick = () => onToggle(facet.key);
+      row.append(chip);
+    }
+    bar.append(row);
+  }
+  // THE CLEAR ROW IS ALWAYS THERE; only the button inside it comes and goes.
+  // The bar used to grow a line when the first chip was pressed and lose it
+  // again on clear — the page moving under the cursor that is doing the
+  // pressing, and moving MOST on the phone, where the bar is directly above
+  // the first row. The row's height is reserved in the sheet.
+  const clearRow = el("div", { class: "pl-fclear" });
+  if (showClear) {
+    const clear = el("button", { type: "button", class: "pl-chip pl-chip-clear" }, "clear filters");
+    clear.onclick = onClear;
+    clearRow.append(clear);
+  }
+  bar.append(clearRow);
+  return bar;
 }
 
 /**
@@ -960,7 +1676,9 @@ function noteNode(payload: PlansPayload): HTMLElement {
     el(
       "div",
       { class: "pl-note-line" },
-      "Every plan file in the directory, and every count on a row is that plan's whole history.",
+      "Every plan file in the directory is a row, and every count on a row is that plan's " +
+        "whole history. The chips choose which rows are shown and the tiles sum the shown " +
+        "ones; neither changes what a single row counts.",
     ),
   );
   if (payload.preStandardization) {
@@ -1058,12 +1776,142 @@ export async function renderPlansPage(
     return;
   }
 
-  page.append(tilesNode(payload), noteNode(payload));
+  const ctx: PlanCtx = { payload, g: planGlossary(payload) };
   const rows = sortPlanRows(payload.plans);
   if (!rows.length) {
+    page.append(tilesNode(rows, ctx.g), noteNode(payload));
     page.append(el("div", { class: "pl-empty" }, "The plan directory holds no plan files."));
-  } else {
-    page.append(el("div", { class: "pl-rows" }, ...rows.map((row) => planRowNode(row, payload))));
+    mount.replaceChildren(page);
+    return;
   }
+
+  // THE FILTER STATE LIVES IN THE HASH AND NOWHERE ELSE. This module has no
+  // module-level mutable state — that is what lets the page be torn down by a
+  // `replaceChildren` and nothing else — so the selection is a local of this
+  // render, seeded from the URL and written back to it. A reload, a deep link
+  // and a Back press all arrive the same way: `webclient.ts` re-runs this
+  // function, and this line reads the answer.
+  const groups = planFacetGroups(rows);
+  let selected = planFacetSelection(location.hash);
+
+  // BUILT ONCE, HIDDEN AND SHOWN. A filter change repaints neither the rows nor
+  // their timelines: 177 rows is a rebuild the reader feels, and it would also
+  // close every row they had opened — which is the state a reader filters IN
+  // ORDER to reach.
+  const built = rows.map((row) => ({ row, node: planRowNode(row, ctx) }));
+  const rowsBox = el("div", { class: "pl-rows" }, ...built.map((b) => b.node));
+  const filteredEmpty = el(
+    "div",
+    { class: "pl-empty", hidden: "" },
+    "No plan matches these chips. Every group has to be satisfied — chips within one group " +
+      "are alternatives, chips in different groups are all required.",
+  );
+  const showing = define(el("div", { class: "pl-showing" }), ctx.g.showing);
+  let facetBar: HTMLElement = el("div", { class: "pl-facets" });
+  let tiles: HTMLElement = el("div", { class: "pl-tiles" });
+  page.append(facetBar, tiles, showing, noteNode(payload), rowsBox, filteredEmpty);
+
+  /**
+   * Is anything the CHIPS offer actually selected?
+   *
+   * Not `selected.size`: a key no group offers is kept in the hash on purpose
+   * (saved links outlive the chip list, see `planRowMatches`) and filters
+   * nothing, so `#/plans?f=nosuch:key` is an unfiltered page. Both things that
+   * ask "is this a filtered view" — the clear button, and whether a toggle is
+   * ENTERING one — have to ask it this way, or the page offers a control that
+   * clears nothing and Back becomes unpredictable on exactly those links.
+   */
+  const effective = (sel: ReadonlySet<string>): boolean =>
+    groups.some((group) => group.facets.some((f) => sel.has(f.key)));
+
+  const paint = (): void => {
+    const shown = new Set(planRowsMatching(rows, groups, selected).map((r) => r.slug));
+    for (const b of built) b.node.hidden = !shown.has(b.row.slug);
+    filteredEmpty.hidden = shown.size > 0;
+    showing.textContent =
+      shown.size === rows.length
+        ? `Showing all ${rows.length} plans.`
+        : `Showing ${shown.size} of ${rows.length} plans.`;
+    const nextTiles = tilesNode(
+      built.filter((b) => shown.has(b.row.slug)).map((b) => b.row),
+      ctx.g,
+    );
+    tiles.replaceWith(nextTiles);
+    tiles = nextTiles;
+    // The chip the reader is ON, across the rebuild: a click leaves the button
+    // focused, and on a keyboard that is where the next Tab starts from.
+    // Matched by reading `data-facet` off each node rather than by building a
+    // selector out of it — a repo key is payload data and has no business in a
+    // query string.
+    const focused = (document.activeElement as HTMLElement | null)?.dataset?.facet;
+    // ...and the SIDEWAYS OFFSET of each group, which on a phone is the only
+    // way to reach the chips past the edge. The rebuild hands back a fresh node
+    // scrolled to 0; it only ever looked fine because the focus restore above
+    // scrolls the focused chip back into view, and a touch tap focuses nothing.
+    const offsets = new Map<string, number>();
+    for (const box of facetBar.querySelectorAll<HTMLElement>(".pl-fgroup")) {
+      if (box.dataset.group) offsets.set(box.dataset.group, box.scrollLeft);
+    }
+    const nextFacets = facetsNode(
+      groups,
+      planFacetCounts(rows, groups, selected),
+      selected,
+      ctx.g.chipCount,
+      effective(selected),
+      toggle,
+      clear,
+    );
+    facetBar.replaceWith(nextFacets);
+    facetBar = nextFacets;
+    if (focused) {
+      [...nextFacets.querySelectorAll<HTMLButtonElement>(".pl-chip")]
+        .find((b) => b.dataset.facet === focused)
+        ?.focus();
+    }
+    // AFTER the focus restore, which scrolls a box of its own accord: putting
+    // the reader's own offset back last makes the two agree, since the chip
+    // they just pressed was on screen at that offset a moment ago.
+    for (const box of nextFacets.querySelectorAll<HTMLElement>(".pl-fgroup")) {
+      const at = offsets.get(box.dataset.group ?? "");
+      if (at) box.scrollLeft = at;
+    }
+  };
+
+  // NEVER `location.hash = …`, which fires `hashchange` and re-runs the router
+  // over a page that has already applied the change (`webclient.ts` documents
+  // the same rule for the session page). `pushState` is silent, and Back then
+  // arrives as a real navigation: the router re-enters this function and the
+  // seed line above reads the older selection out of the URL.
+  //
+  // ONE ENTRY PER FILTERING EPISODE, not one per toggle. Every toggle used to
+  // push, so Back replayed the toggles one at a time — and each replay is a
+  // re-entry into this function: a refetch, a rebuild, and every row the reader
+  // had opened closed again. Opening a row is the state a reader filters IN
+  // ORDER to reach, and what Back means on a filtered list is "leave it". So
+  // entering a filtered view from an unfiltered one (or from another route)
+  // pushes, and every toggle after that replaces — clearing included, which is
+  // what keeps Back short (one press after toggles; clearing leaves one
+  // duplicate entry, so up to two) rather than landing back in the
+  // filter. The URL is written either way, so deep links are unaffected.
+  function commit(next: Set<string>): void {
+    const wasFiltered = effective(planFacetSelection(location.hash));
+    selected = next;
+    const hash = planFacetHash(selected);
+    if (hash !== location.hash) {
+      if (wasFiltered) history.replaceState(null, "", hash);
+      else history.pushState(null, "", hash);
+    }
+    paint();
+  }
+  function toggle(key: string): void {
+    const next = new Set(selected);
+    if (!next.delete(key)) next.add(key);
+    commit(next);
+  }
+  function clear(): void {
+    commit(new Set());
+  }
+
+  paint();
   mount.replaceChildren(page);
 }

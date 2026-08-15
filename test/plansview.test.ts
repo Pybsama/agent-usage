@@ -43,10 +43,18 @@ import {
   type PlanRollupRow,
 } from "../src/plans";
 import {
+  PLANS_HASH,
   PLAN_HANDOVER_MIN_PCT,
   PLAN_LEG_MIN_PCT,
   packLanes,
   planDuration,
+  planFacetCounts,
+  planFacetGroups,
+  planFacetHash,
+  planFacetSelection,
+  planGlossary,
+  planRowsMatching,
+  planTileTotals,
   planTimeline,
   renderPlansPage,
   reviewMark,
@@ -57,12 +65,16 @@ import { SqliteStore } from "../src/store";
 import { stylesheet } from "../src/styles";
 import {
   BACKLOG_SLUG,
+  FLOORED_PR,
+  LABELLED_PR,
+  LABELLED_SLUG,
   LINKED_REPO,
   PARALLEL_LONG,
   PARALLEL_SHORT,
   PARALLEL_SLUG,
   PARALLEL_TINY,
   PRESTANDARD_SLUG,
+  REVIEWED_SLUG,
   SHARED_SESSION,
   SLATED_SLUG,
   UNCONFIRMED_PR,
@@ -72,6 +84,7 @@ import {
   seedPlanMerges,
   seedPlanStore,
   seedPreStandardMerge,
+  seedReviewedRoundsLegs,
   seedSharedSession,
   seedUnconfirmedMerge,
   seedWeakRefSession,
@@ -79,6 +92,7 @@ import {
   writeParallelPlanFile,
   writePlanDir,
   writePreStandardPlanFile,
+  writeReviewedPlanFiles,
 } from "./plan-fixture";
 
 beforeAll(() => {
@@ -102,10 +116,12 @@ beforeAll(() => {
   seedSharedSession(store);
   seedWeakRefSession(store);
   seedPreStandardMerge(store);
+  seedReviewedRoundsLegs(store);
   const planDir = writePlanDir(dir);
   writeParallelPlanFile(planDir);
   writePreStandardPlanFile(planDir);
   writeBacklogPlanFile(planDir);
+  writeReviewedPlanFiles(planDir);
   const index = new LivePlanIndex({ planDir, muninnUrl: "http://muninn.test:3010" });
   const rollup = new PlanRollupIndex({
     planDir,
@@ -124,6 +140,9 @@ afterAll(() => {
 
 afterEach(() => {
   document.body.replaceChildren();
+  // The page's filter state IS the hash, so a test that deep-links leaves it
+  // set for the next one. Put it back rather than making every test defensive.
+  history.replaceState(null, "", "/");
 });
 
 const row = (slug: string): PlanRollupRow => {
@@ -795,5 +814,660 @@ describe("the page asserts only what the row carries", () => {
     expect(mount.querySelector(".warn")!.textContent).toContain("connection refused");
     expect(mount.querySelector(".back")).not.toBeNull();
     expect(mount.querySelector(".pl-h1")!.textContent).toBe("Plan overview");
+  });
+});
+
+// ---------------------------------------------------------------- the facets --
+// The chips filter the list, and their counts are what makes them usable: a chip
+// that does not say what it would leave is a control the reader has to press to
+// understand. Two rules carry the whole design, and both are pinned here against
+// hand-computed expectations on the fixture's own rows:
+//
+//   * OR WITHIN A GROUP, AND ACROSS GROUPS. Two chips in one group are two
+//     answers to the same question; two chips in different groups are two
+//     questions. "handed over + parallel" returns both, not their intersection.
+//   * A CHIP'S COUNT EXCLUDES ITS OWN GROUP'S SELECTION. Otherwise every
+//     unpressed chip beside a pressed one reads 0 while pressing it would show
+//     rows — the count has to answer "what do I get if I add this?".
+
+/** The slugs actually on screen — a filtered row is hidden, not removed. */
+const shownSlugs = (mount: HTMLElement): string[] =>
+  [...mount.querySelectorAll<HTMLElement>(".pl-plan")]
+    .filter((n) => !n.hidden)
+    .map((n) => n.dataset.slug!);
+
+const chip = (mount: HTMLElement, key: string): HTMLButtonElement => {
+  const b = [...mount.querySelectorAll<HTMLButtonElement>(".pl-chip")].find(
+    (n) => n.dataset.facet === key,
+  );
+  if (!b) throw new Error(`no chip for ${key}`);
+  return b;
+};
+const chipCount = (mount: HTMLElement, key: string): number =>
+  Number(chip(mount, key).querySelector(".pl-chip-n")!.textContent);
+
+describe("the facet chips", () => {
+  const groups = () => planFacetGroups(payload.plans);
+
+  test("a group is only offered when the corpus has more than one answer to it", () => {
+    // Every fixture plan is `plan_status: ready` and every leg is on `mini`, so
+    // a status group and a host group would be one chip each: a control with a
+    // single setting, which cannot narrow anything. The two data-derived groups
+    // that DO have more than one value are here.
+    const keys = groups().map((g) => g.key);
+    expect(keys).not.toContain("status");
+    expect(keys).not.toContain("host");
+    expect(keys).toEqual(["shape", "review", "activity", "repo"]);
+    // ...and they appear the moment the data does, which is the half that would
+    // otherwise ship a page with no status chips on the real corpus.
+    const mixed = payload.plans.map((p, i) => ({
+      ...p,
+      planStatus: i === 0 ? "shipped" : "ready",
+      hosts: i === 0 ? ["macpro"] : p.hosts,
+    }));
+    const withBoth = planFacetGroups(mixed);
+    expect(withBoth.map((g) => g.key)).toContain("status");
+    expect(withBoth.map((g) => g.key)).toContain("host");
+    // The status chip's value is the plan_status LOWERCASED, the same
+    // normalization the status dot takes — `Shipped` and `shipped` are one chip.
+    const shifted = planFacetGroups(mixed.map((p, i) => ({ ...p, planStatus: i === 0 ? "Shipped" : "ready" })));
+    const status = shifted.find((g) => g.key === "status")!;
+    expect(status.facets.map((f) => f.key).sort()).toEqual(["status:ready", "status:shipped"]);
+  });
+
+  test("a fixed chip nothing in the corpus can satisfy is dropped, not shown dead", () => {
+    // No fixture plan has a campaign merge, so there is no `campaign merges`
+    // chip: a control whose only possible answer is the empty list is not a
+    // filter. The chips that DO have a row are all here.
+    const shape = groups().find((g) => g.key === "shape")!;
+    expect(shape.facets.map((f) => f.key)).not.toContain("shape:campaign");
+    expect(shape.facets.map((f) => f.key)).toContain("shape:handover");
+  });
+
+  test("chips inside one group are OR'd", () => {
+    const g = groups();
+    const both = planRowsMatching(payload.plans, g, new Set(["shape:handover", "shape:parallel"]));
+    // Hand-computed off the rows themselves, not off the facet machinery.
+    const expected = payload.plans.filter((p) => p.handovers >= 1 || p.concurrentLegs >= 1);
+    expect(both.map((p) => p.slug).sort()).toEqual(expected.map((p) => p.slug).sort());
+    expect(both.length).toBe(2);
+    // ...and it really is a union: each chip alone leaves fewer rows than both.
+    expect(planRowsMatching(payload.plans, g, new Set(["shape:parallel"])).length).toBe(1);
+  });
+
+  test("chips in different groups are AND'd", () => {
+    const g = groups();
+    const sel = new Set(["shape:handover", "activity:unconfirmed"]);
+    const rows = planRowsMatching(payload.plans, g, sel);
+    const expected = payload.plans.filter((p) => p.handovers >= 1 && p.mergeUnconfirmed > 0);
+    expect(rows.map((p) => p.slug)).toEqual(expected.map((p) => p.slug));
+    expect(rows.length).toBe(1);
+    // The intersection is a real narrowing of both sides, so this cannot pass
+    // by the two conditions happening to select the same rows.
+    expect(planRowsMatching(payload.plans, g, new Set(["shape:handover"])).length).toBe(2);
+  });
+
+  test("a chip's count leaves its OWN group's selection out, and applies every other", () => {
+    const g = groups();
+    // With "never started" pressed, one row is on screen — and the sibling chip
+    // in the same group still counts the three rows IT would show. Under the
+    // full selection that number would be 0, and the reader would be looking at
+    // a control that says pressing it changes nothing.
+    const sel = new Set(["activity:backlog"]);
+    expect(planRowsMatching(payload.plans, g, sel).length).toBe(1);
+    const counts = planFacetCounts(payload.plans, g, sel);
+    expect(counts.get("activity:landed")).toBe(
+      payload.plans.filter((p) => p.landed > 0).length,
+    );
+    expect(counts.get("activity:landed")).toBe(5);
+    // ...while a chip in ANOTHER group is counted under the selection: nothing
+    // that never started has a handover.
+    expect(counts.get("shape:handover")).toBe(0);
+    // And with nothing pressed at all, every count is the plain corpus count.
+    const open = planFacetCounts(payload.plans, g, new Set());
+    expect(open.get("shape:handover")).toBe(payload.plans.filter((p) => p.handovers >= 1).length);
+  });
+
+  test("the alarm chip carries the page's own no-data gate", () => {
+    // A `preStandard` row's missing review line is no data, not a violation —
+    // the rule the whole page is built on. A chip that ignored it would hand
+    // back a list of "silently unreviewed" plans whose own rows all say "no
+    // data": the page disagreeing with its filter. The pre-standard rows have
+    // their own chip beside it.
+    const g = groups();
+    const silent = planRowsMatching(payload.plans, g, new Set(["review:silent"]));
+    expect(silent.length).toBeGreaterThan(0);
+    expect(silent.every((p) => !p.preStandard)).toBe(true);
+    expect(silent.map((p) => p.slug)).not.toContain(PRESTANDARD_SLUG);
+    const nodata = planRowsMatching(payload.plans, g, new Set(["review:nodata"]));
+    // ...and "no data" is the rows with a merge that has NO REVIEW EVIDENCE,
+    // not every pre-standard row. `preStandard` is `prs.length > 0 && every(…)`
+    // (src/plans.ts), so the old `preStandard && merges > 0` had a dead second
+    // clause and selected all 78 pre-standard rows on the production corpus —
+    // only 39 of which render the `no data` pill the label names.
+    // `REVIEWED_SLUG` is one of the excluded rows: fully reviewed, no pill.
+    expect(row(REVIEWED_SLUG).preStandard).toBe(true);
+    expect(row(REVIEWED_SLUG).prs.some((pr) => pr.silentUnreviewed)).toBe(false);
+    expect(nodata.map((p) => p.slug)).toEqual([PRESTANDARD_SLUG]);
+  });
+
+  test("`no empirical pass` is gated on the same no-data rule the page is built on", () => {
+    // 45 of 45 matches on the production corpus were pre-standard rows, where
+    // the mandated empirical pass did not exist to be claimed: the chip was
+    // reporting the absence of a rule as a breach of it, which is the exact
+    // reading `preStandard` exists to prevent everywhere else on this page.
+    const g = planFacetGroups(payload.plans);
+    const rows = planRowsMatching(payload.plans, g, new Set(["review:noempirical"]));
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((p) => !p.preStandard)).toBe(true);
+    expect(rows.map((p) => p.slug)).not.toContain(PRESTANDARD_SLUG);
+    // The pre-standard row it drops really is a row with no empirical pass —
+    // so this cannot pass by the fixture simply having none of them.
+    expect(row(PRESTANDARD_SLUG).prs.some((pr) => pr.empirical)).toBe(false);
+    // ...and the definition says why it is not counted.
+    expect(planGlossary(payload).empirical).toContain(payload.rulesStandardizedDate);
+  });
+
+  test("the rounds chips count STATED rounds, never the clustering estimate", () => {
+    // The plan's own risk note: the clustered estimate "has never been
+    // validated against a hand count — do that before it is given a filter chip
+    // that implies precision". It never was, so the chip counts the merges
+    // whose rounds come from the orchestrator's own labels. Measured on the
+    // production corpus: 11 of the 22 rows the ungated chip returned had their
+    // maximum from an inferred (`~`) source.
+    const g = planFacetGroups(payload.plans);
+    const two = planRowsMatching(payload.plans, g, new Set(["review:r2"]));
+    expect(two.map((p) => p.slug)).toEqual([LABELLED_SLUG]);
+    // The excluded row really does have 2 rounds — from clustering, not a label.
+    const est = row(REVIEWED_SLUG);
+    expect(est.maxRounds).toBe(2);
+    expect(est.prs.every((pr) => pr.roundsSource !== "labelled")).toBe(true);
+    // The label stays "2+ rounds"; the restriction is stated in the chip's own
+    // tooltip rather than crammed into it.
+    const chipFacet = g.find((x) => x.key === "review")!.facets.find((f) => f.key === "review:r2")!;
+    expect(chipFacet.label).toBe("2+ rounds");
+    expect(chipFacet.note!.toLowerCase()).toContain("round labels");
+  });
+
+  test("clicking a chip filters the list, updates every count and writes the URL", async () => {
+    const mount = await renderPage();
+    expect(shownSlugs(mount).length).toBe(payload.plans.length);
+    expect(chipCount(mount, "shape:handover")).toBe(2);
+    chip(mount, "activity:backlog").click();
+    expect(shownSlugs(mount)).toEqual([BACKLOG_SLUG]);
+    expect(chip(mount, "activity:backlog").getAttribute("aria-pressed")).toBe("true");
+    // The counts are LIVE: the other group's chips now count within the
+    // selection, and the chip's own group does not.
+    expect(chipCount(mount, "shape:handover")).toBe(0);
+    expect(chipCount(mount, "activity:landed")).toBe(5);
+    // A zero-count chip is dead while unpressed — pressing it could only empty
+    // the list — and the pressed one is never disabled, or there would be no
+    // control left to clear it with.
+    expect(chip(mount, "shape:handover").disabled).toBe(true);
+    expect(chip(mount, "activity:backlog").disabled).toBe(false);
+    expect(location.hash).toBe(`${PLANS_HASH}?f=activity%3Abacklog`);
+    // ...and clearing puts everything back, hash included.
+    mount.querySelector<HTMLButtonElement>(".pl-chip-clear")!.click();
+    expect(shownSlugs(mount).length).toBe(payload.plans.length);
+    expect(location.hash).toBe(PLANS_HASH);
+  });
+
+  test("the clear button appears only for a selection the chips can act on", async () => {
+    // `#/plans?f=nosuch:key` keeps the unknown key in the URL on purpose —
+    // saved links outlive the chip list — but nothing is filtered, and the page
+    // used to offer "clear filters" over the whole unfiltered corpus.
+    history.replaceState(null, "", `${PLANS_HASH}?f=nosuch%3Akey`);
+    const mount = await renderPage();
+    expect(shownSlugs(mount).length).toBe(payload.plans.length);
+    expect(mount.querySelector(".pl-chip-clear")).toBeNull();
+    // Its ROW is there either way: the bar grew a line when the first chip was
+    // pressed and lost it again on clear, which moves the page under the cursor
+    // that is doing the pressing.
+    expect(mount.querySelector(".pl-fclear")).not.toBeNull();
+    chip(mount, "activity:landed").click();
+    expect(mount.querySelector(".pl-chip-clear")).not.toBeNull();
+    expect(mount.querySelectorAll(".pl-fclear").length).toBe(1);
+    // The unknown key survives the toggle, which is what makes the link keep.
+    expect(planFacetSelection(location.hash).has("nosuch:key")).toBe(true);
+  });
+
+  test("a phone group's sideways scroll survives the bar's rebuild", async () => {
+    // The bar is rebuilt on every toggle (both halves of a chip change), and a
+    // fresh node scrolls back to 0. It only ever LOOKED fine because the
+    // focused chip is re-focused after the swap and focus scrolls its box into
+    // view — which a touch tap does not do. So each group's offset is carried
+    // across by key.
+    const mount = await renderPage();
+    const group = (k: string): HTMLElement =>
+      mount.querySelector<HTMLElement>(`.pl-fgroup[data-group="${k}"]`)!;
+    expect(group("shape")).not.toBeNull();
+    group("shape").scrollLeft = 120;
+    group("activity").scrollLeft = 40;
+    // Cleared, as an iOS tap leaves it: the focus path must not be what saves it.
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    chip(mount, "activity:landed").click();
+    expect(group("shape").scrollLeft).toBe(120);
+    expect(group("activity").scrollLeft).toBe(40);
+  });
+
+  test("a selection that matches nothing says so, and stays escapable", async () => {
+    const mount = await renderPage();
+    chip(mount, "activity:backlog").click();
+    chip(mount, "shape:handover").disabled = false; // the reader cannot, but the hash can
+    chip(mount, "shape:handover").click();
+    expect(shownSlugs(mount)).toEqual([]);
+    const empty = mount.querySelector<HTMLElement>(".pl-empty")!;
+    expect(empty.hidden).toBe(false);
+    expect(empty.textContent).toContain("No plan matches these chips");
+    expect(mount.querySelector(".pl-chip-clear")).not.toBeNull();
+  });
+
+  test("filtering does not repaint the rows — an opened row stays open", async () => {
+    // The reason the rows are hidden rather than rebuilt: a reader filters in
+    // order to reach a row, and a rebuild would close the one they had open (and
+    // repaint 177 timelines to do it).
+    const mount = await renderPage();
+    const node = rowNode(mount, PARALLEL_SLUG);
+    node.querySelector<HTMLElement>(".pl-head")!.click();
+    const body = node.querySelector(".pl-body");
+    expect(body).not.toBeNull();
+    chip(mount, "shape:parallel").click();
+    expect(shownSlugs(mount)).toContain(PARALLEL_SLUG);
+    expect(rowNode(mount, PARALLEL_SLUG)).toBe(node);
+    expect(node.querySelector(".pl-body")).toBe(body);
+  });
+
+  test("the tiles sum the rows on screen — and with nothing pressed, the server's own totals", () => {
+    // The tiles used to read `payload.totals` whatever was filtered, which is a
+    // page contradicting itself. Recomputing them client-side is only safe if
+    // the recomputation AGREES with the server on the unfiltered case, which is
+    // what this pins — the fold is checked against the pipeline's own sums
+    // rather than against itself.
+    const all = planTileTotals(payload.plans);
+    const t = payload.totals;
+    expect(all).toEqual({
+      plans: t.plans,
+      executed: t.executed,
+      backlog: t.backlog,
+      legs: t.legs,
+      handovers: t.handovers,
+      landed: t.landed,
+      findings: t.findings,
+      costUSD: t.costUSD,
+    });
+    const one = planTileTotals(payload.plans.filter((p) => p.slug === PARALLEL_SLUG));
+    expect(one.plans).toBe(1);
+    expect(one.legs).toBe(row(PARALLEL_SLUG).legs.length);
+    expect(one.legs).toBeLessThan(t.legs);
+  });
+
+  test("the tiles on the page follow the chips", async () => {
+    const mount = await renderPage();
+    const tileValues = () => [...mount.querySelectorAll(".pl-tile-v")].map((n) => n.textContent);
+    expect(tileValues()[0]).toBe(String(payload.totals.plans));
+    chip(mount, "activity:backlog").click();
+    expect(tileValues()[0]).toBe("1");
+    expect(mount.querySelector(".pl-showing")!.textContent).toBe(
+      `Showing 1 of ${payload.plans.length} plans.`,
+    );
+  });
+});
+
+describe("the URL is the filter state", () => {
+  test("a selection round-trips through the hash, sorted and escaped", () => {
+    const sel = new Set(["status:in-flight", "repo:/Users/rune/source/private/claude-usage"]);
+    const hash = planFacetHash(sel);
+    // Sorted, so the same view is the same link whichever order the chips were
+    // pressed in; each key escaped, so a repo key's own slashes and commas
+    // cannot forge a second key.
+    expect(hash).toBe(`${PLANS_HASH}?f=repo%3A%2FUsers%2Frune%2Fsource%2Fprivate%2Fclaude-usage,status%3Ain-flight`);
+    expect(planFacetSelection(hash)).toEqual(sel);
+    expect(planFacetHash(new Set())).toBe(PLANS_HASH);
+    expect(planFacetSelection(PLANS_HASH)).toEqual(new Set());
+    expect(planFacetSelection("")).toEqual(new Set());
+  });
+
+  test("a key holding the separator survives the round trip", () => {
+    // The reason the parser is hand-written: `URLSearchParams` decodes the value
+    // BEFORE this code can split it, so a `%2C` inside a key — exactly what the
+    // encoder writes to keep a comma out of the separator — comes back as a
+    // separator and one facet becomes two.
+    const sel = new Set(["repo:a,b", "repo:c"]);
+    expect(planFacetSelection(planFacetHash(sel))).toEqual(sel);
+  });
+
+  test("a malformed hash is dropped, not thrown — the page still renders", async () => {
+    // `decodeURIComponent("%zz")` throws, and this is on the render path of the
+    // whole page: a hand-edited or truncated URL must cost the reader a filter,
+    // not the page.
+    expect(planFacetSelection(`${PLANS_HASH}?f=%zz,activity%3Abacklog`)).toEqual(
+      new Set(["activity:backlog"]),
+    );
+    history.replaceState(null, "", `${PLANS_HASH}?f=%zz`);
+    const mount = await renderPage();
+    expect(shownSlugs(mount).length).toBe(payload.plans.length);
+  });
+
+  test("a whole filtering episode is ONE history entry", async () => {
+    // Every toggle used to push one. Back then replayed the toggles one at a
+    // time, and each replay is a full re-render — which closes every row the
+    // reader had opened, i.e. the state they filtered in order to reach. What
+    // Back means on a filtered list is "leave it", so the episode pushes once
+    // on the way in and replaces from then on.
+    history.replaceState(null, "", PLANS_HASH);
+    const before = history.length;
+    const mount = await renderPage();
+    chip(mount, "activity:landed").click();
+    expect(history.length).toBe(before + 1);
+    chip(mount, "shape:handover").click();
+    chip(mount, "shape:parallel").click();
+    expect(history.length).toBe(before + 1);
+    // The URL is still the whole state — the deep link is unaffected.
+    expect(planFacetSelection(location.hash)).toEqual(
+      new Set(["activity:landed", "shape:handover", "shape:parallel"]),
+    );
+    // Clearing belongs to the same episode: it replaces, so the single Back
+    // that leaves the filtered view still leaves the page.
+    mount.querySelector<HTMLButtonElement>(".pl-chip-clear")!.click();
+    expect(history.length).toBe(before + 1);
+    expect(location.hash).toBe(PLANS_HASH);
+    // ...and filtering again after a clear is a NEW episode, so it pushes.
+    chip(mount, "activity:landed").click();
+    expect(history.length).toBe(before + 2);
+  });
+
+  test("an ineffective hash key does not count as being in a filtered state", async () => {
+    // The push/replace decision reads the EFFECTIVE selection, the same one the
+    // clear button reads: a preserved unknown key filters nothing, so the first
+    // real chip press is still an entry into a filtered view and still pushes.
+    history.replaceState(null, "", `${PLANS_HASH}?f=nosuch%3Akey`);
+    const before = history.length;
+    const mount = await renderPage();
+    chip(mount, "activity:landed").click();
+    expect(history.length).toBe(before + 1);
+  });
+
+  test("a deep link renders filtered, with its chips already pressed", async () => {
+    history.replaceState(null, "", `${PLANS_HASH}?f=activity%3Abacklog`);
+    const mount = await renderPage();
+    expect(shownSlugs(mount)).toEqual([BACKLOG_SLUG]);
+    expect(chip(mount, "activity:backlog").getAttribute("aria-pressed")).toBe("true");
+    expect(mount.querySelector(".pl-tile-v")!.textContent).toBe("1");
+  });
+
+  test("a key no chip offers is ignored rather than emptying the page", () => {
+    // Hashes are links people keep. A repo that falls out of the top eight, or a
+    // plan_status nothing writes any more, would otherwise turn every saved link
+    // naming it into a permanently empty list with no control that explains it.
+    const g = planFacetGroups(payload.plans);
+    expect(planRowsMatching(payload.plans, g, new Set(["status:gone"])).length).toBe(
+      payload.plans.length,
+    );
+  });
+
+  test("Back is a re-render from the older hash, and reproduces that view", async () => {
+    // What a Back press actually does here: `webclient.ts` hears `hashchange`
+    // and re-runs `renderRoute`, which re-enters `renderPlansPage`, which seeds
+    // its selection from `location.hash`. So the assertion is that the URL the
+    // click pushed is the whole state — render it again and the same view comes
+    // back. (The click uses `pushState`, which is silent by design: assigning
+    // `location.hash` would re-run the router over a page that has already
+    // applied the change. Both entries are real history entries, so the browser
+    // press lands on the first one.)
+    const first = await renderPage();
+    chip(first, "activity:landed").click();
+    const oneChip = location.hash;
+    chip(first, "shape:handover").click();
+    const twoChips = location.hash;
+    expect(twoChips).not.toBe(oneChip);
+    expect(shownSlugs(first).length).toBe(2);
+    history.replaceState(null, "", oneChip);
+    const back = await renderPage();
+    expect(shownSlugs(back).length).toBe(5);
+    expect(chip(back, "activity:landed").getAttribute("aria-pressed")).toBe("true");
+    expect(chip(back, "shape:handover").getAttribute("aria-pressed")).toBe("false");
+  });
+});
+
+// -------------------------------------------------------------- the glossary --
+// `findings` was read as "defects in the code" on first sight, and it is not: it
+// is what the reviewers SAID, summed across a fan-out, not deduped and not
+// adjudicated — so a 0 means "found little OR did not say". Every derived number
+// on this page carries its definition, and a VISIBLE MARK that there is one.
+
+describe("every derived number says what it is", () => {
+  /** The page with a row opened, so the detail's numbers are on it too. */
+  async function openedPage(): Promise<HTMLElement> {
+    const mount = await renderPage();
+    rowNode(mount, SLATED_SLUG).querySelector<HTMLElement>(".pl-head")!.click();
+    rowNode(mount, PARALLEL_SLUG).querySelector<HTMLElement>(".pl-head")!.click();
+    return mount;
+  }
+
+  test("every node marked as defined carries a real definition", async () => {
+    const mount = await openedPage();
+    const defined = [...mount.querySelectorAll<HTMLElement>(".pl-def")];
+    expect(defined.length).toBeGreaterThan(30);
+    for (const node of defined) {
+      const title = node.getAttribute("title") ?? "";
+      // A definition, not a label: the shortest entry in the glossary is a
+      // sentence. This is what stops the mark being applied to a bare number.
+      expect(title.length).toBeGreaterThan(40);
+    }
+  });
+
+  test("every number in the tiles and the metrics is a DEFINED node", async () => {
+    // A DOM walk, not a grep: every leaf inside the two all-derived containers
+    // is found by reading the tree, so a tile added later without a definition
+    // fails here without anyone remembering to add it to a list.
+    const mount = await openedPage();
+    for (const container of [".pl-tiles", ".pl-metrics"]) {
+      const boxes = [...mount.querySelectorAll<HTMLElement>(`${container} > *`)];
+      expect(boxes.length).toBeGreaterThan(0);
+      for (const box of boxes) {
+        expect(box.classList.contains("pl-def")).toBe(true);
+        expect(/[\d—]/.test(box.textContent ?? "")).toBe(true);
+      }
+    }
+  });
+
+  test("every chip's COUNT is a defined node — the walk reaches the bar", async () => {
+    // Acceptance 9 is "every derived number on this page says what it is", and
+    // `.pl-chip-n` was the one derived number with no definition anywhere. It
+    // is also the subtlest: its base is the OTHER groups' selection, which is
+    // what puts "blocked 6" beside a pressed "shipped".
+    //
+    // THE MARK GOES ON THE NUMBER, NOT THE WHOLE BUTTON — the choice this test
+    // documents. A chip is a control whose cursor already means "press me", so
+    // `.pl-def`'s help cursor and full-box underline are opted out of on
+    // `.pl-chip` exactly as they are on `.pl-tile` and `.pl-m`, and the dotted
+    // underline lands on the count itself.
+    const mount = await renderPage();
+    const chips = [...mount.querySelectorAll<HTMLElement>(".pl-chip[data-facet]")];
+    expect(chips.length).toBeGreaterThan(5);
+    for (const c of chips) {
+      expect(c.classList.contains("pl-def")).toBe(true);
+      expect((c.getAttribute("title") ?? "").length).toBeGreaterThan(40);
+      expect(c.querySelector(".pl-chip-n")).not.toBeNull();
+    }
+    // The visible half, in the sheet that has no compiler.
+    expect(stylesheet).toContain(".pl-chip.pl-def { text-decoration: none; cursor: pointer; }");
+    expect(/\.pl-chip\.pl-def \.pl-chip-n \{[^}]*underline dotted/.test(stylesheet)).toBe(true);
+  });
+
+  test("the count's definition names its base AND says a same-group click ADDS rows", async () => {
+    // One glossary entry behind every chip. It has to carry both readings: the
+    // count previews an intersection only for a group nothing is pressed in,
+    // while a second chip in a pressed group is an ALTERNATIVE and can only
+    // widen what is on screen.
+    const mount = await renderPage();
+    const t = chip(mount, "activity:landed").getAttribute("title")!;
+    expect(t).toContain(planGlossary(payload).chipCount);
+    expect(t.toLowerCase()).toContain("other groups");
+    expect(t.toLowerCase()).toContain("adds those rows");
+    // ...and it is really both cases, not a restatement: pressing a chip beside
+    // a pressed sibling grows the list.
+    chip(mount, "activity:backlog").click();
+    const one = shownSlugs(mount).length;
+    chip(mount, "activity:landed").click();
+    expect(shownSlugs(mount).length).toBeGreaterThan(one);
+  });
+
+  test("`unreviewed` has its own definition, not the alarm's", async () => {
+    // The pill rendered `silent`'s definition — "no review evidence AND no
+    // stated review floor" — underneath its own sentence saying this is NOT
+    // that case. A definition contradicting the line above it is worse than
+    // none.
+    const mount = await renderPage();
+    rowNode(mount, LABELLED_SLUG).querySelector<HTMLElement>(".pl-head")!.click();
+    const pill = [...rowNode(mount, LABELLED_SLUG).querySelectorAll<HTMLElement>(".pl-pill")].find(
+      (n) => n.textContent === "unreviewed",
+    )!;
+    expect(pill).toBeDefined();
+    const g = planGlossary(payload);
+    expect(pill.getAttribute("title")).toContain(g.unreviewed);
+    expect(pill.getAttribute("title")).not.toContain(g.silent);
+    // The two really are different claims: one says the floor was stated.
+    expect(g.unreviewed).not.toBe(g.silent);
+    expect(row(LABELLED_SLUG).prs.some((pr) => pr.prNumber === FLOORED_PR && pr.unreviewed)).toBe(true);
+  });
+
+  test("the `empirical` flag is a defined pill like its siblings", async () => {
+    // It kept a `title` when the flags around it became defined pills, so it
+    // was the one flag with an explanation and no mark saying so — and the mark
+    // is the half that goes missing, because the author already knows the
+    // tooltip is there.
+    const mount = await renderPage();
+    rowNode(mount, LABELLED_SLUG).querySelector<HTMLElement>(".pl-head")!.click();
+    const pill = [...rowNode(mount, LABELLED_SLUG).querySelectorAll<HTMLElement>(".pl-pill")].find(
+      (n) => n.textContent === "empirical",
+    )!;
+    expect(pill).toBeDefined();
+    expect(pill.classList.contains("pl-def")).toBe(true);
+    expect(pill.getAttribute("title")).toContain(planGlossary(payload).empirical);
+  });
+
+  test("the row's own number-bearing pills, captions and headings are defined", async () => {
+    const mount = await openedPage();
+    const parallel = rowNode(mount, PARALLEL_SLUG);
+    // MATCHED BY PATTERN, not by substring: the row's own slug is
+    // `demo-parallel-legs-plan`, so "contains parallel" finds the slug pill —
+    // which is exactly the node the last test asserts is NOT defined.
+    const definedText = (root: ParentNode, sel: string, needle: RegExp): void => {
+      const node = [...root.querySelectorAll<HTMLElement>(sel)].find((n) =>
+        needle.test((n.textContent ?? "").trim()),
+      );
+      if (!node) throw new Error(`no ${sel} matching ${needle}`);
+      expect(node.classList.contains("pl-def")).toBe(true);
+      expect((node.getAttribute("title") ?? "").length).toBeGreaterThan(40);
+    };
+    definedText(parallel, ".pl-meta .pl-pill", /^\d+ handovers?$/);
+    definedText(parallel, ".pl-meta .pl-pill", /^\d+ parallel$/);
+    definedText(parallel, ".pl-meta .pl-pill", /^\d+ shared sessions?$/);
+    definedText(parallel, ".pl-meta .pl-pill", /^\d+-step slate/);
+    definedText(parallel, ".pl-meta .pl-pill", /ago$|^never run$/);
+    definedText(parallel, ".pl-tl-cap span", /^\d+ legs? · /);
+    definedText(parallel, ".pl-sect h3", /^Legs —/);
+    definedText(parallel, ".pl-sect h3", /^Merges —/);
+    definedText(parallel, ".pl-sect h3", /^Plan slate —/);
+    definedText(parallel, ".pl-sect h3", /^Dispatches —/);
+    definedText(parallel, ".pl-census .pl-pill", /×\d+/);
+    definedText(parallel, ".pl-table th", /^rnd$/);
+    definedText(parallel, ".pl-table th", /^find$/);
+    definedText(parallel, ".pl-table th", /^dur$/);
+    definedText(parallel, ".pl-note", /handover/);
+    definedText(parallel, ".pl-note-par", /parallel/);
+    definedText(rowNode(mount, PRESTANDARD_SLUG), ".pl-meta .pl-pill", /no data/);
+    definedText(mount, ".pl-showing", /^Showing/);
+  });
+
+  test("the mark is not sprayed: what is not a derived number does not carry it", async () => {
+    // The other half of the walk above. A class applied everywhere would satisfy
+    // every assertion here and mean nothing on the page — a dotted underline
+    // under the slug and the plan title is noise, and noise is what teaches a
+    // reader to stop hovering.
+    const mount = await openedPage();
+    const node = rowNode(mount, SLATED_SLUG);
+    expect(node.querySelector(".pl-meta .pl-pill.pl-mono")!.classList.contains("pl-def")).toBe(false);
+    expect(node.querySelector(".pl-title")!.classList.contains("pl-def")).toBe(false);
+    expect(node.querySelector(".pl-dot")!.classList.contains("pl-def")).toBe(false);
+    expect(mount.querySelector(".pl-note-box")!.classList.contains("pl-def")).toBe(false);
+  });
+
+  test("the specific fact survives beside the general definition", async () => {
+    // A site with something of its own to say keeps it ABOVE the definition —
+    // the shared pill names the other plans, the rounds cell names where that
+    // number came from. Replacing one with the other was the obvious wrong turn.
+    const mount = await openedPage();
+    const shared = [...rowNode(mount, PARALLEL_SLUG).querySelectorAll(".pl-meta .pl-pill")].find((p) =>
+      p.textContent?.includes("shared session"),
+    )!;
+    const title = shared.getAttribute("title")!;
+    expect(title).toContain(SLATED_SLUG);
+    expect(title).toContain(planGlossary(payload).shared);
+    // The merges table, found by its own heading — a row holds two `.pl-table`s
+    // and the legs one comes first.
+    const merges = [...rowNode(mount, SLATED_SLUG).querySelectorAll(".pl-sect")].find((s) =>
+      s.querySelector("h3")?.textContent?.startsWith("Merges —"),
+    )!;
+    const rnd = [...merges.querySelectorAll("td.pl-r")].find((td) =>
+      /^\d+[~?]?$/.test(td.textContent ?? ""),
+    )!;
+    expect(rnd.getAttribute("title")).toContain(planGlossary(payload).rounds);
+  });
+
+  test("the glossary quotes the payload's own constants, never a copy of them", () => {
+    // Two definitions name a number the server owns — the verdict-clustering gap
+    // and the standardization date — and a definition that hard-codes either is
+    // the failure the window note already had once: prose about a value the
+    // server has since changed.
+    const g = planGlossary({ roundGapMin: 47, rulesStandardizedDate: "2031-01-01" });
+    expect(g.rounds).toContain("47 min");
+    expect(g.silentNoData).toContain("2031-01-01");
+    // The `~` estimate is never presented as a measurement: the plan's own
+    // warning is that it has never been checked against a hand count.
+    expect(g.rounds).toContain("ESTIMATE");
+    expect(g.rounds).toContain("never been checked");
+    // And the one that started all this says what a 0 is.
+    expect(g.findings).toContain("did not say");
+  });
+
+  test("no number this page DERIVES is a percentage", async () => {
+    // The rule the whole plans surface is built on: one silently-unreviewed
+    // merge is a finding, and "3 percent" is not. Titles included — the
+    // definitions are text the reader reads, and a rate smuggled into one is
+    // the same claim.
+    //
+    // THE PLAN'S OWN PROSE IS EXCLUDED, and that exclusion is the honest scope
+    // rather than a hole: `description` and `status_note` are the wiki author's
+    // sentences, rendered verbatim, and three plans on the real corpus have a
+    // percentage in one ("Anthropic legitimately shrank the file by 72%"). The
+    // rule is about what this page COMPUTES; rewriting an author's prose to
+    // satisfy it would be a different and worse bug.
+    const mount = await openedPage();
+    chip(mount, "activity:landed").click();
+    for (const verbatim of mount.querySelectorAll(".pl-desc, .pl-note-block")) verbatim.remove();
+    const text = mount.textContent ?? "";
+    expect(text).not.toContain("%");
+    expect(text.toLowerCase()).not.toContain("percent");
+    for (const node of mount.querySelectorAll("[title]")) {
+      const title = node.getAttribute("title") ?? "";
+      expect(title).not.toContain("%");
+      expect(title.toLowerCase()).not.toContain("percent");
+    }
+  });
+
+  test("the sheet gives the mark something to see, in one place", () => {
+    // The DOM half of the affordance is a class; the visible half is here, and
+    // the sheet has no compiler. A `.pl-def` with no rule is a tooltip nobody
+    // knows is there, which is the exact failure this whole feature is written
+    // against.
+    const rule = /\.pl-def \{[^}]*\}/.exec(stylesheet)![0];
+    expect(rule).toContain("cursor: help");
+    expect(rule).toContain("underline dotted");
+    // The two BLOCK sites opt out of the underline on the box and put it on the
+    // label instead — underlining a tile would underline its number too.
+    expect(stylesheet).toContain(".pl-tile.pl-def, .pl-m.pl-def { text-decoration: none; }");
+    expect(stylesheet).toContain(".pl-tile.pl-def .pl-tile-l, .pl-m.pl-def .pl-m-l {");
   });
 });

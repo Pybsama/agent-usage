@@ -311,6 +311,91 @@ prints the route's `?since` caveat or branches on a window the reader cannot set
 parameter is real and stays documented in [`api.md`](./api.md); if a window control is
 ever added here, the sentence comes back with it.
 
+*Facets, with live counts, in the URL.* A chip bar above the tiles narrows the list:
+**OR within a group, AND across groups** — two chips in one group are two answers to the
+same question ("shipped + blocked" returns both), two chips in different groups are two
+questions. Six groups on the real corpus: **status**, **repo** and **host** take their
+values from the data, while **shape**, **review** and **activity** are fixed predicates —
+"2+ handovers" is a question, not a value. A fixed chip no plan in the whole corpus
+satisfies is *dropped* rather than shown dead.
+
+Being data-derived means **no unreachable row** for `status` and `host` only: every value
+the corpus writes gets a chip, so a new `plan_status` can never be a row no chip reaches.
+**`repo` is capped at eight** — the ledger names 14 repo keys and a phone cannot hold that
+row — and the cap has a cost that is stated rather than softened: 4 merge-bearing rows are
+reachable by no repo chip. The eight are the repos appearing on the most **plan rows**,
+which is the number the chip itself shows; ranking them by merge *events* (which is what
+this did first) sorted the bar by a quantity it does not print, so a chip reading 1 could
+sit above a chip reading 2.
+
+The **review** chips carry the page's own no-data gate, in all four places it applies.
+`silently unreviewed` skips `preStandard` rows; `review — no data` is the pre-standard
+rows carrying a merge with no review evidence — not every pre-standard row, which was 78
+of them against the 39 that have anything missing; and `no empirical pass` is
+post-standardization rows only, which leaves it matching nothing on today's corpus, so the
+bar drops it. The two `rounds` chips count **stated** rounds only — merges whose count
+comes from the orchestrator's own round labels — because the clustered `~` estimate has
+never been checked against a hand count and a filter chip would imply a precision it does
+not have (it returned 22 rows for "2+ rounds", 11 of them on the estimate alone).
+
+Each chip carries the count of rows **it** would leave *given the other groups'
+selection* — its own group is deliberately left out of that base, or every unpressed chip
+beside a pressed one would read 0 while pressing it showed rows. What the number promises
+depends on where it sits, and the chip's tooltip says both halves: in a group with nothing
+pressed it is the list a click lands on, while in a group that already has one pressed it
+is an *alternative* — chips inside a group are OR'd, so clicking `blocked` (6) beside a
+pressed `shipped` (110) leaves **116**, not 6. A chip whose live count
+is 0 is dimmed and disabled while unpressed (pressing it could only empty the list) and
+never while pressed (that is the state a reader has to be able to click out of). The
+eight tiles and the `Showing N of M plans` line **sum the rows on screen**; with nothing
+pressed they equal the payload's own totals, which `test/plansview.test.ts` pins against
+the server's sums.
+
+The selection is mirrored into the hash as **`#/plans?f=<key>[,<key>…]`**, keys being
+`<group>:<value>`, each percent-encoded and the list sorted — so the same view is the
+same link, and a repo key containing a slash or a comma cannot forge a second key. The
+parser is hand-written rather than `URLSearchParams` (which decodes before the split, so
+an encoded comma inside a key would come back as a separator) and drops an unreadable
+token instead of throwing on the page's render path. A chip click uses `pushState`, never
+`location.hash =`: assignment would re-run the router over a page that has already
+applied the change, while Back/Forward arrive as real navigations and the page re-seeds
+its selection from the URL. **One entry per filtering episode**, not one per toggle:
+entering a filtered view from an unfiltered one pushes and every toggle after that
+(clearing included) *replaces*, so Back leaves the page in one press after toggles (two
+after a clear, whose replace leaves a duplicate entry) instead of replaying the
+toggles one at a time — and each replay is a re-render that closes every row the reader
+had opened. A key no chip offers is ignored rather than matching nothing — saved links
+outlive the chip list — and it does not count as a filtered state either, so `?f=garbage`
+offers no clear button and the next real press still pushes. Rows are **hidden, not
+rebuilt**, so filtering keeps an opened row open and does not repaint 177 timelines.
+
+On a phone each group becomes one horizontally scrolling line (measured at 360px on the
+real corpus, 31 chips over 6 groups: the wrapped bar is 391px tall and pushes the first
+plan row to 1052px, one line per group is 183px and 844px, and the page's own
+`scrollWidth` stays at 360). Each group's sideways offset is carried across the bar's
+rebuild by group key — the rebuild hands back a node scrolled to 0, and the focus restore
+that used to hide that is not something a touch tap triggers. The **clear** button's row is
+always in the bar and only sometimes holds the button, so pressing the first chip does not
+move the page under the cursor doing the pressing (bar height 183px either way, measured).
+
+*A tooltip on every derived number, from one glossary.* `planGlossary()` in
+`src/plansview.ts` is the single source for what each number means, and every site that
+shows one carries both the definition and a **visible affordance** (`.pl-def` — a dotted
+underline and a help cursor; the timeline's 3px marks carry the cursor and their own
+tooltips, and the caption underneath is where those counts are pointable; a facet chip is
+a button, so it keeps its pointer cursor and the underline goes on the count inside it).
+It exists
+because **`findings` reads as "defects in the code" and is not**: it is what the reviewers
+*said*, summed across a fan-out, not deduped and not adjudicated, so it grows with the
+width of the fan-out as much as with the state of the code — and a 0 means "found little
+**or** did not say". The `rounds` definition says the `~` variant is an *estimate* from
+clustering verdict times and has never been checked against a hand count, and `?` is a
+floor of one. Where a site has something specific of its own (the shared pill's other
+plans, a rounds cell's source) it keeps it *above* the definition. Two definitions quote
+the payload's own constants — the clustering gap and the standardization date — rather
+than hard-coding them. Counts only, never a share: the one exception the corpus produces
+is a percentage inside a plan author's own `description`, rendered verbatim.
+
 *It asserts nothing the row does not carry.* The slate strip fills its tiles from the
 **count** of landed merges and only names a merge per tile where the pairing is
 provable (ordinals exactly 1..n and no more merges than steps) — two corpus plans
