@@ -136,6 +136,25 @@ cp claude-usage.example.json claude-usage.json
   config says and is counted apart (`totals.numberlessMerges`). A guessed
   `RuneLind/<dirname>` URL is never emitted — a plausible link to somebody
   else's repository is worse than no link on a page that audits merges.
+
+  **Filling it in on a new host** (done on the mini 2026-08-15, 0 → 382 of 395
+  PRs linked):
+
+  1. Ask the running dashboard which keys need an entry:
+     `curl -s localhost:8787/api/plans | jq .unlinkedRepos` — that list is the
+     to-do list, and nothing else is.
+  2. For each key that is a checkout path, read the coordinate off the checkout
+     itself — `git -C <path> remote get-url origin` — and for one that is
+     already `owner/repo`, map it to itself. A key whose directory is gone can
+     still be mapped if the GitHub repo exists (`gh repo view owner/repo`); the
+     PR numbers the ledger recorded were minted there.
+  3. Leave malformed keys alone. `/Users/rune/source/private`, `/private/tmp`
+     and a key with a trailing `;` are ledger-extraction defects, not repos;
+     mapping them in config would legitimize the defect (cleaning belongs to
+     the ledger, per the plan). They stay in `unlinkedRepos` on purpose.
+  4. `make restart`. The map is canonicalized once at boot
+     (`PlanRollupIndex`'s constructor), not re-read on the tick, so an edited
+     config does nothing until the server restarts.
 - `planDir` (optional) — the mimir `plans/` directory on **this** machine, the
   source of plan files for the plan↔session join (`src/plandir.ts`).
 
