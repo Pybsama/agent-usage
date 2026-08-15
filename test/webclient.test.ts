@@ -6311,6 +6311,364 @@ describe("quiet hours reach the charts from the payload", () => {
   });
 });
 
+// --- the Codex card's switch --------------------------------------------------
+//
+// Driven through the REAL `renderLimits` rather than through `limitCard`, for
+// the reason the describe above exists: the preference is WIRING — three lines
+// spread across the head, the card's condition and the grid class — and a test
+// that called `limitCard` directly would check a card nobody asked for while
+// leaving all three deletable with the suite green.
+describe("the Codex · weekly card can be switched off", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+  /**
+   * A WORKING `localStorage`, which no test at this point in the file has: the
+   * entry-seam describe above deletes the property in its `afterAll` (see its
+   * `realLocalStorage` note — happy-dom installs storage in a `beforeAll`, so
+   * the descriptor it captured at collection time was `undefined` and "restore"
+   * means "remove"). Every later test runs on a storage-less origin, which the
+   * render path survives by design (`pref.ts` swallows it) and which is useless
+   * for asserting that a choice was persisted. Installed per test and removed
+   * again, so nothing outside this block sees it.
+   */
+  let stored: Record<string, string>;
+  beforeEach(() => {
+    stored = {};
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => (Object.hasOwn(stored, k) ? stored[k]! : null),
+        setItem: (k: string, v: string) => void (stored[k] = String(v)),
+      },
+    });
+    // Module state, like the narration flag the file-level `beforeEach` resets:
+    // a case that leaves the card off makes every later case here render three
+    // columns, which reads as unrelated failures rather than as one.
+    client.setCodexCard(true);
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(globalThis, "localStorage");
+  });
+  afterAll(() => {
+    client.setCodexCard(true);
+  });
+
+  const NOW = Date.parse("2026-08-15T12:00:00.000Z");
+  const DAY = 86_400_000;
+  const RESET = NOW + 2 * DAY;
+  /** See its one use below: a fresh module instance, past `tsc`'s resolver. */
+  const FRESH_WEBCLIENT = "../src/webclient.ts?codexPrefRead=1";
+
+  /** A snapshot with a weekly window and no series — the flat-bar path. */
+  function limitsWith(codex: Limits["codex"]): Limits {
+    return {
+      codex,
+      snapshot: {
+        host: "mini",
+        capturedAt: new Date(NOW - 60_000).toISOString(),
+        ageSeconds: 60,
+        stale: false,
+        modelId: "claude-opus-5",
+        modelDisplay: "Opus 5",
+        fiveHour: null,
+        sevenDay: {
+          usedPercentage: 40,
+          usedPercentageFine: null,
+          resetsAt: Math.round(RESET / 1000),
+          resetsInSeconds: Math.round((RESET - NOW) / 1000),
+          windowStartSec: Math.round((RESET - 7 * DAY) / 1000),
+          estimate: null,
+          pace: null,
+        },
+      },
+      fable: {
+        windowStart: new Date(RESET - 7 * DAY).toISOString(),
+        alignedToLimit: true,
+      },
+    } as unknown as Limits;
+  }
+
+  /** The shape the live payload actually has: stale, and days from its reset. */
+  const CODEX = {
+    capturedAt: new Date(NOW - 4 * DAY).toISOString(),
+    ageSeconds: 4 * 86_400,
+    stale: true,
+    usedPercentage: 54,
+    resetsAt: Math.round((NOW + 2 * DAY) / 1000),
+    resetsInSeconds: 2 * 86_400,
+    windowMinutes: 7 * 24 * 60,
+    planType: "plus",
+    model: null,
+    tokens: null,
+  } as NonNullable<Limits["codex"]>;
+
+  /** A week of hourly buckets — the weekly card's chart needs one to draw. */
+  function series(): RecentModelSeries {
+    const start = RESET - 7 * DAY;
+    const n = Math.floor((NOW - start) / 3_600_000);
+    return {
+      bucketMinutes: 60,
+      buckets: Array.from({ length: n }, (_, i) => ({
+        start: new Date(start + i * 3_600_000).toISOString(),
+        // BOTH families, for the reason the other series fixture in this file
+        // spells out: the Fable card draws this same series through a model
+        // filter, so pure-Opus spend leaves it a zero-cost week and no chart —
+        // and "the charts survived the re-render" would then be one chart.
+        models: {
+          "claude-opus-5": { tokens: 1000, costUSD: 5 },
+          "claude-fable-5": { tokens: 500, costUSD: 1 },
+        },
+        messages: 1,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+      })),
+      models: [],
+      window: "weekly",
+      windowMinutes: Math.round((NOW - start) / 60_000),
+      sinceIso: new Date(start).toISOString(),
+      generatedAt: new Date(NOW).toISOString(),
+    } as unknown as RecentModelSeries;
+  }
+
+  /** happy-dom's viewport, which is what `phoneViewport()`'s query reads. */
+  const setWidth = (px: number): void => {
+    (
+      window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } }
+    ).happyDOM.setViewport({ width: px });
+  };
+
+  const labels = (panel: HTMLElement) =>
+    [...panel.querySelectorAll<HTMLElement>(".limit-label")].map((n) => n.textContent);
+  // SCOPED TO THE META LINE, not to the panel: "inside the meta line rather
+  // than as a third child of the head" is the placement two comments call
+  // load-bearing (`.limits-head` is `space-between`), and a panel-wide query
+  // cannot tell a switch that moved out of it from one that did not.
+  const switchIn = (panel: HTMLElement) =>
+    panel.querySelector<HTMLButtonElement>(".limits-head > .sub .limits-toggle");
+  const cardNamed = (panel: HTMLElement, label: string) =>
+    [...panel.querySelectorAll<HTMLElement>(".limit-card")].find(
+      (c) => c.querySelector(".limit-label")?.textContent === label,
+    )!;
+  const openCards = (panel: HTMLElement) =>
+    [...panel.querySelectorAll<HTMLElement>(".limit-card[data-open]")].map(
+      (c) => c.querySelector(".limit-label")?.textContent,
+    );
+
+  test("ON by default: a fourth column, and a switch that says which way it is", () => {
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    expect(labels(panel)).toEqual([
+      "5-hour session",
+      "Fable 5 this week",
+      "Weekly · all models",
+      "Codex · weekly",
+    ]);
+    // The grid class and the card are one decision: four columns declared with
+    // three cards in them leaves a 1fr hole where the fourth was.
+    expect(panel.classList.contains("has-codex")).toBe(true);
+    expect(switchIn(panel)!.textContent).toBe("codex on");
+    expect(switchIn(panel)!.title).toContain("hide the Codex");
+    // The state is in the label, which is no state at all to a screen reader.
+    expect(switchIn(panel)!.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  test("OFF: no column, no `has-codex`, and the switch is still there", () => {
+    client.setCodexCard(false);
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    expect(labels(panel)).toEqual([
+      "5-hour session",
+      "Fable 5 this week",
+      "Weekly · all models",
+    ]);
+    expect(panel.classList.contains("has-codex")).toBe(false);
+    // THE SWITCH SURVIVES ITS OWN OFF STATE. It is the only control that can
+    // bring the card back, so a switch gated on the card — the obvious reading
+    // of "hide the Codex UI" — would be a one-way door.
+    expect(switchIn(panel)!.textContent).toBe("codex off");
+    expect(switchIn(panel)!.title).toContain("show Codex");
+    expect(switchIn(panel)!.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  test("no Codex on the machine: no card and no switch to offer", () => {
+    const panel = client.renderLimits(limitsWith(null), null) as HTMLElement;
+    expect(labels(panel)).not.toContain("Codex · weekly");
+    expect(switchIn(panel)).toBeNull();
+  });
+
+  test("the click swaps the panel in place, and the choice is persisted", () => {
+    const panel = client.renderLimits(limitsWith(CODEX), series()) as HTMLElement;
+    document.body.append(panel);
+    // The chart the INJECTED series draws — the seam `renderLimits`' own note
+    // says the second argument exists for. The re-render has to pass it on: a
+    // handler that called `renderLimits(l)` would fall back to the module's
+    // `weeklySeries` (null until the overview fetch runs) and quietly swap
+    // every card's curve for its flat bar.
+    const curves = (p: HTMLElement) => p.querySelectorAll("svg.when").length;
+    expect(curves(panel)).toBeGreaterThan(0);
+    click(switchIn(panel)!);
+    // IN PLACE: the panel has no repaint hook of its own, so the handler
+    // re-renders itself over the node in the document. The original object is
+    // gone from the page and its replacement is what the reader now sees — the
+    // assertion is on the DOCUMENT, not on the returned node, because a handler
+    // that built a fresh panel and dropped it on the floor would pass any test
+    // that only re-rendered.
+    expect(panel.isConnected).toBe(false);
+    const shown = document.body.querySelector<HTMLElement>(".limits-panel")!;
+    expect(labels(shown)).not.toContain("Codex · weekly");
+    expect(shown.classList.contains("has-codex")).toBe(false);
+    expect(curves(shown)).toBeGreaterThan(0);
+    expect(localStorage.getItem(client.CODEX_CARD_PREF)).toBe("0");
+
+    // And back, from the switch on the panel that replaced it.
+    click(switchIn(shown)!);
+    const again = document.body.querySelector<HTMLElement>(".limits-panel")!;
+    expect(labels(again)).toContain("Codex · weekly");
+    expect(again.classList.contains("has-codex")).toBe(true);
+    expect(localStorage.getItem(client.CODEX_CARD_PREF)).toBe("1");
+  });
+
+  test("the press keeps its own focus, so the next press goes somewhere", () => {
+    // The rebuild removes the button mid-press. Measured before the fix:
+    // activeElement went from the switch to `<body>`, and a keyboard reader's
+    // second Enter did nothing at all — the way back was a tab from the top of
+    // the page (the switch is ~28 stops in).
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    const toggle = switchIn(panel)!;
+    toggle.focus();
+    expect(document.activeElement).toBe(toggle);
+
+    click(toggle);
+    const shown = document.body.querySelector<HTMLElement>(".limits-panel")!;
+    expect(document.activeElement).toBe(switchIn(shown)!);
+    // And the second press lands, which is the thing the reader actually lost.
+    click(document.activeElement as HTMLElement);
+    expect(labels(document.body.querySelector<HTMLElement>(".limits-panel")!)).toContain(
+      "Codex · weekly",
+    );
+  });
+
+  test("...but a press that had no focus does not acquire it", () => {
+    // The CONDITION, not just the call. Refocusing unconditionally passes every
+    // assertion above and is wrong on any engine where tapping a button leaves
+    // `activeElement` on the body (iOS Safari): the reader touches a control
+    // once and gets a focus ring plus a scroll jump they did not ask for.
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    expect(document.activeElement).not.toBe(switchIn(panel)!);
+
+    click(switchIn(panel)!);
+    const shown = document.body.querySelector<HTMLElement>(".limits-panel")!;
+    expect(labels(shown)).not.toContain("Codex · weekly"); // it still flipped
+    expect(document.activeElement).not.toBe(switchIn(shown)!);
+  });
+
+  test("on a phone the carried-over rows are announced as open, not just drawn open", () => {
+    // `aria-expanded` is set only under 560px (`phoneViewport()`), so the whole
+    // ARIA half of the carry-over is invisible to every other case here — which
+    // ran at happy-dom's 1024px default. Deleting those two lines left the
+    // suite green: a VoiceOver reader would hear "collapsed" on two visibly
+    // expanded rows, and the only gate would not notice.
+    setWidth(393);
+    try {
+      const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+      document.body.append(panel);
+      const aria = (p: HTMLElement) =>
+        [...p.querySelectorAll<HTMLElement>(".limit-card")].map((c) => [
+          c.querySelector(".limit-label")?.textContent,
+          c.getAttribute("aria-expanded"),
+        ]);
+      click(cardNamed(panel, "5-hour session"));
+      expect(aria(panel)).toEqual([
+        ["5-hour session", "true"],
+        ["Fable 5 this week", "false"],
+        ["Weekly · all models", "true"],
+        ["Codex · weekly", "false"],
+      ]);
+
+      click(switchIn(panel)!);
+      const shown = document.body.querySelector<HTMLElement>(".limits-panel")!;
+      expect(aria(shown)).toEqual([
+        ["5-hour session", "true"],
+        ["Fable 5 this week", "false"],
+        ["Weekly · all models", "true"],
+      ]);
+    } finally {
+      setWidth(1024);
+    }
+  });
+
+  test("the stored value is READ at load, not merely written", async () => {
+    // The write is a prop; the read at import is the wiring. A review mutated
+    // `readPref(...) !== "0"` to a bare `true` — the switch stops being a
+    // preference and the card is back on every reload — and the suite stayed
+    // green, because every case above imports the module once, before storage
+    // exists. So this one seeds storage FIRST and takes a fresh instance.
+    stored[client.CODEX_CARD_PREF] = "0";
+    // A second instance of the entry point evaluates its boot guard again, and
+    // that guard calls `mount()` when there is an `#app` — timers, fetches and
+    // all. The file-level `beforeEach` empties the body, so there is none; this
+    // pins the precondition rather than trusting it to stay true.
+    expect(document.getElementById("app")).toBeNull();
+    // Through a variable, not a literal: the query string is what makes this a
+    // SECOND instance rather than the cached one, and `tsc` tries to resolve a
+    // literal specifier as a file path and cannot find `webclient.ts?…`. Bun
+    // resolves it at runtime, relative to this file, exactly as intended.
+    //
+    // The guard announces itself on the way past, which is noise in this file's
+    // output rather than a finding — captured the way the entry-seam block
+    // captures the same warning, and asserted so the capture cannot hide a
+    // DIFFERENT complaint.
+    const realWarn = console.warn;
+    const warned: string[] = [];
+    console.warn = (...args: unknown[]) => void warned.push(args.join(" "));
+    let fresh: typeof client;
+    try {
+      fresh = (await import(FRESH_WEBCLIENT)) as typeof client;
+    } finally {
+      console.warn = realWarn;
+    }
+    expect(warned.join(" ")).toContain("no #app element");
+    expect(fresh.codexCardShown()).toBe(false);
+    expect(labels(fresh.renderLimits(limitsWith(CODEX), null) as HTMLElement)).not.toContain(
+      "Codex · weekly",
+    );
+  });
+
+  test("the weekly card is the one that starts open, Codex or no Codex", () => {
+    // BY NAME, not by position. `openable.at(-1)` made this the CODEX card
+    // whenever Codex was present — so the phone strip opened by default onto
+    // the one reading nothing refreshes, and the switch moved which row that
+    // was on every press.
+    expect(openCards(client.renderLimits(limitsWith(CODEX), null) as HTMLElement)).toEqual([
+      "Weekly · all models",
+    ]);
+    expect(openCards(client.renderLimits(limitsWith(null), null) as HTMLElement)).toEqual([
+      "Weekly · all models",
+    ]);
+  });
+
+  test("a flip keeps the rows the reader had tapped open", () => {
+    // The rebuild is the whole mechanism, so everything the reader had done to
+    // the strip is on the floor unless it is carried across. On a phone that is
+    // the reading position: tap two rows open, hide a column you do not use,
+    // and both rows collapse under you.
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    // Through the real delegated listener, not `setAttribute` — the tap path is
+    // what a reader has, and it is the thing that must survive.
+    click(cardNamed(panel, "5-hour session"));
+    click(cardNamed(panel, "Weekly · all models")); // the default-open one, closed
+    expect(openCards(panel)).toEqual(["5-hour session"]);
+
+    click(switchIn(panel)!);
+    const shown = document.body.querySelector<HTMLElement>(".limits-panel")!;
+    expect(openCards(shown)).toEqual(["5-hour session"]);
+  });
+});
+
 // --- the five-hour card's hour grid ------------------------------------------
 describe("whenChart's hour grid", () => {
   let limits: typeof import("../src/limitspanel");

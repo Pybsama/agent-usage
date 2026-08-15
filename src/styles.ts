@@ -1115,6 +1115,9 @@ export const stylesheet = `
   .ubar-row:hover .ubar-fill { background: var(--accent2); }
   .ubar-val { width: 92px; text-align: right; font-variant-numeric: tabular-nums;
     font-size: 13px; }
+  /* Two children, never three: the Codex switch sits inside the meta line
+     (renderLimits), and its look is .limits-toggle, grouped with the live
+     panel's narration toggle below. */
   .limits-head { display: flex; justify-content: space-between; align-items: baseline;
     gap: 12px; flex-wrap: wrap; margin: 0 0 8px; }
   .limits-head h2 { font-size: 13px; margin: 0; color: var(--muted);
@@ -2783,11 +2786,17 @@ export const stylesheet = `
      head's own 12px muted voice and earns its affordance from the pointer and
      the hover, which is the same trick ".live-kmore" uses one panel down.
      The dotted underline is what separates it from the two figures beside it at
-     a glance: those are values, this is a verb. */
-  .live-narr-toggle { font: inherit; font-size: 12px; color: var(--muted);
+     a glance: those are values, this is a verb.
+     ".limits-toggle" — the Codex card's on/off switch in the limits head — is
+     the same control in another panel's head, so it is GROUPED here rather than
+     given four declarations of its own two hundred lines up: two copies of one
+     look are two things to keep in step, and the sheet has no compiler to catch
+     them drifting. */
+  .live-narr-toggle, .limits-toggle { font: inherit; font-size: 12px; color: var(--muted);
     background: none; border: 0; padding: 0; cursor: pointer;
     border-bottom: 1px dotted var(--border); }
-  .live-narr-toggle:hover { color: var(--fg); border-bottom-color: var(--fg); }
+  .live-narr-toggle:hover, .limits-toggle:hover { color: var(--fg);
+    border-bottom-color: var(--fg); }
   /* Context nearly full — compaction is imminent, which changes what the
      session will cost and how it behaves. Same palette as the warn banner. */
   .warn-pill { background: var(--warn-bg); border-color: var(--warn); color: var(--warn-fg); }

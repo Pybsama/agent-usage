@@ -839,6 +839,36 @@ point to pair against is accepted as usual, since the least-squares path uses it
 as a second anchor rather than as a divisor (it keeps its own `MIN_PCT_SPREAD`
 gate instead).
 
+## The Codex weekly card, and its switch
+
+A fourth column, `Codex · weekly`, appears when a **Codex CLI** rollout under
+`codexRoot` (default `~/.codex/sessions`) carries a seven-day
+`rate_limits` snapshot — *and* the panel has a Claude status-line snapshot to
+draw at all, since without one the whole panel is the "no snapshot yet"
+sentence. It is the one card here not fed by that status line:
+`readCodexWeeklyUsage` (`src/codex-usage.ts`) walks the rollout tree on every
+`/api/limits` hit — and on `POST /api/limits/calibrate`, which rebuilds the same
+payload — newest mtime first, and tail-reads until it finds one. Nothing
+refreshes it but Codex itself, so days away from Codex leave a stale reading
+with a live countdown under it.
+
+**The switch** sits in the panel's `as of …` line and reads `codex on` /
+`codex off`. It is a **client preference** (`localStorage`, key `codexCard` —
+`CODEX_CARD_PREF` in `src/webclient.ts`) and it decides only whether the card is
+*drawn*: the server still reads the rollouts and still ships `codex` in the
+payload, which is why the switch stays visible while the card is hidden — it is
+the only way back. With no Codex snapshot at all, neither the card nor the
+switch is drawn.
+
+The flag is read **once per page load**, like every other preference here (see
+`liveNarration` in `docs/live-sessions.md`): a second tab that was already open
+keeps drawing what it was drawing until it is reloaded, and whichever tab is
+clicked last is the value that survives.
+
+To stop the **server-side** read as well, point `codexRoot` at a directory with
+no rollouts — but note that this also disables the native Codex ingest
+(`codex_sessions` / `codex_turns`, see `docs/ingest.md`); the two share one knob.
+
 ## Out-of-band resets (`weeklyWindowStartISO`)
 
 Anthropic sometimes resets the account's usage counters **mid-window** — the

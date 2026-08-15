@@ -801,6 +801,45 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
 const STALE_SECONDS = 15 * 60;
 
 /**
+ * THE CODEX CARD'S SWITCH (`localStorage`, through `pref.ts`).
+ *
+ * The fourth column is the only card on this panel that is not fed by the
+ * Claude status line: it reads a snapshot the local Codex CLI leaves behind in
+ * its rollout files, which no Claude session refreshes. Stop using Codex for a
+ * few days and a full column of the limits panel is a days-old number with a
+ * countdown running under it — the card says `stale`, and a reader who is not
+ * on Codex this week had no way to say so.
+ *
+ * OFF IS A RENDERING DECISION AND NOTHING ELSE. `/api/limits` still reads the
+ * rollouts and still ships `codex`, so the switch stays drawn while the card is
+ * hidden (it is the only way back), and a flip costs no request. Turning the
+ * server-side read off is a different knob and a different question — today
+ * that is `codexRoot`, which also stops the native Codex ingest.
+ *
+ * A module-scope `let` read once at import and refreshed only by the switch —
+ * `liveNarrationOn`'s pattern (liveview.ts): this panel is rebuilt on every 60 s
+ * overview refresh, and `localStorage` is a throwing API to touch on a render
+ * path for a value that changes when a human clicks.
+ */
+export const CODEX_CARD_PREF = "codexCard";
+let codexCardOn = readPref(CODEX_CARD_PREF) !== "0";
+
+/** Is the `Codex · weekly` card drawn? See `CODEX_CARD_PREF`. */
+export function codexCardShown(): boolean {
+  return codexCardOn;
+}
+
+/**
+ * Flip the preference and persist it. Exported for the switch itself and for
+ * the tests, which are the only two callers there should ever be — a card that
+ * set this while rendering would be a paint with a side effect.
+ */
+export function setCodexCard(on: boolean): void {
+  codexCardOn = on;
+  writePref(CODEX_CARD_PREF, on ? "1" : "0");
+}
+
+/**
  * THE LIMITS BLOCK — one panel, three columns (styles.ts `.limits-panel`).
  *
  * It used to be three free-standing `.limit-card` panels in a half-row beside
@@ -857,6 +896,76 @@ export function renderLimits(
         ` · ${s.host}${s.modelDisplay ? " · " + s.modelDisplay : ""}`,
       ),
     );
+    // THE CODEX SWITCH, inside the meta line rather than as a third child of
+    // the head: `.limits-head` is `space-between`, so a third top-level child
+    // would spread heading, meta and switch across the full width — the same
+    // trap the live panel's narration toggle documents, solved the same way.
+    //
+    // Drawn whenever the PAYLOAD carries a Codex snapshot, which is deliberately
+    // not the same condition as the card: with the card off this is the only
+    // control that can bring it back, and a switch that hid itself on the way
+    // out would be a one-way door. With no Codex on the machine at all there is
+    // nothing to switch and nothing is drawn.
+    if (l.codex) {
+      const on = codexCardShown();
+      const toggle = el(
+        "button",
+        {
+          type: "button",
+          class: "limits-toggle",
+          // The label already says which way it is, so this is for the reader
+          // who cannot see the label: a switch whose state lives only in its
+          // text is announced as "button" and nothing else.
+          "aria-pressed": String(on),
+          title: on
+            ? "hide the Codex · weekly card — the snapshot is still read, and this switch stays"
+            : "show Codex subscription usage, as the local Codex CLI last reported it",
+        },
+        on ? "codex on" : "codex off",
+      );
+      toggle.onclick = (ev) => {
+        // A no-op today — the panel's one click listener is on `.limit-cards`,
+        // a sibling — and kept for the day the head gains a handler of its own.
+        ev.stopPropagation();
+        setCodexCard(!on);
+        // A RE-RENDER OF THIS NODE, not a refetch and not a wait. The panel is
+        // a pure function of (`l`, `series`) and both are still in hand, so the
+        // flip lands on the frame of the click. The alternative is the 60 s
+        // overview refresh — this panel has no repaint hook of its own, since
+        // its only caller builds the whole overview — which would leave the
+        // switch a press ahead of the column it controls.
+        //
+        // WHAT THE REBUILD WOULD OTHERWISE COST, both measured on a 393px
+        // strip: the cards the reader had TAPPED OPEN come back closed, and
+        // the FOCUS on this very button lands on `<body>` — so a keyboard
+        // reader's next press goes nowhere and the way back is a tab from the
+        // top of the page. Neither is a price this control gets to charge for
+        // hiding one column, so both are carried across by hand.
+        //
+        // THE GUARANTEE IS THIS PRESS, NOT THE MINUTE AFTER IT. The 60 s
+        // overview refresh rebuilds the whole route and carries neither (nor
+        // the calibrate field mid-edit) — that is the page's behaviour, older
+        // and wider than this control, and a fix for it belongs where the tick
+        // is. What this handler owes the reader is that pressing it is not
+        // ITSELF the thing that costs them their place.
+        const open = [...wrap.querySelectorAll<HTMLElement>(".limit-card[data-open]")].map(
+          (c) => c.querySelector(".limit-label")?.textContent ?? "",
+        );
+        const refocus = document.activeElement === toggle;
+        const next = renderLimits(l, series);
+        for (const card of next.querySelectorAll<HTMLElement>(".limit-card")) {
+          const label = card.querySelector(".limit-label")?.textContent ?? "";
+          card.toggleAttribute("data-open", open.includes(label));
+          // Only the phone render carries the attribute at all, and only there
+          // does it mean anything — see the strip's own note below.
+          if (card.hasAttribute("aria-expanded"))
+            card.setAttribute("aria-expanded", String(open.includes(label)));
+        }
+        wrap.replaceWith(next);
+        if (refocus) next.querySelector<HTMLButtonElement>(".limits-toggle")?.focus();
+      };
+      meta.append(document.createTextNode(" · "), toggle);
+    }
     head.append(meta);
   }
   wrap.append(head);
@@ -952,6 +1061,14 @@ export function renderLimits(
           underlay: false,
         })
       : null;
+  // Held rather than appended inline: the phone strip opens this card by name
+  // below, and the name has to survive a fourth column being appended after it.
+  const weeklyCard = windowCard(
+    "Weekly · all models",
+    weekly,
+    weeklyChart?.node ?? null,
+    weeklyChart ? whenLegend(weeklyChart.marks) : null,
+  );
   cards.append(
     windowCard(
       "5-hour session",
@@ -960,14 +1077,12 @@ export function renderLimits(
       fiveChart ? whenLegend(fiveChart.marks) : null,
     ),
     fableCard(l.fable, weekly, l.quietHours, series),
-    windowCard(
-      "Weekly · all models",
-      weekly,
-      weeklyChart?.node ?? null,
-      weeklyChart ? whenLegend(weeklyChart.marks) : null,
-    ),
+    weeklyCard,
   );
-  if (l.codex) {
+  // The switch in the head decides whether the fourth column exists at all —
+  // `has-codex` is what widens the grid to four (styles.ts), so hiding the card
+  // without it would leave a 1fr hole where the column was.
+  if (l.codex && codexCardShown()) {
     wrap.classList.add("has-codex");
     const c = l.codex;
     const details: string[] = [];
@@ -1011,9 +1126,16 @@ export function renderLimits(
   //
   // The weekly card starts open: it is the one with the reset you are actually
   // pacing against, and an all-collapsed strip reads as three disabled rows.
+  //
+  // BY NAME, NOT BY POSITION. This was `openable.at(-1)`, written when weekly
+  // was last — and the Codex card is appended after it, so on any machine with
+  // Codex the strip opened by default onto a snapshot nothing refreshes, while
+  // the sentence above went on claiming otherwise. With a switch on that column
+  // the position also FLIPS as the reader uses it, which is the version of the
+  // bug that is visible: one tap, and a different row is the open one.
   const openable = [...cards.children] as HTMLElement[];
   for (const card of openable) card.append(el("div", { class: "limit-chev" }, "▾"));
-  openable.at(-1)?.setAttribute("data-open", "");
+  weeklyCard.setAttribute("data-open", "");
   // The strip is a phone affordance, so its SEMANTICS come from the same
   // breakpoint its CSS does: on a wide screen these cards do not collapse, and
   // a card that announced itself as a button expanding something already on

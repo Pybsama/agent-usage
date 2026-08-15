@@ -80,7 +80,8 @@ not it.
   full-text search over transcript text.
 - **A local Codex weekly gauge** sourced from the exact
   seven-day quota snapshot Codex CLI persists under `~/.codex/sessions`, with
-  the latest session's token breakdown shown as context rather than cost.
+  the latest session's token breakdown shown as context rather than cost — and
+  a switch in the limits panel's head for readers who are not on Codex.
 
 Reproduces `ccusage`'s per-day totals to the token on every settled day — see
 [Validation against ccusage](./docs/ingest.md#validation-against-ccusage).

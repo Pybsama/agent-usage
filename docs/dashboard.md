@@ -136,16 +136,21 @@ row (the **By model over time** half of that row is the same chart the project
 page's *Stats* tab draws, described with it below — including the cumulative
 weekly-budget line, which draws *here* and not there): one panel, three columns — the 5-hour gauge, a Fable-5 weekly card, and
 the weekly (7-day) card, which gets the widest column because it draws a full
-week of buckets. Each keeps its own key (the "where it is heading" mark is
+week of buckets. A fourth column, `Codex · weekly`, joins them when a local
+Codex snapshot exists, and the `codex on` / `codex off` switch in the panel's
+head hides it again
+([the Codex weekly card](./rate-limits.md#the-codex-weekly-card-and-its-switch)). Each keeps its own key (the "where it is heading" mark is
 coloured by that window's own usage, so one shared key could only be right
 about one of them). Under 560px the columns become rows: the weekly one stays open and
-the other two collapse to a number, a 34px spark and a verdict, opening on tap
-(or Enter/Space — they are buttons at that width). All
-three render their gauge as a
+the rest collapse to a number, a 34px spark and a verdict, opening on tap
+(or Enter/Space — they are buttons at that width); flipping the Codex switch
+keeps whatever the reader had opened. The three Claude cards render their gauge
+as a
 [burn-up chart](./rate-limits.md#when-during-the-week-did-i-spend-it) — the
 weekly one on a day grid with a per-bucket underlay, the 5-hour one on an hour
 grid, and Fable on the weekly grid narrowed to its own models — and each falls
-back to the flat bar when its series or its window is missing. An **Agents** tab
+back to the flat bar when its series or its window is missing. The Codex card
+has no series behind it and is always the flat bar. An **Agents** tab
 ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
 real dollars — like the built-in `/usage` insights' subagent list, but priced,
 all-time, and cross-machine; `(main session)` is the non-subagent remainder.
