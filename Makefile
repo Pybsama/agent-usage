@@ -54,6 +54,27 @@ define require-bun
 		exit 1; }
 endef
 
+# The address the LaunchAgent's dashboard binds to, rendered into __HOST__.
+#
+# LOCALHOST BY DEFAULT, and that default is the security boundary rather than a
+# preference: data/usage.db holds verbatim prompt text, tool inputs and tool
+# results, and the server has no authentication in front of it. `serve`'s own
+# default is still 0.0.0.0 — this is the installed, unattended, restarts-forever
+# copy, which is the one worth making you say it:
+#
+#   make install-serve SERVE_HOST=0.0.0.0   # reachable over Tailscale
+#
+# ALL THREE SPELLINGS RE-RENDER, so all three take it. `install` is an alias for
+# `install-serve` and `deploy` depends on `install` — and `deploy` is what the
+# header of this file advertises for a new host, while `install` is the older
+# muscle memory on both of ours. A re-render that silently narrows the bind is
+# the failure this variable exists to make deliberate, and it does not care
+# which of the three names you reached it by:
+#
+#   make deploy SERVE_HOST=0.0.0.0
+#   make install SERVE_HOST=0.0.0.0
+SERVE_HOST ?= 127.0.0.1
+
 UID       := $(shell id -u)
 AGENTS    := $(HOME)/Library/LaunchAgents
 LABEL     := com.rune.claude-usage-serve
@@ -245,8 +266,9 @@ install-serve: ## Render the serve plist into ~/Library/LaunchAgents and load it
 	$(require-bun)
 	@mkdir -p $(AGENTS) $(LOGDIR)
 	@sed -e 's#__BUN__#$(BUN)#g' -e 's#__REPO__#$(REPO)#g' -e 's#__LOGDIR__#$(LOGDIR)#g' \
+		-e 's#__HOST__#$(SERVE_HOST)#g' \
 		$(PLIST_SRC) > $(PLIST_DST)
-	@echo "Wrote $(PLIST_DST) (BUN=$(BUN) REPO=$(REPO) LOGDIR=$(LOGDIR))"
+	@echo "Wrote $(PLIST_DST) (BUN=$(BUN) REPO=$(REPO) LOGDIR=$(LOGDIR) SERVE_HOST=$(SERVE_HOST))"
 	@launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null || true
 	@launchctl bootstrap $(DOMAIN) $(PLIST_DST)
 	@echo "Loaded $(LABEL)."

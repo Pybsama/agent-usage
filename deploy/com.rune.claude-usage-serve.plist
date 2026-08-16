@@ -1,19 +1,30 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  launchd job: keep the web dashboard running on the DASHBOARD host, bound
-  to 0.0.0.0 so it is reachable over Tailscale from the other
-  machine. It also runs an incremental ingest of the local + already-synced
-  remote trees every --interval minutes.
+  launchd job: keep the web dashboard running on the DASHBOARD host. It also
+  runs an incremental ingest of the local + already-synced remote trees every
+  --interval minutes.
+
+  THE BIND ADDRESS IS A DECISION, so it is a placeholder rather than a
+  default. The database holds verbatim prompt text, tool inputs and tool
+  results, and the server has no authentication — so a host that serves only
+  itself takes 127.0.0.1 (what `make install-serve` renders unless told
+  otherwise), and a host that must be reachable over Tailscale from another
+  machine says so out loud:
+
+    make install-serve SERVE_HOST=0.0.0.0
 
   Template. Before installing, replace the __PLACEHOLDERS__:
     __BUN__    absolute path to the bun binary   (run: which bun)
     __REPO__   absolute path to this checkout
     __LOGDIR__ absolute path to the log dir      (~/Library/Logs/claude-usage)
+    __HOST__   bind address                      (127.0.0.1, or 0.0.0.0)
 
   Install (per-user LaunchAgent) — `make install-serve` does all of this:
     mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
     cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
-    # edit the three placeholders in the copy, then:
+    # edit all four placeholders in the copy — a __HOST__ left in place is not
+    # a silent failure but a misleading one: the job dies at bind reporting
+    # EADDRINUSE, which names the wrong problem. Then:
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
 
   The dashboard is then at http://<this-host>:8787/ (and over Tailscale).
@@ -35,6 +46,8 @@
     <string>serve</string>
     <string>--config</string>
     <string>__REPO__/claude-usage.json</string>
+    <string>--host</string>
+    <string>__HOST__</string>
     <string>--port</string>
     <string>8787</string>
     <string>--interval</string>

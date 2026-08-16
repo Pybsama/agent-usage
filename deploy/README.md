@@ -7,7 +7,7 @@ runs on.
 
 | plist | Runs on | Placeholders | Needs a checkout there? | Installed by |
 |---|---|---|---|---|
-| `com.rune.claude-usage-serve.plist` | dashboard host (the mini) | `__BUN__`, `__REPO__`, `__LOGDIR__` | yes (it runs `bun run src/main.ts`) | `make install-serve` |
+| `com.rune.claude-usage-serve.plist` | dashboard host (the mini) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__HOST__` | yes (it runs `bun run src/main.ts`) | `make install-serve` |
 | `com.rune.claude-usage-sync.plist` | dashboard host — the **pull**, retired in this deployment | `__BUN__`, `__REPO__`, `__LOGDIR__` | yes | by hand (`sed` + `bootstrap`) |
 | `com.rune.claude-usage-push.plist` | the **source** machine (Mac Pro) | none — hardcoded paths | **no** — `/usr/bin/rsync` and the plist, nothing else | by hand, on that machine |
 | `com.rune.claude-usage-reap.plist` | any non-dashboard host | none — hardcoded paths | **yes** — it runs `scripts/reap-sessions.sh` out of the checkout | by hand, on that machine |
@@ -71,19 +71,31 @@ picked up until the job is re-bootstrapped from the rendered file:
 ```bash
 cd /Users/rune/source/private/claude-usage
 git pull --ff-only origin main
-make install-serve      # mkdir logdir, re-render, bootout, bootstrap
+make install-serve SERVE_HOST=0.0.0.0   # mkdir logdir, re-render, bootout, bootstrap
 make status             # a live PID, not a non-zero exit code
 make logs               # startup line in the NEW location
 ```
+
+`SERVE_HOST=0.0.0.0` is what keeps THIS host reachable over Tailscale from the
+mac pro. It is not the default: `make install-serve` renders `127.0.0.1`,
+because the database is unauthenticated and every other machine that installs
+this job serves only itself. Drop the argument here and the mini answers
+`localhost` alone — `make smoke` still passes, and the mac pro stops seeing
+it.
 
 **Deploying the search corpus (`message_text`) is a two-step rollout**, and the
 order is load-bearing:
 
 ```bash
 make backup             # ~201 MiB; see Backups below before you run this twice
-make install-serve      # the new code creates the (empty) table
+make install-serve SERVE_HOST=0.0.0.0   # the new code creates the (empty) table
 make backfill-search    # IMMEDIATELY after — see below
 ```
+
+`SERVE_HOST=0.0.0.0` for the reason above, and it is here because THIS is the
+recipe that catches people out: it is a data migration, nobody re-reads the bind
+argument while running one, and dropping it re-renders the mini as loopback-only
+in the middle of it. The rollout still looks like it worked.
 
 The backfill writes ids in mtime order so they come out roughly chronological,
 which is what the search UI's rowid-window sampling rests on. Rows the serve job

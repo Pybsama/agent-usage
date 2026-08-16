@@ -16,8 +16,13 @@ No runtime dependencies, no framework — just Bun and the standard library.
 > `data/usage.db` contains verbatim prompt text, model prose, tool inputs and
 > tool results from your local Claude Code transcripts. The dashboard serves
 > that material over HTTP with no authentication. Keep it on localhost with
-> `--host 127.0.0.1` unless you have deliberately secured access to it; the
-> default bind address exposes it to every network interface.
+> `--host 127.0.0.1` unless you have deliberately secured access to it; `serve`
+> binds every network interface by default.
+>
+> The LaunchAgent is the exception, because it is the copy that runs unattended
+> and restarts forever: `make install-serve` renders `127.0.0.1` into the plist,
+> and reaching it from another machine takes saying so —
+> `make install-serve SERVE_HOST=0.0.0.0`.
 
 ## Status and scope
 

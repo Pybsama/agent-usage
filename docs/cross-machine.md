@@ -304,7 +304,8 @@ host keeps that host.
 
 Four LaunchAgent plists live in `deploy/`. Two are **templates** — fill in
 `__BUN__` (from `which bun`), `__REPO__` (this checkout's absolute path) and
-`__LOGDIR__` (`~/Library/Logs/claude-usage`); the other two hardcode their paths
+`__LOGDIR__` (`~/Library/Logs/claude-usage`), plus `__HOST__` (the bind address)
+on the **serve** plist, which is the only one that listens; the other two hardcode their paths
 because they are installed by hand on a machine this checkout's Makefile never
 runs on, so nothing here could render them. (Only the **push** job genuinely
 needs no checkout on that machine — the **reap** job runs
@@ -318,12 +319,21 @@ run sshd — [`deploy/README.md`](../deploy/README.md) is the table.
 # Keep the dashboard up (bound to 0.0.0.0 -> reachable over Tailscale). It also
 # ingests the local tree + every data/remote/<host>/ dir every --interval min,
 # so pushed/pulled files are picked up with no separate job.
-make install-serve      # renders all three placeholders, mkdirs, bootstraps
+#
+# SERVE_HOST IS NOT OPTIONAL ON THIS HOST. The default renders 127.0.0.1, which
+# is right for a machine that serves only itself and wrong for this one: drop
+# the argument and the mini answers loopback alone, every heartbeat, event and
+# reap POST the mac pro sends to 100.64.0.10:8787 is dropped in a backgrounded
+# curl, and the phone stops loading the dashboard. Nothing says so — `make smoke`
+# curls 127.0.0.1 and passes, `make status` shows a live PID.
+make install-serve SERVE_HOST=0.0.0.0   # renders every placeholder, mkdirs, bootstraps
 
 # ...or the same thing by hand:
 mkdir -p ~/Library/Logs/claude-usage
 cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
-#    edit __BUN__ / __REPO__ / __LOGDIR__ in the copy
+#    edit __BUN__ / __REPO__ / __LOGDIR__ / __HOST__ in the copy
+#    __HOST__ left unrendered is not a silent failure but is a confusing one:
+#    the job dies at bind reporting EADDRINUSE, which names the wrong problem.
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
 ```
 
@@ -349,9 +359,10 @@ a log is missing. `make install-serve` does it for you. Remove a job with
 `launchctl bootout gui/$(id -u)/<label>`.
 
 A **changed plist** needs bootout + bootstrap, not `make restart` (which only
-kickstarts the loaded job): `make install-serve` on the dashboard host, and on
-the Mac Pro an `scp` **from** the mini (there is no sshd there to copy *into*)
-plus three `launchctl` lines, run locally on it. See
+kickstarts the loaded job): `make install-serve SERVE_HOST=0.0.0.0` on the
+dashboard host — the argument for the reason above, and every re-render needs it,
+not just the first — and on the Mac Pro an `scp` **from** the mini (there is no
+sshd there to copy *into*) plus three `launchctl` lines, run locally on it. See
 [`deploy/README.md`](../deploy/README.md) for the per-host sheet.
 
 ## Mac Pro (source machine) setup, end to end — push transport

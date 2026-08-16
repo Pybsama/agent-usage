@@ -701,7 +701,11 @@ Freshness is bounded by ingest cadence: the dashboard's
 remote-host (Mac Pro) rows arrive only via the ~10-min push/sync job, so remote
 activity can lag up to ~10 min. The panel labels this honestly. Changing the
 interval takes effect only after `make install` (re-renders the LaunchAgent), not
-`make restart`.
+`make restart`. `install` reaches `install-serve`, and `deploy` runs the suite
+and a smoke poll before doing the same — so both render the bind address, and on
+**this deployment's** dashboard host both need `SERVE_HOST=0.0.0.0` to keep the
+mac pro reaching it. On a host that serves only itself the default is what you
+want; see the warning at the top of the README before widening it.
 
 **Project page.** Clicking a project opens two tabs, and which one you were on
 is remembered: **Sessions** (default) and **Stats**. Sessions is a filter box
