@@ -655,6 +655,143 @@ describe("ensure-serve.sh", () => {
     }
   });
 
+  test("CLAUDE_USAGE_HOST as a comma list: probes the FIRST address, passes the list on", async () => {
+    // `--host a,b` binds one listener per address. The probe can only ask one,
+    // and it has to be the same one serve reports as its url — probing the whole
+    // string reaches nothing, and this script answers "nothing is listening" by
+    // spawning a second server on a port that already has one.
+    const home = tempHome();
+    const stub = makeStubBun(home);
+    const script = fakeRepo(home);
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("up") });
+    try {
+      const r = await run(
+        {
+          ...baseEnv(home, String(server.port)),
+          CLAUDE_USAGE_BUN: stub.bin,
+          // 100.64.0.1 is CGNAT space (Tailscale's range) and is deliberately
+          // NOT bound here: if the probe used it, or used the whole string, it
+          // would miss the live server and spawn.
+          CLAUDE_USAGE_HOST: "127.0.0.1,100.64.0.1",
+        },
+        script,
+      );
+      expect(r.code).toBe(0);
+      // The pidfile, not the stub's argv file: the spawn is backgrounded, so an
+      // argv file that has not appeared yet proves nothing. The pidfile is
+      // written by this script itself, before it returns.
+      expect(existsSync(join(stateDir(home), "ensure-serve.pid"))).toBe(false);
+      expect(existsSync(stub.argvFile)).toBe(false);
+    } finally {
+      server.stop(true);
+      reapStubs(home);
+    }
+
+    // ...and on a dead port it spawns with the list INTACT: the probe narrows,
+    // the bind does not.
+    const home2 = tempHome();
+    const stub2 = makeStubBun(home2);
+    const script2 = fakeRepo(home2);
+    try {
+      await run(
+        {
+          ...baseEnv(home2, DEAD_PORT),
+          CLAUDE_USAGE_BUN: stub2.bin,
+          CLAUDE_USAGE_HOST: "127.0.0.1,100.64.0.1",
+        },
+        script2,
+      );
+      const argv = await argvOf(stub2);
+      expect(argv[argv.indexOf("--host") + 1]).toBe("127.0.0.1,100.64.0.1");
+    } finally {
+      reapStubs(home2);
+    }
+  });
+
+  test("a list normalises PER ELEMENT: '*' inside it, and the whitespace people type", async () => {
+    // Both normalisations used to be exact-match on the whole value, which a
+    // comma list walks straight past:
+    //   `*,<ip>`      -> passed through -> Bun.serve({hostname:"*"}) THROWS,
+    //                    every session, forever, pidfile on the corpse.
+    //   ` 127.0.0.1`  -> probe asks `http:// 127.0.0.1:PORT/` and never answers,
+    //                    while serve's parseHostList trims and binds fine — so
+    //                    the probe can never see the server it just started.
+    const home = tempHome();
+    const stub = makeStubBun(home);
+    const script = fakeRepo(home);
+    try {
+      await run(
+        {
+          ...baseEnv(home, DEAD_PORT),
+          CLAUDE_USAGE_BUN: stub.bin,
+          CLAUDE_USAGE_HOST: "*, 100.64.0.1 ,,100.64.0.2",
+        },
+        script,
+      );
+      const argv = await argvOf(stub);
+      // What serve is handed: every element normalised, blanks gone. Passing the
+      // raw string here is what `Bun.serve` rejects.
+      expect(argv[argv.indexOf("--host") + 1]).toBe("0.0.0.0,100.64.0.1,100.64.0.2");
+    } finally {
+      reapStubs(home);
+    }
+
+    // ...and the probe follows the SAME normalisation: a live server on loopback
+    // is found through a leading blank and a space, so no second server spawns.
+    const home2 = tempHome();
+    const stub2 = makeStubBun(home2);
+    const script2 = fakeRepo(home2);
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("up") });
+    try {
+      const r = await run(
+        {
+          ...baseEnv(home2, String(server.port)),
+          CLAUDE_USAGE_BUN: stub2.bin,
+          CLAUDE_USAGE_HOST: ", 127.0.0.1 ,100.64.0.1",
+        },
+        script2,
+      );
+      expect(r.code).toBe(0);
+      expect(existsSync(join(stateDir(home2), "ensure-serve.pid"))).toBe(false);
+    } finally {
+      server.stop(true);
+      reapStubs(home2);
+    }
+  });
+
+  test("a CLAUDE_USAGE_HOST that names no address starts nothing — it does not widen", async () => {
+    // The half of "fail loud, not open" that lives out here. Normalising per
+    // element means `,` and `"   "` survive as nothing, and an empty BIND_HOST
+    // omits `--host` at the spawn — where serve's own default is 0.0.0.0. So the
+    // fat-fingered value would have started an unauthenticated dashboard on
+    // every interface by the one route `startServer`'s own check cannot see.
+    // `""` FIRST, and it is not a fourth spelling of the same case: the guard
+    // has to read set-ness rather than emptiness to see it (`${VAR+x}`, not
+    // `${VAR:-}`), and a list of three non-empty degenerate values passed a
+    // mutation check straight over that gap.
+    for (const spec of ["", ",", "   ", " , "]) {
+      const home = tempHome();
+      const stub = makeStubBun(home);
+      const script = fakeRepo(home);
+      try {
+        const r = await run(
+          { ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin, CLAUDE_USAGE_HOST: spec },
+          script,
+        );
+        // Exit 0 always: a hook that fails a session is worse than one that
+        // declines to start a server.
+        expect(r.code).toBe(0);
+        expect(existsSync(stub.argvFile)).toBe(false);
+        expect(existsSync(join(stateDir(home), "ensure-serve.pid"))).toBe(false);
+        // ...and it is not silent, which is the whole discipline of this script.
+        const log = readFileSync(join(stateDir(home), "ensure-serve.guard.log"), "utf8");
+        expect(log).toContain("names no address");
+      } finally {
+        reapStubs(home);
+      }
+    }
+  });
+
   test("a ~/.curlrc with 'fail' does not put -f back", async () => {
     // curl reads $HOME/.curlrc unless told not to, so a user's `fail` line
     // reintroduced the exact bug the 500 test above guards: a live server

@@ -316,7 +316,7 @@ run sshd — [`deploy/README.md`](../deploy/README.md) is the table.
 **Dashboard host (always-on hub, e.g. the mini) — always:**
 
 ```bash
-# Keep the dashboard up (bound to 0.0.0.0 -> reachable over Tailscale). It also
+# Keep the dashboard up (loopback + this host's Tailscale address). It also
 # ingests the local tree + every data/remote/<host>/ dir every --interval min,
 # so pushed/pulled files are picked up with no separate job.
 #
@@ -326,14 +326,19 @@ run sshd — [`deploy/README.md`](../deploy/README.md) is the table.
 # reap POST the mac pro sends to 100.64.0.10:8787 is dropped in a backgrounded
 # curl, and the phone stops loading the dashboard. Nothing says so — `make smoke`
 # curls 127.0.0.1 and passes, `make status` shows a live PID.
-make install-serve SERVE_HOST=0.0.0.0   # renders every placeholder, mkdirs, bootstraps
+#
+# A COMMA LIST, NOT 0.0.0.0: serve binds one listener per address in the one
+# process, so this reaches everything 0.0.0.0 did except the home LAN
+# (192.168.0.10), which had an unauthenticated view of verbatim prompt text.
+# Substitute this host's own Tailscale address (`tailscale ip -4`).
+make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # renders every placeholder, mkdirs, bootstraps
 
 # ...or the same thing by hand:
 mkdir -p ~/Library/Logs/claude-usage
 cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
 #    edit __BUN__ / __REPO__ / __LOGDIR__ / __HOST__ in the copy
-#    __HOST__ left unrendered is not a silent failure but is a confusing one:
-#    the job dies at bind reporting EADDRINUSE, which names the wrong problem.
+#    __HOST__ left unrendered is not a silent failure: the job dies at bind, and
+#    serve names the address it could not bind, so the log says __HOST__ back.
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
 ```
 
@@ -359,7 +364,7 @@ a log is missing. `make install-serve` does it for you. Remove a job with
 `launchctl bootout gui/$(id -u)/<label>`.
 
 A **changed plist** needs bootout + bootstrap, not `make restart` (which only
-kickstarts the loaded job): `make install-serve SERVE_HOST=0.0.0.0` on the
+kickstarts the loaded job): `make install-serve SERVE_HOST=127.0.0.1,100.64.0.10` on the
 dashboard host — the argument for the reason above, and every re-render needs it,
 not just the first — and on the Mac Pro an `scp` **from** the mini (there is no
 sshd there to copy *into*) plus three `launchctl` lines, run locally on it. See

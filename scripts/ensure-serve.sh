@@ -38,8 +38,14 @@
 #   CLAUDE_USAGE_PORT      port to probe and serve on          (default 8787)
 #   CLAUDE_USAGE_INTERVAL  serve's re-ingest interval, minutes (default 5)
 #   CLAUDE_USAGE_BUN       bun binary                          (default: PATH, then ~/.bun/bin/bun)
-#   CLAUDE_USAGE_HOST      bind address                        (default: serve's own, 0.0.0.0 —
-#                                                               set 127.0.0.1 to keep it off the LAN)
+#   CLAUDE_USAGE_HOST      bind address, or a comma list       (UNSET: serve's own, 0.0.0.0 —
+#                                                               set 127.0.0.1 to keep it off the LAN,
+#                                                               or 127.0.0.1,<tailscale ip> to reach
+#                                                               that one network and no other. Each
+#                                                               element is trimmed and `*` becomes
+#                                                               0.0.0.0; SET to a value that names
+#                                                               no address — `""` included —
+#                                                               starts no server at all.)
 
 trap 'exit 0' EXIT
 exec >/dev/null 2>&1
@@ -115,9 +121,45 @@ PORT="${CLAUDE_USAGE_PORT:-8787}"
 # `*` is normalised to 0.0.0.0 rather than passed through: the probe accepted it
 # as a wildcard but `Bun.serve({hostname:"*"})` THROWS, so it used to mean spawn
 # a bun that dies, every session, forever — with the pidfile left on the corpse.
-BIND_HOST="${CLAUDE_USAGE_HOST:-}"
-[ "$BIND_HOST" = "*" ] && BIND_HOST="0.0.0.0"
-PROBE_HOST="${BIND_HOST:-127.0.0.1}"
+# A comma list binds one listener per address in one process (`--host a,b`), so
+# both of those normalisations have to run PER ELEMENT and the whole list is
+# rebuilt from what survives. Exact-match versions of them re-armed the two bugs
+# this block exists to prevent: `*,<tailscale ip>` reached Bun.serve verbatim and
+# threw, and serve's own `parseHostList` trims blanks and whitespace that this
+# script would otherwise carry into the probe URL — so the probe asked
+# `http:// 127.0.0.1:8787/`, never answered, and this script answers "nothing is
+# listening" by spawning a second server on a port that already has one.
+BIND_HOST=""
+IFS=',' read -r -a _hosts <<<"${CLAUDE_USAGE_HOST:-}"
+for _h in "${_hosts[@]}"; do
+  _h="${_h#"${_h%%[![:space:]]*}"}"   # ltrim
+  _h="${_h%"${_h##*[![:space:]]}"}"   # rtrim
+  [ -z "$_h" ] && continue
+  [ "$_h" = "*" ] && _h="0.0.0.0"
+  BIND_HOST="${BIND_HOST:+$BIND_HOST,}$_h"
+done
+# SET BUT NAMING NOTHING is refused here, not widened. `,` and a stray space
+# survive the loop as nothing; `""` never enters it at all (measured: `read -a`
+# on an empty line leaves a ZERO-element array, not one empty element). Either
+# way $BIND_HOST ends up empty, which omits `--host` at the spawn below —
+# where serve's own default is 0.0.0.0. So a fat-fingered
+# CLAUDE_USAGE_HOST would start an unauthenticated dashboard on EVERY interface,
+# LAN included, which is the exact value `startServer` now refuses outright. The
+# two halves have to agree, so this one refuses too: not starting is the safe
+# direction, and the line is what keeps it from being silent.
+# `+x`, not `:-`: the latter collapses UNSET and SET-TO-EMPTY into the same
+# empty string, so `CLAUDE_USAGE_HOST=` skipped this guard and took the widening
+# branch it exists to close. Set-ness is the question; emptiness is the answer.
+if [ -n "${CLAUDE_USAGE_HOST+x}" ] && [ -z "$BIND_HOST" ]; then
+  echo "$(date '+%Y-%m-%d %H:%M:%S') ensure-serve: CLAUDE_USAGE_HOST=\"$CLAUDE_USAGE_HOST\" names no address; doing nothing" \
+    >"$STATE/ensure-serve.guard.log"
+  exit 0
+fi
+
+# serve reports the FIRST address as its url, so that is the one to probe: they
+# must be the same place, per the paragraph above.
+PROBE_HOST="${BIND_HOST%%,*}"
+PROBE_HOST="${PROBE_HOST:-127.0.0.1}"
 case "$PROBE_HOST" in
   0.0.0.0 | "::") PROBE_HOST="127.0.0.1" ;;
 esac

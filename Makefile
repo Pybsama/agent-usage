@@ -62,7 +62,13 @@ endef
 # default is still 0.0.0.0 — this is the installed, unattended, restarts-forever
 # copy, which is the one worth making you say it:
 #
-#   make install-serve SERVE_HOST=0.0.0.0   # reachable over Tailscale
+#   make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # + Tailscale
+#
+# A COMMA LIST, NOT 0.0.0.0, is the reachable spelling worth reaching for: serve
+# binds one listener per address in the one process, so naming loopback and this
+# host's Tailscale address keeps the mac pro, the phone and `make smoke` while
+# leaving the home LAN refused. `0.0.0.0` still works and still means every
+# interface.
 #
 # ALL THREE SPELLINGS RE-RENDER, so all three take it. `install` is an alias for
 # `install-serve` and `deploy` depends on `install` — and `deploy` is what the
@@ -71,8 +77,8 @@ endef
 # the failure this variable exists to make deliberate, and it does not care
 # which of the three names you reached it by:
 #
-#   make deploy SERVE_HOST=0.0.0.0
-#   make install SERVE_HOST=0.0.0.0
+#   make deploy SERVE_HOST=127.0.0.1,100.64.0.10
+#   make install SERVE_HOST=127.0.0.1,100.64.0.10
 SERVE_HOST ?= 127.0.0.1
 
 UID       := $(shell id -u)

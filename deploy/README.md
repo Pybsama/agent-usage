@@ -71,28 +71,35 @@ picked up until the job is re-bootstrapped from the rendered file:
 ```bash
 cd /Users/rune/source/private/claude-usage
 git pull --ff-only origin main
-make install-serve SERVE_HOST=0.0.0.0   # mkdir logdir, re-render, bootout, bootstrap
+make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # mkdir logdir, re-render, bootout, bootstrap
 make status             # a live PID, not a non-zero exit code
 make logs               # startup line in the NEW location
 ```
 
-`SERVE_HOST=0.0.0.0` is what keeps THIS host reachable over Tailscale from the
-mac pro. It is not the default: `make install-serve` renders `127.0.0.1`,
-because the database is unauthenticated and every other machine that installs
-this job serves only itself. Drop the argument here and the mini answers
-`localhost` alone — `make smoke` still passes, and the mac pro stops seeing
-it.
+`SERVE_HOST` is what keeps THIS host reachable over Tailscale from the mac pro.
+It is not the default: `make install-serve` renders `127.0.0.1`, because the
+database is unauthenticated and every other machine that installs this job
+serves only itself. Drop the argument here and the mini answers `localhost`
+alone — `make smoke` still passes, and the mac pro stops seeing it.
+
+The value is a **comma list, not `0.0.0.0`**: one listener per address in the one
+process. `127.0.0.1` keeps the smoke probe, `ensure-serve.sh` and the local
+browser; `100.64.0.10` (this host's Tailscale address — `tailscale ip -4`)
+keeps the mac pro and the phone. What it drops is the home LAN
+(`192.168.0.10`), which `0.0.0.0` served an unauthenticated dashboard of
+verbatim prompt text to. After re-rendering, check all four: loopback yes,
+Tailscale yes, LAN **refused**, phone over Tailscale yes.
 
 **Deploying the search corpus (`message_text`) is a two-step rollout**, and the
 order is load-bearing:
 
 ```bash
 make backup             # ~201 MiB; see Backups below before you run this twice
-make install-serve SERVE_HOST=0.0.0.0   # the new code creates the (empty) table
+make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # the new code creates the (empty) table
 make backfill-search    # IMMEDIATELY after — see below
 ```
 
-`SERVE_HOST=0.0.0.0` for the reason above, and it is here because THIS is the
+`SERVE_HOST` for the reason above, and it is here because THIS is the
 recipe that catches people out: it is a data migration, nobody re-reads the bind
 argument while running one, and dropping it re-renders the mini as loopback-only
 in the middle of it. The rollout still looks like it worked.

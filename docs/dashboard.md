@@ -18,12 +18,29 @@ bun run src/main.ts serve
 # Custom db / port / host / interval and explicit roots
 bun run src/main.ts serve --db /path/to/usage.db --port 9000 \
   --host 0.0.0.0 --interval 10 /path/to/projects
+
+# Loopback + this host's Tailscale address, and NOTHING else — one listener per
+# address in the one process. This is the deployed dashboard host's setting.
+bun run src/main.ts serve --host 127.0.0.1,100.64.0.10
 ```
 
 Defaults: `--port 8787`, `--host 0.0.0.0` (reachable over Tailscale from the
 other machine), `--interval 5` minutes (`0` = ingest once, no loop — the *scan*
 loop; the buffered agent-finish queue keeps a minimal drain timer of its own, or
 a `SubagentStop` taken after startup would wait for shutdown to be written).
+
+`--host` takes **one address or a comma-separated list**. A list is how you reach
+some networks without reaching all of them: `0.0.0.0` is every interface the
+machine has, including the home LAN, and this database is unauthenticated and
+holds verbatim prompt text. Blank entries are dropped and duplicates collapsed —
+but a value that survives as **nothing** (`""`, `"   "`, `","`) is an **error**,
+not a fall back to `0.0.0.0`: answering "I cannot read your bind address" by
+binding every interface is the failure this option exists to prevent. Omit
+`--host` entirely for the default. The reported `url` names the first address, so
+put the one you would open in a browser first. **`--port 0` accepts one address
+only** and errors on a list: the
+OS assigns a *different* port per listener, so the single port `serve` reports
+would be wrong for every address but one.
 
 ## Auto-start with the first Claude session (SessionStart hook)
 
@@ -74,8 +91,13 @@ through `setsid` on Linux so the server survives its session's process group
 being torn down (macOS has no `setsid`, and `nohup` covers the terminal-close
 case there). Tunables via env: `CLAUDE_USAGE_PORT`, `CLAUDE_USAGE_INTERVAL`,
 `CLAUDE_USAGE_BUN`, and `CLAUDE_USAGE_HOST` (unset = serve's own `0.0.0.0`; set
-`127.0.0.1` to keep a lazily-started dashboard off the LAN; `*` is accepted and
-normalised to `0.0.0.0`, which is what `Bun.serve` will take).
+`127.0.0.1` to keep a lazily-started dashboard off the LAN; a comma list is
+accepted and normalised **per element** — each is trimmed, blanks are dropped,
+and `*` becomes `0.0.0.0`, which is what `Bun.serve` will take — and the probe
+then asks the FIRST surviving address, the same one `serve` reports as its url.
+A value that survives as nothing — the empty string included, which is why the
+guard tests set-ness rather than emptiness — starts no server and leaves a line
+in `ensure-serve.guard.log`, rather than falling back to every interface).
 
 The script resolves symlinks to itself, so registering
 `~/bin/something -> <checkout>/scripts/ensure-serve.sh` works; if it still ends
@@ -703,9 +725,10 @@ activity can lag up to ~10 min. The panel labels this honestly. Changing the
 interval takes effect only after `make install` (re-renders the LaunchAgent), not
 `make restart`. `install` reaches `install-serve`, and `deploy` runs the suite
 and a smoke poll before doing the same — so both render the bind address, and on
-**this deployment's** dashboard host both need `SERVE_HOST=0.0.0.0` to keep the
-mac pro reaching it. On a host that serves only itself the default is what you
-want; see the warning at the top of the README before widening it.
+**this deployment's** dashboard host both need
+`SERVE_HOST=127.0.0.1,100.64.0.10` to keep the mac pro reaching it. On a host
+that serves only itself the default is what you want; see the warning at the top
+of the README before widening it.
 
 **Project page.** Clicking a project opens two tabs, and which one you were on
 is remembered: **Sessions** (default) and **Stats**. Sessions is a filter box

@@ -55,7 +55,7 @@ tsc and never touches the network.
 > Only run `make install` / `make deploy` if the plist changed — it didn't here,
 > so `make restart` is correct. (Changing `--interval` is the case that needs
 > `install`, since it re-renders the LaunchAgent.) **On the mini, both of those
-> spellings need `SERVE_HOST=0.0.0.0`** — both reach `install-serve`, whose
+> spellings need `SERVE_HOST=127.0.0.1,100.64.0.10`** — both reach `install-serve`, whose
 > default renders `127.0.0.1`, and every check on this page stays green while the
 > mac pro loses the host entirely.
 

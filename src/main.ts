@@ -3,7 +3,7 @@
 //   bun run src/main.ts ingest [--db <path>] [--config <path>] [--relink] [roots...]
 //   bun run src/main.ts report [--db <path>]
 //   bun run src/main.ts serve  [--db <path>] [--config <path>] [--port N]
-//                              [--host H] [--interval M] [roots...]
+//                              [--host H[,H...]] [--interval M] [roots...]
 //   bun run src/main.ts sync   [--config <path>] [--db <path>]
 //
 // `ingest` scans the given Claude roots (default ~/.claude/projects) plus the
@@ -502,6 +502,14 @@ export function parseServeArgs(argv: string[]): {
   dbExplicit: boolean;
   config: string | undefined;
   port: number;
+  /**
+   * One bind address, or a comma-separated list of them — passed through
+   * verbatim and split by `parseHostList` in `startServer`, which binds one
+   * listener per address. `127.0.0.1,100.64.0.10` is the mini's setting: it
+   * keeps loopback (the smoke probe, the local browser) and Tailscale (macpro,
+   * the phone) while dropping the home LAN, which reached an unauthenticated
+   * dashboard holding verbatim prompt text.
+   */
   host: string;
   interval: number;
   roots: string[];

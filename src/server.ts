@@ -120,6 +120,12 @@ export interface StartServerOptions {
   /** The (already-open) store to read from and ingest into. */
   store: SqliteStore;
   port?: number;
+  /**
+   * Bind address, or a comma-separated list of them (`127.0.0.1,100.64.0.10`)
+   * — see `parseHostList`. A list binds one listener per address in this one
+   * process, which is how the mini reaches macpro and the phone over Tailscale
+   * while refusing the home LAN. `port: 0` accepts ONE address only.
+   */
   host?: string;
   /**
    * Transcript roots to incrementally ingest. Bare strings use the store's
@@ -281,6 +287,11 @@ export interface StartServerOptions {
 }
 
 export interface RunningServer {
+  /**
+   * The listener on the FIRST address of `host`. With a list there is one
+   * listener per address, all on the same port and all sharing one route table;
+   * this is the one `port`/`url` describe, and `stop()` stops every one of them.
+   */
   server: ReturnType<typeof Bun.serve>;
   /** The actual bound port (resolves `port: 0` to the OS-assigned one). */
   port: number;
@@ -387,14 +398,50 @@ function tryLoadWeeklyGauge(path: string): WeeklyGaugeRecord {
   }
 }
 
+/**
+ * Split a `--host` value into the addresses to bind, in order.
+ *
+ * Blanks are dropped and duplicates collapsed, so `127.0.0.1, ,127.0.0.1` binds
+ * once rather than throwing `EADDRINUSE` against itself. A value that yields
+ * NOTHING (`""`, `"  "`, `","`) returns empty and is `startServer`'s error — see
+ * there for why it must not fall back.
+ */
+export function parseHostList(host: string): string[] {
+  const seen = host.split(",").map((h) => h.trim()).filter(Boolean);
+  return [...new Set(seen)];
+}
+
 export async function startServer(opts: StartServerOptions): Promise<RunningServer> {
   const { store } = opts;
   const roots = opts.roots ?? [];
   // See `StartServerOptions.sourceBase`: handed to every transcript reader below
   // so none of them has to invent one.
   const sourceBase = opts.sourceBase;
-  const host = opts.host ?? "0.0.0.0";
+  // ABSENT means the default (every interface). PRESENT but naming no address —
+  // `--host ""` from `SERVE_HOST=` rendering an empty <string> into the plist —
+  // is an error, not a default: falling back would answer "I could not read your
+  // bind address" by binding EVERY interface, including the LAN this option
+  // exists to keep off an unauthenticated database.
+  const hostSpec = opts.host ?? "0.0.0.0";
+  const hosts = parseHostList(hostSpec);
+  if (hosts.length === 0) {
+    throw new Error(
+      `--host ${JSON.stringify(hostSpec)} names no address; ` +
+        "give one address or a comma list (omit it entirely for 0.0.0.0)",
+    );
+  }
   const port = opts.port ?? 8787;
+  // `port: 0` asks the OS to pick, and it picks PER LISTENER — two hosts would
+  // land on two different ports, making the single `port` this returns a lie for
+  // one of them. The 59 test sites that pass `port: 0` all pass one host, so this
+  // is a usage error rather than a case to support: refuse it loudly instead of
+  // silently reporting the first listener's port for all of them.
+  if (port === 0 && hosts.length > 1) {
+    throw new Error(
+      `--host takes one address when --port is 0 (got ${hosts.length}: ${hosts.join(", ")});` +
+        " an OS-assigned port differs per listener",
+    );
+  }
   const intervalMinutes = opts.intervalMinutes ?? 5;
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
   const fableWeeklyOffsetUSD = opts.fableWeeklyOffsetUSD;
@@ -872,14 +919,46 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // throw both away every time.
   const routes = makeRoutes(ctx);
 
-  const server = Bun.serve({
-    port,
-    hostname: host,
-    fetch: (req) =>
-      handleRequest(req, routes).catch(
-        (err) => json({ error: String(err?.message ?? err) }, 500),
-      ),
-  });
+  // One listener per address, all sharing the route table built above. A later
+  // bind that fails (a Tailscale address not up yet at boot) takes the earlier
+  // ones down with it: half a bind is not a running dashboard, and a listener
+  // left behind by a thrown `startServer` outlives the test that made it.
+  const servers: Array<ReturnType<typeof Bun.serve>> = [];
+  for (const hostname of hosts) {
+    try {
+      servers.push(Bun.serve({
+        port,
+        hostname,
+        fetch: (req) =>
+          handleRequest(req, routes).catch(
+            (err) => json({ error: String(err?.message ?? err) }, 500),
+          ),
+      }));
+    } catch (err) {
+      for (const s of servers) s.stop(true);
+      // ...and the search connection, opened above and now owned by nobody: the
+      // caller never gets the `stop()` that would close it, so a throw here
+      // leaks a file handle and a WAL read mark for the life of the process.
+      searchIndex?.close();
+      // NAME THE ADDRESS, AND BOTH CAUSES. Bun's own message is "Failed to start
+      // server. Is port N in use?" with `code: EADDRINUSE` — which names one
+      // cause and no address. A list makes the OTHER cause routine: an address
+      // that does not exist on this machine yet, because tailscaled has not come
+      // up. Bun reports EADDRINUSE for both, so nothing here can tell them
+      // apart, and picking one is how the first version of this message sent an
+      // operator with a duplicate server hunting for a missing interface. Under
+      // the plist (RunAtLoad + KeepAlive) either one crash-loops the WHOLE
+      // dashboard, loopback included, so this line is the only evidence there is.
+      throw new Error(
+        `serve could not bind ${hostname}:${port} (--host ${JSON.stringify(hostSpec)}): ` +
+          "either something already holds that port, or that address does not " +
+          "exist on this machine — a Tailscale address is not up before " +
+          `tailscaled is. Bun says: ${(err as Error)?.message ?? err}`,
+        { cause: err },
+      );
+    }
+  }
+  const server = servers[0]!;
 
   // THE PLAN TICK'S OWN LINE, and the only place either plan refresh is
   // visible: `ingestStats.lastDurationMs` is taken before the warm calls run, so
@@ -1077,7 +1156,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   return {
     server,
     port: server.port ?? port,
-    url: `http://${host}:${server.port ?? port}`,
+    url: `http://${hosts[0]}:${server.port ?? port}`,
     flushAgentFinishes,
     stop() {
       if (timer) clearInterval(timer);
@@ -1094,7 +1173,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // a WAL database, a read mark) for the lifetime of the process — which the
       // test suite, which starts and stops many servers, would accumulate.
       searchIndex?.close();
-      server.stop(true);
+      for (const s of servers) s.stop(true);
     },
   };
 }

@@ -22,7 +22,9 @@ No runtime dependencies, no framework — just Bun and the standard library.
 > The LaunchAgent is the exception, because it is the copy that runs unattended
 > and restarts forever: `make install-serve` renders `127.0.0.1` into the plist,
 > and reaching it from another machine takes saying so —
-> `make install-serve SERVE_HOST=0.0.0.0`.
+> `make install-serve SERVE_HOST=127.0.0.1,<this-host's-tailscale-ip>`. Prefer
+> that comma list to `0.0.0.0`: it binds one listener per address, so the
+> machines you named reach the dashboard and the rest of your LAN does not.
 
 ## Status and scope
 
