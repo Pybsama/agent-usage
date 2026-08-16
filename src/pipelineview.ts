@@ -13,9 +13,12 @@
 // campaign, and three compliance numbers. `pipeline-ledger.ts` derives them.
 // This page renders two of the three: the CARDS MOVED TO `#/plans` (a campaign
 // belongs to a plan, and this page could never say which), and what stands in
-// their place here is `renderCampaignPointer` — one line and a link, because the
-// header's plans pill is hidden at ≤560px and a phone reader who came for a card
-// would otherwise find the section simply gone. The rendering rules that matter:
+// their place here is `renderCampaignPointer` — one line and a link, so a phone
+// reader who came for a card does not find the section simply gone. (It was
+// written when the header's plans pill was hidden at ≤560px on every route; this
+// page now swaps its own self-linking pill for it at that width, so the pointer
+// is no longer the only way through. It stays because it NAMES what moved.)
+// The rendering rules that matter:
 //
 //   * EVERY CELL CARRIES ITS EVIDENCE. A gate cell says how far from the merge
 //     its line was stated and holds the quote in its tooltip, because the
@@ -503,9 +506,11 @@ function renderMergesTable(rows: PipelineMerge[], filters: MergeFilters, onClear
  * one under the plan row whose leg is that campaign's session plus an
  * "Unplanned campaigns" section for the ones no plan row shows, because a
  * campaign belongs to a plan and this page could never say which. What is left
- * here is a POINTER rather than nothing: the header's `▤` pill is the only
- * other way to reach that page and it is hidden at ≤560px, so a phone reader
- * who came looking for a card would otherwise find the section simply gone.
+ * here is a POINTER rather than nothing, so a phone reader who came looking for
+ * a card does not find the section simply gone. It was once the only route to
+ * that page at ≤560px, where the header's `▤` pill was hidden on every route;
+ * this page's header now carries a `Plans` pill at that width instead of a pill
+ * to itself, so the pointer is a second way rather than the last one.
  *
  * It carries the COUNT the window found, unfiltered — the same number the
  * section's heading used to print — so the line also answers "were there any?".

@@ -5261,6 +5261,8 @@ describe("the client's entry seam", () => {
     expect(document.body.classList.contains("route-overview")).toBe(true);
     expect(hwindow.childElementCount).toBeGreaterThan(0);
 
+    expect(document.body.classList.contains("route-pipeline")).toBe(false);
+
     location.hash = "#/plans";
     window.dispatchEvent(new Event("hashchange"));
     await settle(() => app.querySelector(".pl-page") !== null);
@@ -5269,6 +5271,15 @@ describe("the client's entry seam", () => {
     expect(sub.textContent).toBe("plan overview");
     expect(hstats.childElementCount).toBe(0);
     expect(hwindow.childElementCount).toBe(0);
+    // …AND THE LEDGER'S CLASS IS OFF HERE, which is the half of the phone nav
+    // swap this file has to hold. `route-pipeline` drives four rules in the
+    // sheet's `<= 560px` block that trade the ledger's self-linking "Pipeline"
+    // pill for the plans one; `test/stylesheet.test.ts` guards those four rules,
+    // but NOTHING guarded the class they hang off, and deleting the one
+    // `classList.toggle` line left the whole feature dead with the suite green.
+    // On this route in particular the class being STUCK ON would hide the pill
+    // that leads back to the ledger, which is the plans page's only way there.
+    expect(document.body.classList.contains("route-pipeline")).toBe(false);
 
     // The sibling route the condition already covered, asserted with it so the
     // two cannot drift apart.
@@ -5276,6 +5287,7 @@ describe("the client's entry seam", () => {
     window.dispatchEvent(new Event("hashchange"));
     await settle(() => sub.textContent === "shipping pipeline");
     expect(document.body.classList.contains("route-overview")).toBe(false);
+    expect(document.body.classList.contains("route-pipeline")).toBe(true);
 
     // A QUERY ON THE PLANS HASH IS STILL THE PLANS ROUTE. Both sites matched the
     // string exactly, so the first facet or filter mirrored into the hash would
@@ -5285,6 +5297,7 @@ describe("the client's entry seam", () => {
     window.dispatchEvent(new Event("hashchange"));
     await settle(() => app.querySelector(".pl-page") !== null);
     expect(document.body.classList.contains("route-overview")).toBe(false);
+    expect(document.body.classList.contains("route-pipeline")).toBe(false);
     expect(sub.textContent).toBe("plan overview");
     expect(hwindow.childElementCount).toBe(0);
 
@@ -5297,6 +5310,11 @@ describe("the client's entry seam", () => {
     window.dispatchEvent(new Event("hashchange"));
     await settle(() => sub.textContent === "shipping pipeline");
     expect(document.body.classList.contains("route-overview")).toBe(false);
+    // The swap has to survive the query too, and this is the route whose hash is
+    // likeliest to carry one: a tidy back to `hash === "#/pipeline"` at the match
+    // site would leave the ledger's phone header holding a pill to itself again,
+    // on the one view whose window control is a day count.
+    expect(document.body.classList.contains("route-pipeline")).toBe(true);
     expect(hstats.childElementCount).toBe(0);
     expect(hwindow.childElementCount).toBe(0);
 

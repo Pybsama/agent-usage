@@ -2834,6 +2834,11 @@ export const stylesheet = `
   }
   .search-open:hover, .hnav:hover { color: var(--fg); border-color: var(--accent); }
   .search-open-icon, .hhome-icon, .hplans-icon { font-size: 15px; line-height: 1; }
+  /* The plans pill's WORD, which only the phone block turns on (see the swap in
+     it). Off here rather than on-and-hidden-there because a desktop header that
+     briefly painted "▤ Plans" before the sheet loaded would be the one width
+     regression this pill was measured to avoid. */
+  .hplans-word { display: none; }
   /* The shortcut hint reads as a KEY CAP, not as a second word in the label. */
   .search-open-kbd {
     font-size: 10px; border: 1px solid var(--border); border-radius: 4px;
@@ -2974,11 +2979,44 @@ export const stylesheet = `
        in-app link to "#/plans" left is the Pipeline page's campaign pointer
        (".pipe-camp-link", which exists because the cards moved there), so from
        anywhere else reaching the page means typing or bookmarking the URL.
+       (AMENDED: that last sentence is no longer true ON THE LEDGER, which now
+       swaps its own self-linking pill for this one — see the rule below. It
+       still holds everywhere else at this width, which is why the rule here is
+       unchanged.)
        THE ALTERNATIVE WAS MEASURED AND REJECTED: dropping the header's own
        column gap from 14px to 6px at this width also fits, with every pill kept
        at full size — but by 2px, which the next digit on the window total takes
        back, and 8px is the padding that keeps a 25px-tall pill a tap target. */
     .hplans { display: none; }
+    /* ...EXCEPT ON THE LEDGER, WHERE THE PILL BESIDE IT IS A SELF-LINK. The rule
+       above prices the plans pill as an ADDITION and rejects it — right on every
+       route but one: "#/pipeline" renders a "Pipeline" pill pointing at the page
+       already on screen, so its only link to ANOTHER page does nothing. (The
+       house still works — measured 31px here — so this is a wasted control, not
+       a stranded reader.) A swap is not an addition: measured on the running
+       dashboard, that header is 49px (one line) at 360/375/393/430 before and
+       after, and the pill goes 67px -> 53px. It gets NARROWER. The word beats
+       the glyph here (53 vs 35) because it is priced against "Pipeline" rather
+       than against nothing, which is what chose the glyph on the desktop. The
+       OVERVIEW still gets none: re-measured at the widest window label, a third
+       pill takes it 90px -> 123px at 360 AND 375.
+       DESKTOP KEEPS ITS SELF-LINK ON PURPOSE — there both pills render, so the
+       dead one is a redundancy. A different, smaller defect.
+       AND THIS HALF IS JS-GATED WHERE THE PILL IT REPLACES IS NOT: the shell is
+       static and the hash never reaches the server, so until "/app.js" boots (or
+       for good, if it never does) the ledger paints the dead self-link. The
+       house pill was deliberately built to survive that; this one cannot without
+       server-side routing.
+       "body." prefixed to match ".route-overview"'s two rules, which the guards
+       in test/stylesheet.test.ts match by that exact shape. */
+    body.route-pipeline .hpipe { display: none; }
+    body.route-pipeline .hplans { display: flex; }
+    body.route-pipeline .hplans-icon { display: none; }
+    /* "block", not "inline": the parent is a flex container, so a flex item's
+       display is blockified whatever this says. Stating the value the browser
+       actually computes keeps the sheet an honest record — it has no compiler to
+       correct one that lies. */
+    body.route-pipeline .hplans-word { display: block; }
     /* AND THE HOME PILL NEEDS NO RULE HERE, which is the whole reason it is the
        house alone at every width (see the shell's own note in server.ts): there
        is no word to take away and no cap to hide, so the control a phone reader

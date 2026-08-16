@@ -186,8 +186,11 @@ tiles** and the **merges table** with every merge's evidence. The third artifact
 one **card per campaign** — is on the **Plans page** now (a campaign belongs to a
 plan, and this page could never say which); what is left here is a one-line
 **pointer** carrying the window's campaign-session count and a link to `#/plans`,
-because the header's `▤` pill is hidden at ≤560px and a phone reader who came
-looking for a card would otherwise find the section simply gone.
+so a phone reader who came looking for a card does not find the section simply
+gone. It was once this page's *only* route to `#/plans` at ≤560px; it is no
+longer, since the header now swaps this page's own self-linking `Pipeline` pill
+for a **`Plans`** one at that width (see below) — but the pointer stays, because
+it is what names the thing that moved.
 
 *The tiles* are the window's own numbers — merges landed, campaign gate line, split
 check by the 2nd PR, and **silently unreviewed**, which is the alarm the audits exist
@@ -258,7 +261,12 @@ byte-identically to a rebuilt one, which is the whole reason the stamp is read a
 shown; the fix it names is `make backup && make backfill-pipeline ARGS="--force
 --rebuild"`.
 
-**Plans (`#/plans`).** The header's **`▤`** pill opens
+**Plans (`#/plans`).** The header's **`▤`** pill opens it at desktop width. At
+≤560px that pill is hidden everywhere **except on the ledger**, where it replaces
+that page's own self-linking `Pipeline` pill and renders as the word **`Plans`** —
+measured, because it is priced against the word it displaces (53px against 67px)
+rather than added to a fitted header. So on a phone the plans page is one tap from
+the ledger and two from the overview, which keeps its two pills unchanged. It opens
 [`GET /api/plans`](./api.md) as a page — `src/plansview.ts`, its own module on the
 same terms as `pipelineview.ts` (it imports nothing from `webclient.ts`, so it is
 DOM-tested against the real payload in `test/plansview.test.ts`). **One row per

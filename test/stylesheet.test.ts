@@ -538,6 +538,49 @@ describe("the phone layout (portrait, <= 560px)", () => {
     expect(phoneRules.some((r) => armsOf(r.sel).includes(".htitle"))).toBe(false);
   });
 
+  test("the ledger's self-linking pill is swapped for the plans one, IN THIS BLOCK", () => {
+    // THE SWAP IS FOUR RULES AND A CLASS TOKEN, none of which any DOM test can
+    // see: the pills are static HTML in the shell, and `route-pipeline` is
+    // written by `renderRoute` (the class itself is pinned in
+    // test/webclient.test.ts, since deleting that one line left the whole
+    // feature dead with this suite green). Each rule fails DIFFERENTLY:
+    //   - `.hplans` gone   -> the ledger's phone header keeps only the house,
+    //     because `.hplans { display: none }` above it survives. No header route
+    //     to `#/plans` at all — worse than before the swap.
+    //   - `.hpipe` gone    -> two pills, one the self-link the swap removes, and
+    //     the header regrows past the width it was measured at.
+    //   - `.hplans-icon` gone -> the pill reads "▤ Plans", ~18px over its 53px.
+    // MATCHED THROUGH `phoneRules`, NOT THE WHOLE SHEET, and that is the point of
+    // this test rather than a detail of it: the same four rules hoisted OUT of
+    // this block are still four correct-looking rules, and they take the
+    // desktop ledger's Pipeline pill away at every width while painting the word
+    // this sheet spends `.hplans-word { display: none }` on preventing. Measured:
+    // hoisted, the suite stays green and Chrome reports `.hpipe` width 0 at
+    // 1200px. `armsOf` normalises whitespace, so a re-indent cannot red it.
+    for (const [arm, decl] of [
+      ["body.route-pipeline .hpipe", /display:\s*none/],
+      ["body.route-pipeline .hplans", /display:\s*flex/],
+      ["body.route-pipeline .hplans-icon", /display:\s*none/],
+      ["body.route-pipeline .hplans-word", /display:\s*(?:block|inline)/],
+    ] as const) {
+      const rule = phoneRules.find((r) => armsOf(r.sel).includes(arm));
+      expect(rule, `no rule for "${arm}" inside the phone block`).toBeDefined();
+      expect(rule!.body).toMatch(decl);
+    }
+  });
+
+  test("nothing turns the plans WORD on outside the ledger's own route", () => {
+    // The desktop pill was measured as a glyph (35px against the word's 53px) in
+    // a header swept at 1px, so the word defaults to off and only the rule above
+    // may switch it on. ANY phone-block arm ending in `.hplans-word` that is not
+    // scoped to `body.route-pipeline` puts those 18px back — on the overview,
+    // whose header is already two lines at 360 and 375.
+    const loose = phoneRules
+      .flatMap((r) => armsOf(r.sel))
+      .filter((a) => a.endsWith(".hplans-word") && !a.startsWith("body.route-pipeline "));
+    expect(loose).toEqual([]);
+  });
+
   test("the refresh dot is out of the flow, so it cannot cost a header line", () => {
     // MEASURED (fix round, on the running page): as a flex item the 8px dot plus
     // the header's 14px column gap wrapped to a line of its own whenever the chip
@@ -827,6 +870,37 @@ describe("the header's home pill", () => {
     expect(tag![0]).toContain('aria-label="Home"');
     // …and the shortcut is named in the one place a pointer reader can find it.
     expect(tag![0]).toContain("press H");
+  });
+});
+
+describe("the ledger's phone nav swap, outside the sheet's phone block", () => {
+  test("the plans WORD is off by default, so no desktop header can paint it", () => {
+    // The swap's four rules are pinned in the phone-layout describe above. This
+    // is the other half: the span exists in the shell on EVERY route, so without
+    // an unconditional `display: none` the glyph-only desktop pill grows by 18px
+    // everywhere at once — in a header that was fitted without it.
+    const m = /(?:^|[},])\s*\.hplans-word\s*\{([^}]*)\}/.exec(RULES);
+    expect(m).not.toBeNull();
+    expect(m![1]).toMatch(/display:\s*none/);
+  });
+
+  test("both pills are in the shell, and `hpipe` is the hook the sheet reaches for", () => {
+    // `.hpipe` carries NO declaration outside the swap, so a rename in the shell
+    // is undetectable everywhere else — this is the assertion that notices. The
+    // class LIST is matched loosely (each token separately) so that reordering
+    // it, which changes nothing, cannot red the suite.
+    for (const cls of ["hnav", "hpipe"]) {
+      expect(new RegExp(`<a class="[^"]*\\b${cls}\\b[^"]*" href="#/pipeline"`).test(INDEX_HTML)).toBe(
+        true,
+      );
+    }
+    expect(INDEX_HTML).toContain('class="hplans-word"');
+    // The swapped-in pill still has to GO somewhere, and still has to say what it
+    // is to a reader who cannot see the word.
+    const tag = /<a class="[^"]*\bhplans\b[^"]*"[^>]*>/.exec(INDEX_HTML);
+    expect(tag).not.toBeNull();
+    expect(tag![0]).toContain('href="#/plans"');
+    expect(tag![0]).toContain('aria-label="Plans"');
   });
 });
 

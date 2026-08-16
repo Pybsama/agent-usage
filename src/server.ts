@@ -1233,7 +1233,11 @@ export const INDEX_HTML = `<!doctype html>
     <a class="hnav hhome" href="#" aria-label="Home"
        title="Home — back to the overview (press H)"><span
         class="hhome-icon" aria-hidden="true">⌂</span></a>
-    <a class="hnav" href="#/pipeline"
+    <!-- "hpipe" IS A HOOK, NOT A LOOK: the sheet's phone block hides this pill on
+         the pipeline route itself, and an attribute selector on the href is a
+         worse thing to pin a rule to than a class the way ".hplans" and ".hhome"
+         already are. It carries no style of its own. -->
+    <a class="hnav hpipe" href="#/pipeline"
        title="The shipping-pipeline ledger: merges, gates, reviews and campaigns">Pipeline</a>
     <!-- THE PLANS PAGE, AND IT IS AN ICON BECAUSE THE HEADER IS MEASURED. The
          sweep quoted above rejected the WORD "Home" for the pill beside it, so
@@ -1255,9 +1259,15 @@ export const INDEX_HTML = `<!doctype html>
          "aria-label" so the name survives for a screen reader, and the title
          carries it for a pointer.
          (No backticks: this file is one template literal.) -->
+    <!-- AND THE WORD IS HERE FOR THE PHONE, where the glyph's argument reverses.
+         On a desktop this pill is ADDED to a header that already fits, so it is
+         priced against zero and the icon wins by 18px. At <= 560px it REPLACES
+         the Pipeline pill on the ledger, so it is priced against the word it
+         displaces: 53px against 67px. See the sheet's phone block. -->
     <a class="hnav hplans" href="#/plans" aria-label="Plans"
        title="Plan overview — one row per plan, its legs and what it landed"><span
-        class="hplans-icon" aria-hidden="true">▤</span></a>
+        class="hplans-icon" aria-hidden="true">▤</span><span
+        class="hplans-word">Plans</span></a>
     <!-- THE WORD IS A SPAN so the phone block can drop it (styles.ts, the
          palette's own "<= 560px" block, beside the ⌘K cap it already hides
          there): at 360px the header's second line is chip + total + Pipeline +

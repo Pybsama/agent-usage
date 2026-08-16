@@ -4493,6 +4493,13 @@ async function renderRoute(): Promise<void> {
     "route-overview",
     !session && !detail && !pipeline && !plans,
   );
+  // AND A SECOND CLASS FOR THE ONE ROUTE WHOSE NAV PILL POINTS AT ITSELF. The
+  // header is static HTML in the shell, so "Pipeline" is a self-link here — and
+  // at <= 560px, where the sheet hides `.hplans`, it is this page's only link to
+  // ANOTHER page (the house pill still works). The phone block swaps it for the
+  // plans link on this class alone; see there for the measurements. Toggled and
+  // idempotent for the same reason as above.
+  document.body.classList.toggle("route-pipeline", pipeline);
   // Back/Forward between two agents of the SAME session (or between an agent
   // and the bare session) is a selection change, not a navigation: rebuilding
   // the page would re-run four fetches, collapse every open prompt row and lose
