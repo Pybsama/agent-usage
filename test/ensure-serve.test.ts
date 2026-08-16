@@ -276,6 +276,36 @@ describe("ensure-serve.sh", () => {
     }
   });
 
+  /**
+   * The same file with no trailing newline, which is a different code path and
+   * not a cosmetic variation: `read` returns non-zero on a final line without
+   * one WHILE STILL ASSIGNING, so any `|| fallback` on the stale-check re-read
+   * blanks a value it had just read correctly, the comparison never matches,
+   * and the script defers — every session, forever, behind an exit code of 0.
+   * Measured while reviewing that re-read: one `|| now=""` turned this exact
+   * case from one spawn into none, with the dead pid left in place.
+   *
+   * Nothing in the script writes the file this way (both writers are `echo`),
+   * which is the point — it takes one `printf` in a future helper, and the
+   * failure is the silent-forever shape this whole file exists to catch.
+   */
+  test("stale pidfile with no trailing newline is still cleared", async () => {
+    const home = tempHome();
+    const stub = makeStubBun(home);
+    const dir = stateDir(home);
+    mkdirSync(dir, { recursive: true });
+    const dead = Bun.spawn({ cmd: [process.execPath, "-e", ""] });
+    await dead.exited;
+    writeFileSync(join(dir, "ensure-serve.pid"), `${dead.pid}`);
+    try {
+      const r = await run({ ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin });
+      expect(r.code).toBe(0);
+      expect((await argvOf(stub)).length).toBeGreaterThan(0);
+    } finally {
+      reapStubs(home);
+    }
+  });
+
   test("live pidfile: exit 0 silently without a second spawn", async () => {
     const home = tempHome();
     const stub = makeStubBun(home);
@@ -458,6 +488,79 @@ describe("ensure-serve.sh", () => {
     } finally {
       reapStubs(home);
     }
+  });
+
+  /**
+   * The clean-state race, STAGED rather than raced for.
+   *
+   * The concurrency tests below drive the real thing and are therefore
+   * probabilistic — they caught this at roughly one run in three, which is a
+   * red CI on somebody else's pull request. This one stages the interleaving
+   * instead: it freezes the script inside `alive()` and moves the pidfile
+   * underneath it, which is exactly what the traced failure showed —
+   *
+   *   970 READ=[972]                          # 972's claim, its own script pid
+   *   972 SPAWNED child=1017                  # file now holds the server
+   *   970 STALE-RM pid=[972] file_now=[1017]  # deletes a claim it never read
+   *
+   * The freeze is a fake `ps` on PATH: the script shells out to it inside
+   * `alive()`, so a `ps` that sleeps hands the test a window of known length,
+   * and one that prints nothing recognisable makes the verdict `stale` —
+   * setting up precisely the delete this guards.
+   *
+   * The fake `ps` announces itself and the test WAITS for that, rather than
+   * sleeping a guessed fraction of the window. Measured start-to-`ps`: 36-44ms
+   * warm but 444ms on a cold first run, i.e. either side of any fixed sleep
+   * short enough to sit inside the window. Landing the write too early is not a
+   * near miss but an inverted test — the script would read 999999 as its own
+   * `pid`, find it dead, re-read the same value, and correctly delete it.
+   */
+  test("a claim replaced between the read and the check is not deleted", async () => {
+    const home = tempHome();
+    const dir = stateDir(home);
+    mkdirSync(dir, { recursive: true });
+    const pidfile = join(dir, "ensure-serve.pid");
+
+    // A pid that is alive (so `kill -0` passes) but that `ps` will not describe
+    // as the server, i.e. the "stale" verdict this test needs.
+    writeFileSync(pidfile, `${process.pid}\n`);
+
+    // The freeze. `ps` is also what `alive()` uses to decide, so printing
+    // nothing keeps the verdict stale while the sleep holds the window open.
+    // It touches `entered` first: that file is the signal that the script is
+    // now inside the window, and 2s is long enough that a cold runner reaching
+    // it late still leaves room to write before it closes.
+    const binDir = join(home, "bin");
+    mkdirSync(binDir);
+    const entered = join(home, "ps-entered");
+    writeFileSync(join(binDir, "ps"), `#!/bin/bash\n: >"${entered}"\nsleep 2\n`);
+    chmodSync(join(binDir, "ps"), 0o755);
+
+    const script = fakeRepo(home);
+    const env = {
+      ...baseEnv(home, DEAD_PORT),
+      PATH: `${binDir}:${process.env.PATH ?? ""}`,
+      // No bun: with the guard working the script exits before this matters,
+      // and without it the script stops at the `-x` check rather than spawning.
+      // Either way the pidfile is what this asserts on.
+      CLAUDE_USAGE_BUN: join(home, "no-such-bun"),
+    };
+
+    const finished = run(env, script);
+    // Wait for the script to be inside the frozen `ps`, then replace the claim
+    // underneath it — which is what a winner's spawn does at this same moment.
+    expect(await waitFor(() => existsSync(entered))).toBe(true);
+    writeFileSync(pidfile, "999999\n");
+
+    const r = await finished;
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toBe("");
+    // THE ASSERTION: the replacement claim is still there. Before the re-read,
+    // this file was unlinked — the script deleted a claim it had never looked
+    // at, and the next session spawned a second server.
+    expect(existsSync(pidfile)).toBe(true);
+    expect(readFileSync(pidfile, "utf8").trim()).toBe("999999");
   });
 
   /**

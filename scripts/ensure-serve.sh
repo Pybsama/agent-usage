@@ -245,8 +245,40 @@ read -r pid <"$PIDFILE"
 # unconditionally — including when the file merely did not exist yet — so a
 # session could delete the claim another had just made and both would spawn.
 # That was the clean-state explosion: 10 concurrent hooks x 25 rounds gave 80
-# spawns where 25 were expected, and 0 deviations in 40 rounds after this.
-[ -n "$pid" ] && rm -f "$PIDFILE"
+# spawns where 25 were expected.
+#
+# RE-READ BEFORE DELETING, because "stale" was decided about a value we read
+# EARLIER and the file is not ours. The pidfile holds two things over its life —
+# the winner's own script pid between the claim and the spawn, then the server's
+# — and the swap happens as that script exits. A session that read the first
+# value therefore judges liveness of a pid that is dying by design, and the
+# unconditional delete then removed the SERVER's valid claim. Traced, 8
+# concurrent sessions:
+#
+#   970 READ=[972]                              # 972's claim, its own script pid
+#   972 SPAWNED child=1017                      # file now holds the server
+#   970 STALE-RM pid=[972] file_now=[1017]      # deletes a claim it never read
+#   973 SPAWNED child=1034                      # ...and a second server starts
+#
+# So: if the file no longer holds what we judged, someone has claimed since and
+# it is not ours to touch — defer, which is what a loser does anyway. This is
+# not a compare-and-swap and does not pretend to be one; it narrows the window
+# to the two syscalls between this read and the unlink. The PORT remains the
+# real mutual exclusion (`serve` binds before it ingests, so a redundant bun
+# dies at bind), which is why this was a flaky test rather than an outage.
+#
+# No `|| now=""` on the re-read, for the reason spelled out where $pid is read:
+# `read` returns non-zero on a final line with no newline WHILE ASSIGNING, so the
+# `||` blanks a value it had just read correctly, the comparison never matches,
+# and a pidfile written without a trailing newline defers every session forever.
+# Measured: exactly that, one spawn to none. The initialiser covers what the `||`
+# was reaching for — a failed redirection leaves the command unrun, and `now` "".
+if [ -n "$pid" ]; then
+  now=""
+  read -r now <"$PIDFILE"
+  [ "$now" = "$pid" ] || exit 0
+  rm -f "$PIDFILE"
+fi
 
 # noclobber: sessions starting together race to create the file and the kernel
 # picks one; the losers defer.
