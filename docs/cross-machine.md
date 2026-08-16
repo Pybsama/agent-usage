@@ -300,12 +300,33 @@ machines; in that case the newer-timestamp row's host wins (ties resolve to the
 last writer) and we don't merge hosts. Re-ingesting the same key from the same
 host keeps that host.
 
-## launchd — which jobs run where
+## launchd (and systemd) — which jobs run where
+
+> **On Linux, `make install-serve` installs a systemd user unit
+> (`deploy/claude-usage-serve.service`) instead of a LaunchAgent, and every
+> other verb — `restart`, `start`, `stop`, `status`, `logs`, `uninstall` —
+> dispatches on `uname -s` the same way.** The rest of this section describes
+> the macOS spelling of the **serve** job; the unit is its counterpart and
+> `test/deploy-units.test.ts` fails the build if the two stop describing the
+> same command. `SERVE_HOST` means the same thing on both and defaults to
+> `127.0.0.1` on both. Logs go to journald there (`make logs` reads it), and a
+> user unit needs `sudo loginctl enable-linger $USER` to survive logout and
+> start at boot — `make install-serve` reports whether that is on rather than
+> doing it. The **other** jobs below (sync/push/reap) remain macOS-only: they
+> are this deployment's two Macs.
+>
+> A host with **neither** service manager (a container, WSL1, a minimal image)
+> installs nothing — use [`scripts/ensure-serve.sh`](../scripts/ensure-serve.sh)
+> and its `SessionStart` hook instead.
 
 Four LaunchAgent plists live in `deploy/`. Two are **templates** — fill in
 `__BUN__` (from `which bun`), `__REPO__` (this checkout's absolute path) and
-`__LOGDIR__` (`~/Library/Logs/claude-usage`), plus `__HOST__` (the bind address)
-on the **serve** plist, which is the only one that listens; the other two hardcode their paths
+`__LOGDIR__` (`~/Library/Logs/claude-usage`), plus — on the **serve** plist,
+which is the only one that listens — `__HOST__` (the bind address) and the
+`__CONFIG_FLAG__` / `__CONFIG_PATH__` pair, which becomes `--config` and the
+config path on a multi-machine host and is **deleted outright** on one with no
+`claude-usage.json` (`serve` exits 1 on a `--config` that is not there, so
+leaving those two in place installs a job that only crash-loops). The other two hardcode their paths
 because they are installed by hand on a machine this checkout's Makefile never
 runs on, so nothing here could render them. (Only the **push** job genuinely
 needs no checkout on that machine — the **reap** job runs

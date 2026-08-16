@@ -1,16 +1,33 @@
-# `deploy/` — which launchd job goes on which host, and how it is updated
+# `deploy/` — which service job goes on which host, and how it is updated
 
-Four LaunchAgent plists live here. They are **not** interchangeable and there is
-no target that installs all of them: two are templates rendered from this
-checkout, two are hand-installed on a machine the dashboard's Makefile never
-runs on.
+Four LaunchAgent plists and one systemd user unit live here. They are **not**
+interchangeable and there is no target that installs all of them: three are
+templates rendered from this checkout — and two of those three, the serve plist
+and the serve unit, are the *same* job spelled for the two platforms, so exactly
+one of them is ever rendered on a given host. The other two are hand-installed
+on a machine the dashboard's Makefile never runs on.
 
-| plist | Runs on | Placeholders | Needs a checkout there? | Installed by |
+| file | Runs on | Placeholders | Needs a checkout there? | Installed by |
 |---|---|---|---|---|
-| `com.rune.claude-usage-serve.plist` | dashboard host (the mini) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__HOST__` | yes (it runs `bun run src/main.ts`) | `make install-serve` |
+| `com.rune.claude-usage-serve.plist` | dashboard host (the mini) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__HOST__`, `__CONFIG_FLAG__`, `__CONFIG_PATH__` | yes (it runs `bun run src/main.ts`) | `make install-serve` **on macOS** |
+| `claude-usage-serve.service` | a **Linux** dashboard host — the systemd counterpart of the plist above | `__BUN__`, `__REPO__`, `__HOST__`, `__CONFIG_ARGS__` | yes | `make install-serve` **on Linux** |
 | `com.rune.claude-usage-sync.plist` | dashboard host — the **pull**, retired in this deployment | `__BUN__`, `__REPO__`, `__LOGDIR__` | yes | by hand (`sed` + `bootstrap`) |
 | `com.rune.claude-usage-push.plist` | the **source** machine (Mac Pro) | none — hardcoded paths | **no** — `/usr/bin/rsync` and the plist, nothing else | by hand, on that machine |
 | `com.rune.claude-usage-reap.plist` | any non-dashboard host | none — hardcoded paths | **yes** — it runs `scripts/reap-sessions.sh` out of the checkout | by hand, on that machine |
+
+The serve job is **one job with two spellings**, not two jobs: `make
+install-serve` picks by `uname -s`, and `test/deploy-units.test.ts` fails the
+build if the plist and the unit stop describing the same command. A host with
+neither service manager (a container, WSL1, a minimal image) installs nothing —
+`scripts/ensure-serve.sh` starts the dashboard from a Claude Code `SessionStart`
+hook instead, and the service targets say so rather than dying on a missing
+`launchctl`.
+
+The `__CONFIG_*__` placeholders exist because `serve` **exits 1** when handed a
+`--config` that is not there: a single-machine host has no `claude-usage.json`,
+so the installer renders the flag in when the file exists and drops it entirely
+when it does not. Before that, `make install-serve` on such a host installed a
+job that could only crash-loop.
 
 Why the split: the Mac Pro is MDM-managed, cannot run sshd, and **pushes** over
 ssh instead of being pulled from. Nothing that runs out of this checkout can

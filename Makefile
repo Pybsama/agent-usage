@@ -1,11 +1,21 @@
 # claude-usage — build/deploy/restart helpers.
 #
-# The dashboard runs as a per-user launchd LaunchAgent (deploy/*.plist). Those
-# plists are templates with __BUN__ / __REPO__ placeholders; the install target
-# renders them into ~/Library/LaunchAgents/ with real paths and loads the job.
+# The dashboard runs as a per-user background job, and the two platforms spell
+# that differently: a launchd LaunchAgent on macOS (deploy/*.plist), a systemd
+# user unit on Linux (deploy/claude-usage-serve.service). Both are templates
+# with __BUN__ / __REPO__ placeholders; the install target renders one of them
+# with real paths and loads the job. Every verb below — install, restart,
+# start, stop, status, logs, uninstall — is the same verb on both, so
+# `make restart` is the answer to "I pulled, put the new code in" wherever you
+# are, and the platform difference stays inside this file.
 #
 # Common flow after editing code:  make restart
 # First-time setup on a new host:  make deploy
+#
+# A host with NO service manager (a container, WSL1, a minimal image) installs
+# nothing: scripts/ensure-serve.sh starts the dashboard from a Claude Code
+# SessionStart hook and needs neither launchd nor systemd. The service targets
+# say so rather than failing obscurely.
 
 SHELL := /bin/bash
 
@@ -81,14 +91,92 @@ endef
 #   make install SERVE_HOST=127.0.0.1,100.64.0.10
 SERVE_HOST ?= 127.0.0.1
 
+# AN EMPTY `SERVE_HOST=` IS REFUSED HERE, on both arms, rather than rendered.
+#
+# `serve` has its own guard for a host that names no address, and it is the
+# right one for a hand-run command. But it is only reachable if the empty value
+# survives as an ARGUMENT, and each template loses it differently: the plist
+# renders `<string></string>` and does reach it, while the unit is one command
+# line that systemd splits on whitespace, so an unquoted empty host disappears
+# and `--host` swallows `--port` — `serve` then reads the host as "--port" and
+# takes 8787 as an ingest root, under Restart=always.
+#
+# The unit quotes `__HOST__` so that its empty case reaches the same guard the
+# plist's does. That fix depends on systemd preserving `""` as an empty argv
+# element, which is true but cannot be tested from this repo — there is no
+# systemd on macOS and none on the CI runner. This check does not depend on it:
+# it stops the empty value before either template is rendered, so the guarantee
+# holds on both arms whatever systemd's parser does with the quotes. The
+# quoting stays as the second layer, for a unit installed by hand.
+define require-host
+	@test -n "$(strip $(SERVE_HOST))" || { \
+		echo "make: SERVE_HOST is empty — that names no address to bind." >&2; \
+		echo "  Leave it unset for loopback, or give one: make $@ SERVE_HOST=127.0.0.1" >&2; \
+		echo "  A Tailscale-reachable host names both: SERVE_HOST=127.0.0.1,<tailscale ip>" >&2; \
+		exit 1; }
+endef
+
 UID       := $(shell id -u)
+
+# WHICH SERVICE MANAGER THIS HOST USES. Everything below the build targets is
+# written twice — once per platform — and this is the switch. Darwin is the
+# only launchd platform; everything else this repo runs on is systemd, and a
+# host without either is handled by `assert-service-mgr` rather than by
+# guessing.
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+SERVICE_MGR := launchd
+else
+SERVICE_MGR := systemd
+endif
+
+# `--config claude-usage.json` when that file EXISTS, and nothing at all when
+# it does not. The config is a multi-machine feature (B3); a single-machine
+# install has no such file, and `serve`/`backfill-search` both exit 1 when
+# handed a `--config` that is not there. Passing it unconditionally — which is
+# what `run`, `backfill-search` and the plist all used to do — turns every
+# target that touches it into an error on any checkout but this deployment's,
+# including a fresh clone on macOS.
+CONFIG      := $(REPO)/claude-usage.json
+CONFIG_ARGS := $(if $(wildcard $(CONFIG)),--config $(CONFIG),)
+
+# ...and an explicit `--db` in its place, for the targets make runs in the
+# CALLER's directory. `DEFAULT_DB` in src/main.ts is the cwd-relative string
+# "data/usage.db", and `resolveDb` only ever hands back an absolute path when a
+# config supplied one — so dropping `--config` also drops the only thing that
+# pinned the DB. `make -f path/to/Makefile run` from elsewhere would then open
+# (and CREATE) an empty $(CURDIR)/data/usage.db and serve it, where before it
+# exited 1 on the missing config. Same reasoning as $(REPO)-anchoring PLIST_SRC.
+#
+# The installed jobs do NOT need this — both units set WorkingDirectory to the
+# repo — so it stays out of CONFIG_ARGS and off the rendered argv the drift test
+# compares.
+DB_ARGS := $(if $(wildcard $(CONFIG)),,--db $(REPO)/data/usage.db)
+
+ifeq ($(SERVICE_MGR),launchd)
 AGENTS    := $(HOME)/Library/LaunchAgents
 LABEL     := com.rune.claude-usage-serve
-PLIST_SRC := deploy/$(LABEL).plist
+# $(REPO)-anchored like every other path in this file: `make -f
+# path/to/Makefile install-serve` keeps the CALLER's working directory, and a
+# cwd-relative source would render an empty plist there.
+PLIST_SRC := $(REPO)/deploy/$(LABEL).plist
 PLIST_DST := $(AGENTS)/$(LABEL).plist
 DOMAIN    := gui/$(UID)
+else
+UNIT      := claude-usage-serve
+UNIT_SRC  := $(REPO)/deploy/$(UNIT).service
+UNIT_DIR  := $(HOME)/.config/systemd/user
+UNIT_DST  := $(UNIT_DIR)/$(UNIT).service
+# What the messages call the job, so both branches can say "$(LABEL)".
+LABEL     := $(UNIT)
+endif
 
-# Where every launchd job writes stdout/stderr. NOT /tmp, which is where all
+# Where every launchd job writes stdout/stderr. LAUNCHD ONLY: the systemd unit
+# logs to journald, which is that platform's own answer to the same problem
+# (per-user, rotated, survives reboots, and where `journalctl` already looks),
+# so there is no directory to name and `make logs` reads the journal there.
+#
+# NOT /tmp, which is where all
 # four plists pointed until this: macOS purges /tmp on boot and periodically
 # thereafter, so the log covering the crash was routinely gone before anyone
 # looked, and a stray `/tmp/claude-usage-*.log` owned by another user would make
@@ -128,10 +216,15 @@ SHELL_SRC := $(filter-out $(REPO)/scripts/live-attach.sh,$(wildcard $(REPO)/scri
 
 .DEFAULT_GOAL := help
 
+# DEDUPED on the target name, because the service verbs are written twice — once
+# per platform — and `grep` reads this file as TEXT, so it sees both arms of
+# every `ifeq` regardless of which one make is actually using. The two arms
+# carry the SAME description for exactly this reason: which one survives the
+# dedupe must not change what the line says.
 .PHONY: help
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
-		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
+		| awk 'BEGIN{FS=":.*?## "}!seen[$$1]++{printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
 
 # `bun test` TRANSPILES rather than type-checks, so nothing in this repo ran
 # `tsc` until this target existed: a missing interface field or a wrong type was
@@ -234,7 +327,10 @@ lint: ## Shellcheck scripts/ + deploy/ and plutil-lint deploy/ (as CI does)
 		else echo "  (no bunx on PATH at all)" >&2; fi; \
 		exit 1; \
 	else echo "lint: WARNING — no shellcheck and none fetchable; skipping it (CI enforces it). \`brew install shellcheck\` to check here."; fi
-	@plutil -lint $(REPO)/deploy/*.plist
+	@if command -v plutil >/dev/null 2>&1; then plutil -lint $(REPO)/deploy/*.plist; \
+	elif [ "$(LINT_STRICT)" = "1" ]; then \
+		echo "lint: no plutil and LINT_STRICT=1 — the plists went unchecked." >&2; exit 1; \
+	else echo "lint: no plutil (not macOS); skipping the plist check — CI runs it."; fi
 
 # Read by ci.yml's install step. Bare `echo` and no `##` help text: this is a
 # machine-read value, not a command anyone runs.
@@ -243,9 +339,22 @@ print-shellcheck-bin:
 	@echo $(SHELLCHECK_BIN)
 
 .PHONY: run
+# `--host $(SERVE_HOST)` FOR THE SAME REASON THE INSTALLED JOBS TAKE IT. `serve`
+# with no `--host` binds DEFAULT_HOST, which is 0.0.0.0 — every interface, for a
+# server with no authentication over a database of verbatim prompt text, tool
+# inputs and tool results.
+#
+# This target could get away with it until this commit, by accident rather than
+# by design: it hardcoded `--config`, so a checkout without claude-usage.json
+# exited 1 at `requireConfig` and never reached a bind at all. Making the config
+# conditional (above) removed that accidental brake, and `assert-service-mgr`
+# below points the no-service-manager host — a container, WSL1, a minimal image
+# — straight here. So the one host this file newly supports would have been the
+# one publishing the corpus to its LAN.
 run: ## Run the dashboard in the foreground (Ctrl-C to stop)
 	$(require-bun)
-	$(BUN) run src/main.ts serve --config $(REPO)/claude-usage.json --port 8787
+	$(require-host)
+	$(BUN) run $(REPO)/src/main.ts serve $(CONFIG_ARGS) $(DB_ARGS) --host "$(SERVE_HOST)" --port 8787
 
 # THIS TARGET INSTALLS ONE JOB — the dashboard's `serve`. It always did (LABEL
 # is com.rune.claude-usage-serve), but it was called `install`, which reads like
@@ -267,17 +376,72 @@ run: ## Run the dashboard in the foreground (Ctrl-C to stop)
 #
 # A sed loop over deploy/*.plist would therefore be a no-op for half of them.
 # deploy/README.md is the per-host instruction sheet for the other three.
+# A host with neither service manager is a REAL configuration (containers, WSL1,
+# minimal images), and the failure it would otherwise hit is
+# `launchctl: command not found` — which reads like a broken Makefile rather
+# than like "this box has nothing to install into". Every service verb depends
+# on this, so the answer is the same one wherever you enter.
+.PHONY: assert-service-mgr
+assert-service-mgr:
+	@command -v $(if $(filter launchd,$(SERVICE_MGR)),launchctl,systemctl) >/dev/null 2>&1 || { \
+		echo "No $(SERVICE_MGR) on this host ($(UNAME_S)) — there is no service job here to install, restart or read logs from."; \
+		echo "Run the dashboard with \`make run\` (binds \$$SERVE_HOST, default $(SERVE_HOST)),"; \
+		echo "or start it from a Claude Code SessionStart hook with"; \
+		echo "scripts/ensure-serve.sh — which binds EVERY interface unless you set"; \
+		echo "CLAUDE_USAGE_HOST=127.0.0.1, and this database holds verbatim prompts."; \
+		exit 1; }
+
+ifeq ($(SERVICE_MGR),launchd)
 .PHONY: install-serve
-install-serve: ## Render the serve plist into ~/Library/LaunchAgents and load it
+install-serve: assert-service-mgr ## Render this platform's service unit and load it
 	$(require-bun)
+	$(require-host)
 	@mkdir -p $(AGENTS) $(LOGDIR)
 	@sed -e 's#__BUN__#$(BUN)#g' -e 's#__REPO__#$(REPO)#g' -e 's#__LOGDIR__#$(LOGDIR)#g' \
 		-e 's#__HOST__#$(SERVE_HOST)#g' \
+		$(if $(CONFIG_ARGS),-e 's#__CONFIG_FLAG__#--config#g' -e 's#__CONFIG_PATH__#$(CONFIG)#g',-e '/<string>__CONFIG_FLAG__<\/string>/d' -e '/<string>__CONFIG_PATH__<\/string>/d') \
 		$(PLIST_SRC) > $(PLIST_DST)
 	@echo "Wrote $(PLIST_DST) (BUN=$(BUN) REPO=$(REPO) LOGDIR=$(LOGDIR) SERVE_HOST=$(SERVE_HOST))"
 	@launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null || true
 	@launchctl bootstrap $(DOMAIN) $(PLIST_DST)
 	@echo "Loaded $(LABEL)."
+else
+.PHONY: install-serve
+install-serve: assert-service-mgr ## Render this platform's service unit and load it
+	$(require-bun)
+	$(require-host)
+	@mkdir -p $(UNIT_DIR)
+	@sed -e 's#__BUN__#$(BUN)#g' -e 's#__REPO__#$(REPO)#g' \
+		-e 's#__HOST__#$(SERVE_HOST)#g' \
+		-e 's#__CONFIG_ARGS__#$(CONFIG_ARGS)#g' \
+		$(UNIT_SRC) > $(UNIT_DST)
+	@echo "Wrote $(UNIT_DST) (BUN=$(BUN) REPO=$(REPO) SERVE_HOST=$(SERVE_HOST))"
+	@systemctl --user daemon-reload
+	@systemctl --user enable $(UNIT)
+	@# `restart`, NOT `enable --now`. `--now` starts a unit that is stopped and
+	@# does NOTHING to one that is already running — so re-installing over a live
+	@# job wrote the new ExecStart to disk and left the OLD process serving, and
+	@# `make deploy` (install -> status -> smoke) then smoked that stale process
+	@# and reported green. The launchd branch has never had this hole: `bootout`
+	@# + `bootstrap` is a genuine replace.
+	@systemctl --user restart $(UNIT)
+	@echo "Enabled and (re)started $(LABEL)."
+	@# Lingering is a ROOT action, so it is REPORTED, never taken: without it a
+	@# user unit dies with the last session and does not come back at boot,
+	@# which is a surprise worth naming at install time rather than at reboot.
+	@# `id -un`, NOT `$$USER`. That variable is EXPORTED BY LOGIN SHELLS and is
+	@# routinely absent everywhere else this runs — a container `RUN`/`docker
+	@# exec`, a systemd unit, cron, a CI step. Measured with it unset:
+	@# `loginctl show-user "" -p Linger` fails with `Failed to look up user :`,
+	@# which this reads as "not Linger=yes" — so the NOTE fires and says
+	@# lingering is OFF on a host where it is ON, and the remedy it prints ends
+	@# in a bare `enable-linger` with no username, so pasting it fails too. Both
+	@# defects are one substitution. `UID` above already uses `id -u` for this
+	@# reason; this is the same call.
+	@lingering_user=$$(id -un); \
+	loginctl show-user "$$lingering_user" -p Linger 2>/dev/null | grep -q 'Linger=yes' \
+		|| echo "NOTE: lingering is off — this job stops when your last session ends and does not start at boot. Enable with: sudo loginctl enable-linger $$lingering_user"
+endif
 
 # Kept as the old spelling: the README and deploy/ROLLOUT-metrics.md both say
 # `make install`, and the muscle memory on both hosts is older than either.
@@ -285,7 +449,7 @@ install-serve: ## Render the serve plist into ~/Library/LaunchAgents and load it
 install: install-serve ## Alias for install-serve (the dashboard job)
 
 .PHONY: deploy
-deploy: test install status ## Test, (re)install the LaunchAgent, then smoke it
+deploy: test install status ## Test, (re)install the service, then smoke it
 	@$(MAKE) --no-print-directory smoke
 	@echo "Deployed. Dashboard: http://localhost:8787/"
 
@@ -299,14 +463,24 @@ deploy: test install status ## Test, (re)install the LaunchAgent, then smoke it
 # otherwise satisfy it BEFORE the kickstart — i.e. smoke the process this target
 # is about to replace.
 .PHONY: restart
-restart: typecheck-only ## Type-check, restart the dashboard, then smoke it
+# `assert-service-mgr` FIRST. make satisfies prerequisites left to right, so the
+# other order spent a full `tsc` run before telling a host with no service
+# manager that there is nothing here to restart — the directed message arriving
+# after the slowest possible wait. Cheapest refusal first.
+restart: assert-service-mgr typecheck-only ## Type-check, restart the dashboard, then smoke it
+ifeq ($(SERVICE_MGR),launchd)
 	@launchctl kickstart -k $(DOMAIN)/$(LABEL)
+else
+	@systemctl --user restart $(UNIT)
+endif
 	@echo "Restarted $(LABEL)."
 	@$(MAKE) --no-print-directory smoke
 
 # `launchctl kickstart -k` RETURNS BEFORE THE LISTENER BINDS — it waits for the
 # job to be spawned, not for it to be ready — so a single curl here fails
-# intermittently on a perfectly healthy deploy. Measured on this host: the first
+# intermittently on a perfectly healthy deploy. `systemctl --user restart` has
+# the same gap for a `Type=simple` unit: it returns once the process is forked,
+# and "forked" is not "bound". Measured on this host: the first
 # attempt is refused outright and the second, a second later, answers. Poll
 # instead, for 30 seconds, which is well past that.
 #
@@ -337,30 +511,72 @@ smoke: ## Curl the running dashboard until it answers (up to 30s)
 		sleep 1; \
 	done
 
+ifeq ($(SERVICE_MGR),launchd)
 .PHONY: start
-start: ## Load/start the LaunchAgent (no re-render)
+start: assert-service-mgr ## Load/start the service (no re-render)
 	@launchctl bootstrap $(DOMAIN) $(PLIST_DST) 2>/dev/null || launchctl kickstart $(DOMAIN)/$(LABEL)
 	@echo "Started $(LABEL)."
 
 .PHONY: stop
-stop: ## Unload/stop the LaunchAgent
+stop: assert-service-mgr ## Unload/stop the service
 	@launchctl bootout $(DOMAIN)/$(LABEL) 2>/dev/null || true
 	@echo "Stopped $(LABEL)."
 
 .PHONY: uninstall
-uninstall: stop ## Stop the job and remove its plist
+uninstall: stop ## Stop the job and remove its unit file
 	@rm -f $(PLIST_DST)
 	@echo "Removed $(PLIST_DST)."
 
 .PHONY: status
-status: ## Show whether the job is loaded (PID / exit code)
+status: assert-service-mgr ## Show whether the job is loaded (PID / exit code)
 	@launchctl list | grep -E '$(LABEL)|PID' || echo "$(LABEL): not loaded"
 
 .PHONY: logs
-logs: ## Tail the dashboard stdout+stderr logs
+logs: assert-service-mgr ## Tail the dashboard stdout+stderr logs
 	@mkdir -p $(LOGDIR)
 	@touch $(LOGDIR)/claude-usage-serve.out.log $(LOGDIR)/claude-usage-serve.err.log
 	@tail -n 40 -f $(LOGDIR)/claude-usage-serve.out.log $(LOGDIR)/claude-usage-serve.err.log
+else
+.PHONY: start
+start: assert-service-mgr ## Load/start the service (no re-render)
+	@systemctl --user start $(UNIT)
+	@echo "Started $(LABEL)."
+
+.PHONY: stop
+stop: assert-service-mgr ## Unload/stop the service
+	@systemctl --user stop $(UNIT) 2>/dev/null || true
+	@echo "Stopped $(LABEL)."
+
+# `disable` as well as stop-and-delete: a unit file removed while still enabled
+# leaves a dangling symlink in default.target.wants that systemd warns about on
+# every daemon-reload thereafter.
+.PHONY: uninstall
+uninstall: stop ## Stop the job and remove its unit file
+	@systemctl --user disable $(UNIT) 2>/dev/null || true
+	@rm -f $(UNIT_DST)
+	@systemctl --user daemon-reload
+	@echo "Removed $(UNIT_DST)."
+
+# `is-enabled` too, because `status` on a stopped unit says `inactive (dead)`
+# whether it is set to come back at boot or was uninstalled an hour ago.
+#
+# CAPTURED, not piped into sed: a pipeline's exit status is its LAST element's,
+# so `is-enabled | sed ... || echo "not installed"` could never reach the echo —
+# sed exits 0 on empty input. With the next line's `2>/dev/null || true` also
+# swallowing systemd's own "could not be found", `make status` on an uninstalled
+# unit printed NOTHING AT ALL. (The launchd branch is safe only by accident: its
+# `grep` is last, and grep does exit 1 on no match.)
+.PHONY: status
+status: assert-service-mgr ## Show whether the job is loaded (PID / exit code)
+	@enabled=$$(systemctl --user is-enabled $(UNIT) 2>/dev/null); \
+		if [ -n "$$enabled" ]; then echo "$(LABEL): $$enabled"; \
+		else echo "$(LABEL): not installed"; fi
+	@systemctl --user --no-pager --lines=0 status $(UNIT) 2>/dev/null || true
+
+.PHONY: logs
+logs: assert-service-mgr ## Tail the dashboard stdout+stderr logs
+	@journalctl --user -u $(UNIT) -n 40 -f
+endif
 
 # The pre-migration safety net. `VACUUM INTO` rather than `cp`, because the DB
 # is WAL-mode with a live writer — see the header of scripts/backup-db.ts, which
@@ -381,6 +597,12 @@ backup: ## VACUUM INTO a dated snapshot under data/backups/ (run before a migrat
 # with the host its rows belong to, and an unlabelled root is a mislabel that
 # first-seen-wins makes permanent (see the script's header).
 #
+# On a host with NO config the flag is omitted entirely (`CONFIG_ARGS`), which
+# is not the same hazard: with no roots named, the script falls back to the
+# local default tree and the store's own default label — this machine — which
+# is exactly right for the single-machine case the config does not exist for.
+# The mislabel risk is `--root` WITHOUT `--host`, not "no config".
+#
 # ORDER MATTERS — `make backup && make backfill-search`, and run it right after
 # deploying the code that creates the table. Rows the serve job writes before
 # the backfill gets there take the low rowids, and the backfill's 265k
@@ -389,7 +611,7 @@ backup: ## VACUUM INTO a dated snapshot under data/backups/ (run before a migrat
 .PHONY: backfill-search
 backfill-search: ## Populate message_text + the FTS index from the transcript trees (run `make backup` first)
 	$(require-bun)
-	@$(BUN) run $(REPO)/scripts/backfill-search.ts --config $(REPO)/claude-usage.json
+	@$(BUN) run $(REPO)/scripts/backfill-search.ts $(CONFIG_ARGS) $(DB_ARGS)
 
 # The one-shot pipeline-marker backfill: same kind of thing again, same
 # `--config` reason (the host label per root), same `make backup` first.

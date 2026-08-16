@@ -19,21 +19,55 @@ No runtime dependencies, no framework — just Bun and the standard library.
 > `--host 127.0.0.1` unless you have deliberately secured access to it; `serve`
 > binds every network interface by default.
 >
-> The LaunchAgent is the exception, because it is the copy that runs unattended
-> and restarts forever: `make install-serve` renders `127.0.0.1` into the plist,
-> and reaching it from another machine takes saying so —
+> The installed service is the exception, because it is the copy that runs
+> unattended and restarts forever: `make install-serve` renders `127.0.0.1`
+> into the LaunchAgent (or the systemd unit), and reaching it from another
+> machine takes saying so —
 > `make install-serve SERVE_HOST=127.0.0.1,<this-host's-tailscale-ip>`. Prefer
 > that comma list to `0.0.0.0`: it binds one listener per address, so the
 > machines you named reach the dashboard and the rest of your LAN does not.
+> `make run` binds `$SERVE_HOST` too, and defaults to loopback the same way.
+> `scripts/ensure-serve.sh` does **not** — it takes `serve`'s own default and
+> binds every interface unless you set `CLAUDE_USAGE_HOST`.
 
 ## Status and scope
 
-This is a personal tool published as-is, not a supported product. It is tightly
-coupled to macOS: its launchd deployment, maintenance scripts and CI checks rely
-on Apple and BSD utilities. The tested and required runtime is **Bun 1.3.14**;
-other Bun versions and operating systems are not supported. There is no support
-or compatibility promise, and this project is not affiliated with or endorsed
-by Anthropic.
+This is a personal tool published as-is, not a supported product. The tested and
+required runtime is **Bun 1.3.14**; other Bun versions are not supported. There
+is no support or compatibility promise, and this project is not affiliated with
+or endorsed by Anthropic.
+
+**Platforms.** The core — ingest, report, the dashboard — is portable Bun and
+runs anywhere Bun does. The *deployment* is not uniformly portable, so it is
+worth being precise about what is covered:
+
+| | macOS | Linux |
+|---|---|---|
+| `ingest` / `report` / `serve`, the dashboard | yes | yes |
+| The dashboard as a managed service (`make install-serve`, `restart`, `start`, `stop`, `status`, `logs`, `uninstall`) | launchd | systemd `--user` |
+| `make lint`'s `plutil` half | yes | skipped, with a note (`LINT_STRICT=1` refuses) |
+| The `sync` CLI verb itself | yes | yes (portable — it shells out to `rsync`) |
+| The **sync / push / reap jobs** (the three non-serve plists, installed by hand) | yes | **no** — macOS-only by choice, no unit counterpart |
+| CI | every push | **none** |
+
+Two caveats that matter more than the table. **CI is macOS-only and there is no
+Linux runner**, so the systemd arm is not continuously tested — `plutil` has no
+Linux equivalent and `reap-sessions.sh` uses BSD `stat -f` and `ps -o lstart=`.
+What stands in for CI is `test/deploy-units.test.ts`, and it is worth being
+exact about what that does: it reads the unit **template** as text and compares
+it to the plist, so it catches drift between the two spellings and a missing
+flag — but nothing about the file `sed` actually writes, and nothing about how
+systemd then parses it. The arm was exercised end to end once, by hand, on
+Debian with a real `systemd --user` manager; that is a point-in-time check, not
+a standing guarantee. And the multi-machine *jobs* remain
+macOS-only deliberately: they are hand-installed plists for this deployment's
+two Macs, and inventing Linux spellings for jobs nobody runs there would be
+guessing. The `sync` verb they wrap is portable; only its scheduling is not.
+
+A host with **neither** launchd nor systemd — a container, WSL1, a minimal
+image — installs nothing and is still fine: run `make run`, or start the
+dashboard from a Claude Code `SessionStart` hook with `scripts/ensure-serve.sh`.
+The service targets say so rather than failing on a missing binary.
 
 ## Quick start
 
@@ -51,14 +85,18 @@ Day to day the Makefile is the interface:
 make test        # typecheck (pinned tsc) + bun test  <- the real gate
 make restart     # restart the dashboard service and smoke it
 make lint        # shellcheck scripts/ + deploy/, plutil -lint
-make logs        # tail ~/Library/Logs/claude-usage/
+make logs        # tail the dashboard's logs (log files / journalctl)
 make backup      # VACUUM INTO data/backups/ — run before ANY migration
 ```
 
+Every service verb dispatches on `uname -s`, so `make restart` is the answer to
+"I pulled, put the new code in" on either platform and the difference stays
+inside the Makefile.
+
 `bun test` transpiles but does **not** type-check; `make test` is the gate.
 Restart the dashboard with `make restart`, never `pkill` + `bun run` — it runs
-as a launchd job (`com.rune.claude-usage-serve`), and a hand-started process is
-not it.
+as a managed job (`com.rune.claude-usage-serve` under launchd,
+`claude-usage-serve` under systemd), and a hand-started process is not it.
 
 ## What it does
 
@@ -105,7 +143,7 @@ The detail lives under [`docs/`](./docs); this README is the map.
 | [docs/live-sessions.md](./docs/live-sessions.md) | The LIVE panel: hook-event signal, working/idle state machine, money rail, subagent tree, needs-attention |
 | [docs/live-hooks.md](./docs/live-hooks.md) | **Setting the live panel up** — the ordered per-machine checklist, the capture hooks, `notifyCommand` forwarding, **what the event carries** (the inbound field contract), the pid reaper |
 | [docs/rate-limits.md](./docs/rate-limits.md) | 5-hour / weekly / Fable-5 gauges, estimated limits, pacing, burn-up chart, out-of-band resets |
-| [docs/cross-machine.md](./docs/cross-machine.md) | Collecting from other machines: `claude-usage.json`, rsync pull and push mode, per-host attribution, launchd job layout |
+| [docs/cross-machine.md](./docs/cross-machine.md) | Collecting from other machines: `claude-usage.json`, rsync pull and push mode, per-host attribution, launchd/systemd job layout |
 | [docs/api.md](./docs/api.md) | The JSON API — every route, its envelope, and the privacy note |
 | [docs/architecture.md](./docs/architecture.md) | File-by-file table: what each `src/`, `scripts/` and `deploy/` file is for |
 | [docs/testing.md](./docs/testing.md) | `make test`, the suite's shape, CI, the gates around a restart, and **what `make test` cannot reach** — the rendered page, measured by `scripts/measure-live-row.ts` |
@@ -123,8 +161,10 @@ The detail lives under [`docs/`](./docs); this README is the map.
   (static price table — **edit prices here**).
 - `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hook events) + `*.ts` one-shot tools.
-- `deploy/` — four LaunchAgent plists, rendered from `__BUN__`/`__REPO__`
-  templates. Per-host instructions: [`deploy/README.md`](./deploy/README.md).
+- `deploy/` — four LaunchAgent plists + one systemd user unit, rendered from
+  `__BUN__`/`__REPO__` templates. The serve plist and the unit describe one
+  service and must stay in step; `test/deploy-units.test.ts` enforces that.
+  Per-host instructions: [`deploy/README.md`](./deploy/README.md).
 - `data/` — **gitignored, live**: `usage.db` is the production database.
 
 Full file-by-file table: [docs/architecture.md](./docs/architecture.md).

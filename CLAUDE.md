@@ -1,7 +1,8 @@
 # claude-usage
 
 Bun + TypeScript, **zero runtime dependencies**. Parses `~/.claude/projects/**/*.jsonl`
-into per-message usage rows in SQLite, and serves a dashboard as a launchd LaunchAgent.
+into per-message usage rows in SQLite, and serves a dashboard as a per-user service
+job — a launchd LaunchAgent on macOS, a systemd user unit on Linux.
 
 Full spec: `docs/` — one page per area (`ingest`, `dashboard`, `session-drilldown`,
 `live-sessions`, `live-hooks`, `rate-limits`, `cross-machine`, `api`, `architecture`,
@@ -16,7 +17,7 @@ on them.
 make test        # typecheck (pinned tsc) + bun test  <- the real gate
 make restart     # typecheck-only, restart the dashboard, smoke it
 make lint        # shellcheck scripts/+deploy/ and plutil -lint (as CI does)
-make logs        # tail ~/Library/Logs/claude-usage/
+make logs        # tail the dashboard's logs (log files / journalctl)
 make run         # foreground, Ctrl-C to stop
 make backup      # VACUUM INTO data/backups/ — run before ANY migration
 bun test test/search.test.ts   # single suite
@@ -26,7 +27,10 @@ bun test test/search.test.ts   # single suite
 as a green build — use `make test` or `./node_modules/.bin/tsc --noEmit`.
 
 Restart the dashboard with `make restart`, never `pkill` + `bun run` — it runs as a
-launchd job (`com.rune.claude-usage-serve`), and a hand-started process is not it.
+service job (launchd `com.rune.claude-usage-serve` on macOS, systemd user unit
+`claude-usage-serve` on Linux), and a hand-started process is not it. Every service
+verb — `install`, `restart`, `start`, `stop`, `status`, `logs` — dispatches on
+`uname -s`; a host with neither manager uses `scripts/ensure-serve.sh` instead.
 
 ## Layout
 
@@ -36,7 +40,9 @@ launchd job (`com.rune.claude-usage-serve`), and a hand-started process is not i
   `parse.ts`/`scan.ts`/`transcripts.ts` (ingest), `pricing.ts` (static price table).
 - `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hooks) + `*.ts` one-shot tools.
-- `deploy/` — four LaunchAgent plists, rendered from `__BUN__`/`__REPO__` templates.
+- `deploy/` — four LaunchAgent plists + one systemd user unit, rendered from
+  `__BUN__`/`__REPO__` templates. The serve plist and the unit must stay in step;
+  `test/deploy-units.test.ts` enforces it.
 - `data/` — **gitignored, live**: `usage.db` is the production database.
 
 This repo reconstructs history from JSONL. The live OTel → Grafana view is a
@@ -65,7 +71,15 @@ separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
   immediately after deploying the code that creates the table. Rows written by the
   serve job first take the low rowids and the backfill refuses rather than misorder.
 - **CI is macOS-only by necessity**, not preference: `plutil` has no Linux equivalent
-  and `reap-sessions.sh` uses BSD `stat -f` / `ps -o lstart=`.
+  and `reap-sessions.sh` uses BSD `stat -f` / `ps -o lstart=`. **The Linux service arm
+  therefore has no CI at all.** What stands in for it is `test/deploy-units.test.ts`,
+  which reads the unit **template** as text and compares it to the plist — so it sees
+  drift between the two spellings, and nothing about the file `sed` writes or how
+  systemd parses it. Anything only a real systemd would catch (that it keeps an empty
+  quoted argument, say) is asserted, not measured. When a
+  change rests on such a premise, defend it somewhere testable instead: `require-host`
+  in the Makefile refuses an empty `SERVE_HOST` before either template renders, which
+  is why the bind guarantee does not depend on systemd's parser.
 - `scripts/live-attach.sh` is zsh and is excluded from shellcheck (SC1071). The file
   set is spelled once, in the Makefile's `SHELL_SRC`.
 - Rate-limit percentages come **only** from the status-line JSON blob

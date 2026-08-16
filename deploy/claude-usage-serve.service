@@ -1,0 +1,109 @@
+# systemd user unit: the LINUX counterpart of com.rune.claude-usage-serve.plist
+# — keep the web dashboard running on the dashboard host, re-ingesting every
+# --interval minutes. The two files describe the SAME service and must not
+# drift; test/deploy-units.test.ts compares their arguments and fails if they
+# do.
+#
+# THE BIND ADDRESS IS A DECISION, so it is a placeholder rather than a default,
+# for exactly the reason the plist gives at length: the database holds verbatim
+# prompt text, tool inputs and tool results, and the server has no
+# authentication. A host that serves only itself takes 127.0.0.1 (what `make
+# install-serve` renders unless told otherwise); a host that must be reachable
+# over Tailscale names that address too:
+#
+#   make install-serve SERVE_HOST=127.0.0.1,100.64.0.10
+#
+# This unit had NO --host at all until the placeholder existed, and `serve`
+# defaults to 0.0.0.0 (DEFAULT_HOST in src/main.ts) — so it bound every
+# interface, including the home LAN, which is the exposure the macOS side
+# closed. Leaving it off is not a neutral omission; it is the blunt answer
+# taken silently.
+#
+# Template. Before installing, replace the __PLACEHOLDERS__:
+#   __BUN__          absolute path to the bun binary  (run: which bun)
+#   __REPO__         absolute path to this checkout
+#   __HOST__         bind address, or a comma list    (127.0.0.1[,<tailscale ip>])
+#   __CONFIG_ARGS__  `--config __REPO__/claude-usage.json`, or EMPTY on a
+#                    single-machine host that has no config file — `serve`
+#                    exits 1 when handed a --config that does not exist, so a
+#                    hardcoded one would install a job that only crash-loops.
+#
+# Install (per-user unit) — `make install-serve` does all of this:
+#   mkdir -p ~/.config/systemd/user
+#   sed -e 's#__BUN__#...#g' ... deploy/claude-usage-serve.service \
+#     > ~/.config/systemd/user/claude-usage-serve.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now claude-usage-serve
+#
+# The dashboard is then at http://127.0.0.1:8787/ — loopback only, which is what
+# __HOST__ renders to unless you named something else. It is reachable at
+# http://<this-host>:8787/ and over Tailscale only if you put that address in
+# SERVE_HOST at install time.
+# Logs: `journalctl --user -u claude-usage-serve` (`make logs`).
+# Uninstall: `make uninstall`.
+#
+# LINGERING. A user unit stops when the user's last session ends and does not
+# start at boot, unless lingering is enabled for the account:
+#
+#   sudo loginctl enable-linger $USER
+#
+# That is a ROOT action, so `make install-serve` prints the command rather than
+# running it, and says whether it is already on. Without it this is a
+# "dashboard while I am logged in" job, which is a defensible thing to want —
+# hence a warning, not a failure.
+#
+# NO systemd? Containers, WSL1 and minimal images may have none. There is
+# nothing to install there: use scripts/ensure-serve.sh, which starts the
+# dashboard from a Claude Code SessionStart hook and needs no service manager
+# at all (README, "Auto-start with the first Claude session").
+
+[Unit]
+Description=claude-usage dashboard (Claude Code token usage and cost)
+Documentation=https://github.com/RuneLind/claude-usage
+# NO `network-online.target` here, tempting though it is: that target lives in
+# the SYSTEM manager and there is no such unit in the per-user one, so a user
+# unit naming it gets a "Unit network-online.target not found" in the journal on
+# every start and no ordering at all — the guarantee it looks like it buys is
+# not one this manager can give. (`systemd-analyze verify` runs in system mode
+# by default and so reports it clean; `--user` is the check that sees it.) The
+# default bind is 127.0.0.1, which needs no routable address at all, and
+# `Restart` below covers the case where something transient did go wrong at
+# boot. A Tailscale address in __HOST__ is the one case that does want the
+# interface up first — `Restart=always` with `RestartSec=5` is what carries it,
+# since there is no user-manager target to order against.
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO__
+# `__HOST__` IS QUOTED AND `__CONFIG_ARGS__` IS NOT, deliberately. systemd splits
+# this line on whitespace, so an EMPTY __HOST__ would otherwise vanish entirely
+# and `--host` would swallow the next word: argv becomes `--host --port 8787`,
+# `serve` parses the host as "--port", and 8787 is taken as an ingest root. The
+# launchd plist cannot have that bug — one XML element per argument, so an empty
+# host stays an empty argument and reaches serve's deliberate "names no address"
+# error. Quoting is what gives this arm the same reachable error instead of a
+# silent misparse under Restart=always.
+#
+# __CONFIG_ARGS__ must stay BARE for the opposite reason: it expands to two
+# arguments (`--config <path>`) or to nothing at all, and quoting would make it
+# one argument or one empty one. Its empty case is harmless — the resulting
+# double space is just a separator, verified against real systemd.
+ExecStart=__BUN__ run __REPO__/src/main.ts serve __CONFIG_ARGS__ --host "__HOST__" --port 8787 --interval 1
+
+# The plist's `KeepAlive` — bring it back whatever it exited with, including a
+# clean exit 0. `always`, not `on-failure`: a dashboard that stopped because
+# something asked it to stop nicely is still a stopped dashboard.
+Restart=always
+RestartSec=5
+
+# journald, the platform's own answer, rather than the plist's file pair: it is
+# per-user, rotated, survives reboots, and is where `journalctl` already looks.
+# (This is the default for a user unit; stated so the choice is visible.)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=claude-usage-serve
+
+[Install]
+# The plist's `RunAtLoad`, deferred to `systemctl --user enable`: start with the
+# user session (and at boot, when lingering is enabled — see the header).
+WantedBy=default.target

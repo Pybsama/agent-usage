@@ -17,16 +17,27 @@
   Tailscale without also reaching the home LAN; 0.0.0.0 (every interface) still
   works and is still the blunter answer.
 
+  The LINUX counterpart is deploy/claude-usage-serve.service (systemd user
+  unit). The two describe the SAME service and must not drift;
+  test/deploy-units.test.ts compares their arguments and fails if they do.
+
   Template. Before installing, replace the __PLACEHOLDERS__:
     __BUN__    absolute path to the bun binary   (run: which bun)
     __REPO__   absolute path to this checkout
     __LOGDIR__ absolute path to the log dir      (~/Library/Logs/claude-usage)
     __HOST__   bind address, or a comma list     (127.0.0.1[,<tailscale ip>])
+    __CONFIG_FLAG__ / __CONFIG_PATH__
+               `--config` and the config path — or both lines DELETED on a
+               single-machine host that has no claude-usage.json. `serve`
+               exits 1 when handed a --config that does not exist, so leaving
+               them hardcoded installs a job that only crash-loops.
 
   Install (per-user LaunchAgent) — `make install-serve` does all of this:
     mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
     cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
-    # edit all four placeholders in the copy — a __HOST__ left in place is not
+    # edit every placeholder in the copy (six now: the config pair is deleted
+    # rather than filled when there is no claude-usage.json) — and note that a
+    # __HOST__ left in place is not
     # a silent failure: the job dies at bind, and since serve now names the
     # address it could not bind, the log says __HOST__ back to you. Then:
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
@@ -48,8 +59,12 @@
     <string>run</string>
     <string>__REPO__/src/main.ts</string>
     <string>serve</string>
-    <string>--config</string>
-    <string>__REPO__/claude-usage.json</string>
+    <!-- Rendered to `--config` + the config path, or DELETED outright on a
+         host that has no claude-usage.json (see the header). Two placeholders
+         rather than one line pair a sed could delete with `,+1d`, which is a
+         GNU extension that BSD sed — the one on this platform — rejects. -->
+    <string>__CONFIG_FLAG__</string>
+    <string>__CONFIG_PATH__</string>
     <string>--host</string>
     <string>__HOST__</string>
     <string>--port</string>
