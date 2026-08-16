@@ -255,13 +255,14 @@ export interface SyncConfig {
   /**
    * Base URL of the muninn wiki reader, for a plan row's link to its plan.
    *
-   *   "muninnUrl": "http://example-mini:3010"
+   *   "muninnUrl": "https://example-mini.tailnet0000.ts.net"
    *
-   * muninn binds 127.0.0.1 and is published over Tailscale, so the tailnet name
-   * IS the address — a `localhost:3010` link is one the dashboard's actual reader
-   * (a phone in another room) cannot follow. That makes it a per-host fact and
-   * therefore config, never a literal in a view. Absent means plan rows render
-   * without a link, which is the degraded state, not an error.
+   * muninn binds 127.0.0.1 and is published by `tailscale serve`, which proxies
+   * the tailnet FQDN on 443 to that loopback port — so the FQDN IS the address,
+   * and it carries no port. A `localhost:3010` link is one the dashboard's actual
+   * reader (a phone in another room) cannot follow. That makes it a per-host fact
+   * and therefore config, never a literal in a view. Absent means plan rows
+   * render without a link, which is the degraded state, not an error.
    *
    * Validated like `liveAttach`'s values — http(s), no query or fragment, no
    * control characters — because it ends up in an `href`.
@@ -477,7 +478,7 @@ export function parseConfig(text: string): SyncConfig {
     if (muninnUrl === undefined) {
       throw new Error(
         `config.muninnUrl must be an http(s) base URL with no query or fragment ` +
-          `(e.g. "http://example-mini:3010")`,
+          `(e.g. "https://example-mini.tailnet0000.ts.net")`,
       );
     }
   }

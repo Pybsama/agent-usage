@@ -1337,9 +1337,9 @@ export function parsePlanFile(
 /**
  * The muninn reader link for a plan, or null with no configured base.
  *
- * muninn is tailscale-served (`http://example-mini:3010`) because port 3010 is
- * 127.0.0.1-only — the tailnet name IS the address, which makes it a per-host
- * fact and therefore config (`muninnUrl`), never a literal.
+ * muninn is tailscale-served (`https://example-mini.tailnet0000.ts.net`) because
+ * its own port 3010 is 127.0.0.1-only — the tailnet FQDN IS the address, which
+ * makes it a per-host fact and therefore config (`muninnUrl`), never a literal.
  */
 export function muninnPlanUrl(base: string | null | undefined, slug: string): string | null {
   if (!base) return null;

@@ -489,6 +489,16 @@ describe("parseConfig: planDir and muninnUrl", () => {
     expect(parseConfig(JSON.stringify({ muninnUrl: "HTTP://example-mini:3010" })).muninnUrl).toBe(
       "HTTP://example-mini:3010",
     );
+    // The shape actually deployed, and the one the docs and
+    // `claude-usage.example.json` now show: `tailscale serve` terminates TLS on
+    // the tailnet FQDN, so the base is https with NO port. `parseHrefBase` is
+    // shared with `liveAttach`, which already pins a portless https base — this
+    // pins that the `muninnUrl` KEY reaches it and trims the trailing slash, so
+    // the documented value cannot quietly stop being a valid one.
+    expect(
+      parseConfig(JSON.stringify({ muninnUrl: "https://example-mini.tailnet0000.ts.net/" }))
+        .muninnUrl,
+    ).toBe("https://example-mini.tailnet0000.ts.net");
   });
 
   test("a relative planDir resolves against the CONFIG FILE's directory", () => {

@@ -179,14 +179,15 @@ cp claude-usage.example.json claude-usage.json
   link to its plan.
 
   ```json
-  "muninnUrl": "http://example-mini:3010"
+  "muninnUrl": "https://example-mini.tailnet0000.ts.net"
   ```
 
-  muninn binds `127.0.0.1` and is published over Tailscale, so the tailnet name
-  *is* the address — a `localhost:3010` link is one the dashboard's actual reader
-  (a phone in another room) cannot follow. Validated like `liveAttach`'s values:
-  http(s), no query or fragment, no control characters, because it ends up in an
-  `href`. Absent means plan rows render without a link.
+  muninn binds `127.0.0.1` and is published by `tailscale serve`, which proxies
+  the tailnet FQDN on 443 to that loopback port — so the FQDN *is* the address,
+  and it carries no port. A `localhost:3010` link is one the dashboard's actual
+  reader (a phone in another room) cannot follow. Validated like `liveAttach`'s
+  values: http(s), no query or fragment, no control characters, because it ends
+  up in an `href`. Absent means plan rows render without a link.
 - `remotes[]` — each is `{ host, sshTarget, root? }`. `sshTarget` is a plain
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).
