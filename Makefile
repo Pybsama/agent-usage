@@ -12,7 +12,47 @@ SHELL := /bin/bash
 # Absolute path to this checkout (dir containing this Makefile).
 REPO  := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 # bun binary — override on the CLI if it lives elsewhere: make deploy BUN=/opt/bun
-BUN   ?= $(shell command -v bun 2>/dev/null || echo /Users/rune/.bun/bin/bun)
+#
+# EMPTY when bun is not on make's PATH, which is the point. This used to fall
+# back to a hardcoded /Users/rune/.bun/bin/bun: on any other machine that path
+# does not exist, and `make install-serve` rendered it into the plist and loaded
+# the job without complaint. The failure then surfaced as a dashboard that never
+# answered, with the reason four levels away in a launchd log. A version manager
+# is enough to hit it — a mise/asdf shim is on an interactive PATH and not on
+# make's — so the fallback was reachable on Rune's own hosts too, not only on a
+# stranger's. `require-bun` below turns the empty case into a directed error.
+BUN   ?= $(shell command -v bun 2>/dev/null)
+
+# ON EVERY TARGET THAT SPENDS $(BUN), not only the one that bakes it into
+# something outliving the run (the plist). An empty $(BUN) does not fail as
+# "bun is missing" — it drops out of the recipe and leaves the shell reading
+# the NEXT word as the command, so `make test` runs /usr/bin/install and
+# answers with its usage block, and `make run` and `make backup` answer
+# `run: No such file or directory`. Neither names bun or the fix, and both are
+# worse than the hardcoded path they replace, which at least said which binary
+# was not there. Measured on this branch before the guard spread past
+# `install-serve` (commit 11aa708 — the guard's own parent still answers this
+# way on any target it does not cover):
+#
+#   $ make typecheck BUN=      -> install: illegal option -- -  (+ a usage dump)
+#   $ make run BUN=            -> make: run: No such file or directory
+#
+# `test` inherits it through `typecheck`; `restart` needs no guard because
+# `typecheck-only` deliberately does not run bun.
+#
+# `-f` AS WELL AS `-x`, because `test -x` is true of a DIRECTORY and a directory
+# is a realistic thing to be handed here — `BUN=$HOME/.bun/bin` (the dir, not the
+# binary) or any tab completion that stopped one component short. Measured with
+# `-x` alone: `make typecheck BUN=/tmp` printed `make: /tmp: Permission denied`,
+# an undirected error naming neither bun nor the fix, which is the exact class
+# this guard exists to remove.
+define require-bun
+	@test -n "$(BUN)" && test -f "$(BUN)" && test -x "$(BUN)" || { \
+		echo "make: bun not found$(if $(BUN), at '$(BUN)')." >&2; \
+		echo "  Pass an absolute path: make $@ BUN=/abs/path/to/bun" >&2; \
+		echo "  (a mise/asdf shim works: BUN=\$$HOME/.local/share/mise/shims/bun)" >&2; \
+		exit 1; }
+endef
 
 UID       := $(shell id -u)
 AGENTS    := $(HOME)/Library/LaunchAgents
@@ -83,6 +123,7 @@ help: ## Show this help
 # recipe path that assumed otherwise.
 .PHONY: typecheck
 typecheck: ## Type-check src/, test/ and scripts/ with the pinned tsc (no emit)
+	$(require-bun)
 	$(BUN) install --frozen-lockfile
 	$(REPO)/node_modules/.bin/tsc --noEmit
 
@@ -176,6 +217,7 @@ print-shellcheck-bin:
 
 .PHONY: run
 run: ## Run the dashboard in the foreground (Ctrl-C to stop)
+	$(require-bun)
 	$(BUN) run src/main.ts serve --config $(REPO)/claude-usage.json --port 8787
 
 # THIS TARGET INSTALLS ONE JOB — the dashboard's `serve`. It always did (LABEL
@@ -200,6 +242,7 @@ run: ## Run the dashboard in the foreground (Ctrl-C to stop)
 # deploy/README.md is the per-host instruction sheet for the other three.
 .PHONY: install-serve
 install-serve: ## Render the serve plist into ~/Library/LaunchAgents and load it
+	$(require-bun)
 	@mkdir -p $(AGENTS) $(LOGDIR)
 	@sed -e 's#__BUN__#$(BUN)#g' -e 's#__REPO__#$(REPO)#g' -e 's#__LOGDIR__#$(LOGDIR)#g' \
 		$(PLIST_SRC) > $(PLIST_DST)
@@ -301,6 +344,7 @@ logs: ## Tail the dashboard stdout+stderr logs
 # is a backup nobody checks.
 .PHONY: backup
 backup: ## VACUUM INTO a dated snapshot under data/backups/ (run before a migration)
+	$(require-bun)
 	@$(BUN) run $(REPO)/scripts/backup-db.ts --db $(DB) --out $(BACKUPDIR)
 
 # The one-shot search backfill, next to `backup` because it is the same kind of
@@ -316,6 +360,7 @@ backup: ## VACUUM INTO a dated snapshot under data/backups/ (run before a migrat
 # that silently.
 .PHONY: backfill-search
 backfill-search: ## Populate message_text + the FTS index from the transcript trees (run `make backup` first)
+	$(require-bun)
 	@$(BUN) run $(REPO)/scripts/backfill-search.ts --config $(REPO)/claude-usage.json
 
 # The one-shot pipeline-marker backfill: same kind of thing again, same
@@ -340,4 +385,5 @@ backfill-search: ## Populate message_text + the FTS index from the transcript tr
 # defeats an ordering constraint that is real.
 .PHONY: backfill-pipeline
 backfill-pipeline: ## Populate pipeline_event + review_run from the transcript trees (`make backup` first; ARGS=--force for a new marker kind, ARGS="--force --rebuild" after a marker rule change)
+	$(require-bun)
 	@$(BUN) run $(REPO)/scripts/backfill-pipeline.ts --config $(REPO)/claude-usage.json $(ARGS)

@@ -6,6 +6,10 @@
 #
 #   bash deploy/install-capture-scripts.sh
 #
+# ON A HOST THAT IS NOT THIS DEPLOYMENT'S, say which machine serves the
+# dashboard — see the CLAUDE_USAGE_DASHBOARD_* block below the header. The
+# default is `example-mini`, and a mismatch fails silently.
+#
 # WHAT IT WIRES
 #   1. capture-ratelimits.sh      -> the account's 5h / weekly usage-limit
 #      percentages, which exist ONLY in the status-line blob and never in the
@@ -51,9 +55,35 @@
 # heartbeat to a machine that already had the rate-limit capture works.
 set -euo pipefail
 
-MINI_TS_IP="100.64.0.10"           # the dashboard host's Tailscale IP
-DASHBOARD_HOSTNAME="example-mini"     # `hostname -s` of the machine serving :8787
-DASHBOARD_PORT="8787"
+# WHICH MACHINE SERVES THE DASHBOARD. The defaults are this deployment's, and
+# every other one has to say so — nothing here can infer it.
+#
+# Getting it wrong is SILENT, which is why these are overridable rather than
+# merely documented. The branch below compares `hostname -s` against
+# DASHBOARD_HOSTNAME; a machine that does not match is treated as push-only and
+# has its heartbeats aimed at MINI_TS_IP. On a host that is in fact serving
+# itself, the install then reports four "Linked" lines and two "Wired" lines,
+# exits 0, and the LIVE panel stays empty forever, because every beat went to an
+# address on someone else's tailnet.
+#
+#   CLAUDE_USAGE_DASHBOARD_HOSTNAME="$(hostname -s)" \
+#     bash deploy/install-capture-scripts.sh          # this machine serves itself
+#
+#   CLAUDE_USAGE_DASHBOARD_HOSTNAME=my-mini CLAUDE_USAGE_DASHBOARD_IP=100.x.y.z \
+#     bash deploy/install-capture-scripts.sh          # a push-only source machine
+#
+# THE PORT IS A CLIENT-SIDE KNOB ONLY — it says where the dashboard already is,
+# it does not put it there. The serving side hardcodes 8787 in five places this
+# script renders none of: `make run`, the Makefile's SMOKE_URL, the serve plist,
+# DEFAULT_PORT in src/main.ts, and CLAUDE_USAGE_PORT's default in
+# scripts/ensure-serve.sh. So on a host serving ITSELF, setting it is a way of
+# causing the very failure above rather than avoiding one; it is for a push-only
+# machine whose dashboard host is genuinely on another port. See
+# docs/live-hooks.md step 1 for the full table and for why ensure-serve.sh is
+# the one that turns a partial move into a second server on 8787.
+MINI_TS_IP="${CLAUDE_USAGE_DASHBOARD_IP:-100.64.0.10}"        # the dashboard host's Tailscale IP
+DASHBOARD_HOSTNAME="${CLAUDE_USAGE_DASHBOARD_HOSTNAME:-example-mini}"  # `hostname -s` of the machine serving :8787
+DASHBOARD_PORT="${CLAUDE_USAGE_DASHBOARD_PORT:-8787}"  # where it ALREADY listens; see above
 
 HOST="$(hostname -s 2>/dev/null || echo unknown)"
 CLAUDE_DIR="${HOME}/.claude"

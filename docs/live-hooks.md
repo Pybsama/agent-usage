@@ -15,6 +15,44 @@ including the dashboard host — the capture scripts are what produce the signal
    bash deploy/install-capture-scripts.sh
    ```
 
+   **Which machine "the dashboard host" is, is a default in that script**
+   (`example-mini`), and a deployment with other names has to say so. A host
+   whose `hostname -s` does not match is treated as push-only and has its
+   heartbeats aimed at the configured Tailscale IP — so on a machine that is
+   in fact serving itself, the install prints its usual success and the LIVE
+   panel then stays empty:
+
+   ```bash
+   CLAUDE_USAGE_DASHBOARD_HOSTNAME="$(hostname -s)" \
+     bash deploy/install-capture-scripts.sh              # serves itself
+
+   CLAUDE_USAGE_DASHBOARD_HOSTNAME=my-mini CLAUDE_USAGE_DASHBOARD_IP=100.x.y.z \
+     bash deploy/install-capture-scripts.sh              # push-only source
+   ```
+
+   `CLAUDE_USAGE_DASHBOARD_PORT` aims the captures at a dashboard that is
+   **already** on another port. It does not move the server. Moving that takes
+   five edits this variable cannot reach:
+
+   | where | what |
+   |---|---|
+   | `Makefile` `run` | `--port 8787` |
+   | `Makefile` `SMOKE_URL` | `http://127.0.0.1:8787/api/summary` |
+   | `deploy/com.rune.claude-usage-serve.plist` | `<string>8787</string>` |
+   | `src/main.ts` | `const DEFAULT_PORT = 8787` — what a bare `serve` uses |
+   | `scripts/ensure-serve.sh` | `PORT="${CLAUDE_USAGE_PORT:-8787}"` |
+
+   Those are the five that decide where it binds — `make deploy`'s closing
+   `http://localhost:8787/` and a never-reached default in `src/server.ts` also
+   say 8787, so grep before you trust any list. The last row bites hardest and
+   is why one is worth naming at all: `ensure-serve.sh` both **probes and
+   spawns**, so a dashboard
+   moved in the first three only would leave every new session's `SessionStart`
+   hook finding nothing on 8787 and starting a *second* server there against the
+   same database. Setting the variable on a host that serves itself is likewise
+   the silent failure this whole step is about, pointed the other way. Step 5
+   below is what catches a wrong guess either way.
+
    It wires the two **status-line** captures — `capture-session-heartbeat.sh`
    (the row's cost cell and its tooltip, and the `% ctx` beside the age) and
    `capture-ratelimits.sh` (the 5h/weekly gauges) — and symlinks
