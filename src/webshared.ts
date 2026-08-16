@@ -167,3 +167,172 @@ export function svgEl(tag: string, attrs: Record<string, string> = {}): SVGEleme
   for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
   return node;
 }
+
+// --- where the keyboard was, across a rebuild --------------------------------
+//
+// Every repaint on this page throws away the nodes it repaints: `renderRoute`
+// ends in `app.replaceChildren`, `replaceChartPanel` and the live poll swap a
+// panel out from under themselves, and a focused element that leaves the
+// document takes the focus with it to `<body>`. The reader's next press then
+// goes nowhere and the way back is a tab from the top of the page — measured on
+// the 393px strip: 28 stops back to the Codex switch.
+//
+// HERE rather than in `webclient.ts` for the ordinary reason this file exists:
+// `chartwidth.ts` swaps a panel too, and it must not import the entry point.
+
+/** A focused element, in terms that survive its node being replaced. */
+export interface FocusSpot {
+  /** The element itself — see `restoreFocus`'s first question. */
+  node: Element;
+  /** Tag + class — the frame both fields below are read inside. */
+  key: string;
+  /** The control's label, trimmed and bounded. */
+  text: string;
+  /** Its index among same-key elements, and how many there were. */
+  nth: number;
+  total: number;
+}
+
+function focusKey(node: Element): string {
+  // `getAttribute`, not `className`: on an SVG element that property is an
+  // `SVGAnimatedString`, and every one of them would stringify to the same
+  // "[object SVGAnimatedString]" — so every focusable SVG node on the page (the
+  // session timeline's `rect.tl-click`, which this file's callers do focus)
+  // would share one key.
+  //
+  // UNPINNED, AND SAID SO RATHER THAN COUNTED AS COVERED: happy-dom gives SVG
+  // elements a plain string `className`, so the substitution passes the whole
+  // suite. It is a real difference in a browser and a mutation of this line
+  // survives; the guard is this comment and the check is in the acceptance run.
+  return `${node.tagName}|${node.getAttribute("class") ?? ""}`;
+}
+
+/** Enough of the label to identify a control, and not a whole panel's prose. */
+function focusText(node: Element): string {
+  return (node.textContent ?? "").trim().slice(0, 40);
+}
+
+/**
+ * Every element with the same tag and class, in document order.
+ *
+ * A `*` SCAN, not `querySelectorAll(tag)`, which is what this was first — and
+ * the reason is one measurement rather than the one first written here. The
+ * worry was case: SVG keeps its tag names camelCased and CSS type selectors are
+ * ASCII case-insensitive in an HTML document. Checked in Chrome, that worry is
+ * unfounded (`querySelectorAll("foreignObject")` and even `"FOREIGNOBJECT"`
+ * both match it). What DOES break is that a tag name is not necessarily a valid
+ * SELECTOR at all: an element in a prefixed namespace answers `x:widget`, and
+ * `querySelectorAll("x:widget")` THROWS SyntaxError — inside a repaint, where
+ * an exception costs the reader the panel. Nothing on this page has such a name
+ * today; the scan costs about half a millisecond against the tag scan's 0.02ms
+ * (measured on the real overview twice, on two machines: 3,750 elements/0.54ms
+ * and 3,778/0.45ms — a third run on a loaded machine said 0.98ms, so read it as
+ * ~0.5ms and not as a constant) and removes the question instead of betting on
+ * it, on a path that runs once per rebuild and only when something is focused.
+ *
+ * Exported for the test that pins the scan finding a namespaced node at all.
+ * Nothing else outside this file calls it.
+ */
+export function focusPeers(key: string): Element[] {
+  return [...document.querySelectorAll("*")].filter((n) => focusKey(n) === key);
+}
+
+/**
+ * Where the keyboard is, or null if it is nowhere — which on an unattended page
+ * is the normal answer, and the reason nothing above runs at all then.
+ */
+/**
+ * A subtree that carries its own focus across its own repaints, and whose
+ * controls this key must therefore never try to identify.
+ *
+ * ONE ATTRIBUTE RATHER THAN A CLASS THIS FILE KNOWS: what disqualifies a
+ * subtree is not being the live panel, it is the pair of properties the live
+ * panel happens to have — controls that are LABEL-IDENTICAL across rows, in an
+ * order that changes between renders. Both halves of the key then answer with a
+ * neighbour, and on that panel a neighbour is a different session: Enter opens
+ * its subagent tree, or attaches to its terminal. Measured four times across
+ * three rounds of review, twice after a fix that was supposed to have closed it.
+ *
+ * DECLINED AT CAPTURE, so it holds for every caller and every timer. Skipping
+ * the restore in one caller was the third attempt: `repaintLive` stopped
+ * calling it, and the 60s route render — which rebuilds the SAME panel through
+ * a different path — went on landing the keyboard on the wrong session.
+ */
+const FOCUS_OWNER = "[data-focus-owner]";
+
+export function captureFocus(): FocusSpot | null {
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) return null;
+  if (active.closest?.(FOCUS_OWNER)) return null;
+  const key = focusKey(active);
+  const peers = focusPeers(key);
+  return {
+    node: active,
+    key,
+    text: focusText(active),
+    nth: peers.indexOf(active),
+    total: peers.length,
+  };
+}
+
+/**
+ * Put it back, if the rebuilt page still has that spot — and NOTHING if it
+ * cannot say which spot that is.
+ *
+ * THREE FIELDS BECAUSE NO ONE OF THEM IS ENOUGH, and each failed on a real
+ * control on this page first:
+ *   * TEXT alone is wrong for the Codex switch, which RELABELS ITSELF on the
+ *     press that rebuilds it ("codex on" → "codex off"), so a key carrying the
+ *     old label matches nothing in the new tree.
+ *   * POSITION alone is wrong for the eleven-stop window scale, whose buttons
+ *     carry no class at all (`windowButton`) — "the 4th classless BUTTON in the
+ *     document" is a different stop the moment anything earlier on the page
+ *     gains one.
+ *   * TAG + CLASS frames both and settles neither.
+ * So an unambiguous label picks the target, and position is the fallback.
+ *
+ * AND THE FALLBACK IS REFUSED WHEN THE FIELD CHANGED SIZE. Five `▾ more`
+ * buttons on the live panel share a label, so an ambiguous key there falls to
+ * position — and a session ending between two renders makes position address a
+ * DIFFERENT session's control. Landing the focus somewhere the reader did not
+ * put it is worse than dropping it, so a changed peer count drops it.
+ *
+ * `preventScroll` because this runs on a timer nobody pressed: the default
+ * `focus()` scrolls its element into view, and measured from a scrolled phone
+ * page that is a jump from 1300 to 844.
+ */
+export function restoreFocus(spot: FocusSpot | null): void {
+  if (!spot) return;
+  // NOTHING TO PUT BACK IF NOTHING WAS TAKEN. A caller that replaces one panel
+  // usually has the reader's focus somewhere else entirely — in the search
+  // palette, in a different panel, on the header — and restoring a spot that
+  // was never disturbed can only move it: same key, same peer count, different
+  // order resolves `peers[nth]` to a sibling.
+  //
+  // BOTH HALVES, and the second is not implied by the first: a node can survive
+  // a rebuild and still have LOST the focus (blurred, or made `inert` under a
+  // modal), and that is a restore worth doing. Only "still there AND still
+  // focused" means nothing happened.
+  //
+  // NOT A GUARD FOR THE LIVE PANEL, though an earlier version of this comment
+  // claimed it was: `swapLivePanel` keeps a row's element but
+  // `replaceChildren`s its contents, so every focusable descendant there is
+  // destroyed on every poll and this arm could never have fired for it. That
+  // panel does not call this function at all — see `repaintLive`.
+  if (spot.node.isConnected && document.activeElement === spot.node) return;
+  const peers = focusPeers(spot.key);
+  const named = peers.filter((n) => focusText(n) === spot.text);
+  // POSITION IS THE FALLBACK, refused when the field changed size.
+  //
+  // WHAT NEITHER HALF OF THIS KEY CAN DO, learned from the caller that is no
+  // longer here: identify a ROW. The live panel's controls are label-identical
+  // across sessions and it re-sorts them on every poll, so both branches answer
+  // with a neighbour — and an opt-out for the positional half was not enough,
+  // because when the reader's own session leaves the payload the last remaining
+  // control is unique and the LABEL branch fires instead. A repaint that
+  // reorders identical controls needs an identity (`swapLivePanel` keys on
+  // `data-session`), not a weaker version of this.
+  const positional = peers.length === spot.total ? peers[spot.nth] : undefined;
+  const target = named.length === 1 ? named[0] : positional;
+  (target as HTMLElement | undefined)?.focus?.({ preventScroll: true });
+}

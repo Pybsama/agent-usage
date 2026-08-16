@@ -3484,7 +3484,19 @@ export function renderLivePanel(
   // age in this panel is server-relative, and the browser's clock may not agree.
   const nowMs = Date.parse(l.generatedAt) || Date.now();
 
-  const panel = el("div", { class: "panel live-panel" });
+  // `data-focus-owner`: THIS PANEL CARRIES ITS OWN FOCUS, and nothing else may
+  // try. `swapLivePanel` re-focuses by `data-session` and by reaper host, which
+  // is the only identity that survives a panel re-sorting itself six times a
+  // minute; the page-wide key in `webshared.ts` reads tag + class + label +
+  // position, and every row here draws the same `▸`, the same `❯_` and the same
+  // `▾ more`. So that key can only answer with a neighbour, and a neighbour
+  // here is a DIFFERENT SESSION — Enter on it opens that session's tree or
+  // attaches to its terminal. The attribute is read by `captureFocus`, which
+  // declines the whole subtree; see `FOCUS_OWNER` for why it is declined there
+  // rather than in each of the callers that rebuild this panel (there are two,
+  // on two different timers, and skipping it in one of them was a fix that
+  // measured as fixed and was not).
+  const panel = el("div", { class: "panel live-panel", "data-focus-owner": "" });
   const head = el("div", { class: "panel-head" });
   // ONE PASS over the payload for everything in the head. It was five reduces
   // (working, total, waiting, the burn sum and the projected sum), each walking

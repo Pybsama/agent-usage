@@ -5462,6 +5462,248 @@ describe("the client's entry seam", () => {
     }
   });
 
+  test("a background refresh gives the reader their focus back", async () => {
+    // THE TICK ENDS IN `renderRoute`, AND `renderRoute` REPLACES THE PAGE —
+    // `setWindowBar` for the header's controls, `app.replaceChildren` for
+    // everything else. Measured over CDP at 393x852 before the fix:
+    // `document.activeElement` went from the control the reader had pressed to
+    // `<body>` on the minute, so their next press did nothing and the way back
+    // was a tab from the top of the page.
+    //
+    // ON A WINDOW-SCALE BUTTON specifically, because those carry NO class
+    // (`windowButton`) — the case a tag+class+position key gets wrong on its own
+    // and the reason the restore prefers an unambiguous label match.
+    const app = await mounted();
+    await settle(() => false); // drain any render still in flight
+    const stop = (): HTMLButtonElement =>
+      [...document.getElementById("hwindow")!.querySelectorAll("button")].find(
+        (b) => b.textContent === "6h",
+      )!;
+    const before = stop();
+    before.focus();
+    expect(document.activeElement).toBe(before);
+
+    const calls = apiCalls;
+    tickFns.get(60_000)!();
+    // Waited out to the REPAINT, not to the first request: `apiCalls` moves the
+    // instant the tick's twelve fetches are issued, which is a second before
+    // the page they will rebuild is on screen.
+    await settle(() => !before.isConnected);
+    // THE REFRESH STILL HAPPENED. A "fix" that kept the focus by not rebuilding
+    // the page would pass every assertion below and be the wrong repair.
+    expect(apiCalls).toBeGreaterThan(calls);
+    expect(before.isConnected).toBe(false); // the old bar really was replaced
+    expect(app.querySelector(".layout")).not.toBeNull();
+
+    // …on the NEW node, which is the whole point: the reader's next press lands.
+    expect(document.activeElement).toBe(stop());
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  test("a live-panel reorder does not hand the keyboard to another session", async () => {
+    // THE REGRESSION THIS PAIR OF CALLS ALMOST SHIPPED. `swapLivePanel` already
+    // carries focus BY SESSION ID; the generic restore ran after it, and its
+    // key (tag+class+label+position) cannot tell two rows apart — every twisty
+    // reads `▸`, every attach link `❯_`. The rows re-sort by state on every
+    // poll, so ten seconds after a session flips to `waiting` the reader's
+    // keyboard was on a DIFFERENT session's control, and Enter opened it.
+    //
+    // Through the real 10s tick and the real payload, because the misland is a
+    // property of the two mechanisms MEETING: either one alone is correct.
+    await mounted();
+    const realLive = API["/api/live"];
+    const rows = (states: LiveSession["state"][]) =>
+      live(
+        ["aaa", "bbb", "ccc"].map((id, i) =>
+          session({
+            sessionId: id,
+            title: id,
+            state: states[i]!,
+            agents: [agent({ agentId: `ag-${id}`, state: "running" })],
+          }),
+        ),
+      );
+    try {
+      API["/api/live"] = rows(["working", "working", "working"]);
+      tickFns.get(10_000)!();
+      await settle(() => document.querySelectorAll(".live-row[data-session]").length === 3);
+      const sessionOf = (n: Element | null) =>
+        n?.closest<HTMLElement>("[data-session]")?.dataset.session ?? null;
+      const twistyOf = (id: string) =>
+        document
+          .querySelector<HTMLElement>(`.live-row[data-session="${id}"]`)!
+          .querySelector<HTMLElement>("[data-twisty]")!;
+      twistyOf("bbb").focus();
+      expect(sessionOf(document.activeElement)).toBe("bbb");
+
+      const order = () =>
+        [...document.querySelectorAll<HTMLElement>(".live-row[data-session]")].map(
+          (r) => r.dataset.session,
+        );
+      const was = order();
+      // bbb needs a human, so it sorts away from where it was.
+      API["/api/live"] = rows(["working", "needs-attention", "working"]);
+      tickFns.get(10_000)!();
+      await settle(() => JSON.stringify(order()) !== JSON.stringify(was));
+      // THE PRECONDITION, asserted rather than assumed: with the order
+      // unchanged this test cannot fail whatever the code does.
+      expect(order()).not.toEqual(was);
+      // Whatever the order is now, the keyboard is on the session the reader
+      // put it on — or nowhere. It is never on a different one.
+      expect(sessionOf(document.activeElement)).toBe("bbb");
+
+      // AND THE CASE THAT DEFEATED THE FIRST TWO ATTEMPTS AT A FIX: the
+      // reader's own session LEAVES. Refusing the positional branch did not
+      // help here — with bbb gone the last `▸` in the panel is unique, so a
+      // label match fired and put the keyboard on another session's twisty,
+      // where Enter opens that session. Nowhere is the right answer.
+      API["/api/live"] = live(
+        ["aaa", "ccc"].map((id) =>
+          session({
+            sessionId: id,
+            title: id,
+            state: "working",
+            agents: [agent({ agentId: `ag-${id}`, state: "running" })],
+          }),
+        ),
+      );
+      tickFns.get(10_000)!();
+      await settle(() => document.querySelectorAll(".live-row[data-session]").length === 2);
+      expect(sessionOf(document.activeElement)).toBeNull();
+
+      // AND THROUGH THE OTHER TIMER, which is how the first cut measured as
+      // complete and was not: the 60s route render rebuilds this same panel by
+      // a different path, and it applies the page-wide key. Both cases again.
+      API["/api/live"] = rows(["working", "working", "working"]);
+      tickFns.get(10_000)!();
+      await settle(() => document.querySelectorAll(".live-row[data-session]").length === 3);
+      twistyOf("bbb").focus();
+      expect(sessionOf(document.activeElement)).toBe("bbb");
+
+      API["/api/live"] = rows(["working", "needs-attention", "working"]);
+      const before60 = order();
+      tickFns.get(60_000)!();
+      await settle(() => JSON.stringify(order()) !== JSON.stringify(before60));
+      expect(order()).not.toEqual(before60); // the precondition, not assumed
+      expect(sessionOf(document.activeElement)).not.toBe("aaa");
+      expect(sessionOf(document.activeElement)).not.toBe("ccc");
+
+      API["/api/live"] = live(
+        ["aaa", "ccc"].map((id) =>
+          session({
+            sessionId: id,
+            title: id,
+            state: "working",
+            agents: [agent({ agentId: `ag-${id}`, state: "running" })],
+          }),
+        ),
+      );
+      tickFns.get(60_000)!();
+      await settle(() => document.querySelectorAll(".live-row[data-session]").length === 2);
+      expect(sessionOf(document.activeElement)).toBeNull();
+    } finally {
+      API["/api/live"] = realLive;
+      tickFns.get(10_000)!();
+      await settle(() => false);
+    }
+  });
+
+  test("a calibration survives the tick that does not save it, and not the one that does", async () => {
+    // THE WHOLE CALIBRATION STORY, end to end through `mount()`: the real form,
+    // the real 60s tick, the real save. Two halves that pull in opposite
+    // directions and are the reason the draft is module state rather than
+    // something read off the page — from the DOM, the rebuild at the end of a
+    // successful save is indistinguishable from a tick.
+    //
+    // The block's own `/api/limits` carries no snapshot (nothing here needs
+    // one), so this case lends it one for the length of the test — a Fable card
+    // is what has a calibration control at all.
+    await mounted();
+    const noSnapshot = API["/api/limits"];
+    API["/api/limits"] = {
+      ...(noSnapshot as Record<string, unknown>),
+      snapshot: {
+        host: "mini",
+        capturedAt: NOW,
+        ageSeconds: 30,
+        stale: false,
+        modelId: "claude-opus-5",
+        modelDisplay: "Opus 5",
+        fiveHour: null,
+        sevenDay: {
+          usedPercentage: 40,
+          usedPercentageFine: null,
+          resetsAt: Math.round(Date.parse(NOW) / 1000) + 86_400,
+          resetsInSeconds: 86_400,
+          windowStartSec: Math.round(Date.parse(NOW) / 1000) - 6 * 86_400,
+          estimate: null,
+          pace: null,
+        },
+      },
+    };
+    // The POST answers with a Limits payload, exactly as the route does.
+    API["/api/limits/calibrate"] = API["/api/limits"];
+    try {
+      tickFns.get(60_000)!();
+      await settle(() => !!document.querySelector(".limit-card"));
+      const link = [...document.querySelectorAll("a")].find(
+        (a) => a.textContent === "enter Desktop %",
+      )!;
+      click(link);
+      const typed = document.querySelector<HTMLInputElement>(".cal-input")!;
+      typed.value = "61.5";
+      typed.dispatchEvent(new Event("input", { bubbles: true }));
+
+      // A tick with the number half-typed: the refresh HAPPENS (the guard this
+      // replaced would have skipped it) and the value comes back with it.
+      const calls = apiCalls;
+      tickFns.get(60_000)!();
+      await settle(() => !typed.isConnected);
+      expect(apiCalls).toBeGreaterThan(calls);
+      expect(document.querySelector<HTMLInputElement>(".cal-input")?.value).toBe("61.5");
+
+      // A NAVIGATION ENDS IT, which is what the DOM-only form got for free.
+      // Without the reset, a thumb that brushes "enter Desktop %" on a phone
+      // arms a draft that reopens the form on every later visit for the life of
+      // the tab — with the link that would undo it no longer drawn.
+      location.hash = "#/plans";
+      window.dispatchEvent(new Event("hashchange"));
+      await settle(() => !document.body.classList.contains("route-overview"));
+      location.hash = "";
+      window.dispatchEvent(new Event("hashchange"));
+      await settle(() => !!document.querySelector(".limit-card"));
+      expect(document.querySelector(".cal-input")).toBeNull();
+
+      // Back to a typed draft for the save leg.
+      click(
+        [...document.querySelectorAll("a")].find((a) => a.textContent === "enter Desktop %")!,
+      );
+      const retyped = document.querySelector<HTMLInputElement>(".cal-input")!;
+      retyped.value = "61.5";
+      retyped.dispatchEvent(new Event("input", { bubbles: true }));
+
+      // …and the save spends it. Without the clear in `submitCalibration`, the
+      // rebuild that save ends in brings the form straight back — with the
+      // number the reader just committed still sitting in it.
+      click(
+        [...document.querySelectorAll<HTMLButtonElement>("button.cal-btn")].find(
+          (b) => b.textContent === "Save",
+        )!,
+      );
+      await settle(() => document.querySelector(".cal-input") === null);
+      expect(document.querySelector(".cal-input")).toBeNull();
+      tickFns.get(60_000)!();
+      await settle(() => false);
+      expect(document.querySelector(".cal-input")).toBeNull();
+    } finally {
+      API["/api/limits"] = noSnapshot;
+      delete API["/api/limits/calibrate"];
+      client.resetCalibrationDraft();
+      tickFns.get(60_000)!();
+      await settle(() => false);
+    }
+  });
+
   test("the sheet marks the page inert, and hands it back on every close path", async () => {
     // `aria-modal="true"` IS AN ANNOUNCEMENT, NOT AN ENFORCEMENT (agentsheet.ts
     // says so at its own `applyInert`): without this, Tab from the last row walked
@@ -6347,6 +6589,10 @@ describe("the Codex · weekly card can be switched off", () => {
     // a case that leaves the card off makes every later case here render three
     // columns, which reads as unrelated failures rather than as one.
     client.setCodexCard(true);
+    // Same argument for the calibration draft: a case that leaves one behind
+    // renders the Fable card with its form OPEN, and every later case looking
+    // for the "enter Desktop %" link finds nothing.
+    client.resetCalibrationDraft();
   });
   afterEach(() => {
     Reflect.deleteProperty(globalThis, "localStorage");
@@ -6666,6 +6912,1057 @@ describe("the Codex · weekly card can be switched off", () => {
     click(switchIn(panel)!);
     const shown = document.body.querySelector<HTMLElement>(".limits-panel")!;
     expect(openCards(shown)).toEqual(["5-hour session"]);
+  });
+
+  /**
+   * What the 60s overview refresh does to this panel, which is the same rebuild
+   * from a different caller: `renderRoute` builds a whole new one and drops it
+   * over the one on screen. Driven here rather than through `mount()` because
+   * the entry seam's `/api/limits` carries no snapshot and therefore no cards —
+   * the tick's own wiring is pinned in that block, on the focus it keeps.
+   */
+  const backgroundRebuild = (panel: HTMLElement, l: Limits): HTMLElement => {
+    // BUILT WHILE THE OLD ONE IS STILL ON SCREEN. That order is the mechanism,
+    // not an incidental: the open set is read off the connected panel, so a
+    // caller that detached first would carry nothing and this test would be
+    // asserting the default.
+    const next = client.renderLimits(l, null) as HTMLElement;
+    panel.replaceWith(next);
+    return next;
+  };
+
+  test("a background rebuild keeps the rows the reader tapped open", () => {
+    // Measured over CDP at 393x852 before the fix: open cards were
+    // ["5-hour session", "Weekly · all models"] before the tick and
+    // ["Weekly · all models"] — the DEFAULT — seventy seconds later. Every tap
+    // on this strip lives in the DOM and nowhere else.
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(cardNamed(panel, "5-hour session"));
+    click(cardNamed(panel, "Weekly · all models")); // the default-open one, closed
+    expect(openCards(panel)).toEqual(["5-hour session"]);
+
+    const next = backgroundRebuild(panel, limitsWith(CODEX));
+    expect(openCards(next)).toEqual(["5-hour session"]);
+    // AND AGAIN, because the carry-over reads the DOM: a second tick must carry
+    // what the first one carried, not fall back to the default once the panel
+    // the reader actually tapped is off the page.
+    expect(openCards(backgroundRebuild(next, limitsWith(CODEX)))).toEqual(["5-hour session"]);
+  });
+
+  test("...and on a phone announces the carried rows, not just draws them", () => {
+    // `aria-expanded` is set only under 560px, so this half of the carry-over is
+    // invisible to every case here that runs at happy-dom's 1024px default.
+    setWidth(393);
+    try {
+      const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+      document.body.append(panel);
+      click(cardNamed(panel, "Codex · weekly"));
+      const next = backgroundRebuild(panel, limitsWith(CODEX));
+      expect(
+        [...next.querySelectorAll<HTMLElement>(".limit-card")].map((c) => [
+          c.querySelector(".limit-label")?.textContent,
+          c.getAttribute("aria-expanded"),
+        ]),
+      ).toEqual([
+        ["5-hour session", "false"],
+        ["Fable 5 this week", "false"],
+        ["Weekly · all models", "true"],
+        ["Codex · weekly", "true"],
+      ]);
+    } finally {
+      setWidth(1024);
+    }
+  });
+
+  test("a panel that is not on the page carries nothing — the default stands", () => {
+    // The other half of the condition, and the one that keeps the first paint
+    // right: a detached previous panel is not what the reader is looking at.
+    const detached = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    click(cardNamed(detached, "5-hour session")); // opened, but never on screen
+    expect(openCards(detached)).toEqual(["5-hour session", "Weekly · all models"]);
+    expect(openCards(client.renderLimits(limitsWith(CODEX), null) as HTMLElement)).toEqual([
+      "Weekly · all models",
+    ]);
+  });
+
+  const calInput = (root: ParentNode): HTMLInputElement | null =>
+    root.querySelector<HTMLInputElement>(".cal-input");
+  const calLink = (root: ParentNode): HTMLElement =>
+    [...root.querySelectorAll("a")].find((a) => a.textContent === "enter Desktop %")!;
+  const calBtn = (root: ParentNode, text: string): HTMLElement =>
+    [...root.querySelectorAll<HTMLButtonElement>("button.cal-btn")].find(
+      (b) => b.textContent === text,
+    )!;
+
+  test("a half-typed calibration comes back after a background rebuild", () => {
+    // THE STATE THAT USED TO STOP THE CLOCK. The first fix deferred the refresh
+    // while the form was open, and a review measured what that bought: a form
+    // left open — or one whose Save FAILED, which leaves the input up — held the
+    // whole dashboard at 0 requests for as long as it stood, with nothing on the
+    // page to say so. Carried instead, so nothing is deferred and nothing
+    // starves.
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    const input = calInput(panel)!;
+    input.value = "61.5";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+
+    const next = backgroundRebuild(panel, limitsWith(CODEX));
+    expect(calInput(next)).not.toBeNull();
+    expect(calInput(next)!.value).toBe("61.5");
+    // …and again, because the draft is module state and a second tick must not
+    // read it back off a page that no longer holds the form.
+    expect(calInput(backgroundRebuild(next, limitsWith(CODEX)))!.value).toBe("61.5");
+  });
+
+  test("...without taking the keyboard from wherever the reader moved it", () => {
+    // The reopened form must not take the keyboard: a reader who typed a number
+    // and tabbed on would have the caret yanked back into it on every tick.
+    // Putting it back when they DID leave it there is the page-wide restore's
+    // job. Note this holds for TWO reasons and the test cannot tell them apart
+    // — the `focus: false` argument, and the fact that a rebuild builds the
+    // panel detached, where `focus()` does nothing anyway (see `edit`).
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    const elsewhere = panel.querySelector<HTMLButtonElement>(".limits-toggle")!;
+    elsewhere.focus();
+
+    const next = backgroundRebuild(panel, limitsWith(CODEX));
+    expect(calInput(next)).not.toBeNull();
+    expect(document.activeElement).not.toBe(calInput(next));
+  });
+
+  test("Cancel and Escape end the draft, so the form does not come back", () => {
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+
+    click(calLink(panel));
+    calInput(panel)!.value = "40";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Cancel"));
+    expect(calInput(backgroundRebuild(panel, limitsWith(CODEX)))).toBeNull();
+
+    const back = document.body.querySelector<HTMLElement>(".limits-panel")!;
+    click(calLink(back));
+    calInput(back)!.value = "40";
+    calInput(back)!.dispatchEvent(new Event("input", { bubbles: true }));
+    calInput(back)!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(calInput(backgroundRebuild(back, limitsWith(CODEX)))).toBeNull();
+  });
+
+  test("an empty form is carried too — it is the reader's tap, not a stray node", () => {
+    // The guard this replaced could not tell an empty form from a typed one and
+    // starved on both. The carry does not need to: an empty form costs nothing
+    // to rebuild and the reader keeps the thing they opened.
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    expect(calInput(panel)!.value).toBe("");
+    expect(calInput(backgroundRebuild(panel, limitsWith(CODEX)))).not.toBeNull();
+  });
+
+  test("a rejected value keeps its complaint across a rebuild", () => {
+    // The draft used to carry the VALUE alone. Press Save on an out-of-range
+    // number, look away, and the tick handed back the rejected number with the
+    // complaint deleted — which reads exactly like a value not yet submitted,
+    // and equally like one that saved.
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    const input = calInput(panel)!;
+    input.value = "250";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save")); // client-side rejection, no request
+    expect(panel.querySelector(".cal-err")!.textContent).toContain("0–100");
+
+    const next = backgroundRebuild(panel, limitsWith(CODEX));
+    expect(calInput(next)!.value).toBe("250");
+    expect(next.querySelector(".cal-err")!.textContent).toContain("0–100");
+  });
+
+  test("...and the next keystroke clears it, because it answers the complaint", () => {
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "250";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save"));
+    calInput(panel)!.value = "97";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(backgroundRebuild(panel, limitsWith(CODEX)).querySelector(".cal-err")!.textContent)
+      .toBe("");
+  });
+
+  test("a save in flight cannot be submitted twice by a rebuild", () => {
+    // `save.setAttribute("disabled")` lives on the NODE. A tick inside the one
+    // to three seconds of a slow POST handed back a fresh, ENABLED Save with
+    // the number still in the box — and a reader who pressed it again wrote two
+    // calibration points to the production database from one reading.
+    const real = globalThis.fetch;
+    let posts = 0;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate")) {
+        posts++;
+        return new Promise<Response>(() => {}); // in flight, forever
+      }
+      return Promise.resolve(new Response("{}", { headers: { "content-type": "application/json" } }));
+    }) as typeof globalThis.fetch;
+    try {
+      const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+      document.body.append(panel);
+      click(calLink(panel));
+      calInput(panel)!.value = "61.5";
+      calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+      click(calBtn(panel, "Save"));
+      expect(posts).toBe(1);
+
+      // The rebuild that lands mid-flight: the value comes back, and so does
+      // the disabled Save — and pressing it anyway is refused by the flag,
+      // which is the half that does not depend on the attribute.
+      const next = backgroundRebuild(panel, limitsWith(CODEX));
+      expect(calInput(next)!.value).toBe("61.5");
+      expect(calBtn(next, "Save").hasAttribute("disabled")).toBe(true);
+      calBtn(next, "Save").removeAttribute("disabled"); // as a stale rebuild would
+      click(calBtn(next, "Save"));
+      expect(posts).toBe(1);
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+
+  test("a keystroke while a save is in flight is not a second submit", () => {
+    // The re-entry guard reads the draft's in-flight id, and `oninput` used to
+    // write a bare `submitting: false` — so one character typed during the one
+    // to three seconds of a POST re-armed Enter. Measured on the live page as
+    // two POSTs from one reading, which is two calibration points in the
+    // production database.
+    const real = globalThis.fetch;
+    let posts = 0;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate")) {
+        posts++;
+        return new Promise<Response>(() => {});
+      }
+      return Promise.resolve(new Response("{}", { headers: { "content-type": "application/json" } }));
+    }) as typeof globalThis.fetch;
+    try {
+      const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+      document.body.append(panel);
+      click(calLink(panel));
+      const input = calInput(panel)!;
+      input.value = "61.5";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      click(calBtn(panel, "Save"));
+      expect(posts).toBe(1);
+
+      input.value = "61.6"; // a correction, mid-flight
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      expect(posts).toBe(1);
+      // …and the rebuild the tick brings still knows a save is in flight.
+      expect(calBtn(backgroundRebuild(panel, limitsWith(CODEX)), "Save").hasAttribute("disabled"))
+        .toBe(true);
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+
+  test("a save that fails AFTER Cancel does not resurrect the form", () => {
+    // The rejection can land seconds after the reader dismissed the form. The
+    // unconditional catch re-armed the draft, so the next tick re-opened a form
+    // they had already walked away from, carrying an error about it.
+    const real = globalThis.fetch;
+    let reject: (() => void) | null = null;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate"))
+        return new Promise<Response>((res) => {
+          reject = () => res(new Response(JSON.stringify({ error: "boom" }), { status: 500 }));
+        });
+      return Promise.resolve(new Response("{}", { headers: { "content-type": "application/json" } }));
+    }) as typeof globalThis.fetch;
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "61.5";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save"));
+    click(calBtn(panel, "Cancel"));
+    expect(calInput(panel)).toBeNull();
+
+    return Promise.resolve()
+      .then(() => reject!())
+      .then(() => new Promise((r) => setTimeout(r, 10)))
+      .then(() => {
+        expect(calInput(backgroundRebuild(panel, limitsWith(CODEX)))).toBeNull();
+      })
+      .finally(() => {
+        globalThis.fetch = real;
+      });
+  });
+
+  test("a save that SUCCEEDS after Cancel does not discard the reading typed since", () => {
+    // The failure path learned to ask whose draft it is; the success path had
+    // not. A reader who decides a slow save has hung, cancels, re-opens and
+    // types the number they actually mean loses it the moment the abandoned
+    // POST returns 200 — and the value written to the database is the one they
+    // walked away from, with nothing on screen to say so.
+    const real = globalThis.fetch;
+    let land: (() => void) | null = null;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate"))
+        return new Promise<Response>((res) => {
+          land = () =>
+            res(
+              new Response(JSON.stringify(limitsWith(CODEX)), {
+                headers: { "content-type": "application/json" },
+              }),
+            );
+        });
+      return Promise.resolve(
+        new Response(JSON.stringify({ weeks: [] }), {
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "61.5";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save"));
+    click(calBtn(panel, "Cancel"));
+    click(calLink(panel));
+    calInput(panel)!.value = "88";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+
+    return Promise.resolve()
+      .then(() => land!())
+      .then(() => new Promise((r) => setTimeout(r, 20)))
+      .then(() => {
+        // The reader's own reading is still there, on screen and in the draft.
+        expect(calInput(panel)!.value).toBe("88");
+        expect(calInput(backgroundRebuild(panel, limitsWith(CODEX)))!.value).toBe("88");
+      })
+      .finally(() => {
+        globalThis.fetch = real;
+      });
+  });
+
+  test("two saves in flight: the abandoned one cannot answer for the live one", () => {
+    // Cancel clears the in-flight marker, so the reader who decides a slow save
+    // has hung and starts another has TWO POSTs open — and with a boolean
+    // marker the first one's rejection answered for the second. Measured: the
+    // new reading was written to the database by POST #2, and the reader was
+    // shown POST #1's error with Save re-enabled, so the obvious next press
+    // wrote a third calibration point for one reading.
+    const real = globalThis.fetch;
+    const settle: { fail?: () => void; land?: () => void } = {};
+    let posts = 0;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate")) {
+        const n = ++posts;
+        return new Promise<Response>((res) => {
+          if (n === 1)
+            settle.fail = () =>
+              res(new Response(JSON.stringify({ error: "boom" }), { status: 500 }));
+          else
+            settle.land = () =>
+              res(
+                new Response(JSON.stringify(limitsWith(CODEX)), {
+                  headers: { "content-type": "application/json" },
+                }),
+              );
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ weeks: [] }), {
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "61.5";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save")); // #1, and it will be abandoned
+    click(calBtn(panel, "Cancel"));
+    click(calLink(panel));
+    calInput(panel)!.value = "88";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save")); // #2, the one the reader is waiting on
+    expect(posts).toBe(2);
+
+    return Promise.resolve()
+      .then(() => settle.fail!())
+      .then(() => new Promise((r) => setTimeout(r, 10)))
+      .then(() => {
+        // The abandoned failure says nothing: no error, and the save the reader
+        // IS waiting on is still marked in flight.
+        expect(panel.querySelector(".cal-err")!.textContent).toBe("");
+        expect(calBtn(panel, "Save").hasAttribute("disabled")).toBe(true);
+        settle.land!();
+      })
+      .then(() => new Promise((r) => setTimeout(r, 20)))
+      .then(() => {
+        // …and its success closes the form, which is how the reader learns the
+        // 88 they typed is the number that landed.
+        expect(calInput(backgroundRebuild(panel, limitsWith(CODEX)))).toBeNull();
+      })
+      .finally(() => {
+        globalThis.fetch = real;
+      });
+  });
+
+  test("...and an abandoned save that SUCCEEDS first does not close the live one", () => {
+    // The mirror of the case above, and the one that keeps the success guard an
+    // identity rather than "is a save in flight": POST #1 was abandoned but
+    // lands 200 while #2 is still going. Clearing the draft on it closes the
+    // form under the reader with their reading still unsent, and the card
+    // redraws from the abandoned response as if that were the number they
+    // confirmed.
+    const real = globalThis.fetch;
+    const settle: { first?: () => void } = {};
+    let posts = 0;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate")) {
+        const n = ++posts;
+        return new Promise<Response>((res) => {
+          if (n === 1)
+            settle.first = () =>
+              res(
+                new Response(JSON.stringify(limitsWith(CODEX)), {
+                  headers: { "content-type": "application/json" },
+                }),
+              );
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ weeks: [] }), {
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "61.5";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save"));
+    click(calBtn(panel, "Cancel"));
+    click(calLink(panel));
+    calInput(panel)!.value = "88";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save"));
+    expect(posts).toBe(2);
+
+    return Promise.resolve()
+      .then(() => settle.first!())
+      .then(() => new Promise((r) => setTimeout(r, 20)))
+      .then(() => {
+        // The reader is still waiting on their own save, with their own number.
+        expect(calInput(panel)!.value).toBe("88");
+        expect(calInput(backgroundRebuild(panel, limitsWith(CODEX)))!.value).toBe("88");
+      })
+      .finally(() => {
+        globalThis.fetch = real;
+      });
+  });
+
+  test("a stale response does not repaint the card over the live one's", () => {
+    // Everything after the POST in `submitCalibration` writes shared page state
+    // — the limits payload, both series, the history — and two POSTs can be
+    // open. Ungated, the LAST arrival won: measured on the running dashboard as
+    // the Fable card reverting from `calibrated ×9` to `calibrated ×1` when the
+    // abandoned save's 200 landed second.
+    //
+    // Counted in REQUESTS, because that is where the write is observable from
+    // here: a response that wins issues the three refetches, a superseded one
+    // issues none.
+    const real = globalThis.fetch;
+    const settle: Record<number, () => void> = {};
+    let posts = 0;
+    let gets = 0;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/limits/calibrate")) {
+        const n = ++posts;
+        return new Promise<Response>((res) => {
+          settle[n] = () =>
+            res(
+              new Response(JSON.stringify(limitsWith(CODEX)), {
+                headers: { "content-type": "application/json" },
+              }),
+            );
+        });
+      }
+      gets++;
+      return Promise.resolve(
+        new Response(JSON.stringify({ weeks: [] }), {
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "61.5";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save")); // #1 — abandoned below
+    click(calBtn(panel, "Cancel"));
+    click(calLink(panel));
+    calInput(panel)!.value = "88";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save")); // #2 — the live one
+    expect(posts).toBe(2);
+
+    return Promise.resolve()
+      .then(() => settle[2]!()) // the live save lands first…
+      .then(() => new Promise((r) => setTimeout(r, 20)))
+      .then(() => {
+        expect(gets).toBeGreaterThan(0); // it painted
+        const afterLive = gets;
+        settle[1]!(); // …and the abandoned one arrives afterwards
+        return new Promise((r) => setTimeout(r, 20)).then(() => {
+          expect(gets).toBe(afterLive); // it painted nothing
+        });
+      })
+      .finally(() => {
+        globalThis.fetch = real;
+      });
+  });
+
+  test("a save that failed does not bar the older one that actually landed", () => {
+    // THE WATERMARK ONLY MOVES ON A WIN, and a failure never reaches it — so
+    // when the live save 500s and the abandoned one's 200 arrives afterwards,
+    // that 200 is the only real server state there is and it must paint. The
+    // shape matters because the two counters now sit side by side in one
+    // closure: `wins()` comparing against the ISSUED id instead of the APPLIED
+    // one passes every other test in this file and silently discards this
+    // response — the point landed, the card never shows it, and the reader has
+    // just been told the save failed.
+    const real = globalThis.fetch;
+    const settle: Record<number, (ok: boolean) => void> = {};
+    let posts = 0;
+    let gets = 0;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate")) {
+        const n = ++posts;
+        return new Promise<Response>((res) => {
+          settle[n] = (ok: boolean) =>
+            res(
+              ok
+                ? new Response(JSON.stringify(limitsWith(CODEX)), {
+                    headers: { "content-type": "application/json" },
+                  })
+                : new Response(JSON.stringify({ error: "boom" }), { status: 500 }),
+            );
+        });
+      }
+      gets++;
+      return Promise.resolve(
+        new Response(JSON.stringify({ weeks: [] }), {
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "61.5";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save")); // #1 — abandoned, and it will SUCCEED
+    click(calBtn(panel, "Cancel"));
+    click(calLink(panel));
+    calInput(panel)!.value = "88";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save")); // #2 — the live one, and it will FAIL
+    expect(posts).toBe(2);
+
+    return Promise.resolve()
+      .then(() => settle[2]!(false))
+      .then(() => new Promise((r) => setTimeout(r, 20)))
+      .then(() => {
+        expect(panel.querySelector(".cal-err")!.textContent).toContain("boom");
+        const afterFailure = gets;
+        settle[1]!(true);
+        return new Promise((r) => setTimeout(r, 20)).then(() => {
+          // The older 200 wins, because nothing newer ever landed.
+          expect(gets).toBeGreaterThan(afterFailure);
+        });
+      })
+      .finally(() => {
+        globalThis.fetch = real;
+      });
+  });
+
+  test("a save left in flight by a navigation does not answer for the next one", () => {
+    // `resetCalibrationDraft` is what a route change calls, so a save can still
+    // be running when the reader comes back and starts another — two POSTs
+    // again, this time separated by a navigation rather than by Cancel.
+    //
+    // WHAT THIS DOES NOT PIN, said plainly because the test used to claim it:
+    // the ids never restarting. A review measured that rewinding them passes
+    // this case anyway, and that both halves of the rewind are invisible to the
+    // whole suite (one aliases ids; the other discards every ordinary save in
+    // silence). That invariant is held by SCOPE instead — `calSubmit` is a
+    // closure with no binding to rewind — which is why there is no test for it
+    // here and should not be one pretending to be.
+    const real = globalThis.fetch;
+    const settle: Record<number, () => void> = {};
+    let posts = 0;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate")) {
+        const n = ++posts;
+        return new Promise<Response>((res) => {
+          settle[n] = () =>
+            res(
+              new Response(JSON.stringify(limitsWith(CODEX)), {
+                headers: { "content-type": "application/json" },
+              }),
+            );
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ weeks: [] }), {
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    }) as typeof globalThis.fetch;
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "61.5";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save")); // in flight when the reader leaves
+
+    client.resetCalibrationDraft(); // what leaving the overview does
+    const back = backgroundRebuild(panel, limitsWith(CODEX));
+    expect(calInput(back)).toBeNull();
+    click(calLink(back));
+    calInput(back)!.value = "88";
+    calInput(back)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(back, "Save"));
+    expect(posts).toBe(2);
+
+    return Promise.resolve()
+      .then(() => settle[1]!()) // the one from before the navigation
+      .then(() => new Promise((r) => setTimeout(r, 20)))
+      .then(() => {
+        // The live save is still the live save: its form is open, still marked
+        // in flight, and holding the reader's number.
+        expect(calInput(back)!.value).toBe("88");
+        expect(calBtn(back, "Save").hasAttribute("disabled")).toBe(true);
+      })
+      .finally(() => {
+        globalThis.fetch = real;
+      });
+  });
+
+  test("a mid-flight correction is what the failure comes back with", () => {
+    // The catch used to read `input.value` off ITS OWN input, which a rebuild
+    // may have detached — so a reader who corrected the number while the POST
+    // flew got the OLD number back when it failed, and the next Save would have
+    // submitted a value they had already replaced. The draft is the reading;
+    // this closure's node is not.
+    const real = globalThis.fetch;
+    let reject: (() => void) | null = null;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate"))
+        return new Promise<Response>((res) => {
+          reject = () => res(new Response(JSON.stringify({ error: "boom" }), { status: 500 }));
+        });
+      return Promise.resolve(new Response("{}", { headers: { "content-type": "application/json" } }));
+    }) as typeof globalThis.fetch;
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "61.5";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save"));
+    // The tick lands mid-flight: the form comes back, still in flight, and the
+    // reader corrects the reading on the NEW input.
+    const next = backgroundRebuild(panel, limitsWith(CODEX));
+    calInput(next)!.value = "88";
+    calInput(next)!.dispatchEvent(new Event("input", { bubbles: true }));
+
+    return Promise.resolve()
+      .then(() => reject!())
+      .then(() => new Promise((r) => setTimeout(r, 10)))
+      .then(() => {
+        expect(calInput(next)!.value).toBe("88");
+        expect(next.querySelector(".cal-err")!.textContent).toContain("boom");
+        expect(calInput(backgroundRebuild(next, limitsWith(CODEX)))!.value).toBe("88");
+      })
+      .finally(() => {
+        globalThis.fetch = real;
+      });
+  });
+
+  test("...nor overwrite the reading the reader has typed since", () => {
+    // Dismiss, re-open, type the CORRECT number — and only then does the old
+    // POST fail. Writing this closure's stale `input.value` into the draft made
+    // the next tick replace the number on screen with the old one, and the next
+    // Save would have submitted a value nobody typed.
+    const real = globalThis.fetch;
+    let reject: (() => void) | null = null;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate"))
+        return new Promise<Response>((res) => {
+          reject = () => res(new Response(JSON.stringify({ error: "boom" }), { status: 500 }));
+        });
+      return Promise.resolve(new Response("{}", { headers: { "content-type": "application/json" } }));
+    }) as typeof globalThis.fetch;
+    const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+    document.body.append(panel);
+    click(calLink(panel));
+    calInput(panel)!.value = "61.5";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(panel, "Save"));
+    click(calBtn(panel, "Cancel"));
+    click(calLink(panel));
+    calInput(panel)!.value = "88";
+    calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+
+    return Promise.resolve()
+      .then(() => reject!())
+      .then(() => new Promise((r) => setTimeout(r, 10)))
+      .then(() => {
+        expect(calInput(panel)!.value).toBe("88");
+        expect(calInput(backgroundRebuild(panel, limitsWith(CODEX)))!.value).toBe("88");
+      })
+      .finally(() => {
+        globalThis.fetch = real;
+      });
+  });
+
+  test("a failed save reaches the reader even when its own error span is gone", () => {
+    // The rejection can land AFTER a rebuild, and then the span this closure
+    // built is detached: writing the message there is writing it nowhere, and
+    // pressing Save produced no feedback at all.
+    const real = globalThis.fetch;
+    let reject: (() => void) | null = null;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/limits/calibrate"))
+        return new Promise<Response>((res) => {
+          reject = () => res(new Response(JSON.stringify({ error: "boom" }), { status: 500 }));
+        });
+      return Promise.resolve(new Response("{}", { headers: { "content-type": "application/json" } }));
+    }) as typeof globalThis.fetch;
+    try {
+      const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;
+      document.body.append(panel);
+      click(calLink(panel));
+      calInput(panel)!.value = "61.5";
+      calInput(panel)!.dispatchEvent(new Event("input", { bubbles: true }));
+      click(calBtn(panel, "Save"));
+      const detachedErr = panel.querySelector(".cal-err")!;
+
+      const next = backgroundRebuild(panel, limitsWith(CODEX));
+      expect(detachedErr.isConnected).toBe(false);
+      return Promise.resolve()
+        .then(() => reject!())
+        .then(() => new Promise((r) => setTimeout(r, 10)))
+        .then(() => {
+          expect(next.querySelector(".cal-err")!.textContent).toContain("boom");
+          expect(calBtn(next, "Save").hasAttribute("disabled")).toBe(false);
+        })
+        .finally(() => {
+          globalThis.fetch = real;
+        });
+    } catch (e) {
+      globalThis.fetch = real;
+      throw e;
+    }
+  });
+
+  test("a snapshot arriving into a card-less panel still opens the weekly row", () => {
+    // The panel `renderLimits` draws with no snapshot is a `.limits-panel` with
+    // one sentence and ZERO cards. Its open set is an empty Set — which is
+    // truthy — so the carry branch ran and left the whole strip collapsed the
+    // minute the first snapshot landed. The first paint on a fresh machine, on
+    // the phone layout that needs a row open to look alive.
+    const cardless = client.renderLimits(
+      { ...limitsWith(CODEX), snapshot: null } as unknown as Limits,
+      null,
+    ) as HTMLElement;
+    document.body.append(cardless);
+    expect(cardless.querySelectorAll(".limit-card").length).toBe(0);
+
+    expect(openCards(backgroundRebuild(cardless, limitsWith(CODEX)))).toEqual([
+      "Weekly · all models",
+    ]);
+  });
+});
+
+describe("the focus key a rebuild is restored from", () => {
+  // `webshared.ts`, not the entry point: `chartwidth.ts` swaps a panel too and
+  // must not import `webclient.ts`, so the pair lives where both can reach it.
+  let shared: typeof import("../src/webshared");
+  beforeAll(async () => {
+    shared = await import("../src/webshared");
+  });
+
+  /** A row of buttons with no class at all — the window scale's own shape. */
+  const bar = (labels: string[], cls = ""): HTMLElement => {
+    const row = document.createElement("div");
+    for (const text of labels) {
+      const b = document.createElement("button");
+      if (cls) b.className = cls;
+      b.textContent = text;
+      row.append(b);
+    }
+    document.body.append(row);
+    return row;
+  };
+  const named = (root: HTMLElement, text: string): HTMLElement =>
+    [...root.querySelectorAll("button")].find((b) => b.textContent === text)!;
+  const idle = () =>
+    document.activeElement === document.body || document.activeElement === null;
+
+  test("an unambiguous label beats the position, so a shifted tree keeps the focus", () => {
+    // THE CASE THE PAGE CANNOT STAGE. The window scale's eleven stops carry no
+    // class (`windowButton`), so a key of tag+class+position says "the third
+    // classless BUTTON in the document" — and anything earlier on the page
+    // gaining one (a live panel that grew a row) moves that answer to a
+    // DIFFERENT control. Landing the focus on the wrong button is worse than
+    // dropping it, and it is silent.
+    const first = bar(["1h", "3h", "6h"]);
+    named(first, "6h").focus();
+    const spot = shared.captureFocus();
+
+    const next = bar(["new", "1h", "3h", "6h"]);
+    first.remove();
+    shared.restoreFocus(spot);
+    expect(document.activeElement).toBe(named(next, "6h"));
+  });
+
+  test("...and the position carries the control that relabels itself", () => {
+    // The other half, and the reason the label is not the whole key: the Codex
+    // switch's press IS the rebuild, and the button it comes back as says the
+    // opposite of what it said when the focus was captured.
+    const first = bar(["codex on"], "limits-toggle");
+    named(first, "codex on").focus();
+    const spot = shared.captureFocus();
+
+    const next = bar(["codex off"], "limits-toggle");
+    first.remove();
+    shared.restoreFocus(spot);
+    expect(document.activeElement).toBe(named(next, "codex off"));
+  });
+
+  test("an AMBIGUOUS label falls to the position, and does not take the first match", () => {
+    // The live panel's five `▾ more` buttons all read the same, so the label
+    // cannot pick between them. A review mutated `named.length === 1` to
+    // `>= 1` — every one of those readers would be thrown to the FIRST session's
+    // control — and the whole suite stayed green.
+    const first = bar(["▾ more", "▾ more", "▾ more"], "live-say-more");
+    const second = [...first.querySelectorAll("button")][1]!;
+    second.focus();
+    const spot = shared.captureFocus();
+
+    const next = bar(["▾ more", "▾ more", "▾ more"], "live-say-more");
+    first.remove();
+    shared.restoreFocus(spot);
+    expect(document.activeElement).toBe([...next.querySelectorAll("button")][1]!);
+  });
+
+  test("...but refuses the position when the field changed size", () => {
+    // A session ended between the two renders, so "the Nth `▾ more`" is a
+    // DIFFERENT session's control. Dropping the focus is the honest answer;
+    // moving it somewhere the reader did not put it is not.
+    //
+    // THE FIRST index, not the last: at the last one the shrunken list has no
+    // such slot, `peers[nth]` is `undefined` and the focus is dropped whether
+    // the refusal is there or not — which is exactly how a mutation of it
+    // survived a round of this test.
+    const first = bar(["▾ more", "▾ more", "▾ more"], "live-say-more");
+    [...first.querySelectorAll("button")][0]!.focus();
+    const spot = shared.captureFocus();
+
+    const next = bar(["▾ more", "▾ more"], "live-say-more");
+    first.remove();
+    shared.restoreFocus(spot);
+    expect(idle()).toBe(true);
+    expect(document.activeElement).not.toBe([...next.querySelectorAll("button")][0]!);
+  });
+
+  test("a node that survived but LOST the focus is still restored", () => {
+    // The early return is "still there AND still focused", and the second half
+    // is not implied by the first: a rebuild can leave a node in place and
+    // still take the keyboard off it (a blur, or `inert` under a modal). A
+    // review mutated the condition down to `isConnected` alone and the whole
+    // suite stayed green.
+    const row = bar(["1h"]);
+    const btn = named(row, "1h");
+    btn.focus();
+    const spot = shared.captureFocus();
+    btn.blur();
+    expect(idle()).toBe(true);
+
+    shared.restoreFocus(spot);
+    expect(document.activeElement).toBe(btn);
+  });
+
+  test("the label is bounded, so a whole panel's prose is not the key", () => {
+    // `focusText` slices at 40 chars. Deleting the slice survived a mutation
+    // pass: the key would then carry however much text a control wraps — a
+    // whole session block for a card-shaped one — and two controls that differ
+    // only past the fortieth character are ambiguous ON PURPOSE, because the
+    // tail of a long label is the part that changes between renders.
+    const long = (tail: string) => "a calibration point from the last window " + tail;
+    const first = bar([long("one"), long("two")], "wordy");
+    [...first.querySelectorAll("button")][1]!.focus();
+    const spot = shared.captureFocus();
+    expect(spot!.text.length).toBe(40);
+
+    const next = bar([long("one"), long("two")], "wordy");
+    first.remove();
+    shared.restoreFocus(spot);
+    // Ambiguous by design → the position answers, and it is the right one.
+    expect(document.activeElement).toBe([...next.querySelectorAll("button")][1]!);
+  });
+
+  test("the restore asks not to scroll", () => {
+    // Measured over CDP on the real page: a plain `focus()` from a scrolled
+    // phone view jumps scrollY 1300 → 844, which is the whole limits strip
+    // leaving the screen on the minute. happy-dom does not lay out or scroll,
+    // so the OPTION is what a test can hold on to — the behaviour behind it is
+    // in the acceptance run.
+    const first = bar(["1h"]);
+    named(first, "1h").focus();
+    const spot = shared.captureFocus();
+    const next = bar(["1h"]);
+    first.remove();
+
+    const target = named(next, "1h");
+    const seen: unknown[] = [];
+    const realFocus = target.focus.bind(target);
+    target.focus = (opts?: unknown) => {
+      seen.push(opts);
+      realFocus();
+    };
+    shared.restoreFocus(spot);
+    expect(seen).toEqual([{ preventScroll: true }]);
+  });
+
+  test("nothing focused, nothing captured — and nothing restored", () => {
+    // The unattended page, which is the page the 60s refresh exists for. A
+    // capture that returned a spot for `<body>` would hand the focus to some
+    // arbitrary first element on every tick.
+    bar(["1h", "3h"]);
+    expect(idle()).toBe(true);
+    expect(shared.captureFocus()).toBeNull();
+    shared.restoreFocus(null);
+    expect(idle()).toBe(true);
+  });
+
+  test("...and the root element counts as nothing focused too", () => {
+    // `<html>` is what `document.activeElement` reports on a document whose
+    // body has gone (and what some engines report before first paint). Without
+    // this arm the capture returns a spot keyed `HTML|` and the restore hands
+    // the keyboard to the root element on every tick.
+    document.documentElement.focus();
+    if (document.activeElement !== document.documentElement) {
+      // happy-dom may decline to focus it at all, which is the same outcome.
+      expect(shared.captureFocus()).toBeNull();
+      return;
+    }
+    expect(shared.captureFocus()).toBeNull();
+  });
+
+  test("a control that genuinely went away leaves the focus where the browser put it", () => {
+    const first = bar(["1h", "3h"]);
+    named(first, "3h").focus();
+    const spot = shared.captureFocus();
+    first.remove(); // the panel emptied; there is no 3h in the new tree
+    expect(() => shared.restoreFocus(spot)).not.toThrow();
+    expect(idle()).toBe(true);
+  });
+
+  test("a repaint that did not take the focus leaves it exactly where it is", () => {
+    // The live panel repaints six times a minute and most of those repaints do
+    // not touch the focused control at all. A restore that runs anyway can MOVE
+    // the keyboard: same key, same peer COUNT, different order — one session
+    // ended above the reader's row and another started below it — and
+    // `peers[nth]` is a sibling while their own control is still there.
+    const row = document.createElement("div");
+    const mk = (): HTMLElement => {
+      const b = document.createElement("button");
+      b.className = "live-say-more";
+      b.textContent = "▾ more";
+      row.append(b);
+      return b;
+    };
+    const [first, mine, third] = [mk(), mk(), mk()];
+    document.body.append(row);
+    mine!.focus();
+    const spot = shared.captureFocus();
+
+    first!.remove(); // a session above ended…
+    mk(); // …and one below started: three peers again, different order
+    shared.restoreFocus(spot);
+    expect(document.activeElement).toBe(mine);
+    expect(document.activeElement).not.toBe(third);
+  });
+
+  test("a node whose tag name is not a valid selector is still found", () => {
+    // `focusPeers` used to build a CSS TYPE SELECTOR out of `tagName`. Measured
+    // in Chrome: the case worry that first justified the change is unfounded
+    // (`foreignObject` matches either way), but a PREFIXED name does not merely
+    // miss — `document.querySelectorAll("x:widget")` throws SyntaxError, inside
+    // a repaint. The `*` scan has no such failure mode.
+    //
+    // happy-dom does not reproduce Chrome's selector engine, so what this holds
+    // is that the scan finds a namespaced node by key at all; the throw itself
+    // is in the acceptance run (`x:widget` → SyntaxError, `*` → found).
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const odd = document.createElementNS("http://example.com/ns", "x:widget");
+    odd.setAttribute("class", "tl-label");
+    svg.append(odd);
+    document.body.append(svg);
+    expect(shared.focusPeers("x:widget|tl-label")).toEqual([odd]);
+  });
+});
+
+describe("a chart panel's relayout keeps the focus", () => {
+  let chart: typeof import("../src/chartwidth");
+  beforeAll(async () => {
+    chart = await import("../src/chartwidth");
+  });
+
+  test("replaceChartPanel carries the focus onto the replacement", () => {
+    // THE SWAP THAT RUNS AFTER EVERYONE ELSE HAS BEEN CAREFUL. `renderRoute`
+    // restores the focus right after `app.replaceChildren` — and then the chart
+    // observer's first callback, which is undebounced by design, replaces the
+    // by-model panel a frame later and takes it straight back to `<body>`.
+    // Traced on the running dashboard at 1440x900 across a real 60s tick, with
+    // the focus on that panel's Expand button.
+    const build = (): HTMLElement => {
+      const panel = document.createElement("div");
+      panel.className = "panel";
+      const btn = document.createElement("button");
+      btn.className = "expand-btn";
+      btn.textContent = "⤢ Expand";
+      panel.append(btn);
+      return panel;
+    };
+    const panel = build();
+    document.body.append(panel);
+    const before = panel.querySelector<HTMLButtonElement>(".expand-btn")!;
+    before.focus();
+    expect(document.activeElement).toBe(before);
+
+    const next = build();
+    chart.replaceChartPanel(panel, next);
+    expect(before.isConnected).toBe(false);
+    expect(document.activeElement).toBe(next.querySelector(".expand-btn"));
   });
 });
 

@@ -192,6 +192,7 @@ import { promptBucketBounds, promptBucketForSpan, spanOverlapsBucket } from "./t
 // module of their own rather than moving with the sheet because every one of
 // them has live callers on the parts of the page that stay put — see that file.
 import {
+  captureFocus,
   errorText,
   EVEN_BURN_LABEL,
   getJSON,
@@ -201,6 +202,14 @@ import {
   MAIN_LOOP_LABEL,
   PHONE_MEDIA,
   phoneViewport,
+  // THREE OPTION NAMES IN THIS FILE ARE NOT THIS FUNCTION: `closeAgentSheet`
+  // and `closeSearchPalette` still take a BOOLEAN `{ restoreFocus }` (their own
+  // modules' APIs), and `closeWindowPicker`'s was renamed `refocus` when the
+  // import landed because it is the one whose declaration sits here and
+  // therefore actually shadowed this binding. The other two are object keys at
+  // the call site and cannot shadow anything — but a reader grepping this file
+  // for `restoreFocus` finds all four, so: this is the function.
+  restoreFocus,
   svgEl,
   type RecentModelSeries,
 } from "./webshared";
@@ -714,7 +723,7 @@ function fableCard(
  * weekly series, so it is covered by that fetch.) Issued together — they are
  * independent requests and the user is waiting on a click.
  */
-async function submitCalibration(pct: number): Promise<void> {
+async function submitCalibration(pct: number, submitId: number): Promise<void> {
   const r = await fetch("/api/limits/calibrate", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -722,7 +731,46 @@ async function submitCalibration(pct: number): Promise<void> {
   });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error((body as any)?.error ?? `HTTP ${r.status}`);
+  // LATEST ISSUED WINS, the same rule `overviewReq`, `routeReq` and the project
+  // Stats tab's `req` already run on, and for the same reason: everything below
+  // this line is a WRITE to shared page state — the limits payload, both
+  // series, the history — and two of these can be in flight at once (see
+  // `CalDraft.submitId`). Ungated, whichever response arrived LAST won, so the
+  // Fable card settled on the calibration count and curve of the reading the
+  // reader had abandoned: measured on the running dashboard as `calibrated ×9`
+  // reverting to `calibrated ×1` when the stale 200 landed second.
+  //
+  // COMPARED AGAINST WHAT HAS ALREADY BEEN APPLIED, not against the draft. By
+  // the time a stale response arrives the draft it would have been measured
+  // against is usually gone — cleared by the newer save that already landed —
+  // so "is anyone still waiting on a newer id" answers `no` and lets the stale
+  // one through. This is the ordering that was actually measured.
+  //
+  // It also makes the id counter's monotonicity load-bearing rather than merely
+  // tidy: these ids are compared by ORDER here, not only by equality — which is
+  // why the issuer AND the watermark live in one closure with nothing to
+  // rewind. See `calSubmit`.
+  if (!calSubmit.wins(submitId)) return;
   limits = body as Limits;
+  // THE DRAFT IS SPENT THE MOMENT THE POST LANDS, before the three refetches
+  // below and not after them. They are the "extra" half of this function (see
+  // the bargain below) and one of them was not wrapped: a calibration written
+  // on the server, followed by a failing history fetch, threw past the clear
+  // and left the reader with a form that re-opened on every rebuild, pre-filled
+  // with a number that had ALREADY been saved.
+  //
+  // …IF IT IS STILL THIS SUBMIT'S, the same ownership question the failure path
+  // asks. A reader who decides a slow save has hung, presses Cancel, re-opens
+  // the form and types the reading they actually mean is holding a draft that
+  // this response has no claim on — clearing it unconditionally threw their new
+  // number away when the old 200 arrived, leaving the abandoned value as the
+  // one written to the database and nothing on screen to say so.
+  //
+  // A SAVE THE READER DID NOT CANCEL still closes its form, even if they typed
+  // further while it flew (a keystroke keeps the id, deliberately — see
+  // `oninput`). That is the ordinary "the thing you asked for finished" case,
+  // and an unsubmitted edit does not outlive the form it was typed into.
+  if (calDraft?.submitId === submitId) calDraft = null;
   // Same bargain as `loadOverview`: the chart is an extra on a gauge that works
   // without it, so a failed refetch keeps the series we already had rather than
   // failing the calibration the user actually asked for.
@@ -732,8 +780,137 @@ async function submitCalibration(pct: number): Promise<void> {
   ]);
   if (wk) weeklySeries = wk;
   if (fh) fiveHourSeries = fh;
-  calHistory = (await getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration")).weeks;
+  // …and the history is an extra too, so it takes the same catch as the two
+  // above rather than being the one fetch that can fail the whole call.
+  //
+  // DEFENSIVE NOW, AND UNPINNED: it was added for a measured bug — a history
+  // fetch that threw past the draft clear left a form re-opening forever with a
+  // number already saved — and the clear has since moved above these three
+  // fetches, so that path cannot recur. What is left if this catch goes is one
+  // skipped repaint (the caller's own catch swallows the throw and the card
+  // waits for the next tick), which no test can see. Kept because a failed
+  // extra should not cost the repaint of a calibration that landed.
+  const hist = await getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration").catch(() => null);
+  if (hist) calHistory = hist.weeks;
   void renderRoute();
+}
+
+/**
+ * THE HALF-TYPED CALIBRATION, carried across a rebuild the way an open card and
+ * the focus are.
+ *
+ * The form is built by a click and lives only in the DOM, so the 60s refresh —
+ * which rebuilds every panel — used to take a number the reader was in the
+ * middle of typing. The first fix was a GUARD (`isCalibrating()`, in the tick's
+ * guard list) and a review measured what it actually bought: a reader who opens
+ * the form and walks away, or whose Save FAILS (the error path leaves the input
+ * up), stops the dashboard refreshing for good — 0 requests in 135s, then in
+ * 205s, with no sign on the page that anything is paused. A three-line inline
+ * form ~950px down a phone page is not the search palette; nobody knows it is
+ * holding the page.
+ *
+ * A draft has none of that: nothing is deferred, so nothing can starve, and the
+ * value survives the tick, the `visibilitychange` refresh and any other rebuild
+ * alike — which the guard never did (it was only ever on the 60s timer).
+ *
+ * MODULE STATE, not read off the DOM like `carriedOpenCards`. The open cards ARE
+ * an attribute on nodes the rebuild copies from; a typed value is a keystroke,
+ * and the one rebuild that must not restore it — the one at the end of a
+ * SUCCESSFUL save — is indistinguishable from the others by looking at the page.
+ *
+ * ALL THREE FIELDS, because the form's state is not only what was typed and a
+ * rebuild takes whatever is left behind on the nodes:
+ *   * `error` — a review measured the first version, which carried the value
+ *     alone: press Save against a 500, look away, and the tick hands back the
+ *     rejected number with the complaint deleted, which reads exactly like a
+ *     value that has not been submitted yet. Worse when the rejection lands
+ *     AFTER the rebuild, where the closure's error span is detached and the
+ *     reader gets no feedback at all (`paintDraft` writes to whichever
+ *     pair is on the page).
+ *   * `submitId` — the disabled Save lived only on the node too, so a tick
+ *     inside the 1-3s of a slow POST handed back an ENABLED Save with the
+ *     number still in the field. One reader intent, two calibration points
+ *     written to the production database. The id refuses the second submit,
+ *     re-renders the button disabled, and tells two overlapping saves apart;
+ *     it is documented on the field itself.
+ * Written on input, cleared by Cancel, Escape, a save that lands, and leaving
+ * the overview (`renderRoute` — a form built by a click does not outlive the
+ * page it was clicked on, which is the one thing the DOM-only version got for
+ * free and module state has to pay for).
+ */
+interface CalDraft {
+  value: string;
+  error: string;
+  /**
+   * The id of the save in flight for THIS draft, or null when none is.
+   *
+   * AN IDENTITY, NOT A BOOLEAN, and the difference is a response that lies. Two
+   * POSTs can be open at once — the reader who decides a slow save has hung,
+   * cancels, re-opens and saves again is exactly the reader the guards were
+   * written for, and Cancel clears the flag on the way. With a boolean, the
+   * ABANDONED request's rejection then answered for the live one: measured, the
+   * new reading was written to the database and the reader was shown `boom`
+   * about the request they had walked away from, with Save re-enabled and the
+   * flag clear — so the obvious next press wrote a third point for one reading.
+   * Both guards below are asking "is this response still the one being waited
+   * on"; only an id can answer that.
+   */
+  submitId: number | null;
+}
+let calDraft: CalDraft | null = null;
+/**
+ * The identity and the ordering of calibration saves, in one closure with no
+ * bindings for anything else to touch.
+ *
+ * TWO HALVES OF ONE INVARIANT, and they were separate for exactly one round:
+ * `next()` hands out `CalDraft.submitId`, which tells two in-flight saves apart
+ * (see the field), and `wins()` is the latest-issued-wins watermark that keeps
+ * a stale response from painting over a newer one (see `submitCalibration`).
+ * Both depend on the ids never rewinding.
+ *
+ * A CLOSURE SO THAT "NEVER REWOUND" IS ENFORCED BY SCOPE. The obvious place to
+ * write a rewind is `resetCalibrationDraft`, a few lines below, which is the
+ * function a route change calls — and a review measured what that costs. Adding
+ * it to the ISSUER alone aliases the id of a save still running across a
+ * navigation, so the abandoned response answers for the next one; adding it to
+ * the WATERMARK alone is worse, because then every subsequent save's id falls
+ * below the watermark and ordinary uncontested calibrations are discarded
+ * silently — the form never closes, the card never repaints, and the suite
+ * stays green. The first version of this scoped the issuer and left the
+ * watermark a module `let` three lines away, which fixed one of those two.
+ *
+ * `>=` rather than `>`: a response's own id can never already equal the
+ * watermark (only this function advances it, and only past its own id), so the
+ * two spellings are equivalent — the loose one says "no older answer wins",
+ * which is the rule.
+ */
+const calSubmit = (() => {
+  let issued = 0;
+  let applied = 0;
+  return {
+    /** The id for a save about to be sent. */
+    next: () => ++issued,
+    /**
+     * Is this response still the newest? Advances the watermark if so.
+     *
+     * `>=` also makes this IDEMPOTENT — asked twice about one id it answers
+     * yes twice, where `>` would report a caller's own winning response as
+     * superseded on a second look. For a method that tests and mutates in one
+     * breath that is the safer of two otherwise equivalent spellings.
+     */
+    wins: (id: number) => id >= applied && ((applied = id), true),
+  } as const;
+})();
+
+/**
+ * Drop the draft. Exported for `test/webclient.test.ts`, which needs it for the
+ * reason every module-level `let` in this file needs one: a case that leaves a
+ * draft behind makes every later case render a form where the link should be,
+ * which reads as unrelated failures rather than as one. (`setLiveNarration` and
+ * `setCodexCard` are reset in a `beforeEach` for exactly this.)
+ */
+export function resetCalibrationDraft(): void {
+  calDraft = null;
 }
 
 /**
@@ -752,8 +929,53 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
         " · "
       : "";
   const link = el("a", {}, "enter Desktop %");
-  const idle = () => wrap.replaceChildren(meta, link);
-  link.onclick = () => {
+  const idle = () => {
+    calDraft = null;
+    wrap.replaceChildren(meta, link);
+  };
+  /**
+   * Put the draft's error and in-flight state onto the form the reader is
+   * actually looking at.
+   *
+   * WHICH IS NOT NECESSARILY THIS CLOSURE'S. A POST takes one to three seconds
+   * and a rebuild can land inside that window, which detaches the nodes below
+   * — so the first version of this wrote the failure message, and then the
+   * re-enabled Save, onto elements in no document at all. Pressing Save then
+   * produced no feedback whatsoever: measured with the calibrate POST stubbed
+   * to 500 across a rebuild. The `?? fallback` arm is the ordinary case where
+   * nothing was replaced.
+   */
+  const paintDraft = (fallback: { err: HTMLElement; save: HTMLElement }) => {
+    // ANCHORED TO THIS CONTROL WHILE IT IS ON SCREEN, and only then widened to
+    // the document. The wide query answers "the form the reader can see" with
+    // "the FIRST one in the document", which is the same thing exactly as long
+    // as one limits panel is connected at a time — true today (both callers of
+    // `renderLimits` build detached and swap atomically) and not something this
+    // line should be quietly assuming on its own. NOT PINNED, and it cannot be
+    // while that holds: with one panel connected both spellings pick the same
+    // node, so a mutation of this line survives the suite by construction.
+    const scope: ParentNode = wrap.isConnected ? wrap : document;
+    const err = scope.querySelector<HTMLElement>(".cal-err") ?? fallback.err;
+    const save = scope.querySelector<HTMLElement>(".cal-save") ?? fallback.save;
+    err.textContent = calDraft?.error ?? "";
+    if (calDraft?.submitId != null) save.setAttribute("disabled", "");
+    else save.removeAttribute("disabled");
+  };
+  /**
+   * Open the form. `focus` is false for the one caller that is not a click: a
+   * rebuild restoring a draft must not TAKE the keyboard — the reader may have
+   * typed a number and tabbed on, and the page-wide `restoreFocus` puts the
+   * caret back when they had in fact left it here.
+   *
+   * SAID PLAINLY: today that flag is belt to a brace. Every rebuild builds this
+   * panel DETACHED (`renderRoute` before its `app.replaceChildren`, the Codex
+   * switch before its `replaceWith`), and `focus()` on a detached element is a
+   * no-op — so passing `true` here would currently change nothing, and a
+   * mutation of it survives the suite. It stays because the day one caller
+   * rebuilds in place is the day the reader loses their caret to a form they
+   * had already left, and because the link's own click DOES need the focus.
+   */
+  const edit = (draft: CalDraft, focus: boolean) => {
     const input = el("input", {
       type: "number",
       min: "0.5",
@@ -762,23 +984,80 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
       placeholder: "97",
       class: "cal-input",
     }) as HTMLInputElement;
-    const save = el("button", { class: "cal-btn" }, "Save");
+    input.value = draft.value;
+    // Classed so `paintDraft` can find the pair that is on the page.
+    const save = el("button", { class: "cal-btn cal-save" }, "Save");
     const cancel = el("button", { class: "cal-btn" }, "Cancel");
-    const err = el("span", {});
+    // Classed so `paintDraft` can find the pair that is on the page.
+    const err = el("span", { class: "cal-err" }, draft.error);
+    if (draft.submitId !== null) save.setAttribute("disabled", "");
     const submit = async () => {
+      // A REBUILD RE-ENABLES THE BUTTON, so the flag and not the attribute is
+      // what stops a second POST: the disabled Save the first press produced
+      // may have been replaced by a fresh, enabled one while the request was
+      // still in flight. Two POSTs from one reading is two calibration points.
+      if (calDraft?.submitId != null) return;
       const pct = Number(input.value);
       if (!(pct > 0 && pct <= 100)) {
-        err.textContent = " % must be 0–100";
+        calDraft = { value: input.value, error: " % must be 0–100", submitId: null };
+        paintDraft({ err, save });
         return;
       }
-      save.setAttribute("disabled", "");
+      const mine = calSubmit.next();
+      calDraft = { value: input.value, error: "", submitId: mine };
+      paintDraft({ err, save });
       try {
-        await submitCalibration(pct);
+        await submitCalibration(pct, mine);
       } catch (e) {
-        save.removeAttribute("disabled");
-        err.textContent = ` ${String((e as Error).message ?? e)}`;
+        // ONLY IF THE DRAFT IS STILL THIS SUBMIT'S. A POST takes one to three
+        // seconds and the reader can do two things inside that window that make
+        // this rejection none of their business any more, both measured:
+        //   * CANCEL or ESCAPE (`idle()` nulls the draft) — the unconditional
+        //     version re-armed it, so the form the reader had dismissed came
+        //     back on the next tick carrying an error about a save they had
+        //     already walked away from;
+        //   * dismiss, re-open, and type a NEW reading — the unconditional
+        //     version then wrote this closure's stale `input.value` over it, so
+        //     the next tick silently replaced the number on screen with the old
+        //     one, and the next Save would have submitted a value nobody typed.
+        // A keystroke that does NOT dismiss the form leaves the id alone (see
+        // `oninput`), so the ordinary "typed while it flew" case still gets its
+        // error — against the value the reader now has, not this one. And a
+        // SECOND save started after a cancel owns the draft instead, so this
+        // request's failure says nothing about it.
+        if (calDraft?.submitId !== mine) return;
+        calDraft = {
+          value: calDraft.value,
+          error: ` ${String((e as Error).message ?? e)}`,
+          submitId: null,
+        };
+        paintDraft({ err, save });
       }
     };
+    // Every keystroke, so what comes back after a rebuild is what was typed —
+    // and the complaint about the LAST value goes with the keystroke that
+    // answers it.
+    //
+    // WHAT THIS DOES NOT CARRY, measured in Chrome rather than assumed: a
+    // `type=number` input sanitises `.value` to "" while the content is not yet
+    // a valid number, so a tick that lands between the `.` and the `5` of
+    // "97.5" hands back an empty box rather than "97." — `{"6.":"", "6.5":"6.5",
+    // "-":""}`. The form is still open and the reader retypes two characters;
+    // the alternative is a text input and hand-rolled numeric behaviour on a
+    // control that exists to take one number.
+    input.oninput = () =>
+      void (calDraft = {
+        value: input.value,
+        error: "",
+        // A KEYSTROKE IS NOT A DISMISSAL. Written as a bare `false` first, and
+        // that quietly handed back the double-submit this flag exists to stop:
+        // the re-entry guard above reads it, so one character typed while the
+        // POST was in flight re-enabled Enter — measured on the live page, two
+        // POSTs from one reading — and the next rebuild drew an enabled Save
+        // for the reader to press again. Only Cancel, Escape and a landed save
+        // end a submission.
+        submitId: calDraft?.submitId ?? null,
+      });
     save.onclick = () => void submit();
     cancel.onclick = idle;
     input.onkeydown = (e) => {
@@ -786,9 +1065,16 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
       if (e.key === "Escape") idle();
     };
     wrap.replaceChildren("Desktop shows ", input, " % ", save, " ", cancel, err);
-    input.focus();
+    if (focus) input.focus();
   };
-  idle();
+  link.onclick = () => {
+    // A click on the link is a fresh form, and an empty draft to go with it —
+    // the reader asked for this one, so it does not inherit an old value.
+    calDraft = { value: "", error: "", submitId: null };
+    edit(calDraft, true);
+  };
+  if (calDraft === null) idle();
+  else edit(calDraft, false);
   return wrap;
 }
 
@@ -799,6 +1085,41 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
  * — is here.
  */
 const STALE_SECONDS = 15 * 60;
+
+/** A limit card's identity across a rebuild: the label it draws ("5-hour session"). */
+const cardLabel = (card: Element): string =>
+  card.querySelector(".limit-label")?.textContent ?? "";
+
+/**
+ * Which limit cards are open ON THE PANEL CURRENTLY ON SCREEN, or null when
+ * there is none — the first paint, and the only time the weekly-open default
+ * below is the right answer.
+ *
+ * READ OFF THE DOCUMENT rather than kept in a module-level `let`, and that is
+ * the whole reason this is three lines instead of a state machine: `data-open`
+ * is set by a delegated listener on nodes this function's caller is about to
+ * replace, so the DOM is already the record. A parallel `let` would be a second
+ * record to keep in step with the taps, and it would have to be reset on every
+ * route change to avoid re-opening a strip the reader never touched.
+ *
+ * Nothing here is phone-only: `data-open` is inert above 560px (no rule outside
+ * the media query reads it), so carrying it on a desktop costs nothing and
+ * spares this the re-arming a `matchMedia` gate would need on every rotation.
+ *
+ * "A PANEL WITH NO CARDS IN IT" IS NOT A PANEL THE READER HAS TOUCHED, and the
+ * distinction is load-bearing rather than defensive: with no snapshot yet this
+ * function's own caller returns early with a `.limits-panel` holding one
+ * sentence and zero cards, so a first paint before the status-line capture has
+ * written anything would answer with an EMPTY SET — which is truthy, takes the
+ * carry branch, and leaves the whole strip collapsed when the snapshot lands a
+ * minute later. Measured against the real `renderLimits`: `[]` where a first
+ * paint gives `["Weekly · all models"]`.
+ */
+function carriedOpenCards(): Set<string> | null {
+  const prev = document.querySelector(".limits-panel");
+  if (!prev?.querySelector(".limit-card")) return null;
+  return new Set([...prev.querySelectorAll(".limit-card[data-open]")].map(cardLabel));
+}
 
 /**
  * THE CODEX CARD'S SWITCH (`localStorage`, through `pref.ts`).
@@ -940,29 +1261,20 @@ export function renderLimits(
         // the FOCUS on this very button lands on `<body>` — so a keyboard
         // reader's next press goes nowhere and the way back is a tab from the
         // top of the page. Neither is a price this control gets to charge for
-        // hiding one column, so both are carried across by hand.
+        // hiding one column.
         //
-        // THE GUARANTEE IS THIS PRESS, NOT THE MINUTE AFTER IT. The 60 s
-        // overview refresh rebuilds the whole route and carries neither (nor
-        // the calibrate field mid-edit) — that is the page's behaviour, older
-        // and wider than this control, and a fix for it belongs where the tick
-        // is. What this handler owes the reader is that pressing it is not
-        // ITSELF the thing that costs them their place.
-        const open = [...wrap.querySelectorAll<HTMLElement>(".limit-card[data-open]")].map(
-          (c) => c.querySelector(".limit-label")?.textContent ?? "",
-        );
-        const refocus = document.activeElement === toggle;
+        // NEITHER IS CARRIED HERE ANY MORE. Both were, in this handler, by hand
+        // — an open-card loop and a refocus line — and both are now the page's
+        // own behaviour: `renderLimits` reads the open set off the panel on
+        // screen (`carriedOpenCards`, which is why the build below happens while
+        // `wrap` is still in the document), and the focus is the same
+        // capture/restore the 60s refresh uses. What is left here is the two
+        // calls, which is what the guarantee being page-wide instead of
+        // per-control looks like from inside the control.
+        const spot = captureFocus();
         const next = renderLimits(l, series);
-        for (const card of next.querySelectorAll<HTMLElement>(".limit-card")) {
-          const label = card.querySelector(".limit-label")?.textContent ?? "";
-          card.toggleAttribute("data-open", open.includes(label));
-          // Only the phone render carries the attribute at all, and only there
-          // does it mean anything — see the strip's own note below.
-          if (card.hasAttribute("aria-expanded"))
-            card.setAttribute("aria-expanded", String(open.includes(label)));
-        }
         wrap.replaceWith(next);
-        if (refocus) next.querySelector<HTMLButtonElement>(".limits-toggle")?.focus();
+        restoreFocus(spot);
       };
       meta.append(document.createTextNode(" · "), toggle);
     }
@@ -1135,7 +1447,17 @@ export function renderLimits(
   // bug that is visible: one tap, and a different row is the open one.
   const openable = [...cards.children] as HTMLElement[];
   for (const card of openable) card.append(el("div", { class: "limit-chev" }, "▾"));
-  weeklyCard.setAttribute("data-open", "");
+  // ...AND THE DEFAULT IS ONLY THE FIRST PAINT'S. Every tap the reader makes on
+  // this strip lives in the DOM and nowhere else, so the 60s refresh — which
+  // rebuilds this panel from scratch — used to hand back the default: the rows
+  // they had opened closed again, the weekly row they had closed open again, on
+  // the minute. Carried across here rather than by the callers, because there
+  // are two of them (the route render and the Codex switch's own re-render) and
+  // this is the only place that knows what a card's identity is.
+  const carried = carriedOpenCards();
+  if (carried)
+    for (const card of openable) card.toggleAttribute("data-open", carried.has(cardLabel(card)));
+  else weeklyCard.setAttribute("data-open", "");
   // The strip is a phone affordance, so its SEMANTICS come from the same
   // breakpoint its CSS does: on a wide screen these cards do not collapse, and
   // a card that announced itself as a button expanding something already on
@@ -3863,7 +4185,7 @@ let pickerInerted: Element[] = [];
  * the bar — so the chip that exists at click time is a node on its way out, and
  * focusing it lands the reader on `<body>` a second later when it is replaced.
  * (Measured on the page: Escape restored focus, a pick dropped it to BODY.)
- * `closeWindowPicker`'s own `restoreFocus` still runs, which is what covers the
+ * `closeWindowPicker`'s own `refocus` still runs, which is what covers the
  * pick that changes NOTHING — clicking the window already active returns early
  * from `setOverviewWindow` and no rebuild ever comes. That is also why the
  * picker only ARMS this flag when the pick changes the value: armed on a no-op
@@ -3898,7 +4220,7 @@ function windowPickerKeydown(e: KeyboardEvent): void {
  * the bar — a fade over the last window in the list, promising a twelfth.
  */
 function openWindowPicker(chip: HTMLElement): void {
-  closeWindowPicker({ restoreFocus: false });
+  closeWindowPicker({ refocus: false });
   const scrim = el("div", { class: "wpick-scrim" });
   scrim.onclick = () => closeWindowPicker();
   const sheet = el("div", {
@@ -3908,7 +4230,7 @@ function openWindowPicker(chip: HTMLElement): void {
     "aria-label": "Activity window",
   });
   // WHAT A PICK DOES TO FOCUS, both endings: the chip on screen now (for the
-  // pick that changes nothing and rebuilds nothing — `restoreFocus` covers it)
+  // pick that changes nothing and rebuilds nothing — `refocus` covers it)
   // and the chip that replaces it (for the pick that refetches — the flag
   // covers it). `changes` is what keeps the flag honest: armed for a no-op
   // pick it would sit unconsumed and grab focus for the chip on whatever page
@@ -3961,11 +4283,11 @@ function openWindowPicker(chip: HTMLElement): void {
 }
 
 /**
- * Take it down. `restoreFocus` is false when the caller is about to re-render
+ * Take it down. `refocus` is false when the caller is about to re-render
  * the bar (the chip is then a node that is on its way out of the document) or
  * when a fresh open is replacing this one.
  */
-function closeWindowPicker({ restoreFocus = true }: { restoreFocus?: boolean } = {}): void {
+function closeWindowPicker({ refocus = true }: { refocus?: boolean } = {}): void {
   if (!windowPicker) return;
   const { scrim, sheet, chip } = windowPicker;
   windowPicker = null;
@@ -3984,7 +4306,7 @@ function closeWindowPicker({ restoreFocus = true }: { restoreFocus?: boolean } =
     savedPickerOverflow = null;
   }
   chip.setAttribute("aria-expanded", "false");
-  if (restoreFocus && chip.isConnected) chip.focus();
+  if (refocus && chip.isConnected) chip.focus();
 }
 
 /**
@@ -4050,7 +4372,7 @@ function clearPickerInert(): void {
  */
 let windowBarMount: { showTotal: boolean } | null = null;
 function setWindowBar(opts: { showTotal?: boolean } | null): void {
-  closeWindowPicker({ restoreFocus: false });
+  closeWindowPicker({ refocus: false });
   if (!opts) {
     // Nothing to hand focus back TO on a route with no bar; dropping the flag
     // here keeps it from firing on some later, unrelated rebuild.
@@ -4198,6 +4520,18 @@ async function renderRoute(): Promise<void> {
   // and leaving it must put the window/metric setters back on their overview
   // path. `renderDetail` re-arms it once its page is on screen.
   projectWindowHook = null;
+  // LEAVING THE OVERVIEW ENDS THE CALIBRATION FORM, which is what the DOM-only
+  // version got for free: the form died with the page. `carriedOpenCards` reads
+  // the document precisely to avoid this liability ("it would have to be reset
+  // on every route change"), and module state has to pay it back here — without
+  // this, a thumb brushing "enter Desktop %" on a phone arms an empty draft
+  // that reopens the form on every later visit, for the life of the tab, with
+  // the link that would undo it no longer drawn.
+  //
+  // NOT in the unconditional teardown above: that block runs on every
+  // `renderRoute`, and this must not fire on the 60s refresh — which is the
+  // whole point of the draft.
+  if (session || detail || pipeline || plans) calDraft = null;
   try {
     if (session) {
       // Header stats belong to the overview only — clear them so a detail/session
@@ -4390,12 +4724,24 @@ async function renderRoute(): Promise<void> {
       layout.prepend(backdrop);
     }
     if (token !== routeReq) return; // navigated away while the overview loaded
+    // WHERE THE KEYBOARD WAS, taken in the last moment the old page still
+    // exists and put back in the first moment the new one does. Both halves are
+    // needed here rather than around `app` alone: `setWindowBar` rebuilds the
+    // header's window/metric buttons, which are outside `app` and are the
+    // likeliest focused control on this page.
+    //
+    // NOT AT THE TOP OF THIS FUNCTION, though that reads more naturally: there
+    // are up to twelve fetches between there and here, and a reader who tabs
+    // somewhere else while they are in flight would be dragged back to whatever
+    // they were on when the tick fired.
+    const spot = captureFocus();
     // Below the guard, with the body: this bar carries the all-projects total,
     // and an aborted overview load must not stamp it into the header of the
     // project page that superseded it.
     setWindowBar({}); // the shared window toggle sits in the header
     app.replaceChildren(renderHeader(summary!), layout);
     liveNode = livePanel; // only now is it the node actually on screen
+    restoreFocus(spot);
   } catch (err) {
     if (token !== routeReq) return;
     // The page never rendered, so the shared window bar is a control for
@@ -7324,6 +7670,15 @@ export function mount(): void {
   // the one place the picker is guaranteed to come down. So a reader on a phone
   // who opened the sheet and read down the eleven stops watched it vanish on the
   // minute, mid-choice, with the page behind it unchanged.
+  // AND NOTHING WAS ADDED HERE FOR THE READER'S PLACE, deliberately. Everything
+  // this rebuild used to cost someone reading the page — the cards they had
+  // tapped open, the control they were on, a half-typed calibration — is now
+  // CARRIED across it (`carriedOpenCards`, `captureFocus`/`restoreFocus`,
+  // `calDraft`) rather than waited out. A guard was the first fix and it was the
+  // wrong shape: every guard above clears itself in seconds, while "the reader
+  // is mid-interaction" can be held for as long as a form is open — measured at
+  // 0 requests in 205s, with nothing on the page to say the dashboard had
+  // stopped. A carry cannot starve.
   setInterval(() => {
     if (
       !location.hash && !document.hidden && !isSearchPaletteOpen() && !isSplitDragging() &&
@@ -7457,6 +7812,33 @@ function repaintLive(): void {
     // across. Zero when the panel is not scrolling (any width below 1100px, or
     // few enough sessions to fit), where assigning it is a no-op.
     const scrolled = liveNode.scrollTop;
+    // …BUT NOT THE FOCUS, and that is a decision rather than an omission.
+    //
+    // `swapLivePanel` already carries it, and it carries it by the only
+    // identity this panel's churn cannot invalidate: the row's `data-session`,
+    // and the reaper chip's host. The page-wide `captureFocus`/`restoreFocus`
+    // pair was added here too, so that the narration toggle — which
+    // `swapLivePanel` does not carry — would survive the 10s poll like
+    // everything else. It cost three rounds of review and three different
+    // wrong-session landings to establish that it cannot be made safe here:
+    //
+    //   * the panel's controls are LABEL-IDENTICAL across rows (`▸` twisties,
+    //     `❯_` attach links, `▾ more`), so the key's label half cannot pick a
+    //     row, and its position half cannot either — the rows are re-sorted by
+    //     state on every poll (`liveStateRank`, liveview.ts);
+    //   * refusing the positional branch is not enough: when the reader's own
+    //     session leaves the payload, the last remaining `❯_` is UNIQUE, the
+    //     label branch fires, and the keyboard lands on another session's
+    //     terminal link. Measured against the real renderer, twice.
+    //   * and every guard added for one of those made the other's test pass
+    //     for the wrong reason.
+    //
+    // A control that opens the wrong session is worse than one that loses the
+    // focus, so this panel keeps the carry it can prove — the session-keyed one
+    // — and the narration toggle keeps the behaviour it has always had. What a
+    // fix for THAT needs is an identity for these rows, the way `swapLivePanel`
+    // has one; it does not belong in a generic key.
+    //
     // Replacing with nothing (every session went stale) removes the panel.
     if (panel) {
       swapLivePanel(liveNode, panel);

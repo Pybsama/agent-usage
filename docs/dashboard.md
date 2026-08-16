@@ -143,8 +143,9 @@ head hides it again
 coloured by that window's own usage, so one shared key could only be right
 about one of them). Under 560px the columns become rows: the weekly one stays open and
 the rest collapse to a number, a 34px spark and a verdict, opening on tap
-(or Enter/Space — they are buttons at that width); flipping the Codex switch
-keeps whatever the reader had opened. The three Claude cards render their gauge
+(or Enter/Space — they are buttons at that width); whatever the reader has
+opened survives both the Codex switch's own re-render and the 60 s refresh
+(**[The refresh keeps the reader's place](#the-refresh-keeps-the-readers-place)**). The three Claude cards render their gauge
 as a
 [burn-up chart](./rate-limits.md#when-during-the-week-did-i-spend-it) — the
 weekly one on a day grid with a per-bucket underlay, the 5-hour one on an hour
@@ -579,6 +580,104 @@ fought over **Tab**; the palette claims only the keys it handles, so ⌘K still
 reaches the window binding that re-focuses the field. Only a **navigation**
 closes the palette — background rerenders (the 60 s refresh, a window toggle)
 leave it alone.
+
+### The refresh keeps the reader's place
+
+The 60 s overview tick ends in `renderRoute`, which rebuilds every panel — so
+until this, the minute took three things the reader had done and nothing had
+recorded anywhere but the DOM. Measured at 393×852 over CDP, across one tick:
+open limit cards `["5-hour session", "Weekly · all models"]` → `["Weekly · all
+models"]`, the 5-hour row's `aria-expanded` `true` → `false`, and
+`document.activeElement` from `.limits-toggle` to `<body>` (a keyboard reader's
+next press does nothing, and the way back is ~28 tab stops from the top).
+
+**All three are carried across the rebuild; none of them is guarded against.**
+That is the design decision, and it was made twice. A guard — "skip the tick
+while the reader is mid-interaction" — is what every existing entry in that
+list is, and it is the wrong shape here: the drag and picker guards all clear
+themselves in seconds, while an open form or a focused control can be held for
+as long as the reader likes. The first round guarded on the calibration form and
+a review measured the cost: **0 requests in 205 s**, with nothing on the page to
+say the dashboard had stopped. A carry cannot starve.
+
+- **Open cards.** `renderLimits` reads the open set off the `.limits-panel`
+  currently on screen (`carriedOpenCards`) and re-applies it by card label; the
+  weekly-open default is now only the first paint's. Both callers get it — the
+  route render and the Codex switch, whose hand-rolled version this replaced.
+  A panel with **no cards in it** (the no-snapshot sentence) is not a previous
+  panel: treating its empty set as an answer left the whole strip collapsed on
+  the first paint after a snapshot arrived.
+- **Focus.** `captureFocus`/`restoreFocus` (in `webshared.ts`, because
+  `chartwidth.ts` needs them too) key a focused element by tag + class + label +
+  position. No one field is enough: the Codex switch **relabels itself** on the
+  press that rebuilds it, and the window scale's eleven stops carry **no class**,
+  so position alone drifts to a neighbouring control whenever anything earlier
+  on the page gains a classless button. An unambiguous label wins; position is
+  the fallback, and it is refused two ways — when the peer count changed, and
+  when the captured node is still there and still focused (a repaint that took
+  nothing gives nothing back). The peer scan is `*`-wide rather than by tag name, because
+  a tag name is not always a valid selector — a prefixed one (`x:widget`) makes
+  `querySelectorAll` throw *inside a repaint*. (The case worry that first
+  justified this was measured and is unfounded: Chrome matches `foreignObject`
+  either way.) ~0.5 ms over ~3,800 elements, and only when something is focused.
+- **A half-typed calibration.** `calDraft` carries three things, because a
+  rebuild takes whatever lives on the nodes: the **value**, the **error** (a
+  rejected number handed back with its complaint deleted reads exactly like one
+  not yet submitted), and whether a save is **in flight** (the disabled Save
+  lived on the node, so a tick inside a slow POST handed back an enabled one —
+  one reader intent, two calibration points in the production database). The
+  marker, not the attribute, is what refuses the second submit — and a keystroke
+  does not clear it, or one typed character mid-POST re-arms Enter and the two
+  points land anyway. It is an **id** rather than a boolean because two POSTs
+  can be open at once (Cancel clears the marker, so a reader who decides a slow
+  save has hung and starts another has two): with a boolean the abandoned
+  request's rejection answered for the live one — the new reading was written
+  to the database, and the reader was told it had failed, with Save re-enabled
+  for a third. `paintDraft` writes to whichever error span and Save
+  button are *on the page*, since a rejection can land after the rebuild that
+  detached the originals; and the failure path writes nothing at all if the
+  reader has since dismissed the form or typed a newer reading, which otherwise
+  resurrected a cancelled form or replaced a number nobody had retyped. Cleared by
+  Cancel, Escape, a save that lands — and by **leaving the overview**, which the
+  DOM-only form got for free and module state has to pay back: without it a
+  thumb brushing "enter Desktop %" on a phone arms a form that reopens on every
+  later visit for the life of the tab.
+
+**Three call sites, because three things replace a panel.** `renderRoute`
+brackets `setWindowBar` + `app.replaceChildren`; the **Codex switch** brackets
+its own in-place re-render (it is the control whose press *is* the rebuild, and
+the relabel `codex on` → `codex off` is why the key cannot be the label alone);
+and `replaceChartPanel` (`chartwidth.ts`) brackets its swap, because the first
+observer callback after insertion is undebounced and fires *after* the route's
+restore — traced at 1440×900, the by-model panel's Expand button was restored
+and then thrown away there.
+
+**The live panel is excluded at the source, not per caller.** Its rows carry
+label-identical controls (`▸`, `❯_`, `▾ more`) in an order that changes on every
+poll, so both branches of the key answer with a neighbour — and on that panel a
+neighbour is a *different session*: Enter opens its subagent tree, or attaches
+to its terminal. It happened four times across three review rounds, twice after
+a fix that measured as complete. Two of those were the same defect through the
+second door: `repaintLive` stopped calling the pair, and the 60 s route render
+went on rebuilding the same panel by another path.
+
+So the panel is marked `data-focus-owner` and `captureFocus` declines the whole
+subtree — one condition, every caller, every timer. `swapLivePanel` keeps its
+own carry, which keys on `data-session` and on the reaper chip's host and is the
+only identity that survives the re-sort; the narration toggle, which
+`swapLivePanel` does not carry, keeps the behaviour it has always had and loses
+focus on the poll. (So does a twisty on the **minute**, for a reason worth
+knowing: the 60 s route render does not go through `swapLivePanel` at all, so
+its session-keyed carry covers the five 10 s polls in between and not the
+rebuild at the end. That is `main`'s behaviour too, not something this branch
+changed.) A control that opens the wrong session is worse than one that
+loses focus. What that toggle needs is a row identity of the kind
+`swapLivePanel` has, not a weaker general key.
+
+Acceptance is a 70-second CDP run across a real tick: open cards,
+`aria-expanded` and `activeElement` unchanged, the typed calibration still
+there, requests still going out and the old nodes proven detached — a fix that
+merely stopped refreshing has to fail it.
 
 **Recent usage by project & model.** Directly under the usage-limits card, a
 near-realtime panel shows *which project* is burning tokens/cost right now and

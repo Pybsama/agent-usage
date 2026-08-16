@@ -13,6 +13,9 @@
 // this file's own arithmetic uses came along.
 
 import { SPLIT_HANDLE_PX } from "./split";
+// The one-way rule above is why these come from `webshared.ts` and not from the
+// entry point that also uses them.
+import { captureFocus, restoreFocus } from "./webshared";
 
 // --- Chart width (charts are LAID OUT at the page width, never stretched) -----
 
@@ -293,10 +296,30 @@ function disposeChartWidth(panel: HTMLElement): void {
  * `paintTimelineBand`, `openAgentHook` and `paintAgentPreviews` (all
  * `webclient.ts`) at nodes in no document at all, and the page in front of the
  * user goes inert.
+ *
+ * AND IT CARRIES THE FOCUS, because on the overview this swap happens AFTER
+ * everyone else has finished being careful. `renderRoute` restores the focus
+ * right after `app.replaceChildren` — but the first observer callback after
+ * insertion is undebounced by design (see `observeChartWidth`), so a first
+ * guess that disagrees with the measurement replaces this panel a frame later
+ * and takes the focus to `<body>` again. Traced on the running dashboard at
+ * 1440x900 across a real 60s tick: focus on the by-model panel's Expand button
+ * was restored and then thrown away here.
+ *
+ * ONE CALLER DOES NOT NEED IT and is not harmed by it: the session timeline
+ * rebuilds through here and then re-focuses its own `rect.tl-click` by hand a
+ * few statements later (`renderSessionTimeline`, webclient.ts), which is the
+ * same shape of by-identity carry the live panel does — so there the restore
+ * below is simply overwritten by a better answer. Said out loud because "the
+ * last thing to happen" is true of the overview and not of that page.
  */
 export function replaceChartPanel(panel: HTMLElement, next: HTMLElement): void {
   disposeChartWidth(panel);
+  // Cheap where it does not apply: `captureFocus` returns null unless something
+  // is focused, and then `restoreFocus` is a no-op.
+  const spot = captureFocus();
   panel.replaceWith(next);
+  restoreFocus(spot);
 }
 
 /**
