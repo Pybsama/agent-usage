@@ -817,6 +817,92 @@ describe("the twisty's focus ring", () => {
   });
 });
 
+describe("a plan leg's session link is visible as a link", () => {
+  // INVISIBLE-BY-ABSENCE AGAIN, and this one has already happened once: the leg
+  // titles shipped resting at the text colour and the person who asked for the
+  // link could not find it on the page. Three rules hold the affordance up, none
+  // of which any DOM test can see — the local ink, the hover underline, and the
+  // global anchor rule's `text-decoration: none` the local rule does not restate.
+  // `hasRule` cannot cover any of them: it anchors on `.cls` followed by `,` or
+  // `{`, and these selectors have an element or a pseudo-class in the way.
+  /**
+   * The sheet with every at-block (`@media`, `@supports`, …) removed, so a
+   * selector found here is one that applies at EVERY width and medium.
+   *
+   * THE FIRST CUT OF THIS TEST MATCHED THE WHOLE SHEET and its guard inverted:
+   * the boundary class `[},]` excludes a rule only when it is FIRST in a block,
+   * so a bare `a` rule anywhere inside an at-block was a legal match — and the
+   * light-theme block opens at src/styles.ts:100, BEFORE the global rule. Both
+   * directions were measured: a bare `a` added to the light block while the
+   * global rule was scoped to `main a` passed 86/0, which is precisely the
+   * silent regression this test claims to catch (in the default dark theme
+   * nothing then supplies the accent); and a light-block `a` with an unrelated
+   * colour, global rule untouched, reported "no global rule" and sent the reader
+   * to the wrong line. A guard that reads strict and is not is worse than none.
+   */
+  const TOP_LEVEL = (() => {
+    let out = "";
+    for (let i = 0; i < RULES.length; i++) {
+      if (RULES[i] !== "@") {
+        out += RULES[i];
+        continue;
+      }
+      // Skip the at-rule's prelude and its whole balanced block — UNLESS it is a
+      // STATEMENT at-rule (`@charset "utf-8";`, `@layer base, components;`),
+      // which ends at the semicolon and owns no block. Without that arm the
+      // brace search runs past the `;` onto the NEXT rule's brace and eats a
+      // rule that is not an at-rule at all: measured on synthetic input, a
+      // leading `@import` swallowed the global `a` rule whole and a leading
+      // `@charset` emptied the sheet. The sheet has no statement at-rule today,
+      // so this is the latent form of the same "fails pointing at an intact
+      // line" bug this stripper replaced.
+      const brace = RULES.indexOf("{", i);
+      const semi = RULES.indexOf(";", i);
+      if (semi >= 0 && (brace < 0 || semi < brace)) {
+        i = semi;
+        continue;
+      }
+      let j = brace;
+      if (j < 0) break;
+      let depth = 0;
+      for (; j < RULES.length; j++) {
+        if (RULES[j] === "{") depth++;
+        else if (RULES[j] === "}" && --depth === 0) break;
+      }
+      i = j;
+    }
+    return out;
+  })();
+
+  test("the link's ink is the one the contrast floor walks, and hover underlines", () => {
+    // --accent-pill, NOT --accent, and that is the whole assertion: falling back
+    // to the global anchor rule's --accent puts 11.5px text on --panel2 at
+    // 4.4529 in the light theme (#0969da on #eaeef2). The ink test in this
+    // file walks --accent-pill against --panel2 in both themes, so naming the
+    // token here is what connects this link to that floor — swap it for
+    // `var(--accent)` and the contrast is unguarded again while the page still
+    // looks right in the dark theme it is read in.
+    const rest = /(?:^|[},])\s*a\.pl-session\s*\{([^}]*)\}/.exec(TOP_LEVEL);
+    expect(rest, "no `a.pl-session` rule").not.toBeNull();
+    expect(rest![1]).toContain("color: var(--accent-pill)");
+    // COLOUR ONLY, and this is the half the global-rule assertion below misses:
+    // the nearest rule is the likelier edit target, so "underlines are more
+    // accessible" lands HERE first, and `text-decoration: underline` on this rule
+    // passed with everything below still green.
+    expect(rest![1]).not.toMatch(/text-decoration/);
+    const hover = /(?:^|[},])\s*a\.pl-session:hover\s*\{([^}]*)\}/.exec(TOP_LEVEL);
+    expect(hover, "no `a.pl-session:hover` rule").not.toBeNull();
+    expect(hover![1]).toMatch(/text-decoration:\s*underline/);
+    // The link still needs the global rule to NOT underline it at rest — the
+    // local rule sets colour only, so an `text-decoration: underline` added
+    // there would make rest and hover indistinguishable inside a nowrap
+    // ellipsised cell. Exactly one such rule, not the first of several.
+    const globals = [...TOP_LEVEL.matchAll(/(?:^|[},])\s*a\s*\{([^}]*)\}/g)];
+    expect(globals.length, "expected exactly one unconditional bare `a` rule").toBe(1);
+    expect(globals[0]![1]).toContain("text-decoration: none");
+  });
+});
+
 describe("the header's home pill", () => {
   // THE PILL IS THE PAGE'S ONLY WAY BACK TO THE FRONT PAGE IN ONE MOVE, and the
   // rule below is the only thing that keeps it off the page it leads to. No DOM

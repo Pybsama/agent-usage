@@ -1100,7 +1100,21 @@ function legsTable(row: PlanRollupRow, g: Record<PlanTerm, string>): HTMLElement
           `This session also referenced: ${leg.otherPlans.join(", ")}`,
         )
       : null;
-    const who = el("td", { class: "pl-trunc", title: leg.title ?? leg.sessionId }, leg.title ?? leg.sessionId);
+    // EVERY LEG IS A DRILL-DOWN, not just the merge-bearing one. The campaign
+    // card below carries the only `#/session/…` on the page, so a plan with no
+    // campaign (no merges, no dispatches) named its sessions and then offered no
+    // way to open one. A leg exists only because `planSessionAggregates` found
+    // usage rows for it, so the target is never the empty page the search
+    // palette guards against.
+    const who = el(
+      "td",
+      { class: "pl-trunc", title: leg.title ?? leg.sessionId },
+      el(
+        "a",
+        { class: "pl-session", href: `#/session/${encodeURIComponent(leg.sessionId)}` },
+        leg.title ?? leg.sessionId,
+      ),
+    );
     body.append(
       el(
         "tr",

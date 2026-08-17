@@ -412,6 +412,46 @@ describe("the rendered row", () => {
     expect(node.querySelector(".pl-body")).toBeNull();
   });
 
+  test("every leg opens its session, including on a plan with no campaign card", async () => {
+    // THE GAP THIS PINS: the campaign card carried the page's only
+    // `#/session/…`, so a plan whose legs never ran a campaign named three
+    // sessions and gave no way to open one. Chosen by shape, not by slug — a
+    // fixture that grows a campaign onto this plan must not quietly make the
+    // test assert the covered case again.
+    const p = payload.plans.find((r) => r.legs.length >= 2 && r.legs.every((l) => !l.campaign));
+    expect(p).toBeDefined();
+    const mount = await renderPage();
+    const node = rowNode(mount, p!.slug);
+    node.querySelector<HTMLElement>(".pl-head")!.click();
+    const body = node.querySelector(".pl-body")!;
+    expect(body.querySelector(".pipe-camp")).toBeNull();
+    const links = [...body.querySelectorAll<HTMLAnchorElement>("a.pl-session")];
+    expect(links.map((a) => a.getAttribute("href"))).toEqual(
+      p!.legs.map((l) => `#/session/${encodeURIComponent(l.sessionId)}`),
+    );
+    expect(links.map((a) => a.textContent)).toEqual(p!.legs.map((l) => l.title ?? l.sessionId));
+  });
+
+  test("a session id that needs escaping is escaped into the href", async () => {
+    // EVERY FIXTURE ID IS A UUID, so `encodeURIComponent` is identity on all of
+    // them and the test above passes with the call deleted — measured, 85/0.
+    // The real payload is still what renders; one leg's id is perturbed on the
+    // way in, which is the only way this line is reachable at all. It is the
+    // hash router's contract on the other side (`decodeURIComponent`, the same
+    // pair `searchpalette` and the session page use), not decoration.
+    const body: PlansPayload = JSON.parse(JSON.stringify(payload));
+    const p = body.plans.find((r) => r.legs.length >= 2 && r.legs.every((l) => !l.campaign))!;
+    p.legs[0]!.sessionId = "a b/c?d#e";
+    const mount = await renderPage(body);
+    const node = rowNode(mount, p.slug);
+    node.querySelector<HTMLElement>(".pl-head")!.click();
+    const href = node.querySelector<HTMLAnchorElement>("a.pl-session")!.getAttribute("href");
+    expect(href).toBe("#/session/a%20b%2Fc%3Fd%23e");
+    // The `/` is the one that matters: the route parser matches `[^/]+` for the
+    // id, so a raw slash reads as an `/agent/` tail and opens the wrong thing.
+    expect(href).not.toContain("a b/c");
+  });
+
   test("the note describes THIS page's window — the whole corpus — and no control it lacks", async () => {
     // The page fetches `/api/plans` with no query, so `payload.since` is null on
     // every render this client can produce. The note said what `?since` would do
@@ -1602,6 +1642,14 @@ describe("the campaign cards", () => {
     // NEVER the filter sentence: nothing on this page narrows a card, so a card
     // here must not claim it is a whole-session reading of a filtered set.
     expect(text).not.toContain("Whole-session numbers");
+    // A CAMPAIGN LEG IS STILL A LEG, and its title is still the way into that
+    // session. Pinned on this side too because the card is the reason the link
+    // exists at all: with only the no-card plan asserted, narrowing the anchor
+    // to `!leg.campaign` — the exact shape the old page had — passed.
+    const legs = [...node.querySelectorAll<HTMLAnchorElement>("a.pl-session")];
+    expect(legs.map((a) => a.getAttribute("href"))).toEqual(
+      row(CAMPAIGN_SLUG).legs.map((l) => `#/session/${encodeURIComponent(l.sessionId)}`),
+    );
   });
 
   test("a plan with no campaign leg draws no card and no heading", async () => {

@@ -278,11 +278,13 @@ PRs", and this one says *which plan* they belonged to.
 plan's slate size, how long ago, the mimir reader link), the **leg timeline** in the
 middle, and five metrics on the right — PRs landed, max review rounds, findings,
 cost, active hours. Clicking it opens the detail in place: the **legs** table (one
-row per session, with the handover or the parallel note on its own annotated row),
-the **merges** table (PR, subject, leg, rounds, findings, flags), the plan's **slate**
-beside what landed, the **dispatch census**, which covers the plan's merge-bearing legs
-only and says so in its heading, and — on a plan worked by a campaign — the **campaign
-card** of each such leg. Rows are ordered
+row per session, with the handover or the parallel note on its own annotated row, and
+each leg's title a link to that session's drill-down — reachable only through the
+campaign card before, so a plan that ran no campaign named its sessions and offered no
+way in), the **merges** table (PR, subject, leg, rounds, findings, flags), the plan's
+**slate** beside what landed, the **dispatch census**, which covers the plan's
+merge-bearing legs only and says so in its heading, and — on a plan worked by a
+campaign — the **campaign card** of each such leg. Rows are ordered
 most-recently-worked first with the backlog in its own tier at the bottom, ordered by
 the plan file's mtime — the only "recent" a plan nothing has run has.
 

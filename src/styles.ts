@@ -3598,6 +3598,20 @@ export const stylesheet = `
   .pl-table tr:last-child td { border-bottom: none; }
   .pl-table td.pl-r, .pl-table th.pl-r { text-align: right; font-variant-numeric: tabular-nums; }
   .pl-trunc { max-width: 34ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* A leg's title opens its session, and it says so by being accent ink — the
+     first cut declared 'inherit' to keep the table quiet and read as unclickable
+     text to the person who asked for the link.
+     --accent-pill, NOT --accent, and it is the token's own reason: this is 11.5px
+     text on --panel2, where plain --accent misses the 4.5 floor: #0969da on
+     #eaeef2 is 4.4529, recomputed from the two hexes the rendered page reports
+     (dark is the same value either way). The global anchor rule would otherwise
+     supply --accent here, which is how the merges table's PR anchors sit at
+     that same 4.4529 —
+     theirs is a pre-existing miss this does not widen to the legs table's main
+     text column. --accent-pill's contrast is already walked by
+     test/stylesheet.test.ts's ink floor, so this rides that guard. */
+  a.pl-session { color: var(--accent-pill); }
+  a.pl-session:hover { text-decoration: underline; }
   /* The join between two legs gets its own row rather than a cell: it is what
      the page exists to make visible. */
   .pl-note-row td { border-top: 1px dashed var(--border); }
