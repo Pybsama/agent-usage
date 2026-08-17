@@ -12,7 +12,7 @@
 // WHY THE WHOLE THING IS BUILT ON THE INGEST TICK. Its inputs are all
 // ingest-written (`messages`, `message_text`, `session_meta`, `agent_links`,
 // `pipeline_event`, `review_run`), so it is at most one tick stale — one MINUTE
-// as deployed — and building it costs ~390 ms, which is not a number a request
+// as deployed — and building it costs ~440 ms, which is not a number a request
 // may pay. The same argument and the same call site as `warmWindowHourly` and
 // `LivePlanIndex.refresh`: the first tick runs synchronously before the server
 // answers anything, so the cold build lands in startup rather than in a request.
@@ -62,6 +62,7 @@ import {
   type CampaignCard,
   type PipelineMerge,
 } from "./pipeline-ledger";
+import { reworkSplit, type ReworkInput } from "./rework";
 import type { CampaignCensusRow, CampaignUsage, SqliteStore } from "./store";
 import { UNLINKED_AGENT } from "./store";
 
@@ -104,7 +105,7 @@ export {
  *
  * The ROLLUP's own budget. The attribution refresh beside it is bounded by
  * `PLAN_INDEX_BUDGET_MS` (`src/planlive.ts`), which is a quarter of this: their
- * steady states are ~390 ms and ~90 ms, and one constant across both let an
+ * steady states are ~440 ms and ~90 ms, and one constant across both let an
  * 8×-slow index print a line blaming this number.
  */
 export const PLAN_ROLLUP_BUDGET_MS = 500;
@@ -223,6 +224,17 @@ export interface PlansRollupInput {
    * `unplannedCampaigns` (whichever way it got there) still has a census.
    */
   census: ReadonlyMap<string, CampaignUsage>;
+  /**
+   * Every dispatch of every attributed session — label, type and cost — for the
+   * build-vs-rework split (`src/rework.ts`).
+   *
+   * The FULL attributed set, and deliberately not the census's merge-bearing
+   * restriction: a fix round that landed nothing is exactly the spend this split
+   * exists to find, and a session that spent an evening reviewing and merged
+   * nothing is invisible to a merge-keyed map. It costs nothing extra to be the
+   * full set — these rows are the round reading's rows, already read.
+   */
+  spendBySession: ReadonlyMap<string, readonly ReworkInput[]>;
   muninnUrl: string | null;
   repoUrls: ReadonlyMap<string, string>;
   /** `config.planDir` is set on this host — see `PlansPayload.configured`. */
@@ -238,9 +250,9 @@ export interface PlansRollupInput {
  * to be stated somewhere a reader will find:
  *
  *   * `costUSD`, `totalTokens`, the span, and EVERY leg come from
- *     `planSessionAggregates` over the FULL attributed set. 118 of today's 279
- *     attributed sessions merge nothing and carry 18.3% of the $14,308
- *     plan-attributed spend (re-derived 2026-08-14), and they are real legs —
+ *     `planSessionAggregates` over the FULL attributed set. 132 of today's 297
+ *     attributed sessions merge nothing and carry 19.9% of the $15,038
+ *     plan-attributed spend (re-derived 2026-08-17), and they are real legs —
  *     `a82ed10a` is leg 1 of `claude-usage-live-panel-phone`, the row that has
  *     to render "5 PRs, 2 legs".
  *   * `census` alone comes from `campaignUsage`, over the MERGE-BEARING
@@ -382,6 +394,19 @@ function toRollupRow(
 
   const hosts = [...new Set(row.legs.map((l) => l.host))].sort();
   const projects = [...new Set(row.legs.map((l) => l.project))].sort();
+
+  // THE SPLIT, over every leg — and the main loop as the LEG TOTAL MINUS the
+  // dispatches, which is the only place that number can be computed: the leg
+  // aggregate is all of a session's messages and the dispatch rows are the ones
+  // that carry an `agent_id`, so the difference is exactly the orchestrator's own
+  // stream. The zero clamp is `reworkSplit`'s and its reasoning lives there.
+  const dispatched: ReworkInput[] = [];
+  let mainLoopUSD = 0;
+  for (const leg of row.legs) {
+    const spend = input.spendBySession.get(leg.sessionId) ?? [];
+    dispatched.push(...spend);
+    mainLoopUSD += leg.costUSD - spend.reduce((a, d) => a + d.costUSD, 0);
+  }
   return {
     slug: row.slug,
     title: row.plan.title,
@@ -415,6 +440,7 @@ function toRollupRow(
     buildLegs: row.buildLegs,
     findings: row.findings,
     maxRounds: row.maxRounds,
+    rework: reworkSplit(dispatched, mainLoopUSD),
     backlog: row.backlog,
     preStandard: row.preStandard,
     hosts,
@@ -606,7 +632,12 @@ export type PlanRollupStore = Pick<
   | "pipelineLedgerInput"
   | "sessionTitles"
   | "planSessionAggregates"
-  | "planDispatches"
+  // ...and NOT `planDispatches`. The rollup's dispatch read is the widened
+  // `planDispatchSpend`, which returns that method's rows plus their money; the
+  // live strip still calls the narrow one. Dropping it from this Pick is what
+  // makes "one dispatch query per rollup" a type error to undo rather than a
+  // comment.
+  | "planDispatchSpend"
   | "planVerdictTimes"
   | "campaignUsage"
 >;
@@ -811,7 +842,10 @@ export function readPlansRollupInput(
 
   const sessionIds = [...attribution.keys()];
   const aggregates = store.planSessionAggregates(sessionIds);
-  const dispatches = store.planDispatches(sessionIds);
+  // ONE dispatch read, feeding BOTH the round reading below and the
+  // build-vs-rework split — see `planDispatchSpend`, which is `planDispatches`
+  // with the money on it and the same rows in the same order.
+  const dispatches = store.planDispatchSpend(sessionIds);
   const verdictTimesBySession = store.planVerdictTimes(sessionIds);
 
   const facts = new Map<string, PlanSessionFacts>();
@@ -829,7 +863,12 @@ export function readPlansRollupInput(
       labels: [],
     });
   }
+  // The split's input, over the FULL attributed set — see `spendBySession`.
+  const spendBySession = new Map<string, ReworkInput[]>();
   for (const d of dispatches) {
+    const spend = spendBySession.get(d.sessionId) ?? [];
+    spend.push({ description: d.description, agentType: d.agentType, costUSD: d.costUSD });
+    spendBySession.set(d.sessionId, spend);
     const f = facts.get(d.sessionId);
     if (!f) continue;
     const type = d.agentType ?? UNLINKED_AGENT;
@@ -848,27 +887,43 @@ export function readPlansRollupInput(
   }
 
   // THE RESTRICTED CENSUS — the biggest single term in this build, asked only
-  // about the sessions a census is FOR. Not the full attributed set: 118 of
-  // today's 279 attributed sessions merged nothing, and their spend is already
-  // in the plan's cost through the aggregates above.
+  // about the sessions a census is FOR. Not the full attributed set: 132 of
+  // today's 297 attributed sessions merged nothing (measured 2026-08-17), and
+  // their spend is already in the plan's cost through the aggregates above.
   //
-  // The whole warm build re-measured in-process on 2026-08-14 (three passes
-  // after the first, production corpus): 364-371 ms, of which `campaignUsage`
-  // 157-160, `planSessionAggregates` 85-86, `planDispatches` 83-84,
-  // `pipelineLedgerInput` 14-15, `sessionTitles` + `planVerdictTimes` 2, and
-  // ~22 ms of ledger folding. RE-MEASURED 2026-08-15 with the campaign cards in
-  // (`campaignUsage` widened to the union with every ledger campaign session —
-  // 174 ids against 162, the same set as before in practice — plus the
-  // card join): four consecutive in-process refreshes at **401, 389, 389,
-  // 389 ms**, and the running dashboard's own `[plans]` line at **396 ms** —
-  // ~20 ms over the previous steady state, against the 500 ms budget. The FIRST
-  // pass in a process is a different shape
-  // entirely — roughly 0.4-1.4 s, most of it `planSessionAggregates` — which is
-  // why the boot tick is exempt from the log's budget line rather than smoothed
-  // into this average. A RANGE and not a figure, because what dominates it is
-  // what the page cache holds, not the code: two restarts on 2026-08-15 logged
-  // 379 ms and 384 ms with the cache warm from the process just killed, against
-  // 1424 ms cold on the same corpus.
+  // THE WHOLE WARM BUILD, and the one measurement this file quotes. RE-MEASURED
+  // 2026-08-17 against `763ffce` (the commit this branch left `main` at) — ONE
+  // process, ONE database, two independent copies of this module tree, arms
+  // ALTERNATED within each pair, because the second arm of a fixed pair runs on
+  // a page cache the first just warmed and that is worth more than the effect
+  // being measured. Both the arm medians and the median of the PAIRED
+  // differences, since one 678 ms outlier on a control arm moves the first and
+  // not the second:
+  //
+  //   * 11 pairs: 763ffce median **426.7 ms**, this shape **440.7 ms**
+  //     (+14.0); median of the paired differences **+17.2 ms**.
+  //   * a confirming 9 pairs: **421.9** against **450.4** (+28.5); paired
+  //     median **+24.7 ms**.
+  //
+  // So folding the dispatch money into the round reading's own query costs
+  // **+17 to +25 ms** paired, on a warm build of ~420 ms — call it +14 to +29
+  // if the arm medians are what you want. The alternative, a second query beside
+  // `planDispatches`, would have been a second `messages ⋈ agent_links` scan
+  // over the same ids: that one measured a median 92 ms on its own the same
+  // evening (`planDispatchSpend` carries the query-level halves). That is the
+  // whole reason there is one query and a JS collapse under it.
+  //
+  // A RANGE AND NOT A FIGURE, because what dominates it is what the page cache
+  // holds and not the code — and the deployed server is the proof: as of
+  // 2026-08-17 23:30 its last 200 `[plans]` ticks ran 391-1019 ms, median
+  // **560**, p75 723, p95 882, with **140 of 200 over this 500 ms budget** and
+  // NONE of this code in them. That count is a moving window and moves fast
+  // (156, then 148, then 140 across one evening), which is the point: the budget
+  // line is a corpus-growth signal on that server, not a regression detector, so
+  // do not read a pass or a fail of it as a verdict on a change. The FIRST pass
+  // in a process is a different shape entirely — roughly 0.4-1.4 s, most of it
+  // `planSessionAggregates` — which is why the boot tick is exempt from the
+  // log's budget line rather than smoothed into this average.
   //
   // ...PLUS EVERY LEDGER CAMPAIGN SESSION, so that a card has a census wherever
   // it ends up. A UNION and not a second predicate: the split between "on a leg"
@@ -884,6 +939,7 @@ export function readPlansRollupInput(
   ]);
 
   return {
+    spendBySession,
     plans: corpus.plans,
     attribution,
     // EVERY card, not just the unattributed ones: the split is

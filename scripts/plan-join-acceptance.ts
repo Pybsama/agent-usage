@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Corpus acceptance for the plan <-> session join (PR 1 of the plan-overview
- * plan). Runs the REAL join — `src/plans.ts` over the five `src/store.ts`
+ * plan). Runs the REAL join — `src/plans.ts` over the six `src/store.ts`
  * queries — against the production database READ-ONLY and a mimir plans
  * directory, and prints the three acceptances the plan requires:
  *
@@ -156,7 +156,12 @@ function diff(a: Map<string, PlanAttribution>, b: Map<string, PlanAttribution>) 
 const attribution = narrowed.withTitles;
 const sessionIds = [...attribution.keys()];
 const aggregates = store.planSessionAggregates(sessionIds);
-const dispatches = store.planDispatches(sessionIds);
+// `planDispatchSpend` AND NOT `planDispatches`, so this script exercises the
+// query the rollup actually runs (`src/planrollup.ts`). The two return the same
+// rows in the same order — the wide one just carries the money and folds its
+// per-model rows in JS — and an acceptance run against the narrow one would have
+// left the fold, the collapse and the sort unexercised outside the unit tests.
+const dispatches = store.planDispatchSpend(sessionIds);
 const verdictTimes = store.planVerdictTimes(sessionIds);
 
 const facts = new Map<string, PlanSessionFacts>();

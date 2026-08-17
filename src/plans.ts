@@ -26,6 +26,7 @@
 import { PIPELINE_RULES_STANDARDIZED, type CampaignCard, type MergeState } from "./pipeline-ledger";
 // TYPE-ONLY, and it must stay that way: a value import here would put
 // `bun:sqlite` in the browser bundle. See "the `/api/plans` body" below.
+import type { ReworkSplit } from "./rework";
 import type { CampaignCensusRow, CampaignUsage } from "./store";
 
 // ---------------------------------------------------------------- the constants
@@ -451,6 +452,16 @@ export interface PlanRollupRow {
   buildLegs: number;
   findings: number;
   maxRounds: number;
+  /**
+   * What this plan's dispatches were spent DOING — building against
+   * reviewing-and-fixing — plus the main loop, which is on neither side.
+   *
+   * A ROLLUP-ONLY field, like `url` and `census`: `PlanRow` is the join's own
+   * output and knows nothing about money per dispatch. `src/rework.ts` states
+   * what the classifier can and cannot claim, and carries the rule that DOLLARS
+   * go on the wire and the quotient is computed on the way to a screen.
+   */
+  rework: ReworkSplit;
   backlog: boolean;
   preStandard: boolean;
 
@@ -476,7 +487,7 @@ export interface PlansPayload {
   /**
    * When the warm rollup last finished rebuilding on the ingest tick, or null.
    *
-   * Stamped when the build ENDS, not when it starts: the build is ~390 ms and
+   * Stamped when the build ENDS, not when it starts: the build is ~440 ms and
    * the field is the data's age, so a start stamp is that age plus a lie the
    * size of the number the same payload reports as `refreshMs`.
    */
@@ -1471,7 +1482,7 @@ export interface PlanRowsInput {
  * handful of unrelated plan files while reading the wiki, and marking a leg
  * shared on one incidental read would mark nearly every leg — a marker that is
  * always on says nothing. Measured: dropping the bar to 1 takes the marker from
- * 66 corpus sessions to 135 (of 279 attributed). `test/plansview.test.ts` seeds a leg with two
+ * 66 corpus sessions to 135 (of the 279 then attributed; measured 2026-08-15). `test/plansview.test.ts` seeds a leg with two
  * references to a second plan so that change cannot ship green.
  *
  * THE BAR IS >= THE ARGMAX'S OWN COUNT ON ANOTHER PLAN, NOT MORE THAN IT. A

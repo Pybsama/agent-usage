@@ -1,5 +1,14 @@
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync, rmSync, utimesSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+  rmSync,
+  utimesSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner } from "../src/scan";
@@ -2869,7 +2878,25 @@ describe("message_text and its FTS index", () => {
   });
 });
 
-describe("the plan join's five queries", () => {
+describe("the NUL key separator is an ESCAPE in the source, never a literal byte", () => {
+  test("no file in src/ carries a literal U+0000", () => {
+    // `KEY_SEP` is spelled `"\u0000"` and its comment says why: a literal NUL
+    // byte in a source file makes `grep`/`rg` return NOTHING for that whole file
+    // and lets `git diff` render the separator as an ordinary space, so nobody
+    // reading the diff can see which character a composite key is joined on.
+    // That comment was the only thing enforcing it — `tsc` sees an equally valid
+    // string either way — and a later composite key pasted the literal back in.
+    // Scoped to `src/` because that is where the convention lives; two test
+    // files carry a deliberate literal NUL as test DATA.
+    const srcDir = join(import.meta.dir, "..", "src");
+    const offenders = readdirSync(srcDir)
+      .filter((f) => f.endsWith(".ts"))
+      .filter((f) => readFileSync(join(srcDir, f), "utf8").includes("\u0000"));
+    expect(offenders).toEqual([]);
+  });
+});
+
+describe("the plan join's six queries", () => {
   const PATHS = "Users rune source private mimir plans claude usage plan overview mdx";
 
   function seeded(name: string) {
@@ -3056,6 +3083,112 @@ describe("the plan join's five queries", () => {
       agentType: "opus-implementer",
       description: "Implement PR 2 uniform row",
     });
+    store.close();
+  });
+
+  test("planDispatchSpend: the same rows IN THE SAME ORDER as planDispatches, plus the money", () => {
+    // The rollup swapped one for the other, so the round reading's three fields
+    // AND their order must survive the swap byte for byte — anything else moves
+    // `PlanLeg.dispatches` and, through its thresholds, `legRole`.
+    //
+    // The order is the load-bearing half and it is NOT free: `planDispatches`
+    // gets `ORDER BY at, m.agent_id` from SQLite, while the wide query cannot
+    // (its rows are per-model and get folded in JS afterwards) and re-sorts by
+    // hand. So this fixture is built to make the two rules disagree if the JS
+    // sort is dropped or its tiebreak lost: FOUR dispatches across BOTH
+    // sessions, of which `a9` (in s1) and `a2` (in s2) launched in the same
+    // millisecond, so only `agentId` can separate them. The map that collapses
+    // the rows is filled in SQLite's `(session, agent, model)` order, which puts
+    // `a9` ahead of `a2` whatever their times say — so BOTH the sort and its
+    // `agentId` tiebreak have to fire to reach `planDispatches`'s answer.
+    const store = seeded("pj4d.db");
+    store.upsertAgentType({ agentId: "a1", agentType: "opus-implementer" });
+    store.upsertLink({ toolUseId: "t1", agentId: "a1", description: "Implement PR 2 uniform row" });
+    const tie = "2026-08-14T09:30:00.000Z";
+    store.upsert(row({ messageId: "m9", sessionId: "s1", timestamp: tie, agentId: "a9", input: 100 }));
+    store.upsert(row({ messageId: "m2a", sessionId: "s2", timestamp: tie, agentId: "a2", input: 100 }));
+    // ...and one in the other session earlier than everything, so a
+    // session-major order cannot pass for a time-major one.
+    store.upsert(
+      row({ messageId: "m0", sessionId: "s2", timestamp: "2026-08-14T07:00:00.000Z", agentId: "a0", input: 100 }),
+    );
+    const narrow = store.planDispatches(["s1", "s2"]);
+    const wide = store.planDispatchSpend(["s1", "s2"]);
+    // FULL ARRAYS, not `[0]`: a fixture with one dispatch cannot see an order.
+    expect(wide.map((d) => ({ sessionId: d.sessionId, agentType: d.agentType, description: d.description, at: d.at }))).toEqual(
+      narrow,
+    );
+    expect(wide.map((d) => d.agentId)).toEqual(["a0", "a1", "a2", "a9"]);
+    for (const d of wide) expect(d.costUSD).toBeGreaterThan(0);
+    expect(store.planDispatchSpend([])).toEqual([]);
+    // A session id with no dispatches is absent, not an empty row.
+    expect(store.planDispatchSpend(["missing"])).toEqual([]);
+    store.close();
+  });
+
+  test("planDispatchSpend: a dispatch that ran on TWO MODELS is ONE row, its costs summed", () => {
+    // Pricing is per model, so the money forces `m.model` into the GROUP BY and
+    // the query returns a dispatch once per model it ran on. Un-collapsed, the
+    // round reading counts it twice: the corpus has a low-tens count of these
+    // and each one would inflate its leg's dispatch census.
+    const store = seeded("pj4e.db");
+    store.upsertAgentType({ agentId: "a1", agentType: "opus-implementer" });
+    store.upsertLink({ toolUseId: "t1", agentId: "a1", description: "Implement PR 2 uniform row" });
+    // `at` IS THE MINIMUM ACROSS THE WHOLE DISPATCH, and this fixture is shaped
+    // so that neither half of that can be dropped in silence. The per-model
+    // groups reach JS in `(session, agent, model)` order, so the LATER model
+    // arrives FIRST — `claude-haiku-4-5` at 10:00 before `claude-opus-4-8` — and
+    // the collapse's own `MIN` has to fire to move `at` back. The opus group
+    // then holds TWO messages at different times, so SQL's `MIN(m.timestamp)`
+    // has to be a MIN and not a MAX to reach the true earliest, 08:30.
+    store.upsert(
+      row({
+        messageId: "m2c",
+        sessionId: "s1",
+        timestamp: "2026-08-14T08:30:00.000Z",
+        agentId: "a1",
+        input: 300,
+      }),
+    );
+    store.upsert(
+      row({
+        messageId: "m2b",
+        sessionId: "s1",
+        timestamp: "2026-08-14T10:00:00.000Z",
+        agentId: "a1",
+        model: "claude-haiku-4-5",
+        input: 700,
+      }),
+    );
+    const wide = store.planDispatchSpend(["s1"]);
+    expect(wide.length).toBe(1);
+    expect(wide[0]!.at).toBe("2026-08-14T08:30:00.000Z");
+    expect(wide[0]!.description).toBe("Implement PR 2 uniform row");
+    // ...and the money is BOTH models' EXACTLY — priced per model over that
+    // model's own summed tokens, which is the only reason the group key carries
+    // `m.model` at all. Seeded opus rows: 500 + 300 in, 10 + 10 out; the haiku
+    // row: 700 in, 10 out.
+    const zero = { cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 };
+    expect(wide[0]!.costUSD).toBeCloseTo(
+      costForTokens("claude-opus-4-8", { input: 800, output: 20, ...zero }) +
+        costForTokens("claude-haiku-4-5", { input: 700, output: 10, ...zero }),
+      12,
+    );
+    store.close();
+  });
+
+  test("planDispatchSpend: the collapse key is (session, agent), not the agent alone", () => {
+    // An `agent_id` is unique per dispatch in practice and not by schema. Keyed
+    // on the agent alone, two sessions' rows fold together and a dispatch's
+    // money lands on the wrong leg. CORPUS-WIDE four agent_ids do span two
+    // sessions (of 9,179); NONE of them is attributed to a plan, so the pair
+    // key changes no number on this page today and is a contract rather than a
+    // correction — which is why it needs a fixture of its own.
+    const store = seeded("pj4f.db");
+    store.upsert(row({ messageId: "m4", sessionId: "s2", timestamp: "2026-08-14T11:00:00.000Z", agentId: "a1", input: 500 }));
+    const wide = store.planDispatchSpend(["s1", "s2"]);
+    expect(wide.map((d) => d.sessionId).sort()).toEqual(["s1", "s2"]);
+    expect(new Set(wide.map((d) => d.agentId))).toEqual(new Set(["a1"]));
     store.close();
   });
 

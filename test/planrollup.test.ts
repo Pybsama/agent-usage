@@ -23,6 +23,7 @@ import {
   type PlanRollupStore,
   type PlansPayload,
 } from "../src/planrollup";
+import { dispatchedUSD } from "../src/rework";
 import { SqliteStore, type CampaignUsage } from "../src/store";
 import { emptyTotals } from "../src/aggregate";
 import {
@@ -264,6 +265,46 @@ describe("the rollup, built the way the ingest tick builds it", () => {
     const legsCost = row.legs.reduce((a, l) => a + l.costUSD, 0);
     expect(row.costUSD).toBeCloseTo(legsCost, 10);
     expect(row.costUSD).toBeGreaterThan(row.legs.find((l) => l.sessionId === EXEC)!.costUSD);
+  });
+
+  test("the build-vs-rework split rides the row in DOLLARS, and the main loop is the remainder", () => {
+    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    // Two `Implement PR n` dispatches on the build side; `Fix round 3 PR 156`
+    // ran on an `opus-finder`, which answers `review` before the prose is read.
+    expect(row.rework.buildUSD).toBeGreaterThan(0);
+    expect(row.rework.reviewUSD).toBeGreaterThan(0);
+    expect(row.rework.fixUSD).toBe(0);
+    expect(row.rework.reworkUSD).toBeCloseTo(row.rework.reviewUSD + row.rework.fixUSD, 12);
+    // WHAT THIS RECONSTRUCTION ACTUALLY GUARDS, since `mainLoopUSD` is defined
+    // as the leg totals minus the dispatches and would otherwise close by
+    // construction: that the CLAMP never fired on this fixture, and that no
+    // leg's spend was folded in twice or dropped. Either failure breaks the
+    // identity; neither is visible in the numbers on their own.
+    expect(dispatchedUSD(row.rework) + row.rework.mainLoopUSD).toBeCloseTo(row.costUSD, 10);
+    expect(row.rework.mainLoopUSD).toBeGreaterThan(0);
+    // ...and the load-bearing half, which the plan-level identity CANNOT see: a
+    // negative leg hides inside a positive plan, and the clamp is per PLAN. Read
+    // the dispatch spend back per session and check every leg's own remainder,
+    // so `mainLoopUSD` is the un-clamped sum rather than a clamp result that
+    // happens to look like one. (0 of 295 real legs are negative today — the
+    // clamp is a contract against two queries disagreeing, not a live correction.)
+    for (const p of payload.plans) {
+      let unclamped = 0;
+      for (const leg of p.legs) {
+        const spent = store.planDispatchSpend([leg.sessionId]).reduce((a, d) => a + d.costUSD, 0);
+        expect(leg.costUSD - spent).toBeGreaterThanOrEqual(0);
+        unclamped += leg.costUSD - spent;
+      }
+      expect(p.rework.mainLoopUSD).toBeCloseTo(unclamped, 10);
+    }
+    // EVERY row on the wire carries the same EIGHT-key shape, all non-negative —
+    // a plan nothing executed gets a split of zeroes rather than a missing
+    // field, so a reader never has to branch on its absence.
+    const keys = ["buildUSD", "fixUSD", "mainLoopUSD", "planReviewUSD", "reviewUSD", "reworkUSD", "scoutUSD", "untypedUSD"];
+    for (const p of payload.plans) {
+      expect(Object.keys(p.rework).sort()).toEqual(keys);
+      for (const v of Object.values(p.rework)) expect(v).toBeGreaterThanOrEqual(0);
+    }
   });
 
   test("an unattributed campaign lands in `unplannedCampaigns`; an attributed one does not", () => {
@@ -530,10 +571,13 @@ describe("a refresh that THROWS, and the two queries it should not repeat", () =
     rmSync(dir, { recursive: true, force: true });
   });
 
-  /** The real store, with one method counted and one made slow or broken. */
-  const spyStore = (over: Partial<PlanRollupStore> = {}): PlanRollupStore & { titleCalls: number } => {
+  /** The real store, with two methods counted and one made slow or broken. */
+  const spyStore = (
+    over: Partial<PlanRollupStore> = {},
+  ): PlanRollupStore & { titleCalls: number; spendCalls: number } => {
     const spy = {
       titleCalls: 0,
+      spendCalls: 0,
       pipelineLedgerInput: (...a: Parameters<SqliteStore["pipelineLedgerInput"]>) =>
         store.pipelineLedgerInput(...a),
       sessionTitles: (ids: string[]) => {
@@ -541,12 +585,19 @@ describe("a refresh that THROWS, and the two queries it should not repeat", () =
         return store.sessionTitles(ids);
       },
       planSessionAggregates: (ids: string[]) => store.planSessionAggregates(ids),
-      planDispatches: (ids: string[]) => store.planDispatches(ids),
+      planDispatchSpend: (ids: string[]) => {
+        spy.spendCalls++;
+        return store.planDispatchSpend(ids);
+      },
       planVerdictTimes: (ids: string[]) => store.planVerdictTimes(ids),
       campaignUsage: (ids: string[]) => store.campaignUsage(ids),
       ...over,
     };
-    return spy as PlanRollupStore & { titleCalls: number };
+    // A CAST AND NOT AN ANNOTATION, which is why the guard below has to exist:
+    // when `PlanRollupStore` swapped `planDispatches` for `planDispatchSpend`,
+    // this literal kept the old key and `tsc` said nothing — the whole suite
+    // failed at RUNTIME with "planDispatchSpend is not a function".
+    return spy as PlanRollupStore & { titleCalls: number; spendCalls: number };
   };
 
   test("a failed refresh SAYS SO instead of advertising the last success", () => {
@@ -609,6 +660,20 @@ describe("a refresh that THROWS, and the two queries it should not repeat", () =
     // `refreshedAt` says when the rollup was rebuilt. Stamped at the START it
     // is off by the build's own duration — the one number it is measured with.
     expect(Date.parse(payload.refreshedAt!) - startedMs).toBeGreaterThanOrEqual(35);
+  });
+
+  test("ONE dispatch read per refresh, and the round reading never re-asks the live path's query", () => {
+    // The fold's whole point: the labels and the money come off the SAME rows.
+    // A second `planDispatches` beside `planDispatchSpend` measured a second
+    // full scan of `messages ⋈ agent_links` over every attributed session — the
+    // shape this PR replaced. `planDispatches` is not on `PlanRollupStore` at
+    // all, so a store that only has the wide one still builds a whole payload.
+    const spy = spyStore();
+    const rollup = new PlanRollupIndex({ planDir });
+    rollup.refresh(spy, index.corpus());
+    expect(spy.spendCalls).toBe(1);
+    expect(rollup.payload().plans.length).toBeGreaterThan(0);
+    expect("planDispatches" in spy).toBe(false);
   });
 
   test("the folded `models` breaks a token tie by NAME", () => {

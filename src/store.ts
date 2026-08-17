@@ -807,6 +807,17 @@ export interface PlanDispatchRow {
   at: string;
 }
 
+/**
+ * One dispatch, with its MONEY — `PlanDispatchRow` plus the `agent_id` it is
+ * keyed on and what it cost. See `planDispatchSpend`.
+ */
+export interface PlanDispatchSpendRow extends PlanDispatchRow {
+  /** The dispatched agent. Part of the row's identity, unlike in `planDispatches`. */
+  agentId: string;
+  /** Priced with `costForTokens`, summed across every model the dispatch ran on. */
+  costUSD: number;
+}
+
 /** One session's span and spend, for the plan join's leg rollups. */
 export interface PlanSessionAggregate {
   sessionId: string;
@@ -3479,6 +3490,116 @@ export class SqliteStore
   }
 
   /**
+   * `planDispatches` PLUS THE MONEY — the plan ROLLUP's single dispatch read.
+   *
+   * ONE QUERY SERVING TWO CONSUMERS. The rollup asks the same question twice: it
+   * needs the label, the type and the launch time for the round reading, and it
+   * needs what each dispatch cost for the build-vs-rework split (`src/rework.ts`).
+   * Those are the same rows with one more aggregate on them, and asking for them
+   * separately means a SECOND full scan of `messages ⋈ agent_links` over the
+   * whole attributed session set. MEASURED 2026-08-17 — one process, one
+   * database, 297 attributed sessions, both queries returning 2,908 rows, 11
+   * alternating pairs so neither arm keeps a page cache the other warmed:
+   * `planDispatches` median **92.2 ms** (91-95), this query median **110.9 ms**
+   * (110-115), median of the paired differences **+18.5 ms**. So the money costs
+   * ~18 ms on top of a scan that has to happen anyway, where a second query of
+   * the same shape would have cost another ~92. `src/planrollup.ts` carries the
+   * whole-rollup half of the same measurement.
+   *
+   * WHY IT IS NOT `planDispatches` ITSELF. That method keeps its shape and its
+   * name because the LIVE path calls it per session per request
+   * (`src/planlive.ts`, counted in `test/planlive.test.ts`), where the money is
+   * dead weight: the strip reads labels only. "One query serving both consumers"
+   * is a statement about the rollup, not about every caller.
+   *
+   * COLLAPSED TO ONE ROW PER `(session, agent_id)` BEFORE IT RETURNS, and that
+   * is the whole reason there is JS below a SQL string. Pricing is per MODEL, so
+   * the money forces `m.model` into the `GROUP BY`, and a dispatch that ran on
+   * two models then comes back twice — which the round reading would count twice
+   * (`PlanLeg.dispatches`, and through it `legRole`'s thresholds). MEASURED
+   * 2026-08-17: 2,919 rows out of SQL against 2,908 distinct pairs — 11
+   * dispatches, EACH on exactly two models (the models-per-dispatch histogram is
+   * `{2: 11}`, which is what makes the row count and the pair count differ by the
+   * dispatch count rather than by some multiple of it). The key is the PAIR and
+   * not the agent alone: an `agent_id` is unique per dispatch in practice but not
+   * by schema, and folding two sessions' rows together on a collision would move
+   * a dispatch between legs. No ATTRIBUTED `agent_id` spans two sessions today
+   * (0 of 2,908; corpus-wide it is 4 of 9,179), so the pair key is a correctness
+   * choice with no measured effect on this page — which is the point at which to
+   * make it, not after one appears.
+   *
+   * `at` IS THE MIN ACROSS THE COLLAPSED ROWS, and both halves of that are load-
+   * bearing: `MIN(m.timestamp)` inside each per-model group, and a second `MIN`
+   * in the JS below across the groups — the per-model rows arrive in
+   * `(session, agent, model)` order, so the group holding the earliest message is
+   * not in general the first one seen. The sort then reproduces `planDispatches`'s
+   * `ORDER BY at, m.agent_id`, including its `agent_id` tiebreak, so the two
+   * methods return the same rows in the same order (`test/store.test.ts` pins the
+   * equality over a fixture where dropping either rule reorders the array).
+   *
+   * The type and description resolutions are `planDispatches`'s, token for
+   * token — that method's header carries the reasoning for both, and this one
+   * must not grow a second answer to the same question. Priced with
+   * `costForTokens` per (dispatch, model) row, exactly as `campaignUsage` prices
+   * its census.
+   */
+  planDispatchSpend(sessionIds: string[]): PlanDispatchSpendRow[] {
+    if (!sessionIds.length) return [];
+    const holes = sessionIds.map(() => "?").join(", ");
+    const rows = this.db
+      .query(
+        `SELECT m.session_id AS sessionId, m.agent_id AS agentId, m.model AS model,
+                COALESCE(t.agent_type, l.agent_type) AS agentType,
+                COALESCE(MAX(l.description),
+                         (SELECT al.description FROM agent_links al
+                           WHERE al.agent_id = m.agent_id AND al.description IS NOT NULL
+                           ORDER BY al.rowid DESC LIMIT 1)) AS description,
+                MIN(m.timestamp) AS at,
+                ${TOKEN_SUM_SQL_M}
+           FROM messages m
+           LEFT JOIN agent_types t ON t.agent_id = m.agent_id
+           LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
+          WHERE m.agent_id IS NOT NULL AND m.session_id IN (${holes})
+          GROUP BY m.session_id, m.agent_id, m.model`,
+      )
+      .all(...(sessionIds as never[])) as (Omit<GroupRow, "k"> & {
+      sessionId: string;
+      agentId: string;
+      agentType: string | null;
+      description: string | null;
+      at: string;
+    })[];
+    const byDispatch = new Map<string, PlanDispatchSpendRow>();
+    for (const r of rows) {
+      const key = `${r.sessionId}${KEY_SEP}${r.agentId}`;
+      const costUSD = costForTokens(r.model, r);
+      const prev = byDispatch.get(key);
+      if (!prev) {
+        byDispatch.set(key, {
+          sessionId: r.sessionId,
+          agentId: r.agentId,
+          agentType: r.agentType,
+          description: r.description,
+          at: r.at,
+          costUSD,
+        });
+        continue;
+      }
+      prev.costUSD += costUSD;
+      if (r.at < prev.at) prev.at = r.at;
+      // Both are functionally dependent on `agent_id` — one `agent_types` row
+      // and one `AGENT_LINK_LATEST` row per agent — so these only ever fill a
+      // null with a null. Kept so the collapse cannot depend on which model's
+      // row SQLite happened to return first.
+      prev.agentType ??= r.agentType;
+      prev.description ??= r.description;
+    }
+    return [...byDispatch.values()].sort(
+      (a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0),
+    );
+  }
+
+  /**
    * Reviewer VERDICT times per session — the plan join's round-clustering source.
    *
    * The fallback, not the rule: an explicit `round n` label always wins, and this
@@ -5282,6 +5403,7 @@ export type ReadOnlyStore = Pick<
   | "planSessionAggregates"
   | "sessionTitles"
   | "planDispatches"
+  | "planDispatchSpend"
   | "planVerdictTimes"
   | "pipelineLedgerInput"
 >;

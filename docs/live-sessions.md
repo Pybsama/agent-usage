@@ -1323,11 +1323,18 @@ The same tick then builds the plan **rollup** the plan page is served from
 (`src/planrollup.ts`, `GET /api/plans`) off the attribution this refresh just
 produced — one attribution per host, so the strip and the page cannot disagree
 about how many legs a plan has, and the plan files are read once between them.
-That half costs **~390 ms** on the production corpus against a 500 ms budget
-(re-measured 2026-08-15 with the campaign cards folded into the payload — ~370 ms
-before them; the ledger, the per-session aggregates, the dispatch labels and a
+That half costs **~440 ms** warm in-process on the production corpus against a
+500 ms budget (re-measured 2026-08-17 with the build-vs-rework split folded into
+the dispatch query — **+17 to +25 ms** for it, as the median of the paired
+differences over two alternating A/B runs against `763ffce`; the ledger, the
+per-session aggregates, the dispatch labels and their money, and a
 `campaignUsage` census over the merge-bearing legs plus the ledger's campaign
-sessions), and neither half is in
+sessions). The budget line is a corpus-growth signal on the deployed server
+rather than a regression detector: as of **2026-08-17 23:30** its last 200 ticks
+ran 391-1019 ms, median 560, p75 723, and crossed 500 on **140 of them** with
+none of that code in — and that count is a moving window that went 156, 148, 140
+across one evening, so read it as drift and never as a verdict on a change.
+Neither half is in
 `ingestStats.lastDurationMs` — that is taken before the warm calls run, which is
 why the tick prints a `[plans]` line when a count moves or either refresh runs
 over budget.

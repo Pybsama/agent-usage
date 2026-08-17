@@ -1663,13 +1663,19 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // THE WARM-REQUEST FIGURE, MEASURED ONCE AND QUOTED HERE — `docs/api.md`
       // and `docs/architecture.md` point at this comment rather than carrying
       // their own number, because four places had four different ranges.
-      // Re-measured 2026-08-14 over HTTP against the production corpus (then
-      // 178 plans; 177 once plans/index.md was excluded. A 506 KB body, 20 requests through a scratch server on a copy of
-      // the live database): **p50 0.95 ms, p95 1.56 ms, worst 2.54 ms**, against
-      // a 150 ms budget. RE-MEASURED 2026-08-15 with the campaign cards folded
-      // in (the same 177 plans, now a 599 KB body — 82 cards on legs plus 12
-      // unplanned): **p50 1.5 ms, worst 1.8 ms over 12 requests**. The body grew
-      // ~18% and the request grew with it; the shape of the cost did not, since
+      // Measured 2026-08-14 over HTTP against the production corpus (then 178
+      // plan files, 177 rows once `plans/index.md` was excluded, a 506 KB body,
+      // 20 requests through a scratch server on a copy of the live database):
+      // **p50 0.95 ms, p95 1.56 ms, worst 2.54 ms**, against a 150 ms budget.
+      // Re-measured 2026-08-15 with the campaign cards folded in (a 599 KB
+      // body): **p50 1.5 ms**. RE-MEASURED 2026-08-17 with the build-vs-rework
+      // split on every row — 186 plan files, 185 rows, 20 requests through a
+      // scratch server on a snapshot: a **674 KB body, p50 1.60 ms, p95 2.16 ms,
+      // worst 2.16 ms**. The split's own cost is the same payload with the eight
+      // `rework` numbers deleted and re-serialized — **642 KB**, so **+32 KB,
+      // +5.0%**, which is the byte cost measured rather than two servers'
+      // bodies differenced. The body has grown 33% since the first figure here
+      // and the request has grown with it; the shape of the cost has not, since
       // both halves are serialization. A `?since` request is cheaper, not
       // dearer: it serializes fewer rows. It is that cheap
       // because the memo is handed out by reference and `?since` filters the
