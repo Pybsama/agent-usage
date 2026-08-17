@@ -65,7 +65,7 @@ import {
   type Pace,
   type Projection,
 } from "../src/liveview";
-import { localHm } from "../src/format";
+import { localHm, MD_TABLE } from "../src/format";
 // The one server-side value this file pins a client constant against: the Fable
 // card filters the shared weekly series by model, and its prefix has to be the
 // same claim as the server's SQL `LIKE`. The client cannot import it (this
@@ -3862,9 +3862,10 @@ describe("the narration renderer", () => {
 
   test("a rule becomes an <hr>, and the unbuilt vocabulary stays plain text", () => {
     expect(render("a\n\n---\n\nb").querySelector("hr")).not.toBeNull();
-    // EXPLICITLY NOT BUILT — numbered lists, tables, blockquotes, nested lists.
-    // All are <=2.1% AND harmless as plain text, which is the pair that decides
-    // it; ``` and --- are neither, which is why they are in.
+    // EXPLICITLY NOT BUILT — numbered lists, blockquotes, nested lists. All are
+    // <=2.1% AND harmless as plain text, which is the pair that decides it;
+    // ```, --- and (since tables landed) a pipe GRID are not harmless, which is
+    // why they are in.
     // ...and "plain text" is asserted, not just "no element": the point of the
     // carve-out is that the syntax is HARMLESS left as written, which is only
     // true if the characters actually survive. (Consecutive lines join with a
@@ -3872,10 +3873,113 @@ describe("the narration renderer", () => {
     // shape the 1.4% measurement was taken against.)
     expect(render("1. first\n2. second").querySelector("ol")).toBeNull();
     expect(render("1. first\n2. second").textContent).toBe("1. first 2. second");
-    expect(render("| a | b |").querySelector("table")).toBeNull();
-    expect(render("| a | b |").textContent).toBe("| a | b |");
     expect(render("> quoted").querySelector("blockquote")).toBeNull();
     expect(render("> quoted").textContent).toBe("> quoted");
+  });
+
+  test("a pipe GRID becomes a real table; a pipe run that is not one stays text", () => {
+    // THE MEASUREMENT THAT LEFT TABLES OUT WAS RIGHT ABOUT THE FREQUENCY AND
+    // WRONG ABOUT THE CONSEQUENCE: the paragraph path joins soft breaks with a
+    // space, so an unparsed table is not "the syntax, harmlessly" — it is every
+    // row mashed onto one line. That is what this asserts against.
+    const h = render("Counted:\n\n| Area | Lines |\n|---|--:|\n| `src/` | 69,326 |\n| test/ | 64,884 |");
+    const table = h.querySelector("table")!;
+    expect([...table.querySelectorAll("th")].map((n) => n.textContent)).toEqual(["Area", "Lines"]);
+    expect([...table.querySelectorAll("tbody tr")].map((r) =>
+      [...r.querySelectorAll("td")].map((c) => c.textContent),
+    )).toEqual([
+      ["src/", "69,326"],
+      ["test/", "64,884"],
+    ]);
+    // The cells go through this renderer's OWN inline half — so a backticked
+    // path is a <code> and not four characters of backtick-flavoured text.
+    expect(table.querySelector("td code")!.textContent).toBe("src/");
+    // Alignment travels as a CLASS (`--:` is right), never as an inline style.
+    expect(table.querySelectorAll(".say-al-r").length).toBe(3);
+    expect(table.querySelector("[style]")).toBeNull();
+    // THE SCROLLER IS PART OF THE CONTRACT, not decoration: `.live-say-clip`
+    // clips both axes, so a table wider than the row is unreachable without it.
+    expect(h.querySelector(".say-tablewrap > table")).not.toBeNull();
+    // The prose around it is untouched.
+    expect(h.querySelector("p")!.textContent).toBe("Counted:");
+
+    // NOT A TABLE WITHOUT A DELIMITER ROW, and a pipe run that is not tabular
+    // (a diagram, a pasted shell pipeline) keeps every character it was written
+    // with — the same fallback the sheet's renderer takes.
+    expect(render("| a | b |").querySelector("table")).toBeNull();
+    expect(render("| a | b |").textContent).toBe("| a | b |");
+    const pipeline = "| grep -n foo \\\n| sort -u";
+    expect(render(pipeline).querySelector("table")).toBeNull();
+    expect(render(pipeline).textContent).toContain("sort -u");
+    // NOT A TABLE *AND* NOT A PARAGRAPH: a multi-line run keeps its breaks in a
+    // `pre` (see the next test). Named here too, because this assertion pair
+    // stayed green through that change and stopped pinning the shape.
+    expect(render(pipeline).querySelector("pre.say-pipes")).not.toBeNull();
+    // A HEADER THAT IS ITSELF A DELIMITER ROW is ASCII art, not a table.
+    expect(render("|---|---|\n|---|---|\n| a | b |").querySelector("table")).toBeNull();
+  });
+
+  test("a table's cells are text nodes too, and a run is scanned ONCE", () => {
+    // The file's standing invariant, asserted inside a cell: the table path is
+    // new markup and would be the one place a `<script>` could slip through.
+    const h = render("| a | b |\n|---|---|\n| <script>x</script> | **bold** |");
+    expect(h.querySelector("script")).toBeNull();
+    expect(h.querySelector("td")!.textContent).toBe("<script>x</script>");
+    expect(h.querySelector("td strong")!.textContent).toBe("bold");
+
+    // ONE ATTEMPT PER RUN, because the run is consumed whether or not it is a
+    // grid. What this pins is that a long non-grid pipe block stays LINEAR: the
+    // shape it protects against is a fallback that leaves the run unconsumed,
+    // where every line in it starts a scan of the rest and a 400-line block
+    // costs ~80,000 line tests instead of ~800.
+    //
+    // COUNTED, NOT TIMED. The first cut asserted wall-clock under 250ms, which
+    // is ~70x the gap it was meant to catch (3.5ms quadratic against 1.8ms
+    // linear), so it stayed green through the mutation. The count does not.
+    const lines = 400;
+    const big = Array.from({ length: lines }, (_, i) => `| row ${i} without a delimiter`).join("\n");
+    const real = MD_TABLE.test.bind(MD_TABLE);
+    let calls = 0;
+    MD_TABLE.test = (s: string): boolean => {
+      calls++;
+      return real(s);
+    };
+    let wide: HTMLElement;
+    try {
+      wide = render(big);
+    } finally {
+      // DELETED, not re-assigned: this is a module-scope object shared with
+      // every later test in the file, and assigning `RegExp.prototype.test`
+      // back leaves an own property shadowing the prototype's — behaviourally
+      // identical today (no `/g`, no `/y`), and a trap the moment either
+      // changes.
+      delete (MD_TABLE as { test?: unknown }).test;
+    }
+    expect(calls).toBeLessThan(lines * 4);
+    expect(wide.querySelector("table")).toBeNull();
+    expect(wide.textContent).toContain("| row 399 without a delimiter");
+  });
+
+  test("a pipe run that is not a grid KEEPS ITS LINE BREAKS", () => {
+    // The other half of the branch above, and the reason it consumes the run
+    // either way: what reaches here is an ASCII box, a wrapped query plan, a
+    // pasted shell pipeline — the shapes the paragraph path's space-join hurts
+    // most. The sheet's renderer has always given them a preformatted block.
+    const box = "| +-----+\n| | a b |\n| +-----+";
+    const pre = render(box).querySelector("pre")!;
+    expect(pre.classList.contains("say-pipes")).toBe(true);
+    expect(pre.textContent).toBe(box);
+    // Including the case `parseTableText` REFUSES rather than delete text from:
+    // a code span over-splits on its own pipe, and the excess is real report
+    // text. The sheet sends that run back to preformatted; so does this.
+    const oversplit = "| a | b |\n|--|--|\n| `x|y` | 2 |";
+    expect(render(oversplit).querySelector("table")).toBeNull();
+    expect(render(oversplit).querySelector("pre")!.textContent).toBe(oversplit);
+    // A LONE pipe line is prose, not a diagram: no breaks to protect, and
+    // boxing `| separator` would be a visible change to rows this has no
+    // business touching.
+    expect(render("| a | b |").querySelector("pre")).toBeNull();
+    expect(render("| a | b |").textContent).toBe("| a | b |");
   });
 
   test("EVERY LEAF IS A TEXT NODE — model text is never assigned as HTML", () => {

@@ -663,6 +663,54 @@ const LIVE_FIXTURE: Live = {
           },
           toolsSince: 0,
         }),
+        // THE WIDEST CONTENT THIS PANEL CAN DRAW, which is what earns it a row:
+        // a table's min-content width has no relation to the row it is in, and
+        // unlike every other block here it cannot be wrapped to fit. Its
+        // horizontal scroller (".say-tablewrap") is therefore a layout claim
+        // that only a rendered page can check — the phone arm is the one that
+        // decides it.
+        //
+        // THE TEXT IS A REAL NARRATION, the one the table renderer was built
+        // for, WIDENED ON PURPOSE — and the widening is measured rather than
+        // guessed. On the phone arm the sentence column is 313px: the real
+        // table at four columns measures 277px and simply fits, which would
+        // exercise nothing; at six it measures 474px and the wrapper scrolls
+        // (scrollWidth 474 against clientWidth 313). That is the case
+        // ".say-tablewrap" exists for, and this row is where both of the
+        // stylesheet's cell rules were caught, each by looking at the picture:
+        //
+        //   * inheriting ".live-say"'s "overflow-wrap: anywhere", the table
+        //     collapsed to the 313px column by breaking "69,326" across two
+        //     lines — narrower, and unreadable.
+        //   * with the sheet's "width: auto", it squeezed to 461.8px against a
+        //     natural 474.5px, spending the difference on one hyphen-broken
+        //     cell: that row measured 37.4px where every other row is 21.2px,
+        //     and the cell that caused it was off-screen to the right.
+        sess({
+          sessionId: "00000007-0000-4000-8000-000000000007",
+          title: "Count lines in repository",
+          state: "idle",
+          stateSinceIso: iso(1_080_000),
+          contextPct: 95,
+          sessionCostUSD: 0.44,
+          model: "Opus 5 (1M context)",
+          said: {
+            text:
+              "~152k lines tracked total. Breakdown:\n\n" +
+              "| Area | Lines | Files | Share | Comments | Largest |\n" +
+              "|---|---:|---:|---:|---:|---|\n" +
+              "| `src/` (44 modules) | 69,326 | 44 | 45.6% | 31.2% | `webclient.ts` |\n" +
+              "| `test/` | 64,884 | 62 | 42.7% | 12.8% | `webclient.test.ts` |\n" +
+              "| `scripts/` | 6,117 | 21 | 4.0% | 24.1% | `measure-live-row.ts` |\n" +
+              "| `docs/` + md | 8,137 | 14 | 5.4% | — | `dashboard.md` |\n" +
+              "| deploy/plists/yml/json | ~780 | 6 | 0.5% | — | `serve.plist` |\n\n" +
+              "Roughly 1:1 code:test.",
+            atIso: iso(1_090_000),
+            skipped: [],
+            truncated: false,
+          },
+          toolsSince: 3,
+        }),
       ],
     }),
   ],

@@ -331,7 +331,7 @@ grows. The other four:
   untouched. See [the phone layout](./dashboard.md#phone-layout-portrait--560px).
 
 Measured with `scripts/measure-live-row.ts` (headless Chrome against the running
-dashboard, a fixed **six-session** corpus, defects = starved identity cell +
+dashboard, a fixed **eight-session** corpus, defects = starved identity cell +
 clipped project + clipped prose, counted on **every row** — parent lines and
 subagent rows alike):
 
@@ -342,6 +342,12 @@ subagent rows alike):
 | 1006px panel | 2 | 2 |
 | 560px viewport (phone block) | 0 | 0 |
 | 393x852 phone (iPhone 14 Pro) | — | — |
+
+**These two columns are a historical record, not a reproducible run.** They were
+measured against the corpus as it stood then; it has grown since (a narrated
+table row landed with live-panel table support), so a fresh run reports its own
+numbers — 3 / 1 / 1 / 0 / 0 at the time that row was added, all of them on the
+corpus's deliberately long project name and none on the table row.
 
 The phone arm is a **later addition** and has no column here: it landed after
 both commits above, so there is no reading of it on either. It scores 0 defects
@@ -1043,9 +1049,31 @@ The 240-char cap and the two-line clamp it used to wear were **co-designed** —
 240 characters was about two rendered lines, which is exactly why the clamp was
 two. Both are gone. The server caps at **1000** chars and 16 lines, and the
 client renders a small markdown subset into real elements: headings, `**bold**`,
-`` `code` ``, fenced blocks, bullets and `---`. Everything else the corpus
-carries is ≤2.1% *and* harmless as plain text, so numbered lists, tables,
+`` `code` ``, fenced blocks, bullets, `---` and **pipe tables**. Everything else
+the corpus carries is ≤2.1% *and* harmless as plain text, so numbered lists,
 blockquotes and nested lists are deliberately **not** built.
+
+**Tables were in that carve-out and came out of it**, because the second half of
+the test failed rather than the first: a table is rare (1.4%) and *not* harmless
+left alone. The paragraph path joins soft line breaks with a space — CommonMark's
+rule and the model's own intent when it hard-wraps prose — so an unrendered table
+arrives as every row mashed onto one line of pipes. The grid is parsed by
+`parseTableText` (format.ts), shared with the session page's renderer so the
+corpus-measured edge cases live in one place: escaped pipes, the code-span
+over-split that must not drop text, and the cell budget. The **cells** are
+rendered here, by the panel's own inline half, so a cell's `[label](url)` obeys
+the no-anchors rule below exactly as a paragraph's does. A run is scanned **once**
+— it is consumed whether or not it turned out to be a grid, so no later line in it
+can start a second scan. A **multi-line** run that is not a grid keeps its line
+breaks in a
+`pre.say-pipes`, the panel's copy of the sheet's `md-pipes`: what reaches there
+is an ASCII box, a wrapped query plan or the code-span over-split the parser
+refuses rather than delete text from, and the paragraph path's space-join is
+what made those unreadable. A **single** pipe line stays prose — it has no
+breaks to protect, and this is the one place the two renderers differ, since the
+sheet preformats a one-line run too. A table wider than the row scrolls inside
+its own wrapper (`.say-tablewrap`); the row itself never grows a horizontal
+scrollbar.
 
 **Links render as labels, never as links.** 13.6% of drawn messages carry
 `[text](url)`, so leaving the syntax raw is debris — but a panel polling every

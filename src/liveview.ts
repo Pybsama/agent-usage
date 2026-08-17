@@ -22,7 +22,8 @@
 // and stays with the poll loop in `webclient.ts`, which reaches back in through
 // `setLiveRepaint`.
 
-import { formatUsd, modelLabel, usdCentsDrawn } from "./format";
+import { formatUsd, MD_TABLE, modelLabel, parseTableText, usdCentsDrawn } from "./format";
+import type { MdTableText } from "./format";
 import { readPref, writePref } from "./pref";
 import {
   liveContextLeftPct,
@@ -1411,6 +1412,13 @@ function liveSentence(
       // silently took the bare-sibling path for headings too, which is the
       // common case rather than the edge — measured on what the panel draws,
       // bullets lead 40.9% of messages and headings 34.8%.
+      //
+      // A TABLE JOINS THE LIST THAT CANNOT HOST THEM, and that is a change to
+      // rows that already existed: a sentence opening with a pipe run used to
+      // be a `<p>` and shared its line with the chips. It is now a
+      // `.say-tablewrap` (or a `pre.say-pipes`), so the chips take their own
+      // leading line — one line of the depth — for the same reason a `<ul>`
+      // cannot host them.
       const chips = el("div", { class: "say-blobs" });
       for (const b of skipped) chips.appendChild(liveSayBlob(b, false));
       const first = md.firstChild as HTMLElement | null;
@@ -1821,10 +1829,32 @@ function liveProseInline(parent: Node, text: string): void {
  * one the model put UNDER its prose, which is the case where the block is the
  * point, and `` ``` `` is debris rather than harmless text if left unrendered.
  *
- * EXPLICITLY NOT BUILT: numbered lists (1.4%), tables (1.4%), blockquotes
- * (0.3%), nested lists (0.0%) — all rare AND harmless as plain text, which is
- * the pair that decides it. `` ``` `` and `---` are neither, which is why they
- * are in.
+ * TABLES WERE IN THE CARVE-OUT AND ARE NOT ANY MORE, and the correction is
+ * worth stating because the measurement that put them there was right about the
+ * frequency and wrong about the consequence. "Rare AND harmless as plain text"
+ * is the pair that decides an omission; a pipe table is rare (1.4%) and NOT
+ * harmless, because the paragraph path joins soft line breaks with a SPACE — so
+ * every row of the table lands on one line and a five-column grid arrives as an
+ * unreadable run of pipes. That is debris of exactly the kind `` ``` `` and
+ * `---` are in the vocabulary to prevent, and the sheet's own renderer draws the
+ * same table properly two clicks away (`renderMarkdown`, agentsheet.ts).
+ *
+ * THE GRID IS PARSED BY `parseTableText` (format.ts) AND RENDERED HERE. The
+ * shared half is where the corpus-measured edge cases live — escaped pipes, the
+ * code-span over-split that must NOT drop text, the cell budget — and none of
+ * them are about how a cell looks. The inline half stays local, so a cell's
+ * `[label](url)` renders as a label here and as a label-plus-tooltip nowhere
+ * else: this renderer's no-anchors rule reaches into table cells for free.
+ *
+ * EXPLICITLY NOT BUILT: numbered lists (1.4%), blockquotes (0.3%), nested lists
+ * (0.0%) — all rare AND harmless as plain text, which is the pair above.
+ *
+ * A PIPE RUN THAT IS NOT A GRID (no delimiter row — an ASCII diagram, a pasted
+ * shell pipeline, a wrapped query plan) is not a table and not a paragraph
+ * either: it keeps its line breaks in a `pre`, which is what the sheet has
+ * always done with one (`md-pipes`). A one-column table would be strictly worse
+ * than the text as written; so, for a run of more than one line, is the
+ * paragraph path's space-join. A run of ONE line stays prose — see the branch.
  *
  * MODEL TEXT IS NEVER ASSIGNED AS HTML. Every leaf here is a text node, the same
  * contract `el()` holds, and it is the reason this renders markdown rather than
@@ -1877,6 +1907,43 @@ export function liveProseFragment(text: string): DocumentFragment {
       i++;
       continue;
     }
+    // A PIPE RUN, TRIED ONCE — because the run is CONSUMED either way, which is
+    // what makes the scan linear. A 40-line pipe block that is not a grid is
+    // collected here, drawn below, and `i` lands past it, so no later line in it
+    // can start a second scan; the only run that is not consumed is a run of ONE
+    // line, and a single line has no second line to be rescanned from. (A
+    // `lines[i - 1]` predecessor test did this job first. It was correct and,
+    // once the fallback below started consuming, provably unreachable: deleting
+    // it changed neither the output nor the number of line tests on a 400-line
+    // block, which is what `test/webclient.test.ts` counts.)
+    //
+    // A RUN THAT IS NOT A GRID KEEPS ITS LINE BREAKS, which is the half of this
+    // branch that is not about tables at all. The paragraph path joins soft
+    // breaks with a space — the same collapse that made an unrendered table
+    // unreadable — and the things that reach here are the things it hurts most:
+    // an ASCII box, a wrapped `EXPLAIN QUERY PLAN` dump, a pasted shell
+    // pipeline, and the code-span over-split that `parseTableText` refuses
+    // rather than delete text from. The sheet's renderer has always given those
+    // a preformatted block (`md-pipes`); this is the same answer.
+    //
+    // MULTI-LINE ONLY. A single pipe line is ordinary prose far more often than
+    // it is a diagram (`| separator`, a sentence about a `|` character), it has
+    // no line breaks to protect, and boxing it would be a visible change to
+    // rows this branch has no business touching.
+    if (MD_TABLE.test(line)) {
+      let j = i;
+      const run: string[] = [];
+      while (j < lines.length && MD_TABLE.test(lines[j]!)) run.push(lines[j++]!);
+      const grid = parseTableText(run);
+      if (grid || run.length > 1) {
+        flush();
+        out.appendChild(
+          grid ? liveProseTable(grid) : el("pre", { class: "say-pipes" }, run.join("\n")),
+        );
+        i = j;
+        continue;
+      }
+    }
     if (!line.trim()) {
       flush();
       i++;
@@ -1921,6 +1988,47 @@ export function liveProseFragment(text: string): DocumentFragment {
     i++;
   }
   return out;
+}
+
+/** A column's alignment as a CLASS — this sheet takes no inline styles. */
+const SAY_ALIGN_CLASS = { left: "", center: " say-al-c", right: " say-al-r" } as const;
+
+/**
+ * A parsed grid as a real `<table>`, inside its own horizontal scroller.
+ *
+ * THE WRAPPER IS LOAD-BEARING HERE FOR A SECOND REASON beyond the sheet's (a
+ * table's min-content width can exceed its column with no long word in it): a
+ * live row is the narrowest place this app draws prose, and on a phone it is
+ * narrower still. `.live-say-clip` clips on BOTH axes on purpose — a clamped
+ * sentence must not grow its own scrollbars — so a wide table with no wrapper
+ * would be silently cut at the row's edge with no way to reach the rest. The
+ * wrapper is the same exception `pre` already takes there.
+ *
+ * CELLS GO THROUGH `liveProseInline`, this renderer's own inline half, so the
+ * text-nodes-only contract and the no-anchors rule hold inside a cell exactly as
+ * they do in a paragraph.
+ */
+function liveProseTable(grid: MdTableText): HTMLElement {
+  const table = el("table", { class: "say-table" });
+  const headRow = el("tr", {});
+  for (const [i, cell] of grid.head.entries()) {
+    const th = el("th", { class: `say-th${SAY_ALIGN_CLASS[grid.align[i] ?? "left"]}` });
+    liveProseInline(th, cell);
+    headRow.appendChild(th);
+  }
+  table.appendChild(el("thead", {}, headRow));
+  const body = el("tbody", {});
+  for (const cells of grid.rows) {
+    const tr = el("tr", {});
+    for (const [i, cell] of cells.entries()) {
+      const td = el("td", { class: `say-td${SAY_ALIGN_CLASS[grid.align[i] ?? "left"]}` });
+      liveProseInline(td, cell);
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+  table.appendChild(body);
+  return el("div", { class: "say-tablewrap" }, table);
 }
 
 /**

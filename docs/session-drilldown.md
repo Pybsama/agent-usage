@@ -306,7 +306,12 @@ loses not one character.
 
 **A pipe table becomes a real table** — cells inline-parsed like any other
 prose, so code spans, bold and links work inside them, and the delimiter row's
-colons set per-column alignment. What makes it a table is that delimiter row,
+colons set per-column alignment. The *grid* half of that parse
+(`parseTableText`) is shared with the live panel's narration renderer, which
+draws tables too but with its own, smaller inline vocabulary and its own copy
+of the CSS cancellations below. **The parsing rules in the rest of this section
+are the shared half** and hold on both pages; the rendering ones do not.
+What makes it a table is that delimiter row,
 with a column count matching the header's: both are GFM's rules, and both are
 what keeps the pipe-prefixed prose that is *not* tabular (an ASCII diagram, a
 pasted shell pipeline) out of a bogus one-column table — such a run keeps the

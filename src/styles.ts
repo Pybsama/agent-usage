@@ -2347,7 +2347,7 @@ export const stylesheet = `
      the height of its own text. */
   .live-say-clip p { margin: 0; }
   .live-say-clip p + p, .live-say-clip ul, .live-say-clip pre,
-  .live-say-clip .say-h { margin: 3px 0 0; }
+  .live-say-clip .say-tablewrap, .live-say-clip .say-h { margin: 3px 0 0; }
   .live-say-clip ul { padding-left: 14px; }
   .live-say-clip li { margin: 0; }
   /* A HEADING IS A WEIGHT, NOT A SIZE. Six heading sizes inside an eight-line
@@ -2392,6 +2392,71 @@ export const stylesheet = `
   .live-say-clip pre.cut { border-bottom: 2px solid var(--accent); }
   .live-say-clip hr { border: 0; border-top: 1px solid var(--border);
     margin: 4px 0; }
+  /* A NARRATED TABLE. The wrapper scrolls, the table does not stretch: "width:
+     auto" keeps a two-column grid two columns wide instead of spreading it
+     across a panel row, and the horizontal scroller is the same exception
+     ".live-say-clip pre" takes — a clipped sentence must not grow a VERTICAL
+     scrollbar, but content that cannot be re-wrapped has to stay reachable.
+
+     SMALLER THAN THE SHEET'S OWN TABLE (11px against 12px) and tighter in the
+     cells, for the same reason the margins above are near-zero: this is one row
+     of a panel that draws several at once, not a report. */
+  /* A pipe run that is NOT a table, held preformatted so its columns still line
+     up — the panel's version of ".md-pipes", and the same reasoning: it is not
+     code, so it loses the fence's background and says so with a dashed border
+     instead. It inherits everything else from ".live-say-clip pre" above. */
+  .live-say-clip pre.say-pipes { background: none;
+    border: 1px dashed var(--border); overflow-wrap: normal; }
+  /* WITH ONE CAVEAT WHILE THE SENTENCE IS CLAMPED: the scrollbar sits at the
+     bottom of the wrapper, and ".live-say-clip.clamped" cuts in height — so on
+     a table taller than the depth the bar itself is below the cut. Shift-scroll
+     still reaches the overflow, and "▾ more" lifts the clamp and brings the bar
+     back; what is lost until then is the visible affordance, not the content. */
+  .live-say-clip .say-tablewrap { overflow-x: auto; }
+  /* "max-content" AND NOT THE SHEET'S "auto", and the difference is the panel's
+     width rather than a change of mind. "auto" beats the base "table { width:
+     100% }" and is enough in the sheet's wide card; in a 313px sentence column
+     it lets the table squeeze BELOW its natural width — the browser spends the
+     last 12.7px hyphen-breaking one cell, and that row grows from 21.2px to
+     37.4px, so the reader gets a band of empty table whose cause is off-screen
+     to the right. "max-content" pins the natural width and lets the wrapper
+     scroll instead. A narrow table is still not stretched — not because
+     max-content is clamped to the container (it is NOT; that is
+     "fit-content()", and if it were, the 474px-in-313px scroller this rule
+     exists for could not happen), but because a narrow table's natural width is
+     simply smaller than the column. */
+  .live-say-clip .say-table { border-collapse: collapse; font-size: 11px;
+    width: max-content; margin: 0; }
+  /* 'overflow-wrap: normal' AGAINST '.live-say''s 'anywhere', and on this panel
+     it is the difference between a table and a puzzle: the sentence line breaks
+     mid-word on purpose (a 200-char path with no space in it would otherwise
+     push the row), and inherited into a cell that rule broke "69,326" across
+     two lines as "69,32 / 6". A number cut mid-digit is worse than a scrollbar.
+     The widths this was measured at are stated once, where they are produced:
+     the fixture comment in scripts/measure-live-row.ts. */
+  .live-say-clip .say-th, .live-say-clip .say-td { border: 1px solid var(--border);
+    padding: 2px 6px; text-align: left; vertical-align: top;
+    overflow-wrap: normal; }
+  /* THE BASE 'th' RULE IS UNDONE HERE, the same four declarations the sheet's
+     own '.md-th' undoes and for the same reason: this cell holds the model's
+     own words. The base rule is for the dashboard's SORTABLE tables — it
+     uppercases, tints, letter-spaces and makes the header unselectable — and it
+     rendered a narrated "Area" as "AREA" and a header's code span with it.
+
+     NO 'font-size' CANCEL, and that is luck rather than design: the base 'th'
+     is 11px, which is what '.say-table' sets anyway. The sheet's own '.md-th'
+     DOES re-declare it, because that table is 12px. Move this one off 11px and
+     the header silently stays behind. */
+  .live-say-clip .say-th { font-weight: 600; background: var(--panel2);
+    white-space: nowrap; color: inherit; text-transform: none;
+    letter-spacing: normal; user-select: auto; }
+  /* NOT A CONTROL, exactly as in the sheet: the base rules give 'th' a pointer
+     cursor and 'tbody tr' a hover highlight because those tables sort and
+     navigate. This one is text inside a sentence. */
+  .live-say-clip .say-th, .live-say-clip .say-table tbody tr { cursor: default; }
+  .live-say-clip .say-table tbody tr:hover { background: none; }
+  .live-say-clip .say-al-c { text-align: center; }
+  .live-say-clip .say-al-r { text-align: right; }
   /* A LINK'S LABEL, WHICH IS NOT A LINK. 13.6% of drawn messages carry
      "[text](url)", so leaving the syntax raw is debris — but a panel polling
      every 10 seconds is not a place for model-authored click targets. The label
@@ -2603,7 +2668,7 @@ export const stylesheet = `
   .live-plan-coord { flex: 0 0 auto; white-space: nowrap; }
   .live-plan-coord::before { content: "· "; }
   /* Tighter than the parent line it hangs under: six of these must not cost
-     more vertical space than the six sessions above them. */
+     more vertical space than the sessions above them. */
   .live-krow { padding: 2px 6px; }
   /* A running agent carries the same accent as a working session — it is often
      the reason the parent reads working at all — with its own small dot; one
@@ -3996,7 +4061,10 @@ export const stylesheet = `
        Main no longer gets the whole 357px line: at 393px it grows into
        293.3-310.4px, and 2 of the corpus's 6 titles that fitted before now
        ellipsise. A four-digit cost widens the rail to 68.6px and narrows main to
-       280.4px, and it is 4 of 6. An accepted trade — a truncated title is the
+       280.4px, and it is 4 of 6. (Those two counts are OF THE CORPUS AS IT WAS
+       — six sessions; it has eight now, and the counts were not re-measured
+       when it grew. The pixel figures beside them are properties of the layout
+       and do not depend on it.) An accepted trade — a truncated title is the
        designed elastic behaviour of that cell (the harness reports it and never
        counts it as a defect), ~21.5px of height on every row is not.
        AND ITS OWN "padding/margin" PAIR IS RE-CUT to this block's 8px row

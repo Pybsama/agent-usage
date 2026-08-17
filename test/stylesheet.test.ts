@@ -1160,6 +1160,107 @@ describe("a markdown table cancels the data tables' bare-element rules", () => {
   });
 });
 
+/**
+ * THE SAME CANCELLATIONS, ONE PANEL OVER — the live panel's narrated table.
+ *
+ * A SECOND SUITE AND NOT A LOOP OVER TWO PREFIXES, because the two tables do not
+ * cancel the same set: `.say-th` cancels the bare `th` rules exactly as `.md-th`
+ * does, and `.say-td` additionally has to cancel `.live-say`'s own
+ * `overflow-wrap: anywhere`, which `.md` sets too but at a width where it never
+ * bit. Each was found by LOADING THE PAGE, and the extra one is the sharpest
+ * argument for this file existing: with `anywhere` inherited into a cell, the
+ * table did not look broken — it looked NARROWER, because "69,326" had been
+ * broken across two lines to make it fit.
+ */
+describe("a narrated table cancels the panel's own rules too", () => {
+  const rules = [...RULES.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+    sel: m[1]!.trim(),
+    body: m[2]!,
+  }));
+  const declared = (selHas: (sel: string) => boolean, decl: RegExp) =>
+    rules.some((r) => selHas(r.sel) && decl.test(r.body));
+  /** Whole class names — `.say-table` must not be satisfied by `.say-tablewrap`. */
+  const sel = (cls: string) => (s: string) => new RegExp(`\\${cls}\\b(?!-)`).test(s);
+
+  test("a cell wraps at spaces, not mid-number", () => {
+    // Measured over CDP on the 393px phone arm; the widths are stated once, in
+    // scripts/measure-live-row.ts's fixture comment, which is where they are
+    // produced.
+    expect(declared(sel(".say-td"), /overflow-wrap:\s*normal/)).toBe(true);
+    expect(declared(sel(".say-th"), /overflow-wrap:\s*normal/)).toBe(true);
+  });
+
+  test("the header's size does not silently fall back to the base th's", () => {
+    // THE ONE CANCELLATION `.say-th` DOES NOT MAKE, and it holds by coincidence
+    // rather than by design: the base `th` sets a size of its own, and `.say-th`
+    // only escapes it because `.say-table` happens to set the same number. The
+    // sheet's own `.md-th` DOES re-declare it, because that table is 12px. So
+    // this is not a style assertion — it is the guard on a comment, in the file
+    // `tsc` cannot see: move the panel's table off the base size and the header
+    // stays behind, with every other test in this suite green.
+    const px = (selHas: (s: string) => boolean): number => {
+      const rule = rules.find((r) => selHas(r.sel) && /font-size/.test(r.body));
+      return Number(/font-size:\s*([\d.]+)px/.exec(rule?.body ?? "")?.[1] ?? NaN);
+    };
+    // The bare-element rule: a selector that is `th` alone, with no class on it.
+    const baseTh = px((s) => /^th$/.test(s.trim()));
+    const sayTable = px(sel(".say-table"));
+    expect(Number.isFinite(baseTh)).toBe(true);
+    expect(sayTable === baseTh || declared(sel(".say-th"), /font-size/)).toBe(true);
+  });
+
+  test("the header prints the model's own case, and stays selectable", () => {
+    expect(declared(sel(".say-th"), /text-transform:\s*none/)).toBe(true);
+    expect(declared(sel(".say-th"), /color:\s*inherit/)).toBe(true);
+    expect(declared(sel(".say-th"), /user-select:\s*auto/)).toBe(true);
+  });
+
+  test("the table sizes to its content and the wrapper is what scrolls", () => {
+    // `max-content`, not the `.md-table` suite's `auto`: both beat the base
+    // `table { width: 100% }`, but `auto` also lets a table SHRINK below its
+    // natural width, which in a 313px sentence column costs one hyphen-broken
+    // cell and 16px of empty band on that row. Measured over CDP on the phone
+    // arm — see scripts/measure-live-row.ts's fixture comment.
+    expect(declared(sel(".say-table"), /width:\s*max-content/)).toBe(true);
+    expect(declared(sel(".say-tablewrap"), /overflow-x:\s*auto/)).toBe(true);
+  });
+
+  test("a non-grid pipe run is not dressed as a code block", () => {
+    // THE WHOLE RULE WAS DELETABLE with every suite in the repo green, which is
+    // the failure mode this file exists for: `pre.say-pipes` would fall back to
+    // `.live-say-clip pre`, take the fence's panel background, lose the dashed
+    // border — and a narrated ASCII diagram would be indistinguishable from
+    // code the model fenced on purpose. That distinction is the only reason the
+    // class exists.
+    expect(declared(sel(".say-pipes"), /background:\s*none/)).toBe(true);
+    expect(declared(sel(".say-pipes"), /border:\s*1px dashed/)).toBe(true);
+    expect(declared(sel(".say-pipes"), /overflow-wrap:\s*normal/)).toBe(true);
+  });
+
+  test("the table's block spacing is the panel's shared one", () => {
+    // `.say-tablewrap` was moved INTO the shared `margin: 3px 0 0` list rather
+    // than copying the literal, so a later tune of that 3px carries it. The
+    // move also made the declaration droppable by an edit to a selector list
+    // three screens away, which is what this pins.
+    expect(declared(sel(".say-tablewrap"), /margin:\s*3px 0 0/)).toBe(true);
+  });
+
+  test("neither the header nor a row claims to be a control", () => {
+    expect(declared(sel(".say-th"), /cursor:\s*default/)).toBe(true);
+    // THE ROW HALF, pinned separately — dropping `.say-table tbody tr` from the
+    // cursor rule leaves the header's assertion above green while every
+    // narrated row regains the sortable-table pointer. The `.md-table` suite
+    // guards its own copy of this the same way.
+    expect(
+      declared(
+        (s) => sel(".say-table")(s) && s.includes("tbody tr") && !s.includes(":hover"),
+        /cursor:\s*default/,
+      ),
+    ).toBe(true);
+    expect(declared((s) => s.includes(".say-table tbody tr:hover"), /background:\s*none/)).toBe(true);
+  });
+});
+
 describe("the plan pill inks clear the text contrast floor in BOTH themes", () => {
   // WHY THIS IS A TEST AND NOT A COMMENT. The sheet's contrast claims have been
   // measured by hand and written down beside the value, and a hand measurement

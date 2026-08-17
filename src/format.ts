@@ -1634,6 +1634,18 @@ export interface MdTableGrid {
 }
 
 /**
+ * THE SAME GRID ONE STEP EARLIER: cells as raw source text, before any inline
+ * parse. `parseTableText` builds it and `parseTable` maps it into the shape
+ * above; the padding guarantee documented there is this one's, since it is
+ * where the rows are squared off. See `parseTableText` for why the split.
+ */
+export interface MdTableText {
+  head: string[];
+  rows: string[][];
+  align: MdAlign[];
+}
+
+/**
  * A URL, balancing ONE level of parentheses.
  *
  * For `https://en.wikipedia.org/wiki/Fold_(higher-order_function)`, which a flat
@@ -1741,8 +1753,19 @@ const MD_BULLET = /^\s*[-*+]\s+(.*)$/;
 const MD_ORDERED = /^\s*(\d+)[.)]\s+(.*)$/;
 /** A thematic break: a line that is nothing but three or more `-`, `*` or `_`. */
 const MD_HR = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
-/** A table row, recognised by the leading pipe agent tables are always written with. */
-const MD_TABLE = /^\s*\|/;
+/**
+ * A table row, recognised by the leading pipe agent tables are always written
+ * with.
+ *
+ * EXPORTED BECAUSE TWO COLLECTORS FEED ONE PARSER. This file's own
+ * `parseMarkdown` and the live panel's `liveProseFragment` each gather the run
+ * they hand to `parseTableText`, and a second copy of this literal would decide
+ * which lines reach the shared half — so widening it (GFM allows a table with
+ * no leading pipe; the pipe here is a corpus assumption, not a rule) would fix
+ * one page and silently leave the other mashing its tables onto one line.
+ * Stateless without `/g`, so sharing the object is safe.
+ */
+export const MD_TABLE = /^\s*\|/;
 /** A delimiter cell: `-`, `--`, `:-`, `-:`, `:-:`. At least one dash, as GFM requires. */
 const MD_DELIM_CELL = /^:?-+:?$/;
 
@@ -1843,6 +1866,30 @@ function splitRow(line: string): string[] {
  * preformatted block they get today, so the fallback stays.
  */
 function parseTable(lines: readonly string[]): MdTableGrid | undefined {
+  const text = parseTableText(lines);
+  if (!text) return undefined;
+  return {
+    head: text.head.map((c) => parseInline(c)),
+    rows: text.rows.map((cells) => cells.map((c) => parseInline(c))),
+    align: text.align,
+  };
+}
+
+/**
+ * The same grid, one step earlier: cells as RAW TEXT rather than span runs.
+ *
+ * TWO RENDERERS SHARE THIS SHAPE AND NOT AN INLINE VOCABULARY. The sheet's
+ * report (`renderMarkdown`) parses cells with `parseInline`, which is this
+ * file's full inline grammar. The live panel's narration renderer has its own,
+ * deliberately smaller one (`liveProseInline` in liveview.ts) — a link there is
+ * a LABEL and never an anchor, on an unauthenticated route drawing another
+ * machine's output. Handing it span runs would either import that decision from
+ * here or force a second table parser beside this one, and the table half is
+ * where the corpus-measured edge cases live (escaped pipes, code-span
+ * over-splitting, the cell budget). So the shape splits at the cells and each
+ * renderer keeps its own inline half.
+ */
+export function parseTableText(lines: readonly string[]): MdTableText | undefined {
   if (lines.length < 2) return undefined;
   const head = splitRow(lines[0]!);
   const delim = splitRow(lines[1]!);
@@ -1879,16 +1926,16 @@ function parseTable(lines: readonly string[]): MdTableGrid | undefined {
   //
   // Scoped to overflow that is actually LOSSY: trailing empty cells (a row
   // written `| a | b ||`) truncate silently, since dropping "" deletes nothing.
-  const rows: MdSpan[][][] = [];
+  const rows: string[][] = [];
   for (const line of lines.slice(2)) {
     const cells = splitRow(line);
     if (cells.length > head.length && cells.slice(head.length).some((c) => c !== ""))
       return undefined;
     cells.length = Math.min(cells.length, head.length);
     while (cells.length < head.length) cells.push("");
-    rows.push(cells.map((c) => parseInline(c)));
+    rows.push(cells);
   }
-  return { head: head.map((c) => parseInline(c)), rows, align };
+  return { head, rows, align };
 }
 
 /**

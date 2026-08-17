@@ -330,7 +330,7 @@ wire-line `grep` guards exercised by re-running it on a real machine.
 `bun test` never renders the stylesheet, so no suite here can tell you that a
 row clips or that it grew two lines taller. **`scripts/measure-live-row.ts`** is
 where that is measured: headless Chrome over CDP against the *running*
-dashboard, a fixed six-session corpus shimmed into `/api/live`, and per-cell clip
+dashboard, a fixed eight-session corpus shimmed into `/api/live`, and per-cell clip
 verdicts plus per-block heights across five arms (three panel widths, a 560px
 viewport, and a 393x852 phone — the last two are also the only ones that count
 rows per phone screen, since only there is the viewport the scroll box). It is a

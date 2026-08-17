@@ -1722,7 +1722,7 @@ tracks as the desktop rail does** (read out of the sheet, not written down
 twice). It is a guard, not acceptance.
 
 Acceptance for the live row itself is `scripts/measure-live-row.ts`: headless
-Chrome over CDP against the **running** dashboard, a fixed **six-session** corpus
+Chrome over CDP against the **running** dashboard, a fixed **eight-session** corpus
 injected by shimming `fetch` for `/api/live`, and a per-cell
 `scrollWidth > clientWidth` check at three panel widths (560/780/1006, pinned by
 writing the `splitRowTop` pref), a 560px viewport (where the split is inert
