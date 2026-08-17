@@ -276,8 +276,8 @@ PRs", and this one says *which plan* they belonged to.
 
 *A row* is identity on the left (status dot, title, description, slug, repos, the
 plan's slate size, how long ago, the mimir reader link), the **leg timeline** in the
-middle, and five metrics on the right — PRs landed, max review rounds, findings,
-cost, active hours. The **rounds cell says three things at once**. `4 +10` — the
+middle, and six metrics on the right — PRs landed, max review rounds, findings,
+rework, cost, active hours. The **rounds cell says three things at once**. `4 +10` — the
 corpus's worst row, `muninn-share-summary` — is a worst merge of four rounds and ten
 *extra* review waves across the plan besides: `reworkRounds`, the sum of (rounds − 1)
 over its merges. Between them sits the mark that says where the big number came from
@@ -298,26 +298,100 @@ real `<img alt>` has. So a labelled cell hides *every* glyph and the label is al
 is left to announce. Both ride with the label and only with it: a plain `4` stays a
 plain div with a bare text node, since hiding that would take the number away from a
 listener and put nothing in its place.
+
+The **rework cell** is the same question asked of the money: what this plan's
+review-and-fix dispatches cost per dollar of build dispatch — `5.5×` — read from each
+subagent's Task label rather than its agent type, because `general-purpose` was the
+implementer, the reviewer and the scout depending on the month (`src/rework.ts`, whose
+header carries the classifier's hand-checked accuracy). It has **six faces, each a
+different claim** (counts re-derived over the served payload 2026-08-18, 185 rows):
+
+| cell | when | rows |
+|---|---|---|
+| `5.5×` | at least **$10** of labelled build spend to divide by | 54 |
+| `<0.1×` | a real ratio under a tenth — never a broken-looking `0.0×` | 1 |
+| `$61.00` | rework, but no denominator: the building carried no label, or under $10 of it did | 59 |
+| `0×` | **typed** dispatches were read and **none** was review or fix | 4 |
+| `—` | nothing was dispatched at all, or only unlabelled dispatches were | 29 |
+| `—` | a backlog row, like every other cell on it | 38 |
+
+**The cell and the order gate on TYPED dispatch**, not on dispatch — the five classes a
+label actually placed, `dispatchedUSD` minus the unlabelled residual. `src/rework.ts`
+measures that residual as holding builds and reviews alike ($1,256 over 894 dispatches,
+each identifiable only to a reader who knows the campaign), so `0×` on a row whose only
+dispatches are unlabelled would assert "this plan did not rework" exactly where the
+classifier cannot tell. Six of the ten rows that printed `0×` before this rule were that
+row — `huginn-employer-wiki-followup-2026-05` is $33.33 unlabelled and $0 of anything else —
+and they now print `—` and sort off the ladder with the rest of the unknowns. *The bar
+in the opened row keeps the wider gate*: it shows money rather than a claim about money,
+and unlabelled money is money, so a row whose cell says `—` still gets a one-slice bar.
+
+The `$10` floor is measured rather than chosen: `muninn-architecture-review-2026-06` has
+**$9.12 of rework against $0.23** of anything a label calls building, and a floorless
+reading printed **~40×** — the largest number on the page, on a plan that barely built.
+Two states in the code no corpus row reaches today: at least $10 of build *and* zero
+rework, and a rework under half a cent (which would otherwise print `<0.1×` with a
+denominator and `$0.00` without one). Both print `0×`, never `0.0×`. **The main loop is
+on neither side of the ratio** — it plans, applies fixes itself and writes prose in one
+undifferentiated stream, and it is the largest single slice of the money on these
+sessions — so it is carried as its own number and shown on the bar below. The cell turns
+warn-coloured at 2× **on the tenth it prints** — a raw 1.96 prints `2.0×` and is hot; a
+raw 1.94 prints `1.9×` and is not — which is the same `isHotRework` the `2× rework
+spend` chip selects on, so the coloured rows and the selected rows cannot come apart.
+
 Clicking the row opens the detail in place: the **legs** table (one
 row per session, with the handover or the parallel note on its own annotated row, and
 each leg's title a link to that session's drill-down — reachable only through the
 campaign card before, so a plan that ran no campaign named its sessions and offered no
-way in), the **merges** table (PR, subject, leg, rounds, findings, flags), the plan's
-**slate** beside what landed, the **dispatch census**, which covers the plan's
-merge-bearing legs only and says so in its heading, and — on a plan worked by a
-campaign — the **campaign card** of each such leg. Rows are ordered
+way in), the **merges** table (PR, subject, leg, rounds, findings, flags — a merge that
+took two rounds or more carries the same warn ink its tick has on the axis, so the row
+that ranks a plan on its worst merge also says *which* merge), the plan's **slate**
+beside what landed, the **build vs. rework bar**, the **dispatch census**, which covers
+the plan's merge-bearing legs only and says so in its heading, and — on a plan worked by
+a campaign — the **campaign card** of each such leg.
+
+*The bar is the arithmetic behind the cell*: one stacked bar of the plan's whole spend,
+every class at full width, with the two slices nobody may fold into the ratio drawn
+just as wide as the rest — `unlabelled` (dispatched, but the label does not say what
+for) and `main loop`. Both are the same neutral ink, the unlabelled one hatched and
+lighter, because neither is a category; drawing them short, or leaving them off, would
+make the bar agree with the ratio by omission. **The hatch is theme-aware**: white
+stripes lift the slice off a dark track and bury it on a light one (measured flat vs.
+striped against the bar's own track — dark 1.775 → 2.223, light 1.558 → **1.275**), so
+the light theme redraws the same texture in black at .28, which puts it back above the
+flat ink at 1.748. A **segment's tooltip is dollars of
+dollars, never the share its width already draws** — this page renders no percentage it
+derives, tooltips included — and the sentence under the legend states the ratio's own
+denominator in one of three forms: the quotient with both dollar figures, "against
+$5.00 of labelled build spend — under the $10 floor", or "no dispatch here was labelled
+as building". There is no bar under a row that dispatched
+nothing — but there *is* one under a row whose dispatches were all unlabelled, whose
+cell says `—`: the bar's gate is `dispatchedUSD` and the cell's is `hasTypedDispatch`,
+because a bar may show unlabelled money and a cell may not make a claim out of it. A bar
+of one main-loop segment is not a breakdown of anything, which is what the wider gate
+still excludes.
+
+Rows are ordered
 most-recently-worked first with the backlog in its own tier at the bottom, ordered by
 the plan file's mtime — the only "recent" a plan nothing has run has.
 
 *The sort row* sits under the filter bar in the same chip vocabulary, and answers the
 other half of the question the chips ask: they choose **which** rows are shown, it
-chooses **what order** they are shown in, and the two are independent. Five orders —
-`recent` (the default), `review rounds`, `findings`, `cost`, `active time` — every one
+chooses **what order** they are shown in, and the two are independent. Six orders —
+`recent` (the default), `review rounds`, `rework spend`, `findings`, `cost`,
+`active time` — every one
 of them highest-first and tie-broken by recency, so the second-order arrangement is
 the one the reader already knows. `review rounds` ranks on the pair the rounds cell
 prints, worst merge first and the extra waves second (`maxRounds * 100 + reworkRounds`;
 measured on the corpus 2026-08-17, the largest `reworkRounds` is 10 against a largest
-`maxRounds` of 4, so the second term cannot overflow the first). **A row the chosen
+`maxRounds` of 4, so the second term cannot overflow the first). `rework spend` ranks on
+the **money, not the ratio** — $2 of rework against $1 of build is 2× and $600 against
+$400 is 1.5×, and the reader pressing it is looking for where the money went; the ratio
+is what the cell says. Its three tiers come from the same `hasTypedDispatch` call the cell
+gates on, so a row whose cell prints `0×` ranks 0 and a row printing `—` is off the
+ladder — the cell and the order cannot disagree about a row. Measured on the served
+payload 2026-08-18: 118 rows ranked (descending, recomputed from the payload and equal
+to the DOM order), 4 of them at 0, then 67 unrankable. **A row the chosen
 number cannot speak for sorts to the bottom, not to zero** — "this plan reworked a
 lot", "it did not" and "we cannot tell" are three tiers, so a plan that merged and had
 nothing found ranks above the backlog rows, which have nothing to have found. Pressing
@@ -330,7 +404,7 @@ means what it meant — and an unknown key falls back to `recent` rather than bl
 the page. The **first `sort=` with a value** decides, valid or not (a bare `sort` with
 no value is skipped), so a duplicated param cannot resolve two ways depending on whether
 the first one is spelled right; pressing `recent` on such a hash rewrites it, which is
-the only way a reader can get rid of a param the page is already ignoring. The five chips
+the only way a reader can get rid of a param the page is already ignoring. The six chips
 are `aria-pressed` buttons inside a `role="group" aria-label="sort"`, exactly one of them
 pressed — **not** a `radiogroup`:
 that role promises the group is one tab stop with Left/Right moving and selecting
@@ -486,7 +560,16 @@ post-standardization rows only, which leaves it matching nothing on today's corp
 bar drops it. The two `rounds` chips count **stated** rounds only — merges whose count
 comes from the orchestrator's own round labels — because the clustered `~` estimate has
 never been checked against a hand count and a filter chip would imply a precision it does
-not have (it returned 22 rows for "2+ rounds", 11 of them on the estimate alone).
+not have (it returned 22 rows for "2+ rounds", 11 of them on the estimate alone). Beside
+them, **`2× rework spend`** asks the same question of the money — rows whose dispatched
+review-and-fix spend is at least twice their dispatched build spend, the reading the
+rework cell colours warn — and it selects **~20** of the 185 corpus rows (20 on
+2026-08-18; the number moves hourly, and this campaign's own plan row crossed 2× while
+the PR was under review). They are not the same rows as the count chips: a plan can pass
+every merge in one round and still have spent three dollars reviewing per dollar
+building. Only a row with at least $10 of labelled build spend can qualify, so
+`muninn-architecture-review-2026-06`'s $9.12 of rework against $0.23 of build — a
+floorless ~40× — is not in it.
 
 Each chip carries the count of rows **it** would leave *given the other groups'
 selection* — its own group is deliberately left out of that base, or every unpressed chip
@@ -520,13 +603,31 @@ offers no clear button and the next real press still pushes. Rows are **hidden, 
 rebuilt**, so filtering keeps an opened row open and does not repaint 177 timelines.
 
 On a phone each group becomes one horizontally scrolling line (measured at 360px on the
-real corpus, 31 chips over 6 groups: the wrapped bar is 391px tall and pushes the first
-plan row to 1052px, one line per group is 183px and 844px, and the page's own
-`scrollWidth` stays at 360). Each group's sideways offset is carried across the bar's
+real corpus: the wrapped bar is 391px tall and pushes the first plan row to 1052px, one
+line per group is 183px and 844px, and the page's own `scrollWidth` stays at 360 — the
+two bar heights were measured at 31 chips; it is **33 over 6 groups** on 2026-08-18,
+status 7, shape 7, review 5, activity 4, repo 8, host 2, and the one-line bar is still
+183px with the first row still at 844px). Each group's sideways offset is carried across the bar's
 rebuild by group key — the rebuild hands back a node scrolled to 0, and the focus restore
 that used to hide that is not something a touch tap triggers. The **clear** button's row is
 always in the bar and only sometimes holds the button, so pressing the first chip does not
 move the page under the cursor doing the pressing (bar height 183px either way, measured).
+
+*The sixth metric cell costs the phone one wrapped line per row and nothing above the
+fold.* The metric block is `flex-wrap: wrap` with `min-width: 52px` cells and a 12px
+gap, and at 360px it is 310px wide — so five cells (318.5px natural, the cost cell
+running 62.5px on a four-figure sum) **already** wrapped on 62 of 185 rows before this
+cell existed. Measured over CDP at 360px, five cells against six, **matched by slug over
+all 185 rows**: the first plan row still starts at **844px**, 62 row headers are
+unchanged to the hundredth of a pixel, and the other 123 — the ones still on one line —
+each grow by exactly **48.75px** as their metric block goes 36.8px → 85.5px. That is the
+whole page delta and it reconciles to the pixel: 123 × 48.75 = 5,996.25 ≈ the 5,996px integer scroll delta, and the page goes
+64,885px → 70,881px (+9.2%). `scrollWidth` stays 360 = `innerWidth` in both — no
+horizontal scroll. The wrap it produces is 4 cells over 2 rather than the 4-over-1 the
+widest rows already had. (An earlier draft read "the row header is still 388px tall in
+both" — that compared the *first* row of each page, and the first row is not the same
+plan on both, so it was 361.5 against 388.0. Per-slug is the comparison that means
+anything.)
 
 *A tooltip on every derived number, from one glossary.* `planGlossary()` in
 `src/plansview.ts` is the single source for what each number means, and every site that

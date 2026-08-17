@@ -38,6 +38,17 @@ import { renderCampaignCard } from "./campaigncard";
 import { formatDurationMinutes, formatRelative, formatTokens, formatUsd, ymd } from "./format";
 import { el, projectLabel } from "./liveview";
 import type { PlanLeg, PlanRollupPr, PlanRollupRow, PlansPayload } from "./plans";
+// A VALUE import, and browser-safe on purpose: `rework.ts` value-imports only
+// `plans.ts` (one regex), so nothing `bun:sqlite`-shaped rides in with it. The
+// cell, the sort key and the chip all read the split through these two, which is
+// what keeps them from disagreeing about the same row.
+import {
+  CENT_USD,
+  RATIO_MIN_BUILD_USD,
+  dispatchedUSD,
+  hasTypedDispatch,
+  reworkReading,
+} from "./rework";
 import { errorText, getJSON } from "./webshared";
 
 // ----------------------------------------------------------------- the geometry
@@ -369,6 +380,7 @@ export function sortPlanRows(rows: readonly PlanRollupRow[]): PlanRollupRow[] {
 export const PLAN_SORTS = [
   { key: "recent", label: "recent" },
   { key: "rounds", label: "review rounds" },
+  { key: "rework", label: "rework spend" },
   { key: "findings", label: "findings" },
   { key: "cost", label: "cost" },
   { key: "active", label: "active time" },
@@ -410,6 +422,10 @@ export function isPlanSortKey(value: string): value is PlanSortKey {
  *    is above the plans nothing has executed.
  *  - `cost` and `active`: both cells key off `legs.length`, the same gate this
  *    does, so their `—` and this key's null agree row for row.
+ *  - `rework`: the cell and this key call the SAME `hasTypedDispatch` on the
+ *    same split, so they cannot drift — a `0×` cell ranks 0 and a `—` cell is
+ *    unrankable, and `test/plansview.test.ts` asserts the pair rather than each
+ *    side's own arithmetic.
  *
  * It is `merges` versus `legs.length` that opens the `findings` gap, and the gap
  * is wide: measured on the production corpus 2026-08-18 (185 rows), 38 rows have
@@ -421,6 +437,14 @@ export function planSortValue(row: PlanRollupRow, key: PlanSortKey): number | nu
   switch (key) {
     case "rounds":
       return row.maxRounds ? row.maxRounds * 100 + row.reworkRounds : null;
+    // THE MONEY, NOT THE RATIO: $2 against $1 outranks $600 against $400 on the
+    // quotient, and a reader choosing this order is looking for where the money
+    // went. The ratio is what the CELL says; the order is the size. The tiers
+    // come from `hasTypedDispatch` — the cell's own gate, so the ladder and the
+    // cell cannot disagree about which tier a row is in; `typedUSD` says what
+    // the three are.
+    case "rework":
+      return hasTypedDispatch(row.rework) ? row.rework.reworkUSD : null;
     case "findings":
       return row.merges ? row.findings : null;
     case "cost":
@@ -669,6 +693,28 @@ export function planFacetGroups(rows: readonly PlanRollupRow[]): PlanFacetGroup[
   fixed("review", "review", [
     { key: "review:r2", label: "2+ rounds", test: (r) => labelledRounds(r) >= 2, note: ROUNDS_NOTE },
     { key: "review:r3", label: "3+ rounds", test: (r) => labelledRounds(r) >= 3, note: ROUNDS_NOTE },
+    // THE SPEND CHIP, beside the two count chips — the same question asked of
+    // the money instead of the waves, and they do not select the same rows: a
+    // plan can pass every PR in one round and still have spent three dollars
+    // reviewing per dollar building, which is the shape that says the code was
+    // hard to get right rather than that the process was slow.
+    //
+    // THE PREDICATE IS `isHotRework`, shared with the cell's warn ink, and it
+    // reads the tenth the cell PRINTS — see there. The rows with rework and no
+    // build spend are real and often large; they are excluded rather than
+    // ranked, and they are on the page as their own dollar figure in the cell,
+    // not as a ratio this chip could rank.
+    {
+      key: "review:rework2",
+      label: "2× rework spend",
+      test: (r) => isHotRework(r),
+      note:
+        "Rows whose dispatched review-and-fix spend is at least 2.0× their dispatched build " +
+        "spend, judged on the tenth the cell prints — a raw 1.96 prints 2.0× and qualifies. " +
+        `Only rows with at least $${RATIO_MIN_BUILD_USD} of labelled build spend can qualify — on the rest ` +
+        "the building happened in the main loop, which carries no label, and there is no " +
+        "denominator to divide by rather than a small one.",
+    },
     // THE ALARM CHIP CARRIES THE PAGE'S OWN GATE. `preStandard` means a missing
     // review line is no data rather than a violation, and a chip that ignored
     // that would hand the reader a list of "silently unreviewed" plans the rows
@@ -955,6 +1001,7 @@ export type PlanTerm =
   | "cost"
   | "rounds"
   | "reworkRounds"
+  | "rework"
   | "sort"
   | "active"
   | "silent"
@@ -1067,11 +1114,29 @@ export function planGlossary(
       "(rounds − 1) over them. The big number is the worst single merge; this is how much of " +
       "that there was. One PR reviewed four times and four PRs reviewed twice both read as " +
       '"4" alone, and they are not the same problem.',
+    rework:
+      "How much of this plan's DISPATCHED spend went to reviewing and fixing, per dollar " +
+      "spent building — read mostly from what each subagent was sent to do (its Task label), " +
+      "because `general-purpose` was the implementer, the reviewer and the scout depending on " +
+      "the month; the agent type only breaks ties the label leaves open (an unlabelled " +
+      "opus-finder is a review, an unlabelled Explore is a scout — a label always wins). " +
+      `Shown as a ratio only where there is at least $${RATIO_MIN_BUILD_USD} ` +
+      "of labelled build spend to divide by; otherwise the rework dollars alone. " +
+      "THE MAIN LOOP IS ON NEITHER SIDE: it plans, applies fixes itself and writes prose in " +
+      "one stream, it is the largest single slice of the money on these sessions, and nothing " +
+      "in the data separates it — so a ratio that swallowed it would be deciding the answer " +
+      "by assumption. Open a row to see the whole split, main loop included. " +
+      "HAND-CHECKED on a 48-label sample: which side a labelled dispatch falls on was right " +
+      "45 times; which HALF of rework it is (review or fix) was not, so the two are only ever " +
+      "added together. Unlabelled dispatches are counted apart and never divided by, and a " +
+      "plan whose dispatches were ALL unlabelled shows — rather than 0×: nothing here " +
+      "can tell whether it reworked.",
     sort:
       "Which number puts the rows in order. The chips above choose WHICH plans are shown; " +
       "this chooses the order they are shown in, and the two are independent. Every order is " +
       "highest-first and falls back to most-recent. A plan the chosen number cannot speak " +
-      "for — no rounds read, nothing executed — sorts to the bottom rather than to zero. " +
+      "for — no rounds read, no dispatch to call rework, nothing executed — sorts to the " +
+      "bottom rather than to zero. " +
       "Ordering by review rounds ranks on the same number the rounds cell prints, estimates " +
       'included, so a "~" row is ranked on a clustered guess: the cell says which.',
     active:
@@ -1257,6 +1322,83 @@ function metric(
     el("div", { class: `pl-m${cls ? ` ${cls}` : ""}` }, v, el("div", { class: "pl-m-l" }, label)),
     definition,
   );
+}
+
+/**
+ * A rework ratio as this page draws it — `5.5×`, `<0.1×`, `0×`.
+ *
+ * ONE FUNCTION FOR THE CELL AND THE SENTENCE, which state the same quotient a
+ * few pixels apart: two `toFixed(1)` calls are two answers waiting to disagree
+ * about a boundary.
+ *
+ * `<0.1×` UNDER A TENTH, never a broken-looking `0.0×` in a column whose other
+ * rows say `5.5×` (measured 2026-08-18: `claude-usage-drilldown-layout-v2`,
+ * $0.93 of review against $130.42 of build — 0.0071). A TRUE ZERO is `0×` and
+ * not `0.0×` either: a decimal place on a zero suggests the rounded-down small
+ * number `<0.1×` exists to keep separate.
+ */
+function ratioText(value: number): string {
+  if (value === 0) return "0×";
+  return value < 0.1 ? "<0.1×" : `${value.toFixed(1)}×`;
+}
+
+/**
+ * Is this row's rework at least 2× — the cell's warn ink AND the `2× rework
+ * spend` chip, which have to select the same rows.
+ *
+ * ON THE PRINTED TENTH, not the raw quotient. A row at 1.96 prints `2.0×`
+ * through `ratioText`, and reading the raw value here left the page showing a
+ * `2.0×` that was neither coloured nor in the chip — the page disagreeing with
+ * itself in a way a reader can see. What prints `2.0×` is hot; `1.9×` (1.94
+ * raw) is not. A null reading is excluded rather than ranked 0: no denominator
+ * worth dividing by is not "at least 2×".
+ */
+function isHotRework(row: PlanRollupRow): boolean {
+  const { value } = reworkReading(row.rework);
+  return value !== null && Number(value.toFixed(1)) >= 2;
+}
+
+/**
+ * The rework cell's face: `5.5×`, or the reason there is no ratio.
+ *
+ * EIGHT STATES (six faces — `docs/dashboard.md` folds the two `—` and the two
+ * `0×` reasons into one row each), and collapsing any two of them tells a lie the page is otherwise
+ * careful not to tell:
+ *
+ *   * a RATIO, where there was at least $10 of labelled build spend to divide by
+ *     (`RATIO_MIN_BUILD_USD` — see `reworkReading`, where the floor is measured);
+ *   * `<0.1×` for a real ratio under a tenth — see `ratioText`;
+ *   * `$61.00`, the rework spend ALONE, where there is rework but no denominator
+ *     (`thin-build`/`no-build`). This is not "no rework": measured on the
+ *     production corpus 2026-08-18, 59 of 185 rows are in this state — 49 with no
+ *     labelled build at all (it happened in the main loop, which carries no label)
+ *     and 10 with some, under the $10 floor. Printing `—` there would hide real money;
+ *   * `0×` where TYPED dispatches were read and none of them was review or fix —
+ *     whether or not there was a denominator. A measurement, and the one cell
+ *     value on this page that says a plan did not rework;
+ *   * `0×` again where the rework is under half a cent (`CENT_USD`): the same
+ *     claim by another route, since the alternatives are a `<0.1×` that says
+ *     there WAS rework and a `$0.00` that shows a dollar figure of nothing;
+ *   * `—` where nothing was dispatched at all, though the plan has legs: the
+ *     whole session was the main loop, so there is nothing here to split;
+ *   * `—` where every dispatch was UNLABELLED — see `typedUSD`, which carries
+ *     why that is not a `0×`;
+ *   * `—` on a backlog row, which reaches it through the SAME test — no legs, no
+ *     dispatches — which is why there is one branch for the three and not three.
+ *
+ * The gate is `hasTypedDispatch` and not `legs.length`, and it is the same call
+ * the `rework` sort key makes: the cell and the ladder answer "can this row be
+ * spoken for" with one function, so a row printing `0×` ranks 0 and a row
+ * printing `—` is unrankable, always.
+ *
+ * NO ARIA LABEL, unlike the rounds cell: every state here is read out correctly
+ * as written (`<` is announced "less than"), so a label could only restate it.
+ */
+function reworkText(row: PlanRollupRow): string {
+  if (!hasTypedDispatch(row.rework)) return "—";
+  const { value } = reworkReading(row.rework);
+  if (value !== null) return ratioText(value);
+  return row.rework.reworkUSD >= CENT_USD ? formatUsd(row.rework.reworkUSD) : "0×";
 }
 
 function timelineNode(row: PlanRollupRow, g: Record<PlanTerm, string>): HTMLElement {
@@ -1503,7 +1645,13 @@ function prsTable(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
         define(
           el(
             "td",
-            { class: "pl-r" },
+            // THE MERGE THAT CAME BACK gets the same warn ink its tick has on
+            // the axis above. Opening a row is how a reader gets from "this
+            // plan's worst merge took 4 rounds" to WHICH merge, and the table is
+            // in merge order — so without a mark the answer is found by reading
+            // every row of it. Two rounds and not three, the same step the axis
+            // takes: coming back once is the thing being pointed at.
+            { class: `pl-r${pr.rounds >= 2 ? " pl-hot-n" : ""}` },
             `${pr.rounds}${pr.roundsSource === "inferred" ? "~" : pr.roundsSource === "assumed" ? "?" : ""}`,
           ),
           g.rounds,
@@ -1647,6 +1795,112 @@ function slateNode(row: PlanRollupRow, g: Record<PlanTerm, string>): HTMLElement
   );
 }
 
+/**
+ * THE ROW'S REWORK NUMBER, TAKEN APART — a bar of every class of this plan's
+ * spend, in the disclosure where there is room to be audited.
+ *
+ * The cell in the header states a ratio; this is the arithmetic behind it, and
+ * the two slices nobody may fold into that ratio are on the bar at FULL WIDTH:
+ * `unlabelled` (dispatched, but the label does not say what for) and `main loop`
+ * (the orchestrating session, the largest slice on this corpus). Drawing them
+ * short, or leaving them off, would make the bar agree with the ratio by
+ * omission — and a reader who wants to argue with the number is exactly who this
+ * section is for.
+ *
+ * NULL WHEN NOTHING WAS DISPATCHED — `dispatchedUSD`, and THIS GATE IS WIDER
+ * THAN THE CELL'S ON PURPOSE. The cell asks `hasTypedDispatch`, because `0×` is
+ * a claim about what the dispatches were for and unlabelled money cannot support
+ * one; the bar only shows money, and unlabelled money is money. So a row whose
+ * dispatches were all unlabelled prints `—` in its cell and still gets a bar
+ * here — one slice, saying exactly what there is to say. A bar of one main-loop
+ * segment, on the other hand, is not a breakdown of anything.
+ */
+function reworkNode(row: PlanRollupRow, g: Record<PlanTerm, string>): HTMLElement | null {
+  const r = row.rework;
+  if (dispatchedUSD(r) === 0) return null;
+  const parts = [
+    { key: "build", label: "build", usd: r.buildUSD },
+    { key: "review", label: "review", usd: r.reviewUSD },
+    { key: "fix", label: "fix", usd: r.fixUSD },
+    { key: "planrev", label: "plan review", usd: r.planReviewUSD },
+    { key: "scout", label: "scout", usd: r.scoutUSD },
+    { key: "untyped", label: "unlabelled", usd: r.untypedUSD },
+    { key: "main", label: "main loop", usd: r.mainLoopUSD },
+  ].filter((p) => p.usd > 0);
+  const total = parts.reduce((a, p) => a + p.usd, 0);
+
+  const bar = el("div", { class: "pl-rw-bar" });
+  for (const p of parts) {
+    bar.append(
+      el("div", {
+        class: `pl-rw-seg pl-rw-${p.key}`,
+        // The width is the only place a share is allowed to exist on this page,
+        // and it exists as geometry rather than as a number a reader can quote.
+        style: `width:${((p.usd / total) * 100).toFixed(3)}%`,
+        // DOLLARS IN THE TOOLTIP, never the share the width already draws. This
+        // page prints no percentage anywhere, tooltips included
+        // (`test/plansview.test.ts` walks the text AND every `[title]`), because
+        // a rate here would sit one row away from the ledger's compliance
+        // counts, which may only be rendered as rates where an extraction
+        // precision was measured. The bar is a proportion drawn; the text stays
+        // money.
+        title: `${p.label} — ${formatUsd(p.usd)} of ${formatUsd(total)}`,
+      }),
+    );
+  }
+  const legend = el("div", { class: "pl-rw-legend" });
+  for (const p of parts) {
+    legend.append(
+      el(
+        "span",
+        { class: "pl-rw-key" },
+        el("i", { class: `pl-rw-sw pl-rw-${p.key}` }),
+        `${p.label} ${formatUsd(p.usd)}`,
+      ),
+    );
+  }
+  // THE SENTENCE STATES THE RATIO'S OWN DENOMINATOR, because `5.5×` with no
+  // dollars beside it is the kind of number that gets quoted without them — and
+  // the two cases with no ratio have to say WHICH of the two they are, since
+  // "under the floor" and "nothing was labelled as building at all" are
+  // different facts about a plan. `ratioText` is shared with the cell above, so
+  // the sentence cannot round the quotient differently from the number it
+  // explains.
+  const reading = reworkReading(r);
+  const verdict =
+    reading.value !== null
+      ? `${formatUsd(r.reworkUSD)} reviewing and fixing per ${formatUsd(r.buildUSD)} building — ` +
+        `${ratioText(reading.value)}.`
+      : reading.basis === "thin-build"
+        ? `${formatUsd(r.reworkUSD)} went to reviewing and fixing, against ${formatUsd(r.buildUSD)} ` +
+          `of labelled build spend — under the $${RATIO_MIN_BUILD_USD} floor this page needs before it ` +
+          "divides one by the other."
+        : `${formatUsd(r.reworkUSD)} went to reviewing and fixing. No dispatch here was labelled as ` +
+          "building, so there is no denominator: the building happened in the main loop" +
+          // ...OR IN A DISPATCH THAT DOES NOT SAY. On a row with unlabelled money the
+          // bare sentence names a place the building went, and the slice right above it
+          // is the other candidate — the same over-claim `typedUSD` exists to refuse.
+          (r.untypedUSD > 0 ? ", or in a dispatch whose label does not say." : ".");
+  // ...AND THE TAIL NAMES WHAT THE SENTENCE ACTUALLY STATED. On the two branches
+  // above that declined to state a ratio, "on neither side of that ratio" points
+  // at a number the reader was just told does not exist.
+  const side = reading.value !== null ? "that ratio" : "that split";
+  return el(
+    "div",
+    { class: "pl-sect" },
+    define(el("h3", {}, "Build vs. rework"), g.rework),
+    bar,
+    legend,
+    el(
+      "div",
+      { class: "pl-rw-note" },
+      `${verdict} The main loop (${formatUsd(r.mainLoopUSD)}) is on neither side of ${side} — it ` +
+        "plans, applies fixes itself and writes prose in one stream that nothing in the data " +
+        "separates.",
+    ),
+  );
+}
+
 function detailNode(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
   const { g } = ctx;
   const body = el("div", { class: "pl-body" });
@@ -1679,6 +1933,8 @@ function detailNode(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
   );
   const slate = slateNode(row, g);
   if (slate) body.append(slate);
+  const split = reworkNode(row, g);
+  if (split) body.append(split);
   // The census is the per-agent-type dispatch fold, and it covers the plan's
   // MERGE-BEARING legs alone (`censusScope`) — so it says which legs, always.
   if (row.census.length) {
@@ -1867,6 +2123,12 @@ function planRowNode(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
       roundsMark || row.reworkRounds > 0 ? roundsAria(row, roundsMark) : "",
     ),
     metric(row.findings ? String(row.findings) : "—", "findings", g.findings),
+    // THE REWORK CELL IS THE ROUNDS CELL'S QUESTION ASKED OF THE MONEY, and it
+    // is a sixth cell rather than a second number on `cost` because it is not a
+    // qualification of the cost: a plan can be cheap and mostly rework. The warn
+    // ink and the `2× rework spend` chip call one `isHotRework`, so the coloured
+    // rows and the selected rows cannot come apart.
+    metric(reworkText(row), "rework", g.rework, isHotRework(row) ? "pl-hot" : ""),
     metric(ran ? formatUsd(row.costUSD) : "—", "cost", g.cost),
     metric(planDuration(ran ? row.activeHours : null), "active", g.active),
   );

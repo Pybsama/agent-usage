@@ -3257,7 +3257,7 @@ export const stylesheet = `
 
   /* --- THE PLANS PAGE (#/plans, src/plansview.ts) ---------------------------
      One row per mimir plan file: identity on the left, the LEG TIMELINE in the
-     middle, five metrics on the right, and the detail tables underneath when a
+     middle, six metrics on the right, and the detail tables underneath when a
      row is opened. Every class here is prefixed ".pl-" so nothing in this
      section can reach a rule the overview or the pipeline page owns — the two
      pages share a header and nothing else.
@@ -3370,7 +3370,7 @@ export const stylesheet = `
   .pl-sortbar { margin-top: -4px; }
   /* ON A PHONE EACH GROUP IS ONE SCROLLING LINE, not several wrapped ones.
      Re-measured at 360px on the real corpus after the clear row was reserved
-     (31 chips over 6 groups, the bar's own height read off the page): wrapped
+     (33 chips over 6 groups on 2026-08-18, the bar's own height read off the page): wrapped
      it is 391px and the first plan row starts at 1052px — a reader who came to
      look at plans gets a screen and a half of controls first. One line per
      group is 183px and the first row starts at 844px, and the group with more
@@ -3540,6 +3540,85 @@ export const stylesheet = `
     font-size: 10px; font-weight: 600; color: var(--muted); margin-left: 3px;
     vertical-align: 1px;
   }
+  /* A number in an opened row's table that the row header called out — today
+     just the rounds cell of a merge that came back. Weight AND colour, because
+     the tables in a disclosure are dense and colour alone at .pl-table's 11.5px
+     is a hint. It marks the FIRST step of the axis's two-step ladder (>= 2,
+     where a tick turns warn); the axis takes a second step at >= 3 that this
+     does not, so a 3-round merge is marked here exactly as a 2-round one is. */
+  .pl-hot-n { color: var(--warn); font-weight: 600; }
+
+  /* --- BUILD VS. REWORK, in the opened row ---------------------------------
+     One stacked bar of this plan's whole spend. The colours are the page's
+     existing vocabulary and not a new palette: build takes the leg colour
+     (--plan-build, the same blue a build leg is drawn in on the axis above),
+     review and fix take the two warn/danger inks the rounds numbers already
+     use, and plan review takes the handover violet — a plan review IS the
+     purple half of this page, the design work rather than the diff work. The
+     two segments that may never be folded into the ratio are deliberately
+     COLOURLESS — one --muted at two opacities, since both are absences and only
+     one of them was even dispatched.
+
+     THE PROTOTYPE PAINTED THE UNLABELLED SLICE --border2, WHICH THIS SHEET DOES
+     NOT DEFINE. Rendered as --border it is 1.21:1 against the bar's own --panel2
+     (computed on the token values, dark; 1.25 light) and the slice was
+     INVISIBLE: on claude-usage-drilldown-layout-v2, $87.66 of unlabelled spend
+     — 27% of the bar's width — read as empty track beside the main loop's grey.
+     Drawing it at full width is the whole point, so it has to be seen. It is the
+     SAME ink as the main loop at a lower opacity (1.78:1 dark / 1.56 light
+     against the track, against the main loop's 2.51 / 2.08) plus the hatch this
+     sheet already uses for "this bar carries a second fact" — texture rather
+     than a hue, because unlabelled is not a category either.
+
+     THE GEOMETRY, one line each. 12px of height shows about 1.7 vertical repeats of
+     the 2px/5px hatch (its 135° period is ~7px tall) and still reads as a rule under the heading rather than as a
+     chart. The margin is 6px top and bottom, the sheet's block rhythm — it
+     shipped 6px 0 5px and the 5 was never tuned, so it is a 6. The legend's
+     4px/14px is a tight gap between wrapped lines and a wide one between
+     keys, so a wrapped legend reads as rows and not as a grid. The swatch is
+     9px against 10.5px text — under the cap height, so it reads as a key and
+     not as a bullet. */
+  .pl-rw-bar {
+    display: flex; height: 12px; border-radius: 3px; overflow: hidden;
+    background: var(--panel2); margin: 6px 0;
+  }
+  /* THE 2px FLOOR IS A LIE THE BAR TELLS ON PURPOSE: a share under 2px of the
+     bar's width draws AT 2px, so a $0.20 slice of a $900 plan is visible and
+     slightly over-wide. The widths still sum to 100%, so flex shrinks EVERY
+     segment a hair to absorb the extra (measured at 360px: 111.34px → 110.83px
+     on the largest slice; nothing is clipped). */
+  .pl-rw-seg { min-width: 2px; cursor: help; }
+  .pl-rw-build { background: var(--plan-build); }
+  .pl-rw-review { background: var(--warn); }
+  .pl-rw-fix { background: var(--danger); }
+  .pl-rw-planrev { background: var(--plan-hand); }
+  .pl-rw-scout { background: var(--plan-tick); }
+  .pl-rw-untyped {
+    background-color: var(--muted); opacity: .35;
+    background-image: repeating-linear-gradient(135deg,
+      rgba(255, 255, 255, .38) 0 2px, rgba(255, 255, 255, 0) 2px 5px);
+  }
+  /* THE HATCH SWAPS SIDES WITH THE THEME, because one hatch is not theme-aware
+     — white stripes lift a slice off a dark track and BURY it on a light one.
+     Measured over CDP against the bar's own track, flat vs. striped: dark
+     1.775 -> 2.223, light 1.558 -> 1.275. The light hatch was taking the slice
+     BELOW the flat ink it is there to make visible, and the 9px legend swatch
+     with it. Black at .28 restores the direction: light 1.558 -> 1.748, on the
+     bar and on the swatch alike (one rule, both nodes). */
+  @media (prefers-color-scheme: light) {
+    .pl-rw-untyped {
+      background-image: repeating-linear-gradient(135deg,
+        rgba(0, 0, 0, .28) 0 2px, rgba(0, 0, 0, 0) 2px 5px);
+    }
+  }
+  .pl-rw-main { background: var(--muted); opacity: .55; }
+  .pl-rw-legend {
+    display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 10.5px;
+    color: var(--muted);
+  }
+  .pl-rw-key { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .pl-rw-sw { width: 9px; height: 9px; border-radius: 2px; flex: none; }
+  .pl-rw-note { font-size: 11px; color: var(--muted); margin-top: 6px; max-width: 90ch; }
 
   /* THE TIMELINE BOX. 52px is not a taste: lane 2 ends at 35px and the caption
      sits on the bottom edge, so a shorter box puts the caption's text through

@@ -67,6 +67,13 @@ import {
   sortPlanRows,
   sortPlansBy,
 } from "../src/plansview";
+import {
+  RATIO_MIN_BUILD_USD,
+  type ReworkSplit,
+  dispatchedUSD,
+  reworkReading,
+  typedUSD,
+} from "../src/rework";
 import { SqliteStore } from "../src/store";
 import { stylesheet } from "../src/styles";
 import {
@@ -749,11 +756,17 @@ describe("the page asserts only what the row carries", () => {
     // PRs, rounds and findings already rendered "—" on a backlog row while cost
     // and active printed "$0.00" and "0 min" — a measured zero for work that was
     // never done. 35 of 177 rows are in that state.
+    //
+    // ALL SIX CELLS NOW, and the rework cell is the one that had a second wrong
+    // answer available: a plan nothing dispatched has `reworkUSD` 0, so a cell
+    // keying off the money alone would print `0×` here — "this plan reworked
+    // nothing", stated about work that never happened.
     const mount = await renderPage();
     const node = rowNode(mount, BACKLOG_SLUG);
     const metrics = [...node.querySelectorAll(".pl-m")].map((m) => m.textContent);
     expect(row(BACKLOG_SLUG).legs.length).toBe(0);
-    expect(metrics.filter((m) => m?.startsWith("—")).length).toBe(5);
+    expect(metrics.filter((m) => m?.startsWith("—")).length).toBe(6);
+    expect(node.querySelector(".pl-metrics")!.textContent).not.toContain("0×");
     expect(node.querySelector(".pl-metrics")!.textContent).not.toContain("$0.00");
     expect(node.querySelector(".pl-metrics")!.textContent).not.toContain("0 min");
   });
@@ -1217,19 +1230,20 @@ describe("the sort row — the ordering this page never had", () => {
       b.maxRounds * 100 + b.reworkRounds > a.maxRounds * 100 + a.reworkRounds ? b : a,
     );
 
-  test("five orders, and the one that ranks nothing yet is not among them", async () => {
-    // A chip that cannot rank is worse than an absent one: `rework spend` needs
-    // the split this PR does not ship, so it is not offered. `PlanSortKey` is
-    // derived from this array, which is what keeps `planSortValue`'s switch
-    // exhaustive without a stub case for a key nobody can press.
+  test("six orders, rework spend among them now that the split rides the row", async () => {
+    // `rework spend` was withheld while the split did not exist — a chip that
+    // cannot rank is worse than an absent one — and it is here now that the row
+    // carries `rework`. `PlanSortKey` is derived from this array, which is what
+    // keeps `planSortValue`'s switch exhaustive without a stub case.
     expect(PLAN_SORTS.map((s) => s.key)).toEqual([
       "recent",
       "rounds",
+      "rework",
       "findings",
       "cost",
       "active",
     ]);
-    expect(isPlanSortKey("rework")).toBe(false);
+    expect(isPlanSortKey("rework")).toBe(true);
     const mount = await renderPage();
     expect(mount.querySelectorAll(".pl-sortbar .pl-chip").length).toBe(PLAN_SORTS.length);
   });
@@ -1633,6 +1647,462 @@ describe("how much rework there was, on the row and on the axis", () => {
     expect(mount.querySelector(".pl-sortbar .pl-fgroup-l")!.getAttribute("title")).toBe(g.sort);
     expect(g.sort).toContain("bottom rather than to zero");
     expect(g.sort).toContain("clustered guess");
+  });
+});
+
+// ------------------------------------------------- build vs. rework, on screen
+//
+// THE CELL HAS SIX REACHABLE STATES AND A SEVENTH NO CORPUS ROW REACHES, and the
+// states are the feature: every one of them is a different claim about a plan,
+// and the two the prototype collapsed ("no rework" against "no denominator", and
+// a true zero against a rounded-down small ratio) are the two a reader would act
+// on wrongly. Each is asserted through the RENDERED CELL rather than against a
+// pure function, because the state that shipped wrong was a wiring one — the
+// cell reading the money where the sort key reads the dispatches.
+//
+// The rows are built by spreading a REAL payload row and replacing its split,
+// which is the mutation under test; the fixture corpus cannot produce a $10
+// build leg, and a hand-typed row would let the cell's gate be deleted with this
+// file green (claude-usage #157).
+describe("what the rework cell says, and what it refuses to say", () => {
+  const ZERO: ReworkSplit = {
+    buildUSD: 0,
+    reviewUSD: 0,
+    fixUSD: 0,
+    planReviewUSD: 0,
+    scoutUSD: 0,
+    untypedUSD: 0,
+    mainLoopUSD: 0,
+    reworkUSD: 0,
+  };
+  /**
+   * A row whose split is exactly this, `reworkUSD` DERIVED — never passed in.
+   * The payload's own invariant (`test/planrollup.test.ts`) is that rework is
+   * review + fix, and a fixture free to disagree with it would be testing a row
+   * the server cannot produce.
+   */
+  const withSplit = (
+    slug: string,
+    split: Partial<ReworkSplit>,
+    extra: Partial<PlanRollupRow> = {},
+  ): PlanRollupRow => {
+    const rework = { ...ZERO, ...split };
+    return {
+      ...row(LABELLED_SLUG),
+      slug,
+      ...extra,
+      rework: { ...rework, reworkUSD: rework.reviewUSD + rework.fixUSD },
+    };
+  };
+  const cellOf = (mount: HTMLElement, slug: string): HTMLElement =>
+    [...rowNode(mount, slug).querySelectorAll<HTMLElement>(".pl-m")].find(
+      (m) => m.querySelector(".pl-m-l")?.textContent === "rework",
+    )!;
+  const cellText = (mount: HTMLElement, slug: string): string =>
+    cellOf(mount, slug).querySelector(".pl-m-v")!.textContent!;
+
+  // Named once here and read by every test below. BUILT IN `beforeAll`, not at
+  // declaration: `withSplit` spreads a real payload row, and the payload does
+  // not exist until this file's own `beforeAll` has run the ingest path.
+  let RATIO: PlanRollupRow;
+  let TENTH: PlanRollupRow;
+  let THIN: PlanRollupRow;
+  let NO_BUILD: PlanRollupRow;
+  let CLEAN_RATIO: PlanRollupRow;
+  let CLEAN_SCOUT: PlanRollupRow;
+  let SUBCENT: PlanRollupRow;
+  let UNTYPED_ONLY: PlanRollupRow;
+  let MAIN_ONLY: PlanRollupRow;
+  beforeAll(() => {
+    RATIO = withSplit("state-ratio", { buildUSD: 100, reviewUSD: 500, fixUSD: 50 });
+    TENTH = withSplit("state-tenth", { buildUSD: 130.42, reviewUSD: 0.93 });
+    THIN = withSplit("state-thin", { buildUSD: 5, reviewUSD: 61 });
+    NO_BUILD = withSplit("state-nobuild", { untypedUSD: 20, reviewUSD: 61 });
+    CLEAN_RATIO = withSplit("state-clean-ratio", { buildUSD: 50 });
+    CLEAN_SCOUT = withSplit("state-clean-scout", { scoutUSD: 20, untypedUSD: 20 });
+    SUBCENT = withSplit("state-subcent", { untypedUSD: 20, buildUSD: 15, reviewUSD: 0.004 });
+    UNTYPED_ONLY = withSplit("state-untyped-only", { untypedUSD: 20 });
+    MAIN_ONLY = withSplit("state-mainloop", { mainLoopUSD: 30 });
+  });
+
+  test("all eight states, each one a different claim about the plan", async () => {
+    const rows = [RATIO, TENTH, THIN, NO_BUILD, CLEAN_RATIO, CLEAN_SCOUT, SUBCENT, UNTYPED_ONLY, MAIN_ONLY];
+    const mount = await renderPage({ ...payload, plans: [...rows, row(BACKLOG_SLUG)] });
+
+    // 1. A RATIO, where there was enough labelled build spend to divide by.
+    expect(RATIO.rework.reworkUSD / RATIO.rework.buildUSD).toBe(5.5);
+    expect(cellText(mount, "state-ratio")).toBe("5.5×");
+    // 2. `<0.1×` UNDER A TENTH, never a broken-looking `0.0×`. The figures are
+    // the corpus's own smallest ratio, re-derived over the served payload
+    // 2026-08-18: `claude-usage-drilldown-layout-v2`, $0.93 of review against
+    // $130.42 of labelled build spend — 0.0071.
+    expect(TENTH.rework.reworkUSD / TENTH.rework.buildUSD).toBeCloseTo(0.0071, 4);
+    expect(cellText(mount, "state-tenth")).toBe("<0.1×");
+    // 3 & 4. REWORK WITH NO DENOMINATOR IS THE MONEY ITSELF, under both bases.
+    // `—` here would hide real spend: on the production corpus 2026-08-18 this
+    // is 59 of 185 rows, where the building happened in the main loop.
+    expect(cellText(mount, "state-thin")).toBe("$61.00");
+    expect(cellText(mount, "state-nobuild")).toBe("$61.00");
+    // 5. A TRUE ZERO, with a denominator — the seventh state, which no corpus
+    // row reaches (nothing has $10 of build and no rework at all). `toFixed(1)`
+    // on a 0 would print `0.0×`, which reads as a small number rounded down:
+    // the one thing `<0.1×` exists to keep separate.
+    expect(reworkReading(CLEAN_RATIO.rework).value).toBe(0);
+    expect(cellText(mount, "state-clean-ratio")).toBe("0×");
+    // 6. ...and a true zero with no denominator either. TYPED dispatches were
+    // read — $20 of scout — and none of them was review or fix: a measurement,
+    // not an absence. The unlabelled $20 beside it is not what earns the claim.
+    expect(typedUSD(CLEAN_SCOUT.rework)).toBe(20);
+    expect(cellText(mount, "state-clean-scout")).toBe("0×");
+    // 7. SUB-CENT REWORK IS ZERO, because the money it would otherwise print is
+    // `$0.00` and the ratio it would otherwise print is a `<0.1×` that says
+    // there was rework. $0.004 of review against $15 of build is a real ratio
+    // (0.00027) and a cell that stated it would be reporting rounding noise.
+    expect(reworkReading(SUBCENT.rework).basis).toBe("ratio");
+    expect(cellText(mount, "state-subcent")).toBe("0×");
+    // ...and the same sub-cent rework with a TYPED scout and NO build must not
+    // reach the money branch and print `$0.00` — that branch is guarded by the
+    // same cent, and this row is the only one that reaches it.
+    const subcentNoBuild = withSplit("state-subcent-scout", { scoutUSD: 20, reviewUSD: 0.004 });
+    const mount2 = await renderPage({ ...payload, plans: [subcentNoBuild] });
+    expect(cellText(mount2, "state-subcent-scout")).toBe("0×");
+    // 8. ONLY UNLABELLED DISPATCHES IS `—`, not `0×`. `src/rework.ts` measured
+    // that residual as holding builds AND reviews it cannot tell apart, so a
+    // `0×` here would assert "this plan did not rework" exactly where the
+    // classifier has no idea — see `typedUSD`.
+    expect(dispatchedUSD(UNTYPED_ONLY.rework)).toBe(20);
+    expect(typedUSD(UNTYPED_ONLY.rework)).toBe(0);
+    expect(cellText(mount, "state-untyped-only")).toBe("—");
+    // 9. NOTHING DISPATCHED IS `—`, though the plan ran: the whole session was
+    // the main loop, so there is nothing here to split. The prototype printed a
+    // bare `0` for this, which says the plan reworked nothing.
+    expect(MAIN_ONLY.legs.length).toBeGreaterThan(0);
+    expect(dispatchedUSD(MAIN_ONLY.rework)).toBe(0);
+    expect(cellText(mount, "state-mainloop")).toBe("—");
+    // ...and a backlog row reaches the same `—` through the same test.
+    expect(cellText(mount, BACKLOG_SLUG)).toBe("—");
+    // NO `0.0×` ANYWHERE ON THE PAGE, whatever the row.
+    expect(mount.textContent).not.toContain("0.0×");
+  });
+
+  test("the cell and the sort key answer `can this row be spoken for` with ONE function", async () => {
+    // The failure this pins is not arithmetic, it is DRIFT: a cell gated on
+    // `legs.length` and a key gated on `reworkUSD > 0` both look right alone and
+    // disagree about exactly the rows in between — a plan that dispatched and
+    // reworked nothing, and one that dispatched nothing at all.
+    const mount = await renderPage({ ...payload, plans: [CLEAN_SCOUT, UNTYPED_ONLY, MAIN_ONLY] });
+    expect(cellText(mount, "state-clean-scout")).toBe("0×");
+    expect(planSortValue(CLEAN_SCOUT, "rework")).toBe(0);
+    expect(cellText(mount, "state-untyped-only")).toBe("—");
+    expect(planSortValue(UNTYPED_ONLY, "rework")).toBeNull();
+    expect(cellText(mount, "state-mainloop")).toBe("—");
+    expect(planSortValue(MAIN_ONLY, "rework")).toBeNull();
+    // The rule stated as the rule, over every state above: a cell that prints
+    // `—` is unrankable and every other cell has a rank.
+    for (const r of [
+      RATIO,
+      TENTH,
+      THIN,
+      NO_BUILD,
+      CLEAN_RATIO,
+      CLEAN_SCOUT,
+      SUBCENT,
+      UNTYPED_ONLY,
+      MAIN_ONLY,
+    ]) {
+      const page = await renderPage({ ...payload, plans: [r] });
+      const dash = cellText(page, r.slug) === "—";
+      expect(planSortValue(r, "rework") === null).toBe(dash);
+    }
+  });
+
+  test("sub-cent rework is zero on BOTH sides of the denominator question", async () => {
+    // The eighth state has two halves and they take different branches: with a
+    // denominator the ratio branch would print `<0.1×` (rework there was), and
+    // without one the money branch would print `$0.00` (a dollar figure of
+    // nothing). Both are the same claim — nothing was reworked — and both are
+    // `0×`... except that a sub-cent TYPED total is not a typed dispatch at all,
+    // so the no-build half falls through to `—` on the `typedUSD` gate above.
+    const noBuild = withSplit("state-subcent-nobuild", { untypedUSD: 20, reviewUSD: 0.004 });
+    const mount = await renderPage({ ...payload, plans: [SUBCENT, noBuild] });
+    expect(cellText(mount, "state-subcent")).toBe("0×");
+    expect(cellText(mount, "state-subcent-nobuild")).toBe("—");
+    expect(planSortValue(noBuild, "rework")).toBeNull();
+  });
+
+  test("`rework spend` ranks on the MONEY, in three tiers", () => {
+    // Not on the ratio: $2 against $1 is 2× and $600 against $400 is 1.5×, and
+    // the reader pressing this chip is looking for where the money went.
+    expect(planSortValue(THIN, "rework")).toBe(61);
+    expect(planSortValue(RATIO, "rework")).toBe(550);
+    const ordered = sortPlansBy([MAIN_ONLY, UNTYPED_ONLY, CLEAN_SCOUT, THIN, RATIO], "rework").map(
+      (r) => r.slug,
+    );
+    expect(ordered.slice(0, 3)).toEqual(["state-ratio", "state-thin", "state-clean-scout"]);
+    // The three tiers, named: reworked / typed-and-clean / no typed dispatch.
+    // The last tier holds BOTH the row that dispatched nothing and the row whose
+    // dispatches were all unlabelled — neither can be spoken for.
+    expect(planSortValue(CLEAN_SCOUT, "rework")).toBe(0);
+    expect(planSortValue(UNTYPED_ONLY, "rework")).toBeNull();
+    expect(planSortValue(MAIN_ONLY, "rework")).toBeNull();
+  });
+
+  test("the 2× chip selects on the RATIO, and a thin build cannot buy its way in", async () => {
+    // The chip and the cell's warn ink read the same `reworkReading`, so the
+    // coloured rows and the selected rows are the same rows — and a row with
+    // $500 of rework against $5 of build is NOT among them: 100× would be the
+    // largest number on the page, computed from a denominator this page has
+    // already measured as too thin to state (`RATIO_MIN_BUILD_USD`).
+    const huge = withSplit("state-huge-thin", { buildUSD: 5, reviewUSD: 500 });
+    const under = withSplit("state-under", { buildUSD: 100, reviewUSD: 190 });
+    const rows = [RATIO, huge, under, NO_BUILD, CLEAN_RATIO, UNTYPED_ONLY, MAIN_ONLY];
+    const facet = planFacetGroups(rows)
+      .find((g) => g.key === "review")!
+      .facets.find((f) => f.key === "review:rework2")!;
+    expect(rows.filter((r) => facet.test(r)).map((r) => r.slug)).toEqual(["state-ratio"]);
+    expect(huge.rework.buildUSD).toBeLessThan(RATIO_MIN_BUILD_USD);
+    expect(reworkReading(under.rework).value).toBe(1.9);
+    // ...and on the page: the chip's count is the predicate's count, pressing it
+    // leaves exactly those rows, and the warn ink is on the same row.
+    const mount = await renderPage({ ...payload, plans: rows });
+    expect(chipCount(mount, "review:rework2")).toBe(1);
+    chip(mount, "review:rework2").click();
+    expect(shownSlugs(mount)).toEqual(["state-ratio"]);
+    expect(cellOf(mount, "state-ratio").classList.contains("pl-hot")).toBe(true);
+    expect(cellOf(mount, "state-under").classList.contains("pl-hot")).toBe(false);
+    expect(cellOf(mount, "state-huge-thin").classList.contains("pl-hot")).toBe(false);
+  });
+
+  test("hot is what the cell PRINTS, not the raw quotient behind it", async () => {
+    // Two failures at once, and the first is the one a reader sees: a raw 1.96
+    // prints `2.0×` — the cell's own `toFixed(1)` — while a raw threshold leaves
+    // it un-coloured and out of the chip, so the page shows a `2.0×` row and a
+    // chip that says there are none. The second is that the threshold itself was
+    // unpinned: `>= 2` mutated to `> 2` and the whole suite stayed green, since
+    // no fixture sat ON it. `EXACT` is that fixture.
+    const OVER = withSplit("state-hot-round", { buildUSD: 100, reviewUSD: 196 });
+    const EXACT = withSplit("state-hot-exact", { buildUSD: 100, reviewUSD: 200 });
+    const UNDER = withSplit("state-hot-under", { buildUSD: 100, reviewUSD: 194 });
+    const rows = [OVER, EXACT, UNDER];
+    const mount = await renderPage({ ...payload, plans: rows });
+    expect(cellText(mount, "state-hot-round")).toBe("2.0×");
+    expect(cellText(mount, "state-hot-exact")).toBe("2.0×");
+    expect(cellText(mount, "state-hot-under")).toBe("1.9×");
+    // The ink and the chip read one helper, so what prints `2.0×` is coloured
+    // AND selected, and `1.9×` is neither.
+    expect(rows.map((r) => cellOf(mount, r.slug).classList.contains("pl-hot"))).toEqual([
+      true,
+      true,
+      false,
+    ]);
+    const facet = planFacetGroups(rows)
+      .find((g) => g.key === "review")!
+      .facets.find((f) => f.key === "review:rework2")!;
+    expect(rows.filter((r) => facet.test(r)).map((r) => r.slug)).toEqual([
+      "state-hot-round",
+      "state-hot-exact",
+    ]);
+    expect(chipCount(mount, "review:rework2")).toBe(2);
+  });
+
+  test("the opened row takes the ratio apart — and draws the two slices it may not use", async () => {
+    const split = withSplit("state-bar", {
+      buildUSD: 100,
+      reviewUSD: 500,
+      fixUSD: 50,
+      planReviewUSD: 10,
+      scoutUSD: 5,
+      untypedUSD: 25,
+      mainLoopUSD: 300,
+    });
+    const mount = await renderPage({ ...payload, plans: [split] });
+    rowNode(mount, "state-bar").querySelector<HTMLElement>(".pl-head")!.click();
+    const segs = [...mount.querySelectorAll<HTMLElement>(".pl-rw-seg")];
+    // Every class with money in it, main loop and unlabelled included: a bar
+    // that left them out would agree with the ratio by omission.
+    expect(segs.map((s) => s.className.replace("pl-rw-seg pl-rw-", ""))).toEqual([
+      "build",
+      "review",
+      "fix",
+      "planrev",
+      "scout",
+      "untyped",
+      "main",
+    ]);
+    // ...at FULL WIDTH — the widths are the whole spend, not the typed part, so
+    // they sum to 100 and the main loop is 300 of the 990.
+    const widths = segs.map((s) => Number(/width:([\d.]+)%/.exec(s.getAttribute("style")!)![1]));
+    expect(widths.reduce((a, b) => a + b, 0)).toBeCloseTo(100, 2);
+    expect(widths[6]!).toBeCloseTo((300 / 990) * 100, 2);
+    // DOLLARS IN EVERY TOOLTIP, never the share the width already draws — the
+    // page-wide rule, asserted here because this is the one node that HAS a
+    // share to leak.
+    for (const s of segs) {
+      const title = s.getAttribute("title")!;
+      expect(title).toContain(" of $990.00");
+      expect(title).not.toContain("%");
+    }
+    expect(segs[0]!.getAttribute("title")).toBe("build — $100.00 of $990.00");
+    // The legend names each slice with its money, so the bar is readable
+    // without a hover at all.
+    const legend = mount.querySelector(".pl-rw-legend")!.textContent!;
+    expect(legend).toContain("main loop $300.00");
+    expect(legend).toContain("unlabelled $25.00");
+    // THE SENTENCE STATES ITS OWN DENOMINATOR, and the ratio in it is the cell's
+    // ratio — one formatter, so they cannot round differently.
+    const note = mount.querySelector(".pl-rw-note")!.textContent!;
+    expect(note).toContain("$550.00 reviewing and fixing per $100.00 building — 5.5×.");
+    expect(note).toContain("The main loop ($300.00) is on neither side");
+    expect(cellText(mount, "state-bar")).toBe("5.5×");
+
+    // A CLASS WITH NO MONEY IN IT IS NOT A SLICE. The filter is `usd > 0` and a
+    // `>= 0` there survives every assertion above — the widths still sum to 100
+    // — while drawing a 2px `min-width` sliver for every empty class and listing
+    // it in the legend as `$0.00`. Same fixture with scout spent nowhere.
+    const zero = withSplit("state-bar-zero", {
+      buildUSD: 100,
+      reviewUSD: 500,
+      fixUSD: 50,
+      planReviewUSD: 10,
+      scoutUSD: 0,
+      untypedUSD: 25,
+      mainLoopUSD: 300,
+    });
+    const zeroMount = await renderPage({ ...payload, plans: [zero] });
+    rowNode(zeroMount, "state-bar-zero").querySelector<HTMLElement>(".pl-head")!.click();
+    expect(
+      [...zeroMount.querySelectorAll<HTMLElement>(".pl-rw-seg")].map((s) =>
+        s.className.replace("pl-rw-seg pl-rw-", ""),
+      ),
+    ).toEqual(["build", "review", "fix", "planrev", "untyped", "main"]);
+    const zeroLegend = zeroMount.querySelector(".pl-rw-legend")!.textContent!;
+    expect(zeroLegend).not.toContain("scout");
+    expect(zeroLegend).not.toContain("$0.00");
+  });
+
+  test("the sentence says WHICH kind of no-denominator it is, and `<0.1×` reaches it too", async () => {
+    const noteFor = async (r: PlanRollupRow): Promise<string> => {
+      const mount = await renderPage({ ...payload, plans: [r] });
+      rowNode(mount, r.slug).querySelector<HTMLElement>(".pl-head")!.click();
+      return mount.querySelector(".pl-rw-note")!.textContent!;
+    };
+    // Under the floor: the build spend is stated rather than hidden, because
+    // "$5.00 of labelled build spend" is what makes the refusal auditable.
+    const thin = await noteFor(THIN);
+    expect(thin).toContain(
+      "$61.00 went to reviewing and fixing, against $5.00 of labelled build spend — under the $10 floor",
+    );
+    // Nothing labelled as building at all is a different fact about the plan.
+    const noBuild = await noteFor(NO_BUILD);
+    expect(noBuild).toContain("No dispatch here was labelled as building");
+    // ...and where unlabelled money exists the sentence may not send the building
+    // to the main loop, because the slice right above it is the other candidate.
+    expect(noBuild).toContain("the main loop, or in a dispatch whose label does not say.");
+    const noUntyped = withSplit("state-nobuild-clean", { scoutUSD: 20, reviewUSD: 61 });
+    expect(await noteFor(noUntyped)).toContain("the building happened in the main loop.");
+    // NEITHER OF THEM MAY SAY "RATIO". Both branches have just declined to state
+    // one, and the tail then told the reader the main loop was "on neither side
+    // of that ratio" — naming a number the sentence refused to compute. The word
+    // is absent from both, tail included; it belongs to the branch that has one.
+    expect(thin).not.toContain("ratio");
+    expect(noBuild).not.toContain("ratio");
+    expect(await noteFor(RATIO)).toContain("on neither side of that ratio");
+    // The sentence takes the same sub-tenth and zero forms the cell does.
+    expect(await noteFor(TENTH)).toContain("per $130.42 building — <0.1×.");
+    expect(await noteFor(CLEAN_RATIO)).toContain("per $50.00 building — 0×.");
+  });
+
+  test("no dispatch, no bar — the same gate the cell prints `—` on", async () => {
+    // A bar of one main-loop segment is not a breakdown of anything, and drawing
+    // one under a cell that declined to state a ratio would be the page arguing
+    // with itself.
+    const mount = await renderPage({ ...payload, plans: [MAIN_ONLY, row(BACKLOG_SLUG)] });
+    for (const slug of ["state-mainloop", BACKLOG_SLUG]) {
+      rowNode(mount, slug).querySelector<HTMLElement>(".pl-head")!.click();
+      expect(rowNode(mount, slug).querySelector(".pl-rw-bar")).toBeNull();
+      expect([...rowNode(mount, slug).querySelectorAll("h3")].map((h) => h.textContent)).not.toContain(
+        "Build vs. rework",
+      );
+    }
+  });
+
+  test("the BAR's gate is `dispatchedUSD` and the CELL's is `typedUSD`, on purpose", async () => {
+    // The one row where the two gates disagree, and the disagreement is the
+    // design: an unlabelled dispatch is money the bar must show at full width
+    // (it is a fifth of some rows' spend) and a claim the cell may not make. So
+    // the cell says `—` and the bar under it is drawn — with `unlabelled` and
+    // `main loop` as its only slices, which is exactly what there is to say.
+    const mount = await renderPage({ ...payload, plans: [UNTYPED_ONLY] });
+    expect(cellText(mount, "state-untyped-only")).toBe("—");
+    rowNode(mount, "state-untyped-only").querySelector<HTMLElement>(".pl-head")!.click();
+    const bar = rowNode(mount, "state-untyped-only").querySelector(".pl-rw-bar");
+    expect(bar).not.toBeNull();
+    expect([...bar!.querySelectorAll<HTMLElement>(".pl-rw-seg")].map((s) =>
+      s.className.replace("pl-rw-seg pl-rw-", ""),
+    )).toEqual(["untyped"]);
+  });
+
+  test("the cell carries its definition, and the sheet gives every segment a colour", async () => {
+    const mount = await renderPage({ ...payload, plans: [RATIO] });
+    const g = planGlossary(payload);
+    expect(cellOf(mount, "state-ratio").getAttribute("title")).toBe(g.rework);
+    expect(g.rework).toContain("45 times");
+    expect(g.rework).toContain("$10");
+    // The sheet has no compiler: a segment class with no rule is an invisible
+    // slice of a bar whose widths still add up, which is the failure mode this
+    // whole file's style guards exist for.
+    for (const key of ["build", "review", "fix", "planrev", "scout", "untyped", "main"]) {
+      expect(new RegExp(`\\.pl-rw-${key} \\{[^}]*background(-color)?:`).test(stylesheet)).toBe(true);
+    }
+    expect(/\.pl-rw-bar \{[^}]*overflow: hidden/.test(stylesheet)).toBe(true);
+    // THE UNLABELLED SLICE MUST BE SEEN, and the prototype's ink for it was a
+    // token this sheet does not define (`--border2`), which renders as --border:
+    // 1.21:1 against the bar's own --panel2, i.e. empty track where $87.66 of
+    // one corpus row's spend is. It carries the main loop's ink at a lower
+    // opacity plus the sheet's own hatch instead — the class nobody may fold
+    // into the ratio is the one that must not disappear.
+    const untyped = /\.pl-rw-untyped \{([^}]*)\}/.exec(stylesheet)![1]!;
+    expect(untyped).not.toContain("--border");
+    expect(untyped).toContain("var(--muted)");
+    expect(untyped).toContain("repeating-linear-gradient");
+    // AND THE HATCH IS THEME-AWARE, because one hatch is not. White stripes lift
+    // a dark slice off a dark track and DIM a dark slice on a light one —
+    // measured over CDP, the light theme's unlabelled slice went 1.558 flat to
+    // 1.275 striped, below the flat ink it was supposed to make visible. The
+    // light block redraws the same texture in black.
+    const lightBlocks = stylesheet
+      .split("@media (prefers-color-scheme: light) {")
+      .slice(1)
+      .map((b) => b.slice(0, b.indexOf("\n  }")));
+    expect(lightBlocks.length).toBeGreaterThan(0);
+    expect(
+      lightBlocks.some((b) => /\.pl-rw-untyped \{[^}]*rgba\(0, 0, 0/.test(b)),
+    ).toBe(true);
+    // The merges table's own call-out has a rule too — colour AND weight, since
+    // colour alone at 11px in a dense table is a hint rather than a mark.
+    expect(/\.pl-hot-n \{[^}]*color: var\(--warn\)[^}]*font-weight: 600/.test(stylesheet)).toBe(true);
+  });
+
+  test("the opened row says WHICH merge came back", async () => {
+    // The row header ranks the plan on its worst merge; the table is in merge
+    // order, so without a mark the answer is found by reading every row of it.
+    const mount = await renderPage();
+    rowNode(mount, LABELLED_SLUG).querySelector<HTMLElement>(".pl-head")!.click();
+    // The MERGES table, found by its own `rnd` column rather than by position:
+    // an opened row holds the legs table too, and the column count moves with
+    // whether any merge carries a subject.
+    const table = [...rowNode(mount, LABELLED_SLUG).querySelectorAll("table.pl-table")].find((t) =>
+      [...t.querySelectorAll("th")].some((th) => th.textContent === "rnd"),
+    )!;
+    const at = [...table.querySelectorAll("th")].findIndex((th) => th.textContent === "rnd");
+    const rounds = [...table.querySelectorAll("tbody tr")].map(
+      (tr) => [...tr.querySelectorAll("td")][at]!,
+    );
+    expect(row(LABELLED_SLUG).prs.map((pr) => pr.rounds)).toEqual([2, 0]);
+    expect(rounds.map((td) => td.classList.contains("pl-hot-n"))).toEqual([true, false]);
+    // The same step the axis takes above it — two rounds, not three — so the
+    // tick and the table point at the same merge.
+    expect(planTimeline(row(LABELLED_SLUG)).ticks.map((t) => t.rounds >= 2)).toEqual([true, false]);
   });
 });
 

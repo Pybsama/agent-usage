@@ -188,13 +188,17 @@ export interface ReworkSplit {
 /**
  * The build spend below which no ratio is reported.
  *
- * Measured, not chosen: on the corpus `muninn-architecture-review-2026-06` spent
- * $0.23 on anything a label calls building and $9 reviewing, and a floorless
- * reading printed **40.10×** — the largest number on the page, on a plan that
- * barely built. Below this floor a reader shows its dollar figures and no ratio,
- * which is the true statement.
+ * Measured, not chosen: on the corpus (2026-08-18)
+ * `muninn-architecture-review-2026-06` has **$9.12 of rework against $0.23** of
+ * anything a label calls building, and a floorless reading printed **~40×** —
+ * the largest number on the page, on a plan that barely built. Below this floor
+ * a reader shows its dollar figures and no ratio, which is the true statement.
  */
 export const RATIO_MIN_BUILD_USD = 10;
+
+/** Half a cent: below it `formatUsd` prints `$0.00`, so below it this module
+ *  counts zero. See the rounding note in `reworkReading`. */
+export const CENT_USD = 0.005;
 
 /**
  * THE SPLIT CARRIES DOLLARS AND NEVER THE QUOTIENT, and that is a payload rule
@@ -218,22 +222,68 @@ export interface ReworkReading {
 }
 
 export function reworkReading(s: ReworkSplit): ReworkReading {
-  if (s.buildUSD >= RATIO_MIN_BUILD_USD) return { value: s.reworkUSD / s.buildUSD, basis: "ratio" };
+  // ROUNDED TO THE PRINTED CENT FIRST. A rework of $0.004 against $15 of build
+  // is a real quotient (0.00027) that a reader renders `<0.1×` — "there was
+  // rework, too little to state" — while the same dollars printed alone are
+  // `$0.00`, which says the opposite. Both are the formatter's noise, so the
+  // branch is taken on the number the page can actually show.
+  const rework = s.reworkUSD >= CENT_USD ? s.reworkUSD : 0;
+  if (s.buildUSD >= RATIO_MIN_BUILD_USD) return { value: rework / s.buildUSD, basis: "ratio" };
   return { value: null, basis: s.buildUSD > 0 ? "thin-build" : "no-build" };
 }
 
 /**
  * What the plan's DISPATCHES cost, all six classes summed — the split's total
- * minus the main loop.
+ * minus the main loop. Includes the unlabelled residual, so it answers "was
+ * anything dispatched at all"; `typedUSD` answers the narrower question a claim
+ * about rework needs.
  *
- * A DERIVATION AND NOT A PAYLOAD FIELD, deliberately: it is exactly the six
- * numbers already on the wire added up, and a seventh stored copy is one more
- * thing that can disagree with them. It lives here rather than in a view because
- * more than one reader needs it — a cell that prints the money and a sort key
- * that ranks by it must not compute the total two different ways.
+ * A DERIVATION AND NOT A PAYLOAD FIELD, deliberately — see `typedUSD`, which
+ * carries the argument for both.
  */
 export function dispatchedUSD(s: ReworkSplit): number {
-  return s.buildUSD + s.reviewUSD + s.fixUSD + s.planReviewUSD + s.scoutUSD + s.untypedUSD;
+  return typedUSD(s) + s.untypedUSD;
+}
+
+/**
+ * What the plan's dispatches cost MINUS the unlabelled ones — the five classes a
+ * label actually placed.
+ *
+ * THE THREE TIERS IT DEFINES, one of which every rework cell prints:
+ *   * TYPED AND REWORKED — a ratio, or the rework dollars where there is no
+ *     denominator worth dividing by;
+ *   * TYPED AND CLEAN — dispatches were read and classified and none of them was
+ *     review or fix: `0×`, ranked 0 rather than off the ladder, because it is a
+ *     measurement;
+ *   * NO TYPED DISPATCH — `—` and an unrankable null, WHETHER OR NOT unlabelled
+ *     dollars exist. That last clause is the whole point of this function. This
+ *     module's header measured the untyped residual as holding builds and
+ *     reviews alike ($1,256 over 894 dispatches, each identifiable only to a
+ *     reader who knows the campaign), so `0×` on a row whose only dispatches are
+ *     unlabelled asserts "this plan did not rework" exactly where nothing here
+ *     can tell. Six of the ten `0×` rows on the 2026-08-18 corpus were that row,
+ *     `huginn-employer-wiki-followup-2026-05` among them — $33.33 unlabelled and $0
+ *     of anything else.
+ *
+ * ONE HELPER FOR EVERY READER, and this is the argument for `dispatchedUSD` as
+ * well: a cell that prints a tier and a sort key that ranks it must not compute
+ * the tier two different ways, or a row prints `0×` and sorts as unknown. For
+ * the same reason neither is a payload field — the six numbers are already on
+ * the wire, and a stored copy is one more thing that can disagree with them.
+ */
+export function typedUSD(s: ReworkSplit): number {
+  return s.buildUSD + s.reviewUSD + s.fixUSD + s.planReviewUSD + s.scoutUSD;
+}
+
+/**
+ * THE GATE the rework cell and the `rework spend` order share — spelled once so
+ * they cannot drift, and cents-rounded so a sub-cent typed total is not a typed
+ * dispatch. One predicate rather than a `> 0` at each site: two spellings of the
+ * same threshold (an `=== 0` against a `> 0`, say) answer differently on a NaN
+ * cost, which is the one input that would split the cell from the order.
+ */
+export function hasTypedDispatch(s: ReworkSplit): boolean {
+  return typedUSD(s) >= CENT_USD;
 }
 
 /** One dispatch, as the split reads it. */
