@@ -1427,3 +1427,60 @@ describe("the plan pill inks clear the text contrast floor in BOTH themes", () =
     }
   });
 });
+
+// --- the Fable card's calibration corner --------------------------------------
+//
+// Three rules carry the whole behaviour of the control that moved into the card
+// header, and NONE of them can fail a layout-free suite: delete any one and
+// every test in this repo stays green while the page misbehaves. A review round
+// measured each cost on the live page; these pin that the rules still exist and
+// still say what was measured.
+describe("the calibration corner's rules are all still declared", () => {
+  const rules = [...RULES.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+    sel: m[1]!.trim(),
+    body: m[2]!,
+  }));
+  const declared = (selHas: (sel: string) => boolean, decl: RegExp) =>
+    rules.some((r) => selHas(r.sel) && decl.test(r.body));
+
+  test("an open form is PINNED to the end of the header row", () => {
+    // .limit-top is space-between; hiding the label leaves one flex item, which
+    // space-between puts at flex-START. Without this the form opened 205px to
+    // the left of the badge that had just been clicked (badge x=595.5, input
+    // x=390.2 at 1440px). The .cal-wrap rule cannot stand in for it — that box
+    // is content-sized, so its own justify-content has nothing to distribute.
+    expect(
+      declared(
+        (s) => s.includes(".limit-top:has(.cal-input)") && !s.includes(".limits-panel"),
+        /justify-content:\s*flex-end/,
+      ),
+    ).toBe(true);
+  });
+
+  test("...and the phone arm puts space-between BACK, because the label stays", () => {
+    // Both halves of the desktop rule are undone there, not just the display:
+    // with the label restored there are two flex items again, and flex-end
+    // slides the label off the card's left edge (x=12 -> 82.3 at 390px).
+    expect(
+      declared(
+        (s) => s.includes(".limits-panel") && s.includes(".limit-top:has(.cal-input)"),
+        /justify-content:\s*space-between/,
+      ),
+    ).toBe(true);
+  });
+
+  test("a silent error span is display:none, not a 4px flex line", () => {
+    // The span is always in the DOM (paintDraft writes into whichever one is on
+    // the page), so .cal-err's flex-basis:100% would give the ordinary no-error
+    // form a second line: measured .limit-top 23 -> 27, cards 313 -> 317.
+    expect(declared((s) => s.includes(".cal-err:empty"), /display:\s*none/)).toBe(true);
+  });
+
+  test("the opener looks clickable in both card shapes", () => {
+    // .cal-open is the only cursor the control has after the move — the old
+    // `.limit-note a` matched nothing once the note line went — and it is half
+    // of a.badge.cal-open:hover, the only other desktop signal that a badge
+    // which looks exactly like the non-interactive one is in fact a control.
+    expect(declared((s) => s.includes(".cal-open"), /cursor:\s*pointer/)).toBe(true);
+  });
+});

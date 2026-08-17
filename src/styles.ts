@@ -1186,7 +1186,57 @@ export const stylesheet = `
   .pace-pill.over { color: var(--danger); border-color: var(--danger); }
   .limit-note { color: var(--muted); font-size: 11px; margin-top: 8px;
     font-variant-numeric: tabular-nums; }
-  .limit-note a { cursor: pointer; }
+  /* .cal-open, not a descendant selector: after the calibration control moved
+     to the corner there is no anchor left in a .limit-note at all, so the old
+     .limit-note a matched nothing. The class is on the opener in BOTH card
+     shapes, so it carries the cursor for the plain link too. */
+  .cal-open { cursor: pointer; }
+  /* The Fable card's corner: the calibration control, where a note line under
+     the pace verdict used to carry it. WRAPS rather than overflows —
+     .limit-reset is nowrap for the one-word corners of the other cards, and
+     this one holds a form (input + two buttons) wider than the badge it
+     replaces. */
+  .cal-wrap { display: flex; flex-wrap: wrap; align-items: baseline;
+    justify-content: flex-end; gap: 4px 6px; white-space: normal; }
+  /* The error takes its OWN line whenever it has one to show. It used to share
+     the control row and wrap only when it did not fit, which re-laid that row
+     out underneath the reader: appearing at 1440px it widened .cal-wrap to the
+     full 275px and slid Save 94px to the right — out from under the cursor that
+     had just pressed it, on the one path a mistyped number takes you down
+     twice. A full-basis line puts it below instead: measured at 1440 and 390,
+     Save sits at the same x with the message up as without it. What it still
+     costs is height — .limit-top 23 -> 43 while the message stands, and all
+     four cards 313 -> 333 together, so the boxes stay level but this card's
+     gauge sits 20px lower than its neighbours' until the number is fixed.
+
+     :empty is load-bearing, not tidiness. The span is always in the DOM (see
+     paintDraft, which writes into whichever one is on the page), so a bare
+     flex-basis gave the ordinary no-error form a second flex line and cost 4px
+     on EVERY open — measured: .limit-top 23 -> 27, cards 313 -> 317. */
+  .cal-err:empty { display: none; }
+  .cal-err { flex-basis: 100%; text-align: right; }
+  /* The badge IS the opener on the estimate card (see fableCard), so it needs
+     to answer a hover like one. The dashed border it already carries is what
+     says "estimated"; brightening the text is the whole hover state. */
+  a.badge.cal-open:hover { color: var(--fg); border-color: var(--fg); }
+  /* An OPEN form takes the whole header row, and must be PINNED to the end of
+     it. Measured at 1440px with the Codex card on: the corner has 160.9px and
+     the form is 181.4, so the label has to go or the header wraps to two lines
+     and the card grows 26px (339 against 313) while the form stands. But
+     .limit-top is space-between, and hiding the label leaves one flex item,
+     which space-between puts at flex-START — so the first version of this rule
+     opened the form 205px to the LEFT of the badge that had just been clicked
+     (badge x=595.5, input x=390.2). justify-content here is the whole fix; the
+     one on .cal-wrap cannot do it, since that box is content-sized.
+
+     Two honest costs. The row still grows 2px on open (21 -> 23, all four cards
+     311 -> 313) — one line, not a motionless one. And the rule is unconditional
+     above the phone breakpoint while the crowding is not: at 1600px the label
+     fits beside the form and is hidden anyway, so that card loses its title for
+     nothing. Conditioning it would need a width nobody has measured a card
+     against; this is the cheaper wrong. */
+  .limit-top:has(.cal-input) { justify-content: flex-end; }
+  .limit-top:has(.cal-input) .limit-label { display: none; }
   .cal-input { width: 56px; background: var(--panel2); color: var(--fg);
     border: 1px solid var(--border); border-radius: 5px; padding: 2px 6px;
     font: inherit; }
@@ -1602,6 +1652,23 @@ export const stylesheet = `
        under a 34px trace is a chart pretending to be readable, and it goes. */
     .limits-panel .limit-card:not([data-open]) .when { height: 34px; }
     .limits-panel .limit-card:not([data-open]) .when-axis { display: none; }
+    /* The label stays while the calibration form is open here, unlike on the
+       desktop columns (see the rule this undoes): a stacked card is 366px at
+       390px of viewport, and label (106.3) + gap (8) + form (181.4) is 295.7,
+       so the row holds both. Measured one line at 390, 375, 360 and 320 — but
+       320 is a 296px card, i.e. it clears by 0.3px, which is luck rather than
+       design: anything added to the form wraps the label there and costs ~17px
+       of card height while the form stands. It is worth more here than the
+       space is — collapsed, the label is the only thing naming the row the
+       reader is typing into.
+
+       BOTH halves of the desktop rule have to come back, not just the display:
+       with the label restored there are two flex items again, and the pinning
+       that keeps the form under the badge on a narrow column would instead pull
+       the label away from the card's left edge and bunch the pair on the right.
+       space-between is what the header uses in every other state. */
+    .limits-panel .limit-top:has(.cal-input) { justify-content: space-between; }
+    .limits-panel .limit-top:has(.cal-input) .limit-label { display: block; }
   }
   /* Grid items' own margins don't collapse with the row or with each other, so
      the .panel default margin (16px 0, meant for standalone block-flow

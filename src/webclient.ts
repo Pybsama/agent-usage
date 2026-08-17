@@ -593,8 +593,17 @@ export const FABLE_MODEL_PREFIX = "claude-fable";
  * The Fable card: Fable has a separate weekly cap the status line does NOT
  * expose (only Claude Desktop does). With a calibrated budget it renders as an
  * estimated gauge (dashed "estimated" badge); without one it shows consumption.
- * The operational guidance (recalibrate / set fableWeeklyBudgetUSD) stays a
- * visible note line — tooltips never fire on touch devices.
+ *
+ * The recalibrate affordance is the BADGE ITSELF (see `calibrateControl`), which
+ * costs what the note line it replaced used to buy: this file argues in three
+ * other places that a `title` is not reachable on a phone, and on the estimate
+ * card the only signals that the badge is a control are `:hover` and that title.
+ * A touch reader sees the same dashed pill as before and no words anywhere
+ * saying a reading can be entered. Taken deliberately, by the person who reads
+ * this dashboard daily, against a corner that has room for the badge or a label
+ * beside it but not both (the measurement is on `calibrateControl`). The
+ * bootstrap card — no estimate, no badge — keeps visible wording, which is the
+ * half that has to survive: without it there is no path to a first estimate.
  */
 function fableCard(
   f: Limits["fable"],
@@ -606,6 +615,13 @@ function fableCard(
   const share = Math.round(f.costShare * 100);
   const est = f.estimate;
   let card: HTMLElement;
+  // The calibration control rides in the card's CORNER — including the badge,
+  // which on the estimate card IS the control. It used to be appended as a note
+  // line under the pace verdict, and that line was the only thing making the
+  // Fable column taller than the two beside it: every other card ends at its
+  // verdict. `calibrateControl` owns both shapes and the measurement behind
+  // them; this call is the same in either branch.
+  const cal = calibrateControl(f);
   // The Fable card's burn-up chart. It is the weekly treatment with three
   // substitutions, every one of them forced by what a Fable estimate IS:
   //
@@ -659,11 +675,7 @@ function fableCard(
   if (est) {
     card = limitCard({
       label: "Fable 5 weekly",
-      corner: el(
-        "span",
-        { class: "badge est" },
-        est.source === "calibrated" ? "calibrated" : "estimated",
-      ),
+      corner: cal,
       usedPct: est.estimatedUsedPercentage,
       approx: true,
       projectedPct: est.pace?.projectedEndPercentage ?? null,
@@ -690,6 +702,7 @@ function fableCard(
   } else {
     card = limitCard({
       label: "Fable 5 this week",
+      corner: cal,
       value: formatUsd(f.fableCostUSD),
       notes:
         f.fableCostUSD > 0
@@ -697,7 +710,6 @@ function fableCard(
           : ["No Fable 5 usage this window."],
     });
   }
-  card.append(calibrateControl(f));
   return card;
 }
 
@@ -914,24 +926,62 @@ export function resetCalibrationDraft(): void {
 }
 
 /**
- * The Fable card's calibration line: shows how the current line was learned
- * (point count + last reading) and an "enter Desktop %" link that expands into
- * a tiny inline form. Fable drifts against Desktop constantly, so this stays
- * one click away instead of buried in the config file.
+ * The Fable card's calibration control, whole: the opener, the inline form it
+ * expands into, and the draft that survives a rebuild. It goes in the card's
+ * corner (`limitCard`'s `corner`). Fable drifts against Desktop constantly, so
+ * this stays one click away instead of buried in the config file.
+ *
+ * THE OPENER IS THE BADGE where there is one. All measurements below are on the
+ * live page at 1440px with the Codex card on — the tightest real layout, four
+ * cards of 294px — and `.limit-top` there is 275.2px wide:
+ *
+ *   label "FABLE 5 WEEKLY" 106.3 + 8 gap  ->  160.9 left for the corner
+ *   badge  69.9 ("estimated") / 70.3 ("calibrated")
+ *   link  87.6 ("enter Desktop %")
+ *
+ * So a link BESIDE the badge is 87.6 + 6 + 70.3 = 163.9 against 160.9 — over by
+ * 3.0px, which wrapped the header to two lines and pushed this card's chart a
+ * line below its neighbours': the misalignment the move exists to remove. (The
+ * 6 is `.cal-wrap`'s own column-gap, not `.limit-top`'s 8 — the link and badge
+ * would be siblings INSIDE the corner. Getting that wrong reads the margin as
+ * 5.0px and would tell the next reader that trimming 4px of link text buys
+ * room it does not.) The
+ * badge absorbs the click instead. It is already the element that says the
+ * number is estimated, and the form corrects exactly that.
+ *
+ * What that costs is real and is recorded on `fableCard`: on a phone nothing
+ * says the badge is a control. The shape WITHOUT an estimate has no badge to
+ * absorb anything and an empty corner besides, so it keeps the visible wording
+ * — and it must, being the bootstrap state: a fit alone can supply the budget
+ * (`src/limits.ts` takes `fit?.budgetUSD ?? fableWeeklyBudgetUSD`), so it is the
+ * one path by which a reader with nothing configured reaches a first estimate.
  */
 function calibrateControl(f: Limits["fable"]): HTMLElement {
-  const wrap = el("div", { class: "limit-note" });
+  const wrap = el("div", { class: "cal-wrap" });
   const cal = f.calibration;
+  const est = f.estimate;
+  const opener = est
+    ? el(
+        "a",
+        { class: "badge est cal-open" },
+        est.source === "calibrated" ? "calibrated" : "estimated",
+      )
+    : el("a", { class: "cal-open" }, "enter Desktop %");
+  // What the opener does, plus how the current line was learned. The second
+  // half was a VISIBLE prefix on the old note line ("calibrated ×3 · last 2h
+  // ago (97%) · ") and is a hover now: the corner is a one-line slot, and that
+  // string is wider than the card. The first half is why the title is set even
+  // when there is nothing to report — on the estimate card the badge is the
+  // only affordance, and it does not look like one.
   const meta =
     cal && cal.points > 0
       ? `calibrated ×${cal.points}` +
-        (cal.lastAt ? ` · last ${formatRelative(cal.lastAt)} (${cal.lastPct}%)` : "") +
-        " · "
+        (cal.lastAt ? ` · last ${formatRelative(cal.lastAt)} (${cal.lastPct}%)` : "")
       : "";
-  const link = el("a", {}, "enter Desktop %");
+  opener.title = `Calibrate: enter the % Claude Desktop shows${meta ? `\n${meta}` : ""}`;
   const idle = () => {
     calDraft = null;
-    wrap.replaceChildren(meta, link);
+    wrap.replaceChildren(opener);
   };
   /**
    * Put the draft's error and in-flight state onto the form the reader is
@@ -983,13 +1033,28 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
       step: "0.5",
       placeholder: "97",
       class: "cal-input",
+      // The visible "Desktop shows …" prefix is gone with the note line — the
+      // corner has room for the control OR a sentence introducing it, not both.
+      // The label survives here, where a screen reader still reads it.
+      "aria-label": "Claude Desktop's Fable weekly percentage",
+      title: "Claude Desktop's Fable weekly percentage",
     }) as HTMLInputElement;
     input.value = draft.value;
     // Classed so `paintDraft` can find the pair that is on the page.
     const save = el("button", { class: "cal-btn cal-save" }, "Save");
     const cancel = el("button", { class: "cal-btn" }, "Cancel");
-    // Classed so `paintDraft` can find the pair that is on the page.
-    const err = el("span", { class: "cal-err" }, draft.error);
+    // Classed so `paintDraft` can find the pair that is on the page, and built
+    // with NO CHILD when there is nothing to say: `.cal-err:empty` is what keeps
+    // a silent span off its own flex line, and that rule reads child nodes, not
+    // rendered text. Chrome does forgive `append("")` (measured: a zero-length
+    // text node still matches `:empty`), so this is insurance rather than a
+    // fix — but a single SPACE does not match, which is how close the failure
+    // sits: a blank 20px line under every open form. `test/webclient.test.ts`
+    // pins the emptiness both ways, since neither spelling shows up in a
+    // layout-free test on its own.
+    const err = draft.error
+      ? el("span", { class: "cal-err" }, draft.error)
+      : el("span", { class: "cal-err" });
     if (draft.submitId !== null) save.setAttribute("disabled", "");
     const submit = async () => {
       // A REBUILD RE-ENABLES THE BUTTON, so the flag and not the attribute is
@@ -999,7 +1064,7 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
       if (calDraft?.submitId != null) return;
       const pct = Number(input.value);
       if (!(pct > 0 && pct <= 100)) {
-        calDraft = { value: input.value, error: " % must be 0–100", submitId: null };
+        calDraft = { value: input.value, error: "% must be 0–100", submitId: null };
         paintDraft({ err, save });
         return;
       }
@@ -1028,7 +1093,7 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
         if (calDraft?.submitId !== mine) return;
         calDraft = {
           value: calDraft.value,
-          error: ` ${String((e as Error).message ?? e)}`,
+          error: String((e as Error).message ?? e),
           submitId: null,
         };
         paintDraft({ err, save });
@@ -1045,8 +1110,8 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
     // "-":""}`. The form is still open and the reader retypes two characters;
     // the alternative is a text input and hand-rolled numeric behaviour on a
     // control that exists to take one number.
-    input.oninput = () =>
-      void (calDraft = {
+    input.oninput = () => {
+      calDraft = {
         value: input.value,
         error: "",
         // A KEYSTROKE IS NOT A DISMISSAL. Written as a bare `false` first, and
@@ -1057,18 +1122,30 @@ function calibrateControl(f: Limits["fable"]): HTMLElement {
         // for the reader to press again. Only Cancel, Escape and a landed save
         // end a submission.
         submitId: calDraft?.submitId ?? null,
-      });
+      };
+      // AND PAINT IT, or the sentence above is only true of the draft. Clearing
+      // the field alone left the message on screen until an unrelated 60s
+      // rebuild happened to redraw it — measured: after typing a valid 50 over
+      // a rejected 555, `.limit-top` stayed 43px and all four cards 333. That
+      // was cheap when the error sat on a note line at the bottom of the card;
+      // in the header it holds every card 20px tall and this one's gauge 20px
+      // below its neighbours', for a complaint the reader has already answered.
+      paintDraft({ err, save });
+    };
     save.onclick = () => void submit();
     cancel.onclick = idle;
     input.onkeydown = (e) => {
       if (e.key === "Enter") void submit();
       if (e.key === "Escape") idle();
     };
-    wrap.replaceChildren("Desktop shows ", input, " % ", save, " ", cancel, err);
+    // No literal spaces between the children: this wrapper is a flex row now,
+    // where a text node of whitespace is a flex item that collapses to nothing.
+    // The gap does the spacing.
+    wrap.replaceChildren(input, "%", save, cancel, err);
     if (focus) input.focus();
   };
-  link.onclick = () => {
-    // A click on the link is a fresh form, and an empty draft to go with it —
+  opener.onclick = () => {
+    // A click on the opener is a fresh form, and an empty draft to go with it —
     // the reader asked for this one, so it does not inherit an old value.
     calDraft = { value: "", error: "", submitId: null };
     edit(calDraft, true);
@@ -1487,10 +1564,13 @@ export function renderLimits(
    * NOT EVERY CLICK IN A CARD IS A CLICK ON IT: the Fable column carries the
    * calibration control — a link that swaps itself for a number input with
    * Save and Cancel (`calibrateControl`). Toggling on those made calibration
-   * impossible on a phone: the form the link builds lives among the notes the
+   * impossible on a phone: the form the link built lived among the notes the
    * collapsed state hides, so the same tap that created it collapsed the card
    * around it, and `input.focus()` landed on a `display: none` element with no
-   * keyboard behind it. Anything interactive keeps its own click.
+   * keyboard behind it. The control has since moved to the card's corner, which
+   * is inside `.limit-top` and therefore drawn in both states — so that failure
+   * needs this exclusion no longer. It stays for the plain reason: a tap on a
+   * link is a tap on the link. Anything interactive keeps its own click.
    */
   const cardFor = (target: EventTarget | null): HTMLElement | null => {
     const node = target as HTMLElement | null;

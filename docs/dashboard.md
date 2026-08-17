@@ -670,8 +670,8 @@ say the dashboard had stopped. A carry cannot starve.
   resurrected a cancelled form or replaced a number nobody had retyped. Cleared by
   Cancel, Escape, a save that lands — and by **leaving the overview**, which the
   DOM-only form got for free and module state has to pay back: without it a
-  thumb brushing "enter Desktop %" on a phone arms a form that reopens on every
-  later visit for the life of the tab.
+  thumb brushing the calibration opener on a phone arms a form that reopens on
+  every later visit for the life of the tab.
 
 **Three call sites, because three things replace a panel.** `renderRoute`
 brackets `setWindowBar` + `app.replaceChildren`; the **Codex switch** brackets

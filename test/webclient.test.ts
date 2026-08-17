@@ -7117,6 +7117,181 @@ describe("the Codex · weekly card can be switched off", () => {
       (b) => b.textContent === text,
     )!;
 
+  // --- where the control LIVES ----------------------------------------------
+  //
+  // Every calibration test above and below runs on `limitsWith`, whose fable
+  // block carries NO estimate — so all of them exercise the plain-link corner
+  // and none of them can see the estimate card at all. That is not an oversight
+  // to leave standing: on the card the reader actually has, the opener is the
+  // BADGE, and moving it there is what this pair of shapes exists for. Without
+  // these four the whole change is invisible to a green suite.
+  //
+  // The estimate is the minimum `fableCard` needs to take its first branch: a
+  // budget, a percentage and no pace (no chart either — this fixture ships no
+  // series, so the flat-bar path draws).
+  //
+  // `source` AND `calibration` are set independently, because the server sets
+  // them independently: `src/limits.ts` reads `source` off the week's `fit` and
+  // `calibration.points` off its `points`, and `fitCalibration` returns null
+  // with points present whenever the fit is refused — a lone reading under
+  // `MIN_SINGLE_POINT_FIT_PCT` (10 %), or a corrupt one parsed away. So the
+  // ordinary first calibration of a week, entered at 7 %, is `points: 1` with
+  // `source: "config"`, and the user's own `data/fable-calibration.json` has
+  // such a week. A fixture that derives one from the other cannot express it.
+  const withEstimate = (
+    calibration: Limits["fable"]["calibration"] = null,
+    source: "config" | "calibrated" = "config",
+  ): Limits => {
+    const l = limitsWith(CODEX);
+    l.fable = {
+      ...l.fable,
+      fableCostUSD: 40,
+      fableTokens: 1000,
+      costShare: 0.1,
+      calibration,
+      estimate: {
+        budgetUSD: 400,
+        offsetUSD: 0,
+        source,
+        estimatedUsedPercentage: 10,
+        estimatedRemainingUSD: 360,
+        pace: null,
+      },
+    } as unknown as Limits["fable"];
+    return l;
+  };
+  const fableCardOf = (panel: HTMLElement) => cardNamed(panel, "Fable 5 weekly");
+  const opener = (card: HTMLElement) =>
+    card.querySelector<HTMLElement>(".limit-top .cal-wrap > a")!;
+
+  test("on the estimate card the badge IS the opener — no link beside it", () => {
+    // The measurement behind the shape (see `calibrateControl`): at 1440px with
+    // the Codex card on, the corner holds 160.9px and a link plus the badge
+    // needs 165.9, so the pair wrapped and the header grew a second line — the
+    // exact misalignment moving the control out of the notes was meant to
+    // remove.
+    const card = fableCardOf(client.renderLimits(withEstimate(), null) as HTMLElement);
+    const a = opener(card);
+    // It is the badge, not a link that happens to sit where one would — and it
+    // carries `cal-open`, which after this move is the ONLY selector giving the
+    // control a pointer cursor and the only half of `a.badge.cal-open:hover`
+    // that a rename could take with it. Dropping the class leaves a badge with
+    // no signal whatsoever that it is a control, on desktop as well as touch,
+    // and no layout to fail — so it is asserted here or it is not asserted.
+    expect(a.classList.contains("badge")).toBe(true);
+    expect(a.classList.contains("cal-open")).toBe(true);
+    expect(a.textContent).toBe("estimated");
+    // No second affordance anywhere on the card — a link ADDED next to the
+    // badge is precisely the version that wrapped.
+    expect([...card.querySelectorAll("a")].map((n) => n.textContent)).toEqual(["estimated"]);
+    // The badge does not look like a control, so the title is what says it is
+    // one. Its absence is a silent regression: everything still renders.
+    expect(a.title).toContain("Claude Desktop");
+  });
+
+  test("...and the form opens in the corner, not in a note line", () => {
+    // THE POINT OF THE MOVE, stated structurally because happy-dom cannot
+    // measure the row it saves: the control is a child of `.limit-top`, which
+    // every card draws in both states, and NOT of the note stack under the pace
+    // verdict — the one line that made this column taller than its neighbours,
+    // and (`.limit-card:not([data-open]) .limit-note`) the one a collapsed
+    // phone card hides out from under an open form.
+    const panel = client.renderLimits(withEstimate(), null) as HTMLElement;
+    document.body.append(panel);
+    const card = fableCardOf(panel);
+    // Idle first — where a control left behind in the notes would still be.
+    expect(card.querySelector(".limit-note .cal-wrap")).toBeNull();
+    click(opener(card));
+    expect(card.querySelector(".limit-top .cal-input")).not.toBeNull();
+    expect(card.querySelector(".limit-note .cal-input")).toBeNull();
+    // Cancel puts the badge back where the form was.
+    click(calBtn(card, "Cancel"));
+    expect(card.querySelector(".cal-input")).toBeNull();
+    expect(opener(card).textContent).toBe("estimated");
+  });
+
+  test("the shape WITHOUT a badge keeps the full wording — it is the bootstrap", () => {
+    // A fit alone can supply the budget (`src/limits.ts` takes
+    // `fit?.budgetUSD ?? fableWeeklyBudgetUSD`), so this card is the only path
+    // by which a reader with nothing configured ever reaches an estimate. It
+    // cannot be the hidden affordance — and its corner is empty anyway.
+    const card = cardNamed(
+      client.renderLimits(limitsWith(CODEX), null) as HTMLElement,
+      "Fable 5 this week",
+    );
+    const a = opener(card);
+    expect(a.textContent).toBe("enter Desktop %");
+    // Explicitly NOT a badge — that is the whole difference between the shapes.
+    expect(a.classList.contains("badge")).toBe(false);
+    // ...but it carries `cal-open` too: that class is what makes both openers
+    // look clickable, and this shape is the one a phone reader can act on.
+    expect(a.classList.contains("cal-open")).toBe(true);
+  });
+
+  const POINTS = { points: 3, lastAt: new Date(NOW - 7_200_000).toISOString(), lastPct: 97 };
+
+  test("a fitted line reads 'calibrated', and its provenance is the hover", () => {
+    // Two things at once, because one fixture produces both and neither had
+    // coverage: the badge's OTHER string — the `est.source === "calibrated"`
+    // branch — and the fact that "calibrated ×3 · last … (97%)", a visible
+    // prefix on the old note line and wider than the corner it moved into,
+    // rides along in the title rather than being dropped. On a touch device
+    // that hover is unreachable; that cost is recorded on `fableCard` and was
+    // taken deliberately, so what this pins is that the string still EXISTS.
+    const card = fableCardOf(
+      client.renderLimits(withEstimate(POINTS, "calibrated"), null) as HTMLElement,
+    );
+    expect(opener(card).textContent).toBe("calibrated");
+    const t = opener(card).title;
+    expect(t).toContain("calibrated ×3");
+    expect(t).toContain("(97%)");
+  });
+
+  test("points WITHOUT a fit still say 'estimated' — the first day of a week", () => {
+    // The state a fixture deriving one field from the other cannot express, and
+    // the one a reader actually hits first: `fitCalibration` refuses a lone
+    // reading under MIN_SINGLE_POINT_FIT_PCT, so `points` is 1-and-up while
+    // `source` is still "config". The badge must follow the FIT (there is no
+    // calibrated line yet) and the hover must still report the points.
+    const card = fableCardOf(
+      client.renderLimits(withEstimate(POINTS, "config"), null) as HTMLElement,
+    );
+    expect(opener(card).textContent).toBe("estimated");
+    expect(opener(card).title).toContain("calibrated ×3");
+  });
+
+  test("a silent error span carries no child node — `.cal-err:empty` reads those", () => {
+    // The rule that keeps a quiet form one line tall matches on CHILD NODES, so
+    // this is the half a layout-free suite can still pin: with no error the span
+    // must be childless, and after one it must not be. What it catches is the
+    // building spelling — collapsing the ternary back to `el(…, draft.error)`
+    // appends a zero-length text node and fails this line (mutation-checked).
+    // What it does NOT catch, checked rather than assumed: `paintDraft`'s
+    // `?? ""` fallback, because every caller assigns `calDraft.error` a string
+    // first, so `?? " "` survives the suite — and is unreachable on the page for
+    // the same reason, which is why it stays a fallback and not a finding.
+    const panel = client.renderLimits(withEstimate(), null) as HTMLElement;
+    document.body.append(panel);
+    const card = fableCardOf(panel);
+    click(opener(card));
+    expect(card.querySelector(".cal-err")!.childNodes.length).toBe(0);
+
+    const input = calInput(card)!;
+    input.value = "250";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    click(calBtn(card, "Save")); // client-side rejection, no request
+    expect(card.querySelector(".cal-err")!.childNodes.length).toBeGreaterThan(0);
+    expect(card.querySelector(".cal-err")!.textContent).toContain("0–100");
+
+    // ...and the keystroke that answers the complaint takes it off the page,
+    // rather than leaving it for whatever rebuild comes next: in the corner a
+    // stale message holds every card 20px taller until it goes.
+    input.value = "97";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(card.querySelector(".cal-err")!.textContent).toBe("");
+    expect(card.querySelector(".cal-err")!.childNodes.length).toBe(0);
+  });
+
   test("a half-typed calibration comes back after a background rebuild", () => {
     // THE STATE THAT USED TO STOP THE CLOCK. The first fix deferred the refresh
     // while the form was open, and a review measured what that bought: a form

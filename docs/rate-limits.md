@@ -803,6 +803,27 @@ config, derived from a Desktop reading —
 by re-reading Desktop as it drifts. Without it, the panel still shows Fable-5
 consumption (tokens/cost this week and its share of weekly spend).
 
+**Where you enter a reading.** In the Fable card's **corner**, and on the
+estimate card the `estimated` / `calibrated` badge *is* the control — click it
+and it becomes `[ 97 ] % Save Cancel` in place of the card's label, which
+reappears on Cancel or on a save that lands. Its hover says so, and carries the
+current line's provenance: `calibrated ×3 · last 2h ago (97%)`. The shape with
+no estimate has no badge to hang it on and no room problem either, so it keeps a
+plain **`enter Desktop %`** link there — that card is the bootstrap state, where
+a fit alone supplies the budget, so its opener cannot be the hidden one. Both
+replaced a note line under the pace verdict, which was the only thing making
+this column taller than the two beside it; the pixel argument for why the badge
+absorbs the click rather than sitting beside a link is in `calibrateControl`
+(`src/webclient.ts`), which is the one place that measurement lives.
+
+> **On a phone the estimate card's opener is invisible.** The badge looks
+> exactly like the non-interactive pill it replaced, and `:hover`, `cursor` and
+> the title are all pointer-only — so neither the affordance nor `last 9d ago`,
+> the signal that the fit has drifted, reaches a touch reader. Deliberate, and
+> the reason the bootstrap card's wording stays visible. **If you read this
+> dashboard on a phone, recalibrate from a desktop browser** — or tap the badge
+> blind; it is the control.
+
 **Two-point calibration (`fableWeeklyOffsetUSD`).** A single budget forces the
 gauge through the origin (`spent ÷ budget`), but Anthropic's weekly meter and
 our list-price `$` don't share an origin — early-week cache-heavy spend costs
