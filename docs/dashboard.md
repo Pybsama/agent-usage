@@ -277,7 +277,28 @@ PRs", and this one says *which plan* they belonged to.
 *A row* is identity on the left (status dot, title, description, slug, repos, the
 plan's slate size, how long ago, the mimir reader link), the **leg timeline** in the
 middle, and five metrics on the right — PRs landed, max review rounds, findings,
-cost, active hours. Clicking it opens the detail in place: the **legs** table (one
+cost, active hours. The **rounds cell says three things at once**. `4 +10` — the
+corpus's worst row, `muninn-share-summary` — is a worst merge of four rounds and ten
+*extra* review waves across the plan besides: `reworkRounds`, the sum of (rounds − 1)
+over its merges. Between them sits the mark that says where the big number came from
+when it did not come from a stated label — `~` for the clustering *estimate*, `?` for
+reviewed-but-unnamed, as in `2~ +1` on the arch-review row — the same marks the merges
+table prints inside the row, on the cell the ordering below ranks. One PR reviewed four
+times and four PRs reviewed twice read identically as a bare "4", and they are not the
+same problem. The second number and the mark are hidden from the accessibility tree and
+the cell carries the whole thing in words instead (`4 rounds, 10 extra review waves`,
+`an estimated 2 rounds, …`), because read out as glyphs `2~+1` is a sum and a tilde.
+That label only lands because the cell takes `role="img"` alongside it: a bare `<div>`
+maps to `generic`, and ARIA *prohibits* naming that role, so the label is an attribute
+an AT may drop. **The role is not enough on its own, and the spec is misleading here:**
+ARIA calls an `img`'s children presentational, but Chromium does not prune them —
+measured over CDP, `role="img"` around a bare text node still exposes `StaticText "2~"`,
+and only wrapping the value in an `aria-hidden` span too gives the empty child list a
+real `<img alt>` has. So a labelled cell hides *every* glyph and the label is all that
+is left to announce. Both ride with the label and only with it: a plain `4` stays a
+plain div with a bare text node, since hiding that would take the number away from a
+listener and put nothing in its place.
+Clicking the row opens the detail in place: the **legs** table (one
 row per session, with the handover or the parallel note on its own annotated row, and
 each leg's title a link to that session's drill-down — reachable only through the
 campaign card before, so a plan that ran no campaign named its sessions and offered no
@@ -287,6 +308,37 @@ merge-bearing legs only and says so in its heading, and — on a plan worked by 
 campaign — the **campaign card** of each such leg. Rows are ordered
 most-recently-worked first with the backlog in its own tier at the bottom, ordered by
 the plan file's mtime — the only "recent" a plan nothing has run has.
+
+*The sort row* sits under the filter bar in the same chip vocabulary, and answers the
+other half of the question the chips ask: they choose **which** rows are shown, it
+chooses **what order** they are shown in, and the two are independent. Five orders —
+`recent` (the default), `review rounds`, `findings`, `cost`, `active time` — every one
+of them highest-first and tie-broken by recency, so the second-order arrangement is
+the one the reader already knows. `review rounds` ranks on the pair the rounds cell
+prints, worst merge first and the extra waves second (`maxRounds * 100 + reworkRounds`;
+measured on the corpus 2026-08-17, the largest `reworkRounds` is 10 against a largest
+`maxRounds` of 4, so the second term cannot overflow the first). **A row the chosen
+number cannot speak for sorts to the bottom, not to zero** — "this plan reworked a
+lot", "it did not" and "we cannot tell" are three tiers, so a plan that merged and had
+nothing found ranks above the backlog rows, which have nothing to have found. Pressing
+a chip **moves the existing rows** rather than rebuilding them, so a row the reader
+opened stays open and no timeline is re-measured, and it **replaces** the history entry
+rather than pushing one: Back on this page already means "leave the filtered view".
+The order rides in the hash next to the chips (`#/plans?f=…&sort=rounds`), the default
+writes no `sort` param at all — so every link saved before this control existed still
+means what it meant — and an unknown key falls back to `recent` rather than blanking
+the page. The **first `sort=` with a value** decides, valid or not (a bare `sort` with
+no value is skipped), so a duplicated param cannot resolve two ways depending on whether
+the first one is spelled right; pressing `recent` on such a hash rewrites it, which is
+the only way a reader can get rid of a param the page is already ignoring. The five chips
+are `aria-pressed` buttons inside a `role="group" aria-label="sort"`, exactly one of them
+pressed — **not** a `radiogroup`:
+that role promises the group is one tab stop with Left/Right moving and selecting
+inside it, and this row does not implement a roving tabindex, so announcing it would
+be a keyboard contract the page cannot honour. The single choice is carried by the
+group's name plus the one pressed chip instead. It inherits the caveat
+the rounds cell carries: ordering by review rounds ranks partly on how well a session
+labelled itself, and the `~` on a row says which.
 
 *The timeline is the load-bearing visual*, and its three rules are geometry rather
 than decoration:
@@ -314,10 +366,34 @@ than decoration:
   the axis did not show. The tooltip carries the real gap either way.
 
 Merge ticks sit above the track, and the **one red mark** is a silently-unreviewed
-merge. On the real corpus, 277 legs draw 36 second-lane bars, 101 handover rules and
-393 ticks. Three legs on two rows are still painted over by a same-lane neighbour, and
-that is the two-lane bound rather than the floor: those rows run three and four
-sessions at once.
+merge. **A merge that came back is a taller tick**, in two steps and no more — two
+rounds, and three-or-more. Every tick's *bottom* edge sits at 11px, and the taller ones
+grow **upward** into the air above it: downward is the leg's own bar, which the first
+cut of these steps overpainted by 3–7px on 40 corpus marks. There are 12px of clear air
+above the track (which starts at 12px); the ladder uses 11 of them and leaves the
+twelfth as the gap that keeps a full-height mark off the bar. The steps are **3px** —
+plain 5px, two rounds 8px, three or more 11px. An earlier cut spent the same 11px in
+2px steps off a 7px plain mark, and 2px on a 3px-wide mark is not a difference the eye
+resolves in a 14px strip: it halved the discrimination between "came back once" and
+"came back more", which is the whole reason the rungs exist. The height comes off the
+plain mark because it only says "a merge happened", and there are far more of those
+than of everything else on the axis. The geometry is guarded declaration-level in
+`test/styles.test.ts` — every tick rule's `top + height`, and that the three rungs
+strictly increase — because nothing else in the repo can see it: `tsc` reads the sheet
+as a string and happy-dom computes no layout, so `top: 2px; height: 18px` painted
+straight through the leg bar with the whole suite green. Two steps because that is what the
+corpus can support: of 398 merges measured 2026-08-17, five took four rounds and two
+took three, so a per-round scale would be drawn for seven marks. The taller ticks are
+`--warn` and not red — needing a second round is the process working — and **the alarm
+outranks both**, whatever a silently-unreviewed merge's round count says: it shares the
+top rung, so what makes it dominant besides colour is *width*, 4px against every other
+tick's 3px, and the three-class override has to restate that geometry or the rounds
+rule beside it wins on source order. On the real corpus, 295 legs draw 42 second-lane
+bars (33 rows carry one), 110 handover rules and 398 ticks — of which 33 are two-round
+marks and 7 are three-or-more (counted off the rendered page 2026-08-17; it read 277 /
+36 / 101 / 393 when this page shipped). Three legs on two rows are still painted over
+by a same-lane neighbour, and that is the two-lane bound rather than the floor: those
+rows run three and four sessions at once.
 
 *Shared sessions are marked.* 39 merge-bearing corpus sessions reference two or more
 plans at the path threshold and the join gives each session to exactly one plan (the

@@ -239,6 +239,22 @@ describe("the rollup, built the way the ingest tick builds it", () => {
     expect(row.prs.every((pr) => pr.legIndex === execLeg.index)).toBe(true);
   });
 
+  test("`reworkRounds` is derived from the row's OWN merges, and a merge with no round costs nothing", () => {
+    // The field the rounds order ranks on beside `maxRounds`. It is arithmetic
+    // over `prs`, which the payload already carries — no query of its own — and
+    // the clamp is what keeps a merge with no readable round (`rounds: 0`, which
+    // is every merge in this fixture) from subtracting a wave that never
+    // happened. The end-to-end reading, on a plan whose merges DID come back,
+    // is pinned in test/plansview.test.ts against the labelled fixture.
+    for (const row of payload.plans) {
+      expect(row.reworkRounds).toBe(row.prs.reduce((a, pr) => a + Math.max(0, pr.rounds - 1), 0));
+      expect(row.reworkRounds).toBeGreaterThanOrEqual(0);
+    }
+    const slated = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    expect(slated.prs.map((pr) => pr.rounds)).toEqual([0, 0]);
+    expect(slated.reworkRounds).toBe(0);
+  });
+
   test("a repo with no `repoUrls` entry renders an unlinked number, and says so", () => {
     const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
     const linked = row.prs.find((p) => p.repo === LINKED_REPO)!;

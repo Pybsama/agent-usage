@@ -462,6 +462,17 @@ export interface PlanRollupRow {
    * go on the wire and the quotient is computed on the way to a screen.
    */
   rework: ReworkSplit;
+  /**
+   * Σ max(0, rounds − 1) across this plan's merges — the review waves that would
+   * not have happened had round 1 passed. See `toRollupRow`.
+   *
+   * `maxRounds` says how bad the worst merge was; this says how much of it there
+   * was. A plan with one four-round PR and a plan with one four-round PR and six
+   * more that came back read identically as `maxRounds: 4`. Measured on the
+   * production corpus 2026-08-17: 22 of ~185 rows carry a non-zero
+   * `reworkRounds`, and the largest is 10.
+   */
+  reworkRounds: number;
   backlog: boolean;
   preStandard: boolean;
 

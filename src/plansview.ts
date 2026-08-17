@@ -112,6 +112,16 @@ export interface PlanTick {
   left: number;
   /** Landed with no review evidence AND no stated floor — the one red mark. */
   alarm: boolean;
+  /**
+   * How many review waves this merge took — what makes a tick TALL.
+   *
+   * The axis already draws one mark per merge and the round count was reachable
+   * only by hovering it. Carrying it here turns the same mark into the answer to
+   * "which PR went round and round" at no extra ink. ZERO means no round was
+   * readable at all, and draws like a plain tick: absence of evidence is not a
+   * fix round.
+   */
+  rounds: number;
   title: string;
 }
 
@@ -308,6 +318,7 @@ export function planTimeline(row: PlanRollupRow): PlanTimeline {
       // on the axis and none in the prose. Measured on the corpus before the
       // gate: 73 red ticks across rows carrying 2 alarms between them.
       alarm: pr.silentUnreviewed && !row.preStandard,
+      rounds: pr.rounds,
       title:
         `${pr.prNumber === null ? "a numberless merge" : `#${pr.prNumber}`} · ` +
         `${pr.rounds} review round${pr.rounds === 1 ? "" : "s"}${pr.roundsSource === "inferred" ? " (inferred)" : ""} · ` +
@@ -338,6 +349,151 @@ export function sortPlanRows(rows: readonly PlanRollupRow[]): PlanRollupRow[] {
     if (a.lastAt && b.lastAt) return b.lastAt.localeCompare(a.lastAt) || a.slug.localeCompare(b.slug);
     return b.mtimeIso.localeCompare(a.mtimeIso) || a.slug.localeCompare(b.slug);
   });
+}
+
+/**
+ * THE ORDERINGS — the control this page did not have.
+ *
+ * Recency was the only order for as long as the page existed, and it is the
+ * wrong one for the question the review numbers are on the page to answer: a PR
+ * that took four review rounds sits wherever its plan's last leg happens to
+ * fall, and finding it meant pressing the "3+ rounds" chip and reading every
+ * surviving row's tooltips. A chip narrows; only an order RANKS.
+ *
+ * Every key here is DESCENDING and falls back to recency, so the second-order
+ * arrangement is the one the reader already knows. Rows the key cannot speak for
+ * — no rounds read, nothing executed — sort to the bottom rather than to zero:
+ * the tiers are "this plan reworked a lot", "it did not" and "we cannot tell",
+ * and a `?? 0` merges the last two.
+ */
+export const PLAN_SORTS = [
+  { key: "recent", label: "recent" },
+  { key: "rounds", label: "review rounds" },
+  { key: "findings", label: "findings" },
+  { key: "cost", label: "cost" },
+  { key: "active", label: "active time" },
+] as const;
+
+/** DERIVED from the array above, so `planSortValue`'s switch cannot fall behind it. */
+export type PlanSortKey = (typeof PLAN_SORTS)[number]["key"];
+
+/** Is this a sort key the page offers? Guards the value read out of the hash. */
+export function isPlanSortKey(value: string): value is PlanSortKey {
+  return PLAN_SORTS.some((s) => s.key === value);
+}
+
+/**
+ * The rank a key gives a row, or **null** for "this row cannot be ranked by this
+ * key" — which is not last place, it is off the ladder. See `sortPlansBy`.
+ *
+ * `rounds` ranks on the WORST merge first and the amount of rework second
+ * (`maxRounds` then `reworkRounds`), because "we reviewed one PR four times" and
+ * "we reviewed four PRs twice" are different problems and the first is the one
+ * the reader came for. The pair is packed into one number — `maxRounds * 100 +
+ * reworkRounds` — rather than threaded through the comparator, and 100 is not a
+ * guess: measured on the production corpus 2026-08-17 (~185 rows), the largest
+ * `reworkRounds` is 10 and the largest `maxRounds` is 4, so a plan would have to
+ * land 100 extra review waves before the second term could overflow the first.
+ *
+ * `findings`, `cost` and `active` ask their own version of the same "can this
+ * row be ranked" question, and the answer is never the row's zero: a plan that
+ * merged and had nothing found is KNOWN CLEAN and belongs above the backlog,
+ * while a plan nothing has executed has no findings to have found.
+ *
+ * That is ALMOST the rule the metric cells print a `—` for, and where it differs
+ * is worth naming, because NO cell keys off exactly what its sort key does:
+ *
+ *  - `findings`: the cell prints `—` for a zero (`row.findings ? … : "—"`), this
+ *    key ranks on `row.merges` and so gives a merged row's zero a real 0 — 18
+ *    corpus rows on 2026-08-17 have findings 0 with merges above 0. Known clean
+ *    is a measurement and the cell has no glyph for it; the ladder does, and it
+ *    is above the plans nothing has executed.
+ *  - `cost` and `active`: both cells key off `legs.length`, the same gate this
+ *    does, so their `—` and this key's null agree row for row.
+ *
+ * It is `merges` versus `legs.length` that opens the `findings` gap, and the gap
+ * is wide: measured on the production corpus 2026-08-18 (185 rows), 38 rows have
+ * findings 0 with legs but no merge (it was 39 the evening before — it drifts). This key seats all of them below the 18
+ * known-clean rows instead of beside them, which is the whole point of asking
+ * `merges` rather than `legs.length` here.
+ */
+export function planSortValue(row: PlanRollupRow, key: PlanSortKey): number | null {
+  switch (key) {
+    case "rounds":
+      return row.maxRounds ? row.maxRounds * 100 + row.reworkRounds : null;
+    case "findings":
+      return row.merges ? row.findings : null;
+    case "cost":
+      return row.legs.length ? row.costUSD : null;
+    case "active":
+      return row.legs.length ? row.activeHours : null;
+    case "recent":
+      return null;
+  }
+}
+
+/**
+ * Rows in the chosen order, recency-tie-broken.
+ *
+ * Built on top of `sortPlanRows` rather than beside it: that function owns the
+ * backlog tier and the null-`lastAt` rule, and re-deriving them here would be a
+ * second answer to "what does recent mean" that could drift from the first.
+ */
+export function sortPlansBy(rows: readonly PlanRollupRow[], key: PlanSortKey): PlanRollupRow[] {
+  const byRecency = sortPlanRows(rows);
+  if (key === "recent") return byRecency;
+  const rank = new Map(byRecency.map((r, i) => [r.slug, i]));
+  return byRecency.sort((a, b) => {
+    const va = planSortValue(a, key);
+    const vb = planSortValue(b, key);
+    if (va === null || vb === null) {
+      if (va !== vb) return va === null ? 1 : -1;
+    } else if (va !== vb) {
+      return vb - va;
+    }
+    // A slug the recency pass never saw cannot exist — the map is built from the
+    // same array — but if one ever did, `?? 0` would seat it at the TOP of its
+    // tier, which is the opposite of every other unknown on this page. Infinity
+    // sends it to the bottom, the same direction an unrankable value goes; the
+    // equality guard is there because `Infinity - Infinity` is NaN, which a
+    // comparator must never return.
+    const ra = rank.get(a.slug) ?? Infinity;
+    const rb = rank.get(b.slug) ?? Infinity;
+    return ra === rb ? 0 : ra - rb;
+  });
+}
+
+/**
+ * THE PROVENANCE OF THE NUMBER THE ROUNDS CELL PRINTS — `~`, `?`, or nothing.
+ *
+ * The same two marks the opened row's merges table already puts beside a merge's
+ * round count, on the header cell that summarizes them, so the two cannot
+ * disagree about the same row. It matters because the ORDER ranks on `maxRounds`
+ * — which folds in the clustered estimate (`inferred`) and the reviewed-but-
+ * unnamed floor (`assumed`) — while the `2+ rounds` / `3+ rounds` chips
+ * deliberately count labelled rounds only. Ranking on labelled rounds instead
+ * would leave 71 of the corpus's 96 rows with a round count unrankable (measured
+ * 2026-08-17) — every plan whose orchestrator never wrote a round label falls off
+ * the ladder — so the order ranks the same number the cell prints, and the mark
+ * says what that number rests on.
+ *
+ * The STRONGEST source among the merges that tie at the maximum wins, so a max
+ * that a labelled merge reaches is unmarked even when an estimated merge reaches
+ * it too: the number is stated by at least one merge. Measured 2026-08-17 over
+ * the corpus's 96 rows with a round count: 25 unmarked, 56 `~`, 15 `?` — and the
+ * four rows at the top of `?sort=rounds` (maxRounds 4, 4, 4, 3) are all labelled.
+ */
+export function maxRoundsMark(row: PlanRollupRow): string {
+  if (!row.maxRounds) return "";
+  const at = row.prs.filter((pr) => pr.rounds === row.maxRounds);
+  if (at.some((pr) => pr.roundsSource === "labelled")) return "";
+  if (at.some((pr) => pr.roundsSource === "inferred")) return "~";
+  // Everything left is `assumed`, and the fourth source — `none` — cannot reach
+  // here: a PR only carries it with `rounds: 0`, and this row's max is above 0
+  // (`plans.ts`, where `assumed` exists precisely so a reviewed merge with no
+  // named round is not left at `none`). Falling through to "" would be the one
+  // wrong answer available — an unreadable provenance printed as a stated one.
+  return "?";
 }
 
 /** How a row's review-shaped numbers may be rendered. See `reviewMark`. */
@@ -697,16 +853,59 @@ export const PLANS_HASH = "#/plans";
 /**
  * The selection as a URL — a view of this page is a link.
  *
- * ONE PARAM, `f`, holding the pressed chip keys comma-separated and sorted:
+ * TWO PARAMS. `f` holds the pressed chip keys comma-separated and sorted:
  * `#/plans?f=repo%3Amuninn,status%3Ashipped`. Sorted so the same view is the
  * same string (two readers who pressed the same two chips in the other order
  * send each other the same link), and each key percent-encoded so a repo key
  * with a slash or a comma in it cannot forge a second key. `webclient.ts`
- * matches this route by PREFIX for exactly this reason.
+ * matches this route by PREFIX for exactly this reason. `sort` holds the order,
+ * and only when it is not the default.
  */
-export function planFacetHash(selected: ReadonlySet<string>): string {
+export function planFacetHash(selected: ReadonlySet<string>, sort: PlanSortKey = "recent"): string {
   const keys = [...selected].sort();
-  return keys.length ? `${PLANS_HASH}?f=${keys.map(encodeURIComponent).join(",")}` : PLANS_HASH;
+  const params: string[] = [];
+  if (keys.length) params.push(`f=${keys.map(encodeURIComponent).join(",")}`);
+  // THE DEFAULT ORDER WRITES NO PARAM, so the link a reader who changed nothing
+  // copies is the `#/plans` it has always been — and an old saved link, which
+  // carries no `sort`, keeps meaning exactly what it meant.
+  if (sort !== "recent") params.push(`sort=${sort}`);
+  return params.length ? `${PLANS_HASH}?${params.join("&")}` : PLANS_HASH;
+}
+
+/**
+ * The order a hash asks for, defaulting to `recent`.
+ *
+ * Same never-throws discipline as `planFacetSelection` — the value is decoded
+ * the same way, so an escaped-but-legal spelling (`%72ounds`) names the same
+ * order the encoder would have written — and one more rule: an unknown key is
+ * the default rather than an error, because this value reaches `planSortValue`'s
+ * switch and a typo in a hand-edited URL would otherwise be a blank page.
+ *
+ * THE FIRST `sort=` WITH A VALUE DECIDES, valid or not. A valueless `sort` — the
+ * bare word, no `=` — is not a spelling of this param at all and is skipped, so
+ * `?sort&sort=cost` is cost; the rule is about which of several `sort=` wins.
+ * Scanning on for a key this page KNOWS is what it rejects: that made a
+ * duplicated param answer to two rules at once — `?sort=cost&sort=rounds` meant
+ * cost and `?sort=nope&sort=rounds` meant rounds — so a stale param hiding
+ * behind a typo could take over the page. One param, one answer, and a bad first
+ * one costs the reader the default order rather than a different one.
+ */
+export function planSortFromHash(hash: string): PlanSortKey {
+  const q = hash.indexOf("?");
+  if (q < 0) return "recent";
+  for (const part of hash.slice(q + 1).split("&")) {
+    const eq = part.indexOf("=");
+    if (eq < 0 || part.slice(0, eq) !== "sort") continue;
+    let value = part.slice(eq + 1);
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      // A malformed escape is an unreadable order, not an unreadable page.
+      return "recent";
+    }
+    return isPlanSortKey(value) ? value : "recent";
+  }
+  return "recent";
 }
 
 /**
@@ -755,6 +954,8 @@ export type PlanTerm =
   | "findings"
   | "cost"
   | "rounds"
+  | "reworkRounds"
+  | "sort"
   | "active"
   | "silent"
   | "silentNoData"
@@ -861,6 +1062,18 @@ export function planGlossary(
       `${payload.roundGapMin} min apart and marked "~". That estimate has never been ` +
       'checked against a hand count. A "?" means the merge was reviewed but nothing named ' +
       "a round: at least one.",
+    reworkRounds:
+      "The small number beside it is every EXTRA wave this plan's merges took — the sum of " +
+      "(rounds − 1) over them. The big number is the worst single merge; this is how much of " +
+      "that there was. One PR reviewed four times and four PRs reviewed twice both read as " +
+      '"4" alone, and they are not the same problem.',
+    sort:
+      "Which number puts the rows in order. The chips above choose WHICH plans are shown; " +
+      "this chooses the order they are shown in, and the two are independent. Every order is " +
+      "highest-first and falls back to most-recent. A plan the chosen number cannot speak " +
+      "for — no rounds read, nothing executed — sorts to the bottom rather than to zero. " +
+      "Ordering by review rounds ranks on the same number the rounds cell prints, estimates " +
+      'included, so a "~" row is ranked on a clustered guess: the cell says which.',
     active:
       "The sessions' own wall-clock, summed — NOT the calendar span. A plan handed over " +
       "across three days can be six hours active. Overlapping legs are summed as they ran, " +
@@ -971,19 +1184,77 @@ function pill(text: string, cls = "", title = ""): HTMLElement {
   return el("span", { class: `pl-pill${cls ? ` ${cls}` : ""}`, ...(title ? { title } : {}) }, text);
 }
 
+/**
+ * The rounds cell in WORDS — what a screen reader gets instead of `2~+1`.
+ *
+ * It has to say all three things the glyphs say, because the label replaces the
+ * cell's text rather than annotating it: the count, what that count rests on
+ * (`~` is the clustering estimate, `?` the reviewed-but-unnamed floor, and both
+ * are read here as the hedge they are) and the extra waves. Only rows whose cell
+ * carries a mark or a second number get one — a bare `2` under a `rounds` label
+ * already reads correctly, and a label restating it would be noise.
+ */
+function roundsAria(row: PlanRollupRow, mark: string): string {
+  const head =
+    mark === "~"
+      ? `an estimated ${row.maxRounds}`
+      : mark === "?"
+        ? `at least ${row.maxRounds}`
+        : `${row.maxRounds}`;
+  const rounds = `${head} round${row.maxRounds === 1 ? "" : "s"}`;
+  if (!row.reworkRounds) return rounds;
+  return `${rounds}, ${row.reworkRounds} extra review wave${row.reworkRounds === 1 ? "" : "s"}`;
+}
+
 /** A pill whose number has a definition — the pill, plus the mark that says so. */
 function definedPill(text: string, cls: string, definition: string, specific = ""): HTMLElement {
   return define(pill(text, cls), definition, specific);
 }
 
-function metric(value: string, label: string, definition: string, cls = ""): HTMLElement {
+/**
+ * One number in the right-hand block, with an optional SECOND number beside it.
+ *
+ * The second is deliberately not a second metric cell: `+6` next to `4` on the
+ * rounds cell is a qualification of that number — how much rework there was
+ * around the worst merge — and giving it a cell of its own would put a bare `6`
+ * under a label the reader has to hold in their head to read the pair.
+ */
+function metric(
+  value: string,
+  label: string,
+  definition: string,
+  cls = "",
+  sup = "",
+  aria = "",
+): HTMLElement {
+  // THE SECOND NUMBER IS A GLYPH, not a sentence: `2+1` read out is a sum, and
+  // the `~` beside it is a tilde. So a labelled cell says the whole pair in
+  // words instead, which is why the caller's `aria` has to cover the mark too.
+  //
+  // `role="img"` IS WHAT MAKES THE LABEL LAND. A bare `<div>` maps to `generic`,
+  // and ARIA PROHIBITS naming that role, so the `aria-label` is not a name at
+  // all there — it is an attribute an AT is entitled to drop. `img` is a naming
+  // role, and it is the smallest one that fits: this cell is a picture of a
+  // number, not a group or a status.
+  //
+  // ...and the role is not enough by itself. ARIA says an `img`'s children are
+  // presentational; CHROMIUM DOES NOT PRUNE THEM. Measured over CDP on a
+  // four-case page: `<div role="img" aria-label="…">2~<span aria-hidden>+1</span>`
+  // still exposes `StaticText "2~"` un-ignored, while the same div with the
+  // value ALSO inside an `aria-hidden` span exposes no children at all — the
+  // same empty child list a real `<img alt>` has. So on a labelled cell every
+  // glyph is wrapped and hidden and the label is the only thing left to
+  // announce; on an unlabelled one the text node stays bare, because hiding it
+  // there would take the number away and put nothing in its place.
+  const labelled = Boolean(aria);
+  const v = el(
+    "div",
+    { class: "pl-m-v", ...(labelled ? { role: "img", "aria-label": aria } : {}) },
+    labelled ? el("span", { "aria-hidden": "true" }, value) : value,
+  );
+  if (sup) v.append(el("span", { class: "pl-m-sup", "aria-hidden": "true" }, sup));
   return define(
-    el(
-      "div",
-      { class: `pl-m${cls ? ` ${cls}` : ""}` },
-      el("div", { class: "pl-m-v" }, value),
-      el("div", { class: "pl-m-l" }, label),
-    ),
+    el("div", { class: `pl-m${cls ? ` ${cls}` : ""}` }, v, el("div", { class: "pl-m-l" }, label)),
     definition,
   );
 }
@@ -1029,7 +1300,14 @@ function timelineNode(row: PlanRollupRow, g: Record<PlanTerm, string>): HTMLElem
   for (const t of tl.ticks) {
     box.append(
       el("div", {
-        class: `pl-tl-tick${t.alarm ? " pl-alarm" : ""}`,
+        // `pl-rounds2` / `pl-rounds3` and nothing finer: measured on the corpus
+        // 2026-08-17, 398 merges carry five 4-round marks and two 3-round ones,
+        // so a per-round height would be a scale drawn for seven marks. Two
+        // steps — "came back once", "came back more than once" — is what a 3px
+        // mark can actually show.
+        class:
+          `pl-tl-tick${t.alarm ? " pl-alarm" : ""}` +
+          (t.rounds >= 3 ? " pl-rounds3" : t.rounds === 2 ? " pl-rounds2" : ""),
         style: `left:${t.left.toFixed(3)}%`,
         title: t.title,
       }),
@@ -1568,15 +1846,25 @@ function planRowNode(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
   // "0 min", which is a measurement of work that was never done — the same
   // no-data-is-not-a-violation rule this page applies to review evidence.
   const ran = row.legs.length > 0;
+  const roundsMark = maxRoundsMark(row);
   const metrics = el(
     "div",
     { class: "pl-metrics" },
     metric(row.landed ? String(row.landed) : "—", "PRs", g.landed),
+    // THE ROUNDS CELL SAYS THREE THINGS NOW. The worst merge's round count is
+    // what it always showed; the `~`/`?` beside it is where that number came
+    // from — the same marks the opened row's merges table prints, on the cell
+    // the ORDER ranks (`maxRoundsMark`) — and the superscript is `reworkRounds`,
+    // the extra waves across the whole plan. One 4-round PR and four 2-round PRs
+    // are different problems and read identically as "rounds: 4"; see
+    // `planSortValue`, which ranks on exactly that pair.
     metric(
-      row.maxRounds ? String(row.maxRounds) : "—",
+      row.maxRounds ? `${row.maxRounds}${roundsMark}` : "—",
       "rounds",
-      g.rounds,
+      `${g.rounds}\n\n${g.reworkRounds}`,
       row.maxRounds >= 3 ? "pl-hot" : "",
+      row.reworkRounds > 0 ? `+${row.reworkRounds}` : "",
+      roundsMark || row.reworkRounds > 0 ? roundsAria(row, roundsMark) : "",
     ),
     metric(row.findings ? String(row.findings) : "—", "findings", g.findings),
     metric(ran ? formatUsd(row.costUSD) : "—", "cost", g.cost),
@@ -1741,6 +2029,77 @@ function facetsNode(
   }
   bar.append(clearRow);
   return bar;
+}
+
+/**
+ * The SORT row — the same chip vocabulary as the filters, one row below them.
+ *
+ * Chips and not a `<select>`, though a select is the usual control for this and
+ * would have been three lines: on this page a chip already means "a way of
+ * narrowing the list", the reader's eye is already on that bar, and the two
+ * questions — which rows, in what order — belong beside each other. It also
+ * keeps the phone layout honest, where a native select opens a full-screen
+ * picker over the rows the reader is trying to reorder.
+ *
+ * The row is REBUILT on change like the facet bar, for the same reason: both
+ * halves of a chip move (the pressed state, and which one is pressed), and a
+ * rebuild is one code path instead of two.
+ */
+function sortNode(
+  active: PlanSortKey,
+  definition: string,
+  onPick: (key: PlanSortKey) => void,
+): HTMLElement {
+  const row = el(
+    "div",
+    // A NAMED GROUP, and deliberately NOT a radiogroup. Exactly one of these is
+    // in effect, which is the radio pattern's semantics — but the pattern is a
+    // package: `role="radiogroup"` promises the group is ONE tab stop and that
+    // Left/Right move and select within it, and a screen-reader user who hears
+    // "radio, 1 of 5" and presses Right on these gets nothing. Implementing the
+    // roving tabindex to keep that promise would also take the plain tabbing the
+    // reader already has on the filter bar above and make this one row behave
+    // differently. So: `group` with a name, five buttons, exactly one pressed —
+    // the single choice is carried by the name and the count of pressed chips
+    // rather than by a role whose keyboard contract is not honoured.
+    //
+    // The `aria-label` is not redundant with the visible "sort" span below it:
+    // a plain span sitting inside a container is not a labelling relationship,
+    // so without it the group is announced as an unnamed group.
+    //
+    // `data-group` for the same reason the facet groups carry one: the bar is
+    // rebuilt on every press and this is what carries the sideways scroll
+    // offset across the swap on a phone.
+    {
+      class: "pl-fgroup",
+      "data-group": "sort",
+      role: "group",
+      "aria-label": "sort",
+    },
+    define(el("span", { class: "pl-fgroup-l" }, "sort"), definition),
+  );
+  for (const s of PLAN_SORTS) {
+    const on = s.key === active;
+    const chip = el(
+      "button",
+      {
+        type: "button",
+        // The same chip as a filter chip, spelled the same way down to the ARIA
+        // — an order has no count to show, and an absent element needs no class
+        // of its own to be absent. `aria-pressed` on all five, not only on the
+        // active one: an unpressed chip with the attribute absent is not a
+        // toggle at all to a listener, and "exactly one of these is on" is a
+        // reading that rests on the other four being audibly off.
+        class: `pl-chip${on ? " pl-on" : ""}`,
+        "aria-pressed": on ? "true" : "false",
+        "data-sort": s.key,
+      },
+      el("span", { class: "pl-chip-l" }, s.label),
+    );
+    chip.onclick = () => onPick(s.key);
+    row.append(chip);
+  }
+  return row;
 }
 
 /**
@@ -1945,6 +2304,9 @@ export async function renderPlansPage(
   // function, and this line reads the answer.
   const groups = planFacetGroups(rows);
   let selected = planFacetSelection(location.hash);
+  // Seeded from the URL like the selection, and for the same reasons — a deep
+  // link into "worst rounds first" is the link worth sending someone.
+  let sort: PlanSortKey = planSortFromHash(location.hash);
 
   // BUILT ONCE, HIDDEN AND SHOWN. A filter change repaints neither the rows nor
   // their timelines: 177 rows is a rebuild the reader feels, and it would also
@@ -1952,6 +2314,7 @@ export async function renderPlansPage(
   // ORDER to reach.
   const built = rows.map((row) => ({ row, node: planRowNode(row, ctx) }));
   const rowsBox = el("div", { class: "pl-rows" }, ...built.map((b) => b.node));
+  const nodeBySlug = new Map(built.map((b) => [b.row.slug, b.node]));
   const filteredEmpty = el(
     "div",
     { class: "pl-empty", hidden: "" },
@@ -1960,9 +2323,11 @@ export async function renderPlansPage(
   );
   const showing = define(el("div", { class: "pl-showing" }), ctx.g.showing);
   let facetBar: HTMLElement = el("div", { class: "pl-facets" });
+  let sortBar: HTMLElement = el("div", { class: "pl-facets pl-sortbar" });
   let tiles: HTMLElement = el("div", { class: "pl-tiles" });
   page.append(
     facetBar,
+    sortBar,
     tiles,
     showing,
     noteNode(payload),
@@ -1991,6 +2356,23 @@ export async function renderPlansPage(
   const paint = (): void => {
     const shown = new Set(planRowsMatching(rows, groups, selected).map((r) => r.slug));
     for (const b of built) b.node.hidden = !shown.has(b.row.slug);
+    // REORDER BY MOVING THE EXISTING NODES, never by rebuilding them. `append`
+    // on a node already in the tree MOVES it, so a row the reader opened stays
+    // open and its timeline is not re-measured — the same property the hide/show
+    // above was built for. Rebuilding every row instead is a repaint the reader
+    // feels AND the disclosure they lose.
+    //
+    // ...and only when the arrangement actually differs, because a move is a
+    // remove-and-insert and takes focus out of whatever was inside the row (an
+    // opened row carries links). A filter toggle therefore does not touch the
+    // rows' order at all.
+    const order = sortPlansBy(rows, sort);
+    if (order.some((r, i) => rowsBox.children[i] !== nodeBySlug.get(r.slug))) {
+      for (const r of order) {
+        const node = nodeBySlug.get(r.slug);
+        if (node) rowsBox.append(node);
+      }
+    }
     filteredEmpty.hidden = shown.size > 0;
     showing.textContent =
       shown.size === rows.length
@@ -2039,6 +2421,22 @@ export async function renderPlansPage(
       const at = offsets.get(box.dataset.group ?? "");
       if (at) box.scrollLeft = at;
     }
+
+    // The sort row takes the same focus and offset care as the facet bar above,
+    // because it is rebuilt the same way and a keyboard reader tabbing along it
+    // would otherwise be dropped at the top of the document on every press.
+    const sortFocused = (document.activeElement as HTMLElement | null)?.dataset?.sort;
+    const sortOffset = sortBar.querySelector<HTMLElement>(".pl-fgroup")?.scrollLeft ?? 0;
+    const nextSort = el("div", { class: "pl-facets pl-sortbar" }, sortNode(sort, ctx.g.sort, pick));
+    sortBar.replaceWith(nextSort);
+    sortBar = nextSort;
+    if (sortFocused) {
+      [...nextSort.querySelectorAll<HTMLButtonElement>(".pl-chip")]
+        .find((b) => b.dataset.sort === sortFocused)
+        ?.focus();
+    }
+    const sortBox = nextSort.querySelector<HTMLElement>(".pl-fgroup");
+    if (sortBox && sortOffset) sortBox.scrollLeft = sortOffset;
   };
 
   // NEVER `location.hash = …`, which fires `hashchange` and re-runs the router
@@ -2060,7 +2458,7 @@ export async function renderPlansPage(
   function commit(next: Set<string>): void {
     const wasFiltered = effective(planFacetSelection(location.hash));
     selected = next;
-    const hash = planFacetHash(selected);
+    const hash = planFacetHash(selected, sort);
     if (hash !== location.hash) {
       if (wasFiltered) history.replaceState(null, "", hash);
       else history.pushState(null, "", hash);
@@ -2074,6 +2472,26 @@ export async function renderPlansPage(
   }
   function clear(): void {
     commit(new Set());
+  }
+  /**
+   * Change the order. ALWAYS `replaceState`, never a push.
+   *
+   * Reordering is not a navigation — the same rows are on screen, in another
+   * arrangement — and pushing would make Back mean "undo one sort press" on a
+   * page whose Back the filter code above already worked to keep meaning "leave
+   * this view". The URL still updates, so the link stays copyable.
+   */
+  function pick(key: PlanSortKey): void {
+    // THE HASH IS REWRITTEN EVEN WHEN THE ORDER DOES NOT CHANGE. `#/plans?sort=
+    // bogus` already renders as `recent`, so an early `key === sort` return left
+    // the reader pressing `recent` at a URL that kept saying something else and
+    // no way to get rid of it. The repaint is what the early return is for, and
+    // that is still skipped: nothing moved.
+    const changed = key !== sort;
+    sort = key;
+    const hash = planFacetHash(selected, sort);
+    if (hash !== location.hash) history.replaceState(null, "", hash);
+    if (changed) paint();
   }
 
   paint();

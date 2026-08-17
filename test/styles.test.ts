@@ -420,3 +420,146 @@ describe("every selector survives a real CSS parse", () => {
     expect(missing).toEqual([]);
   });
 });
+
+/**
+ * THE PLANS TIMELINE'S TICK LADDER, checked as GEOMETRY.
+ *
+ * Five rules today draw one 14px-wide strip of a plan row's axis: the plain mark, the
+ * two rework rungs, the alarm, and the alarm's combined override. Between them
+ * they place every mark in 12px of clear air ABOVE the leg track, which starts
+ * at 12px — and nothing else in this repo can see it. `tsc` reads a string; the
+ * structural guards above read braces; `test/plansview.test.ts` renders into
+ * happy-dom, which computes no layout, so a mark drawn 18px tall from `top: 2px`
+ * paints straight through the bar it belongs to with the whole suite green. That
+ * mutation was run: it was invisible.
+ *
+ * So the numbers are read out of the sheet and the two relationships that make
+ * the ladder a ladder are asserted here — every mark's foot on the same edge
+ * clear of the track, and the three rungs strictly increasing.
+ */
+describe("the plans axis tick ladder sits above the leg track", () => {
+  /**
+   * The declarations of ONE rule, by exact selector text.
+   *
+   * Anchored at the start of a line, or `.pl-tl-tick` would match inside the
+   * shared `cursor: help` rule it appears in the middle of; and the whole
+   * selector must be followed by `{`, so `.pl-tl-tick` does not match
+   * `.pl-tl-tick.pl-alarm`'s rule.
+   */
+  const decls = (sheet: string, selector: string): string =>
+    new RegExp(`^\\s*${selector.replace(/[.*+?^$()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`, "m").exec(
+      sheet,
+    )?.[1] ?? "";
+
+  /** `top: 0` is legal and unitless; `height: 11px` is not. Both are pixels. */
+  const px = (block: string, prop: string): number =>
+    Number(new RegExp(`(?:^|;)\\s*${prop}:\\s*(\\d+(?:\\.\\d+)?)(?:px)?\\s*(?:;|$)`).exec(block)?.[1] ?? NaN);
+
+  /**
+   * The leg bar's own top edge — the line no mark may cross — READ from the
+   * sheet, not written here: a guard that pins the ticks to a literal 12 goes on
+   * passing when `.pl-tl-leg` moves to `top: 6px` and every rung overlaps it.
+   */
+  const trackTop = (sheet: string): number => px(decls(sheet, ".pl-tl-leg"), "top");
+  /**
+   * EVERY rule whose selector list starts with `.pl-tl-tick` — found, not
+   * enumerated, so a sixth rung added later is inside the guard the day it lands
+   * rather than invisible to it (a hardcoded five-item list was measured to let
+   * a 20px `.pl-rounds4` paint through the bar with the suite green). The five
+   * the sheet carries today are asserted present, so an empty match cannot pass
+   * vacuously; the shared `cursor: help` rule starts with `.pl-tl-leg` and is
+   * not caught.
+   */
+  const tickRules = (sheet: string): string[] =>
+    [...sheet.matchAll(/^\s*(\.pl-tl-tick[^{\n]*?)\s*\{/gm)].map((m) => m[1]!.trim());
+  const KNOWN_TICK_RULES = [
+    ".pl-tl-tick",
+    ".pl-tl-tick.pl-rounds2",
+    ".pl-tl-tick.pl-rounds3",
+    ".pl-tl-tick.pl-alarm",
+    ".pl-tl-tick.pl-alarm.pl-rounds2, .pl-tl-tick.pl-alarm.pl-rounds3",
+  ];
+
+  /**
+   * Every way this sheet's ladder can be wrong, as strings — so the SAME check
+   * can be pointed at a deliberately broken copy of the sheet below. A test that
+   * only ever runs against the healthy sheet cannot tell "the guard holds" from
+   * "the guard reads nothing".
+   */
+  const ladderFaults = (sheet: string): string[] => {
+    const faults: string[] = [];
+    const geom = new Map<string, { top: number; height: number }>();
+    const TRACK_TOP = trackTop(sheet);
+    if (!Number.isFinite(TRACK_TOP)) faults.push(".pl-tl-leg: top unreadable");
+    const rules = tickRules(sheet);
+    for (const known of KNOWN_TICK_RULES) if (!rules.includes(known)) faults.push(`${known}: not found`);
+    for (const sel of rules) {
+      const block = decls(sheet, sel);
+      if (!block) {
+        faults.push(`${sel}: no rule`);
+        continue;
+      }
+      const top = px(block, "top");
+      const height = px(block, "height");
+      if (!Number.isFinite(top) || !Number.isFinite(height)) {
+        faults.push(`${sel}: top/height unreadable`);
+        continue;
+      }
+      geom.set(sel, { top, height });
+      // The mark grows UPWARD off a shared foot: its bottom edge is top+height,
+      // and 11 is one pixel clear of the track at 12.
+      if (top + height > TRACK_TOP - 1) {
+        faults.push(`${sel}: bottom ${top + height} reaches the track at ${TRACK_TOP}`);
+      }
+    }
+    const rungs = [".pl-tl-tick", ".pl-tl-tick.pl-rounds2", ".pl-tl-tick.pl-rounds3"].map(
+      (sel) => geom.get(sel)?.height ?? NaN,
+    );
+    // The ladder is only readable if a rung is TALLER than the one below it — a
+    // rung that ties its neighbour is a step the reader cannot see.
+    for (let i = 1; i < rungs.length; i++) {
+      if (!(rungs[i]! > rungs[i - 1]!)) faults.push(`rung ${i}: ${rungs[i]} does not exceed ${rungs[i - 1]}`);
+    }
+    return faults;
+  };
+
+  test("no mark reaches the leg track, and the three rungs strictly increase", () => {
+    expect(ladderFaults(stylesheet)).toEqual([]);
+    // ...and the feet really are shared, which is what makes the heights read as
+    // a bar chart rather than five marks at five altitudes.
+    const bottoms = tickRules(stylesheet).map((sel) => {
+      const block = decls(stylesheet, sel);
+      return px(block, "top") + px(block, "height");
+    });
+    expect(new Set(bottoms).size).toBe(1);
+  });
+
+  test("and the check FAILS on the mutation that shipped green through the suite", () => {
+    // The exact mutation that was invisible to `make test`: the plain mark
+    // pushed up and grown until it paints over the leg bar underneath it.
+    const overGrown = stylesheet.replace(
+      /(\.pl-tl-tick \{\n\s*position: absolute; )top: \d+px; (width: \d+px; )height: \d+px;/,
+      "$1top: 2px; $2height: 18px;",
+    );
+    expect(overGrown).not.toBe(stylesheet);
+    expect(ladderFaults(overGrown).join(" ")).toContain("reaches the track");
+    // A rung flattened against the one below it — same height, no visible step.
+    const flattened = stylesheet.replace(
+      /(\.pl-tl-tick\.pl-rounds2 \{ top: )\d+px; height: \d+px;/,
+      "$1 6px; height: 5px;",
+    );
+    expect(flattened).not.toBe(stylesheet);
+    expect(ladderFaults(flattened).join(" ")).toContain("does not exceed");
+    // A SIXTH rung nobody listed, drawn through the bar — the guard finds it.
+    const sixth = stylesheet.replace(
+      /(\.pl-tl-tick\.pl-rounds3 \{[^}]*\}\n)/,
+      "$1  .pl-tl-tick.pl-rounds4 { top: 0; height: 20px; background: var(--warn); }\n",
+    );
+    expect(sixth).not.toBe(stylesheet);
+    expect(ladderFaults(sixth).join(" ")).toContain("pl-rounds4: bottom 20 reaches");
+    // The TRACK moved up under an unchanged ladder — the guard reads the track.
+    const raised = stylesheet.replace(/(\.pl-tl-leg \{\n\s*position: absolute; )top: 12px;/, "$1top: 6px;");
+    expect(raised).not.toBe(stylesheet);
+    expect(ladderFaults(raised).join(" ")).toContain("reaches the track at 6");
+  });
+});

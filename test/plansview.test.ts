@@ -46,6 +46,9 @@ import {
   PLANS_HASH,
   PLAN_HANDOVER_MIN_PCT,
   PLAN_LEG_MIN_PCT,
+  PLAN_SORTS,
+  isPlanSortKey,
+  maxRoundsMark,
   packLanes,
   planDuration,
   planFacetCounts,
@@ -54,12 +57,15 @@ import {
   planFacetSelection,
   planGlossary,
   planRowsMatching,
+  planSortFromHash,
+  planSortValue,
   planTileTotals,
   planTimeline,
   renderPlansPage,
   reviewMark,
   otherPlansOf,
   sortPlanRows,
+  sortPlansBy,
 } from "../src/plansview";
 import { SqliteStore } from "../src/store";
 import { stylesheet } from "../src/styles";
@@ -1176,6 +1182,457 @@ describe("the facet chips", () => {
     expect(mount.querySelector(".pl-showing")!.textContent).toBe(
       `Showing 1 of ${payload.plans.length} plans.`,
     );
+  });
+});
+
+describe("the sort row — the ordering this page never had", () => {
+  const sortChip = (mount: HTMLElement, key: string): HTMLButtonElement => {
+    const b = [...mount.querySelectorAll<HTMLButtonElement>(".pl-sortbar .pl-chip")].find(
+      (n) => n.dataset.sort === key,
+    );
+    if (!b) throw new Error(`no sort chip for ${key}`);
+    return b;
+  };
+
+  /**
+   * The row `?sort=rounds` must put first, computed the way the code ranks —
+   * highest `maxRounds * 100 + reworkRounds`, recency breaking a tie.
+   *
+   * IT DOES NOT GUARD THE PACKING, and the docstring that claimed it did was
+   * wrong. Measured on this fixture: exactly two rows carry any rounds at all
+   * (`demo-labelled-rounds-plan` and `demo-reviewed-rounds-plan`) and they are
+   * identical on both halves — max 2, rework 1 — so nothing here can tell
+   * `maxRounds * 100 + reworkRounds` from `maxRounds` alone, and mutating the
+   * packing leaves every test below green. What actually pins it is the
+   * dedicated `planSortValue` test above, which builds the two rows that
+   * disagree by hand. This helper's job is narrower: name the expected top row
+   * without hard-coding a slug that a fixture change would silently invalidate.
+   *
+   * The tie is broken by RECENCY rather than by `payload.plans`' incoming
+   * order, because recency is what the page falls back to — resting on array
+   * order would make the deep-link assertion pass by coincidence.
+   */
+  const worstByRounds = (): PlanRollupRow =>
+    sortPlanRows(payload.plans).reduce((a, b) =>
+      b.maxRounds * 100 + b.reworkRounds > a.maxRounds * 100 + a.reworkRounds ? b : a,
+    );
+
+  test("five orders, and the one that ranks nothing yet is not among them", async () => {
+    // A chip that cannot rank is worse than an absent one: `rework spend` needs
+    // the split this PR does not ship, so it is not offered. `PlanSortKey` is
+    // derived from this array, which is what keeps `planSortValue`'s switch
+    // exhaustive without a stub case for a key nobody can press.
+    expect(PLAN_SORTS.map((s) => s.key)).toEqual([
+      "recent",
+      "rounds",
+      "findings",
+      "cost",
+      "active",
+    ]);
+    expect(isPlanSortKey("rework")).toBe(false);
+    const mount = await renderPage();
+    expect(mount.querySelectorAll(".pl-sortbar .pl-chip").length).toBe(PLAN_SORTS.length);
+  });
+
+  test("the row is a NAMED GROUP of pressed chips — not a radiogroup it cannot honour", async () => {
+    // `role="radio"` PROMISES ARROW KEYS: a radiogroup is one tab stop with
+    // Left/Right moving and selecting inside it, and a screen-reader user who
+    // hears "radio, 1 of 5" and presses Right on these gets nothing. Announcing
+    // a keyboard contract the page does not implement is worse than the plain
+    // buttons, so the role is gone and the single-choice reading is carried by
+    // the group's name plus exactly one pressed chip.
+    const mount = await renderPage();
+    const group = mount.querySelector(".pl-sortbar .pl-fgroup")!;
+    expect(group.getAttribute("role")).toBe("group");
+    expect(group.getAttribute("aria-label")).toBe("sort");
+    const chips = [...mount.querySelectorAll<HTMLButtonElement>(".pl-sortbar .pl-chip")];
+    expect(chips.every((c) => c.getAttribute("role") === null)).toBe(true);
+    expect(chips.every((c) => c.getAttribute("aria-checked") === null)).toBe(true);
+    expect(chips.filter((c) => c.getAttribute("aria-pressed") === "true").length).toBe(1);
+    // EXACTLY ONE, and the rest explicitly off rather than absent: an unpressed
+    // chip with no `aria-pressed` is not a toggle at all to a listener, and the
+    // "one of these" reading rests on the other four being audibly off.
+    expect(chips.filter((c) => c.getAttribute("aria-pressed") === "false").length).toBe(
+      chips.length - 1,
+    );
+    // Same spelling as the FILTER chips above, which is the point: one chip
+    // vocabulary on the page, keyboard behaviour included.
+    expect(chip(mount, "activity:backlog").getAttribute("aria-pressed")).toBe("false");
+  });
+
+  test("`rounds` ranks on the WORST merge first and the amount of rework second", () => {
+    // The pair, not either alone: "we reviewed one PR four times" and "we
+    // reviewed four PRs twice" are different problems, and the first is the one
+    // the reader came for.
+    const worse = { maxRounds: 4, reworkRounds: 0 } as PlanRollupRow;
+    const more = { maxRounds: 2, reworkRounds: 9 } as PlanRollupRow;
+    expect(planSortValue(worse, "rounds")!).toBeGreaterThan(planSortValue(more, "rounds")!);
+    // ...and within one `maxRounds`, the amount breaks the tie.
+    const tie = { maxRounds: 4, reworkRounds: 3 } as PlanRollupRow;
+    expect(planSortValue(tie, "rounds")!).toBeGreaterThan(planSortValue(worse, "rounds")!);
+    // The packing survives the corpus's own extremes, measured 2026-08-17: the
+    // largest reworkRounds is 10 against a largest maxRounds of 4, so the second
+    // term is nowhere near overflowing the first.
+    const packed = { maxRounds: 1, reworkRounds: 99 } as PlanRollupRow;
+    const next = { maxRounds: 2, reworkRounds: 0 } as PlanRollupRow;
+    expect(planSortValue(next, "rounds")!).toBeGreaterThan(planSortValue(packed, "rounds")!);
+  });
+
+  test("a row the key cannot speak for goes to the BOTTOM, not to zero", () => {
+    // "This plan reworked a lot", "it did not" and "we cannot tell" are three
+    // tiers, and a `?? 0` merges the last two — putting a plan whose rounds
+    // nobody could read among the clean ones.
+    const rows = [
+      { slug: "unreadable", maxRounds: 0, reworkRounds: 0, lastAt: "2026-08-16", mtimeIso: "" },
+      { slug: "clean", maxRounds: 1, reworkRounds: 0, lastAt: "2026-08-01", mtimeIso: "" },
+      { slug: "bad", maxRounds: 3, reworkRounds: 2, lastAt: "2026-08-02", mtimeIso: "" },
+    ] as PlanRollupRow[];
+    expect(sortPlansBy(rows, "rounds").map((r) => r.slug)).toEqual(["bad", "clean", "unreadable"]);
+  });
+
+  test("KNOWN CLEAN is not UNKNOWN: zero findings on a merged plan outranks a backlog row", () => {
+    // The prototype's `row.findings || null` sent every plan that merged and had
+    // nothing found into the same unrankable tier as a plan nothing has ever
+    // executed. A merged plan with no findings is a measurement; a backlog row
+    // has nothing to have found.
+    const merged = { merges: 2, findings: 0 } as PlanRollupRow;
+    const backlog = { merges: 0, findings: 0 } as PlanRollupRow;
+    expect(planSortValue(merged, "findings")).toBe(0);
+    expect(planSortValue(backlog, "findings")).toBeNull();
+    // ...and the same rule on the two spend keys, which read `legs` because a
+    // plan can carry legs and no merge at all.
+    const ran = { legs: [{}], costUSD: 0, activeHours: 0 } as unknown as PlanRollupRow;
+    const never = { legs: [], costUSD: 0, activeHours: 0 } as unknown as PlanRollupRow;
+    expect(planSortValue(ran, "cost")).toBe(0);
+    expect(planSortValue(never, "cost")).toBeNull();
+    expect(planSortValue(ran, "active")).toBe(0);
+    expect(planSortValue(never, "active")).toBeNull();
+  });
+
+  test("equal values fall back to the page's own recency order", () => {
+    const ordered = sortPlansBy(payload.plans, "findings");
+    for (let i = 1; i < ordered.length; i++) {
+      const a = planSortValue(ordered[i - 1]!, "findings");
+      const b = planSortValue(ordered[i]!, "findings");
+      if (a !== null && b !== null && a === b) {
+        // Same key ⇒ the more recent of the two is first.
+        expect((ordered[i - 1]!.lastAt ?? "") >= (ordered[i]!.lastAt ?? "")).toBe(true);
+      }
+    }
+  });
+
+  test("`recent` is the identity — the order the page has always had", () => {
+    expect(sortPlansBy(payload.plans, "recent").map((r) => r.slug)).toEqual(
+      sortPlanRows(payload.plans).map((r) => r.slug),
+    );
+  });
+
+  test("pressing a sort chip MOVES THE EXISTING NODES, so an open row stays open", async () => {
+    // The property the whole `paint` path is built around: `append` on a node
+    // already in the tree moves it. A rebuild would close every disclosure the
+    // reader had opened — the state they are sorting IN ORDER to reach — and
+    // re-measure every timeline besides.
+    history.replaceState(null, "", PLANS_HASH);
+    const mount = await renderPage();
+    const first = shownSlugs(mount)[0]!;
+    rowNode(mount, first).querySelector<HTMLElement>(".pl-head")!.click();
+    expect(rowNode(mount, first).classList.contains("pl-open")).toBe(true);
+    const node = rowNode(mount, first);
+
+    sortChip(mount, "rounds").click();
+    // The SAME element object, still open, in a new position.
+    expect(rowNode(mount, first).isSameNode(node)).toBe(true);
+    expect(node.classList.contains("pl-open")).toBe(true);
+    expect(shownSlugs(mount)[0]).not.toBe(first);
+    const worst = worstByRounds();
+    expect(worst.maxRounds).toBeGreaterThan(0);
+    expect(shownSlugs(mount)[0]).toBe(worst.slug);
+  });
+
+  test("the order is in the URL, the default writes no param, and old links still mean what they meant", async () => {
+    history.replaceState(null, "", PLANS_HASH);
+    const mount = await renderPage();
+    sortChip(mount, "cost").click();
+    expect(location.hash).toBe(`${PLANS_HASH}?sort=cost`);
+    expect(planSortFromHash(location.hash)).toBe("cost");
+    // Back to the default and the param goes away entirely.
+    sortChip(mount, "recent").click();
+    expect(location.hash).toBe(PLANS_HASH);
+    expect(planFacetHash(new Set())).toBe(PLANS_HASH);
+    // A saved link from before this control existed carries no `sort` and is
+    // still the recency page it was.
+    expect(planSortFromHash(`${PLANS_HASH}?f=activity%3Abacklog`)).toBe("recent");
+    // An unknown key is the default, not a blank page: this value reaches a
+    // switch, and a hand-edited URL must cost the reader an ordering at most.
+    expect(planSortFromHash(`${PLANS_HASH}?sort=nonsense`)).toBe("recent");
+    // Both params together, in one hash, either way round.
+    expect(planFacetHash(new Set(["activity:backlog"]), "rounds")).toBe(
+      `${PLANS_HASH}?f=activity%3Abacklog&sort=rounds`,
+    );
+    expect(planSortFromHash(`${PLANS_HASH}?sort=rounds&f=activity%3Abacklog`)).toBe("rounds");
+    expect(planFacetSelection(`${PLANS_HASH}?f=activity%3Abacklog&sort=rounds`)).toEqual(
+      new Set(["activity:backlog"]),
+    );
+  });
+
+  test("THE FIRST `sort` DECIDES, whatever it says — and it is percent-decoded", () => {
+    // A hash carrying the param twice must resolve the same way whether or not
+    // the first one is a key this page knows. Scanning for the first VALID one
+    // made `?sort=cost&sort=rounds` mean cost and `?sort=nope&sort=rounds` mean
+    // rounds — the same URL shape answering to two different rules, and the
+    // second one letting a stale param behind a typo take over the page.
+    expect(planSortFromHash(`${PLANS_HASH}?sort=cost&sort=rounds`)).toBe("cost");
+    expect(planSortFromHash(`${PLANS_HASH}?sort=nope&sort=rounds`)).toBe("recent");
+    // Decoded like the facet keys beside it: a hand-edited or middleware-mangled
+    // URL that escapes an ordinary letter still names the same order.
+    expect(planSortFromHash(`${PLANS_HASH}?sort=%72ounds`)).toBe("rounds");
+    // ...and a malformed escape is a readable page with the default order, never
+    // a throw on the render path.
+    expect(planSortFromHash(`${PLANS_HASH}?sort=%zz`)).toBe("recent");
+  });
+
+  test("pressing `recent` on a garbage `sort` SCRUBS IT, though the order does not change", async () => {
+    // The page already read `?sort=bogus` as recent, so pressing `recent` was a
+    // no-op and the reader could not get rid of the param that made them press
+    // it. The order the URL states and the order on screen have to agree.
+    history.replaceState(null, "", `${PLANS_HASH}?sort=bogus`);
+    const mount = await renderPage();
+    const before = shownSlugs(mount);
+    sortChip(mount, "recent").click();
+    expect(location.hash).toBe(PLANS_HASH);
+    expect(shownSlugs(mount)).toEqual(before);
+    // A filter beside it survives the scrub — only the order is rewritten.
+    history.replaceState(null, "", `${PLANS_HASH}?f=activity%3Abacklog&sort=bogus`);
+    const filtered = await renderPage();
+    sortChip(filtered, "recent").click();
+    expect(location.hash).toBe(`${PLANS_HASH}?f=activity%3Abacklog`);
+  });
+
+  test("REORDERING IS NOT A NAVIGATION — it replaces, never pushes", async () => {
+    // Back on this page already means "leave the filtered view". A push per
+    // sort press would make it mean "undo one ordering" instead.
+    history.replaceState(null, "", PLANS_HASH);
+    const mount = await renderPage();
+    const before = history.length;
+    sortChip(mount, "rounds").click();
+    sortChip(mount, "findings").click();
+    expect(history.length).toBe(before);
+  });
+
+  test("the unsorted page is byte-for-byte the order it has always had, and says nothing in the URL", async () => {
+    history.replaceState(null, "", PLANS_HASH);
+    const mount = await renderPage();
+    expect(shownSlugs(mount)).toEqual(sortPlanRows(payload.plans).map((r) => r.slug));
+    expect(location.hash).toBe(PLANS_HASH);
+    expect(sortChip(mount, "recent").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  test("a deep link opens already sorted, with the chip pressed", async () => {
+    history.replaceState(null, "", `${PLANS_HASH}?sort=rounds`);
+    const mount = await renderPage();
+    expect(sortChip(mount, "rounds").getAttribute("aria-pressed")).toBe("true");
+    expect(shownSlugs(mount)[0]).toBe(worstByRounds().slug);
+  });
+
+  test("sorting and filtering are independent — the chips choose which, the sort chooses order", async () => {
+    history.replaceState(null, "", `${PLANS_HASH}?sort=rounds`);
+    const mount = await renderPage();
+    const all = shownSlugs(mount);
+    chip(mount, "activity:landed").click();
+    const filtered = shownSlugs(mount);
+    expect(filtered.length).toBeLessThan(all.length);
+    // The survivors keep the order they had in the unfiltered list.
+    expect(filtered).toEqual(all.filter((s) => filtered.includes(s)));
+    // ...and the sort survived the toggle, in the DOM and in the URL.
+    expect(sortChip(mount, "rounds").getAttribute("aria-pressed")).toBe("true");
+    expect(location.hash).toContain("sort=rounds");
+  });
+});
+
+describe("how much rework there was, on the row and on the axis", () => {
+  test("`reworkRounds` is the extra waves, summed over the plan's merges", () => {
+    // Derived in the rollup from the PRs already on the row — no query of its
+    // own. The labelled fixture plan lands two merges: one that took two rounds
+    // and one whose rounds nothing states.
+    const p = row(LABELLED_SLUG);
+    expect(p.prs.map((pr) => pr.rounds)).toEqual([2, 0]);
+    expect(p.maxRounds).toBe(2);
+    expect(p.reworkRounds).toBe(1);
+    // A merge with no readable round contributes 0, never −1.
+    expect(payload.plans.every((r) => r.reworkRounds >= 0)).toBe(true);
+    expect(row(BACKLOG_SLUG).reworkRounds).toBe(0);
+  });
+
+  test("the rounds cell prints the worst merge, WHERE THAT NUMBER CAME FROM, and the extra waves", async () => {
+    const mount = await renderPage();
+    const roundsCell = (slug: string): string =>
+      [...rowNode(mount, slug).querySelectorAll(".pl-m")]
+        .find((m) => m.querySelector(".pl-m-l")?.textContent === "rounds")!
+        .querySelector(".pl-m-v")!.textContent!;
+    // Stated rounds: no mark, and one extra wave beside them.
+    expect(roundsCell(LABELLED_SLUG)).toBe("2+1");
+    // Clustered rounds: the same `~` the opened row's merges table prints, so
+    // the ranked number and the audit trail cannot disagree about this row.
+    expect(row(REVIEWED_SLUG).prs.every((pr) => pr.roundsSource === "inferred")).toBe(true);
+    expect(roundsCell(REVIEWED_SLUG)).toBe("2~+1");
+    // A backlog row has no rounds at all and says so — no zero, no mark.
+    expect(roundsCell(BACKLOG_SLUG)).toBe("—");
+  });
+
+  test("the pair is not read out as ARITHMETIC — `2+1` is two rounds and one more wave", async () => {
+    // `2+1` and `2~+1` are two numbers and a provenance mark sharing a cell, and
+    // a screen reader has no way to know that: it reads the run of glyphs, which
+    // is a sum and a tilde. The mark and the second number are hidden and the
+    // cell says the whole thing in words instead.
+    const mount = await renderPage();
+    const value = (slug: string): HTMLElement =>
+      [...rowNode(mount, slug).querySelectorAll(".pl-m")]
+        .find((m) => m.querySelector(".pl-m-l")?.textContent === "rounds")!
+        .querySelector<HTMLElement>(".pl-m-v")!;
+    const labelled = value(LABELLED_SLUG);
+    expect(labelled.querySelector(".pl-m-sup")!.getAttribute("aria-hidden")).toBe("true");
+    expect(labelled.getAttribute("aria-label")).toBe("2 rounds, 1 extra review wave");
+    // The PRINTED text is untouched — this is what a sighted reader scans, and
+    // the glyphs are the compact form the column was designed around.
+    expect(labelled.textContent).toBe("2+1");
+    // An estimated max says so in the words too, since the label replaces the
+    // `~` for a listener rather than sitting beside it.
+    expect(value(REVIEWED_SLUG).getAttribute("aria-label")).toBe(
+      "an estimated 2 rounds, 1 extra review wave",
+    );
+    // Nothing to disambiguate, nothing added: a plain number needs no label, and
+    // neither does a row with no rounds at all.
+    expect(value(BACKLOG_SLUG).getAttribute("aria-label")).toBeNull();
+    expect(value(BACKLOG_SLUG).querySelector(".pl-m-sup")).toBeNull();
+    // THE LABEL ONLY REPLACES THE TEXT IF THE ROLE LETS IT. A bare `<div>` is
+    // `generic`, which ARIA PROHIBITS naming: the label is dropped and the `~`
+    // is read out as a tilde anyway — measured over CDP before this line
+    // existed. `img` is a naming role and hides its children from the tree, so
+    // the words are what a listener gets and the glyphs are not. It goes on
+    // exactly the cells that carry a label, and nowhere else: a plain number
+    // announced as an image would be worse than the div it replaced.
+    for (const slug of [LABELLED_SLUG, REVIEWED_SLUG, BACKLOG_SLUG]) {
+      const v = value(slug);
+      expect(v.getAttribute("role")).toBe(v.getAttribute("aria-label") === null ? null : "img");
+    }
+    expect(labelled.getAttribute("role")).toBe("img");
+    // ...and the role is not enough on its own. ARIA says an `img`'s children
+    // are presentational; CHROMIUM DOES NOT PRUNE THEM — measured over CDP on a
+    // four-case page: `role="img" aria-label="…"` wrapping a bare text node
+    // still exposes `StaticText "2~"`, while the same div with the text inside
+    // an `aria-hidden` span exposes no children at all (as a real `<img alt>`
+    // does). So the glyphs are wrapped and hidden, and the label is the only
+    // thing left to announce.
+    const hidden = [...labelled.children].filter((c) => c.getAttribute("aria-hidden") === "true");
+    expect(hidden.length).toBe(labelled.children.length);
+    expect(labelled.childNodes.length).toBe(hidden.length);
+    expect(hidden.map((c) => c.textContent).join("")).toBe("2+1");
+    // The unlabelled cell keeps its bare text node: hiding it there would take
+    // the number away from a listener and leave nothing in its place.
+    const plain = value(BACKLOG_SLUG);
+    expect(plain.childNodes.length).toBe(1);
+    expect(plain.querySelector("[aria-hidden]")).toBeNull();
+    // ...across the whole page, not only the three fixtures above: every
+    // labelled cell on any row carries the role, and no unlabelled one does.
+    const cells = [...mount.querySelectorAll<HTMLElement>(".pl-m-v")];
+    expect(cells.length).toBeGreaterThan(3);
+    expect(
+      cells.filter((c) => (c.getAttribute("aria-label") === null) !== (c.getAttribute("role") === null)),
+    ).toEqual([]);
+  });
+
+  test("the provenance mark takes the STRONGEST source among the merges tied at the maximum", () => {
+    // A max that a labelled merge reaches is stated, whatever else reached it —
+    // and `assumed` is the weakest reading of all: reviewed, with nothing naming
+    // a round. Measured over the corpus 2026-08-17: of the 96 rows with a round
+    // count, 25 print no mark, 56 print `~` and 15 print `?`.
+    const p = row(LABELLED_SLUG);
+    const pr = p.prs[0]!;
+    const mixed = {
+      ...p,
+      maxRounds: 2,
+      prs: [pr, { ...pr, roundsSource: "inferred" as const }],
+    };
+    expect(maxRoundsMark(mixed)).toBe("");
+    expect(maxRoundsMark({ ...mixed, prs: [{ ...pr, roundsSource: "inferred" as const }] })).toBe("~");
+    expect(
+      maxRoundsMark({
+        ...mixed,
+        maxRounds: 1,
+        prs: [{ ...pr, rounds: 1, roundsSource: "assumed" as const }],
+      }),
+    ).toBe("?");
+    expect(maxRoundsMark(row(BACKLOG_SLUG))).toBe("");
+  });
+
+  test("a merge that came back is a TALLER TICK, and the alarm still outranks it", async () => {
+    const mount = await renderPage();
+    const ticks = [...rowNode(mount, LABELLED_SLUG).querySelectorAll(".pl-tl-tick")];
+    // Two merges: the two-round one grows, the one with no readable round does
+    // not — absence of evidence is not a fix round.
+    expect(ticks.length).toBe(2);
+    expect(ticks.filter((t) => t.classList.contains("pl-rounds2")).length).toBe(1);
+    expect(ticks.filter((t) => t.classList.contains("pl-rounds3")).length).toBe(0);
+    expect(planTimeline(row(LABELLED_SLUG)).ticks.map((t) => t.rounds)).toEqual([2, 0]);
+    // Three rounds and up is the second step, and there is no third.
+    const deep = {
+      ...row(LABELLED_SLUG),
+      prs: row(LABELLED_SLUG).prs.map((pr) => ({ ...pr, rounds: 4 })),
+    };
+    const deepMount = await renderPage({ ...payload, plans: [deep] });
+    const deepTicks = [...deepMount.querySelectorAll(".pl-tl-tick")];
+    expect(deepTicks.every((t) => t.classList.contains("pl-rounds3"))).toBe(true);
+    // The red mark keeps its colour whatever its rounds: the sheet's alarm
+    // override is what says so, and both classes are on the same node.
+    const alarming = {
+      ...row(LABELLED_SLUG),
+      preStandard: false,
+      prs: row(LABELLED_SLUG).prs.map((pr) => ({ ...pr, rounds: 2, silentUnreviewed: true })),
+    };
+    const alarmMount = await renderPage({ ...payload, plans: [alarming] });
+    const both = [...alarmMount.querySelectorAll(".pl-tl-tick")];
+    expect(both.every((t) => t.classList.contains("pl-alarm") && t.classList.contains("pl-rounds2"))).toBe(true);
+    // The three-class override has to pin the GEOMETRY, not only the colour.
+    // It ties `.pl-tl-tick.pl-rounds3` on specificity and only wins by sitting
+    // later in the sheet, so every property that rule sets must be restated
+    // here or an alarm that also came back silently takes the rounds mark's
+    // height and width — and stops being the widest mark on the axis, which is
+    // the one dimension left that says "find this one first".
+    // Anchored at the start of a line, or `.pl-tl-tick` would find the shared
+    // `cursor: help` rule it appears in the middle of.
+    const decls = (selector: string): string =>
+      new RegExp(`^\\s*${selector.replace(/[.*+?^$()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`, "m").exec(
+        stylesheet,
+      )?.[1] ?? "";
+    const combined = decls(".pl-tl-tick.pl-alarm.pl-rounds2, .pl-tl-tick.pl-alarm.pl-rounds3");
+    expect(combined).toContain("background: var(--danger)");
+    expect(combined).toMatch(/height:\s*\d+px/);
+    expect(combined).toMatch(/width:\s*\d+px/);
+    const px = (block: string, prop: string): number =>
+      Number(new RegExp(`${prop}:\\s*(\\d+)px`).exec(block)?.[1] ?? NaN);
+    // ...and the alarm really is wider than the marks it outranks, in the plain
+    // rule and in the combined one alike.
+    const alarmWidth = px(decls(".pl-tl-tick.pl-alarm"), "width");
+    const roundsWidth =
+      px(decls(".pl-tl-tick.pl-rounds3"), "width") || px(decls(".pl-tl-tick"), "width");
+    expect(alarmWidth).toBeGreaterThan(roundsWidth);
+    expect(px(combined, "width")).toBe(alarmWidth);
+  });
+
+  test("the rounds cell carries BOTH definitions, and the sort has its own", async () => {
+    const mount = await renderPage();
+    const cell = [...rowNode(mount, LABELLED_SLUG).querySelectorAll(".pl-m")].find(
+      (m) => m.querySelector(".pl-m-l")?.textContent === "rounds",
+    )!;
+    const g = planGlossary(payload);
+    expect(cell.getAttribute("title")).toContain(g.rounds);
+    expect(cell.getAttribute("title")).toContain(g.reworkRounds);
+    expect(g.reworkRounds).toContain("(rounds − 1)");
+    // The sort row's own label is where the ordering is defined, including the
+    // caveat it inherits: ranking by rounds ranks partly on an estimate.
+    expect(mount.querySelector(".pl-sortbar .pl-fgroup-l")!.getAttribute("title")).toBe(g.sort);
+    expect(g.sort).toContain("bottom rather than to zero");
+    expect(g.sort).toContain("clustered guess");
   });
 });
 

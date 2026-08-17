@@ -441,6 +441,11 @@ function toRollupRow(
     findings: row.findings,
     maxRounds: row.maxRounds,
     rework: reworkSplit(dispatched, mainLoopUSD),
+    // Σ (rounds − 1) over the merges whose rounds were readable: the review waves
+    // that would not have happened had round 1 passed. Derived here from `prs`,
+    // which is already on the row — no query of its own. A merge with no readable
+    // round contributes 0 rather than −1, which is what the `max` guards.
+    reworkRounds: row.prs.reduce((a, pr) => a + Math.max(0, pr.rounds - 1), 0),
     backlog: row.backlog,
     preStandard: row.preStandard,
     hosts,

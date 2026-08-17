@@ -3353,6 +3353,21 @@ export const stylesheet = `
      padding and a 1px border on each side). */
   .pl-fclear { display: flex; min-height: 21px; }
   .pl-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  /* THE SORT ROW. Its own bar under the filter bar rather than a seventh group
+     inside it: the groups above are AND-ed predicates over which rows are shown
+     and this one is not a predicate at all, so sitting inside that stack would
+     make it read as one more way to narrow the list. The gap is what says the
+     two are different questions; the shared chip vocabulary is what says they
+     belong to each other. The negative margin pulls it under the filter bar's
+     own reserved clear row instead of adding a second gap.
+
+     ONE DECLARATION AND NO CLASS OF ITS OWN on the chips inside it: a sort chip
+     is a .pl-chip and nothing about it renders differently, since the only
+     difference — no count element — is an absence. The prototype carried
+     .pl-chip-sort { font-variant-numeric: normal } and a .pl-sortgroup class
+     with no rule at all; tabular figures are set on .pl-chip-n here, never
+     inherited by a chip, so that declaration changed nothing. */
+  .pl-sortbar { margin-top: -4px; }
   /* ON A PHONE EACH GROUP IS ONE SCROLLING LINE, not several wrapped ones.
      Re-measured at 360px on the real corpus after the clear row was reserved
      (31 chips over 6 groups, the bar's own height read off the page): wrapped
@@ -3516,6 +3531,15 @@ export const stylesheet = `
   .pl-m-l { font-size: 9.5px; color: var(--muted); text-transform: uppercase;
     letter-spacing: .04em; }
   .pl-m.pl-hot .pl-m-v { color: var(--warn); }
+  /* The second number on the rounds cell (+6 extra waves). SMALLER AND MUTED so
+     the cell still reads as one figure at a glance: the pair is "4, and there
+     were 6 more waves besides", not two equal numbers competing for the eye.
+     It stays muted under .pl-hot too — the heat belongs to the worst merge,
+     which is what the big number says. */
+  .pl-m-sup {
+    font-size: 10px; font-weight: 600; color: var(--muted); margin-left: 3px;
+    vertical-align: 1px;
+  }
 
   /* THE TIMELINE BOX. 52px is not a taste: lane 2 ends at 35px and the caption
      sits on the bottom edge, so a shorter box puts the caption's text through
@@ -3559,14 +3583,48 @@ export const stylesheet = `
     border-left: 5px solid var(--plan-hand); border-top: 4px solid transparent;
     border-bottom: 4px solid transparent;
   }
+  /* THE TICK LADDER — every mark's BOTTOM EDGE sits at 11px and the taller ones
+     grow UPWARD from it. There are 12px of clear air above the track (which
+     starts at 12px and runs to 26px); the ladder uses 11 of them and leaves the
+     twelfth as the gap that keeps a full-height mark off the bar. Downward is
+     not available: a tick that grows down paints over the leg bar it belongs
+     to, which the first cut of the rounds steps did for 3-7px on 40 corpus
+     marks.
+
+     3px STEPS, plain 5 / two rounds 8 / three or more 11. The first cut spent
+     the same 11px in 2px steps off a 7px plain mark, and 2px on a 3px-wide mark
+     is not a difference the eye resolves in a 14px strip — it halved the
+     discrimination between "came back once" and "came back more", which is the
+     whole reason the rungs exist. Widening the steps costs the plain mark
+     height it does not need: it says "a merge happened", and there are far more
+     of them than of everything else on this axis. */
   .pl-tl-tick {
-    position: absolute; top: 2px; width: 3px; height: 9px;
+    position: absolute; top: 6px; width: 3px; height: 5px;
     background: var(--plan-tick); border-radius: 1px;
   }
   /* The alarm mark, and the only red on this row: a merge that landed with no
-     review evidence and no stated floor. Taller and wider than the others so it
-     is found without being hunted for. */
+     review evidence and no stated floor. It shares the top of the ladder with a
+     three-round mark — there is no room above 0 for a rung of its own — so the
+     dimension that makes it dominant besides colour is WIDTH: 4px against the
+     3px every other tick is drawn at, on the tallest body available. */
   .pl-tl-tick.pl-alarm { background: var(--danger); height: 11px; top: 0; width: 4px; }
+  /* A MERGE THAT CAME BACK. Two steps only — see the tick loop in plansview.ts,
+     where the count that justifies two rather than four is measured. They grow
+     upward off the shared bottom edge, so the marks read as a bar chart of
+     depth: taller is more rework, and no head sits below another's foot. Warn,
+     not danger: needing a second round is the process working, and the red on
+     this row is reserved for the merge that skipped review entirely. Width is
+     left alone at 3px — it is the alarm's dimension. */
+  .pl-tl-tick.pl-rounds2 { top: 3px; height: 8px; background: var(--warn); }
+  .pl-tl-tick.pl-rounds3 { top: 0; height: 11px; background: var(--warn); }
+  /* The alarm outranks both, and has to RESTATE THE GEOMETRY to do it: this rule
+     ties the two above on specificity and wins only by sitting later, so a
+     property it leaves out is taken from them. Colour alone left an alarming
+     two-round merge 3px wide — the one mark on this axis that must be found
+     first, drawn at every other mark's width. */
+  .pl-tl-tick.pl-alarm.pl-rounds2, .pl-tl-tick.pl-alarm.pl-rounds3 {
+    top: 0; height: 11px; width: 4px; background: var(--danger);
+  }
   .pl-tl-cap {
     position: absolute; bottom: 0; left: 0; right: 0;
     font-size: 9.5px; color: var(--muted); display: flex;
