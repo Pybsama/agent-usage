@@ -210,10 +210,31 @@ enforce it now:
   until it does the DB stays stamped at 4 and retries;
 - and once it has run, the store refuses to *write* a relative key at all, so an
   `ingest --config X <relative-root>` cannot re-introduce what the migration just
-  removed.
+  removed;
+- and at every open the store names, through `onOpenLog` and with the row counts,
+  any disagreement between the keys and the base about **which checkout is the
+  deployed one** — keys under `…/claude-usage-pr2` opened against
+  `…/claude-usage`, or the reverse, which is the worktree's own ingest warning
+  about itself. It reads both `cursors` and `messages`, so a half-applied repair
+  cannot silence it, and it relates a sibling to the base by a name prefix, so an
+  unrelated directory beside the repo does not trip it. It relates every root to
+  the base and never two roots to each other, so with three spellings in play it
+  fires but under-enumerates. That one warns rather
+  than refusing: renaming a checkout is legitimate, and the failure it catches is
+  slow (below).
 
-Two consequences worth knowing before you run it:
+Consequences worth knowing before you run it:
 
+- **An ingest run from a git worktree relabels history.** The worktree resolves
+  the roots against its own directory and the upsert takes `source_file =
+  excluded.source_file`, so one full re-read rewrites every row to that tree's
+  spelling. Nothing looks wrong until the worktree is deleted — then the
+  drill-down reports "transcript no longer on disk" for transcripts that never
+  moved, and it does not heal, because the canonical cursors are already at full
+  offset. On 2026-08-18 that was 281,211 rows and 16,883 of 18,921 sessions here;
+  the repair is a prefix rewrite of `messages.source_file` plus deleting the
+  duplicate-spelling cursors, whose canonical twins carry the same offsets. Run
+  `ingest`/`serve` from the deployed checkout only.
 - **Absolutizing pins the keys to this checkout's path.** Move or rename the repo
   and every stored cursor stops matching, so the next ingest re-reads the whole
   corpus (minutes, and — since a re-read re-applies `host`— it is the one moment

@@ -10,7 +10,7 @@ import {
   utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { UsageScanner } from "../src/scan";
 import {
   AGENT_DESCRIPTION_MAX_CHARS,
@@ -2531,6 +2531,161 @@ describe("path absolutization migration", () => {
     expect(b.db.query("SELECT source_file f FROM messages").all()).toEqual(snap);
     expect(b.db.query("SELECT file, offset FROM cursors").all()).toEqual(cur);
     b.close();
+  });
+});
+
+describe("foreign-checkout key warning", () => {
+  /** Seed one message + its cursor at `file`, with no log sink listening. */
+  const seed = (p: string, file: string) => {
+    const s = new SqliteStore(p, { host: "h", pathBase: dir });
+    s.upsert(row({ messageId: "m1", sourceFile: file }));
+    s.set(file, { offset: 1, size: 1, mtimeMs: 1 });
+    s.close();
+  };
+
+  /** The warning line from one open, or undefined if it stayed silent. */
+  const openFor = (p: string, pathBase: string): string | undefined => {
+    const logs: string[] = [];
+    new SqliteStore(p, { host: "h", pathBase, onOpenLog: (l) => logs.push(l) }).close();
+    return logs.find((l) => l.includes("another checkout"));
+  };
+
+  test("names the sibling checkout, and counts the rows stranded in it", () => {
+    const p = join(dir, "fc.db");
+    // `${dir}-pr2` is what `git worktree add` beside the repo produces, and the
+    // 2026-08-18 incident exactly: keys under a checkout that is not the base.
+    seed(p, `${dir}-pr2/data/remote/macpro/proj/s.jsonl`);
+    const line = openFor(p, dir);
+    expect(line).toBeDefined();
+    expect(line).toContain(`${dir}-pr2`);
+    expect(line).toContain("1 messages.source_file and 1 cursor keys");
+  });
+
+  test("names EVERY foreign checkout, not just the first by sort order", () => {
+    const p = join(dir, "fc2.db");
+    const s0 = new SqliteStore(p, { host: "h", pathBase: dir });
+    // Both spellings, as the 2026-08-18 database had them. A primary-key-ordered
+    // sample stops inside `-pr1` and never reaches `-pr2`; the grouped query is
+    // what makes the second one visible.
+    for (const [i, rootDir] of [`${dir}-pr1`, `${dir}-pr2`].entries()) {
+      const file = `${rootDir}/data/remote/macpro/proj/s.jsonl`;
+      s0.upsert(row({ messageId: `m${i}`, sourceFile: file }));
+      s0.set(file, { offset: 1, size: 1, mtimeMs: 1 });
+    }
+    s0.close();
+    const line = openFor(p, dir)!;
+    expect(line).toContain(`${dir}-pr1`);
+    expect(line).toContain(`${dir}-pr2`);
+    expect(line).toContain("2 messages.source_file and 2 cursor keys");
+  });
+
+  test("counts the two tables separately, and excludes the base's own rows", () => {
+    const p = join(dir, "fc-counts.db");
+    const s0 = new SqliteStore(p, { host: "h", pathBase: dir });
+    // ASYMMETRIC on purpose: 3 stranded rows behind 1 stranded cursor, plus a
+    // row and a cursor under the base itself. Equal counts would let the two
+    // numbers be swapped, or the base's own subtree be folded into the stranded
+    // total, with every assertion still passing.
+    const foreign = `${dir}-pr2/data/remote/macpro/proj/s.jsonl`;
+    for (const i of [0, 1, 2]) {
+      s0.upsert(row({ messageId: `f${i}`, sourceFile: foreign }));
+    }
+    s0.set(foreign, { offset: 1, size: 1, mtimeMs: 1 });
+    const mine = join(dir, "data/remote/macpro/proj/s.jsonl");
+    s0.upsert(row({ messageId: "mine", sourceFile: mine }));
+    s0.set(mine, { offset: 1, size: 1, mtimeMs: 1 });
+    s0.close();
+    expect(openFor(p, dir)).toContain("3 messages.source_file and 1 cursor keys");
+  });
+
+  test("sees a checkout that has rows but no cursor left", () => {
+    const p = join(dir, "fc-nocursor.db");
+    const s0 = new SqliteStore(p, { host: "h", pathBase: dir });
+    // Cursors are deleted on purpose — by two migrations, by `ingest --relink`,
+    // and by the remedy this warning itself recommends. A probe that read only
+    // `cursors` went silent here while the rows stayed stranded.
+    s0.upsert(row({ sourceFile: `${dir}-pr2/data/remote/macpro/proj/s.jsonl` }));
+    s0.close();
+    const line = openFor(p, dir);
+    expect(line).toContain(`${dir}-pr2`);
+    expect(line).toContain("1 messages.source_file and 0 cursor keys");
+  });
+
+  test("fires INSIDE the worktree too — the open that causes the damage", () => {
+    const p = join(dir, "fc-reverse.db");
+    seed(p, join(dir, "data/remote/macpro/proj/s.jsonl"));
+    // The base is the worktree and the keys are the deployed checkout's: the
+    // ingest that is about to relabel all of history, warned at the moment it
+    // runs rather than after the worktree is deleted.
+    const line = openFor(p, `${dir}-pr2`);
+    expect(line).toBeDefined();
+    expect(line).toContain(dir);
+  });
+
+  test("a trailing slash on the base is tolerated, and never printed", () => {
+    const p = join(dir, "fc-slash.db");
+    seed(p, `${dir}-pr2/data/remote/macpro/proj/s.jsonl`);
+    // `pathBase` is a public option and a trailing slash is legal. Asserted
+    // through a FIRING open: a silence assertion here would pass for a store
+    // that returned early, and would say nothing about the printed base — the
+    // one thing the normalization line actually does.
+    const line = openFor(p, `${dir}/`)!;
+    expect(line).toContain(`${dir}-pr2`);
+    expect(line).toContain(`(${dir})`);
+  });
+
+  test("a doubled slash past the parent is not a checkout", () => {
+    const p = join(dir, "fc-dslash.db");
+    // `instr` finds the `/` at position 1, so the root would be the PARENT — the
+    // same "invites a prefix rewrite over the whole corpus" failure the
+    // `instr = 0` case guards against, reached by the other side.
+    seed(p, `${dirname(dir)}//weird/s.jsonl`);
+    expect(openFor(p, dir)).toBeUndefined();
+  });
+
+  test("fires for a base sitting directly in the filesystem root", () => {
+    const p = join(dir, "fc-root.db");
+    // The parent is `/`, where a naive `parent + "/"` prefix is `//` and matches
+    // no key at all — the guard would be silent everywhere, not just here.
+    seed(p, "/claude-usage-pr2/data/remote/macpro/proj/s.jsonl");
+    expect(openFor(p, "/claude-usage")).toContain("/claude-usage-pr2");
+  });
+
+  test("a key directly in the parent is named whole, never as the parent", () => {
+    const p = join(dir, "fc-bare.db");
+    // No `/` past the parent, where `instr` returns 0. Naming the parent here
+    // would invite a prefix rewrite over every key in the corpus.
+    seed(p, `${dir}-pr2`);
+    const line = openFor(p, dir)!;
+    expect(line).toContain(`${dir}-pr2`);
+    expect(line).not.toContain(`— ${dirname(dir)} —`);
+  });
+
+  test("silent for keys under the base, and for keys nowhere near it", () => {
+    const p = join(dir, "fc-ok.db");
+    seed(p, join(dir, "data/remote/macpro/proj/s.jsonl"));
+    const s0 = new SqliteStore(p, { host: "h", pathBase: dir });
+    // A local transcript root is not under the base and never was — the whole
+    // reason this is a sibling test rather than a "not under the base" one.
+    const local = "/Users/rune/.claude/projects/p/s.jsonl";
+    s0.upsert(row({ messageId: "m2", sourceFile: local }));
+    s0.set(local, { offset: 1, size: 1, mtimeMs: 1 });
+    s0.close();
+    expect(openFor(p, dir)).toBeUndefined();
+  });
+
+  test("silent for an unrelated sibling — the relation is a name prefix", () => {
+    const p = join(dir, "fc-unrelated.db");
+    seed(p, join(dirname(dir), "muninn/data/remote/macpro/proj/s.jsonl"));
+    expect(openFor(p, dir)).toBeUndefined();
+  });
+
+  test("says nothing without a base — a store with no base cannot call a key wrong", () => {
+    const p = join(dir, "fc-nobase.db");
+    seed(p, `${dir}-pr2/data/remote/macpro/proj/s.jsonl`);
+    const logs: string[] = [];
+    new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) }).close();
+    expect(logs.some((l) => l.includes("another checkout"))).toBe(false);
   });
 });
 

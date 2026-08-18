@@ -19,7 +19,7 @@
 import { Database } from "bun:sqlite";
 import { hostname } from "node:os";
 import { existsSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import {
   agentIdFromPath,
   type AgentLink,
@@ -1406,6 +1406,10 @@ export class SqliteStore
     this.db.exec("PRAGMA busy_timeout = 60000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
+    // Said at open, after the migrations that could themselves have written a
+    // base into every key: whether the keys already in the DB agree with the
+    // base this process was handed. See `warnForeignCheckoutKeys`.
+    this.warnForeignCheckoutKeys();
 
     // Upsert with latest-occurrence-by-timestamp-wins dedup: on a key conflict
     // only overwrite when the incoming row is at least as new. Never lets an
@@ -2186,6 +2190,145 @@ export class SqliteStore
       throw e;
     }
     return true;
+  }
+
+  /**
+   * Warn, at open, when stored keys and this process's base disagree about WHICH
+   * CHECKOUT of this repo is the deployed one — a git worktree, a clone, a `-pr2`
+   * copy.
+   *
+   * The 2026-08-18 mechanism, and it is silent from both ends. An `ingest` run
+   * from a worktree resolves its roots against THAT tree's config directory, and
+   * the upsert does `source_file = excluded.source_file`, so one full re-read
+   * rewrites every historical row to the worktree's spelling. Nothing complains:
+   * the rows are all still there, every total is byte-identical, and the
+   * transcripts never moved. It surfaces only once the worktree is deleted, when
+   * 16,883 of 18,921 sessions answered `/api/session-prompts` with
+   * `file-missing` — "transcript no longer on disk" about a file sitting on
+   * disk. And it does not heal: the CANONICAL cursors are still at full offset,
+   * so those files are never re-read and never re-labelled.
+   *
+   * BOTH DIRECTIONS, which is what makes it a guard rather than a post-mortem:
+   * it fires when the keys sit in a sibling of the base (a canonical open,
+   * afterwards) AND when the base sits in a sibling of the keys (the worktree's
+   * own ingest — the mistake itself, at the moment it is made). The first cut
+   * only did the former, and was measured silent on the real broken database
+   * when opened with the worktree as its base.
+   *
+   * BOTH TABLES, for the same reason. `cursors` alone is the cheap probe, but
+   * cursors are DELETED on purpose — by two migrations, by `ingest --relink`, and
+   * by the remedy this very message recommends — and a half-applied repair would
+   * then leave stranded `messages` rows with nothing left pointing at them. So
+   * `messages` is consulted for DETECTION, not only for its count. It has no
+   * index on `source_file`, so that is a full scan, and it is the standing price
+   * of the guard: a healthy open of the 593 MB production database goes from
+   * 8 ms to 321-367 ms (fresh copies; 234 ms with the file warm), once per
+   * process — `serve` opens once, the sync job every 600 s, so ~0.06% of a core.
+   * A PERMANENT INDEX on `source_file` would make this half a covering range
+   * scan like the cursors half, and is deliberately NOT taken: 380k long paths
+   * of index to save 0.3 s per 600 s is the wrong side of the trade on a DB
+   * whose growth is already something this repo warns about. The cursors half is
+   * a covering-index range scan and free. A store with no `pathBase` — every
+   * test store, every configless CLI run — returns before either.
+   *
+   * WARNS, never refuses. Moving or renaming a checkout is legitimate and must
+   * not brick every open — and this failure is slow, so noticing it the same day
+   * is enough. Refusing is for `assertStorableKey`, the write-time twin, whose
+   * rule (relative keys) is wrong under every base.
+   *
+   * WHAT COUNTS AS A CHECKOUT OF THIS ONE: a sibling directory whose name is a
+   * prefix of the base's, or vice versa (`claude-usage-pr2`, `claude-usage2`,
+   * `claude-usage.bak` against `claude-usage`) — what `git worktree add` and a
+   * hand copy both produce. It relates every root to THE BASE and never two
+   * roots to each other, so an open from `…-pr2` names the deployed checkout but
+   * not the 26,676 keys `…-pr1` also holds — it fires, and under-enumerates. A
+   * sibling with an unrelated name does not trip it, a worktree parked outside
+   * the base's parent is missed, and so is one differing only in case. Recall is
+   * deliberately favoured over precision INSIDE that relation and not outside
+   * it: the cost of a false positive is one log line, the cost of the false
+   * negative is this whole comment.
+   */
+  private warnForeignCheckoutKeys(): void {
+    const raw = this.pathBase;
+    if (!raw || !this.onOpenLog) return;
+    // `pathBase` is a public option and a trailing slash on it is legal. The
+    // DETECTION does not depend on this — `dirname`/`basename` strip it
+    // themselves — but the base as PRINTED does, and the printed base is what an
+    // operator pastes into the repair. Same spelling `migratePathBase`
+    // normalizes to.
+    const base = raw.endsWith("/") ? raw.slice(0, -1) : raw;
+    const parent = dirname(base);
+    const name = basename(base);
+    // A base at the filesystem root has no sibling to be confused with.
+    if (!name || parent === base) return;
+
+    // Every key under the base's PARENT, as the half-open range
+    // [`parent/`, `parent/`+max-codepoint). `\u{10FFFF}` encodes to `F4 8F BF BF`,
+    // above every valid UTF-8 lead byte, so the range is exactly "keys with that
+    // prefix" — no wildcard semantics to escape, and `>`/`<` (unlike `LIKE`,
+    // which is case-insensitive by default) can use the `cursors` primary key.
+    // `${parent}/` would be `//` when the base sits directly in the filesystem
+    // root, and no key starts with that — the whole guard would match nothing.
+    const prefix = parent === "/" ? "/" : `${parent}/`;
+    const params = { $lo: prefix, $hi: `${prefix}\u{10FFFF}`, $parent: prefix };
+    // The checkout root a key hangs off: its path up to the first `/` past the
+    // parent. A key that IS a file directly in the parent has no such `/`, and
+    // `instr` returns 0 there — the CASE keeps the whole key rather than
+    // silently naming the PARENT, which the message would then be inviting an
+    // operator to prefix-rewrite.
+    const rootOf = (col: string) =>
+      `CASE WHEN instr(substr(${col}, length($parent) + 1), '/') = 0 THEN ${col} ` +
+      `ELSE substr(${col}, 1, length($parent) + ` +
+      `instr(substr(${col}, length($parent) + 1), '/') - 1) END`;
+    const groups = (table: "cursors" | "messages", col: "file" | "source_file") =>
+      this.db
+        .query(
+          `SELECT ${rootOf(col)} AS root, COUNT(*) AS n FROM ${table}
+            WHERE ${col} > $lo AND ${col} < $hi
+            GROUP BY root`,
+        )
+        .all(params) as { root: string; n: number }[];
+
+    // Grouped in SQL and filtered here: a `LIMIT`ed sample would be ordered by
+    // the primary key, and on the 2026-08-18 database — which had both a `-pr1`
+    // and a `-pr2` — a 200-row sample named only `-pr1`.
+    const related = (root: string) => {
+      const seg = root.slice(prefix.length);
+      return seg !== name && seg !== "" && (seg.startsWith(name) || name.startsWith(seg));
+    };
+    const found = new Map<string, { rows: number; cursors: number }>();
+    const add = (rs: { root: string; n: number }[], key: "rows" | "cursors") => {
+      for (const { root, n } of rs) {
+        if (!related(root)) continue;
+        const e = found.get(root) ?? { rows: 0, cursors: 0 };
+        e[key] += n;
+        found.set(root, e);
+      }
+    };
+    add(groups("cursors", "file"), "cursors");
+    add(groups("messages", "source_file"), "rows");
+    if (!found.size) return;
+
+    // Ordered by the whole weight of a root, not its rows alone: a checkout that
+    // kept 26k cursors and no rows is not the least interesting one on the line.
+    const weight = (v: { rows: number; cursors: number }) => v.rows + v.cursors;
+    const roots = [...found].sort(
+      (a, b) => weight(b[1]) - weight(a[1]) || a[0].localeCompare(b[0]),
+    );
+    const rows = roots.reduce((a, [, v]) => a + v.rows, 0);
+    const cursorKeys = roots.reduce((a, [, v]) => a + v.cursors, 0);
+    this.onOpenLog(
+      `[store] ${rows} messages.source_file and ${cursorKeys} cursor keys are ` +
+        `rooted in another checkout of this repo — ${roots.map(([r]) => r).join(", ")} ` +
+        `— not the configured base (${base}). One of the two is not the deployed ` +
+        `checkout: an ingest run from a worktree rewrites every row it re-reads ` +
+        `to that tree's spelling, and once that tree is gone the drill-down ` +
+        `reports "transcript no longer on disk" for sessions whose transcript ` +
+        `never moved. Run ingest/serve from the deployed checkout, and re-point ` +
+        `stray keys with a prefix rewrite of messages.source_file plus deleting ` +
+        `the duplicate-spelling cursors — their canonical twins carry the same ` +
+        `offsets, so nothing is re-read.`,
+    );
   }
 
   /**
