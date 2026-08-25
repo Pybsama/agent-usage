@@ -102,6 +102,7 @@ describe("pipeline marker events", () => {
       "s-mergeok:merge-ok",
       "s-possessive:gate-review-floor",
       "s-possessive:triviality",
+      "s-semi:merge-cmd",
       "s-skill:campaign-skill",
       "s-skilltyped:campaign-skill",
       "s-squash:squash-composed",
@@ -168,6 +169,21 @@ describe("pipeline marker events", () => {
       repo: MIMIR,
       toolUseId: "tu_block",
     });
+    // ...and the SEMICOLON spelling of that same `cd` keys to the SAME repo,
+    // which is the whole of R7-3a: `cd <repo>; gh pr merge …` used to key the
+    // row to `…/mimir;`, a repo distinct from `…/mimir` in every group-by the
+    // ledger does (5 such keys, 25 rows, production 2026-08-25). The `&&` twin
+    // above never showed it because the space in front of `&&` stops the
+    // unquoted path one character early — see `LEADING_CD_RE`. Asserted as
+    // EQUALITY with `MIMIR` rather than as "no trailing `;`": the failure is two
+    // keys for one repo, so the fixture that proves it fixed is the one that
+    // shows both spellings landing on the same string.
+    expect(one("s-semi", "merge-cmd")).toMatchObject({
+      prNumber: 4,
+      repo: MIMIR,
+      toolUseId: "tu_semi",
+    });
+    expect(one("s-semi", "merge-cmd").repo).toBe(one("s-block", "merge-cmd").repo);
     // The PR under review lives in the launch PROMPT and nowhere else — the
     // description `agent_links` stores is capped at 80 chars and says
     // "review:correctness".
@@ -375,6 +391,30 @@ describe("pipeline marker events", () => {
       "q-rule:gate-review-floor",
       "q-single:gate-review-floor",
     ]);
+  });
+
+  test("the EM DASH tail is a statement, not a quotation (the #438 shape)", () => {
+    // R7-3b named two suspects for muninn #438's false `silentUnreviewed`, and
+    // this is the one that is NOT real: `review skipped — …` where the corpus
+    // norm is `review skipped: …`. `PHRASE_TAIL`'s second alternative IS an em
+    // dash, so v7 mints both kinds off this line unchanged, and the round-7 fix
+    // is entirely in the ledger's association. Pinned here so a future tightening
+    // of the tail cannot quietly re-open the miss the ledger fix closed.
+    //
+    // `pr438.jsonl` is the real turn of session 7f6f07b1, copied verbatim.
+    const gate = inSession("7f6f07b1-638f-4072-92b1-f241dcbc8fd0").filter(
+      (e) => e.uuid === "0ca61736-0a41-4cbe-b065-be3950315ca2",
+    );
+    expect(gate.map((e) => e.kind).sort()).toEqual([
+      "gate-review-floor",
+      "gate-split-check",
+      "triviality",
+    ]);
+    for (const kind of ["gate-review-floor", "triviality"] as const) {
+      expect(gate.find((e) => e.kind === kind)!.quote).toContain(
+        "review skipped — #438 is config-only",
+      );
+    }
   });
 
   test("a gate phrase inside a CODE SPAN is pasted, not stated", () => {

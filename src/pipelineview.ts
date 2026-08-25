@@ -248,6 +248,21 @@ function renderTiles(p: PipelinePayload): HTMLElement {
             : ` · no data before ${p.campaignPhraseStandardizedDate}`)
         : "no campaign merges in this window",
     ),
+    // THE R7-4 TILE, and a COUNT on purpose — never a percentage, whatever the
+    // window is. Two of the three shapes behind `gated` rest on `gate-campaign`
+    // and `gate-closing`, the two associable kinds with no measured precision
+    // population, so `coverageBig` would refuse it anyway; writing the division
+    // out by hand here would be the same borrowed bar with the check removed.
+    // `PRECISION_BEARING_GATE_KINDS` in `pipeline-ledger.ts` is the one account
+    // of that rule, and `PipelineMerge.gated` of what the numerator counts.
+    tile(
+      "Gated merges",
+      c.landed ? `${c.gatedMerges}/${c.landed}` : "n/a",
+      c.landed
+        ? "per-merge gate line, a single-PR campaign session's closing gate, " +
+          "or a stated triviality"
+        : "no landed merges in this window",
+    ),
     tile(
       "Split check by the 2nd PR",
       coverageBig(
@@ -573,7 +588,8 @@ function renderNote(p: PipelinePayload): HTMLElement {
   // window opening at Oslo midnight is `…T22:00:00Z` on the day before.
   note.append(
     `Since ${ymd(new Date(p.since))} · gates associated within ±${p.windowSec}s of the merge ` +
-      `(after the merge counts ${p.afterPenalty}× its distance) · generated ` +
+      `(after the merge counts ${p.afterPenalty}× its distance), then a gate naming one ` +
+      `PR rescues that merge if nothing did · generated ` +
       `${whenLabel(p.generatedAt)}. The tiles above are the window's own numbers — ` +
       `the filters below narrow the table and nothing else.`,
   );

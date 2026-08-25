@@ -37,15 +37,22 @@ import {
   truncateMessageText,
   type ParseContext,
 } from "./parse";
-// The campaign skill's NAME and the `--subject` argument reader, from the ledger
-// — one spelling for the marker that records an invocation and for the query
-// that reads the skill tags, and one rule for which token of a merge command is
-// its subject. The dependency runs this way round on purpose: the ledger's only
+// Four shared spellings, from the ledger: the campaign skill's NAME, the quote
+// masker, the `--subject` argument reader, and the QUOTE CAP — one spelling for
+// the marker that records an invocation and for the query that reads the skill
+// tags, one rule for which token of a merge command is its subject, and one
+// number for the cap this file APPLIES and `soleNamedPr` has to read a stored
+// quote against. The dependency runs this way round on purpose: the ledger's only
 // import is `stripWorktree` from `./project`, which imports nothing of this
 // pipeline, so nothing here can close a cycle — and a second spelling of either
 // rule is exactly the kind of drift the version stamp at the top of this file
 // exists to prevent.
-import { CAMPAIGN_SKILL, maskQuoted, mergeSubjectArg } from "./pipeline-ledger";
+import {
+  CAMPAIGN_SKILL,
+  maskQuoted,
+  mergeSubjectArg,
+  PIPELINE_QUOTE_MAX_BYTES,
+} from "./pipeline-ledger";
 import { normalizeProject } from "./project";
 
 /**
@@ -116,9 +123,10 @@ import { normalizeProject } from "./project";
  * - MERGE SUBJECTS, fail-to-NULL: the stage bound read a `|` inside `$(…)` and
  *   the `&` of a `2>&1` as the end of the merge's own arguments
  *   (`substitutionEnd`, `REDIRECT_TOKEN_RE`).
- * ...and the review round on top of it, still v7 because v7 has never been
- * deployed — the serve job runs v6 and no stored row carries a 7 — so these are
- * changes to an unreleased shape rather than a new one:
+ * ...and the review round on top of it, folded into v7 while v7 was still
+ * undeployed (it has since shipped: every one of the 6,252 `pipeline_event`
+ * rows and 1,615 `review_run` rows in production carried a 7 on 2026-08-25) —
+ * so these were changes to an unreleased shape rather than a new one:
  * - the LABEL is an ALLOWLIST of gate words, not "two short words" (which is
  *   `Note:`/`Example:`/`TODO:`/`Skill text:`, i.e. how a paste of the rule is
  *   introduced — 18 proven shapes across all six kinds, `GATE_LABEL_WORD`), and
@@ -141,15 +149,28 @@ import { normalizeProject } from "./project";
  *   desync and not on "the mask found nothing": the second fired on a correctly
  *   masked `echo "\ngh pr merge 999 --squash"` too, minting phantom merges of
  *   PRs nobody merged.
+ *
+ * 8 — the round-7 audit round, one change and it is to `merge-cmd`/`merge-ok`'s
+ * REPO (the third time that column has moved; v3 and this one are its history):
+ * an unquoted `cd` path may no longer contain a shell separator, so the `;` of a
+ * `cd <repo>; gh pr merge …` compound stops being part of the repo key. See
+ * `LEADING_CD_RE` for the mechanism and the 25 affected production rows.
+ *
+ * The round's other two fixes are NOT here and deliberately so: the #438 false
+ * `silentUnreviewed` (PR-scoped gate association) and the `gated` per-merge
+ * verdict are QUERIES over rows this extractor already writes unchanged —
+ * `pipeline-ledger.ts` derives both from the stored `quote`. Nothing about what
+ * an event MEANS moved, so no stored row is stale for them, and a version bump
+ * would have claimed otherwise.
  */
-export const PIPELINE_MARKERS_VERSION = 7;
+export const PIPELINE_MARKERS_VERSION = 8;
 
 /**
  * The other end of the contract, pinned to a commit. Grep for this string when a
  * gate phrase changes in claude-skills: it is the one place that says WHICH
  * revision of `global/CLAUDE.md` the phrases below were transcribed from.
  */
-export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ dce7721";
+export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ 0783cc3";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -413,9 +434,6 @@ export interface ReviewRun {
    */
   markersVersion: number;
 }
-
-/** Longest quote kept per event, in UTF-8 bytes. */
-const PIPELINE_QUOTE_MAX_BYTES = 512;
 
 /**
  * Bytes of context kept BEFORE the match when a command is too long to quote
@@ -1481,8 +1499,38 @@ const GH_REPO_FLAG_RE = /(?:^|\s)(?:-R|--repo)(?:[= ]\s*)['"]?([\w.-]+\/[\w.-]+)
  * whose own cwd is a worktree or another repo entirely, so the entry's project is
  * the wrong answer whenever this is present. Absolute paths only: `~` and
  * relative paths cannot be normalized without guessing.
+ *
+ * THE UNQUOTED PATH MAY NOT CONTAIN A SHELL METACHARACTER (v8), and the reason is
+ * the SLICE it is searched over rather than the path rule itself. `mergeRepo`
+ * hands this a `before` that ends AT THE VERB, so the terminator lookahead's
+ * `$` is satisfied by the end of that slice — and with a `\S*` path the greedy
+ * run had already swallowed the separator by the time it got there. `cd
+ * /Users/rune/source/private/claude-usage; gh pr merge 174` therefore keyed the
+ * row to `…/claude-usage;`, a repo distinct from its own clean twin in every
+ * group-by the ledger does. The `&&` shape never showed it because the space in
+ * front of `&&` stops `\S*` one character early; the `;` form has no space, and
+ * only compound `cd <repo>; gh pr merge` merges were affected.
+ *
+ * TWO POPULATIONS, named, because the first draft of this comment averaged them
+ * into a number that was neither (measured 2026-08-25):
+ * - STORED ROWS — 25 in `pipeline_event`, over 4 distinct keys (`aksje-trader;`
+ *   14, `claude-usage;` 6, `muninn;` 3, `torrent-manager;` 2). They are 13
+ *   `merge-cmd` and 12 `merge-ok`, so they are rows, not commands.
+ * - COMMANDS — 26, of the 1,158 merge-bearing Bash blocks across BOTH transcript
+ *   trees, over 6 keys (the four above plus `meadow-e2e-tests;` 3 and
+ *   `huginn;` 1, which the local database has no rows for). Old and new capture
+ *   differ on exactly these 26 and on nothing else, and differ only by the
+ *   trailing `;` — so no real path shape is lost.
+ *
+ * The class is `[\s;&|<>()]` and not `[\s;&|]` alone: `(`, `)`, `<` and `>` are
+ * not SEPARATORS, they are metacharacters a path may not carry unquoted without
+ * being a shell syntax error, and a quoted path still reaches the two
+ * alternatives above this one. The cost is that `cd /a/proj(old) && …` now falls
+ * back to the entry's own cwd rather than capturing a path bash would never have
+ * cd'd to; 0 commands in either tree have that shape.
  */
-const LEADING_CD_RE = /(?:^|[\n;&|(])[ \t]*cd[ \t]+(?:"(\/[^"]*)"|'(\/[^']*)'|(\/\S*))[ \t]*(?=&&|;|\n|$)/g;
+const LEADING_CD_RE =
+  /(?:^|[\n;&|(])[ \t]*cd[ \t]+(?:"(\/[^"]*)"|'(\/[^']*)'|(\/[^\s;&|<>()]*))[ \t]*(?=&&|;|\n|$)/g;
 
 /**
  * Where a merge command was aimed: a GitHub coordinate, or a normalized path.

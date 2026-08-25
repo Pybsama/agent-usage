@@ -181,7 +181,7 @@ all-time, and cross-machine; `(main session)` is the non-subagent remainder.
 **Pipeline (`#/pipeline`).** The first of the header's two nav links opens the shipping-pipeline
 ledger of [`GET /api/pipeline`](./api.md) as a page — `src/pipelineview.ts`, its own
 module for the same reason `searchpalette.ts` and `liveview.ts` are. It is the
-artifact five pipeline audits produced by hand, live: four standing **compliance
+artifact five pipeline audits produced by hand, live: five standing **compliance
 tiles** and the **merges table** with every merge's evidence. The third artifact —
 one **card per campaign** — is on the **Plans page** now (a campaign belongs to a
 plan, and this page could never say which); what is left here is a one-line
@@ -192,13 +192,26 @@ longer, since the header now swaps this page's own self-linking `Pipeline` pill
 for a **`Plans`** one at that width (see below) — but the pointer stays, because
 it is what names the thing that moved.
 
-*The tiles* are the window's own numbers — merges landed, campaign gate line, split
-check by the 2nd PR, and **silently unreviewed**, which is the alarm the audits exist
-to raise (nonzero is a finding: it marks its own tile and every row behind it in
-`--danger`). They are deliberately **not moved by the filters below them**, and the
-note under them says so: the split-check number is counted over *sessions* and over
-each session's whole merge history, which no client-side filter over one window's
-rows can reconstruct.
+*The tiles* are the window's own numbers — merges landed, campaign gate line, **gated
+merges**, split check by the 2nd PR, and **silently unreviewed**, which is the alarm the
+audits exist to raise (nonzero is a finding: it marks its own tile and every row behind
+it in `--danger`).
+
+*Gated merges* is the round-7 R7-4 metric and the one the round-8 target (≥80%) is set
+on: a merge counts as gated when a per-merge gate line associates, **or** it is the only
+merge of a campaign session that stated a closing gate, **or** a triviality line
+associates. It exists because the campaign-gate tile beside it measured a shape the
+practice evolved past — the dominant campaign form is now one PR per session, chained by
+`/checkpoint-handoff`, and in a single-merge session the per-merge and closing gates are
+the same statement, reasonably said once. Over 2026-08-11..25 the two read 5/41 and
+55/93. The per-merge counters **stay**: they are the series rounds 5–7 are compared on,
+and a metric that changes definition and name in the same round cannot be compared to its
+own history. It is a count and never a percentage — two of its three shapes rest on
+`gate-campaign`/`gate-closing`, the kinds condition (2) below excludes.
+
+The tiles are deliberately **not moved by the filters below them**, and the note under
+them says so: the split-check number is counted over *sessions* and over each session's
+whole merge history, which no client-side filter over one window's rows can reconstruct.
 
 *Percentages are display-gated, on three conditions — and today most tiles are still
 counts.* (1) The **flag**: while `precisionBarMet` is false in the payload
@@ -213,8 +226,10 @@ holding the four kinds a precision run actually covered (`gate-review-floor`,
 **2026-08-07**, 100% strict, which is why the flag is now `true`). `ci-paused` is out
 because it is a *session* fact never associated with a merge, and pooling its 12 events
 in took the 49-event number to 93.8%; `gate-campaign` and `gate-closing` are out for the
-opposite reason — **zero real events corpus-wide**, so there is nothing to measure and
-"100% of nothing" is not a measurement. That keeps the **campaign-gate tile a count**
+opposite reason — **no measured population**, which is not the same as no population:
+zero events corpus-wide when this was written, 12 and 18 on 2026-08-25, and nobody has
+hand-classified them, so "100% of nothing" has only become "100% of something nobody
+counted". That keeps the **campaign-gate tile — and the gated tile — a count**
 until a future PR samples a real population — and on today's corpus that tile reads
 `0/96`, which is a measurement of the **extractor**, not of the pipeline: 96 campaign
 merges landed and the compressed-phrase anchor matched none of them, because almost all

@@ -27,6 +27,7 @@ import {
   PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
   renderPipelineMarkdown,
   repoAliasMap,
+  soleNamedPr,
 } from "../src/pipeline-ledger";
 import {
   confirmationsFrom,
@@ -806,6 +807,37 @@ describe("mode, campaigns and compliance", () => {
     expect(l.merges[0]!.campaignIndex).toBeNull();
     expect(l.campaigns).toHaveLength(1);
     expect(l.campaigns[0]!.merges).toBe(1);
+  });
+
+  test("the report prints the gated row and the two-pass association rule", () => {
+    // Both were shipped unpinned: deleting the `Gated (...)` row and rewording
+    // the "Gate association:" sentence left this file, `report.test.ts` and
+    // `routes.test.ts` all green. The markdown report is the artifact the audit
+    // rounds are written from, so a silently-dropped compliance row is a number
+    // an auditor would not know to miss.
+    const l = ledger({
+      merges: [merged(0, 10), merged(3000, 11)],
+      gates: [
+        ev("gate-review-floor", -30, { quote: "**Review floor:** #10 reviewed by code-reviewer" }),
+      ],
+    });
+    const md = renderPipelineMarkdown(l, { generatedAt: at(0), sinceIso: at(-3600) });
+    // One of the two landed merges is gated, and the row says so over `landed`.
+    expect(l.compliance.gatedMerges).toBe(1);
+    expect(md).toContain(
+      "| Gated (per-merge line, single-PR campaign closing gate, or triviality) | 1 | 2 landed |",
+    );
+    // ...and the floor row's label names all THREE forms its numerator counts.
+    // It said "long form or campaign line" while the count had begun including
+    // the closing form, which is a number an auditor cannot check.
+    expect(md).toContain("| Review floor stated (long form, campaign line, or single-PR closing gate) |");
+    // ...and the association sentence no longer promises a window alone, which
+    // is exactly what the tile note said wrongly until the page was loaded. It
+    // has to say RESCUES: the rule is second and hole-filling, and a sentence
+    // that read "goes to that merge" would describe the design that moved 5 real
+    // rows onto superseded text.
+    expect(md).toContain("rescues that merge, at any distance inside the session");
+    expect(md).toContain(`±${PIPELINE_ASSOC_WINDOW_SEC}s of the merge`);
   });
 
   test("a campaign older than the phrase reports NO DATA, not a violation", () => {
@@ -1670,6 +1702,463 @@ describe("merge confirmation from git", () => {
   });
 });
 
+describe("PR-scoped gate association", () => {
+  test("the name RESCUES a merge the clock left uncovered", () => {
+    // The rule, in one case: two merges, one gate, and the gate is inside the
+    // window of neither. Without scoping both merges state nothing; with it the
+    // one the gate NAMES gets it, at 4,000 s.
+    const l = ledger({
+      merges: [merged(0, 10), merged(60, 11)],
+      gates: [
+        ev("gate-review-floor", -4000, {
+          quote: "**Review floor:** #11 reviewed by code-reviewer, incl. empirical",
+        }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(11).gates["gate-review-floor"]!.deltaSec).toBe(-4060);
+    expect(by(10).gates["gate-review-floor"]).toBeUndefined();
+  });
+
+  test("...and never OVERRIDES what the clock already placed", () => {
+    // The order is the whole design and it was the other way round first. Here a
+    // session states the floor NOT met while naming its PR, then corrects itself
+    // 492 s later WITHOUT repeating the number — which is the corpus habit, and
+    // why name-before-clock moved 5 real rows onto superseded text (huginn#106,
+    // meadow#157 twice, huginn#120, claude-usage#153). The clock takes the
+    // nearer, later statement and the named one does not displace it.
+    const l = ledger({
+      merges: [merged(1500, 106)],
+      gates: [
+        ev("gate-review-floor", 41, { quote: "**Review floor: NOT met.** #106 has had no real review" }),
+        ev("gate-review-floor", 533, { quote: "**Review floor: NOW MET** — reviewed by the code-reviewer agent" }),
+      ],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toContain("NOW MET");
+    expect(l.merges[0]!.gates["gate-review-floor"]!.deltaSec).toBe(-967);
+  });
+
+  test("...so the rescue cannot strand a neighbour, even when it fires", () => {
+    // Name-first removed the row it claimed from the clock's assignment, and an
+    // unnamed gate that was the only candidate for a NEIGHBOURING merge could
+    // then fall out of that merge's window. The order is what retires that, and
+    // this case only demonstrates it if the rescue actually RUNS: the named gate
+    // is out of window for both merges, so the clock places the unnamed one on
+    // #11 and only then does the rescue fill #10. Both gated, one event each.
+    const l = ledger({
+      merges: [merged(0, 10), merged(1500, 11)],
+      gates: [
+        ev("gate-review-floor", 1450, { quote: "**Review floor:** reviewed by code-reviewer" }),
+        ev("gate-review-floor", -4000, { quote: "**Review floor:** #10 reviewed, incl. empirical" }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(11).gates["gate-review-floor"]!.quote).not.toContain("#10");
+    expect(by(10).gates["gate-review-floor"]!.deltaSec).toBe(-4000);
+    expect(l.merges.every((m) => !m.silentUnreviewed)).toBe(true);
+  });
+
+  test("the rescue weighs distance the way the clock does, and is replay-stable", () => {
+    // Three claims the comments make and nothing pinned: the after-penalty
+    // applies inside the rescue too, an untimed candidate sorts LAST, and the
+    // tie-break is a total order so a replayed scan cannot pick differently.
+    //
+    // AFTER-PENALTY: the +1,500 s candidate is 1,500 s away and the -2,000 s one
+    // is 2,000 s away, so plain distance would take the later one — weighted, it
+    // costs 3,000 against 2,000 and the EARLIER one wins.
+    const weighted = ledger({
+      merges: [merged(0, 10)],
+      gates: [
+        ev("gate-review-floor", -2000, { quote: "**Review floor:** #10 reviewed before" }),
+        ev("gate-review-floor", 1500, { quote: "**Review floor:** #10 reviewed after" }),
+      ],
+    });
+    expect(weighted.merges[0]!.gates["gate-review-floor"]!.deltaSec).toBe(-2000);
+
+    // UNTIMED SORTS LAST: a candidate whose timestamp will not parse cannot be
+    // shown to be nearer, so a real one at 4,000 s beats it — and it is reported
+    // as a 0 distance rather than as `NaN s` when it is the only candidate.
+    const untimed = ledger({
+      merges: [merged(0, 10)],
+      gates: [
+        ev("gate-review-floor", 0, { timestamp: "not-a-date", quote: "**Review floor:** #10 reviewed, no clock" }),
+        ev("gate-review-floor", -4000, { quote: "**Review floor:** #10 reviewed, timed" }),
+      ],
+    });
+    expect(untimed.merges[0]!.gates["gate-review-floor"]!.quote).toContain("timed");
+    const alone = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("gate-review-floor", 0, { timestamp: "not-a-date", quote: "**Review floor:** #10 reviewed, no clock" })],
+    });
+    expect(alone.merges[0]!.gates["gate-review-floor"]!.deltaSec).toBe(0);
+
+    // REPLAY-STABLE: two candidates at the same instant and the same cost, so
+    // only the uuid/seq chain can separate them. Built in both input orders —
+    // the answer must not depend on which the store handed over first.
+    const tied = (flip: boolean) => {
+      const a = ev("gate-review-floor", -4000, { uuid: "u-aaa", quote: "**Review floor:** #10 reviewed — A" });
+      const b = ev("gate-review-floor", -4000, { uuid: "u-bbb", quote: "**Review floor:** #10 reviewed — B" });
+      return ledger({ merges: [merged(0, 10)], gates: flip ? [b, a] : [a, b] }).merges[0]!.gates[
+        "gate-review-floor"
+      ]!.quote;
+    };
+    expect(tied(false)).toBe(tied(true));
+    expect(tied(false)).toContain("— A");
+  });
+
+  test("the NEAREST of two NAMED gates wins the rescue", () => {
+    // Inside the rescue the clock still breaks ties, for the same reason: a
+    // session that names the same PR twice has superseded the first statement.
+    // Both are outside the window here, so only the rescue can place one.
+    const l = ledger({
+      merges: [merged(5000, 106)],
+      gates: [
+        ev("gate-review-floor", 41, { quote: "**Review floor: NOT met.** #106 has had no real review" }),
+        ev("gate-review-floor", 533, { quote: "**Review floor: NOW MET** — #106 reviewed by the agent" }),
+      ],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toContain("NOW MET");
+    expect(l.merges[0]!.gates["gate-review-floor"]!.deltaSec).toBe(-4467);
+  });
+
+  test("a quote at the byte cap cannot claim a sole name", () => {
+    // The stored quote is a head-capped PREFIX with no marker, so a long line
+    // whose second `#N` fell past the cut reads as naming one PR. Declining is
+    // free: the event still goes to pass 2, where it was before this rule.
+    const long = `**Review floor:** #10 reviewed. ${"filler ".repeat(80)}`.slice(0, 512);
+    expect(Buffer.byteLength(long, "utf8")).toBe(512);
+    expect(soleNamedPr(long)).toBeNull();
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("gate-review-floor", -4000, { quote: long })],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]).toBeUndefined();
+  });
+
+  test("an ORDINAL `#N` is not a PR number", () => {
+    // `applies round 3's own finding #1 verbatim` (muninn#434's floor line) read
+    // as naming muninn#1 — harmless only because that session merged nothing
+    // numbered 1. In a repo whose PRs are #1 and #2 it hands #2's floor line to
+    // #1 at any distance. 1 of the corpus's 88 sole-named quotes; the other 87
+    // survive the guard.
+    expect(soleNamedPr("(13199c1) applies round 3's own finding #1 verbatim")).toBeNull();
+    expect(soleNamedPr("fixed in review round #2 and re-run")).toBeNull();
+    expect(soleNamedPr("**Review floor:** #435 has had four rounds")).toBe(435);
+    expect(soleNamedPr("- **Review floor:** PR #313's own body says so")).toBe(313);
+  });
+
+  test("a gate naming TWO PRs scopes to neither — it falls back to the clock", () => {
+    // The fail-OPEN guard, and the shape that makes it necessary: a closing gate
+    // enumerating a campaign's merges names all of them and is the gate for none
+    // of them in particular. Handing it to one arbitrarily would clear the alarm
+    // on a merge nobody stated a gate for, so several-means-null and pass 2 —
+    // which is window-bounded — decides. Here the nearest merge takes it.
+    const l = ledger({
+      merges: [merged(0, 10), merged(60, 11)],
+      gates: [ev("gate-closing", 30, { quote: "Closing gate: #10 and #11 both reviewed by opus-finder fan-outs." })],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(!!by(10).gates["gate-closing"]).not.toBe(!!by(11).gates["gate-closing"]);
+    expect(by(10).gates["gate-closing"]?.deltaSec ?? by(11).gates["gate-closing"]!.deltaSec).toBe(
+      -30,
+    );
+  });
+
+  test("a gate naming a PR this session never merged scopes to nothing", () => {
+    // The other half of the same rule, and the same one the REVIEW join makes:
+    // a name that matches no merge is not a licence to take the nearest one.
+    // Here the number is unknown, so only the clock can place it — and it is
+    // outside the window, so nothing does.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [
+        ev("gate-review-floor", -4000, {
+          quote: "**Review floor:** #99 reviewed by code-reviewer, incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]).toBeUndefined();
+    expect(l.merges[0]!.silentUnreviewed).toBe(true);
+  });
+
+  test("TWO REPOS, one PR number, one session: the rescue refuses", () => {
+    // `soleNamedPr` finding one number is not enough — the number has to identify
+    // one MERGE, and `(#N)` is minted per repo and reused forever. A real shape
+    // here: session f04e659e merged muninn#408 and mimir#1. The gate is placed
+    // OUT of the window on purpose, so the clock cannot cover either merge and
+    // the rescue is the only rule that could — and it declines, leaving both
+    // merges stating nothing rather than clearing one alarm by array order.
+    const l = ledger({
+      merges: [
+        merged(0, 1, { repo: "/repo", project: "/repo" }),
+        merged(60, 1, { repo: "/mimir", project: "/mimir", uuid: "u-mimir" }),
+      ],
+      gates: [
+        ev("gate-review-floor", -4000, {
+          quote: "**Review floor:** #1 reviewed, incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges.filter((m) => m.gates["gate-review-floor"])).toHaveLength(0);
+    expect(l.merges.every((m) => m.silentUnreviewed)).toBe(true);
+  });
+
+  test("one gate event is taken by AT MOST ONE merge", () => {
+    // The invariant this module's header and `docs/api.md` both state, and the
+    // rescue has its own way of breaking it: without the `takenEvent` check an
+    // event the clock already placed is a candidate again, and the SAME quote
+    // lands on two rows with two different distances — clearing an alarm on a
+    // merge nobody stated a gate for. Two merges, one gate naming the further:
+    // the clock gives it to #10, and #11 must not also receive it.
+    const l = ledger({
+      merges: [merged(0, 10), merged(1500, 11)],
+      gates: [
+        ev("gate-review-floor", 30, {
+          quote: "**Review floor:** #11 reviewed by code-reviewer, incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges.filter((m) => m.gates["gate-review-floor"])).toHaveLength(1);
+    expect(l.merges.find((m) => m.prNumber === 10)!.gates["gate-review-floor"]).toBeTruthy();
+    expect(l.merges.find((m) => m.prNumber === 11)!.gates["gate-review-floor"]).toBeUndefined();
+  });
+
+  test("`soleNamedPr` reads a `#N` and refuses everything shaped like one", () => {
+    expect(soleNamedPr("**Review floor:** review skipped — #438 is config-only")).toBe(438);
+    expect(soleNamedPr("Closing gate: PR 2/4 — muninn #468 reviewed by 3 finders")).toBe(468);
+    expect(soleNamedPr("Closing gate: #10, #11 and #12 all landed")).toBeNull();
+    expect(soleNamedPr("**Review floor:** reviewed by code-reviewer")).toBeNull();
+    // Not a PR number: a colour, a heading marker, and an id too long to be one.
+    expect(soleNamedPr("the accent is #438abc")).toBeNull();
+    expect(soleNamedPr("## 438 findings")).toBeNull();
+    expect(soleNamedPr("run #123456789")).toBeNull();
+  });
+});
+
+describe("the gated verdict (R7-4)", () => {
+  const campaign = { campaignSessions: new Set(["s1"]) };
+
+  test("(a) an associated per-merge gate line gates the merge", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("gate-review-floor", -30, { quote: "**Review floor:** reviewed by code-reviewer, incl. empirical" })],
+    });
+    expect(l.merges[0]!.gatedBy).toBe("gate");
+    expect(l.compliance.gatedMerges).toBe(1);
+  });
+
+  test("(b) a single-PR campaign session's CLOSING gate gates its one merge", () => {
+    // The PR-per-session form, and the shape `fdbdcf30` (muninn #468) invented:
+    // one session, one merge, all three gates said once as a closing gate. The
+    // per-merge phrase is absent and the merge is nonetheless gated — that is the
+    // whole of R7-4, and why `campaignGateStated` scored 6 of 43 while
+    // adjudication found the content present.
+    const l = ledger({
+      ...campaign,
+      merges: [merged(0, 468)],
+      gates: [
+        ev("gate-closing", -20, {
+          quote:
+            "Closing gate (campaign session): PR 2/4 — muninn #468 — reviewed by 3-angle " +
+            "opus-finder fan-out, empirical pass on each; CI paused — review was the only gate.",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.mode).toBe("campaign");
+    expect(l.merges[0]!.gatedBy).toBe("closing-single");
+    expect(l.compliance.gatedMerges).toBe(1);
+    // ...and it SUPPRESSES THE ALARM, which is the half that makes this a fix
+    // rather than a metric. The sanctioned line states the mechanism inside
+    // itself; without this the mandated PR-per-session shape reads `gated: true`
+    // and `silentUnreviewed: true` at once, and the page prints "Gated 1/1"
+    // beside "Silently unreviewed 1" while painting that row `--danger`. That is
+    // the R7-3b defect class over again — a compliant statement scored as
+    // silence — on the shape claude-skills now mandates.
+    expect(l.merges[0]!.floorStatedBy).toBe("closing");
+    expect(l.merges[0]!.silentUnreviewed).toBe(false);
+    expect(l.compliance.silentUnreviewed).toBe(0);
+    expect(l.compliance.reviewFloorStated).toBe(1);
+    // Still UNREVIEWED, and it must be: no verdict landed and no /code-review was
+    // typed. A stated mechanism is a decision, never the evidence of a review.
+    expect(l.merges[0]!.unreviewed).toBe(true);
+    expect(l.merges[0]!.reviewed).toBe(false);
+    // ...and the per-merge counter is UNMOVED. It is the historical series the
+    // round-5..7 audits are compared on, so R7-4 is a fourth number beside it.
+    expect(l.compliance.campaignGateStated).toBe(0);
+  });
+
+  test("...but NOT when the session merged twice", () => {
+    // One closing gate cannot say which of two merges it is for, so it counts
+    // for neither. The gate still ASSOCIATES to one of them by the clock — that
+    // is pass 2 doing its job — and neither merge is `closing-single`.
+    const l = ledger({
+      ...campaign,
+      merges: [merged(0, 468), merged(60, 469)],
+      gates: [ev("gate-closing", 30, { quote: "Closing gate: both PRs reviewed by fan-outs." })],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+    expect(l.compliance.gatedMerges).toBe(0);
+    // ...and neither one's alarm is suppressed either: the narrow conditions
+    // guard `floorStatedBy` and `gatedBy` together, so widening one cannot
+    // quietly widen the other.
+    expect(l.merges.map((m) => m.floorStatedBy)).toEqual([null, null]);
+    expect(l.compliance.silentUnreviewed).toBe(2);
+  });
+
+  test("...and NOT for an ad-hoc session", () => {
+    // `closing-single` is a rule about the CAMPAIGN form. An ad-hoc session's
+    // closing gate is not the sanctioned combined line and does not stand in for
+    // the review floor.
+    const l = ledger({
+      merges: [merged(0, 468)],
+      gates: [ev("gate-closing", -20, { quote: "Closing gate: done for the day." })],
+    });
+    expect(l.merges[0]!.mode).toBe("ad-hoc");
+    expect(l.merges[0]!.gatedBy).toBeNull();
+    expect(l.merges[0]!.floorStatedBy).toBeNull();
+    expect(l.merges[0]!.silentUnreviewed).toBe(true);
+  });
+
+  test("(c) a stated triviality gates the merge", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      gates: [ev("triviality", -30, { quote: "review skipped: docs-only" })],
+    });
+    expect(l.merges[0]!.gatedBy).toBe("triviality");
+    expect(l.merges[0]!.gated).toBe(true);
+  });
+
+  test("a ceremony check is NOT a gate, and a bare merge is not gated", () => {
+    // `ceremony-check` is a CHANGE-SIZE decision and says nothing about whether
+    // this merge was gated — the same reason it is a separate marker kind.
+    const l = ledger({
+      merges: [merged(0, 10), merged(600, 11)],
+      gates: [ev("ceremony-check", -30, { quote: "ceremony check: 11 lines of behavior — short path" })],
+    });
+    expect(l.merges.every((m) => m.gatedBy === null)).toBe(true);
+    expect(l.compliance.gatedMerges).toBe(0);
+  });
+
+  test("gatedMerges is counted over LANDED merges only", () => {
+    // Like every other review-side number in `complianceOf`: a composition
+    // nobody confirmed is not an ungated merge, it is a merge the ledger cannot
+    // say happened.
+    const l = ledger({
+      merges: [ev("merge-cmd", 0, { prNumber: 10 })],
+      gates: [ev("gate-review-floor", -30, { quote: "**Review floor:** reviewed by code-reviewer" })],
+    });
+    expect(l.merges[0]!.state).toBe("merge-unconfirmed");
+    expect(l.merges[0]!.gated).toBe(true);
+    expect(l.compliance.landed).toBe(0);
+    expect(l.compliance.gatedMerges).toBe(0);
+  });
+});
+
+/**
+ * THE R7-3b CASE, END TO END: the real bytes of session 7f6f07b1 (muninn #438,
+ * 2026-08-14) through the live scanner, and out as the row the round-7 audit
+ * found misreported. `pr438.jsonl` is three entries copied verbatim — the
+ * assistant turn stating the floor and its exemption, the `gh pr merge 438` an
+ * hour later, its tool_result — and, first, the 13:54:10 interim-status turn,
+ * which is the one production actually associated and the reason this fixture
+ * has four entries rather than three. That turn's full text is 1,894 bytes and
+ * names SIX PR references (#437, #435, #431, #436 twice, #438); STORED it is
+ * head-capped at 512 and only the `#438` survives the cut, so a sole-name rule
+ * reading the stored quote calls a three-PR status line a statement about #438.
+ * Both guards refuse it — the cap check outright, and the clock because the real
+ * statement 18 s later is nearer — and a fixture without it would have pinned a
+ * path production does not take.
+ *
+ * (`message` and `timestamp` are the transcript's own bytes; the CLI metadata
+ * keys — `parentUuid`, `requestId`, `version`, `gitBranch`, `slug` and the rest
+ * — are stripped, as in every fixture here.)
+ *
+ * The ledger reported this merge `silentUnreviewed`, the window's only one, and
+ * it was a FALSE ALARM. Two suspects were named and only one of them is real:
+ *
+ * - NOT the phrase. `review skipped — …` uses an em dash where the corpus norm is
+ *   a colon, and the em dash is `PHRASE_TAIL`'s own second alternative: the line
+ *   mints `gate-review-floor` AND `triviality` under markers v7 unchanged, which
+ *   the marker suite now pins beside this one.
+ * - THE DISTANCE. The statement is 3,655 s before the merge, against a 1,200 s
+ *   association window. Both events existed in the production table the whole
+ *   time; nothing associated them, so the row had no gate and no exemption.
+ *
+ * Fixed by SCOPING and not by widening — see the two-pass comment in
+ * `buildPipelineLedger`. The line names `#438` and nothing else, so it is that
+ * merge's gate at any distance inside the session.
+ */
+describe("the #438 incident, scanned", () => {
+  const muninn = "/Users/rune/source/private/muninn";
+  const scan438 = <T>(use: (l: ReturnType<typeof buildPipelineLedger>) => T): T => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-pr438-"));
+    try {
+      const store = new SqliteStore(join(dir, "p.db"), { host: "mini" });
+      makeScanner(store, (p) => p === muninn).scan([
+        { dir: join(import.meta.dir, "fixtures", "pipeline"), host: "mini" },
+      ]);
+      const out = use(buildPipelineLedger(store.pipelineLedgerInput("2026-08-14T00:00:00.000Z")));
+      store.close();
+      return out;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  test("the gate the session named #438 in reaches #438, an hour away", () => {
+    const row = scan438((l) => l.merges.find((m) => m.prNumber === 438))!;
+    expect(row).toBeTruthy();
+    expect(row.repo).toBe(muninn);
+    expect(row.state).toBe("merged");
+    // THE FIX, in the direction the ledger must not be wrong in.
+    expect(row.silentUnreviewed).toBe(false);
+    expect(row.floorStatedBy).toBe("skip");
+    // ...and BOTH kinds the line states are on the row, each carrying the real
+    // distance rather than a fabricated one — the association was made on the
+    // NAME, and the delta is reported so a reader can see it is outside the
+    // window and disagree.
+    for (const kind of ["gate-review-floor", "triviality"] as const) {
+      expect(row.gates[kind]!.quote).toContain("review skipped — #438 is config-only");
+      expect(row.gates[kind]!.deltaSec).toBe(-3655);
+      expect(Math.abs(row.gates[kind]!.deltaSec)).toBeGreaterThan(PIPELINE_ASSOC_WINDOW_SEC);
+    }
+    // The split check in the same turn names NO PR ("1st PR of the session, ~2h
+    // in"), so it has nothing to scope on and stays where pass 2 leaves it:
+    // unassociated, 3,655 s out. Scoping adds a rule, it does not widen the
+    // clock for lines that never named anything.
+    expect(row.gates["gate-split-check"]).toBeUndefined();
+  });
+
+  test("...and the TRUNCATED three-PR turn beside it does not take the row", () => {
+    const row = scan438((l) => l.merges.find((m) => m.prNumber === 438))!;
+    // TWO honest statements about #438, 18 s apart, and the nearer one wins.
+    // The 13:54:10 turn is an interim status whose #438 LINE is 603 bytes and
+    // names that PR and no other — its five other references are on three other
+    // lines a per-line quote could never reach. So what keeps it off the row is
+    // the CLOCK, not the byte-cap guard, and an earlier version of this comment
+    // said otherwise ("a three-PR line") by measuring the TURN instead of the
+    // line. The cap guard refuses it too — its stored quote is 512 bytes — but
+    // belt and braces is not the same claim as either brace being the reason.
+    for (const kind of ["gate-review-floor", "triviality"] as const) {
+      expect(row.gates[kind]!.quote).not.toContain("jarvis calendar creds");
+      expect(row.gates[kind]!.deltaSec).toBe(-3655);
+    }
+    expect(soleNamedPr(row.gates["triviality"]!.quote)).toBe(438);
+  });
+
+  test("...and the merge counts as GATED, by its per-merge line", () => {
+    // R7-4 over the same row: the floor line is an associated per-merge gate, so
+    // this reads `gate` — the triviality shape is the fallback for a merge whose
+    // only statement is the exemption.
+    const l = scan438((x) => x);
+    const row = l.merges.find((m) => m.prNumber === 438)!;
+    expect(row.gated).toBe(true);
+    expect(row.gatedBy).toBe("gate");
+    expect(l.compliance.gatedMerges).toBe(1);
+    expect(l.compliance.landed).toBe(1);
+  });
+});
+
 /**
  * THE R6-3 CASE, END TO END: the real bytes of session ca087aa2 through the live
  * scanner into a real store, and out the other side as the ledger row the round-6
@@ -1703,7 +2192,13 @@ describe("the #119 incident, scanned", () => {
       expect(row.floorStatedBy).toBe("skip");
       expect(row.gates["triviality"]).toBeTruthy();
       expect(row.silentUnreviewed).toBe(false);
-      expect(l.compliance.silentUnreviewed).toBe(0);
+      // Counted over THIS session's rows, not over the window. The fixture tree
+      // holds a second scanned incident (`pr438.jsonl`, the R7-3b case) whose
+      // merge lands in this same walk, and a window-global count here would go
+      // red for the other incident's reasons.
+      expect(
+        l.merges.filter((m) => m.sessionId === row.sessionId && m.silentUnreviewed),
+      ).toEqual([]);
       // ...and the gate is the one the session really stated, 106 s after the
       // merge — inside the asymmetric after-window, which is why it associates.
       expect(row.gates["triviality"]!.quote).toContain("Gate: review skipped: docs-only");

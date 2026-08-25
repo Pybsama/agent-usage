@@ -97,6 +97,8 @@ function merge(over: Partial<PipelineMerge> = {}): PipelineMerge {
       },
     },
     floorStatedBy: "floor",
+    gated: true,
+    gatedBy: "gate",
     ciPaused: true,
     review: {
       verdicts: 1,
@@ -155,6 +157,7 @@ function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
       sessionsWithSplitCheck: 1,
       campaignLanded: 4,
       campaignGateStated: 3,
+      gatedMerges: 3,
     },
     campaigns: [campaign()],
     merges: [
@@ -374,6 +377,49 @@ describe("the page", () => {
     // `merge-unconfirmed` too, and "merged" claimed something the count does
     // not check.
     expect(text).toContain("1 campaign session ran in this window");
+  });
+
+  test("the gated tile is a COUNT beside the per-merge counters, never a percentage", async () => {
+    // R7-4's tile. It is a count whatever `precisionBarMet` says, because two of
+    // the three shapes behind `gated` rest on `gate-campaign`/`gate-closing` —
+    // the two associable kinds with no measured precision population, see
+    // `PRECISION_BEARING_GATE_KINDS`. The per-merge counters stay on the page
+    // beside it: they are the series rounds 5..7 are compared on, and a metric
+    // that changes definition and name in one round cannot be compared to its
+    // own history.
+    for (const precisionBarMet of [false, true]) {
+      // A window that starts AFTER both standardization boundaries, so the two
+      // measurable-window conditions are true and the only thing keeping this
+      // tile a count is the tile itself.
+      const { mount } = await mountPage(
+        payload({ precisionBarMet, since: "2026-08-20T00:00:00.000Z" }),
+      );
+      const cards = [...mount.querySelectorAll(".card")];
+      const byLabel = (label: string) =>
+        cards.find((c) => c.querySelector(".label")?.textContent === label);
+      const gated = byLabel("Gated merges")!;
+      expect(gated).toBeDefined();
+      expect(gated.querySelector(".big")!.textContent).toBe("3/4");
+      expect(gated.querySelector(".small")!.textContent).toContain("closing gate");
+      // The historical counters, unmoved and still on the page.
+      expect(byLabel("Campaign gate line")).toBeDefined();
+      expect(byLabel("Split check by the 2nd PR")).toBeDefined();
+      expect(byLabel("Silently unreviewed")).toBeDefined();
+      document.body.replaceChildren();
+    }
+  });
+
+  test("the note under the tiles states BOTH association passes", async () => {
+    // It promised "±1200s of the merge" and nothing else while the ledger had
+    // gained a PR-scoped rescue that reaches past it — a sentence that was
+    // wrong on screen and caught only by loading the page. The markdown report's
+    // twin sentence got a test in the same round and this one did not, which is
+    // how it would go stale again.
+    const { mount } = await mountPage(payload());
+    const note = mount.querySelector(".pipe-note")!.textContent ?? "";
+    expect(note).toContain("gates associated within ±1200s of the merge");
+    expect(note).toContain("after the merge counts 2× its distance");
+    expect(note).toContain("a gate naming one PR rescues that merge if nothing did");
   });
 
   test("no campaign in the window still prints the line, plural and all", async () => {

@@ -275,12 +275,16 @@ export type AssociableGateKind = (typeof ASSOCIABLE_GATE_KINDS)[number];
  *
  * LEFT OUT (2) — `gate-campaign` and `gate-closing`, which are associable and
  * would belong here on the day they are measured. They have NO MEASURED
- * POPULATION: the corpus holds 0 real events of either (the compressed campaign
- * line was mandated on 2026-08-07, see `PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED`),
- * so there was nothing to hand-classify and "100% of nothing" is not a
- * measurement. Their absence here is what keeps the campaign-gate tile a COUNT,
- * which is the honest reading until a future PR samples a real population and
- * adds them. Do not add them on the strength of an empty sample.
+ * POPULATION, which is not the same claim as "no population": when this note was
+ * written the corpus held 0 real events of either (the compressed campaign line
+ * was mandated on 2026-08-07, see `PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED`), and
+ * on 2026-08-25 it holds 12 `gate-campaign` and 18 `gate-closing`. NOBODY HAS
+ * HAND-CLASSIFIED THEM, so the bar they would be measured against still has no
+ * measurement behind it and "100% of nothing" has merely become "100% of
+ * something nobody counted". Their absence here is what keeps the campaign-gate
+ * tile — and the R7-4 gated tile, two of whose three shapes rest on these two
+ * kinds — a COUNT. Do not add them on the strength of an unclassified sample;
+ * the population now exists, so the way in is to classify it.
  *
  * THE READER is the dashboard's compliance TILES (`coverageBig` in
  * `pipelineview.ts`), which is where a percentage gets a bar to be measured
@@ -501,8 +505,78 @@ export interface PipelineMerge {
    *   the alarm on any of them whose reviewer crashed.
    * `skip` — a stated triviality ("review skipped: docs-only"), the floor's own
    *   exemption, which is a decision and not a silence.
+   * `closing` — the PR-PER-SESSION combined line: a campaign session with exactly
+   *   ONE merge that stated a closing gate. Narrow on purpose, because this is
+   *   the only value here that widens what suppresses the alarm. The shape is
+   *   `claude-skills global/CLAUDE.md` mandated (see `PIPELINE_MARKERS_SOURCE`):
+   *   in a single-merge session the per-merge gate and the closing gate ARE the
+   *   same statement, and it states the mechanism inside itself exactly as the
+   *   compressed campaign line does — "Closing gate (campaign session): PR 2/4 —
+   *   muninn #468 — reviewed by 3-angle opus-finder fan-out … CI paused". Without
+   *   it that sanctioned line reads as a violation, which is the R7-3b defect
+   *   class over again: a compliant statement scored as silence. The three
+   *   conditions are all required, and each removes a way of being wrong — two
+   *   merges and one closing gate cannot say WHICH merge it covers, and an
+   *   ad-hoc session's closing gate is not the sanctioned combined line at all.
+   *
+   *   IT IS FORWARD-LOOKING AND CHANGES NOTHING TODAY, which is worth stating
+   *   because it is the only value here that widens what suppresses the alarm.
+   *   All four corpus merges that reach `closing` (muninn #426, #467, #468,
+   *   #469) are `reviewed: true` and so were never `silentUnreviewed`; the
+   *   window's one cleared alarm comes from the PR-scoped rescue, not from this.
+   *   What it buys is that the shape cannot raise a false alarm as the practice
+   *   keeps moving toward it — not a row it fixes.
    */
-  floorStatedBy: "floor" | "campaign" | "skip" | null;
+  floorStatedBy: "floor" | "campaign" | "skip" | "closing" | null;
+  /**
+   * WHETHER A GATE WAS STATED FOR THIS MERGE AT ALL, in any of the three shapes
+   * the practice actually uses — the round-7 R7-4 metric, and the number the
+   * round-8 target (≥80%) is set on.
+   *
+   * It exists because the per-merge counters beside it measured a shape the
+   * practice evolved past. `campaignGateStated` counts the compressed
+   * `campaign gate PR N/M:` line and nothing else, and scored 6 of 43 campaign
+   * merges over 2026-08-13..25 — while adjudication of those same transcripts
+   * found the gates' entire CONTENT present, moved into closing gates by a
+   * topology change: the dominant campaign form is now ONE PR PER SESSION,
+   * chained by `/checkpoint-handoff`, and in a single-merge session the per-merge
+   * gate and the closing gate are the same statement, reasonably said once.
+   *
+   * The three shapes, in the order `gatedBy` reports them — see there for what
+   * each one is and why it counts.
+   *
+   * THE PER-MERGE COUNTERS ARE KEPT, not replaced: `campaignGateStated` and
+   * `splitCheckStated` are how rounds 5 through 7 are comparable to round 8, and
+   * a metric that changes definition and name in the same round cannot be
+   * compared to its own history. This is a fourth number, not a redefinition.
+   */
+  gated: boolean;
+  /**
+   * WHICH of the three shapes gated this merge, or null for none.
+   *
+   * `gate` — an ASSOCIATED per-merge gate line: `gate-campaign`,
+   *   `gate-review-floor` or `gate-split-check`. The mandated per-merge form,
+   *   and what the existing counters count.
+   * `closing-single` — the merge is the ONLY merge of its session, the session
+   *   is a campaign, and it stated a CLOSING gate. The PR-per-session form: one
+   *   combined line ("Closing gate (campaign session): PR 2/4 — muninn #468 …
+   *   reviewed by 3-angle opus-finder fan-out … Only PR landed this session"),
+   *   which is a sanctioned shape rather than a waiver — claude-skills'
+   *   `global/CLAUDE.md` mandates it for these sessions, see
+   *   `PIPELINE_MARKERS_SOURCE`. Session-scoped by construction: with two merges
+   *   in the session a single closing gate cannot say which one it is for, so it
+   *   counts for NEITHER and both fall back to the associated line.
+   *   `rows.length` is the session's WHOLE merge history, not the window's slice
+   *   of it — the same population `indexInSession` is counted over, so a window
+   *   boundary cannot turn a two-merge session into a one-merge one.
+   * `triviality` — an associated triviality line. The floor's own stated
+   *   exemption is a decision about this merge, which is what a gate is.
+   *
+   * `ceremony-check` is NOT one of them, for the reason it is a separate kind at
+   * all: "ceremony check: 11 lines of behavior" is a CHANGE-SIZE decision and
+   * says nothing about whether this merge was gated.
+   */
+  gatedBy: "gate" | "closing-single" | "triviality" | null;
   /** A session-level fact, not an associated one — see `buildPipelineLedger`. */
   ciPaused: boolean;
   review: ReviewState;
@@ -601,6 +675,19 @@ export interface PipelineCompliance {
    * the per-merge campaign statement this counts.
    */
   campaignGateStated: number;
+  /**
+   * Landed merges with a gate stated in ANY of its three shapes — see
+   * `PipelineMerge.gated`, which is the canonical account. Counted over
+   * `landed`, like every other review-side number here.
+   *
+   * A COUNT and not a percentage on any surface, and `gatedMerges` beside
+   * `landed` is what a tile prints. Two of the three shapes rest on
+   * `gate-campaign` and `gate-closing`, which are the two associable kinds with
+   * NO measured precision population — see `PRECISION_BEARING_GATE_KINDS` for
+   * why that bars a percentage, and note that a derived verdict cannot borrow a
+   * bar its own inputs were never measured against.
+   */
+  gatedMerges: number;
 }
 
 export interface PipelineLedger {
@@ -1441,6 +1528,110 @@ function candidatesFor(
 }
 
 /**
+ * Longest quote kept per `pipeline_event` / `review_run` row, in UTF-8 bytes.
+ *
+ * IT LIVES HERE, on the QUERY side, though the extractor is what applies it —
+ * the same direction `CAMPAIGN_SKILL` and `mergeSubjectArg` already run, and for
+ * the same reason: `pipeline-markers.ts` imports this module and this module
+ * imports only `stripWorktree`, so a constant placed here can be spelled ONCE
+ * and read by both ends, while one placed there could only reach this side as a
+ * second copy. `soleNamedPr` needs it because a stored quote may be a PREFIX and
+ * the cut leaves no marker.
+ */
+export const PIPELINE_QUOTE_MAX_BYTES = 512;
+
+/**
+ * A `#N` the gate line NAMES, when it names exactly one AND the quote is in a
+ * state to answer — the key the PR-SCOPED association below is made on. Null for
+ * a line that names none, a line that names several, and a quote that was
+ * TRUNCATED before it could say.
+ *
+ * WHY EXACTLY ONE. This is the whole precision story of that association: a gate
+ * that names two PRs (a closing gate enumerating a campaign's four merges is the
+ * common shape) says nothing about WHICH merge it is the gate for, and handing
+ * it to one of them arbitrarily is the fail-OPEN direction — the alarm cleared
+ * on a merge nobody stated a gate for. Several-means-null keeps the time-window
+ * assignment as the only rule for those, which is what it was calibrated for.
+ *
+ * ...AND WHY A QUOTE AT THE CAP ANSWERS NOTHING. `quote` is head-capped at
+ * `PIPELINE_QUOTE_MAX_BYTES` with no marker, so a long line's second `#N` can be
+ * on the far side of the cut and the several-means-null guard never sees it.
+ *
+ * MEASURED AT THE RIGHT UNIT, which took two goes and is the whole point of
+ * stating it: a gate quote is a prefix of a LINE, not of the turn, so only a
+ * second `#N` ON THE SAME LINE can hide past the cut. 27 of the 88 sole-named
+ * gate quotes in production (2026-08-25) sit at the cap; 19 resolve back to a
+ * live transcript; 4 of those 19 sit in a TURN that names several PRs, but only
+ * ONE of the 19 has a second `#N` inside its own quoted line — session
+ * `6a83b6fc`'s `2026-08-19T19:57:26` split-check/campaign line, which names #107
+ * and #112 and retains only #112. One real case, not four. The guard is kept for
+ * it and because a prefix genuinely cannot answer the question, not because the
+ * class is common; declining costs only the scoping, since the event still goes
+ * to the clock, which is exactly where it was before this rule existed.
+ *
+ * NOTE WHAT THIS DOES NOT SAY. The `#438` turn is the reason this round exists
+ * and it is NOT an instance: its `#438` line is 603 bytes naming that PR and no
+ * other, and the turn's five other references live on three other lines the
+ * quote could never have reached. What keeps that earlier, truncated statement
+ * off the row is the CLOCK — the real statement 18 s later is nearer — and not
+ * this guard. An earlier draft of this comment called it "a three-PR line",
+ * which is the flagship number of the round measured at the wrong unit.
+ *
+ * ...AND WHY AN ORDINAL `#N` IS NOT A PR. `applies round 3's own finding #1
+ * verbatim` names a FINDING, and the sole-name rule read it as muninn#1. Harmless
+ * only because that session merged nothing numbered 1 — in a young repo whose PRs
+ * are #1 and #2 it hands #2's floor line to #1 at any distance and can leave #2
+ * reading `silentUnreviewed`. One of the corpus's 88 sole-named quotes (1.1%) is
+ * this shape and the denylist below is measured from it; every other 87 name a
+ * real PR and all 87 survive the guard.
+ *
+ * That one instance is ALSO a 512-byte quote, so the cap guard refuses it first
+ * and this rule changes 0 answers on today's corpus. It is kept because the two
+ * guards are independent — a short ordinal line is one transcript away — and
+ * because "0 today" is a fact about the corpus, not about the rule.
+ *
+ * `(?<![\w#])#(\d{1,5})(?![\w#])` and not `#(\d+)`: the negative lookarounds are
+ * what keep a `#438abc` colour, a `##4` heading and a `#4#` out, and the digit
+ * cap is what keeps a 12-digit id from reading as a PR number.
+ */
+const GATE_PR_RE = /(?<![\w#])#(\d{1,5})(?![\w#])/g;
+
+/**
+ * A word that makes the `#N` after it an ORDINAL rather than a PR — measured,
+ * see `soleNamedPr`. Possessive and plural forms included because the corpus
+ * shape is `round 3's own finding #1`; `round` is here as well as `finding`
+ * because a review ROUND is numbered the same way.
+ *
+ * Declining is the safe direction whichever way a borderline word falls: a
+ * declined gate is handed to pass 2, which is what placed it before this rule.
+ */
+const ORDINAL_BEFORE_RE =
+  /\b(?:finding|item|step|issue|point|comment|note|bug|question|attempt|option|case|round|line|row)s?['’]?s?[ \t]+$/i;
+
+export function soleNamedPr(quote: string): number | null {
+  // A head-capped quote cannot be asked whether it names ONE PR. The threshold
+  // is the cap minus the widest UTF-8 code unit, because the cut backs off to a
+  // character boundary and a 4-byte glyph can leave the string three bytes short.
+  //
+  // It OVER-REFUSES by design: a quote that is genuinely 509-512 bytes and was
+  // never cut is refused too, because nothing in the stored row can tell the two
+  // apart. The cost today is zero — every at-cap sole-named gate quote in the
+  // corpus is exactly 512 bytes, and the 509-511 byte gate quotes that exist name
+  // no sole PR — and the direction is the safe one: an over-refusal hands the
+  // event to the clock, which is where it was before this rule.
+  if (Buffer.byteLength(quote, "utf8") >= PIPELINE_QUOTE_MAX_BYTES - 3) return null;
+  const seen = new Set<number>();
+  GATE_PR_RE.lastIndex = 0;
+  for (let m = GATE_PR_RE.exec(quote); m; m = GATE_PR_RE.exec(quote)) {
+    if (ORDINAL_BEFORE_RE.test(quote.slice(0, m.index))) continue;
+    seen.add(Number(m[1]));
+    if (seen.size > 1) return null;
+  }
+  const only = [...seen][0];
+  return only === undefined ? null : only;
+}
+
+/**
  * Build the ledger.
  *
  * The gate association runs per SESSION and is GLOBAL NEAREST-FIRST within it:
@@ -1507,27 +1698,119 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     if (!rows.length) continue;
 
     // --- gate association ----------------------------------------------------
-    // Per KIND, and exact: a merge takes at most one gate of a kind, a gate is
-    // taken by at most one merge, and the assignment maximizes coverage before
-    // it minimizes distance. See `assignExact`.
+    // Per KIND, in TWO passes: the time-window assignment first, then a PR-SCOPED
+    // RESCUE over what it left uncovered.
+    //
+    // PASS 1 — THE CLOCK, unchanged and still first. A merge takes at most one
+    // gate of a kind, a gate is taken by at most one merge, and the assignment
+    // maximizes coverage before it minimizes distance. See `assignExact`.
+    //
+    // PASS 2 — THE NAME, for a merge the clock could not cover. A gate line that
+    // names one PR (`**Review floor:** review skipped — #438 is config-only …`)
+    // is a gate for THAT merge however far from it the session stated it, and
+    // where the window reaches nothing there is no competing reading. muninn #438
+    // (session 7f6f07b1, 2026-08-14) stated its exemption at 13:54:27 and merged
+    // at 14:55:22 — 3,655 s against a 1,200 s window — and was reported SILENTLY
+    // UNREVIEWED for the gap. That is the R7-3b finding, and it is the one
+    // direction this ledger must not be wrong in.
+    //
+    // THE ORDER IS THE WHOLE DESIGN, and it was the other way round first. Name
+    // BEFORE clock reads better — the name is a fact, the clock a heuristic — and
+    // it is wrong, because a session's later correction is routinely the one that
+    // does NOT repeat the number. Measured over the audit window, scoping-first
+    // moved 5 real rows onto statements their own session had superseded: huginn
+    // #106's floor evidence became "**Review floor: NOT met.** PR #106 has had no
+    // real review" where the session said "**Review floor: NOW MET**" 492 s later
+    // and, saying it second, said it without the `#106`. Same for meadow
+    // #157 (twice), huginn #120 and claude-usage #153. The counts never moved —
+    // the quote is what moved, and the quote IS this ledger's evidence surface.
+    //
+    // Rescue-only is also STRICTLY ADDITIVE, which is worth more here than
+    // elegance: pass 2 can only fill a hole pass 1 left, so it cannot move an
+    // association, cannot strand a gate that was some other merge's only
+    // candidate, and cannot make any number worse than it was before this rule
+    // existed. Measured by diffing every (merge, kind) ASSOCIATION against
+    // `main`: 7 gained, 0 moved, 0 lost over the audit window, 8/0/0 over the
+    // whole corpus. The claim is about associations — a rescued `gate-campaign`
+    // would also flip its merge's `mode` to campaign and feed `campaignLanded`
+    // and `closingCovers` — but every such movement is in the widening direction
+    // and 0 rows take it today. What it deliberately does NOT fix is a gate the clock hands to a
+    // merge it does not name (muninn #456's triviality names #455) — that
+    // predates this rule, and buying it costs the five rows above.
+    //
+    // NEITHER PASS MINTS ANYTHING. Both route events the extractor already wrote,
+    // so the v7 quotation and self-certification guards (`PHRASE_TAIL`,
+    // `quoteOpenBefore`, the `GATE_LABEL` allowlist) are upstream of this and
+    // unchanged: a session that PASTES the rule text produces no gate event for
+    // either pass to place. What pass 2 could do wrong is fill a hole from the
+    // wrong statement, which is why it demands a SOLE named PR (`soleNamedPr`,
+    // which also refuses a truncated quote and an ordinal `#N`) and a SOLE merge
+    // of that number in the session.
     const assigned = rows.map(() => ({}) as Partial<Record<AssociableGateKind, AssociatedGate>>);
     for (const kind of ASSOCIABLE_GATE_KINDS) {
       const events = b.gates.filter((g) => g.kind === kind);
       if (!events.length) continue;
+      const takenEvent = new Set<number>();
+      const place = (m: number, gi: number, deltaSec: number) => {
+        const gate = events[gi]!;
+        takenEvent.add(gi);
+        assigned[m]![kind] = {
+          kind,
+          quote: gate.quote,
+          deltaSec: Math.round(deltaSec),
+          // Unchanged: `gate-campaign` carries the campaign INDEX from "PR 3/6"
+          // in its `prNumber` column, which is not a PR number and is not what
+          // `soleNamedPr` reads — that reads the `#N` in the line's TEXT.
+          campaignIndex: kind === "gate-campaign" ? gate.prNumber : null,
+        };
+      };
       const picks = assignExact(
         rows.length,
         events.length,
         candidatesFor(rows, events, PIPELINE_ASSOC_WINDOW_SEC, PIPELINE_AFTER_PENALTY),
       );
-      for (const [m, c] of picks) {
-        const gate = events[c.event]!;
-        assigned[m]![kind] = {
-          kind,
-          quote: gate.quote,
-          deltaSec: Math.round(c.deltaSec),
-          campaignIndex: kind === "gate-campaign" ? gate.prNumber : null,
-        };
+      for (const [m, c] of picks) place(m, c.event, c.deltaSec);
+      // ...and the rescue, over unconsumed events and uncovered merges only.
+      // NEAREST-FIRST among the candidates for one merge, by the same weighting
+      // pass 1 uses, so a session that names the same PR twice is read as having
+      // superseded itself rather than as having spoken in array order.
+      const scoped = new Map<number, { gi: number; delta: number; cost: number }>();
+      for (let gi = 0; gi < events.length; gi++) {
+        if (takenEvent.has(gi)) continue;
+        const named = soleNamedPr(events[gi]!.quote);
+        if (named === null) continue;
+        const hits = rows.flatMap((r, i) => (r.prNumber === named ? [i] : []));
+        if (hits.length !== 1) continue;
+        const m = hits[0]!;
+        if (assigned[m]![kind]) continue;
+        const delta = (msOf(events[gi]!.timestamp) - msOf(rows[m]!.ev.timestamp)) / 1000;
+        // An unparseable timestamp on either end is reported as a 0 distance
+        // rather than as `NaN s` — the association was made on the NAME, and the
+        // clock is a detail of the row, not its reason — but it sorts LAST among
+        // candidates, since a row with no clock cannot be shown to be nearer.
+        const timed = Number.isFinite(delta);
+        const cost = timed
+          ? delta > 0
+            ? delta * PIPELINE_AFTER_PENALTY
+            : -delta
+          : Number.MAX_SAFE_INTEGER;
+        const best = scoped.get(m);
+        // Deterministic on a tie, in the order `candidatesFor` sorts by, so a
+        // replayed scan cannot pick differently from the first one.
+        if (
+          !best ||
+          cost < best.cost ||
+          (cost === best.cost &&
+            (events[gi]!.timestamp.localeCompare(events[best.gi]!.timestamp) ||
+              events[gi]!.uuid.localeCompare(events[best.gi]!.uuid) ||
+              events[gi]!.seq - events[best.gi]!.seq) < 0)
+        ) {
+          scoped.set(m, { gi, delta: timed ? delta : 0, cost });
+        }
       }
+      // One event may be the cheapest candidate for only one merge (its sole
+      // named PR identifies one row), so no event can be placed twice here.
+      for (const [m, pick] of [...scoped].sort((a, b) => a[0] - b[0])) place(m, pick.gi, pick.delta);
     }
 
     // --- typed-review association --------------------------------------------
@@ -1543,6 +1826,10 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
 
     // Session-level facts: see the note on `buildPipelineLedger` for ci-paused.
     const ciPaused = b.gates.some((g) => g.kind === "ci-paused");
+    // ...and the two the PR-per-session closing gate is read from, both over the
+    // session's WHOLE merge history — see `PipelineMerge.gatedBy`.
+    const closingStated = b.gates.some((g) => g.kind === "gate-closing");
+    const soleMergeOfSession = rows.length === 1;
     const isCampaignSession = sessionId !== null && campaignSessions.has(sessionId);
     // MODE. The campaign MARKER is primary per merge; the skill span is only the
     // fallback for a session that stated no campaign line at all. A session that
@@ -1663,12 +1950,32 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       // only on the long form scores every compliant campaign merge a violation.
       // A launch that produced no verdict never counts: its presence must not
       // suppress the alarm.
+      // MODE, hoisted: both the closing-gate floor form and the gated verdict are
+      // rules about CAMPAIGN sessions, so it has to be read before either.
+      const mode: "campaign" | "ad-hoc" =
+        (hasCampaignMarker ? !!campaignGate : isCampaignSession) ? "campaign" : "ad-hoc";
+      // The PR-per-session combined line — see `PipelineMerge.floorStatedBy`.
+      const closingCovers = soleMergeOfSession && mode === "campaign" && closingStated;
       const floorStatedBy = exempt
         ? "skip"
         : gatesFor["gate-review-floor"]
           ? "floor"
           : campaignGate
             ? "campaign"
+            : closingCovers
+              ? "closing"
+              : null;
+      // THE GATED VERDICT (R7-4). Three shapes, tried in the order they are
+      // documented on `PipelineMerge.gatedBy`; `null` means no gate was stated
+      // for this merge in any of them.
+      const perMergeGate =
+        !!campaignGate || !!gatesFor["gate-review-floor"] || !!gatesFor["gate-split-check"];
+      const gatedBy: PipelineMerge["gatedBy"] = perMergeGate
+        ? "gate"
+        : closingCovers
+          ? "closing-single"
+          : exempt
+            ? "triviality"
             : null;
       out.push({
         repo: row.repo,
@@ -1681,10 +1988,12 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         via: row.via,
         state,
         confirm,
-        mode: (hasCampaignMarker ? !!campaignGate : isCampaignSession) ? "campaign" : "ad-hoc",
+        mode,
         campaignIndex: campaignGate?.campaignIndex ?? null,
         gates: gatesFor,
         floorStatedBy,
+        gated: gatedBy !== null,
+        gatedBy,
         ciPaused,
         review,
         reviewed,
@@ -1836,8 +2145,15 @@ function complianceOf(
     merged: landedRows.length,
     mergeUnconfirmed: merges.filter((m) => m.state === "merge-unconfirmed").length,
     composedUnconfirmed: merges.filter((m) => m.state === "composed-unconfirmed").length,
+    // The floor STATED, in each of the forms that states a mechanism rather than
+    // an exemption — `closing` among them since R7-4, for the reason on
+    // `PipelineMerge.floorStatedBy`. `skip` is counted separately below because
+    // it is the floor's exemption, not the floor being met.
     reviewFloorStated: landedRows.filter(
-      (m) => m.floorStatedBy === "floor" || m.floorStatedBy === "campaign",
+      (m) =>
+        m.floorStatedBy === "floor" ||
+        m.floorStatedBy === "campaign" ||
+        m.floorStatedBy === "closing",
     ).length,
     reviewFloorSkipped: landedRows.filter((m) => m.floorStatedBy === "skip").length,
     splitCheckStated: merges.filter((m) => m.gates["gate-split-check"]).length,
@@ -1853,6 +2169,7 @@ function complianceOf(
     campaignGateStated: landedRows.filter(
       (m) => m.mode === "campaign" && !!m.gates["gate-campaign"],
     ).length,
+    gatedMerges: landedRows.filter((m) => m.gated).length,
   };
 }
 
@@ -1918,7 +2235,9 @@ export function renderPipelineMarkdown(
     `Generated ${opts.generatedAt}. Gate association: ±${ledger.windowSec}s of the ` +
       `merge, with a gate stated AFTER the merge counting ${ledger.afterPenalty}× ` +
       `its distance (so ${Math.round(ledger.windowSec / ledger.afterPenalty)}s ` +
-      `after, ${ledger.windowSec}s before). Every number below is derived from ` +
+      `after, ${ledger.windowSec}s before) — and then a gate line naming exactly ` +
+      `one \`#N\` rescues that merge, at any distance inside the session, if the ` +
+      `window reached nothing. Every number below is derived from ` +
       `marker events, never from prose read at report time.`,
   );
   out.push("");
@@ -1936,7 +2255,16 @@ export function renderPipelineMarkdown(
   row("...composed, unconfirmed", c.composedUnconfirmed, c.merges);
   // The review rows are counted over LANDED merges, numerator and denominator
   // alike — see `PipelineCompliance.landed`.
-  row("Review floor stated (long form or campaign line)", c.reviewFloorStated, c.landed, " landed");
+  // The label names all THREE forms the numerator counts. It said "long form or
+  // campaign line" while `complianceOf` had begun adding the closing form, and
+  // this report is the artifact the audit rounds are written from: a numerator
+  // whose label omits one of its shapes is a number an auditor cannot check.
+  row(
+    "Review floor stated (long form, campaign line, or single-PR closing gate)",
+    c.reviewFloorStated,
+    c.landed,
+    " landed",
+  );
   row("...or exempted (stated triviality)", c.reviewFloorSkipped, c.landed, " landed");
   row(
     "Split check stated by the 2nd PR",
@@ -1951,6 +2279,15 @@ export function renderPipelineMarkdown(
     c.campaignGateStated,
     c.campaignLanded,
     " campaign",
+  );
+  // ...and the R7-4 verdict BESIDE the two per-merge counters above, never
+  // instead of them: those are the series rounds 5..7 are compared on. See
+  // `PipelineMerge.gated` for the three shapes this folds.
+  row(
+    "Gated (per-merge line, single-PR campaign closing gate, or triviality)",
+    c.gatedMerges,
+    c.landed,
+    " landed",
   );
   row("Reviewed (a verdict landed, or /code-review typed)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");
