@@ -14,6 +14,7 @@
 import { basename, dirname, isAbsolute, join } from "node:path";
 import {
   assistantTextFromEntry,
+  isAssistantProseEntry,
   messageContentText as messageText,
   parseEntry,
   userPromptFromEntry,
@@ -2336,6 +2337,361 @@ export async function tailScan(
     // so a cache still refuses to remember — see `TailScanResult.errored`.
     return { found: false, wholeFile: false, errored: true, linesOffered: 0 };
   }
+}
+
+/**
+ * THE `handoff` FENCE CONTRACT, with the `checkpoint-handoff` skill.
+ *
+ * That skill ends a phase of long-running work by printing the next session's
+ * resume prompt in its closing prose, inside a fenced block whose info string is
+ * exactly `handoff`. This module is the other end of that contract: the Handoff
+ * panel in the session drill-down reads the fence back out and offers it for
+ * exact-formatting copy, which is why the clipboard copy was retired from the
+ * skill (2026-08-25) — claude-usage gives handoffs history instead of one
+ * overwritable slot.
+ *
+ * SO THE INFO STRING IS A VERSIONED CONTRACT, same discipline as the gate
+ * phrases in `pipeline-markers.ts`: change the fence shape here and in
+ * `~/.claude/skills/checkpoint-handoff/SKILL.md` in the same sitting, or the
+ * panel silently stops finding handoffs.
+ */
+export const HANDOFF_INFO_STRING = "handoff";
+/**
+ * Bumped whenever the fence's SHAPE changes (not when a comment does) —
+ * `PIPELINE_MARKERS_VERSION`'s counterpart, and the thing that makes "versioned
+ * contract" above a fact rather than a claim. Nothing is stored per-row here as
+ * the pipeline events are, so this is a source-level stamp only: its job is to
+ * date the extractor a bug report is about.
+ *
+ * 1 — the shape this shipped with: a three-backtick fence whose info string is
+ * exactly `handoff`, closed by a bare fence line, matched only in main-loop
+ * assistant prose, newest-wins.
+ */
+export const HANDOFF_FENCE_VERSION = 1;
+/**
+ * Which revision of the skill text the shape above was transcribed from, in
+ * `PIPELINE_MARKERS_SOURCE`'s spelling. THE COMMIT IS THE POINT: naming the file
+ * alone cannot answer "which version of it did we read", which is the one
+ * question a two-ended contract's pin exists to answer.
+ */
+export const HANDOFF_FENCE_SOURCE =
+  "claude-skills skills/checkpoint-handoff/SKILL.md @ a82fec8";
+
+/**
+ * The cheap raw-line gate `collectSessionHandoff` runs before parsing anything:
+ * the opener's delimiter run plus its info string, spelled from the contract
+ * above so the two cannot drift. A PROVEN SUPERSET of what `extractHandoffFence`
+ * accepts — that function tolerates whitespace between the run and the info
+ * string, so this must not, or the gate would reject a fence the state machine
+ * would have taken.
+ */
+const HANDOFF_FENCE_PREFILTER = "```" + HANDOFF_INFO_STRING;
+
+/**
+ * The skill's own PLACEHOLDER inside the fence it documents. A message that
+ * quotes the contract rather than stating one must never mint a handoff — see
+ * `extractHandoffFence`'s quotation note.
+ */
+const HANDOFF_PLACEHOLDER = "<resume prompt>";
+
+/**
+ * A CommonMark fence line: up to three spaces of indent, then a run of three or
+ * more backticks (or tildes), then the info string. The capture groups are
+ * `[indent, delimiter run, info string]`; the indent is captured because
+ * CommonMark strips up to that many columns from each content line, which is
+ * what keeps an indented fence's body from copying out shifted.
+ *
+ * TWO ALTERNATIVES, NOT ONE, because the info string's grammar depends on the
+ * delimiter: a backtick fence may not carry a backtick in its info string (that
+ * is what makes ```` ```handoff ```` unambiguous) while a TILDE fence may. One
+ * shared `[^`]` class silently fails to match `~~~ text with \`code\``, which
+ * then never opens a fence — and the ```` ```handoff ```` quoted inside it is
+ * read as a top-level opener, minting a handoff out of a quotation. That is the
+ * exact hole this file's whole defence exists to close, so the two grammars are
+ * spelled separately.
+ */
+const FENCE_RE = /^( {0,3})(?:(`{3,})[ \t]*([^`\r\n]*?)|(~{3,})[ \t]*([^\r\n]*?))[ \t]*\r?$/;
+
+/**
+ * The text inside the LAST top-level ```handoff fence of one assistant message,
+ * or null when the message states none.
+ *
+ * A LINE SCANNER WITH FENCE STATE, not a regex over the whole message, and that
+ * is the whole defence against the quotation trap the gate markers document. The
+ * skill file and every brief that discusses this feature QUOTE the fence — the
+ * skill by nesting it inside a ````markdown block, which is exactly how a
+ * fence is quoted in markdown. Tracking the open fence means a ```handoff line
+ * arriving while a ````markdown fence is open is CONTENT, not an opener, so the
+ * documented shape is structurally rejected rather than pattern-matched against.
+ * (Tildes are tracked for the same reason: a ~~~ block quoting the fence is the
+ * other way to write it.)
+ *
+ * Two further refusals, both aimed at the same trap:
+ *   - the fence must be CLOSED. The skill always emits the closing line, and
+ *     requiring it means a stray opener in some other context cannot swallow
+ *     the rest of a message. The cost is a real handoff whose closer went
+ *     missing showing no panel, which is the safe direction to fail.
+ *   - the skill's own `<resume prompt>` placeholder, and an empty body, are
+ *     refused: a message reproducing the documentation verbatim at top level
+ *     has stated no prompt.
+ *
+ * LAST fence wins, per the same rule the session-level scan uses: a message
+ * that discusses a handoff before printing one ends with the real thing.
+ *
+ * TWO KNOWN SILENT MISSES, both accepted rather than fixed, because every fix
+ * for them is a second pass that ignores fence state — and a pass that ignores
+ * fence state is exactly the quotation trap walking back in through the door
+ * this function is:
+ *   - a FOREIGN unclosed fence earlier in the message swallows a real handoff
+ *     below it (```js with no closer, then the handoff: the ```handoff line
+ *     carries an info string so it cannot close the js block, and the handoff's
+ *     own closer closes it instead). The refusal above describes an unclosed
+ *     HANDOFF fence; this is the other direction, and it fails the same way —
+ *     no panel, no noise.
+ *   - a fence split across two transcript LINES of one API turn.
+ *     `assistantTextFromEntry` joins the text blocks of one entry, but the
+ *     writer does occasionally emit a turn's prose as two entries: measured over
+ *     3,000 files / 40,277 assistant entries, 0 entries carried multiple text
+ *     blocks and 12 message ids (0.03%) spanned two lines.
+ *
+ * The text comes back VERBATIM — the lines between the fences, joined back with
+ * `\n`, with one exception that is the fence's own grammar rather than a trim:
+ * CommonMark strips up to the OPENER'S indent from each content line, so a
+ * handoff printed inside a list item copies out at column 0 instead of carrying
+ * two leading spaces on every line. Nothing else is touched; the fence's
+ * trailing newline goes by being a line boundary, not by being trimmed.
+ * Formatting fidelity is the entire point of the panel.
+ */
+export function extractHandoffFence(text: string): string | null {
+  const lines = text.split("\n");
+  // The open fence's delimiter char, length and indent, or null at top level.
+  let open:
+    | { char: string; len: number; indent: number; handoff: boolean; start: number }
+    | null = null;
+  let found: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const m = FENCE_RE.exec(lines[i]!);
+    if (!m) continue;
+    // One alternative or the other matched — backticks in 2/3, tildes in 4/5.
+    const run = (m[2] ?? m[4])!;
+    const info = (m[2] !== undefined ? m[3] : m[5]) ?? "";
+    if (open === null) {
+      // An info string on a CLOSING fence is illegal in CommonMark, so a line
+      // carrying one can only be an opener — and at top level every fence line
+      // is one anyway.
+      open = {
+        char: run[0]!,
+        len: run.length,
+        indent: m[1]!.length,
+        handoff: info.trim() === HANDOFF_INFO_STRING,
+        start: i,
+      };
+      continue;
+    }
+    // A closer must use the SAME character, be at least as long, and carry no
+    // info string. Anything else is content of the open block — which is how a
+    // ```handoff nested inside ````markdown stays quoted.
+    if (run[0] !== open.char || run.length < open.len || info !== "") continue;
+    if (open.handoff) {
+      const inner = lines
+        .slice(open.start + 1, i)
+        .map((l) => stripFenceIndent(l, open!.indent))
+        .join("\n");
+      if (inner.trim() && inner.trim() !== HANDOFF_PLACEHOLDER) found = inner;
+    }
+    open = null;
+  }
+  return found;
+}
+
+/**
+ * Drop up to `indent` leading SPACES from one content line of a fence — no more
+ * than the line actually has, so a line indented less than its opener is not
+ * cut into. CommonMark's rule, and the reason it is spaces-only: a tab inside a
+ * fence body is content, and this function's whole job is to leave content
+ * alone.
+ */
+function stripFenceIndent(line: string, indent: number): string {
+  let n = 0;
+  while (n < indent && line[n] === " ") n++;
+  return n ? line.slice(n) : line;
+}
+
+/** What a `collectSessionHandoff` pass found, and how hard it looked. */
+export interface CollectedHandoff {
+  /** The fence's inner text, verbatim, or null when the session states none. */
+  text: string | null;
+  /** ISO timestamp of the entry it came from, when the entry carried one. */
+  timestamp: string | null;
+  /**
+   * SOMETHING NEWER THAN THE ANSWER WAS NOT SEEN. Two shapes, and the flag is
+   * load-bearing in both:
+   *   - `text: null` — "none in the tail we could afford", not "none printed".
+   *   - `text: non-null` — the answer may be STALE. A hit is the newest fence in
+   *     the windows actually read, and `tailScan` walks a window backwards, so
+   *     nothing unread WITHIN the hit's own file can outrank it. But a NEWER
+   *     FILE scanned before it may have been cut short or missing, and a newer
+   *     file's unread head is exactly where a newer checkpoint would live.
+   *
+   * The second shape is why this is not simply cleared on a hit. It was, in the
+   * first cut: a resumed session whose newest transcript exceeded the top rung
+   * and whose parent held an older checkpoint returned the PARENT's prompt with
+   * `truncated: false`, and the panel would have offered a previous phase's
+   * resume prompt as the current one. Pasting a stale handoff into a fresh
+   * session is the precise failure this whole feature exists to prevent.
+   */
+  truncated: boolean;
+  /** Files that resolved and could be read at all. */
+  filesRead: number;
+  /** Files that were gone, unresolvable or unreadable. */
+  filesMissing: number;
+}
+
+/**
+ * Tail window sizes, in order. A handoff is the CLOSING prose of a session by
+ * construction, so the first rung finds every real one; the second exists for a
+ * session that kept working after its checkpoint. The ladder stops early
+ * whenever a rung reports it reached byte 0 — a wider read of a 300 KB file
+ * would offer the same lines again.
+ *
+ * MEASURED on this box (2026-08-25, macpro, the full local corpus swept through
+ * the endpoint — 19,059 sessions):
+ *   - p50 0.5 ms, p95 2.3 ms, p99 5.3 ms, max 27.3 ms. Nothing over 100 ms.
+ *   - 930 of 18,936 main transcripts (4.9%) exceed the first rung and therefore
+ *     run both. That is the honest cost of the second rung; it is not "one read
+ *     for every file", it is a BOUNDED read.
+ *   - 6 sessions (0.03%) still could not be read to byte 0 and answer
+ *     `truncated`; 1 carries a real fence.
+ *   - Against the biggest transcripts here, 11 runs each, versus the forward
+ *     pass `/api/session-prompts` makes over the same file: 103 MB — 14.3 ms vs
+ *     169.1 ms; 33 MB — 14.6 ms vs 49.2 ms; 27 MB — 13.1 ms vs 20.8 ms. The
+ *     window is what buys that, and it is why the client can put this in the
+ *     blocking fan-out (see the route) without it ever being the slow one.
+ */
+export const HANDOFF_WINDOW_LADDER = [1 * 1024 * 1024, 16 * 1024 * 1024] as const;
+
+/**
+ * The session's own handoff prompt: the newest `handoff` fence any of its
+ * assistant turns printed.
+ *
+ * TAIL-FIRST, and that is not an optimisation but the definition — the newest
+ * fence wins, and `tailScan` walks a window backwards and stops at the first
+ * line it accepts, so the first acceptance IS the newest. Reading forward would
+ * mean streaming ~100 MB to learn something that lives in the last few KB.
+ *
+ * Files are walked in the order `sessionTranscriptFiles` returns them, which is
+ * NEWEST FIRST (`ORDER BY lastTs DESC`) — the same order `collectSessionPrompts`
+ * spends its byte budget in — and each is scanned from its own back, so a
+ * resumed session's newer file answers before its parent's. Every line is gated
+ * on `sessionId` exactly as `collectSessionPrompts` gates its own: a fork
+ * replays its parent's lines verbatim, and the parent's handoff is the
+ * parent's.
+ *
+ * Fail-soft everywhere: an unreadable file is counted, never thrown.
+ */
+export async function collectSessionHandoff(
+  files: string[],
+  sessionId: string,
+  // Overridable so tests can drive the ladder without writing megabytes of
+  // fixture; the endpoint always uses the constant.
+  opts: { ladder?: readonly number[]; sourceBase?: string } = {},
+): Promise<CollectedHandoff> {
+  const ladder = opts.ladder ?? HANDOFF_WINDOW_LADDER;
+  const out: CollectedHandoff = {
+    text: null,
+    timestamp: null,
+    truncated: false,
+    filesRead: 0,
+    filesMissing: 0,
+  };
+  for (const file of files) {
+    // Existence is probed HERE rather than left to `tailScan`, which answers a
+    // missing file with `{found: false, wholeFile: true}` — the right contract
+    // for a retry ladder (widening re-reads the same nothing) and the wrong one
+    // for this counter, which would otherwise report an aged-out transcript as
+    // a file it had read and found no handoff in. The endpoint's `reason` turns
+    // on exactly that distinction.
+    const path = resolveSourceFile(opts.sourceBase, file);
+    if (path === null || !(await Bun.file(path).exists().catch(() => false))) {
+      out.filesMissing++;
+      // A file we could not read AT ALL is the strongest form of "something
+      // newer was not seen": if an older file answers below, its fence is only
+      // the newest of what survived. Same reason the ladder's shortfall sets
+      // this — see `CollectedHandoff.truncated`.
+      out.truncated = true;
+      continue;
+    }
+    // Everything below reads `path`, never `file`: ONE resolution, and the
+    // stat above and the read must be the same file — the rule
+    // `AgentProseReader.readOne` states for the same helper. Handing `tailScan`
+    // the unresolved key would resolve and stat it again on every rung.
+    let hit: { text: string; timestamp: string | null } | null = null;
+    const onLine = (line: string): boolean => {
+      // Cheap pre-filter over the raw line, and a deliberate SUPERSET of what
+      // the state machine can accept: a line with no fence-and-info-string in it
+      // cannot open a handoff fence, whatever else it says. Not the word alone —
+      // in precisely the sessions that ran the skill, "handoff" is everywhere
+      // (the skill's name, its injected text, tool inputs), so the word would
+      // reject nothing there. Purely a "could this matter" gate; a line that
+      // merely QUOTES the fence still goes through the state machine below,
+      // which is the thing that decides.
+      if (!line.includes(HANDOFF_FENCE_PREFILTER)) return false;
+      const entry = parseEntry(line) as any;
+      if (!entry) return false;
+      // A fork replays its parent's lines; the parent's handoff is not ours.
+      if (entry.sessionId !== sessionId) return false;
+      // The main loop's own prose only — a subagent's report is not a handoff,
+      // and neither is a harness meta turn. `assistantTextFromEntry` applies the
+      // same gate, and is spelled here too so the intent is on the page.
+      if (!isAssistantProseEntry(entry)) return false;
+      const said = assistantTextFromEntry(entry);
+      if (!said) return false;
+      const text = extractHandoffFence(said);
+      if (text === null) return false;
+      hit = {
+        text,
+        timestamp: typeof entry.timestamp === "string" ? entry.timestamp : null,
+      };
+      return true;
+    };
+
+    let read: TailScanResult | null = null;
+    for (const bytes of ladder) {
+      read = await tailScan(path, bytes, onLine);
+      // Found it, or saw the whole file — a wider window answers neither.
+      // An ERRORED pass deliberately does NOT stop the ladder: `TailScanResult`
+      // spells that out ("never let it suppress a retry", and it returns
+      // `wholeFile: false` so a ladder widens). A transient EACCES or an I/O
+      // blip that ends the search on its first occurrence is the failure that
+      // contract exists to prevent, and one more rung is the whole cost.
+      if (read.found || read.wholeFile) break;
+    }
+    if (!read) continue; // empty ladder — nothing was attempted
+    if (read.errored) {
+      out.filesMissing++;
+      out.truncated = true; // as above: unread, so possibly newer
+      continue;
+    }
+    out.filesRead++;
+    if (hit) {
+      // `hit` is assigned inside `onLine`, which TypeScript's control-flow
+      // analysis cannot see through the callback.
+      const got = hit as { text: string; timestamp: string | null };
+      out.text = got.text;
+      out.timestamp = got.timestamp;
+      // `out.truncated` is left EXACTLY AS THE NEWER FILES SET IT, and this is
+      // the line the flag's contract lives or dies on. Nothing unread inside
+      // THIS file can outrank the hit (the window was walked backwards), so
+      // this file's own shortfall is not a doubt — but a newer file that was
+      // cut short or missing is, and clearing the flag here would publish a
+      // possibly-stale prompt as certainly-current. See `CollectedHandoff`.
+      return out;
+    }
+    // Nothing here, and we could not see the whole file: say so rather than
+    // claim the session states no handoff.
+    if (!read.wholeFile) out.truncated = true;
+  }
+  return out;
 }
 
 /**

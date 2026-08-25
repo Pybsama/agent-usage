@@ -408,6 +408,29 @@ interface SessionPrompts {
   costUnavailable?: string;
   prompts: SessionPrompt[];
 }
+// Mirrors the /api/session-handoff envelope (routes.ts): the newest `handoff`
+// fence this session's assistant prose printed, verbatim. `available: false`
+// (with a `reason`) is the ordinary answer — most sessions never run
+// /checkpoint-handoff — and the client renders NOTHING for it: no panel, no
+// placeholder. See `collectSessionHandoff` for the contract with the skill.
+interface SessionHandoff {
+  sessionId: string;
+  generatedAt: string;
+  available: boolean;
+  reason?: string;
+  handoff?: string;
+  /** When the fence was printed, if its entry carried a timestamp. */
+  timestamp?: string;
+  /**
+   * `byBytes` on a SUCCESSFUL read means a NEWER transcript file was cut short
+   * or missing, so this fence is the newest of what could be read rather than
+   * the newest there is. Rare (0.03% of sessions) and worth a line on the panel
+   * — a stale resume prompt presented as current is the one thing this feature
+   * must not do.
+   */
+  truncation?: { byBytes: boolean };
+  filesMissing?: number;
+}
 // Mirrors the /api/session-tools envelope (server.ts). `mainToolCounts` is
 // ABSENT (not empty) in every branch that could not read the transcript in full
 // — `{}` means the main loop genuinely called no tools, a different statement.
@@ -6592,7 +6615,7 @@ function promptCostSplit(cost: PromptCost): string {
  * (no `truncation`, no `prompts` array) must degrade to the panel-scoped error
  * box, never throw out of renderSessionDetail and blank the page.
  */
-function renderPromptsPanel(
+export function renderPromptsPanel(
   p: SessionPrompts,
   opts: { openingShownAbove?: boolean } = {},
 ): HTMLElement {
@@ -6716,6 +6739,16 @@ function renderPromptsPanel(
       summary.append(el("span", { class: "pill" }, "/command"));
     summary.append(el("span", { class: "prompt-preview" }, preview));
     summary.append(promptCostChip(cost, costUnavailable));
+    // Rightmost, past the cost chip's margin-left:auto, so every row offers the
+    // copy in the same place regardless of what else the summary carries. Quiet
+    // (borderless) until hovered or pressed — see `.copy-btn.prompt-copy`; the
+    // row is already at its width budget with the preview. Its click contract is
+    // the ◎'s and lives in `copyButton`.
+    if (text) {
+      const copy = promptCopyButton(prompt);
+      copy.classList.add("prompt-copy");
+      summary.append(copy);
+    }
     row.append(summary);
 
     // The main-vs-agents split, only in the expanded body — the summary line is
@@ -6823,7 +6856,7 @@ function renderPromptsPanel(
  * `/model` H1 on a command-opening session is the accepted cost, and the
  * ai-title replaces it a beat later anyway.
  */
-function openingPrompt(p: SessionPrompts | null): SessionPrompt | null {
+export function openingPrompt(p: SessionPrompts | null): SessionPrompt | null {
   if (!p || !p.available || !Array.isArray(p.prompts) || !p.prompts.length) return null;
   if (p.truncation?.byBytes || p.truncation?.byCount || (p.filesMissing ?? 0) > 0) return null;
   const first = p.prompts[0];
@@ -6840,7 +6873,7 @@ function openingPrompt(p: SessionPrompts | null): SessionPrompt | null {
  * thing a Prompts row is, which is the point: the panel below therefore leaves
  * its first row collapsed while this card is on screen.
  */
-function openingPromptCard(prompt: SessionPrompt, costUnavailable: boolean): HTMLElement {
+export function openingPromptCard(prompt: SessionPrompt, costUnavailable: boolean): HTMLElement {
   const when = prompt.timestamp ? new Date(prompt.timestamp) : null;
   const stamp = when && !Number.isNaN(when.getTime()) ? ` · ${timelineTimeLabel(when, true)}` : "";
   const body = el("div", { class: "opening-body clamped" }, prompt.text);
@@ -6860,7 +6893,16 @@ function openingPromptCard(prompt: SessionPrompt, costUnavailable: boolean): HTM
   const count = `${prompt.text.length.toLocaleString()} chars${
     prompt.truncated ? " shown — cut at 100k chars" : ""
   }`;
-  const foot = el("div", { class: "opening-foot" }, el("span", { class: "sub" }, count));
+  // The copy sits in the foot beside the char count, not in the head beside the
+  // cost chip: the head is a baseline-aligned label/chip pair whose two ends are
+  // already spoken for, and the foot is where the card's other control ("Show
+  // all") lives — one row of buttons rather than two.
+  const foot = el(
+    "div",
+    { class: "opening-foot" },
+    el("span", { class: "sub" }, count),
+    promptCopyButton(prompt),
+  );
   const card = el(
     "div",
     { class: "opening" },
@@ -6884,6 +6926,69 @@ function openingPromptCard(prompt: SessionPrompt, costUnavailable: boolean): HTM
     if (body.scrollHeight > body.clientHeight + 1) foot.prepend(more);
   });
   return card;
+}
+
+/**
+ * The session's handoff prompt as its own panel: the resume prompt a
+ * `/checkpoint-handoff` printed, verbatim, with one button that copies it.
+ *
+ * WHY THIS PANEL EXISTS. The skill used to `pbcopy` the prompt, and the
+ * clipboard is one slot that the next copy silently overwrites — a handoff lost
+ * that way is only noticed a session later. It prints the prompt in a `handoff`
+ * fence instead and this panel is the channel: the drill-down keeps every
+ * session's handoff, so they get history.
+ *
+ * Returns null when the session states none, which is MOST sessions. No
+ * placeholder and no "no handoff here" line: a panel that appears on every
+ * session to say nothing is noise, and the skill's absence is not a gap in the
+ * page's story the way an unreadable transcript is.
+ *
+ * The text is a TEXT NODE inside a pre-wrap box, never innerHTML — untrusted
+ * transcript content, the same rule `renderPromptsPanel` states for a prompt.
+ */
+export function renderHandoffPanel(p: SessionHandoff): HTMLElement | null {
+  if (!p.available || typeof p.handoff !== "string" || !p.handoff.trim()) return null;
+  const text = p.handoff;
+  const panel = el("div", { class: "panel" });
+  const when = p.timestamp ? new Date(p.timestamp) : null;
+  const stamp = when && !Number.isNaN(when.getTime()) ? timelineTimeLabel(when, true) : null;
+  // The shared .panel-head, not a bespoke one: same flex row, same baseline,
+  // same space-between that puts the button opposite the heading.
+  const head = el(
+    "div",
+    { class: "panel-head" },
+    el("h2", {}, "Handoff prompt"),
+    copyButton(text, {
+      title: "Copy the resume prompt exactly",
+      ariaLabel: "Copy handoff prompt",
+    }),
+  );
+  panel.append(head);
+  panel.append(
+    el(
+      "div",
+      { class: "sub handoff-sub" },
+      // What it IS and where it came from — a reader who has not run the skill
+      // would otherwise have to guess what a "handoff prompt" is for.
+      (stamp ? `printed ${stamp} · ` : "") +
+        "paste into a fresh session to carry this work on",
+    ),
+  );
+  // MAY NOT BE THE LATEST ONE. The server could not read every transcript file
+  // newer than this fence, so a later checkpoint may exist above what it saw —
+  // and this panel's whole promise is that what you paste is current. Say so
+  // rather than let the reader find out in the next session.
+  if (p.truncation?.byBytes || (p.filesMissing ?? 0) > 0)
+    panel.append(
+      el(
+        "div",
+        { class: "warn" },
+        "A newer transcript file could not be read in full — if this session " +
+          "checkpointed again later, that handoff is not the one shown here.",
+      ),
+    );
+  panel.append(el("div", { class: "prompt-body handoff-body" }, text));
+  return panel;
 }
 
 /** Why the main-loop tool histogram is missing, in the user's words. */
@@ -7028,36 +7133,51 @@ async function copyText(text: string): Promise<boolean> {
 }
 
 /**
- * The "copy `claude --resume <id>`" button beside the session id.
+ * A copy-to-clipboard button with idle/copied label states — the shape
+ * `resumeButton` established, lifted out so the prompt rows, the opening-prompt
+ * card and the handoff panel all behave identically.
  *
- * The tooltip carries the full command plus the host(s) and project dir it must
- * be run in — `project` is the worktree-STRIPPED root, so for a worktree session
- * the directory is approximate (accepted: the command itself is exact).
+ * `text` is copied EXACTLY as given. Every caller here hands it a raw transcript
+ * string, and preserving its tabs, newlines and trailing whitespace byte for
+ * byte is the entire point of the affordance: a handoff prompt or a pasted stack
+ * trace that comes back reflowed is worse than no button.
+ *
+ * `okLabel` exists for the one caller whose copy is not the whole truth: a
+ * prompt the server cut at 100k chars. The button says so where the user is
+ * looking rather than leaving the row's note to carry it alone. There is no
+ * `label` option to match it — every site wears the same glyph, and an option
+ * nobody passes is an option nobody can check.
+ *
+ * BOTH preventDefault AND stopPropagation, unconditionally. Half of these live
+ * inside a `<summary>`, where a click on a button still toggles the `<details>`
+ * and Enter/Space on the focused button arrives as a click too — the same
+ * contract `.prompt-locate` holds. Outside a summary both are no-ops on a
+ * `type="button"`, so one rule covers every site instead of a flag nobody can
+ * check at the call.
  */
-function resumeButton(sessionId: string, hosts: string[], project: string): HTMLElement {
-  const cmd = `claude --resume ${sessionId}`;
-  const where = [hosts.join("/"), project].filter(Boolean).join(" · ");
+function copyButton(
+  text: string,
+  opts: { title: string; ariaLabel: string; okLabel?: string },
+): HTMLElement {
   // The idle label and aria-label are captured HERE, not read back off the
   // button after the await: a second click during the feedback window would
   // otherwise "restore" it to the literal text "copied ✓" forever.
   const IDLE = "⧉";
-  const IDLE_ARIA = "Copy resume command";
+  const IDLE_ARIA = opts.ariaLabel;
+  const OK = opts.okLabel ?? "copied ✓";
   const btn = el(
     "button",
-    {
-      class: "copy-btn",
-      type: "button",
-      title: where ? `${cmd}\nrun in: ${where}` : cmd,
-      "aria-label": IDLE_ARIA,
-    },
+    { class: "copy-btn", type: "button", title: opts.title, "aria-label": IDLE_ARIA },
     IDLE,
   );
   // Pending restore timer, so rapid clicks re-arm one timer instead of racing
   // several (the first to fire would otherwise reset a still-fresh message).
   let restore: ReturnType<typeof setTimeout> | null = null;
-  btn.onclick = async () => {
-    const ok = await copyText(cmd);
-    const msg = ok ? "copied ✓" : "copy failed";
+  btn.onclick = async (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const ok = await copyText(text);
+    const msg = ok ? OK : "copy failed";
     btn.textContent = msg;
     // The visible text IS the feedback, so the aria-label has to move with it —
     // a screen reader reading the static label would announce nothing changed.
@@ -7072,6 +7192,45 @@ function resumeButton(sessionId: string, hosts: string[], project: string): HTML
     }, 1200);
   };
   return btn;
+}
+
+/**
+ * The "copy `claude --resume <id>`" button beside the session id.
+ *
+ * The tooltip carries the full command plus the host(s) and project dir it must
+ * be run in — `project` is the worktree-STRIPPED root, so for a worktree session
+ * the directory is approximate (accepted: the command itself is exact).
+ */
+function resumeButton(sessionId: string, hosts: string[], project: string): HTMLElement {
+  const cmd = `claude --resume ${sessionId}`;
+  const where = [hosts.join("/"), project].filter(Boolean).join(" · ");
+  return copyButton(cmd, {
+    title: where ? `${cmd}\nrun in: ${where}` : cmd,
+    ariaLabel: "Copy resume command",
+  });
+}
+
+/**
+ * The copy button a prompt gets — in its row's `<summary>` and, for the opening
+ * prompt, on its card.
+ *
+ * TRUNCATED PROMPTS COPY ANYWAY, and say so in the button's own label rather
+ * than being disabled. The alternative was a dead control on the ~handful of
+ * prompts the server cut at 100k chars, which leaves the reader with
+ * select-all-inside-a-scrollbox as their only route to text we are already
+ * holding. 100k chars is almost always the whole of what they came for, the row
+ * already prints "cut at 100k chars", and the button now repeats the cut where
+ * the click happens — so what lands on the clipboard cannot be mistaken for the
+ * whole prompt. Copy-with-warning strictly dominates disable here.
+ */
+function promptCopyButton(prompt: SessionPrompt): HTMLElement {
+  return copyButton(prompt.text ?? "", {
+    title: prompt.truncated
+      ? "Copy this prompt — only the first 100k chars were read"
+      : "Copy this prompt exactly",
+    ariaLabel: prompt.truncated ? "Copy prompt (truncated at 100k chars)" : "Copy prompt",
+    okLabel: prompt.truncated ? "copied (cut) ✓" : undefined,
+  });
 }
 
 /**
@@ -7166,13 +7325,20 @@ async function renderSessionDetail(
   // Fetch the detail (required — its failure is the whole page) plus the
   // timeline and the prompts (both optional — panel-scoped warnings) together
   // so the page paints in one pass.
-  const [detailRes, timelineRes, promptsRes] = await Promise.allSettled([
+  const [detailRes, timelineRes, promptsRes, handoffRes] = await Promise.allSettled([
     getJSON<SessionDetail>("/api/session?id=" + encodeURIComponent(sessionId)),
     getJSON<SessionTimeline>(
       "/api/session-timeline?id=" + encodeURIComponent(sessionId),
     ),
     getJSON<SessionPrompts>(
       "/api/session-prompts?id=" + encodeURIComponent(sessionId),
+    ),
+    // In the SAME pass as the others, which is what makes a second endpoint
+    // free: the tail scan runs while the prompts read does, and the page still
+    // paints once. Optional in the strongest sense — most sessions answer
+    // `available: false` and the panel is simply absent.
+    getJSON<SessionHandoff>(
+      "/api/session-handoff?id=" + encodeURIComponent(sessionId),
     ),
   ]);
   // A session load is the slowest route there is, so this is the one that
@@ -7261,6 +7427,21 @@ async function renderSessionDetail(
     }
   }
 
+  // The handoff, when the session printed one. A REJECTED fetch still gets the
+  // panel-scoped error box the timeline and prompts get — that is a route or
+  // network failure, categorically different from the `available: false` that
+  // most sessions legitimately answer and that renders nothing at all.
+  let handoffPanel: HTMLElement | null = null;
+  if (handoffRes.status === "rejected") {
+    handoffPanel = panelError("Handoff prompt", handoffRes.reason);
+  } else {
+    try {
+      handoffPanel = renderHandoffPanel(handoffRes.value);
+    } catch (err) {
+      handoffPanel = panelError("Handoff prompt", err);
+    }
+  }
+
   /**
    * The H1, in the order the reader would want it:
    *   ai-title → the opening prompt's first line → the stored title → the id.
@@ -7314,6 +7495,11 @@ async function renderSessionDetail(
     ...(opening ? [openingPromptCard(opening, Boolean(prompts?.costUnavailable))] : []),
     sessionStatCards(d, timelineRes.status === "fulfilled" ? timelineRes.value : null),
     timelinePanel,
+    // ABOVE the prompts, not below: the Prompts panel runs to 500 rows, and the
+    // one thing a reader opens a checkpointed session for would be at the far
+    // bottom of it. It also reads in session order — the timeline is what
+    // happened, the handoff is what comes next.
+    ...(handoffPanel ? [handoffPanel] : []),
     promptsPanel,
   ];
 

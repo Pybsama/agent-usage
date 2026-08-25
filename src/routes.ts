@@ -53,6 +53,7 @@ import {
   collectAgentSteps,
   collectMainLoopFeed,
   collectSessionEfforts,
+  collectSessionHandoff,
   collectSessionPrompts,
   collectSessionTools,
   effortReadComplete,
@@ -969,6 +970,89 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       });
     },
   });
+  table.set("/api/session-handoff", {
+    GET: async (req, q) => {
+      // The session's own handoff prompt: the newest `handoff` fence its
+      // assistant prose printed, verbatim — see `extractHandoffFence` for the
+      // contract with the `checkpoint-handoff` skill and for why a message that
+      // merely QUOTES the fence states nothing.
+      //
+      // ITS OWN ENDPOINT, and the reason is not latency. The client fetches it
+      // inside the same `Promise.allSettled` as the prompts and the timeline, so
+      // the page blocks on the SLOWEST of the four — a second request is free
+      // only while it is not that one, which is a measurement, not a property.
+      // It holds here by a wide margin: on the biggest transcripts on this box
+      // this route runs 13-15 ms against `/api/session-prompts`' 21-169 ms over
+      // the same files (see `HANDOFF_WINDOW_LADDER`, which carries the numbers).
+      //
+      // What actually earns the separate pass is that the two reads DISAGREE
+      // ABOUT WHAT INCOMPLETE MEANS. `collectSessionPrompts` spends a 256 MB
+      // budget at whole-file granularity and SKIPS a file that does not fit; a
+      // handoff in that file would vanish with nothing in the envelope able to
+      // say a fence had been missed. This read is tail-first and reports its own
+      // shortfall as `truncated`, which is a different fact about a different
+      // window. Folding them would make one of the two answers a lie.
+      //
+      // Same status contract as `/api/session-prompts`: 400 without an id, 404
+      // for an unknown session, and every other outcome a 200 carrying
+      // `available` + a `reason`.
+      const id = q.get("id");
+      if (!id) return json({ error: "id is required" }, 400);
+      const { exists, files, anySourceFile } = store.sessionTranscriptFiles(id);
+      if (!exists) return json({ error: "session not found" }, 404);
+
+      const base = { sessionId: id, generatedAt: new Date().toISOString() };
+      let toRead = files;
+      if (!toRead.length) {
+        // No main-loop rows — the transcript is usually still on disk anyway,
+        // exactly as the prompts route probes for it.
+        const found = await findSessionTranscript(anySourceFile, id, sourceBase);
+        if (!found) return json({ ...base, available: false, reason: "no-transcript" });
+        toRead = [found];
+      }
+
+      const read = await collectSessionHandoff(toRead, id, { sourceBase });
+      // `filesMissing` and `truncation` ride on EVERY branch, exactly as
+      // `/api/session-prompts` and `/api/session-tools` publish theirs: they are
+      // the only thing that lets a client tell a complete answer from a partial
+      // one, and that distinction survives on the success branch too — see
+      // below.
+      const scan = { truncation: { byBytes: read.truncated }, filesMissing: read.filesMissing };
+      if (read.text !== null) {
+        return json({
+          ...base,
+          available: true,
+          handoff: read.text,
+          ...(read.timestamp ? { timestamp: read.timestamp } : {}),
+          // A HIT CAN STILL BE STALE. `truncated` here means a NEWER transcript
+          // file was cut short or missing, so this fence is the newest of what
+          // was readable rather than the newest there is — see
+          // `CollectedHandoff.truncated`, where the resumed-session case that
+          // produced it is written down. Publishing it is what lets the panel
+          // say so instead of presenting a previous phase's prompt as current.
+          ...scan,
+        });
+      }
+      // WHY there is nothing. The client renders no panel for any of these — but
+      // the reason is what makes a support question answerable, and it is what
+      // distinguishes "this session printed no handoff" from "we could not read
+      // far enough to say".
+      //
+      // `filesMissing > 0` FOLDS INTO `truncated`, which is the rule
+      // `/api/session-prompts` states two routes up ("read only part of the
+      // history and found nothing in it: couldn't read far enough, NOT no
+      // prompts were typed"). Without it a resumed session whose newest
+      // transcript aged off disk, and whose surviving parent reads clean, would
+      // answer `no-handoff` — asserting the one thing the data cannot support.
+      const reason =
+        read.filesRead === 0
+          ? "file-missing"
+          : read.truncated || read.filesMissing > 0
+            ? "truncated"
+            : "no-handoff";
+      return json({ ...base, available: false, reason, ...scan });
+    },
+  });
   table.set("/api/session-tools", {
     GET: async (req, q) => {
       // The MAIN LOOP's tool histogram for one session, read on demand from the
@@ -1048,7 +1132,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
    * than a 404 when the probe says the session is real but nothing was found.
    *
    * `exists` is that membership check and the only 404 in main mode — the same
-   * probe `/api/session-prompts` and `/api/session-tools` 404 on.
+   * probe `/api/session-prompts`, `/api/session-tools` and
+   * `/api/session-handoff` 404 on.
    */
   const mainLoopFiles = async (
     sessionId: string,

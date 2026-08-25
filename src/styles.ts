@@ -255,6 +255,14 @@ export const stylesheet = `
     background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
     padding: 10px 12px; margin: 6px 0 0 18px; max-height: 60vh; overflow: auto; }
   .prompt-cut { font-size: 11px; margin: 4px 0 0 18px; }
+  /* The handoff panel. Its head is the shared .panel-head, whose space-between
+     puts the copy button opposite the h2 — and which zeroes the 12px .panel h2
+     bottom margin, so the subtitle hugs the heading (wanted: they are a pair)
+     and the 12px before the body is made up by these two rules instead. The
+     body is a .prompt-body that drops the row indent — there is no twisty to
+     line up under here, the same adjustment .agent-block makes. */
+  .handoff-sub { margin-bottom: 2px; }
+  .handoff-body { margin: 10px 0 0; }
   /* The model's reply. Same box as .prompt-body so long answers stay
      scrollable, plus an accent bar down the left so the eye can tell at a
      glance which half of the row is the question and which is the answer. */
@@ -315,6 +323,13 @@ export const stylesheet = `
      the same bound .prompt-body uses. */
   .opening-body:not(.clamped) { max-height: 60vh; overflow: auto; }
   .opening-foot { margin-top: 6px; display: flex; gap: 10px; align-items: baseline; }
+  /* Right edge of the card, opposite "Show all". auto REPLACES .copy-btn's own
+     6px margin rather than adding to it, and once it has absorbed the free
+     space the row's 10px gap is not what positions this button either. (0,2,0),
+     so unlike its sibling above it would have won at any source position — the
+     two new button rules reach the same place by different routes, which is
+     what made the sibling's failure easy to miss.) */
+  .opening-foot .copy-btn { margin-left: auto; }
   /* The chip sits in .opening-head's own flex row, where the .prompt-row rule's
      margin-left:auto is redundant — space-between already places it. */
   .opening-head .prompt-cost { margin-left: 0; }
@@ -392,6 +407,26 @@ export const stylesheet = `
     font: inherit; font-size: 11px; line-height: 1; cursor: pointer; flex-shrink: 0; }
   .prompt-locate:hover { color: var(--accent); }
   .prompt-locate[aria-pressed="true"] { color: var(--accent); }
+  /* The row's copy button: a .copy-btn that keeps its box but hides the border
+     until it is hovered or has just copied, so a 500-row panel is not 500
+     outlined pills. flex-shrink:0 because the summary is a flex row whose only
+     item allowed to give way is .prompt-preview (min-width:0).
+
+     TWO CLASSES IN THE SELECTOR, and it is not decoration. .prompt-copy alone
+     is (0,1,0) and so is the base .copy-btn rule — which sits ~630 lines
+     LOWER in this flat sheet, so it wins on source order, and its border
+     SHORTHAND re-sets the border-color this rule is trying to clear. Written
+     the short way, every declaration here but flex-shrink was inert and the
+     panel drew the exact 500 outlined pills the paragraph above says it does
+     not. Nothing in the three stylesheet guards can see that: the braces
+     balance, the sheet stays flat, the selector survives Bun's parser, and the
+     rule count is right. It took loading the page.
+
+     At (0,2,0) it now beats the base rule while still LOSING, correctly, to the
+     two equal-specificity rules below it in source order — .copy-btn:hover and
+     .copy-btn.copied — which is exactly the wanted behaviour: invisible border
+     at rest, accent border on hover and after a copy. */
+  .copy-btn.prompt-copy { border-color: transparent; padding: 1px 4px; flex-shrink: 0; }
   .prompt-row.prompt-located { background: color-mix(in srgb, var(--accent) 8%, transparent); }
   /* Bar → prompt: a one-shot flash on the owning row, so it is already marked
      when the user scrolls down to it (the page does NOT scroll for this — see

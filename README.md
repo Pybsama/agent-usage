@@ -139,7 +139,7 @@ The detail lives under [`docs/`](./docs); this README is the map.
 |---|---|
 | [docs/ingest.md](./docs/ingest.md) | The pipeline: what the scanner extracts, `ingest`/`report`, backups, searchable transcript text (FTS5), shipping-pipeline markers (`pipeline_event` / `review_run`) and the ledger derived from them (`report --pipeline`), ccusage validation |
 | [docs/dashboard.md](./docs/dashboard.md) | `serve`, the SessionStart auto-starter, views, project grouping, ⌘K search, project page, charts |
-| [docs/session-drilldown.md](./docs/session-drilldown.md) | Session detail page, prompts panel, the waterfall, and the subagent **agent sheet** (Story / Log layouts, ribbon, effort reads) |
+| [docs/session-drilldown.md](./docs/session-drilldown.md) | Session detail page, prompts panel (with per-prompt copy), the **Handoff prompt** panel, the waterfall, and the subagent **agent sheet** (Story / Log layouts, ribbon, effort reads) |
 | [docs/live-sessions.md](./docs/live-sessions.md) | The LIVE panel: hook-event signal, working/idle state machine, money rail, subagent tree, needs-attention |
 | [docs/live-hooks.md](./docs/live-hooks.md) | **Setting the live panel up** — the ordered per-machine checklist, the capture hooks, `notifyCommand` forwarding, **what the event carries** (the inbound field contract), the pid reaper |
 | [docs/rate-limits.md](./docs/rate-limits.md) | 5-hour / weekly / Fable-5 gauges, estimated limits, pacing, burn-up chart, out-of-band resets |

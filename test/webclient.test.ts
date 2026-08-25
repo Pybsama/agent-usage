@@ -12725,3 +12725,313 @@ describe("the live panel's plan strip", () => {
     expect(document.querySelector(".live-plan")).toBeNull();
   });
 });
+
+// THE COPY AFFORDANCES on the session drill-down: the prompt rows, the
+// opening-prompt card and the Handoff panel.
+//
+// Two things here are invisible in a screenshot and obvious in a click, which is
+// the bar this file was created to clear.
+//
+// FIDELITY. The whole reason the buttons exist is that what lands on the
+// clipboard must be the transcript's bytes — a resume prompt or a pasted stack
+// trace that comes back reflowed is worse than no button. So these drive the
+// real render functions and read back what was handed to `navigator.clipboard`,
+// rather than asserting that a button is present.
+//
+// THE SUMMARY CLICK CONTRACT. A `<button>` inside a `<summary>` still toggles
+// its `<details>` unless the handler preventDefaults — the rule `.prompt-locate`
+// already held, now held in `copyButton` for every site at once. A copy that
+// silently collapses the row the user was reading is exactly the kind of
+// regression a rendered DOM test catches and a type-checker cannot.
+describe("the prompt and handoff copy buttons", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  /**
+   * Drain the microtask queue past the button's own await chain (click →
+   * `copyText` → the clipboard promise → the label swap). A fixed number of
+   * `Promise.resolve()`s would be counting the awaits of code under test.
+   */
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  /**
+   * What the last click handed to the clipboard, or null if nothing did. A
+   * BOX and not a bare `let`: the only writes happen inside a closure the
+   * checker cannot follow, so it would narrow the variable to `null` and reject
+   * every comparison against a string.
+   */
+  const clip: { text: string | null } = { text: null };
+  beforeEach(() => {
+    clip.text = null;
+    Object.defineProperty(globalThis.navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (t: string) => {
+          clip.text = t;
+        },
+      },
+    });
+  });
+
+  /**
+   * The multi-line prompt every fidelity assertion below uses: tabs, a blank
+   * line, trailing spaces on a line, and leading indent. Every one of those is
+   * something a naive "read the rendered text back out" copy would destroy.
+   */
+  const RAW = "Fix the parser  \n\n\tkeep\tthis\tindent\n  and these two spaces";
+
+  const prompt = (over: Record<string, unknown> = {}) => ({
+    timestamp: "2026-08-25T10:00:00.000Z",
+    text: RAW,
+    kind: "prompt" as const,
+    truncated: false,
+    cost: null,
+    ...over,
+  });
+
+  const payload = (over: Record<string, unknown> = {}) =>
+    ({
+      sessionId: "s1",
+      generatedAt: "2026-08-25T11:00:00.000Z",
+      available: true,
+      truncation: { byBytes: false, byCount: false },
+      filesMissing: 0,
+      prompts: [prompt()],
+      ...over,
+    }) as any;
+
+  test("a prompt row's copy button hands over the RAW text, byte for byte", async () => {
+    const panel = client.renderPromptsPanel(payload());
+    document.body.replaceChildren(panel);
+    const btn = panel.querySelector<HTMLElement>(".prompt-copy")!;
+    expect(btn).not.toBeNull();
+    btn.click();
+    await settle();
+    expect(clip.text).toBe(RAW);
+  });
+
+  test("clicking it does NOT toggle the row it sits in", async () => {
+    // Row 0 auto-opens when no opening card is above it, so drive the SECOND
+    // row: a collapsed one, where a leaked toggle is unambiguous.
+    const panel = client.renderPromptsPanel(payload({ prompts: [prompt(), prompt()] }));
+    document.body.replaceChildren(panel);
+    const rows = panel.querySelectorAll<HTMLDetailsElement>("details.prompt-row");
+    expect(rows.length).toBe(2);
+    expect(rows[1]!.open).toBe(false);
+    rows[1]!.querySelector<HTMLElement>(".prompt-copy")!.click();
+    await settle();
+    expect(rows[1]!.open).toBe(false);
+    expect(clip.text).toBe(RAW);
+    // ...and the open row stays open, the same leak in the other direction.
+    expect(rows[0]!.open).toBe(true);
+    rows[0]!.querySelector<HTMLElement>(".prompt-copy")!.click();
+    await settle();
+    expect(rows[0]!.open).toBe(true);
+  });
+
+  // COPY-WITH-WARNING, not disable. 100k chars is nearly always the whole of
+  // what the reader came for, and a dead button leaves them with
+  // select-all-inside-a-scrollbox. The label is where the cut is restated at the
+  // moment of the click.
+  test("a truncated prompt still copies, and says so in its label", async () => {
+    const panel = client.renderPromptsPanel(payload({ prompts: [prompt({ truncated: true })] }));
+    document.body.replaceChildren(panel);
+    const btn = panel.querySelector<HTMLElement>(".prompt-copy")!;
+    expect((btn as HTMLButtonElement).disabled).toBe(false);
+    expect(btn.getAttribute("aria-label")).toBe("Copy prompt (truncated at 100k chars)");
+    expect(btn.getAttribute("title")).toContain("100k");
+    btn.click();
+    await settle();
+    expect(clip.text).toBe(RAW);
+    expect(btn.textContent).toBe("copied (cut) ✓");
+    // The feedback moves the aria-label with the visible text — a screen reader
+    // reading the static one would announce that nothing happened.
+    expect(btn.getAttribute("aria-label")).toBe("copied (cut) ✓");
+  });
+
+  test("an untruncated prompt's feedback is the plain one", async () => {
+    const panel = client.renderPromptsPanel(payload());
+    document.body.replaceChildren(panel);
+    const btn = panel.querySelector<HTMLElement>(".prompt-copy")!;
+    btn.click();
+    await settle();
+    expect(btn.textContent).toBe("copied ✓");
+    expect(btn.classList.contains("copied")).toBe(true);
+  });
+
+  test("the opening-prompt card copies the same raw text", async () => {
+    const opening = client.openingPrompt(payload())!;
+    expect(opening).not.toBeNull();
+    const card = client.openingPromptCard(opening, false);
+    document.body.replaceChildren(card);
+    const btn = card.querySelector<HTMLElement>(".opening-foot .copy-btn")!;
+    expect(btn).not.toBeNull();
+    btn.click();
+    await settle();
+    expect(clip.text).toBe(RAW);
+  });
+
+  // THE PLAIN-HTTP FALLBACK. The dashboard is browsed over http on a Tailscale
+  // IP, which is not a secure context: `navigator.clipboard` is absent or its
+  // promise rejects, and `copyText` falls through to the hidden textarea. What
+  // this pins is that the fallback RUNS and that the button reports honestly
+  // when even that fails — a silent "copied ✓" over a clipboard that never
+  // received anything is the failure mode that matters.
+  test("with no clipboard API the button falls back and still reports", async () => {
+    Object.defineProperty(globalThis.navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    const sel: { text: string | null } = { text: null };
+    const doc = document as any;
+    const prevExec = doc.execCommand;
+    doc.execCommand = (cmd: string) => {
+      if (cmd !== "copy") return false;
+      // The textarea the fallback selects is the live document's — read what it
+      // is holding, which is the only place the fidelity claim can be checked
+      // on this path.
+      const ta = document.querySelector<HTMLTextAreaElement>("textarea");
+      sel.text = ta ? ta.value : null;
+      return true;
+    };
+    try {
+      const panel = client.renderPromptsPanel(payload());
+      document.body.append(panel);
+      const btn = panel.querySelector<HTMLElement>(".prompt-copy")!;
+      btn.click();
+      await settle();
+      expect(sel.text).toBe(RAW);
+      expect(btn.textContent).toBe("copied ✓");
+    } finally {
+      doc.execCommand = prevExec;
+    }
+  });
+
+  test("a rejecting clipboard falls back too, and a failed fallback says so", async () => {
+    Object.defineProperty(globalThis.navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async () => {
+          throw new Error("not a secure context");
+        },
+      },
+    });
+    const doc = document as any;
+    const prevExec = doc.execCommand;
+    doc.execCommand = () => false;
+    try {
+      const panel = client.renderPromptsPanel(payload());
+      document.body.append(panel);
+      const btn = panel.querySelector<HTMLElement>(".prompt-copy")!;
+      btn.click();
+      await settle();
+      expect(btn.textContent).toBe("copy failed");
+      expect(btn.getAttribute("aria-label")).toBe("copy failed");
+    } finally {
+      doc.execCommand = prevExec;
+    }
+  });
+});
+
+// The Handoff panel: present only when the session printed a fence, absent —
+// with no placeholder — for the great majority that never ran the skill.
+describe("the Handoff panel", () => {
+  let client: typeof import("../src/webclient");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+  });
+
+  const HANDOFF = "Continue the round-7 work.\n\n\tstep one\n\tstep two  ";
+
+  test("renders the prompt verbatim, as a text node", () => {
+    const panel = client.renderHandoffPanel({
+      sessionId: "s1",
+      generatedAt: "2026-08-25T11:00:00.000Z",
+      available: true,
+      handoff: HANDOFF,
+      timestamp: "2026-08-25T10:00:00.000Z",
+    })!;
+    expect(panel).not.toBeNull();
+    expect(panel.querySelector("h2")!.textContent).toBe("Handoff prompt");
+    const body = panel.querySelector<HTMLElement>(".handoff-body")!;
+    expect(body.textContent).toBe(HANDOFF);
+    // Untrusted transcript content: one text node, no parsed markup.
+    expect(body.childNodes.length).toBe(1);
+    expect(body.childNodes[0]!.nodeType).toBe(3);
+  });
+
+  // The transcript is untrusted input and this panel prints it at full width —
+  // the one place a `<script>` in a resume prompt would land.
+  test("markup in the prompt is text, not DOM", () => {
+    const evil = "<img src=x onerror=alert(1)>\n<script>boom()</script>";
+    const panel = client.renderHandoffPanel({
+      sessionId: "s1",
+      generatedAt: "",
+      available: true,
+      handoff: evil,
+    })!;
+    const body = panel.querySelector<HTMLElement>(".handoff-body")!;
+    expect(body.textContent).toBe(evil);
+    expect(body.querySelector("img")).toBeNull();
+    expect(body.querySelector("script")).toBeNull();
+  });
+
+  test("copies the prompt exactly", async () => {
+    const clip: { text: string | null } = { text: null };
+    Object.defineProperty(globalThis.navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (t: string) => {
+          clip.text = t;
+        },
+      },
+    });
+    const panel = client.renderHandoffPanel({
+      sessionId: "s1",
+      generatedAt: "",
+      available: true,
+      handoff: HANDOFF,
+    })!;
+    document.body.replaceChildren(panel);
+    panel.querySelector<HTMLElement>(".panel-head .copy-btn")!.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(clip.text).toBe(HANDOFF);
+  });
+
+  // A POSSIBLY-STALE HIT WARNS. `truncation.byBytes` / `filesMissing` on the
+  // SUCCESS branch mean a newer transcript file was cut short or missing, so a
+  // later checkpoint may exist above what the scan read.
+  test("a hit from an incomplete read carries a warning line", () => {
+    const withWarn = (over: Record<string, unknown>) =>
+      client.renderHandoffPanel({
+        sessionId: "s1",
+        generatedAt: "",
+        available: true,
+        handoff: HANDOFF,
+        ...over,
+      } as any)!.querySelector(".warn");
+    expect(withWarn({ truncation: { byBytes: true } })?.textContent).toContain("newer transcript");
+    expect(withWarn({ filesMissing: 1 })?.textContent).toContain("newer transcript");
+    // ...and a complete read stays quiet, or the warning means nothing.
+    expect(withWarn({ truncation: { byBytes: false }, filesMissing: 0 })).toBeNull();
+    expect(withWarn({})).toBeNull();
+  });
+
+  // NO PANEL, NO PLACEHOLDER. Most sessions never run /checkpoint-handoff, and
+  // a panel that appears on every one of them to say nothing is noise.
+  test("no fence means no panel at all", () => {
+    for (const p of [
+      { available: false, reason: "no-handoff" },
+      { available: false, reason: "file-missing" },
+      { available: true },
+      { available: true, handoff: "" },
+      { available: true, handoff: "   \n\t" },
+    ]) {
+      expect(
+        client.renderHandoffPanel({ sessionId: "s1", generatedAt: "", ...p } as any),
+      ).toBeNull();
+    }
+  });
+});

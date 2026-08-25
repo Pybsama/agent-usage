@@ -5,8 +5,9 @@
 
 Clicking a session opens its detail page: a
 cost/tokens/duration stat row (the cost card splits main loop vs delegated
-agents), the per-session waterfall, then a **Prompts** panel with every typed
-prompt of that session — one collapsible row each, summary line = timestamp + the
+agents), the per-session waterfall, a **Handoff prompt** panel when the session
+checkpointed (see below — absent on most sessions), then a **Prompts** panel
+with every typed prompt of that session — one collapsible row each, summary line = timestamp + the
 first ~100 characters, expanded body = the full text with its newlines intact
 (slash-command turns read as typed, `/commit and push`).
 
@@ -64,6 +65,62 @@ transcript has aged out or the session only ever had machine-injected turns, the
 panel says exactly that and the page falls back to the stored title. The prompt
 fetch is panel-scoped — its failure never takes the detail page down. Note that
 this puts raw prompt prose on screen, not only in the API response — see the
+[privacy note](./api.md#privacy-note).
+
+**Every prompt with text has a copy button** — one at the right edge of the
+Prompts row's summary line, one on the opening-prompt card — and what it copies is the RAW
+transcript string the route served: tabs, newlines, trailing spaces, all of it.
+Formatting fidelity is the whole point (a resume prompt or a pasted stack trace
+that comes back reflowed is worse than no button), so it copies `prompt.text`
+rather than anything read back out of the DOM. It works over plain http on the
+tailnet, which is not a secure context: `copyText` tries `navigator.clipboard`
+and falls back to a hidden textarea + `execCommand("copy")` when that is absent
+or rejects. A prompt the server cut at 100k chars **still copies**, and says so
+in the button's own label (`copied (cut) ✓`) rather than being disabled — a dead
+button would leave the reader with select-all-inside-a-scrollbox as their only
+route to text the page is already holding, and the row already prints the cut
+under its body. In a row's `<summary>` the click both `preventDefault`s and
+`stopPropagation`s, so copying never toggles the `<details>` you were reading —
+the same contract the ◎ locate button holds.
+
+**The Handoff panel.** A session that ran `/checkpoint-handoff` gets one more panel, between the
+waterfall and the Prompts: **Handoff prompt**, the resume prompt for the next
+session, verbatim, with a copy button.
+
+**Why the page carries it at all.** The skill used to `pbcopy` that prompt, and
+the clipboard is a single slot the next copy silently overwrites — a handoff lost
+that way is noticed a session later, if at all. Since 2026-08-25 the skill prints
+it in its closing prose inside a fenced block whose info string is exactly
+`handoff`, and this panel reads it back: the drill-down keeps every session's
+handoff, so handoffs get **history** instead of one overwritable slot.
+
+**The info string is a versioned contract** with the skill
+(`claude-skills: skills/checkpoint-handoff/SKILL.md`), the same discipline the
+gate phrases hold with `src/pipeline-markers.ts` — change the fence shape in both
+places in the same sitting or the panel silently stops finding handoffs. The
+scanner and the reasoning behind each of its refusals live in
+`collectSessionHandoff` / `extractHandoffFence` (`src/transcripts.ts`); what
+matters here is that a message which merely QUOTES the fence — as the skill file
+does, and as every brief about this feature does — must not mint a handoff, so
+the match is on fence STRUCTURE in assistant prose (a `handoff` fence nested
+inside an outer ```` ```` ```` block is content, not an opener) and the newest
+fence wins.
+
+**A handoff can be stale, and the panel says so.** The scan reads each
+transcript file from its back under a window; if a file NEWER than the one that
+answered was cut short or had aged off disk, a later checkpoint could be sitting
+in the part nobody read. The envelope carries that as `truncation.byBytes` /
+`filesMissing` on the success branch too, and the panel prints a warning line
+above the prompt when either is set. It is rare (0.03% of sessions here) and it
+is the one thing this panel must never get wrong: a previous phase's resume
+prompt, presented as the current one, is exactly the failure the clipboard used
+to cause.
+
+**No fence means no panel** — not a placeholder, not an empty box. Most sessions
+never run the skill, and a panel that appears on all of them to say nothing is
+noise. A REJECTED fetch is different and does get the usual panel-scoped error
+box: that is a route failure, not a session without a handoff. Like the prompts,
+this puts raw prose on screen — see the
 [privacy note](./api.md#privacy-note).
 
 Each subagent bar carries the task it was given, after its cost label (or before
