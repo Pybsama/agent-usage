@@ -162,15 +162,33 @@ import { normalizeProject } from "./project";
  * `pipeline-ledger.ts` derives both from the stored `quote`. Nothing about what
  * an event MEANS moved, so no stored row is stale for them, and a version bump
  * would have claimed otherwise.
+ *
+ * 9 — the fix-round-verify round: one NEW prose kind, `gate-verify` — the
+ * "verify pass (fix round N): X findings — <disposition>" / "verify pass
+ * skipped: <why>" line the 2026-08-27 fix-round mandate added to
+ * `global/CLAUDE.md` (skills commit 1feba65; the corpus behind it is mimir
+ * `blogs/2026-08-27-fix-rounds-inject-defects.mdx`: 12 of 12 documented
+ * campaigns injected a defect in a fix round, and every catch came from a
+ * verify pass run after the fix). Before this kind a scheduled verify and a
+ * skipped one were indistinguishable — both left nothing in the ledger, so the
+ * one number that page is about could not be queried. No existing phrase moved,
+ * so this is the ADDITIVE bump shape: `make backfill-pipeline ARGS=--force`
+ * populates every `gate-verify` row (insert-if-absent), and the
+ * `markersVersionCaveat` banner will still name v8 rows until a full
+ * `--force --rebuild` — that residue is expected, not stale extraction, because
+ * no v8 row's meaning moved. The `gate-verify` phrase was REWRITTEN twice by
+ * v9's own review rounds while v9 was still undeployed (the v7 precedent:
+ * changes to an unreleased shape, not a new one) — no ledger anywhere holds a
+ * draft-v9 row, so the version is one shape at release.
  */
-export const PIPELINE_MARKERS_VERSION = 8;
+export const PIPELINE_MARKERS_VERSION = 9;
 
 /**
  * The other end of the contract, pinned to a commit. Grep for this string when a
  * gate phrase changes in claude-skills: it is the one place that says WHICH
  * revision of `global/CLAUDE.md` the phrases below were transcribed from.
  */
-export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ 0783cc3";
+export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ 1feba65";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -362,6 +380,34 @@ export type PipelineEventKind =
   | "gate-closing"
   /** A "review skipped: …" statement — the review floor's stated exemption. */
   | "triviality"
+  /**
+   * The fix-round verify line — "verify pass (fix round N): X findings — …",
+   * or its stated exemption "verify pass skipped: <why>". Mandated 2026-08-27
+   * (see the v9 note on `PIPELINE_MARKERS_VERSION`): every fix round written
+   * against review findings closes with a scoped verify pass, STATED in prose,
+   * because a skipped verify used to leave no trace at all.
+   *
+   * MEASURED 2026-08-27, on this kind's own two review rounds (the real
+   * extractor over the whole local corpus, ~28,8k transcripts): the bare
+   * `verify\s+pass` draft minted 20 PRE-mandate rows — five "running…"
+   * announcements, narrative prose about verifies, one combined plural
+   * verdict — and the password/passes/pass-fail prefix class besides. The
+   * phrase is now anchored to the mandate's own tokens instead;
+   * `VERIFY_PASS_PHRASE` carries that history and the classes it refuses.
+   * RECALL on pre-mandate prose is deliberately near-zero (on the order of a
+   * hundred `verify pass` lines in older wording do not mint; the count moves
+   * with fence/code-span method): the kind measures compliance with the
+   * 2026-08-27 mandate FORWARD, and a rule loose enough to chase old wordings
+   * is the same trade `isReviewLaunchPrompt` refused.
+   *
+   * Deliberately NOT in `ASSOCIABLE_GATE_KINDS`, the `pipeline_gate_event`
+   * view, or the precision-bearing set: the post-mandate population is empty by
+   * definition today, and there is no per-merge association rule yet (a PR can
+   * have several rounds) — so it is an atomic recorded fact queryable straight
+   * off `pipeline_event`, and promotion is round-8 work via a hand-classified
+   * sample of post-mandate rows, same as the campaign/closing kinds.
+   */
+  | "gate-verify"
   /** A "ceremony check: …" statement — about CHANGE SIZE, not about review. */
   | "ceremony-check"
   | "ci-paused"
@@ -845,7 +891,12 @@ function gateRe(phrase: string): RegExp {
  * class stays as a cheap pre-filter.
  */
 function clauseRe(phrase: string): RegExp {
-  return new RegExp(String.raw`(?:^|[^\w-"'\`])(?:` + phrase + ")" + PHRASE_TAIL, "i");
+  // Curly double quotes are in the exclusion class beside the straight ones:
+  // the class is what refuses a quote DIRECTLY before the phrase (the char at
+  // the match index is the prefix itself, so `quoteOpenBefore` — which counts
+  // only what comes BEFORE the index — never sees it), and `“verify pass …”`
+  // walked in through exactly that gap while `"verify pass …"` could not.
+  return new RegExp(String.raw`(?:^|[^\w-"'\`“”])(?:` + phrase + ")" + PHRASE_TAIL, "i");
 }
 
 /**
@@ -874,8 +925,23 @@ function clauseRe(phrase: string): RegExp {
 function quoteOpenBefore(line: string, at: number): boolean {
   let dq = 0;
   let sq = 0;
+  // Curly DOUBLE quotes are directional, so they count as a depth rather than a
+  // parity: `the rule says “verify pass (fix round N): X findings” —` walked
+  // straight past the straight-quote counters and minted a verify clause off a
+  // line QUOTING the rule. Curly singles are deliberately not counted — `’` is
+  // the apostrophe in `don’t`, and the straight-apostrophe rules below do not
+  // transfer.
+  let cq = 0;
   for (let i = 0; i < at; i++) {
     const c = line[i]!;
+    if (c === "“") {
+      cq++;
+      continue;
+    }
+    if (c === "”") {
+      if (cq > 0) cq--;
+      continue;
+    }
     if (c === '"') {
       dq++;
       continue;
@@ -889,7 +955,7 @@ function quoteOpenBefore(line: string, at: number): boolean {
       sq % 2 === 0 && ((WORD_CHAR_RE.test(prev) && !next.trim()) || /[0-9]/.test(next));
     if (!inWord && !englishHere) sq++;
   }
-  return dq % 2 === 1 || sq % 2 === 1;
+  return dq % 2 === 1 || sq % 2 === 1 || cq > 0;
 }
 
 /** A letter or digit — the two neighbours that make a `'` a possessive. */
@@ -897,6 +963,37 @@ const WORD_CHAR_RE = /[A-Za-z0-9]/;
 
 const SPLIT_CHECK_PHRASE = String.raw`split\s+check`;
 const TRIVIALITY_PHRASE = String.raw`review\s+skipped|triviality(?:\s+line)?`;
+
+/**
+ * The fix-round verify line is anchored to the MANDATE'S OWN TOKENS — the
+ * phrase is `verify pass` FOLLOWED BY `(fix round` or `skipped`, never the two
+ * words alone. Two drafts taught why. The bare `verify\s+pass` minted `Verify
+ * password: hunter2` (a secret in the quote column), `verify passes:`, `To
+ * verify pass/fail:`, five "verify pass running…" ANNOUNCEMENTS (a verify
+ * starting, not its result — one verify, two rows), and narrative prose about
+ * a verify ("The verify pass earned its keep — …"). The second draft chased
+ * those with a word boundary and a `running` lookahead, and its verify round
+ * found the boundary's `\w` had silently revoked `__underscore__` emphasis for
+ * this kind alone, while the lookahead was literal-fitted to the four observed
+ * strings ("Verify pass rerunning…", "still running —", "kicked off —" all
+ * minted as verdicts). The tokens are one rule that refuses ALL of those
+ * classes at once, because none of them states a round number or the
+ * exemption — the two things the mandated line cannot omit.
+ *
+ * The cost is deliberate fail-to-NULL: loose result forms ("Verify pass:
+ * PASSED", "verify pass ran clean — 0 findings") and the pre-mandate combined
+ * plural ("Both verify passes in. Each found new defects…") do not mint — and
+ * neither does a comma- or period-punctuated skip AS A STANDALONE LINE
+ * ("Verify pass skipped, pure revert.", bare "Verify pass skipped.") or a
+ * parenthesized reason ("Verify pass skipped (pure revert)."): moving
+ * `skipped` INTO the phrase took `PHRASE_TAIL`'s verdict-word alternative
+ * with it, so the tail is the mandated colon (or an em dash — which is also
+ * why the comma skip DOES mint inside an em-dash-joined campaign line, where
+ * the next clause separator sits inside the tail's budget). The mandate's
+ * wording is exact and machine-parsed by design; a session that wants the row
+ * states the line.
+ */
+const VERIFY_PASS_PHRASE = String.raw`verify\s+pass\s+(?:\(fix\s+round\b|skipped\b)`;
 
 /**
  * THE PROSE GATE MARKERS. Phrase source of truth: `PIPELINE_MARKERS_SOURCE`
@@ -922,6 +1019,12 @@ export const PROSE_GATE_MARKERS: ReadonlyArray<{
   { kind: "gate-closing", re: gateRe(String.raw`closing\s+gate`) },
   { kind: "triviality", re: gateRe(TRIVIALITY_PHRASE) },
   { kind: "ceremony-check", re: gateRe(String.raw`ceremony\s+check`) },
+  // "verify pass (fix round 2): 3 findings" reaches its colon through
+  // `PHRASE_TAIL`'s 40-char budget; "verify pass skipped: <why>" through the
+  // immediate-verdict alternative (the `skipped` is part of the PHRASE here,
+  // so the tail is the colon and the reason). The paste of the rule text is
+  // refused by the same quote guards as every other kind.
+  { kind: "gate-verify", re: gateRe(VERIFY_PASS_PHRASE) },
 ];
 
 /**
@@ -939,17 +1042,42 @@ export const PROSE_GATE_MARKERS: ReadonlyArray<{
 const CAMPAIGN_INLINE_CLAUSES: ReadonlyArray<{
   kind: PipelineEventKind;
   re: RegExp;
-}> = [{ kind: "gate-split-check", re: clauseRe(SPLIT_CHECK_PHRASE) }];
+}> = [
+  { kind: "gate-split-check", re: clauseRe(SPLIT_CHECK_PHRASE) },
+  // The verify line rides the compressed campaign line too — "campaign gate
+  // PR 2/6: reviewed by … — verify pass (fix round 1): 0 findings — split
+  // check: …". `LINE_OPEN`'s `[.;!?]` branch reaches it only after a `;` or a
+  // sentence end; the em-dash and comma separators real campaign lines use
+  // need this fallback, exactly as the split check does.
+  { kind: "gate-verify", re: clauseRe(VERIFY_PASS_PHRASE) },
+];
+
+/**
+ * ...and the CLOSING gate carries the same clauses, because the PR-per-session
+ * campaign form — "closing gate (campaign session): PR N/M — <repo> #X —
+ * reviewed by <mechanism> — verify pass (fix round 1): 0 findings — split
+ * check: …", the DOMINANT campaign shape since 2026-08 per the mandate — joins
+ * its clauses with em dashes as often as with semicolons. Measured before this
+ * list existed: the em-dash form of a fully compliant closing gate recorded
+ * NEITHER its split check NOR its verify, while the `;` form recorded both.
+ */
+const CLOSING_INLINE_CLAUSES = CAMPAIGN_INLINE_CLAUSES;
 
 /**
  * The same trick for the review floor, whose stated exemption is written inside
  * it: `- **Review floor:** review skipped: docs-only — …`. Both facts are true
- * of that line and both are wanted.
+ * of that line and both are wanted. The verify clause rides here too — the
+ * ad-hoc form is allowed to state its floor and its fix-round verify in one
+ * line ("Review floor: code-reviewer (empirical) — verify pass (fix round 1):
+ * 0 findings."), and only the `;`-joined spelling reached `LINE_OPEN`.
  */
 const REVIEW_FLOOR_INLINE_CLAUSES: ReadonlyArray<{
   kind: PipelineEventKind;
   re: RegExp;
-}> = [{ kind: "triviality", re: clauseRe(TRIVIALITY_PHRASE) }];
+}> = [
+  { kind: "triviality", re: clauseRe(TRIVIALITY_PHRASE) },
+  { kind: "gate-verify", re: clauseRe(VERIFY_PASS_PHRASE) },
+];
 
 /**
  * `ci-paused` is the ONE marker not anchored to the line opening, and the corpus
@@ -1715,9 +1843,11 @@ export function pipelineEventsFromEntry(
         const inline =
           marker.kind === "gate-campaign"
             ? CAMPAIGN_INLINE_CLAUSES
-            : marker.kind === "gate-review-floor"
-              ? REVIEW_FLOOR_INLINE_CLAUSES
-              : null;
+            : marker.kind === "gate-closing"
+              ? CLOSING_INLINE_CLAUSES
+              : marker.kind === "gate-review-floor"
+                ? REVIEW_FLOOR_INLINE_CLAUSES
+                : null;
         for (const clause of inline ?? []) {
           const c = clause.re.exec(line);
           if (c && !insideCode(c.index) && !quoteOpenBefore(line, c.index)) {

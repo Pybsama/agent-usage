@@ -83,14 +83,23 @@ describe("pipeline marker events", () => {
       "s-cd:merge-cmd",
       "s-close:gate-closing",
       "s-close:triviality",
+      "s-closingdash:gate-closing",
+      "s-closingdash:gate-split-check",
+      "s-closingdash:gate-verify",
       "s-compressed:ci-paused",
       "s-compressed:gate-campaign",
       "s-compressed:gate-split-check",
+      "s-curly:gate-campaign",
+      "s-curly:gate-split-check",
+      "s-curlyspace:gate-campaign",
+      "s-curlyspace:gate-split-check",
       "s-elision:gate-review-floor",
       "s-elision:triviality",
       "s-enum:gate-closing",
       "s-enum:gate-review-floor",
       "s-fail:merge-cmd",
+      "s-floordash:gate-review-floor",
+      "s-floordash:gate-verify",
       "s-gate:ceremony-check",
       "s-gate:gate-campaign",
       "s-gate:gate-split-check",
@@ -109,6 +118,9 @@ describe("pipeline marker events", () => {
       "s-typed:review-typed",
       "s-typedtag:review-typed",
       "s-verbwins:merge-cmd",
+      "s-verifydash:gate-campaign",
+      "s-verifydash:gate-split-check",
+      "s-verifydash:gate-verify",
     ]);
     const one = (uuid: string, kind: string) =>
       ship.find((e) => e.uuid === uuid && e.kind === kind)!;
@@ -302,6 +314,62 @@ describe("pipeline marker events", () => {
     // insert-if-absent idempotent.
     expect(new Set(line.map((e) => e.seq)).size).toBe(1);
     expect(line.find((e) => e.kind === "gate-campaign")!.prNumber).toBe(4);
+  });
+
+  test("the closing gate carries the same clauses — the PR-per-session form", () => {
+    // The dominant campaign shape since 2026-08 is ONE combined line at the
+    // merge, and it joins its clauses with em dashes as often as semicolons.
+    // Before CLOSING_INLINE_CLAUSES the em-dash form of a fully compliant
+    // closing gate recorded neither its split check nor its verify.
+    const line = inSession("p_ship").filter((e) => e.uuid === "s-closingdash");
+    expect(line.map((e) => e.kind).sort()).toEqual([
+      "gate-closing",
+      "gate-split-check",
+      "gate-verify",
+    ]);
+  });
+
+  test("the review floor carries the verify clause — the ad-hoc one-line form", () => {
+    const line = inSession("p_ship").filter((e) => e.uuid === "s-floordash");
+    expect(line.map((e) => e.kind).sort()).toEqual([
+      "gate-review-floor",
+      "gate-verify",
+    ]);
+  });
+
+  test("a curly-quoted rule paste inside a campaign line mints no verify", () => {
+    // `quoteOpenBefore` counted only straight quotes, and the clause fallback
+    // is what exposed it: “verify pass (fix round N): X findings” inside a real
+    // campaign gate line minted a verify row for a rule being QUOTED. The
+    // split check AFTER the closing ” still mints — the depth is balanced.
+    const line = inSession("p_ship").filter((e) => e.uuid === "s-curly");
+    expect(line.map((e) => e.kind).sort()).toEqual([
+      "gate-campaign",
+      "gate-split-check",
+    ]);
+    // ...and the SPACE-inside-quotes form (`“ verify pass … ”`) is the one
+    // path only `quoteOpenBefore`'s curly-depth counter can refuse — the
+    // prefix class sees a space there, not the quote. This row is what makes
+    // that counter a pinned guard: mutate it away and this fails.
+    const spaced = inSession("p_ship").filter((e) => e.uuid === "s-curlyspace");
+    expect(spaced.map((e) => e.kind).sort()).toEqual([
+      "gate-campaign",
+      "gate-split-check",
+    ]);
+  });
+
+  test("the verify clause survives the em-dash campaign separators", () => {
+    // `LINE_OPEN`'s `[.;!?]` branch reaches a mid-line verify only after a `;`
+    // or a sentence end; real campaign lines also join their clauses with em
+    // dashes and commas, which is what the split check's clause fallback exists
+    // for — and `gate-verify` rides the same list, or the em-dash form of a
+    // fully compliant line records the verify as never run.
+    const line = inSession("p_ship").filter((e) => e.uuid === "s-verifydash");
+    expect(line.map((e) => e.kind).sort()).toEqual([
+      "gate-campaign",
+      "gate-split-check",
+      "gate-verify",
+    ]);
   });
 
   test("a numbered enumeration is a gate line — the closing gate is one by spec", () => {
@@ -996,6 +1064,96 @@ describe("the phrase shapes themselves", () => {
     // stated exemption.
     ["ceremony-check", "Ceremony check: 11 lines of behavior, ~90 of prose.", true],
     ["triviality", "Ceremony check: 11 lines of behavior, ~90 of prose.", false],
+    // The v9 fix-round verify line (skills commit 1feba65): the mandated shape,
+    // its bulleted/bolded/labelled variants, and the stated exemption.
+    ["gate-verify", "verify pass (fix round 2): 3 findings — 2 fixed, 1 landed as-is.", true],
+    ["gate-verify", "- **Verify pass (fix round 1): 0 findings** — clean.", true],
+    ["gate-verify", "Gate: verify pass (fix round 1): 1 finding — fixed, re-verified.", true],
+    ["gate-verify", "Verify pass skipped: pure revert, no new code.", true],
+    // The compressed campaign line carries it MID-line, after the `;` — the
+    // `[.;!?]` branch of LINE_OPEN, the only shape a campaign session writes.
+    [
+      "gate-verify",
+      "campaign gate PR 2/6: reviewed by three opus-finders (empirical); " +
+        "verify pass (fix round 1): 0 findings; split check: 2 PRs / ~3h.",
+      true,
+    ],
+    // ...and the same refusals as every other kind: the paste of the rule text,
+    // the paste-intro label, the blockquote, and prose that merely discusses it.
+    [
+      "gate-verify",
+      'stated in assistant prose as a ledger-parsed line: "verify pass ' +
+        '(fix round N): X findings — <disposition>".',
+      false,
+    ],
+    ["gate-verify", "Note: verify pass (fix round 2): 3 findings", false],
+    ["gate-verify", "> verify pass (fix round 1): 0 findings", false],
+    ["gate-verify", "The verify pass caught three defects in the remedies this round.", false],
+    // The phrase is anchored to the mandate's TOKENS (`(fix round` / `skipped`
+    // after the two words — see `VERIFY_PASS_PHRASE`), and these rows are the
+    // classes that rule exists to refuse. First, `pass` as a PREFIX: each of
+    // these minted off the bare-phrase draft, the password one writing a secret
+    // into the ledger's quote column.
+    ["gate-verify", "Verify password: hunter2-is-the-staging-secret", false],
+    ["gate-verify", "verify passes: all 5 e2e specs green — nothing else to do.", false],
+    ["gate-verify", "Verify passing tests: 412 green.", false],
+    ["gate-verify", "To verify pass/fail: run bun test.", false],
+    ["gate-verify", "We verify pass-through: the proxy forwards the header.", false],
+    // ...an ANNOUNCEMENT is a verify STARTING, not the mandated result line —
+    // 5 of the bare draft's 20 pre-mandate mints, and one verify would write
+    // two rows when its result is stated later. The second draft's literal
+    // `running` lookahead took the four observed strings and nothing else;
+    // the adverb/synonym variants below all minted through it, which is why
+    // the rule is the tokens and not a stoplist.
+    ["gate-verify", "Verify pass running. Status while it works:", false],
+    ["gate-verify", "Fix round pushed; verify pass running on e89eecd — 13 items.", false],
+    ["gate-verify", "Final verify pass is running on the round-2 diff — targeted.", false],
+    ["gate-verify", "Both verify passes running. Status while they work:", false],
+    ["gate-verify", "Verify pass rerunning on the round-2 diff — targeted.", false],
+    ["gate-verify", "Verify pass still running — status while it works:", false],
+    ["gate-verify", "Verify pass kicked off — status:", false],
+    ["gate-verify", "Verify pass, running tally: 3", false],
+    // ...NARRATIVE prose about a verify, dash and all — 5 of the bare draft's
+    // surviving mints were this shape, and a 40-char-budget accident is not a
+    // rule (the earlier "caught three defects" row passed only because its
+    // sentence ran past the budget).
+    ["gate-verify", "The verify pass earned its keep — 3 findings, all real.", false],
+    ["gate-verify", "The verify pass caught the pattern again — brilliant.", false],
+    // ...and the two deliberate fail-to-NULL costs, pinned so they are a
+    // decision and not a surprise: loose result forms without the tokens, and
+    // the pre-mandate combined plural verdict.
+    ["gate-verify", "Verify pass: PASSED — clean.", false],
+    ["gate-verify", "verify pass ran clean — 0 findings.", false],
+    ["gate-verify", "Both verify passes in. Each found new defects — fixing #482.", false],
+    // ...including the comma/bare skip: `skipped` inside the PHRASE means
+    // `PHRASE_TAIL`'s verdict-word alternative can no longer fire for this
+    // kind, so the tail is the mandated colon (or em dash). Stated punctuation
+    // is part of the contract.
+    ["gate-verify", "Verify pass skipped, pure revert.", false],
+    ["gate-verify", "Verify pass skipped.", false],
+    ["gate-verify", "Verify pass skipped — pure revert, no new code.", true],
+    // KNOWN RESIDUALS, pinned as behavior not blessed as intent: an
+    // announcement that itself carries the round tokens mints, and so does an
+    // UNQUOTED restatement of the rule inside a gate line ("Review floor: the
+    // mandate is verify pass (fix round N): X findings for every fix round.")
+    // — the quote guards refuse every quoted spelling, and no shape rule can
+    // tell an unquoted paraphrase from a statement. Zero corpus instances of
+    // either; a stoplist is the literal-chasing trap the token rule replaced —
+    // revisit only if a real false row appears.
+    ["gate-verify", "Verify pass (fix round 2) running — status:", true],
+    // The OTHER skill files' rule-text pastes, verbatim at 1feba65 — only
+    // global/CLAUDE.md's wording was pinned above, and each file quotes the
+    // mandated line its own way.
+    [
+      "gate-verify",
+      '   line: *"verify pass (fix round N): X findings — <disposition>"* — or',
+      false,
+    ],
+    [
+      "gate-verify",
+      '  assistant prose as a ledger-parsed line** — *"verify pass (fix round N):',
+      false,
+    ],
   ];
 
   test.each(GATE_CASES)("gate %s matches %p = %p", (kind, line, expected) => {
