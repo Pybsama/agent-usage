@@ -1067,6 +1067,10 @@ describe("the phrase shapes themselves", () => {
     // The v9 fix-round verify line (skills commit 1feba65): the mandated shape,
     // its bulleted/bolded/labelled variants, and the stated exemption.
     ["gate-verify", "verify pass (fix round 2): 3 findings — 2 fixed, 1 landed as-is.", true],
+    // The 0034145 extension: the red→green tally rides INSIDE the line, in the
+    // quote — the anchor and tail are untouched, which is what "no markers bump
+    // needed" rested on, and this row is what pins that claim.
+    ["gate-verify", "verify pass (fix round 1): 0 findings — red→green 2/2 — clean.", true],
     ["gate-verify", "- **Verify pass (fix round 1): 0 findings** — clean.", true],
     ["gate-verify", "Gate: verify pass (fix round 1): 1 finding — fixed, re-verified.", true],
     ["gate-verify", "Verify pass skipped: pure revert, no new code.", true],
