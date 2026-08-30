@@ -180,15 +180,31 @@ import { normalizeProject } from "./project";
  * v9's own review rounds while v9 was still undeployed (the v7 precedent:
  * changes to an unreleased shape, not a new one) — no ledger anywhere holds a
  * draft-v9 row, so the version is one shape at release.
+ *
+ * 10 — the round-8 audit round (R8-5), one change and again to
+ * `merge-cmd`/`merge-ok`'s REPO (the fourth move; v3 and v8 are the earlier
+ * two): an unquoted `cd ~` / `cd ~/…` before the merge now expands against
+ * the home prefix read off the entry's own project path, so `cd
+ * ~/source/private/claude-usage && gh pr merge 179 …` from a muninn session
+ * keys the row to claude-usage instead of the session's project. One
+ * production row was measured misfiled this way in the round-8 window
+ * (claude-usage #179 as muninn #179). An UNEXPANDABLE unquoted tilde — a
+ * `~user` form, a remainder carrying a quote, or any tilde under a fallback
+ * with no home prefix — CLEARS the winner so far (a later absolute `cd`
+ * still wins) and lands the row on the fallback; a fully QUOTED tilde stays
+ * out entirely, because bash does not expand it and that `cd` fails (see
+ * HOME_PREFIX_RE and `mergeRepo`). Stored v8/v9 rows keep the old repo until
+ * `make backfill-pipeline ARGS="--force --rebuild"`. Phrases untouched —
+ * this bump is entirely tool-side.
  */
-export const PIPELINE_MARKERS_VERSION = 9;
+export const PIPELINE_MARKERS_VERSION = 10;
 
 /**
  * The other end of the contract, pinned to a commit. Grep for this string when a
  * gate phrase changes in claude-skills: it is the one place that says WHICH
  * revision of `global/CLAUDE.md` the phrases below were transcribed from.
  */
-export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ 0034145";
+export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ e4be53b";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1658,7 +1674,32 @@ const GH_REPO_FLAG_RE = /(?:^|\s)(?:-R|--repo)(?:[= ]\s*)['"]?([\w.-]+\/[\w.-]+)
  * cd'd to; 0 commands in either tree have that shape.
  */
 const LEADING_CD_RE =
-  /(?:^|[\n;&|(])[ \t]*cd[ \t]+(?:"(\/[^"]*)"|'(\/[^']*)'|(\/[^\s;&|<>()]*))[ \t]*(?=&&|;|\n|$)/g;
+  /(?:^|[\n;&|(])[ \t]*cd[ \t]+(?:"(\/[^"]*)"|'(\/[^']*)'|(\/[^\s;&|<>()]*)|(~[^\s;&|<>()]*))[ \t]*(?=&&|;|\n|$)/g;
+
+/**
+ * The home prefix a bare-word `cd ~` / `cd ~/…` expands against — read off
+ * the entry's own project path, never guessed (v10). `cd
+ * ~/source/private/claude-usage && gh pr merge 179 …` from a muninn session
+ * filed claude-usage #179 as a muninn merge in the round-8 window: the
+ * absolute-only rule above treated `~` as unnormalizable and fell back to the
+ * session's project. The claim the expansion actually rests on is measured,
+ * not universal: of the 62 tilde-`cd` merge commands in the local corpus
+ * (876 merge-bearing Bash blocks, 2026-08-30), all 62 came from a
+ * home-prefixed cwd — while the project buckets at large also include
+ * `/private/tmp/…` scratchpads, `/private/var/folders/…` and bare
+ * `/Users/<u>` itself, which is why the lookahead accepts a fallback that IS
+ * the home (`(?=\/|$)`; 396 transcripts sit in the `/Users/rune` bucket). A
+ * fallback outside `/Users/<u>`-or-`/home/<u>` leaves `~` unexpandable, and
+ * an unexpandable `~` cd INVALIDATES any earlier absolute `cd` rather than
+ * surviving it: the shell really did leave that directory, so reporting the
+ * earlier repo would be affirmatively wrong where the fallback is merely
+ * uninformed. Only the UNQUOTED spellings participate at all — bash does not
+ * expand a quoted tilde, so `cd "~/x"` FAILS and the merge runs wherever the
+ * session already was: the quoted-tilde alternatives the first cut carried
+ * modeled a cd that never succeeds, and dropping them restores the fallback
+ * (0 of the 62 are quoted; 0 use `$HOME`, which stays out of scope).
+ */
+const HOME_PREFIX_RE = /^\/(?:Users|home)\/[^/]+(?=\/|$)/;
 
 /**
  * Where a merge command was aimed: a GitHub coordinate, or a normalized path.
@@ -1676,10 +1717,31 @@ function mergeRepo(
   const flag = GH_REPO_FLAG_RE.exec(command);
   if (flag) return flag[1]!;
   const before = command.slice(0, at);
+  const home = HOME_PREFIX_RE.exec(fallback)?.[0];
   let path: string | undefined;
   LEADING_CD_RE.lastIndex = 0;
   for (let m = LEADING_CD_RE.exec(before); m; m = LEADING_CD_RE.exec(before)) {
-    path = m[1] ?? m[2] ?? m[3];
+    const tilde = m[4];
+    // Last cd wins, tilde or absolute — and a tilde this extractor cannot
+    // expand CLEARS the previous winner (see HOME_PREFIX_RE). Expandable
+    // means bare `~` (home + "") or `~/` with a QUOTE-FREE remainder —
+    // splicing a raw remainder around bash quoting minted
+    // `/Users/rune/'source'/private/mimir`, a polluted twin of the clean key
+    // (the separator-rule failure class). The quote forms are cleared on
+    // that severity plus their zero measured occurrences, not on a general
+    // principle — `$VAR` and globs still splice, exactly as they do in the
+    // absolute alternatives. `~user` forms match the alternative too and
+    // always take the clear: whether that user exists is unknowable from a
+    // transcript, so both candidate answers are guesses — the clear is
+    // chosen because the fallback is merely uninformed, while keeping the
+    // earlier `cd` is affirmatively wrong exactly when the user does exist.
+    // (Zero organic `~user` or quoted-remainder merge commands — the dated
+    // measurement lives ONCE, in the HOME_PREFIX_RE note; the only such
+    // forms on disk now are this PR's own verify-agent transcripts.)
+    const expandable = tilde != null && /^~(?:\/[^'"]*)?$/.test(tilde);
+    path = tilde
+      ? (expandable && home ? home + tilde.slice(1) : undefined)
+      : (m[1] ?? m[2] ?? m[3]);
   }
   return path ? normalizeProject(path, ctx.isProjectRoot) : fallback;
 }

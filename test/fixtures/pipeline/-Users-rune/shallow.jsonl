@@ -1,0 +1,1 @@
+{"type":"assistant","cwd":"/Users/rune","sessionId":"p_shallow","uuid":"s-shallowhome","timestamp":"2026-08-30T10:00:00.000Z","message":{"role":"assistant","id":"m_shallowhome","content":[{"type":"tool_use","id":"tu_shallowhome","name":"Bash","input":{"command":"cd ~/source/private/mimir && gh pr merge 10 --squash --subject \"s\" --body \"b\""}}]}}

@@ -115,6 +115,12 @@ describe("pipeline marker events", () => {
       "s-skill:campaign-skill",
       "s-skilltyped:campaign-skill",
       "s-squash:squash-composed",
+      "s-tilde:merge-cmd",
+      "s-tildebare:merge-cmd",
+      "s-tildequoted:merge-cmd",
+      "s-tildequotedafter:merge-cmd",
+      "s-tildequotedrest:merge-cmd",
+      "s-tildeuser:merge-cmd",
       "s-typed:review-typed",
       "s-typedtag:review-typed",
       "s-verbwins:merge-cmd",
@@ -196,6 +202,71 @@ describe("pipeline marker events", () => {
       toolUseId: "tu_semi",
     });
     expect(one("s-semi", "merge-cmd").repo).toBe(one("s-block", "merge-cmd").repo);
+    // ...and the TILDE spelling of the same `cd` keys to the same repo too
+    // (R8-5): `cd ~/source/private/claude-usage && gh pr merge 179 …` from a
+    // muninn session filed claude-usage #179 as a muninn merge in the round-8
+    // window — `LEADING_CD_RE` was absolute-paths-only, so the `~` form fell
+    // through to the session's own project. `~` IS normalizable here: the home
+    // prefix is read off the entry's own project path (the fallback), not
+    // guessed — see `mergeRepo`.
+    expect(one("s-tilde", "merge-cmd")).toMatchObject({
+      prNumber: 7,
+      repo: MIMIR,
+      toolUseId: "tu_tilde",
+    });
+    // A BARE `cd ~` is the same principle with an empty rest: the shell went
+    // home, so the row keys to home — not to the absolute `cd` before it.
+    // Fix-round 1: the first cut matched only `~/…`, so bare `~` silently
+    // survived an earlier `cd` the shell had already left.
+    expect(one("s-tildebare", "merge-cmd")).toMatchObject({
+      prNumber: 4,
+      repo: "/Users/rune",
+      toolUseId: "tu_tildebare",
+    });
+    // A QUOTED tilde is NOT expanded by bash — `cd "~/x"` fails and the merge
+    // really runs wherever the session already was — so the extractor must NOT
+    // read it as a repo. Fix-round 1: the first cut modeled the quoted
+    // spellings as expandable, keying a row to a directory no shell entered.
+    expect(one("s-tildequoted", "merge-cmd")).toMatchObject({
+      prNumber: 8,
+      repo: CU,
+      toolUseId: "tu_tildequoted",
+    });
+    // ...and a quoted tilde AFTER an absolute `cd` keeps the absolute one:
+    // the quoted `cd` fails, so the shell is still standing in the first
+    // directory. This is the case that separates "quoted tilde matches no
+    // alternative" (correct) from "quoted tilde matches and clears" — a
+    // mutant that re-adds the quoted group without wiring it survives the
+    // fallback-only fixture above but dies here.
+    expect(one("s-tildequotedafter", "merge-cmd")).toMatchObject({
+      prNumber: 9,
+      repo: MIMIR,
+      toolUseId: "tu_tildequotedafter",
+    });
+    // `cd ~user/…` is a tilde word this extractor can NEVER expand (whether
+    // the user exists is unknowable from a transcript), so it takes the
+    // unexpandable-tilde rule: it CLEARS the earlier absolute `cd` and the
+    // row lands on the fallback — never on a fabricated `/Users/<u><user>`
+    // splice, and never on the directory the shell already left. Fix-round 2:
+    // the first cut matched no alternative here, silently keeping the
+    // earlier `cd`, and the tilde/tilde-user boundary was a surviving mutant.
+    expect(one("s-tildeuser", "merge-cmd")).toMatchObject({
+      prNumber: 23,
+      repo: CU,
+      toolUseId: "tu_tildeuser",
+    });
+    // An expandable tilde remainder must be QUOTE-FREE (fix-round 3's class
+    // rule): `cd ~/'source'/private/mimir` really enters the clean directory,
+    // but splicing the raw remainder minted the quote-polluted key
+    // `/Users/rune/'source'/private/mimir` — a distinct twin of the clean
+    // repo in every ledger group-by, the exact class the separator rule
+    // exists for. Stripping bash quoting is not this extractor's job, so the
+    // quoted-remainder forms take the unexpandable clear instead.
+    expect(one("s-tildequotedrest", "merge-cmd")).toMatchObject({
+      prNumber: 31,
+      repo: CU,
+      toolUseId: "tu_tildequotedrest",
+    });
     // The PR under review lives in the launch PROMPT and nowhere else — the
     // description `agent_links` stores is capped at 80 chars and says
     // "review:correctness".
@@ -215,6 +286,36 @@ describe("pipeline marker events", () => {
     expect(one("s-squash", "squash-composed")).toMatchObject({
       prNumber: 114,
       quote: "Record what the shipping pipeline did (#114)",
+    });
+  });
+
+  test("tilde expansion reads its home off the entry's own project", () => {
+    // The two edges of HOME_PREFIX_RE, each in its own fixture session
+    // (fix-round 1 of the v10 change; both pins came from the review's
+    // surviving mutations M2 and M3).
+    //
+    // A SHALLOW home project: the session's project is exactly `/Users/rune`
+    // (396 real transcript files sit in that bucket). The first cut's
+    // lookahead demanded a component after the username, so exactly this
+    // fallback yielded no home and the misattribution v10 exists to fix
+    // stayed unfixed.
+    const shallow = inSession("p_shallow");
+    expect(keysOf(shallow)).toEqual(["s-shallowhome:merge-cmd"]);
+    expect(shallow[0]!).toMatchObject({
+      prNumber: 10,
+      repo: MIMIR,
+      toolUseId: "tu_shallowhome",
+    });
+    // A NON-HOME project root: `/opt/work/repo` carries no `/Users|/home`
+    // prefix, so the `cd ~/…` is unexpandable — and it CLEARS the absolute
+    // `cd` before it (the shell really did leave that directory), landing the
+    // row on the fallback rather than on a repo the merge never ran in.
+    const optwork = inSession("p_optwork");
+    expect(keysOf(optwork)).toEqual(["s-noclearhome:merge-cmd"]);
+    expect(optwork[0]!).toMatchObject({
+      prNumber: 5,
+      repo: "/opt/work/repo",
+      toolUseId: "tu_noclearhome",
     });
   });
 
