@@ -1,0 +1,599 @@
+// Read-only reader for opencode's own SQLite store (`~/.local/share/opencode/
+// opencode.db`), producing the same `UsageRow`s the Claude JSONL parser
+// produces — one row per assistant message, tagged `provider: "opencode"`.
+//
+// UNLIKE `codex-ingest.ts`, which owns its own tables, this module owns NO
+// storage. It reads and returns rows; deciding what to do with them (and
+// persisting the watermark) is the ingest wiring's job. That split is
+// deliberate for this PR: `SqliteStore.upsert` still REFUSES a row whose
+// provider is not `claude` (see the provider guard there), so the only thing
+// that can consume these rows today is a test.
+//
+// WHY A READER AND NOT A COPY OF THE FILE WALK. opencode's transcripts are not
+// files; they are rows in a live, WAL-mode SQLite database that opencode may be
+// writing to right now. So there is no mtime/size cursor to keep and no
+// directory to walk. The incremental unit is `message.time_updated`, a
+// millisecond clock, and the whole cursor is one integer.
+//
+// `time_updated` IS NOT A COMMIT CLOCK, which is the whole reason
+// `OPENCODE_WATERMARK_OVERLAP_MS` exists below. Measured on the live database
+// 2026-08-31: for 5532 of 5723 assistant rows it equals the blob's own
+// `time.completed` exactly or within 1 ms — a timestamp the writer captures when
+// the model finishes, not when SQLite commits — and 189 of the remaining 191
+// carry a single bulk stamp (1772440973445, shared by 257 rows of both roles) up
+// to 38.8 days away from their own `time.completed`. The last two are not on that
+// stamp or on any other shared one; they simply sit 2 ms past their own
+// `time.completed`. A value stamped before the write,
+// and a bulk rewrite that puts hundreds of rows on ONE millisecond, are both
+// ways a row can become visible already at or behind the watermark a previous
+// pass took.
+//
+// OPENCODE IS LOCAL-ONLY BY RULING. This database exists on the machine that
+// ran opencode and is never synced to the dashboard host, so `host` is a
+// parameter (the ingesting machine's label) rather than something derived from
+// a remote root, and `isProjectRoot` can safely be the real filesystem
+// predicate: the repositories these rows name are on THIS disk.
+
+import { Database } from "bun:sqlite";
+import { homedir } from "node:os";
+import { isAbsolute } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { UsageRow } from "./parse";
+import { gitProjectRoot, normalizeProject, type IsProjectRoot } from "./project";
+
+/** `messages.provider` value every row this reader emits carries. */
+export const OPENCODE_PROVIDER = "opencode";
+
+/**
+ * How far BEHIND the caller's watermark the incremental read actually starts.
+ *
+ * The naive cursor (`time_updated > since`, with `since` the previous pass's
+ * whole-table `MAX`) drops two classes of row permanently, both because
+ * `time_updated` is a content timestamp rather than a commit clock (see the
+ * header):
+ *
+ *   a. TIES. A row written after the snapshot that lands on exactly the
+ *      watermark millisecond is `> since`-excluded forever. Not hypothetical:
+ *      the live database has five shared `time_updated` values, one of them
+ *      shared by 257 rows — an opencode schema migration stamped every row it
+ *      touched with a single millisecond. A migration running between two ingest
+ *      passes would put hundreds of rows on the boundary at once.
+ *   b. LATE COMMITS WITH AN EARLIER STAMP. `time_updated` is captured when the
+ *      model finishes; the row reaches the database afterwards, and the
+ *      whole-table `MAX` may already have been moved past it by another
+ *      session's row. That row is then behind the watermark before it is ever
+ *      visible.
+ *
+ * Re-emission is free — the downstream upsert dedups on
+ * `(message_id, request_id)` — so the fix is to re-read a fixed window rather
+ * than to make the cursor cleverer. An hour is the smallest window that covers
+ * a whole assistant turn (the gap between `time.completed` and the commit) with
+ * room to spare, and it is cheap: measured on the live database, a caught-up
+ * read with this overlap re-emits 10 of 5723 assistant rows (6 h would re-emit
+ * 213, 24 h would re-emit 583).
+ *
+ * It does NOT cover the 38-day migration stamp, and cannot: no finite overlap
+ * does. A bulk rewrite of historical rows is a full-re-read event, which is the
+ * wiring PR's problem, not the cursor's.
+ */
+export const OPENCODE_WATERMARK_OVERLAP_MS = 60 * 60 * 1000;
+
+/**
+ * Project key for an opencode row that cannot be attributed to a real
+ * repository — deliberately NOT a path.
+ *
+ * ~1% of the assistant messages in the live database carry `path.root === "/"`
+ * (opencode's "no project detected" spelling). Neither of the two honest-looking
+ * fallbacks is acceptable:
+ *
+ *   - `"/"` itself would render as an empty label and sort next to nothing;
+ *   - the session's own directory, when it is the user's home directory or any
+ *     other non-repository, MANUFACTURES a project that the Claude side has
+ *     never had a row under, and it would silently swallow every unattributed
+ *     session into one plausible-looking bucket.
+ *
+ * The dollars still have to be visible, so they land here instead: a key that
+ * cannot be mistaken for a directory (no leading slash, a colon in it), is
+ * stable, and says what it means. `projectLabel` renders it verbatim because it
+ * has no `/` to split on.
+ */
+export const OPENCODE_UNATTRIBUTED_PROJECT = "opencode:unattributed";
+
+/**
+ * `source_file` for every emitted row: the absolute path of the opencode
+ * database itself.
+ *
+ * `SqliteStore.assertStorableKey` demands an ABSOLUTE key on any store that was
+ * given a path base, so a relative marker would make PR 3's upsert throw. The
+ * db path is both absolute and true — it is the file the row came from — which
+ * is worth more than a prettier synthetic marker. It is not a JSONL file, so
+ * nothing that tries to re-read it as a transcript will find lines; that is
+ * correct, because there is no per-session transcript file to point at.
+ */
+export function opencodeSourceFile(dbPath: string): string {
+  return dbPath;
+}
+
+/**
+ * Open opencode's database READ-ONLY.
+ *
+ * The one place the read-only decision is spelled, so that it is a property of
+ * the reader a test can hold rather than a string literal repeated at the call
+ * site. This is somebody else's live database, opened while its owner may be
+ * mid-write; a read-only handle is the only thing that makes a bug in here
+ * incapable of damaging it.
+ *
+ * `pathToFileURL`, NOT string interpolation. A `file:` URI is a URI: in
+ * `file:/some/db#1?mode=ro` the `#` starts a fragment, so SQLite would silently
+ * open `/some/db` — a DIFFERENT, truncated path — with `mode=ro` never applied,
+ * and `%` would be read as a percent-escape. Both characters are legal in a
+ * macOS path. `pathToFileURL` percent-encodes them.
+ *
+ * WAL SIDECARS. A read-only open of a WAL database needs its `-wal`/`-shm`
+ * companions to be present and readable; without them SQLite fails with a bare
+ * "unable to open database file" that names nothing. Rethrowing with the path
+ * and the reason is the whole handling this PR does — deciding when to retry, or
+ * to fall back to `immutable=1`, belongs to the wiring PR that owns the cadence.
+ */
+export function openOpencodeDb(dbPath: string): Database {
+  const uri = `${pathToFileURL(dbPath).href}?mode=ro`;
+  let db: Database | null = null;
+  try {
+    db = new Database(uri);
+    // `bun:sqlite` OPENS LAZILY (measured): the constructor returns a handle for
+    // a database that has not been touched, and the failure arrives at the first
+    // statement instead. Without forcing it here, every open error would escape
+    // this catch and reach the caller as a bare "unable to open database file".
+    db.exec("SELECT 1");
+    return db;
+  } catch (err) {
+    try {
+      db?.close();
+    } catch {
+      /* nothing was open to close */
+    }
+    throw new Error(
+      `cannot open the opencode database read-only at ${dbPath}: ` +
+        `${err instanceof Error ? err.message : String(err)} — a read-only open of a WAL ` +
+        `database requires its -wal/-shm sidecars; is opencode's database present and readable?`,
+      { cause: err },
+    );
+  }
+}
+
+export interface OpencodeReadOptions {
+  /** Host label for the emitted rows — the machine that ran opencode. */
+  host: string;
+  /**
+   * Watermark from the previous read. Messages with
+   * `time_updated > sinceTimeUpdated - OPENCODE_WATERMARK_OVERLAP_MS` are
+   * emitted — the overlap is deliberate and its reasoning is on that constant.
+   * Omit for a full read.
+   */
+  sinceTimeUpdated?: number;
+  /**
+   * Project-root predicate, injected for testability. Defaults to
+   * `gitProjectRoot` (a directory containing a `.git` entry) — the same
+   * predicate the local Claude scan uses, which is what makes an opencode row
+   * and a Claude row in the same repository land on the same key. Note that
+   * `existsSync` accepts a `.git` FILE, so a sibling git worktree
+   * (`<repo>-claude`) keys as ITSELF, exactly as it does on the Claude side.
+   */
+  isProjectRoot?: IsProjectRoot;
+}
+
+/**
+ * Title of a root session, as opencode's model wrote it.
+ *
+ * EXPOSED BUT NOT WRITTEN, and the distinction is a ruling worth recording:
+ * `SqliteStore.upsertSessionMeta` is an `INSERT OR IGNORE`, so the FIRST title
+ * a session is seen with wins forever. opencode rewrites a session's title as
+ * the conversation develops, so an ingest that runs on a cadence would freeze
+ * whatever title happened to exist on the first pass. PR 3 must either write
+ * these through an `ON CONFLICT DO UPDATE` variant or accept the freeze
+ * explicitly; this reader only makes the current titles available so that
+ * choice is a choice.
+ */
+export interface OpencodeSessionTitle {
+  /** Root session id — the same value the emitted rows carry as `sessionId`. */
+  sessionId: string;
+  title: string;
+}
+
+export interface OpencodeReadResult {
+  /** Assistant-message rows, ascending by `time_updated`. */
+  rows: UsageRow[];
+  /**
+   * `MAX(message.time_updated)` as of this read — the value to pass back as
+   * `sinceTimeUpdated` next time. Never moves backwards past the watermark it
+   * was given, so an empty read is a no-op rather than a rewind.
+   *
+   * OVER THE WHOLE TABLE, user rows included, and therefore often AHEAD of the
+   * newest row this read emitted. (Measured on the live database: the newest
+   * message was a `user` row at 1788183742914 while the newest assistant row was
+   * 1788183742814.) Every row present in the snapshot has `time_updated <= MAX`,
+   * so advancing to the MAX can only skip rows this read already returned —
+   * rows written LATER are what `OPENCODE_WATERMARK_OVERLAP_MS` covers, and it
+   * is the reason a whole-table MAX is safe to keep rather than something to
+   * work around here. Taking the max over the EMITTED rows instead would re-read
+   * the tail of the table on every pass forever.
+   */
+  watermark: number;
+  /** Titles of the root sessions the emitted rows attribute to. */
+  titles: OpencodeSessionTitle[];
+}
+
+interface SessionRow {
+  id: string;
+  parent_id: string | null;
+  directory: string;
+  title: string;
+}
+
+interface MessageRow {
+  id: string;
+  session_id: string;
+  time_created: number;
+  time_updated: number;
+  data: string;
+}
+
+/**
+ * Normalize a model id for the price table: `claude-opus-4.8` -> `claude-opus-4-8`.
+ *
+ * THE REASON THIS MODULE EXISTS AT ALL. `PRICING` is keyed dash-only, and
+ * `priceForModel` resolves by exact match then longest PREFIX — so a dotted id
+ * matches no key at all and its tokens fall into the `<unknown>` bucket. The
+ * live database has 835 messages on `claude-opus-4.8` and 4 on
+ * `claude-opus-4.8-fast`; unnormalized, that is real Opus spend rendered as
+ * "unknown model".
+ *
+ * Applied UNIFORMLY, never conditionally on the id looking like a Claude model:
+ * `gpt-5.2-codex` becoming `gpt-5-2-codex` and `qwen3.6:35b-a3b-mlx-bf16`
+ * becoming `qwen3-6:35b-a3b-mlx-bf16` changes nothing that matters — neither is
+ * in the price table under either spelling, both legitimately price at $0, and
+ * a special case keyed on "starts with claude-" would be a second, silently
+ * diverging notion of which ids are Claude's.
+ */
+export function normalizeOpencodeModel(modelId: string): string {
+  return modelId.replaceAll(".", "-");
+}
+
+/**
+ * The project root `dir` belongs to, or null when no ancestor is one.
+ *
+ * Used ONLY for class B above. `normalizeProject` cannot answer this on its own:
+ * when it finds no root it falls back to the (worktree-stripped) input, which is
+ * the right answer for a Claude `cwd` and for class A — a session started in a
+ * scratch directory should group under that directory — but the wrong one for a
+ * class-B candidate, where the same fallback is how the home directory would
+ * become a project key for a session opencode itself could not attribute.
+ * Re-testing the result with the same predicate separates "found a root" from
+ * "gave up", and keeps the ROOT-FINDING logic itself in exactly one place.
+ */
+function projectRootOrNull(dir: string, isProjectRoot: IsProjectRoot): string | null {
+  if (!dir || !isAbsolute(dir) || dir === "/") return null;
+  const p = normalizeProject(dir, isProjectRoot);
+  return isProjectRoot(p) ? p : null;
+}
+
+/**
+ * Project key for one message. Exported so the precedence is testable without
+ * routing every case through a fixture row.
+ *
+ * TWO CLASSES, and the split is `path.root === "/"` — opencode's "no project
+ * detected" spelling — not a judgement about whether the directory looks like a
+ * repository:
+ *
+ *   A. `path.root` absolute and not `/`: `normalizeProject` WITH ITS NATURAL
+ *      FALLBACK, exactly as the Claude ingest keys a `cwd`. So a session run in
+ *      a genuine non-repository directory keys as that directory, and the two
+ *      providers land on the same key for the same directory — with ONE traded
+ *      exception: `attributableProject` sentinels a key equal to `$HOME`, where
+ *      the Claude ingest keys it as `$HOME` (12 production rows do). That is
+ *      acceptance 11 deliberately outranking exact parity; a user whose home
+ *      directory is itself a git repository loses that attribution too. Re-testing the
+ *      result and sentinelling a miss — which is what this function used to do —
+ *      is stricter than the Claude side and therefore DIVERGES from it: measured
+ *      2026-08-31, production's Claude rows carry 61 project keys that are not
+ *      git roots, covering 6095 rows (a skills directory at 29 rows, agent
+ *      scratch directories, `/private/tmp` at 145). Those are real projects on
+ *      the dashboard today; an opencode session in one of them must not sentinel.
+ *
+ *   B. `path.root === "/"` (or absent): there is no root to key by, so the
+ *      session's own `directory` is consulted — but only when a real project
+ *      root is found at or above it, since the fallback here would be the home
+ *      directory or another non-repository that MANUFACTURES a project. 3 of the
+ *      69 such rows in the live database were started inside a real repository
+ *      and are attributed properly; the other 66 reach the sentinel.
+ *
+ * BOTH CLASSES END IN `attributableProject`, which is where the promise
+ * acceptance 11 makes is actually kept. Class A's natural fallback is exactly
+ * what makes that guard load-bearing rather than decorative: `path.root = $HOME`
+ * is absolute and is not `/`, so without it a session opencode DID attribute —
+ * to the home directory — keys as `$HOME`, which is the same
+ * one-plausible-looking-bucket outcome class B withholds its fallback to avoid.
+ */
+export function opencodeProjectKey(
+  pathRoot: string | null,
+  sessionDirectory: string | null,
+  isProjectRoot: IsProjectRoot,
+): string {
+  if (pathRoot && isAbsolute(pathRoot) && pathRoot !== "/") {
+    return attributableProject(normalizeProject(pathRoot, isProjectRoot));
+  }
+  const found = sessionDirectory ? projectRootOrNull(sessionDirectory, isProjectRoot) : null;
+  return attributableProject(found ?? OPENCODE_UNATTRIBUTED_PROJECT);
+}
+
+/**
+ * Read once: the ingesting process's home directory cannot change under it, and
+ * this runs per row.
+ */
+const HOME_DIR = homedir();
+
+/**
+ * The three keys no row may carry, whatever produced them.
+ *
+ *   - `""` — `normalizeProject("//")` and `normalizeProject("/.claude/worktrees/x")`
+ *     both reduce to it (a trailing slash stripped, a worktree prefix stripped,
+ *     nothing left); it would render as a blank row.
+ *   - `HOME_DIR` — reachable through BOTH classes: a class-A `path.root` of
+ *     `$HOME`, and a class-B session directory under a `$HOME` the predicate
+ *     accepts as a root. Compared against `os.homedir()` rather than a shape
+ *     like `/Users/<segment>`, which is wrong on Linux and wrong for any
+ *     non-standard home. NOT a "looks like a home directory" rule: a
+ *     SUBdirectory of `$HOME` keys as itself, exactly as production's Claude
+ *     ingest keys such a `cwd`.
+ *   - `"/"` — REACHABLE, and therefore load-bearing. The call-site guards
+ *     exclude `/` as an input, not as a result: `stripWorktree` strips a
+ *     worktree suffix with a greedy prefix capture, so an input like
+ *     `//.claude/worktrees/x` normalizes to `/` itself (measured; the round-2
+ *     verify pass proved dropping this member is test-distinguishable through
+ *     both classes). The pin test for this member is a named follow-up in the
+ *     PR body.
+ */
+function attributableProject(key: string): string {
+  if (!key || key === "/" || key === HOME_DIR) return OPENCODE_UNATTRIBUTED_PROJECT;
+  return key;
+}
+
+/**
+ * Walk `parent_id` to the top-most session, defensively.
+ *
+ * WHY THE ROOT AND NOT `message.session_id`. An opencode subagent is a separate
+ * row in `session`, where a Claude subagent shares its parent's session id and
+ * is distinguished only by a non-null `agent_id`. Carrying the child's own id
+ * through as `sessionId` therefore leaves the dashboard's delegation views
+ * unable to join a subagent's spend to the session that launched it — measured
+ * in the prototype as $94 landing in `delegationByModel`'s UNATTRIBUTED_PARENT
+ * bucket. The visible consequence, which is correct and must not be "fixed", is
+ * that the session list shows one row per ROOT, not one per opencode session.
+ *
+ * Measured depth in the live database today is exactly 1 (77 roots, 122
+ * children, 0 grandchildren, 0 cycles). The visited set and the loop are for the
+ * schema, not for the data: `session.parent_id` is a self-referencing column with
+ * nothing stopping a cycle, and an ingest that hangs is worse than one that
+ * attributes a cyclic chain arbitrarily.
+ *
+ * WHAT THE VISITED SET ACTUALLY DOES, stated exactly because "attributes the
+ * chain to wherever it entered" would be wrong: the walk stops on the LAST
+ * session before the repeat, so a two-session cycle A<->B resolves A to B and B
+ * to A — two mutual "roots", not one. That is termination, not attribution: a
+ * cyclic chain has no root to find, and any answer is arbitrary. Since no cycle
+ * exists in the data, making the answer canonical would be untestable ceremony;
+ * the guarantee worth having is only that the loop ends.
+ */
+function rootSessionId(sessionId: string, byId: Map<string, SessionRow>): string {
+  const seen = new Set<string>([sessionId]);
+  let cur = sessionId;
+  for (;;) {
+    const parent = byId.get(cur)?.parent_id;
+    if (!parent || seen.has(parent) || !byId.has(parent)) return cur;
+    seen.add(parent);
+    cur = parent;
+  }
+}
+
+function str(v: unknown): string | null {
+  return typeof v === "string" && v ? v : null;
+}
+
+function num(v: unknown): number {
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+/**
+ * Bounds on an epoch-millisecond value this reader will turn into a timestamp.
+ *
+ * `new Date(x).toISOString()` THROWS a RangeError for any |x| > 8.64e15, and
+ * `typeof x === "number"` does not exclude `Infinity`, `NaN`, or `1e21`. One
+ * such value in a blob we do not own would abort the entire read — the opposite
+ * of the skip-don't-throw policy the `JSON.parse` guard already states.
+ *
+ * The window is deliberately much tighter than `Date`'s: an opencode message
+ * dated outside 2000..2100 is not a timestamp this dashboard can use, whether it
+ * throws or not. A year-5138 row would sort past every real row and stretch every
+ * date axis it landed on.
+ */
+const MIN_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+const MAX_TIMESTAMP_MS = Date.UTC(2100, 0, 1);
+
+function timestampMs(v: unknown): number | null {
+  return typeof v === "number" &&
+    Number.isFinite(v) &&
+    v >= MIN_TIMESTAMP_MS &&
+    v <= MAX_TIMESTAMP_MS
+    ? v
+    : null;
+}
+
+/**
+ * Read opencode usage rows out of `dbPath`.
+ *
+ * OPENED READ-ONLY through `openOpencodeDb` — see there for why the URI is
+ * built rather than interpolated, and what a missing WAL sidecar reports.
+ * (Verified against the live WAL database with opencode running; a
+ * `CREATE TABLE` on that handle fails with "attempt to write a readonly
+ * database", which `test/opencode-ingest.test.ts` pins THROUGH THE HELPER.)
+ *
+ * The two queries run inside one deferred transaction so the watermark and the
+ * rows come from the SAME snapshot. Without it a message written between the
+ * row query and the `MAX` query would be skipped forever: the watermark would
+ * already cover it.
+ */
+export function readOpencodeUsage(
+  dbPath: string,
+  opts: OpencodeReadOptions,
+): OpencodeReadResult {
+  const isProjectRoot = opts.isProjectRoot ?? gitProjectRoot;
+  const since = opts.sinceTimeUpdated ?? 0;
+  // NOT clamped at 0, and the clamp that used to be here was neither cosmetic
+  // nor harmless. On a FULL read (`since = 0`) `Math.max(0, since - OVERLAP)`
+  // makes the cursor `time_updated > 0`, which silently drops any row stamped 0
+  // — a value the column's NOT NULL integer type permits and a writer can
+  // produce, and one whose row still carries a usable `time.created`. Unclamped,
+  // the same read asks `> -3600000` and returns it. Nothing else changes: SQLite
+  // compares a negative cursor exactly as it compares a positive one.
+  const effectiveSince = since - OPENCODE_WATERMARK_OVERLAP_MS;
+  const sourceFile = opencodeSourceFile(dbPath);
+
+  const db = openOpencodeDb(dbPath);
+  let sessions: SessionRow[];
+  let messages: MessageRow[];
+  let maxUpdated: number;
+  try {
+    db.exec("BEGIN DEFERRED");
+    try {
+      sessions = db
+        .query("SELECT id, parent_id, directory, title FROM session")
+        .all() as SessionRow[];
+      // ROLE LIVES IN THE BLOB, not in a column: `message` has no `role`, and
+      // ~8% of its rows are `role: "user"` entries that carry no top-level
+      // `modelID`, no `path` and no `tokens`. `messages.model` and
+      // `messages.project` are NOT NULL, so those rows have nothing to become —
+      // they are prompts, not billable events. Filtering in SQL rather than in
+      // the loop also keeps the blobs of 467 user messages out of memory.
+      //
+      // THE `CASE` IS THE MALFORMED-BLOB GUARD, and it is not interchangeable
+      // with `json_valid(data) AND json_extract(...)`. SQLite's `json_extract`
+      // RAISES "malformed JSON" rather than returning NULL (measured), so one
+      // truncated blob in a database we do not own would abort every future
+      // read — and the `JSON.parse` guard below could never see it, because the
+      // read dies in SQL. A leading `json_valid` term only helps if the planner
+      // keeps the AND terms in written order, which it does not promise;
+      // substituting `'{}'` inside a `CASE` is short-circuiting by construction,
+      // and `json_extract('{}', '$.role')` is NULL, so the row is filtered out.
+      messages = db
+        .query(
+          `SELECT id, session_id, time_created, time_updated, data
+             FROM message
+            WHERE json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,
+                               '$.role') = 'assistant'
+              AND time_updated > ?
+            ORDER BY time_updated, id`,
+        )
+        .all(effectiveSince) as MessageRow[];
+      maxUpdated =
+        (db.query("SELECT MAX(time_updated) AS m FROM message").get() as {
+          m: number | null;
+        }).m ?? 0;
+    } finally {
+      // ROLLBACK, not COMMIT: nothing in here writes, so the two leave the same
+      // state behind and no test can distinguish the substitution. That is the
+      // only part that was enumerated. The `catch` is a SEPARATE claim and is
+      // not: it is here because this runs in a `finally`, where an exception
+      // raised now would REPLACE the body's, and observing it would need a
+      // ROLLBACK that throws — untested rather than proven untestable, and the
+      // same goes for dropping the statement entirely.
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        /* the transaction is already gone; the body's error, if any, wins */
+      }
+    }
+  } finally {
+    db.close();
+  }
+
+  const byId = new Map<string, SessionRow>(sessions.map((s) => [s.id, s]));
+
+  const rows: UsageRow[] = [];
+  const titleIds = new Set<string>();
+  for (const m of messages) {
+    let data: any;
+    try {
+      data = JSON.parse(m.data);
+    } catch {
+      // A row whose blob does not parse carries no tokens we could attribute.
+      // Skipping it loses nothing; throwing would stop the whole read over one
+      // corrupt row in a database we do not own.
+      continue;
+    }
+    const modelId = str(data?.modelID);
+    if (!modelId) continue;
+
+    const session = byId.get(m.session_id);
+    const root = rootSessionId(m.session_id, byId);
+    // agent_id mirrors the Claude side's meaning — "this row belongs to a
+    // subagent of the session it is filed under" — which for opencode is
+    // exactly "the message's own session is not the root".
+    const agentId = root === m.session_id ? null : m.session_id;
+
+    const tokens = data?.tokens ?? {};
+    const cache = tokens?.cache ?? {};
+    // The blob's own `time.created` wins over the column: it is what opencode
+    // renders, and the column is a copy the writer sets independently. Both go
+    // through `timestampMs`, so an out-of-range blob value falls back to the
+    // column instead of aborting the read, and a row whose BOTH stamps are
+    // unusable is skipped — the same skip-don't-throw policy as `JSON.parse`.
+    const created = timestampMs(data?.time?.created) ?? timestampMs(m.time_created);
+    if (created === null) continue;
+
+    // opencode has no per-request identifier; the store writes '' for null.
+    const requestId: string | null = null;
+
+    rows.push({
+      // Same spelling as `parseLine`'s, so the two producers cannot drift into
+      // two dedup namespaces. opencode ASSISTANT ids — the only ones this reader
+      // emits — are all 30 chars (`msg_` + 26), where production Claude ids are
+      // all 28 (`msg_` + 24), so no key can collide today. Stated for assistant
+      // ids only, and measured: opencode's USER rows are not uniformly 30 (458
+      // are, 9 are 26, 1 is 25), so "all opencode ids are 30" would be false. A
+      // length invariant nothing enforces either way, which is why putting the
+      // provider in the primary key is a follow-up.
+      dedupKey: `${m.id} ${requestId ?? ""}`,
+      messageId: m.id,
+      requestId,
+      timestamp: new Date(created).toISOString(),
+      model: normalizeOpencodeModel(modelId),
+      project: opencodeProjectKey(
+        str(data?.path?.root),
+        session ? str(session.directory) : null,
+        isProjectRoot,
+      ),
+      host: opts.host,
+      sessionId: root,
+      sourceFile,
+      input: num(tokens?.input),
+      output: num(tokens?.output),
+      cacheRead: num(cache?.read),
+      // opencode reports ONE cache-write number with no TTL attached, and
+      // everything it talks to writes 5-minute caches; 1h stays 0 rather than
+      // guessing a multiplier that would silently inflate cost by 1.6x.
+      cacheWrite5m: num(cache?.write),
+      cacheWrite1h: 0,
+      agentId,
+      provider: OPENCODE_PROVIDER,
+    });
+    titleIds.add(root);
+  }
+
+  const titles: OpencodeSessionTitle[] = [];
+  for (const id of titleIds) {
+    const s = byId.get(id);
+    if (s?.title) titles.push({ sessionId: id, title: s.title });
+  }
+
+  return { rows, watermark: Math.max(since, maxUpdated), titles };
+}

@@ -159,8 +159,9 @@ The detail lives under [`docs/`](./docs); this README is the map.
   template literal interpolated into `server.ts`'s `<style>` tag),
   `webclient.ts` (browser entry, bundled to `/app.js`),
   `parse.ts`/`scan.ts`/`transcripts.ts` (Claude ingest),
-  `codex-ingest.ts` (Codex rollout ingest), `pricing.ts`
-  (static price table — **edit prices here**).
+  `codex-ingest.ts` (Codex rollout ingest),
+  `opencode-ingest.ts` (read-only reader for opencode's own SQLite store),
+  `pricing.ts` (static price table — **edit prices here**).
 - `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hook events) + `*.ts` one-shot tools.
 - `deploy/` — four LaunchAgent plists + one systemd user unit, rendered from

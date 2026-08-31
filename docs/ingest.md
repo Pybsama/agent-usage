@@ -98,6 +98,127 @@ Pricing is deliberately absent until a versioned Codex price source is added:
 `cost_usd` and `pricing_version` are NULL and unknown raw model ids are retained.
 They are unpriced, not assigned a zero-dollar price.
 
+### opencode reader
+
+`src/opencode-ingest.ts` reads opencode's own SQLite store
+(`~/.local/share/opencode/opencode.db`) and returns `UsageRow[]` with
+`provider: "opencode"`. Unlike the Codex adapter it owns no tables and writes
+nothing: **nothing calls it yet** — `SqliteStore.upsert` still refuses a
+non-Claude provider, so wiring it into `ingest`/`serve` is a later PR.
+
+opencode is **machine-local by ruling**: the database lives on the machine that
+ran opencode and is never synced, so `host` is a parameter and the `.git`
+project-root predicate is the real filesystem.
+
+- **Access.** Opened read-only through `openOpencodeDb`, which builds the URI with
+  `pathToFileURL(path).href + "?mode=ro"` rather than interpolating it — a `#` in
+  the path would otherwise start a URI *fragment* and silently open a different,
+  truncated file with `mode=ro` never applied. Both queries run in one deferred
+  transaction so the rows and the watermark share a snapshot, and the transaction
+  is closed with `ROLLBACK` (equivalent for a read, and it cannot mask an error
+  raised inside).
+  A read-only open of a WAL database **needs its `-wal`/`-shm` sidecars**: without
+  them SQLite fails with a bare `unable to open database file`, so the helper
+  rethrows with the path and that reason. Deciding what an ingest should *do*
+  about it — retry, skip the tick, fall back to `immutable=1` — is the wiring
+  PR's, along with the read cadence.
+- **Rows.** A message becomes a row when it is `role: "assistant"` **and** its
+  `data` blob is valid JSON **and** it carries a top-level `modelID`. The three
+  dropped classes, measured 2026-08-31 over 6191 messages:
+  - **468 `role: "user"` rows.** Prompts, not billable events: none carries a
+    `modelID` or a `tokens` block, and `messages.model` is NOT NULL. (10 of the
+    468 *do* carry a `path`, so "user rows have no `path`" would be wrong — the
+    role filter is what excludes them, not an absent field.)
+  - **Malformed blobs.** `json_extract` **raises** "malformed JSON" rather than
+    returning NULL, so the role filter is written as
+    `json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END, '$.role')`.
+    Without that, a single truncated blob aborts every read, forever. None exist
+    today (0 of 6191), which is exactly why the guard needs a fixture row.
+  - **Assistant rows with no `modelID`.** None today; skipped rather than stored
+    under a placeholder model.
+  A row is also skipped when neither `data.time.created` nor the `time_created`
+  column is a finite millisecond inside 2000–2100. `new Date(1e21).toISOString()`
+  throws, so an unguarded out-of-range value would abort the read.
+- **Cursor.** `MAX(message.time_updated)`, passed in and returned by the reader;
+  persisting it is the wiring PR's job. It is applied with a **one-hour backwards
+  overlap** (`OPENCODE_WATERMARK_OVERLAP_MS`), because `time_updated` is a
+  *content* timestamp and not a commit clock: for 5532 of 5723 assistant rows it
+  equals the blob's `time.completed` within 1 ms, and 189 of the remaining 191
+  carry one bulk migration stamp shared by 257 rows (the last two are on no shared
+  stamp at all; they sit 2 ms past their own `time.completed`). So a row can
+  arrive already at or behind the watermark — on a tie, or committed after a
+  snapshot another session's row had already advanced past. Re-emission is free
+  (the upsert dedups on `(message_id, request_id)`) and cheap: a caught-up read
+  re-emits 10 of 5723 rows. The subtraction is **not clamped at 0**: clamped, a
+  full read asks `time_updated > 0` and permanently drops any row stamped 0 — a
+  value the NOT NULL integer column permits — while a negative cursor compares
+  exactly as a positive one does.
+- **Model ids** are dot-normalized (`claude-opus-4.8` → `claude-opus-4-8`)
+  because `PRICING` is keyed dash-only and `priceForModel` matches by prefix —
+  unnormalized, 1200 real Opus messages price as `<unknown>`. Applied to every
+  id; non-Claude ids stay unpriced either way.
+- **Session id is the ROOT session** (walk `session.parent_id`), with the child's
+  own id as `agent_id`: an opencode subagent is a separate `session` row where a
+  Claude subagent shares its parent's session id. Consequence: the session list
+  shows one row per root, not per opencode session.
+- **`source_file` is the absolute opencode.db path.** `assertStorableKey` demands
+  an absolute key on any store carrying a path base, so a relative marker would
+  make the wiring PR's upsert throw. The db path is both storable and true — it is
+  the file the row came from. It is not a JSONL transcript and nothing can re-read
+  it as one; that is correct, because opencode has no per-session transcript file
+  to point at.
+- **Project.** Two classes, split on `path.root === "/"` (opencode's "no project
+  detected" spelling), never on whether a directory looks like a repository:
+  - `path.root` absolute and not `/` → `normalizeProject` **with its natural
+    fallback**, exactly as a Claude `cwd` is keyed. A session in a genuine
+    non-repository directory therefore keys as that directory, the same key
+    production already uses for it. Being stricter here would diverge: production's
+    Claude rows carry 61 project keys that are not git roots, over 6095 rows.
+  - `path.root === "/"` → the session's own `directory`, but only when a real
+    project root is found at or above it; otherwise the sentinel
+    `opencode:unattributed` (`OPENCODE_UNATTRIBUTED_PROJECT`). The natural fallback
+    is withheld *here* because it is how the home directory would manufacture a
+    project for a session opencode itself could not attribute. 69 such rows today
+    → 66 sentinel, 3 a real repository.
+
+  Both classes then pass through one guard, which is what actually keeps the
+  promise that no row is keyed `/`, `""` or the ingesting user's home directory
+  (`os.homedir()`): class A's natural fallback reaches `$HOME` too, whenever
+  `path.root` *is* the home directory. A **sub**directory of `$HOME` still keys as
+  itself — that is production parity, not a hole.
+- **Cost parity.** `costForTokens` reproduces opencode's own per-message cost
+  wherever that cost is non-zero. Our total is HIGHER, by exactly the messages
+  opencode reports as free (a zero-cost provider): $824.13 vs $768.97 over 5713
+  messages on 2026-08-31.
+- **Titles.** Root-session titles are exposed but not written:
+  `upsertSessionMeta` is `INSERT OR IGNORE`, so the first title would win
+  forever while opencode keeps rewriting them. The wiring PR has to choose.
+
+#### Left for the wiring PR
+
+Known and deliberately not handled here, so they are not rediscovered as bugs:
+
+- **The incremental read is a full table scan.** `message` is indexed only on
+  `(session_id, time_created, id)` plus the primary key, so there is no
+  `time_updated` index to seek on. Acceptable at 6191 rows (35 ms for a full
+  read); a cadence over a much larger database would want one — and this reader
+  cannot create it, because it holds a read-only handle to a database it does not
+  own.
+- **Copilot dollars are notional.** 5636 of the 5723 assistant rows carry
+  `providerID: "github-copilot"`, whose cost is what the same tokens would have
+  cost on the vendor's API — not spend that was billed to anyone. Whatever surfaces
+  these rows has to label them, or a Copilot seat will read as thousands of
+  dollars of usage.
+- **`data.agent` is dropped.** Eight distinct values today (`build` 2981,
+  `general` 2160, `explore` 353, and five smaller), and no column to put them in.
+- **`agent_id` resolves to no `AgentLink` type.** The reader files a subagent
+  message under its root session with the child *session* id as `agent_id`;
+  nothing joins that id to an agent type the way the Claude side does, so
+  opencode rows will show as untyped in the delegation views until something maps
+  them.
+- **Sidecar cadence.** See **Access** above: this PR reports a missing `-wal`/
+  `-shm` clearly and does nothing else about it.
+
 ## Ingest and report
 
 ```bash

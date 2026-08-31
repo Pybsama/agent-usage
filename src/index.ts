@@ -7,3 +7,4 @@ export * from "./store";
 export * from "./config";
 export * from "./codex-ingest";
 export * from "./codex-types";
+export * from "./opencode-ingest";
