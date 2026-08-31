@@ -77,6 +77,19 @@ export interface SyncConfig {
   localRoot?: string;
   /** Local Codex rollout root (default `~/.codex/sessions`), absolute after load. */
   codexRoot?: string;
+  /**
+   * Local opencode database (`~/.local/share/opencode/opencode.db`), absolute
+   * after load. **No default**, unlike `localRoot` and `codexRoot`: an absent
+   * key means this machine ingests no opencode usage at all.
+   *
+   * That asymmetry is the point. opencode is macpro-local by ruling — the
+   * database is never rsynced, and the mini (which serves the dashboard) must
+   * never grow a row with `provider <> 'claude'`. A default path would make the
+   * source opt-OUT: the mini's config, which is the same file shape, would start
+   * reading an opencode database the day one appeared there. Naming the path is
+   * the opt-in.
+   */
+  opencodeDb?: string;
   /** Host label for local rows (default this machine's short hostname). */
   localHost?: string;
   /** Remote machines to pull + ingest. */
@@ -344,6 +357,9 @@ export function parseConfig(text: string): SyncConfig {
   if (o.codexRoot !== undefined && typeof o.codexRoot !== "string") {
     throw new Error("config.codexRoot must be a string");
   }
+  if (o.opencodeDb !== undefined && typeof o.opencodeDb !== "string") {
+    throw new Error("config.opencodeDb must be a string");
+  }
   if (o.localHost !== undefined && typeof o.localHost !== "string") {
     throw new Error("config.localHost must be a string");
   }
@@ -599,6 +615,7 @@ export function parseConfig(text: string): SyncConfig {
     db: o.db as string | undefined,
     localRoot: o.localRoot as string | undefined,
     codexRoot: o.codexRoot as string | undefined,
+    opencodeDb: o.opencodeDb as string | undefined,
     localHost: o.localHost as string | undefined,
     remotes,
     fableWeeklyBudgetUSD: o.fableWeeklyBudgetUSD as number | undefined,
@@ -642,6 +659,7 @@ export function absolutizeConfig(cfg: SyncConfig, baseDir: string): SyncConfig {
     db: cfg.db === undefined ? undefined : abs(cfg.db),
     localRoot: cfg.localRoot === undefined ? undefined : abs(cfg.localRoot),
     codexRoot: cfg.codexRoot === undefined ? undefined : abs(cfg.codexRoot),
+    opencodeDb: cfg.opencodeDb === undefined ? undefined : abs(cfg.opencodeDb),
     planDir: cfg.planDir === undefined ? undefined : abs(cfg.planDir),
     remotes: cfg.remotes.map((r) => ({
       ...r,
@@ -679,6 +697,16 @@ export function remoteRootDir(remote: RemoteConfig): string {
 /** The local transcript root for a config (default `~/.claude/projects`). */
 export function localRootDir(cfg: SyncConfig): string {
   return cfg.localRoot ?? `${homedir()}/.claude/projects`;
+}
+
+/**
+ * The local opencode database for a config, or **null** when the key is absent.
+ *
+ * The one path helper in this file with no default — see `SyncConfig.opencodeDb`
+ * for why a default would turn an opt-in source into an opt-out one.
+ */
+export function opencodeDbPath(cfg?: SyncConfig | null): string | null {
+  return cfg?.opencodeDb ?? null;
 }
 
 /** The local Codex rollout root for a config (default `~/.codex/sessions`). */

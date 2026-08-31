@@ -1494,6 +1494,22 @@ interface Migration {
   run: (store: SqliteStore) => boolean;
 }
 
+/**
+ * The row `PRAGMA wal_checkpoint(TRUNCATE)` answers with.
+ *
+ * `busy` is 1 when the checkpoint could not get the readers out of the way and
+ * gave up, and it is the only field anything here reads. `log` and
+ * `checkpointed` are frame counts whose value on a busy result is NOT
+ * contractual: SQLite documents -1, and measured on bun 1.3.10 against a held
+ * read transaction the answer was `{ busy: 1, log: 8, checkpointed: 8 }`. Do
+ * not build a check on them without re-measuring first.
+ */
+export interface CheckpointResult {
+  busy: number;
+  log: number;
+  checkpointed: number;
+}
+
 export class SqliteStore
   implements
     RowStore,
@@ -1521,17 +1537,39 @@ export class SqliteStore
    */
   private readonly onOpenLog: ((line: string) => void) | undefined;
 
+  /**
+   * Every long-lived prepared statement this store owns, so `close()` can
+   * finalize them. See `own` for why that is not bookkeeping bun already does.
+   */
+  private readonly owned: Array<{ finalize(): void }> = [];
+
+  /**
+   * What `close()`'s TRUNCATE checkpoint returned — null until it has run, and
+   * null again if it threw (the read-only handle; see `close`).
+   *
+   * `busy: 1` is the outcome that has no other witness: another connection held
+   * a read, the checkpoint yielded rather than waiting, and the `-wal` is still
+   * beside the database. It is ACCEPTED, not an error — but it is the
+   * difference between "this file is a self-contained copy" and "this file is
+   * one of three", so it is observed rather than discarded.
+   */
+  lastCheckpoint: CheckpointResult | null = null;
+
   private readonly upsertStmt;
   private readonly upsertLinkStmt;
   private readonly upsertAgentTypeStmt;
   private readonly upsertTagStmt;
   private readonly upsertSessionMetaStmt;
+  private readonly upsertOpencodeSessionMetaStmt;
+  private readonly updateOpencodeSessionTitleStmt;
   private readonly upsertTextStmt;
   private readonly upsertPipelineEventStmt;
   private readonly upsertReviewRunStmt;
   private readonly upsertMergeConfirmStmt;
   private readonly getCursorStmt;
   private readonly setCursorStmt;
+  private readonly getOpencodeWatermarkStmt;
+  private readonly setOpencodeWatermarkStmt;
   private readonly countStmt;
 
   /**
@@ -1580,13 +1618,24 @@ export class SqliteStore
     // message ids (documented in the README). In that dishonest case the
     // newest write wins and ties resolve to whoever ingested last; we do not
     // merge hosts.
-    this.upsertStmt = this.db.query(
+    //
+    // PROVIDER IS A BIND, not the literal 'claude' it was through PR 2. The
+    // conflict-update follows the same newest-wins rule as `host`: a key can
+    // only be offered by two providers if their id spaces collide, which they do
+    // not today (`opencode-ingest.ts` measures 30-char opencode assistant ids
+    // against 28-char Claude ones), so in practice this only ever rewrites a
+    // provider to the value it already had. Keeping it in the SET rather than
+    // freezing the stored value is what makes a re-ingest fully idempotent: a
+    // row whose provider was wrong is correctable by re-reading it, and no
+    // branch of this statement can leave `provider` disagreeing with the row
+    // body it was written from.
+    this.upsertStmt = this.own(this.db.query(
       `INSERT INTO messages
          (message_id, request_id, timestamp, local_date, model, provider, host,
           project, session_id, source_file,
           input, output, cache_read, cache_write_5m, cache_write_1h, agent_id)
        VALUES
-         ($message_id, $request_id, $timestamp, $local_date, $model, 'claude', $host,
+         ($message_id, $request_id, $timestamp, $local_date, $model, $provider, $host,
           $project, $session_id, $source_file,
           $input, $output, $cache_read, $cache_write_5m, $cache_write_1h,
           $agent_id)
@@ -1594,7 +1643,7 @@ export class SqliteStore
          timestamp = excluded.timestamp,
          local_date = excluded.local_date,
          model = excluded.model,
-         provider = 'claude',
+         provider = excluded.provider,
          host = excluded.host,
          project = excluded.project,
          session_id = excluded.session_id,
@@ -1606,11 +1655,11 @@ export class SqliteStore
          cache_write_1h = excluded.cache_write_1h,
          agent_id = COALESCE(excluded.agent_id, messages.agent_id)
        WHERE excluded.timestamp >= messages.timestamp`,
-    );
+    ));
     // The WHERE guard skips the write when the merge changes nothing — every
     // re-read from 0 (migration catch-up, rsync temp+rename) re-emits all of a
     // file's launch/result lines, and without it each one dirties the row.
-    this.upsertLinkStmt = this.db.query(
+    this.upsertLinkStmt = this.own(this.db.query(
       `INSERT INTO agent_links (tool_use_id, agent_id, agent_type, skill, description)
        VALUES ($tool_use_id, $agent_id, $agent_type, $skill, $description)
        ON CONFLICT(tool_use_id) DO UPDATE SET
@@ -1622,7 +1671,7 @@ export class SqliteStore
           OR agent_links.agent_type IS NOT COALESCE(excluded.agent_type, agent_links.agent_type)
           OR agent_links.skill IS NOT COALESCE(excluded.skill, agent_links.skill)
           OR agent_links.description IS NOT COALESCE(excluded.description, agent_links.description)`,
-    );
+    ));
     // Per-FIELD merge, but the two fields have DIFFERENT rules on purpose.
     //
     // `agent_type` is first-write-wins, like upsertLink: an agent is one type
@@ -1641,7 +1690,7 @@ export class SqliteStore
     //
     // The WHERE guard makes a repeat observation (every rescan from 0 re-emits
     // them all) a no-op instead of a dirtied row.
-    this.upsertAgentTypeStmt = this.db.query(
+    this.upsertAgentTypeStmt = this.own(this.db.query(
       `INSERT INTO agent_types (agent_id, agent_type, finished_at)
        VALUES ($agent_id, $agent_type, $finished_at)
        ON CONFLICT(agent_id) DO UPDATE SET
@@ -1654,18 +1703,49 @@ export class SqliteStore
           OR (excluded.finished_at IS NOT NULL
               AND (agent_types.finished_at IS NULL
                    OR excluded.finished_at > agent_types.finished_at))`,
-    );
-    this.upsertTagStmt = this.db.query(
+    ));
+    this.upsertTagStmt = this.own(this.db.query(
       `INSERT OR IGNORE INTO message_tags (message_id, request_id, kind, name)
        VALUES ($message_id, $request_id, $kind, $name)`,
-    );
+    ));
     // First prose line per session wins: INSERT OR IGNORE never overwrites an
     // earlier title, so an incremental scan (which only sees a session's
     // opening line once) is safe to re-run.
-    this.upsertSessionMetaStmt = this.db.query(
+    this.upsertSessionMetaStmt = this.own(this.db.query(
       `INSERT OR IGNORE INTO session_meta (session_id, title, created_at)
        VALUES ($session_id, $title, $created_at)`,
-    );
+    ));
+    // LATEST TITLE WINS — the opencode-only twin of the statement above, and a
+    // SEPARATE statement rather than a parameterized merge of the two so that
+    // the Claude path's text stays byte-identical and no future edit can change
+    // both rules at once.
+    //
+    // Why the rules differ: a Claude session's title is derived from its FIRST
+    // typed prompt, which never changes, so first-seen-wins is simply cheaper.
+    // An opencode title is written by the model and rewritten as the
+    // conversation develops (see `OpencodeSessionTitle`), so first-seen-wins
+    // would freeze whatever the title happened to be on the pass that first saw
+    // the session. On this machine opencode ingest is ad-hoc — there is no 900 s
+    // serve cadence here — so "first pass" can be minutes into a session that
+    // then runs for hours, and the frozen title is the one the session list
+    // shows forever.
+    //
+    // `created_at` is NOT updated: it is when the session was first seen, and a
+    // later pass re-offering the same session has nothing newer to say about it.
+    this.upsertOpencodeSessionMetaStmt = this.own(this.db.query(
+      `INSERT INTO session_meta (session_id, title, created_at)
+       VALUES ($session_id, $title, $created_at)
+       ON CONFLICT(session_id) DO UPDATE SET title = excluded.title
+        WHERE session_meta.title IS NOT excluded.title`,
+    ));
+    // The same rule for a session this store has no `created_at` for — see
+    // `updateOpencodeSessionTitle`. `WHERE title IS NOT $title` for the same
+    // reason the upsert carries one: an unchanged title must write nothing, so
+    // the count the ingest reports is titles that MOVED.
+    this.updateOpencodeSessionTitleStmt = this.own(this.db.query(
+      `UPDATE session_meta SET title = $title
+        WHERE session_id = $session_id AND title IS NOT $title`,
+    ));
     // First-seen wins per (uuid, kind) — see the `message_text` schema comment
     // for the two things that re-offer the same uuid (rescans from 0, and
     // resumed/forked sessions replaying uuids under a new session id).
@@ -1683,17 +1763,17 @@ export class SqliteStore
     // present", so a bug in the extractor would show up as a smaller corpus and
     // nothing else. Naming the conflict target keeps the duplicate quiet and
     // lets a NOT NULL violation throw.
-    this.upsertTextStmt = this.db.query(
+    this.upsertTextStmt = this.own(this.db.query(
       `INSERT INTO message_text
          (session_id, uuid, kind, project, host, timestamp, text)
        VALUES ($session_id, $uuid, $kind, $project, $host, $timestamp, $text)
        ON CONFLICT (uuid, kind) DO NOTHING`,
-    );
+    ));
     // Insert-if-absent per marker occurrence — the same DO NOTHING shape as the
     // text sink, and targeted at the conflict rather than a blanket INSERT OR
     // IGNORE for the same reason: a NOT NULL violation from a broken extractor
     // must throw instead of counting as "already present".
-    this.upsertPipelineEventStmt = this.db.query(
+    this.upsertPipelineEventStmt = this.own(this.db.query(
       `INSERT INTO pipeline_event
          (host, session_id, uuid, tool_use_id, seq, timestamp, project, kind,
           pr_number, repo, quote, markers_version)
@@ -1701,12 +1781,12 @@ export class SqliteStore
          ($host, $session_id, $uuid, $tool_use_id, $seq, $timestamp, $project,
           $kind, $pr_number, $repo, $quote, $markers_version)
        ON CONFLICT (uuid, kind, tool_use_id, seq) DO NOTHING`,
-    );
+    ));
     // Latest-timestamp-wins for the whole record (see the review_run schema
     // comment). Strictly greater, so a rescan-from-0 re-offering the same
     // verdict entry writes nothing and a tie keeps the first observation — the
     // Map sink compares the same way, which is what the differential test pins.
-    this.upsertReviewRunStmt = this.db.query(
+    this.upsertReviewRunStmt = this.own(this.db.query(
       `INSERT INTO review_run
          (agent_id, host, session_id, timestamp, findings_count, empirical,
           verdict_quote, markers_version)
@@ -1722,34 +1802,48 @@ export class SqliteStore
          verdict_quote = excluded.verdict_quote,
          markers_version = excluded.markers_version
        WHERE excluded.timestamp > review_run.timestamp`,
-    );
+    ));
     // Newest scrape wins, unconditionally: a refresh re-reads a repo whose
     // history has moved on, and an amended subject or a rewritten sha for the
     // same PR number must replace the old answer rather than be ignored.
-    this.upsertMergeConfirmStmt = this.db.query(
+    this.upsertMergeConfirmStmt = this.own(this.db.query(
       `INSERT INTO merge_confirm (project, pr_number, sha, subject, confirmed_at)
        VALUES ($project, $pr_number, $sha, $subject, $confirmed_at)
        ON CONFLICT(project, pr_number) DO UPDATE SET
          sha = excluded.sha,
          subject = excluded.subject,
          confirmed_at = excluded.confirmed_at`,
-    );
-    this.getCursorStmt = this.db.query(
+    ));
+    this.getCursorStmt = this.own(this.db.query(
       "SELECT offset, size, mtime_ms, open_skills FROM cursors WHERE file = ?",
-    );
-    this.setCursorStmt = this.db.query(
+    ));
+    this.setCursorStmt = this.own(this.db.query(
       `INSERT INTO cursors (file, offset, size, mtime_ms, open_skills)
        VALUES ($file, $offset, $size, $mtime_ms, $open_skills)
        ON CONFLICT(file) DO UPDATE SET
          offset = excluded.offset, size = excluded.size,
          mtime_ms = excluded.mtime_ms, open_skills = excluded.open_skills`,
-    );
+    ));
+    // The opencode read cursor. NOT a `cursors` row, and that is the whole
+    // reason this table exists — see `migrateOpencodeIngestState`, which is
+    // where the DDL and the reasoning both live. It is the ONLY table in this
+    // file with no `CREATE TABLE` in the `SCHEMA` block, and it needs none: the
+    // migration list runs from `user_version` 0 on a fresh database too, so
+    // step 10 creates it on every path.
+    this.getOpencodeWatermarkStmt = this.own(this.db.query(
+      "SELECT watermark FROM opencode_ingest_state WHERE db_path = ?",
+    ));
+    this.setOpencodeWatermarkStmt = this.own(this.db.query(
+      `INSERT INTO opencode_ingest_state (db_path, watermark)
+       VALUES ($db_path, $watermark)
+       ON CONFLICT(db_path) DO UPDATE SET watermark = excluded.watermark`,
+    ));
     // ALL-PROVIDERS: `count()` is the INGEST row counter ("N new rows", see
     // `main.ts`/`scan.ts`/`server.ts`, which all take a before/after difference
     // around a scan). It answers "how big is this table", not "what did Claude
     // spend", and a scoped count would report 0 new rows for an ingest that
     // wrote thousands.
-    this.countStmt = this.db.query("SELECT COUNT(*) AS n FROM messages");
+    this.countStmt = this.own(this.db.query("SELECT COUNT(*) AS n FROM messages"));
   }
 
   /**
@@ -1835,6 +1929,12 @@ export class SqliteStore
       name: "provider-covering-indexes",
       phase: "post-schema",
       run: (s) => s.migrateProviderCoveringIndexes(),
+    },
+    {
+      version: 10,
+      name: "opencode-ingest-state",
+      phase: "post-schema",
+      run: (s) => s.migrateOpencodeIngestState(),
     },
   ];
 
@@ -2261,6 +2361,37 @@ export class SqliteStore
        DROP INDEX IF EXISTS idx_messages_host_timestamp;`,
     );
     this.db.exec(HOT_INDEXES_SQL);
+    return true;
+  }
+
+  /**
+   * Tenth upgrade: the table the opencode read cursor lives in.
+   *
+   * WHY A TABLE OF ITS OWN, and not a `cursors` row keyed by the db path. Two
+   * existing code paths delete from `cursors` WHOLESALE and would take an
+   * opencode watermark with them without ever mentioning it:
+   * `migrateSessionMeta` and `migrateTagAttribution` both `DELETE FROM cursors`
+   * to force a full re-read, and `resetNonSubagentCursors` — reachable on demand
+   * through `ingest --relink` — deletes every non-agent cursor. Losing this row
+   * is not fatal (see `opencodeWatermark`), but a cursor that silently resets on
+   * an unrelated `--relink` is a full 5.7k-row re-read nobody asked for.
+   *
+   * ONE ROW PER SOURCE DATABASE, keyed by its absolute path: the same dashboard
+   * DB can be handed a different opencode database (a second machine's copy, a
+   * test fixture), and one shared watermark would make each read start from the
+   * other's clock.
+   *
+   * POST-schema, because `assertMigrationOrder` forbids a pre-schema step after a
+   * post-schema one and there is no reason for this to be an exception; nothing
+   * here reads a table SCHEMA creates, so the phase is free.
+   */
+  private migrateOpencodeIngestState(): boolean {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS opencode_ingest_state (
+        db_path   TEXT    PRIMARY KEY,
+        watermark INTEGER NOT NULL
+      );
+    `);
     return true;
   }
 
@@ -2727,52 +2858,45 @@ export class SqliteStore
     // shape, same refuse-rather-than-half-apply reasoning. See
     // `assertStorableKey`.
     this.assertStorableKey("messages.source_file", row.sourceFile);
-    // THE PROVIDER GUARD, and it is a REFUSAL rather than a scope because this
-    // writer cannot honour the field yet: `upsertStmt` writes the LITERAL
-    // 'claude' in both its VALUES and its conflict-update (see its definition).
-    // A row carrying anything else would be stored as a Claude row — counted by
-    // every claude-only read in this file, and skipping the write mark below,
-    // which is the only in-process invalidation the `/api/limits` hourly cache
-    // has. The result is a permanently stale hour, not a wrong number that the
-    // next ingest corrects. Refusing keeps the stored column and the mark unable
-    // to disagree: nothing reaches the table that the mark did not describe.
-    if (row.provider !== undefined && row.provider !== DEFAULT_PROVIDER) {
-      throw new Error(
-        `refusing to store a row with provider "${row.provider}": this writer ` +
-          `hardcodes '${DEFAULT_PROVIDER}' in its INSERT, so the row would be ` +
-          `stored as Claude and counted as Claude. Threading the value into the ` +
-          `statement is PR 3's job (the opencode reader); until then the only ` +
-          `writer of a foreign provider is raw SQL, in tests.`,
-      );
-    }
+    // THE PROVIDER, threaded into the statement rather than refused. Through
+    // PR 2 this was a guard that THREW on anything but 'claude', because
+    // `upsertStmt` wrote the literal and a foreign row would have been stored —
+    // and counted — as Claude. The statement now binds it, so the refusal has
+    // nothing left to protect; what the guard's reasoning turns into is the
+    // scoped write mark below, which is the half that does not follow from the
+    // bind.
+    const provider = row.provider ?? DEFAULT_PROVIDER;
     // THE WRITE MARK (see `takeMessagesWriteMark`), bumped before the statement
     // rather than after it: a throw from the write must not leave a reader
     // believing nothing was attempted, and over-reporting a write is free.
     // An unparseable timestamp counts as reaching back to the epoch — a row this
     // store cannot place in time must invalidate every cached span, not none.
     //
-    // UNCONDITIONAL, and only because of the guard above. This is the audit's
-    // one WRITE surface — no grep for `FROM messages` can find it.
+    // CLAUDE-ONLY, and this is the live condition PR 2's guard deferred. This is
+    // the audit's one WRITE surface — no grep for `FROM messages` can find it.
     // `oldestWriteMs` exists to invalidate the `/api/limits` hourly
     // cache, whose spans hold CLAUDE spend (built from `usageBetween`, Claude by
     // default), so a foreign row reaching back into a frozen hour must not drop
-    // that hour: it cannot be in it. PR 3 is where that becomes a live
-    // condition on `row.provider` — writing the condition HERE today would be a
-    // tautology, since nothing that reaches this line can fail it.
+    // that hour: it cannot be in it. An opencode backfill re-reading five years
+    // of history would otherwise invalidate every cached hour on the dashboard
+    // for spend that no cached hour contains.
     //
     // `seq` STAYS BLIND on purpose: it counts rows this process wrote, nothing
     // invalidates on it (`limits.ts` reads only `oldestWriteMs` and
     // `dataVersion`), and a scoped seq would lie about what the process did.
     this.msgWriteSeq++;
-    const writtenMs = Date.parse(row.timestamp);
-    const reachesTo = Number.isFinite(writtenMs) ? writtenMs : 0;
-    if (reachesTo < this.msgOldestWriteMs) this.msgOldestWriteMs = reachesTo;
+    if (provider === DEFAULT_PROVIDER) {
+      const writtenMs = Date.parse(row.timestamp);
+      const reachesTo = Number.isFinite(writtenMs) ? writtenMs : 0;
+      if (reachesTo < this.msgOldestWriteMs) this.msgOldestWriteMs = reachesTo;
+    }
     this.upsertStmt.run({
       $message_id: row.messageId,
       $request_id: row.requestId ?? "",
       $timestamp: row.timestamp,
       $local_date: localDate(row.timestamp),
       $model: row.model,
+      $provider: provider,
       $host: host,
       $project: row.project,
       $session_id: row.sessionId,
@@ -2788,6 +2912,31 @@ export class SqliteStore
 
   count(): number {
     return (this.countStmt.get() as { n: number }).n;
+  }
+
+  /**
+   * Rows in `messages` for one provider — the per-provider half of `count()`.
+   *
+   * `count()` is deliberately all-providers (see `countStmt`): it answers "how
+   * big is this table", which is what a before/after difference around a scan
+   * needs. This exists because that difference is now a SUM of two ingests, and
+   * the line an operator reads to decide whether the ingest worked ("N new
+   * Claude message rows") would otherwise be counting opencode rows as Claude
+   * ones. Callers take one of these around the opencode pass and subtract.
+   *
+   * Answered off `idx_messages_timestamp`, whose second column is `provider`, so
+   * it is a covering index SCAN rather than a table scan — still a scan of every
+   * index entry, which is what the cost is: re-measured 2026-08-31 on the
+   * 339k-row production database, ~9 ms warm (8.6-9.9 ms over 15 runs). Cheap
+   * enough for the two calls an ingest pass makes and for a once-a-minute serve
+   * tick; not cheap enough to put in a loop.
+   */
+  countByProvider(provider: string): number {
+    return (
+      this.db
+        .query("SELECT COUNT(*) AS n FROM messages WHERE provider = ?")
+        .get(provider) as { n: number }
+    ).n;
   }
 
   // --- AgentLinkStore ---------------------------------------------------------
@@ -2837,6 +2986,64 @@ export class SqliteStore
       $title: meta.title,
       $created_at: meta.createdAt,
     });
+  }
+
+  /**
+   * Store an opencode root session's title, LATEST WINS. Returns the rows
+   * written — 0 when the stored title already says this.
+   *
+   * A separate method rather than a flag on `upsertSessionMeta`, so that the
+   * Claude call sites cannot reach this rule by passing an argument wrong — see
+   * `upsertOpencodeSessionMetaStmt` for why the two rules differ.
+   *
+   * `session_meta` IS SHARED WITH THE CLAUDE SIDE and carries no provider
+   * column, so latest-wins here would silently overwrite a Claude session's
+   * title if the two id spaces could ever meet. The guard is the ID SPACES
+   * THEMSELVES, enumerated rather than asserted (measured 2026-08-31, both
+   * corpora on this machine):
+   *
+   *   - opencode: 200 of 200 session ids are `ses_` + 26 characters, 30 in all.
+   *     The suffix is mixed-case alphanumeric — NOT hex, which is worth spelling
+   *     out because it looks like it (`ses_0053c5c4effetMoBBED1Mb0FMc`).
+   *   - Claude: 19,705 of 19,705 distinct `session_id`s are lower-case UUIDs,
+   *     8-4-4-4-12 with dashes, 36 in all. None begins with `ses_`.
+   *
+   * The two are disjoint by LENGTH, by prefix and by alphabet — a UUID contains
+   * no `_`, and `ses_` is not a hex group — and the measured intersection is
+   * empty. So no machinery guards this: a `provider` column on `session_meta`
+   * would be the fix if either producer ever changed its id shape, and that
+   * change is what would have to be noticed, not this write.
+   */
+  upsertOpencodeSessionMeta(meta: SessionMeta): number {
+    return this.upsertOpencodeSessionMetaStmt.run({
+      $session_id: meta.sessionId,
+      $title: meta.title,
+      $created_at: meta.createdAt,
+    }).changes;
+  }
+
+  /**
+   * Retitle an opencode session THIS STORE ALREADY KNOWS. Returns the rows
+   * written — 0 when there is no such session, or its title already says this.
+   *
+   * The half of the title rule that has no `created_at` to offer. The ingest
+   * reads every root session's title on every pass (a title edit does not bump
+   * `message.time_updated`, so it is invisible to the row watermark — see
+   * `OpencodeReadResult.titles`), and most of those sessions emit no rows in the
+   * pass that notices the new title. `created_at` is "when this dashboard first
+   * saw the session", which only the ROWS can answer, so a pass with no row for
+   * a session must not invent one: an `UPDATE` touching zero rows is exactly the
+   * right no-op for a session this dashboard holds no message for, and it costs
+   * no extra read to find that out.
+   *
+   * Reaches a Claude row exactly as far as `upsertOpencodeSessionMeta` does —
+   * see the id-space enumeration there.
+   */
+  updateOpencodeSessionTitle(sessionId: string, title: string): number {
+    return this.updateOpencodeSessionTitleStmt.run({
+      $session_id: sessionId,
+      $title: title,
+    }).changes;
   }
 
   // --- TextStore --------------------------------------------------------------
@@ -3141,6 +3348,42 @@ export class SqliteStore
       $open_skills: cursor.openSkills?.length
         ? JSON.stringify(cursor.openSkills)
         : null,
+    });
+  }
+
+  // --- opencode ingest state --------------------------------------------------
+
+  /**
+   * The stored read cursor for one opencode database, or null if it has never
+   * been read into this store.
+   *
+   * NULL IS SAFE, and that is the property that lets this table stay this
+   * simple: a missing row means a full re-read, and the row upsert dedups on
+   * `(message_id, request_id)`, so re-offering all of history rewrites the same
+   * values into the same rows. The cost of losing this row is time, not
+   * correctness — which is why it needs no backup, no fsck and no repair path,
+   * only a home that unrelated cursor resets cannot reach (see
+   * `migrateOpencodeIngestState`).
+   */
+  opencodeWatermark(dbPath: string): number | null {
+    const r = this.getOpencodeWatermarkStmt.get(dbPath) as
+      | { watermark: number }
+      | null;
+    return r ? r.watermark : null;
+  }
+
+  /**
+   * Record the read cursor for one opencode database.
+   *
+   * Written AFTER the rows land, never before: a crash between the read and the
+   * write leaves the old watermark, and the next pass re-reads a window it has
+   * already stored. The reverse order would skip whatever the crash interrupted,
+   * permanently.
+   */
+  setOpencodeWatermark(dbPath: string, watermark: number): void {
+    this.setOpencodeWatermarkStmt.run({
+      $db_path: dbPath,
+      $watermark: watermark,
     });
   }
 
@@ -6162,7 +6405,112 @@ export class SqliteStore
     return map;
   }
 
+  /**
+   * Register a prepared statement this store KEEPS, so `close()` finalizes it.
+   *
+   * HYGIENE, NOT THE WAL GUARANTEE — and getting that backwards is what shipped
+   * a broken close once already. `db.query()` caches statements and `db.close()`
+   * finalizes what is still IN that cache; a statement evicted past the cache is
+   * finalized by nothing, and closing over a live statement makes
+   * `sqlite3_close_v2` a DEFERRED close: the connection stays open and the WAL
+   * is never checkpointed, so everything this process wrote is left in the
+   * `-wal` rather than in the database beside it. Re-measured on bun 1.3.10
+   * exactly at the boundary: 20 cached statements close cleanly, 21 do not (the
+   * cache holds 20).
+   *
+   * Registering the constructor's own statements here shrinks that leak but
+   * CANNOT close it, which is why `close()` no longer relies on it: this class
+   * also runs ~33 ad-hoc `this.db.query(...)` reads that go through the cache
+   * rather than through here, plus the open-time probes and the migrations, so
+   * an ordinary `ingest` overflows 20 whatever this list holds — measured, a
+   * fresh-database ingest with every one of those sites registered still left
+   * its newest rows in the `-wal`. What closes it is the explicit checkpoint in
+   * `close()`, which does not care how many statements are live.
+   *
+   * THE SYMPTOM IS SILENT, AND THAT IS THE DANGEROUS PART. A bare copy of the
+   * database (`cp usage.db /tmp/x.db`, which is how anyone rehearses
+   * `make backup`) OPENS FINE at production scale and is simply missing the
+   * newest rows: `wal_autocheckpoint` has long since moved the bulk of the file
+   * across, so the copy is short by whatever the last pass wrote — measured
+   * during review on a production-shaped database, 11,700 of 11,766 messages
+   * and 37 of 78 `session_meta`. Nothing announces the gap. The 4 KB copy with
+   * no tables in
+   * it that `test/backup.test.ts` caught is the same bug at the other end of
+   * the scale — a database young enough that the autocheckpoint had never fired
+   * — and it is the degenerate case, not the shape to look for.
+   */
+  private own<T extends { finalize(): void }>(stmt: T): T {
+    this.owned.push(stmt);
+    return stmt;
+  }
+
   close(): void {
+    // Finalize what this store owns — see `own`. Hygiene: it releases the
+    // statements this object made, and it is not what saves the WAL.
+    for (const stmt of this.owned) {
+      try {
+        stmt.finalize();
+      } catch {
+        // A statement already finalized (a double close) is not a reason to
+        // leave the rest of them open.
+      }
+    }
+    this.owned.length = 0;
+    // THE WAL CHECKPOINT, and it is this line rather than the loop above.
+    // `db.close()` is a `close_v2`, which defers whenever any statement is still
+    // live — and with bun's 20-statement cache overflowed by the ad-hoc reads
+    // (see `own`) that is the ordinary case, not the exotic one. A deferred
+    // close never checkpoints, so whatever this process wrote stays in the
+    // `-wal`. An explicit TRUNCATE checkpoint moves it into the main file and
+    // resets it to zero bytes BEFORE the close.
+    //
+    // WHAT IT BUYS, stated at the strength it actually holds: when this
+    // connection can drain the readers, the wal is empty at close and the main
+    // file alone is a complete database — the property `test/backup.test.ts`
+    // and `test/store.test.ts` pin. When another connection holds a read the
+    // checkpoint YIELDS instead, the wal stays where it is, and a bare `cp` of
+    // `usage.db` is self-contained only once every connection has closed. That
+    // is the pre-existing multi-process reality, not a regression: the mini
+    // runs `serve` against this file permanently.
+    //
+    // `busy_timeout = 0` FIRST, and it is load-bearing. The constructor sets 60
+    // seconds (see `PRAGMA busy_timeout` there) and a TRUNCATE checkpoint waits
+    // on it — measured through `openStore()` against a byte copy of the
+    // production database with a second connection holding a read transaction
+    // for longer than the timeout, `close()` stalled 60,444 ms; with this line,
+    // 8 ms. The trade is not free: a TRANSIENT reader (a `serve` tick releasing
+    // a few hundred ms into the close) would be won by a short wait — measured,
+    // a reader releasing ~300 ms in costs a 60 s-timeout close 312 ms and wins
+    // the checkpoint, while timeout 0 returns in 4 ms and forfeits it, leaving
+    // the wal populated until some later close or autocheckpoint drains it.
+    // Zero is chosen for the bounded exit, and only the persistent-reader case
+    // (a read transaction outliving any plausible wait, where the full timeout
+    // is paid AND the checkpoint still fails) is the one waiting can never win.
+    // A small timeout (~100-250 ms) that wins the transient race is a named
+    // follow-up in PR #183, not a settled ruling. The connection is closing;
+    // there is nothing to restore the old value for.
+    try {
+      // INSIDE the try with the checkpoint, not before it: `close()` is the one
+      // method every caller runs in a `finally`, and it must not grow a throw
+      // path. A connection that refuses the timeout is one that would refuse the
+      // checkpoint too, and the handling is the same either way.
+      this.db.exec("PRAGMA busy_timeout = 0;");
+      // `.get()` rather than `exec`, because a BUSY checkpoint does not throw —
+      // it RETURNS `{ busy: 1, log, checkpointed }`, which `exec` discarded.
+      // Observed here so `lastCheckpoint` can say which of the two outcomes
+      // above this close got, instead of the catch below being asked to stand
+      // for a failure it never sees.
+      this.lastCheckpoint =
+        (this.db.query("PRAGMA wal_checkpoint(TRUNCATE)").get() as CheckpointResult | null) ??
+        null;
+    } catch {
+      // The remaining failure, and it is a THROW rather than a busy row:
+      // `openReadOnly`'s handle, where SQLite answers "attempt to write a
+      // readonly database" (measured). That store prepares no statements and
+      // writes nothing, so it has no WAL frames of its own to flush and nothing
+      // to lose by skipping this.
+      this.lastCheckpoint = null;
+    }
     this.db.close();
   }
 
@@ -6200,6 +6548,10 @@ export class SqliteStore
       db = new Database(path);
     }
     (store as unknown as { db: Database }).db = db;
+    // `Object.create` skips the field initializers, so the owned-statement list
+    // has to be set here too — `close()` is in `ReadOnlyStore` and iterates it.
+    // Empty is the truth for this shape: it prepares no statements of its own.
+    (store as unknown as { owned: Array<{ finalize(): void }> }).owned = [];
     return store;
   }
 }

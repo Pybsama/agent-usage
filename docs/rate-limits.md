@@ -30,6 +30,18 @@ captures them from the status line rather than the ingest pipeline:
    The overview page renders them above the tabs, flagging a snapshot older than
    15 min as stale.
 
+**No opencode row touches any of this.** The gauges themselves come only from
+the status-line blob, and every *derived* number on this page — the weekly
+spend the Fable gauge divides, the burn-rate projection, the calibration floor,
+the `/api/limits` hourly cache and both Prometheus series — reads `messages`
+through a Claude-scoped query (`usageSince`/`usageBetween`,
+`recentByModelBuckets`, `firstMessageIso`, `messageCountBetween`,
+`lastMessageByHost`, `metricsRows`; pinned in `test/provider-scope.test.ts`
+against a two-provider fixture). `SqliteStore.upsert` also declines to move the
+hourly cache's invalidation mark for a non-Claude row — those cached hours hold
+Claude spend, which an opencode row cannot be in. So ingesting opencode on a
+machine changes no gauge, no projection and no calibration on it.
+
 **Most-advanced-wins, not freshest-wins.** Claude Code re-renders an *idle*
 session's status line using the `rate_limits` from that session's last API turn,
 so a lagging payload can land on disk with a brand-new capture timestamp. Picking

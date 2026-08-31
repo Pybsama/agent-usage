@@ -160,7 +160,8 @@ The detail lives under [`docs/`](./docs); this README is the map.
   `webclient.ts` (browser entry, bundled to `/app.js`),
   `parse.ts`/`scan.ts`/`transcripts.ts` (Claude ingest),
   `codex-ingest.ts` (Codex rollout ingest),
-  `opencode-ingest.ts` (read-only reader for opencode's own SQLite store),
+  `opencode-ingest.ts` (read-only reader for opencode's own SQLite store) and
+  `opencode-scan.ts` (the pass that writes what it reads),
   `pricing.ts` (static price table — **edit prices here**).
 - `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hook events) + `*.ts` one-shot tools.

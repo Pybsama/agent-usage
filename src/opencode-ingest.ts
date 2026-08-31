@@ -4,10 +4,9 @@
 //
 // UNLIKE `codex-ingest.ts`, which owns its own tables, this module owns NO
 // storage. It reads and returns rows; deciding what to do with them (and
-// persisting the watermark) is the ingest wiring's job. That split is
-// deliberate for this PR: `SqliteStore.upsert` still REFUSES a row whose
-// provider is not `claude` (see the provider guard there), so the only thing
-// that can consume these rows today is a test.
+// persisting the watermark) is `opencode-scan.ts`'s job. The split is what lets
+// this half be exercised against a real 336 MB opencode database with no
+// dashboard database anywhere near it.
 //
 // WHY A READER AND NOT A COPY OF THE FILE WALK. opencode's transcripts are not
 // files; they are rows in a live, WAL-mode SQLite database that opencode may be
@@ -104,7 +103,7 @@ export const OPENCODE_UNATTRIBUTED_PROJECT = "opencode:unattributed";
  * database itself.
  *
  * `SqliteStore.assertStorableKey` demands an ABSOLUTE key on any store that was
- * given a path base, so a relative marker would make PR 3's upsert throw. The
+ * given a path base, so a relative marker makes the upsert throw. The
  * db path is both absolute and true — it is the file the row came from — which
  * is worth more than a prettier synthetic marker. It is not a JSONL file, so
  * nothing that tries to re-read it as a transcript will find lines; that is
@@ -185,14 +184,18 @@ export interface OpencodeReadOptions {
 /**
  * Title of a root session, as opencode's model wrote it.
  *
- * EXPOSED BUT NOT WRITTEN, and the distinction is a ruling worth recording:
- * `SqliteStore.upsertSessionMeta` is an `INSERT OR IGNORE`, so the FIRST title
- * a session is seen with wins forever. opencode rewrites a session's title as
- * the conversation develops, so an ingest that runs on a cadence would freeze
- * whatever title happened to exist on the first pass. PR 3 must either write
- * these through an `ON CONFLICT DO UPDATE` variant or accept the freeze
- * explicitly; this reader only makes the current titles available so that
- * choice is a choice.
+ * WRITTEN LATEST-WINS, through `SqliteStore.upsertOpencodeSessionMeta`'s
+ * `ON CONFLICT DO UPDATE` — not the Claude path's `INSERT OR IGNORE`, under
+ * which the FIRST title a session was seen with would win forever. opencode
+ * rewrites a session's title as the conversation develops, so first-seen-wins
+ * would freeze whatever the title happened to be minutes into a session that
+ * then runs for hours.
+ *
+ * That rule needs THIS list to be independent of the message watermark, which
+ * is why the read below is unconditional (see `OpencodeReadResult.titles`): a
+ * caught-up pass emits no rows, and titles derived from the emitted rows would
+ * have made "latest wins" mean "latest wins inside the overlap window" — the
+ * freeze again, one hour later.
  */
 export interface OpencodeSessionTitle {
   /** Root session id — the same value the emitted rows carry as `sessionId`. */
@@ -219,7 +222,23 @@ export interface OpencodeReadResult {
    * the tail of the table on every pass forever.
    */
   watermark: number;
-  /** Titles of the root sessions the emitted rows attribute to. */
+  /**
+   * Titles of EVERY root session in the source database, read unconditionally
+   * — deliberately NOT scoped to the rows this pass emitted.
+   *
+   * A title edit does not bump `message.time_updated`, so it is invisible to the
+   * watermark: on a caught-up pass the emitted set is empty (or is the overlap
+   * window's tail), and titles derived from it would leave a retitled older
+   * session frozen forever. Reading them all decouples the two clocks, and it is
+   * free — `session` holds 200 rows on the live database, 78 of them roots
+   * (re-measured 2026-08-31), and the whole table is already loaded for the
+   * parent walk.
+   *
+   * Every root, not only the ones with stored rows: which of them is worth a
+   * `session_meta` row is the WRITER's decision (`ingestOpencode` skips a
+   * session this dashboard holds no message for, because it has nothing to date
+   * it by), and the reader owns no storage.
+   */
   titles: OpencodeSessionTitle[];
 }
 
@@ -370,7 +389,7 @@ function attributableProject(key: string): string {
  * bucket. The visible consequence, which is correct and must not be "fixed", is
  * that the session list shows one row per ROOT, not one per opencode session.
  *
- * Measured depth in the live database today is exactly 1 (77 roots, 122
+ * Measured depth in the live database is exactly 1 (2026-08-31: 78 roots, 122
  * children, 0 grandchildren, 0 cycles). The visited set and the loop are for the
  * schema, not for the data: `session.parent_id` is a self-referencing column with
  * nothing stopping a cycle, and an ingest that hangs is worse than one that
@@ -519,7 +538,6 @@ export function readOpencodeUsage(
   const byId = new Map<string, SessionRow>(sessions.map((s) => [s.id, s]));
 
   const rows: UsageRow[] = [];
-  const titleIds = new Set<string>();
   for (const m of messages) {
     let data: any;
     try {
@@ -586,13 +604,18 @@ export function readOpencodeUsage(
       agentId,
       provider: OPENCODE_PROVIDER,
     });
-    titleIds.add(root);
   }
 
+  // UNCONDITIONAL, and over the SESSION table rather than over the emitted rows
+  // — see `OpencodeReadResult.titles` for why the two clocks have to be
+  // separate. `rootSessionId(s.id) === s.id` is the same root test the rows use,
+  // spelled once, so a child session can never contribute a title that would
+  // rename its parent.
   const titles: OpencodeSessionTitle[] = [];
-  for (const id of titleIds) {
-    const s = byId.get(id);
-    if (s?.title) titles.push({ sessionId: id, title: s.title });
+  for (const s of sessions) {
+    if (!s.title) continue;
+    if (rootSessionId(s.id, byId) !== s.id) continue;
+    titles.push({ sessionId: s.id, title: s.title });
   }
 
   return { rows, watermark: Math.max(since, maxUpdated), titles };

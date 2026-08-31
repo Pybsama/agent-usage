@@ -23,7 +23,7 @@ import {
 } from "../src/opencode-ingest";
 import type { UsageRow } from "../src/parse";
 import { UNKNOWN_MODEL, costForTokens, priceForModel } from "../src/pricing";
-import { gitProjectRoot, type IsProjectRoot } from "../src/project";
+import { gitProjectRoot, normalizeProject, type IsProjectRoot } from "../src/project";
 import { SqliteStore } from "../src/store";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "opencode", "opencode-sanitized.sql");
@@ -568,7 +568,7 @@ describe("opencode reader", () => {
     for (const r of m.values()) expect(children.has(r.sessionId!)).toBe(false);
   });
 
-  test("root-session titles are exposed for the emitted roots", () => {
+  test("root-session titles are exposed for EVERY root, not just the emitted ones", () => {
     const { titles } = read();
     expect(titles.map((t) => t.sessionId).sort()).toEqual(
       [
@@ -582,6 +582,17 @@ describe("opencode reader", () => {
     // are filed under, so writing it would rename its parent.
     expect(titles.map((t) => t.sessionId)).not.toContain(SES.child);
     expect(titles.find((t) => t.sessionId === SES.main)!.title).toBe("Example root session");
+
+    // DECOUPLED FROM THE ROW WATERMARK, which is the property the write pass
+    // needs: opencode rewrites a title without touching `message.time_updated`,
+    // so a caught-up pass sees no row for the session that was retitled. Titles
+    // scoped to the emitted rows would make "latest wins" mean "latest wins
+    // inside the one-hour overlap window" — a freeze one hour later.
+    const settled = read({ sinceTimeUpdated: 2_000_000_000_000 });
+    expect(settled.rows).toEqual([]);
+    expect(settled.titles.map((t) => t.sessionId).sort()).toEqual(
+      titles.map((t) => t.sessionId).sort(),
+    );
   });
 
   test("ACCEPTANCE (6): a worktree sibling keys as itself, distinct from its repo", () => {
@@ -732,6 +743,42 @@ describe("opencode reader", () => {
     const both: IsProjectRoot = (p) => p === home || p === "/repo/example";
     expect(opencodeProjectKey("/", "/repo/example/data", both)).toBe("/repo/example");
     expect(opencodeProjectKey("/repo/example/src", null, both)).toBe("/repo/example");
+  });
+
+  test('opencodeProjectKey: "/" is refused through EITHER class', () => {
+    // THE THIRD MEMBER of `attributableProject`'s degenerate set, and the one
+    // that reads as unreachable until you follow the normalization: the call
+    // sites exclude "/" as an INPUT, not as a RESULT. `stripWorktree` captures
+    // the prefix greedily, so `//.claude/worktrees/x` — a doubled slash in front
+    // of a worktree path, which is what a stray join produces — reduces to "/"
+    // itself. That renders as an empty label and sorts next to nothing.
+    //
+    // PR 2 named this as a follow-up because its own assertions could not
+    // distinguish the member: the two spellings it pinned ("//" and
+    // "/.claude/worktrees/agent-1") both reduce to "", which the `!key` arm
+    // already catches. These are the inputs that reach the "/" arm and nothing
+    // else, so deleting `key === "/"` from `attributableProject` fails HERE and
+    // nowhere else in the suite.
+    const roots: IsProjectRoot = (p) => p === "/repo/example";
+    const degenerate = "//.claude/worktrees/agent-1";
+
+    // CLASS A: an absolute `path.root` that is not "/" going in, and "/" coming
+    // out of `normalizeProject`.
+    expect(normalizeProject(degenerate, roots)).toBe("/");
+    expect(opencodeProjectKey(degenerate, null, roots)).toBe(OPENCODE_UNATTRIBUTED_PROJECT);
+
+    // CLASS B: the same string as the SESSION directory, under a predicate that
+    // accepts "/" as a root — otherwise `projectRootOrNull` returns null for
+    // want of a root and the sentinel would come from the wrong arm.
+    const slashIsARoot: IsProjectRoot = (p) => p === "/" || p === "/repo/example";
+    expect(opencodeProjectKey("/", degenerate, slashIsARoot)).toBe(
+      OPENCODE_UNATTRIBUTED_PROJECT,
+    );
+    // That predicate really does accept "/", so the assertion above is about the
+    // guard and not about a predicate that attributes nothing.
+    expect(slashIsARoot("/")).toBe(true);
+    // ...and it still attributes a real repository, under the same predicate.
+    expect(opencodeProjectKey("/", "/repo/example/data", slashIsARoot)).toBe("/repo/example");
   });
 
   test("prefers path.root over path.cwd", () => {
@@ -919,14 +966,11 @@ describe("opencode rows against the real store", () => {
     });
     const rows = read().rows;
 
-    // PR 2 does not write foreign-provider rows: the store's provider guard is
-    // still armed, and this is what proves PR 2 did not quietly disarm it.
-    expect(() => store.upsert(rows[0]!)).toThrow(/refusing to store a row with provider/);
-
-    // Raw SQL is the only writer of a foreign provider today (see
-    // test/provider-scope.test.ts). It also exercises the one thing PR 3 needs
-    // from these rows: that `source_file` is a storable (absolute) key on a
-    // store that HAS a path base — a relative marker would make `upsert` throw.
+    // Raw SQL, kept as PR 2 wrote it even though `upsert` now takes these rows
+    // (PR 3; the pass itself is proved in test/opencode-wire.test.ts). What this
+    // still measures is what it always measured: that the reader's rows are
+    // STORABLE — `source_file` an absolute key on a store that HAS a path base,
+    // every column non-null — independently of whichever writer carries them.
     const stmt = store.db.query(
       `INSERT INTO messages
          (message_id, request_id, timestamp, local_date, model, provider, host,

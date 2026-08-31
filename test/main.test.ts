@@ -18,6 +18,7 @@ import {
   mkdirSync,
   mkdtempSync,
   existsSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -25,18 +26,26 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { SqliteStore } from "../src/store";
+import { shortHostname, SqliteStore } from "../src/store";
 import { runIngest } from "../src/server";
-import { absolutizeConfig, parseConfig } from "../src/config";
+import {
+  absolutizeConfig,
+  knownHostsFromConfig,
+  opencodeDbPath,
+  parseConfig,
+} from "../src/config";
 // Importable because src/main.ts guards its own `main()` behind
 // `import.meta.main` — see the note there.
 import {
   IDLE_INGEST_LOG_MS,
   makeIngestLogger,
+  opencodeHostLabel,
+  opencodeLine,
   openStore,
   parseArgs,
   parseServeArgs,
   resolveDb,
+  serveIngestLogger,
 } from "../src/main";
 import {
   dumpSqlite,
@@ -123,7 +132,7 @@ describe("usage ingest", () => {
     // own host), and `messages.host` is part of the dump, so the reference side
     // has to default it the same way.
     const serveStore = new SqliteStore(serveDb);
-    runIngest(serveStore, [root]);
+    runIngest(serveStore, { roots: [root] });
 
     const cliStore = new SqliteStore(cliDb);
     expect(dumpSqlite(cliStore)).toEqual(dumpSqlite(serveStore));
@@ -182,6 +191,150 @@ function writeConfig(over: Record<string, unknown> = {}): string {
   );
   return path;
 }
+
+/**
+ * THE THIRD SOURCE, driven through the CLI verbs that build it.
+ *
+ * This is the pin for the failure the source itself invites: `serve`'s tick,
+ * `ingest` and `sync` each used to build their scanners inline, so a source
+ * wired into one of them was silently absent from the other two — and `ingest`
+ * is the verb a first backfill and `--relink` recovery actually run. All three
+ * now go through `runIngest`, and these tests are what would notice if one of
+ * them stopped.
+ */
+describe("the opencode source reaches every verb", () => {
+  /** The sanitized opencode corpus, as a database in this test's temp dir. */
+  function writeOpencodeDb(): string {
+    const path = join(dir, "opencode.db");
+    const db = new Database(path, { create: true });
+    db.exec(
+      readFileSync(
+        join(import.meta.dir, "fixtures", "opencode", "opencode-sanitized.sql"),
+        "utf8",
+      ),
+    );
+    db.close();
+    return path;
+  }
+
+  /** Assistant rows the fixture emits — see test/opencode-wire.test.ts. */
+  const OPENCODE_ROWS = 13;
+
+  function opencodeCount(dbPath: string): number {
+    const s = new SqliteStore(dbPath);
+    const n = s.countByProvider("opencode");
+    s.close();
+    return n;
+  }
+
+  test("`ingest` writes opencode rows and counts them SEPARATELY", () => {
+    const db = join(dir, "cfg.db");
+    const cfg = writeConfig({ opencodeDb: writeOpencodeDb() });
+    const r = cli("ingest", "--db", db, "--config", cfg, root);
+    expectNoErrors(r.err);
+    expect(r.code).toBe(0);
+
+    expect(opencodeCount(db)).toBe(OPENCODE_ROWS);
+    // The Claude counter must NOT have absorbed them: this is the line an
+    // operator reads to decide whether the Claude ingest worked.
+    expect(r.out).toContain(
+      `Claude message rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`,
+    );
+    expect(r.out).toContain(`opencode message rows: ${OPENCODE_ROWS} total, ${OPENCODE_ROWS} new`);
+  });
+
+  test("opencode rows are filed under THIS machine, not the config's localHost", () => {
+    // The end-to-end pin for `opencodeHostLabel`, driven through the verb an
+    // operator actually runs. This config is the deployed producer's shape: it
+    // SERVES nothing (`localHost` names the other machine) and pushes to it, and
+    // `hostAliases` is where the two names for this machine already meet. Filing
+    // opencode rows under `localHost` put every one of them on a host that has
+    // never run opencode.
+    const db = join(dir, "hostlabel.db");
+    const cfg = writeConfig({
+      opencodeDb: writeOpencodeDb(),
+      hostAliases: { [shortHostname()]: "macpro" },
+    });
+    const r = cli("ingest", "--db", db, "--config", cfg, root);
+    expectNoErrors(r.err);
+    expect(r.code).toBe(0);
+
+    const s = new SqliteStore(db);
+    const hosts = s.db
+      .query("SELECT DISTINCT host FROM messages WHERE provider = 'opencode'")
+      .all() as { host: string }[];
+    expect(hosts).toEqual([{ host: "macpro" }]);
+    // ...and the Claude rows from the same pass keep the label their ROOT names
+    // (`localHost`), so this is about the opencode source and not about the
+    // store's default host having moved.
+    const claudeHosts = s.db
+      .query("SELECT DISTINCT host FROM messages WHERE provider = 'claude'")
+      .all() as { host: string }[];
+    expect(claudeHosts).toEqual([{ host: "mini" }]);
+    s.close();
+  });
+
+  test("`sync` writes them too (its own inline scanners are gone)", () => {
+    const db = join(dir, "sync.db");
+    // No remotes: `sync` says so and runs the local ingest, which is the half
+    // this is about. rsync is never invoked.
+    const cfg = writeConfig({ opencodeDb: writeOpencodeDb(), remotes: [] });
+    const r = cli("sync", "--db", db, "--config", cfg);
+    expectNoErrors(r.err);
+    expect(r.code).toBe(0);
+    expect(opencodeCount(db)).toBe(OPENCODE_ROWS);
+    expect(r.out).toContain(`opencode message rows: ${OPENCODE_ROWS} total, ${OPENCODE_ROWS} new`);
+  });
+
+  test("a config with no opencodeDb writes none, and SAYS so", () => {
+    const db = join(dir, "none.db");
+    const cfg = writeConfig();
+    const r = cli("ingest", "--db", db, "--config", cfg, root);
+    expect(r.code).toBe(0);
+    expect(opencodeCount(db)).toBe(0);
+    // A LINE EVEN WHEN NOTHING RAN: "not configured" and "the read failed" are
+    // indistinguishable in silence.
+    expect(r.out).toContain("opencode: no database configured");
+  });
+
+  test("a relative opencodeDb resolves against the CONFIG FILE, not the cwd", () => {
+    // Same rule as every other path in the config (see `absolutizeConfig`): the
+    // base is the config file's own directory. A cwd-relative source path would
+    // make the watermark's key — the absolute db path — depend on which
+    // directory the ingest was launched from, and each shell would then get its
+    // own cursor and its own full re-read.
+    const cfg = absolutizeConfig(
+      parseConfig(JSON.stringify({ opencodeDb: "state/opencode.db", remotes: [] })),
+      "/srv/example",
+    );
+    expect(cfg.opencodeDb).toBe("/srv/example/state/opencode.db");
+    expect(opencodeDbPath(cfg)).toBe("/srv/example/state/opencode.db");
+    // An absolute value passes through untouched, and an absent key stays absent
+    // — there is deliberately NO default path (see `SyncConfig.opencodeDb`).
+    expect(
+      absolutizeConfig(
+        parseConfig(JSON.stringify({ opencodeDb: "/abs/opencode.db", remotes: [] })),
+        "/srv/example",
+      ).opencodeDb,
+    ).toBe("/abs/opencode.db");
+    expect(opencodeDbPath(parseConfig(JSON.stringify({ remotes: [] })))).toBeNull();
+    expect(opencodeDbPath(null)).toBeNull();
+  });
+
+  test("a configured database that is missing is a SKIP, not a failed ingest", () => {
+    const db = join(dir, "missing.db");
+    const cfg = writeConfig({ opencodeDb: join(dir, "not-there.db") });
+    const r = cli("ingest", "--db", db, "--config", cfg, root);
+    expect(r.code).toBe(0);
+    // The Claude half still landed — an absent secondary source must not be able
+    // to take the ingest down.
+    expect(r.out).toContain(
+      `Claude message rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`,
+    );
+    expect(r.out).toContain("opencode: SKIPPED — no opencode database at ");
+    expect(opencodeCount(db)).toBe(0);
+  });
+});
 
 describe("config + positional roots", () => {
   test("ingest --config X <root> stores rows under the config's own host label", () => {
@@ -515,7 +668,10 @@ describe("makeIngestLogger (the quiet serve tick)", () => {
       log: (l) => lines.push(l),
       idleMs,
     });
-    return { lines, log, advance: (ms: number) => (nowMs += ms) };
+    /** One tick's counts, spelled the way the serve loop spells them. */
+    const tick = (claude: number, opencode = 0, opencodeSkipped: string | null = null) =>
+      log({ claude, opencode, opencodeSkipped });
+    return { lines, log: tick, advance: (ms: number) => (nowMs += ms) };
   }
 
   test("a no-change tick logs NOTHING after the first line", () => {
@@ -547,6 +703,72 @@ describe("makeIngestLogger (the quiet serve tick)", () => {
     expect(h.lines).toHaveLength(2);
   });
 
+  test("the line SPLITS the providers, and a skipped source breaks the silence", () => {
+    const h = harness();
+    h.log(0); // startup line
+    h.advance(60_000);
+
+    // opencode rows are work: a tick that wrote only those must not read as an
+    // idle tick, and must not have its rows counted as Claude ones.
+    h.log(0, 40);
+    expect(h.lines).toHaveLength(2);
+    expect(h.lines[1]).toContain("ingest: 0 new Claude message rows");
+    expect(h.lines[1]).toContain("40 new opencode rows");
+
+    // A configured source that did not run is exactly what a quiet log hides.
+    h.advance(60_000);
+    h.log(0, 0, "no opencode database at /gone.db");
+    expect(h.lines).toHaveLength(3);
+    expect(h.lines[2]).toContain("opencode SKIPPED (no opencode database at /gone.db)");
+
+    // The source coming BACK is news too — the reason changed, from a string to
+    // null — so the recovery gets its one line.
+    h.advance(60_000);
+    h.log(0);
+    expect(h.lines).toHaveLength(4);
+    expect(h.lines[3]).not.toContain("SKIPPED");
+
+    // ...and a plain idle tick after that is silent again, so the three lines
+    // above are about the opencode fields rather than about the quiet policy
+    // having been lost.
+    h.advance(60_000);
+    h.log(0);
+    expect(h.lines).toHaveLength(4);
+  });
+
+  test("a skip reason that does not CHANGE stops being news after one line", () => {
+    // The spam this qualifier exists for. `opencodeSkipped` is recomputed from a
+    // persistent condition (a database path that is not there) on every tick, so
+    // without the change test every one of them was "notable" — one line a
+    // minute under the serve plist's `--interval 1`, 1,440 a day, all saying the
+    // same sentence.
+    const h = harness();
+    const reason = "no opencode database at /gone.db";
+    h.log(0, 0, reason); // startup line, which also carries the reason
+    expect(h.lines).toHaveLength(1);
+    expect(h.lines[0]).toContain(`opencode SKIPPED (${reason})`);
+
+    // 59 more minutes of the same failure: nothing more to say.
+    for (let i = 0; i < 59; i++) {
+      h.advance(60_000);
+      h.log(0, 0, reason);
+    }
+    expect(h.lines).toHaveLength(1);
+
+    // The hourly heartbeat still fires, and still carries the reason — silence
+    // must not become "we forgot to mention the source is down".
+    h.advance(60_000);
+    h.log(0, 0, reason);
+    expect(h.lines).toHaveLength(2);
+    expect(h.lines[1]).toContain(`opencode SKIPPED (${reason})`);
+
+    // A DIFFERENT reason is news immediately, inside the idle hour.
+    h.advance(60_000);
+    h.log(0, 0, "cannot open the opencode database read-only at /gone.db");
+    expect(h.lines).toHaveLength(3);
+    expect(h.lines[2]).toContain("cannot open the opencode database read-only");
+  });
+
   test("a tick that ingested rows always logs, and resets the idle clock", () => {
     const h = harness();
     h.log(0); // startup line
@@ -559,5 +781,188 @@ describe("makeIngestLogger (the quiet serve tick)", () => {
     h.advance(60_000);
     h.log(0);
     expect(h.lines).toHaveLength(2);
+  });
+});
+
+describe("opencodeHostLabel (which machine an opencode row is filed under)", () => {
+  /** The deployed shape: this checkout serves nothing and pushes to the mini. */
+  const producerCfg = () =>
+    parseConfig(
+      JSON.stringify({
+        localHost: "mini",
+        hostAliases: { "example-mini": "mini", "example-laptop": "macpro" },
+        remotes: [{ host: "macpro", sshTarget: "macpro:.claude/projects/" }],
+      }),
+    );
+
+  test("is the label of THIS machine, not the config's localHost", () => {
+    // THE BUG THIS PINS. `localHost` is the label of the machine that SERVES the
+    // dashboard; on a producer host, that is a different machine. Filing
+    // opencode rows under it puts every one of them on a host that has never run
+    // opencode — the `messages.host` corruption class the 2026-07-07 incident is
+    // named for, and one no total can see.
+    expect(opencodeHostLabel(producerCfg(), "example-laptop")).toBe("macpro");
+    expect(opencodeHostLabel(producerCfg(), "example-laptop")).not.toBe("mini");
+  });
+
+  test("`macpro` is a label the store's host guard ACCEPTS", () => {
+    // The premise the assertion above rests on, measured rather than assumed:
+    // the in-code comment this replaces claimed `localHost` was "the only label
+    // that WORKS". `knownHosts` is `[localHost, ...remotes[].host]`, so the
+    // remote's own label is accepted too — which is why the true label is
+    // storable and the whole fix is possible.
+    const cfg = producerCfg()!;
+    expect(knownHostsFromConfig(cfg)).toEqual(["mini", "macpro"]);
+    const store = new SqliteStore(join(dir, "hostguard.db"), {
+      host: cfg.localHost!,
+      knownHosts: knownHostsFromConfig(cfg),
+    });
+    expect(() =>
+      store.upsert({
+        dedupKey: "oc-1 ",
+        messageId: "oc-1",
+        requestId: null,
+        timestamp: "2026-08-30T10:00:00.000Z",
+        model: "claude-opus-4-8",
+        project: "/repo/example",
+        host: opencodeHostLabel(cfg, "example-laptop"),
+        sessionId: "ses_x",
+        sourceFile: "/tmp/opencode.db",
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        agentId: null,
+        provider: "opencode",
+      }),
+    ).not.toThrow();
+    expect(
+      store.db.query("SELECT host FROM messages").all(),
+    ).toEqual([{ host: "macpro" }]);
+    store.close();
+  });
+
+  test("falls back to localHost only when this machine is in no label", () => {
+    // A single-machine deployment: no alias, and the raw name is not a label.
+    // `localHost` IS this machine there, so it is the right answer — and it is
+    // the only one the host guard would accept.
+    const solo = parseConfig(JSON.stringify({ localHost: "mac", remotes: [] }));
+    expect(opencodeHostLabel(solo, "some-laptop")).toBe("mac");
+  });
+
+  test("takes the raw hostname when the config names machines by it", () => {
+    // No `hostAliases`, and the raw name is itself a configured label — the
+    // alias step finds nothing, and falling through to `localHost` would be the
+    // original bug in a config that never needed an alias.
+    const cfg = parseConfig(
+      JSON.stringify({
+        localHost: "mini",
+        remotes: [{ host: "example-laptop", sshTarget: "x:y/" }],
+      }),
+    );
+    expect(opencodeHostLabel(cfg, "example-laptop")).toBe("example-laptop");
+  });
+
+  test("an alias to a label the config does not know is ignored", () => {
+    // `hostAliases` is validated as a map of strings and nothing checks its
+    // VALUES against the host labels (see `SyncConfig.hostAliases`), so a typo
+    // must not produce a label the store would then refuse.
+    const cfg = parseConfig(
+      JSON.stringify({
+        localHost: "mini",
+        hostAliases: { "example-laptop": "macrpo" },
+        remotes: [{ host: "macpro", sshTarget: "x:y/" }],
+      }),
+    );
+    expect(opencodeHostLabel(cfg, "example-laptop")).toBe("mini");
+  });
+
+  test("configless is the raw hostname", () => {
+    expect(opencodeHostLabel(null, "example-laptop")).toBe("example-laptop");
+    expect(opencodeHostLabel(undefined, "whatever")).toBe("whatever");
+  });
+});
+
+describe("serveIngestLogger (the total the unattended verb prints)", () => {
+  test("counts CLAUDE rows, not every row in the table", () => {
+    // `serve` printed `store.count()`, which is all-providers by design (it is
+    // the ingest row counter), into a line that says "Claude message rows". On
+    // this machine that silently added 5,723 opencode rows to the Claude total —
+    // and it is the verb that runs unattended, so nobody reads it beside a
+    // command they just typed.
+    const store = new SqliteStore(join(dir, "serve-total.db"), { host: "mini" });
+    const row = (id: string, provider?: string) => ({
+      dedupKey: `${id} `,
+      messageId: id,
+      requestId: null,
+      timestamp: "2026-08-30T10:00:00.000Z",
+      model: "claude-opus-4-8",
+      project: "/repo/example",
+      sessionId: "s1",
+      sourceFile: "/tmp/a.jsonl",
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      agentId: null,
+      ...(provider ? { provider } : {}),
+    });
+    store.upsert(row("c1"));
+    store.upsert(row("c2"));
+    store.upsert(row("o1", "opencode"));
+    store.upsert(row("o2", "opencode"));
+    store.upsert(row("o3", "opencode"));
+    expect(store.count()).toBe(5);
+
+    const lines: string[] = [];
+    const log = serveIngestLogger(store, { log: (l) => lines.push(l) });
+    log({ claude: 1, opencode: 3, opencodeSkipped: null });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("1 new Claude message rows (2 total)");
+    expect(lines[0]).not.toContain("(5 total)");
+    store.close();
+  });
+});
+
+describe("opencodeLine (the CLI's one opencode line)", () => {
+  const cfgWithDb = () =>
+    absolutizeConfig(
+      parseConfig(JSON.stringify({ opencodeDb: "/srv/opencode.db", remotes: [] }))!,
+      "/srv/claude-usage.json",
+    );
+
+  test("names the reason when the pass was skipped", () => {
+    expect(
+      opencodeLine(cfgWithDb(), { claude: 0, opencode: 0, opencodeSkipped: "boom" }, 0),
+    ).toBe("opencode: SKIPPED — boom");
+  });
+
+  test("an EMPTY skip reason is still a skip, not a caught-up pass", () => {
+    // The two readers of `opencodeSkipped` used to disagree: this one tested it
+    // for truthiness while `makeIngestLogger` compared it to null, so an empty
+    // reason printed a FAILED pass here as a healthy one. Both compare to null
+    // now, and `ingestOpencode` coerces an empty reason at the throw site — this
+    // pins the reader half, which is the half a future empty string would reach.
+    const line = opencodeLine(
+      cfgWithDb(),
+      { claude: 0, opencode: 0, opencodeSkipped: "" },
+      99,
+    );
+    expect(line).toContain("SKIPPED");
+    expect(line).not.toContain("99");
+  });
+
+  test("no configured database says so rather than saying nothing", () => {
+    expect(
+      opencodeLine(null, { claude: 0, opencode: 0, opencodeSkipped: null }, 0),
+    ).toBe("opencode: no database configured (config.opencodeDb)");
+  });
+
+  test("a pass that ran prints the totals and the path", () => {
+    expect(
+      opencodeLine(cfgWithDb(), { claude: 0, opencode: 12, opencodeSkipped: null }, 5723),
+    ).toBe("opencode message rows: 5,723 total, 12 new (/srv/opencode.db)");
   });
 });

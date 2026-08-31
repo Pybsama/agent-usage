@@ -12,7 +12,8 @@
 | `src/scan.ts` | Recursive incremental scanner + dedup |
 | `src/codex-ingest.ts` | Codex rollout scanner: explicit turn association, cumulative-snapshot deltas and reset epochs |
 | `src/codex-types.ts` | Prompt-free durable Codex session/turn/accounting records |
-| `src/opencode-ingest.ts` | Read-only reader for opencode's own SQLite store → `UsageRow[]` tagged `provider: "opencode"`. Owns no tables and writes nothing; the watermark (`time_updated`, applied with a one-hour backwards overlap) is carried in its API — see [ingest](./ingest.md#opencode-reader) |
+| `src/opencode-ingest.ts` | Read-only **reader** for opencode's own SQLite store → `UsageRow[]` tagged `provider: "opencode"`, plus every root session's current title (read unconditionally: a title edit does not bump `message.time_updated`). Owns no tables and writes nothing; the watermark (`time_updated`, applied with a one-hour backwards overlap) is carried in its API. What writes is `src/opencode-scan.ts` — see [ingest](./ingest.md#opencode-reader) |
+| `src/opencode-scan.ts` | The opencode **write pass**: cursor in, `store.upsert` per row, root-session titles latest-wins, watermark out — and the failure policy that makes a closed or absent source a `skipped` string rather than a throw, so a secondary local source cannot take the Claude ingest down. The only module that holds both a `SqliteStore` and the reader — see [ingest](./ingest.md#the-opencode-write-pass) |
 | `src/pipeline-markers.ts` | The shipping-pipeline **marker contract**: the gate phrases and command shapes (versioned constants, one place), plus the two extractors behind `pipeline_event` / `review_run`. The other end of the contract is claude-skills' `global/CLAUDE.md` — see [ingest](./ingest.md#shipping-pipeline-markers-pipeline_event--review_run) |
 | `src/pipeline-ledger.ts` | The shipping-pipeline **ledger**: what the marker events MEAN together — the calibrated gate-association rule (window + direction weight, with the measurements, as an exact per-kind assignment), merge deduplication by Bash BLOCK and then by `(repo, PR)`, the subject-matched git confirmation, the review join, the campaign cards, the compliance counts and the markdown report. Pure: rows in, ledger out. The two rules SQL can express are views in `store.ts` (`pipeline_merge_event`, `pipeline_gate_event`) — see [ingest](./ingest.md#the-ledger-pipeline_merge_event--pipeline_gate_event--merge_confirm) |
 | `src/merge-confirm.ts` | Confirms a composed squash message against the repo's own `git log` — the one part of the ledger that shells out, and the only writer of `merge_confirm`. Owns its rate limit and single-flight guard so a page load can trigger it without blocking a request; resolves repo keys through `config.repoPaths`; **never** runs `git fetch` |
@@ -97,16 +98,17 @@ Three of these are worth knowing without reading the code:
   `firstMessageIso` are fixed for the same class of reason — a freshness gauge,
   a cache-invalidation comparator and a calibration floor are not questions a
   caller may re-point.
-- **The audit's one WRITE surface REFUSES until PR 3.** `oldestWriteMs`
-  (read by `takeMessagesWriteMark`) is what invalidates the `/api/limits` hourly
-  cache, whose spans hold Claude spend, so a foreign row must not drop an hour it
-  cannot be in. But `upsertStmt` hardcodes `'claude'` in its INSERT and its
-  conflict-update, so a foreign row would be *stored* as Claude while the mark
-  treated it as foreign — a permanently stale hour. `upsert` therefore **throws**
-  on a `UsageRow.provider` that is neither absent nor `'claude'`, naming PR 3 as
-  the step that threads the value into the statement. The stored column and the
-  mark cannot disagree because the writer refuses. `seq` stays blind — nothing
-  invalidates on it.
+- **The audit's one WRITE surface is scoped, and the writer no longer refuses.**
+  `oldestWriteMs` (read by `takeMessagesWriteMark`) is what invalidates the
+  `/api/limits` hourly cache, whose spans hold Claude spend, so a foreign row
+  must not drop an hour it cannot be in. `upsertStmt` **binds** `provider`
+  rather than hardcoding `'claude'`, and `upsert` moves `oldestWriteMs` only for
+  a row whose provider is `DEFAULT_PROVIDER` — so the stored column and the mark
+  read the same field and cannot disagree. (Before the opencode writer landed,
+  `upsert` *threw* on a foreign provider instead: the statement wrote the literal
+  `'claude'`, so accepting one would have stored it as Claude while the mark
+  treated it as foreign.) `seq` stays blind — it counts rows this process wrote,
+  whatever they are, and nothing invalidates on it.
 
 ### The ad-hoc SQL views
 

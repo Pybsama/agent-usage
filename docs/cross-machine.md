@@ -40,6 +40,22 @@ cp claude-usage.example.json claude-usage.json
 - `codexRoot` — this machine's Codex rollout tree (default:
   `~/.codex/sessions`). Codex rollouts are local-only in the current sync
   contract; `remotes[]` still mirrors Claude transcript trees.
+- `opencodeDb` (optional, **no default**) — this machine's opencode database
+  (`~/.local/share/opencode/opencode.db`). opencode usage is **never synced**:
+  the database is read where it lives, its rows land in that machine's own
+  `data/usage.db`, and no `remotes[]` entry, rsync arm or service unit carries
+  them anywhere. Omit the key and no opencode row is ever written, which is what
+  every host but the one running opencode should do — and
+  `claude-usage.example.json` deliberately does **not** ship the key, for the
+  same reason it ships no `notifyCommand`: the documented setup is to copy the
+  example, and a host that copied a path into it would start ingesting opencode
+  the day such a file appeared. **Naming the path is the opt-in.**
+  The rows' `host` is the label of the machine running the ingest, resolved by
+  `opencodeHostLabel` — *not* `localHost`, which on a producer host names the
+  dashboard machine; see [ingest](./ingest.md#which-host-an-opencode-row-is-filed-under).
+  A consequence worth knowing on such a host: its dashboard shows the **local**
+  Claude rows only, so it is the opencode view while the dashboard host stays the
+  Claude view — do not read its Claude totals as the account total.
 - `fableWeeklyBudgetUSD` (optional) — calibration for the **estimated Fable
   weekly gauge** (see [rate limits](./rate-limits.md#the-separate-fable-weekly-limit)): `$` at Anthropic's 100%. Omit to hide that gauge.
 - `fableWeeklyOffsetUSD` (optional) — two-point calibration offset: `$` our model
@@ -192,8 +208,8 @@ cp claude-usage.example.json claude-usage.json
   rsync/SSH source (`<sshHost>:<path>/`); `host` is the label its rows get;
   `root` is where the pulled copy lands (default `data/remote/<host>`).
 
-**Every relative path in this file — `db`, `localRoot`, `codexRoot`, `planDir`,
-`remotes[].root`, and the
+**Every relative path in this file — `db`, `localRoot`, `codexRoot`, `opencodeDb`,
+`planDir`, `remotes[].root`, and the
 `data/remote/<host>` default — resolves against the config file's own directory,
 never the process working directory.** The stored ingest cursors and
 `messages.source_file` keys are derived from those roots, so their meaning has to

@@ -100,15 +100,48 @@ They are unpriced, not assigned a zero-dollar price.
 
 ### opencode reader
 
-`src/opencode-ingest.ts` reads opencode's own SQLite store
-(`~/.local/share/opencode/opencode.db`) and returns `UsageRow[]` with
-`provider: "opencode"`. Unlike the Codex adapter it owns no tables and writes
-nothing: **nothing calls it yet** — `SqliteStore.upsert` still refuses a
-non-Claude provider, so wiring it into `ingest`/`serve` is a later PR.
+`src/opencode-ingest.ts` reads opencode's own SQLite store and returns
+`UsageRow[]` with `provider: "opencode"`; `src/opencode-scan.ts` writes them.
+The **third ingest source**, alongside the Claude transcript roots and the Codex
+rollout root, and the only one that is off by default: it runs only where
+`claude-usage.json` names an `opencodeDb`. There is deliberately **no default
+path** — an absent key means this machine ingests no opencode usage at all.
 
 opencode is **machine-local by ruling**: the database lives on the machine that
-ran opencode and is never synced, so `host` is a parameter and the `.git`
-project-root predicate is the real filesystem.
+ran opencode and is never synced, so `host` is a parameter (the label of the
+machine running the ingest — see below) and the `.git` project-root predicate is
+the real filesystem. The dashboard host never grows a row with
+`provider <> 'claude'`; see `docs/cross-machine.md`.
+
+#### Which host an opencode row is filed under
+
+`main.ts`'s **`opencodeHostLabel(cfg)`**, and it is deliberately *not*
+`cfg.localHost`:
+
+1. this machine's `shortHostname()` resolved through **`hostAliases`**
+   (`example-laptop` -> `macpro`), when that label is one the config knows;
+2. otherwise the raw `shortHostname()`, when *it* is one the config knows;
+3. otherwise `cfg.localHost` — a single-machine deployment, where `localHost`
+   *is* this machine.
+
+Configless, the raw hostname stands. `localHost` is the label of the machine
+that **serves** the dashboard, and on a producer host that is a different
+machine: filing opencode rows under it puts every one of them on a host that has
+never run opencode — the `messages.host` corruption class the 2026-07-07
+incident is named for, invisible in every total. The label is storable because
+the store's guard accepts `[localHost, ...remotes[].host]`, so a remote's own
+label passes.
+
+**The two providers can differ on one host, and on this checkout they do.**
+Claude rows take their label from the *root* they were scanned under
+(`localHost` for the local root), while opencode rows take the label above. On a
+producer host running with the deployed config that is `mini` for Claude and
+`macpro` for opencode — and `hostAliases` does **not** merge them anywhere but
+the live panel (`/api/heartbeat`, `/api/live`), so every per-host counter shows
+them apart. The local Claude rows already in this checkout's database carry the
+raw `example-laptop` from configless runs, a third label again. None of that is
+ambiguity about *which machine* — all three name this one — and the host guard
+still admits only the configured labels on any run that carries a config.
 
 - **Access.** Opened read-only through `openOpencodeDb`, which builds the URI with
   `pathToFileURL(path).href + "?mode=ro"` rather than interpolating it — a `#` in
@@ -190,13 +223,94 @@ project-root predicate is the real filesystem.
   wherever that cost is non-zero. Our total is HIGHER, by exactly the messages
   opencode reports as free (a zero-cost provider): $824.13 vs $768.97 over 5713
   messages on 2026-08-31.
-- **Titles.** Root-session titles are exposed but not written:
-  `upsertSessionMeta` is `INSERT OR IGNORE`, so the first title would win
-  forever while opencode keeps rewriting them. The wiring PR has to choose.
+- **Titles.** Root-session titles are written through
+  `upsertOpencodeSessionMeta`, an `ON CONFLICT(session_id) DO UPDATE` variant —
+  **latest wins**, where the Claude path's `upsertSessionMeta` is
+  `INSERT OR IGNORE` and first-seen wins. Two separate statements, because the
+  rules genuinely differ: a Claude title comes from a session's first typed
+  prompt and never changes, while opencode's is model-written and rewritten as
+  the conversation develops. Only **root** sessions get a row — a child session's
+  spend is filed under its root, so it is not a session on this dashboard.
+  `created_at` is written once and never rewritten.
 
-#### Left for the wiring PR
+  **Read unconditionally, every pass, decoupled from the row watermark.** A
+  title edit does not bump `message.time_updated`, so the cursor cannot see one:
+  titles scoped to the rows a pass emitted would make "latest wins" mean "latest
+  wins inside the one-hour overlap window", and a session retitled after its
+  last message would stay frozen forever. The reader therefore returns *every*
+  root session's title from the `session` table (200 rows, 78 of them roots on
+  the live database, measured 2026-08-31 — and the table is already loaded for
+  the parent walk, so the cost is nil).
 
-Known and deliberately not handled here, so they are not rediscovered as bugs:
+  The writer splits on whether the pass has a `created_at` to offer: a session
+  with rows in this pass gets the upsert, a session without gets an `UPDATE`
+  that touches nothing if this dashboard holds no message for it. Inventing a
+  `created_at` would put an undated session on the list. Both writes carry a
+  `WHERE title IS NOT` guard, so the pass's reported title count is titles that
+  **moved**, and an unchanged corpus writes none.
+
+  `session_meta` is shared with the Claude side and carries no provider column;
+  what keeps a `ses_…` write off a Claude row is the **id spaces**, enumerated
+  in `upsertOpencodeSessionMeta`: measured 2026-08-31, all 200 opencode session
+  ids are `ses_` + 26 mixed-case alphanumerics (30 chars) and all 19,705 Claude
+  session ids are 36-char lower-case UUIDs, with an empty intersection.
+
+### The opencode write pass
+
+`ingestOpencode(store, dbPath, { host })` is the whole wiring:
+
+1. read the stored cursor (`store.opencodeWatermark(dbPath)`), pass it as
+   `sinceTimeUpdated`;
+2. `store.upsert` every returned row — `provider` is now a bind rather than a
+   hardcoded `'claude'`;
+3. write the root-session titles;
+4. store the returned watermark, **last**.
+
+- **The watermark lives in its own table**, `opencode_ingest_state(db_path
+  PRIMARY KEY, watermark)`, added by migration 10 — one row per source database,
+  keyed by its absolute path. Not a `cursors` row: two migrations
+  `DELETE FROM cursors` wholesale and `resetNonSubagentCursors` (reachable any
+  time through `ingest --relink`) would take it with them without mentioning it.
+  Losing the row is safe — it means a full re-read, and the upsert dedups on
+  `(message_id, request_id)` — so the cost is time, not correctness. That is also
+  what makes a bulk history rewrite upstream survivable: 189 rows in the live
+  database carry a single migration stamp, and no finite overlap window covers
+  that; a full re-read absorbs it.
+- **Written after the rows, never before.** A crash in between leaves the old
+  watermark and re-reads a window already stored; the reverse order would skip
+  what the crash interrupted, permanently.
+- **A source-side failure is a warning, not a fault.** An absent database, or one
+  that cannot be opened read-only (the state a cleanly-closed WAL database is in:
+  SQLite wants to create the `-shm` and a read-only handle may not), reports
+  `skipped` and leaves the watermark alone. It must not be able to take the
+  Claude ingest down with it. There is **no `immutable=1` fallback** — it would
+  open a cleanly-closed database and also return torn reads from one opencode is
+  actively writing.
+- **The counters are per provider.** `ingest`/`sync` print `Claude message rows`
+  and `opencode message rows` separately, and always print an opencode line —
+  `no database configured` and `SKIPPED — <reason>` included, because "not
+  configured" and "the read failed" are indistinguishable in silence. The serve
+  tick's line gains `, N new opencode rows` or `, opencode SKIPPED (...)`, and
+  its running total is `countByProvider(DEFAULT_PROVIDER)` — the line says
+  "Claude message rows", and `count()` is all-providers by design.
+- **A skip that does not CHANGE stops being news.** `opencodeSkipped` is
+  recomputed from a persistent condition on every tick, so an unqualified
+  "a source was configured and did not run" printed once a minute forever under
+  the serve plist's `--interval 1`. The tick logger breaks its silence when the
+  reason *changes* (including back to `null`, the recovery); the hourly
+  heartbeat still carries the current reason. In `serve` the soft-failure
+  `warn` channel is a sink for the same reason — the tick line is where the
+  reason belongs, and `console.warn` was printing a second copy of it.
+- **`opencodeSkipped` is never the empty string.** `ingestOpencode` coerces one
+  at the throw site, and both readers compare it to `null` rather than testing
+  it for truthiness, so a failed pass can never render as a caught-up one.
+- **opencode rows do not move the `/api/limits` invalidation mark.**
+  `upsert` bumps `oldestWriteMs` only for Claude rows; the cached hours it drops
+  hold Claude spend, which an opencode row cannot be in.
+
+#### Known, and deliberately not handled
+
+Not rediscovered as bugs:
 
 - **The incremental read is a full table scan.** `message` is indexed only on
   `(session_id, time_created, id)` plus the primary key, so there is no
@@ -216,8 +330,12 @@ Known and deliberately not handled here, so they are not rediscovered as bugs:
   nothing joins that id to an agent type the way the Claude side does, so
   opencode rows will show as untyped in the delegation views until something maps
   them.
-- **Sidecar cadence.** See **Access** above: this PR reports a missing `-wal`/
-  `-shm` clearly and does nothing else about it.
+- **`session.agent` is not written.** The reader files a subagent message under
+  its root with the child session id as `agent_id`, but nothing populates an
+  agent *type* for it — a rendering question for a later PR.
+- **The host label is the config's `localHost`.** Correct in the sense that
+  matters (the data is local to the ingesting machine), but on a checkout that
+  carries another machine's config the label is that machine's.
 
 ## Ingest and report
 
@@ -226,12 +344,12 @@ bun install            # dev types only (no runtime deps)
 ```
 
 
-`ingest` scans both trees and upserts one Claude row per de-duplicated message
-plus native Codex session/turn facts into a SQLite DB (default `data/usage.db`,
-override with `--db`). It is idempotent — cursors (file offset/size/mtime) are
+`ingest` scans both trees — plus the opencode database, where one is configured
+— and upserts one row per de-duplicated message, plus native Codex session/turn
+facts, into a SQLite DB (default `data/usage.db`, override with `--db`). It is idempotent — cursors (file offset/size/mtime) are
 persisted in the DB, so a re-run reads only changed bytes/files and changes no
-durable rows when nothing changed. CLI counts label Claude message rows and
-Codex native session/turn rows separately.
+durable rows when nothing changed. CLI counts label Claude message rows, opencode
+message rows and Codex native session/turn rows separately.
 Rows whose source file has since aged off disk — Claude Code deletes
 transcripts after `cleanupPeriodDays` — are **never** deleted from the DB.
 

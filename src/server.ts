@@ -75,6 +75,7 @@ import { SearchIndex } from "./search";
 import { LivePlanIndex, PLAN_INDEX_BUDGET_MS } from "./planlive";
 import { PLAN_ROLLUP_BUDGET_MS, PlanRollupIndex } from "./planrollup";
 import { CodexRolloutScanner } from "./codex-ingest";
+import { ingestOpencode } from "./opencode-scan";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
 // Import-invisible moves. `src/main.ts` reads `DEFAULT_CALIBRATION_PATH` from
@@ -162,8 +163,8 @@ export interface StartServerOptions {
   mainLoopByteBudget?: number;
   /** Minutes between incremental ingests. 0 disables the recurring loop. */
   intervalMinutes?: number;
-  /** Called after each ingest with the number of new Claude message rows. */
-  onIngest?: (added: number) => void;
+  /** Called after each ingest with that pass's per-provider new-row counts. */
+  onIngest?: (counts: IngestCounts) => void;
   /**
    * Directory of per-host rate-limit snapshot files (see `ratelimits.ts`).
    * Defaults to `DEFAULT_RATELIMITS_DIR`. Read fresh on each `/api/limits` hit.
@@ -171,6 +172,14 @@ export interface StartServerOptions {
   rateLimitsDir?: string;
   /** Codex CLI rollout root. Omitted disables Codex ingest and the usage card. */
   codexSessionsDir?: string | null;
+  /**
+   * Local opencode database. Omitted disables the opencode ingest, which is the
+   * normal state everywhere but the machine that runs opencode — see
+   * `config.opencodeDb`.
+   */
+  opencodeDbPath?: string | null;
+  /** Host label for opencode rows (the config's `localHost`). */
+  opencodeHost?: string;
   /**
    * Calibration for the estimated Fable-5 weekly gauge (see
    * `SyncConfig.fableWeeklyBudgetUSD`). Omit to hide the estimated Fable gauge.
@@ -307,16 +316,103 @@ export interface RunningServer {
   stop(): void;
 }
 
-/** Run one incremental ingest of `roots` into the store; return new-row count. */
-export function runIngest(
-  store: SqliteStore,
-  roots: Array<string | RootConfig>,
-  codexSessionsDir?: string | null,
-): number {
+/** The three sources one ingest pass reads. See `runIngest`. */
+export interface IngestSources {
+  /** Claude transcript roots (local + every remote tree). */
+  roots: Array<string | RootConfig>;
+  /** Codex rollout root, or null/absent to skip it. */
+  codexSessionsDir?: string | null;
+  /**
+   * Local opencode database, or null/absent to skip it. Absent is the NORMAL
+   * state — the mini has no opencode database and must never grow opencode rows
+   * (see `config.opencodeDb`).
+   */
+  opencodeDbPath?: string | null;
+  /**
+   * Host label for opencode rows — REQUIRED whenever `opencodeDbPath` is set,
+   * and `runIngest` throws without it rather than guessing. Optional here only
+   * because the two fields cannot be paired in this type without splitting it.
+   */
+  opencodeHost?: string;
+  /**
+   * Where a soft opencode failure is reported. Absent, `ingestOpencode` writes
+   * it to `console.warn`, which is right for the one-shot CLI verbs.
+   *
+   * `serve` passes a SINK instead: its skip reason already reaches the log
+   * through `onIngest`, once per change (see `makeIngestLogger`), while this
+   * channel is recomputed from the same persistent condition every tick and so
+   * printed a second copy of the same sentence 1,440 times a day.
+   */
+  opencodeWarn?: (line: string) => void;
+}
+
+/**
+ * New rows one ingest pass wrote, SPLIT BY PROVIDER.
+ *
+ * It used to be a single number, and a single number stopped being honest the
+ * moment a second provider could write: the line an operator reads to decide
+ * whether the ingest worked says "new Claude message rows", and 5,723 opencode
+ * rows landing on a broken Claude push would have read as a healthy ingest.
+ */
+export interface IngestCounts {
+  claude: number;
+  opencode: number;
+  /**
+   * Why the opencode pass did not run, or null (it ran, or none is configured).
+   *
+   * NEVER THE EMPTY STRING — `ingestOpencode` coerces one at the throw site — so
+   * every reader may test it for null and none has to guess whether a falsy
+   * value means "ran" or "failed with nothing to say".
+   */
+  opencodeSkipped: string | null;
+}
+
+/**
+ * Run one incremental ingest of every configured source into the store.
+ *
+ * THE ONE PASS, and all three entry points (`serve`'s tick, `ingest`, `sync`)
+ * call it. They each used to build their scanners inline, which is how a source
+ * added to the serve tick could be silently missing from `bun run src/main.ts
+ * ingest` — the verb a first backfill and `--relink` recovery actually use.
+ *
+ * opencode runs LAST, and cannot abort the pass: `ingestOpencode` reports a
+ * source-side failure instead of throwing (see there).
+ */
+export function runIngest(store: SqliteStore, sources: IngestSources): IngestCounts {
   const before = store.count();
-  if (roots.length) makeScanner(store).scan(roots);
-  if (codexSessionsDir) new CodexRolloutScanner(store).scan(codexSessionsDir);
-  return store.count() - before;
+  if (sources.roots.length) makeScanner(store).scan(sources.roots);
+  if (sources.codexSessionsDir) {
+    new CodexRolloutScanner(store).scan(sources.codexSessionsDir);
+  }
+  const claudeSide = store.count() - before;
+
+  if (!sources.opencodeDbPath) {
+    return { claude: claudeSide, opencode: 0, opencodeSkipped: null };
+  }
+  // NO FALLBACK TO `store.host`, which is what this used to do. That is the
+  // store's CLAUDE label — on a producer host, the label of the machine that
+  // serves the dashboard rather than of the one running opencode (see
+  // `main.ts`'s `opencodeHostLabel`) — so falling back to it would file every
+  // opencode row under a host that never ran opencode, and the write would
+  // succeed, because the guard accepts it. A source with no label is a caller
+  // bug, and this module's policy for one is to be loud (see `ingestOpencode`).
+  if (!sources.opencodeHost) {
+    throw new Error(
+      "runIngest: opencodeDbPath was given without opencodeHost. The host label " +
+        "for opencode rows is the machine THIS process runs on and cannot be " +
+        "guessed from the store — build the sources with main.ts's " +
+        "`opencodeHostLabel(cfg)`.",
+    );
+  }
+  const oc = ingestOpencode(store, sources.opencodeDbPath, {
+    host: sources.opencodeHost,
+    ...(sources.opencodeWarn ? { warn: sources.opencodeWarn } : {}),
+  });
+  return {
+    claude: claudeSide,
+    opencode: oc.added,
+    opencodeSkipped: oc.skipped,
+  };
 }
 
 /** What one tick knows about the two plan refreshes. See `planTickLine`. */
@@ -447,6 +543,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const fableWeeklyOffsetUSD = opts.fableWeeklyOffsetUSD;
   const weeklyWindowStartISO = opts.weeklyWindowStartISO;
   const codexSessionsDir = opts.codexSessionsDir;
+  const opencodeDbPath = opts.opencodeDbPath;
+  const opencodeHost = opts.opencodeHost;
   const calibrationPath = opts.calibrationPath;
   // Tiny file, read fresh per hit (like the snapshots) so an edit or an rsynced
   // copy from another host is picked up without a restart.
@@ -995,15 +1093,24 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // events and still owes those finishes a writer.
   let timer: ReturnType<typeof setInterval> | undefined;
   const tick = () => {
-    if (roots.length || codexSessionsDir) {
+    if (roots.length || codexSessionsDir || opencodeDbPath) {
       const startedMs = Date.now();
       try {
-        const added = runIngest(store, roots, codexSessionsDir);
+        const counts = runIngest(store, {
+          roots,
+          codexSessionsDir,
+          opencodeDbPath,
+          ...(opencodeHost ? { opencodeHost } : {}),
+          // Only when there IS a tick logger to carry the reason instead; with
+          // no `onIngest` the default `console.warn` is the only channel there
+          // is, and silence would be worse than repetition.
+          ...(opts.onIngest ? { opencodeWarn: () => {} } : {}),
+        });
         // Recorded BEFORE the callback: `onIngest` is the caller's logging, and
         // how long that takes is not how long the ingest took.
         ingestStats.lastDurationMs = Date.now() - startedMs;
         ingestStats.lastSuccessMs = Date.now();
-        opts.onIngest?.(added);
+        opts.onIngest?.(counts);
       } catch (err) {
         // The counter, not the timestamp: a failed tick must leave
         // `last_success` where the last GOOD tick put it, which is the whole

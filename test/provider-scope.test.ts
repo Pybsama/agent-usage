@@ -526,42 +526,48 @@ test("session methods that answer WHERE ITS BYTES ARE are Claude-only", () => {
 
 // --- the audit's one WRITE surface ------------------------------------------
 
-test("upsert REFUSES a foreign provider rather than storing it as Claude", () => {
+test("upsert STORES a foreign provider, and keeps the write mark Claude-only", () => {
   const s = fixture();
   const before = s.count();
   s.takeMessagesWriteMark(); // arm
 
-  // `upsertStmt` writes the LITERAL 'claude' in both its VALUES and its
-  // conflict-update, so a row carrying any other provider would be stored as a
-  // Claude row: counted by every claude-only read here, and — because the write
-  // mark is the one surface that reads `row.provider` — invisible to the only
-  // in-process invalidation the /api/limits hourly cache has. That is a
-  // permanently stale hour, not a wrong number that self-corrects.
-  expect(() =>
-    s.upsert(
-      claudeRow({
-        messageId: "oc-via-upsert",
-        timestamp: "2020-01-01T00:00:00.000Z",
-        provider: "opencode",
-      }),
-    ),
-  ).toThrow(/PR 3/);
+  // PR 2 REFUSED this row, because `upsertStmt` wrote the literal 'claude' and
+  // it would have been stored — and counted — as Claude. PR 3 binds the column,
+  // so the refusal is gone and what stands in its place is the scoped mark
+  // below.
+  s.upsert(
+    claudeRow({
+      messageId: "oc-via-upsert",
+      timestamp: "2020-01-01T00:00:00.000Z",
+      provider: "opencode",
+    }),
+  );
+  expect(s.count()).toBe(before + 1);
+  expect(
+    s.db.query("SELECT provider FROM messages WHERE message_id = ?").get("oc-via-upsert"),
+  ).toEqual({ provider: "opencode" });
+  // ...and it is NOT counted as Claude by the claude-only reads.
+  expect(s.countByProvider("claude")).toBe(2);
+  expect(s.countByProvider("opencode")).toBe(5);
 
-  // It refused BEFORE the statement ran: no row, and the mark still says nothing
-  // was written, so no cached span is dropped for a write that never happened.
-  expect(s.count()).toBe(before);
+  // THE MARK IS THE HALF THAT DOES NOT FOLLOW FROM THE BIND. `oldestWriteMs`
+  // drops cached hours of CLAUDE spend, and this row is dated 2020 — six years
+  // behind anything cached. An unscoped mark would invalidate every cached hour
+  // on the dashboard for spend no cached hour can contain.
   expect(s.takeMessagesWriteMark().oldestWriteMs).toBe(Number.POSITIVE_INFINITY);
 
-  // The Claude path is untouched, and its write DOES move the mark.
+  // The Claude path is untouched, and ITS write does move the mark — which is
+  // what makes the assertion above about the provider rather than about a mark
+  // that stopped working.
   s.upsert(claudeRow({ messageId: "claude-msg-3", timestamp: "2020-01-01T00:00:00.000Z" }));
-  expect(s.count()).toBe(before + 1);
+  expect(s.count()).toBe(before + 2);
   expect(s.takeMessagesWriteMark().oldestWriteMs).toBe(Date.parse("2020-01-01T00:00:00.000Z"));
 
-  // ...and so is the path that names the default EXPLICITLY. The guard rejects
-  // "not Claude", not "carries a provider at all" — a caller that spells out
-  // what this writer already stores is asking for nothing it cannot do.
+  // ...as does the path that names the default EXPLICITLY, which must not be a
+  // different code path from omitting it.
   s.upsert(claudeRow({ messageId: "claude-msg-4", provider: "claude" }));
-  expect(s.count()).toBe(before + 2);
+  expect(s.count()).toBe(before + 3);
+  expect(s.countByProvider("claude")).toBe(4);
   s.close();
 });
 

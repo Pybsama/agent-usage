@@ -682,7 +682,7 @@ test("startServer performs native Codex ingest without changing Claude aggregate
     intervalMinutes: 0,
     rateLimitsDir: join(dir, "no-rate-limits"),
     heartbeatPath: null,
-    onIngest: (added) => ingestCounts.push(added),
+    onIngest: (counts) => ingestCounts.push(counts.claude + counts.opencode),
   });
   try {
     expect(store.codexCounts()).toEqual({ sessions: 1, turns: 3 });

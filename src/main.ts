@@ -6,8 +6,9 @@
 //                              [--host H[,H...]] [--interval M] [roots...]
 //   bun run src/main.ts sync   [--config <path>] [--db <path>]
 //
-// `ingest` scans the given Claude roots (default ~/.claude/projects) plus the
-// local Codex rollout root (default ~/.codex/sessions), and upserts Claude
+// `ingest` scans the given Claude roots (default ~/.claude/projects), the local
+// Codex rollout root (default ~/.codex/sessions) and — only where `opencodeDb`
+// names one — the local opencode database, and upserts Claude and opencode
 // messages plus native Codex session/turn facts into a SQLite DB (default
 // data/usage.db). With `--config` it also
 // ingests each configured remote Claude tree, attributing rows per host.
@@ -20,9 +21,14 @@
 import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { makeScanner, type RootConfig } from "./scan";
-import { CodexRolloutScanner } from "./codex-ingest";
-import { MAIN_SESSION_AGENT, shortHostname, SqliteStore } from "./store";
+import type { RootConfig } from "./scan";
+import { OPENCODE_PROVIDER } from "./opencode-ingest";
+import {
+  DEFAULT_PROVIDER,
+  MAIN_SESSION_AGENT,
+  shortHostname,
+  SqliteStore,
+} from "./store";
 import { MergeConfirmRefresher } from "./merge-confirm";
 import {
   buildPipelineLedger,
@@ -32,13 +38,17 @@ import {
 import {
   DEFAULT_CALIBRATION_PATH,
   DEFAULT_WEEKLY_GAUGE_PATH,
+  runIngest,
   startServer,
+  type IngestCounts,
+  type IngestSources,
 } from "./server";
 import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
 import {
   DEFAULT_CONFIG_PATH,
   codexRootDir,
   knownHostsFromConfig,
+  opencodeDbPath,
   loadConfig,
   remoteRootDir,
   rootsFromConfig,
@@ -276,20 +286,99 @@ function ingest(argv: string[]): void {
     const cleared = store.resetNonSubagentCursors();
     console.log(`--relink: cleared ${num(cleared)} main-transcript cursors`);
   }
-  const before = store.count();
-  makeScanner(store).scan(roots);
-  new CodexRolloutScanner(store).scan(codexRootDir(cfg));
-  const after = store.count();
+  const counts = runIngest(store, ingestSources(cfg, roots));
   const codex = store.codexCounts();
+  const claudeTotal = store.countByProvider(DEFAULT_PROVIDER);
+  const opencodeTotal = store.countByProvider(OPENCODE_PROVIDER);
   store.close();
 
   console.log(`Ingested into ${dbPath} (default host: ${store.host})`);
   console.log(`Roots: ${describeRoots(roots)}`);
   console.log(`Codex root: ${codexRootDir(cfg)}`);
-  console.log(`Claude message rows: ${num(after)} total, ${num(after - before)} new`);
+  console.log(`Claude message rows: ${num(claudeTotal)} total, ${num(counts.claude)} new`);
   console.log(
     `Codex native rows: ${num(codex.sessions)} sessions, ${num(codex.turns)} turns`,
   );
+  console.log(opencodeLine(cfg, counts, opencodeTotal));
+}
+
+/**
+ * The `opencode message rows:` summary line, or why there is none.
+ *
+ * A LINE EVEN WHEN NOTHING RAN. "no database configured" and "the read failed"
+ * look identical in silence, and this is the line an operator reads to decide
+ * whether the ingest worked.
+ */
+export function opencodeLine(
+  cfg: SyncConfig | null,
+  counts: IngestCounts,
+  total: number,
+): string {
+  const path = opencodeDbPath(cfg);
+  if (!path) return "opencode: no database configured (config.opencodeDb)";
+  // `!== null`, not truthiness — the same test `makeIngestLogger` makes. The two
+  // readers of this field disagreeing is how an empty reason would have printed
+  // a FAILED pass as a caught-up one here while the serve tick called it a skip.
+  // (`ingestOpencode` also coerces an empty reason at the throw site; two
+  // guards, because the field's contract is "null means the pass ran".)
+  if (counts.opencodeSkipped !== null) {
+    return `opencode: SKIPPED — ${counts.opencodeSkipped}`;
+  }
+  return `opencode message rows: ${num(total)} total, ${num(counts.opencode)} new (${path})`;
+}
+
+/**
+ * The host label opencode rows carry: THE MACHINE THIS PROCESS RUNS ON.
+ *
+ * NOT `cfg.localHost`, which is what this used to be and what the 2026-07-07
+ * host-corruption class is about. `localHost` is the label of the machine that
+ * SERVES the dashboard, and this repo's deployment splits the two: the config
+ * this checkout carries says `localHost: "mini"` while opencode's database (and
+ * this process) is on the other machine, so `localHost` filed every opencode row
+ * under a host that has never run opencode. It is not even the only accepted
+ * label — `knownHosts` is `[localHost, ...remotes[].host]`, so the remote's own
+ * label is accepted too, which is the one that is TRUE here.
+ *
+ * So: resolve this machine's `shortHostname()` through `hostAliases` — the map
+ * whose whole job is raw hostname -> dashboard label (`example-laptop` ->
+ * `macpro`) — and use that when the store would accept it. The raw hostname is
+ * tried next, for a config that names machines by their real names and has no
+ * aliases. Only when neither is a configured label does this fall back to
+ * `localHost`: a single-machine deployment, where `localHost` IS this machine.
+ *
+ * Configless (`cfg` absent) there are no labels to honour and no guard to
+ * satisfy, so the raw hostname stands.
+ *
+ * `raw` is a parameter with a default so the RULE can be tested without the
+ * machine the test runs on being part of the assertion.
+ */
+export function opencodeHostLabel(
+  cfg: SyncConfig | null | undefined,
+  raw: string = shortHostname(),
+): string {
+  if (!cfg) return raw;
+  const known = new Set(knownHostsFromConfig(cfg));
+  const alias = cfg.hostAliases?.[raw];
+  if (alias && known.has(alias)) return alias;
+  if (known.has(raw)) return raw;
+  return cfg.localHost ?? raw;
+}
+
+/**
+ * The sources one ingest pass reads, built from ONE config — so `ingest`,
+ * `sync` and `serve` cannot disagree about what a source is.
+ */
+function ingestSources(
+  cfg: SyncConfig | null,
+  roots: Array<string | RootConfig>,
+): IngestSources {
+  const opencodeDb = opencodeDbPath(cfg);
+  return {
+    roots,
+    codexSessionsDir: codexRootDir(cfg),
+    opencodeDbPath: opencodeDb,
+    opencodeHost: opencodeHostLabel(cfg),
+  };
 }
 
 /**
@@ -477,22 +566,68 @@ export const IDLE_INGEST_LOG_MS = 60 * 60_000;
 export function makeIngestLogger(
   total: () => number,
   opts: { now?: () => number; log?: (line: string) => void; idleMs?: number } = {},
-): (added: number) => void {
+): (counts: IngestCounts) => void {
   const now = opts.now ?? Date.now;
   const log = opts.log ?? ((l: string) => console.log(l));
   const idleMs = opts.idleMs ?? IDLE_INGEST_LOG_MS;
   // Starts at "never logged", so the first tick after a restart always prints —
   // a startup line is exactly when a human is looking.
   let lastLoggedMs: number | null = null;
-  return (added: number) => {
+  // The skip reason the PREVIOUS tick carried, `null` meaning "the pass ran".
+  // Starting at null makes the first skip a change, which is what prints it.
+  let lastSkipped: string | null = null;
+  return (counts: IngestCounts) => {
     const at = now();
-    if (added === 0 && lastLoggedMs !== null && at - lastLoggedMs < idleMs) return;
+    // The QUIET test reads the TOTAL, not the Claude count: a tick that wrote
+    // only opencode rows did work, and staying silent about it would be the same
+    // "nothing is happening" reading the hourly heartbeat exists to prevent.
+    //
+    // A skipped opencode pass breaks the silence when the REASON CHANGES, and
+    // that qualifier is the whole fix: `opencodeSkipped` is recomputed from a
+    // PERSISTENT condition every tick, so "a source was configured and did not
+    // run" stays true forever once the path is wrong. Unqualified it printed on
+    // every tick — one a minute under the serve plist's `--interval 1`, so 1,440
+    // a day saying the same sentence, which is the log this logger exists to
+    // stop. A change (including back to null, which is the recovery) is news;
+    // the same reason for the 1,439th minute is not, and the hourly heartbeat
+    // still carries it.
+    const skipChanged = counts.opencodeSkipped !== lastSkipped;
+    lastSkipped = counts.opencodeSkipped;
+    const notable = counts.claude + counts.opencode !== 0 || skipChanged;
+    if (!notable && lastLoggedMs !== null && at - lastLoggedMs < idleMs) return;
     lastLoggedMs = at;
+    // PER PROVIDER, because one number could not say which source moved: 5,723
+    // opencode rows landing while the Claude push is broken must not read as a
+    // healthy Claude ingest.
+    const opencode =
+      counts.opencodeSkipped !== null
+        ? `, opencode SKIPPED (${counts.opencodeSkipped})`
+        : counts.opencode
+          ? `, ${num(counts.opencode)} new opencode rows`
+          : "";
     log(
-      `[${new Date(at).toISOString()}] ingest: ${num(added)} new Claude message rows ` +
-        `(${num(total())} total)`,
+      `[${new Date(at).toISOString()}] ingest: ${num(counts.claude)} new Claude message rows ` +
+        `(${num(total())} total)${opencode}`,
     );
   };
+}
+
+/**
+ * `serve`'s tick logger, with the running total SCOPED TO CLAUDE.
+ *
+ * A named function rather than an inline argument because the scope is the
+ * whole point and an inline `() => store.count()` is how it was wrong: the line
+ * reads "N new Claude message rows (M total)", and `count()` is deliberately
+ * all-providers (it is the ingest row counter — see `SqliteStore.count`), so on
+ * this machine the M silently became Claude plus opencode. `ingest` and `sync`
+ * already print `countByProvider(DEFAULT_PROVIDER)`; the verb that runs
+ * unattended was the one printing something else.
+ */
+export function serveIngestLogger(
+  store: SqliteStore,
+  opts: Parameters<typeof makeIngestLogger>[1] = {},
+): (counts: IngestCounts) => void {
+  return makeIngestLogger(() => store.countByProvider(DEFAULT_PROVIDER), opts);
 }
 
 /** Parse the serve flags out of argv; leftover positionals are roots. */
@@ -583,6 +718,10 @@ async function serve(argv: string[]): Promise<void> {
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,
     codexSessionsDir: codexRootDir(cfg),
+    // The local opencode database, absent everywhere but the machine that runs
+    // opencode (see `SyncConfig.opencodeDb`), and its rows' host label.
+    opencodeDbPath: opencodeDbPath(cfg),
+    opencodeHost: opencodeHostLabel(cfg),
     // Maps the raw `hostname -s` each live heartbeat carries onto this
     // dashboard's host labels; without it every machine shows up under its own
     // real hostname in the live panel (see `SyncConfig.hostAliases`).
@@ -621,7 +760,7 @@ async function serve(argv: string[]): Promise<void> {
     // constructing a server should inherit. A push-only host runs
     // `scripts/reap-sessions.sh` under launchd instead.
     sessionRegistryDir: DEFAULT_SESSION_REGISTRY_DIR,
-    onIngest: makeIngestLogger(() => store.count()),
+    onIngest: serveIngestLogger(store),
   });
 
   // The RESOLVED path, not the flag: with a config and no `--db` those differ,
@@ -633,6 +772,15 @@ async function serve(argv: string[]): Promise<void> {
       (interval === 0 ? " (once, loop disabled)" : ""),
   );
   console.log(`Ingesting Codex rollouts from ${codexRootDir(cfg)}`);
+  // The third source gets a startup line for the same reason the other two do:
+  // this is where an operator finds out WHICH sources this process is reading,
+  // and "no opencode database configured" is a fact worth being able to read
+  // rather than infer from a missing line.
+  console.log(
+    opencodeDbPath(cfg)
+      ? `Ingesting opencode usage from ${opencodeDbPath(cfg)}`
+      : "Not ingesting opencode usage (no config.opencodeDb)",
+  );
 
   const shutdown = () => {
     console.log("\nShutting down…");
@@ -679,19 +827,19 @@ function sync(argv: string[]): void {
   // Ingest local + every remote tree into the one DB, attributing per host.
   const roots = rootsFromConfig(cfg);
   const store = openStore(resolveDb(db, cfg, dbExplicit), cfg);
-  const before = store.count();
-  makeScanner(store).scan(roots);
-  new CodexRolloutScanner(store).scan(codexRootDir(cfg));
-  const after = store.count();
+  const counts = runIngest(store, ingestSources(cfg, roots));
   const codex = store.codexCounts();
+  const claudeTotal = store.countByProvider(DEFAULT_PROVIDER);
+  const opencodeTotal = store.countByProvider(OPENCODE_PROVIDER);
   store.close();
 
   console.log(`Ingested roots: ${describeRoots(roots)}`);
   console.log(`Ingested Codex root: ${codexRootDir(cfg)}`);
-  console.log(`Claude message rows: ${num(after)} total, ${num(after - before)} new`);
+  console.log(`Claude message rows: ${num(claudeTotal)} total, ${num(counts.claude)} new`);
   console.log(
     `Codex native rows: ${num(codex.sessions)} sessions, ${num(codex.turns)} turns`,
   );
+  console.log(opencodeLine(cfg, counts, opencodeTotal));
 }
 
 function main(): void {

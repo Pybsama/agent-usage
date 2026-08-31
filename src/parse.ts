@@ -35,17 +35,20 @@ export interface UsageRow {
   agentId: string | null;
   /**
    * Which tool produced this row (`messages.provider`). OPTIONAL, defaulting to
-   * `"claude"`, because every producer that exists today is the Claude
-   * transcript parser and nothing here sets it.
+   * `"claude"`: the Claude transcript parser is the producer that never sets it,
+   * and every one of its rows is Claude's.
    *
-   * SETTING IT TO ANYTHING ELSE MAKES `SqliteStore.upsert` THROW, and that is
-   * the point of the field in PR 1. `upsertStmt` writes the literal `'claude'`
-   * into the column — threading this value into the INSERT is PR 3's job — so a
-   * foreign row accepted here would be STORED as Claude while the store's write
-   * mark (`takeMessagesWriteMark`, a write-side surface no read audit can find)
-   * treated it as foreign. The stored column and the mark cannot disagree
-   * because the writer refuses; the only writer of a foreign provider before
-   * PR 3 is raw SQL, in tests.
+   * IT REACHES THE STORED COLUMN. `upsertStmt` binds this value rather than
+   * writing a literal, so a row tagged `"opencode"` is stored as opencode — and
+   * the store's write mark (`takeMessagesWriteMark`, a write-side surface no
+   * read audit can find) reads the same field, so the column and the mark cannot
+   * disagree about what a row is. That is what lets `oldestWriteMs` stay
+   * Claude-scoped: it invalidates cached hours of Claude spend, which a foreign
+   * row cannot be in.
+   *
+   * The value is not validated here. `messages.provider` is a free-text column
+   * whose meaning is the producer's; what IS guarded on the way in is `host`
+   * (see `SqliteStoreOptions.knownHosts`).
    */
   provider?: string;
 }
@@ -112,6 +115,25 @@ export const DEFAULT_AGENT_TYPE = "general-purpose";
 
 /** Longest session title we keep (chars); longer prose is truncated. */
 export const SESSION_TITLE_MAX = 120;
+
+/**
+ * Cap an already-collapsed title at `max`, ellipsis included in the budget.
+ *
+ * THE ONE SPELLING OF THE RULE, and it is shared rather than duplicated because
+ * the two producers write into ONE column that ONE session list renders: a
+ * Claude title from a first typed prompt (`firstUserTextFromEntry`) and an
+ * opencode title from its model (`opencodeSessionTitle`). Two copies of
+ * `slice(0, max - 1) + "…"` cannot be seen to diverge — they are byte-identical
+ * today, and a test that checks each against its own literal would stay green
+ * through an edit to either.
+ *
+ * Takes text that is ALREADY whitespace-collapsed: the collapse differs between
+ * the two (one has a typed turn's text, the other arbitrary model prose), the
+ * cap does not.
+ */
+export function capSessionTitle(collapsed: string, max: number = SESSION_TITLE_MAX): string {
+  return collapsed.length > max ? collapsed.slice(0, max - 1) + "…" : collapsed;
+}
 
 // The synthetic model marks entries with no real inference (e.g. injected
 // errors); they are skipped.
@@ -616,8 +638,7 @@ export function firstUserTextFromEntry(
 ): string | null {
   const turn = userTurnText(entry);
   if (!turn || turn.collapsed.startsWith("<")) return null;
-  const collapsed = turn.collapsed;
-  return collapsed.length > max ? collapsed.slice(0, max - 1) + "…" : collapsed;
+  return capSessionTitle(turn.collapsed, max);
 }
 
 /** One typed user turn as `/api/session-prompts` renders it. */

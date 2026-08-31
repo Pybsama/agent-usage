@@ -1,14 +1,17 @@
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  statSync,
   writeFileSync,
   rmSync,
   utimesSync,
 } from "node:fs";
+import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { UsageScanner } from "../src/scan";
@@ -56,6 +59,127 @@ function row(over: Partial<UsageRow> = {}): UsageRow {
     ...over,
   };
 }
+
+describe("SqliteStore.close", () => {
+  test("checkpoints the WAL, so the main file alone carries the data", () => {
+    // A LANDMINE WITH A REMOTE SYMPTOM, and this is the pin for it. bun's
+    // `db.query()` cache holds 20 statements and `db.close()` finalizes what is
+    // still in it; a statement evicted past 20 is finalized by nothing, and
+    // closing over a live statement is a DEFERRED close — the connection stays
+    // open and the WAL is never checkpointed. What that looks like from outside
+    // is a `usage.db` missing whatever the last pass wrote: a bare copy
+    // (`cp usage.db /tmp/x.db`, which is how anyone rehearses `make backup`)
+    // OPENS at production scale and is quietly short of rows — measured during
+    // review, 11,700 of 11,766. Only on a database too young for `wal_autocheckpoint`
+    // to have fired does it degenerate into the 4 KB file with no tables in it,
+    // which is the shape this test builds because it is the one an assertion can
+    // state in a line.
+    //
+    // Re-measured at the boundary on bun 1.3.10: 20 cached statements close
+    // cleanly, 21 do not.
+    //
+    // THE SHAPE HERE IS THE SHIPPED SHAPE, and that is the point of this test
+    // rather than an incidental detail. An earlier version built the store with
+    // `{ host }` alone and only upserted, which stays UNDER the cache and so
+    // passed against a close that never checkpointed anything. Every real
+    // caller goes through `openStore` — `pathBase` and `knownHosts` from the
+    // config, which add open-time probes (the `sqlite_master` table check, the
+    // host histogram, the foreign-checkout key probes) — and every real caller
+    // also READS before it closes. Both are reproduced below, because both are
+    // what pushes the process past 20.
+    const db = join(dir, "wal.db");
+    const store = new SqliteStore(db, {
+      host: "mini",
+      knownHosts: ["mini", "macpro"],
+      pathBase: dir,
+    });
+    store.upsert(row({ messageId: "m1" }));
+    store.upsert(row({ messageId: "m2" }));
+    // The reads `ingest` and the serve tick do between the writes and the close.
+    expect(store.countByProvider("claude")).toBe(2);
+    expect(store.grandTotals().input).toBe(200);
+    store.close();
+
+    // The -wal is empty (checkpointed and reset), not merely present.
+    expect(statSync(`${db}-wal`).size).toBe(0);
+
+    // ...and the proof that matters, which is a property of the FILE and not of
+    // any statement count: the main file, copied alone, is a complete database.
+    // Opened read-write, because a WAL-headered file needs to create its -shm
+    // and a readonly handle cannot (the same fact PR 2's opencode reader
+    // documents).
+    const bare = join(dir, "bare.db");
+    copyFileSync(db, bare);
+    const copy = new Database(bare);
+    expect(
+      (copy.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n,
+    ).toBe(2);
+    copy.close();
+  });
+
+  test("the checkpoint yields to a concurrent reader instead of waiting on busy_timeout", () => {
+    // THE PRICE OF THE LINE ABOVE, and it is charged on the one host that
+    // matters. A TRUNCATE checkpoint has to get every other reader out of the
+    // way, and when it cannot it WAITS — for `busy_timeout`, which the
+    // constructor sets to 60 seconds. The mini's `serve` holds `data/usage.db`
+    // permanently, so without `PRAGMA busy_timeout = 0` in `close()` every CLI
+    // verb there (`sync`, `ingest`, `make backfill-search`, the scripts) would
+    // hang for a minute at exit, waiting for a checkpoint that was never going
+    // to succeed. Measured against this fixture at the shipped 60 s: 60,463 ms.
+    const db = join(dir, "busy.db");
+    const opts = { host: "mini", knownHosts: ["mini", "macpro"], pathBase: dir };
+    const store = new SqliteStore(db, opts);
+    store.upsert(row({ messageId: "m1" }));
+    store.upsert(row({ messageId: "m2" }));
+    expect(store.countByProvider("claude")).toBe(2);
+
+    // A second connection holding an open read — `serve`, from a CLI verb's
+    // point of view. BEGIN plus a stepped SELECT: the transaction has to have
+    // actually read for the read lock to exist.
+    const reader = new Database(db);
+    reader.exec("BEGIN");
+    expect(
+      (reader.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n,
+    ).toBe(2);
+
+    // Lowered from the shipped 60 s so a regression costs this suite 3 seconds
+    // rather than a minute. The property under test is "close does not wait on
+    // busy_timeout", and 3 s witnesses it exactly as well as 60 s does —
+    // measured on the unfixed code at this value, close() took 3,046 ms.
+    store.db.exec("PRAGMA busy_timeout = 3000");
+    const t0 = Date.now();
+    store.close();
+    expect(Date.now() - t0).toBeLessThan(1000);
+
+    // The busy result is ACCEPTED, not retried and not thrown: the wal simply
+    // stays where it is. That is the pre-existing multi-process reality — and
+    // it is why `close()` observes the row at all, since nothing else in the
+    // process can tell this outcome from a clean one. (`busy: 1` IS "the wal is
+    // still there"; the file size is not asserted separately, because with a
+    // read transaction open no setting of the two knobs this fix touches — the
+    // checkpoint mode and the timeout — can empty it, which makes
+    // `size > 0` a statement about SQLite rather than about this code.)
+    expect(store.lastCheckpoint?.busy).toBe(1);
+
+    reader.exec("ROLLBACK");
+    reader.close();
+
+    // ...and with the reader gone, the next close drains it — so yielding costs
+    // the guarantee nothing beyond "after all connections have closed".
+    const again = new SqliteStore(db, opts);
+    again.close();
+    expect(again.lastCheckpoint?.busy).toBe(0);
+    expect(statSync(`${db}-wal`).size).toBe(0);
+
+    const bare = join(dir, "bare-busy.db");
+    copyFileSync(db, bare);
+    const copy = new Database(bare);
+    expect(
+      (copy.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n,
+    ).toBe(2);
+    copy.close();
+  });
+});
 
 describe("SqliteStore.upsert conflict resolution", () => {
   test("newer timestamp overwrites older", () => {
