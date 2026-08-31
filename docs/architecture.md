@@ -21,7 +21,7 @@
 | `src/rework.ts` | The **build-vs-rework split**: what a plan's dispatched agents were sent to do, classified from each dispatch's own launch label (`agent_links.description`) because the agent TYPE cannot answer it — `general-purpose` is the largest slice of dispatched spend, $4,043 of $8,299 (measured 2026-08-17), and was the implementer, the reviewer and the scout by turns. Six classes (build / review / fix / plan review / scout / untyped), and the ORDER of the tests is the rule: `fix` before `review` (most fix labels name a review too, so review-first files them all as reviews), then `review`, and `build` LAST — the `opus-implementer` type is the default for what both rework tests declined, never an answer of its own. Browser-safe; its one runtime import is `isPlanReviewLabel` from `plans.ts`, so the round count and the split cannot disagree about what a plan review is. `planrollup.ts` folds it per plan and puts eight DOLLAR figures on the row, and `reworkReading` does the division on the way to a screen, with no ratio below $10 of build. **The header carries every corpus figure and the accuracy statement — read it before quoting one**: build/rework SIDE right on 45 of 48 hand-checked labels; review-versus-fix inside rework not trustworthy; the untyped residual never spread |
 | `src/planrollup.ts` | The plan **rollup** — the `GET /api/plans` payload and the memo it is served from. Takes `planlive.ts`'s warm attribution (never its own, so the strip and the page cannot disagree), joins the shipping-pipeline ledger, folds legs/PRs/rounds/findings/cost per plan, adds the census from a `campaignUsage` call over the **merge-bearing** legs **plus every campaign session the ledger names** (174 ids against 162, measured 2026-08-15) — a card needs a census wherever it lands, including one whose session is on no leg — and splits the ledger's campaign cards into `legs[].campaign` and top-level `unplannedCampaigns[]` (the campaign sessions no plan file claims — 12 of 94 on the corpus, and the reason folding the cards off `#/pipeline` costs no campaign its surface). Rebuilt on the ingest tick (**~440 ms** warm steady state on the production corpus, 500 ms budget, re-measured 2026-08-17 with the build-vs-rework split folded into the dispatch query — +17 to +25 ms for it, paired medians over two in-process A/B runs against `763ffce`; the boot build is roughly 0.4-1.4 s, page-cache-dependent, and is exempted from the tick log's budget line rather than averaged in. The deployed server's own tick distribution is a moving corpus-growth signal rather than a regression detector, and is quoted once, in `docs/live-sessions.md`); a request filters and serializes it (**p50 1.60 ms, p95 2.16 ms** for a 674 KB body with the split, which is +32 KB / +5.0% of body — the measurement is quoted once, in `src/routes.ts`). PR links come from `config.repoUrls` alone — no `git`, and never a guessed coordinate |
 | `src/aggregate.ts` | Day / project / grand-total / unknown-model views |
-| `src/store.ts` | SQLite Claude message store with a migration-7 provider discriminator, native-only Codex session/turn tables, cursor persistence + query helpers |
+| `src/store.ts` | SQLite message store, native-only Codex session/turn tables, cursor persistence + query helpers. Every read of `messages` carries a **provider ruling** — see [The provider dimension](#the-provider-dimension) below |
 | `src/format.ts` | Token/cost formatting, date buckets, chart scaling (shared, tested) |
 | `src/ratelimits.ts` | Parse/read realtime 5h/weekly usage-limit snapshots |
 | `src/pace.ts` | Burn rate vs. allowance for a limit window ("will it last?") |
@@ -47,6 +47,7 @@
 | `src/notify.ts` | LIVE layer: optional fire-and-forget forwarding of the two attention-worthy events (`notifyCommand`) |
 | `src/reaper.ts` | LIVE layer: the host-local **pid reaper** — session registry, pid/start-time/boot-generation judging, the >50% safety valve, and the in-process sweep `serve` runs |
 | `src/agent-prose.ts` | LIVE layer: what each live **subagent** last said — the one narration on the panel that cannot be a query, because `message_text` holds main-loop prose only. Owns the bounded tail read off each agent's own `agent-*.jsonl` (`tailScan`, 32 KB then 128 KB then 512 KB, each rung walked only on a miss that did not already see the whole file), an mtime+size cache that remembers genuine misses but never failed reads, and a 32-agent cap shed most-recently-active-first so a poll's cost **and result** are stable. **Served since live-row v3 PR 4**, which is where `/api/live`'s "no disk I/O" invariant deliberately ends — see [live sessions](./live-sessions.md#what-an-agent-last-said) |
+| `scripts/provider-differential.ts` | One-shot acceptance for the provider audit: dumps every affected `store.ts` read, for fixed arguments, against a `VACUUM INTO` copy opened READ-ONLY. Run from `origin/main` and from a branch against the SAME copy and `diff` — see [The provider dimension](#the-provider-dimension) |
 | `scripts/backfill-search.ts` | One-shot backfill of `message_text` + its FTS index from the transcript trees. Walks in ascending mtime and **never touches `cursors`** — see [Searchable transcript text](./ingest.md#searchable-transcript-text-message_text--fts5) |
 | `scripts/backfill-pipeline.ts` | One-shot backfill of `pipeline_event` + `review_run` from the transcript trees. Shares the walk, the argv rules and the cursor guard with the search backfill, with one inversion — it **includes** subagent transcripts, which is where every `review_run` row lives — see [Shipping-pipeline markers](./ingest.md#shipping-pipeline-markers-pipeline_event--review_run) |
 | `scripts/capture-ratelimits.sh` | Status-line hook: write a rate-limit snapshot per refresh |
@@ -57,3 +58,66 @@
 | `scripts/reap-sessions.sh` | **Pid reaper** (every 60 s under launchd on a push-only host): read the session registry, ask the OS which claude pids are still alive, POST `gone` for the dead and a pass report to `/api/reaper`. The dashboard host runs the same sweep in-process |
 | `deploy/install-capture-scripts.sh` | Host-agnostic installer for the status-line captures; **prints** the Notification hook snippet (run it on every machine) |
 | `deploy/*.plist` | launchd templates for the sync + serve + push jobs, and the **reaper** job for a push-only host |
+
+## The provider dimension
+
+`messages.provider` (migration 7, `TEXT NOT NULL DEFAULT 'claude'`) is a real
+dimension of every read in `store.ts`, not just a column. Each read carries ONE
+of three rulings, recorded in a comment at the site:
+
+| Ruling | Spelling | Meaning |
+|---|---|---|
+| **claude-only** | the literal `provider = 'claude'` | this answer is about Claude Code and nothing else |
+| **provider-parameterised** | a trailing `provider: string = DEFAULT_PROVIDER` argument, or a `provider?` options field, **bound** as a SQL parameter | the provider switch re-points it; the Claude default keeps every existing caller correct by construction |
+| **all-providers** | no predicate, with the comment saying why | deliberately open |
+
+**Default deny**: a read with no considered ruling gets the literal predicate.
+
+Three of these are worth knowing without reading the code:
+
+- **The session-route rule, one rule for fourteen methods.** A method answering
+  *"does this session exist / what is it"* is **provider-blind** — stamping any
+  of them 404s the drill-down for every non-Claude session, and which endpoint
+  dies depends on which method: stamping `sessionDetail` / `sessionTimeline`
+  kills `/api/session` and `/api/session-timeline`, the two primary endpoints;
+  stamping the membership probe in `sessionTranscriptFiles` kills six others
+  (`/api/session-prompts`, `/api/session-handoff`, `/api/session-tools`,
+  `/api/session-extras`, and — via the `mainLoopFiles` helper —
+  `/api/session-agent` and `/api/session-agent-step`). A method answering
+  *"where are its bytes on disk"* is **claude-only** — every `source_file` is a
+  Claude JSONL transcript and the readers above them parse that format.
+  `sessionTranscriptFiles` and `sessionTimeline` are **splits**, not stamps: the
+  first runs three queries under two rulings, the second scopes its file columns
+  inside the projection while its row set stays blind.
+- **Two Grafana surfaces, two rulings.** `metricsRows` is claude-only and
+  **fixed** (no parameter): it becomes Prometheus *cumulative* counters, which a
+  database restore cannot roll back. `grandTotals` is parameterised, because it
+  is `/api/summary`'s `allTime`. `lastMessageByHost`, `messageCountBetween` and
+  `firstMessageIso` are fixed for the same class of reason — a freshness gauge,
+  a cache-invalidation comparator and a calibration floor are not questions a
+  caller may re-point.
+- **The audit's one WRITE surface REFUSES until PR 3.** `oldestWriteMs`
+  (read by `takeMessagesWriteMark`) is what invalidates the `/api/limits` hourly
+  cache, whose spans hold Claude spend, so a foreign row must not drop an hour it
+  cannot be in. But `upsertStmt` hardcodes `'claude'` in its INSERT and its
+  conflict-update, so a foreign row would be *stored* as Claude while the mark
+  treated it as foreign — a permanently stale hour. `upsert` therefore **throws**
+  on a `UsageRow.provider` that is neither absent nor `'claude'`, naming PR 3 as
+  the step that threads the value into the statement. The stored column and the
+  mark cannot disagree because the writer refuses. `seq` stays blind — nothing
+  invalidates on it.
+
+### The ad-hoc SQL views
+
+`day_totals` / `project_totals` are **claude-only**; `day_totals_all` /
+`project_totals_all` are the all-providers pair, carrying `provider` as an extra
+grouping column. The public names keep their meaning for queries already written
+against them (identical output today, since no other provider has a row yet)
+rather than growing a column that would silently change the row count of every
+saved `SELECT *`.
+
+**Editing that SQL is a MIGRATION, not a schema edit.** `CREATE VIEW IF NOT
+EXISTS` never updates a view that already exists, and `migrate` drops only the
+two *pipeline* views before re-running `SCHEMA`. The four definitions live in one
+constant (`TOTALS_VIEWS_SQL`) that both `SCHEMA` and the numbered
+`totals-views-provider` migration use, so the two spellings cannot drift.

@@ -203,7 +203,8 @@ function buildCampaign(sessionId: string, title: string, createdAt: string) {
 
   const project = db
     .query<{ project: string }, [string]>(
-      "SELECT project FROM messages WHERE session_id=? LIMIT 1",
+      // CLAUDE-ONLY: this prototype reads Claude Code plan sessions.
+      "SELECT project FROM messages WHERE session_id=? AND provider='claude' LIMIT 1",
     )
     .get(sessionId)?.project;
   if (!project) return null;
@@ -225,6 +226,7 @@ function buildCampaign(sessionId: string, title: string, createdAt: string) {
       },
       [string]
     >(
+      // CLAUDE-ONLY: a dispatch census is `agent_links`, a Claude-only table.
       `SELECT m.agent_id, al.agent_type, al.description,
               min(m.timestamp) t0, max(m.timestamp) t1, m.model,
               sum(m.input) input, sum(m.output) output, sum(m.cache_read) cache_read,
@@ -233,7 +235,7 @@ function buildCampaign(sessionId: string, title: string, createdAt: string) {
     LEFT JOIN (SELECT agent_id, max(agent_type) agent_type, max(description) description
                  FROM agent_links WHERE agent_id IS NOT NULL GROUP BY agent_id) al
            ON al.agent_id = m.agent_id
-        WHERE m.session_id = ?
+        WHERE m.session_id = ? AND m.provider = 'claude'
      GROUP BY m.agent_id, m.model
      ORDER BY t0`,
     )
@@ -367,8 +369,10 @@ function buildCampaign(sessionId: string, title: string, createdAt: string) {
           cache_read: number; cache_write_5m: number; cache_write_1h: number },
         [string]
       >(
+        // CLAUDE-ONLY, as above.
         `SELECT timestamp, model, input, output, cache_read, cache_write_5m, cache_write_1h
-           FROM messages WHERE session_id = ? ORDER BY timestamp`,
+           FROM messages WHERE session_id = ? AND provider = 'claude'
+          ORDER BY timestamp`,
       )
       .all(sessionId);
     const base = Date.parse(sessionStart);

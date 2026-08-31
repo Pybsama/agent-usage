@@ -751,7 +751,11 @@ The two **views are dropped and re-created on every open**, unlike
 `day_totals`/`project_totals`: `CREATE VIEW IF NOT EXISTS` never updates an
 existing database (probed — a stubbed view survived a re-open), and these two are
 derived, cheap, and still being calibrated, so a change to their SQL has to reach
-deployed databases without a migration number per revision.
+deployed databases without a migration number per revision. `day_totals` and
+`project_totals` get a numbered migration instead — see
+[The ad-hoc SQL views](./architecture.md#the-ad-hoc-sql-views), which also
+records that they are now **Claude-scoped**, with `day_totals_all` /
+`project_totals_all` beside them as the cross-provider pair.
 
 Everything else is computed in TypeScript, because the association rule is not
 expressible in SQL: it is an **exact assignment** per (session, gate kind) —

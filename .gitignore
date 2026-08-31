@@ -8,3 +8,17 @@ data/
 
 # Real sync config (secrets/paths); commit claude-usage.example.json instead.
 claude-usage.json
+
+# Local-only Claude Code memory: this machine's host role (producer vs. server).
+# Machine-specific, so it must not travel with the repo.
+CLAUDE.local.md
+
+# Generated prototype pages and their archives. `scripts/proto-*.ts --inject`
+# fills these with THIS MACHINE'S data — real project names, session ids and
+# absolute home paths (~1,300 in one proto-opencode-view.html) — so they are
+# regenerated locally, never committed. ROOT-ANCHORED, all three: the leading
+# slash keeps `proto/proto-ship.html` and the other tracked pages under `proto/`
+# unaffected (verify with `git check-ignore -v`).
+/proto-*.html
+/*.zip
+/.idea/

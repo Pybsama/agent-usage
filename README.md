@@ -116,8 +116,10 @@ as a managed job (`com.rune.claude-usage-serve` under launchd,
   remained monotonic. Native session/turn ancestry and
   input, cached-input, cache-write, output and reasoning-output facts remain
   separate in SQLite; no prompt or reasoning text is copied by this adapter.
-  These native facts do not enter the Claude message aggregates yet; the next
-  provider-aware aggregate change will expose them through the shared views.
+  These native facts do not enter the Claude message aggregates yet. The
+  `messages` rollup views are now split for it: `day_totals` / `project_totals`
+  are Claude-scoped, with `day_totals_all` / `project_totals_all` beside them
+  carrying `provider` as an extra grouping column.
 - **Subagent, skill and MCP attribution**: every row carries the agent it ran
   as, the skill/slash-command span it was part of, and the MCP servers it hit.
 - **A dashboard** over the same DB: projects tree, session drill-down and agent

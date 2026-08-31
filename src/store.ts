@@ -103,6 +103,163 @@ export function isPlainRelativePath(p: string): boolean {
  */
 export const AGENT_DESCRIPTION_MAX_CHARS = 80;
 
+/**
+ * THE PROVIDER EVERY READ IS SCOPED TO UNLESS A CALLER SAYS OTHERWISE.
+ *
+ * `messages.provider` exists (migration 7) and, until the opencode reader lands,
+ * every row in it is `claude`. That is precisely why this file scopes its reads
+ * NOW: on a single-provider corpus a predicate that scopes nothing and one that
+ * scopes correctly are indistinguishable, so the audit is free today and
+ * unmeasurable the day after the first foreign row arrives.
+ *
+ * Three rulings, and every read of `messages` in this file carries one of them
+ * in a comment at the site:
+ *
+ *   * CLAUDE-ONLY — the literal predicate `provider = 'claude'`. The DEFAULT
+ *     DENY: a read with no considered ruling gets this.
+ *   * PROVIDER-PARAMETERISED — a trailing `provider = DEFAULT_PROVIDER`
+ *     argument (or an options field), bound as a SQL parameter, never
+ *     interpolated. The default is what keeps every existing caller correct by
+ *     construction; the parameter is what the provider switch will re-point.
+ *   * ALL-PROVIDERS — deliberately open, with the comment saying why.
+ *
+ * `docs/architecture.md` carries the vocabulary and the whole-file ruling table.
+ *
+ * THIS CONSTANT IS NOT THE SOURCE OF THE CLAUDE-ONLY SITES, and that is
+ * deliberate rather than an oversight. Twenty read predicates in this file spell
+ * `provider = 'claude'` as a SQL literal, one more interpolates it through
+ * `agentFileCase`, and the writer pins the column twice in `upsertStmt` (one of
+ * those spelled as a bare `'claude'` in its VALUES row). A grep for the literal
+ * also hits this prose block, so count query lines, not raw matches. They are independent of this value on purpose: each is a
+ * RULING that a particular answer is about Claude Code — a freshness gauge, a
+ * transcript path, a Prometheus counter — not a default anyone may re-point.
+ * This constant is the default for the PARAMETERISED sites, the ones the
+ * provider switch will re-point, and changing it must move those and only those.
+ * Interpolating it into the fixed sites would silently convert twenty rulings
+ * into twenty defaults the first time someone edited one line.
+ */
+export const DEFAULT_PROVIDER = "claude";
+
+/**
+ * The ad-hoc-SQL rollup views, in ONE place because they are now written twice:
+ * `SCHEMA` creates them on a fresh database, and the `totals-views-provider`
+ * migration DROPs and re-runs them on an existing one. `CREATE VIEW IF NOT
+ * EXISTS` never updates a view that already exists (see the note in `migrate`),
+ * so editing this text WITHOUT bumping that migration would ship a definition
+ * that reaches no deployed database — which is the whole failure mode the
+ * migration exists to close.
+ *
+ * FOUR views, not two, and that is the recorded ruling for this surface: the
+ * two PUBLIC names keep their meaning for every ad-hoc query written against
+ * them by scoping to Claude (identical output today, since no other provider
+ * has a row yet), and the opened surface arrives beside them under new names
+ * rather than by adding a `provider` column to the existing ones — a column
+ * would silently change the row COUNT of every saved `SELECT * FROM day_totals`
+ * the moment a second provider lands, which is a worse surprise than a name a
+ * reader has to opt into.
+ */
+const TOTALS_VIEWS_SQL = `
+-- Token-only day/project/model rollups. Cost is not expressible in plain SQL
+-- (per-model rates + cache multipliers), so the query helpers below fold these
+-- groupings through the pricing table; these views exist for ad-hoc SQL use.
+--
+-- CLAUDE-ONLY, by the default-deny rule. The _all pair below is the
+-- all-providers surface.
+CREATE VIEW IF NOT EXISTS day_totals AS
+  SELECT local_date AS date,
+         SUM(input) AS input, SUM(output) AS output,
+         SUM(cache_read) AS cache_read,
+         SUM(cache_write_5m) AS cache_write_5m,
+         SUM(cache_write_1h) AS cache_write_1h,
+         SUM(input + output + cache_read + cache_write_5m + cache_write_1h)
+           AS total_tokens,
+         COUNT(*) AS messages
+  FROM messages WHERE provider = 'claude' GROUP BY local_date;
+
+CREATE VIEW IF NOT EXISTS project_totals AS
+  SELECT project,
+         SUM(input) AS input, SUM(output) AS output,
+         SUM(cache_read) AS cache_read,
+         SUM(cache_write_5m) AS cache_write_5m,
+         SUM(cache_write_1h) AS cache_write_1h,
+         SUM(input + output + cache_read + cache_write_5m + cache_write_1h)
+           AS total_tokens,
+         COUNT(*) AS messages
+  FROM messages WHERE provider = 'claude' GROUP BY project;
+
+-- ALL-PROVIDERS, deliberately: the cross-provider ad-hoc surface. Same
+-- projection as the pair above plus the discriminator, so a reader can group by
+-- it rather than guess which provider a row came from.
+CREATE VIEW IF NOT EXISTS day_totals_all AS
+  SELECT local_date AS date, provider,
+         SUM(input) AS input, SUM(output) AS output,
+         SUM(cache_read) AS cache_read,
+         SUM(cache_write_5m) AS cache_write_5m,
+         SUM(cache_write_1h) AS cache_write_1h,
+         SUM(input + output + cache_read + cache_write_5m + cache_write_1h)
+           AS total_tokens,
+         COUNT(*) AS messages
+  FROM messages GROUP BY local_date, provider;
+
+CREATE VIEW IF NOT EXISTS project_totals_all AS
+  SELECT project, provider,
+         SUM(input) AS input, SUM(output) AS output,
+         SUM(cache_read) AS cache_read,
+         SUM(cache_write_5m) AS cache_write_5m,
+         SUM(cache_write_1h) AS cache_write_1h,
+         SUM(input + output + cache_read + cache_write_5m + cache_write_1h)
+           AS total_tokens,
+         COUNT(*) AS messages
+  FROM messages GROUP BY project, provider;
+`;
+
+/**
+ * The two indexes whose job is to COVER a query — and the only indexes in this
+ * file that `SCHEMA` does NOT create.
+ *
+ * They name `provider`, and `provider` is added by migration 7, which is
+ * POST-schema. SCHEMA runs on every open BEFORE any post-schema step, so on a
+ * database that predates 7 these statements would execute against a table
+ * without the column. SQLite resolves an index's columns at CREATE time and
+ * errors — unlike a VIEW body, which it stores unresolved, which is why
+ * `TOTALS_VIEWS_SQL` CAN sit inside SCHEMA and this cannot. (Measured: with
+ * these in SCHEMA, `test/codex-ingest.test.ts`'s migration-6 fixture failed with
+ * "no such column: provider".)
+ *
+ * So the `provider-covering-indexes` migration is their only writer, and that is
+ * also what makes a column-list edit reach a deployed database: `CREATE INDEX IF
+ * NOT EXISTS` is a no-op against an index that already carries the name whatever
+ * its COLUMNS are, so re-running SCHEMA could never have updated them anyway.
+ */
+const HOT_INDEXES_SQL = `
+-- Range index for the rolling-window queries (usageSince / usageBetween /
+-- recentByProjectModel and the limit-pacing burn slices), which all filter on
+-- a timestamp lower bound (some also an upper bound). Without it every such
+-- call is a full table scan; the dashboard /api/limits hot path issues several
+-- per request. Written ONLY by the provider-covering-indexes migration (v9):
+-- a dropped index does NOT self-heal on reopen -- see the JSDoc above this
+-- constant. On origin/main SCHEMA re-ran these on every open; that stopped
+-- when the definitions gained the provider column SCHEMA-time DBs lack.
+--
+-- provider is the THIRD column and it is not there to filter on: it is there so
+-- messageCountBetween's COUNT, whose WHERE names both timestamp and provider,
+-- can be answered without fetching a row. Measured on the 332k-row corpus, a
+-- one-month range (54k rows): 9-10 ms as (timestamp) alone, 1-2 ms as
+-- (timestamp, provider). /api/limits asks it up to 4x per request.
+CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp, provider);
+-- (host, timestamp, provider) for the /metrics end-to-end freshness gauge
+-- (lastMessageByHost, a GROUP BY host taking MAX(timestamp) with a provider
+-- predicate). host FIRST and timestamp second is what lets SQLite walk one group
+-- at a time instead of scanning the table into a temp B-tree; provider third is
+-- what keeps that walk COVERING now that the predicate exists. Measured warm on
+-- the same corpus: 82-96 ms as (host, timestamp), where EXPLAIN QUERY PLAN says
+-- "SCAN messages USING INDEX", against 25 ms as (host, timestamp, provider),
+-- where it says "SCAN messages USING COVERING INDEX". The covering form is what
+-- retires the 60 s TTL the /metrics route had to wrap the query in (server.ts),
+-- and /metrics calls it fresh on every scrape.
+CREATE INDEX IF NOT EXISTS idx_messages_host_timestamp ON messages(host, timestamp, provider);
+`;
+
 // NO BACKTICKS ANYWHERE IN `SCHEMA`, comments included: it is a template
 // literal and one closes it. The failure is a wall of TS1005s pointing at the
 // next statement rather than at the offending comment.
@@ -126,30 +283,19 @@ CREATE TABLE IF NOT EXISTS messages (
   agent_id       TEXT,
   PRIMARY KEY (message_id, request_id)
 );
--- Range index for the rolling-window queries (usageSince / usageBetween /
--- recentByProjectModel and the limit-pacing burn slices), which all filter on
--- a timestamp lower bound (some also an upper bound). Without it every such
--- call is a full table scan; the dashboard /api/limits hot path issues several
--- per request. IF NOT EXISTS + running on each open backfills existing DBs.
-CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
+-- The two COVERING indexes (idx_messages_timestamp, idx_messages_host_timestamp)
+-- are deliberately NOT here: they name provider, which migration 7 adds AFTER
+-- this text runs. See HOT_INDEXES_SQL.
 -- Session index for the drill-down queries (sessionDetail / sessionTimeline /
 -- sessionTranscriptFiles / sessionAgentSourceFile) and for the LIVE panel's
 -- per-heartbeat host/project lookups (sessionOrigin), all of which filter on a
--- single session_id. Same IF NOT EXISTS + run-on-every-open backfill as above,
+-- single session_id. IF NOT EXISTS + running on each open backfills existing DBs,
 -- so an existing DB gains it without a cursor reset.
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
 -- Local-date index for the day rollups (dayTotals, the calendar strip, and every
 -- local_date = ? slice). local_date is a stored column, not derived, so it
 -- indexes cleanly; without it the day views are a full scan + temp B-tree.
 CREATE INDEX IF NOT EXISTS idx_messages_local_date ON messages(local_date);
--- (host, timestamp) for the /metrics end-to-end freshness gauge
--- (lastMessageByHost, a GROUP BY host taking MAX(timestamp)). host FIRST and
--- timestamp second is what makes it a COVERING index SQLite walks one group at a
--- time instead of scanning the table into a temp B-tree: measured 849 ms cold /
--- ~80 ms warm before, and EXPLAIN QUERY PLAN now says
--- "SCAN messages USING COVERING INDEX idx_messages_host_timestamp". That is what
--- retires the 60 s TTL the /metrics route had to wrap the query in (server.ts).
-CREATE INDEX IF NOT EXISTS idx_messages_host_timestamp ON messages(host, timestamp);
 
 CREATE TABLE IF NOT EXISTS cursors (
   file        TEXT PRIMARY KEY,
@@ -525,31 +671,25 @@ CREATE VIEW IF NOT EXISTS pipeline_gate_event AS
      AND p.session_id IN (SELECT session_id FROM pipeline_event
                            WHERE kind IN ('merge-cmd', 'squash-composed'));
 
--- Token-only day/project/model rollups. Cost is not expressible in plain SQL
--- (per-model rates + cache multipliers), so the query helpers below fold these
--- groupings through the pricing table; these views exist for ad-hoc SQL use.
-CREATE VIEW IF NOT EXISTS day_totals AS
-  SELECT local_date AS date,
-         SUM(input) AS input, SUM(output) AS output,
-         SUM(cache_read) AS cache_read,
-         SUM(cache_write_5m) AS cache_write_5m,
-         SUM(cache_write_1h) AS cache_write_1h,
-         SUM(input + output + cache_read + cache_write_5m + cache_write_1h)
-           AS total_tokens,
-         COUNT(*) AS messages
-  FROM messages GROUP BY local_date;
+${TOTALS_VIEWS_SQL}`;
 
-CREATE VIEW IF NOT EXISTS project_totals AS
-  SELECT project,
-         SUM(input) AS input, SUM(output) AS output,
-         SUM(cache_read) AS cache_read,
-         SUM(cache_write_5m) AS cache_write_5m,
-         SUM(cache_write_1h) AS cache_write_1h,
-         SUM(input + output + cache_read + cache_write_5m + cache_write_1h)
-           AS total_tokens,
-         COUNT(*) AS messages
-  FROM messages GROUP BY project;
-`;
+/**
+ * The two reads whose whole cost argument is "the index covers this", held as
+ * text out here so a test can hand SQLite the EXACT string the method runs.
+ *
+ * Both were covering before `provider` joined their WHERE clause and neither is
+ * afterwards unless the index carries `provider` too — that is what migration 9
+ * restores (see the index definitions in SCHEMA for the measurements). The guard
+ * has to be an `EXPLAIN QUERY PLAN` assertion because falling off a covering
+ * index changes NO output: the answers stay correct and get 10-100x slower, so
+ * every result-comparing test in this repo passes either way.
+ */
+export const LAST_MESSAGE_BY_HOST_SQL = `SELECT host, MAX(timestamp) AS iso FROM messages
+          WHERE provider = 'claude' GROUP BY host`;
+
+/** @see LAST_MESSAGE_BY_HOST_SQL — same guard, the `/api/limits` comparator. */
+export const MESSAGE_COUNT_BETWEEN_SQL = `SELECT COUNT(*) AS n FROM messages
+          WHERE provider = 'claude' AND timestamp >= ? AND timestamp < ?`;
 
 /**
  * The five token columns plus the row count, SUMmed and aliased to the camelCase
@@ -1013,8 +1153,23 @@ export const AGENT_FILE_RE = /(^|\/)agent-[^/]+\.jsonl$/;
  * Takes the column so a joined query can qualify it (`m.source_file`) without
  * string-surgery on the fragment.
  */
-function agentFileCase(col = "source_file"): string {
-  return `MAX(CASE WHEN ${col} LIKE '%/agent-%.jsonl' THEN ${col} END)`;
+function agentFileCase(col = "source_file", providerCol = "provider"): string {
+  // THE PROVIDER GUARD LIVES IN THE HELPER, not only at the call sites, and
+  // that is deliberate: every path this aggregate can return is a Claude JSONL
+  // transcript, so "claude-only" is a property of the EXPRESSION rather than of
+  // the four queries that use it. It is also the ONLY scoping available to
+  // `sessionTimeline`, which is a SPLIT and must stay provider-blind in its row
+  // set — a WHERE there would 404 the timeline of every foreign session.
+  //
+  // The other three callers (`sessionAgentSourceFile`, `sessionAgentFiles`,
+  // `liveAgentFiles`) repeat the predicate in their WHERE, and for two of them
+  // that copy is REDUNDANT rather than load-bearing — stated because a mutation
+  // check proves it: their only provider-sensitive output is this column, and
+  // `HAVING file IS NOT NULL` already drops any group whose file this guard
+  // NULLed, so removing their WHERE alone changes nothing. (Removing BOTH does,
+  // and is caught.) `sessionAgentSourceFile` is the exception: its `COUNT(*)`
+  // doubles as a membership check, so its WHERE genuinely decides null-vs-path.
+  return `MAX(CASE WHEN ${providerCol} = 'claude' AND ${col} LIKE '%/agent-%.jsonl' THEN ${col} END)`;
 }
 
 /**
@@ -1589,6 +1744,11 @@ export class SqliteStore
          offset = excluded.offset, size = excluded.size,
          mtime_ms = excluded.mtime_ms, open_skills = excluded.open_skills`,
     );
+    // ALL-PROVIDERS: `count()` is the INGEST row counter ("N new rows", see
+    // `main.ts`/`scan.ts`/`server.ts`, which all take a before/after difference
+    // around a scan). It answers "how big is this table", not "what did Claude
+    // spend", and a scoped count would report 0 new rows for an ingest that
+    // wrote thousands.
     this.countStmt = this.db.query("SELECT COUNT(*) AS n FROM messages");
   }
 
@@ -1606,8 +1766,11 @@ export class SqliteStore
    * Here the phase is a field and `version` is what `PRAGMA user_version`
    * records, so a DB that is current does none of this work at all. `SCHEMA`
    * itself still runs on EVERY open regardless of version — it is
-   * `IF NOT EXISTS` throughout, and it is how a new index (this PR adds two)
-   * reaches an existing DB without needing a migration entry.
+   * `IF NOT EXISTS` throughout, and it is how a new index reaches an existing DB
+   * without needing a migration entry. TWO indexes are exceptions and are
+   * created by migration 9 instead: an index over `provider` cannot be in SCHEMA
+   * at all, because SCHEMA runs before the post-schema step that adds the column
+   * (see `HOT_INDEXES_SQL`).
    *
    * EXECUTION ORDER IS PHASE FIRST, ARRAY ORDER WITHIN A PHASE — not the array
    * order outright. `migrate` makes two passes over the pending list, one either
@@ -1661,6 +1824,18 @@ export class SqliteStore
       phase: "post-schema",
       run: (s) => s.migrateMessageProvider(),
     },
+    {
+      version: 8,
+      name: "totals-views-provider",
+      phase: "post-schema",
+      run: (s) => s.migrateTotalsViewsProvider(),
+    },
+    {
+      version: 9,
+      name: "provider-covering-indexes",
+      phase: "post-schema",
+      run: (s) => s.migrateProviderCoveringIndexes(),
+    },
   ];
 
   /**
@@ -1676,6 +1851,22 @@ export class SqliteStore
    */
   static latestVersion(): number {
     return SqliteStore.MIGRATIONS.at(-1)!.version;
+  }
+
+  /**
+   * The migration names in version order — index `i` is the step that raises
+   * `user_version` to `i + 1`.
+   *
+   * Public for ONE reason: a test that seeds a database at version N and asserts
+   * what N MEANS. Without it such a test can only assert the final stamp, which
+   * `latestVersion()` already gives and which says nothing about which step did
+   * the work — `test/codex-ingest.test.ts` seeds at 6 precisely because
+   * `provider` arrives at 7, and expressing that expectation as
+   * `latestVersion()` turned it into a near-tautology that any future append
+   * would keep green.
+   */
+  static migrationNames(): readonly string[] {
+    return SqliteStore.MIGRATIONS.map((m) => m.name);
   }
 
   private userVersion(): number {
@@ -1840,6 +2031,11 @@ export class SqliteStore
       this.db.exec(
         "CREATE INDEX IF NOT EXISTS idx_migrate_source_file ON messages(source_file)",
       );
+      // ALL-PROVIDERS, and MANDATORY rather than chosen: this runs PRE-SCHEMA
+      // at user_version 0, so `provider` (migration 7) does not exist on the
+      // table yet and a predicate naming it would throw "no such column". It is
+      // also the right answer — a one-time backfill of `agent_id` from the path
+      // has to see every row there is.
       const files = this.db
         .query("SELECT DISTINCT source_file AS f FROM messages")
         .all() as { f: string }[];
@@ -1996,6 +2192,78 @@ export class SqliteStore
     return true;
   }
 
+  /**
+   * Eighth upgrade: re-point `day_totals`/`project_totals` at Claude and add the
+   * `_all` pair beside them — the ad-hoc-SQL half of the read audit.
+   *
+   * A VIEW EDIT IS A MIGRATION, NOT A SCHEMA EDIT. `SCHEMA` spells these with
+   * `CREATE VIEW IF NOT EXISTS`, which is a no-op against a view that already
+   * exists (probed and recorded in `migrate`), and `migrate` DROPs only the two
+   * PIPELINE views before re-running SCHEMA — deliberately not these, which are
+   * a stable public surface. So a changed definition reaches a deployed database
+   * only through a numbered step, and this is it.
+   *
+   * DROP-then-CREATE rather than a drop that leans on SCHEMA: this is a
+   * POST-schema migration (it must be — `assertMigrationOrder` forbids a
+   * pre-schema step after a post-schema one, and 7 is post-schema), so SCHEMA
+   * has already run by the time this executes and would not re-create anything
+   * this dropped until the NEXT open. The definitions come from
+   * `TOTALS_VIEWS_SQL`, the same text SCHEMA interpolates, so the two spellings
+   * cannot drift.
+   *
+   * Unconditional and idempotent: `DROP VIEW IF EXISTS` + `CREATE VIEW IF NOT
+   * EXISTS` over four names is microseconds and holds no rows, so there is no
+   * cheap "already done" probe worth writing and nothing to decline over. No
+   * cursor reset, no row rewrite — nothing here touches `messages`.
+   */
+  private migrateTotalsViewsProvider(): boolean {
+    this.db.exec(
+      `DROP VIEW IF EXISTS day_totals;
+       DROP VIEW IF EXISTS project_totals;
+       DROP VIEW IF EXISTS day_totals_all;
+       DROP VIEW IF EXISTS project_totals_all;`,
+    );
+    this.db.exec(TOTALS_VIEWS_SQL);
+    return true;
+  }
+
+  /**
+   * Ninth upgrade: re-cover the two hot indexes, now that the reads above them
+   * name `provider` in their WHERE.
+   *
+   * THE ONLY WRITER of these two indexes, on every kind of database: SCHEMA
+   * cannot carry them (they name `provider`, which migration 7 adds after SCHEMA
+   * runs — see `HOT_INDEXES_SQL`), and `CREATE INDEX IF NOT EXISTS` matches on
+   * the NAME, so re-running SCHEMA would be a no-op against an existing index
+   * with the wrong columns anyway. A fresh database reaches them through this
+   * step exactly as a deployed one does, so the two cannot end up different.
+   *
+   * Scoping the reads (this PR) took `lastMessageByHost` off its covering index:
+   * measured warm on the 332k-row corpus, 82-96 ms against 25 ms once `provider`
+   * is the third column, and /metrics calls it fresh on every scrape.
+   * `messageCountBetween` went 1-2 ms -> 9-10 ms over a one-month range the same
+   * way, up to 4x per /api/limits request.
+   *
+   * POST-schema and it must be: `assertMigrationOrder` forbids a pre-schema step
+   * after a post-schema one, and this needs SCHEMA to have run so the DROP has
+   * something to drop on a database that was never at version 8.
+   *
+   * Rebuilding two indexes over 332k rows is seconds, not microseconds, so
+   * unlike migration 8 there is a crash window here — and it self-heals without
+   * a transaction: a crash between the DROP and the CREATE leaves the index
+   * absent and `user_version` still below 9, so the next open re-runs this step,
+   * whose DROPs are `IF EXISTS`. No cursor reset, no row rewrite — nothing here
+   * touches a value in `messages`.
+   */
+  private migrateProviderCoveringIndexes(): boolean {
+    this.db.exec(
+      `DROP INDEX IF EXISTS idx_messages_timestamp;
+       DROP INDEX IF EXISTS idx_messages_host_timestamp;`,
+    );
+    this.db.exec(HOT_INDEXES_SQL);
+    return true;
+  }
+
   /** Whether `table` exists at all. */
   private tableExists(table: string): boolean {
     return (
@@ -2052,6 +2320,10 @@ export class SqliteStore
       // Only re-read when there's history to harvest from; an empty messages
       // table has no titles and no cursors worth clearing. (countStmt isn't
       // prepared yet at migration time, so query directly.)
+      //
+      // ALL-PROVIDERS, and MANDATORY: pre-SCHEMA at user_version <= 1, so
+      // `provider` does not exist yet. "Is there history worth re-reading" is a
+      // question about the table, not about one provider, so it is also right.
       const n = (this.db.query("SELECT COUNT(*) AS n FROM messages").get() as {
         n: number;
       }).n;
@@ -2098,6 +2370,11 @@ export class SqliteStore
    * cursors are rewritten, not cleared, so the next ingest reads zero new bytes.
    */
   private migratePathBase(): boolean {
+    // ALL-PROVIDERS, and MANDATORY: this is migration 5 and `provider` arrives
+    // in migration 7, so on the upgrade path that runs both this executes with
+    // no such column (SCHEMA's `CREATE TABLE IF NOT EXISTS` does not add it to
+    // an existing table). A path rewrite must also reach every stored key
+    // whatever wrote it.
     const relFiles = (
       this.db
         .query("SELECT DISTINCT source_file AS f FROM messages WHERE source_file NOT LIKE '/%'")
@@ -2343,6 +2620,13 @@ export class SqliteStore
    * point (the labels are said out loud BEFORE anything re-reads history under
    * them), and 0.65 s of one deployment open is the price of it. Every later
    * call answers off the index.
+   *
+   * ALL-PROVIDERS, and the ordering above makes it mandatory as well as right.
+   * Right, because its one consumer is the migration-open host log and that log
+   * is about HOST LABELS, not accounting: a provider whose rows carry a stale
+   * label is exactly what it must not hide. Mandatory, because `migrate` calls
+   * it BEFORE SCHEMA on a database that may still be at user_version 0, where
+   * `provider` does not exist.
    */
   hostHistogram(): Array<{ host: string; messages: number }> {
     if (!this.tableExists("messages")) return [];
@@ -2443,11 +2727,42 @@ export class SqliteStore
     // shape, same refuse-rather-than-half-apply reasoning. See
     // `assertStorableKey`.
     this.assertStorableKey("messages.source_file", row.sourceFile);
+    // THE PROVIDER GUARD, and it is a REFUSAL rather than a scope because this
+    // writer cannot honour the field yet: `upsertStmt` writes the LITERAL
+    // 'claude' in both its VALUES and its conflict-update (see its definition).
+    // A row carrying anything else would be stored as a Claude row — counted by
+    // every claude-only read in this file, and skipping the write mark below,
+    // which is the only in-process invalidation the `/api/limits` hourly cache
+    // has. The result is a permanently stale hour, not a wrong number that the
+    // next ingest corrects. Refusing keeps the stored column and the mark unable
+    // to disagree: nothing reaches the table that the mark did not describe.
+    if (row.provider !== undefined && row.provider !== DEFAULT_PROVIDER) {
+      throw new Error(
+        `refusing to store a row with provider "${row.provider}": this writer ` +
+          `hardcodes '${DEFAULT_PROVIDER}' in its INSERT, so the row would be ` +
+          `stored as Claude and counted as Claude. Threading the value into the ` +
+          `statement is PR 3's job (the opencode reader); until then the only ` +
+          `writer of a foreign provider is raw SQL, in tests.`,
+      );
+    }
     // THE WRITE MARK (see `takeMessagesWriteMark`), bumped before the statement
     // rather than after it: a throw from the write must not leave a reader
     // believing nothing was attempted, and over-reporting a write is free.
     // An unparseable timestamp counts as reaching back to the epoch — a row this
     // store cannot place in time must invalidate every cached span, not none.
+    //
+    // UNCONDITIONAL, and only because of the guard above. This is the audit's
+    // one WRITE surface — no grep for `FROM messages` can find it.
+    // `oldestWriteMs` exists to invalidate the `/api/limits` hourly
+    // cache, whose spans hold CLAUDE spend (built from `usageBetween`, Claude by
+    // default), so a foreign row reaching back into a frozen hour must not drop
+    // that hour: it cannot be in it. PR 3 is where that becomes a live
+    // condition on `row.provider` — writing the condition HERE today would be a
+    // tautology, since nothing that reaches this line can fail it.
+    //
+    // `seq` STAYS BLIND on purpose: it counts rows this process wrote, nothing
+    // invalidates on it (`limits.ts` reads only `oldestWriteMs` and
+    // `dataVersion`), and a scoped seq would lie about what the process did.
     this.msgWriteSeq++;
     const writtenMs = Date.parse(row.timestamp);
     const reachesTo = Number.isFinite(writtenMs) ? writtenMs : 0;
@@ -2836,14 +3151,21 @@ export class SqliteStore
     groupCol: "local_date" | "project",
     where = "",
     params: unknown[] = [],
+    provider: string = DEFAULT_PROVIDER,
   ): Map<string, Totals> {
+    // PROVIDER-PARAMETERISED (default Claude) — the base primitive behind
+    // `grandTotals`, `dayTotals`, `projectTotals`, `dayTotalsFor` and
+    // `projectSummaries`, i.e. most of what the provider switch re-points. The
+    // predicate is prepended so it survives whatever the caller's `where` is,
+    // and its bind rides in FRONT of the caller's params for the same reason.
     const rows = this.db
       .query(
         `SELECT ${groupCol} AS k, model,
                 ${TOKEN_SUM_SQL}
-         FROM messages ${where ? `WHERE ${where}` : ""} GROUP BY ${groupCol}, model`,
+         FROM messages WHERE provider = ?${where ? ` AND (${where})` : ""}
+         GROUP BY ${groupCol}, model`,
       )
-      .all(...(params as never[])) as GroupRow[];
+      .all(...([provider, ...params] as never[])) as GroupRow[];
     const map = new Map<string, Totals>();
     for (const r of rows) {
       let t = map.get(r.k);
@@ -2853,9 +3175,18 @@ export class SqliteStore
     return map;
   }
 
-  grandTotals(): Totals {
+  /**
+   * PROVIDER-PARAMETERISED (default Claude), and it CANNOT share `metricsRows`'
+   * fixed ruling even though the two are pinned equal to each other: this is
+   * what `/api/summary` returns as `allTime` (`routes.ts`), so the provider
+   * switch has to be able to re-point it. The Claude DEFAULT is what keeps the
+   * `metricsRows` <=> `grandTotals()` invariant true for every existing caller
+   * (`test/provider-scope.test.ts` pins it over a two-provider fixture, which is
+   * the only shape in which the two rulings can disagree).
+   */
+  grandTotals(provider: string = DEFAULT_PROVIDER): Totals {
     const total = emptyTotals();
-    for (const t of this.groupedTotals("local_date").values()) {
+    for (const t of this.groupedTotals("local_date", "", [], provider).values()) {
       total.input += t.input;
       total.output += t.output;
       total.cacheRead += t.cacheRead;
@@ -2868,14 +3199,16 @@ export class SqliteStore
     return total;
   }
 
-  dayTotals(): DayTotals[] {
-    return [...this.groupedTotals("local_date").entries()]
+  /** PROVIDER-PARAMETERISED (default Claude) — an overview aggregate. */
+  dayTotals(provider: string = DEFAULT_PROVIDER): DayTotals[] {
+    return [...this.groupedTotals("local_date", "", [], provider).entries()]
       .map(([date, t]) => ({ date, ...t }))
       .sort((a, b) => a.date.localeCompare(b.date));
   }
 
-  projectTotals(): ProjectTotals[] {
-    return [...this.groupedTotals("project").entries()]
+  /** PROVIDER-PARAMETERISED (default Claude) — an overview aggregate. */
+  projectTotals(provider: string = DEFAULT_PROVIDER): ProjectTotals[] {
+    return [...this.groupedTotals("project", "", [], provider).entries()]
       .map(([project, t]) => ({ project, ...t }))
       .sort((a, b) => b.costUSD - a.costUSD || b.totalTokens - a.totalTokens);
   }
@@ -2896,9 +3229,18 @@ export class SqliteStore
    * link stays the fallback for finished and legacy agents; the two never
    * disagree, so which one answers only changes how EARLY an answer exists.
    */
-  agentTypeTotals(sinceIso?: string, sessionId?: string): AgentTypeTotals[] {
-    const clauses: string[] = [];
-    const params: unknown[] = [];
+  agentTypeTotals(
+    sinceIso?: string,
+    sessionId?: string,
+    // PROVIDER-PARAMETERISED (default Claude) — an overview aggregate the
+    // provider switch re-points. Subagent attribution is a Claude-shaped fact
+    // (there are no `agent_links` rows for another provider), so the opencode
+    // arm is expected to be one big unlinked bucket rather than empty; that is
+    // a true answer, not a broken one.
+    provider: string = DEFAULT_PROVIDER,
+  ): AgentTypeTotals[] {
+    const clauses: string[] = ["m.provider = ?"];
+    const params: unknown[] = [provider];
     if (sinceIso) {
       clauses.push("m.timestamp >= ?");
       params.push(sinceIso);
@@ -2957,9 +3299,28 @@ export class SqliteStore
     kind: "skill" | "mcp",
     sinceIso?: string,
     sessionId?: string,
+    // PROVIDER-PARAMETERISED (default Claude) — an overview aggregate. Like
+    // `agentTypeTotals`, skill/MCP spans are a Claude-shaped fact, so the
+    // opencode arm is expected to be empty until something writes tags for it.
+    provider: string = DEFAULT_PROVIDER,
   ): TagTotals[] {
-    const params: unknown[] = [kind, kind]; // ?1, ?2
-    const clauses: string[] = [];
+    const params: unknown[] = [kind, kind, provider]; // ?1, ?2, ?3
+    // NUMBERED holes throughout this query, so the provider gets a number too
+    // rather than a positional `?` — a bare `?` inserted into a numbered
+    // statement is not an error in SQLite, it silently takes the next unused
+    // index and shifts everything after it.
+    const pHole = `?${params.length}`;
+    // BOTH HALVES, and the CTE's copy is REDUNDANT — said out loud because a
+    // mutation check proves it and a future reader would otherwise assume it is
+    // load-bearing. The CTE's UNION arm selects `messages` in its own right (the
+    // skill-inheritance join), but everything it emits is re-joined to
+    // `messages m` on `(message_id, request_id)` — the table's PRIMARY KEY —
+    // under the outer predicate below. A CTE row sourced from a foreign message
+    // can therefore only ever match that same foreign message, which the outer
+    // WHERE rejects. So this predicate cannot change a result; it is kept as the
+    // statement of intent for the arm, and dropping it would leave the query
+    // correct by a coincidence of the join key rather than by design.
+    const clauses: string[] = [`m.provider = ${pHole}`];
     if (sinceIso) {
       params.push(sinceIso);
       clauses.push(`m.timestamp >= ?${params.length}`);
@@ -2978,7 +3339,7 @@ export class SqliteStore
            FROM messages m
            JOIN ${AGENT_LINK_LATEST} l
              ON l.agent_id = m.agent_id AND l.skill IS NOT NULL
-           WHERE ?2 = 'skill'
+           WHERE ?2 = 'skill' AND m.provider = ${pHole}
          )
          SELECT t.name AS k, m.model,
                 ${TOKEN_SUM_SQL_M}
@@ -3157,10 +3518,15 @@ export class SqliteStore
     const sessionsTagged = (name: string): Set<string> =>
       new Set(
         bySession<{ s: string }>(
+          // CLAUDE-ONLY, fixed: the pipeline ledger audits Claude Code
+          // sessions' compliance markers specifically. Nothing else writes a
+          // skill tag or a gate line, and a provider parameter here would only
+          // offer a way to ask for the empty set.
           `SELECT DISTINCT m.session_id AS s FROM message_tags t
              JOIN messages m
                ON m.message_id = t.message_id AND m.request_id = t.request_id
             WHERE t.kind = 'skill' AND t.name = ?
+              AND m.provider = 'claude'
               AND m.session_id IN (${holes})`,
           [name],
         ).map((r) => r.s),
@@ -3249,6 +3615,12 @@ export class SqliteStore
    * reading "3 dispatches" because the other nine happened twenty minutes before
    * the window opened would be a wrong number about the campaign it names.
    */
+  /*
+   * CLAUDE-ONLY, fixed, on both queries below. A campaign card describes a
+   * Claude Code orchestration session — its dispatch census is `agent_links` /
+   * `agent_types`, which only the Claude ingest writes — so there is no
+   * cross-provider question for a parameter to ask.
+   */
   campaignUsage(sessionIds: string[]): Map<string, CampaignUsage> {
     const out = new Map<string, CampaignUsage>();
     if (!sessionIds.length) return out;
@@ -3267,7 +3639,7 @@ export class SqliteStore
            FROM messages m
            LEFT JOIN agent_types t ON t.agent_id = m.agent_id
            LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
-          WHERE m.session_id IN (${holes})
+          WHERE m.provider = 'claude' AND m.session_id IN (${holes})
           GROUP BY sessionId, isMain, linkedType, m.model`,
       )
       .all(...(sessionIds as never[])) as (Omit<GroupRow, "k"> & {
@@ -3308,7 +3680,8 @@ export class SqliteStore
            FROM messages m
            LEFT JOIN agent_types t ON t.agent_id = m.agent_id
            LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
-          WHERE m.agent_id IS NOT NULL AND m.session_id IN (${holes})
+          WHERE m.provider = 'claude' AND m.agent_id IS NOT NULL
+            AND m.session_id IN (${holes})
           GROUP BY sessionId, linkedType`,
       )
       .all(...(sessionIds as never[])) as {
@@ -3456,6 +3829,8 @@ export class SqliteStore
    * 1,629 `agent_types` rows have no typed link row and a bare link join reads
    * those dispatches as untyped.
    */
+  /* CLAUDE-ONLY, fixed: "did this session dispatch an implementer" is a
+   * question about Claude Code subagent types. */
   sessionsWithImplementerDispatch(sessionIds: string[]): Set<string> {
     const out = new Set<string>();
     if (!sessionIds.length) return out;
@@ -3467,7 +3842,8 @@ export class SqliteStore
            FROM messages m
            LEFT JOIN agent_types t ON t.agent_id = m.agent_id
            LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
-          WHERE m.agent_id IS NOT NULL AND m.session_id IN (${holes})
+          WHERE m.provider = 'claude' AND m.agent_id IS NOT NULL
+            AND m.session_id IN (${holes})
             AND COALESCE(t.agent_type, l.agent_type) IN (${types})`,
       )
       .all(...([...sessionIds, ...PLAN_IMPLEMENTER_AGENT_TYPES] as never[])) as { s: string }[]) {
@@ -3485,6 +3861,8 @@ export class SqliteStore
    * so a `cd` mid-session cannot make a leg claim a different project than the
    * session drill-down shows.
    */
+  /* CLAUDE-ONLY, fixed: a plan leg is a Claude Code session's span and spend,
+   * attributed from transcript path evidence this store only has for Claude. */
   planSessionAggregates(sessionIds: string[]): Map<string, PlanSessionAggregate> {
     const out = new Map<string, PlanSessionAggregate>();
     if (!sessionIds.length) return out;
@@ -3494,7 +3872,8 @@ export class SqliteStore
         `SELECT session_id AS sessionId, host, project, model,
                 MIN(timestamp) AS startedAt, MAX(timestamp) AS endedAt,
                 ${TOKEN_SUM_SQL}
-           FROM messages WHERE session_id IN (${holes})
+           FROM messages
+          WHERE provider = 'claude' AND session_id IN (${holes})
           GROUP BY sessionId, host, project, model`,
       )
       .all(...(sessionIds as never[])) as (Omit<GroupRow, "k"> & {
@@ -3610,6 +3989,8 @@ export class SqliteStore
    * `ORDER BY at, m.agent_id` — `at` alone leaves a fan-out launched inside one
    * millisecond in whatever order SQLite chose.
    */
+  /* CLAUDE-ONLY, fixed — same reason as `campaignUsage`: a dispatch census is
+   * `agent_links`/`agent_types`, which only the Claude ingest writes. */
   planDispatches(sessionIds: string[]): PlanDispatchRow[] {
     if (!sessionIds.length) return [];
     const holes = sessionIds.map(() => "?").join(", ");
@@ -3625,7 +4006,8 @@ export class SqliteStore
            FROM messages m
            LEFT JOIN agent_types t ON t.agent_id = m.agent_id
            LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
-          WHERE m.agent_id IS NOT NULL AND m.session_id IN (${holes})
+          WHERE m.provider = 'claude' AND m.agent_id IS NOT NULL
+            AND m.session_id IN (${holes})
           GROUP BY m.session_id, m.agent_id
           ORDER BY at, m.agent_id`,
       )
@@ -3686,6 +4068,7 @@ export class SqliteStore
    * `costForTokens` per (dispatch, model) row, exactly as `campaignUsage` prices
    * its census.
    */
+  /* CLAUDE-ONLY, fixed — `planDispatches`'s ruling, for the same rows. */
   planDispatchSpend(sessionIds: string[]): PlanDispatchSpendRow[] {
     if (!sessionIds.length) return [];
     const holes = sessionIds.map(() => "?").join(", ");
@@ -3702,7 +4085,8 @@ export class SqliteStore
            FROM messages m
            LEFT JOIN agent_types t ON t.agent_id = m.agent_id
            LEFT JOIN ${AGENT_LINK_LATEST} l ON l.agent_id = m.agent_id
-          WHERE m.agent_id IS NOT NULL AND m.session_id IN (${holes})
+          WHERE m.provider = 'claude' AND m.agent_id IS NOT NULL
+            AND m.session_id IN (${holes})
           GROUP BY m.session_id, m.agent_id, m.model`,
       )
       .all(...(sessionIds as never[])) as (Omit<GroupRow, "k"> & {
@@ -3796,11 +4180,17 @@ export class SqliteStore
    * step it down, which Prometheus reads as a counter reset. Rare and tolerated.
    */
   metricsRows(): MetricsRow[] {
+    // CLAUDE-ONLY, FIXED — no provider parameter, and that asymmetry with
+    // `grandTotals` is the point. These rows become Prometheus CUMULATIVE
+    // counters, which a database restore cannot roll back: a scrape that once
+    // published a foreign provider's tokens has moved the counter forever, and
+    // the correction reads as a counter reset in every panel and alert built on
+    // it. A parameter would put that one-way door behind a caller's argument.
     const rows = this.db
       .query(
         `SELECT project, model, host,
                 ${TOKEN_SUM_SQL}
-         FROM messages GROUP BY project, model, host`,
+         FROM messages WHERE provider = 'claude' GROUP BY project, model, host`,
       )
       .all() as (Omit<GroupRow, "k"> & { project: string; host: string })[];
     return rows.map((r) => ({
@@ -3825,14 +4215,62 @@ export class SqliteStore
    * job in `/metrics`.
    */
   lastMessageByHost(): Array<{ host: string; iso: string }> {
-    // Answered off `idx_messages_host_timestamp` — see its definition in SCHEMA
-    // for the measurement and the /metrics TTL it retired.
+    // Answered off `idx_messages_host_timestamp`, which carries `provider` as a
+    // third column PRECISELY so the predicate below keeps this a COVERING scan —
+    // see `HOT_INDEXES_SQL` for the measurement (82-96 ms uncovered, 25 ms
+    // covered) and the /metrics TTL it retired.
+    //
+    // CLAUDE-ONLY, FIXED. This is THE end-to-end freshness gauge alerts are
+    // written against, and freshness means "the Claude transcript push is
+    // working". opencode is ingested locally on one host from a SQLite file it
+    // owns, so an opencode row proves nothing about that push — opening this
+    // would let local opencode activity hold the gauge green through a
+    // completely broken cross-machine sync, which is the single failure this
+    // number exists to make loud. Its companion
+    // `claudeusage_remote_transport_timestamp_seconds` is held apart for the
+    // same reason.
     return this.db
-      .query(`SELECT host, MAX(timestamp) AS iso FROM messages GROUP BY host`)
+      .query(LAST_MESSAGE_BY_HOST_SQL)
       .all() as Array<{ host: string; iso: string }>;
   }
 
   // --- Web dashboard query helpers ------------------------------------------
+
+  /*
+   * THE SESSION-ROUTE RULE, stated once for the whole family below rather than
+   * re-argued at each of its fourteen members.
+   *
+   * A method that answers "DOES THIS SESSION EXIST / WHAT IS IT" is
+   * PROVIDER-BLIND. Default-deny is wrong here and would be wrong LOUDLY: the
+   * session drill-down resolves a session id to a page, and stamping these would
+   * 404 it for every foreign session — a whole provider's history unreachable
+   * from a UI that lists it. WHICH endpoint dies depends on WHICH method is
+   * stamped, and the two are different sets (counted in `routes.ts`):
+   * `sessionDetail` and `sessionTimeline` are what `/api/session` and
+   * `/api/session-timeline` — the drill-down's two PRIMARY endpoints — return a
+   * 404 on; `sessionTranscriptFiles`' membership probe is what six OTHER routes
+   * 404 on (`/api/session-prompts`, `/api/session-handoff`, `/api/session-tools`,
+   * `/api/session-extras`, `/api/session-agent`, `/api/session-agent-step` — see
+   * that method).
+   * Blind: `sessionTranscriptFiles`' probe, `sessionDetail`, `sessionTimeline`'s
+   * spans, `sessionMessageRows`, `sessionActivitySpans`, `sessionOrigin`,
+   * `sessionProject`, `sessions`, `sessionsWithUsage`, `liveSessionAgents`.
+   * (`sessionTitle`/`sessionTitles`/`sessionsLastProse` read `session_meta` and
+   * `message_text`, not `messages`, so they are not sites of this audit at all —
+   * they are already blind by construction.)
+   *
+   * A method that answers "WHERE ARE ITS BYTES ON DISK" is CLAUDE-ONLY. Every
+   * `source_file` in this table is a Claude JSONL transcript path, and the
+   * readers above them (`/api/session-prompts`, `/api/session-tools`, the agent
+   * prose reader) parse Claude's line format. Handing them a foreign path is not
+   * a coarser answer, it is a wrong one. Claude-only:
+   * `sessionTranscriptFiles`' file list and `anySourceFile`,
+   * `sessionTranscriptFilesByStart`, `sessionAgentSourceFile`,
+   * `sessionAgentFiles`, `liveAgentFiles`, and `sessionTimeline`'s file columns.
+   *
+   * TWO METHODS ARE SPLITS, not stamps, because they answer both questions in
+   * one call — see each for how the split is spelled.
+   */
 
   /**
    * Fold per-model token sums matching a WHERE clause into one Totals. The base
@@ -3840,27 +4278,42 @@ export class SqliteStore
    * required because cost is per-model (plus cache multipliers), not expressible
    * in plain SQL. `where`/`params` are trusted, internal-only fragments.
    */
-  private totalsWhere(where = "", params: unknown[] = []): Totals {
+  private totalsWhere(
+    where = "",
+    params: unknown[] = [],
+    provider: string = DEFAULT_PROVIDER,
+  ): Totals {
+    // PROVIDER-PARAMETERISED (default Claude) — the other base primitive, behind
+    // `totalsForDate`, `totalsSince`, `usageSince`, `usageBetween` and
+    // `sessionUsageBetween`. Prepended, and its bind prepended with it, exactly
+    // as `groupedTotals` does.
     const rows = this.db
       .query(
         `SELECT model,
                 ${TOKEN_SUM_SQL}
-         FROM messages ${where ? `WHERE ${where}` : ""} GROUP BY model`,
+         FROM messages WHERE provider = ?${where ? ` AND (${where})` : ""}
+         GROUP BY model`,
       )
-      .all(...(params as never[])) as GroupRow[];
+      .all(...([provider, ...params] as never[])) as GroupRow[];
     const t = emptyTotals();
     for (const r of rows) addGroupRow(t, r);
     return t;
   }
 
-  /** Totals for a single local day (YYYY-MM-DD). */
-  totalsForDate(date: string): Totals {
-    return this.totalsWhere("local_date = ?", [date]);
+  /**
+   * Totals for a single local day (YYYY-MM-DD).
+   * PROVIDER-PARAMETERISED (default Claude) — `/api/summary`'s `today` tile.
+   */
+  totalsForDate(date: string, provider: string = DEFAULT_PROVIDER): Totals {
+    return this.totalsWhere("local_date = ?", [date], provider);
   }
 
-  /** Totals from `date` (inclusive) onward, by local day. */
-  totalsSince(date: string): Totals {
-    return this.totalsWhere("local_date >= ?", [date]);
+  /**
+   * Totals from `date` (inclusive) onward, by local day.
+   * PROVIDER-PARAMETERISED (default Claude) — `/api/summary`'s week/month tiles.
+   */
+  totalsSince(date: string, provider: string = DEFAULT_PROVIDER): Totals {
+    return this.totalsWhere("local_date >= ?", [date], provider);
   }
 
   /**
@@ -3869,44 +4322,72 @@ export class SqliteStore
    * `timestamp` (not the `local_date` day bucket) so the window can start at an
    * arbitrary time of day — needed to align with a rolling rate-limit window.
    * The `timestamp` column is ISO8601 UTC, which sorts lexicographically.
+   *
+   * CLAUDE-ONLY BY DEFAULT, expressed as a trailing provider parameter so every
+   * existing caller is Claude BY CONSTRUCTION. This is one of the NINE
+   * load-bearing sites (the nine reads whose answer feeds a gauge, a projection
+   * or a counter rather than a panel; `test/provider-scope.test.ts` groups them
+   * under that heading): `limits.ts` feeds it straight into the weekly gauge, the
+   * burn projection and the calibration floor, and a foreign row inside the
+   * window makes all three quietly wrong rather than visibly broken.
    */
-  usageSince(iso: string, modelLike?: string): Totals {
+  usageSince(
+    iso: string,
+    modelLike?: string,
+    provider: string = DEFAULT_PROVIDER,
+  ): Totals {
     return modelLike
-      ? this.totalsWhere("timestamp >= ? AND model LIKE ?", [iso, modelLike])
-      : this.totalsWhere("timestamp >= ?", [iso]);
+      ? this.totalsWhere("timestamp >= ? AND model LIKE ?", [iso, modelLike], provider)
+      : this.totalsWhere("timestamp >= ?", [iso], provider);
   }
 
   /**
    * Like `usageSince`, but bounded on both ends: `[fromIso, toIso)`. Used for
    * PAST weekly windows (calibration history), where an open-ended query would
    * fold later weeks' spend in.
+   *
+   * CLAUDE-ONLY BY DEFAULT via the same trailing parameter — a load-bearing site
+   * for the same reason `usageSince` is.
    */
-  usageBetween(fromIso: string, toIso: string, modelLike?: string): Totals {
+  usageBetween(
+    fromIso: string,
+    toIso: string,
+    modelLike?: string,
+    provider: string = DEFAULT_PROVIDER,
+  ): Totals {
     return modelLike
-      ? this.totalsWhere("timestamp >= ? AND timestamp < ? AND model LIKE ?", [
-          fromIso,
-          toIso,
-          modelLike,
-        ])
-      : this.totalsWhere("timestamp >= ? AND timestamp < ?", [fromIso, toIso]);
+      ? this.totalsWhere(
+          "timestamp >= ? AND timestamp < ? AND model LIKE ?",
+          [fromIso, toIso, modelLike],
+          provider,
+        )
+      : this.totalsWhere(
+          "timestamp >= ? AND timestamp < ?",
+          [fromIso, toIso],
+          provider,
+        );
   }
 
   /**
    * How many rows fall in `[fromIso, toIso)`. No token columns, no cost fold —
    * `EXPLAIN QUERY PLAN` confirms a COVERING INDEX search on
    * `idx_messages_timestamp`, so the table is never touched: measured warm on
-   * the 330k-row corpus, a week costs **3-5 ms** and four weeks **~11 ms** here,
-   * against **95 ms** for the same range through `usageBetween`, which has to
-   * fetch five token columns per row to sum them.
+   * the 332k-row corpus, a week (19k rows) costs **1-2 ms** and a month (54k)
+   * **1-2 ms** here, against **~29 ms** for the same month through
+   * `usageBetween`, which has to fetch five token columns per row to sum them.
+   * That covering plan is NOT free any more — it survives only because
+   * `provider` is the index's second column (`HOT_INDEXES_SQL`); without it the
+   * same month costs 9-10 ms.
    *
    * Its caller is the `/api/limits` hourly cache (`limits.ts`), which uses it to
    * decide whether an OUT-OF-PROCESS writer changed a span it has already built
    * — the `sync` launchd job ingests into this same file every 600 s, and its
    * whole reason for existing is delivering the sleeping Mac Pro's rows an hour
    * or more after the fact, INSIDE hours the cache thinks are settled. Cheap
-   * only relative to a rebuild, NOT free: 14 ms to check both of that cache's
-   * spans is real money on a 16 ms endpoint, which is why it is asked only once
-   * `PRAGMA data_version` reports that some other connection committed.
+   * only relative to a rebuild, NOT free: at the 1-2 ms per span measured above,
+   * checking both of that cache's spans is still real money on a 16 ms endpoint,
+   * which is why it is asked only once `PRAGMA data_version` reports that some
+   * other connection committed.
    *
    * NO `modelLike` PARAMETER, unlike its neighbours: the series this keys is
    * all-models (the per-model split is a fold of the same rows), so a filtered
@@ -3914,8 +4395,18 @@ export class SqliteStore
    * model outside the filter — the exact staleness it exists to catch.
    */
   messageCountBetween(fromIso: string, toIso: string): number {
+    // CLAUDE-ONLY, FIXED, and it must match the SPANS it invalidates: the hourly
+    // cache holds Claude spend (built from `usageBetween`, Claude by default),
+    // so an unscoped count would drop and rebuild every frozen span whenever the
+    // opencode ingest wrote a row — hours of correct, expensive work thrown away
+    // for a number that cannot be in them. A parameter would let a caller
+    // compare a count against a span it does not describe.
+    //
+    // NOTE how this composes with `takeMessagesWriteMark`: an out-of-process
+    // opencode ingest still moves `PRAGMA data_version`, which is what gates
+    // this call — and this then correctly answers "same count, nothing to do".
     const r = this.db
-      .query("SELECT COUNT(*) AS n FROM messages WHERE timestamp >= ? AND timestamp < ?")
+      .query(MESSAGE_COUNT_BETWEEN_SQL)
       .get(fromIso, toIso) as { n: number } | null;
     return r?.n ?? 0;
   }
@@ -3932,7 +4423,15 @@ export class SqliteStore
    * measured idleness.
    */
   firstMessageIso(): string | null {
-    const r = this.db.query("SELECT MIN(timestamp) AS t FROM messages").get() as {
+    // CLAUDE-ONLY, FIXED. It is the CALIBRATION FLOOR: `limits.ts` clamps the
+    // projection learners' history to it so absent history is not read as
+    // measured idleness. An older opencode row would move the floor back and
+    // manufacture exactly that false idleness across every hour between the two
+    // corpora's starts — and it is a boundary, not a total, so no parameter
+    // makes sense: the projection is Claude's, so the floor is Claude's.
+    const r = this.db
+      .query("SELECT MIN(timestamp) AS t FROM messages WHERE provider = 'claude'")
+      .get() as {
       t: string | null;
     } | null;
     return r?.t ?? null;
@@ -4000,19 +4499,29 @@ export class SqliteStore
    *
    * Cost can't be expressed in SQL (per-model rates + cache multipliers), so we
    * group `(project, model)` token sums in SQL and fold each group's cost in JS
-   * via `costForTokens` — the same pattern as `costByProjectWhere`. The window is
+   * via `costForTokens` — the same pattern as `groupedTotals`. The window is
    * bounded on both ends so a clock-skewed future row can't slip in.
    */
-  recentByProjectModel(sinceIso: string, nowIso: string, project?: string): RecentUsage {
+  recentByProjectModel(
+    sinceIso: string,
+    nowIso: string,
+    project?: string,
+    /** PROVIDER-PARAMETERISED (default Claude) — an overview aggregate. */
+    provider: string = DEFAULT_PROVIDER,
+  ): RecentUsage {
     const rows = this.db
       .query(
         `SELECT project, model,
                 ${TOKEN_SUM_SQL}
          FROM messages
-         WHERE timestamp >= ? AND timestamp <= ?${project !== undefined ? " AND project = ?" : ""}
+         WHERE provider = ? AND timestamp >= ? AND timestamp <= ?${project !== undefined ? " AND project = ?" : ""}
          GROUP BY project, model`,
       )
-      .all(...(project !== undefined ? [sinceIso, nowIso, project] : [sinceIso, nowIso])) as (GroupRow & { project: string })[];
+      .all(
+        ...(project !== undefined
+          ? [provider, sinceIso, nowIso, project]
+          : [provider, sinceIso, nowIso]),
+      ) as (GroupRow & { project: string })[];
 
     const projects = new Map<
       string,
@@ -4089,6 +4598,13 @@ export class SqliteStore
     untilIso: string,
     bucketMinutes: number,
     project?: string,
+    /**
+     * PROVIDER-PARAMETERISED (default Claude), and a load-bearing site: this
+     * series is the BURN-CHAIN PROJECTION's input as well as the right-rail
+     * chart's, so the default is what keeps the projection Claude-only while
+     * leaving the chart re-pointable by the provider switch.
+     */
+    provider: string = DEFAULT_PROVIDER,
   ): RecentModelSeries {
     const mins = Math.max(1, Math.round(bucketMinutes));
     const bucketSeconds = mins * 60;
@@ -4097,11 +4613,17 @@ export class SqliteStore
         `SELECT CAST(unixepoch(timestamp) / ? AS INTEGER) AS k, model,
                 ${TOKEN_SUM_SQL}
          FROM messages
-         WHERE timestamp >= ? AND timestamp <= ?${project ? " AND project = ?" : ""}
+         WHERE provider = ? AND timestamp >= ? AND timestamp <= ?${project ? " AND project = ?" : ""}
          GROUP BY k, model`,
       )
       .all(
-        ...([bucketSeconds, sinceIso, untilIso, ...(project ? [project] : [])] as never[]),
+        ...([
+          bucketSeconds,
+          provider,
+          sinceIso,
+          untilIso,
+          ...(project ? [project] : []),
+        ] as never[]),
       ) as (GroupRow & { k: number })[];
 
     // Each bucket accumulates its per-model split PLUS bucket-level component
@@ -4186,18 +4708,28 @@ export class SqliteStore
    * Measured on the local 294k-row corpus: ~8 ms for a day, ~28 ms for a week,
    * ~355 ms for the whole table (the 1y toggle's worst case).
    */
-  activityRows(sinceIso: string, untilIso: string): ActivityRowRecord[] {
+  activityRows(
+    sinceIso: string,
+    untilIso: string,
+    /**
+     * PROVIDER-PARAMETERISED (default Claude) — an overview aggregate (the
+     * concurrency strip). Two providers' actors overlapping in time is a real
+     * question, but it is a DIFFERENT one from "how concurrent was my Claude
+     * work", so it gets an argument rather than an unscoped read.
+     */
+    provider: string = DEFAULT_PROVIDER,
+  ): ActivityRowRecord[] {
     return this.db
       .query(
         `SELECT COALESCE(session_id, '') || '|' || COALESCE(agent_id, '') AS actor,
                 CASE WHEN agent_id IS NULL THEN 0 ELSE 1 END AS isAgent,
                 timestamp
          FROM messages
-         WHERE timestamp >= ? AND timestamp <= ?
+         WHERE provider = ? AND timestamp >= ? AND timestamp <= ?
            AND (session_id IS NOT NULL OR agent_id IS NOT NULL)
          ORDER BY timestamp`,
       )
-      .all(sinceIso, untilIso) as ActivityRowRecord[];
+      .all(provider, sinceIso, untilIso) as ActivityRowRecord[];
   }
 
   /**
@@ -4232,16 +4764,27 @@ export class SqliteStore
    * helpers. `sinceIso`/`untilIso` are passed in (no `Date.now()` here) so the
    * result is deterministic against fixed row timestamps.
    */
-  delegationByModel(sinceIso: string, untilIso: string): DelegationRow[] {
+  delegationByModel(
+    sinceIso: string,
+    untilIso: string,
+    /**
+     * PROVIDER-PARAMETERISED (default Claude) — an overview aggregate. Scoped
+     * rather than open for a reason beyond the switch: the parent-model rule
+     * picks a session's max-cost MAIN-LOOP model, so mixing providers inside one
+     * window would let a foreign row's model become the attributed parent of
+     * Claude spend.
+     */
+    provider: string = DEFAULT_PROVIDER,
+  ): DelegationRow[] {
     const rows = this.db
       .query(
         `SELECT session_id AS session, (agent_id IS NULL) AS isMain, model,
                 ${TOKEN_SUM_SQL}
          FROM messages
-         WHERE timestamp >= ? AND timestamp <= ?
+         WHERE provider = ? AND timestamp >= ? AND timestamp <= ?
          GROUP BY session_id, isMain, model`,
       )
-      .all(sinceIso, untilIso) as (Omit<GroupRow, "k"> & {
+      .all(provider, sinceIso, untilIso) as (Omit<GroupRow, "k"> & {
       session: string | null;
       isMain: number;
     })[];
@@ -4314,46 +4857,45 @@ export class SqliteStore
   }
 
   /**
-   * Per-model cost restricted to a WHERE clause, folded per project. Used to
-   * attach "cost this week" to each project without a second full-table fold.
-   */
-  private costByProjectWhere(where: string, params: unknown[]): Map<string, number> {
-    const rows = this.db
-      .query(
-        `SELECT project AS k, model,
-                ${TOKEN_SUM_SQL}
-         FROM messages WHERE ${where} GROUP BY project, model`,
-      )
-      .all(...(params as never[])) as GroupRow[];
-    const map = new Map<string, number>();
-    for (const r of rows) {
-      map.set(r.k, (map.get(r.k) ?? 0) + costForTokens(r.model, r));
-    }
-    return map;
-  }
-
-  /**
    * Per-project rows for the overview: full totals plus last-activity
    * timestamp, distinct-session count, contributing hosts, and cost since
    * `weekStart` (local YYYY-MM-DD). Sorted most-recently-active first.
    */
-  projectSummaries(weekStart: string): ProjectSummary[] {
-    const totals = this.groupedTotals("project");
+  projectSummaries(
+    weekStart: string,
+    /**
+     * PROVIDER-PARAMETERISED (default Claude) — an overview aggregate. All
+     * THREE reads behind one row (totals, meta, week cost) take the same
+     * provider, so a row can never mix a provider's totals with another's
+     * last-activity.
+     */
+    provider: string = DEFAULT_PROVIDER,
+  ): ProjectSummary[] {
+    const totals = this.groupedTotals("project", "", [], provider);
     const meta = this.db
       .query(
         `SELECT project,
                 MAX(timestamp) AS lastActivity,
                 COUNT(DISTINCT session_id) AS sessionCount,
                 GROUP_CONCAT(DISTINCT host) AS hosts
-         FROM messages GROUP BY project`,
+         FROM messages WHERE provider = ? GROUP BY project`,
       )
-      .all() as {
+      .all(provider) as {
       project: string;
       lastActivity: string;
       sessionCount: number;
       hosts: string | null;
     }[];
-    const weekCost = this.costByProjectWhere("local_date >= ?", [weekStart]);
+    // "Cost this week", through the SAME primitive as `totals` above — it used
+    // to be a private helper whose query text was character-for-character this
+    // call's, reduced to just the `costUSD` field of what `groupedTotals`
+    // already builds.
+    const weekCost = this.groupedTotals(
+      "project",
+      "local_date >= ?",
+      [weekStart],
+      provider,
+    );
 
     const out: ProjectSummary[] = [];
     for (const m of meta) {
@@ -4364,7 +4906,7 @@ export class SqliteStore
         lastActivity: m.lastActivity ?? "",
         sessionCount: m.sessionCount,
         hosts: m.hosts ? m.hosts.split(",").filter(Boolean).sort() : [],
-        costThisWeek: weekCost.get(m.project) ?? 0,
+        costThisWeek: weekCost.get(m.project)?.costUSD ?? 0,
       });
     }
     return out.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
@@ -4378,6 +4920,12 @@ export class SqliteStore
     project?: string;
     from?: string;
     to?: string;
+    /**
+     * PROVIDER-PARAMETERISED (default Claude) — an overview aggregate. An
+     * options FIELD rather than a trailing argument, because this method
+     * already takes an options object.
+     */
+    provider?: string;
   } = {}): DayTotals[] {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -4394,7 +4942,14 @@ export class SqliteStore
       params.push(filter.to);
     }
     const where = clauses.length ? clauses.join(" AND ") : "";
-    return [...this.groupedTotals("local_date", where, params).entries()]
+    return [
+      ...this.groupedTotals(
+        "local_date",
+        where,
+        params,
+        filter.provider ?? DEFAULT_PROVIDER,
+      ).entries(),
+    ]
       .map(([date, t]) => ({ date, ...t }))
       .sort((a, b) => a.date.localeCompare(b.date));
   }
@@ -4415,14 +4970,23 @@ export class SqliteStore
     hours?: number;
     /** SQL LIKE pattern on `model` (e.g. "claude-opus%"); omit for all models. */
     modelLike?: string;
+    /**
+     * PROVIDER-PARAMETERISED (default Claude) — an options field, as above.
+     *
+     * A PARAMETER and not `metricsRows`' fixed ruling even though both feed
+     * Grafana: this one is read at QUERY time through the Infinity datasource
+     * (an HTTP GET per panel refresh), so a wrong answer corrects itself on the
+     * next scrape. `metricsRows` becomes a cumulative counter, which does not.
+     */
+    provider?: string;
   } = {}): Array<
     { hour: string; project: string } & Pick<
       Totals,
       "totalTokens" | "costUSD" | "messages"
     >
   > {
-    const clauses: string[] = [];
-    const params: unknown[] = [];
+    const clauses: string[] = ["provider = ?"];
+    const params: unknown[] = [filter.provider ?? DEFAULT_PROVIDER];
     if (filter.from) {
       clauses.push("timestamp >= ?");
       params.push(filter.from);
@@ -4478,14 +5042,20 @@ export class SqliteStore
    * Per-model token/cost split. Scoped to one project for the detail view, or
    * across all projects (pass no project) for the overview Models tab.
    */
-  modelSplit(project?: string): ModelSplit[] {
-    const where = project ? "WHERE project = ?" : "";
-    const params = project ? [project] : [];
+  modelSplit(
+    project?: string,
+    /** PROVIDER-PARAMETERISED (default Claude) — an overview aggregate. */
+    provider: string = DEFAULT_PROVIDER,
+  ): ModelSplit[] {
+    // `andProject`, not `where`: it is a CONJUNCT appended to the provider
+    // predicate that now opens the clause, not the WHERE clause itself.
+    const andProject = project ? " AND project = ?" : "";
+    const params = project ? [provider, project] : [provider];
     const rows = this.db
       .query(
         `SELECT model,
                 ${TOKEN_SUM_SQL}
-         FROM messages ${where} GROUP BY model`,
+         FROM messages WHERE provider = ?${andProject} GROUP BY model`,
       )
       .all(...(params as never[])) as GroupRow[];
     return rows
@@ -4517,6 +5087,10 @@ export class SqliteStore
    * fall back to display-only values derived from the heartbeat itself.
    */
   sessionOrigin(sessionId: string): { host: string | null; project: string | null } {
+    // PROVIDER-BLIND by the session-route rule: "what is this session" — the
+    // live panel turns a heartbeat's raw hostname and cwd into the labels every
+    // panel groups by, and a foreign session must group under a real project
+    // rather than fall back to display-only heartbeat values.
     const row = this.db
       .query("SELECT host, project FROM messages WHERE session_id = ? LIMIT 1")
       .get(sessionId) as { host: string; project: string } | null;
@@ -4567,6 +5141,8 @@ export class SqliteStore
     const holes = sessionIds.map(() => "?").join(",");
     const rows = this.db
       .query(
+        // PROVIDER-BLIND by the session-route rule: "when did it start, is its
+        // transcript still growing" is identity/liveness, not accounting.
         `SELECT session_id AS sessionId, MIN(timestamp) AS firstIso,
                 MAX(CASE WHEN agent_id IS NULL THEN timestamp END) AS lastIso
          FROM messages WHERE session_id IN (${holes}) GROUP BY session_id`,
@@ -4597,6 +5173,10 @@ export class SqliteStore
     const holes = sessionIds.map(() => "?").join(",");
     const rows = this.db
       .query(
+        // PROVIDER-BLIND by the session-route rule. This is literally the "can
+        // the drill-down open it" question: `/api/search` uses it to decide
+        // which hits get a link, and stamping it would silently unlink every
+        // foreign session from search.
         `SELECT DISTINCT session_id AS sessionId FROM messages
          WHERE session_id IN (${holes})`,
       )
@@ -4644,8 +5224,12 @@ export class SqliteStore
     if (!sessionIds.length) return out;
     const holes = sessionIds.map(() => "?").join(",");
 
-    // Query 1 — membership only. Which (session, agent) pairs wrote a row
-    // inside the window, i.e. which ones a verdict can still fire for.
+    // PROVIDER-BLIND by the session-route rule, on BOTH queries below: "which
+    // agents does this session have and what are they" is identity. It is a
+    // no-op in practice today (nothing but the Claude ingest writes an
+    // `agent_id`), so the ruling is about what happens if that changes: a live
+    // panel row belongs to ONE session, so its chips are that session's
+    // provider's by construction and nothing sums across providers here.
     const live = this.db
       .query(
         `SELECT DISTINCT session_id AS sessionId, agent_id AS agentId
@@ -4669,6 +5253,7 @@ export class SqliteStore
     const pairParams = live.flatMap((p) => [p.sessionId, p.agentId]);
     const rows = this.db
       .query(
+        // PROVIDER-BLIND, the second half of this method's one ruling above.
         `SELECT m.session_id AS sessionId, m.agent_id AS agentId, m.model AS model,
                 MIN(m.timestamp) AS startIso, MAX(m.timestamp) AS lastIso,
                 ${TOKEN_SUM_SQL_M},
@@ -4863,12 +5448,23 @@ export class SqliteStore
    * the window — cheap for a normal session, and the reason `/api/live` skips
    * this call entirely for the long-idle sessions it folds away.
    */
-  sessionUsageBetween(sessionId: string, fromIso: string, toIso: string): Totals {
-    return this.totalsWhere("session_id = ? AND timestamp >= ? AND timestamp < ?", [
-      sessionId,
-      fromIso,
-      toIso,
-    ]);
+  sessionUsageBetween(
+    sessionId: string,
+    fromIso: string,
+    toIso: string,
+    /**
+     * CLAUDE-ONLY BY DEFAULT via a trailing provider parameter — a load-bearing
+     * site (the live panel's per-session $/h chip, through `limits.ts`). NOT
+     * covered by the session-route rule above: this answers "what did it SPEND",
+     * which is money, not identity.
+     */
+    provider: string = DEFAULT_PROVIDER,
+  ): Totals {
+    return this.totalsWhere(
+      "session_id = ? AND timestamp >= ? AND timestamp < ?",
+      [sessionId, fromIso, toIso],
+      provider,
+    );
   }
 
   /**
@@ -4881,6 +5477,9 @@ export class SqliteStore
    * which it already returns null on.
    */
   sessionProject(sessionId: string): string {
+    // PROVIDER-BLIND by the session-route rule: "which project is this session
+    // displayed under". It folds cost only to pick the DOMINANT project — the
+    // number never leaves this method — so no accounting escapes.
     const rows = this.db
       .query(
         `SELECT project, model, ${TOKEN_SUM_SQL}
@@ -4907,6 +5506,15 @@ export class SqliteStore
    * always yields a non-null detail.
    */
   sessionDetail(sessionId: string): SessionDetail | null {
+    // PROVIDER-BLIND by the session-route rule, on all THREE queries below
+    // (models, scope, hours): this IS the drill-down, and default-deny would
+    // 404 `/api/session` for every foreign session.
+    //
+    // Its `skills`/`mcp`/`agents` slices at the bottom are a deliberate
+    // exception and take the Claude DEFAULT of their parameterised methods:
+    // skill spans, MCP tags and subagent links are Claude-shaped facts with no
+    // foreign analogue, so those slices are empty for a foreign session — an
+    // honest empty, not a hidden one.
     const modelRows = this.db
       .query(
         `SELECT model,
@@ -4936,6 +5544,7 @@ export class SqliteStore
     // `dominantProject`, which both now go through.
     const scope = this.db
       .query(
+        // PROVIDER-BLIND, `sessionDetail`'s ruling (second of its three).
         `SELECT MIN(timestamp) AS firstActivity,
                 MAX(timestamp) AS lastActivity,
                 GROUP_CONCAT(DISTINCT host) AS hosts
@@ -4957,6 +5566,7 @@ export class SqliteStore
     // hourTotalsByProject but grouped by hour alone within the session.
     const hourRows = this.db
       .query(
+        // PROVIDER-BLIND, `sessionDetail`'s ruling (third of its three).
         `SELECT strftime('%Y-%m-%dT%H:00:00Z', timestamp) AS hour, model,
                 ${TOKEN_SUM_SQL}
          FROM messages WHERE session_id = ? GROUP BY hour, model`,
@@ -5002,9 +5612,10 @@ export class SqliteStore
    * `/api/session-tools`, which stream the same files in separate passes).
    * Pure SQL — the endpoint layer does all the filesystem work.
    *
-   * Two cheap queries instead of the six-query `sessionDetail`: a LIMIT 1
+   * Three cheap queries instead of the six-query `sessionDetail`: a LIMIT 1
    * existence probe (so "unknown session" stays a 404, distinct from "known
-   * session, no readable transcript"), then the distinct `source_file`s.
+   * session, no readable transcript"), then the distinct `source_file`s, then
+   * the any-file fallback.
    *
    * `agent_id IS NULL` is the main-loop discriminator — path shape is not:
    * legacy flat `agent-<id>.jsonl` files sit next to main transcripts, and
@@ -5017,16 +5628,32 @@ export class SqliteStore
    * can share timestamps. Several files per session is normal (fork/resume).
    */
   sessionTranscriptFiles(sessionId: string): SessionTranscriptFiles {
+    // A SPLIT, NOT A STAMP: one method, three queries, two rulings.
+    //
+    // The probe is PROVIDER-BLIND, and it is the single most damaging
+    // mis-ruling available in this whole audit. Counted in `routes.ts`: this
+    // method has SIX call sites (903, 1001, 1066, 1144, 1391, 1478); five read
+    // `exists` (1391 takes only `.files`), and those five turn a false one into
+    // a 404 on SIX routes — `/api/session-prompts`, `/api/session-handoff`,
+    // `/api/session-tools` and `/api/session-extras` directly, plus
+    // `/api/session-agent` and `/api/session-agent-step` through the
+    // `mainLoopFiles` helper at 1144. Stamping this query alone would make every
+    // foreign session unopenable while every other read said it was there.
     const probe = this.db
       .query("SELECT 1 AS ok FROM messages WHERE session_id = ? LIMIT 1")
       .get(sessionId) as { ok: number } | null;
     if (!probe) return { exists: false, files: [], anySourceFile: null };
 
+    // ...and BOTH file halves are CLAUDE-ONLY: these paths are handed to
+    // readers that parse Claude's JSONL line format, so a foreign path is a
+    // wrong answer rather than a coarse one. A known foreign session therefore
+    // reports `exists: true` with an empty list — "known session, no readable
+    // transcript", which is exactly the state the probe exists to distinguish.
     const rows = this.db
       .query(
         `SELECT source_file, MAX(timestamp) AS lastTs
          FROM messages
-         WHERE session_id = ? AND agent_id IS NULL
+         WHERE session_id = ? AND agent_id IS NULL AND provider = 'claude'
          GROUP BY source_file
          ORDER BY lastTs DESC, source_file DESC`,
       )
@@ -5036,7 +5663,9 @@ export class SqliteStore
     // walk up from to find the main transcript on disk (see `anySourceFile`).
     const any = this.db
       .query(
-        "SELECT source_file FROM messages WHERE session_id = ? AND source_file IS NOT NULL LIMIT 1",
+        `SELECT source_file FROM messages
+          WHERE session_id = ? AND source_file IS NOT NULL AND provider = 'claude'
+          LIMIT 1`,
       )
       .get(sessionId) as { source_file: string } | null;
 
@@ -5084,9 +5713,14 @@ export class SqliteStore
   sessionTranscriptFilesByStart(sessionId: string): string[] {
     const rows = this.db
       .query(
+        // CLAUDE-ONLY by the session-route rule — a file-returning method, and
+        // its caller head-scans each path as a Claude transcript. NO existence
+        // probe here (see the header), so a foreign session simply returns no
+        // file, which the caller already treats as "absent" rather than error.
         `SELECT source_file, MIN(timestamp) AS firstTs
          FROM messages
          WHERE session_id = ? AND agent_id IS NULL AND source_file IS NOT NULL
+           AND provider = 'claude'
          GROUP BY source_file
          ORDER BY firstTs ASC, source_file ASC`,
       )
@@ -5109,13 +5743,21 @@ export class SqliteStore
    * can't be expressed in the GROUP BY.
    */
   sessionTimeline(sessionId: string): SessionTimeline | null {
+    // THE SECOND SPLIT, and it is inside the PROJECTION rather than across
+    // queries. The row set stays PROVIDER-BLIND by the session-route rule (this
+    // is `/api/session-timeline`, and default-deny would 404 it for every
+    // foreign session), while the two FILE columns are CLAUDE-ONLY: they exist
+    // only to derive `workflowId`, which is read out of a Claude transcript
+    // path. Splitting the method in two would mean scanning the same session
+    // twice for one nullable string, so the scope is spelled in the CASE
+    // expressions instead — `agentFileCase` carries one, `anyFile` the other.
     const rows = this.db
       .query(
         `SELECT m.agent_id AS agentId, m.model AS model,
                 MIN(m.timestamp) AS startIso, MAX(m.timestamp) AS endIso,
                 ${TOKEN_SUM_SQL_M},
-                ${agentFileCase("m.source_file")} AS agentFile,
-                MAX(m.source_file) AS anyFile,
+                ${agentFileCase("m.source_file", "m.provider")} AS agentFile,
+                MAX(CASE WHEN m.provider = 'claude' THEN m.source_file END) AS anyFile,
                 COALESCE(t.agent_type, l.agent_type) AS agentType, l.skill AS skill
          FROM messages m
          LEFT JOIN agent_types t ON t.agent_id = m.agent_id
@@ -5240,6 +5882,9 @@ export class SqliteStore
   sessionMessageRows(sessionId: string): SessionMessageRow[] {
     return this.db
       .query(
+        // PROVIDER-BLIND by the session-route rule: these rows are bucketed
+        // into ONE session's per-prompt costs and never summed across sessions,
+        // so they describe the session being viewed and nothing wider.
         `SELECT timestamp, model, agent_id AS agentId,
                 ${TOKEN_COLS_SQL}
          FROM messages WHERE session_id = ?
@@ -5262,9 +5907,14 @@ export class SqliteStore
   sessionAgentSourceFile(sessionId: string, agentId: string): string | null {
     const r = this.db
       .query(
-        `SELECT ${agentFileCase()} AS agentFile, MAX(source_file) AS anyFile,
-                COUNT(*) AS n
-         FROM messages WHERE session_id = ? AND agent_id = ?`,
+        // CLAUDE-ONLY by the session-route rule: it returns a path a reader
+        // parses as a Claude transcript. The `COUNT(*)` doubles as this
+        // method's membership check, so scoping it is what turns "a foreign
+        // agent" into null (-> a 404) rather than into a foreign path.
+        `SELECT ${agentFileCase()} AS agentFile,
+                MAX(source_file) AS anyFile, COUNT(*) AS n
+         FROM messages
+         WHERE session_id = ? AND agent_id = ? AND provider = 'claude'`,
       )
       .get(sessionId, agentId) as
       | { agentFile: string | null; anyFile: string | null; n: number }
@@ -5288,9 +5938,11 @@ export class SqliteStore
   sessionAgentFiles(sessionId: string): { agentId: string; file: string }[] {
     return this.db
       .query(
+        // CLAUDE-ONLY by the session-route rule — same file contract as
+        // `sessionAgentSourceFile`, batched.
         `SELECT agent_id AS agentId, ${agentFileCase()} AS file
          FROM messages
-         WHERE session_id = ? AND agent_id IS NOT NULL
+         WHERE session_id = ? AND agent_id IS NOT NULL AND provider = 'claude'
          GROUP BY agent_id
          HAVING file IS NOT NULL`,
       )
@@ -5360,9 +6012,15 @@ export class SqliteStore
       out.push(
         ...(this.db
           .query(
+            // CLAUDE-ONLY by the session-route rule: the live panel
+            // tail-reads each returned path for the agent's newest sentence,
+            // which only parses as a Claude transcript. "A fallback ladder can
+            // cover a missing sentence; nothing covers a wrong one" (header)
+            // applies to a foreign path exactly as it applies to a parent's.
             `SELECT session_id AS sessionId, agent_id AS agentId, ${agentFileCase()} AS file
              FROM messages
              WHERE (session_id, agent_id) IN (VALUES ${holes})
+               AND provider = 'claude'
              GROUP BY session_id, agent_id
              HAVING file IS NOT NULL`,
           )
@@ -5390,6 +6048,10 @@ export class SqliteStore
    * project it is a list OF.
    */
   sessions(filter: { project?: string; limit?: number } = {}): SessionSummary[] {
+    // PROVIDER-BLIND by the session-route rule: this is the LIST the drill-down
+    // is reached from, and a list that hides a provider's sessions makes them
+    // unreachable. Each row's totals are one session's own rows, so nothing
+    // here sums two providers into one number.
     const where = filter.project
       ? "m.project = ? AND m.session_id IS NOT NULL"
       : "m.session_id IS NOT NULL";
@@ -5469,15 +6131,29 @@ export class SqliteStore
   }
 
   /** Tokens attributed to models with no known price, keyed by raw model id. */
-  unknownModelTokens(): Map<string, number> {
+  unknownModelTokens(
+    /**
+     * PROVIDER-PARAMETERISED (default Claude), and this one the plan left open.
+     * The argument for opening it outright is that it is an ingest-HEALTH
+     * signal, which wants every row. Its actual consumer decides it: it is
+     * `/api/summary`'s `unknownModel` bucket (`routes.ts`) and the CLI report
+     * (`main.ts`), sitting beside `allTime`/`today`/`thisWeek` — all of which
+     * are Claude by default here. An unscoped read would put a provider's whole
+     * unpriced corpus into a card scoped to another one, and would do it loudly
+     * (opencode models are unpriced in `pricing.ts` today, so ALL of them land
+     * in this bucket). So it follows the summary it is displayed in, and the
+     * switch re-points it with the rest.
+     */
+    provider: string = DEFAULT_PROVIDER,
+  ): Map<string, number> {
     const rows = this.db
       .query(
         `SELECT model,
                 SUM(input + output + cache_read + cache_write_5m + cache_write_1h)
                   AS tokens
-         FROM messages GROUP BY model`,
+         FROM messages WHERE provider = ? GROUP BY model`,
       )
-      .all() as { model: string; tokens: number }[];
+      .all(provider) as { model: string; tokens: number }[];
     const map = new Map<string, number>();
     for (const r of rows) {
       if (priceForModel(r.model)) continue;
@@ -5549,4 +6225,54 @@ export type ReadOnlyStore = Pick<
   | "planDispatchSpend"
   | "planVerdictTimes"
   | "pipelineLedgerInput"
+  // Added for `scripts/provider-differential.ts`, which has to call EVERY read
+  // affected by the provider audit against a frozen copy of the production
+  // database. Each was checked against the rule above — they read through
+  // `this.db` alone and touch no prepared statement and no `this.host`.
+  //
+  // `count()` is deliberately NOT here and cannot be: it is the one read served
+  // by a PREPARED STATEMENT (`countStmt`), which only the constructor makes, so
+  // it would throw on this object rather than merely be unavailable.
+  | "hostHistogram"
+  | "grandTotals"
+  | "dayTotals"
+  | "projectTotals"
+  | "agentTypeTotals"
+  | "tagTotals"
+  | "campaignUsage"
+  | "sessionsWithImplementerDispatch"
+  | "metricsRows"
+  | "lastMessageByHost"
+  | "totalsForDate"
+  | "totalsSince"
+  | "usageSince"
+  | "usageBetween"
+  | "messageCountBetween"
+  | "firstMessageIso"
+  | "recentByProjectModel"
+  | "recentByModelBuckets"
+  | "activityRows"
+  | "delegationByModel"
+  | "projectSummaries"
+  | "dayTotalsFor"
+  | "hourTotalsByProject"
+  | "modelSplit"
+  | "sessionOrigin"
+  | "sessionActivitySpans"
+  | "sessionsWithUsage"
+  | "liveSessionAgents"
+  | "sessionsLastProse"
+  | "sessionUsageBetween"
+  | "sessionProject"
+  | "sessionTitle"
+  | "sessionDetail"
+  | "sessionTranscriptFiles"
+  | "sessionTranscriptFilesByStart"
+  | "sessionTimeline"
+  | "sessionMessageRows"
+  | "sessionAgentSourceFile"
+  | "sessionAgentFiles"
+  | "liveAgentFiles"
+  | "sessions"
+  | "unknownModelTokens"
 >;

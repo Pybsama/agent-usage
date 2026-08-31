@@ -561,8 +561,21 @@ test("provider migration is append-only, idempotent, and preserves Claude host s
   `);
   raw.close();
 
+  // WHAT THE SEED ABOVE MEANS. `user_version = 6` is the state "everything up to
+  // and including migration 6 has run", and this fixture is written that way so
+  // that opening the store runs the PROVIDER migration over a pre-provider
+  // table. That is a claim about which step is number 7, and no assertion on the
+  // final stamp can make it: `latestVersion()` stays true however the list is
+  // reordered, and the seed would then be exercising a different migration.
+  expect(SqliteStore.migrationNames()[6]).toBe("message-provider");
+
   const first = new SqliteStore(dbPath, { host: "mini" });
-  expect(first.db.query("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+  // The FINAL stamp, and here `latestVersion()` is right — every pending
+  // migration ran, not just the one this fixture is aimed at, and spelling that
+  // as a literal would be a hand-kept copy of a number `MIGRATIONS` owns.
+  expect(first.db.query("PRAGMA user_version").get()).toEqual({
+    user_version: SqliteStore.latestVersion(),
+  });
   expect(
     first.db.query("SELECT provider, host, input, output FROM messages").get(),
   ).toEqual({ provider: "claude", host: "mini", input: 100, output: 20 });
@@ -577,7 +590,9 @@ test("provider migration is append-only, idempotent, and preserves Claude host s
   first.close();
 
   const second = new SqliteStore(dbPath, { host: "mini" });
-  expect(second.db.query("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+  expect(second.db.query("PRAGMA user_version").get()).toEqual({
+    user_version: SqliteStore.latestVersion(),
+  });
   expect(second.hostHistogram()).toEqual([{ host: "mini", messages: 1 }]);
   second.close();
 });

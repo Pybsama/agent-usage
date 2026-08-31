@@ -5,12 +5,48 @@
 > [session drill-down](./session-drilldown.md), [live sessions](./live-sessions.md).
 
 Routes are dispatched from a `Map` keyed on path, then on method (`src/routes.ts`).
-Migration 7 adds the durable `messages.provider` discriminator with a
-`DEFAULT 'claude'`, but PR1 writes only Claude transcript rows to `messages`.
-Codex facts, including nullable `cost_usd` / `pricing_version`, live only in
-`codex_sessions` and `codex_turns`. Existing unfiltered API and dashboard
-queries therefore remain Claude-only and query-for-query unchanged. PR2 will
-introduce provider-aware shared aggregates and API exposure.
+
+**Every route on this page reads Claude data today, and the reads behind most of
+them are now Claude-scoped by construction rather than by accident** (the four
+exceptions are named below). Migration 7 added the durable `messages.provider` discriminator
+(`DEFAULT 'claude'`); the reads behind these routes now each carry an explicit
+provider ruling — a literal `provider = 'claude'`, a `provider` parameter
+**defaulting** to `'claude'`, or a deliberate all-providers read — recorded in a
+comment at the site. See
+[The provider dimension](./architecture.md#the-provider-dimension) for the
+vocabulary, the session-route rule and the two Grafana rulings.
+
+No route passes a provider today, so **no payload on this page changed**
+(measured byte-for-byte against a frozen copy of the production database by
+`scripts/provider-differential.ts`). The provider switch is what will start
+passing one. Codex facts, including nullable `cost_usd` / `pricing_version`,
+live only in `codex_sessions` and `codex_turns`.
+
+**Four exceptions to "Claude-scoped"**, and they are not all the same kind of
+exception:
+
+- **`/api/session*` — ruled blind, deliberately.** These answer *whether a
+  session exists* without regard to provider; otherwise a non-Claude session
+  would be listed and then 404 when opened. The transcript-file readers behind
+  `/api/session-prompts` and `/api/session-tools` stay Claude-only, so such a
+  session is "known, no readable transcript" rather than "unknown".
+- **`/api/sessions` — blind, and it will SHOW foreign rows.** `store.sessions()`
+  has no predicate. Once opencode rows land, this route lists opencode sessions
+  under a project `/api/projects` does not have, at a `$0` cost column
+  (`costUSD` is folded from a pricing table keyed on Claude model ids), and its
+  numbers will not reconcile with `/api/summary`'s `allTime`, which is
+  Claude-scoped. **PR 4 owns this** — it is the provider switch's job to decide
+  what the session list shows.
+- **`/api/live` — blind, same consequence.** Its payload is built from
+  `sessionOrigin`, `sessionProject`, `sessionActivitySpans` and
+  `liveSessionAgents`, all four ruled blind. Also PR 4's.
+- **`/api/search` — Claude-scoped BY ACCIDENT, not by ruling.** It reads
+  `message_text`, which has **no `provider` column** at all, and `src/search.ts`
+  contains no provider predicate. It is Claude-only today only because nothing
+  else writes that table. Whoever teaches a second provider to write transcript
+  text has to add the column and the predicate together; there is no ruling here
+  to lean on.
+
 Two consequences worth stating, because one of them changed: an **unknown path is
 `404 {"error":"not found"}`**, and a **known path asked with a method it does not
 implement is `405 {"error":"method not allowed"}`** with an `Allow` header naming

@@ -33,6 +33,21 @@ export interface UsageRow {
    * links start resolving without any row rewrite.
    */
   agentId: string | null;
+  /**
+   * Which tool produced this row (`messages.provider`). OPTIONAL, defaulting to
+   * `"claude"`, because every producer that exists today is the Claude
+   * transcript parser and nothing here sets it.
+   *
+   * SETTING IT TO ANYTHING ELSE MAKES `SqliteStore.upsert` THROW, and that is
+   * the point of the field in PR 1. `upsertStmt` writes the literal `'claude'`
+   * into the column — threading this value into the INSERT is PR 3's job — so a
+   * foreign row accepted here would be STORED as Claude while the store's write
+   * mark (`takeMessagesWriteMark`, a write-side surface no read audit can find)
+   * treated it as foreign. The stored column and the mark cannot disagree
+   * because the writer refuses; the only writer of a foreign provider before
+   * PR 3 is raw SQL, in tests.
+   */
+  provider?: string;
 }
 
 /**
