@@ -227,6 +227,27 @@ describe("concurrencyBuckets", () => {
     expect(starts).toEqual([0, 10, 20]);
   });
 
+  test("a non-epoch ORIGIN moves the whole grid onto it, columns and clipping alike", () => {
+    // The opencode month-to-date window's axis (`ResolvedWindow.bucketOriginIso`
+    // → `/api/concurrency`): its columns are floored from LOCAL midnight on the
+    // 1st, not from the unix epoch, so that a concurrency column and the
+    // by-model column beside it cover the same instants. Nothing else in this
+    // file passes the argument, so without this the parameter could be ignored
+    // outright — hard-coding `originMs = 0` in the body kept the whole suite
+    // green (measured).
+    //
+    // Origin at minute 7, buckets of 10, window 7 → 25: two columns at 7 and
+    // 17 (25 lands inside [17, 27)), where the epoch grid would have drawn
+    // three at 0, 10 and 20 — a first column starting before the window it is a
+    // window of, which is the defect in miniature.
+    const origin = T0 + 7 * MIN;
+    const buckets = concurrencyBuckets([span("a", 8, 9)], T0 + 7 * MIN, T0 + 25 * MIN, 10 * MIN, origin);
+    expect(buckets.map((b) => (b.startMs - T0) / MIN)).toEqual([7, 17]);
+    // ...and the sweep still counts on that grid: the span sits in the first
+    // column, which on the epoch grid would have been the second.
+    expect(buckets.map((b) => b.peak)).toEqual([1, 0]);
+  });
+
   test("an empty window yields a dense all-zero grid, not an empty array", () => {
     const buckets = sweep([], 0, 59, 10);
     expect(buckets.length).toBe(6);

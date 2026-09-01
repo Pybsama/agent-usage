@@ -176,9 +176,43 @@ describe("the phone layout (portrait, <= 560px)", () => {
     // play at widths between them, which is the kind of thing only a real
     // device catches — so the count is allowed to grow at THIS width and the
     // width list is not.
+    //
+    // THE OTHER THREE ARE NOT PHONE WIDTHS and each is one rule's own
+    // measurement: 1100 is where the layout's rows stack, 820 is where a session
+    // row's metrics drop under its title, and 900 is where the header's window
+    // bar starts to wrap (the provider switch is 144px and takes the bar past
+    // the viewport below 901 — see the rule's own comment). The list is what
+    // stops a fourth phone breakpoint appearing beside 560; a width added here
+    // has to come with a measurement in the sheet, which is the whole check.
     const widths = [...RULES.matchAll(/@media\s*\(max-width:\s*(\d+)px\)/g)].map((m) => m[1]);
-    expect([...new Set(widths)].sort()).toEqual(["1100", "560", "820"]);
+    expect([...new Set(widths)].sort()).toEqual(["1100", "560", "820", "900"]);
     expect(phoneBlocks.length).toBe(6);
+  });
+
+  test("the 900px block declares the wrap it exists for", () => {
+    // The width above is pinned by the list; WHAT IS INSIDE IT was not. The
+    // block exists for one declaration — `.window-bar { flex-wrap: wrap }` —
+    // because the provider switch added 144px to a bar that then took the page
+    // past the viewport at 900 and below (document scrollWidth 901 against a
+    // 900px client, measured). Delete the declaration and the width list still
+    // passes: an empty `@media (max-width: 900px) {}` is a breakpoint that
+    // means nothing.
+    //
+    // A TEXT GUARD, with this file's usual limit (see the header): `flex-warp`
+    // would fail here for the right reason only because the string is matched
+    // literally, and a dropped semicolon two declarations away still ships
+    // green. Loading the page is what covers those.
+    const at = RULES.indexOf("@media (max-width: 900px)");
+    expect(at).toBeGreaterThan(-1);
+    let i = RULES.indexOf("{", at);
+    let depth = 0;
+    const start = i;
+    for (; i < RULES.length; i++) {
+      if (RULES[i] === "{") depth++;
+      else if (RULES[i] === "}" && --depth === 0) break;
+    }
+    const body = RULES.slice(start + 1, i);
+    expect(/(^|[,{}])\s*\.window-bar\s*\{[^{}]*flex-wrap:\s*wrap/.test(body)).toBe(true);
   });
 
   test("the JS half of the breakpoint is the sheet's own query, character for character", () => {

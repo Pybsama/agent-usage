@@ -25,6 +25,7 @@
 import { formatCountdown, formatRelative, formatTokens, formatUsd, localHm } from "./format";
 import { el, type LimitWindow, type Limits, type Pace, type Projection } from "./liveview";
 import { readPref, writePref } from "./pref";
+import { DEFAULT_PROVIDER, PROVIDER_LABELS, type Provider } from "./providers";
 import { EVEN_BURN_LABEL, svgEl, type RecentModelSeries } from "./webshared";
 
 /** One weekly window from /api/limits/calibration (newest first). */
@@ -1428,14 +1429,46 @@ const CAL_HIST_OPEN_KEY = "calHistOpen";
  * spend columns show whether our own usage changed too. Reference material, so
  * it renders as a <details> collapsed by default, with the current week's
  * headline number in the summary line.
+ *
+ * `provider` IS THE OVERVIEW SWITCH'S, and this panel gets the limit cards'
+ * treatment rather than the live panel's: it KEEPS ITS SLOT and empties its
+ * body. The record is a fit of *Claude's* Fable weekly cap against our
+ * list-price dollars — `/api/limits/calibration` takes no provider and there is
+ * no second cap to fit — so under another provider every row of it would be a
+ * Claude number sitting under a heading the reader has just pointed elsewhere.
+ * The panel set is the switch's own rule (what a panel COUNTS may change, which
+ * panels exist may not), so the `!weeks.length` guard above still decides
+ * whether the panel exists at all, under both providers alike.
  */
-export function renderFableHistory(weeks: CalWeek[]): HTMLElement | null {
+export function renderFableHistory(
+  weeks: CalWeek[],
+  provider: Provider = DEFAULT_PROVIDER,
+): HTMLElement | null {
   if (!weeks.length) return null;
   const panel = el("details", { class: "panel" });
   if (readPref(CAL_HIST_OPEN_KEY) === "1") panel.open = true;
   panel.addEventListener("toggle", () => {
     writePref(CAL_HIST_OPEN_KEY, panel.open ? "1" : "0");
   });
+  if (provider !== DEFAULT_PROVIDER) {
+    panel.append(
+      el(
+        "summary",
+        {},
+        el("h2", {}, "Fable weekly calibration history"),
+        el("span", { class: "muted" }, "n/a"),
+      ),
+      el(
+        "div",
+        { class: "muted" },
+        `The Fable weekly cap is Claude Code's own quota, calibrated against the ` +
+          `status line's percentage. There is no equivalent cap for ` +
+          `${PROVIDER_LABELS[provider]}, so nothing is reported rather than ` +
+          `something estimated.`,
+      ),
+    );
+    return panel;
+  }
   const cur = weeks.find((w) => w.current) ?? weeks[0]!;
   const curLabel = new Date(cur.windowStart).toLocaleDateString(undefined, {
     month: "short",
@@ -1545,9 +1578,14 @@ export function fiveSeriesMatches(
  * anchored it to a DIFFERENT one — see `fiveSeriesMatches` above, and the gate
  * that calls it in `webclient.ts`'s `renderLimits`.
  */
-const FIVE_HOUR_SERIES_URL = "/api/recent-series?window=fivehour&bucket=15";
+// `provider=claude` PINNED for the same reason `WEEKLY_SERIES_URL` is: this is
+// the 5-hour CARD's curve, and that card reads a Claude quota whichever corpus
+// the overview switch is pointed at.
+const FIVE_HOUR_SERIES_URL =
+  "/api/recent-series?window=fivehour&bucket=15&provider=claude";
 /** `bucket=` omitted: the route's own ladder — see `fiveHourSeriesUrl`. */
-const FIVE_HOUR_SERIES_LADDER_URL = "/api/recent-series?window=fivehour";
+const FIVE_HOUR_SERIES_LADDER_URL =
+  "/api/recent-series?window=fivehour&provider=claude";
 /** The `bucket=` above, in minutes. */
 const FIVE_HOUR_BUCKET_MINUTES = 15;
 

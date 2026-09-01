@@ -139,9 +139,24 @@ export function weekStartStr(now: Date = new Date()): string {
   return ymd(d);
 }
 
+/**
+ * Local midnight on the 1st of the month containing `now` — the INSTANT
+ * `monthStartStr` names.
+ *
+ * Both forms are needed and they must be the same moment: `/api/summary`'s
+ * `thisMonth` compares the local DATE string, while the provider switch's
+ * "Since reset" window compares an ISO instant (`resolveWindow` under
+ * opencode — that subscription's quota resets on the 1st, not on a weekday).
+ * `monthStartStr` is written in terms of this function rather than beside it so
+ * a month boundary cannot be defined twice and drift by a timezone.
+ */
+export function monthStartInstant(now: Date = new Date()): Date {
+  return new Date(now.getFullYear(), now.getMonth(), 1);
+}
+
 /** Local date of the first day of the month containing `now`. */
 export function monthStartStr(now: Date = new Date()): string {
-  return ymd(new Date(now.getFullYear(), now.getMonth(), 1));
+  return ymd(monthStartInstant(now));
 }
 
 // --- Model identity (colour + label) -----------------------------------------

@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import { UsageScanner } from "../src/scan";
 import {
   AGENT_DESCRIPTION_MAX_CHARS,
+  CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS,
   SqliteStore,
   UNATTRIBUTED_PARENT,
   type DelegationRow,
@@ -144,12 +145,40 @@ describe("SqliteStore.close", () => {
 
     // Lowered from the shipped 60 s so a regression costs this suite 3 seconds
     // rather than a minute. The property under test is "close does not wait on
-    // busy_timeout", and 3 s witnesses it exactly as well as 60 s does —
-    // measured on the unfixed code at this value, close() took 3,046 ms.
+    // the CONNECTION's busy_timeout", and 3 s witnesses it exactly as well as
+    // 60 s does — measured on the unfixed code at this value, close() took
+    // 3,046 ms.
     store.db.exec("PRAGMA busy_timeout = 3000");
     const t0 = Date.now();
     store.close();
-    expect(Date.now() - t0).toBeLessThan(1000);
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeLessThan(1000);
+    // ...AND IT DOES WAIT, which is the half that arrived with PR #183's named
+    // follow-up. The close used to set `busy_timeout = 0` and come back in
+    // ~2-3 ms, which forfeits the TRANSIENT race — a reader on its way out wins
+    // by default. A short timeout waits it out instead.
+    //
+    // A LITERAL FLOOR, NOT ONE DERIVED FROM THE CONSTANT, and that is the whole
+    // difference between an assertion and a tautology: written as
+    // `>= CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS / 2` this line PASSED against a
+    // mutant that set the constant to 0, because the expectation moved with the
+    // code it was supposed to pin. Caught by mutating it; kept as 50.
+    //
+    // 50 ms is well under the elapsed cost and well over zero's. A TRUNCATE
+    // checkpoint waits on more than one lock, so a close that loses the race
+    // spends MORE than the timeout, not exactly it — how much more is
+    // fixture-specific (this one has measured both a little over 150 and a
+    // little over 200), so the floor is set well below either rather than
+    // against a number that would have to be re-measured whenever the fixture
+    // changed. Zero's own cost, for the same fixture, is 2-3 ms.
+    expect(elapsed).toBeGreaterThanOrEqual(50);
+    // ...and the constant itself is bracketed, so a value that would make the
+    // range above meaningless in either direction is a failure here rather than
+    // a silently different close. The window is PR #183's own: long enough to
+    // win a transient reader, short enough that a permanent one costs a fraction
+    // of a second.
+    expect(CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS).toBeGreaterThanOrEqual(100);
+    expect(CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS).toBeLessThanOrEqual(250);
 
     // The busy result is ACCEPTED, not retried and not thrown: the wal simply
     // stays where it is. That is the pre-existing multi-process reality — and
@@ -568,6 +597,84 @@ describe("SqliteStore.recentByModelBuckets", () => {
     expect(r.buckets[2]!.input).toBe(0);
     expect(r.buckets[2]!.output).toBe(0);
     expect(r.buckets[2]!.cacheRead).toBe(0);
+    store.close();
+  });
+
+  test("an explicit bucket origin puts column zero on the window, not on the epoch", () => {
+    // THE MONTH GRID, at the seam. A calendar window starts at LOCAL midnight,
+    // which in any zone east or west of UTC is not on the epoch's day grid — so
+    // a 1440-minute grid floored from the epoch labelled its first column up to
+    // 23 hours before the window it was a window of, and a row from the small
+    // hours of the 1st landed in a column named the 30th.
+    //
+    // Rebuilt as ARITHMETIC rather than as a zone (`bun test` runs at UTC, where
+    // the whole defect is invisible): `ORIGIN` is local midnight on 2026-05-01
+    // as CEST spells it, and the two rows are real instants inside that local
+    // day — 00:30 and 08:00 by that clock.
+    const ORIGIN = "2026-04-30T22:00:00.000Z"; // = 2026-05-01T00:00 +02:00
+    const END = "2026-05-03T21:59:59.000Z";
+    const store = new SqliteStore(join(dir, "origin.db"), { host: "h" });
+    store.upsert(row({ messageId: "may1-0030", timestamp: "2026-04-30T22:30:00.000Z", project: PA, model: "claude-opus-4-8", input: 10, output: 1 }));
+    store.upsert(row({ messageId: "may1-0800", timestamp: "2026-05-01T06:00:00.000Z", project: PA, model: "claude-opus-4-8", input: 20, output: 2 }));
+
+    const aligned = store.recentByModelBuckets(ORIGIN, END, 1440, undefined, "claude", ORIGIN);
+    // Column zero IS the window, and every column after it is a calendar day
+    // from it — 00:00 to 00:00 on the clock the window was built from.
+    expect(aligned.buckets.map((b) => b.start)).toEqual([
+      "2026-04-30T22:00:00.000Z",
+      "2026-05-01T22:00:00.000Z",
+      "2026-05-02T22:00:00.000Z",
+    ]);
+    // BOTH rows of the 1st in the column that IS the 1st — the grouping the
+    // label is only a symptom of. 33 tokens in one column, not 11 and 22 in two.
+    expect(aligned.buckets[0]!.messages).toBe(2);
+    expect(aligned.buckets[0]!.models["claude-opus-4-8"]!.tokens).toBe(33);
+    expect(aligned.buckets[1]!.messages).toBe(0);
+
+    // ...AND WITHOUT THE ORIGIN, the old grid, unchanged: floored from the
+    // epoch, so the first column predates the window by 22 hours and the 00:30
+    // row — a row of the 1st — is counted in a column labelled the 30th, split
+    // from the 08:00 row it shares its local day with. This is the arm every
+    // existing caller is on, asserted here so a future edit cannot quietly move
+    // it.
+    const epoch = store.recentByModelBuckets(ORIGIN, END, 1440);
+    expect(epoch.buckets.map((b) => b.start)).toEqual([
+      "2026-04-30T00:00:00.000Z",
+      "2026-05-01T00:00:00.000Z",
+      "2026-05-02T00:00:00.000Z",
+      "2026-05-03T00:00:00.000Z",
+    ]);
+    expect(epoch.buckets[0]!.messages).toBe(1);
+    expect(epoch.buckets[0]!.models["claude-opus-4-8"]!.tokens).toBe(11);
+    expect(epoch.buckets[1]!.messages).toBe(1);
+    store.close();
+  });
+
+  test("providersPresent names only the corpora the database holds", () => {
+    // THE MINI'S CASE, which is the one that matters: opencode lives on macpro by
+    // ruling and nothing rsyncs a non-Claude row, so the dashboard host's answer
+    // here is permanently `["claude"]` — and that is what stops it offering a
+    // switch to an all-zero page.
+    const store = new SqliteStore(join(dir, "present.db"), { host: "h" });
+    expect(store.providersPresent()).toEqual([]);
+    store.upsert(row({ messageId: "c1", project: PA, model: "claude-opus-4-8" }));
+    expect(store.providersPresent()).toEqual(["claude"]);
+    // A raw insert, because `upsert` pins `claude` — the same reason
+    // `test/provider-switch.test.ts` has one.
+    store.db
+      .query(
+        `INSERT INTO messages
+           (message_id, request_id, timestamp, local_date, model, provider, host,
+            project, session_id, source_file,
+            input, output, cache_read, cache_write_5m, cache_write_1h, agent_id)
+         VALUES ('o1', '', '2026-07-03T10:05:00.000Z', '2026-07-03', 'gpt-5-codex',
+                 'opencode', 'h', ?, 's', '/x.jsonl', 1, 1, 0, 0, 0, NULL)`,
+      )
+      .run(PA);
+    // VOCABULARY ORDER, not insertion order and not alphabetical by accident:
+    // the client reads it as a set, but a caller that ever indexes it should get
+    // `PROVIDERS`' own order.
+    expect(store.providersPresent()).toEqual(["claude", "opencode"]);
     store.close();
   });
 
@@ -3486,6 +3593,35 @@ describe("the plan join's six queries", () => {
     const ro = SqliteStore.openReadOnly(real);
     expect(ro.sessionTitles([]).size).toBe(0);
     ro.close();
+  });
+
+  test("openReadOnly initialises the fields `Object.create` skips", () => {
+    // `openReadOnly` builds its object with `Object.create(SqliteStore.prototype)`,
+    // which runs NO field initializer — so every declared-and-initialised field
+    // is `undefined` on it unless the factory sets it by hand. Two are: `owned`,
+    // because `close()` iterates it, and `lastCheckpoint`, because its declared
+    // type is `CheckpointResult | null` and `undefined` is neither.
+    //
+    // THE CAST IS THE POINT, not a workaround. `lastCheckpoint` is not in
+    // `ReadOnlyStore`'s `Pick` today, so no legitimate caller can observe this
+    // yet — which is exactly what makes the field easy to leave `undefined`
+    // until the day it joins that list and a reader gets a value the type says
+    // it cannot hold. The assertion is against `null` rather than "not throwing"
+    // so it fails on `undefined` (measured: it does).
+    const path = join(dir, "ro-init.db");
+    new SqliteStore(path, { host: "mini" }).close();
+    const ro = SqliteStore.openReadOnly(path) as unknown as {
+      lastCheckpoint: unknown;
+      owned: unknown[];
+    };
+    expect(ro.lastCheckpoint).toBeNull();
+    expect(ro.owned).toEqual([]);
+    (ro as unknown as { close(): void }).close();
+    // ...and after a close it carries the checkpoint's real answer, which on
+    // this handle is the read-only THROW path — `null` again, by a different
+    // route. Both spellings of null, so neither can be mistaken for the other's
+    // absence.
+    expect(ro.lastCheckpoint).toBeNull();
   });
 
   test("sessionTitles is the ONE definition the pipeline ledger reads titles through", () => {

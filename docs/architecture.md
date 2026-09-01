@@ -75,6 +75,19 @@ of three rulings, recorded in a comment at the site:
 
 **Default deny**: a read with no considered ruling gets the literal predicate.
 
+`DEFAULT_PROVIDER` and the closed vocabulary the routes validate against live in
+`src/providers.ts`, a leaf module with no imports of its own — `store.ts`
+re-exports the constant, keeping this ruling table where its callers are, and
+`webclient.ts` value-imports the vocabulary, which it could never do from
+`store.ts` without dragging `bun:sqlite` into the browser bundle. The set a
+*request* may name is closed (`claude` / `opencode`, anything else a 400); the
+set the COLUMN may hold is not, and `upsert` will store whatever ingest hands it.
+
+**Eleven routes pass one** since the provider switch landed — see [the JSON
+API](./api.md) and [the dashboard](./dashboard.md#the-provider-switch). Ten
+default to Claude with no param; `/api/sessions` alone stays blind by default,
+under the session-route rule below.
+
 Three of these are worth knowing without reading the code:
 
 - **The session-route rule, one rule for fourteen methods.** A method answering

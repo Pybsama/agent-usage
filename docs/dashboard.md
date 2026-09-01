@@ -917,7 +917,8 @@ shared color legend maps segments to models (how each color is picked: below).
 **Since reset** spans usage since the last weekly limit reset — the same window as the *Weekly · all models* gauge (the
 server resolves the reset instant from the rate-limit snapshot, falling back to a
 trailing 7 days when none is available), so the panel lines up with what the gauge
-is measuring. The ephemeral session scratchpads (see the Projects tree) fold into a
+is measuring. Under the **opencode** side of the provider switch it means a
+different span — see [The provider switch](#the-provider-switch) below. The ephemeral session scratchpads (see the Projects tree) fold into a
 single **scratchpad** bar here rather than scattering as many near-identical rows.
 Freshness is bounded by ingest cadence: the dashboard's
 `serve` job re-ingests every **1 minute** (`--interval 1` in
@@ -1099,6 +1100,123 @@ missing from its family's ladder in `src/format.ts` — add it there** (newest
 first). All un-laddered versions of one family share that single washout shade,
 so until they are added two unknown versions of a family look identical.
 
+
+## The provider switch
+
+A segmented control in the header — **Claude Code | opencode** — sitting after
+the Cost/Tokens toggle at desktop widths, and inside the window picker's sheet on
+a phone (the header's second line has ~34px of slack at 360px; see [Phone
+layout](#phone-layout-portrait--560px)). It is an **overview** control: no other
+route draws it.
+
+**It re-points the data. It is not a filter and it does not restyle anything.**
+The panel set and the layout do not move, the stylesheet gained one widened
+selector for it and no rule of its own (it reuses `.seg`), and no panel is added or removed on either side except the
+one named below. What changes is which rows every panel counts: the client
+appends `?provider=` to eleven endpoints (see [the JSON API](./api.md)) and
+re-fetches the whole overview batch, not just the four windowed panels — the
+header totals, the project list, the model split and the agent/tag rollups all
+move together or the page would show two corpora side by side.
+
+**It costs the header bar a row between 561px and 900px.** The bar is the
+"Activity window" label, the eleven-stop scale, Cost/Tokens, the switch and the
+window total, and the switch is 144px of that: measured on the running page it
+takes the bar's narrowest width from 816px to 877px, which with the header's own
+padding is 901px of content in a viewport that may be 800. So `.window-bar`
+wraps at `max-width: 900px` — bounded at the top because above the band the
+scale tightens instead, and wrapping there would cost 13px of header height
+(measured at 1000px: 59px wrapped against 46px shrunk) to fix an overflow that is
+not there. At and below 560px the bar is a chip and a sheet and none of this
+applies; the phone header is unchanged at 90px.
+
+**It is only offered where there is a second corpus.** `/api/summary` reports
+`providersPresent` — which providers this database actually holds rows for, a
+fact about the machine rather than about the request — and the switch is drawn
+only when it names something other than `claude`, in the header bar and in the
+phone sheet alike. On the dashboard host that is permanently just `claude`:
+opencode is macpro-local by ruling and nothing rsyncs a non-Claude row, so the
+control there was one click to an all-zero dashboard that survived a reload with
+nothing on the page saying why. A stored `overviewProvider` naming a corpus this
+machine does not hold falls back to `claude` and reloads, once, when the batch
+that can refute it lands — which is the only moment it can be refuted, since the
+batch is issued under that preference. **The project page asks the same question
+before it fetches anything**, and pays one `/api/summary` for it: it loads no
+summary of its own, and a deep link or a reload on `#/project/…` under a stale
+preference is exactly where an all-zero page has no control on it to undo the
+preference. That request is skipped entirely while the preference is `claude`.
+A client that finds no `providersPresent`
+at all (a cached `app.js` against an older server) assumes both are available:
+hiding the control on a host that does have two corpora is the worse failure.
+
+**The state is a sticky preference, not a URL.** `overviewProvider` in
+`localStorage`, read and written through `src/pref.ts` exactly as
+`overviewWindow` and `overviewMetric` are. It is the same kind of choice as
+those two — how you read this dashboard, not what a link is about — and every
+route on this page is `#/project/…`-shaped, so a provider in the hash would make
+two spellings of every one of them. An unknown stored value falls back to
+`claude` rather than putting the page into a state that 400s every request.
+
+**Three surfaces read differently, and only three:**
+
+- **Live sessions is suppressed** — absent, not empty. The heartbeat registry and
+  hook capture behind `/api/live` are Claude Code's own instrumentation and
+  record no provider, so left in place the panel would show *Claude* sessions
+  live on a page whose every other number is about a different corpus. The
+  layout already knows this shape: it is what the overview looks like on a
+  machine where every session has gone stale.
+- **The Claude quota surfaces read `n/a`**, keeping their slots and their names:
+  the three Usage limits cards, and the **Fable weekly calibration history**
+  below them, whose body empties while the panel stays in the panel set.
+  `/api/limits` and `/api/limits/calibration` are Claude-only unconditionally —
+  see [rate limits](./rate-limits.md#the-provider-switch-does-not-reach-the-limits).
+  The same rule reaches the **by model over time** chart, which is fed by that
+  payload too: under opencode it draws neither the cumulative "share of the
+  weekly budget" overlay with its dotted even-burn companion (≤7-day spans) nor
+  the "weekly pace $X/h" reference line (wider ones), and its hover readout
+  quotes no share of a week. The night shading is NOT part of that: `quietHours`
+  is four weeks of when this machine is idle rather than a quota, so it reads the
+  same whichever corpus the columns count.
+- **Search stays Claude-blind.** `message_text` has **no provider column** and
+  `src/search.ts` has no predicate to add one to, so the palette returns Claude
+  sessions whichever way the switch is set. Deliberate and out of scope here:
+  giving that table a provider means an FTS migration and a second writer, not a
+  query change.
+
+**"Since reset" spans month-to-date under opencode.** The button keeps one label
+under both providers — three phone-width measurements in `src/styles.ts` are
+taken against that exact string — so the reset it means is named in words where
+there is room: the by-model chart's caption reads *"Since the 1st of the month,
+local — this subscription's reset"* against Claude's *"Since the weekly limit
+reset the status line reports"*, and the panel headings say *"Since the monthly
+reset"* against *"Since the weekly reset"*. The span itself is local midnight on
+the 1st (`monthStartInstant`), computed from the calendar and reading no
+rate-limit snapshot.
+
+**Project pages follow the preference, but do not carry the control.** The switch
+renders only in the overview's header bar, and clicking through to a project does
+not offer it — but the project page's own fetches (`/api/recent`,
+`/api/recent-series`, `/api/sessions`, `/api/session-titles`, the `/api/projects`
+cold-entry fallback) all send the active provider. The title upgrade is on that
+list for a reason of its own: it upgrades the rows `/api/sessions` just listed
+and picks its top-N with the same call, so the two have to agree about the
+provider or the titles land on sessions the list never showed. Its client-side
+memo — the one that fires it at most once per project — is keyed by the provider
+as well, or a flip and a return to the same project would skip the fetch for the
+life of the tab. Two reasons, and the second is a bug the
+alternative would have introduced: the two pages share `overviewWindow`'s header
+bar, so a Claude-scoped project page under a header reading "Since reset" over a
+month-to-date span would be two pages disagreeing about what is on screen; and
+`renderDetail` reads its session counts out of the `projects` list the *overview*
+loaded, which a Claude-only refetch would clobber. The drill-down's Claude-only
+surfaces (transcripts, prompts, tools, agent steps) are unchanged and simply have
+nothing to show for an opencode session, exactly as the session-route rule
+already ruled.
+
+**`/api/sessions` is the one route whose no-param default is not `claude`.** It
+stays provider-blind when nobody asks, because it is where every drill-down is
+reached from; the client always asks. That is what fixes the ranked list which
+used to put another provider's notional dollars at the top of a page pointed at
+this one.
 
 ## Draggable column split (`src/split.ts`)
 

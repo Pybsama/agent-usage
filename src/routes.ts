@@ -66,6 +66,12 @@ import {
 } from "./transcripts";
 import type { LiveAgent, MetricsRow, SqliteStore } from "./store";
 import { UNATTRIBUTED_PARENT } from "./store";
+import {
+  DEFAULT_PROVIDER,
+  isProvider,
+  PROVIDER_ERROR,
+  type Provider,
+} from "./providers";
 import type { RootConfig } from "./scan";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
@@ -271,6 +277,32 @@ export function seriesBucketMinutes(windowMinutes: number): number {
  */
 const SERIES_BUCKET_MAX_SPAN_MINUTES = 10080; // 7 days
 const SERIES_MAX_COLUMNS = 1000;
+
+/**
+ * THE OVERVIEW SWITCH'S `?provider=`, parsed once for the eleven routes it
+ * re-points.
+ *
+ * Three answers, and the middle one is the whole reason this is a function
+ * rather than `q.get("provider") ?? DEFAULT_PROVIDER`:
+ *
+ *   * ABSENT — the Claude default, which is what keeps every saved URL, every
+ *     Grafana panel and every `curl` in the docs answering exactly what it did
+ *     before the switch existed. The client always sends the param explicitly,
+ *     so nothing on the dashboard depends on this branch; the compatibility does.
+ *   * PRESENT AND UNKNOWN — `null`, which every caller turns into a 400. A
+ *     PRESENT-BUT-EMPTY `provider=` is unknown too, on the precedent
+ *     `/api/recent-series` sets for its `bucket=`: this is an explicit param on
+ *     an unauthenticated endpoint, so explicit garbage is refused rather than
+ *     quietly defaulted to a corpus nobody asked for. Refusing also keeps the
+ *     column from becoming a probe — a free-text `provider` bound into eleven
+ *     predicates would answer "does the database hold rows tagged X" for any X.
+ *   * PRESENT AND KNOWN — that provider.
+ */
+function providerParam(q: URLSearchParams): Provider | null {
+  const raw = q.get("provider");
+  if (raw === null) return DEFAULT_PROVIDER;
+  return isProvider(raw) ? raw : null;
+}
 
 /** Serialize a Map<string, number> as [{ model, tokens }] for JSON. */
 function unknownBucket(m: Map<string, number>): { model: string; tokens: number }[] {
@@ -690,25 +722,43 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
 
   table.set("/api/summary", {
     GET: async (req, q) => {
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const now = new Date();
       return json({
         host: store.host,
         generatedAt: now.toISOString(),
-        allTime: store.grandTotals(),
-        today: store.totalsForDate(todayStr(now)),
-        thisWeek: store.totalsSince(weekStartStr(now)),
-        thisMonth: store.totalsSince(monthStartStr(now)),
-        unknownModel: unknownBucket(store.unknownModelTokens()),
+        allTime: store.grandTotals(provider),
+        today: store.totalsForDate(todayStr(now), provider),
+        // CALENDAR week and CALENDAR month, under every provider. These two are
+        // not the "Since reset" window — that one is `?window=weekly` on the
+        // four windowed routes, and it is the one whose span differs per
+        // provider. A Monday-to-now figure means the same thing whoever ran the
+        // rows, so it keeps its name here.
+        thisWeek: store.totalsSince(weekStartStr(now), provider),
+        thisMonth: store.totalsSince(monthStartStr(now), provider),
+        unknownModel: unknownBucket(store.unknownModelTokens(provider)),
+        // WHICH CORPORA THIS DATABASE HOLDS — a fact about the machine, not
+        // about the provider asked for, so it is identical on both arms and
+        // every existing field is untouched. The dashboard reads it to decide
+        // whether to OFFER the switch: on a host with no opencode rows (the
+        // mini, permanently, by ruling) the control was one click to an all-zero
+        // page that survived a reload with no explanation.
+        providersPresent: store.providersPresent(),
       });
     },
   });
   table.set("/api/projects", {
     GET: async (req, q) => {
-      return json({ projects: store.projectSummaries(weekStartStr()) });
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
+      return json({ projects: store.projectSummaries(weekStartStr(), provider) });
     },
   });
   table.set("/api/usage", {
     GET: async (req, q) => {
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       // bucket=hour: message-time hourly buckets split by project, for the
       // Grafana Infinity panel (exact placement, unlike Prometheus ingest
       // time). from/to are ISO instants here, not local dates.
@@ -738,6 +788,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
                 ? Math.min(hours, 24 * 90)
                 : undefined,
             modelLike,
+            provider,
           }),
         });
       }
@@ -746,17 +797,38 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           project: q.get("project") ?? undefined,
           from: q.get("from") ?? undefined,
           to: q.get("to") ?? undefined,
+          provider,
         }),
       });
     },
   });
   table.set("/api/sessions", {
     GET: async (req, q) => {
+      // THE ONE ROUTE WHOSE NO-PARAM DEFAULT IS NOT `claude`, and the asymmetry
+      // is deliberate rather than an oversight.
+      //
+      // PR 1 ruled the list PROVIDER-BLIND (`SqliteStore.sessions`): it is where
+      // every drill-down is reached from, and a list that hides a provider's
+      // sessions makes them unreachable. Defaulting this route to Claude would
+      // retract that ruling for every caller — including the ones that predate
+      // the switch — so the ABSENT param keeps answering blind, byte for byte
+      // what it answered before.
+      //
+      // What the switch gets instead is an EXPLICIT provider, which the client
+      // always sends. That fixes the ranking the blind list produced: sorted by
+      // spend, another provider's dollars sat at the top of a page pointed at
+      // this one. A present-but-unknown value is still a 400, exactly as
+      // everywhere else — the vocabulary is the same, only the default differs.
+      const rawProvider = q.get("provider");
+      if (rawProvider !== null && !isProvider(rawProvider)) {
+        return json({ error: PROVIDER_ERROR }, 400);
+      }
       const limit = Number(q.get("limit"));
       return json({
         sessions: store.sessions({
           project: q.get("project") ?? undefined,
           limit: Number.isFinite(limit) && limit > 0 ? limit : 50,
+          provider: rawProvider ?? undefined,
         }),
       });
     },
@@ -1410,10 +1482,35 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // typed line per session instead — HEAD-scanned with an early exit at
       // the first match, which is a few KB per session, not the ~100 MB file.
       // The client fires it AFTER first paint and upgrades the rows in place.
+      //
+      // `?provider=` ON THE SAME TERMS AS `/api/sessions`, which is not a
+      // symmetry argument: this route upgrades THAT route's rows, and the two
+      // pick their top-N with the same `store.sessions` call. A provider on one
+      // and not the other is two different top-Ns — a title keyed to a session
+      // the list never showed, and the sessions it did show left short. So the
+      // ABSENT param stays blind here too (its default is the list's default),
+      // an unknown one is the same 400 as everywhere, and the client sends the
+      // active provider explicitly.
+      const rawProvider = q.get("provider");
+      if (rawProvider !== null && !isProvider(rawProvider)) {
+        return json({ error: PROVIDER_ERROR }, 400);
+      }
       const project = q.get("project") ?? undefined;
       const limit = clampInt(q.get("limit"), 50, 1, 200);
       const maxChars = clampInt(q.get("chars"), 300, 60, 2000);
-      const sessions = store.sessions({ project, limit });
+
+      // NOTHING TO UPGRADE UNDER ANOTHER PROVIDER, answered before any I/O. The
+      // upgrade re-reads the first typed line out of a CLAUDE TRANSCRIPT, and an
+      // opencode session has none: its rows come from opencode's own SQLite, and
+      // `sessionTranscriptFilesByStart` is Claude-only in SQL, so every scan
+      // would resolve no file and every answer would be the same empty map — at
+      // the price of a query per session. The stored title (written at ingest
+      // from that database, not truncated by a head scan) is already the whole
+      // title, so "no upgrades" is the honest answer and not a degraded one.
+      if (rawProvider !== null && rawProvider !== DEFAULT_PROVIDER) {
+        return json({ project: project ?? null, titles: {} });
+      }
+      const sessions = store.sessions({ project, limit, provider: rawProvider ?? undefined });
 
       // Decoded CHARACTERS of complete lines, not bytes off the wire — the same
       // unit (and the same reasoning) as PREVIEW_HEAD_CHARS. A first prompt this
@@ -1597,13 +1694,17 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   });
   table.set("/api/models", {
     GET: async (req, q) => {
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       // No project => split across all projects (overview Models tab).
       const project = q.get("project") ?? undefined;
-      return json({ models: store.modelSplit(project) });
+      return json({ models: store.modelSplit(project, provider) });
     },
   });
   table.set("/api/agents", {
     GET: async (req, q) => {
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       // Totals per subagent type (plus main-session / unknown buckets).
       // ?hours=N restricts to a trailing window; absent/0 = all time.
       const hours = clampInt(q.get("hours"), 0, 0, 24 * 365);
@@ -1611,13 +1712,23 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         hours > 0
           ? new Date(Date.now() - hours * 3_600_000).toISOString()
           : undefined;
-      return json({ agents: store.agentTypeTotals(sinceIso) });
+      // `undefined` in the SESSION slot: this route is the overview rollup, so
+      // it never scopes to one session, and the provider is the third argument.
+      return json({ agents: store.agentTypeTotals(sinceIso, undefined, provider) });
     },
   });
   table.set("/api/tags", {
     GET: async (req, q) => {
       // Totals per skill / MCP server — overlapping slices, not a partition
       // (see SqliteStore.tagTotals). Same ?hours= convention as /api/agents.
+      //
+      // THE PROVIDER IS CHECKED FIRST, as on every other route that takes one.
+      // Both are 400s and this route is the only one that had them in the other
+      // order, so a client sending two bad params got a different error here
+      // than one route over — the kind of asymmetry nobody notices until it is
+      // the thing being debugged.
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const kind = q.get("kind");
       if (kind !== "skill" && kind !== "mcp") {
         return json({ error: "kind must be 'skill' or 'mcp'" }, 400);
@@ -1627,7 +1738,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         hours > 0
           ? new Date(Date.now() - hours * 3_600_000).toISOString()
           : undefined;
-      return json({ tags: store.tagTotals(kind, sinceIso) });
+      return json({ tags: store.tagTotals(kind, sinceIso, undefined, provider) });
     },
   });
   table.set("/api/pipeline", {
@@ -3169,17 +3280,25 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // `fivehour`, the same thing for the 5-hour window. Each falls back to a
       // rolling span of its own length when no snapshot carries that window. An
       // optional `project` restricts the fold to a single project.
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const project = q.get("project") ?? undefined;
       const now = new Date();
       // Only the span here: this response carries its own `{ sinceIso, nowIso,
       // windowMinutes }` window object from the store and never echoes a label.
+      // `provider` reaches BOTH halves — the span (`weekly` is a different reset
+      // per provider) and the rows — because a month-to-date span folded over
+      // Claude rows is a number about neither.
       const { sinceIso } = resolveWindow(
         q.get("window"),
         now,
         rateLimitsDirs,
         weeklyWindowStartISO,
+        provider,
       );
-      return json(store.recentByProjectModel(sinceIso, now.toISOString(), project));
+      return json(
+        store.recentByProjectModel(sinceIso, now.toISOString(), project, provider),
+      );
     },
   });
   table.set("/api/delegation", {
@@ -3196,14 +3315,17 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // parent so unattributable spend stays visible. The sum over every
       // parent's totals equals /api/recent's window total (same rows, different
       // grouping) — the reconciliation invariant.
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const now = new Date();
       const { sinceIso, label: windowLabel } = resolveWindow(
         q.get("window"),
         now,
         rateLimitsDirs,
         weeklyWindowStartISO,
+        provider,
       );
-      const rows = store.delegationByModel(sinceIso, now.toISOString());
+      const rows = store.delegationByModel(sinceIso, now.toISOString(), provider);
 
       interface Child {
         childModel: string;
@@ -3317,12 +3439,23 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // note in docs/api.md.) Opt-in — omitted, nothing about this route
       // changes — and bounded on the span, on the bucket-vs-span relation and
       // on the resulting column count (see SERIES_BUCKET_MAX_SPAN_MINUTES).
+      //
+      // `?provider=` RE-POINTS THE ROWS, and the CLAUDE DEFAULT ON THIS ROUTE IS
+      // LOAD-BEARING beyond backward compatibility: this is the endpoint behind
+      // the weekly gauge's burn-up curve, and that curve is the measured input
+      // to the projection the gauge extrapolates from (`weeklygauge.ts`). Both
+      // of the client's pinned URLs for it spell `provider=claude` outright, but
+      // the default is the second lock — a caller that forgets cannot feed
+      // another provider's spend into a Claude quota's chain.
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const now = new Date();
-      const { sinceIso, label: windowLabel } = resolveWindow(
+      const { sinceIso, label: windowLabel, bucketOriginIso } = resolveWindow(
         q.get("window"),
         now,
         rateLimitsDirs,
         weeklyWindowStartISO,
+        provider,
       );
       const windowMinutes = Math.round(
         (now.getTime() - Date.parse(sinceIso)) / 60_000,
@@ -3394,6 +3527,13 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         now.toISOString(),
         bucketMinutes,
         q.get("project") ?? undefined,
+        provider,
+        // Absent on every window but opencode's month-to-date, where the grid
+        // has to floor from the 1st rather than from the epoch — see
+        // `ResolvedWindow.bucketOriginIso`. The concurrency route below takes
+        // the same value from the same resolver, which is what keeps the two
+        // charts' columns lined up instant for instant.
+        bucketOriginIso,
       );
       return json({
         ...series,
@@ -3429,19 +3569,26 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // columns would tell a slightly different story than the same window
       // fetched a minute earlier. The extra rows only affect span boundaries —
       // the grid still starts at `sinceIso`, and the sweep clips to it.
+      const provider = providerParam(q);
+      if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const now = new Date();
-      const { sinceIso, label: windowLabel } = resolveWindow(
+      const { sinceIso, label: windowLabel, bucketOriginIso } = resolveWindow(
         q.get("window"),
         now,
         rateLimitsDirs,
         weeklyWindowStartISO,
+        provider,
       );
       const sinceMs = Date.parse(sinceIso);
       const nowIso = now.toISOString();
       const windowMinutes = Math.round((now.getTime() - sinceMs) / 60_000);
       const bucketMinutes = seriesBucketMinutes(windowMinutes);
       const rows: ActivityRow[] = store
-        .activityRows(new Date(sinceMs - ACTIVITY_GAP_MS).toISOString(), nowIso)
+        .activityRows(
+          new Date(sinceMs - ACTIVITY_GAP_MS).toISOString(),
+          nowIso,
+          provider,
+        )
         .map((r) => ({
           actor: r.actor,
           isAgent: r.isAgent === 1,
@@ -3453,6 +3600,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         sinceMs,
         now.getTime(),
         bucketMinutes * 60_000,
+        // Same origin as the by-model grid one route up, out of the same
+        // resolver — see `ResolvedWindow.bucketOriginIso`.
+        bucketOriginIso ? Date.parse(bucketOriginIso) : 0,
       );
       // Window headline: the highest concurrency any single bucket saw, and
       // where. Taken from the buckets (not a second sweep) so the number on the

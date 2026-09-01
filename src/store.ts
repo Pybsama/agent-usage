@@ -34,6 +34,7 @@ import {
   type PipelineEvent,
   type ReviewRun,
 } from "./pipeline-markers";
+import { DEFAULT_PROVIDER, PROVIDERS } from "./providers";
 import {
   CAMPAIGN_SKILL,
   type LedgerConfirm,
@@ -137,8 +138,18 @@ export const AGENT_DESCRIPTION_MAX_CHARS = 80;
  * provider switch will re-point, and changing it must move those and only those.
  * Interpolating it into the fixed sites would silently convert twenty rulings
  * into twenty defaults the first time someone edited one line.
+ *
+ * RE-EXPORTED RATHER THAN DEFINED HERE since the switch landed, and the ruling
+ * table above is why it is still documented here. The switch's vocabulary
+ * (`src/providers.ts`) has to name this same value — it is the segment the
+ * control starts on and the default every route falls back to — and
+ * `webclient.ts` may not import `store.ts` for a VALUE (that import is what
+ * drags `bun:sqlite` into the browser bundle). So the value lives in that leaf
+ * module and this name stays where its callers and its ruling are. `PROVIDERS`
+ * is a `const` tuple, so the type is still the literal `"claude"` and nothing
+ * below it widened to `string`.
  */
-export const DEFAULT_PROVIDER = "claude";
+export { DEFAULT_PROVIDER } from "./providers";
 
 /**
  * The ad-hoc-SQL rollup views, in ONE place because they are now written twice:
@@ -1509,6 +1520,18 @@ export interface CheckpointResult {
   log: number;
   checkpointed: number;
 }
+
+/**
+ * How long that checkpoint waits for other readers, in ms.
+ *
+ * NAMED rather than inline because a test has to be able to say what the close
+ * is supposed to cost: the property is a RANGE — long enough to wait out a
+ * reader on its way out, short enough that a permanently-held one costs a
+ * fraction of a second — and a test written against a literal pins one end of it
+ * to a number nobody can find from the other end. The whole argument for the
+ * value, and for the zero it replaced, is at the `PRAGMA` in `close()`.
+ */
+export const CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS = 150;
 
 export class SqliteStore
   implements
@@ -4655,6 +4678,35 @@ export class SqliteStore
   }
 
   /**
+   * Which of the known providers this database actually holds rows for, in
+   * `PROVIDERS` order — the fact behind the dashboard's decision whether to OFFER
+   * the provider switch at all.
+   *
+   * A CORPUS FACT, NOT A PROVIDER-SCOPED ONE: it takes no provider argument
+   * because it is the question "which corpora exist here", and its one consumer
+   * (`/api/summary`) answers it identically whichever provider the request asked
+   * about. On the mini this is permanently `["claude"]` — opencode lives on
+   * macpro by ruling and nothing rsyncs a non-Claude row — and a switch offered
+   * there is one click to an all-zero dashboard that survives a reload with no
+   * explanation.
+   *
+   * ONE `EXISTS` PROBE PER KNOWN PROVIDER rather than `SELECT DISTINCT provider`,
+   * measured on the live corpus (341,598 rows, warm): a probe for a provider that
+   * IS present stops at the first match in **0.4 ms**, one for a provider that is
+   * NOT present is a covering-index scan at **8.1 ms**, and `DISTINCT` is
+   * **10.4 ms** every time (it scans the same index and then builds a temp
+   * B-tree). So the host that has both pays 0.8 ms and the host that has one pays
+   * 8.5 ms, against 10.4 ms for either. The loop is bounded by the closed
+   * vocabulary, which is two.
+   */
+  providersPresent(): string[] {
+    const probe = this.db.query(
+      "SELECT EXISTS(SELECT 1 FROM messages WHERE provider = ?) AS e",
+    );
+    return PROVIDERS.filter((p) => (probe.get(p) as { e: number }).e === 1);
+  }
+
+  /**
    * The oldest row's timestamp, or null on an empty table — `MIN` straight off
    * `idx_messages_timestamp`, measured at **~15 µs**, so callers need not cache
    * it.
@@ -4848,12 +4900,30 @@ export class SqliteStore
      * leaving the chart re-pointable by the provider switch.
      */
     provider: string = DEFAULT_PROVIDER,
+    /**
+     * WHERE COLUMN ZERO SITS, as an instant. Omitted (or 0) means the UNIX
+     * EPOCH, which is what this grid has always floored from and what every
+     * caller but one still wants — see `ResolvedWindow.bucketOriginIso`, which
+     * is the only place a non-epoch origin is decided.
+     *
+     * The arithmetic below reduces to the old expression exactly at origin 0
+     * (`(t - 0) / b` is `t / b`), which is what keeps the Claude arm's columns
+     * byte-identical rather than merely equivalent-looking. Both the SQL key and
+     * the JS grid index take the subtraction, or a column would be filled from
+     * one grid and labelled from another; rows outside `[sinceIso, untilIso]`
+     * never reach it, so with an origin at the window start the difference is
+     * never negative and `CAST(... AS INTEGER)`'s truncation is still a floor.
+     */
+    bucketOriginIso?: string,
   ): RecentModelSeries {
     const mins = Math.max(1, Math.round(bucketMinutes));
     const bucketSeconds = mins * 60;
+    const originSec = bucketOriginIso
+      ? Math.floor(Date.parse(bucketOriginIso) / 1000)
+      : 0;
     const rows = this.db
       .query(
-        `SELECT CAST(unixepoch(timestamp) / ? AS INTEGER) AS k, model,
+        `SELECT CAST((unixepoch(timestamp) - ?) / ? AS INTEGER) AS k, model,
                 ${TOKEN_SUM_SQL}
          FROM messages
          WHERE provider = ? AND timestamp >= ? AND timestamp <= ?${project ? " AND project = ?" : ""}
@@ -4861,6 +4931,7 @@ export class SqliteStore
       )
       .all(
         ...([
+          originSec,
           bucketSeconds,
           provider,
           sinceIso,
@@ -4902,14 +4973,18 @@ export class SqliteStore
     }
 
     // Floor to whole seconds first (matching unixepoch's truncation), then to
-    // the slot — so a JS grid index always agrees with a SQL bucket key.
-    const startIdx = Math.floor(Math.floor(Date.parse(sinceIso) / 1000) / bucketSeconds);
-    const lastIdx = Math.floor(Math.floor(Date.parse(untilIso) / 1000) / bucketSeconds);
+    // the slot MEASURED FROM THE ORIGIN — so a JS grid index always agrees with
+    // a SQL bucket key, and a column's label is the instant its own rows were
+    // keyed by.
+    const slot = (iso: string) =>
+      Math.floor((Math.floor(Date.parse(iso) / 1000) - originSec) / bucketSeconds);
+    const startIdx = slot(sinceIso);
+    const lastIdx = slot(untilIso);
     const buckets: ModelSeriesBucket[] = [];
     for (let i = startIdx; i <= lastIdx; i++) {
       const acc = byBucket.get(i);
       buckets.push({
-        start: new Date(i * bucketSeconds * 1000).toISOString(),
+        start: new Date((originSec + i * bucketSeconds) * 1000).toISOString(),
         models: acc?.models ?? {},
         messages: acc?.messages ?? 0,
         input: acc?.input ?? 0,
@@ -6290,15 +6365,40 @@ export class SqliteStore
    * by construction, so a project-scoped list still labels its sessions with the
    * project it is a list OF.
    */
-  sessions(filter: { project?: string; limit?: number } = {}): SessionSummary[] {
-    // PROVIDER-BLIND by the session-route rule: this is the LIST the drill-down
-    // is reached from, and a list that hides a provider's sessions makes them
-    // unreachable. Each row's totals are one session's own rows, so nothing
-    // here sums two providers into one number.
-    const where = filter.project
-      ? "m.project = ? AND m.session_id IS NOT NULL"
-      : "m.session_id IS NOT NULL";
-    const params: unknown[] = filter.project ? [filter.project] : [];
+  sessions(
+    filter: {
+      project?: string;
+      limit?: number;
+      /**
+       * OPT-IN PROVIDER SCOPE, and the default is still blind.
+       *
+       * PR 1 ruled this list PROVIDER-BLIND by the session-route rule: it is
+       * where the drill-down is reached from, and a list that hides a
+       * provider's sessions makes them unreachable. That ruling holds for a
+       * caller that names no provider, which is what keeps every existing
+       * caller — and every saved URL — answering exactly what it did.
+       *
+       * What the ruling did not anticipate is a RANKED list under a switch that
+       * says which corpus is on screen: a blind list sorted by spend puts
+       * another provider's dollars at the top of a page the reader has pointed
+       * at this one. So the switch passes its provider explicitly and gets a
+       * scoped list; nothing else does, and the unreachability the rule guards
+       * against needs only that some route still answers blind — this one does.
+       */
+      provider?: string;
+    } = {},
+  ): SessionSummary[] {
+    const clauses = ["m.session_id IS NOT NULL"];
+    const params: unknown[] = [];
+    if (filter.project) {
+      clauses.push("m.project = ?");
+      params.push(filter.project);
+    }
+    if (filter.provider !== undefined) {
+      clauses.push("m.provider = ?");
+      params.push(filter.provider);
+    }
+    const where = clauses.join(" AND ");
     const rows = this.db
       .query(
         `SELECT m.session_id AS k, m.model, m.project,
@@ -6473,28 +6573,51 @@ export class SqliteStore
     // is the pre-existing multi-process reality, not a regression: the mini
     // runs `serve` against this file permanently.
     //
-    // `busy_timeout = 0` FIRST, and it is load-bearing. The constructor sets 60
-    // seconds (see `PRAGMA busy_timeout` there) and a TRUNCATE checkpoint waits
-    // on it — measured through `openStore()` against a byte copy of the
+    // A SHORT `busy_timeout` FIRST, and it is load-bearing. The constructor sets
+    // 60 seconds (see `PRAGMA busy_timeout` there) and a TRUNCATE checkpoint
+    // waits on it — measured through `openStore()` against a byte copy of the
     // production database with a second connection holding a read transaction
-    // for longer than the timeout, `close()` stalled 60,444 ms; with this line,
-    // 8 ms. The trade is not free: a TRANSIENT reader (a `serve` tick releasing
-    // a few hundred ms into the close) would be won by a short wait — measured,
-    // a reader releasing ~300 ms in costs a 60 s-timeout close 312 ms and wins
-    // the checkpoint, while timeout 0 returns in 4 ms and forfeits it, leaving
-    // the wal populated until some later close or autocheckpoint drains it.
-    // Zero is chosen for the bounded exit, and only the persistent-reader case
-    // (a read transaction outliving any plausible wait, where the full timeout
-    // is paid AND the checkpoint still fails) is the one waiting can never win.
-    // A small timeout (~100-250 ms) that wins the transient race is a named
-    // follow-up in PR #183, not a settled ruling. The connection is closing;
-    // there is nothing to restore the old value for.
+    // for longer than the timeout, `close()` stalled 60,444 ms; at timeout 0,
+    // 8 ms. The mini's `serve` holds `data/usage.db` permanently, so at 60 s
+    // every CLI verb there would hang for a minute at exit waiting for a
+    // checkpoint that was never going to succeed.
+    //
+    // ZERO WAS THE FIRST ANSWER AND THIS IS THE FOLLOW-UP PR #183 NAMED. Zero
+    // buys the bounded exit and forfeits the TRANSIENT race outright: a reader
+    // that lets go a moment into the close is not waited for at all, and the wal
+    // stays populated until some later close or autocheckpoint drains it.
+    // `CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS` buys back the SHORT transients and
+    // nothing beyond them.
+    //
+    // WHAT IT WINS AND WHAT IT DOES NOT, measured rather than reasoned — a
+    // reader held in ANOTHER PROCESS and released a fixed number of ms into the
+    // close (a same-process timer proves nothing: `close()` is synchronous and
+    // blocks the loop the timer would fire on, so every such run reports
+    // `busy: 1`). At the 150 shipped here, two sweeps, 200-row fixture:
+    //
+    //     releases at   30 / 60 / 90 / 120 / 140 ms -> busy 0, close 32/61/92/122/143 ms
+    //     releases at  160 / 200 / 300 / 600 ms     -> busy 1, close ~152-155 ms
+    //
+    // So the timeout wins a reader that is gone WITHIN the timeout and loses
+    // every other one, at a bounded cost of ~155 ms. It does not "wait out a
+    // reader on its way out" in any wider sense — an earlier version of this
+    // comment cited a 300 ms reader as the case it wins, and 300 ms is on the
+    // losing side of the line. The value is a floor on the transients it can
+    // catch, not a bet on any particular reader's exit; what makes it right is
+    // the other end, which is measured too: the persistent-reader case — the one
+    // no wait can ever win, and the mini's `serve` is exactly that — costs a
+    // sixth of a second instead of the constructor's minute.
+    //
+    // BUSY IS STILL ACCEPTED AND NEVER RETRIED. The timeout changes how long one
+    // attempt waits, not how many there are; a checkpoint that comes back
+    // `busy: 1` leaves the wal where it is, exactly as before. The connection is
+    // closing, so there is nothing to restore the old value for.
     try {
       // INSIDE the try with the checkpoint, not before it: `close()` is the one
       // method every caller runs in a `finally`, and it must not grow a throw
       // path. A connection that refuses the timeout is one that would refuse the
       // checkpoint too, and the handling is the same either way.
-      this.db.exec("PRAGMA busy_timeout = 0;");
+      this.db.exec(`PRAGMA busy_timeout = ${CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS};`);
       // `.get()` rather than `exec`, because a BUSY checkpoint does not throw —
       // it RETURNS `{ busy: 1, log, checkpointed }`, which `exec` discarded.
       // Observed here so `lastCheckpoint` can say which of the two outcomes
@@ -6552,6 +6675,15 @@ export class SqliteStore
     // has to be set here too — `close()` is in `ReadOnlyStore` and iterates it.
     // Empty is the truth for this shape: it prepares no statements of its own.
     (store as unknown as { owned: Array<{ finalize(): void }> }).owned = [];
+    // ...AND SO DOES `lastCheckpoint`, for the same reason and one PR's worth of
+    // foresight. `close()` assigns it on every path, so today the only window in
+    // which this object could hand out `undefined` where its type says
+    // `CheckpointResult | null` is before its own close. That window is exactly
+    // the size of the day someone adds `lastCheckpoint` to `ReadOnlyStore`'s
+    // `Pick` below — at which point a caller reading it before closing gets an
+    // `undefined` the type forbids, from a field initializer `Object.create`
+    // never ran. Two words now, or a type lie later. (Named follow-up, PR #183.)
+    (store as unknown as { lastCheckpoint: CheckpointResult | null }).lastCheckpoint = null;
     return store;
   }
 }

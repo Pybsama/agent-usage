@@ -171,15 +171,28 @@ export function concurrencyBuckets(
   startMs: number,
   endMs: number,
   bucketMs: number,
+  /**
+   * WHERE COLUMN ZERO SITS — 0 (the unix epoch) for every window but the one
+   * read off a calendar, and identical arithmetic there. The by-model grid takes
+   * the same argument from the same place, which is what keeps the promise in
+   * this function's own header ("a concurrency column lines up with the by-model
+   * column for the same window") true under both. See
+   * `ResolvedWindow.bucketOriginIso`.
+   *
+   * Every `idx()` below is called on a value already clipped into
+   * `[startMs, endMs]`, so with an origin at the window start the argument is
+   * never negative and `Math.floor` is the same floor it was.
+   */
+  originMs = 0,
 ): ConcurrencyBucket[] {
   const step = Math.max(1, Math.round(bucketMs));
-  const idx = (t: number) => Math.floor(t / step);
+  const idx = (t: number) => Math.floor((t - originMs) / step);
   const firstIdx = idx(startMs);
   const lastIdx = idx(endMs);
   const out: ConcurrencyBucket[] = [];
   for (let i = firstIdx; i <= lastIdx; i++) {
     out.push({
-      startMs: i * step,
+      startMs: originMs + i * step,
       peak: 0,
       peakMain: 0,
       peakAgents: 0,

@@ -34,6 +34,8 @@ import {
 import { REMOTE_SIGNAL_LAG_MS } from "./livestate";
 import { findWeek, type CalibrationHistory } from "./calibrate";
 import { clampInt } from "./http";
+import { monthStartInstant } from "./format";
+import { DEFAULT_PROVIDER } from "./providers";
 
 /** Where `capture-ratelimits.sh` drops per-host snapshot files, by default. */
 export const DEFAULT_RATELIMITS_DIR = "data/ratelimits";
@@ -185,6 +187,32 @@ function rollingWindow(now: Date, minutes: number): ResolvedWindow {
 export interface ResolvedWindow {
   sinceIso: string;
   label: string;
+  /**
+   * WHERE THE BUCKET GRID'S COLUMN ZERO SITS, for the two routes that draw one
+   * (`/api/recent-series`, `/api/concurrency`) — absent means "the unix epoch",
+   * which is what both grids have always floored from.
+   *
+   * ABSENT ON EVERY WINDOW BUT ONE, and that is deliberate rather than
+   * incremental: a rolling span starts at `now − minutes` and a Claude reset
+   * starts wherever the status line says, so neither has a meaningful origin of
+   * its own, and floors from the epoch instead — which is what keeps a saved URL
+   * and a Grafana panel answering with the columns they had. Only a window read
+   * off the CALENDAR does: opencode's `weekly` is local midnight on the 1st, its
+   * span passes 7 days and therefore lands on the 1440-minute rung, and 1440
+   * minutes floored from the epoch is UTC midnight — up to 23 hours before the
+   * window in a zone that is not UTC. Measured on this machine (CEST):
+   * `sinceIso` 2026-07-31T22:00Z, first column 2026-07-31T00:00Z, under a
+   * caption reading "Since the 1st of the month". Not merely a label: replaying
+   * the grid over real May rows put 36 messages stamped local 2026-05-01 in a
+   * column labelled 2026-04-30.
+   *
+   * AN ORIGIN AND NOT A CLAMP OF THE FIRST COLUMN, which was the other candidate
+   * seam. Clamping fixes the first column's label and leaves every column after
+   * it two hours out — the day boundaries would still be the epoch's, so the
+   * "1st of the month" column would run from 02:00 local to 02:00 local. An
+   * origin moves the whole grid onto the calendar the window came from.
+   */
+  bucketOriginIso?: string;
 }
 
 /**
@@ -237,9 +265,34 @@ export function resolveWindow(
   now: Date,
   rateLimitsDirs: string[],
   weeklyWindowStartISO?: string,
+  /**
+   * WHOSE RESET `weekly` MEANS. The token is the name of a CONTROL — the
+   * header's "Since reset" segment — not of a span, and the two providers do
+   * not share a span: Claude's quota resets on the weekly boundary the
+   * status-line snapshot reports, and the subscription behind opencode's rows
+   * resets on the 1st of the month.
+   *
+   * Under a non-Claude provider this resolves to local midnight on the 1st and
+   * READS NO SNAPSHOT AT ALL. That is the point rather than an optimisation:
+   * `rate_limits.seven_day` is an account-wide Claude figure, and anchoring
+   * another provider's window to it would silently date a month-to-date column
+   * to a Monday it has nothing to do with.
+   *
+   * The LABEL stays `"weekly"` either way, because it is the token a caller
+   * re-requests to get the same span back and the client compares it verbatim
+   * (`fiveHourSeries?.window === "fivehour"` is the same contract one window
+   * over). Which reset it was is named in words on the chart caption, where
+   * there is room — see `PROVIDER_RESET_PHRASE`.
+   */
+  provider: string = DEFAULT_PROVIDER,
 ): ResolvedWindow {
   const nowSec = Math.floor(now.getTime() / 1000);
   if (windowParam === "weekly") {
+    if (provider !== DEFAULT_PROVIDER) {
+      // The one window with a calendar origin — see `bucketOriginIso`.
+      const sinceIso = monthStartInstant(now).toISOString();
+      return { sinceIso, label: "weekly", bucketOriginIso: sinceIso };
+    }
     const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
     return {
       sinceIso: weeklyWindowFor(snap, nowSec, weeklyWindowStartISO).weeklyStartIso,

@@ -902,6 +902,39 @@ To stop the **server-side** read as well, point `codexRoot` at a directory with
 no rollouts — but note that this also disables the native Codex ingest
 (`codex_sessions` / `codex_turns`, see `docs/ingest.md`); the two share one knob.
 
+## The provider switch does not reach the limits
+
+The overview's **Claude Code | opencode** switch ([dashboard
+docs](./dashboard.md#the-provider-switch)) re-points eleven endpoints. `/api/limits`
+and `/api/limits/calibration` are not among them, and they never take a
+`?provider=`: everything on this page comes from the status line's own
+`rate_limits` blob, which is an account-wide **Claude** figure. Under the other
+side of the switch the three cards render `n/a` and keep their slots.
+
+**No Copilot quota is invented to fill them**, and that is a ruling rather than a
+gap in the work. The subscription behind opencode's rows meters **premium
+requests** — a count of model calls against a monthly allowance — not dollars and
+not tokens. Nothing in this database is denominated in that unit: every number
+here is list-price dollars or raw tokens folded from `src/pricing.ts`. A bar
+built by mapping one onto the other would be a percentage of nothing, drawn with
+the same colour ramp and the same pacing verdict as the measured gauges beside
+it, and read as if it meant the same thing.
+
+Two consequences follow, both already true elsewhere in this page's machinery and
+worth stating together:
+
+- **The weekly gauge's burn-up curve stays Claude-pinned.** It is fetched from
+  `/api/recent-series?window=weekly&bucket=60&provider=claude`, and the 5-hour
+  card's from the `fivehour` equivalent. That curve is the measured input to the
+  burn-chain projection, so a foreign row in it would move a Claude quota's
+  forecast. The route's own default is Claude too; the explicit spelling is the
+  second lock.
+- **`?window=weekly` means something else on the four windowed routes under
+  opencode** — month-to-date, resolved from the calendar with no snapshot read at
+  all (see [the JSON API](./api.md)). That is the *activity window*, not a quota:
+  it names the reset the reader is pacing against, and for that subscription the
+  reset is the 1st of the month. Nothing on this page reads it.
+
 ## Out-of-band resets (`weeklyWindowStartISO`)
 
 Anthropic sometimes resets the account's usage counters **mid-window** — the

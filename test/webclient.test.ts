@@ -4833,6 +4833,33 @@ describe("the client's entry seam", () => {
       sinceIso: NOW,
       generatedAt: NOW,
     },
+    // The weekly by-model series, per provider, with ONE real bucket so the
+    // panel renders its caption instead of its empty state. Keyed by the whole
+    // query because that is the only thing the provider switch changes about
+    // the request — see the stub's own note.
+    ...Object.fromEntries(
+      ["claude", "opencode"].map((p) => [
+        `/api/recent-series?window=weekly&provider=${p}`,
+        {
+          bucketMinutes: 60,
+          buckets: [
+            {
+              start: NOW,
+              models: { "claude-opus-5": { tokens: 15, costUSD: 1.5 } },
+              messages: 1,
+              input: 15,
+              output: 0,
+              cacheRead: 0,
+            },
+          ],
+          models: [{ model: "claude-opus-5", tokens: 15, costUSD: 1.5 }],
+          window: "weekly",
+          windowMinutes: 10080,
+          sinceIso: NOW,
+          generatedAt: NOW,
+        },
+      ]),
+    ),
     "/api/delegation": { window: "10080", generatedAt: NOW, parents: [] },
     "/api/concurrency": {
       window: "10080",
@@ -4985,6 +5012,13 @@ describe("the client's entry seam", () => {
   let intervals = 0;
   /** Every request the stub below served — the rotation test asserts it doesn't move. */
   let apiCalls = 0;
+  /**
+   * ...and the URLs themselves, QUERY INCLUDED, which is the only place the
+   * provider switch is visible from outside: the stub answers off the pathname,
+   * so two providers get byte-identical payloads and the assertion that the
+   * switch did anything at all has to be made on what was ASKED.
+   */
+  const fetched: string[] = [];
   const realSetInterval = globalThis.setInterval;
   const realFetch = globalThis.fetch;
   // happy-dom installs `localStorage` as an OWN property of `globalThis`, so the
@@ -5012,7 +5046,13 @@ describe("the client's entry seam", () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       apiCalls++;
       const url = new URL(String(input), "http://localhost:8787/");
-      const body = API[url.pathname];
+      fetched.push(url.pathname + url.search);
+      // QUERY-KEYED FIRST, pathname second. Almost every entry answers off the
+      // path alone — the payload is a fixture and the query is noise. The two
+      // exceptions are the by-model series under a named provider, which the
+      // provider-switch test needs NON-EMPTY on both sides: with no buckets the
+      // panel draws its empty state and there is no caption to read.
+      const body = API[url.pathname + url.search] ?? API[url.pathname];
       if (body === undefined) return new Response("not found", { status: 404 });
       return new Response(JSON.stringify(body), {
         headers: { "content-type": "application/json" },
@@ -5084,6 +5124,19 @@ describe("the client's entry seam", () => {
    * `mount()` idempotent this costs nothing after the first call, and a test that
    * depended on its predecessor's mount failed outright under `bun test -t`.
    */
+  /** Back to the overview with the Claude segment active — every test's baseline. */
+  async function openOverviewAndClaude(app: HTMLElement): Promise<void> {
+    location.hash = "";
+    window.dispatchEvent(new Event("hashchange"));
+    await settle(() => document.querySelector(".layout") !== null);
+    const seg = document.getElementById("hwindow")?.querySelector<HTMLElement>(".seg:last-of-type");
+    const claude = seg ? [...seg.querySelectorAll("button")][0] : null;
+    if (claude && claude.className !== "active") {
+      click(claude);
+      await settle(() => app.querySelector(".live-panel") !== null);
+    }
+  }
+
   async function mounted(): Promise<HTMLElement> {
     client.mount();
     await settle(() => document.querySelector(".layout") !== null);
@@ -5222,6 +5275,763 @@ describe("the client's entry seam", () => {
     expect(apiCalls).toBe(callsBefore);
   });
 
+  test("the provider switch re-points the data and changes exactly three surfaces", async () => {
+    // ACCEPTANCE ITEM 8, driven end to end through the real client: flipping the
+    // switch must change WHAT THE PANELS COUNT and nothing else. The three
+    // deliberate exceptions — the live panel goes away, the three limit cards go
+    // `n/a`, and search stays Claude-blind — are each asserted here rather than
+    // described, because "only the data moved" is a claim about the DOM.
+    // A REAL SEVEN-DAY SNAPSHOT FOR THE WHOLE OF THIS TEST, and it is the fixture
+    // that makes the "nothing else moved" claim testable at all. The block's own
+    // `/api/limits` carries `snapshot: null`, under which the limits panel draws
+    // one sentence and NO cards and the by-model chart has no weekly budget to
+    // overlay — so every Claude-quota surface this switch must not leak was
+    // absent from both sides of the flip and the comparison was vacuous.
+    //
+    // With one, the Claude side renders three measured cards and the cumulative
+    // "share of the weekly budget" overlay, and the opencode side has to be
+    // asserted to render neither. `estimate` is what `weeklyBudgetFor` needs;
+    // `pace` stays null so the fallback burn line is the only other thing the
+    // chart could draw.
+    const noSnapshot = API["/api/limits"];
+    API["/api/limits"] = {
+      ...(noSnapshot as Record<string, unknown>),
+      snapshot: {
+        host: "mini",
+        capturedAt: NOW,
+        ageSeconds: 30,
+        stale: false,
+        modelId: "claude-opus-5",
+        modelDisplay: "Opus 5",
+        fiveHour: null,
+        sevenDay: {
+          usedPercentage: 40,
+          usedPercentageFine: null,
+          resetsAt: Math.round(Date.parse(NOW) / 1000) + 86_400,
+          resetsInSeconds: 86_400,
+          windowStartSec: Math.round(Date.parse(NOW) / 1000) - 6 * 86_400,
+          estimate: {
+            costBudgetUSD: 100,
+            costRemainingUSD: 60,
+            tokenBudget: 1_000_000,
+            tokenRemaining: 600_000,
+          },
+          // ONLY `allowanceUSDPerHour` matters here, and it is the OTHER half of
+          // the Claude quota the chart can draw: above a 7-day span there is no
+          // budget to overlay, so `renderSeriesPanel` falls through to the burn
+          // line and puts the weekly allowance on it as a reference. Under
+          // opencode that line is a Claude quota drawn across another corpus's
+          // columns, so the assertions below pin it absent there and present on
+          // the same window under Claude.
+          pace: {
+            elapsedSeconds: 6 * 86_400,
+            elapsedFraction: 6 / 7,
+            remainingSeconds: 86_400,
+            avgPctPerHour: 0.3,
+            allowancePctPerHour: 0.6,
+            recentPctPerHour: 0.4,
+            basis: "recent",
+            projectedEndPercentage: 50,
+            averageProjectedEndPercentage: 48,
+            exhaustsInSeconds: null,
+            status: "ok",
+            allowanceUSDPerHour: 0.6,
+            recentUSDPerHour: 0.4,
+            allowanceTokensPerHour: 6000,
+            recentTokensPerHour: 4000,
+            projection: null,
+          },
+        },
+      },
+    };
+    try {
+      const app = await mounted();
+      // ONE REFRESH TICK, and it is what gets the snapshot above onto the page
+      // at all: this block's module state survives between tests, `limits` is
+      // already non-null from an earlier mount, and `renderRoute` only calls
+      // `loadOverview` when one of the twelve payloads is missing. The 60s tick
+      // is the same route the real page takes, and it is what the calibration
+      // test one screen down uses for the same reason.
+      tickFns.get(60_000)!();
+      await settle(() => !!app.querySelector(".limits-panel .limit-card"));
+      const bar = document.getElementById("hwindow")!;
+      const seg = () => bar.querySelector<HTMLElement>(".seg:last-of-type")!;
+      const providerButtons = () => [...seg().querySelectorAll("button")];
+      const labels = () => providerButtons().map((b) => b.textContent);
+      /** Every limit card's name, in DOM order. */
+      const cardLabels = () =>
+        [...app.querySelectorAll(".limits-panel .limit-card")].map(
+          (c) => c.querySelector(".limit-label")?.textContent,
+        );
+      /** ...and just the ones the phone strip has open (`data-open`). */
+      const openCardLabels = () =>
+        [...app.querySelectorAll(".limits-panel .limit-card[data-open]")].map(
+          (c) => c.querySelector(".limit-label")?.textContent,
+        );
+      expect(labels()).toEqual(["Claude Code", "opencode"]);
+      // The active segment IS the state, and it is announced as well as styled.
+      expect(providerButtons()[0]!.className).toBe("active");
+      expect(providerButtons()[0]!.getAttribute("aria-pressed")).toBe("true");
+      expect(providerButtons()[1]!.getAttribute("aria-pressed")).toBe("false");
+
+      /**
+       * THE PANEL SET AND THE LAYOUT, as a comparable shape: the layout's rows in
+       * order, and inside each row the panels it holds, named by their heading.
+       *
+       * BY HEADING AND NOT BY DOM: a panel's INSIDES are exactly what the switch
+       * is allowed to change (that is what "re-points the data" means), so a
+       * comparison that descended into them could only ever fail. What must not
+       * move is which panels exist and which row each sits in. The splitter's own
+       * handle is dropped for the same reason `is-split` is below — it is the live
+       * panel's removal showing through, not a second change.
+       */
+      const shape = () =>
+        [...app.querySelectorAll<HTMLElement>(".layout > *")].map((row) => [
+          row.className.replace(" is-split", ""),
+          // A row that IS a panel (the limits block and the concurrency chart sit
+          // full width, straight in the layout) is a leaf: descending into it
+          // would compare the very insides the switch is allowed to re-point.
+          row.classList.contains("panel")
+            ? [row.querySelector("h2")?.textContent ?? row.className]
+            : [...row.children]
+                .filter((c) => !c.classList.contains("split-handle"))
+                .map((c) => c.querySelector("h2")?.textContent ?? c.className),
+        ]);
+      const claudeShape = shape();
+      // Baseline: the live panel is up, and it is inside the top row.
+      expect(app.querySelector(".live-panel")).not.toBeNull();
+      // ...and the FIRST paint's own default open card, which is the other end
+      // of the round-trip assertion at the bottom of this test.
+      expect(openCardLabels()).toEqual(["Weekly · all models"]);
+      expect(JSON.stringify(claudeShape)).toContain("Live sessions");
+
+      fetched.length = 0;
+      click(providerButtons()[1]!);
+      await settle(() => app.querySelector(".live-panel") === null);
+
+      // (1) EVERY provider-parameterised endpoint carried the new provider…
+      for (const path of [
+        "/api/summary",
+        "/api/projects",
+        "/api/models",
+        "/api/agents",
+        "/api/tags",
+        "/api/recent",
+        "/api/recent-series",
+        "/api/delegation",
+        "/api/concurrency",
+      ]) {
+        const asked = fetched.filter((u) => u.startsWith(path + "?"));
+        expect(asked.length).toBeGreaterThan(0);
+        // `/api/recent-series` is asked for TWICE — once for the overview chart
+        // (which follows the switch) and once for the weekly gauge's own curve
+        // (which never does). Both are checked, by name, below.
+        if (path !== "/api/recent-series") {
+          for (const u of asked) expect(u).toContain("provider=opencode");
+        }
+      }
+      // …and the two that must NOT: `/api/limits` is Claude-only unconditionally,
+      // and the weekly gauge's burn-up series is PINNED to Claude because it is
+      // the projection's measured input.
+      for (const u of fetched.filter((x) => x.startsWith("/api/limits"))) {
+        expect(u).not.toContain("provider=");
+      }
+      expect(fetched).toContain(
+        "/api/recent-series?window=weekly&bucket=60&provider=claude",
+      );
+      expect(
+        fetched.some(
+          (u) => u.startsWith("/api/recent-series?window=") && u.includes("provider=opencode"),
+        ),
+      ).toBe(true);
+
+      // (2) THE LIVE PANEL IS ABSENT, not empty. The registry behind `/api/live`
+      // is provider-blind, so left in place it would show CLAUDE sessions under an
+      // opencode heading.
+      expect(app.querySelector(".live-panel")).toBeNull();
+
+      // (3) THE THREE LIMIT CARDS READ `n/a`, keeping their slots and their names.
+      const cards = [...app.querySelectorAll(".limits-panel .limit-card")];
+      expect(cards.map((c) => c.querySelector(".limit-label")?.textContent)).toEqual([
+        "5-hour session",
+        "Fable 5 weekly",
+        "Weekly · all models",
+      ]);
+      for (const c of cards) expect(c.querySelector(".limit-pct")?.textContent).toBe("n/a");
+      // ...AND THE CALIBRATION HISTORY GETS THE SAME TREATMENT: the panel keeps
+      // its slot (the shape comparison below would catch its removal) and its
+      // body empties. It is a fit of CLAUDE's Fable weekly cap, so a table of
+      // rows here would be Claude dollars under a heading pointed elsewhere.
+      const hist = [...app.querySelectorAll<HTMLElement>(".layout > details.panel")].find(
+        (d) => d.querySelector("h2")?.textContent === "Fable weekly calibration history",
+      )!;
+      expect(hist).toBeDefined();
+      expect(hist.querySelector("table")).toBeNull();
+      expect(hist.querySelector("summary .muted")?.textContent).toBe("n/a");
+
+      // ...AND NOTHING ELSE MOVED: the same rows, holding the same panels, with
+      // "Live sessions" the ONE removal — a shape the layout already takes on a
+      // machine where every session has gone stale.
+      const openShape = shape();
+      expect(openShape).toEqual(
+        claudeShape.map(([cls, panels]) => [
+          cls,
+          (panels as string[]).filter((h) => h !== "Live sessions"),
+        ]),
+      );
+
+      // ACCEPTANCE ITEM 9, the caption. "Since reset" is one BUTTON label under
+      // both providers (three phone-width measurements in styles.ts are taken
+      // against that exact string), so the reset it means is named in the chart's
+      // note instead — and under opencode that is the 1st of the month.
+      click([...bar.querySelectorAll("button")].find((b) => b.textContent === "Since reset")!);
+      await settle(() => (app.querySelector(".series-note")?.textContent ?? "").includes("Since"));
+      const note = app.querySelector(".series-note")!.textContent ?? "";
+      expect(note).toContain("Since the 1st of the month");
+      // ...AND NO CLAUDE QUOTA IS DRAWN OVER THESE COLUMNS. `/api/limits` is
+      // fetched under both providers (it feeds the `n/a` panel), so without the
+      // gate in `renderSeriesPanel` the snapshot above puts Claude's weekly
+      // BUDGET on this chart: the cumulative "share of the weekly budget"
+      // overlay, its dotted even-burn companion, and the hover readout's
+      // denominator — over a month of opencode spend. The note names whichever
+      // line was drawn, so it is where the leak is visible.
+      expect(note).not.toContain("weekly");
+      expect(note).toContain("burn");
+      expect(app.querySelector(".series-cum")).toBeNull();
+      expect(app.querySelector(".series-even")).toBeNull();
+      // The heading form stays short, and still says which reset. TWO SPELLINGS
+      // OF IT, because they come from two functions: `overviewScopeLabel` heads
+      // the Model split panel, and `seriesWindowLabel` names the window in an
+      // empty state — the concurrency panel has no buckets in this fixture, so it
+      // is the one that renders. A mutation sweep found the second unpinned when
+      // only the first was asserted.
+      expect(app.textContent).toContain("Since the monthly reset");
+      expect(app.querySelector(".panel-concurrency, .layout")!.textContent).toContain(
+        "No activity in this window (since the monthly reset)",
+      );
+
+      // BACK, because a one-way switch is not a switch. The live panel returns and
+      // the limits panel goes back to its measured branch.
+      click(providerButtons()[0]!);
+      await settle(() => app.querySelector(".live-panel") !== null);
+      expect(app.querySelector(".live-panel")).not.toBeNull();
+      // THE MEASURED BRANCH, WITH ITS DEFAULT OPEN CARD — and this is the half
+      // the round trip could not see while the fixture carried no snapshot,
+      // because "no cards" was the shape on BOTH sides of the flip.
+      //
+      // `renderLimits` carries the phone strip's open set across a rebuild by
+      // reading it off the panel on screen (`carriedOpenCards`), and the
+      // `n/a` panel is the panel on screen at this moment. Three placeholder
+      // cards with no `data-open` answered an EMPTY-BUT-TRUTHY set, which took
+      // the carry branch and skipped the weekly-open default: on a phone, one
+      // flip out and back collapsed every card for the life of the tab.
+      expect(openCardLabels()).toEqual(["Weekly · all models"]);
+      // ...and they are the MEASURED cards, whose middle slot names the window
+      // it actually found ("this week") where the placeholder names the slot
+      // ("weekly") — which is a second reason the open set cannot simply be
+      // carried across the flip: the two branches do not agree on that card's
+      // identity, and `carriedOpenCards` keys on the label.
+      expect(cardLabels()).toEqual([
+        "5-hour session",
+        "Fable 5 this week",
+        "Weekly · all models",
+      ]);
+      expect(
+        app.querySelector(".limits-panel .limit-card:last-child .limit-pct")?.textContent,
+      ).toContain("40");
+      expect(app.querySelector(".series-note")!.textContent).toContain(
+        "Since the weekly limit reset",
+      );
+      // Put the window back for whatever runs next in this file.
+      click([...bar.querySelectorAll("button")].find((b) => b.textContent === "7d")!);
+      await settle(() => false);
+    } finally {
+      API["/api/limits"] = noSnapshot;
+    }
+  });
+
+  test("a host with no opencode rows is not offered the switch, and a stored pref for it falls back", async () => {
+    // THE MINI, PERMANENTLY. opencode lives on macpro by ruling and nothing
+    // rsyncs a non-Claude row, so on the dashboard host the switch was one click
+    // to an all-zero page that survived a reload with nothing on it saying why.
+    // `/api/summary` now reports which corpora the database actually holds — a
+    // fact about the machine, identical on both arms — and the control is drawn
+    // only where there is something to switch to.
+    const app = await mounted();
+    const bar = document.getElementById("hwindow")!;
+    // See the rotation test below on why this drives the real viewport rather
+    // than dispatching a synthetic event.
+    const setViewport = (width: number): void =>
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- happy-dom's own control surface
+      (window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } })
+        .happyDOM.setViewport({ width });
+    const segs = () => [...bar.querySelectorAll<HTMLElement>(".seg")];
+    const providerLabels = () =>
+      segs()
+        .flatMap((sg) => [...sg.querySelectorAll("button")].map((b) => b.textContent))
+        .filter((t) => t === "Claude Code" || t === "opencode");
+    // The fixture carries no `providersPresent` at all, which is the
+    // older-server case: the control is drawn, because hiding it on a host that
+    // does have two corpora is the worse mistake.
+    expect(providerLabels()).toEqual(["Claude Code", "opencode"]);
+
+    const prev = API["/api/summary"];
+    try {
+      API["/api/summary"] = {
+        ...(prev as Record<string, unknown>),
+        providersPresent: ["claude"],
+      };
+      tickFns.get(60_000)!();
+      await settle(() => providerLabels().length === 0);
+      expect(providerLabels()).toEqual([]);
+      // ...and the window scale and metric toggle are untouched: this removes a
+      // control, it does not rebuild the bar.
+      expect(segs().length).toBe(2);
+      expect(
+        [...segs()[1]!.querySelectorAll("button")].map((b) => b.textContent),
+      ).toEqual(["Cost", "Tokens"]);
+
+      // THE PHONE SHEET TOO, which is the other place the switch is reachable —
+      // and it is gated on the same `windowBarMount` flag, so a fix in one and
+      // not the other leaves the control alive on the device it is hardest to
+      // explain a zero page on.
+      setViewport(393);
+      await settle(() => bar.querySelector(".window-chip") !== null);
+      click(bar.querySelector<HTMLElement>(".window-chip")!);
+      const sheet = document.querySelector(".wpick")!;
+      expect(sheet.querySelector(".wpick-provider")).toBeNull();
+      expect(sheet.textContent).not.toContain("Data");
+      click(document.querySelector<HTMLElement>(".wpick-scrim")!);
+      setViewport(1400);
+      await settle(() => bar.querySelector(".window-chip") === null);
+
+      // ...AND A STORED PREFERENCE FOR THE ABSENT CORPUS FALLS BACK. Reached
+      // here the way it is reached in life — the rows go away while the page is
+      // pointed at them — since this block's `localStorage` throws by design and
+      // no pref can be seeded. `providersPresent` arrives WITH the batch that
+      // was already issued under the stale provider, so the fallback can only
+      // happen after it lands.
+      API["/api/summary"] = {
+        ...(prev as Record<string, unknown>),
+        providersPresent: ["claude", "opencode"],
+      };
+      tickFns.get(60_000)!();
+      await settle(() => providerLabels().length === 2);
+      click([...segs()[2]!.querySelectorAll("button")][1]!);
+      await settle(() => app.querySelector(".live-panel") === null);
+      expect(app.querySelector(".live-panel")).toBeNull(); // opencode is live
+
+      fetched.length = 0;
+      API["/api/summary"] = {
+        ...(prev as Record<string, unknown>),
+        providersPresent: ["claude"],
+      };
+      tickFns.get(60_000)!();
+      await settle(() => app.querySelector(".live-panel") !== null);
+      // Back on Claude — the panels, the requests, and the control that is now
+      // gone because there is nothing left to switch to.
+      expect(app.querySelector(".live-panel")).not.toBeNull();
+      expect(providerLabels()).toEqual([]);
+      expect(fetched.some((u) => u.startsWith("/api/projects?provider=claude"))).toBe(true);
+    } finally {
+      API["/api/summary"] = prev;
+      tickFns.get(60_000)!();
+      await settle(() => false);
+      await openOverviewAndClaude(app);
+    }
+  });
+
+  test("a repaint mid-flip never draws one provider's numbers under the other's chrome", async () => {
+    // `setOverviewProvider` assigns `overviewProvider` and persists it BEFORE
+    // awaiting the batch, and every panel renders off module state — so any
+    // synchronous repaint in that window (a Cost/Tokens click, an expand toggle,
+    // a hashchange, the 60s tick) drew the OLD corpus's numbers under the NEW
+    // corpus's chrome. `setOverviewWindow` nulls what it is about to replace for
+    // exactly this reason; this setter did not, and a FAILED batch left the page
+    // mixed indefinitely, since `renderRoute`'s `!summary || ...` guard sees a
+    // non-null payload and never refetches.
+    //
+    // Driven with the batch held open: the switch is clicked, `/api/summary`
+    // hangs, and Tokens is clicked underneath it.
+    const app = await mounted();
+    const realFetch = globalThis.fetch;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    // A DIFFERENT TOTAL PER PROVIDER, which is what makes "whose numbers are on
+    // screen" a question the DOM can answer. Query-keyed on the opencode side
+    // only, so every other test in this block keeps the fixture it had.
+    API["/api/summary?provider=opencode"] = {
+      ...(API["/api/summary"] as Record<string, unknown>),
+      allTime: { ...some, costUSD: 99.99 },
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/api/summary?provider=opencode")) await held;
+      return realFetch(input, init);
+    }) as typeof globalThis.fetch;
+    /**
+     * The header's "All time" figure — the ONE number on this page that is only
+     * ever the summary's. `$1.50` also appears in the projects table (a fixture
+     * the switch does not re-point here), so a whole-document text search would
+     * be answering about the wrong panel.
+     */
+    const headerAllTime = () =>
+      [...document.querySelectorAll(".hstat")]
+        .find((h) => h.querySelector(".label")?.textContent === "All time")
+        ?.querySelector(".val")?.textContent ?? null;
+    try {
+      // Claude's page, whole: its total on screen and its live panel up.
+      expect(headerAllTime()).toBe("$1.50");
+      expect(app.querySelector(".live-panel")).not.toBeNull();
+
+      const bar = document.getElementById("hwindow")!;
+      const seg = bar.querySelector<HTMLElement>(".seg:last-of-type")!;
+      click([...seg.querySelectorAll("button")][1]!); // → opencode, now in flight
+      // ...and a repaint underneath it, from a control that does not refetch.
+      click([...bar.querySelectorAll("button")].find((b) => b.textContent === "Tokens")!);
+      await settle(() => false);
+
+      // THE INVARIANT: whatever is on screen is ONE provider's. The chrome that
+      // moves with the switch is the live panel (suppressed under opencode) and
+      // the limits cards (`n/a`); the numbers are the header totals. Claude's
+      // $1.50 may only appear beside Claude's chrome.
+      const opencodeChrome = app.querySelector(".live-panel") === null;
+      const claudeNumbers = headerAllTime() === "$1.50";
+      expect([opencodeChrome, claudeNumbers]).not.toEqual([true, true]);
+
+      // ...and when the batch finally lands, the page is opencode's, whole.
+      release();
+      await settle(() => headerAllTime() === "$99.99");
+      expect(app.querySelector(".live-panel")).toBeNull();
+      expect(headerAllTime()).toBe("$99.99");
+    } finally {
+      release();
+      globalThis.fetch = realFetch;
+      delete API["/api/summary?provider=opencode"];
+      click(
+        [...document.getElementById("hwindow")!.querySelectorAll("button")].find(
+          (b) => b.textContent === "Cost",
+        )!,
+      );
+      await openOverviewAndClaude(app);
+    }
+  });
+
+  test("a flip whose batch FAILS leaves a usable page, and a switch that still switches", async () => {
+    // The other half of the bargain the test above pins. Nulling the held
+    // payloads before the batch is what keeps a mid-flip repaint honest, but on
+    // a FAILED batch it also armed `renderRoute`'s `!summary || …` guard, which
+    // called `loadOverview` again, which threw again — into `renderRoute`'s own
+    // catch, which clears the window bar and replaces the whole page with a
+    // one-line error. That is the dashboard gone, the switch with it, for as
+    // long as the failure lasts (the 60s poll is the next thing that could
+    // rebuild it) — and it is strictly worse than what the flip replaced: the
+    // window setter beside it has always kept the page and put the failure in
+    // the chart panel.
+    //
+    // So a failed flip is NOT a flip: the provider, the preference and the
+    // twelve payloads all go back, and the error is drawn inline.
+    const app = await mounted();
+    const realFetch = globalThis.fetch;
+    // Every opencode-scoped request, not just one: a batch that fails fails at
+    // the network, and `Promise.all` rejecting is the same either way.
+    let failing = true;
+    API["/api/summary?provider=opencode"] = {
+      ...(API["/api/summary"] as Record<string, unknown>),
+      allTime: { ...some, costUSD: 99.99 },
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (failing && String(input).includes("provider=opencode")) {
+        throw new Error("network is down");
+      }
+      return realFetch(input, init);
+    }) as typeof globalThis.fetch;
+    /** The header's "All time" figure — see the test above on why this one. */
+    const headerAllTime = () =>
+      [...document.querySelectorAll(".hstat")]
+        .find((h) => h.querySelector(".label")?.textContent === "All time")
+        ?.querySelector(".val")?.textContent ?? null;
+    const bar = document.getElementById("hwindow")!;
+    const providerButtons = () => [
+      ...bar.querySelectorAll<HTMLElement>(".seg:last-of-type button"),
+    ];
+    try {
+      expect(headerAllTime()).toBe("$1.50");
+      click(providerButtons()[1]!); // → opencode, which cannot load
+      await settle(() => app.querySelector(".warn") !== null);
+
+      // THE PAGE IS STILL A PAGE: the layout, the header totals and the live
+      // panel, not a bare error box.
+      expect(app.querySelector(".layout")).not.toBeNull();
+      expect(headerAllTime()).toBe("$1.50");
+      expect(app.querySelector(".live-panel")).not.toBeNull();
+      // ...the failure is said INSIDE a panel, which is what the window setter
+      // has always done...
+      expect(app.querySelector(".panel .warn")?.textContent).toContain("network is down");
+      // ...and the control is still there, still operable, and back on the
+      // provider whose numbers are on screen — a switch stuck on a corpus the
+      // page is not showing is the same lie the nulling exists to prevent.
+      expect(providerButtons().map((b) => b.textContent)).toEqual([
+        "Claude Code",
+        "opencode",
+      ]);
+      expect(providerButtons()[0]!.className).toBe("active");
+      expect(providerButtons()[0]!.getAttribute("aria-pressed")).toBe("true");
+
+      failing = false;
+      click(providerButtons()[1]!);
+      await settle(() => headerAllTime() === "$99.99");
+      expect(headerAllTime()).toBe("$99.99");
+      expect(app.querySelector(".live-panel")).toBeNull(); // opencode's chrome
+      expect(app.querySelector(".panel .warn")).toBeNull(); // and the error is gone
+    } finally {
+      failing = false;
+      globalThis.fetch = realFetch;
+      delete API["/api/summary?provider=opencode"];
+      await openOverviewAndClaude(app);
+    }
+  });
+
+  test("a stale provider preference falls back on a PROJECT page too, not only on the overview", async () => {
+    // The fallback fix round 1 added lives inside `loadOverview`, and
+    // `renderRoute` returns on the `#/project/…` branch well before it — so the
+    // page this is worst on was the one route it did not reach. A stored
+    // `opencode` on a host with no opencode rows, plus a deep link or a reload
+    // on a project page, gave an all-zero page with no control anywhere on it to
+    // undo the preference (the switch is drawn in the overview's header only).
+    // That is the exact state the fallback exists to make unreachable, so the
+    // project route asks the same question before it fetches anything.
+    const app = await mounted();
+    const bar = document.getElementById("hwindow")!;
+    const providerButtons = () => [
+      ...bar.querySelectorAll<HTMLElement>(".seg:last-of-type button"),
+    ];
+    // Both corpora present, so the flip below is legitimate when it happens…
+    API["/api/summary?provider=opencode"] = {
+      ...(API["/api/summary"] as Record<string, unknown>),
+      providersPresent: ["claude", "opencode"],
+    };
+    try {
+      click(providerButtons()[1]!);
+      await settle(() => app.querySelector(".live-panel") === null);
+      expect(providerButtons()[1]!.className).toBe("active");
+
+      // …and then the rows go away — the same way the overview's own test
+      // reaches this state, since `localStorage` throws in this block and no
+      // preference can be seeded directly. What is left is a live `opencode`
+      // preference that the next summary will refute.
+      API["/api/summary?provider=opencode"] = {
+        ...(API["/api/summary"] as Record<string, unknown>),
+        providersPresent: ["claude"],
+      };
+      fetched.length = 0;
+      location.hash = "#/project/" + encodeURIComponent(PROJECT);
+      window.dispatchEvent(new Event("hashchange"));
+      await settle(() => app.textContent!.includes("All projects"));
+
+      // THE QUESTION IS ASKED FIRST — one summary, under the preference being
+      // checked, which is the only request that may carry `opencode` here…
+      expect(fetched.filter((u) => u.startsWith("/api/summary?provider=opencode"))).toHaveLength(1);
+      // …and THE PAGE'S OWN FETCHES CARRY CLAUDE: the session list, its title
+      // upgrade, and the project list behind the tab badge.
+      const scoped = fetched.filter(
+        (u) => u.includes("provider=") && !u.startsWith("/api/summary?"),
+      );
+      expect(scoped.some((u) => u.startsWith("/api/sessions?"))).toBe(true);
+      for (const u of scoped) expect(u).toContain("provider=claude");
+
+      // ...and the preference really moved, not just this one page's query:
+      // back on the overview the switch is on Claude without anyone clicking it,
+      // over a page that was REFETCHED — the twelve payloads the refuted corpus
+      // left behind go with it, or the overview would paint opencode's numbers
+      // under Claude's switch (and `renderDetail` would have reused its project
+      // list for the tab badge).
+      fetched.length = 0;
+      location.hash = "";
+      window.dispatchEvent(new Event("hashchange"));
+      await settle(() => document.querySelector(".layout") !== null);
+      expect(providerButtons()[0]!.className).toBe("active");
+      expect(fetched.some((u) => u.startsWith("/api/projects?provider=claude"))).toBe(true);
+    } finally {
+      delete API["/api/summary?provider=opencode"];
+      await openOverviewAndClaude(app);
+    }
+  });
+
+  test("a project-route probe that lands after a newer route changes nothing", async () => {
+    // `renderRoute`'s `if (token !== routeReq) return` sits AFTER the awaited
+    // `reconcileProviderPref`, so it could only discard a PAGE — never a
+    // mutation that had already happened. Interleave a slow probe with a
+    // navigation and the fallback fired on behalf of a route nobody was on:
+    // the overview repainted under `opencode`, the superseded probe then
+    // resolved against a claude-only `providersPresent` and moved
+    // `overviewProvider` and the stored preference to `claude` underneath it,
+    // and dropped the twelve payloads on the way out. Nothing repainted, so the
+    // switch still read `opencode` — and clicking `Claude Code` hit
+    // `setOverviewProvider`'s `p === overviewProvider` and returned. The switch
+    // was DEAD until a reload, and the reload silently changed corpus.
+    //
+    // So the staleness check lives INSIDE `reconcileProviderPref`, ahead of
+    // every mutation: one call site cannot be the place it is spelled, because
+    // the window between the await and the caller's guard is exactly where the
+    // damage happens.
+    const app = await mounted();
+    const bar = document.getElementById("hwindow")!;
+    const providerButtons = () => [
+      ...bar.querySelectorAll<HTMLElement>(".seg:last-of-type button"),
+    ];
+    /** The header's "All time" figure — see the mid-flip test on why this one. */
+    const headerAllTime = () =>
+      [...document.querySelectorAll(".hstat")]
+        .find((h) => h.querySelector(".label")?.textContent === "All time")
+        ?.querySelector(".val")?.textContent ?? null;
+    const opencodeSummary = (present: string[]): Record<string, unknown> => ({
+      ...(API["/api/summary"] as Record<string, unknown>),
+      allTime: { ...some, costUSD: 99.99 },
+      providersPresent: present,
+    });
+    API["/api/summary?provider=opencode"] = opencodeSummary(["claude", "opencode"]);
+    const realFetch = globalThis.fetch;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    try {
+      // Both corpora present, so this flip is legitimate and the page it paints
+      // is opencode's whole: its own total, and no live panel.
+      click(providerButtons()[1]!);
+      await settle(() => headerAllTime() === "$99.99");
+      expect(app.querySelector(".live-panel")).toBeNull();
+
+      // EXACTLY ONE request held — the project route's probe. Anything the
+      // overview needs afterwards has to be let through, or there is no newer
+      // route for the probe to be superseded BY.
+      let probeIssued = false;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (!probeIssued && String(input).includes("/api/summary?provider=opencode")) {
+          probeIssued = true;
+          await gate;
+        }
+        return realFetch(input, init);
+      }) as typeof globalThis.fetch;
+
+      location.hash = "#/project/" + encodeURIComponent(PROJECT);
+      window.dispatchEvent(new Event("hashchange"));
+      // The detail branch empties the header stats before it awaits the probe,
+      // which is what makes "this route got as far as the probe" observable.
+      await settle(() => probeIssued && headerAllTime() === null);
+      expect(probeIssued).toBe(true);
+      expect(headerAllTime()).toBeNull();
+
+      // ...and the reader goes back to the overview before the probe answers.
+      // DRAINED to quiescence before the release, and this is not belt-and-braces:
+      // happy-dom dispatches its OWN `hashchange` for each assignment above on a
+      // later task, so without the drain two more overview renders arrive after
+      // the release and repaint whatever the probe did to module state — which
+      // would let this test pass on the strength of a repaint rather than on the
+      // guard. Quiet here means the next paint can only be one this test asks for.
+      location.hash = "";
+      window.dispatchEvent(new Event("hashchange"));
+      await settle(() => false);
+      expect(headerAllTime()).toBe("$99.99"); // opencode's page, repainted
+      expect(providerButtons()[1]!.className).toBe("active");
+
+      // What the stale probe is about to report: opencode is gone. Set now
+      // because the stub builds its body when it finally runs, at release.
+      API["/api/summary?provider=opencode"] = opencodeSummary(["claude"]);
+      release();
+      await settle(() => false);
+
+      // NOTHING MOVED. The page is still opencode's and so is the switch — the
+      // probe belonged to a route that no longer owns anything.
+      //
+      // These three are PRECONDITIONS, not the pin: they hold under the unfixed
+      // code too, because the silent write repaints nothing. They are here to
+      // stop the click below passing vacuously — on a page that had already gone
+      // back to Claude, `.live-panel` would be up before anyone clicked.
+      expect(headerAllTime()).toBe("$99.99");
+      expect(app.querySelector(".live-panel")).toBeNull();
+      expect(providerButtons()[1]!.className).toBe("active");
+      // ...and the switch still SWITCHES, which is the half a silent write to
+      // `overviewProvider` takes away: `setOverviewProvider` returns early when
+      // the click names the provider module state already claims.
+      click(providerButtons()[0]!);
+      await settle(() => app.querySelector(".live-panel") !== null);
+      expect(app.querySelector(".live-panel")).not.toBeNull();
+      expect(headerAllTime()).toBe("$1.50");
+      expect(providerButtons()[0]!.className).toBe("active");
+    } finally {
+      release();
+      globalThis.fetch = realFetch;
+      delete API["/api/summary?provider=opencode"];
+      await openOverviewAndClaude(app);
+    }
+  });
+
+  test("the project page's title upgrade carries the provider, and is memoized by it", async () => {
+    // `/api/session-titles` upgrades the rows `/api/sessions` just listed, and
+    // both are now scoped — so the fetch has to carry the active provider, and
+    // the memo that fires it at most once per project has to be keyed by the
+    // provider too. Keyed by the project alone it said "already fetched" about
+    // the OTHER corpus's list: flip the switch, reopen the same project, and the
+    // upgrade never runs again for the life of the tab.
+    const app = await mounted();
+    const prevSessions = API["/api/sessions"];
+    API["/api/sessions"] = {
+      sessions: [
+        {
+          ...zeros,
+          sessionId: SESSION,
+          project: PROJECT,
+          lastActivity: NOW,
+          firstActivity: NOW,
+          hosts: ["mini"],
+          title: "short",
+        },
+      ],
+    };
+    API["/api/session-titles"] = { project: PROJECT, titles: {} };
+    const titleCalls = () => fetched.filter((u) => u.startsWith("/api/session-titles"));
+    try {
+      const openProject = async () => {
+        location.hash = "#/project/" + encodeURIComponent(PROJECT);
+        window.dispatchEvent(new Event("hashchange"));
+        await settle(() => app.textContent!.includes("All projects"));
+      };
+      const openOverview = async () => {
+        location.hash = "";
+        window.dispatchEvent(new Event("hashchange"));
+        await settle(() => document.querySelector(".layout") !== null);
+      };
+
+      fetched.length = 0;
+      await openProject();
+      await settle(() => titleCalls().length > 0);
+      expect(titleCalls()).toHaveLength(1);
+      expect(titleCalls()[0]).toContain("provider=claude");
+
+      // The memo still holds WITHIN a provider: leaving and coming back does not
+      // pay for the head scan again.
+      await openOverview();
+      await openProject();
+      await settle(() => false);
+      expect(titleCalls()).toHaveLength(1);
+
+      // ...and it does NOT hold across the switch.
+      await openOverview();
+      const bar = document.getElementById("hwindow")!;
+      const seg = bar.querySelector<HTMLElement>(".seg:last-of-type")!;
+      click([...seg.querySelectorAll("button")][1]!);
+      await settle(() => app.querySelector(".live-panel") === null);
+      await openProject();
+      await settle(() => titleCalls().length > 1);
+      expect(titleCalls()).toHaveLength(2);
+      expect(titleCalls()[1]).toContain("provider=opencode");
+    } finally {
+      API["/api/sessions"] = prevSessions;
+      delete API["/api/session-titles"];
+      // Back to Claude and to the overview for whatever runs next in this file.
+      await openOverviewAndClaude(app);
+    }
+  });
+
   test("at phone width the window scale is a chip and a picker (the campaign's PR 5)", async () => {
     // ELEVEN STOPS IS A MENU, NOT A TOOLBAR at 393px — the scale measured 475px
     // of content in a 367px box, so seven of its options were reachable only by
@@ -5238,7 +6048,8 @@ describe("the client's entry seam", () => {
       // THE DESKTOP ARM FIRST, on the same mounted page: eleven buttons in a
       // segment, the active one named. A phone arm that silently ran wide would
       // pass everything below it and this is what makes that impossible.
-      expect(bar.querySelectorAll(".seg button").length).toBe(13); // 11 stops + Cost/Tokens
+      // 11 stops + Cost/Tokens + the two-segment provider switch.
+      expect(bar.querySelectorAll(".seg button").length).toBe(15);
       expect(bar.querySelector(".window-chip")).toBeNull();
 
       // The crossing itself repaints the bar — the listener `mount()` installs,
@@ -5258,8 +6069,21 @@ describe("the client's entry seam", () => {
       const sheet = document.querySelector<HTMLElement>(".wpick")!;
       expect(sheet).not.toBeNull();
       expect(chip.getAttribute("aria-expanded")).toBe("true");
+      // THE DIALOG'S OWN NAME, which is the only thing a screen reader hears
+      // when it opens. It is no longer a window picker — the sheet carries the
+      // window stops, "Show" (Cost/Tokens) and "Data" (the provider switch) —
+      // and "Activity window" announced two of those three as something they
+      // are not. The section that IS the activity window keeps that heading in
+      // its own row.
+      expect(sheet.getAttribute("aria-label")).toBe("View options");
       expect(sheet.querySelectorAll(".wpick-list button").length).toBe(11);
-      expect(sheet.querySelectorAll(".wpick-metric button").length).toBe(2);
+      // Four sheet segments now: Cost/Tokens plus the two-segment provider
+      // switch, which reuses ".wpick-metric"'s sizing and adds
+      // ".wpick-provider" to stay distinguishable.
+      expect(sheet.querySelectorAll(".wpick-metric button").length).toBe(4);
+      expect(
+        [...sheet.querySelectorAll(".wpick-provider button")].map((b) => b.textContent),
+      ).toEqual(["Claude Code", "opencode"]);
       // `button.active` MEANS ONE THING ON THIS PAGE — the desktop scale, the
       // tab strip and this sheet all say "on" that way, which is also what the
       // pin at the top of this block reads.
@@ -5292,7 +6116,7 @@ describe("the client's entry seam", () => {
       // Back to the desktop: the scale returns, and the picker cannot be left
       // hanging over a page whose chip no longer exists.
       setViewport(1024);
-      expect(bar.querySelectorAll(".seg button").length).toBe(13);
+      expect(bar.querySelectorAll(".seg button").length).toBe(15);
       expect(document.querySelector(".wpick")).toBeNull();
       expect(app.querySelector(".layout")).not.toBeNull(); // the page is still the page
     } finally {
@@ -6590,6 +7414,47 @@ describe("quiet hours reach the charts from the payload", () => {
     // The note is a reading of what was drawn, so it moves with the bands.
     expect(panel.querySelector(".series-note")!.textContent).toContain("hours you rarely work");
     expect(bare.querySelector(".series-note")!.textContent).not.toContain("hours you rarely work");
+  });
+
+  test("the weekly pace line is Claude's quota, and is not drawn under another provider", () => {
+    // THE SECOND HALF OF THE QUOTA GATE, and the one the acceptance test's own
+    // window cannot reach. Above a 7-day span there is no weekly BUDGET to
+    // overlay (`weeklyBudgetFor` returns null past `WEEK_MINUTES`), so the panel
+    // falls through to the burn line and puts `sevenDay.pace`'s allowance on it
+    // as a reference — and opencode's "Since reset" IS that span: month-to-date,
+    // 44,640 minutes at the end of a long month. Left ungated, a chart of
+    // opencode spend carried a line reading "weekly pace $10.00/h" off Claude's
+    // account-wide quota.
+    // 60-min buckets against a month-wide `windowMinutes`: the two are
+    // independent here, and the narrow bucket is deliberate — the night shading
+    // asserted at the bottom is off above 12h buckets
+    // (`DARK_SHADING_MAX_BUCKET_MINUTES`), and one fixture through all four
+    // renders is worth more than realism about a column width nothing under
+    // test reads.
+    const s = series(60);
+    s.windowMinutes = 44_640;
+    const label = (n: HTMLElement) => n.querySelector(".series-pace-lbl")?.textContent ?? null;
+    const claude = client.renderSeriesPanel(s, gatedLimits(), {
+      provider: "claude",
+    }) as HTMLElement;
+    const opencode = client.renderSeriesPanel(s, gatedLimits(), {
+      provider: "opencode",
+    }) as HTMLElement;
+    expect(label(claude)).toBe("weekly pace $10.00/h");
+    expect(claude.querySelector(".series-pace")).not.toBeNull();
+    expect(label(opencode)).toBeNull();
+    expect(opencode.querySelector(".series-pace")).toBeNull();
+
+    // ...AND THE NIGHT SHADING IS NOT GATED WITH IT, which is the difference
+    // between this fix and the one-character version of it (passing `null` for
+    // the whole payload at the call site). `quietHours` is four weeks of when
+    // this machine is idle — the human's sleep, not a quota — and it reads the
+    // same whichever corpus the columns count. Without it a flat overnight
+    // stretch of opencode columns reads as a stall.
+    const shaded = client.renderSeriesPanel(s, gatedLimits([NIGHT]), {
+      provider: "opencode",
+    }) as HTMLElement;
+    expect(bands(shaded)).toBeGreaterThan(0);
   });
 
   test("the by-model axis tops out a step above its columns, not a rung above", () => {
@@ -8626,8 +9491,11 @@ describe("the five-hour card's series URL and window match", () => {
 
   const HOUR = 3_600_000;
   const FIVE_HOUR_SEC = 5 * 3600;
-  const BUCKET = "/api/recent-series?window=fivehour&bucket=15";
-  const LADDER = "/api/recent-series?window=fivehour";
+  // Both carry `provider=claude` since the provider switch landed: the 5-hour
+  // card reads a Claude quota whichever corpus the overview is pointed at, so
+  // its curve is pinned rather than following the switch.
+  const BUCKET = "/api/recent-series?window=fivehour&bucket=15&provider=claude";
+  const LADDER = "/api/recent-series?window=fivehour&provider=claude";
 
   /** A `Limits` stub carrying nothing but the countdown the URL depends on. */
   const withResetIn = (seconds: number) =>

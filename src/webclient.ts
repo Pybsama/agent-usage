@@ -154,6 +154,18 @@ import { renderPipelinePage } from "./pipelineview";
 // The PLANS page, on exactly the same terms — one route branch and the guard.
 import { renderPlansPage } from "./plansview";
 import { readPref, writePref } from "./pref";
+// The provider switch's vocabulary. A VALUE import, and legal precisely because
+// `providers.ts` is a leaf with no imports of its own — the ban one import below
+// is on value-importing `store.ts`, which is what would drag `bun:sqlite` in.
+import {
+  DEFAULT_PROVIDER,
+  isProvider,
+  PROVIDER_LABELS,
+  PROVIDER_RESET_CAPTION,
+  PROVIDER_RESET_PHRASE,
+  PROVIDERS,
+  type Provider,
+} from "./providers";
 import { attachRowResizer, isRowResizing, rowHeightNow, seriesChartHeight } from "./rowheight";
 import { attachSplitter, detachSplitter, isSplitDragging, readSplit } from "./split";
 // The SEARCH PALETTE, on the same terms as the sheet and the live panel: its own
@@ -481,6 +493,16 @@ interface Summary {
   thisWeek: Totals;
   thisMonth: Totals;
   unknownModel: { model: string; tokens: number }[];
+  /**
+   * Which of the known providers this database holds rows for, in vocabulary
+   * order — a fact about the MACHINE, identical on both arms of the switch.
+   *
+   * OPTIONAL, and the absent case means "assume both": a cached `app.js` against
+   * a server older than the field would otherwise hide the switch on the very
+   * host that has two corpora, which is a worse failure than offering it on a
+   * host with one. See `providerSwitchAvailable`.
+   */
+  providersPresent?: string[];
 }
 
 // The five nodes the shell's HTML provides (see INDEX_HTML in server.ts), bound
@@ -589,6 +611,27 @@ function renderHeader(s: Summary): HTMLElement {
 
 // --- Realtime usage limits: the state-bound half ------------------------------
 //
+/**
+ * THE THREE CARDS' LABELS, in the order the grid draws them, spelled ONCE.
+ *
+ * They are built in two places now — the measured cards below, and the `n/a`
+ * placeholders `renderLimits` draws under a provider with no quota to report —
+ * and the switch's own acceptance rule is that flipping it changes what a panel
+ * COUNTS and never which panels there are. Two independent lists of these
+ * strings is exactly how a "Weekly · all models" would quietly become a
+ * "Weekly" on one of the two paths.
+ *
+ * `[1]` is the Fable card's ESTIMATE label. Its bootstrap branch (no estimate
+ * yet, so nothing to be a percentage of) says "Fable 5 this week" instead and
+ * keeps its own literal — that branch only ever appears with real data behind
+ * it, which is the one state the placeholders are not standing in for.
+ */
+const LIMIT_CARD_LABELS = [
+  "5-hour session",
+  "Fable 5 weekly",
+  "Weekly · all models",
+] as const;
+
 // The cards, the pacing prose and the burn-up chart live in `limitspanel.ts`.
 // What is left here is four functions, and only ONE of them is pinned here by
 // the language: `submitCalibration` ASSIGNS `limits`, `weeklySeries`,
@@ -697,7 +740,7 @@ function fableCard(
   const legend = chart ? whenLegend(chart.marks) : null;
   if (est) {
     card = limitCard({
-      label: "Fable 5 weekly",
+      label: LIMIT_CARD_LABELS[1],
       corner: cal,
       usedPct: est.estimatedUsedPercentage,
       approx: true,
@@ -1214,12 +1257,33 @@ const cardLabel = (card: Element): string =>
  * carry branch, and leaves the whole strip collapsed when the snapshot lands a
  * minute later. Measured against the real `renderLimits`: `[]` where a first
  * paint gives `["Weekly · all models"]`.
+ *
+ * A PANEL OF PLACEHOLDERS IS NOT ONE EITHER, which is the same rule one case
+ * wider and the reason the selector below carries a `:not()`. The provider
+ * switch's `n/a` branch keeps the three slots and fills them with `usedPct:
+ * null` cards (`LIMIT_CARD_NA_CLASS`) that hold nothing to open and take no
+ * taps — so they never carry `data-open`, and reading them as a touched strip
+ * answers the same empty-but-truthy set the zero-card panel used to. Executed
+ * repro before the `:not()`: a first Claude paint gives `["Weekly · all
+ * models"]`, flipping to opencode and back gives `[]` — every card collapsed,
+ * on a phone, for the life of the tab and through every 60s refresh.
  */
 function carriedOpenCards(): Set<string> | null {
   const prev = document.querySelector(".limits-panel");
-  if (!prev?.querySelector(".limit-card")) return null;
+  if (!prev?.querySelector(`.limit-card:not(.${LIMIT_CARD_NA_CLASS})`)) return null;
   return new Set([...prev.querySelectorAll(".limit-card[data-open]")].map(cardLabel));
 }
+
+/**
+ * The marker on a limit card that is a SLOT rather than a reading — the three
+ * the provider switch's `n/a` branch draws.
+ *
+ * A MARKER, NOT A STYLE HOOK: `styles.ts` has no rule for it and must not grow
+ * one, or the class would start doing two jobs and a cosmetic tweak could
+ * silently change which panels the open-state carry believes in. Its one reader
+ * is `carriedOpenCards` above.
+ */
+const LIMIT_CARD_NA_CLASS = "limit-card-na";
 
 /**
  * THE CODEX CARD'S SWITCH (`localStorage`, through `pref.ts`).
@@ -1296,10 +1360,59 @@ export function setCodexCard(on: boolean): void {
 export function renderLimits(
   l: Limits,
   series: RecentModelSeries | null = weeklySeries,
+  /**
+   * The active provider, injectable on the same terms `series` is — the default
+   * is the module's own, so every caller in the bundle reads as it did.
+   */
+  provider: Provider = overviewProvider,
 ): HTMLElement {
   const wrap = el("div", { class: "panel limits-panel" });
   const head = el("div", { class: "limits-head" });
   head.append(el("h2", {}, "Usage limits"));
+
+  // THREE `n/a` CARDS, AND NO INVENTED QUOTA. `/api/limits` is Claude-only and
+  // unconditionally so — the payload in `l` is the status line's own
+  // `rate_limits` blob, an account-wide Claude figure with no counterpart for
+  // another provider. The subscription behind opencode's rows meters premium
+  // REQUESTS rather than dollars or tokens, so there is no number on this
+  // machine that could honestly fill these bars, and a panel that quietly kept
+  // showing Claude's percentages under an opencode heading would be read as
+  // opencode's.
+  //
+  // THE PANEL AND ITS THREE SLOTS STAY, which is the switch's own rule: what a
+  // panel COUNTS may change, the panel set may not. `limitCard`'s `usedPct:
+  // null` body is the shape that already existed for "this window is missing
+  // from the snapshot" (see its doc), so the cards keep their grid slot and the
+  // row below them does not move up.
+  //
+  // NO SNAPSHOT META AND NO CODEX SWITCH in this branch: both describe a Claude
+  // status-line capture, and a stale badge over three `n/a`s would be a claim
+  // about the freshness of nothing.
+  if (provider !== DEFAULT_PROVIDER) {
+    wrap.append(head);
+    const cards = el("div", { class: "limit-cards" });
+    for (const label of LIMIT_CARD_LABELS) {
+      const card = limitCard({ label, usedPct: null });
+      // WHAT THE PHONE STRIP MUST NOT MISTAKE THIS FOR — see
+      // `LIMIT_CARD_NA_CLASS` and `carriedOpenCards`. These three hold a label
+      // and the word `n/a`: nothing the collapsed state hides, so they get no
+      // chevron, take no taps and never carry `data-open`. Without the marker
+      // the next Claude paint read them as a strip the reader had closed.
+      card.classList.add(LIMIT_CARD_NA_CLASS);
+      cards.append(card);
+    }
+    wrap.append(
+      cards,
+      el(
+        "div",
+        { class: "muted" },
+        `Usage limits are Claude Code's own quota, read from the status line. ` +
+          `There is no equivalent figure for ${PROVIDER_LABELS[provider]}, so ` +
+          `nothing is reported rather than something estimated.`,
+      ),
+    );
+    return wrap;
+  }
 
   const s = l.snapshot;
   if (s) {
@@ -1476,14 +1589,14 @@ export function renderLimits(
   // Held rather than appended inline: the phone strip opens this card by name
   // below, and the name has to survive a fourth column being appended after it.
   const weeklyCard = windowCard(
-    "Weekly · all models",
+    LIMIT_CARD_LABELS[2],
     weekly,
     weeklyChart?.node ?? null,
     weeklyChart ? whenLegend(weeklyChart.marks) : null,
   );
   cards.append(
     windowCard(
-      "5-hour session",
+      LIMIT_CARD_LABELS[0],
       five,
       fiveChart?.node ?? null,
       fiveChart ? whenLegend(fiveChart.marks) : null,
@@ -1660,6 +1773,70 @@ function loadOverviewMetric(): OverviewMetric {
 let overviewMetric: OverviewMetric = loadOverviewMetric();
 
 /**
+ * WHICH CORPUS THE PAGE IS POINTED AT — the header's `Claude Code / opencode`
+ * switch, stored the same way the window and the metric are.
+ *
+ * A PREFERENCE AND NOT A URL. It is the same kind of choice as the other two:
+ * something a reader sets once for how they read this dashboard, not something
+ * a link is about. Every route on this page is `#/project/…`-shaped, and a
+ * provider in the hash would make two spellings of every one of them.
+ *
+ * THROUGH `readPref`, at module scope, which is the one thing this must not get
+ * wrong: an unguarded `localStorage` read here is not a preference that failed
+ * to load, it is the client module failing to evaluate and a blank page. See
+ * `pref.ts`'s header for the three that used to be.
+ *
+ * AN UNKNOWN STORED VALUE FALLS BACK rather than being trusted: `isProvider` is
+ * the same check the routes apply, so a stale or hand-edited key cannot put the
+ * page into a state that 400s every request it makes.
+ */
+/**
+ * IS THERE A SECOND CORPUS ON THIS MACHINE — the question that decides whether
+ * the switch is drawn at all.
+ *
+ * Answered off `/api/summary`'s `providersPresent`, which is a fact about the
+ * database rather than about the provider the request asked for. On a host with
+ * no opencode rows — the mini, permanently, since opencode lives on macpro by
+ * ruling and nothing rsyncs a non-Claude row — the control was one click to a
+ * dashboard of zeroes that survived a reload, with nothing on the page saying
+ * why. Not offering it is the honest shape: there is nothing to switch to.
+ *
+ * ABSENT MEANS AVAILABLE, deliberately (see `Summary.providersPresent`): a
+ * client newer than nothing, or older than the field, must not hide the control
+ * on a host that does have two corpora.
+ *
+ * NOT A CACHE AND NOT A SECOND SOURCE OF TRUTH: it reads the payload the page is
+ * currently rendering, so a corpus that appears (or is deleted) reaches the
+ * control on the next 60s refresh with no invalidation of its own.
+ */
+function providerSwitchAvailable(): boolean {
+  const present = summary?.providersPresent;
+  if (!present) return true;
+  return PROVIDERS.some((p) => p !== DEFAULT_PROVIDER && present.includes(p));
+}
+
+const OVERVIEW_PROVIDER_KEY = "overviewProvider";
+function loadOverviewProvider(): Provider {
+  const v = readPref(OVERVIEW_PROVIDER_KEY);
+  return v !== null && isProvider(v) ? v : DEFAULT_PROVIDER;
+}
+let overviewProvider: Provider = loadOverviewProvider();
+
+/**
+ * The `provider=…` query pair, without a leading `?` or `&` — the caller writes
+ * whichever separator its URL needs.
+ *
+ * SPELLED AT EVERY CALL rather than folded into `getJSON`, and that is the whole
+ * design of this switch: the endpoints it does NOT re-point — `/api/limits`,
+ * `/api/limits/calibration`, the two gauge burn-up series — are Claude-only on
+ * purpose, and a default that reached every request would have made those four
+ * silent exceptions instead of visible ones.
+ */
+function providerQuery(): string {
+  return `provider=${overviewProvider}`;
+}
+
+/**
  * Set by the project page while it is on screen (see `renderDetail`), null on
  * every other route.
  *
@@ -1704,8 +1881,31 @@ function windowLabel(min: number): string {
 /**
  * A window as a scope phrase, in the two grammars the panels need: a heading
  * ("Last 6 hours") and a sentence tail ("in the last 6 hours"). "Since reset" is
- * open-ended — server-anchored to the weekly limit reset — so it reads
+ * open-ended — server-anchored to the active provider's own reset — so it reads
  * differently from the fixed rolling windows.
+ *
+ * WHICH RESET IS THE PROVIDER'S, and that is why the "Since reset" branch reads
+ * `PROVIDER_RESET_PHRASE` instead of the words "the weekly reset" it used to
+ * carry: `resolveWindow` resolves `?window=weekly` to the weekly limit reset
+ * under Claude and to local midnight on the 1st under opencode, and a heading
+ * that said "weekly" over a month-to-date column would be the switch's one
+ * genuinely misleading label. The BUTTON keeps saying "Since reset" — three
+ * phone-width measurements in `styles.ts` are taken against that exact string —
+ * which is what makes naming the reset here load-bearing rather than decorative.
+ *
+ * The provider is read GLOBALLY here while `win` is a parameter, and the
+ * asymmetry rests on the SETTER rather than on this function: a provider flip
+ * nulls every held payload before its first await (`setOverviewProvider`), so
+ * `renderRoute`'s guard refuses to paint until a whole batch of the new
+ * corpus is in hand and there is no in-flight state for a global read to be
+ * wrong in. `win` needs the parameter because `setOverviewWindow` does NOT do
+ * that on the overview — it replaces four payloads in place, and a repaint
+ * while they are in flight is exactly the state the parameter exists for.
+ *
+ * An earlier version of this comment claimed the absence of that state as a
+ * property of "the whole batch is refetched together", which was false as
+ * written: the batch was refetched, but the OLD payloads stayed on the module
+ * until it landed, and a repaint in between drew them under this label.
  *
  * `win` defaults to the live selection, but any panel labelling data it is
  * HOLDING must pass the window that data was fetched for: the global moves the
@@ -1715,10 +1915,14 @@ function windowLabel(min: number): string {
  * construction rather than by two copies of the same strings.
  */
 function overviewScopeLabel(win: number | "weekly" = overviewWindow): string {
-  return win === "weekly" ? "Since the weekly reset" : `Last ${windowLabel(win)}`;
+  return win === "weekly"
+    ? `Since ${PROVIDER_RESET_PHRASE[overviewProvider]}`
+    : `Last ${windowLabel(win)}`;
 }
 function overviewScopeTail(win: number | "weekly" = overviewWindow): string {
-  return win === "weekly" ? "since the weekly reset" : `in the last ${windowLabel(win)}`;
+  return win === "weekly"
+    ? `since ${PROVIDER_RESET_PHRASE[overviewProvider]}`
+    : `in the last ${windowLabel(win)}`;
 }
 
 /** A recent-usage row: a real project, or the folded scratchpad aggregate. */
@@ -1899,9 +2103,25 @@ function seriesWindowLabel(): string {
   // Same phrasing as `overviewScopeLabel` — the project tab's Stats heading and
   // this note can sit on the same panel, and two spellings of one window read as
   // two different windows.
-  if (overviewWindow === "weekly") return "Since the weekly reset";
+  if (overviewWindow === "weekly") return `Since ${PROVIDER_RESET_PHRASE[overviewProvider]}`;
   const w = OVERVIEW_WINDOWS.find((w) => w.min === overviewWindow);
   return w ? `Last ${w.text}` : "Last 7d";
+}
+
+/**
+ * The same label for a CAPTION, where "Since reset" gets to say which reset.
+ *
+ * The by-model chart is the panel a reader interprets a shape off, so its note
+ * is the one place worth spending a clause on the span's left edge — and under
+ * the switch the two providers' left edges are a Monday-ish boundary and the 1st
+ * of the month. Everywhere else (headings, empty states) keeps
+ * `seriesWindowLabel`'s short form: a heading long enough to explain itself is a
+ * heading nobody reads.
+ */
+function seriesCaptionLabel(): string {
+  return overviewWindow === "weekly"
+    ? PROVIDER_RESET_CAPTION[overviewProvider]
+    : seriesWindowLabel();
 }
 
 // The marks the two charts below paint IN COMMON — `bucketTimeLabel`, the day
@@ -1961,6 +2181,14 @@ export function renderSeriesPanel(
     fillTo?: () => number | undefined;
     fraction?: number;
     gaps?: number;
+    /**
+     * The active provider, injectable on the same terms `renderLimits`' third
+     * parameter is — the default is the module's own, so every caller in the
+     * bundle reads as it did. It gates the QUOTA CHROME below (`quotaLim`), and
+     * it is injectable for the same reason that one is: the gate has to be
+     * reachable by a test that is not driving the whole page through a flip.
+     */
+    provider?: Provider;
   } = {},
 ): HTMLElement {
   const panel = el("div", { class: "panel" });
@@ -2261,10 +2489,31 @@ export function renderSeriesPanel(
   const fmtRate = (v: number) =>
     overviewMetric === "cost" ? `${formatUsd(v)}/h` : `${formatTokens(v)} tok/h`;
 
+  // THE QUOTA CHROME'S OWN COPY OF THE PAYLOAD, and the ONE gate between this
+  // chart and the provider switch.
+  //
+  // `/api/limits` is Claude-only unconditionally (`loadOverview` does not even
+  // send `?provider=`), so under another provider `lim` is a CLAUDE quota beside
+  // columns that count something else. Everything downstream of this line is
+  // that quota: the cumulative "share of the weekly budget" overlay and its
+  // dotted even-burn companion, the hover readout's `budget` denominator (which
+  // reads `overlay`), and — in the fallback branch — the "weekly pace $X/h"
+  // reference line, which is the same allowance one window wider. Two rungs of
+  // the window scale reach each: a span of ≤7 d gets the overlay, anything
+  // wider (opencode's month-to-date "Since reset" included) gets the pace line.
+  //
+  // NOT gated at the call site by passing `null`, which would have been one
+  // character: `lim.quietHours` is read ~150 lines above for the night shading,
+  // and that is not a quota. It is four weeks of this machine's own hourly
+  // activity — when the human is asleep — and it reads the same whichever corpus
+  // the columns are counting. Gating the whole payload would have dropped it and
+  // made a flat overnight stretch read as a stall.
+  const provider = opts.provider ?? overviewProvider;
+  const quotaLim = provider === DEFAULT_PROVIDER ? lim : null;
   // Budget (Cost → `costBudgetUSD`, Tokens → `tokenBudget`, matching
   // `colTotals`' units), the gauge's printed integer, the reset and the week's
   // EFFECTIVE start — one seam, testable, one null check here.
-  const overlay = weeklyOverlayFor(lim, overviewMetric, data.windowMinutes);
+  const overlay = weeklyOverlayFor(quotaLim, overviewMetric, data.windowMinutes);
   // The clause the `.series-note` uses to describe whichever line got drawn.
   let lineNote: string;
   // Kept for the hover readout, which quotes the level the drawn line SHOWS at
@@ -2292,7 +2541,7 @@ export function renderSeriesPanel(
       "line = share of the weekly budget used, restarting at each reset · " +
       `dotted = ${EVEN_BURN_LABEL}`;
   } else {
-    const sevenDay = lim?.snapshot?.sevenDay ?? null;
+    const sevenDay = quotaLim?.snapshot?.sevenDay ?? null;
     // Reference line = the already-fetched weekly pace allowance (never re-derived).
     // The 5h session pace churns too fast to be a useful reference for an hourly
     // burn-rate chart; the weekly allowance is the steadier, more relevant target.
@@ -2530,7 +2779,7 @@ export function renderSeriesPanel(
       // supplied one (the project tab's "Cost by model · Last 6 hours"), here
       // otherwise (the overview's heading is just "By model over time").
       // Bucket size only ever lives here.
-      `${opts.heading ? "" : `${seriesWindowLabel()} · `}${
+      `${opts.heading ? "" : `${seriesCaptionLabel()} · `}${
         data.bucketMinutes % 60 === 0 ? `${data.bucketMinutes / 60}h` : `${data.bucketMinutes}-min`
       } buckets · ${lineNote} · ` +
         // The quiet-hours bands are the only mark on this chart with no other
@@ -2662,10 +2911,11 @@ function renderDelegationPanel(data: Delegation): HTMLElement {
     return panel;
   }
 
-  const weekly = overviewWindow === "weekly";
-  const spanTail = weekly
-    ? "since the weekly reset"
-    : `in the last ${windowLabel(typeof overviewWindow === "number" ? overviewWindow : 10080)}`;
+  // `overviewScopeTail` rather than this panel's own copy of the same two
+  // phrases: the copy said "since the weekly reset" outright, which is a claim
+  // about a reset the switch can move. One spelling, and the delegation panel
+  // now names the span the way every other panel on the page does.
+  const spanTail = overviewScopeTail();
 
   // Rank parents by the active metric, dropping any with no measurable value in
   // it (a parent can be $0 in Cost view if all its rows are on unpriced models).
@@ -2977,7 +3227,7 @@ function renderConcurrencyPanel(data: Concurrency, width?: number): HTMLElement 
     el(
       "div",
       { class: "series-note" },
-      `${seriesWindowLabel()} · ${
+      `${seriesCaptionLabel()} · ${
         data.bucketMinutes % 60 === 0 ? `${data.bucketMinutes / 60}h` : `${data.bucketMinutes}-min`
       } buckets · bar = peak simultaneous workers in the bucket · ` +
         `a worker's activity ends after ${data.gapMinutes} min of silence`,
@@ -3555,8 +3805,19 @@ let sessionFilterFor: string | null = null;
  * every tab flip and every return from a session page paid for 200 server-side
  * scans to compute a result the client then threw away (`long.length >` is
  * already false for every row). Same memo as `agentPreviewsFor`.
+ *
+ * KEYED BY PROVIDER AS WELL AS PROJECT, because the route is now scoped by both:
+ * two providers are two different top-N session sets, so a key of the project
+ * alone said "already fetched" about the OTHER corpus's list. Flip the switch,
+ * reopen the same project, and the fetch is skipped for the life of the tab —
+ * with the rows it would have upgraded sitting on screen.
  */
 let sessionTitlesFor: string | null = null;
+
+/** The memo's key: which list, of which corpus. */
+function sessionTitlesKey(project: string): string {
+  return `${overviewProvider}\u0000${project}`;
+}
 
 /**
  * Sessions tab: a filter box, day-grouped rows with per-day totals, one row per
@@ -3686,10 +3947,16 @@ function renderSessionList(
   // project page holds, so flipping tabs keeps the upgrade — which is also why
   // this runs at most ONCE per project (see `sessionTitlesFor`), and not at all
   // for a project with nothing to upgrade.
-  if (sessions.length && sessionTitlesFor !== project) {
-    sessionTitlesFor = project; // claimed up front, so a tab flip mid-flight can't refire it
+  const titlesKey = sessionTitlesKey(project);
+  if (sessions.length && sessionTitlesFor !== titlesKey) {
+    sessionTitlesFor = titlesKey; // claimed up front, so a tab flip mid-flight can't refire it
     void getJSON<{ titles: Record<string, string> }>(
-      `/api/session-titles?limit=${PROJECT_SESSION_LIMIT}&project=${encodeURIComponent(project)}`,
+      `/api/session-titles?limit=${PROJECT_SESSION_LIMIT}&project=${encodeURIComponent(project)}` +
+        // THE SAME PROVIDER THE LIST BESIDE IT ASKED FOR (`renderDetail`'s
+        // `/api/sessions`). Absent, this route answers blind — a different
+        // top-N than the rows on screen, so the titles land on sessions that
+        // are not in the list and the ones that are stay short.
+        `&${providerQuery()}`,
     )
       .then((d) => {
         let changed = false;
@@ -3827,7 +4094,14 @@ let fiveHourSeries: RecentModelSeries | null = null;
  * literals is how the two heads drift apart. See `loadOverview` for what
  * `bucket=60` pins now that the ladder's own ≤7d rung is 60 too.
  */
-const WEEKLY_SERIES_URL = "/api/recent-series?window=weekly&bucket=60";
+// `provider=claude` PINNED, not inherited from the switch. This series is the
+// weekly gauge's measured curve and the burn-chain projection's input, and that
+// gauge reads a Claude quota whatever the overview is pointed at. The route's
+// own default is Claude too, so this spelling is belt AND braces — deliberately,
+// because "the default happens to be right" is not a thing a reader of this line
+// can see, and the day someone re-points that default this URL must not move.
+const WEEKLY_SERIES_URL =
+  "/api/recent-series?window=weekly&bucket=60&provider=claude";
 let delegation: Delegation | null = null;
 let concurrency: Concurrency | null = null;
 /**
@@ -3906,6 +4180,162 @@ function addExpandToggle(
 }
 
 /**
+ * The twelve payloads the overview renders from, dropped together AND HANDED
+ * BACK. Spelled once because two callers need exactly this list and a list of
+ * exceptions is a list to get wrong later — see `setOverviewProvider`, which
+ * puts the return value back when a flip fails, and `reconcileProviderPref`,
+ * which drops the corpus it just refuted and ignores it. `renderRoute`'s guard
+ * is a disjunction over the same twelve, so dropping them is what makes the
+ * next overview render refetch.
+ *
+ * THE SNAPSHOT IS TAKEN HERE rather than by the caller. What the compiler
+ * actually couples is the snapshot ↔ restore pair (`restoreOverviewPayloads`'s
+ * rest-element check); the NULLING below and `renderRoute`'s twelve-term
+ * guard are still hand-maintained lists that nothing checks. Editing rule: a
+ * new payload must be added to the `held` literal, the nulling, and the
+ * `renderRoute` guard together — a field nulled but left out of `held` is
+ * silently never restored on a failed flip, and no test or type error
+ * catches it (measured: such a mutant survives the whole webclient suite).
+ * The return type is inferred on purpose — writing it out would be one more
+ * hand-maintained list.
+ */
+function clearOverviewPayloads() {
+  const held = {
+    summary,
+    projects,
+    models,
+    agentTypes,
+    skillTags,
+    mcpTags,
+    limits,
+    calHistory,
+    recent,
+    series,
+    delegation,
+    concurrency,
+  };
+  summary = null;
+  projects = null;
+  models = null;
+  agentTypes = null;
+  skillTags = null;
+  mcpTags = null;
+  limits = null;
+  calHistory = null;
+  recent = null;
+  series = null;
+  delegation = null;
+  concurrency = null;
+  return held;
+}
+
+/**
+ * ...and back where they were, for the one caller that can un-drop them.
+ *
+ * THE REST ELEMENT IS THE POINT. A thirteenth payload added to the snapshot
+ * above lands in `rest`, which is declared `Record<string, never>`, and this
+ * function stops compiling — so "the restore cannot drift from the nulling" is
+ * a fact tsc checks rather than a promise a comment makes. Nothing else here
+ * couples the two: they are two spellings of one list, and the pair was
+ * hand-maintained (and asserted to be safe) before this.
+ */
+function restoreOverviewPayloads(held: ReturnType<typeof clearOverviewPayloads>): void {
+  let rest: Record<string, never>;
+  ({
+    summary,
+    projects,
+    models,
+    agentTypes,
+    skillTags,
+    mcpTags,
+    limits,
+    calHistory,
+    recent,
+    series,
+    delegation,
+    concurrency,
+    ...rest
+  } = held);
+  void rest;
+}
+
+/**
+ * The stored preference against the corpora the machine actually holds: `true`
+ * when the preference was refuted and has just been put back to `claude`.
+ *
+ * ABSENT `providersPresent` CHANGES NOTHING — an older server does not answer
+ * the question, and treating silence as absence would drop the switch on every
+ * host that has both (see `Summary.providersPresent`).
+ */
+function fallBackIfProviderAbsent(present: string[] | undefined): boolean {
+  if (!present || overviewProvider === DEFAULT_PROVIDER) return false;
+  if (present.includes(overviewProvider)) return false;
+  overviewProvider = DEFAULT_PROVIDER;
+  writePref(OVERVIEW_PROVIDER_KEY, DEFAULT_PROVIDER);
+  return true;
+}
+
+/**
+ * The same question for a route that loads no summary of its own — the project
+ * page, which `renderRoute` returns on well before the overview's batch.
+ *
+ * A stale `opencode` preference is worst exactly there: a deep link or a reload
+ * on `#/project/…` fetches a session list and a project list scoped to a corpus
+ * the host does not have, and the page that comes back is all zeros with no
+ * control on it to undo the preference — the switch is drawn in the overview's
+ * header only. So the fact that can refute it is fetched BEFORE those two
+ * requests go out.
+ *
+ * WHICH IS NOT THE OVERVIEW'S SHAPE, and the difference is the whole reason
+ * this function exists. There the batch is already in flight under the stale
+ * preference when `providersPresent` arrives with it, so `loadOverview` has to
+ * re-enter itself once — "falls back to `claude` and reloads, once", as
+ * `docs/dashboard.md` puts it. Here nothing has been issued yet, so the
+ * fallback lands before the first scoped request and there is nothing to
+ * reload. Same question, one round trip earlier, no re-entry.
+ *
+ * ONE EXTRA REQUEST, AND ONLY OFF THE DEFAULT. Nothing is fetched while the
+ * preference is `claude`, which is every host with one corpus and every reader
+ * who has not touched the switch. Under a non-default preference the project
+ * page pays one `/api/summary` (810 B measured) per entry — deliberately not
+ * answered from the held `summary`, which on this path is either absent (a cold
+ * deep link) or was fetched before the rows went away, and a preference cannot
+ * be checked against a fact older than the change that invalidated it.
+ *
+ * A FAILED CHECK IS NOT A FALLBACK: an unreachable server leaves the preference
+ * alone and the page renders as it would have. The failure will show up in the
+ * page's own fetches, which is a better place for it than a silent switch of
+ * corpus.
+ *
+ * AND A SUPERSEDED CHECK IS NOT A FALLBACK EITHER, which is why the route token
+ * is read HERE rather than only by the caller. A caller's `token !== routeReq`
+ * sits after this await and can therefore discard a page — but every mutation
+ * below has already happened by then, on behalf of a route nobody is on. The
+ * damage was silent and total: the overview repaints under `opencode`, this
+ * probe lands with a claude-only `providersPresent`, moves `overviewProvider`
+ * and the stored preference to `claude` under a page still showing the other
+ * corpus, and `setOverviewProvider`'s `p === overviewProvider` then swallows the
+ * click that would put them back. Guarding at the one call site would fix that
+ * call site; guarding here covers every ROUTE supersession for every caller —
+ * `routeReq` is a route token, so a future caller running outside `renderRoute`
+ * would capture a token that never moves and gets no protection from it. There
+ * is no correct reading of a fact fetched for a route that has been replaced.
+ */
+async function reconcileProviderPref(): Promise<void> {
+  if (overviewProvider === DEFAULT_PROVIDER) return;
+  const token = routeReq;
+  const s = await getJSON<Summary>(`/api/summary?${providerQuery()}`).catch(() => null);
+  if (token !== routeReq) return; // a newer route owns the page — see above
+  if (!s || !fallBackIfProviderAbsent(s.providersPresent)) return;
+  // AND WHATEVER THE REFUTED CORPUS LEFT BEHIND GOES WITH IT. `renderDetail`
+  // reads the project list out of `projects` when it has one (that is how the
+  // tab badge avoids a second request), so a held opencode list would have been
+  // reused verbatim under the provider that just replaced it — and the overview
+  // this page is one click from would have painted eleven more of the same.
+  clearOverviewPayloads();
+}
+
+/**
  * Fetches everything the overview needs, including the four windowed panels
  * (recent/series/delegation/concurrency) for whichever window is current when
  * the fetch *starts*. `token` must be a value just claimed from `++overviewReq`:
@@ -3935,24 +4365,41 @@ async function loadOverview(token: number): Promise<void> {
   // previous poll, which is what makes "one poll stale, in the safe direction"
   // the accuracy of the decision.
   const fivePromise = getJSON<RecentModelSeries>(fiveHourSeriesUrl(limits)).catch(() => null);
+  // TEN OF THE TWELVE CARRY THE SWITCH. The two that do not are `/api/limits`
+  // and its calibration history: those read a Claude quota out of the
+  // status-line snapshot, there is no equivalent figure for another provider,
+  // and inventing one would be worse than the "n/a" `renderLimits` draws.
+  const pq = providerQuery();
   const [s, p, m, a, sk, mc, l, c, r, sr, dg, cc] = await Promise.all([
-    getJSON<Summary>("/api/summary"),
-    getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
-    getJSON<{ models: ModelSplit[] }>("/api/models"),
-    getJSON<{ agents: AgentTypeTotals[] }>("/api/agents"),
-    getJSON<{ tags: TagTotals[] }>("/api/tags?kind=skill"),
-    getJSON<{ tags: TagTotals[] }>("/api/tags?kind=mcp"),
+    getJSON<Summary>(`/api/summary?${pq}`),
+    getJSON<{ projects: ProjectSummary[] }>(`/api/projects?${pq}`),
+    getJSON<{ models: ModelSplit[] }>(`/api/models?${pq}`),
+    getJSON<{ agents: AgentTypeTotals[] }>(`/api/agents?${pq}`),
+    getJSON<{ tags: TagTotals[] }>(`/api/tags?kind=skill&${pq}`),
+    getJSON<{ tags: TagTotals[] }>(`/api/tags?kind=mcp&${pq}`),
     getJSON<Limits>("/api/limits"),
     getJSON<{ weeks: CalWeek[] }>("/api/limits/calibration"),
-    getJSON<RecentUsage>("/api/recent?window=" + overviewWindow),
-    getJSON<RecentModelSeries>("/api/recent-series?window=" + overviewWindow),
-    getJSON<Delegation>("/api/delegation?window=" + overviewWindow),
-    getJSON<Concurrency>("/api/concurrency?window=" + overviewWindow),
+    getJSON<RecentUsage>(`/api/recent?window=${overviewWindow}&${pq}`),
+    getJSON<RecentModelSeries>(`/api/recent-series?window=${overviewWindow}&${pq}`),
+    getJSON<Delegation>(`/api/delegation?window=${overviewWindow}&${pq}`),
+    getJSON<Concurrency>(`/api/concurrency?window=${overviewWindow}&${pq}`),
   ]);
   const lv = await livePromise;
   const wk = await weeklyPromise;
   const fh = await fivePromise;
   if (token !== overviewReq) return; // a window toggle superseded this batch
+  // A STORED PREFERENCE FOR A CORPUS THIS MACHINE DOES NOT HAVE, caught here and
+  // nowhere earlier: the batch is issued with whatever `pref.ts` handed back at
+  // import, and `providersPresent` — the only thing that can refute it — arrives
+  // with the batch. Without this, a `localStorage` carrying `opencode` (a host
+  // that used to hold those rows, a copied profile) put the page into a
+  // permanent all-zero state that survived every reload, with the control that
+  // would undo it not drawn (`providerSwitchAvailable`).
+  //
+  // ONE re-entry at most: the fallback IS the default, so the condition cannot
+  // hold on the second pass. The token is reused rather than bumped, so a click
+  // that landed during the first batch still supersedes both.
+  if (fallBackIfProviderAbsent(s.providersPresent)) return loadOverview(token);
   weeklySeries = wk;
   fiveHourSeries = fh;
   // This request was issued before twelve others were awaited, so it is very
@@ -4010,11 +4457,12 @@ async function setOverviewWindow(win: number | "weekly"): Promise<void> {
   concurrencyError = null;
   setRefreshing(true);
   try {
+    const pq = providerQuery();
     const [r, sr, dg, cc] = await Promise.all([
-      getJSON<RecentUsage>("/api/recent?window=" + win),
-      getJSON<RecentModelSeries>("/api/recent-series?window=" + win),
-      getJSON<Delegation>("/api/delegation?window=" + win),
-      getJSON<Concurrency>("/api/concurrency?window=" + win),
+      getJSON<RecentUsage>(`/api/recent?window=${win}&${pq}`),
+      getJSON<RecentModelSeries>(`/api/recent-series?window=${win}&${pq}`),
+      getJSON<Delegation>(`/api/delegation?window=${win}&${pq}`),
+      getJSON<Concurrency>(`/api/concurrency?window=${win}&${pq}`),
     ]);
     if (token !== overviewReq) return; // a later toggle superseded this batch
     recent = r;
@@ -4029,6 +4477,104 @@ async function setOverviewWindow(win: number | "weekly"): Promise<void> {
   } finally {
     setRefreshing(false); // must pair unconditionally with the setRefreshing(true) above
   }
+  void renderRoute();
+}
+
+/**
+ * Point the whole overview at the other provider: persist it, refetch the WHOLE
+ * batch, re-render.
+ *
+ * THE WHOLE BATCH, not `setOverviewWindow`'s four. That setter refetches the
+ * windowed panels because the window is the only thing that moved; a provider
+ * moves every number on the page — the header totals, the project list, the
+ * model split, the agent and tag rollups — so anything short of `loadOverview`
+ * would leave one corpus's panels sitting beside another's.
+ *
+ * The monotonic token is `setOverviewWindow`'s, and shared with it on purpose:
+ * a window click landing mid-switch and a switch landing mid-window-click are
+ * the same race, and whichever bumped `overviewReq` last is the newer truth.
+ * `loadOverview` drops its own batch on that check, so this only has to hold the
+ * token to know whether the render is still ours.
+ *
+ * NO CONTROL EXISTS OFF THE OVERVIEW (`renderWindowBar` draws the segment only
+ * where the bar carries the all-projects total), so unlike the window and the
+ * metric this setter has no `projectWindowHook` branch to take — there is no
+ * click to hand over.
+ *
+ * AND THE HELD PAYLOADS GO FIRST, before the first await — `setOverviewWindow`'s
+ * discipline, for a bigger version of its problem. The provider is module state
+ * and every panel renders off module state, so between the assignment above and
+ * the batch landing the page holds the OLD corpus's twelve payloads while
+ * everything that reads the provider — the limits panel's `n/a` branch, the live
+ * panel's suppression, the "Since reset" caption, the chart's quota gate — has
+ * already moved. Any synchronous repaint in that window drew one provider's
+ * numbers under the other's chrome: a Cost/Tokens click, an expand toggle, a
+ * hashchange, the 60s tick. A FAILED batch was worse than a slow one, because
+ * `renderRoute`'s `!summary || ...` guard sees non-null and never refetches, so
+ * the mix stood until something else nulled a payload.
+ *
+ * Nulled, the guard fires instead: a repaint mid-flip re-enters `loadOverview`
+ * (bumping the token, which supersedes this batch — that is the intended
+ * outcome, not a leak) and paints nothing until a whole batch is in hand. The
+ * page it leaves on screen while it waits is the last COMPLETE one.
+ *
+ * AND A FAILED FLIP IS PUT BACK, which the nulling made necessary rather than
+ * optional. With the payloads gone, a rejected batch left `renderRoute`'s guard
+ * armed on the next render: it re-entered `loadOverview`, which threw again,
+ * into `renderRoute`'s own catch — which clears the window bar and replaces the
+ * page with a one-line error. The dashboard, and the switch that would undo it,
+ * gone for as long as the failure lasts. So the catch below restores the twelve
+ * payloads, the provider and the preference: a flip that did not load did not
+ * happen, and what is on screen is the corpus the switch says is active, with
+ * the failure in the panels (`seriesError` and its two siblings, which is where
+ * `setOverviewWindow` has always put it).
+ *
+ * ONE FAILURE MODE IS DELIBERATELY NOT COVERED, because it cannot be: a repaint
+ * that lands mid-flip bumps `overviewReq` and takes ownership of the page, so
+ * this catch returns without restoring — the payloads are the newer batch's to
+ * refill, and putting the old corpus's numbers back under a provider that batch
+ * is still loading is the mix the nulling exists to prevent. If that batch also
+ * fails there is nothing held to draw, and `renderRoute`'s error box is the
+ * honest answer.
+ *
+ * `limits` and `calHistory` are nulled with the rest even though they are
+ * Claude-only and would come back identical: they are what the guard reads, they
+ * are refetched by the same batch, and a list of exceptions here is a list to
+ * get wrong later. The guard is a DISJUNCTION, so one null would arm it and the
+ * other eleven are uniformity rather than eleven separate behaviours — which is
+ * also why a mutation that spares exactly one of them cannot be told apart from
+ * this by any test: it is the same guard, armed by a different field.
+ */
+async function setOverviewProvider(p: Provider): Promise<void> {
+  if (p === overviewProvider) return;
+  const wasProvider = overviewProvider;
+  overviewProvider = p;
+  writePref(OVERVIEW_PROVIDER_KEY, p);
+  // What the page was showing, kept for the failure path above — taken by the
+  // nulling itself, which is what makes the restore below provably the same
+  // twelve fields (see `restoreOverviewPayloads`).
+  const held = clearOverviewPayloads();
+  const token = ++overviewReq;
+  seriesError = null;
+  delegationError = null;
+  concurrencyError = null;
+  setRefreshing(true);
+  try {
+    await loadOverview(token);
+  } catch (err) {
+    if (token !== overviewReq) return;
+    // The flip did not happen — see the header. The provider goes back BEFORE
+    // the payloads, because every panel below reads it while it renders them.
+    overviewProvider = wasProvider;
+    writePref(OVERVIEW_PROVIDER_KEY, wasProvider);
+    restoreOverviewPayloads(held);
+    seriesError = String(err);
+    delegationError = String(err);
+    concurrencyError = String(err);
+  } finally {
+    setRefreshing(false); // must pair unconditionally with the setRefreshing(true) above
+  }
+  if (token !== overviewReq) return; // a later switch or window click owns the page
   void renderRoute();
 }
 
@@ -4081,7 +4627,10 @@ function windowTotal(): { costUSD: number; tokens: number } {
  * project's panels would be a wrong number in the header. The Stats tab's own
  * Cost/Tokens cards are that page's project-scoped totals.
  */
-function renderWindowBar({ showTotal = true }: { showTotal?: boolean } = {}): HTMLElement {
+function renderWindowBar({
+  showTotal = true,
+  showProvider = false,
+}: WindowBarMount = {}): HTMLElement {
   const bar = el("div", { class: "window-bar" });
   // THE PHONE'S HALF OF THIS CONTROL IS A CHIP AND A SHEET (phone campaign
   // PR 5). Eleven stops in a row is a toolbar, and at 393px it was 475px of
@@ -4104,6 +4653,12 @@ function renderWindowBar({ showTotal = true }: { showTotal?: boolean } = {}): HT
   // rotation repaints this bar too. It is why `setWindowBar` remembers what the
   // route asked for instead of the four call sites each remembering.
   if (phoneViewport()) {
+    // THE PROVIDER SWITCH GOES IN THE SHEET, not beside the chip, and it is the
+    // three width measurements in this file's phone block that decide it: the
+    // header's second line is already chip + total + Pipeline + Search with
+    // ~34px of slack at 360px, and a two-segment control naming two products
+    // does not fit in it. The sheet is where the metric toggle went for the
+    // same reason, and this is the same kind of choice.
     bar.append(windowChip());
     if (showTotal) bar.append(windowBarTotal());
     return bar;
@@ -4116,6 +4671,12 @@ function renderWindowBar({ showTotal = true }: { showTotal?: boolean } = {}): HT
   );
   bar.append(seg);
   bar.append(metricSeg());
+  // LAST IN THE BAR, and only on the overview — and only where there is a second
+  // corpus to switch to (`providerSwitchAvailable`).
+  // Last because it is the least often touched of the three (a window is a
+  // per-question choice, a provider a per-session one) and the two that move
+  // together should stay adjacent.
+  if (showProvider && providerSwitchAvailable()) bar.append(providerSeg());
 
   if (showTotal) bar.append(windowBarTotal());
   return bar;
@@ -4142,6 +4703,46 @@ function windowButton(
     void setOverviewWindow(win);
   };
   return b;
+}
+
+/**
+ * THE PROVIDER SWITCH — `Claude Code | opencode`, in the header bar at desktop
+ * and in the picker sheet on a phone, exactly where the metric toggle sits.
+ *
+ * A `.seg`, REUSED AND NOT RESTYLED. The stylesheet gains nothing for this
+ * control, which is the check on it having stayed a switch instead of becoming a
+ * redesign: it is the same segmented button the window scale and the Cost/Tokens
+ * toggle are, in the same bar, and everything it changes is what the panels
+ * COUNT rather than which panels there are.
+ *
+ * TWO SEGMENTS, NOT A CHECKBOX, and no "both" option. The two corpora do not
+ * share a "Since reset" span (`PROVIDER_RESET_PHRASE`) — one resets weekly and
+ * one on the 1st — so a combined column would have to pick one reset and be
+ * wrong about the other half of its own total.
+ */
+function providerSeg(extraClass = "", after?: (changes: boolean) => void): HTMLElement {
+  const seg = el("div", { class: extraClass ? `seg ${extraClass}` : "seg" });
+  for (const p of PROVIDERS) {
+    const b = el(
+      "button",
+      {
+        ...(p === overviewProvider ? { class: "active" } : {}),
+        // The label already says which is on, so this is for the reader who
+        // cannot see it — the same reason the Codex switch carries one.
+        "aria-pressed": String(p === overviewProvider),
+      },
+      PROVIDER_LABELS[p],
+    );
+    b.onclick = () => {
+      // Same contract as `windowButton` and `metricSeg`: the setter no-ops on
+      // the active provider, so a callback arming for "the rebuild that
+      // follows" has to be told there will not be one.
+      after?.(p !== overviewProvider);
+      void setOverviewProvider(p);
+    };
+    seg.append(b);
+  }
+  return seg;
 }
 
 /** The Cost/Tokens toggle, in the header bar at desktop and in the sheet on a phone. */
@@ -4330,7 +4931,13 @@ function openWindowPicker(chip: HTMLElement): void {
     class: "wpick",
     role: "dialog",
     "aria-modal": "true",
-    "aria-label": "Activity window",
+    // NAMES THE WHOLE SHEET, not its first section. It opened as a window
+    // picker and is now three: the window stops, "Show" (Cost/Tokens) and
+    // "Data" (the provider switch). "Activity window" as the dialog's
+    // accessible name announced two of the three as something they are not —
+    // and the first section keeps that heading in its own row, where it is
+    // true.
+    "aria-label": "View options",
   });
   // WHAT A PICK DOES TO FOCUS, both endings: the chip on screen now (for the
   // pick that changes nothing and rebuilds nothing — `refocus` covers it)
@@ -4370,6 +4977,23 @@ function openWindowPicker(chip: HTMLElement): void {
     el("div", { class: "wpick-head" }, "Show"),
     metricSeg("wpick-metric", close),
   );
+  // THE PROVIDER SWITCH, on the phone, and ONLY where the desktop bar would
+  // have drawn it. The sheet is shared by every route that has a chip — the
+  // project page has one — so the gate is the same `windowBarMount` flag the
+  // desktop bar reads, not the mere fact that a sheet is open. Without it the
+  // one control that is deliberately overview-only would be reachable from a
+  // page it does not govern.
+  if (windowBarMount?.showProvider && providerSwitchAvailable()) {
+    sheet.append(
+      el("div", { class: "wpick-head" }, "Data"),
+      // BOTH CLASSES: "wpick-metric" is what sizes a sheet segment (its rule
+      // is about the sheet's hit area, not about the metric), and
+      // "wpick-provider" is what lets a reader — and a test — tell the two
+      // apart. Reusing the sizing rule is what keeps this control out of the
+      // stylesheet entirely.
+      providerSeg("wpick-metric wpick-provider", close),
+    );
+  }
   document.body.append(scrim, sheet);
   // See `savedPickerOverflow`: claimed only if this picker does not already hold
   // it (`closeWindowPicker` above should have released it, and null says so).
@@ -4473,8 +5097,18 @@ function clearPickerInert(): void {
  * with the sheet open would otherwise leave a fixed-position menu over a page
  * whose control no longer exists.
  */
-let windowBarMount: { showTotal: boolean } | null = null;
-function setWindowBar(opts: { showTotal?: boolean } | null): void {
+/**
+ * What a route wants of the header bar. `showProvider` is what makes the
+ * provider switch an OVERVIEW control: the overview asks for it, the project,
+ * session, pipeline and plans routes do not, and a rotation re-renders whichever
+ * the CURRENT route asked for rather than the one it came from.
+ */
+interface WindowBarMount {
+  showTotal?: boolean;
+  showProvider?: boolean;
+}
+let windowBarMount: Required<WindowBarMount> | null = null;
+function setWindowBar(opts: WindowBarMount | null): void {
   closeWindowPicker({ refocus: false });
   if (!opts) {
     // Nothing to hand focus back TO on a route with no bar; dropping the flag
@@ -4484,7 +5118,10 @@ function setWindowBar(opts: { showTotal?: boolean } | null): void {
     hwindow.replaceChildren();
     return;
   }
-  windowBarMount = { showTotal: opts.showTotal ?? true };
+  windowBarMount = {
+    showTotal: opts.showTotal ?? true,
+    showProvider: opts.showProvider ?? false,
+  };
   hwindow.replaceChildren(renderWindowBar(windowBarMount));
   if (focusChipOnRebuild) {
     focusChipOnRebuild = false;
@@ -4700,6 +5337,13 @@ async function renderRoute(): Promise<void> {
       setWindowBar({ showTotal: false });
       expandedPanel = null;
       liveNode = null;
+      // BEFORE the page's own two fetches, which are scoped to the preference —
+      // see `reconcileProviderPref`. A no-op on the default, which is the
+      // common path. It carries its OWN staleness check and bails before
+      // writing anything when superseded; the check on the next line only
+      // stops this route from painting a page it no longer owns.
+      await reconcileProviderPref();
+      if (token !== routeReq) return; // a newer route owns the page
       await renderDetail(decodeURIComponent(detail[1]!));
       return;
     }
@@ -4712,7 +5356,7 @@ async function renderRoute(): Promise<void> {
     // answered for the route we just left — so a phone turned while the twelve
     // fetches were in flight rebuilt the previous page's bar (null on a session,
     // total-less on a project page) over the overview.
-    windowBarMount = { showTotal: true };
+    windowBarMount = { showTotal: true, showProvider: true };
     if (
       !summary || !projects || !models || !agentTypes ||
       !skillTags || !mcpTags || !limits || !calHistory || !recent || !series ||
@@ -4755,7 +5399,7 @@ async function renderRoute(): Promise<void> {
     // sets its roles at render time and nothing repaints it on a crossing, so
     // that trade (stated in its own comment) stands, unchanged and separate
     // from this one.
-    const livePanel = renderLivePanel(liveData, limits, phoneViewport());
+    const livePanel = livePanelNode();
     topRow.append(
       ...(livePanel ? [livePanel] : []),
       // The other half of `.row-top`, and the overview owns `seriesError`.
@@ -4824,7 +5468,10 @@ async function renderRoute(): Promise<void> {
     // below 1101px, the same way the column divider is hidden, so a window
     // dragged back over the breakpoint does not need a render to get it back.
     attachRowResizer(topRow);
-    const hist = renderFableHistory(calHistory ?? []);
+    // The provider goes IN: this panel is a Claude quota's calibration record,
+    // and it keeps its slot with an empty body under the other one — the limit
+    // cards' treatment, for the same reason. See `renderFableHistory`.
+    const hist = renderFableHistory(calHistory ?? [], overviewProvider);
     if (hist) layout.append(hist);
     // A dimmed backdrop behind whichever panel is full-screen (see
     // `addExpandToggle`); clicking it collapses back to the normal layout.
@@ -4848,7 +5495,11 @@ async function renderRoute(): Promise<void> {
     // Below the guard, with the body: this bar carries the all-projects total,
     // and an aborted overview load must not stamp it into the header of the
     // project page that superseded it.
-    setWindowBar({}); // the shared window toggle sits in the header
+    // `showProvider` HERE AND AT THE `windowBarMount` LINE ABOVE, which must
+    // agree: this call builds the bar and that one answers a rotation asking
+    // which bar the current route wants. They disagreed once about `showTotal`
+    // and a phone turned mid-load rebuilt the previous page's bar.
+    setWindowBar({ showProvider: true }); // the shared window toggle sits in the header
     app.replaceChildren(renderHeader(summary!), layout);
     liveNode = livePanel; // only now is it the node actually on screen
     restoreFocus(spot);
@@ -4968,7 +5619,16 @@ function renderProjectStats(
     const mine = ++req;
     // Captured, not read again in `.then`: see `held.win`.
     const win = overviewWindow;
-    const q = `window=${win}&project=${encodeURIComponent(project)}`;
+    // THE SWITCH REACHES HERE TOO, even though its control does not. The
+    // segmented control is an OVERVIEW control — it renders in the overview's
+    // header bar and nowhere else — but the preference behind it is global, and
+    // these panels share `overviewWindow`'s bar with the overview. A project
+    // page that answered from the Claude corpus while the header's window said
+    // "Since reset" over a month-to-date span would be two pages disagreeing
+    // about which corpus is on screen. It is also what keeps the shared
+    // `projects` cache honest: `renderDetail` reads its session counts out of
+    // the list the overview loaded.
+    const q = `window=${win}&project=${encodeURIComponent(project)}&${providerQuery()}`;
     // The header already says the new window, so the panels below it must stop
     // claiming to be about the old one for the length of the fetch. Dropping
     // `held` also parks `repaint()` (a Cost↔Tokens click mid-fetch has nothing
@@ -5155,13 +5815,19 @@ async function renderDetail(project: string): Promise<void> {
   // when it mounts (and again on every window change), so a visitor who never
   // opens that tab pays for neither request.
   const [sess, projectList] = await Promise.all([
+    // `provider=` SENT EXPLICITLY, which on this route is the difference
+    // between a scoped list and a blind one: `/api/sessions` keeps answering
+    // provider-blind when the param is absent (its own comment says why), and a
+    // blind list ranked by spend puts another provider's dollars at the top of
+    // a page pointed at this one.
     getJSON<{ sessions: SessionSummary[] }>(
       "/api/sessions?project=" + encodeURIComponent(project) +
-        "&limit=" + PROJECT_SESSION_LIMIT,
+        "&limit=" + PROJECT_SESSION_LIMIT +
+        "&" + providerQuery(),
     ),
     projects
       ? Promise.resolve({ projects })
-      : getJSON<{ projects: ProjectSummary[] }>("/api/projects"),
+      : getJSON<{ projects: ProjectSummary[] }>(`/api/projects?${providerQuery()}`),
   ]);
   if (token !== routeReq) return; // a newer route owns the page now
   projects = projectList.projects;
@@ -8044,6 +8710,14 @@ const LIVE_POLL_MS = 10_000;
  * in the document, so a poll that lands after a navigation paints nothing.
  */
 async function refreshLive(): Promise<void> {
+  // NOT EVEN FETCHED under a provider whose panel is suppressed (see
+  // `livePanelNode`). This runs every ten seconds for as long as the tab is
+  // open, and `/api/live` is the dashboard's most expensive poll — a request
+  // whose only possible use is to feed a panel that will not be drawn.
+  // `loadOverview`'s own `/api/live` is deliberately NOT gated the same way, so
+  // that switching back to Claude paints a live panel on the first batch rather
+  // than up to ten seconds later.
+  if (overviewProvider !== DEFAULT_PROVIDER) return;
   let next: Live;
   try {
     next = await getJSON<Live>("/api/live");
@@ -8054,6 +8728,28 @@ async function refreshLive(): Promise<void> {
   if (!acceptLive(next)) return; // an even fresher payload is already on screen
   if (location.hash) return; // navigated away while the poll was in flight
   repaintLive();
+}
+
+/**
+ * The live panel, or NOTHING under a provider the live layer cannot speak for.
+ *
+ * THE ONE PANEL THE SWITCH REMOVES INSTEAD OF RE-POINTING, and the reason is
+ * that there is nothing to re-point it at. Everything on it comes from the
+ * heartbeat registry and the hook capture (`/api/live`), both of which are
+ * Claude Code's own instrumentation and PROVIDER-BLIND — they do not record a
+ * provider because until PR 1 there was only one. Left in place under opencode
+ * it would not go empty; it would show CLAUDE sessions, live, on a page whose
+ * every other number is about a different corpus. That is the worst of the three
+ * possible answers, worse than an empty panel and much worse than none.
+ *
+ * ABSENT, NOT EMPTY, and the layout already knows how: `.row-top` collapses to
+ * one column when the chart is its only child, which is exactly the shape the
+ * overview takes when every session has gone stale. So this is the same null the
+ * panel already returns on a quiet machine, and no call site learns a new case.
+ */
+function livePanelNode(): HTMLElement | null {
+  if (overviewProvider !== DEFAULT_PROVIDER) return null;
+  return renderLivePanel(liveData, limits, phoneViewport());
 }
 
 /**
@@ -8075,7 +8771,7 @@ function repaintLive(): void {
   // would repaint a phone's panel at the DESKTOP default ten seconds after the
   // route render drew it folded, and the reader would watch every fan-out
   // spring open by itself.
-  const panel = renderLivePanel(liveData, limits, phoneViewport());
+  const panel = livePanelNode();
   if (liveNode?.isConnected) {
     // Since the panel became a scroll container in the top row (the 460px cap
     // in styles.ts), the swap has a scroll position to lose: swapLivePanel ends

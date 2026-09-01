@@ -1334,6 +1334,23 @@ export const stylesheet = `
     50% { opacity: 1; transform: scale(1); }
   }
   .window-bar { display: flex; align-items: center; gap: 10px; }
+  /* THE BAND WHERE THE BAR NO LONGER FITS, and it is the provider switch that
+     took it there. MEASURED on the running page at 700/800/880/900/1000: the bar
+     is 877px at its narrowest with the switch and 816 without (the switch is
+     144px, and the eleven-stop scale shrinks to a floor before that), so the
+     PAGE gained a horizontal scrollbar — document scrollWidth 901 against an
+     800/880/900px client, equal to the client with the switch hidden. 901 is
+     that 877 plus the header's own 24px of padding, which is why the query ends
+     at 900: at 901px of viewport and up there is nothing to wrap.
+     BOUNDED AT THE TOP rather than declared on the base rule, because wrapping
+     and shrinking are alternatives here, not a fallback: with "wrap" the scale
+     moves to a second row instead of tightening, which above the band costs 13px
+     of header height (measured at 1000px: 59px tall wrapped, 46 shrunk) to fix
+     an overflow that is not there. Below 560px the phone block re-declares this
+     with its own gap and a chip instead of a scale. */
+  @media (max-width: 900px) {
+    .window-bar { flex-wrap: wrap; }
+  }
   .window-bar-label { font-size: 12px; color: var(--muted); text-transform: uppercase;
     letter-spacing: .04em; font-weight: 600; }
   .window-bar-total { font-size: 14px; font-weight: 650; font-variant-numeric: tabular-nums; }
@@ -1414,9 +1431,13 @@ export const stylesheet = `
   }
   .wpick-close:hover { color: var(--fg); }
   .wpick-close:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-  /* The second heading ("Show") needs air above it; the first must not have any,
-     or the sheet opens with a gap over its own title. */
-  .wpick-list + .wpick-head { margin-top: 16px; }
+  /* Every heading after the first needs air above it; the first must not have
+     any, or the sheet opens with a gap over its own title. ".seg" rather than
+     ".wpick-list" since the provider switch joined the sheet: there are now two
+     such headings ("Show" over the metric toggle, "Data" over the provider
+     switch) and the second follows a ".seg" that is not the window list. The
+     list is itself a ".seg", so the original case is unchanged. */
+  .seg + .wpick-head { margin-top: 16px; }
   /* THE ROWS ARE A ".seg", on purpose: "button.active" is the page's own
      "this one is on" (the desktop scale, the tab strip, the metric toggle all
      read that way, and so do the tests), so the picker inherits the state
