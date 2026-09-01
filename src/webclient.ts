@@ -392,7 +392,14 @@ interface SessionPrompt {
   timestamp: string;
   text: string;
   kind: "prompt" | "command";
-  /** The text itself was cut at 100k chars. */
+  /**
+   * The text is INCOMPLETE — what the server read is not all of it.
+   *
+   * Two causes and the field does not say which, which is why nothing rendering
+   * it may name one: the 100k-char cap every prompt text is served under, and
+   * the opencode reader's byte budget stopping inside the prompt's own message
+   * (a 40-character prompt can arrive with this set).
+   */
   truncated: boolean;
   /**
    * The model's LAST prose message before the next prompt — usually how it
@@ -7432,8 +7439,13 @@ export function renderPromptsPanel(
     // pre-wrap + mono in the stylesheet: the raw text keeps its newlines here,
     // and only here (the summary is the collapsed one-liner).
     row.append(el("div", { class: "prompt-body" }, text));
+    // Not "cut at 100k chars": see `SessionPrompt.truncated`. The cap is one of
+    // its two causes and the payload never says which, so what is printed is the
+    // half that is true of both.
     if (prompt?.truncated)
-      row.append(el("div", { class: "muted prompt-cut" }, "cut at 100k chars"));
+      row.append(
+        el("div", { class: "muted prompt-cut" }, "prompt text incomplete — cut by a read limit"),
+      );
 
     // What the model last said in this turn, under the prompt it answers.
     // Labelled, because an unlabelled second text block below a prompt reads as
@@ -7553,11 +7565,12 @@ export function openingPromptCard(prompt: SessionPrompt, costUnavailable: boolea
     more.textContent = open ? "Collapse" : "Show all";
     more.setAttribute("aria-expanded", String(open));
   };
-  // A prompt cut at 100k chars must say so here as well as in the panel row —
-  // the count below it would otherwise read as the whole prompt's length. Same
-  // wording as the row's note, because it is the same 100k server cap.
+  // An incomplete prompt must say so here as well as in the panel row — the
+  // count beside it would otherwise read as the whole prompt's length. Same
+  // wording as the row's note, and for the same reason it does not name the
+  // 100k cap: see `SessionPrompt.truncated`.
   const count = `${prompt.text.length.toLocaleString()} chars${
-    prompt.truncated ? " shown — cut at 100k chars" : ""
+    prompt.truncated ? " shown — cut by a read limit" : ""
   }`;
   // The copy sits in the foot beside the char count, not in the head beside the
   // cost chip: the head is a baseline-aligned label/chip pair whose two ends are
@@ -7882,19 +7895,22 @@ function resumeButton(sessionId: string, hosts: string[], project: string): HTML
  *
  * TRUNCATED PROMPTS COPY ANYWAY, and say so in the button's own label rather
  * than being disabled. The alternative was a dead control on the ~handful of
- * prompts the server cut at 100k chars, which leaves the reader with
+ * prompts the server could not read whole, which leaves the reader with
  * select-all-inside-a-scrollbox as their only route to text we are already
- * holding. 100k chars is almost always the whole of what they came for, the row
- * already prints "cut at 100k chars", and the button now repeats the cut where
- * the click happens — so what lands on the clipboard cannot be mistaken for the
- * whole prompt. Copy-with-warning strictly dominates disable here.
+ * holding. What was read is almost always the whole of what they came for, the
+ * row already prints its note, and the button repeats the cut where the click
+ * happens — so what lands on the clipboard cannot be mistaken for the whole
+ * prompt. Copy-with-warning strictly dominates disable here.
+ *
+ * The label does not name the 100k cap, because `truncated` has two causes and
+ * does not say which — see `SessionPrompt.truncated`.
  */
 function promptCopyButton(prompt: SessionPrompt): HTMLElement {
   return copyButton(prompt.text ?? "", {
     title: prompt.truncated
-      ? "Copy this prompt — only the first 100k chars were read"
+      ? "Copy this prompt — the text is incomplete, cut by a read limit"
       : "Copy this prompt exactly",
-    ariaLabel: prompt.truncated ? "Copy prompt (truncated at 100k chars)" : "Copy prompt",
+    ariaLabel: prompt.truncated ? "Copy prompt (incomplete — cut by a read limit)" : "Copy prompt",
     okLabel: prompt.truncated ? "copied (cut) ✓" : undefined,
   });
 }

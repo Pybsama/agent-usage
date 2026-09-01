@@ -5995,6 +5995,35 @@ export class SqliteStore
   }
 
   /**
+   * Which of the known providers one session's rows carry, in `PROVIDERS` order.
+   *
+   * The DISPATCH FACT behind the drill-down's second transcript reader: the FOUR
+   * routes it serves (`/api/session-prompts`, `/api/session-tools`, and the two
+   * agent routes under `agent=main`) ask it what to do when the store hands back
+   * an empty (Claude-only) main-loop file list, and serve from opencode's own
+   * database instead of the `no-transcript` envelope only when the answer is
+   * exactly `["opencode"]`. A fifth caller — the per-agent sheet — uses it only
+   * to choose between a 404 and a graceful envelope.
+   *
+   * EXACTLY, never "contains opencode": a list of both would mean rows of two
+   * corpora filed under one session id, and the honest answer there is to keep
+   * serving the Claude reader's envelope rather than to paint one provider's
+   * prose over the other's numbers. No such session exists (the two id spaces do
+   * not overlap — opencode's are `ses_<26>`), which is why this is a guard
+   * rather than a policy.
+   *
+   * One `EXISTS` probe per known provider, the shape and the measurements
+   * `providersPresent` carries — with the session id in the predicate, so each
+   * probe stops inside `idx_messages_session` rather than scanning a corpus.
+   */
+  sessionProviders(sessionId: string): string[] {
+    const probe = this.db.query(
+      "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id = ? AND provider = ?) AS e",
+    );
+    return PROVIDERS.filter((p) => (probe.get(sessionId, p) as { e: number }).e === 1);
+  }
+
+  /**
    * The same main-loop transcript files, ordered EARLIEST-STARTING first
    * (`MIN(timestamp)`), for the session-list title reader (`/api/session-titles`)
    * — which head-scans ONE file per session and wants the session's ORIGINAL
@@ -6239,6 +6268,27 @@ export class SqliteStore
       | null;
     if (!r || !r.n) return null;
     return r.agentFile ?? r.anyFile;
+  }
+
+  /**
+   * Does this session hold rows for this agent — whatever provider wrote them?
+   *
+   * The membership half of `sessionAgentSourceFile`, split out because that
+   * method answers TWO questions with one null and only one of them is about
+   * Claude. Its `COUNT(*)` is provider-scoped on purpose (the path it returns is
+   * parsed as Claude JSONL), so for an opencode session it answers "no such
+   * agent" to an agent the session plainly has — 25 of 78 live opencode sessions
+   * draw subagent bars whose sheet then 404s. The routes ask this before turning
+   * a missing file into a 404, so an agent that EXISTS gets an envelope and one
+   * that does not still gets the wrong-request status.
+   */
+  sessionHasAgent(sessionId: string, agentId: string): boolean {
+    const r = this.db
+      .query(
+        "SELECT 1 AS ok FROM messages WHERE session_id = ? AND agent_id = ? LIMIT 1",
+      )
+      .get(sessionId, agentId) as { ok: number } | null;
+    return r !== null;
   }
 
   /**

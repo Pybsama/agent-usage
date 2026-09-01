@@ -28,9 +28,9 @@ import { costForTokens } from "./pricing";
  * 100k (pasted logs, stack traces), so the flag is a first-class state, not an
  * edge case.
  */
-const PROMPT_TEXT_MAX = 100_000;
+export const PROMPT_TEXT_MAX = 100_000;
 /** Most prompts one response carries — the most RECENT ones win. */
-const PROMPT_LIST_MAX = 500;
+export const PROMPT_LIST_MAX = 500;
 /**
  * Hard input budget per request, spent newest-transcript-first. Transcripts
  * reach ~100 MB each and a forked session can have several; the budget bounds
@@ -43,14 +43,14 @@ const PROMPT_BYTE_BUDGET = 256 * 1024 * 1024;
  * them ride along in one response — an uncapped field would let a handful of
  * long answers dominate the payload the drill-down blocks on.
  */
-const REPLY_TEXT_MAX = 4_000;
+export const REPLY_TEXT_MAX = 4_000;
 
 /**
  * Cut text at `max`, never in the middle of a surrogate pair: a cut landing
  * between the high and low half would leave a lone high surrogate that
  * JSON-encodes to an unpaired \uD800-\uDBFF, which some clients reject.
  */
-function capPromptText(text: string, max = PROMPT_TEXT_MAX): string {
+export function capPromptText(text: string, max = PROMPT_TEXT_MAX): string {
   const cut = text.slice(0, max);
   const last = cut.charCodeAt(cut.length - 1);
   return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
@@ -233,7 +233,7 @@ function alreadyFolded(seen: Set<string> | null, entry: any): boolean {
 }
 
 /** One typed prompt as the endpoint returns it. */
-interface SessionPrompt {
+export interface SessionPrompt {
   timestamp: string;
   text: string;
   kind: "prompt" | "command";
@@ -1033,7 +1033,7 @@ export async function collectAgentDetail(
  * `PROMPT_TEXT_MAX` instead — so nothing is lost, it is just not all shipped at
  * once for an 892-step agent.
  */
-const STEP_PREVIEW_MAX = 600;
+export const STEP_PREVIEW_MAX = 600;
 
 /**
  * Longest assistant-prose step. The list caps this far looser than a tool
@@ -1042,7 +1042,7 @@ const STEP_PREVIEW_MAX = 600;
  * prototype itself was deleted when the sheet landed; the number it justified is
  * the part worth keeping.
  */
-const STEP_SAY_MAX = 4_000;
+export const STEP_SAY_MAX = 4_000;
 
 /** The three step fields that carry a preview, and nothing else. */
 type PreviewField = "text" | "input" | "out";
@@ -1081,7 +1081,7 @@ const PREVIEW_CAP: Record<PreviewField, number> = {
  * said it had run out, and the reader cannot tell a step that had nothing to
  * show from one that could not afford to.
  */
-const STEP_TEXT_BUDGET = 1024 * 1024;
+export const STEP_TEXT_BUDGET = 1024 * 1024;
 
 /**
  * The `agent=` value that asks the two agent routes for the MAIN LOOP's own
@@ -1158,7 +1158,7 @@ function groupDigits(n: number): string {
  * surrogate pair, and a banner saying one fewer char was dropped than really was
  * is the kind of off-by-one that only ever shows up on an emoji-heavy result.
  */
-function capStepText(s: string, n: number): string {
+export function capStepText(s: string, n: number): string {
   if (s.length <= n) return s;
   const cut = capPromptText(s, n);
   return cut + `\n… [${groupDigits(s.length - cut.length)} more chars]`;
@@ -1246,7 +1246,7 @@ function stripWorktree(path: string): string {
  * information here, so they go before anything else looks at the path. A bare
  * `"/"` is kept as `"/"`, being the one path that is all slash.
  */
-function normalizeRawPath(p: string): string {
+export function normalizeRawPath(p: string): string {
   const s = p.replace(/\/+$/, "");
   return s === "" ? "/" : s;
 }
@@ -1273,7 +1273,7 @@ function normalizeRawPath(p: string): string {
  * under `/Users/…` and `/private/tmp/…` in the same feed share exactly that
  * empty first segment and nothing else.
  */
-function commonDirPrefix(paths: readonly string[]): string {
+export function commonDirPrefix(paths: readonly string[]): string {
   // Seeded from the first path rather than a null sentinel: "no paths" is the
   // only empty answer, and it is already handled.
   if (paths.length === 0) return "";
@@ -2847,7 +2847,7 @@ export async function collectAgentPromptPreviews(
 }
 
 /** `capPromptText` lifted to the nullable case, with the flag it implies. */
-function capField(text: string | null): { text: string | null; truncated: boolean } {
+export function capField(text: string | null): { text: string | null; truncated: boolean } {
   if (text === null || text.length <= PROMPT_TEXT_MAX) return { text, truncated: false };
   return { text: capPromptText(text), truncated: true };
 }

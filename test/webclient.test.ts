@@ -12610,7 +12610,7 @@ describe("the subagent sheet", () => {
       );
     });
 
-    test("the heading counts what it HID, and discloses the server's 100k cut too", async () => {
+    test("the heading counts what it HID, and discloses the server's own cut too", async () => {
       // The rendered slice is surrogate-stripped and `trimEnd`ed after the clamp,
       // so a remainder computed as `length - 400` claims fewer characters are
       // hidden than really are. And `truncated` is a second, larger cut that this
@@ -12618,7 +12618,7 @@ describe("the subagent sheet", () => {
       const text = "x".repeat(400) + "   \n\n" + "y".repeat(50);
       const node = await openMain(FEED, [prompt({ text, truncated: true, reply: "All green." })]);
       const more = node.querySelector(".pc-more")!.textContent!;
-      expect(more).toBe("55 more chars, and the prompt itself was cut at 100k chars");
+      expect(more).toBe("55 more chars, and the prompt itself was cut by a read limit");
       // 400 shown + 55 hidden = every character of the payload accounted for.
       expect(node.querySelector(".pc-text")!.textContent!.length).toBe(401); // 400 + "…"
     });
@@ -12792,6 +12792,69 @@ describe("the subagent sheet", () => {
       click(barFor("main"));
       await tick();
       expect(fetches["main"]).toBe(2);
+    });
+
+    // --- the main loop's empty states, in words BOTH corpora can hear -------
+    //
+    // `agent=main` serves two providers now, and the route mirrors `reason`
+    // into `stepsReason`, so the sentence on screen is row 5's — with row 1's
+    // twin behind an envelope that ships no feed. All four were pinned by
+    // nothing: reverting any of them went green, and one of them told an
+    // opencode reader about a transcript its session does not have.
+
+    /** An empty main response: no reply, no tools, whatever reason keys. */
+    function noFeed(over: Record<string, unknown>): Record<string, unknown> {
+      return { result: null, toolCounts: {}, ...over };
+    }
+
+    test("no main-loop steps names neither a transcript nor a delegated agent", async () => {
+      // `opencodeMainFeed` emits this key for a session whose rows produced no
+      // feed step at all — 9 of 78 live opencode sessions. Those have no
+      // transcript FILE and no delegated agent's lines, so the sentence that
+      // named both was false for every one of them.
+      const node = await openMain(
+        [],
+        null,
+        noFeed({
+          reason: "no-main-loop-lines-in-transcript",
+          stepsReason: "no-main-loop-lines-in-transcript",
+        }),
+      );
+      expect(node.querySelector(".agent-empty")!.textContent).toBe(
+        "This session's history holds nothing the main loop recorded of its own — no steps to show.",
+      );
+    });
+
+    test("…and row 1's twin of that sentence, on an envelope with no feed", async () => {
+      // `steps` absent is an older server answering `?steps=1`: row 5 has no
+      // key to fire on and `MAIN_REASONS` answers instead. Its own assertion —
+      // the two tables are separate objects and have drifted apart before.
+      const node = await openMain(
+        [],
+        null,
+        noFeed({ steps: undefined, reason: "no-main-loop-lines-in-transcript" }),
+      );
+      expect(node.querySelector(".agent-empty")!.textContent).toBe(
+        "This session's history holds nothing the main loop recorded of its own.",
+      );
+    });
+
+    test("a budget-squeezed read says HISTORY: the opencode read has no file to be large", async () => {
+      const node = await openMain(
+        [],
+        null,
+        noFeed({ reason: "file-too-large", stepsReason: "file-too-large" }),
+      );
+      expect(node.querySelector(".agent-empty")!.textContent).toBe(
+        "This session's history is too large to read on demand — no steps to show.",
+      );
+    });
+
+    test("…and row 1's twin of THAT one", async () => {
+      const node = await openMain([], null, noFeed({ steps: undefined, reason: "file-too-large" }));
+      expect(node.querySelector(".agent-empty")!.textContent).toBe(
+        "This session's history is too large to read on demand.",
+      );
     });
   });
 
@@ -13699,6 +13762,31 @@ describe("the prompt and handoff copy buttons", () => {
     expect(rows[0]!.open).toBe(true);
   });
 
+  // THE CUT'S CAUSE IS NOT ALWAYS THE 100k CAP. `truncated` is also set by the
+  // opencode reader when its byte budget stopped the read inside the prompt's
+  // own message, and that prompt can be 40 characters long — so a sentence
+  // naming 100k states a cause the payload never claimed. What every site may
+  // say is the part that is true of both: the text is incomplete.
+  test("the cut note names a read limit, not a character count it cannot vouch for", () => {
+    const p = prompt({ truncated: true });
+    const panel = client.renderPromptsPanel(payload({ prompts: [p] }));
+    document.body.replaceChildren(panel);
+    const row = panel.querySelector<HTMLElement>(".prompt-cut")!;
+    expect(row.textContent).toBe("prompt text incomplete — cut by a read limit");
+    const card = client.openingPromptCard(p as any, false);
+    expect(card.querySelector<HTMLElement>(".opening-foot .sub")!.textContent).toBe(
+      `${RAW.length} chars shown — cut by a read limit`,
+    );
+    // ...and the untruncated prompt still says nothing at all.
+    const plain = client.renderPromptsPanel(payload());
+    expect(plain.querySelector(".prompt-cut")).toBeNull();
+    expect(
+      client.openingPromptCard(prompt() as any, false).querySelector<HTMLElement>(
+        ".opening-foot .sub",
+      )!.textContent,
+    ).toBe(`${RAW.length} chars`);
+  });
+
   // COPY-WITH-WARNING, not disable. 100k chars is nearly always the whole of
   // what the reader came for, and a dead button leaves them with
   // select-all-inside-a-scrollbox. The label is where the cut is restated at the
@@ -13708,8 +13796,8 @@ describe("the prompt and handoff copy buttons", () => {
     document.body.replaceChildren(panel);
     const btn = panel.querySelector<HTMLElement>(".prompt-copy")!;
     expect((btn as HTMLButtonElement).disabled).toBe(false);
-    expect(btn.getAttribute("aria-label")).toBe("Copy prompt (truncated at 100k chars)");
-    expect(btn.getAttribute("title")).toContain("100k");
+    expect(btn.getAttribute("aria-label")).toBe("Copy prompt (incomplete — cut by a read limit)");
+    expect(btn.getAttribute("title")).toContain("cut by a read limit");
     btn.click();
     await settle();
     expect(clip.text).toBe(RAW);

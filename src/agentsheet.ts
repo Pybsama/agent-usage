@@ -164,14 +164,18 @@ export interface SheetPrompt {
   text: string;
   kind: "prompt" | "command";
   /**
-   * `text` is already the SERVER'S cut at 100k chars.
+   * `text` is INCOMPLETE — what the server read is not all of it.
+   *
+   * The same wire field as `webclient.ts`'s `SessionPrompt.truncated`, with the
+   * same two causes and no way to tell them apart: the 100k-char cap every
+   * prompt text is served under, and the opencode reader's byte budget stopping
+   * inside the prompt's own message. So nothing rendering it may name a cause —
+   * the Prompts panel says "cut by a read limit", and so does this heading.
    *
    * Carried because the heading's own "N more chars" is a remainder of `text`,
    * and without this the reader is told how much of the prompt the HEADING hid
-   * while the 100k the wire hid goes unmentioned — the smaller of the two cuts
-   * standing in for both. Same fact the Prompts panel prints as "cut at 100k
-   * chars"; a `SheetPrompt` that dropped it made this heading the one place in
-   * the app that could not say it.
+   * while the wire's larger cut goes unmentioned — the smaller of the two
+   * standing in for both.
    */
   truncated?: boolean;
   /** The main loop's last prose before the NEXT prompt. Null on an interrupted
@@ -367,6 +371,10 @@ const AGENT_REASONS: Record<string, string> = {
     "This agent's lines are no longer present in the session transcript — prompt unavailable.",
   "file-too-large":
     "The transcript this agent's messages came from is too large to read on demand.",
+  // opencode's subagents ARE readable — they are separate sessions in its own
+  // database — so this says "not served here", never "not recorded".
+  "opencode-agent-not-served":
+    "This is an opencode subagent. Its dollars are in the session's totals; its own transcript is not read here yet.",
 };
 
 /**
@@ -376,15 +384,24 @@ const AGENT_REASONS: Record<string, string> = {
  *
  * The keys are the four `agent=main` can emit: `file-missing`, `file-too-large`
  * and `no-transcript` from the route's file-list and budget branches, and
- * `no-main-loop-lines-in-transcript` from a read that succeeded over a
- * transcript holding only delegated agents' lines.
+ * `no-main-loop-lines-in-transcript` from a read that succeeded and found
+ * nothing the main loop recorded — a Claude transcript holding only delegated
+ * agents' lines, or an opencode session whose rows produced no feed step (9 of
+ * 78 live opencode sessions).
  */
 const MAIN_REASONS: Record<string, string> = {
   "file-missing": "This session's transcript is no longer on disk.",
-  "file-too-large": "This session's transcript is too large to read on demand.",
+  // Provider-neutral on purpose: an opencode session has no transcript FILE at
+  // all — its budget is spent over rows — and "transcript is too large to read"
+  // named a thing that does not exist for it.
+  "file-too-large": "This session's history is too large to read on demand.",
   "no-transcript": "No transcript file was found for this session's main loop.",
+  // Provider-neutral for the same reason `file-too-large` is: the opencode
+  // sessions that reach this key have no transcript FILE and no delegated
+  // agent's lines to blame — their history simply holds nothing the main loop
+  // recorded. That is the half both corpora share, so it is all this says.
   "no-main-loop-lines-in-transcript":
-    "Every line of this session's transcript belongs to a delegated agent — the main loop recorded none of its own.",
+    "This session's history holds nothing the main loop recorded of its own.",
 };
 
 /**
@@ -423,17 +440,22 @@ const STEP_REASONS: Record<string, string> = {
   "file-missing": "This agent's transcript is no longer on disk — no steps to show.",
   "file-too-large":
     "The transcript this agent's steps would come from is too large to read on demand.",
+  "opencode-agent-not-served": "This is an opencode subagent — its steps are not read here yet.",
 };
 
 /** …and the main loop's, on the same argument `MAIN_REASONS` carries. */
 const MAIN_STEP_REASONS: Record<string, string> = {
   "file-missing": "This session's transcript is no longer on disk — no steps to show.",
-  "file-too-large":
-    "This session's transcript is too large to read on demand — no steps to show.",
+  // Provider-neutral for the reason `MAIN_REASONS`' entry is — the opencode feed
+  // emits this key for a byte-squeezed read of a corpus with no transcript file.
+  "file-too-large": "This session's history is too large to read on demand — no steps to show.",
   "no-transcript":
     "No transcript file was found for this session's main loop — no steps to show.",
+  // Provider-neutral for the reason `MAIN_REASONS`' entry is — and this is the
+  // sentence the 9 opencode sessions actually render, since the route mirrors
+  // `reason` into `stepsReason` and row 5 wins over row 1.
   "no-main-loop-lines-in-transcript":
-    "Every line of this session's transcript belongs to a delegated agent — the main loop took no steps of its own.",
+    "This session's history holds nothing the main loop recorded of its own — no steps to show.",
 };
 
 /** …with `isMain` a parameter for the reason `agentReasonText` takes one. */
@@ -1297,16 +1319,18 @@ function renderPromptHead(pi: number, p: SheetPrompt, run: ChapterStep[]): HTMLE
   // COUNTED AGAINST WHAT IS ACTUALLY ON SCREEN (`kept`), not against the clamp:
   // the strip and the trim take back characters the clamp had allowed, and
   // `length - CLAMP` under-reported the remainder by every one of them. And
-  // `truncated` is the 100k cut the SERVER already made, so the count is a
-  // remainder of the text we were given and not of what the reader typed —
-  // which is a different sentence and gets one.
+  // `truncated` is a cut the SERVER already made, so the count is a remainder of
+  // the text we were given and not of what the reader typed — which is a
+  // different sentence and gets one. It does not name the 100k cap: that is one
+  // of the flag's two causes and the payload never says which (see
+  // `SessionPrompt.truncated` in `webclient.ts`).
   if (long || p.truncated)
     box.append(
       el(
         "div",
         { class: "muted pc-more" },
         `${(p.text.length - kept.length).toLocaleString()} more chars` +
-          (p.truncated ? ", and the prompt itself was cut at 100k chars" : ""),
+          (p.truncated ? ", and the prompt itself was cut by a read limit" : ""),
       ),
     );
 

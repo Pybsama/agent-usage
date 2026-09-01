@@ -57,8 +57,11 @@ the payload can honestly say WHICH prompt opened the session: an incomplete list
 (`byBytes`, `byCount`, `filesMissing`) makes `prompts[0]` merely the oldest
 surviving prompt, so the card is dropped and the title falls back. The Prompts panel's first row opens by default UNLESS that
 card is already showing it — otherwise the same paragraph appeared twice on one
-screen. Nothing is ever cut silently: a prompt cut at 100k chars says so under
-its body (and in the card's own character count), and a list that is
+screen. Nothing is ever cut silently. A prompt the server could not read whole
+says so under its body and in the card's own character count — "cut by a read
+limit", naming no number, because the flag has two causes (the 100k-char cap,
+and an opencode byte squeeze that stopped inside the prompt's own message) and
+the payload never says which. And a list that is
 incomplete (transcript over the byte budget, more than 500 prompts, missing
 transcript files) carries a banner at the top of the panel saying which. When the
 transcript has aged out or the session only ever had machine-injected turns, the
@@ -75,7 +78,7 @@ that comes back reflowed is worse than no button), so it copies `prompt.text`
 rather than anything read back out of the DOM. It works over plain http on the
 tailnet, which is not a secure context: `copyText` tries `navigator.clipboard`
 and falls back to a hidden textarea + `execCommand("copy")` when that is absent
-or rejects. A prompt the server cut at 100k chars **still copies**, and says so
+or rejects. A prompt the server could not read whole **still copies**, and says so
 in the button's own label (`copied (cut) ✓`) rather than being disabled — a dead
 button would leave the reader with select-all-inside-a-scrollbox as their only
 route to text the page is already holding, and the row already prints the cut
@@ -527,3 +530,85 @@ band, the in-window rings, the task snippets) and deliberately does not touch th
 bar width, so a 90-day chart fills the page while a short one stays at its 320px
 floor instead of spreading four bars across the window.
 
+
+## opencode sessions
+
+The drill-down has **two transcript sources**, and which one answers is decided
+per session rather than per host. Claude sessions are read from their JSONL
+transcripts exactly as everything above describes; a session whose usage rows all
+came from opencode is read from **opencode's own `part` table**
+(`src/opencode-drilldown.ts`, through the same read-only opener the ingest uses).
+Before this existed such a session opened on totals and a `no main transcript
+recorded` envelope on every panel — the rows were there, the story was not.
+
+**Which source, and why the dispatch is where it is.** A session is served from
+opencode's database only when all three hold: `sessionTranscriptFiles` found no
+Claude main-loop file, this host has `config.opencodeDb` set, and the session's
+rows are *exactly* opencode's (`SqliteStore.sessionProviders` returning
+`["opencode"]`, not merely containing it). The mini has no `opencodeDb`, so
+nothing about its dashboard changes; a Claude session never reaches the second
+reader at all, and its four responses are byte-identical with the feature on
+(pinned in `test/opencode-drilldown-routes.test.ts`, and measured over 20 real
+sessions × 6 routes). The one shape that separates the first condition from the
+third is a session carrying a Claude **subagent** row under an opencode id: its
+main-loop file list is empty, so only the provider check can refuse it — and it
+does, because painting one corpus's prose over the other's numbers is worse than
+saying nothing.
+
+**What maps onto what.** The envelopes are the ones the client already renders —
+nothing about the browser code knows there are two sources.
+
+| opencode `part` | drill-down |
+| --- | --- |
+| a user message's `text` parts | one `SessionPrompt`, its parts joined with a blank line — **one prompt per message**, not per part, since an attachment or a pasted block is filed as its own part of the same thing the user pressed enter on |
+| a user message's `subtask` part | a `kind: "command"` prompt rendered as **typed** (`/review`), not as the expanded template the part also carries |
+| an assistant `text` part | a `say` step in the feed; the LAST one before the next user message is that prompt's `reply`, and the last of the session is the feed's `result` |
+| a `tool` part | a `tool` step — call and result in one row, since opencode stores `state.input` and `state.output` together. An **errored** call carries `state.error` and no output, so that is what lands in `out` (with `err: true`); duration comes from `state.time` |
+| a `reasoning` part | counted into `thinkTurns`, never rendered — the same rule the Claude feed follows |
+| `step-start` / `step-finish` | nothing. They are API-turn boundaries; two blank rows is not a feed. `AgentStep.outTok` / `costUSD` are left unset with them, because no client renders those fields — the sheet's cost comes off the timeline span |
+| `patch`, `compaction`, `file` | nothing to render as a step |
+| a **child** session's parts | nothing, in the main loop. An opencode subagent is a separate `session` row, so `part.session_id = <root>` is this schema's spelling of `agent_id IS NULL`. Its *dollars* still reach the session — the ingest files a child's rows under the root — so a delegated run shows up in the prompt's `agentsUSD` / `agentRuns` while its steps stay out of the main-loop feed |
+
+Tool summaries have their own table (`opencodeToolSummary`) rather than reusing
+`toolSummary`: opencode spells every tool name and input key differently
+(`bash`/`read`/`edit` against `Bash`/`Read`/`Edit`, `filePath` against
+`file_path`), so routed through the Claude table every step would fall to its
+default branch and render 90 characters of JSON.
+
+**Budget.** One request reads at most 16 MiB of `part.data` for one session —
+the same figure `MAIN_LOOP_BYTE_BUDGET` gives a Claude feed, and a guard rather
+than a routine cut: the whole live `part` table is 65.8 MB and its largest single
+session 6.1 MB. It BOUNDS the read rather than describing it: the query is
+stepped and the walk breaks at the cap, so the rows past it are never fetched.
+It is spent **oldest-first**, so a squeeze leaves a PREFIX of the session, and a
+squeezed read withholds rather than understates — no tool histogram, no
+per-prompt cost, and the prompt the cut landed inside is flagged `truncated`.
+The *count* cap (`PROMPT_LIST_MAX`, 500) sheds from the other end — the newest
+prompts win, as on the Claude side — because history shed off the FRONT is
+reported as `preFirstPrompt` where the client renders it, while history shed off
+the back would silently inflate the last prompt's cost bucket.
+
+**What deliberately still degrades.** Three panels keep the envelope they served
+before, and the reason is that the concept does not map rather than that the work
+was skipped:
+
+- **Handoff** (`/api/session-handoff`) — the `handoff` fence is a contract with
+  the `checkpoint-handoff` skill, which runs inside Claude Code. An opencode
+  session has no such prose to scan, so the answer stays `no-transcript`.
+- **Extras** (`/api/session-extras`) — `aiTitle` is Claude Code's own
+  `type:"ai-title"` line and the effort mix is its per-turn `effort` field.
+  Neither exists in opencode's schema. The drill-down therefore titles an
+  opencode session from its first prompt (or the stored title, which the ingest
+  writes from opencode's own `session.title`), and the timeline gutter says
+  `effort unknown — no transcript read`.
+- **Per-subagent sheets** (`/api/session-agent` for a real agent id,
+  `/api/session-agent-previews`) — a child session's parts are readable, but
+  the store's `agent_id` for an opencode row is the child's session id and the
+  agent routes resolve an agent through `sessionAgentSourceFile`, which is a
+  FILE. Wiring that is a separate change; the main loop is what this one serves.
+  Such a bar's sheet answers a graceful `available: false` with
+  `reason: "opencode-agent-not-served"` — **not** a 404, which is what it used to
+  be: 25 of 78 live opencode sessions draw a subagent bar, and every one of them
+  opened an error dialog for a bar the page itself had drawn. The route still
+  404s an agent id the session does not hold, which is a different question
+  (`SqliteStore.sessionHasAgent`, provider-blind, is the one that decides).

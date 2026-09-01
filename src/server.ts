@@ -161,6 +161,18 @@ export interface StartServerOptions {
    * to lower the cap under a fixture. Never set in the deployed configuration.
    */
   mainLoopByteBudget?: number;
+  /**
+   * Bytes one opencode drill-down request may read, overriding
+   * `OPENCODE_PART_BYTE_BUDGET`.
+   *
+   * TEST-ONLY for exactly the reason its Claude sibling above is: the live
+   * opencode database's largest session is 6.1 MB against a 16 MiB cap, so the
+   * only way to exercise the withholding the ROUTES do on a squeezed read
+   * (`truncation.byBytes`, and the histogram and cost buckets suppressed with
+   * it) is to lower the cap under a fixture. Never set in the deployed
+   * configuration.
+   */
+  opencodePartByteBudget?: number;
   /** Minutes between incremental ingests. 0 disables the recurring loop. */
   intervalMinutes?: number;
   /** Called after each ingest with that pass's per-provider new-row counts. */
@@ -986,8 +998,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     store,
     sourceBase,
     mainLoopByteBudget: opts.mainLoopByteBudget,
+    opencodePartByteBudget: opts.opencodePartByteBudget,
     rateLimitsDirs,
     codexSessionsDir,
+    // The same path the ingest tick reads, handed to the routes as the
+    // drill-down's second transcript source (`ServerContext.opencodeDbPath`).
+    opencodeDbPath,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,

@@ -64,6 +64,14 @@ import {
   mapPool,
   PREVIEW_CONCURRENCY,
 } from "./transcripts";
+import {
+  opencodeMainFeed,
+  opencodePrompts,
+  opencodeToolCounts,
+  type OpencodeSessionRead,
+  readOpencodeSessionParts,
+} from "./opencode-drilldown";
+import { OPENCODE_PROVIDER } from "./opencode-ingest";
 import type { LiveAgent, MetricsRow, SqliteStore } from "./store";
 import { UNATTRIBUTED_PARENT } from "./store";
 import {
@@ -411,10 +419,21 @@ export interface ServerContext {
   readonly sourceBase?: string;
   /** See `StartServerOptions.mainLoopByteBudget` — test-only, `MAIN_LOOP_BYTE_BUDGET` otherwise. */
   readonly mainLoopByteBudget?: number;
+  /** See `StartServerOptions.opencodePartByteBudget` — test-only. */
+  readonly opencodePartByteBudget?: number;
   /** Snapshot dirs folded into the most-advanced-wins pool (local + synced remotes). */
   rateLimitsDirs: string[];
   /** Local Codex rollout root; null/undefined keeps the optional card absent. */
   readonly codexSessionsDir?: string | null;
+  /**
+   * `config.opencodeDb` — the local opencode database, or null/absent where the
+   * feature is off (the NORMAL state: the mini has no opencode database).
+   *
+   * The drill-down's SECOND transcript source. The session routes read it only
+   * for a session whose rows are all opencode's, so a host without it serves
+   * exactly the envelopes it served before this field existed.
+   */
+  readonly opencodeDbPath?: string | null;
   readonly fableWeeklyBudgetUSD?: number;
   readonly fableWeeklyOffsetUSD?: number;
   readonly weeklyWindowStartISO?: string;
@@ -599,8 +618,10 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     store,
     sourceBase,
     mainLoopByteBudget,
+    opencodePartByteBudget,
     rateLimitsDirs,
     codexSessionsDir,
+    opencodeDbPath,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,
@@ -963,6 +984,95 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       });
     },
   });
+  /**
+   * THE DRILL-DOWN'S PROVIDER DISPATCH, in one place because four routes make
+   * the same decision and a second copy of these three conditions would be a
+   * silent divergence the day one of them changed.
+   *
+   * Returns the session's opencode parts, or null to mean "carry on with the
+   * Claude envelope you already had". All three conditions must hold:
+   *
+   *   1. The STORE found no Claude main-loop file for the session. This is first
+   *      because it is the invariant that makes the whole feature additive: a
+   *      Claude session's answer is computed by exactly the code that computed
+   *      it before, byte for byte, and never reaches this helper. The list is
+   *      always the DB-derived one — `sessionTranscriptFiles` for the prompt and
+   *      tool routes, `sessionTranscriptFilesByStart` for the two agent routes —
+   *      never the file `mainLoopFiles` may have found by PROBING THE DISK. That
+   *      probe walks up from any known file of the session looking for
+   *      `<sessionId>.jsonl`, so a stray transcript of that name would put the
+   *      two agent routes on the Claude path while the other two stayed here:
+   *      half a drill-down from each corpus, with nothing in either response
+   *      saying so. (No such session exists today, and the reason is in another
+   *      module: `sessionTranscriptFiles` scopes `anySourceFile` to Claude, so
+   *      the probe never runs for a session whose rows are all opencode's. That
+   *      is a fact about the store, not about this dispatch, which is why this
+   *      does not rely on it.)
+   *   2. This host has an opencode database configured (`config.opencodeDb`).
+   *      The mini does not, so nothing here can change what it serves.
+   *   3. The session's rows are EXACTLY opencode's — see `sessionProviders`.
+   *
+   * CONDITION 1 CHANGES NO ANSWER THAT 3 WOULD NOT ALSO CHANGE, and that is an
+   * enumeration of the state space rather than an untested claim: a non-empty
+   * file list is built from rows with `provider = 'claude'`, so it EXISTS only
+   * if `sessionProviders` returns a list containing `"claude"` — which, being
+   * length ≥ 1 with `"claude"` first in `PROVIDERS` order, condition 3 rejects
+   * anyway. There is no session for which the two disagree, so no test can
+   * distinguish dropping condition 1; what it buys is that the ordinary Claude
+   * request never pays for the two `EXISTS` probes at all. Condition 3 alone IS
+   * distinguishable, and is pinned: a session carrying a Claude SUBAGENT row
+   * under an opencode id has an empty main-loop file list, so condition 1 lets
+   * it through and only this one refuses (`opencode-drilldown-routes.test.ts`).
+   *
+   * FAIL-SOFT, and that is what the `catch` is for rather than tidiness: the
+   * opencode database is someone else's live file and may be mid-write,
+   * missing a WAL sidecar, or gone. Any of those must degrade to the
+   * `no-transcript` envelope the routes served before this existed, never to a
+   * 500 on a session page. A session opencode itself has DELETED reaches the
+   * same place through `found: false`.
+   */
+  /** Sessions already warned about, so a refresh loop logs once, not per hit. */
+  const warnedOpencodeReads = new Set<string>();
+  const opencodeParts = (
+    sessionId: string,
+    claudeFiles: string[],
+  ): OpencodeSessionRead | null => {
+    if (claudeFiles.length || !opencodeDbPath) return null;
+    const providers = store.sessionProviders(sessionId);
+    if (providers.length !== 1 || providers[0] !== OPENCODE_PROVIDER) return null;
+    try {
+      const read = readOpencodeSessionParts(opencodeDbPath, sessionId, {
+        byteBudget: opencodePartByteBudget,
+      });
+      return read.found ? read : null;
+    } catch (err) {
+      // Once per session per process. A broken configuration is one fact, and a
+      // reader refreshing a session page turns it into a line per request.
+      if (!warnedOpencodeReads.has(sessionId)) {
+        warnedOpencodeReads.add(sessionId);
+        console.warn(
+          `[opencode] drill-down read failed for ${sessionId}: ` +
+            String((err as Error)?.message ?? err),
+        );
+      }
+      return null;
+    }
+  };
+
+  /**
+   * Is this session one the opencode reader would serve — the dispatch's
+   * conditions 2 and 3, without the read?
+   *
+   * The per-agent routes need the ANSWER without the parts: they do not serve a
+   * child's transcript, they only need to know whether a missing Claude agent
+   * file means "wrong request" (404) or "this corpus, not served" (an envelope).
+   */
+  const isOpencodeSession = (sessionId: string): boolean => {
+    if (!opencodeDbPath) return false;
+    const providers = store.sessionProviders(sessionId);
+    return providers.length === 1 && providers[0] === OPENCODE_PROVIDER;
+  };
+
   table.set("/api/session-prompts", {
     GET: async (req, q) => {
       // Every typed user prompt of one session, in full, read on demand from
@@ -976,6 +1086,44 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (!exists) return json({ error: "session not found" }, 404);
 
       const base = { sessionId: id, generatedAt: new Date().toISOString() };
+      const oc = opencodeParts(id, files);
+      if (oc) {
+        // opencode's prompts, out of its `part` table, in the SAME envelope —
+        // so the client's renderer, which consumes this JSON and never a
+        // transcript, is unchanged. `filesMissing` is 0 rather than absent
+        // because the field is not optional and 0 is the truth: nothing was
+        // missing; there are no files.
+        const read = opencodePrompts(oc);
+        const truncation = { byBytes: read.byBytes, byCount: read.byCount };
+        // The same three-way reason the Claude read gives, minus `file-missing`
+        // — a read that got here HAS its source open, so "the transcript aged
+        // out" is not a state this branch can be in.
+        const reason = read.prompts.length
+          ? undefined
+          : read.byBytes || read.byCount
+            ? "truncated"
+            : "no-prompts";
+        // Cost bucketing is provider-blind (`sessionMessageRows` is), and it is
+        // gated on exactly what it is gated on for Claude: a list missing
+        // history ANYWHERE would fold one prompt's work into a neighbour's.
+        const buckets =
+          read.byBytes || read.prompts.length === 0
+            ? null
+            : bucketPromptCosts(read.prompts, store.sessionMessageRows(id));
+        return json({
+          ...base,
+          available: read.prompts.length > 0,
+          ...(reason ? { reason } : {}),
+          truncation,
+          filesMissing: 0,
+          ...(buckets ? { preFirstPrompt: buckets.preFirstPrompt } : {}),
+          ...(read.byBytes ? { costUnavailable: "incomplete-prompt-list" } : {}),
+          prompts: read.prompts.map((p, i) => ({
+            ...p,
+            cost: buckets ? buckets.perPrompt[i] : null,
+          })),
+        });
+      }
       let toRead = files;
       if (!toRead.length) {
         // No main-loop rows — but the transcript is usually still on disk (a
@@ -1139,6 +1287,21 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (!exists) return json({ error: "session not found" }, 404);
 
       const base = { sessionId: id, generatedAt: new Date().toISOString() };
+      const oc = opencodeParts(id, files);
+      if (oc) {
+        // Same withholding rule as the Claude read below: a histogram counted
+        // off PART of a session undercounts every tool with nothing in the
+        // numbers to say so, so it is omitted rather than shown.
+        return json({
+          ...base,
+          available: true,
+          ...(oc.byBytes
+            ? { toolCountsUnavailable: "incomplete-transcript-read" }
+            : { mainToolCounts: opencodeToolCounts(oc) }),
+          truncation: { byBytes: oc.byBytes },
+          filesMissing: 0,
+        });
+      }
       let toRead = files;
       if (!toRead.length) {
         // No main-loop rows — the transcript is usually still on disk anyway.
@@ -1209,14 +1372,18 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
    */
   const mainLoopFiles = async (
     sessionId: string,
-  ): Promise<{ exists: boolean; files: string[] }> => {
+  ): Promise<{ exists: boolean; files: string[]; dbFiles: string[] }> => {
     const files = store.sessionTranscriptFilesByStart(sessionId);
     // Files means rows, and rows mean the session exists — no probe needed.
-    if (files.length) return { exists: true, files };
+    if (files.length) return { exists: true, files, dbFiles: files };
     const { exists, anySourceFile } = store.sessionTranscriptFiles(sessionId);
-    if (!exists) return { exists: false, files: [] };
+    if (!exists) return { exists: false, files: [], dbFiles: [] };
     const found = await findSessionTranscript(anySourceFile, sessionId, sourceBase);
-    return { exists: true, files: found ? [found] : [] };
+    // `dbFiles` stays empty even when the probe found something: it is what the
+    // STORE knows, and the provider dispatch reads it rather than `files` so
+    // that a stray `<sessionId>.jsonl` cannot send these two routes down a
+    // different path than the other two. See the dispatch comment.
+    return { exists: true, files: found ? [found] : [], dbFiles: [] };
   };
   /**
    * The main-loop envelope for a read that never happened: `mainLoopFiles` found
@@ -1242,6 +1409,35 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     truncation: { byBytes: false },
     filesMissing: 0,
     filesRead: 0,
+  });
+
+  /**
+   * The per-agent envelope for an opencode session's subagent.
+   *
+   * Not a 404, and not a transcript either. The ingest files a child session's
+   * rows under the root with the child's session id as `agent_id`, so the
+   * timeline draws a clickable bar for it — 25 of 78 live opencode sessions have
+   * at least one. `sessionAgentSourceFile` is Claude-scoped (it returns a path a
+   * Claude reader parses), so every one of those bars opened a sheet that
+   * answered `404 {"error":"agent not found in session"}`: an error dialog for a
+   * bar the page itself drew.
+   *
+   * The honest answer is the same one the main loop gives when there is nothing
+   * to read — `available: false` with a reason — because the agent IS there and
+   * this build does not serve its parts. What it costs to serve them properly is
+   * in `docs/session-drilldown.md`.
+   */
+  const OPENCODE_AGENT_REASON = "opencode-agent-not-served";
+  const opencodeAgentEnvelope = (agentId: string) => ({
+    agentId,
+    prompt: null,
+    result: null,
+    // Prototype-less, like every tool histogram here.
+    toolCounts: Object.create(null) as Record<string, number>,
+    available: false,
+    reason: OPENCODE_AGENT_REASON,
+    promptTruncated: false,
+    resultTruncated: false,
   });
 
   table.set("/api/session-agent", {
@@ -1274,25 +1470,31 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (!agentId) return json({ error: "agent is required" }, 400);
       const wantSteps = q.get("steps") === "1";
       if (agentId === MAIN_LOOP_AGENT) {
-        const { exists, files } = await mainLoopFiles(id);
+        const { exists, files, dbFiles } = await mainLoopFiles(id);
         // The sentinel changes WHICH history is read, not the status contract:
         // an unknown session is still a 404, the same one every other session
         // route answers. Everything past this point is a fail-soft 200.
         if (!exists) return json({ error: "session not found" }, 404);
-        const read = files.length
-          ? await collectMainLoopFeed(files, id, {
-              sourceBase,
-              byteBudget: mainLoopByteBudget,
-              // Without `?steps=1` this response ships no feed, so the collector
-              // skips the preview machinery entirely rather than capping and
-              // serializing text nothing will read.
-              skipPreviews: !wantSteps,
-            })
-          : // No file to read at all — the store has main-loop rows whose files
-            // are all subagents' and nothing matching on disk. Same
-            // `no-transcript` reason `/api/session-prompts` and
-            // `/api/session-tools` give.
-            emptyMainLoopFeed("no-transcript");
+        // The opencode branch produces the SAME `MainLoopFeed` out of `part`
+        // rows, so everything below this line — the detail envelope, the
+        // `?steps=1` merge, `stepsReason` — is provider-blind.
+        const oc = opencodeParts(id, dbFiles);
+        const read = oc
+          ? opencodeMainFeed(oc, { skipPreviews: !wantSteps })
+          : files.length
+            ? await collectMainLoopFeed(files, id, {
+                sourceBase,
+                byteBudget: mainLoopByteBudget,
+                // Without `?steps=1` this response ships no feed, so the collector
+                // skips the preview machinery entirely rather than capping and
+                // serializing text nothing will read.
+                skipPreviews: !wantSteps,
+              })
+            : // No file to read at all — the store has main-loop rows whose files
+              // are all subagents' and nothing matching on disk. Same
+              // `no-transcript` reason `/api/session-prompts` and
+              // `/api/session-tools` give.
+              emptyMainLoopFeed("no-transcript");
         const reason = read.reason;
         const detail = {
           agentId,
@@ -1330,7 +1532,27 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         });
       }
       const file = store.sessionAgentSourceFile(id, agentId);
-      if (!file) return json({ error: "agent not found in session" }, 404);
+      if (!file) {
+        // An agent the session HAS, whose transcript this build cannot reach:
+        // an envelope. Anything else — including an agent id belonging to some
+        // other session — is still the wrong request it always was.
+        if (isOpencodeSession(id) && store.sessionHasAgent(id, agentId)) {
+          const envelope = opencodeAgentEnvelope(agentId);
+          return json(
+            wantSteps
+              ? {
+                  ...envelope,
+                  steps: [],
+                  files: [],
+                  errors: 0,
+                  thinkTurns: 0,
+                  stepsReason: OPENCODE_AGENT_REASON,
+                }
+              : envelope,
+          );
+        }
+        return json({ error: "agent not found in session" }, 404);
+      }
       if (!wantSteps) {
         const detail = await collectAgentDetail(file, id, agentId, { sourceBase });
         return json({ agentId, ...detail });
@@ -1399,15 +1621,21 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // above — which is the whole point of `mainLoopFiles` being one
         // function: `index` here has to select the step the LIST at that index
         // showed.
-        const { exists, files } = await mainLoopFiles(id);
+        const { exists, files, dbFiles } = await mainLoopFiles(id);
         if (!exists) return json({ error: "session not found" }, 404);
-        const read = files.length
-          ? await collectMainLoopFeed(files, id, {
-              sourceBase,
-              fullStep: index,
-              byteBudget: mainLoopByteBudget,
-            })
-          : emptyMainLoopFeed("no-transcript");
+        // Same dispatch as the list route, and it has to be: `index` here
+        // selects the step the LIST at that index showed, so both routes must
+        // fold the same source into the same sequence.
+        const oc = opencodeParts(id, dbFiles);
+        const read = oc
+          ? opencodeMainFeed(oc, { fullStep: index })
+          : files.length
+            ? await collectMainLoopFeed(files, id, {
+                sourceBase,
+                fullStep: index,
+                byteBudget: mainLoopByteBudget,
+              })
+            : emptyMainLoopFeed("no-transcript");
         const reason = read.reason;
         return json({
           agentId,
@@ -1422,7 +1650,19 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         });
       }
       const file = store.sessionAgentSourceFile(id, agentId);
-      if (!file) return json({ error: "agent not found in session" }, 404);
+      if (!file) {
+        // Same split as `/api/session-agent` above, and it has to be: a sheet
+        // that opened on an envelope must not have its expand answer 404.
+        if (isOpencodeSession(id) && store.sessionHasAgent(id, agentId))
+          return json({
+            agentId,
+            index,
+            available: false,
+            reason: OPENCODE_AGENT_REASON,
+            step: null,
+          });
+        return json({ error: "agent not found in session" }, 404);
+      }
       const read = await collectAgentSteps(file, id, agentId, {
         sourceBase,
         fullStep: index,

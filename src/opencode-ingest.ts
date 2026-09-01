@@ -438,7 +438,7 @@ function num(v: unknown): number {
 const MIN_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
 const MAX_TIMESTAMP_MS = Date.UTC(2100, 0, 1);
 
-function timestampMs(v: unknown): number | null {
+export function timestampMs(v: unknown): number | null {
   return typeof v === "number" &&
     Number.isFinite(v) &&
     v >= MIN_TIMESTAMP_MS &&

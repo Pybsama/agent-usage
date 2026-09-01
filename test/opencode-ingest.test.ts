@@ -27,6 +27,8 @@ import { gitProjectRoot, normalizeProject, type IsProjectRoot } from "../src/pro
 import { SqliteStore } from "../src/store";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "opencode", "opencode-sanitized.sql");
+/** PR 5's conversation, loaded ON TOP of the base file — see its own header. */
+const PARTS_FIXTURE = join(import.meta.dir, "fixtures", "opencode", "opencode-parts.sql");
 
 /** The fixture's message ids, by what each one is in the corpus. */
 const ID = {
@@ -217,8 +219,16 @@ function fixtureLeaks(sql: string): string[] {
 }
 
 describe("opencode fixture hygiene", () => {
-  test("golden fixture is sanitized", () => {
-    const sql = readFileSync(FIXTURE, "utf8");
+  // BOTH fixture files, and the drill-down one is the more exposed of the two:
+  // `part` blobs are where a real opencode database keeps prompt text and tool
+  // OUTPUT, which is exactly what the base file's header says could not be
+  // checked in. A synthetic file gets the same checks or the discipline is
+  // whichever file a later edit happened to land in.
+  test.each([
+    ["opencode-sanitized.sql", FIXTURE, 10],
+    ["opencode-parts.sql", PARTS_FIXTURE, 5],
+  ])("%s is sanitized", (_name, file, minPaths) => {
+    const sql = readFileSync(file, "utf8");
     expect(fixtureLeaks(sql)).toEqual([]);
 
     // POSITIVE whitelist, not a blacklist of the paths we happen to know are
@@ -226,7 +236,7 @@ describe("opencode fixture hygiene", () => {
     // trees. A real directory smuggled in by a later edit fails here even if it
     // is spelled in a way no blacklist anticipated.
     const paths = sql.match(/(?<![A-Za-z0-9_.-])\/[A-Za-z0-9_.\-/]*/g) ?? [];
-    expect(paths.length).toBeGreaterThan(10);
+    expect(paths.length).toBeGreaterThan(minPaths);
     for (const p of paths) {
       const ok =
         p === "/" || p === "/repo" || p.startsWith("/repo/") || p.startsWith("/synthetic-home");
