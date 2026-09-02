@@ -87,7 +87,7 @@ import {
   firstUserTextFromEntry,
   parseEntry,
 } from "./parse";
-import { bestSnapshot, readSnapshotsFrom } from "./ratelimits";
+import { bestSnapshotFor, bestSnapshots, readSnapshotsFrom } from "./ratelimits";
 import { renderMetrics, type OpsMetricsInput } from "./metrics";
 import {
   ATTENTION_MAX_BYTES,
@@ -2202,7 +2202,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       }
       const now = new Date();
       const nowSec = Math.floor(now.getTime() / 1000);
-      const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
+      // The WEEKLY-bearing selection: a calibration point has to land in the
+      // same window the gauge reads, and that window is `weeklyWindowFor`'s.
+      const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "sevenDay");
       const w = weeklyWindowFor(snap, nowSec, weeklyWindowStartISO);
       const spentUSD = store.usageSince(w.weeklyStartIso, FABLE_MODEL_LIKE).costUSD;
       if (!(spentUSD > 0)) {
@@ -3450,11 +3452,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (!rowsCache || now - rowsCache.at >= METRICS_CACHE_MS) {
         rowsCache = { rows: store.metricsRows(), at: now };
       }
-      // Gauges are cheap (small snapshot-file reads + arithmetic), so read the
-      // best snapshot every scrape rather than freezing it in the row cache.
+      // Gauges are cheap (small snapshot-file reads + arithmetic), so re-select
+      // both windows every scrape rather than freezing them in the row cache.
       const nowSec = Math.floor(now / 1000);
       const gauges = limitsGauges(
-        bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec),
+        bestSnapshots(readSnapshotsFrom(rateLimitsDirs), nowSec),
         nowSec,
       );
       if (!transportCache || now - transportCache.at >= METRICS_CACHE_MS) {

@@ -10,11 +10,13 @@
 // without a socket.
 
 import {
-  bestSnapshot,
-  isFrozenBlob,
+  bestSnapshotFor,
+  bestSnapshots,
+  frozenByAnchorWindow,
   readSnapshotsFrom,
   type RateWindow,
   type RateLimitSnapshot,
+  type WindowSnapshots,
 } from "./ratelimits";
 import type { SqliteStore } from "./store";
 import type { RateLimitGaugeInput } from "./metrics";
@@ -293,14 +295,14 @@ export function resolveWindow(
       const sinceIso = monthStartInstant(now).toISOString();
       return { sinceIso, label: "weekly", bucketOriginIso: sinceIso };
     }
-    const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
+    const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "sevenDay");
     return {
       sinceIso: weeklyWindowFor(snap, nowSec, weeklyWindowStartISO).weeklyStartIso,
       label: "weekly",
     };
   }
   if (windowParam === "fivehour") {
-    const snap = bestSnapshot(readSnapshotsFrom(rateLimitsDirs), nowSec);
+    const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "fiveHour");
     return fiveHourIsLive(snap, nowSec)
       ? { sinceIso: fiveHourWindowFor(snap, nowSec).startIso, label: "fivehour" }
       : rollingWindow(now, FIVE_HOUR_MINUTES);
@@ -461,7 +463,7 @@ interface HourlyCacheEntry {
  *
  * TWO, not one, and the second is pure jitter damping. The cache key floors
  * `weeklyStart` to the hour, and `weeklyStart` comes from whichever host's
- * snapshot `bestSnapshot` currently likes best; two hosts reporting `resets_at`
+ * snapshot the per-window selection currently likes best; two hosts reporting `resets_at`
  * a few minutes apart across an hour boundary make that floor alternate, and
  * with a single entry every flip is a full 412 ms cold rebuild — repeatedly,
  * for as long as the disagreement lasts. Holding the loser costs one more
@@ -715,13 +717,13 @@ export function warmWindowHourly(
 ): void {
   try {
     const nowSec = Math.floor(now.getTime() / 1000);
-    const snap = bestSnapshot(readSnapshotsFrom(dirs), nowSec);
+    const snap = bestSnapshotFor(readSnapshotsFrom(dirs), nowSec, "sevenDay");
     // NO SNAPSHOT, NO WARM-UP. Without `seven_day` there is no reported reset,
     // so `weeklyWindowFor` falls back to a TRAILING seven days — a window start
     // that moves with the clock, whose floored hour is therefore a different
     // cache key every hour. Warming that builds five weeks nothing will ever ask
     // for again, and `buildLimits` cannot serve a projection in that state
-    // anyway (no `snap`, no `sevenDay`, no `pace`). It is also every test server
+    // anyway (no snapshot, no `sevenDay`, no `pace`). It is also every test server
     // in the suite, each of which would otherwise scan five weeks of its temp DB
     // on the startup tick.
     if (!snap?.sevenDay) return;
@@ -925,6 +927,116 @@ export function sessionBurnPerHour(
   return usage.costUSD / (seconds / 3600);
 }
 
+/**
+ * A snapshot's own staleness, HELD AT MAIN'S RULE: nothing has refreshed it in
+ * a while, or `frozenByAnchorWindow` judges the payload dead.
+ *
+ * Deliberately NOT the per-window rule selection uses. Selection judges each
+ * window on its own schedule, so a payload with a dead five_hour beside a live
+ * weekly still speaks for the weekly — but the BADGE over that card must say
+ * the reading is behind, or a lagging percentage renders as current. The two
+ * questions differ: selection asks "which payload should supply this window",
+ * the badge asks "is what we are showing behind". A sharper answer to the
+ * second is part of the provenance follow-up.
+ */
+function sourceIsStale(s: RateLimitSnapshot, nowSec: number): boolean {
+  return nowSec - s.ts > STALE_SNAPSHOT_SECONDS || frozenByAnchorWindow(s, nowSec);
+}
+
+/**
+ * The card's meta line — `as of <capturedAt> · <host> · <model>`, with the
+ * stale badge — when the 5-hour and weekly readings may come from DIFFERENT
+ * machines and different moments.
+ *
+ * ONE RULE decides all six fields: a top-level field must be a sound claim
+ * about EVERY window shipped under it — and, in the direction that is easy to
+ * miss, about NO window that is not shipped. So:
+ *
+ *   * `stale` is the OR. One lagging card has to flag the badge that sits above
+ *     both, since there is only one badge;
+ *   * `capturedAt`/`ageSeconds` name the OLDEST contributor. Taking the fresher
+ *     would render a 40-minute-old weekly reading under a "5 seconds ago" badge
+ *     — a provenance claim that is false, which is the class of bug this whole
+ *     change exists to end;
+ *   * `host` names every contributing machine. No single one is a true answer
+ *     when the windows are split;
+ *   * `modelId`/`modelDisplay` are blanked when the contributors disagree.
+ *     "Active model when captured" is diagnostic colour rather than a claim
+ *     about a window, and there is no honest way to pick one of two; the client
+ *     already drops the segment on an empty string.
+ *
+ * All six collapse to exactly what the single-snapshot payload reported when
+ * one blob supplies both windows, which is the ordinary case.
+ *
+ * A SOURCE ONLY CONTRIBUTES IF ITS WINDOW ACTUALLY SHIPS. `bestSnapshotFor`
+ * hands back the best payload BEARING a window even when every copy of it has
+ * expired, and `win()` then independently drops a window whose reset has
+ * passed. Those two rules disagree, and in the gap sits a source that supplies
+ * NOTHING to the payload yet would still set `host`, `capturedAt`, `stale` and
+ * the model agreement. That is not hypothetical: it is the fifteen-minute grace
+ * band after every five-hour reset, with two ordinary hosts whose `resets_at`
+ * differ by minutes. Measured — a 20-second-old mini supplying a live weekly
+ * 90%, beside a two-hour-old macpro whose only offering is an expired
+ * five-hour window — the badge read "as of 2 hours ago · macpro + mini",
+ * flagged stale, with the model blanked, over one number that came entirely
+ * from the 20-second-old blob. `/metrics` emitted
+ * `claudeusage_ratelimit_stale 1` with no gauge from any stale source, which
+ * would false-alert for as long as the fossil sat on disk.
+ *
+ * `shipped` therefore names the windows `win()` actually published, and only
+ * their sources describe the card.
+ *
+ * Null when no snapshot carries either window — there is nothing to describe.
+ */
+function snapshotMeta(
+  sources: WindowSnapshots,
+  nowSec: number,
+  /**
+   * Which windows the caller actually published. A source whose window was
+   * dropped describes nothing and must not colour the line above it.
+   */
+  shipped: { fiveHour: boolean; sevenDay: boolean },
+  /**
+   * What to do when NOTHING shipped. The card wants a line anyway — "as of 3h
+   * ago · mini, stale" over two blank cards is what it said before the
+   * per-window split, and it beats "no rate-limit snapshot yet". `/metrics`
+   * wants the opposite: a `stale` sample with no gauge beside it is a false
+   * alert that fires for as long as a fossil sits on disk, which is the exact
+   * thing the `shipped` gate was added to stop.
+   */
+  whenNothingShipped: "describe-the-sources" | "nothing",
+) {
+  // In card order, deduped by identity: one blob supplying both windows is one
+  // contributor. (Two files with equal contents give two objects; every field
+  // below is idempotent under that, so the answer is the same either way.)
+  const pick = (gate: boolean): RateLimitSnapshot[] => {
+    const out: RateLimitSnapshot[] = [];
+    for (const [s, ships] of [
+      [sources.fiveHour, !gate || shipped.fiveHour],
+      [sources.sevenDay, !gate || shipped.sevenDay],
+    ] as const) {
+      if (s && ships && !out.includes(s)) out.push(s);
+    }
+    return out;
+  };
+  const gated = pick(true);
+  const contributors =
+    gated.length || whenNothingShipped === "nothing" ? gated : pick(false);
+  const first = contributors[0];
+  if (!first) return null;
+  const agreed = (pick: (s: RateLimitSnapshot) => string): string =>
+    contributors.every((s) => pick(s) === pick(first)) ? pick(first) : "";
+  const oldest = contributors.reduce((a, b) => (a.ts <= b.ts ? a : b));
+  return {
+    host: [...new Set(contributors.map((s) => s.host))].join(" + "),
+    capturedAt: new Date(oldest.ts * 1000).toISOString(),
+    ageSeconds: Math.max(0, nowSec - oldest.ts),
+    stale: contributors.some((s) => sourceIsStale(s, nowSec)),
+    modelId: agreed((s) => s.modelId),
+    modelDisplay: agreed((s) => s.modelDisplay),
+  };
+}
+
 export function buildLimits(
   store: SqliteStore,
   dirs: string[],
@@ -952,13 +1064,18 @@ export function buildLimits(
     spendSince: (basisISO: string) => number,
   ) => number | null,
 ) {
-  // Fold every host's snapshots into one most-advanced-wins pool: the limit is
-  // account-wide, so whichever machine carries the furthest-along payload is
-  // authoritative — idle sessions' lagging blobs lose even when written later,
-  // and blobs whose window has expired by now lose to any live one regardless
-  // of how advanced they look (see bestSnapshot).
+  // Fold every host's snapshots into one most-advanced-wins pool PER WINDOW:
+  // the limit is account-wide, so whichever machine carries the furthest-along
+  // reading of a window is authoritative for it — idle sessions' lagging blobs
+  // lose even when written later, and a payload whose copy of THAT window has
+  // expired loses to any live one regardless of how advanced it looks. The two
+  // windows are chosen independently and may come from different machines; see
+  // `bestSnapshotFor` for why one winner for both is not well-defined, and
+  // `snapshotMeta` for what the card's meta line then says.
   const nowSec = Math.floor(now.getTime() / 1000);
-  const snap = bestSnapshot(readSnapshotsFrom(dirs), nowSec);
+  const sources = bestSnapshots(readSnapshotsFrom(dirs), nowSec);
+  const fiveSrc = sources.fiveHour;
+  const weekSrc = sources.sevenDay;
 
   const {
     weeklyResetSec,
@@ -966,7 +1083,7 @@ export function buildLimits(
     overrideStartSec,
     weeklyStartSec,
     weeklyStartIso,
-  } = weeklyWindowFor(snap, nowSec, weeklyWindowStartISO);
+  } = weeklyWindowFor(weekSrc, nowSec, weeklyWindowStartISO);
 
   const total = store.usageSince(weeklyStartIso);
   const fable = store.usageSince(weeklyStartIso, FABLE_MODEL_LIKE);
@@ -974,8 +1091,8 @@ export function buildLimits(
   // The 5-hour window's own consumption (a different, shorter span than
   // weekly). Through `fiveHourWindowFor` so this figure and the `?window=
   // fivehour` series are anchored by one piece of arithmetic, not two.
-  const fiveHourWindow = fiveHourWindowFor(snap, nowSec);
-  const fiveHourUsage = snap?.fiveHour ? store.usageSince(fiveHourWindow.startIso) : null;
+  const fiveHourWindow = fiveHourWindowFor(fiveSrc, nowSec);
+  const fiveHourUsage = fiveSrc?.fiveHour ? store.usageSince(fiveHourWindow.startIso) : null;
 
   // A window whose reset has passed describes the PREVIOUS window — its
   // percentage is meaningless now, so drop it rather than show ghost data
@@ -1078,21 +1195,20 @@ export function buildLimits(
   const weeklyHourly = (): HourlyCost =>
     (weeklyHourlyMemo ??= windowHourly(store, weeklyStartSec * 1000, now.getTime()).hourly);
 
-  const snapshot = snap
+  // `win()`'s publish rule, hoisted so `snapshotMeta` can be told which windows
+  // actually shipped rather than re-deriving the test and drifting from it.
+  const ships = (w: RateWindow | null | undefined): boolean => !!w && w.resetsAt > nowSec;
+  const meta = snapshotMeta(
+    sources,
+    nowSec,
+    { fiveHour: ships(fiveSrc?.fiveHour), sevenDay: ships(weekSrc?.sevenDay) },
+    "describe-the-sources",
+  );
+  const snapshot = meta
     ? {
-        host: snap.host,
-        capturedAt: new Date(snap.ts * 1000).toISOString(),
-        ageSeconds: Math.max(0, nowSec - snap.ts),
-        /**
-         * No session has refreshed this in a while — or every capture came
-         * from an idle session's frozen blob — treat the % as lagging.
-         */
-        stale:
-          nowSec - snap.ts > STALE_SNAPSHOT_SECONDS || isFrozenBlob(snap, nowSec),
-        modelId: snap.modelId,
-        modelDisplay: snap.modelDisplay,
+        ...meta,
         fiveHour: win(
-          snap.fiveHour,
+          fiveSrc?.fiveHour ?? null,
           fiveHourUsage,
           FIVE_HOUR_SECONDS,
           RECENT_BURN_FIVE_HOUR_SECONDS,
@@ -1107,7 +1223,7 @@ export function buildLimits(
          * off its own 1-hour rate.
          */
         sevenDay: win(
-          snap.sevenDay,
+          weekSrc?.sevenDay ?? null,
           total,
           SEVEN_DAY_SECONDS,
           RECENT_BURN_WEEKLY_SECONDS,
@@ -1188,10 +1304,10 @@ export function buildLimits(
            * re-asking cost a measured 8-38 ms of GROUP BY on a 16 ms endpoint,
            * twice per request. Only a reset run's basis reaches the DB.
            */
-          weeklyFinePct && snap.sevenDay && snap.sevenDay.resetsAt > nowSec
+          weeklyFinePct && weekSrc?.sevenDay && weekSrc.sevenDay.resetsAt > nowSec
             ? weeklyFinePct(
                 weeklyStartIso,
-                snap.sevenDay.usedPercentage,
+                weekSrc.sevenDay.usedPercentage,
                 (basisISO) =>
                   basisISO === weeklyStartIso
                     ? total.costUSD
@@ -1327,7 +1443,7 @@ export function buildLimits(
    * pins the two to be identical so they cannot drift.
    *
    * Guarded on a LIVE weekly window, exactly like `warmWindowHourly` and the
-   * Fable projection: without `snap.sevenDay` the window start is a trailing
+   * Fable projection: without a weekly window the start is a trailing
    * seven days that moves every hour, so `weeklyHourly()` would build five weeks
    * against a cache key nothing asks for twice. Empty, not absent, in that state
    * — "no shading" is already every renderer's empty-array path.
@@ -1347,7 +1463,7 @@ export function buildLimits(
     fable: {
       windowStart: weeklyStartIso,
       /** True when the window is pinned to the real limit reset, not a guess. */
-      alignedToLimit: !!snap?.sevenDay,
+      alignedToLimit: !!weekSrc?.sevenDay,
       /**
        * True when `weeklyWindowStartISO` clamped the start forward past the
        * derived `resets_at - 7d` — i.e. these figures cover an out-of-band
@@ -1375,21 +1491,54 @@ export function buildLimits(
 }
 
 /**
- * Adapt a raw rate-limit snapshot into the Prometheus gauge shape: percentages
- * become 0-1 ratios, each present window's reset countdown and the account-wide
- * `stale` flag are derived against `nowSec`. Returns undefined when there is no
- * snapshot at all (no gauges to emit). Derived straight from the snapshot — NOT
+ * Adapt the per-window snapshot selection into the Prometheus gauge shape:
+ * percentages become 0-1 ratios, each present window's reset countdown and the
+ * account-wide `stale` flag are derived against `nowSec`. Returns undefined
+ * when no snapshot carries either window (no gauges to emit).
+ *
+ * `stale` comes from `snapshotMeta`, the same helper `/api/limits` uses, so the
+ * two cannot drift apart on what "stale" means — it is the OR over whichever
+ * blobs supplied the two windows.
+ *
+ * They DO differ on one point, deliberately: when no window shipped at all,
+ * the card still prints its "as of … · host" line over two blank cards, while
+ * this path emits nothing. A `stale` sample with no gauge beside it says
+ * nothing a scrape can act on, and reads as an alert for as long as a fossil
+ * sits on disk.
+ *
+ * Note that "nothing shipped" does NOT imply `stale`: `win()` drops a window at
+ * its reset, while `frozenByAnchorWindow` waits out the grace, so a blob
+ * captured seconds ago whose windows both rolled minutes ago prints an
+ * UNFLAGGED line over two blank cards. That is honest — the capture really is
+ * seconds old — but it is why the card wants the line at all. See
+ * `whenNothingShipped`. Derived straight from the snapshot — NOT
  * from `buildLimits`, whose per-model cost folds the gauges don't need — so the
  * `/metrics` path can recompute it cheaply on every scrape (see the route).
  */
 export function limitsGauges(
-  snap: RateLimitSnapshot | null,
+  sources: WindowSnapshots,
   nowSec: number,
 ): RateLimitGaugeInput | undefined {
-  if (!snap) return undefined;
+  // The same "already reset -> no gauge" rule the filter below applies, so the
+  // `stale` flag cannot describe a source whose window emits nothing. Without
+  // this, `claudeusage_ratelimit_stale` went to 1 off a fossil five-hour blob
+  // that contributed no gauge at all — a false alert for as long as the file
+  // sat on disk.
+  const emits = (w: RateWindow | null | undefined): boolean => !!w && w.resetsAt > nowSec;
+  const meta = snapshotMeta(
+    sources,
+    nowSec,
+    {
+      fiveHour: emits(sources.fiveHour?.fiveHour),
+      sevenDay: emits(sources.sevenDay?.sevenDay),
+    },
+    // No gauge, no `stale` sample. See `whenNothingShipped`.
+    "nothing",
+  );
+  if (!meta) return undefined;
   const windows = ([
-    ["five_hour", snap.fiveHour],
-    ["seven_day", snap.sevenDay],
+    ["five_hour", sources.fiveHour?.fiveHour ?? null],
+    ["seven_day", sources.sevenDay?.sevenDay ?? null],
   ] as const)
     // An already-reset window describes the previous window — no gauge for it.
     .filter(([, w]) => w && w.resetsAt > nowSec)
@@ -1398,8 +1547,5 @@ export function limitsGauges(
       usedRatio: w!.usedPercentage / 100,
       resetsInSeconds: Math.max(0, w!.resetsAt - nowSec),
     }));
-  return {
-    stale: nowSec - snap.ts > STALE_SNAPSHOT_SECONDS || isFrozenBlob(snap, nowSec),
-    windows,
-  };
+  return { stale: meta.stale, windows };
 }

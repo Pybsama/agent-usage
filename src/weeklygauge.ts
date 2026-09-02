@@ -26,7 +26,11 @@
 import { existsSync, readFileSync, renameSync } from "node:fs";
 import { WINDOW_MATCH_TOLERANCE_SECONDS } from "./calibrate";
 import { writeJsonAtomic } from "./jsonfile";
-import { bestSnapshot, isFrozenBlob, readSnapshotsFrom } from "./ratelimits";
+import {
+  bestSnapshotFor,
+  frozenByAnchorWindow,
+  readSnapshotsFrom,
+} from "./ratelimits";
 import { PROJECTION_MIN_USED_PCT, weeklyWindowFor } from "./limits";
 import type { SqliteStore } from "./store";
 
@@ -132,7 +136,7 @@ function verdict(
   const top = run.points.reduce((m, p) => Math.max(m, p.pct), -1);
   if (pct === top) return "skip";
   // A DROP IS A COUNTER RESET, not a bad reading. Percentages only climb within
-  // a window — that is the assumption `bestSnapshot`'s advancement ordering
+  // a window — that is the assumption the selector's advancement ordering
   // rests on — so the only thing that lowers one is Anthropic resetting the
   // account's counters mid-window, which leaves `resets_at` (and therefore our
   // derived window start) exactly where it was. Refusing the reading would
@@ -142,7 +146,7 @@ function verdict(
   // of this event: once that clamp is set, the new run's spend is measured from
   // the reset instant and its pairs are sound again.
   if (pct < top) return "open-run";
-  // Its capture must move forward too. `bestSnapshot` picks the most ADVANCED
+  // Its capture must move forward too. The selector picks the most ADVANCED
   // payload, never the most recently written one, so with two hosts reporting a
   // higher percentage can legitimately arrive under an older capture ts — and
   // recording that would pair a bigger `pct` with a SMALLER `spentUSD`, since
@@ -371,12 +375,14 @@ export function interpolateGaugePct(
  * Take this tick's reading, if there is one worth taking, and persist it.
  * Returns the point that was appended, or null when nothing was.
  *
- * The gates are the ones `/api/limits` already applies to the same snapshot, so
+ * The gates START from the ones `/api/limits` applies to the same snapshot, so
  * the record cannot contain a percentage the gauge would have refused to show:
  * no seven-day window, a window whose reset has passed (its percentage
- * describes the PREVIOUS window — `win()`'s "no ghost data" rule), or a frozen
- * blob (an idle session re-rendering a dead payload under a fresh capture ts,
- * which would pair an old percentage with new spend).
+ * describes the PREVIOUS window — `win()`'s "no ghost data" rule), or a payload
+ * `frozenByAnchorWindow` judges dead.
+ *
+ * One gate is STRICTER here than on the display, because the record stores a
+ * pair the display never forms — see `frozenByAnchorWindow` at the call below.
  *
  * Spend is measured to the CAPTURE instant rather than to now, so both halves
  * of the pair describe the same moment. Two sub-tick skews remain and neither
@@ -408,10 +414,25 @@ export function sampleWeeklyGauge(
   weeklyWindowStartISO?: string,
 ): WeeklyGaugePoint | null {
   const nowSec = Math.floor(now.getTime() / 1000);
-  const snap = bestSnapshot(readSnapshotsFrom(dirs), nowSec);
+  // The WEEKLY-bearing selection, the same one `/api/limits` reads for that
+  // card: the record and the gauge on screen must not disagree about the
+  // account's percentage.
+  const snap = bestSnapshotFor(readSnapshotsFrom(dirs), nowSec, "sevenDay");
   if (!snap?.sevenDay) return null;
   if (snap.sevenDay.resetsAt <= nowSec) return null;
-  if (isFrozenBlob(snap, nowSec)) return null;
+  // ...and not a payload `frozenByAnchorWindow` refuses. That is the rule this
+  // gate has always applied, unchanged from before selection went per-window,
+  // and it is HELD HERE ON PURPOSE rather than improved.
+  //
+  // The record stores a pair the display never forms: a percentage against the
+  // spend measured to the capture ts. Its gate therefore wants to know whether
+  // those two halves describe one moment, which is a different and harder
+  // question than "which payload should the card show". Three rules were tried
+  // for it in one sitting and each was refuted by a boundary case rather than
+  // by a design argument, so the question was split out to its own plan. Until
+  // that lands, the record accepts exactly what it accepts today; what this
+  // change gives it is a better-chosen snapshot to apply the rule to.
+  if (frozenByAnchorWindow(snap, nowSec)) return null;
 
   const { weeklyStartIso, weeklyResetSec } = weeklyWindowFor(
     snap,

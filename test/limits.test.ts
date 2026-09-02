@@ -10,11 +10,13 @@ import {
   PROJECTION_AGE_ESCAPE_HOURS,
   PROJECTION_MIN_USED_PCT,
   SEVEN_DAY_SECONDS,
+  STALE_SNAPSHOT_SECONDS,
   warmWindowHourly,
   windowHourly,
   type WindowHourly,
 } from "../src/limits";
-import { MIN_SINGLE_POINT_FIT_PCT } from "../src/calibrate";
+import { MIN_SINGLE_POINT_FIT_PCT, loadCalibrationHistory } from "../src/calibrate";
+import { resolveWindow } from "../src/limits";
 import { computePace } from "../src/pace";
 import { PROFILE_DAYS, project, type HourlyCost } from "../src/projection";
 import type { UsageRow } from "../src/parse";
@@ -1770,5 +1772,749 @@ describe("the /api/limits hourly cache", () => {
     warmWindowHourly(s, [projSnapshotDir(d, 40)], PROJ_NOW);
     expect(seen.length).toBe(3);
     s.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PER-WINDOW SNAPSHOT SELECTION
+//
+// The 2026-09-01 incident and the two blockers that the single-snapshot
+// selector produced while being patched. All three are decided by WHICH BLOB
+// SUPPLIES WHICH WINDOW, so they are asserted on `buildLimits`' payload rather
+// than on the selector: the payload is the contract that was wrong on screen.
+// See `plans/claude-usage-ratelimit-per-window-selector` in the wiki.
+// ---------------------------------------------------------------------------
+describe("per-window snapshot selection", () => {
+  const FROZEN_GRACE = 15 * 60;
+  let pwDir: string;
+  let pwStore: SqliteStore;
+
+  beforeAll(() => {
+    pwDir = mkdtempSync(join(tmpdir(), "claude-usage-perwindow-"));
+    pwStore = new SqliteStore(join(pwDir, "pw.db"), { host: "test" });
+    pwStore.upsert(row("claude-opus-4-8", "pw1", 1000, nowIso));
+  });
+  afterAll(() => {
+    pwStore.close();
+    rmSync(pwDir, { recursive: true, force: true });
+  });
+
+  /** A snapshot dir holding exactly `blobs`, one file each. */
+  function snapDir(name: string, blobs: Record<string, unknown>[]): string {
+    const d = mkdtempSync(join(tmpdir(), `claude-usage-pw-${name}-`));
+    blobs.forEach((b, i) => writeFileSync(join(d, `s${i}.json`), JSON.stringify(b)));
+    return d;
+  }
+
+  // The mini on 2026-09-01: it holds the TRUE weekly reading, but its session
+  // went quiet across a five-hour boundary, so its five_hour has reset.
+  const miniTrueWeekly = {
+    ts: nowSec - 40 * 60,
+    host: "mini",
+    model_id: "claude-opus-4-8",
+    model_display: "Opus 4.8",
+    five_hour: { used_percentage: 61, resets_at: nowSec - 25 * 60 },
+    seven_day: { used_percentage: 95, resets_at: nowSec + 2 * 86400 },
+  };
+  // macpro: carries NO five_hour at all, so nothing can date it, and it holds a
+  // 53-minute-old weekly fossil.
+  const macproFossil = {
+    ts: nowSec - 53 * 60,
+    host: "macpro",
+    model_id: "claude-fable-5",
+    model_display: "Fable 5",
+    five_hour: null,
+    seven_day: { used_percentage: 82, resets_at: nowSec + 2 * 86400 },
+  };
+  // A session that started inside the CURRENT five-hour window and has not yet
+  // been told a weekly figure. It carries no seven_day at all.
+  const freshFiveHourOnly = {
+    ts: nowSec - 30,
+    host: "macpro",
+    model_id: "claude-opus-4-8",
+    model_display: "Opus 4.8",
+    five_hour: { used_percentage: 4, resets_at: nowSec + 4 * 3600 },
+    seven_day: null,
+  };
+
+  test("the incident: the weekly reading comes from the best WEEKLY-bearing blob", () => {
+    const d = snapDir("incident", [miniTrueWeekly, macproFossil]);
+    const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+    expect(body.snapshot!.sevenDay!.usedPercentage).toBe(95);
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a 5h-only blob cannot change the WEEKLY answer (round-3 blocker)", () => {
+    // Identical to the incident plus one blob that carries no weekly at all.
+    // Under a single-snapshot selector its live five_hour made the whole pool
+    // "CURRENT", which demoted the mini's expired-five_hour blob and handed the
+    // weekly card to the 82% fossil.
+    const d = snapDir("r3", [miniTrueWeekly, macproFossil, freshFiveHourOnly]);
+    const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+    expect(body.snapshot!.sevenDay!.usedPercentage).toBe(95);
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a live 5h blob supplies the 5-hour card while another supplies weekly", () => {
+    // On the single-snapshot selector the weekly winner also had to supply the
+    // 5-hour window, so a weekly-only blob blanked a live 5-hour reading.
+    const d = snapDir("split", [miniTrueWeekly, macproFossil, freshFiveHourOnly]);
+    const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+    expect(body.snapshot!.fiveHour!.usedPercentage).toBe(4);
+    expect(body.snapshot!.sevenDay!.usedPercentage).toBe(95);
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a mid-window counter reset still hands weekly to the CURRENT blob (round-1 blocker)", () => {
+    // REGRESSION GUARD, green before this change too: percentages do not only
+    // climb — Anthropic can recalculate one downward mid-window — so the
+    // highest weekly on disk can be a PRE-reset fossil. A blob produced inside
+    // the current five-hour window strictly postdates one whose five_hour has
+    // already reset, and that provenance outranks the percentage.
+    const d = snapDir("reset", [
+      {
+        ts: nowSec - 60,
+        host: "fossil",
+        five_hour: { used_percentage: 61, resets_at: nowSec - 6 * 3600 },
+        seven_day: { used_percentage: 95, resets_at: nowSec + 2 * 86400 },
+      },
+      {
+        ts: nowSec - 30,
+        host: "live",
+        five_hour: { used_percentage: 4, resets_at: nowSec + 4 * 3600 },
+        seven_day: { used_percentage: 40, resets_at: nowSec + 2 * 86400 },
+      },
+    ]);
+    const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+    expect(body.snapshot!.sevenDay!.usedPercentage).toBe(40);
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  // WHAT THE META LINE MEANS WHEN THE TWO WINDOWS COME FROM DIFFERENT MACHINES.
+  // One rule decides all four fields: a top-level field must be a sound claim
+  // about EVERY window shipped under it.
+  describe("the meta line across two machines", () => {
+    const split = () =>
+      snapDir("meta", [miniTrueWeekly, macproFossil, freshFiveHourOnly]);
+
+    test("host names every contributing machine", () => {
+      const d = split();
+      const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+      // 5-hour from macpro's fresh blob, weekly from the mini's.
+      expect(body.snapshot!.host).toBe("macpro + mini");
+      rmSync(d, { recursive: true, force: true });
+    });
+
+    test("capturedAt is the OLDEST contributor, never the freshest", () => {
+      const d = split();
+      const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+      // The mini's 40-minute-old weekly blob, not macpro's 30-second 5h one:
+      // the badge must not claim a card is fresher than it is.
+      expect(body.snapshot!.capturedAt).toBe(
+        new Date(miniTrueWeekly.ts * 1000).toISOString(),
+      );
+      expect(body.snapshot!.ageSeconds).toBe(40 * 60);
+      rmSync(d, { recursive: true, force: true });
+    });
+
+    test("stale is the OR over contributors", () => {
+      // Both blobs have a FRESH capture ts, so neither is stale by age. The
+      // weekly source's five_hour has nonetheless already reset, which dates
+      // its payload to before the current window however new the ts looks —
+      // an idle session re-rendering its last API turn. The badge over both
+      // cards must carry that flag.
+      const d = snapDir("staleor", [
+        { ...miniTrueWeekly, ts: nowSec - 60 },
+        freshFiveHourOnly,
+      ]);
+      const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+      expect(body.snapshot!.ageSeconds).toBeLessThan(STALE_SNAPSHOT_SECONDS);
+      expect(body.snapshot!.stale).toBe(true);
+      rmSync(d, { recursive: true, force: true });
+    });
+
+    test("the model is blanked when the contributors disagree", () => {
+      const d = snapDir("model", [
+        { ...miniTrueWeekly, model_id: "claude-fable-5", model_display: "Fable 5" },
+        freshFiveHourOnly,
+      ]);
+      const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+      expect(body.snapshot!.modelDisplay).toBe("");
+      expect(body.snapshot!.modelId).toBe("");
+      rmSync(d, { recursive: true, force: true });
+    });
+
+    // REGRESSION GUARD, green before this change too: the whole point of the
+    // rule is that the ordinary single-blob case is untouched.
+    test("one blob supplying both windows reports exactly what it did before", () => {
+      const d = snapDir("single", [
+        {
+          ts: nowSec - 60,
+          host: "mini",
+          model_id: "claude-opus-4-8",
+          model_display: "Opus 4.8",
+          five_hour: { used_percentage: 21, resets_at: nowSec + 3 * 3600 },
+          seven_day: { used_percentage: 52, resets_at: nowSec + 86400 },
+        },
+      ]);
+      const s = buildLimits(pwStore, [d], new Date(nowSec * 1000)).snapshot!;
+      expect(s.host).toBe("mini");
+      expect(s.capturedAt).toBe(new Date((nowSec - 60) * 1000).toISOString());
+      expect(s.ageSeconds).toBe(60);
+      expect(s.stale).toBe(false);
+      expect(s.modelId).toBe("claude-opus-4-8");
+      expect(s.modelDisplay).toBe("Opus 4.8");
+      rmSync(d, { recursive: true, force: true });
+    });
+  });
+
+  test("the 5-hour cost window is anchored to the 5h source, not the weekly one", () => {
+    // `fiveHourWindowFor` read the single winner's five_hour; with the windows
+    // split it must read the blob that actually supplied the 5-hour card, or
+    // the card's usage figure is measured over a window it does not describe.
+    const d = snapDir("anchor", [miniTrueWeekly, macproFossil, freshFiveHourOnly]);
+    const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+    expect(body.snapshot!.fiveHour!.windowStartSec).toBe(
+      freshFiveHourOnly.five_hour.resets_at - 5 * 3600,
+    );
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a blob whose five_hour died inside the grace band still speaks for weekly", () => {
+    // REGRESSION GUARD, green before this change too.
+    // The write gate in `scripts/capture-ratelimits.sh` is anchored to CAPTURE
+    // time and this grace to READ time, so a payload whose five_hour died
+    // seconds ago IS on disk and is not evidence of anything.
+    const d = snapDir("grace", [
+      {
+        ts: nowSec - 60,
+        host: "mini",
+        five_hour: { used_percentage: 61, resets_at: nowSec - FROZEN_GRACE + 30 },
+        seven_day: { used_percentage: 95, resets_at: nowSec + 2 * 86400 },
+      },
+      { ...freshFiveHourOnly, seven_day: { used_percentage: 82, resets_at: nowSec + 2 * 86400 } },
+    ]);
+    const body = buildLimits(pwStore, [d], new Date(nowSec * 1000));
+    expect(body.snapshot!.sevenDay!.usedPercentage).toBe(95);
+    rmSync(d, { recursive: true, force: true });
+  });
+});
+
+// `/metrics` builds its rate-limit gauges from `limitsGauges`, NOT from
+// `buildLimits`, so the per-window selection has to reach it separately. It had
+// no test of its own, which is how `claudeusage_ratelimit_stale` could go quiet
+// with the suite green.
+describe("GET /metrics rate-limit gauges are selected per window", () => {
+  test("both windows are emitted when they come from different blobs", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-metrics-pw-"));
+    // Weekly source: true reading, five_hour already reset (idle across the
+    // boundary), fresh capture ts.
+    writeFileSync(
+      join(d, "mini.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "mini",
+        five_hour: { used_percentage: 61, resets_at: nowSec - 25 * 60 },
+        seven_day: { used_percentage: 95, resets_at: nowSec + 2 * 86400 },
+      }),
+    );
+    // 5-hour source: live, and carries no weekly at all.
+    writeFileSync(
+      join(d, "fresh.json"),
+      JSON.stringify({
+        ts: nowSec - 30,
+        host: "macpro",
+        five_hour: { used_percentage: 4, resets_at: nowSec + 4 * 3600 },
+        seven_day: null,
+      }),
+    );
+    const r = await startServer({
+      heartbeatPath: null,
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: d,
+    });
+    const text = await (await fetch(`http://127.0.0.1:${r.port}/metrics`)).text();
+    expect(text).toContain('claudeusage_ratelimit_used_ratio{window="five_hour"} 0.04');
+    expect(text).toContain('claudeusage_ratelimit_used_ratio{window="seven_day"} 0.95');
+    // Both capture timestamps are inside the staleness threshold, so this flag
+    // can only come from the weekly source predating the current 5h window.
+    //
+    // ANCHORED TO A LINE. `toContain("claudeusage_ratelimit_stale 1")` is
+    // satisfied by the HELP line — "# HELP claudeusage_ratelimit_stale 1 when
+    // the freshest snapshot is stale…" — so it passes with the gauge hard-wired
+    // to 0 and cannot fail. That is the assertion this whole block exists to
+    // make, and it was vacuous.
+    expect(text).toMatch(/^claudeusage_ratelimit_stale 1$/m);
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// EVERY consumer of the split sources, pinned. With one snapshot supplying both
+// windows a crossed wire was invisible; with two it silently reads the wrong
+// machine. Each of these was added after mutating its call site from `weekSrc`
+// to `fiveSrc` (or `"sevenDay"` to `"fiveHour"`) left the full suite green.
+//
+// The shared fixture is the incident shape: the WEEKLY reading lives on a blob
+// that carries no live five-hour window, and the 5-hour reading lives on a blob
+// that carries no weekly window at all — so a consumer reading the wrong source
+// gets `null` where it needs a window, and says so loudly.
+// ---------------------------------------------------------------------------
+describe("consumers read the source belonging to their own window", () => {
+  const WEEK_RESET = nowSec + 3 * 86400;
+  let d: string;
+  let cStore: SqliteStore;
+  let cDir: string;
+
+  beforeAll(() => {
+    cDir = mkdtempSync(join(tmpdir(), "claude-usage-consumers-"));
+    d = join(cDir, "ratelimits");
+    mkdirSync(d, { recursive: true });
+    // Weekly source: live weekly window, five_hour already reset.
+    writeFileSync(
+      join(d, "weekly.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "mini",
+        five_hour: { used_percentage: 61, resets_at: nowSec - 25 * 60 },
+        seven_day: { used_percentage: 40, resets_at: WEEK_RESET },
+      }),
+    );
+    // 5-hour source: live five_hour, NO weekly window.
+    writeFileSync(
+      join(d, "five.json"),
+      JSON.stringify({
+        ts: nowSec - 30,
+        host: "macpro",
+        five_hour: { used_percentage: 4, resets_at: nowSec + 4 * 3600 },
+        seven_day: null,
+      }),
+    );
+    cStore = new SqliteStore(join(cDir, "c.db"), { host: "test" });
+    cStore.upsert(row("claude-fable-5", "c1", 1000, nowIso));
+  });
+  afterAll(() => {
+    cStore.close();
+    rmSync(cDir, { recursive: true, force: true });
+  });
+
+  test("resolveWindow('weekly') anchors to the weekly source's reset", () => {
+    const r = resolveWindow("weekly", new Date(nowSec * 1000), [d]);
+    expect(r.label).toBe("weekly");
+    // The weekly source's real window, not a trailing seven days from a blob
+    // that reports no weekly window at all.
+    expect(r.sinceIso).toBe(new Date((WEEK_RESET - SEVEN_DAY_SECONDS) * 1000).toISOString());
+  });
+
+  test("resolveWindow('fivehour') anchors to the 5-hour source's reset", () => {
+    const r = resolveWindow("fivehour", new Date(nowSec * 1000), [d]);
+    expect(r.label).toBe("fivehour");
+    expect(r.sinceIso).toBe(new Date((nowSec + 4 * 3600 - 5 * 3600) * 1000).toISOString());
+  });
+
+  test("warmWindowHourly warms the weekly window rather than bailing out", () => {
+    // Reading the 5-hour source here finds no `sevenDay` and returns early, so
+    // the warm-up silently stops happening — the cost lands on the first
+    // request after every weekly rollover instead.
+    const seen: number[] = [];
+    const orig = cStore.recentByModelBuckets.bind(cStore);
+    cStore.recentByModelBuckets = ((since, until, bucket, project) => {
+      seen.push(Date.parse(since));
+      return orig(since, until, bucket, project);
+    }) as SqliteStore["recentByModelBuckets"];
+    try {
+      warmWindowHourly(cStore, [d], new Date(nowSec * 1000));
+    } finally {
+      cStore.recentByModelBuckets = orig;
+    }
+    // THAT it warmed is the property: `warmWindowHourly` returns early on a
+    // source with no `sevenDay`, so reading the 5-hour one turns the whole
+    // warm-up into a silent no-op. The scan's own start is the five-week
+    // profile origin, which sits well BEFORE the weekly window — it is not the
+    // window start and asserting it as such would be describing the wrong
+    // mechanism.
+    expect(seen.length).toBeGreaterThan(0);
+    expect(Math.min(...seen)).toBeLessThanOrEqual((WEEK_RESET - SEVEN_DAY_SECONDS) * 1000);
+  });
+
+  test("the Fable card still claims limit alignment", () => {
+    // `alignedToLimit` asks whether the weekly cost window is pinned to a real
+    // reported reset. It is — by the weekly source. Reading the 5-hour source
+    // makes the card quietly drop the claim.
+    expect(buildLimits(cStore, [d], new Date(nowSec * 1000)).fable.alignedToLimit).toBe(true);
+  });
+
+  test("the weekly gauge's one-decimal refinement is still offered", () => {
+    // `weeklyFinePct` is only consulted when the WEEKLY source has a live
+    // window. Gated on the 5-hour source it is never called, and
+    // `usedPercentageFine` goes permanently null with nothing to show for it.
+    const calls: Array<{ start: string; pct: number }> = [];
+    const body = buildLimits(
+      cStore,
+      [d],
+      new Date(nowSec * 1000),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (windowStartISO, reportedPct) => {
+        calls.push({ start: windowStartISO, pct: reportedPct });
+        return reportedPct + 0.5;
+      },
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.pct).toBe(40);
+    expect(body.snapshot!.sevenDay!.usedPercentageFine).toBe(40.5);
+  });
+
+  test("a calibration point is filed under the weekly source's window", () => {
+    const calPath = join(cDir, "cal.json");
+    return (async () => {
+      const r = await startServer({
+        heartbeatPath: null,
+        store: cStore,
+        port: 0,
+        host: "127.0.0.1",
+        roots: [],
+        rateLimitsDir: d,
+        calibrationPath: calPath,
+        fableWeeklyBudgetUSD: 0.1,
+      });
+      const res = await fetch(`http://127.0.0.1:${r.port}/api/limits/calibrate`, {
+        method: "POST",
+        body: JSON.stringify({ pct: 50 }),
+      });
+      expect(res.status).toBe(200);
+      // Filed under the reported weekly window. Read off the 5-hour source,
+      // `weeklyWindowFor` sees no `sevenDay` and falls back to a TRAILING seven
+      // days, so the point lands in a window the gauge never reads back.
+      const weeks = loadCalibrationHistory(calPath).weeks.map((w) => w.windowStart);
+      expect(weeks).toEqual([
+        new Date((WEEK_RESET - SEVEN_DAY_SECONDS) * 1000).toISOString(),
+      ]);
+      r.stop();
+    })();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A SOURCE THAT SHIPS NO WINDOW DESCRIBES NOTHING. `bestSnapshotFor` returns
+// the best payload BEARING a window even when every copy has expired, and
+// `win()` independently drops a window whose reset has passed. In the gap sits
+// a source that contributes nothing to the payload yet would still set `host`,
+// `capturedAt`, `stale` and the model agreement.
+// ---------------------------------------------------------------------------
+describe("the meta line describes only the windows that shipped", () => {
+  /** The 15-minute grace band after a 5-hour reset, two ordinary hosts. */
+  function graceBandDir(): string {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-graceband-"));
+    // Fresh, and the only blob that supplies anything: a live weekly 90%.
+    writeFileSync(
+      join(d, "mini.json"),
+      JSON.stringify({
+        ts: nowSec - 20,
+        host: "mini",
+        model_id: "claude-opus-5",
+        model_display: "Opus 5",
+        five_hour: { used_percentage: 80, resets_at: nowSec - 6 * 60 },
+        seven_day: { used_percentage: 90, resets_at: nowSec + 2 * 86400 },
+      }),
+    );
+    // Two hours old. Wins the 5-hour compare on the later reset — and then
+    // `win()` throws that window away, so it ships nothing at all.
+    writeFileSync(
+      join(d, "macpro.json"),
+      JSON.stringify({
+        ts: nowSec - 7200,
+        host: "macpro",
+        model_id: "claude-fable-5",
+        model_display: "Fable 5",
+        five_hour: { used_percentage: 70, resets_at: nowSec - 60 },
+        seven_day: { used_percentage: 88, resets_at: nowSec + 2 * 86400 },
+      }),
+    );
+    return d;
+  }
+
+  test("a source whose window win() dropped does not colour the badge", () => {
+    const d = graceBandDir();
+    const s = buildLimits(store, [d], new Date(nowSec * 1000)).snapshot!;
+    expect(s.fiveHour).toBeNull(); // nothing shipped from macpro
+    expect(s.sevenDay!.usedPercentage).toBe(90); // ...the one number is mini's
+    expect(s.host).toBe("mini");
+    expect(s.ageSeconds).toBe(20);
+    expect(s.stale).toBe(false);
+    expect(s.modelDisplay).toBe("Opus 5");
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("/metrics does not flag stale off a source that emits no gauge", () => {
+    const d = graceBandDir();
+    return (async () => {
+      const r = await startServer({
+        heartbeatPath: null,
+        store,
+        port: 0,
+        host: "127.0.0.1",
+        roots: [],
+        rateLimitsDir: d,
+      });
+      const text = await (await fetch(`http://127.0.0.1:${r.port}/metrics`)).text();
+      expect(text).toMatch(/^claudeusage_ratelimit_used_ratio\{window="seven_day"\} 0\.9$/m);
+      expect(text).not.toMatch(/^claudeusage_ratelimit_used_ratio\{window="five_hour"\}/m);
+      // The only gauge came from a 20-second-old blob. Flagging stale here
+      // would false-alert for as long as the fossil sat on disk.
+      expect(text).toMatch(/^claudeusage_ratelimit_stale 0$/m);
+      r.stop();
+      rmSync(d, { recursive: true, force: true });
+    })();
+  });
+
+  test("when NO window ships, the line still describes what was found", () => {
+    // Both windows dead. Rather than dropping to "no rate-limit snapshot yet",
+    // the card keeps saying "as of <when> · <host>", flagged — which is what it
+    // said before the per-window split.
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-alldead-"));
+    writeFileSync(
+      join(d, "dead.json"),
+      JSON.stringify({
+        ts: nowSec - 3 * 3600,
+        host: "mini",
+        model_id: "claude-opus-5",
+        model_display: "Opus 5",
+        five_hour: { used_percentage: 80, resets_at: nowSec - 3 * 3600 },
+        seven_day: { used_percentage: 90, resets_at: nowSec - 2 * 3600 },
+      }),
+    );
+    const s = buildLimits(store, [d], new Date(nowSec * 1000)).snapshot!;
+    expect(s.fiveHour).toBeNull();
+    expect(s.sevenDay).toBeNull();
+    expect(s.host).toBe("mini");
+    expect(s.stale).toBe(true);
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a weekly-only blob whose weekly has expired is still flagged stale", () => {
+    // `sourceIsStale`'s two terms are not interchangeable. This blob has a
+    // FRESH ts, so the age term is silent, and only `frozenByAnchorWindow`
+    // catches it — falling back to the weekly window because it carries no
+    // five_hour. That is the macpro shape the whole incident is about, and it
+    // is why the badge holds the anchor rule rather than selection's
+    // per-window one, which would read this blob's window and say nothing.
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-weeklyonly-"));
+    writeFileSync(
+      join(d, "macpro.json"),
+      JSON.stringify({
+        ts: nowSec - 30,
+        host: "macpro",
+        five_hour: null,
+        seven_day: { used_percentage: 90, resets_at: nowSec - 2 * 3600 },
+      }),
+    );
+    const s = buildLimits(store, [d], new Date(nowSec * 1000)).snapshot!;
+    expect(s.ageSeconds).toBeLessThan(STALE_SNAPSHOT_SECONDS);
+    expect(s.stale).toBe(true);
+    rmSync(d, { recursive: true, force: true });
+  });
+});
+
+// The `shipped` gate is itself a re-threaded call site — `ships(fiveSrc?.fiveHour)`
+// / `ships(weekSrc?.sevenDay)` — and swapping its two sources left the whole
+// suite green when it was added. It also has to agree with `win()`'s publish
+// rule EXACTLY: it exists so the two cannot drift, which is only true if a
+// one-character difference is visible.
+describe("the shipped gate matches win()'s rule and reads its own source", () => {
+  /** 5h from macpro, weekly from mini, with mini in the neutral band. */
+  function splitDir(): string {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-shipped-"));
+    writeFileSync(
+      join(d, "mini.json"),
+      JSON.stringify({
+        ts: nowSec - 600,
+        host: "mini",
+        model_id: "claude-opus-5",
+        model_display: "Week",
+        five_hour: { used_percentage: 50, resets_at: nowSec - 600 },
+        seven_day: { used_percentage: 40, resets_at: nowSec + 2 * 86400 },
+      }),
+    );
+    writeFileSync(
+      join(d, "macpro.json"),
+      JSON.stringify({
+        ts: nowSec - 600,
+        host: "macpro",
+        model_id: "claude-fable-5",
+        model_display: "Five",
+        five_hour: { used_percentage: 4, resets_at: nowSec + 4 * 3600 },
+        seven_day: null,
+      }),
+    );
+    return d;
+  }
+
+  test("both windows shipping from two machines names both", () => {
+    const d = splitDir();
+    const s = buildLimits(store, [d], new Date(nowSec * 1000)).snapshot!;
+    expect(s.fiveHour!.usedPercentage).toBe(4);
+    expect(s.sevenDay!.usedPercentage).toBe(40);
+    expect(s.host).toBe("macpro + mini");
+    expect(s.modelDisplay).toBe("");
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("each source is gated on ITS OWN window, not the other's", () => {
+    // THE FIXTURE IS THE TEST, and the obvious one does not work: when both
+    // windows ship, crossing the two sources makes `shipped` {false, false},
+    // `gated` empties, and the card's fallback rebuilds the SAME contributor
+    // list — so host, model, age and stale all come out identical and the swap
+    // is invisible.
+    //
+    // It shows only where the two lists DIFFER, which needs exactly one window
+    // to ship. Here the 5-hour source is live and the weekly source's window
+    // has expired, so `gated` is [macpro] alone; crossed, `shipped` goes
+    // {false, false}, the fallback puts the two-hour-old mini back, and the
+    // badge ages by two hours and flags stale over a card showing one live
+    // 5-hour reading.
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-gatecross-"));
+    writeFileSync(
+      join(d, "macpro.json"),
+      JSON.stringify({
+        ts: nowSec - 30,
+        host: "macpro",
+        model_id: "claude-fable-5",
+        model_display: "Five",
+        five_hour: { used_percentage: 4, resets_at: nowSec + 4 * 3600 },
+        seven_day: null,
+      }),
+    );
+    writeFileSync(
+      join(d, "mini.json"),
+      JSON.stringify({
+        ts: nowSec - 7200,
+        host: "mini",
+        model_id: "claude-opus-5",
+        model_display: "Week",
+        five_hour: { used_percentage: 50, resets_at: nowSec - 3 * 3600 },
+        seven_day: { used_percentage: 90, resets_at: nowSec - 2 * 3600 },
+      }),
+    );
+    const s = buildLimits(store, [d], new Date(nowSec * 1000)).snapshot!;
+    expect(s.fiveHour!.usedPercentage).toBe(4);
+    expect(s.sevenDay).toBeNull();
+    expect(s.host).toBe("macpro");
+    expect(s.ageSeconds).toBe(30);
+    expect(s.stale).toBe(false);
+    expect(s.modelDisplay).toBe("Five");
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a window resetting exactly NOW ships from neither the card nor /metrics", () => {
+    // `win()` is `resetsAt <= nowSec -> null`, so `resetsAt === nowSec` does NOT
+    // ship. The hoisted `ships`/`emits` must use the same boundary; `>=` there
+    // would credit a source for a window nobody rendered.
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-boundary-"));
+    writeFileSync(
+      join(d, "edge.json"),
+      JSON.stringify({
+        ts: nowSec - 30,
+        host: "edge",
+        model_id: "m",
+        model_display: "Edge",
+        five_hour: { used_percentage: 9, resets_at: nowSec },
+        seven_day: { used_percentage: 9, resets_at: nowSec },
+      }),
+    );
+    writeFileSync(
+      join(d, "live.json"),
+      JSON.stringify({
+        ts: nowSec - 7200,
+        host: "live",
+        model_id: "m2",
+        model_display: "Live",
+        five_hour: null,
+        seven_day: { used_percentage: 8, resets_at: nowSec + 86400 },
+      }),
+    );
+    const s = buildLimits(store, [d], new Date(nowSec * 1000)).snapshot!;
+    expect(s.fiveHour).toBeNull(); // edge's 5h resets exactly now
+    expect(s.sevenDay!.usedPercentage).toBe(8); // ...so only `live` ships
+    expect(s.host).toBe("live");
+    rmSync(d, { recursive: true, force: true });
+  });
+});
+
+// `/metrics` and the card part company on one point, deliberately.
+describe("/metrics emits nothing rather than a bare stale sample", () => {
+  test("an all-dead pool produces no rate-limit gauges at all", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-nogauge-"));
+    writeFileSync(
+      join(d, "fossil.json"),
+      JSON.stringify({
+        ts: nowSec - 3 * 3600,
+        host: "mini",
+        five_hour: { used_percentage: 80, resets_at: nowSec - 3 * 3600 },
+        seven_day: { used_percentage: 90, resets_at: nowSec - 2 * 3600 },
+      }),
+    );
+    const r = await startServer({
+      heartbeatPath: null,
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: d,
+    });
+    const text = await (await fetch(`http://127.0.0.1:${r.port}/metrics`)).text();
+    // A `stale` sample with no gauge beside it is a false alert that fires for
+    // as long as the fossil sits on disk. The CARD still prints its "as of … ·
+    // mini, stale" line over two blank cards — see the sibling test — and that
+    // difference is the point of `whenNothingShipped`.
+    expect(text).not.toMatch(/^claudeusage_ratelimit_stale/m);
+    expect(text).not.toMatch(/^claudeusage_ratelimit_used_ratio/m);
+    expect(buildLimits(store, [d], new Date(nowSec * 1000)).snapshot!.stale).toBe(true);
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a window resetting exactly now emits no gauge and no stale flag", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-edgegauge-"));
+    // Its 5-hour window reaches its reset exactly now, so no gauge comes from
+    // it — and a two-hour-old capture must not flag stale on the strength of a
+    // window nobody rendered.
+    writeFileSync(
+      join(d, "edge.json"),
+      JSON.stringify({
+        ts: nowSec - 7200,
+        host: "edge",
+        five_hour: { used_percentage: 9, resets_at: nowSec },
+        seven_day: null,
+      }),
+    );
+    writeFileSync(
+      join(d, "live.json"),
+      JSON.stringify({
+        ts: nowSec - 30,
+        host: "live",
+        five_hour: null,
+        seven_day: { used_percentage: 8, resets_at: nowSec + 86400 },
+      }),
+    );
+    const r = await startServer({
+      heartbeatPath: null,
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: d,
+    });
+    const text = await (await fetch(`http://127.0.0.1:${r.port}/metrics`)).text();
+    expect(text).not.toMatch(/^claudeusage_ratelimit_used_ratio\{window="five_hour"\}/m);
+    expect(text).toMatch(/^claudeusage_ratelimit_stale 0$/m);
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
   });
 });

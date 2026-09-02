@@ -47,17 +47,83 @@ session's status line using the `rate_limits` from that session's last API turn,
 so a lagging payload can land on disk with a brand-new capture timestamp. Picking
 by capture time would let an idle session's 0% overwrite a live 41%. Since
 percentages only grow within a window and windows are back-to-back, the fold
-instead orders payloads by how far they reach — weekly reset, then weekly %, then
-5-hour reset, then 5-hour % — and capture time only breaks exact ties.
+instead orders payloads by how far they reach, and capture time only breaks
+exact ties.
 
-Two guards sit in front of that compare, both judged against **wall-clock now**:
-a snapshot whose anchor window reset more than 15 min ago is a *frozen blob* and
-loses to any live snapshot, and an already-reset window is dropped rather than
-rendered as a ghost gauge. Wall-clock matters — a blob that was live when it was
-written still describes a dead window hours later. That fossil shape is real: a
-host whose only interactive session ended long ago (headless work never renders a
-status line, so nothing refreshes its snapshot) leaves a blob that would
-otherwise look live forever and could out-advance a genuinely live remote one.
+**Per window, not per blob.** There is no single "best snapshot": the 5-hour
+reading is chosen from the best 5h-bearing payload and the weekly reading from
+the best weekly-bearing one, independently, and they may come from different
+machines. This is not a refinement — one winner for both cards is not a
+well-defined thing to ask for. Classify a payload by what its `five_hour`
+proves — CURRENT (produced inside the current 5-hour window), UNKNOWN (carries
+no `five_hour`, age unknowable), OLD (carries one that has reset) — and the
+rule the two cards need has a cycle in it:
+
+```
+A(OLD, weekly 95%)     > B(UNKNOWN, weekly 82%)   advancement
+B(UNKNOWN, weekly 82%) > C(CURRENT, weekly 40%)   advancement
+C(CURRENT, weekly 40%) > A(OLD, weekly 95%)       provenance
+```
+
+`bestSnapshotFor` (`src/ratelimits.ts`) selects one window at a time in four
+steps, and the shape is what makes the answer well-defined — every provenance
+decision is a **filter** over a pool and the final choice is a **lexicographic
+max**, neither of which can cycle:
+
+1. **Bearing** — only payloads carrying this window compete. A 5h-only blob has
+   no opinion about the weekly reading.
+2. **Live** — drop payloads whose copy of *this* window reset more than 15 min
+   ago, judged against **wall-clock now**. A window is dead on its own
+   schedule; its neighbour's state is irrelevant. When that empties the pool the
+   bearing set is used and the result is flagged `stale` (and an already-reset
+   window is dropped rather than rendered as a ghost gauge).
+3. **Provenance** — if any survivor was produced inside the current 5-hour
+   window, drop those that provably predate it. Percentages do *not* only climb:
+   a downward mid-window recalculation is a real event, after which the highest
+   percentage on disk is the pre-reset number. With no CURRENT payload in the
+   pool there is no such evidence and nothing is dropped.
+4. **Advancement** — later `resets_at`, then higher `used_percentage`, on this
+   window alone; capture ts breaks exact ties.
+
+Wall-clock matters in step 2 — a blob that was live when it was written still
+describes a dead window hours later. That fossil shape is real: a host whose
+only interactive session ended long ago (headless work never renders a status
+line, so nothing refreshes its snapshot) leaves a blob that would otherwise look
+live forever and could out-advance a genuinely live remote one.
+
+One predicate sits beside this and is not used for selection at all:
+`frozenByAnchorWindow`, the pre-per-window rule — judge by `five_hour`, falling
+back to `seven_day` — which the `stale` flag and the weekly-gauge record both
+still use, deliberately unchanged. Selection lets a payload with a dead
+`five_hour` still speak for its live weekly window; the badge over that card
+must still say the reading is behind.
+
+**The meta line when the two windows come from different machines.** One rule:
+a top-level field must be a sound claim about *every* window shipped under
+it — and about no window that is **not** shipped, so a source whose window
+`win()` dropped does not colour the line above the cards.
+So `stale` is the OR over contributors, `capturedAt`/`ageSeconds` name the
+**oldest** contributor (never the freshest — that would render a 40-minute-old
+weekly reading under an "as of 5 seconds ago" badge), `host` names every
+contributing machine (`"macpro + mini"`), and `modelId`/`modelDisplay` are
+blanked when the contributors disagree. All five collapse to exactly the
+single-blob values in the ordinary case where one payload supplies both windows.
+
+`/api/limits` and `/metrics` read `stale` from the same helper, so they cannot
+disagree about the flag — but they differ deliberately on one point. When NO
+window ships, the card still prints "as of … · host", flagged, over two blank
+cards, because that is what it said before the per-window split and it beats
+"no rate-limit snapshot yet". `/metrics` emits nothing at all: a `stale` sample
+with no gauge beside it is a false alert that fires for as long as a fossil sits
+on disk.
+
+**Known residuals**, both present before this change and both deferred to the
+provenance follow-up: an ancient payload carrying no `five_hour` is never
+demoted, so it can outrank a live reading after a downward mid-window
+recalculation; and in the ~15 minutes after a reset in which no host holds a
+live `five_hour`, nothing is CURRENT, so nothing demotes an old fossil either.
+The two shapes are observationally identical — a just-reset payload beside a
+long-dead one — so no rule separates them from the evidence the selector has.
 
 Because the limit is account-global, one fresh snapshot from **any** machine is
 authoritative for the whole account. The catch: the gauge is only as current as
@@ -993,13 +1059,32 @@ appending to a per-week file that is only ever added to:
 * **`spentUSD` is measured from the entry's `spendBasis` to the point's `at`** —
   the capture instant, not "now", so both halves of the pair describe the same
   moment. A reading whose capture is *older* than the last recorded one is
-  skipped: `bestSnapshot` orders payloads by advancement and never by capture
+  skipped: the selector orders payloads by advancement and never by capture
   ts, so with two hosts a higher percentage can arrive stamped earlier, and
   recording it would pair a bigger `pct` with a smaller `spentUSD`. The next
   tick that is both higher and fresher lands normally.
-* **Same gates as the gauge itself**: no seven-day window, an expired one, or a
+* **The gauge's gates, plus one**: no seven-day window, an expired one, or a
   frozen blob records nothing, so the file cannot hold a percentage
-  `/api/limits` would have refused to show. It does record **0% and 1%** points,
+  `/api/limits` would have refused to show. The gate is `frozenByAnchorWindow` —
+  judge the payload by its `five_hour`, or by its `seven_day` when it carries
+  none — which is the rule the record has always applied, **held deliberately
+  unchanged** while selection moved to per window. The badge's `stale` flag is
+  held at the same rule, for the same reason.
+
+  Holding it is the point. The record stores a pair the display never forms — a
+  percentage against the spend measured to the capture ts — so its gate wants to
+  know whether those two halves describe one moment, which is a harder question
+  than "which payload should the card show". Three rules were tried for it in
+  one sitting and each was refuted by a boundary case rather than by a design
+  argument, so the question was split out rather than patched a fourth time.
+
+  What per-window selection still buys the record is a better-chosen snapshot to
+  apply that rule to. In the 2026-09-01 shape the record is now handed the
+  mini's true 95% and refuses it (its `five_hour` has expired), where before it
+  was handed macpro's 82% fossil and **recorded** it — and the gauge reads a drop
+  as a mid-window counter reset, which is where the six phantom resets in 24
+  hours came from. A skipped reading costs one step; a recorded fossil costs the
+  week. It does record **0% and 1%** points,
   which the gauge's own estimate refuses — they are real data, and the spend at
   which a week first crossed 1% bounds the budget from below. But a consumer
   deriving `spend ÷ pct` from one carries the same `1 / pct` error the

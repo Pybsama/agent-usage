@@ -1,12 +1,14 @@
 import { expect, test, describe, beforeAll, afterAll } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   parseSnapshot,
   readSnapshots,
-  bestSnapshot,
-  isFrozenBlob,
+  bestSnapshotFor,
+  bestSnapshots,
+  frozenByAnchorWindow,
+  predatesCurrentFiveHour,
 } from "../src/ratelimits";
 
 const SNAP = {
@@ -51,7 +53,7 @@ describe("parseSnapshot", () => {
   });
 });
 
-describe("readSnapshots / bestSnapshot", () => {
+describe("readSnapshots / selection", () => {
   // Fold-time "now" sitting inside both of SNAP's windows, so neither blob is
   // frozen and the fold is decided purely by advancement + capture ts.
   const NOW = SNAP.five_hour.resets_at - 60;
@@ -72,18 +74,18 @@ describe("readSnapshots / bestSnapshot", () => {
   });
 
   test("equal payloads tie-break by capture timestamp", () => {
-    const best = bestSnapshot(readSnapshots(dir), NOW)!;
+    const best = bestSnapshotFor(readSnapshots(dir), NOW, "sevenDay")!;
     expect(best.host).toBe("macpro");
     expect(best.ts).toBe(200);
   });
 
   test("missing dir -> empty, no throw", () => {
     expect(readSnapshots(join(dir, "does-not-exist"))).toEqual([]);
-    expect(bestSnapshot([], NOW)).toBeNull();
+    expect(bestSnapshots([], NOW)).toEqual({ fiveHour: null, sevenDay: null });
   });
 });
 
-describe("isFrozenBlob / frozen-blob demotion", () => {
+describe("frozen-blob demotion", () => {
   const ts = 1_783_418_000;
   /** Mirrors FROZEN_BLOB_GRACE_SECONDS in src/ratelimits.ts (module-private). */
   const FROZEN_GRACE = 15 * 60;
@@ -108,9 +110,34 @@ describe("isFrozenBlob / frozen-blob demotion", () => {
       }),
     )!;
 
-  test("detects a blob whose anchor window has expired by now", () => {
-    expect(isFrozenBlob(frozen("mini", ts), ts)).toBe(true);
-    expect(isFrozenBlob(live("mini", ts), ts)).toBe(false);
+  test("a dead five_hour does not condemn the live weekly beside it", () => {
+    // `frozen()` has a dead five_hour beside a LIVE weekly one. Judging the
+    // blob by its shortest window condemned that weekly reading too — the
+    // 2026-09-01 incident. Selection judges each window on its own schedule, so
+    // the weekly reading survives and only the five-hour one is dropped.
+    const f = frozen("mini", ts);
+    expect(predatesCurrentFiveHour(f, ts)).toBe(true);
+    expect(bestSnapshotFor([f], ts, "sevenDay")).toBe(f);
+    expect(bestSnapshotFor([f], ts, "fiveHour")).toBe(f); // ...but `win()` drops it
+  });
+
+  test("an ABSENT five_hour is not evidence of age", () => {
+    // The macpro shape. Treating "no five_hour" as OLD would permanently
+    // condemn every blob from a host that reports it that way — and that is
+    // the blob that held the true reading on 2026-09-01's sibling case.
+    const noFive = parseSnapshot(
+      JSON.stringify({ ts, host: "macpro", seven_day: { used_percentage: 82, resets_at: ts + 86400 } }),
+    )!;
+    expect(predatesCurrentFiveHour(noFive, ts)).toBe(false);
+  });
+
+  test("provenance is judged on the payload, never on the capture ts", () => {
+    // A fresh ts over a dead five_hour (an idle session re-rendering its last
+    // API turn) and a ts as old as the reading are the SAME judgement. The ts
+    // is the last status-line render, not the last API turn, so it can only be
+    // newer than the reading and can never rehabilitate one.
+    expect(predatesCurrentFiveHour(frozen("mini", ts), ts)).toBe(true);
+    expect(predatesCurrentFiveHour(frozen("mini", ts - 2 * 86400), ts)).toBe(true);
   });
 
   test("a reset just barely in the past stays within grace", () => {
@@ -121,10 +148,11 @@ describe("isFrozenBlob / frozen-blob demotion", () => {
         five_hour: { used_percentage: 10, resets_at: ts - 120 },
       }),
     )!;
-    expect(isFrozenBlob(s, ts)).toBe(false);
+    expect(frozenByAnchorWindow(s, ts)).toBe(false);
+    expect(predatesCurrentFiveHour(s, ts)).toBe(false);
   });
 
-  test("falls back to seven_day as the anchor when five_hour is absent", () => {
+  test("a weekly-only blob whose weekly has expired is judged dead by the anchor rule", () => {
     const s = parseSnapshot(
       JSON.stringify({
         ts,
@@ -132,13 +160,13 @@ describe("isFrozenBlob / frozen-blob demotion", () => {
         seven_day: { used_percentage: 53, resets_at: ts - 86400 },
       }),
     )!;
-    expect(isFrozenBlob(s, ts)).toBe(true);
+    expect(frozenByAnchorWindow(s, ts)).toBe(true);
   });
 
   // The fossil shape: a blob whose window was still (barely) live at capture,
   // but expired hours ago in wall-clock time. Judged against its own ts it
   // looks live forever; judged against now it is plainly dead.
-  test("a window live at capture but long expired by now is frozen", () => {
+  test("a window live at capture but long expired by now is dead by wall clock", () => {
     const s = parseSnapshot(
       JSON.stringify({
         ts,
@@ -148,27 +176,42 @@ describe("isFrozenBlob / frozen-blob demotion", () => {
         seven_day: { used_percentage: 7, resets_at: ts + 5 * 86400 },
       }),
     )!;
-    expect(isFrozenBlob(s, ts)).toBe(false); // ...live at capture time,
-    expect(isFrozenBlob(s, ts + 19 * 3600)).toBe(true); // ...dead 19h later.
+    expect(predatesCurrentFiveHour(s, ts)).toBe(false); // ...live at capture time,
+    expect(predatesCurrentFiveHour(s, ts + 19 * 3600)).toBe(true); // ...dead 19h later.
   });
 
-  test("bestSnapshot: any live blob beats a fresher frozen one", () => {
-    const best = bestSnapshot([live("mini", ts - 600), frozen("mini", ts)], ts)!;
+  test("a live blob beats a fresher one whose five_hour has reset", () => {
+    // Provenance: the live blob was produced inside the current five-hour
+    // window, so it strictly postdates the other however the percentages sit.
+    const best = bestSnapshotFor([live("mini", ts - 600), frozen("idle", ts)], ts, "sevenDay")!;
     expect(best.ts).toBe(ts - 600);
     expect(best.sevenDay!.usedPercentage).toBe(27);
   });
 
-  test("bestSnapshot: all-frozen pool still yields the most advanced of them", () => {
-    const best = bestSnapshot([frozen("a", ts - 600), frozen("b", ts)], ts)!;
+  test("a pool with no CURRENT payload still yields the most advanced of it", () => {
+    const best = bestSnapshotFor([frozen("a", ts - 600), frozen("b", ts)], ts, "sevenDay")!;
+    // `frozen()` derives its weekly reset from the capture ts, so b's weekly
+    // window is the LATER one and it wins on advancement — not on the ts
+    // tie-break, which needs identical windows (see the tie-break test above).
     expect(best.host).toBe("b");
+  });
+
+  test("a window nobody carries selects null without disturbing the other", () => {
+    const weeklyOnly = parseSnapshot(
+      JSON.stringify({ ts, host: "macpro", seven_day: { used_percentage: 82, resets_at: ts + 86400 } }),
+    )!;
+    expect(bestSnapshots([weeklyOnly], ts)).toEqual({
+      fiveHour: null,
+      sevenDay: weeklyOnly,
+    });
   });
 
   // The incident: an interactive session on an otherwise-headless host left a
   // fossil that was live at ITS capture ts and reports a HIGHER weekly % than
-  // the live remote blob under an identical weekly reset — so it won
-  // advancementKey and, its own 5h window having expired, suppressed the
+  // the live remote blob under an identical weekly reset — so it won on
+  // advancement and, its own 5h window having expired, suppressed the
   // 5-hour gauge entirely. Wall-clock freezing demotes it before that compare.
-  test("bestSnapshot: a fossil never outranks a live blob on weekly %", () => {
+  test("a fossil never outranks a live blob on weekly %", () => {
     const weekReset = ts + 5 * 86400;
     const fossil = parseSnapshot(
       JSON.stringify({
@@ -186,13 +229,13 @@ describe("isFrozenBlob / frozen-blob demotion", () => {
         seven_day: { used_percentage: 0, resets_at: weekReset },
       }),
     )!;
-    const best = bestSnapshot([fossil, liveRemote], ts)!;
-    expect(best.host).toBe("example-laptop");
-    expect(best.fiveHour!.resetsAt).toBeGreaterThan(ts); // a LIVE 5h gauge
+    const best = bestSnapshots([fossil, liveRemote], ts);
+    expect(best.sevenDay!.host).toBe("example-laptop");
+    expect(best.fiveHour!.fiveHour!.resetsAt).toBeGreaterThan(ts); // a LIVE 5h gauge
   });
 });
 
-describe("bestSnapshot advancement ordering (idle blobs lagging WITHIN the current windows)", () => {
+describe("advancement ordering (idle blobs lagging WITHIN the current windows)", () => {
   const ts = 1_783_418_000;
   const fiveReset = ts + 3600;
   const weekReset = ts + 5 * 86400;
@@ -220,8 +263,12 @@ describe("bestSnapshot advancement ordering (idle blobs lagging WITHIN the curre
     // in the same windows and writes it AFTER the live 41%/14% snapshot.
     const liveSnap = snap({ host: "mini", t: ts - 300, five: { pct: 41 }, week: { pct: 14 } });
     const idle = snap({ host: "macpro", t: ts, five: { pct: 0 }, week: { pct: 6 } });
-    expect(bestSnapshot([liveSnap, idle], ts)!.host).toBe("mini");
-    expect(bestSnapshot([idle, liveSnap], ts)!.host).toBe("mini");
+    expect(bestSnapshotFor([liveSnap, idle], ts, "sevenDay")!.host).toBe("mini");
+    expect(bestSnapshotFor([idle, liveSnap], ts, "sevenDay")!.host).toBe("mini");
+    // Order-independence is the property the pairwise rule lacked, so it is
+    // asserted on the 5-hour window too rather than assumed to travel.
+    expect(bestSnapshotFor([liveSnap, idle], ts, "fiveHour")!.host).toBe("mini");
+    expect(bestSnapshotFor([idle, liveSnap], ts, "fiveHour")!.host).toBe("mini");
   });
 
   test("weekly % dominates the 5h window (5h resets don't mask weekly lag)", () => {
@@ -236,18 +283,286 @@ describe("bestSnapshot advancement ordering (idle blobs lagging WITHIN the curre
       week: { pct: 10 },
     });
     const liveSnap = snap({ host: "b", t: ts - 60, five: { pct: 2 }, week: { pct: 12 } });
-    expect(bestSnapshot([idle, liveSnap], ts)!.host).toBe("b");
+    expect(bestSnapshotFor([idle, liveSnap], ts, "sevenDay")!.host).toBe("b");
   });
 
   test("a new weekly window beats any percentage from the old one", () => {
     const oldWeek = snap({ host: "a", t: ts, week: { pct: 96, resets: weekReset - 7 * 86400 + 60 } });
     const newWeek = snap({ host: "b", t: ts - 120, week: { pct: 1 } });
-    expect(bestSnapshot([oldWeek, newWeek], ts)!.host).toBe("b");
+    expect(bestSnapshotFor([oldWeek, newWeek], ts, "sevenDay")!.host).toBe("b");
   });
 
-  test("same weekly window, higher 5h percentage wins on the tie", () => {
-    const behind = snap({ host: "a", t: ts, five: { pct: 10 }, week: { pct: 14 } });
+  test("the 5-hour window is ordered by its OWN percentage", () => {
+    // The old single-snapshot key read weekly first and fell through to the
+    // five-hour figures only on an exact weekly tie. Per window there is no
+    // fall-through: the 5-hour card is decided by the 5-hour reading alone,
+    // and the weekly card by the weekly one.
+    const behind = snap({ host: "a", t: ts, five: { pct: 10 }, week: { pct: 20 } });
     const ahead = snap({ host: "b", t: ts - 200, five: { pct: 41 }, week: { pct: 14 } });
-    expect(bestSnapshot([behind, ahead], ts)!.host).toBe("b");
+    expect(bestSnapshotFor([behind, ahead], ts, "fiveHour")!.host).toBe("b");
+    expect(bestSnapshotFor([behind, ahead], ts, "sevenDay")!.host).toBe("a");
+  });
+
+  // THE CYCLE THAT ENDED THE SINGLE-SNAPSHOT APPROACH, as a regression harness.
+  // A > B by advancement, B > C by advancement, C > A by provenance — no total
+  // order over the three, so "the single best blob" was not a well-defined
+  // question. Each pair is asserted within ONE window, where the answer is.
+  describe("the 3x3 provenance matrix", () => {
+    const A = snap({ host: "A-old", t: ts, five: { pct: 61, resets: ts - 6 * 3600 }, week: { pct: 95 } });
+    const B = snap({ host: "B-unknown", t: ts - 3000, week: { pct: 82 } });
+    const C = snap({ host: "C-current", t: ts - 30, five: { pct: 4 }, week: { pct: 40 } });
+
+    test("OLD beats UNKNOWN on advancement — the 2026-09-01 incident", () => {
+      expect(bestSnapshotFor([A, B], ts, "sevenDay")!.host).toBe("A-old");
+      expect(bestSnapshotFor([B, A], ts, "sevenDay")!.host).toBe("A-old");
+    });
+
+    test("UNKNOWN beats CURRENT on advancement", () => {
+      expect(bestSnapshotFor([B, C], ts, "sevenDay")!.host).toBe("B-unknown");
+      expect(bestSnapshotFor([C, B], ts, "sevenDay")!.host).toBe("B-unknown");
+    });
+
+    test("CURRENT beats OLD on provenance — a mid-window counter reset", () => {
+      expect(bestSnapshotFor([A, C], ts, "sevenDay")!.host).toBe("C-current");
+      expect(bestSnapshotFor([C, A], ts, "sevenDay")!.host).toBe("C-current");
+    });
+
+    test("all three together resolve to ONE answer, whatever the file order", () => {
+      // The pairwise rule had no answer here. The filter form does: C is
+      // CURRENT, so A (which provably predates the current 5h window) is
+      // dropped, and B and C are then ordered by weekly advancement.
+      for (const order of [
+        [A, B, C],
+        [C, B, A],
+        [B, A, C],
+        [A, C, B],
+      ]) {
+        expect(bestSnapshotFor(order, ts, "sevenDay")!.host).toBe("B-unknown");
+      }
+    });
+
+    test("a blob carrying no weekly cannot change the weekly answer", () => {
+      // Round 3's blocker. `anyCurrent` was read off every snapshot on disk, so
+      // this 5h-only payload demoted A and moved the weekly card 95 -> 82.
+      const fiveOnly = snap({ host: "D-fiveonly", t: ts - 10, five: { pct: 4 } });
+      expect(bestSnapshotFor([A, B, fiveOnly], ts, "sevenDay")!.host).toBe("A-old");
+      // ...and it still supplies the 5-hour card, which A cannot.
+      expect(bestSnapshotFor([A, B, fiveOnly], ts, "fiveHour")!.host).toBe("D-fiveonly");
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Properties of the four-step selection that the incident fixtures above do NOT
+// pin. Each was added after a mutation of the shipped code left the whole suite
+// green — the step's absence has to be visible from the outside, or the four
+// steps are prose.
+// ---------------------------------------------------------------------------
+describe("the selection steps are individually load-bearing", () => {
+  const ts = 1_783_418_000;
+  const GRACE = 15 * 60;
+  const mk = (
+    host: string,
+    t: number,
+    five: { pct: number; resets: number } | null,
+    week: { pct: number; resets: number } | null,
+  ) =>
+    parseSnapshot(
+      JSON.stringify({
+        ts: t,
+        host,
+        five_hour: five ? { used_percentage: five.pct, resets_at: five.resets } : undefined,
+        seven_day: week ? { used_percentage: week.pct, resets_at: week.resets } : undefined,
+      }),
+    )!;
+
+  test("step 2 (LIVE): an expired copy of the window cannot vote on provenance", () => {
+    // X carries a live five_hour but a weekly window that ENDED two hours ago;
+    // Y carries the live weekly reading and a five_hour that reset 25 min ago.
+    // If the expired weekly stayed in the pool it would make the pool
+    // "CURRENT" through X, dropping Y as OLD — and `win()` then discards X's
+    // dead weekly, blanking the card entirely.
+    const X = mk("X", ts, { pct: 3, resets: ts + 3600 }, { pct: 99, resets: ts - 2 * 3600 });
+    const Y = mk("Y", ts, { pct: 80, resets: ts - 25 * 60 }, { pct: 12, resets: ts + 5 * 86400 });
+    expect(bestSnapshotFor([X, Y], ts, "sevenDay")!.sevenDay!.usedPercentage).toBe(12);
+    expect(bestSnapshotFor([Y, X], ts, "sevenDay")!.sevenDay!.usedPercentage).toBe(12);
+  });
+
+  test("step 4 (ADVANCEMENT): a newer window outranks a higher percentage", () => {
+    // Both survive step 2 — the old window's reset is 10 minutes ago, inside
+    // the grace band — so this reaches the compare instead of being filtered
+    // out first. Ordering by percentage before reset would pick the 96%, whose
+    // window `win()` then drops.
+    const old = mk("old", ts, null, { pct: 96, resets: ts - 600 });
+    const now = mk("now", ts, null, { pct: 1, resets: ts + 7 * 86400 });
+    expect(bestSnapshotFor([old, now], ts, "sevenDay")!.host).toBe("now");
+    expect(bestSnapshotFor([now, old], ts, "sevenDay")!.host).toBe("now");
+    // Same shape one window over, where a 10-minute-old reset happens every
+    // five hours in production.
+    const o5 = mk("old5", ts, { pct: 96, resets: ts - 600 }, null);
+    const n5 = mk("new5", ts, { pct: 1, resets: ts + 5 * 3600 }, null);
+    expect(bestSnapshotFor([o5, n5], ts, "fiveHour")!.host).toBe("new5");
+    expect(bestSnapshotFor([n5, o5], ts, "fiveHour")!.host).toBe("new5");
+  });
+
+  test("the grace band is a freshness tolerance, NOT a proof of provenance", () => {
+    // `fossil`'s five_hour reset ten minutes ago: inside the grace band, but it
+    // was plainly not produced in the current window. Reading grace as
+    // provenance made it CURRENT, which demoted `mini` — the MORE ADVANCED
+    // reading, whose own five_hour is equally expired — and so reproduced the
+    // 2026-09-01 answer for the first fifteen minutes of every five-hour
+    // window. (Neither payload here is live; the filter never drops one that
+    // is.)
+    const mini = mk("mini", ts - 40 * 60, { pct: 90, resets: ts - 3 * 3600 }, { pct: 95, resets: ts + 2 * 86400 });
+    const fossil = mk("fossil", ts - 8 * 3600, { pct: 70, resets: ts - 600 }, { pct: 82, resets: ts + 2 * 86400 });
+    for (let dt = 0; dt <= GRACE; dt += 300) {
+      expect(bestSnapshotFor([mini, fossil], ts + dt, "sevenDay")!.sevenDay!.usedPercentage).toBe(95);
+    }
+    // A payload whose window is genuinely still running DOES prove provenance.
+    const live = mk("live", ts, { pct: 4, resets: ts + 4 * 3600 }, { pct: 40, resets: ts + 2 * 86400 });
+    expect(bestSnapshotFor([mini, live], ts, "sevenDay")!.sevenDay!.usedPercentage).toBe(40);
+  });
+
+  test("a float tail in used_percentage does not outrank the capture ts", () => {
+    // The live mini file has carried `7.000000000000001`. Comparing the raw
+    // floats let an 8.9e-16 tail hand the window to a six-hour-old payload.
+    const fossil = mk("fossil", ts - 6 * 3600, null, { pct: 7.000000000000001, resets: ts + 2 * 86400 });
+    const live = mk("live", ts, null, { pct: 7, resets: ts + 2 * 86400 });
+    expect(bestSnapshotFor([fossil, live], ts, "sevenDay")!.host).toBe("live");
+    expect(bestSnapshotFor([live, fossil], ts, "sevenDay")!.host).toBe("live");
+  });
+
+  test("an exact tie still resolves deterministically", () => {
+    // Two hosts reporting the same window at the same percentage in the same
+    // second is ordinary. The winner is not merely a number — it supplies
+    // `host`, `capturedAt` and `stale` to the card — so without a deterministic
+    // final key the badge flips with `readdirSync` order, and RENAMING a
+    // snapshot file could change whether the dashboard says "stale".
+    const week = { pct: 50, resets: ts + 2 * 86400 };
+    const a = mk("mini", ts - 60, null, week);
+    const b = mk("macpro", ts - 60, null, week);
+    expect(bestSnapshotFor([a, b], ts, "sevenDay")!.host).toBe("macpro");
+    expect(bestSnapshotFor([b, a], ts, "sevenDay")!.host).toBe("macpro");
+  });
+
+  test("the winning OBJECT is order-independent through every filter", () => {
+    // `laptop` is CURRENT, so `mini` is correctly dropped as OLD and `macpro`
+    // (UNKNOWN, undatable) supplies the weekly reading. The assertion is that
+    // all six permutations agree on the OBJECT, not just on 50%.
+    const week = { pct: 50, resets: ts + 2 * 86400 };
+    const a = mk("mini", ts - 60, { pct: 5, resets: ts - 3 * 3600 }, week);
+    const b = mk("macpro", ts - 60, null, week);
+    const c = mk("laptop", ts, { pct: 1, resets: ts + 2 * 3600 }, null);
+    const hosts = new Set(
+      [[a, b, c], [b, a, c], [c, a, b], [c, b, a], [b, c, a], [a, c, b]].map(
+        (p) => bestSnapshotFor(p, ts, "sevenDay")!.host,
+      ),
+    );
+    expect([...hosts]).toEqual(["macpro"]);
+  });
+});
+
+// `readSnapshots` sorts, and that is load-bearing rather than cosmetic:
+// `compareWithin` is a total PREORDER, so payloads identical on every ordering
+// key tie and the first one seen wins. The winner supplies `host`,
+// `capturedAt`, `stale` and the model to the card.
+describe("the read is deterministic, so a tie cannot depend on directory layout", () => {
+  test("two payloads alike but for their model resolve the same way", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-tie-"));
+    const ts = 1_783_418_000;
+    const blob = (model: string) => ({
+      ts,
+      host: "mini",
+      model_id: model,
+      model_display: model,
+      seven_day: { used_percentage: 50, resets_at: ts + 86400 },
+    });
+    // Same host, same window, same percentage, same capture second: every
+    // ordering key ties, so only the read order can decide.
+    //
+    // THE FILENAMES ARE THE TEST. An earlier version used `a-opus.json` and
+    // `b-fable.json`, which this filesystem returns in sorted order whatever
+    // order they were created in — so removing `.sort()` changed nothing and
+    // the test could not fail. These two are created in reverse-sorted order
+    // and the guard below asserts `readdirSync` really does hand them back that
+    // way, so the sort is the only thing that can put `aa` first. The guard
+    // makes this test's redness a property of the filesystem: on one that
+    // returns entries already sorted it fails loudly here rather than passing
+    // vacuously, which is the right way round. CI is macOS-only.
+    writeFileSync(join(dir, "zz.json"), JSON.stringify(blob("Fable")));
+    writeFileSync(join(dir, "aa.json"), JSON.stringify(blob("Opus")));
+    expect(readdirSync(dir)).not.toEqual([...readdirSync(dir)].sort());
+    expect(bestSnapshotFor(readSnapshots(dir), ts, "sevenDay")!.modelDisplay).toBe("Opus");
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+// The record's gate is main's pre-per-window rule, held while the provenance
+// question goes to its own plan. Selection does NOT use it — it judges each
+// window on its own schedule — and that difference is why both exist.
+describe("frozenByAnchorWindow is main's rule, held", () => {
+  const ts = 1_783_418_000;
+  const mk = (five: unknown, week: unknown) =>
+    parseSnapshot(JSON.stringify({ ts, host: "h", five_hour: five, seven_day: week }))!;
+
+  test("a dead five_hour condemns the payload even beside a live weekly", () => {
+    const s = mk(
+      { used_percentage: 3, resets_at: ts - 4 * 3600 },
+      { used_percentage: 55, resets_at: ts + 86400 },
+    );
+    expect(frozenByAnchorWindow(s, ts)).toBe(true);
+    // ...which is exactly where it differs from selection, which reads that
+    // live weekly window happily.
+    expect(bestSnapshotFor([s], ts, "sevenDay")).toBe(s);
+  });
+
+  test("with no five_hour it falls back to the weekly window", () => {
+    expect(frozenByAnchorWindow(mk(null, { used_percentage: 55, resets_at: ts - 86400 }), ts)).toBe(true);
+    expect(frozenByAnchorWindow(mk(null, { used_percentage: 55, resets_at: ts + 86400 }), ts)).toBe(false);
+  });
+
+  test("a live five_hour clears it however old the weekly is", () => {
+    expect(
+      frozenByAnchorWindow(
+        mk({ used_percentage: 3, resets_at: ts + 3600 }, { used_percentage: 55, resets_at: ts - 86400 }),
+        ts,
+      ),
+    ).toBe(false);
+  });
+});
+
+// The two remaining judgement calls in the compare, each stated as a test
+// because each is a one-character change that nothing else would catch.
+describe("selection boundaries that are choices, not accidents", () => {
+  const ts = 1_783_418_000;
+  const mk = (h: string, t: number, five: unknown, week: unknown) =>
+    parseSnapshot(JSON.stringify({ ts: t, host: h, five_hour: five, seven_day: week }))!;
+
+  test("a five_hour resetting EXACTLY now is not evidence of the current window", () => {
+    // `> nowSec`, matching `win()`'s `resetsAt <= nowSec -> drop`: a window that
+    // has reached its reset is over, and an over window cannot witness the
+    // window we are in. With `>=` the edge blob would count as CURRENT and
+    // demote the fossil, changing the weekly answer on the strength of one
+    // second.
+    const edge = mk("edge", ts, { used_percentage: 4, resets_at: ts }, { used_percentage: 40, resets_at: ts + 2 * 86400 });
+    const fossil = mk("fossil", ts - 8 * 3600, { used_percentage: 70, resets_at: ts - 6 * 3600 }, { used_percentage: 88, resets_at: ts + 2 * 86400 });
+    expect(bestSnapshotFor([edge, fossil], ts, "sevenDay")!.sevenDay!.usedPercentage).toBe(88);
+    // One second earlier the window IS still running, and the fossil goes.
+    expect(bestSnapshotFor([edge, fossil], ts - 1, "sevenDay")!.sevenDay!.usedPercentage).toBe(40);
+  });
+
+  test("percentages are compared to two decimals, not rounded to whole percent", () => {
+    // The status line reports whole percent today, so this only ever bites if
+    // that changes — but rounding to 0dp would merge two genuinely different
+    // readings and hand the window to the capture ts instead. 2dp is past
+    // anything the status line distinguishes and clear of float noise (a live
+    // file has carried `7.000000000000001`).
+    const week = (pct: number) => ({ used_percentage: pct, resets_at: ts + 2 * 86400 });
+    // Both round to 7 at whole percent, so 0dp would merge them and fall
+    // through to the capture ts — which favours `lower`, the older reading.
+    const lower = mk("lower", ts, null, week(7.2));
+    const higher = mk("higher", ts - 600, null, week(7.4));
+    expect(bestSnapshotFor([lower, higher], ts, "sevenDay")!.host).toBe("higher");
+    expect(bestSnapshotFor([higher, lower], ts, "sevenDay")!.host).toBe("higher");
   });
 });

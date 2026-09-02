@@ -7,7 +7,8 @@
 // account-wide across models — there is no separate Fable-5 bucket; Fable 5 just
 // drains these windows ~2x faster (see README). `scripts/capture-ratelimits.sh`,
 // wired into the status line, writes one snapshot file per host into a snapshots
-// dir; this module reads them back and picks the most advanced (see bestSnapshot). Because the limit is
+// dir; this module reads them back and picks the most advanced payload PER WINDOW (see
+// bestSnapshotFor). Because the limit is
 // account-global, any one machine's fresh snapshot is authoritative for the
 // whole account.
 //
@@ -72,11 +73,27 @@ export function parseSnapshot(text: string): RateLimitSnapshot | null {
   };
 }
 
-/** Read every `*.json` snapshot in `dir` (missing/unreadable -> skipped). */
+/**
+ * Read every `*.json` snapshot in `dir` (missing/unreadable -> skipped).
+ *
+ * SORTED BY FILENAME, which is not cosmetic. `compareWithin` is a total
+ * preorder, so two payloads identical on every ordering key tie, and a tie
+ * keeps whichever the loop saw first. The winner supplies `host`, `capturedAt`,
+ * `stale` and the model to the card, so with `readdirSync`'s arbitrary order
+ * that made the badge a function of directory layout — the same account state
+ * could render differently after a file was renamed or a dir re-created.
+ * Sorting makes the read a deterministic function of the FILENAMES, which is
+ * the property the callers actually need and the cheapest place to get it. It
+ * does NOT make the answer independent of what the files are called: two
+ * payloads from one host that tie on every ordering key still resolve by name,
+ * so renaming one can still change which object wins. Removing that last
+ * dependence would need a tie-break on content, and nothing the card reads is
+ * worth that.
+ */
 export function readSnapshots(dir: string): RateLimitSnapshot[] {
   if (!existsSync(dir)) return [];
   const out: RateLimitSnapshot[] = [];
-  for (const name of readdirSync(dir)) {
+  for (const name of readdirSync(dir).sort()) {
     if (!name.endsWith(".json")) continue;
     try {
       const snap = parseSnapshot(readFileSync(join(dir, name), "utf8"));
@@ -108,83 +125,243 @@ export function readSnapshotsFrom(dirs: Iterable<string>): RateLimitSnapshot[] {
 const FROZEN_BLOB_GRACE_SECONDS = 15 * 60;
 
 /**
- * True when the snapshot's rate-limit payload describes a window that has
- * already expired in WALL-CLOCK time. Claude Code re-renders the status line
- * of an IDLE session using the rate_limits from that session's last API turn,
- * so a days-old blob can arrive stamped with a fresh capture ts. The tell: a
- * window whose reset now lies well in the past — five_hour resets every 5h, so
- * an expired five_hour means the payload predates the whole current 5h window
- * and its percentage describes a dead one. Without this check, one idle
- * session's snapshot makes the limits gauge flap between live and days-old
- * values — or, once it out-advances the live blobs, suppresses the gauge
- * entirely.
- *
- * Judged against `nowSec`, NOT the capture ts: a window that has expired in
- * real time is dead regardless of when it was written. A blob whose window was
- * still barely live at capture but expired hours ago (a snapshot left behind by
- * the last interactive session on an otherwise-headless host) is exactly the
- * fossil this must catch.
+ * True when a window PRESENT on a payload has expired in WALL-CLOCK time,
+ * past the grace band. Judged against `nowSec`, not the capture ts: Claude Code
+ * re-renders an IDLE session's status line with the rate_limits from that
+ * session's last API turn, so a days-old reading arrives stamped with a fresh
+ * ts and only the window's own reset gives it away.
  */
-export function isFrozenBlob(s: RateLimitSnapshot, nowSec: number): boolean {
-  const w = s.fiveHour ?? s.sevenDay;
+function windowExpired(w: RateWindow | null, nowSec: number): boolean {
   return !!w && w.resetsAt < nowSec - FROZEN_BLOB_GRACE_SECONDS;
 }
 
 /**
- * How far into the account's usage a snapshot's payload reaches, as a
- * lexicographic sort key. Limit windows are account-wide and back-to-back,
- * and used_percentage only grows within a window, so a later `resets_at`
- * (newer window) and then a higher percentage within the same window strictly
- * order two payloads by WHEN THEY WERE PRODUCED by the API — regardless of
- * the capture timestamp stamped on the file. Weekly window first: it rolls
- * least often, and its percentage keeps growing across 5h-window rollovers.
+ * True when the payload demonstrably predates the CURRENT five-hour window —
+ * it carries a five_hour window and that window has already reset.
+ *
+ * A provenance tell, not a freshness one, and the asymmetry is the point. The
+ * capture ts can say "5 seconds ago" over a payload the API produced days ago.
+ * The five-hour window is the one part that cannot be back-dated: it names the
+ * window the reading was taken in, so a five_hour that has already reset proves
+ * the whole payload is at least a window old, whatever the ts claims.
+ *
+ * An ABSENT five_hour proves nothing either way and is NOT a tell — the status
+ * line simply omits the window sometimes, and treating that as evidence of age
+ * would permanently condemn every blob from a host that reports it that way.
  */
-function advancementKey(s: RateLimitSnapshot): number[] {
-  return [
-    s.sevenDay?.resetsAt ?? -1,
-    s.sevenDay?.usedPercentage ?? -1,
-    s.fiveHour?.resetsAt ?? -1,
-    s.fiveHour?.usedPercentage ?? -1,
-  ];
-}
-
-function compareAdvancement(a: RateLimitSnapshot, b: RateLimitSnapshot): number {
-  const ka = advancementKey(a);
-  const kb = advancementKey(b);
-  for (let i = 0; i < ka.length; i++) {
-    if (ka[i] !== kb[i]) return ka[i] < kb[i] ? -1 : 1;
-  }
-  return 0;
+export function predatesCurrentFiveHour(s: RateLimitSnapshot, nowSec: number): boolean {
+  return windowExpired(s.fiveHour, nowSec);
 }
 
 /**
- * The MOST ADVANCED live snapshot — not the most recently written one.
- * Claude Code re-renders an idle session's status line with the rate_limits
- * from that session's last API turn, so a stale payload can carry a
- * brand-new capture ts; `isFrozenBlob` (judged against `nowSec`) only catches
- * it once its window has expired in real time, not while it lags WITHIN the
- * current windows (e.g. 0% five-hour from just after the reset, overwriting a
- * live 41%). Because percentages are monotonic within a window (see
- * `advancementKey`), the most advanced payload is the temporally latest
- * information, so an idle blob can never beat a live one no matter when it
- * lands on disk. Capture ts only breaks exact ties. Frozen blobs still lose to
- * any live one; an all-frozen pool falls back to the most advanced of them
- * (callers surface staleness via the `stale` flag). Null when there are no
- * snapshots at all.
+ * The other side of the same tell: the payload was provably produced INSIDE the
+ * current five-hour window, because it carries that window and the window is
+ * STILL RUNNING — `resetsAt > nowSec`, with no grace.
+ *
+ * NOT the negation of `predatesCurrentFiveHour`, and the asymmetry is the whole
+ * point of having two predicates. Grace is a FRESHNESS tolerance: it keeps a
+ * session that simply hasn't spoken since a reset a few minutes ago from being
+ * misread as dead. It is not a PROVENANCE proof, and reading it as one inverts
+ * this function's meaning — a payload whose window reset ten minutes ago is
+ * inside the grace band yet demonstrably was not produced in the current
+ * window.
+ *
+ * What granting it CURRENT costs is precise, and it is NOT that a live reading
+ * gets demoted: the filter drops only payloads whose five_hour expired PAST the
+ * grace, so a payload with a running window is never dropped by it. What it
+ * demotes is a MORE ADVANCED OLD reading — which is the 2026-09-01 shape
+ * exactly, reproduced for the first fifteen minutes of every five-hour window.
+ *
+ * The opposite choice has its own cost, and neither is free: with `> nowSec`,
+ * nothing in that band is CURRENT, so nothing demotes an ancient fossil either
+ * and the highest percentage on disk wins. The two cases are observationally
+ * identical — a just-reset payload beside a long-dead one, differing only in
+ * which holds the higher percentage — so no rule can separate them from the
+ * evidence here. `> nowSec` is chosen because its bad answer is only wrong when
+ * a downward recalculation has actually happened, while the grace-tolerant
+ * reading is wrong whenever one has not. See the follow-up plan.
+ *
+ * So the two predicates leave a NEUTRAL BAND — `resetsAt` in
+ * `[nowSec - grace, nowSec]`, a window that has just ended. A payload there
+ * neither triggers the provenance filter nor is dropped by it, which is the
+ * honest reading of the evidence: it is too old to prove the current window and
+ * too new to be proved a fossil. `candidates` still cannot empty, because
+ * anything setting `anyCurrent` has `resetsAt > nowSec`, hence is not
+ * `< nowSec - grace`, hence survives its own filter.
  */
-export function bestSnapshot(
+function hasCurrentFiveHour(s: RateLimitSnapshot, nowSec: number): boolean {
+  return !!s.fiveHour && s.fiveHour.resetsAt > nowSec;
+}
+
+/**
+ * THE PRE-PER-WINDOW FROZEN RULE, HELD DELIBERATELY UNCHANGED for the two
+ * callers that still want a whole-payload judgement rather than a per-window
+ * one: the weekly-gauge record's gate, and the badge's `stale` flag.
+ *
+ * Judge the payload by its five_hour, or by its seven_day when it carries no
+ * five_hour. As a SELECTION rule this caused the 2026-09-01 incident — it
+ * condemns a live weekly reading for sitting beside a dead five-hour one — which
+ * is why selection judges each window on its own schedule instead (step 2 of
+ * `bestSnapshotFor`) and nothing but these two callers uses the whole-payload
+ * form. For both of them it is exactly today's shipped behaviour, so holding it
+ * changes nothing about what the record accepts or what the badge flags.
+ *
+ * It is held rather than improved because improving it is a question this
+ * change cannot answer. The record stores a pair the display never forms — a
+ * percentage against the spend measured to the capture ts — so its gate wants
+ * to know whether those two halves describe one moment, and three different
+ * rules were tried for that in one sitting, each refuted by a boundary case
+ * rather than by a design argument. That question has its own follow-up plan.
+ * Until then the record keeps the behaviour it has had all along, and the only
+ * thing this change gives it is a better-chosen snapshot to apply it to.
+ */
+export function frozenByAnchorWindow(s: RateLimitSnapshot, nowSec: number): boolean {
+  const w = s.fiveHour ?? s.sevenDay;
+  return !!w && windowExpired(w, nowSec);
+}
+
+/** The two windows a snapshot can carry, as a selectable name. */
+export type LimitWindowName = "fiveHour" | "sevenDay";
+
+/** One chosen payload per window; either may be null, and they may differ. */
+export interface WindowSnapshots {
+  fiveHour: RateLimitSnapshot | null;
+  sevenDay: RateLimitSnapshot | null;
+}
+
+/**
+ * The payload that should supply ONE window, chosen from every host's
+ * snapshots. The limit is account-wide, so whichever machine carries the
+ * furthest-along reading of that window is authoritative.
+ *
+ * PER WINDOW, and that is the whole design. A single "best snapshot" that had
+ * to supply both cards is not a well-defined thing to ask for: the rule it
+ * needs is non-transitive. Classify a payload by what its five_hour proves —
+ * CURRENT (produced inside the current 5h window), UNKNOWN (carries no
+ * five_hour, age unknowable), OLD (carries one that has reset) — and measured
+ * on real snapshot files:
+ *
+ *     A(OLD, weekly 95%)     beats B(UNKNOWN, weekly 82%)  by advancement
+ *     B(UNKNOWN, weekly 82%) beats C(CURRENT, weekly 40%)  by advancement
+ *     C(CURRENT, weekly 40%) beats A(OLD, weekly 95%)      by provenance
+ *
+ * A > B > C > A. Three fix rounds on PR #186 each patched one edge of that
+ * cycle and broke another.
+ *
+ * WHY THIS TERMINATES THE CYCLE, structurally rather than case by case: every
+ * provenance decision below is a FILTER over a pool, and the final choice is a
+ * lexicographic max (`compareWithin`). A filter cannot create a cycle, so the
+ * WINDOW VALUES this returns do not depend on the order the files were read in
+ * — the property the pairwise-override rule lacked.
+ *
+ * The OBJECT is a weaker guarantee, and the difference matters because the
+ * winner also supplies `host`, `capturedAt` and `stale` to the card.
+ * `compareWithin` is a total preorder, not a total order: it runs down to the
+ * host name, and two payloads from one host still tie. `readSnapshots` sorting
+ * is what makes such a tie resolve the same way twice. See both.
+ *
+ * The four steps:
+ *
+ *   1. BEARING — only payloads that actually carry this window compete. This is
+ *      the step that fixes round 3: a 5h-only blob has no opinion about the
+ *      weekly reading and must not influence who supplies it.
+ *   2. LIVE — drop payloads whose copy of THIS window has expired. A window is
+ *      dead on its own schedule; its neighbour's state is irrelevant. When that
+ *      leaves nothing, the whole bearing pool is used and callers flag the
+ *      result stale (`buildLimits`' `win()` drops an expired window anyway).
+ *   3. PROVENANCE — if any survivor was produced inside the current five-hour
+ *      window, drop those that provably predate it. Percentages do NOT only
+ *      climb: a downward mid-window recalculation is a real event (see
+ *      `recordGaugePoint`'s `verdict`), after which the highest percentage on
+ *      disk is the PRE-reset number, and a host that renders no status lines
+ *      never corrects its own file. CURRENT strictly postdates OLD, so it wins
+ *      whatever the percentages say. With no CURRENT payload in the pool there
+ *      is no such evidence and nothing is dropped — which is the 2026-09-01
+ *      incident: the true 95% was OLD and the 82% fossil was UNKNOWN, and
+ *      demoting OLD there is precisely the bug round 2 shipped.
+ *   4. ADVANCEMENT — a later `resets_at` (a newer window) and then a higher
+ *      percentage within the same window order two readings by when the API
+ *      produced them, regardless of the ts stamped on the file. Capture ts and
+ *      then host name break exact ties; see `compareWithin`.
+ *
+ * Null when no payload carries this window at all.
+ */
+export function bestSnapshotFor(
   snaps: RateLimitSnapshot[],
   nowSec: number,
+  window: LimitWindowName,
 ): RateLimitSnapshot | null {
-  const live = snaps.filter((s) => !isFrozenBlob(s, nowSec));
+  const bearing = snaps.filter((s) => s[window]);
+  if (!bearing.length) return null;
+  const live = bearing.filter((s) => !windowExpired(s[window], nowSec));
+  const pool = live.length ? live : bearing;
+  // Computed over THIS window's pool, never over every snapshot on disk.
+  const anyCurrent = pool.some((s) => hasCurrentFiveHour(s, nowSec));
+  // Non-empty by construction: anything that set `anyCurrent` has
+  // `resetsAt > nowSec` and so is never `predatesCurrentFiveHour`.
+  const candidates = anyCurrent
+    ? pool.filter((s) => !predatesCurrentFiveHour(s, nowSec))
+    : pool;
   let best: RateLimitSnapshot | null = null;
-  for (const s of live.length ? live : snaps) {
-    if (!best) {
-      best = s;
-      continue;
-    }
-    const c = compareAdvancement(s, best);
-    if (c > 0 || (c === 0 && s.ts > best.ts)) best = s;
+  for (const s of candidates) {
+    if (!best || compareWithin(window, s, best) > 0) best = s;
   }
   return best;
+}
+
+/**
+ * The reported percentage, rounded to the precision the status line actually
+ * reports. `used_percentage` arrives as a JSON float and carries binary noise —
+ * the live mini file has held `7.000000000000001` — so comparing the raw
+ * numbers makes an 8.9e-16 tail outrank the capture ts and hand the window to a
+ * six-hour-old payload holding the SAME percentage. Two decimals is well past
+ * anything the status line distinguishes (it reports whole percent) and well
+ * clear of the noise.
+ */
+function reportedPct(w: RateWindow): number {
+  return Math.round(w.usedPercentage * 100) / 100;
+}
+
+/**
+ * Total order on the payloads bearing one window: later `resets_at` (a newer
+ * window), then higher percentage within it, then the capture ts, then the host
+ * name. Returns > 0 when `s` should displace `best`.
+ *
+ * A total PREORDER, not a total order, and the distinction is load-bearing.
+ * The host key resolves the ordinary collision — two MACHINES reporting the
+ * same window at the same percentage in the same second, where the winner is
+ * not merely a number but the object supplying `host`, `capturedAt` and
+ * `stale` to the card. Two payloads from the SAME host still tie here, and
+ * nothing below can separate them; `readSnapshots` sorting is what makes that
+ * tie resolve the same way twice. See its note for what that does and does not
+ * buy.
+ */
+function compareWithin(
+  window: LimitWindowName,
+  s: RateLimitSnapshot,
+  best: RateLimitSnapshot,
+): number {
+  const a = s[window]!;
+  const b = best[window]!;
+  if (a.resetsAt !== b.resetsAt) return a.resetsAt - b.resetsAt;
+  const pa = reportedPct(a);
+  const pb = reportedPct(b);
+  if (pa !== pb) return pa - pb;
+  if (s.ts !== best.ts) return s.ts - best.ts;
+  return s.host < best.host ? 1 : s.host > best.host ? -1 : 0;
+}
+
+/**
+ * Both windows resolved in one pass over one read of the snapshot files. The
+ * two may come from different machines and from different moments; what the
+ * meta line on the card says when they do is decided by `buildLimits`.
+ */
+export function bestSnapshots(
+  snaps: RateLimitSnapshot[],
+  nowSec: number,
+): WindowSnapshots {
+  return {
+    fiveHour: bestSnapshotFor(snaps, nowSec, "fiveHour"),
+    sevenDay: bestSnapshotFor(snaps, nowSec, "sevenDay"),
+  };
 }

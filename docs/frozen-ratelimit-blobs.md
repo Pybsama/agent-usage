@@ -91,6 +91,9 @@ rollout.
 
 ## Follow-up incident (same day): blobs frozen WITHIN the current windows
 
+*Historical, as at 2026-07-07. `freshestSnapshot()` and `bestSnapshot()` below
+are both gone — see the 2026-09-01 entry for what replaced them.*
+
 The expired-window tell only catches blobs older than the current 5-hour
 window. A session idle for *under* five hours re-renders with percentages
 from earlier in the **same** windows — future `resets_at`, fresh capture ts,
@@ -125,3 +128,44 @@ MacBook runs an INSTALLED copy at `~/.claude/capture-ratelimits.sh`, not the
 repo script directly like the mini does — that drift is what delayed this
 fix reaching it. The installed path is now a symlink to the repo script
 (done same day), so future pulls land automatically.
+
+## Third incident (2026-09-01): one blob cannot supply both cards
+
+The dashboard read weekly **82%** for 43 minutes while the account was at
+**95%**, and no restart shifted it — the state was on disk and in the wall
+clock, not in the process.
+
+`isFrozenBlob` judged a whole payload by one window:
+
+```ts
+const w = s.fiveHour ?? s.sevenDay;
+return !!w && w.resetsAt < nowSec - FROZEN_BLOB_GRACE_SECONDS;
+```
+
+Two asymmetries fall out of that `??`, and they met. The mini held the true
+weekly reading, but its session went quiet across the 07:20 five-hour boundary;
+fifteen minutes later the **whole** blob was branded frozen and dropped. macpro's
+blob carries `"five_hour": null`, so with only its weekly window left to judge it
+could not be branded frozen at any point that week — and its 53-minute-old 82%
+was the last blob standing. The weekly gauge reads a drop as a mid-window counter
+reset and splits its record into a fresh run: six phantom resets in 24 hours,
+twice to 0%.
+
+**Three fix rounds each shipped a blocker**, because they were all patching a
+selection rule that cannot be made correct — the provenance rule a single winner
+needs is non-transitive, so "the single best blob" is not a well-defined thing to
+ask for. See `docs/rate-limits.md` for the cycle and the four-step per-window
+selector that replaced it (`bestSnapshotFor`). The whole-payload judgement
+survives only as `frozenByAnchorWindow` — the rule quoted above, kept verbatim —
+which the `stale` flag and the weekly-gauge record still use and selection does
+not. Two questions it raised were split out rather than patched further; see
+`plans/claude-usage-ratelimit-provenance-and-record-gate` in the wiki.
+
+The capture side is unchanged, and one measured fact about it is worth keeping:
+its write gate is anchored to **capture** time while the reader's grace is
+anchored to **read** time, so a payload whose 5-hour window died inside the
+15-minute band *is* written (verified against real stdin: dead 60 s / 899 s /
+900 s → written; 901 s → refused). "A dead `five_hour` on disk means the file
+stopped being written" is a hint, not a guarantee.
+
+CI was green on all three defective rounds. It is not a gate for this class.

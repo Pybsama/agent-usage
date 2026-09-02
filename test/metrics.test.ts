@@ -108,12 +108,17 @@ describe("renderMetrics rate-limit gauges", () => {
     expect(text).toContain('claudeusage_ratelimit_resets_seconds{window="five_hour"} 1200');
     // Gauge TYPE, never counter — increase()/rate() must not apply.
     expect(text).toContain("# TYPE claudeusage_ratelimit_used_ratio gauge");
-    expect(text).toContain("claudeusage_ratelimit_stale 0");
+    // Line-anchored for symmetry with the `stale 1` case below, which a bare
+    // `toContain` CANNOT fail: the HELP line reads "# HELP
+    // claudeusage_ratelimit_stale 1 when the freshest snapshot is stale…", so
+    // it already contains that sample's text. This `stale 0` assertion was
+    // never vacuous — only its sibling was.
+    expect(text).toMatch(/^claudeusage_ratelimit_stale 0$/m);
   });
 
   test("stale flag flips to 1 when the snapshot is stale", () => {
     const text = renderMetrics([mrow()], { stale: true, windows: [] });
-    expect(text).toContain("claudeusage_ratelimit_stale 1");
+    expect(text).toMatch(/^claudeusage_ratelimit_stale 1$/m);
   });
 });
 

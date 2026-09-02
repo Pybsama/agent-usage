@@ -159,7 +159,7 @@ describe("recordGaugePoint", () => {
   });
 
   test("a higher pct under an OLDER capture is skipped", () => {
-    // `bestSnapshot` orders by advancement, never by capture ts, so with two
+    // The selector orders by advancement, never by capture ts, so with two
     // hosts a higher percentage can arrive stamped earlier. Recording it would
     // pair a bigger pct with a SMALLER spend (measured to the capture).
     const r = emptyGaugeRecord();
@@ -366,7 +366,8 @@ describe("sampleWeeklyGauge", () => {
   test("a frozen blob is not recorded even with a fresh capture ts", () => {
     const nowSec = Math.floor(Date.now() / 1000);
     // Fresh ts, live weekly window — but the five-hour window died hours ago,
-    // which is `isFrozenBlob`'s tell for an idle session's replayed payload.
+    // which is `frozenByAnchorWindow`'s tell. Selection would read this blob's
+    // live weekly happily; the record holds the stricter rule on purpose.
     const { store, snapDir, path } = rig(
       "wg-frozen",
       { used_percentage: 55, resets_at: nowSec + 86400 },
@@ -760,5 +761,137 @@ describe("interpolateGaugePct", () => {
       if (shown - real[i]![0] >= 0.5) inUpperHalf++;
     }
     expect(inUpperHalf).toBeGreaterThanOrEqual(17); // 17 of 18, measured on the shipped rule
+  });
+});
+
+// The record must read the WEEKLY-bearing pool, the same one `/api/limits`
+// reads for that card — otherwise the gauge on screen and the record behind it
+// disagree about the account's percentage. See the 2026-09-01 incident.
+describe("sampleWeeklyGauge reads the per-window weekly selection", () => {
+  test("the incident shape records NOTHING rather than the fossil's 82%", () => {
+    const d = tmp("wg-perwindow");
+    const store = new SqliteStore(join(d, "g.db"), { host: "test" });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const snapDir = join(d, "ratelimits");
+    mkdirSync(snapDir, { recursive: true });
+    const weekReset = nowSec + 2 * 86400;
+    // The mini: the TRUE weekly reading, its five_hour reset while it was idle.
+    writeFileSync(
+      join(snapDir, "mini.json"),
+      JSON.stringify({
+        ts: nowSec - 40 * 60,
+        host: "mini",
+        five_hour: { used_percentage: 61, resets_at: nowSec - 25 * 60 },
+        seven_day: { used_percentage: 95, resets_at: weekReset },
+      }),
+    );
+    // macpro: no five_hour at all, and a weekly fossil.
+    writeFileSync(
+      join(snapDir, "macpro.json"),
+      JSON.stringify({
+        ts: nowSec - 53 * 60,
+        host: "macpro",
+        five_hour: null,
+        seven_day: { used_percentage: 82, resets_at: weekReset },
+      }),
+    );
+    // A session inside the current five-hour window carrying no weekly.
+    writeFileSync(
+      join(snapDir, "fresh.json"),
+      JSON.stringify({
+        ts: nowSec - 30,
+        host: "macpro",
+        five_hour: { used_percentage: 4, resets_at: nowSec + 4 * 3600 },
+        seven_day: null,
+      }),
+    );
+    store.upsert(row("m1", 1000, new Date((nowSec - 3600) * 1000).toISOString()));
+    const path = join(d, "weekly-gauge.json");
+    // Per-window selection hands the record the MINI's 95% — the true reading —
+    // instead of macpro's 82% fossil. The record's own gate (held at main's
+    // rule) then refuses it, because the mini's five_hour has expired.
+    //
+    // Refusing is the fix. What shipped before recorded the 82%, and the gauge
+    // reads a drop as a mid-window counter reset: six phantom resets in 24
+    // hours, twice to 0%, each re-basing that run's spend. A skipped step costs
+    // one reading; a recorded fossil costs the week.
+    expect(sampleWeeklyGauge(store, [snapDir], new Date(), emptyGaugeRecord(), path)).toBeNull();
+    expect(existsSync(path)).toBe(false);
+    store.close();
+  });
+});
+
+// The record's gate is judged on the PAYLOAD, never on the capture ts. `ts` is
+// the last status-line render, not the last API turn, so it can only ever be
+// newer than the reading it sits over — it can never rehabilitate one.
+describe("the record's gate is held at main's rule", () => {
+  function ghostRig(tag: string, fiveResetOffset: number, tsOffset: number) {
+    const d = tmp(tag);
+    const store = new SqliteStore(join(d, "g.db"), { host: "test" });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const snapDir = join(d, "ratelimits");
+    mkdirSync(snapDir, { recursive: true });
+    writeFileSync(
+      join(snapDir, "ghost.json"),
+      JSON.stringify({
+        ts: nowSec + tsOffset,
+        host: "ghost",
+        five_hour: { used_percentage: 12, resets_at: nowSec + fiveResetOffset },
+        seven_day: { used_percentage: 41, resets_at: nowSec + 2 * 86400 },
+      }),
+    );
+    store.upsert(row("m1", 1000, new Date((nowSec - 7200) * 1000).toISOString()));
+    return { store, snapDir, path: join(d, "weekly-gauge.json") };
+  }
+
+  test("a dead five_hour under an hour-old ts is refused, not recorded", () => {
+    // The gate this replaced also required the ts to be FRESH (within 15 min),
+    // so this payload — five_hour dead three days, ts 60 minutes old — sailed
+    // through and wrote a three-day-old percentage against spend measured to
+    // an hour ago. That poisons the `$/pp` anchor for the rest of the week, in
+    // the one file nothing can rebuild.
+    const { store, snapDir, path } = ghostRig("wg-ghost", -3 * 86400, -3600);
+    expect(sampleWeeklyGauge(store, [snapDir], new Date(), emptyGaugeRecord(), path)).toBeNull();
+    expect(existsSync(path)).toBe(false);
+    store.close();
+  });
+
+  test("a dead five_hour is refused whatever the ts says", () => {
+    // Held at main's rule, which judges the payload by its five_hour and not by
+    // the capture ts at all. Three sharper rules were tried in one sitting and
+    // each was refuted by a boundary case; the question went to its own plan
+    // rather than to a fourth attempt, and until it lands the record accepts
+    // exactly what it accepts today.
+    const fresh = ghostRig("wg-fresh-ts", -3 * 86400, -60);
+    expect(sampleWeeklyGauge(fresh.store, [fresh.snapDir], new Date(), emptyGaugeRecord(), fresh.path)).toBeNull();
+    fresh.store.close();
+    const consistent = ghostRig("wg-consistent", -25 * 60, -40 * 60);
+    expect(
+      sampleWeeklyGauge(consistent.store, [consistent.snapDir], new Date(), emptyGaugeRecord(), consistent.path),
+    ).toBeNull();
+    consistent.store.close();
+  });
+
+  test("a blob carrying no five_hour at all still records", () => {
+    // Absence proves nothing about age, and it is the ordinary shape of a host
+    // that reports the window that way. Refusing it would silence the record.
+    const d = tmp("wg-nofive");
+    const store = new SqliteStore(join(d, "g.db"), { host: "test" });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const snapDir = join(d, "ratelimits");
+    mkdirSync(snapDir, { recursive: true });
+    writeFileSync(
+      join(snapDir, "macpro.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "macpro",
+        five_hour: null,
+        seven_day: { used_percentage: 41, resets_at: nowSec + 2 * 86400 },
+      }),
+    );
+    store.upsert(row("m1", 1000, new Date((nowSec - 7200) * 1000).toISOString()));
+    const path = join(d, "weekly-gauge.json");
+    expect(sampleWeeklyGauge(store, [snapDir], new Date(), emptyGaugeRecord(), path)!.pct).toBe(41);
+    store.close();
   });
 });
