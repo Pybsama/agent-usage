@@ -827,6 +827,15 @@ export interface SessionDetail {
  * being empty (a session made of subagent rows only, or one whose rows predate
  * `source_file`), which is a 200 with `reason: "no-transcript"`.
  */
+/** One session that pasted a handoff prompt as a typed prompt — see `handoffRuns`. */
+export interface HandoffRun {
+  sessionId: string;
+  at: string;
+  host: string;
+}
+/** How much of a handoff's opening `handoffRuns` compares. */
+export const HANDOFF_RUN_PREFIX_CHARS = 200;
+
 export interface SessionTranscriptFiles {
   exists: boolean;
   /** Distinct `source_file` paths, newest-activity first. May be relative. */
@@ -4043,6 +4052,47 @@ export class SqliteStore
   messageTextRows(): number {
     const r = this.db.query("SELECT COUNT(*) AS c FROM message_text").get() as { c: number } | null;
     return r?.c ?? 0;
+  }
+
+  /**
+   * The sessions that RAN a handoff prompt: every other session whose typed
+   * prompt opens with the same text, oldest first.
+   *
+   * A handoff is pasted into a fresh session as its first prompt, so the join
+   * is the prompt text itself — no id ever crosses the clipboard. Matched on
+   * the first `HANDOFF_RUN_PREFIX_CHARS` characters after trimming both sides:
+   * the tail of a prompt gets edited before pasting, the opening sentence does
+   * not — MOSTLY: over all 52 handoffs on the live DB (2026-09-03) the prefix
+   * found 36 runs with no false attribution, and missed one whose opening
+   * sentence was reworded at character 155. A shorter prefix does not buy that
+   * one back: at 150 characters two DISTINCT handoffs already share a prefix
+   * (successive checkpoints of one plan open identically), and attributing a
+   * run to the wrong handoff is the worse error. A handoff run TWICE lists
+   * both runs, which is the case the panel exists for.
+   *
+   * `printedAt` (when the route knows it) bounds the join in time: a run
+   * cannot predate the fence it pastes, so an earlier same-opening prompt is
+   * an earlier handoff's run, not this one's.
+   *
+   * Full scan of `message_text` (no kind index): 56 ms warm over 315k rows on
+   * the live DB (2026-09-03), in parallel with `/api/session-prompts`' 21-169 ms
+   * on the same page load, so it does not move first paint. An FTS-narrowed
+   * variant measured 0.6 ms but adds a tokenizer contract to keep in step with
+   * unicode61; not worth it until this is the slowest fetch on the page.
+   */
+  handoffRuns(sessionId: string, handoff: string, printedAt: string | null): HandoffRun[] {
+    const prefix = handoff.trim().slice(0, HANDOFF_RUN_PREFIX_CHARS);
+    if (!prefix) return [];
+    return this.db
+      .query(
+        `SELECT session_id AS sessionId, timestamp AS at, host
+           FROM message_text
+          WHERE kind = 'user' AND session_id IS NOT NULL AND session_id != $self
+            AND substr(ltrim(text), 1, length($prefix)) = $prefix
+            AND ($after IS NULL OR timestamp > $after)
+          ORDER BY timestamp ASC`,
+      )
+      .all({ $self: sessionId, $prefix: prefix, $after: printedAt }) as HandoffRun[];
   }
 
   /**

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { SqliteStore } from "../src/store";
 import { UsageScanner } from "../src/scan";
 import { startServer, type RunningServer } from "../src/server";
+import { HANDOFF_RUN_PREFIX_CHARS } from "../src/store";
 import {
   collectSessionHandoff,
   extractHandoffFence,
@@ -358,6 +359,30 @@ describe("/api/session-handoff", () => {
       join(proj, "quiet-sess.jsonl"),
       [said("no checkpoint here", { sessionId: "quiet-sess" })].join("\n") + "\n",
     );
+    // Two sessions that PASTED the handoff as their prompt (one with an edited
+    // tail and a stray leading newline — the opening is what matches), one
+    // that typed something else, and the printing session itself quoting it.
+    for (const [sid, ts, text] of [
+      ["runner-late", "2026-08-26T09:00:00.000Z", "Continue the round-7 work.\n\n\tstep one\n\nAlso: skip PR 2."],
+      ["runner-early", "2026-08-25T12:00:00.000Z", "\nContinue the round-7 work.\n\n\tstep one"],
+      ["other-sess", "2026-08-25T13:00:00.000Z", "Continue the round-8 work.\n\n\tstep one"],
+      [SESSION, "2026-08-25T14:00:00.000Z", "Continue the round-7 work.\n\n\tstep one"],
+      // Same opening, typed BEFORE the fence was printed (10:00): a run cannot
+      // predate its handoff, so this is an earlier handoff's paste, not ours.
+      ["runner-before", "2026-08-25T09:30:00.000Z", "Continue the round-7 work.\n\n\tstep one"],
+    ] as const) {
+      writeFileSync(
+        join(proj, `${sid}-run.jsonl`),
+        JSON.stringify({
+          type: "user",
+          sessionId: sid,
+          uuid: `up-${sid}`,
+          timestamp: ts,
+          cwd: ROOT,
+          message: { role: "user", content: text },
+        }) + "\n",
+      );
+    }
     store = new SqliteStore(join(srvDir, "srv.db"), { host: "test-host" });
     const scanner = new UsageScanner({
       isProjectRoot: (p) => p === ROOT,
@@ -365,6 +390,7 @@ describe("/api/session-handoff", () => {
       rows: store,
       links: store,
       tags: store,
+      text: store,
     });
     scanner.scan([projects]);
     running = await startServer({
@@ -413,6 +439,35 @@ describe("/api/session-handoff", () => {
     // panel keep quiet instead of warning on every handoff.
     expect(r.body.truncation).toEqual({ byBytes: false });
     expect(r.body.filesMissing).toBe(0);
+  });
+
+  // WHO RAN IT rides on the success branch: the sessions whose typed prompt
+  // opens with the fence text, oldest first — an edited tail and leading
+  // whitespace still match, a different opening does not, and the printing
+  // session's own quotation of it is not a run.
+  test("the sessions that pasted the handoff come back, oldest first", async () => {
+    const r = await get("/api/session-handoff?id=" + SESSION);
+    expect(r.body.ranBy).toEqual([
+      { sessionId: "runner-early", at: "2026-08-25T12:00:00.000Z", host: "test-host" },
+      { sessionId: "runner-late", at: "2026-08-26T09:00:00.000Z", host: "test-host" },
+    ]);
+  });
+
+  // THE 200-CHARACTER CAP, pinned at its boundary: a paste edited AFTER the
+  // cap still matches, one edited INSIDE it does not. The fixture above is
+  // shorter than the cap, so without this a store that compared the whole
+  // text would pass every other test here.
+  test("a paste edited beyond the prefix cap matches; one edited inside it does not", () => {
+    const long = "L".repeat(HANDOFF_RUN_PREFIX_CHARS + 50);
+    const at = (i: number) => `2026-08-27T10:0${i}:00.000Z`;
+    for (const [sid, text] of [
+      ["cap-after", long.slice(0, HANDOFF_RUN_PREFIX_CHARS + 10) + "EDITED TAIL"],
+      ["cap-inside", long.slice(0, HANDOFF_RUN_PREFIX_CHARS - 10) + "EDITED"],
+      ["cap-exact", long.slice(0, HANDOFF_RUN_PREFIX_CHARS)],
+    ] as const) {
+      store.upsertText({ sessionId: sid, uuid: "cap-" + sid, kind: "user", project: ROOT, host: "h", timestamp: at(sid.length % 10), text });
+    }
+    expect(store.handoffRuns("printer", long, null).map((r) => r.sessionId).sort()).toEqual(["cap-after", "cap-exact"]);
   });
 
   // The ordinary answer — most sessions never run the skill — and the client

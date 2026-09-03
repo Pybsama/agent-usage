@@ -1244,6 +1244,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           available: true,
           handoff: read.text,
           ...(read.timestamp ? { timestamp: read.timestamp } : {}),
+          // WHO RAN IT. "Did I already paste this?" is the question a handoff
+          // panel gets asked most, and the DB can answer it: the sessions
+          // whose typed prompt opens with this text (`handoffRuns`). Empty
+          // means no transcript on this box shows a run — not that none
+          // happened somewhere unsynced.
+          ranBy: store.handoffRuns(id, read.text, read.timestamp ?? null),
           // A HIT CAN STILL BE STALE. `truncated` here means a NEWER transcript
           // file was cut short or missing, so this fence is the newest of what
           // was readable rather than the newest there is — see

@@ -13990,4 +13990,43 @@ describe("the Handoff panel", () => {
       ).toBeNull();
     }
   });
+
+  // WHO RAN IT. "Did I already paste this?" is the panel's most-asked question,
+  // so the answer is always on the panel: a link per run, or "not run yet".
+  test("lists the sessions that ran the handoff, each a link", () => {
+    const panel = client.renderHandoffPanel({
+      sessionId: "s1",
+      generatedAt: "",
+      available: true,
+      handoff: HANDOFF,
+      ranBy: [
+        { sessionId: "run-a", at: "2026-08-25T12:00:00.000Z", host: "mini" },
+        { sessionId: "run/b", at: "2026-08-26T09:30:00.000Z", host: "macpro" },
+      ],
+    })!;
+    const line = panel.querySelector<HTMLElement>(".handoff-runs")!;
+    const links = Array.from(line.querySelectorAll<HTMLAnchorElement>("a.handoff-run"));
+    expect(links.length).toBe(2);
+    expect(links[0]!.getAttribute("href")).toBe("#/session/run-a");
+    // Session ids are URL-encoded into the hash, as every other session link is.
+    expect(links[1]!.getAttribute("href")).toBe("#/session/run%2Fb");
+    expect(links[0]!.textContent).toContain("on mini");
+    expect(links[1]!.textContent).toContain("on macpro");
+    expect(line.textContent).toMatch(/^run .* · and /);
+    // The runs line sits ABOVE the prompt body, with the other summary lines.
+    expect(line.compareDocumentPosition(panel.querySelector(".handoff-body")!) & 4).toBe(4);
+  });
+
+  test("says so when no session ran it", () => {
+    const line = client
+      .renderHandoffPanel({ sessionId: "s1", generatedAt: "", available: true, handoff: HANDOFF, ranBy: [] })!
+      .querySelector<HTMLElement>(".handoff-runs")!;
+    expect(line.textContent).toContain("not run yet");
+    expect(line.querySelector("a")).toBeNull();
+    // An envelope from before the field existed reads the same way.
+    const old = client
+      .renderHandoffPanel({ sessionId: "s1", generatedAt: "", available: true, handoff: HANDOFF })!
+      .querySelector<HTMLElement>(".handoff-runs")!;
+    expect(old.textContent).toContain("not run yet");
+  });
 });

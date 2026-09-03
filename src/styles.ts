@@ -262,6 +262,10 @@ export const stylesheet = `
      body is a .prompt-body that drops the row indent — there is no twisty to
      line up under here, the same adjustment .agent-block makes. */
   .handoff-sub { margin-bottom: 2px; }
+  .handoff-runs { margin-bottom: 2px; }
+  /* Global --accent ink: on --panel it clears the floor in both themes
+     (6.06 dark / 4.88 light), unlike a.pl-session's --panel2. */
+  .handoff-run:hover { text-decoration: underline; }
   .handoff-body { margin: 10px 0 0; }
   /* The model's reply. Same box as .prompt-body so long answers stay
      scrollable, plus an accent bar down the left so the eye can tell at a

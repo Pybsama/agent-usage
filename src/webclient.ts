@@ -449,6 +449,8 @@ interface SessionHandoff {
    */
   truncation?: { byBytes: boolean };
   filesMissing?: number;
+  /** The sessions whose typed prompt opens with this handoff, oldest first. */
+  ranBy?: Array<{ sessionId: string; at: string; host: string }>;
 }
 // Mirrors the /api/session-tools envelope (server.ts). `mainToolCounts` is
 // ABSENT (not empty) in every branch that could not read the transcript in full
@@ -7666,8 +7668,39 @@ export function renderHandoffPanel(p: SessionHandoff): HTMLElement | null {
           "checkpointed again later, that handoff is not the one shown here.",
       ),
     );
+  panel.append(renderHandoffRuns(p.ranBy ?? []));
   panel.append(el("div", { class: "prompt-body handoff-body" }, text));
   return panel;
+}
+
+/**
+ * Whether this handoff was pasted into a later session, and where: one line
+ * per run, each linking to the session that ran it, or a single "not run yet".
+ * Always present, unlike the panel's other lines — "not run yet" is the
+ * answer the reader came for as often as a link is.
+ */
+export function renderHandoffRuns(
+  runs: NonNullable<SessionHandoff["ranBy"]>,
+): HTMLElement {
+  const line = el("div", { class: "sub handoff-runs" });
+  if (!runs.length) {
+    line.append("not run yet — no session on this dashboard opens with this prompt");
+    return line;
+  }
+  runs.forEach((r, i) => {
+    const when = new Date(r.at);
+    const stamp = Number.isNaN(when.getTime()) ? r.at : timelineTimeLabel(when, true);
+    if (i > 0) line.append(" · ");
+    line.append(
+      i === 0 ? "run " : "and ",
+      el(
+        "a",
+        { class: "handoff-run", href: sessionHash(r.sessionId, null) },
+        stamp + " on " + r.host,
+      ),
+    );
+  });
+  return line;
 }
 
 /** Why the main-loop tool histogram is missing, in the user's words. */

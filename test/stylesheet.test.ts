@@ -908,6 +908,17 @@ describe("a plan leg's session link is visible as a link", () => {
     return out;
   })();
 
+  // The handoff panel's run links sit on --panel, where the global anchor
+  // rule's --accent clears the floor in both themes (6.06 dark / 4.88 light,
+  // measured 2026-09-03), so they take NO colour of their own — only the hover
+  // underline `a.pl-session` below carries for the same reason.
+  test("the handoff run link keeps the global ink and underlines on hover", () => {
+    expect(/(?:^|[},])\s*\.handoff-run\s*\{/.test(TOP_LEVEL), "a `.handoff-run` colour rule").toBe(false);
+    const hover = /(?:^|[},])\s*\.handoff-run:hover\s*\{([^}]*)\}/.exec(TOP_LEVEL);
+    expect(hover, "no `.handoff-run:hover` rule").not.toBeNull();
+    expect(hover![1]).toMatch(/text-decoration:\s*underline/);
+  });
+
   test("the link's ink is the one the contrast floor walks, and hover underlines", () => {
     // --accent-pill, NOT --accent, and that is the whole assertion: falling back
     // to the global anchor rule's --accent puts 11.5px text on --panel2 at

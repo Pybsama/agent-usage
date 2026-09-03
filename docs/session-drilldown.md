@@ -109,6 +109,15 @@ the match is on fence STRUCTURE in assistant prose (a `handoff` fence nested
 inside an outer ```` ```` ```` block is content, not an opener) and the newest
 fence wins.
 
+**The panel says who ran it.** Under the "printed …" line sits one more: `run <time> on
+<host>`, one link per session whose typed prompt opens with this handoff (the first 200
+characters, both sides trimmed — an edited tail still matches), oldest first, or `not run
+yet` when no transcript on this dashboard shows one. The join is the prompt text itself,
+since a handoff crosses sessions by paste and carries no id (`handoffRuns`, `src/store.ts`;
+the `ranBy` field of `/api/session-handoff`). A handoff pasted twice lists both runs; a
+paste reworded inside its first 200 characters is missed and reads "not run yet" (measured
+1 of 37 runs, 2026-09-03 — the tradeoff is written on `handoffRuns`).
+
 **A handoff can be stale, and the panel says so.** The scan reads each
 transcript file from its back under a window; if a file NEWER than the one that
 answered was cut short or had aged off disk, a later checkpoint could be sitting
