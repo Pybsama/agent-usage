@@ -44,6 +44,8 @@ import {
   PIPELINE_MARKERS_VERSION,
   PROSE_GATE_MARKERS,
   SQUASH_SUBJECT_RE,
+  newPipelineScanState,
+  pipelineEventsFromEntry,
   isReviewLaunchPrompt,
   isReviewerTranscriptHead,
   parseVerdict,
@@ -1400,5 +1402,422 @@ describe("the phrase shapes themselves", () => {
     ).toMatchObject({ findingsCount: 2 });
     // Prose that states no verdict at all writes no row.
     expect(parseVerdict("Reading the store, then I will report back.")).toBeNull();
+  });
+});
+
+/**
+ * THE CONTRACT, run as an executable checklist rather than described.
+ *
+ * `PIPELINE_MARKERS_SOURCE` is one end of a versioned contract and this file is
+ * the other; a widening here is only safe if EVERY shape the mandate spells is
+ * still minted by it. So the nine mandated statements are pinned as literals,
+ * transcribed from `global/CLAUDE.md`'s "Ad-hoc session checkpoints and review
+ * floor" section (and the change-size tier's ceremony check), and they are what
+ * makes "parser-only, no phrase moved" a checked claim rather than an assertion.
+ *
+ * The `ci-paused` clause is checked against `CI_PAUSED_RE` rather than a
+ * `PROSE_GATE_MARKERS` kind: it is the one marker not anchored to a line
+ * opening, because the mandate writes it as a clause inside another gate line.
+ */
+describe("the mandated statements still mint (markers v11)", () => {
+  const MANDATED: [PipelineEventKind, string][] = [
+    [
+      "gate-campaign",
+      "campaign gate PR 3/6: reviewed by three opus-finders (empirical mandatory); " +
+        "split check: 3 PRs / ~4h — continuing because the slate is nearly done.",
+    ],
+    [
+      "gate-split-check",
+      "split check: 2 PRs / running long — continuing because the last leg is small.",
+    ],
+    ["gate-closing", "closing gate: PR 1 #191, PR 2 #192 — both code-reviewer, empirical pass run."],
+    [
+      "gate-closing",
+      "closing gate (campaign session): PR 4/8 — claude-usage #193 — reviewed by three " +
+        "opus-finders (empirical); split check: 1 PR / ~2h — session ends here.",
+    ],
+    [
+      "gate-review-floor",
+      "Review floor: reviewed by the code-reviewer agent, empirical pass executed.",
+    ],
+    ["triviality", "review skipped: docs-only"],
+    ["ceremony-check", "ceremony check: 11 lines of behavior, ~90 of prose — dropping the plan doc."],
+    ["gate-verify", "verify pass (fix round 2): 4 findings — red→green 3/3 — merged."],
+    ["gate-verify", "verify pass skipped: comments only"],
+  ];
+  test.each(MANDATED)("mandated %s: %p", (kind, line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === kind)!;
+    expect(marker.re.test(line)).toBe(true);
+  });
+
+  /**
+   * ...AND AGAIN THROUGH THE REAL EXTRACTOR, because the regex is not the
+   * pipeline. `pipelineEventsFromEntry` is what production runs, and it puts two
+   * gates in front of every one of these regexes that `marker.re.test` does not
+   * have: the entry must be an ASSISTANT turn, and the line must not sit inside
+   * a fenced code span. The gap is measurable rather than theoretical — over the
+   * corpus, `gate-closing` reads 45 raw regex hits and 42 extracted events, so
+   * three lines that "match" mint nothing at all. A shape asserted only against
+   * `marker.re` is asserted against a component the ledger never reads alone.
+   */
+  const kindsMintedFor = (line: string): PipelineEventKind[] =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "shape-probe",
+        timestamp: "2026-09-05T00:00:00.000Z",
+        sessionId: "shape-probe",
+        message: { role: "assistant", content: [{ type: "text", text: line }] },
+      },
+      { sourceFile: "shapes", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
+      newPipelineScanState(),
+    ).map((e) => e.kind);
+
+  test.each(MANDATED)("mandated %s MINTS through the extractor: %p", (kind, line) => {
+    expect(kindsMintedFor(line)).toContain(kind);
+  });
+
+  test("the mandated CI-paused clause still mints", () => {
+    expect(CI_PAUSED_RE.test("CI paused — review is the only gate")).toBe(true);
+    expect(kindsMintedFor("CI paused — review is the only gate")).toContain("ci-paused");
+  });
+
+  /**
+   * ...and the five shapes v11 exists for, each RED at v10 (`origin/main`
+   * 3d838e7) and each a real corpus line. Three are `gate-closing`: two whose
+   * PARENTHETICAL exhausts `PHRASE_TAIL`'s 40-character free-text budget on its
+   * own — both measure 50 characters between the brackets, 52 counting the
+   * brackets, the ruler being the content the class has to span (the corpus's
+   * other two overrunning parentheticals are 47 and 73) — and a campaign closing
+   * gate written as a heading, whose three-word emphasised label fits neither the
+   * bolded-LABEL branch (two words at most) nor the bare-adjective branch (which
+   * cannot start on a `*`). That heading is a corpus shape, not a mandated one:
+   * the mandate is `closing gate (campaign session): PR N/M — …`, which is in
+   * `MANDATED` above. Two are `gate-verify`, whose bracket had to hold the
+   * round's TARGET — a session landing two PRs states two of these lines and the
+   * bare `(fix round N)` cannot tell them apart.
+   */
+  const V11_TARGETS: [PipelineEventKind, string][] = [
+    [
+      "gate-closing",
+      "**Closing gate (jira-chat-first, all landed PRs + review mechanism):** three PRs landed.",
+    ],
+    [
+      "gate-closing",
+      "**Closing gate (campaign-adjacent work this session, both machines):** claude-usage #148.",
+    ],
+    ["gate-closing", "**Campaign closing gate:** PR 3/3 — all reviewed by a 3-finder fan-out."],
+    ["gate-verify", "verify pass (#481 fix round 5): 3 findings — 1 low, 1 nit, 1 not-a-defect."],
+    [
+      "gate-verify",
+      "**verify pass (PR #16, fix round 2): 4 findings — red→green 2/2 — nothing blocked.**",
+    ],
+  ];
+  test.each(V11_TARGETS)("v11 target %s: %p", (kind, line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === kind)!;
+    expect(marker.re.test(line)).toBe(true);
+  });
+  test.each(V11_TARGETS)("v11 target %s MINTS through the extractor: %p", (kind, line) => {
+    expect(kindsMintedFor(line)).toContain(kind);
+  });
+
+  /**
+   * THE TARGET GRAMMAR IS CLOSED, AND ITS CLOSURE IS ONE PROPERTY: every target
+   * carries `#\d`. `VERIFY_ROUND_TARGET` is `(?:<repo>[ \t]{0,2})?#\d{1,6}` —
+   * an issue or PR number, optionally qualified by a repo. There is no
+   * alphabetic-only alternative, so the state space of "what alphabetic token
+   * could open a narrative here" is EMPTY rather than enumerated: no spelling of
+   * any word reaches `fix round` without a `#` and a digit behind it.
+   *
+   * The repo qualifier is `[A-Za-z][\w./-]{0,30}` — 31 characters, which holds
+   * every repo coordinate the corpus and the mandate use (`muninn`,
+   * `claude-usage`, `acme/meadow-api`) and is bounded so the qualifier cannot
+   * itself become the free-text slot the grammar just closed. It is also not
+   * load-bearing on its own: whatever it admits still has to be followed by
+   * `#\d`.
+   */
+  const VERIFY_TARGET_POSITIVES: string[] = [
+    "verify pass (#481 fix round 5): 3 findings — 1 low, 1 nit, 1 not-a-defect.",
+    "verify pass (PR #16, fix round 2): 4 findings — red→green 2/2.",
+    "verify pass (PR#16 fix round 2): 4 findings — red→green 2/2.",
+    "verify pass (muninn #470 fix round 1): 0 findings — clean.",
+    "verify pass (claude-usage #193 fix round 2): 2 findings — both fixed.",
+    "verify pass (acme/meadow-api #12 fix round 1): 1 finding — fixed.",
+    "verify pass (#481, #482 fix round 3): 0 findings across both.",
+    "verify pass (muninn #470, huginn #127 fix round 2): 1 finding.",
+  ];
+  test.each(VERIFY_TARGET_POSITIVES)("a digit-bearing verify target mints: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(true);
+    expect(kindsMintedFor(line)).toContain("gate-verify");
+  });
+
+  test("the repo qualifier is 31 characters, at the boundary", () => {
+    const line = (n: number) => `verify pass (${"a".repeat(n)} #1 fix round 1): 0 findings.`;
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line(31))).toBe(true);
+    expect(marker.re.test(line(32))).toBe(false);
+    expect(kindsMintedFor(line(31))).toContain("gate-verify");
+    expect(kindsMintedFor(line(32))).not.toContain("gate-verify");
+  });
+
+  /**
+   * ...AND THE PRICE OF THE CLOSURE, ASSERTED AS A LOSS RATHER THAN NARRATED.
+   * A bare repo name is no longer a target, so all THREE removed corpus lines —
+   * `huginn` ×2 and `muninn` ×1 — refuse where the first spelling of the target
+   * grammar minted them. That is a DELIBERATE −3 on `gate-verify` recall
+   * (246 → 243 over the pinned corpus), taken because `gate-verify` is read by
+   * the ledger as a compliance FACT and its enumerated stoplist was a sample,
+   * not a state space: 46 single alphabetic tokens walked straight past it.
+   * Restoring the three lines means restoring the word alternative, which is why
+   * they are pinned as refusals here — so re-admitting them is a decision
+   * someone makes on purpose. Fix round 2 claimed all three were pinned while
+   * pinning two; `(huginn fix round 1)` is the one it missed, spelled here from
+   * the sweep's own removed-line list.
+   */
+  const VERIFY_BARE_REPO_REFUSED: string[] = [
+    "Verify pass (huginn fix round 1): 7 findings — red→green 24/24 (6 existence).",
+    "verify pass (huginn fix round 2): 3 findings — 2 fixed.",
+    "verify pass (muninn fix round 1): 0 findings — clean.",
+  ];
+  test.each(VERIFY_BARE_REPO_REFUSED)("a bare repo name is deliberately NOT a target: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(false);
+    expect(kindsMintedFor(line)).not.toContain("gate-verify");
+  });
+
+  /**
+   * THE STOPLIST'S STATE SPACE, AS NEGATIVES. Each of these is one alphabetic
+   * token in front of `fix round` — the exact shape the deleted
+   * `VERIFY_ROUND_STOPWORD` had to enumerate, and every one of them minted an
+   * atomic "a verify pass ran" fact against a line saying it did not. None is on
+   * the deleted list; that is the point. Under the digit-bearing grammar they
+   * are refused not because they are listed but because they carry no `#\d`,
+   * which no rewording changes.
+   */
+  const VERIFY_BAREWORD_TOKENS = [
+    "omitted", "dropped", "waived", "declined", "failed", "missing", "unrun", "untested",
+    "nope", "TODO", "nil", "fake", "mock", "Fixture", "forgot", "abandoned", "cancelled",
+    "bypassed", "ignored", "refused", "rejected", "aborted", "halted", "stopped", "paused",
+    "postponed", "delayed", "forgotten", "lacking", "absent", "void", "null", "nah",
+    "unverified", "unchecked", "unreviewed", "pretend", "hypothetical", "imaginary",
+    "placeholder", "stub", "dummy", "illustrative", "quoted", "pasted", "wrong",
+  ];
+  test.each(VERIFY_BAREWORD_TOKENS)("a bare word is not a verify target: %p", (word) => {
+    const line = `verify pass (${word} fix round 2): x`;
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(false);
+    expect(kindsMintedFor(line)).not.toContain("gate-verify");
+  });
+
+  /**
+   * ...and the same hole through the COMMA-JOINED slot, which the stoplist could
+   * not see at all: two off-list tokens joined by a comma read as "two targets"
+   * and carried a whole clause of narrative into a compliance fact.
+   */
+  const VERIFY_COMMA_NARRATIVE = [
+    "verify pass (rerun, later fix round 3): x",
+    "verify pass (mock, fixture fix round 2): x",
+    "verify pass (partial, provisional fix round 1): x",
+  ];
+  test.each(VERIFY_COMMA_NARRATIVE)("two comma-joined words are not targets: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(false);
+    expect(kindsMintedFor(line)).not.toContain("gate-verify");
+  });
+
+  /**
+   * THE DECLARED RESIDUAL, PINNED AS MINTING — the part the digit-bearing
+   * grammar does NOT close, asserted rather than narrated so a later change to
+   * it is deliberate.
+   *
+   * The closure is "no alphabetic token passes UNLESS it is immediately followed
+   * by `#` and a digit", not "no alphabetic token passes". `VERIFY_ROUND_TARGET`
+   * keeps an optional repo qualifier in front of the number, and nothing stops a
+   * negation word from occupying that slot: every line below mints
+   * `gate-verify`, and so does each of the 46 `VERIFY_BAREWORD_TOKENS` above
+   * with ` #1` appended — those refuse only in their BARE spelling.
+   *
+   * This is still narrower than the stoplist's surface, which is why it was
+   * taken: the writer has to fabricate an issue number that reads as a repo
+   * coordinate, and no natural denial ("skipped", "there was no fix round
+   * here") carries one. Closing it means constraining the repo slot by
+   * vocabulary — the enumeration-of-English shape fix round 2 deleted — so the
+   * residual is DECLARED here instead. If a later change closes or widens it,
+   * these assertions are what break.
+   */
+  const VERIFY_RESIDUAL_ADMITTED = [
+    "verify pass (not #1 fix round 2): x",
+    "verify pass (never #1 fix round 2): x",
+    "verify pass (deferred #193 fix round 2): x",
+    "verify pass (pending #193 fix round 2): x",
+    "verify pass (see #193 fix round 2): x",
+    "verify pass (TODO #1 fix round 2): x",
+    "verify pass (mock #1 fix round 2): x",
+    "verify pass (fake #1 fix round 2): x",
+  ];
+  test.each(VERIFY_RESIDUAL_ADMITTED)("the declared residual still MINTS: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(true);
+    expect(kindsMintedFor(line)).toContain("gate-verify");
+  });
+
+  test("a stoplist escape refuses bare and mints with an issue number appended", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    for (const word of VERIFY_BAREWORD_TOKENS) {
+      expect(marker.re.test(`verify pass (${word} fix round 2): x`)).toBe(false);
+      expect(marker.re.test(`verify pass (${word} #1 fix round 2): x`)).toBe(true);
+      expect(kindsMintedFor(`verify pass (${word} #1 fix round 2): x`)).toContain("gate-verify");
+    }
+  });
+
+  /**
+   * THE PARENTHETICAL'S BUDGET AND EXCLUSIONS, pinned at the boundary rather
+   * than described. Every line here overruns alternative 1's 40-character
+   * free-text budget before it reaches any colon, so alternative 3 is the only
+   * thing that can accept it and its own spelling is the only thing that can
+   * refuse it — which is what makes these assertions instead of decoration. A
+   * shorter parenthetical proves nothing: `closing gate (a) and (b): x` mints
+   * through alternative 1, at v10 and v11 alike.
+   */
+  test("the parenthetical budget is 80 characters, at the boundary", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-closing")!;
+    expect(marker.re.test(`closing gate (${"a".repeat(80)}): x`)).toBe(true);
+    expect(marker.re.test(`closing gate (${"a".repeat(81)}): x`)).toBe(false);
+    expect(kindsMintedFor(`closing gate (${"a".repeat(80)}): x`)).toContain("gate-closing");
+    expect(kindsMintedFor(`closing gate (${"a".repeat(81)}): x`)).not.toContain("gate-closing");
+  });
+
+  test("the parenthetical class excludes a colon, a quote and an apostrophe", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-closing")!;
+    // 42 colon-free characters: long enough that the trailing colon sits at
+    // offset 44, past alternative 1, whichever extra character is spliced in.
+    const body = "all landed PRs plus every review mechanism";
+    expect(marker.re.test(`closing gate (${body}): x`)).toBe(true);
+    for (const bad of [":", '"', "'", "`"]) {
+      expect(marker.re.test(`closing gate (${body}${bad} x): x`)).toBe(false);
+      expect(kindsMintedFor(`closing gate (${body}${bad} x): x`)).not.toContain("gate-closing");
+    }
+  });
+
+  /**
+   * The whitespace allowances around the parenthetical are ASYMMETRIC, and both
+   * halves are measured. Before the `(` there may be up to three spaces, because
+   * every corpus target puts exactly one there and the emphasis prefix in front
+   * of it consumes none. After the `)` there may be NONE: swept 2026-09-05 over
+   * 318,767 rows, exactly one line puts whitespace between a gate phrase's `)`
+   * and its `:`, and it is a `kind='paths'` row — a pasted bash command with its
+   * punctuation stripped — which no prose marker is ever read from.
+   */
+  test("three spaces may precede the parenthetical, four may not, and none may follow it", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-closing")!;
+    const body = "all landed PRs plus every review mechanism";
+    expect(marker.re.test(`closing gate${" ".repeat(3)}(${body}): x`)).toBe(true);
+    expect(marker.re.test(`closing gate${" ".repeat(4)}(${body}): x`)).toBe(false);
+    expect(marker.re.test(`closing gate (${body}) : x`)).toBe(false);
+    expect(kindsMintedFor(`closing gate${" ".repeat(4)}(${body}): x`)).not.toContain("gate-closing");
+    expect(kindsMintedFor(`closing gate (${body}) : x`)).not.toContain("gate-closing");
+  });
+
+  /**
+   * The emphasis run may lead the bare adjective ONLY when the adjective is
+   * itself a `GATE_LABEL_WORD`, and the allowlist is ONE word deep. Widen it
+   * either way and the leg stops being a leg: to any short word it is the
+   * paste-intro hole one asterisk pair away (`**Example closing gate:`, how a
+   * session pasting the rule writes it), and to `GATE_LABEL_WORDS` it admits a
+   * word of free text inside the heading (`**Campaign merge closing gate:`).
+   *
+   * The parenthetical tail alternative is ONE BALANCED GROUP *for the traffic
+   * that reaches it*: a parenthetical which has already overrun the 40-character
+   * budget cannot then reach a colon by crossing a second bracket pair, and one
+   * carrying a quotation is a quotation. It does not make the tail non-nesting —
+   * see the budget tests above.
+   *
+   * `VERIFY_PASS_PHRASE`'s bracket holds a TARGET, not free text. Everything
+   * below states the opposite of a verify pass having run — eleven negations,
+   * narratives and citations, every one of which minted an atomic compliance
+   * fact under the 40-character budget that shipped first.
+   */
+  const V11_NEGATIVES: [PipelineEventKind, string][] = [
+    ["gate-closing", "**Example closing gate: three PRs landed, all reviewed."],
+    ["gate-closing", "**Note closing gate: three PRs landed, all reviewed."],
+    ["gate-closing", "**Fixture closing gate: three PRs landed, all reviewed."],
+    // The two-word mutant: `GATE_LABEL_WORD` → `GATE_LABEL_WORDS` mints this.
+    ["gate-closing", "**Campaign merge closing gate: three PRs landed, all reviewed."],
+    // Both bracket rows OPEN where a gate may open and run past alternative 1's
+    // 40-character budget, so the only thing that can refuse them is the
+    // parenthetical alternative's own class. Widen that class to `[^\n]` and
+    // both mint — which is what makes them assertions rather than decoration.
+    ["gate-closing", "closing gate (see the note (b) below, all landed PRs enumerated): a paste."],
+    ["gate-closing", 'closing gate ("enumerate every landed PR + review mechanism"): a paste.'],
+    // THESE THREE PIN v10, NOT THIS PR. Each is refused by the PRE-EXISTING
+    // tokens rule — the announcement carries no `(fix round` the target grammar
+    // could even be reached through — so all three refuse identically at
+    // `origin/main` 3d838e7 and here, and their extractor twins below are
+    // likewise v10 assertions. Kept because the announcement class is what the
+    // tokens rule exists for; counted as pinning existing behaviour rather than
+    // as evidence for the widening.
+    ["gate-verify", "Verify pass (still running on the round-2 diff): status while it works:"],
+    ["gate-verify", 'verify pass (the "N" fix round): 3 findings — the rule text, pasted.'],
+    ["gate-verify", "verify pass (see the note below) — a fix round: nothing stated here."],
+    // The eleven that the 40-character budget admitted and the target grammar
+    // refuses. Each states that no verify pass ran, or quotes a rule about one.
+    ["gate-verify", "verify pass (skipped fix round 2): x"],
+    ["gate-verify", "verify pass (which I did not run, fix round 3): x"],
+    ["gate-verify", "verify pass (I have not done the fix round 3): x"],
+    ["gate-verify", "verify pass (not run this fix round): …"],
+    ["gate-verify", "verify pass (deferred; no fix round happened): n/a"],
+    ["gate-verify", "verify pass (see docs/x.md, no fix round): x"],
+    ["gate-verify", "verify pass (the template says fix round N): …"],
+    ["gate-verify", "verify pass (I skipped the fix round entirely): …"],
+    ["gate-verify", "verify pass (deferred to the next fix round): not run"],
+    ["gate-verify", "verify pass (there was no fix round here): n/a"],
+    ["gate-verify", "verify pass (per the template, fix round N): …"],
+  ];
+  test.each(V11_NEGATIVES)("v11 negative %s: %p", (kind, line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === kind)!;
+    expect(marker.re.test(line)).toBe(false);
+  });
+  test.each(V11_NEGATIVES)("v11 negative %s MINTS NOTHING through the extractor: %p", (kind, line) => {
+    expect(kindsMintedFor(line)).not.toContain(kind);
+  });
+
+  /**
+   * THE TWELFTH SHAPE OF THAT REVIEW IS NOT THE BRACKET'S TO REFUSE, and is
+   * pinned here as the survivor it is rather than left to be rediscovered.
+   * `Example verify pass (#1 fix round 2): a paste` mints — `#1` is a
+   * well-formed round target, and what admits the line is `LINE_OPEN`'s
+   * bare-adjective branch, the pre-existing paste-intro hole documented there.
+   * The control is the proof: strip the bracket's scope and `Example verify pass
+   * (fix round 2): a paste` mints at v10 too, where no target grammar exists.
+   * Closing it means allowlisting the adjective, which costs the real
+   * `Post-land`/`Pre-merge` statements — the same decision v11 declined for
+   * `gate-closing`, declined here for the same reason.
+   *
+   * THE SWEEP BEHIND IT SAYS SOMETHING WEAKER THAN IT FIRST CLAIMED, and the
+   * weaker claim is the true one. Re-derived 2026-09-05 over `message_text` rows
+   * 1–318,700: **28** lines put a bare adjective in front of a whole-word
+   * `verify pass` (`The` ×23, `Final` ×2, `Scoped`, `Third`, `Its`; 35 lines if
+   * the ruler also counts `verify passes`, adding `Both` ×4, `Two` ×2, `Three`),
+   * and **0 of them mint** — none reaches a scoped bracket or a colon. So the
+   * hole is open and unused, which is the same conclusion; "0 lines have the
+   * shape" was simply false. Three of those 28 lines are pinned as negatives
+   * above (`The verify pass earned its keep …`, `The verify pass caught the
+   * pattern again …`, `Final verify pass is running …`).
+   */
+  test("the bare-adjective paste intro still reaches a scoped verify bracket", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test("Example verify pass (#1 fix round 2): a paste")).toBe(true);
+    expect(marker.re.test("Example verify pass (fix round 2): a paste")).toBe(true);
+  });
+
+  /**
+   * A shape widening whose version stamp does not move leaves every stored row
+   * claiming an extraction by a parser that no longer exists — and `make
+   * backfill-pipeline ARGS="--force --rebuild"`, the only thing that turns a
+   * recall fix into ledger rows, has nothing to key the re-read on.
+   */
+  test("the version stamp moved with the shapes", () => {
+    expect(PIPELINE_MARKERS_VERSION).toBeGreaterThanOrEqual(11);
   });
 });

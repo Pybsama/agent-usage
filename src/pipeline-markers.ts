@@ -196,15 +196,41 @@ import { normalizeProject } from "./project";
  * HOME_PREFIX_RE and `mergeRepo`). Stored v8/v9 rows keep the old repo until
  * `make backfill-pipeline ARGS="--force --rebuild"`. Phrases untouched —
  * this bump is entirely tool-side.
+ *
+ * 11 — RECALL, three shape widenings and no phrase move: the mandated lines in
+ * `PIPELINE_MARKERS_SOURCE` are unchanged and every one of them still mints.
+ * (a) `PHRASE_TAIL` gains a balanced-PARENTHETICAL alternative, so a closing
+ * gate that scopes itself in brackets reaches its colon past the 40-character
+ * free-text budget; (b) `LINE_OPEN` lets an emphasis run lead the bare
+ * adjective when the adjective is itself a `GATE_LABEL_WORD` — 72 shapes, of
+ * which the corpus uses `**Campaign closing gate:**` and nothing else; (c)
+ * `VERIFY_PASS_PHRASE` allows the round to be SCOPED inside its bracket by a
+ * closed, DIGIT-BEARING target grammar (`verify pass (#481 fix round 5): …`).
+ * Swept with `scripts/measure-markers.ts` over `message_text` rows 1–318,700 (a
+ * pinned ceiling, because the production corpus grows WHILE the sweep runs and
+ * an unpinned before/after measures the corpus moving as well as the change):
+ * `gate-closing` +6 (36 → 42 events through `pipelineEventsFromEntry`, 39 → 45
+ * raw regex hits) and `gate-verify` +18 (225 → 243 both ways), all 24 added
+ * lines genuine statements read one by one, nothing dropped, and 0 delta on the
+ * other five kinds. Stored v10 rows keep the old shape until `make
+ * backfill-pipeline ARGS="--force --rebuild"`, which is what this bump is for:
+ * a recall fix is worth nothing to a ledger until the corpus is re-read.
+ *
+ * `PIPELINE_MARKERS_SOURCE` moves e4be53b → f1379d8 in the same bump. Those two
+ * revisions differ by three prose lines in `global/CLAUDE.md` — the Decisions
+ * section, the verify-brief template and the PR-per-session wording — and no
+ * gate phrase among them, verified by diffing the file. A stale pin under a NEW
+ * version is precisely the drift the pin exists to catch, so it is re-read here
+ * rather than left to be re-read under v12.
  */
-export const PIPELINE_MARKERS_VERSION = 10;
+export const PIPELINE_MARKERS_VERSION = 11;
 
 /**
  * The other end of the contract, pinned to a commit. Grep for this string when a
  * gate phrase changes in claude-skills: it is the one place that says WHICH
  * revision of `global/CLAUDE.md` the phrases below were transcribed from.
  */
-export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ e4be53b";
+export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ f1379d8";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -843,15 +869,58 @@ const GATE_LABEL =
  * statements it carries (`**Merge gate:** review floor satisfied …`) and costs
  * the local tree 0 events.
  *
- * The single short BARE word after it (`Post-land split check: …`) is
- * deliberately NOT allowlisted: it carries no colon, so it cannot introduce a
- * quotation of the phrase — it is an adjective on a phrase that still has to
- * open where a gate may open and end in its own `PHRASE_TAIL`.
+ * The single short BARE word after it (`Post-land split check: …`) is NOT
+ * allowlisted, and the reason first given for that — "it carries no colon, so it
+ * cannot introduce a quotation of the phrase" — IS FALSE, stated here rather
+ * than quietly fixed. A paste intro does not need a quotation mark: `Example
+ * closing gate: three PRs landed…`, `Note closing gate: …` and `e.g. split
+ * check: …` all mint at this branch today, because the adjective slot takes any
+ * short word and the phrase's own colon is the `PHRASE_TAIL`. What the branch
+ * really rests on is the corpus: swept 2026-09-05 over every `message_text`
+ * row, the `(Example|Note|e\.g\.)`-shaped intro occurs in front of a gate
+ * phrase **0 times**, so the hole is open and unused. Closing it means
+ * allowlisting the adjective, which costs the real `Post-land`/`Pre-merge`
+ * statements — a separate decision, deliberately not taken here.
+ *
+ * ...AND AN EMPHASIS RUN MAY LEAD THAT WORD ONLY IF THE WORD IS ITSELF A
+ * `GATE_LABEL_WORD` (v11). What that admits is `**Campaign closing gate:**` —
+ * not a mandated line, but the shape sessions reach for when they write a
+ * campaign's closing gate as a heading (the mandate itself is `closing gate
+ * (campaign session): PR N/M — …`, which needs none of this and is pinned
+ * separately). It matched nothing at v10: the bolded-LABEL branch above wants at
+ * most two words before its colon and this has three, while the bare-adjective
+ * branch cannot start on a `*`.
+ *
+ * THE SURFACE IS THE WHOLE CROSS PRODUCT, not the two examples. The leg is
+ * `[*_]{1,3}(?:GATE_LABEL_WORD)[ \t]+` and it rides EVERY phrase ALTERNATIVE, so
+ * it opens nine words — `gate`, `floor`, `check`, `merge`, `pipeline`,
+ * `campaign`, `closing`, `status`, `review` — in front of each of EIGHT phrase
+ * alternatives, which is not the same as each of the seven markers:
+ * `TRIVIALITY_PHRASE` is `review skipped` OR `triviality (line)?`, two shapes
+ * behind one entry in `PROSE_GATE_MARKERS`. So the surface is **72** shapes,
+ * `**pipeline verify pass (fix round 2):`, `**status split check:` and
+ * `**campaign triviality line:` as much as `**Campaign closing gate:`. The
+ * first count of it said 63 because `scripts/measure-markers.ts` re-typed the
+ * phrase list by hand and typed one phrase per marker; it now DERIVES both
+ * vocabularies from the exported marker regexes, so a phrase alternative cannot
+ * go unpriced. `--cross-product` prices all 72 against the corpus: **1 shape
+ * occurs at all**, `**campaign closing gate`, on 3 lines, and all three are the
+ * intended `**Campaign closing gate…` targets. The corpus cost of the other 71
+ * is 0 — which is the argument for the leg, and is not the same claim as "the
+ * leg admits two shapes".
+ *
+ * The allowlist is still what keeps it narrow, and it is ONE word deep on
+ * purpose: `GATE_LABEL_WORD`, not `GATE_LABEL_WORDS`. An emphasis run in front
+ * of an ARBITRARY short word is the paste-intro hole one asterisk pair away and
+ * mints `**Example closing gate:`; a two-word allowlist would mint `**Campaign
+ * merge closing gate:`, a heading with a word of free text inside it. Both are
+ * pinned as negatives.
  */
 const LINE_OPEN =
   String.raw`(?:^[ \t]{0,8}(?:[-*+][ \t]+|\d{1,3}[.)][ \t]+|#{1,6}[ \t]+)?[ \t]{0,4}` +
   String.raw`(?:[*_]{1,3}${GATE_LABEL_WORDS}[ \t]{0,2}:?[*_]{1,3}:?[ \t]+)?` +
-  String.raw`(?:${GATE_LABEL}|[A-Za-z][A-Za-z-]{0,11}[ \t]+)?|[.;!?][ \t]+${GATE_LABEL}?)` +
+  String.raw`(?:${GATE_LABEL}|[*_]{1,3}(?:${GATE_LABEL_WORD})[ \t]+|[A-Za-z][A-Za-z-]{0,11}[ \t]+)?` +
+  String.raw`|[.;!?][ \t]+${GATE_LABEL}?)` +
   String.raw`(?:[*_]{1,3})?`;
 
 /**
@@ -863,10 +932,32 @@ const LINE_OPEN =
  *    PR 3/6:` puts the PR coordinates in between.
  * 2. the same budget, then an EM DASH — `- **Review floor** — nothing but me
  *    has looked at this diff.`
- * 3. an IMMEDIATE verdict word: `Review floor satisfied — …`, `**Review floor
+ * 3. a single balanced PARENTHETICAL and then a colon (v11) — `**Closing gate
+ *    (jira-chat-first, all landed PRs + review mechanism):**`. Its own budget is
+ *    80 characters, and it is a separate alternative rather than a wider budget
+ *    on 1 because the two things being bounded are different: alternative 1's 40
+ *    characters bound FREE TEXT, which is what tells a statement from a sentence
+ *    that runs on, while a parenthetical is already delimited by its brackets —
+ *    the mandated closing line scopes itself in one (`closing gate (campaign
+ *    session): …`). Measured 2026-09-05 over every `message_text` row, the
+ *    corpus's `closing gate (…):` parentheticals that overrun the free-text
+ *    budget hold 50, 50, 47 and 73 characters between the brackets (52, 52, 49
+ *    and 75 counting the brackets themselves) — the ruler is the content, and
+ *    two of the three prose targets this PR adds are the 50s.
+ *
+ *    THE `()` EXCLUSION BOUNDS THIS ALTERNATIVE ONLY, and does not make the
+ *    tail non-nesting: `closing gate (a) and (b): x` mints, at v10 and at v11
+ *    alike, because ALTERNATIVE 1 has no bracket exclusion and its colon is 13
+ *    characters away. What alternative 3's `(`/`)` buys is that a parenthetical
+ *    which OVERRUNS the 40-character budget — the only traffic that reaches
+ *    here — cannot get to a colon by crossing a second bracket pair. Nesting
+ *    under 40 characters is admitted exactly as it was before v11.
+ *
+ *    The quote exclusions are alternative 1's, for alternative 1's reason.
+ * 4. an IMMEDIATE verdict word: `Review floor satisfied — …`, `**Review floor
  *    not satisfied.**`, `Split check closed at 3 PRs — …`.
  *
- * Alternative 3 is deliberately immediate (emphasis and spaces only, no 40-char
+ * Alternative 4 is deliberately immediate (emphasis and spaces only, no 40-char
  * budget): "the review floor gets satisfied by the code-reviewer agent" is a
  * sentence ABOUT the rule, and the intervening words are what tell them apart.
  * The 40-character budget on 1 and 2 is what separates a statement from a
@@ -881,7 +972,17 @@ const LINE_OPEN =
  * of. Real statements put their colon or dash straight after the phrase or after
  * a status word, never on the far side of a quotation.
  */
-const PHRASE_TAIL = String.raw`[*_]{0,3}(?:[^\n:"'\`]{0,40}?:|[^\n:"'\`]{0,40}?[—–]|[ \t]{0,3}(?:not[ \t]+)?(?:satisfied|closed|skipped)\b)`;
+const PHRASE_TAIL =
+  String.raw`[*_]{0,3}(?:[^\n:"'\`]{0,40}?:|[^\n:"'\`]{0,40}?[—–]` +
+  // The whitespace allowances are load-bearing, not padding: the prefix above is
+  // an EMPHASIS run only, and both target lines put a space between the phrase
+  // and the `(`. Spelled without them this alternative matched neither.
+  // No whitespace allowance between `)` and `:`: swept 2026-09-05, one corpus
+  // line in 318,767 rows puts any there and it is a `kind='paths'` row — a
+  // pasted bash command whose punctuation the text normalizer stripped, which
+  // no prose marker is ever read from. 0 in assistant prose.
+  String.raw`|[ \t]{0,3}\([^()\n:"'\`]{0,80}\):` +
+  String.raw`|[ \t]{0,3}(?:not[ \t]+)?(?:satisfied|closed|skipped)\b)`;
 
 /** A gate phrase, anchored the tolerant way. Case-insensitive by construction. */
 function gateRe(phrase: string): RegExp {
@@ -1008,8 +1109,120 @@ const TRIVIALITY_PHRASE = String.raw`review\s+skipped|triviality(?:\s+line)?`;
  * the next clause separator sits inside the tail's budget). The mandate's
  * wording is exact and machine-parsed by design; a session that wants the row
  * states the line.
+ *
+ * WHAT MAY SIT BETWEEN THE BRACKET AND `fix round` (v11): the round's TARGET,
+ * and nothing else. Real statements scope the round — `verify pass (#481 fix
+ * round 5): …`, `**verify pass (PR #16, fix round 2)**: …`, `verify pass
+ * (muninn #470 fix round 1): …` — because a session landing two PRs states two
+ * of these lines and the bare form cannot tell them apart. `\(fix\s+round\b`
+ * refused every one of them: 18 of the 243 corpus lines this kind mints at v11
+ * (7.4% of them) were lost to that bracket alone, all 18 read by eye and all 18
+ * genuine (swept 2026-09-05, 0 false positives). Ruler: `message_text` rows
+ * 1–318,700 through `pipelineEventsFromEntry`, 225 at v10 and 243 here.
+ *
+ * A FREE-TEXT BUDGET WAS THE WRONG SHAPE FOR IT and is not what shipped. The
+ * first spelling of this widening allowed 40 quote-free, bracket-free
+ * characters, which is a sentence: `verify pass (skipped fix round 2): x`,
+ * `verify pass (which I did not run, fix round 3): x`, `verify pass (there was
+ * no fix round here): n/a` and nine more NEGATIONS and NARRATIVES all minted an
+ * atomic compliance fact saying the opposite of what they said. That is
+ * fail-OPEN on the one kind the ledger reads as a fact rather than as evidence,
+ * so the group is a GRAMMAR instead of a budget.
+ *
+ * A STOPLIST WAS THE WRONG SHAPE FOR IT EITHER, and is not what shipped after
+ * fix round 2. The second spelling kept a bare-word alternative behind an
+ * enumerated `VERIFY_ROUND_STOPWORD` lookahead, on the claim that the list WAS
+ * the state space of the word slot. It was a sample: 46 single alphabetic
+ * tokens off the list — `omitted`, `dropped`, `waived`, `declined`, `failed`,
+ * `missing`, `unrun`, `untested`, `nope`, `TODO`, `nil`, `fake`, `mock`,
+ * `Fixture`, `forgot` and thirty-one more — minted the compliance fact, and two
+ * off-list tokens joined by a comma carried a whole clause through it (`verify
+ * pass (rerun, later fix round 3)`). An enumeration of English cannot be the
+ * state space of a slot English can fill.
+ *
+ * SO EVERY TARGET CARRIES A NUMBER, and THAT is the enumeration:
+ *
+ *   `VERIFY_ROUND_TARGET` — `(?:<repo>[ \t]{0,2})?#\d{1,6}`. An issue or PR
+ *   number (`#481`, `PR #16`, `PR#16`), optionally qualified by a repo
+ *   coordinate (`muninn #470`, `claude-usage #193`, `acme/meadow-api #12`).
+ *   `VERIFY_ROUND_SCOPE` — one or two of those, optionally comma-joined and
+ *   optionally comma-terminated (`PR #16, fix round 2` is the corpus shape),
+ *   then whitespace, then `fix round`.
+ *
+ * THE STATE SPACE IS NOW A PROPERTY, NOT A LIST: a target must contain `#`
+ * followed by a digit, so no alphabetic token can pass UNLESS it is immediately
+ * followed by `#` and a digit — that is the closure, and it is a property no
+ * rewording escapes rather than an enumeration that goes stale. The repo
+ * qualifier `[A-Za-z][\w./-]{0,30}` is not a second free-text slot, because
+ * whatever it admits still has to be followed by `#\d`; its 31-character bound
+ * is a boundary decision, pinned in the tests, not a guard.
+ *
+ * THE RESIDUAL IS DECLARED, NOT CLOSED, and an earlier draft of this comment
+ * overstated the closure as "NO alphabetic token can pass however it is
+ * spelled". A negation word used AS A REPO NAME beside an issue number still
+ * reaches `fix round`: `verify pass (not #1 fix round 2): x`, `(never #1 …)`,
+ * `(deferred #193 …)`, `(pending #193 …)`, `(see #193 …)`, `(TODO #1 …)`,
+ * `(mock #1 …)`, `(fake #1 …)` all mint, and so does every one of the 46
+ * measured stoplist escapes with ` #1` appended. What the grammar bought is a
+ * NARROWER surface than the stoplist's, not an empty one: the writer has to
+ * fabricate an `#N` that reads as a repo coordinate, which no natural negation
+ * ("skipped", "there was no fix round here") does on its own. Swept 2026-09-05
+ * over `message_text` rows 1–318,700: of the 243 lines this kind mints, the
+ * qualifier slot is occupied at all in **4**, all of them `PR` — so the residual
+ * is open and unused, the same shape as the bare-adjective hole below. Pinned as
+ * MINTING in `VERIFY_RESIDUAL_ADMITTED` so a later change that closes or widens
+ * the residual is visible rather than silent. Closing it means constraining the
+ * repo slot itself — an enumeration of English again, in the slot the digit
+ * requirement was supposed to make property-shaped — and is deliberately not
+ * taken here.
+ *
+ * THE PRICE IS A DELIBERATE −3 ON RECALL, measured rather than assumed. Three
+ * corpus lines scope their round with a bare repo name and nothing else —
+ * `verify pass (huginn fix round 1)`, `(huginn fix round 2)`, `(muninn fix
+ * round 1)` — and they are the entire cost: the pinned sweep (`message_text`
+ * rows 1–318,700) reads `gate-verify` 225 at v10, 246 under the stoplist
+ * spelling, and 243 here, with those three lines the only removals on any kind.
+ * Buying them back means restoring an alphabetic alternative, which is the
+ * fail-OPEN direction on the one kind the ledger reads as a fact. All three are
+ * pinned as refusals in `VERIFY_BARE_REPO_REFUSED` so re-admitting them is a
+ * decision rather than a regression. (Fix round 2 said "all three are pinned"
+ * while pinning two: `(huginn fix round 1)` was missing and is there now.)
+ *
+ * The 22 other corpus `verify pass (` bracket contents — `(rework round 2)`,
+ * `(opus-finder with the verify-brief template …)`, `(7 findings, all
+ * prose-level)`, `(27 Aug)`, `(1feba65)` and the rest — carry no `fix round` at
+ * all and are refused by the tokens rule above, exactly as at v10. RULER, because
+ * "23" was quoted here for a round with none: every match of
+ * `/\bverify\s+pass\s*\(([^)]*)\)/gi` over `message_text` rows 1–318,700, counted
+ * once per occurrence, whose content carries no `fix round` — **22 distinct
+ * contents in 27 occurrences**, of which 15 distinct in 16 occurrences sit in
+ * `kind='assistant'` rows (the only rows the extractor reads). A regex paste of
+ * this very grammar does not appear in the count and needs no hand exclusion: it
+ * spells the space as `\s+`, so it never matches the ruler. So are the ~308 drops
+ * the docstring above
+ * is about: an announcement and a narrative name no round number, and no grammar
+ * inside a bracket gives them one.
+ *
+ * ONE SHAPE IS STILL ADMITTED AND IS NOT THIS GROUP'S TO REFUSE: `Example
+ * verify pass (#1 fix round 2): a paste` mints, because `#1` is a well-formed
+ * target and the `Example` is `LINE_OPEN`'s bare-adjective branch — the
+ * pre-existing paste-intro hole documented there, which mints `Example verify
+ * pass (fix round 2): …` at v10 too. Swept 2026-09-05: **28** corpus lines put a
+ * bare adjective in front of a whole-word `verify pass` (`The` ×23, `Final` ×2,
+ * `Scoped`, `Third`, `Its`) and **0 of them mint** — the hole is open and
+ * unused. An earlier draft of this comment claimed 0 lines have the SHAPE, which
+ * was false; the true claim is weaker and reaches the same conclusion.
  */
-const VERIFY_PASS_PHRASE = String.raw`verify\s+pass\s+(?:\(fix\s+round\b|skipped\b)`;
+
+/** One round target — an issue or PR number, optionally repo-qualified. */
+const VERIFY_ROUND_TARGET = String.raw`(?:[A-Za-z][\w./-]{0,30}[ \t]{0,2})?#\d{1,6}`;
+
+/** One or two of them, comma-joined, then whitespace — or nothing at all. */
+const VERIFY_ROUND_SCOPE =
+  String.raw`(?:${VERIFY_ROUND_TARGET}(?:[ \t]{0,2},[ \t]{0,2}${VERIFY_ROUND_TARGET})?[ \t]{0,2},?[ \t]+)?`;
+
+const VERIFY_PASS_PHRASE =
+  String.raw`verify\s+pass\s+(?:\(${VERIFY_ROUND_SCOPE}fix\s+round\b|skipped\b)`;
 
 /**
  * THE PROSE GATE MARKERS. Phrase source of truth: `PIPELINE_MARKERS_SOURCE`
