@@ -405,6 +405,28 @@ export class UsageScanner {
    * re-read is idempotent. Only reading the cursors back catches it.
    */
   readonly cursors = new Map<string, FileCursor>();
+  /**
+   * Wall-clock ms this scanner spent in the remote cwd PRE-PASS, summed over
+   * every root — `collectStartCwds` in `scan` below AND the `remoteProjectRoot`
+   * that consumes its result, which the timer wraps together because the two are
+   * one step: the set is built to be turned straight into the predicate.
+   *
+   * Public because the serve tick exports it (`claudeusage_tick_stage_seconds`,
+   * `stage="prepass"`): a scanner is rebuilt every tick (`makeScanner(store)`),
+   * so the only way this number leaves the object is for someone to read it
+   * before dropping it. `runIngest` does, and hands it to its caller through
+   * `IngestSources.onPrepassMs` — NOT on `IngestCounts`, which is the rows a
+   * pass wrote.
+   *
+   * FRACTIONAL MILLISECONDS, from `performance.now()` rather than `Date.now()`,
+   * so that "0 means the pre-pass was not reached" is true rather than nearly
+   * true: at whole-ms resolution a root of about twenty directories that DID run
+   * reads 0 as often as not (a 40-directory root reads 1), and a reading that
+   * can be either of two things is not a reading. It stays 0 on a tick where no
+   * remote root moved, which is the common case — the pre-pass sits behind the
+   * `needsRead` gate below.
+   */
+  prepassMs = 0;
   private readonly cursorStore: CursorStore;
   private readonly rowStore: RowStore;
   private readonly linkStore: AgentLinkStore;
@@ -447,7 +469,9 @@ export class UsageScanner {
         // The cwd pre-pass reads the whole tree, so skip it (and the root
         // entirely — no file can yield rows) when every cursor is current.
         if (!files.some((f) => this.needsRead(f))) continue;
+        const prepassStart = performance.now();
         isProjectRoot = remoteProjectRoot(collectStartCwds(cfg.dir));
+        this.prepassMs += performance.now() - prepassStart;
       }
       for (const file of files) {
         this.scanFile(file, cfg.dir, isProjectRoot, cfg.host);

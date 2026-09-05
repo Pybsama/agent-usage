@@ -67,20 +67,70 @@ export type PlanLiveStore = Pick<
 /**
  * How long the tick's ATTRIBUTION refresh may take before the tick log says so.
  *
- * Its own budget, not the rollup's: the steady state measured on the production
- * corpus is ~90 ms (88-96 ms over six passes — see `refresh`), and 500 ms is
- * five and a half times that, so borrowing `PLAN_ROLLUP_BUDGET_MS` for this term
- * meant a refresh could go 8× slow and the line would blame the rollup's budget
- * (observed: "index 750 ms, rollup 371 ms, OVER the 500 ms budget"). 150 ms is
- * ~1.6× the steady state: wide enough for a busy host's ordinary jitter, narrow
- * enough that a doubling is a line rather than a silence. The BOOT refresh is
- * documented expected-high — roughly 0.1-1 s, and a RANGE rather than bounds
- * because what dominates it is the page cache: two restarts on 2026-08-15 logged
- * 105 ms and 106 ms with the cache warm from the process just killed, against
- * ~0.9-1.0 s cold on the same corpus. It is exempted by the caller, not by the
- * constant.
+ * Its own budget, not the rollup's: borrowing `PLAN_ROLLUP_BUDGET_MS` for this
+ * term meant a refresh could go 8× slow and the line would blame the rollup's
+ * budget (observed: "index 750 ms, rollup 371 ms, OVER the 500 ms budget").
+ *
+ * **1,100 ms, re-baselined 2026-09-05. The old "~1.6× the steady state" rule is
+ * retired**, along with the 150 ms it produced. Two things broke it. The steady
+ * state moved — p50 90 ms when 150 was chosen, 221 ms now (2.5×), on a corpus
+ * that grew from 178 plans to 210. And the distribution turned out to be
+ * BIMODAL, not jittery around a p50: over the last 1,440 `[plans]` lines
+ * (2026-09-04T10:24Z → 2026-09-05T10:25Z, one line per 60 s tick) this term ran
+ * p50 221 / p90 1,053 / p95 1,097 / p99 1,633 / max 4,414 ms. A ratio-of-p50
+ * rule cannot bound that: any multiple small enough to catch the slow mode
+ * fires on the fast one all day.
+ *
+ * **The rule that replaced it: pick the PAIR so the JOINT print rate is under
+ * 100 lines a day.** Joint, because one line carries both terms and either one
+ * crossing prints it, so neither budget can be chosen alone. Measured over that
+ * same day, 1,100 here with 1,450 in `PLAN_ROLLUP_BUDGET_MS` prints **80
+ * lines/day** (73 overruns + 7 counts-changed) — against 1,440/day at the
+ * retired 150/500, and 114/day at the literal p95 pair (1,090/1,174), which is
+ * why the p95s themselves were not the answer. 1,100 is ≈5× today's 221 ms p50
+ * and ≈12× the ~90 ms this docstring used to quote.
+ *
+ * **Log-derived, and that sample is self-censoring.** `planTickLine` prints only
+ * on an overrun, a counts change or a failure, so the log is a sample of the
+ * ticks that printed — usable for this measurement only because at 150/500
+ * every tick was an overrun, i.e. the sample WAS the population. It will not be
+ * after this change. The re-derivation is a follow-up off
+ * `claudeusage_tick_stage_seconds{stage="plans"}`, which ships with this pair
+ * and is not self-censoring, once it has a day of data.
+ *
+ * The BOOT refresh is documented expected-high, and a DISTRIBUTION rather than
+ * bounds because what dominates it is the page cache and whatever else the
+ * machine is doing.
+ *
+ * **HOW A BOOT LINE IS IDENTIFIED IN THE LOG**, because fix round 1 got this
+ * wrong and measured the next tick instead. The boot `[plans]` line is printed
+ * SYNCHRONOUSLY inside `startServer` — the first tick runs before it returns —
+ * and `main.ts` prints its `Claude Usage dashboard on …` banner only after that
+ * `await` resolves. So a boot line is the LAST `[plans]` line BEFORE a banner,
+ * never the first one after it; the first line after the banner is the process's
+ * SECOND tick. The discriminator, if the ordering is ever in doubt, is in
+ * `planTickLine` itself: it suppresses both budget notes on `s.boot`, so a line
+ * carrying one is not a boot line (pinned in `test/server.test.ts`). Over the
+ * whole log, 0 of the 75 lines the before-the-banner rule picks carry a note,
+ * against 61 of the 76 the after-the-banner rule picks.
+ *
+ * Over those 75 boots (2026-08-14 to 2026-09-05, a corpus growing 177 -> 210
+ * plan files; re-derived 2026-09-05):
+ *
+ *   index : min 104  p50 165  p75 567  p90 915  p95 1,260  max 10,851
+ *   rollup: min 379  p50 430  max 2,294
+ *
+ * 5 of the 75 cross the 1,100 ms index budget and 2 cross the 1,450 ms rollup
+ * budget — which is what the exemption is for. The p50 is BELOW the 221 ms
+ * steady state above, and that is a sampling artefact rather than a finding: the
+ * boots span three weeks of corpus growth while the steady-state p50 is the last
+ * 24 hours at 210 plans. On a like-for-like footing the last 15 boots
+ * (2026-09-01 onward) run 206-1,571 ms with a median of 399. The three fastest
+ * of the 75 — 104, 105 and 106 ms — are restarts a minute or two apart on
+ * 2026-08-14 and 2026-08-15, with the page cache still warm from the process
+ * just killed. The exemption is applied by the caller, not by this constant.
  */
-export const PLAN_INDEX_BUDGET_MS = 150;
+export const PLAN_INDEX_BUDGET_MS = 1_100;
 
 export interface LivePlanIndexOptions {
   /** The mimir `plans/` directory. Absent/empty turns the whole surface off. */
@@ -235,23 +285,31 @@ export class LivePlanIndex {
    * Rebuild the corpus attribution. Called from the ingest tick, never from a
    * request.
    *
-   * THE STEADY-STATE REFRESH IS ~90 ms on the production corpus (88-96 ms over
-   * six passes, 177 plan files and 281,514 `message_text` rows, re-measured
-   * 2026-08-14) — the number `docs/architecture.md` and `docs/live-sessions.md`
-   * quote. Its expensive half is `planPathRows` (11 ms warm) plus the anchored
-   * match (66-71 ms); `sessionTitles` and `attributeSessions` are ~10 ms
-   * together. That is exactly why it does not ride the 10 s poll.
+   * THE STEADY-STATE REFRESH IS p50 221 ms on the production corpus (the last
+   * 1,440 `[plans]` lines, one per 60 s tick, 2026-09-04→05: p50 221, p90 1,053,
+   * p95 1,097, max 4,414 ms, over 210 plan files) — the number
+   * `docs/architecture.md` and `docs/live-sessions.md` quote, and the number the
+   * budget in this file is derived from (see `PLAN_INDEX_BUDGET_MS`, which owns
+   * the fuller distribution). It read ~90 ms when it was last profiled by hand
+   * (88-96 ms over six passes, 177 plan files, 281,514 `message_text` rows,
+   * 2026-08-14, of which `planPathRows` was 11 ms warm and the anchored match
+   * 66-71 ms); the SHAPE of the cost has not changed, the corpus has. It is
+   * still two orders off the 10 s poll, which is why it does not ride it.
    *
    * THE FIRST REFRESH IN A PROCESS IS NOT THAT NUMBER, and it is the one that
-   * runs on the BOOT tick, before the server has served anything: it parses all
-   * 177 plan files (the mtime cache starts empty, so an unchanged `plans/`
-   * directory costs a `readdir` and ~180 `stat`s only from the second refresh
-   * on) and pays whatever the OS page cache is missing. Roughly 0.1-1 s,
-   * corpus- and page-cache-dependent (~105 ms warm vs ~1 s cold, measured
-   * 2026-08-15 — the same figures the header docblock quotes; keep the two in
-   * sync). It is on the tick and inside the
-   * try/catch either way, so the cost lands on ingest and never on a request —
-   * but "90 ms" is the steady state, not the boot.
+   * runs on the BOOT tick, before the server has served anything: it parses
+   * every plan file (the mtime cache starts empty, so an unchanged `plans/`
+   * directory costs a `readdir` and ~210 `stat`s only from the second refresh
+   * on) and pays whatever the OS page cache is missing. Over the 75 boots in the
+   * deployed server's log (re-derived 2026-09-05 in fix round 2, off the last
+   * `[plans]` line BEFORE each startup banner — see `PLAN_INDEX_BUDGET_MS`,
+   * which owns the identification rule and the full distribution): median
+   * 165 ms, and a TAIL that the old "roughly 0.1-1 s" range did not admit —
+   * 3,364 ms next-worst and 10,851 ms worst, on a machine that was busy. It is
+   * on the tick and inside the try/catch either way, so the cost lands on ingest
+   * and never on a request. The p50 above is the steady state on today's corpus
+   * and this one is three weeks of a growing one, so the two are not a
+   * like-for-like pair; the boot's TAIL is what the exemption exists for.
    *
    * NO PLAN FILES MEANS NO CORPUS QUERY. A configured directory that is missing
    * or empty used to scan all 281k text rows once a minute for as long as the

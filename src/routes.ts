@@ -522,6 +522,16 @@ export interface ServerContext {
     lastDurationMs: number | null;
     errors: number;
   };
+  /**
+   * The WHOLE tick's wall clock and its stage breakdown, written by the same
+   * tick and read by `/metrics` — see `startServer`, where the two are defined
+   * and the `boot`/`steady` split is argued.
+   */
+  tickStats: {
+    bootMs: number | null;
+    steadyMs: number | null;
+    stages: { prepassMs: number; scanMs: number; warmMs: number; plansMs: number };
+  };
   /** The REMOTE ingest roots, for the transport-freshness gauge. */
   remoteRoots: RootConfig[];
   /**
@@ -666,9 +676,18 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     reaperFields,
     lagFor,
     ingestStats,
+    tickStats,
     remoteRoots,
     searchIndex,
   } = ctx;
+
+  // Shed hook events per event kind, for `claudeusage_events_shed_total`.
+  //
+  // Lives HERE, in the route table built once per server, for the lifetime the
+  // counter needs: a per-request map would reset 1,440 times a day and a
+  // `rate()` over it would be meaningless. Bounded by construction — the key is
+  // `ev.event`, and `parseHookEvent` admits only `HOOK_EVENTS` + `Reaped`.
+  const eventsShed = new Map<string, number>();
   // Bound under the name the `/` handler already used — see `makeRoutes`' note
   // about the bodies being unchanged.
   const INDEX_HTML = ctx.indexHtml;
@@ -2135,7 +2154,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // Measured 2026-08-14 over HTTP against the production corpus (then 178
       // plan files, 177 rows once `plans/index.md` was excluded, a 506 KB body,
       // 20 requests through a scratch server on a copy of the live database):
-      // **p50 0.95 ms, p95 1.56 ms, worst 2.54 ms**, against a 150 ms budget.
+      // **p50 0.95 ms, p95 1.56 ms, worst 2.54 ms**, against a 150 ms budget —
+      // a REQUEST budget, hand-set at the bar below which a click still feels
+      // attached (the same ~150 ms `searchpalette.ts` cites), and no relation to
+      // `PLAN_INDEX_BUDGET_MS`, which happened to read 150 when this was
+      // measured and is now 1,100. Nothing in this PR's re-baseline touches it.
       // Re-measured 2026-08-15 with the campaign cards folded in (a 599 KB
       // body): **p50 1.5 ms**. RE-MEASURED 2026-08-17 with the build-vs-rework
       // split on every row — 186 plan files, 185 rows, 20 requests through a
@@ -2642,6 +2665,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // Rate ceiling, keyed on the RAW host — before capacity, before
       // resolution, before anything that touches the DB.
       if (!eventBucket.take(ev.host, nowMs, EVENT_SHED_EXEMPT.has(ev.event))) {
+        // THE ONE SITE THAT KNOWS WHAT WAS SHED. `TokenBucket.take` sees only a
+        // host and answers `ok || exempt`, so counting inside it would score an
+        // exempt event that overran the bucket — and was then served in full —
+        // as a drop. Here the event is both named and actually being dropped.
+        eventsShed.set(ev.event, (eventsShed.get(ev.event) ?? 0) + 1);
         return json({ ok: true, host: null, outcome: "shed" });
       }
       // ...then capacity, still before resolution: a novel session id must not
@@ -3605,6 +3633,25 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         },
         lastMessageByHost: lastMessage,
         remoteTransportByHost: transport,
+        // Milliseconds in the accounting, seconds on the wire — the same
+        // boundary conversion `ingest.lastDurationSec` above makes. A phase with
+        // no sample yet is dropped rather than sent as 0, because 0 s is a
+        // legitimate reading for a tick with nothing to do.
+        tickDurations: [
+          ...(tickStats.bootMs === null
+            ? []
+            : [{ phase: "boot", sec: tickStats.bootMs / 1000 }]),
+          ...(tickStats.steadyMs === null
+            ? []
+            : [{ phase: "steady", sec: tickStats.steadyMs / 1000 }]),
+        ],
+        tickStages: [
+          { stage: "prepass", sec: tickStats.stages.prepassMs / 1000 },
+          { stage: "scan", sec: tickStats.stages.scanMs / 1000 },
+          { stage: "warm", sec: tickStats.stages.warmMs / 1000 },
+          { stage: "plans", sec: tickStats.stages.plansMs / 1000 },
+        ],
+        eventsShed: [...eventsShed].map(([event, count]) => ({ event, count })),
       };
       return new Response(renderMetrics(rowsCache.rows, gauges, ops), {
         headers: {

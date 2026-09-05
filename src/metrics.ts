@@ -53,9 +53,22 @@ export interface RateLimitGaugeInput {
 export interface OpsMetricsInput {
   /** The ingest loop's last tick. */
   ingest: {
-    /** Unixtime (seconds) the last SUCCESSFUL tick finished; null = none yet. */
+    /**
+     * Unixtime (seconds) the last FULLY successful tick finished; null = none
+     * yet. Fully, because the caller's `onIngest` callback is part of the tick
+     * and can throw on its own: a tick whose scan succeeded and whose callback
+     * did not leaves this where the last clean tick put it, and moves
+     * `errorsTotal` instead. Moving it on a failed callback would disarm
+     * `time() - this`, which is the only reason the field exists. The boundary
+     * is the scan plus that callback: the warm stages and the plan refreshes
+     * catch and log their own failures and do not touch this field either way.
+     */
     lastSuccessSec: number | null;
-    /** Wall-clock seconds that tick took; null = none yet. */
+    /**
+     * Wall-clock seconds the SCAN of that tick took — `runIngest` alone, ahead
+     * of the callback and the warm stages; null = none yet. Paired with
+     * `lastSuccessSec` and moves only when it does.
+     */
     lastDurationSec: number | null;
     /** Ticks that threw, since this process started (monotonic — a counter). */
     errorsTotal: number;
@@ -74,6 +87,56 @@ export interface OpsMetricsInput {
    * stale means the transport (or the source machine) is.
    */
   remoteTransportByHost: Array<{ host: string; sec: number }>;
+  /**
+   * The WHOLE ingest tick, which `ingest.lastDurationSec` above is not — that
+   * one stops when the scan returns, ahead of the warm stages and the two plan
+   * refreshes, and read ~0.8 s while the tick took ~13 s.
+   *
+   * LABELLED BY PHASE because a last-value gauge cannot say which tick it is
+   * holding: the deployed tick and a Prometheus scrape are both 60 s, so a
+   * scrape that lands on the boot tick would report the cold build as the steady
+   * state until the two drifted apart. `boot` is written once per process,
+   * `steady` every tick — so the pair is a comparison, not two samples that may
+   * or may not be the same tick.
+   *
+   * Empty until the first tick has finished, on the same rule as the timestamps
+   * above: no sample beats a placeholder that reads as a real measurement.
+   */
+  tickDurations: Array<{ phase: string; sec: number }>;
+  /**
+   * The LAST tick's stage breakdown — the attribution of the number above.
+   *
+   * Four stages: `prepass` (the remote cwd pre-pass), `scan` (the rest of
+   * `runIngest`, and that is ALL THREE providers — the Claude scanner, the Codex
+   * rollout scanner and the opencode reader run inside one call and share this
+   * one number), `warm` (the caller's `onIngest` callback, the agent-finish
+   * flush and the hourly-window warm) and `plans` (both plan refreshes).
+   *
+   * Not a partition to the millisecond: two steps at the BOTTOM of the tick, the
+   * `[plans]` log line and the weekly-gauge sample, are outside every stage, so
+   * the stages sum to slightly under the `steady` duration. The first is
+   * sub-millisecond and the second does nothing on all but ~100 ticks a week.
+   * `prepass` is 0 on a tick that did not reach it, which is most of them — the
+   * remote cwd pre-pass runs only when a mirror moved, and it is measured in
+   * fractional milliseconds so that a 0 cannot also mean "ran, but quickly".
+   */
+  tickStages: Array<{ stage: string; sec: number }>;
+  /**
+   * Hook events dropped by the per-host rate ceiling, by EVENT KIND, since this
+   * process started.
+   *
+   * Counted at the one place that has the event name — the shed return in
+   * `POST /api/event` — and deliberately not inside the token bucket, which is
+   * keyed on host and cannot distinguish a shed event from an exempt one that
+   * overran the bucket and was let through anyway. Counting there would report
+   * drops that never happened.
+   *
+   * The label is safe to key a series on because the vocabulary is CLOSED:
+   * `parseHookEvent` rejects any name outside `HOOK_EVENTS` + `Reaped` before a
+   * request can reach the shed site, so an unauthenticated ingress cannot mint
+   * cardinality here.
+   */
+  eventsShed: Array<{ event: string; count: number }>;
 }
 
 /**
@@ -172,7 +235,7 @@ export function renderMetrics(
     // The distinction is only free to make before something scrapes them: a
     // rename after a dashboard or alert exists is a breaking change.
     out.push(
-      "# HELP claudeusage_ingest_last_success_timestamp_seconds Unixtime the last successful ingest tick finished.",
+      "# HELP claudeusage_ingest_last_success_timestamp_seconds Unixtime the last ingest tick that fully succeeded (scan AND the caller's callback) finished.",
       "# TYPE claudeusage_ingest_last_success_timestamp_seconds gauge",
     );
     if (ops.ingest.lastSuccessSec !== null) {
@@ -181,11 +244,39 @@ export function renderMetrics(
       );
     }
     out.push(
-      "# HELP claudeusage_ingest_duration_seconds Wall-clock seconds the last ingest tick took.",
+      // THE SCAN, and the last one on a tick that FULLY succeeded: `runIngest`
+      // alone, stopping before the callback, the warm stages and the plan
+      // refresh, and left where the last clean tick put it by a tick that threw
+      // — anywhere, the caller's `onIngest` included. It is the duration of the
+      // pass `…_last_success_timestamp_seconds` names, and the two move
+      // together or not at all. `claudeusage_tick_duration_seconds` below is the
+      // whole tick, and the stage series attributes it.
+      "# HELP claudeusage_ingest_duration_seconds Wall-clock seconds the SCAN of the last fully successful ingest tick took (not the whole tick — see claudeusage_tick_duration_seconds).",
       "# TYPE claudeusage_ingest_duration_seconds gauge",
     );
     if (ops.ingest.lastDurationSec !== null) {
       out.push(`claudeusage_ingest_duration_seconds ${ops.ingest.lastDurationSec}`);
+    }
+    // The whole tick, beside the scan-only number above rather than replacing
+    // it: the two disagreeing by ~12 s is the finding, and a rename would have
+    // silently re-pointed whatever already reads `ingest_duration_seconds`.
+    out.push(
+      "# HELP claudeusage_tick_duration_seconds Wall-clock seconds a whole ingest tick took, warm stages and plan refresh included.",
+      "# TYPE claudeusage_tick_duration_seconds gauge",
+    );
+    for (const d of ops.tickDurations) {
+      out.push(
+        `claudeusage_tick_duration_seconds${labelSet([["phase", d.phase]])} ${d.sec}`,
+      );
+    }
+    out.push(
+      "# HELP claudeusage_tick_stage_seconds Wall-clock seconds one stage of the last ingest tick took.",
+      "# TYPE claudeusage_tick_stage_seconds gauge",
+    );
+    for (const s of ops.tickStages) {
+      out.push(
+        `claudeusage_tick_stage_seconds${labelSet([["stage", s.stage]])} ${s.sec}`,
+      );
     }
     // A real counter — it only ever goes up within a process, and resets to 0 on
     // restart, which is exactly what `rate()` expects.
@@ -194,6 +285,22 @@ export function renderMetrics(
       "# TYPE claudeusage_ingest_errors_total counter",
       `claudeusage_ingest_errors_total ${ops.ingest.errorsTotal}`,
     );
+    // A counter for the same reason: monotonic within a process, 0 at restart.
+    // No sample for an event kind that has never been shed — a series that
+    // appears the first time it has something to say beats three flat zeroes.
+    // THREE is the whole vocabulary this label can carry: of the eleven names
+    // the ingress accepts, eight are on `EVENT_SHED_EXEMPT` and are served
+    // whatever the ceiling says, leaving `PreToolUse`, `PreCompact` and
+    // `PostCompact` (pinned in `test/metrics.test.ts`).
+    out.push(
+      "# HELP claudeusage_events_shed_total Hook events dropped by the rate ceiling, by event kind, since this process started.",
+      "# TYPE claudeusage_events_shed_total counter",
+    );
+    for (const e of ops.eventsShed) {
+      out.push(
+        `claudeusage_events_shed_total${labelSet([["event", e.event]])} ${e.count}`,
+      );
+    }
     out.push(
       "# HELP claudeusage_last_message_timestamp_seconds Unixtime of the newest ingested message row, per host.",
       "# TYPE claudeusage_last_message_timestamp_seconds gauge",

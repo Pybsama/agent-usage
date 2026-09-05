@@ -364,6 +364,27 @@ export interface IngestSources {
    * printed a second copy of the same sentence 1,440 times a day.
    */
   opencodeWarn?: (line: string) => void;
+  /**
+   * Called once per pass with the wall-clock ms spent in the remote cwd
+   * PRE-PASS (`UsageScanner.prepassMs`) — 0 when it was not reached, which is
+   * the common case, since the pre-pass sits behind a cursor gate and only runs
+   * when a mirror moved. Absent on the one-shot CLI verbs, which have nowhere to
+   * put it.
+   *
+   * ONCE PER PASS INCLUDING A PASS THAT THREW: the call is in a `finally`, so a
+   * scan that fails after the pre-pass still reports what the pre-pass cost.
+   * That is the case the number matters most in — a tick slow enough to fail is
+   * a tick someone is trying to account for.
+   *
+   * AN OPTION AND NOT A FIELD ON `IngestCounts`, which is the other seam that
+   * would work: the scanner is built and dropped inside `runIngest`, so a caller
+   * that wants this number needs one of the two — and `IngestCounts` is defined
+   * as the rows a pass wrote, per provider. A duration is not a count, and
+   * widening it would make every constructed `IngestCounts` in the tests carry a
+   * field none of them are about. `serve` feeds this to
+   * `claudeusage_tick_stage_seconds{stage="prepass"}`.
+   */
+  onPrepassMs?: (ms: number) => void;
 }
 
 /**
@@ -400,7 +421,26 @@ export interface IngestCounts {
  */
 export function runIngest(store: SqliteStore, sources: IngestSources): IngestCounts {
   const before = store.count();
-  if (sources.roots.length) makeScanner(store).scan(sources.roots);
+  // Reported even with no roots — 0 is a reading, and a caller that gets none at
+  // all cannot tell "the pre-pass was free" from "the tick did not report".
+  let prepassMs = 0;
+  try {
+    if (sources.roots.length) {
+      const scanner = makeScanner(store);
+      try {
+        scanner.scan(sources.roots);
+      } finally {
+        // Read off the scanner even when the scan threw: the pre-pass is the
+        // FIRST thing `scan` does for a remote root, so a failure anywhere after
+        // it has still paid it, and losing the number there loses it on exactly
+        // the passes worth looking at.
+        prepassMs = scanner.prepassMs;
+      }
+    }
+  } finally {
+    // Once per pass, and a pass is a pass whether or not it finished.
+    sources.onPrepassMs?.(prepassMs);
+  }
   if (sources.codexSessionsDir) {
     new CodexRolloutScanner(store).scan(sources.codexSessionsDir);
   }
@@ -461,18 +501,24 @@ export interface PlanTickState {
  * THREE THINGS THIS FUNCTION EXISTS TO GET RIGHT, all of them regressions the
  * one-line version shipped with:
  *
- *   * TWO BUDGETS, NOT ONE. The index's steady state is ~90 ms and the rollup's
- *     is ~440 ms, so one constant cannot bound both — and applying the rollup's
- *     500 ms to the index printed "index 750 ms, rollup 371 ms, OVER the 500 ms
- *     budget" about a rollup that was 130 ms inside its own.
+ *   * TWO BUDGETS, NOT ONE. The two terms have different steady states — p50
+ *     221 ms index against p50 670 ms rollup (2026-09-05) — so one constant
+ *     cannot bound both, and the single budget it started with printed "index
+ *     750 ms, rollup 371 ms, OVER the 500 ms budget" about a rollup that was
+ *     130 ms inside its own. The pair now stands at
+ *     `PLAN_INDEX_BUDGET_MS` / `PLAN_ROLLUP_BUDGET_MS` (1,100 / 1,450), chosen
+ *     together against a joint print rate; those docstrings own the rule.
  *   * NAME THE TERM THAT CROSSED. The reader's next question after "over
  *     budget" is "which half", and the line had the two numbers in it but
  *     attributed neither.
  *   * THE BOOT TICK IS NOT AN OVERRUN. The first refresh parses every plan file
- *     against an empty mtime cache and whatever the page cache is missing
- *     (roughly ~1 s index / 0.4-1.4 s rollup on the production corpus,
- *     page-cache-dependent); it is
- *     documented expected-high and prints via the counts-changed path anyway.
+ *     against an empty mtime cache and whatever the page cache is missing —
+ *     median 165 ms index over the 75 boots in the deployed log, but with a tail
+ *     the steady state has not got: 5 of the 75 over the 1,100 ms budget, worst
+ *     10,851 ms (rollup median 430 ms, 2 of 75 over 1,450 ms). `PLAN_INDEX_
+ *     BUDGET_MS` owns the full distribution and the method those 75 were
+ *     selected by. It is documented expected-high and prints via the
+ *     counts-changed path anyway.
  *
  * It is pure and returns the memo key beside the line so the caller cannot
  * dedupe on a different string than the one it printed.
@@ -982,6 +1028,48 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     lastDurationMs: null as number | null,
     errors: 0,
   };
+
+  // THE WHOLE TICK, which `ingestStats.lastDurationMs` above is not: that one
+  // stops when `runIngest` returns, before `onIngest`, `flushAgentFinishes`,
+  // `warmWindowHourly` and the two plan refreshes — so it has been reading
+  // ~0.8 s while the tick it names took ~13 s, and nothing exported said so.
+  //
+  // TWO DURATIONS, NOT ONE, because a single last-value gauge cannot say which
+  // tick it is holding, and the deployed tick (60 s) and a Prometheus scrape
+  // (60 s) alias: a scrape that happened to land on the boot tick would show
+  // the cold build as the steady state until it wandered off it. `bootMs` is
+  // written by the first tick of the process and then never again; `steadyMs`
+  // by every tick, boot included, so the two are comparable rather than
+  // disjoint samples.
+  //
+  // The stage breakdown beside them attributes that whole number. It is a
+  // partition of the tick with two deliberate gaps, both at the BOTTOM of the
+  // tick, after `plansMs` has been taken: `logPlanTick` and the weekly-gauge
+  // sample, the first sub-millisecond and the second a no-op on all but ~100
+  // ticks a week. So the stages sum to slightly less than `steadyMs` rather
+  // than to it. There used to be a third one — `opts.onIngest`, a `COUNT(*)`
+  // over every message row on every tick that ingested anything — and it is now
+  // the first term of `warmMs`; a gap that size is a hole in the attribution,
+  // not a rounding remainder.
+  const tickStats = {
+    bootMs: null as number | null,
+    steadyMs: null as number | null,
+    stages: {
+      /** `collectStartCwds` over the remote roots — 0 when it was not reached. */
+      prepassMs: 0,
+      /**
+       * The rest of `runIngest` — the file walk, the parse and the writes —
+       * over ALL THREE providers: the Claude scanner, the Codex rollout scanner
+       * and the opencode reader run inside one `runIngest` and this one number
+       * covers the three of them.
+       */
+      scanMs: 0,
+      /** `opts.onIngest` + `flushAgentFinishes` + `warmWindowHourly`. */
+      warmMs: 0,
+      /** `planIndex.refresh` + `planRollup.refresh` — see `planTickLine`. */
+      plansMs: 0,
+    },
+  };
   const remoteRoots = roots.filter(
     (r): r is RootConfig => typeof r !== "string" && !!r.remote,
   );
@@ -1043,6 +1131,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     reaperFields,
     lagFor,
     ingestStats,
+    tickStats,
     remoteRoots,
     searchIndex,
     indexHtml: INDEX_HTML,
@@ -1128,29 +1217,139 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // events and still owes those finishes a writer.
   let timer: ReturnType<typeof setInterval> | undefined;
   const tick = () => {
+    const tickStartedMs = Date.now();
+    // Reset per tick, not accumulated: these are "the last tick's shape", and a
+    // stage that did not run this time reports 0 rather than last time's value.
+    //
+    // A LIVE PATH, not a floor. The enumeration that stood here in fix round 1 —
+    // "every one of the four is also written on every path this tick can take" —
+    // was false, and `prepass` is where: `runIngest`'s first statement is
+    // `const before = store.count()`, OUTSIDE its `try`/`finally`, so a throw
+    // there never reaches `onPrepassMs` and nothing else writes the stage. The
+    // paths this tick body can take, and what each of them writes:
+    //
+    //   * SUCCESS — all four.
+    //   * `store.count()` throws, BEFORE the pre-pass seam — `scan` (from the
+    //     catch), then `warm` and `plans`. `prepass` is UNWRITTEN and reads 0
+    //     only because of the line below. Pinned by "a tick that threw BEFORE
+    //     the pre-pass seam" in `test/server.test.ts`, which fails without it.
+    //   * The Claude scan throws AFTER the pre-pass, or the Codex scanner or the
+    //     opencode host guard throws — all four; the seam reports from a
+    //     `finally`, so the pre-pass survives the throw.
+    //   * `opts.onIngest` throws — all four: `scan` was written before the call
+    //     and `warm` charges the failed callback where it ran.
+    //   * No ingest sources configured at all (a pure remote receiver with no
+    //     `planDir`) — `prepass` and `scan` are unwritten on every tick, so they
+    //     read 0 from here for the life of the process.
+    //   * The warm calls and the plan refreshes CANNOT throw out of this
+    //     function: `flushAgentFinishes`, `warmWindowHourly`, `LivePlanIndex
+    //     .refresh` and `PlanRollupIndex.refresh` each swallow their own errors,
+    //     which is why `warm` and `plans` have no unwritten path of their own.
+    tickStats.stages.prepassMs = 0;
+    tickStats.stages.scanMs = 0;
+    tickStats.stages.warmMs = 0;
+    tickStats.stages.plansMs = 0;
+    // WHERE THE `warm` STAGE OPENS, and it is reassigned below the moment the
+    // scan's own clock stops — so `opts.onIngest`, which runs between the two,
+    // falls inside a stage instead of between them. On a host with no sources to
+    // ingest the block below never runs and `warm` opens at the top of the tick,
+    // which is also where the work then starts.
+    let warmStartedMs = tickStartedMs;
     if (roots.length || codexSessionsDir || opencodeDbPath) {
       const startedMs = Date.now();
+      // The SCAN's own wall clock, or null while it is still running. It is also
+      // what the catch below reads to tell the two failure shapes apart: null
+      // means `runIngest` itself threw and nothing has stopped the scan's clock,
+      // non-null means the scan finished and `opts.onIngest` was what threw.
+      let passMs: number | null = null;
       try {
         const counts = runIngest(store, {
           roots,
           codexSessionsDir,
           opencodeDbPath,
+          // Written straight onto the stage: `runIngest` reports from a
+          // `finally`, so a pass that throws later has still paid whatever the
+          // pre-pass cost and the number arrives anyway — which is worth more
+          // than the tidiness of only recording it on success, since the
+          // pre-pass is the term that makes a slow tick slow.
+          onPrepassMs: (ms) => {
+            tickStats.stages.prepassMs = ms;
+          },
           ...(opencodeHost ? { opencodeHost } : {}),
           // Only when there IS a tick logger to carry the reason instead; with
           // no `onIngest` the default `console.warn` is the only channel there
           // is, and silence would be worse than repetition.
           ...(opts.onIngest ? { opencodeWarn: () => {} } : {}),
         });
-        // Recorded BEFORE the callback: `onIngest` is the caller's logging, and
-        // how long that takes is not how long the ingest took.
-        ingestStats.lastDurationMs = Date.now() - startedMs;
-        ingestStats.lastSuccessMs = Date.now();
+        // The SCAN's clock stops here, before the callback: `onIngest` is the
+        // caller's logging, and how long that takes is not how long the ingest
+        // took. Held in a local rather than written to `ingestStats` yet — see
+        // the two assignments at the bottom of this block.
+        passMs = Date.now() - startedMs;
+        // The pre-pass is a TERM OF that duration, not extra to it, so `scan` is
+        // the remainder: on a tick that ingested successfully the two together
+        // ARE `ingest_duration_seconds`, which is what makes the stage series
+        // add up against the gauge beside it. (Not on a tick that threw — see
+        // the catch below, where they deliberately stop being the same number.)
+        tickStats.stages.scanMs = passMs - tickStats.stages.prepassMs;
+        // ...and the CALLBACK IS THE WARM STAGE'S FIRST TERM, not a gap between
+        // two stages. `onIngest` is the caller's logging, but on the deployed
+        // server that logging is `serveIngestLogger`, whose `countByProvider` is
+        // a `COUNT(*)` over every message row, run on every tick that ingested
+        // anything: 11.0-17.4 ms over the live 451,443-row database, measured
+        // read-only over four fresh processes on 2026-09-05, with the first call
+        // in a process the top of that range and the rest 11.0-11.6 ms. Left
+        // unattributed it was the largest single thing the stage series could
+        // not see — the unattributed remainder of a boot tick measured 27 ms
+        // before this line and 9 ms after it, on the same rig. `warm` rather
+        // than `scan` because `scan` is named after the scan and the caller's
+        // logging is not part of it; the cost is the tick's either way.
+        warmStartedMs = Date.now();
         opts.onIngest?.(counts);
+        // LAST, and only once the callback has returned too. Both fields are the
+        // record of a tick that SUCCEEDED, and `opts.onIngest` is part of the
+        // tick: on the deployed server it is `serveIngestLogger`, whose
+        // `COUNT(*)` can fail under a lock or an IO error. Assigned before the
+        // call — where they sat until fix round 2 — a persistent callback
+        // failure counted `ingest_errors_total` up while `last_success` still
+        // read THIS tick, so the `time() - last_success` alert the pair exists
+        // for stayed green right through it.
+        //
+        // The cost of putting them here is that a scan whose callback failed is
+        // not reported at all: `ingest_duration_seconds` holds the last pass
+        // that fully succeeded. That is the same rule the gauge already had for
+        // a failed scan, and it is what keeps it the duration of the pass
+        // `ingest_last_success_timestamp_seconds` names.
+        ingestStats.lastDurationMs = passMs;
+        ingestStats.lastSuccessMs = Date.now();
       } catch (err) {
         // The counter, not the timestamp: a failed tick must leave
         // `last_success` where the last GOOD tick put it, which is the whole
-        // point of an alert on its age.
+        // point of an alert on its age. `lastDurationMs` stays with it, for the
+        // same reason and as a PAIR: `ingest_duration_seconds` is the duration
+        // of the pass `ingest_last_success_timestamp_seconds` names, and a
+        // failed pass's wall clock reported under that name would read as a
+        // healthy ingest that took a while. The consequence is stated where it
+        // is visible: on a tick that threw, `prepass + scan` is this tick and
+        // the duration gauge is the last good one, so the two do NOT add up —
+        // exactly and only when `ingest_errors_total` moves.
         ingestStats.errors++;
+        if (passMs === null) {
+          // `runIngest` itself threw, so nothing has stopped the scan's clock:
+          // attribute the wall clock the pass burnt to `scan` rather than losing
+          // it. The pre-pass keeps whatever its seam already reported — which is
+          // nothing at all when the throw beat the seam to it, and the per-tick
+          // reset at the top is what makes that read 0.
+          tickStats.stages.scanMs =
+            Date.now() - startedMs - tickStats.stages.prepassMs;
+          warmStartedMs = Date.now();
+        }
+        // ...otherwise the scan finished and `opts.onIngest` was what threw.
+        // `scan` already holds this tick's scan and must NOT be recomputed from
+        // the top of the pass — doing that charged the failed callback to the
+        // scan, which is the attribution this round's other half exists to
+        // prevent. `warmStartedMs` opened before the call, so the warm clock
+        // below charges the callback where it actually ran.
         console.error("ingest failed:", err);
       }
     }
@@ -1172,7 +1371,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     warmWindowHourly(store, rateLimitsDirs, new Date(), weeklyWindowStart());
     // ...and the plan join the live strip reads, on the same argument, in the
     // same place and OUTSIDE the roots guard for the same reason: the corpus
-    // attribution costs ~90 ms (measured 2026-08-14 — one number, quoted the
+    // attribution costs p50 221 ms (measured 2026-09-05 — one number, quoted the
     // same in `planlive.ts` and both docs pages) and its inputs move only when
     // ingest (local or the sync job's) writes rows, so it belongs on this clock
     // and not on the 10-second poll. Inert without a `planDir` — see
@@ -1180,16 +1379,28 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     //
     // Its cost is NOT in `ingestStats.lastDurationMs`, which was taken above
     // before any of these warm calls ran; the two `lastDurationMs` fields below
-    // are where these terms are readable, and `logPlanTick` is what makes them
-    // visible without attaching a profiler.
+    // are where these terms are readable, `logPlanTick` is what makes them
+    // visible without attaching a profiler, and
+    // `claudeusage_tick_stage_seconds{stage="plans"}` is the same number on the
+    // scrape.
+    tickStats.stages.warmMs = Date.now() - warmStartedMs;
+    const plansStartedMs = Date.now();
     planIndex.refresh(store);
     // ...and the ROLLUP the plan page is served from, off the attribution that
     // call just built (`corpus()`), so the two surfaces cannot disagree and the
-    // plan files are read once between them. ~440 ms on the production corpus
-    // against a 500 ms budget; it runs here for the same reason everything else
+    // plan files are read once between them. p50 670 ms on the production corpus
+    // against a 1,450 ms budget (re-baselined 2026-09-05 — see
+    // `PLAN_ROLLUP_BUDGET_MS`); it runs here for the same reason everything else
     // on this tick does — the first tick is synchronous, before the first
     // request, so the cold build lands in startup rather than in a page load.
     planRollup.refresh(store, planIndex.corpus());
+    // A WALL CLOCK OVER THE TWO CALLS, not the sum of their two
+    // `lastDurationMs` fields, which is what the log line reads. The fields go
+    // null on a rollup that threw and stale on an index that did — so summing
+    // them under-reports the tick exactly on the ticks where the tick is slow,
+    // which is the one case this gauge exists for. The two agree on every
+    // healthy tick, to within the `corpus()` call between them.
+    tickStats.stages.plansMs = Date.now() - plansStartedMs;
     logPlanTick();
     // ...and then the one thing on this tick that WRITES something no rebuild
     // could reproduce: the seven-day gauge's percentage, paired with the spend
@@ -1213,6 +1424,14 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         console.error("weekly-gauge record failed:", err);
       }
     }
+    // THE END OF THE TICK, and therefore the end point of the whole-tick gauge:
+    // every stage above plus the two gaps the stages leave, both of them here at
+    // the bottom — the `[plans]` line and the weekly-gauge sample (measured 9 ms
+    // of a 13.2 s tick on the production corpus, 2026-09-05).
+    // Taken here and not after the plan refresh so the number cannot quietly
+    // stop covering whatever lands at the bottom of this function next.
+    tickStats.steadyMs = Date.now() - tickStartedMs;
+    tickStats.bootMs ??= tickStats.steadyMs;
   };
   tick();
   if (intervalMinutes > 0) {

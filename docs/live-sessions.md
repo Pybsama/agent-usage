@@ -1301,15 +1301,25 @@ work to display the same answer.
 That is why the corpus-wide half of the join is warmed on the ingest tick beside
 `warmWindowHourly`, and outside the roots guard for the same reason that one is —
 a pure remote receiver ingests nothing itself and is the host most dependent on
-the sync job's writes. In the steady state it costs **~90 ms** (measured
-2026-08-14 over the corpus plan files (178 then; 177 after plans/index.md was excluded) and 281,514 `message_text` rows; the FTS-narrowed
-`paths` scan is 11 ms of it and the anchored match 66-71 ms), and that is the
+the sync job's writes. In the steady state it costs **p50 221 ms** (measured
+2026-09-05 over the deployed server's last 1,440 tick lines — 210 plan files, one
+line per 60 s tick: p50 221, p90 1,053, p95 1,097, max 4,414 ms), and that is the
 number this repo quotes for it — `src/planlive.ts` and `docs/architecture.md` say
-the same. The **first** refresh in a process is not that number: it parses every
-plan file (the mtime cache starts empty) and pays whatever the page cache is
-missing — roughly 0.1-1 s, corpus- and page-cache-dependent (~105 ms warm vs
-~1 s cold, measured 2026-08-15). It runs on the boot tick, before the server serves
-anything, and inside the tick's try/catch either way.
+the same. It read **~90 ms** when it was last profiled by hand (2026-08-14, 177
+plan files and 281,514 `message_text` rows; the FTS-narrowed `paths` scan 11 ms
+of it and the anchored match 66-71 ms) — the shape of the cost is unchanged, the
+corpus is 2.5× the number. The **first** refresh in a process is not that number
+either: it parses every plan file (the mtime cache starts empty) and pays
+whatever the page cache is missing — **median 165 ms and worst 10,851 ms** over
+the 75 boots in that log (5 of them over the 1,100 ms budget, next-worst
+3,364 ms), a tail rather than the "0.1-1 s" range this page used to give. A boot
+line is identified as the last `[plans]` line **before** a `Claude Usage
+dashboard on …` banner — the boot tick runs synchronously inside `startServer`
+and the banner is printed after it returns, so the first line *after* a banner is
+the process's second tick; `PLAN_INDEX_BUDGET_MS` owns the rule, the
+budget-note discriminator that confirms it and the full distribution. It runs on
+the boot tick, before the server serves anything, and inside the tick's try/catch
+either way.
 
 The plan files are re-read per tick but re-*parsed* only when their mtime moves.
 `/api/live` does not read the index directly at all: it names its live set once
@@ -1323,17 +1333,23 @@ The same tick then builds the plan **rollup** the plan page is served from
 (`src/planrollup.ts`, `GET /api/plans`) off the attribution this refresh just
 produced — one attribution per host, so the strip and the page cannot disagree
 about how many legs a plan has, and the plan files are read once between them.
-That half costs **~440 ms** warm in-process on the production corpus against a
-500 ms budget (re-measured 2026-08-17 with the build-vs-rework split folded into
+That half cost **~440 ms** warm in-process on the production corpus when it was
+last measured in place (2026-08-17, with the build-vs-rework split folded into
 the dispatch query — **+17 to +25 ms** for it, as the median of the paired
 differences over two alternating A/B runs against `763ffce`; the ledger, the
 per-session aggregates, the dispatch labels and their money, and a
 `campaignUsage` census over the merge-bearing legs plus the ledger's campaign
 sessions). The budget line is a corpus-growth signal on the deployed server
 rather than a regression detector: as of **2026-08-17 23:30** its last 200 ticks
-ran 391-1019 ms, median 560, p75 723, and crossed 500 on **140 of them** with
-none of that code in — and that count is a moving window that went 156, 148, 140
-across one evening, so read it as drift and never as a verdict on a change.
+ran 391-1019 ms, median 560, p75 723, and crossed the then-500 ms budget on
+**140 of them** with none of that code in — and that count is a moving window
+that went 156, 148, 140 across one evening, so read it as drift and never as a
+verdict on a change. That drift is what the **2026-09-05 re-baseline** answered:
+by then the deployed p50 was 670 ms and the budget pair became **1,100 / 1,450**,
+chosen so the two terms print under 100 `[plans]` lines a day between them
+(measured 80/day; see `PLAN_INDEX_BUDGET_MS`). The whole tick and its per-stage
+breakdown are now exported too — `claudeusage_tick_duration_seconds` and
+`claudeusage_tick_stage_seconds{stage="plans"}` on `/metrics`.
 Neither half is in
 `ingestStats.lastDurationMs` — that is taken before the warm calls run, which is
 why the tick prints a `[plans]` line when a count moves or either refresh runs

@@ -104,11 +104,29 @@ export {
  * How long the tick's rollup refresh may take before the tick log says so.
  *
  * The ROLLUP's own budget. The attribution refresh beside it is bounded by
- * `PLAN_INDEX_BUDGET_MS` (`src/planlive.ts`), which is a quarter of this: their
- * steady states are ~440 ms and ~90 ms, and one constant across both let an
- * 8×-slow index print a line blaming this number.
+ * `PLAN_INDEX_BUDGET_MS` (`src/planlive.ts`), separately: one constant across
+ * both let an 8×-slow index print a line blaming this number.
+ *
+ * **1,450 ms, re-baselined 2026-09-05, replacing 500.** The steady state moved
+ * from ~440 ms to a p50 of 670 (1.5×) on a corpus that grew 178 → 210 plans, and
+ * over the last 1,440 `[plans]` lines (2026-09-04T10:24Z → 2026-09-05T10:25Z,
+ * one per 60 s tick) this term ran p50 670 / p90 1,102 / p95 1,176 / p99 1,722 /
+ * max 9,126 ms — bimodal, not jitter, so the retired "ratio of the steady
+ * state" rule cannot bound it.
+ *
+ * **The rule now: the PAIR is chosen so the JOINT print rate is under 100 lines
+ * a day**, joint because one line carries both terms and either crossing prints
+ * it. 1,450 here with 1,100 in `PLAN_INDEX_BUDGET_MS` measured **80 lines/day**
+ * over that sample, against 1,440/day at the retired 150/500 and 114/day at the
+ * literal p95 pair. 1,450 is ≈2.2× today's 670 ms p50 and ≈3.3× the ~440 ms this
+ * docstring used to quote.
+ *
+ * The pair is LOG-DERIVED, and the log is a self-censoring sample (see the
+ * fuller note on `PLAN_INDEX_BUDGET_MS`); re-deriving it from
+ * `claudeusage_tick_stage_seconds{stage="plans"}`, which ships alongside, is a
+ * follow-up once that series has a day of data.
  */
-export const PLAN_ROLLUP_BUDGET_MS = 500;
+export const PLAN_ROLLUP_BUDGET_MS = 1_450;
 
 // -------------------------------------------------------------- the PR links
 
@@ -921,11 +939,13 @@ export function readPlansRollupInput(
   // A RANGE AND NOT A FIGURE, because what dominates it is what the page cache
   // holds and not the code — and the deployed server is the proof: as of
   // 2026-08-17 23:30 its last 200 `[plans]` ticks ran 391-1019 ms, median
-  // **560**, p75 723, p95 882, with **140 of 200 over this 500 ms budget** and
-  // NONE of this code in them. That count is a moving window and moves fast
+  // **560**, p75 723, p95 882, with **140 of 200 over the then-500 ms budget**
+  // and NONE of this code in them. That count is a moving window and moves fast
   // (156, then 148, then 140 across one evening), which is the point: the budget
   // line is a corpus-growth signal on that server, not a regression detector, so
-  // do not read a pass or a fail of it as a verdict on a change. The FIRST pass
+  // do not read a pass or a fail of it as a verdict on a change. That drift is
+  // exactly what the 2026-09-05 re-baseline to 1,450 ms answered — the p50 had
+  // reached 670 by then; see `PLAN_ROLLUP_BUDGET_MS`. The FIRST pass
   // in a process is a different shape entirely — roughly 0.4-1.4 s, most of it
   // `planSessionAggregates` — which is why the boot tick is exempt from the
   // log's budget line rather than smoothed into this average.

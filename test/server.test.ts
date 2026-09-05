@@ -37,6 +37,7 @@ import {
 } from "../src/server";
 import { PLAN_INDEX_BUDGET_MS } from "../src/planlive";
 import { PLAN_ROLLUP_BUDGET_MS } from "../src/planrollup";
+import { seedPlanStore, writePlanDir } from "./plan-fixture";
 import type { UsageRow } from "../src/parse";
 import { costForTokens } from "../src/pricing";
 import {
@@ -1026,6 +1027,580 @@ describe("GET /metrics", () => {
     expect(text).not.toMatch(/^claudeusage_ingest_last_success_timestamp_seconds \d/m);
     // ...and with no remotes there is no transport series at all.
     expect(text).not.toMatch(/^claudeusage_remote_transport_timestamp_seconds\{/m);
+  });
+
+  // A server with `roots: []` and no `planDir` has a tick that does almost
+  // nothing, so this asserts the SHAPE only — every series is present, with the
+  // stage vocabulary it is documented to carry. The VALUES are pinned by "the
+  // ingest tick's own timing series" below, whose fixture gives each stage work
+  // of a known size; asserting them here could only ever compare 0 with 0.
+  test("both phases and all four stages are exported even by a tick with nothing to do", async () => {
+    const text = await (await fetch(base + "/metrics")).text();
+    const phases = Object.fromEntries(
+      [...text.matchAll(/^claudeusage_tick_duration_seconds\{phase="(\w+)"\} (\S+)$/gm)].map(
+        (m) => [m[1], Number(m[2])],
+      ),
+    );
+    expect(Object.keys(phases).sort()).toEqual(["boot", "steady"]);
+    // The boot tick IS the first steady tick on a server that has ticked once,
+    // so the two are the same reading rather than two independent samples —
+    // which is the property that makes them comparable later.
+    expect(phases.boot).toBe(phases.steady!);
+    const stages = [
+      ...text.matchAll(/^claudeusage_tick_stage_seconds\{stage="(\w+)"\} \S+$/gm),
+    ].map((m) => m[1]);
+    expect(stages.sort()).toEqual(["plans", "prepass", "scan", "warm"]);
+  });
+});
+
+/**
+ * THE TICK'S OWN NUMBERS, off a server whose tick really does all four stages.
+ *
+ * The `/metrics` describe above runs with `roots: []` and no `planDir`: every
+ * stage there reads 0, so every assertion about a value is `0 <= 0` and a
+ * swapped label between two zeroes is invisible. This fixture gives each stage
+ * work of a KNOWN, SEPARATED size instead —
+ *
+ *   * `prepass` — a 300-file REMOTE root, so the cwd pre-pass is reached on the
+ *     first tick and skipped by the cursor gate on the second;
+ *   * `scan` — the same 300 files, parsed and written (measured ~5x the
+ *     pre-pass over the same tree: 7 ms against 36 ms at 300 files, 2026-09-05);
+ *   * `warm` — `INGEST_BURN_MS` of deliberate wall clock burnt inside
+ *     `onIngest`, which is what the deployed `serveIngestLogger` does for real
+ *     (its `countByProvider` is a `COUNT(*)` over every message row: 11.0-17.4
+ *     ms over the live 451,443-row database, read-only, four fresh processes,
+ *     2026-09-05);
+ *   * `plans` — a real six-file `planDir` over a seeded corpus.
+ *
+ * — and captures TWO ticks, half a second apart, because three of the
+ * properties here are only visible across a pair: `boot` is written once and
+ * `steady` every tick, and a stage that ran on one tick must report 0 on the
+ * next rather than repeating itself.
+ *
+ * Comparisons are in INTEGER MILLISECONDS, which is what the tick measures in;
+ * the wire carries seconds, and `0.001 + 0.008 <= 0.009` is false in binary
+ * floating point for about one integer-ms pair in eight.
+ */
+describe("the ingest tick's own timing series", () => {
+  /**
+   * Burnt inside `onIngest` on the FIRST tick only. Big enough that no stage
+   * this fixture does not control can reach it (the whole rest of the tick is
+   * tens of ms here), which is what makes it a discriminator for a swapped
+   * `warm`/`plans` label rather than just a non-zero reading.
+   */
+  const INGEST_BURN_MS = 400;
+  const REMOTE_FILES = 300;
+  let tdir: string;
+  let tstore: SqliteStore;
+  /** `/metrics` as of tick 1 (boot) and tick 2 (steady), captured in order. */
+  let tick1 = "";
+  let tick2 = "";
+
+  beforeAll(async () => {
+    tdir = mkdtempSync(join(tmpdir(), "claude-usage-tickstage-"));
+    tstore = new SqliteStore(join(tdir, "tick.db"), { host: "test-host" });
+    seedPlanStore(tstore);
+    const planDir = writePlanDir(tdir);
+    const remoteRoot = join(tdir, "remote", "macpro");
+    for (let i = 0; i < REMOTE_FILES; i++) {
+      const f = join(remoteRoot, `p${i}`, "a.jsonl");
+      mkdirSync(join(f, ".."), { recursive: true });
+      writeFileSync(
+        f,
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-09-01T10:00:00.000Z",
+          cwd: "/Users/pro/app",
+          sessionId: `tick-sess-${i}`,
+          requestId: `req_T${i}`,
+          message: {
+            id: `T${i}`,
+            model: "claude-opus-4-8",
+            usage: { input_tokens: 10, output_tokens: 2 },
+          },
+        }) + "\n",
+      );
+    }
+    let ingestCalls = 0;
+    const srv = await startServer({
+      store: tstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
+      planDir,
+      rateLimitsDir: join(tdir, "no-ratelimits"),
+      heartbeatPath: null,
+      // 0.5 s: `intervalMinutes` is multiplied by 60_000 and never rounded, so a
+      // fraction is the seam a two-tick fixture needs — no test-only option, and
+      // the timer under test is the deployed one.
+      intervalMinutes: 1 / 120,
+      onIngest: () => {
+        // SYNCHRONOUSLY, and on the first tick only: the tick is synchronous, so
+        // an `await` here would land after it rather than inside it — and the
+        // second tick has to be visibly cheaper than the first for `boot`
+        // staying put to be distinguishable from `boot` being rewritten.
+        if (++ingestCalls === 1) {
+          const until = Date.now() + INGEST_BURN_MS;
+          while (Date.now() < until) {
+            /* spin */
+          }
+        }
+      },
+    });
+    const tbase = `http://127.0.0.1:${srv.port}`;
+    // The first tick runs synchronously inside `startServer`, so this scrape is
+    // tick 1's state; the second lands after the 0.5 s timer has fired once.
+    tick1 = await (await fetch(tbase + "/metrics")).text();
+    await new Promise((r) => setTimeout(r, 900));
+    tick2 = await (await fetch(tbase + "/metrics")).text();
+    srv.stop();
+  });
+
+  afterAll(() => {
+    tstore.close();
+    rmSync(tdir, { recursive: true, force: true });
+  });
+
+  /**
+   * `{stage: ms}` for one scrape. MILLISECONDS, which is what the tick measures
+   * in — the wire carries seconds, and comparing sums in binary floating-point
+   * seconds is how `0.001 + 0.008 <= 0.009` fails. Back in ms the values are
+   * whole numbers again, except `prepass`, which is fractional by design; the
+   * two comparisons that add stages together therefore carry a 1 ms epsilon,
+   * against differences of tens to hundreds of ms.
+   */
+  const stagesOf = (text: string): Record<string, number> =>
+    Object.fromEntries(
+      [...text.matchAll(/^claudeusage_tick_stage_seconds\{stage="(\w+)"\} (\S+)$/gm)].map(
+        (m) => [m[1]!, Number(m[2]) * 1000],
+      ),
+    );
+  const gaugeMs = (text: string, re: RegExp): number | null => {
+    const m = re.exec(text);
+    return m ? Number(m[1]) * 1000 : null;
+  };
+  const phaseMs = (text: string, phase: string) =>
+    gaugeMs(
+      text,
+      new RegExp(`^claudeusage_tick_duration_seconds\\{phase="${phase}"\\} (\\S+)$`, "m"),
+    );
+
+  test("every stage of a tick that really ran is non-zero, and they fit inside it", () => {
+    const stages = stagesOf(tick1);
+    expect(Object.keys(stages).sort()).toEqual(["plans", "prepass", "scan", "warm"]);
+    for (const [stage, ms] of Object.entries(stages)) {
+      expect([stage, ms > 0]).toEqual([stage, true]);
+    }
+    const summed = Object.values(stages).reduce((a, b) => a + b, 0);
+    const tick = phaseMs(tick1, "steady")!;
+    // Under, never over: over would mean a stage is being counted outside the
+    // window the whole-tick gauge measures. (The epsilon is the fractional
+    // pre-pass against three whole-ms clocks, not slack in the property.)
+    expect(summed).toBeLessThanOrEqual(tick + 1);
+  });
+
+  test("the ingest callback is INSIDE a stage, not in the gap between two", () => {
+    // The bug this pins: `ingestStats.lastDurationMs` is taken before
+    // `onIngest` and the `warm` clock used to start after it, so the callback —
+    // on the deployed server a `COUNT(*)` over 450k rows, on every tick that
+    // ingested anything — fell in no stage at all, and the "sub-millisecond
+    // gaps" the comments promised were a 27 ms one on the rig.
+    const stages = stagesOf(tick1);
+    const summed = Object.values(stages).reduce((a, b) => a + b, 0);
+    expect(summed).toBeGreaterThanOrEqual(INGEST_BURN_MS);
+    // ...and specifically in `warm`, which is the half of the choice the
+    // docstrings record (the alternative was widening `scan`, which would have
+    // put the caller's logging inside a number named after the scan).
+    expect(stages.warm).toBeGreaterThanOrEqual(INGEST_BURN_MS);
+    // What is left over is the two steps at the bottom of the tick that sit
+    // outside every stage — `logPlanTick` and the weekly-gauge sample, neither
+    // of which does anything here. An epsilon, not a callback.
+    expect(phaseMs(tick1, "steady")! - summed).toBeLessThan(50);
+  });
+
+  test("each stage label is bound to the stage it names", () => {
+    // Swapping two label strings in the ops feed is invisible on an all-zero
+    // fixture. Here the four readings sit in bands wide enough that either swap
+    // the reviewers found — `warm`/`plans` and `prepass`/`scan` — reverses an
+    // inequality below.
+    const stages = stagesOf(tick1);
+    expect(stages.warm).toBeGreaterThanOrEqual(INGEST_BURN_MS);
+    expect(stages.plans).toBeLessThan(INGEST_BURN_MS);
+    // The pre-pass reads the remote tree once; the scan parses and writes every
+    // file in it, measured ~5x as long over this fixture's 300 files.
+    expect(stages.scan).toBeGreaterThan(stages.prepass! * 2);
+  });
+
+  test("scan is the REMAINDER of the ingest duration after the pre-pass", () => {
+    const stages = stagesOf(tick1);
+    const ingest = gaugeMs(tick1, /^claudeusage_ingest_duration_seconds (\S+)$/m)!;
+    // The identity the stage series is built on: `prepass` is a TERM of
+    // `ingest_duration_seconds`, not extra to it, so the two stages together
+    // ARE the gauge. Only visible on a tick where the pre-pass actually ran —
+    // and this fixture's is ~7 ms, seven times the epsilon.
+    expect(stages.prepass).toBeGreaterThan(1);
+    expect(Math.abs(stages.prepass! + stages.scan! - ingest)).toBeLessThanOrEqual(1);
+  });
+
+  test("`boot` is written once per process; `steady` moves with every tick", () => {
+    const boot1 = phaseMs(tick1, "boot")!;
+    const boot2 = phaseMs(tick2, "boot")!;
+    const steady2 = phaseMs(tick2, "steady")!;
+    // Tick 1 paid the burn and the cold scan; tick 2 pays neither, so a `boot`
+    // that was rewritten by the second tick could not still read tick 1's value.
+    expect(boot1).toBeGreaterThanOrEqual(INGEST_BURN_MS);
+    expect(boot2).toBe(boot1);
+    expect(steady2 * 2).toBeLessThan(boot1);
+  });
+
+  test("a stage that did not run this tick reports 0, not last tick's value", () => {
+    // The cursor gate skips the pre-pass entirely on the second pass over an
+    // unmoved tree — so `prepass` going back to 0 is the per-tick reset being
+    // real, and a 0 on the deployed tick meaning "not reached" rather than
+    // "whatever it was last time".
+    expect(stagesOf(tick1).prepass).toBeGreaterThan(0);
+    expect(stagesOf(tick2).prepass).toBe(0);
+  });
+});
+
+/**
+ * A tick whose ingest THROWS — the one case where three of the tick's rules can
+ * be told apart from each other.
+ *
+ * The store is real except that every row write throws, which lands the failure
+ * inside `scanner.scan` and AFTER the remote cwd pre-pass has already been paid.
+ */
+describe("the tick's numbers when the ingest throws", () => {
+  let fdir: string;
+  let fstore: SqliteStore;
+  let text = "";
+
+  beforeAll(async () => {
+    fdir = mkdtempSync(join(tmpdir(), "claude-usage-tickthrow-"));
+    fstore = new SqliteStore(join(fdir, "throw.db"), { host: "test-host" });
+    const remoteRoot = join(fdir, "remote", "macpro");
+    for (let i = 0; i < 120; i++) {
+      const f = join(remoteRoot, `p${i}`, "a.jsonl");
+      mkdirSync(join(f, ".."), { recursive: true });
+      writeFileSync(
+        f,
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-09-01T10:00:00.000Z",
+          cwd: "/Users/pro/app",
+          sessionId: `throw-sess-${i}`,
+          requestId: `req_X${i}`,
+          message: {
+            id: `X${i}`,
+            model: "claude-opus-4-8",
+            usage: { input_tokens: 10, output_tokens: 2 },
+          },
+        }) + "\n",
+      );
+    }
+    // Bound to the real store, so everything the server does with it — opening
+    // the search index on `db.filename` included — still works; only the row
+    // sink throws, and only after the pre-pass has run.
+    const throwing = new Proxy(fstore, {
+      get(t, p) {
+        if (p === "upsert") {
+          return () => {
+            throw new Error("row sink refused (fixture)");
+          };
+        }
+        const v = Reflect.get(t, p, t);
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
+    const srv = await startServer({
+      store: throwing,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
+      rateLimitsDir: join(fdir, "no-ratelimits"),
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    text = await (await fetch(`http://127.0.0.1:${srv.port}/metrics`)).text();
+    srv.stop();
+  });
+
+  afterAll(() => {
+    fstore.close();
+    rmSync(fdir, { recursive: true, force: true });
+  });
+
+  test("a pass that throws LATER still reports what its pre-pass cost", () => {
+    // The seam fires in a `finally`, so the number survives the throw — which is
+    // what the tick's own comment claims and what makes the pre-pass readable on
+    // exactly the ticks that are slow enough to fail.
+    const prepass = Number(
+      /^claudeusage_tick_stage_seconds\{stage="prepass"\} (\S+)$/m.exec(text)![1],
+    );
+    expect(prepass).toBeGreaterThan(0);
+  });
+
+  test("the failed pass is counted, and attributed to `scan`", () => {
+    expect(text).toContain("claudeusage_ingest_errors_total 1");
+    const scan = Number(
+      /^claudeusage_tick_stage_seconds\{stage="scan"\} (\S+)$/m.exec(text)![1],
+    );
+    expect(scan).toBeGreaterThan(0);
+  });
+
+  test("`ingest_duration_seconds` keeps the last GOOD tick, so it has no sample here", () => {
+    // The one place `prepass + scan` and `ingest_duration_seconds` are NOT the
+    // same number, and it is deliberate: the duration is the successful pass's,
+    // paired with `ingest_last_success_timestamp_seconds`, while the stages are
+    // always this tick's. Every tick of this server threw, so there is no good
+    // reading to hold and the sample is absent rather than 0.
+    expect(text).not.toMatch(/^claudeusage_ingest_duration_seconds \S+$/m);
+    expect(text).toContain("# TYPE claudeusage_ingest_duration_seconds gauge");
+  });
+});
+
+/**
+ * `{stage: ms}` / one gauge in ms, for the two throwing fixtures below. Same
+ * conversion the timing describe above uses and for the same reason: the wire
+ * carries seconds and the tick measures in whole milliseconds.
+ */
+const stageMs = (text: string): Record<string, number> =>
+  Object.fromEntries(
+    [...text.matchAll(/^claudeusage_tick_stage_seconds\{stage="(\w+)"\} (\S+)$/gm)].map(
+      (m) => [m[1]!, Number(m[2]) * 1000],
+    ),
+  );
+const oneGauge = (text: string, re: RegExp): number | null => {
+  const m = re.exec(text);
+  return m ? Number(m[1]) : null;
+};
+const errorsOf = (text: string): number =>
+  Number(/^claudeusage_ingest_errors_total (\d+)$/m.exec(text)![1]);
+
+/**
+ * A tick whose INGEST CALLBACK throws — `opts.onIngest`, which on the deployed
+ * server is `serveIngestLogger` and whose `countByProvider` is a SQLite
+ * `COUNT(*)` over every message row (measured 11.0-17.4 ms read-only over
+ * 451,443 rows, four fresh processes, 2026-09-05). It can fail under lock or IO.
+ *
+ * The defect this pins, found by the fix round 1 verify pass: the two
+ * `ingestStats` fields were written BEFORE the callback, so a persistent
+ * callback failure counted `ingest_errors_total` up while
+ * `ingest_last_success_timestamp_seconds` still read THIS tick — the
+ * `time() - last_success` alert those two exist for stayed green through it.
+ * The catch then recomputed `scan` as the whole wall clock since the pass
+ * started, charging the callback to the scan and undoing round 1's own fix.
+ *
+ * TWO TICKS, because "unchanged from the last good tick" is not a property one
+ * scrape has: tick 1 succeeds, tick 2 burns and throws inside the callback.
+ */
+describe("the tick's numbers when the ingest CALLBACK throws", () => {
+  /**
+   * Burnt inside `onIngest` before it throws. Large against everything else this
+   * fixture's second tick does (an unmoved 120-file tree, tens of ms at most),
+   * so it discriminates `warm` charging the failed callback from `scan` doing
+   * it, rather than merely reading non-zero.
+   */
+  const CALLBACK_BURN_MS = 400;
+  let cdir: string;
+  let cstore: SqliteStore;
+  let tick1 = "";
+  let tick2 = "";
+
+  beforeAll(async () => {
+    cdir = mkdtempSync(join(tmpdir(), "claude-usage-cbthrow-"));
+    cstore = new SqliteStore(join(cdir, "cb.db"), { host: "test-host" });
+    const remoteRoot = join(cdir, "remote", "macpro");
+    for (let i = 0; i < 120; i++) {
+      const f = join(remoteRoot, `p${i}`, "a.jsonl");
+      mkdirSync(join(f, ".."), { recursive: true });
+      writeFileSync(
+        f,
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-09-01T10:00:00.000Z",
+          cwd: "/Users/pro/app",
+          sessionId: `cb-sess-${i}`,
+          requestId: `req_C${i}`,
+          message: {
+            id: `C${i}`,
+            model: "claude-opus-4-8",
+            usage: { input_tokens: 10, output_tokens: 2 },
+          },
+        }) + "\n",
+      );
+    }
+    let calls = 0;
+    const srv = await startServer({
+      store: cstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
+      rateLimitsDir: join(cdir, "no-ratelimits"),
+      heartbeatPath: null,
+      // 1.2 s, not the 0.5 s the timing fixture uses: `last_success` is exported
+      // as WHOLE SECONDS (`Math.floor(ms / 1000)`), so two ticks less than a
+      // second apart can share a value and "unchanged" would hold by accident.
+      // Any gap over 1,000 ms cannot.
+      intervalMinutes: 0.02,
+      onIngest: () => {
+        // Synchronously, and never on the first tick: the invariant under test is
+        // "unchanged from the LAST GOOD tick", which needs a good tick to exist.
+        if (++calls === 1) return;
+        const until = Date.now() + CALLBACK_BURN_MS;
+        while (Date.now() < until) {
+          /* spin */
+        }
+        throw new Error("ingest logger refused (fixture)");
+      },
+    });
+    const cbase = `http://127.0.0.1:${srv.port}`;
+    tick1 = await (await fetch(cbase + "/metrics")).text();
+    // One timer fire (1,200 ms), scraped with ~600 ms of margin before the next.
+    await new Promise((r) => setTimeout(r, 1800));
+    tick2 = await (await fetch(cbase + "/metrics")).text();
+    srv.stop();
+  });
+
+  afterAll(() => {
+    cstore.close();
+    rmSync(cdir, { recursive: true, force: true });
+  });
+
+  test("the first tick is a clean one, so there is a good reading to hold", () => {
+    // Not decoration: every assertion below compares tick 2 against these, and
+    // "unchanged" over a pair of nulls would hold for the wrong reason.
+    expect(errorsOf(tick1)).toBe(0);
+    expect(
+      oneGauge(tick1, /^claudeusage_ingest_last_success_timestamp_seconds (\S+)$/m),
+    ).not.toBeNull();
+    expect(oneGauge(tick1, /^claudeusage_ingest_duration_seconds (\S+)$/m)).not.toBeNull();
+  });
+
+  test("a throwing callback leaves `last_success` where the last GOOD tick put it", () => {
+    // The whole point of the pair: an alert is `time() - last_success`, and a
+    // persistent callback failure must age it. It did not.
+    expect(errorsOf(tick2)).toBeGreaterThanOrEqual(1);
+    const re = /^claudeusage_ingest_last_success_timestamp_seconds (\S+)$/m;
+    expect(oneGauge(tick2, re)).toBe(oneGauge(tick1, re)!);
+    // ...and the duration travels with it, which is the pairing the HELP string
+    // and `docs/otel-grafana.md` promise: it is the duration of the pass that
+    // timestamp names, so it cannot move on a tick the timestamp did not.
+    const dre = /^claudeusage_ingest_duration_seconds (\S+)$/m;
+    expect(oneGauge(tick2, dre)).toBe(oneGauge(tick1, dre)!);
+  });
+
+  test("the failed callback is charged to `warm`, and never back onto `scan`", () => {
+    const stages = stageMs(tick2);
+    // Where the callback runs: the `warm` clock opens before the call, so the
+    // burn lands in `warm` whether the call returns or throws.
+    expect(stages.warm).toBeGreaterThanOrEqual(CALLBACK_BURN_MS);
+    // And NOT in `scan`: the scan's own clock stopped before the callback, and
+    // the catch must not re-measure it from the top of the pass. Tick 2 re-reads
+    // an unmoved 120-file tree, so its real scan is tens of ms at most.
+    expect(stages.scan).toBeLessThan(CALLBACK_BURN_MS);
+    // ...and the four still FIT INSIDE the tick, which is what pins where the
+    // warm clock opened rather than only that it caught the burn. A `warm` left
+    // at the top of the tick also reads ≥ the burn — and double-counts the scan,
+    // so the stages overrun the gauge they attribute.
+    const summed = Object.values(stages).reduce((a, b) => a + b, 0);
+    const tick = Number(
+      /^claudeusage_tick_duration_seconds\{phase="steady"\} (\S+)$/m.exec(tick2)![1],
+    ) * 1000;
+    expect(summed).toBeLessThanOrEqual(tick + 1);
+  });
+});
+
+/**
+ * A tick whose ingest throws BEFORE the pre-pass seam — `runIngest`'s first
+ * statement is `const before = store.count()`, which sits OUTSIDE its
+ * `try`/`finally`, so a throw there never reaches `onPrepassMs` and nothing
+ * writes `prepass` for that tick.
+ *
+ * This is the path the fix round 1 comment's enumeration missed when it claimed
+ * every stage is written on every path. The per-tick resets are what make the
+ * unwritten stage report 0 rather than the last tick's value, and this fixture
+ * is where deleting them is observable — the whole rest of the suite stays green
+ * without them.
+ */
+describe("a tick that threw BEFORE the pre-pass seam", () => {
+  let pdir: string;
+  let pstore: SqliteStore;
+  let tick1 = "";
+  let tick2 = "";
+
+  beforeAll(async () => {
+    pdir = mkdtempSync(join(tmpdir(), "claude-usage-prepassthrow-"));
+    pstore = new SqliteStore(join(pdir, "prepass.db"), { host: "test-host" });
+    const remoteRoot = join(pdir, "remote", "macpro");
+    for (let i = 0; i < 200; i++) {
+      const f = join(remoteRoot, `p${i}`, "a.jsonl");
+      mkdirSync(join(f, ".."), { recursive: true });
+      writeFileSync(
+        f,
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-09-01T10:00:00.000Z",
+          cwd: "/Users/pro/app",
+          sessionId: `pp-sess-${i}`,
+          requestId: `req_P${i}`,
+          message: {
+            id: `P${i}`,
+            model: "claude-opus-4-8",
+            usage: { input_tokens: 10, output_tokens: 2 },
+          },
+        }) + "\n",
+      );
+    }
+    // Flipped between the two scrapes rather than counted: `store.count()` is
+    // called twice per pass, and a call index would pin the fixture to that
+    // number instead of to the property.
+    let refuseCount = false;
+    const throwing = new Proxy(pstore, {
+      get(t, p) {
+        if (p === "count") {
+          return () => {
+            if (refuseCount) throw new Error("count refused (fixture)");
+            return t.count();
+          };
+        }
+        const v = Reflect.get(t, p, t);
+        return typeof v === "function" ? v.bind(t) : v;
+      },
+    });
+    const srv = await startServer({
+      store: throwing,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
+      rateLimitsDir: join(pdir, "no-ratelimits"),
+      heartbeatPath: null,
+      intervalMinutes: 1 / 120,
+    });
+    const pbase = `http://127.0.0.1:${srv.port}`;
+    tick1 = await (await fetch(pbase + "/metrics")).text();
+    refuseCount = true;
+    await new Promise((r) => setTimeout(r, 900));
+    tick2 = await (await fetch(pbase + "/metrics")).text();
+    srv.stop();
+  });
+
+  afterAll(() => {
+    pstore.close();
+    rmSync(pdir, { recursive: true, force: true });
+  });
+
+  test("`prepass` reports 0, not last tick's value", () => {
+    // Tick 1 paid a real pre-pass over the 200-file remote root, so there IS a
+    // stale reading to leak — without which this assertion would hold on a pair
+    // of zeroes and pin nothing.
+    expect(stageMs(tick1).prepass).toBeGreaterThan(0);
+    expect(errorsOf(tick1)).toBe(0);
+    // Tick 2 threw at `store.count()`, upstream of the `try` whose `finally`
+    // reports the pre-pass. Nothing called `onPrepassMs`; the per-tick reset is
+    // the only writer of this stage on this path.
+    expect(errorsOf(tick2)).toBeGreaterThanOrEqual(1);
+    expect(stageMs(tick2).prepass).toBe(0);
   });
 });
 
@@ -6479,6 +7054,105 @@ describe("POST /api/event", () => {
     expect(r.headers.get("allow")).toBe("POST");
   });
 
+  test("a real flood raises claudeusage_events_shed_total under the event's own name", async () => {
+    // The counter is written at the ONE site that knows what was dropped — the
+    // shed return in this route — and read by `/metrics` off the same route
+    // table. Nothing short of a real flood through the real ingress exercises
+    // that pair; a unit test on the bucket would count exempt overruns as
+    // drops, which is exactly why the count does not live there.
+    const shedCount = async (event: string): Promise<number> => {
+      const text = await (await fetch(lbase + "/metrics")).text();
+      const m = new RegExp(
+        `^claudeusage_events_shed_total\\{event="${event}"\\} (\\d+)$`,
+        "m",
+      ).exec(text);
+      return m ? Number(m[1]) : 0;
+    };
+    const before = await shedCount("PreToolUse");
+
+    // Its own host, so the bucket starts full whatever the tests above spent,
+    // and CONCURRENT, so the 20/s refill cannot outpace the burst allowance of
+    // 40 the way a serial loop's round trips would.
+    const flood = await Promise.all(
+      Array.from({ length: 90 }, (_, i) =>
+        post(
+          "/api/event",
+          evBody({
+            host: "flood-host",
+            sessionId: `ev-flood-${i}`,
+            event: "PreToolUse",
+            toolName: "Bash",
+            toolUseId: `tu-flood-${i}`,
+          }),
+        ).then((r) => r.json()),
+      ),
+    );
+    const shed = flood.filter((b: any) => b.outcome === "shed").length;
+    // `PreToolUse` is NOT on `EVENT_SHED_EXEMPT`, so a flood of it is sheddable
+    // by design — if this ever stops shedding, the test is measuring nothing.
+    expect(shed).toBeGreaterThan(0);
+    // The DELTA, not the absolute: the counter is process-lifetime and this
+    // suite's server is shared with every test above it.
+    expect((await shedCount("PreToolUse")) - before).toBe(shed);
+    // Counted under the event that was dropped, and only that one.
+    expect(await shedCount("UserPromptSubmit")).toBe(0);
+  });
+
+  test("an EXEMPT event flooded past capacity is served, and never counted as shed", async () => {
+    // The other half of "counted at the site that knows what was dropped": a
+    // counter taken inside the bucket would score every exempt event that
+    // OVERRAN the ceiling — and was then served in full — as a drop, which is
+    // an alert about a data loss that did not happen. Both exempt paths are
+    // exercised: the ordinary one through the shed site, and `Reaped`, which
+    // takes its token in its own branch above it.
+    const shedCount = async (event: string): Promise<number> => {
+      const text = await (await fetch(lbase + "/metrics")).text();
+      const m = new RegExp(
+        `^claudeusage_events_shed_total\\{event="${event}"\\} (\\d+)$`,
+        "m",
+      ).exec(text);
+      return m ? Number(m[1]) : 0;
+    };
+    const fire = (event: string, i: number) =>
+      post(
+        "/api/event",
+        evBody({
+          host: "exempt-host",
+          sessionId: `ev-exempt-${i}`,
+          event,
+          ...(event === "PreToolUse" ? { toolName: "Bash", toolUseId: `tu-ex-${i}` } : {}),
+        }),
+      ).then((r) => r.json());
+
+    // Sessions the server KNOWS, minted before the ceiling is drained: the
+    // reaper's branch takes its exempt token only for a session it has heard of,
+    // and answers `unknown` before touching the bucket otherwise.
+    const born = await Promise.all(Array.from({ length: 5 }, (_, i) => fire("UserPromptSubmit", i)));
+    expect(born.filter((b: any) => b.outcome === "shed")).toEqual([]);
+
+    // Its own host, drained with a SHEDDABLE event so the ceiling is genuinely
+    // over capacity when the exempt floods arrive — without that this test would
+    // only prove that 40 events fit in a bucket of 40.
+    const drain = await Promise.all(
+      Array.from({ length: 90 }, (_, i) => fire("PreToolUse", i + 100)),
+    );
+    expect(drain.filter((b: any) => b.outcome === "shed").length).toBeGreaterThan(0);
+
+    const stops = await Promise.all(
+      Array.from({ length: 40 }, (_, i) => fire("Stop", i + 100)),
+    );
+    // Not one of them was dropped — `Stop` is on `EVENT_SHED_EXEMPT` — so the
+    // counter has nothing to say about it.
+    expect(stops.filter((b: any) => b.outcome === "shed")).toEqual([]);
+    expect(await shedCount("Stop")).toBe(0);
+
+    // ...and the five known sessions reaped through the bucket, still over
+    // capacity: `Reaped` takes a token it is always given, and is never counted.
+    const reaps = await Promise.all(Array.from({ length: 5 }, (_, i) => fire("Reaped", i)));
+    expect(reaps.map((b: any) => b.outcome)).toEqual(Array(5).fill("accepted"));
+    expect(await shedCount("Reaped")).toBe(0);
+  });
+
   test("THE ACCEPTANCE TEST, server-side: working on submit, working through a long tool call, idle on Stop", async () => {
     const sid = "ev-acceptance";
     await post("/api/event", evBody({ sessionId: sid, event: "UserPromptSubmit" }));
@@ -7882,8 +8556,13 @@ describe("the [plans] tick line", () => {
     planCount: 178,
     attributedCount: 279,
     rowCount: 178,
-    indexMs: 90,
-    rollupMs: 370,
+    // Today's measured steady state on the deployed server, and inside the
+    // 2026-09-05 budgets by construction: p50 221 / 670 ms over the last 1,440
+    // `[plans]` ticks. These moved with the budgets — at 90 / 370 the "quiet"
+    // case was a pair the server had stopped producing, so it could not have
+    // caught a budget set below the steady state.
+    indexMs: 221,
+    rollupMs: 670,
     rollupError: null as string | null,
     boot: false,
   };
@@ -7893,35 +8572,70 @@ describe("the [plans] tick line", () => {
     expect(planTickLine(state, counts)).toBeNull();
     // ...and it does print the first time it sees these counts.
     expect(planTickLine(state, "")?.line).toBe(
-      "[plans] 178 plans, 279 sessions attributed, 178 rows (index 90 ms, rollup 370 ms)",
+      "[plans] 178 plans, 279 sessions attributed, 178 rows (index 221 ms, rollup 670 ms)",
     );
   });
 
   test("the line names WHICH term went over, and against which budget", () => {
-    // The defect: one constant (the ROLLUP's 500 ms) was applied to both terms,
-    // so a 750 ms index refresh — 8× its own ~90 ms steady state — printed
-    // "index 750 ms, rollup 371 ms, OVER the 500 ms budget", blaming a budget
-    // the rollup was comfortably inside.
-    const line = planTickLine({ ...state, indexMs: 750, rollupMs: 371 }, counts)!.line;
+    // The defect: one constant (the ROLLUP's, then 500 ms) was applied to both
+    // terms, so a 750 ms index refresh — 8× its own ~90 ms steady state at the
+    // time — printed "index 750 ms, rollup 371 ms, OVER the 500 ms budget",
+    // blaming a budget the rollup was comfortably inside. The pair below is the
+    // same shape re-picked against the 1,100 / 1,450 budgets: an index over its
+    // own, a rollup inside its own.
+    const line = planTickLine({ ...state, indexMs: 1200, rollupMs: 700 }, counts)!.line;
     expect(line).toContain(`index over its ${PLAN_INDEX_BUDGET_MS} ms budget`);
     expect(line).not.toContain(`${PLAN_ROLLUP_BUDGET_MS} ms budget`);
-    const both = planTickLine({ ...state, indexMs: 750, rollupMs: 900 }, counts)!.line;
+    const both = planTickLine({ ...state, indexMs: 1200, rollupMs: 1500 }, counts)!.line;
     expect(both).toContain(`index over its ${PLAN_INDEX_BUDGET_MS} ms budget`);
     expect(both).toContain(`rollup over its ${PLAN_ROLLUP_BUDGET_MS} ms budget`);
   });
 
   test("the BOOT tick's cold build is not reported as an overrun", () => {
-    // The first refresh in a process parses all 178 plan files against an empty
-    // mtime cache and a cold page cache — measured 905 ms (index) and 1.4 s
-    // (rollup) on the production corpus, documented as expected. The line still
-    // prints, via the counts-changed path; it just does not cry budget.
-    const boot = planTickLine({ ...state, indexMs: 905, rollupMs: 1424, boot: true }, "")!;
-    expect(boot.line).toContain("index 905 ms, rollup 1424 ms");
+    // A REAL boot pair off the deployed server's log — index 10,851 ms, rollup
+    // 2,294 ms — the worst first-refresh-in-a-process on this corpus: every plan
+    // file parsed against an empty mtime cache and a cold page cache. The line
+    // still prints, via the counts-changed path; it just does not cry budget.
+    //
+    // RE-PICKED IN FIX ROUND 2, and the previous pick is why this comment names
+    // the method. `10396 / 1054` was the first `[plans]` line AFTER the startup
+    // banner, which is the process's SECOND tick: the boot line prints
+    // synchronously inside `startServer`, and `main.ts` prints the banner only
+    // once `startServer` has returned, so a boot line is the LAST `[plans]` line
+    // BEFORE the banner. Discriminator, checked over the whole log: a boot line
+    // can never carry a budget note (`planTickLine` suppresses both on `s.boot`,
+    // pinned below), and 0 of the 75 lines the before-the-banner rule selects
+    // carry one against 61 of the 76 the after-the-banner rule does.
+    const boot = planTickLine({ ...state, indexMs: 10851, rollupMs: 2294, boot: true }, "")!;
+    expect(boot.line).toContain("index 10851 ms, rollup 2294 ms");
     expect(boot.line).not.toContain("budget");
-    // A later tick at the same cost is a real overrun and says so.
-    expect(planTickLine({ ...state, indexMs: 905, rollupMs: 1424 }, boot.counts)!.line).toContain(
-      "budget",
-    );
+    // A later tick at the same cost is a real overrun and says so — on BOTH
+    // halves, which the old pick's 1,054 ms rollup could not show and needed a
+    // constructed pair beside it for. This one is measured and crosses both.
+    const later = planTickLine(
+      { ...state, indexMs: 10851, rollupMs: 2294 },
+      boot.counts,
+    )!.line;
+    expect(later).toContain(`index over its ${PLAN_INDEX_BUDGET_MS} ms budget`);
+    expect(later).toContain(`rollup over its ${PLAN_ROLLUP_BUDGET_MS} ms budget`);
+  });
+
+  test("no boot line can carry a budget note, whatever the two terms cost", () => {
+    // THE DISCRIMINATOR the boot distribution in `planlive.ts` is measured with,
+    // pinned as a property rather than left as an observation about one log: a
+    // line with a budget note in it is not a boot line, so the note's absence is
+    // what identifies the 75. The pairs are the real ones — the worst, the
+    // next-worst, the median and the two fastest of the 75.
+    for (const [indexMs, rollupMs] of [
+      [10851, 2294],
+      [3364, 2085],
+      [165, 447],
+      [105, 379],
+      [104, 405],
+    ] as const) {
+      const line = planTickLine({ ...state, indexMs, rollupMs, boot: true }, "")!.line;
+      expect([indexMs, line.includes("budget")]).toEqual([indexMs, false]);
+    }
   });
 
   test("a FAILED refresh always prints, however still the counts are", () => {

@@ -1,5 +1,6 @@
 import { expect, test, describe } from "bun:test";
 import { renderMetrics, type OpsMetricsInput } from "../src/metrics";
+import { EVENT_SHED_EXEMPT, HOOK_EVENTS, REAPER_EVENT } from "../src/events";
 import type { MetricsRow } from "../src/store";
 
 function mrow(over: Partial<MetricsRow> = {}): MetricsRow {
@@ -130,6 +131,17 @@ describe("renderMetrics pipeline-health series", () => {
       { host: "macpro", sec: 1_799_999_000 },
     ],
     remoteTransportByHost: [{ host: "macpro", sec: 1_799_999_500 }],
+    tickDurations: [
+      { phase: "boot", sec: 3.5 },
+      { phase: "steady", sec: 1.75 },
+    ],
+    tickStages: [
+      { stage: "prepass", sec: 0 },
+      { stage: "scan", sec: 0.42 },
+      { stage: "warm", sec: 0.3 },
+      { stage: "plans", sec: 0.9 },
+    ],
+    eventsShed: [{ event: "PreToolUse", count: 15 }],
     ...over,
   });
 
@@ -161,6 +173,9 @@ describe("renderMetrics pipeline-health series", () => {
       ingest: { lastSuccessSec: null, lastDurationSec: null, errorsTotal: 0 },
       lastMessageByHost: [],
       remoteTransportByHost: [],
+      tickDurations: [],
+      tickStages: [],
+      eventsShed: [],
     });
     // Headers declared, no sample lines under them.
     expect(text).toContain("# TYPE claudeusage_ingest_last_success_timestamp_seconds gauge");
@@ -176,5 +191,133 @@ describe("renderMetrics pipeline-health series", () => {
       lastMessageByHost: [{ host: 'we"ird', sec: 1 }],
     });
     expect(text).toContain('claudeusage_last_message_timestamp_seconds{host="we\\"ird"} 1');
+  });
+});
+
+// The three series PR2a adds. What is worth pinning here is not that the names
+// appear — it is that each VALUE lands under the right LABEL, because every one
+// of the three is a labelled series and a label swap is invisible in a scrape
+// until someone reads a boot cost as a steady state.
+describe("renderMetrics whole-tick and stage series", () => {
+  const ops = (over: Partial<OpsMetricsInput> = {}): OpsMetricsInput => ({
+    ingest: { lastSuccessSec: 1_800_000_000, lastDurationSec: 0.42, errorsTotal: 0 },
+    lastMessageByHost: [],
+    remoteTransportByHost: [],
+    tickDurations: [
+      { phase: "boot", sec: 3.5 },
+      { phase: "steady", sec: 1.75 },
+    ],
+    tickStages: [
+      { stage: "prepass", sec: 0 },
+      { stage: "scan", sec: 0.42 },
+      { stage: "warm", sec: 0.3 },
+      { stage: "plans", sec: 0.9 },
+    ],
+    eventsShed: [],
+    ...over,
+  });
+
+  test("each phase carries ITS OWN duration, under its own label", () => {
+    const text = renderMetrics([mrow()], undefined, ops());
+    // Written as an exact set rather than two `toContain`s: a render that
+    // emitted the steady value twice, or under both labels, passes containment
+    // checks and is exactly the confusion the `phase` label exists to remove.
+    expect(samples(text, "claudeusage_tick_duration_seconds")).toEqual([
+      ['{phase="boot"}', 3.5],
+      ['{phase="steady"}', 1.75],
+    ]);
+    expect(text).toContain("# TYPE claudeusage_tick_duration_seconds gauge");
+  });
+
+  test("the whole-tick gauge is BESIDE the scan-only one, not a rename of it", () => {
+    // The finding this PR exists to make visible: the two report the same tick
+    // and disagree by everything the scan number does not cover. Renaming
+    // `ingest_duration_seconds` would have re-pointed whatever already reads it,
+    // and hidden the gap instead of showing it.
+    const text = renderMetrics([mrow()], undefined, ops());
+    expect(samples(text, "claudeusage_ingest_duration_seconds")).toEqual([["", 0.42]]);
+    expect(samples(text, "claudeusage_tick_duration_seconds")).toHaveLength(2);
+  });
+
+  test("all four stages are emitted, each with its own value — a 0 included", () => {
+    const text = renderMetrics([mrow()], undefined, ops());
+    expect(samples(text, "claudeusage_tick_stage_seconds")).toEqual([
+      ['{stage="prepass"}', 0],
+      ['{stage="scan"}', 0.42],
+      ['{stage="warm"}', 0.3],
+      ['{stage="plans"}', 0.9],
+    ]);
+    expect(text).toContain("# TYPE claudeusage_tick_stage_seconds gauge");
+  });
+
+  test("a phase with no reading yet is omitted, and the headers still declare it", () => {
+    // The boot tick has not finished, so there is no `boot` sample — on the same
+    // rule as the timestamp gauges above. A placeholder 0 s would read as a
+    // genuine "the tick is instant".
+    const text = renderMetrics([mrow()], undefined, {
+      ...ops(),
+      tickDurations: [{ phase: "steady", sec: 1.75 }],
+    });
+    expect(samples(text, "claudeusage_tick_duration_seconds")).toEqual([
+      ['{phase="steady"}', 1.75],
+    ]);
+    expect(text).toContain("# TYPE claudeusage_tick_duration_seconds gauge");
+  });
+
+  test("phase and stage labels go through the same escaping as every other label", () => {
+    const text = renderMetrics([mrow()], undefined, {
+      ...ops(),
+      tickDurations: [{ phase: 'we"ird', sec: 1 }],
+      tickStages: [{ stage: 'we"ird', sec: 2 }],
+    });
+    expect(text).toContain('claudeusage_tick_duration_seconds{phase="we\\"ird"} 1');
+    expect(text).toContain('claudeusage_tick_stage_seconds{stage="we\\"ird"} 2');
+  });
+});
+
+describe("renderMetrics shed-event counter", () => {
+  const base = (eventsShed: OpsMetricsInput["eventsShed"]): OpsMetricsInput => ({
+    ingest: { lastSuccessSec: null, lastDurationSec: null, errorsTotal: 0 },
+    lastMessageByHost: [],
+    remoteTransportByHost: [],
+    tickDurations: [],
+    tickStages: [],
+    eventsShed,
+  });
+
+  test("one counter per event kind, each carrying its own count", () => {
+    const text = renderMetrics([mrow()], undefined, base([
+      { event: "PreToolUse", count: 15 },
+      { event: "PreCompact", count: 2 },
+    ]));
+    expect(samples(text, "claudeusage_events_shed_total")).toEqual([
+      ['{event="PreToolUse"}', 15],
+      ['{event="PreCompact"}', 2],
+    ]);
+    // A COUNTER, unlike the two gauges above: it only rises within a process and
+    // resets to 0 on restart, which is what `rate()` expects.
+    expect(text).toContain("# TYPE claudeusage_events_shed_total counter");
+  });
+
+  test("nothing shed yet declares the series and emits no sample", () => {
+    // Deliberately unlike `ingest_errors_total`, which is a single unlabelled
+    // counter and says 0. Here a sample per event kind would be three flat
+    // zeroes describing events that have never been dropped.
+    const text = renderMetrics([mrow()], undefined, base([]));
+    expect(text).toContain("# TYPE claudeusage_events_shed_total counter");
+    expect(samples(text, "claudeusage_events_shed_total")).toHaveLength(0);
+  });
+
+  test("the label vocabulary this counter can ever carry is THREE names", () => {
+    // The number quoted by the comment beside the render, and by the "no sample
+    // yet" rule above it. Every other name in the ingress vocabulary is on
+    // `EVENT_SHED_EXEMPT` and is served whatever the ceiling says, so it can
+    // never reach the shed site — the counter's cardinality is 3, not 11.
+    expect(HOOK_EVENTS.filter((e) => !EVENT_SHED_EXEMPT.has(e))).toEqual([
+      "PreToolUse",
+      "PreCompact",
+      "PostCompact",
+    ]);
+    expect(EVENT_SHED_EXEMPT.has(REAPER_EVENT)).toBe(true);
   });
 });
