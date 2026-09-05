@@ -295,7 +295,12 @@ export function resolveWindow(
       const sinceIso = monthStartInstant(now).toISOString();
       return { sinceIso, label: "weekly", bucketOriginIso: sinceIso };
     }
-    const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "sevenDay");
+    const snap = bestSnapshotFor(
+      readSnapshotsFrom(rateLimitsDirs),
+      nowSec,
+      "sevenDay",
+      weeklyWindowStartISO,
+    );
     return {
       sinceIso: weeklyWindowFor(snap, nowSec, weeklyWindowStartISO).weeklyStartIso,
       label: "weekly",
@@ -717,7 +722,7 @@ export function warmWindowHourly(
 ): void {
   try {
     const nowSec = Math.floor(now.getTime() / 1000);
-    const snap = bestSnapshotFor(readSnapshotsFrom(dirs), nowSec, "sevenDay");
+    const snap = bestSnapshotFor(readSnapshotsFrom(dirs), nowSec, "sevenDay", weeklyWindowStartISO);
     // NO SNAPSHOT, NO WARM-UP. Without `seven_day` there is no reported reset,
     // so `weeklyWindowFor` falls back to a TRAILING seven days — a window start
     // that moves with the clock, whose floored hour is therefore a different
@@ -1073,7 +1078,7 @@ export function buildLimits(
   // `bestSnapshotFor` for why one winner for both is not well-defined, and
   // `snapshotMeta` for what the card's meta line then says.
   const nowSec = Math.floor(now.getTime() / 1000);
-  const sources = bestSnapshots(readSnapshotsFrom(dirs), nowSec);
+  const sources = bestSnapshots(readSnapshotsFrom(dirs), nowSec, weeklyWindowStartISO);
   const fiveSrc = sources.fiveHour;
   const weekSrc = sources.sevenDay;
 

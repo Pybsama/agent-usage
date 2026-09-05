@@ -810,6 +810,88 @@ function fableCard(
  * weekly series, so it is covered by that fetch.) Issued together — they are
  * independent requests and the user is waiting on a click.
  */
+/**
+ * The weekly card's counter-reset line, in one of two shapes or none:
+ *
+ *   - a DROP the gauge record has seen and nobody has confirmed — "counter
+ *     dropped 58% → 1% 11h ago — a mid-window reset?" with a one-click
+ *     confirm. The record already opened a fresh run at the drop
+ *     (`recordGaugePoint`); until it is declared, every weekly figure still
+ *     counts the spend before it and the selector can hand the card a
+ *     pre-reset percentage from an idle host;
+ *   - a DECLARED reset — "counters reset 12h ago · the window starts there" —
+ *     so the reader knows why the weekly window is shorter than seven days.
+ *
+ * Nothing in the ordinary week. Rides as a `.limit-note` under the verdict,
+ * the same slot the pace notes take, and the confirm is a `.cal-btn` so the
+ * card's two controls look alike.
+ */
+function resetNotice(l: Limits): HTMLElement | null {
+  const r = l.weeklyReset;
+  if (!r) return null;
+  if (r.suggested) {
+    const sug = r.suggested;
+    const note = el(
+      "div",
+      { class: "limit-note reset-note" },
+      (sug.fromPct === null
+        ? `counter dropped to ${Math.round(sug.toPct)}% `
+        : `counter dropped ${Math.round(sug.fromPct)}% → ${Math.round(sug.toPct)}% `) +
+        `${formatRelative(sug.seenAt)} — a mid-window reset? `,
+    );
+    const btn = el("button", { class: "cal-btn", type: "button" }, "Mark reset");
+    btn.title =
+      `Restart the weekly window at ${new Date(sug.at).toLocaleString()} ` +
+      `(the last reading before the drop). Confirm against Claude Desktop first.`;
+    const err = el("span", { class: "cal-err" });
+    btn.onclick = async (ev) => {
+      ev.stopPropagation();
+      btn.disabled = true;
+      err.textContent = "";
+      try {
+        await submitReset(sug.at);
+      } catch (e) {
+        err.textContent = (e as Error).message;
+        btn.disabled = false;
+      }
+    };
+    note.append(btn, " ", err);
+    return note;
+  }
+  if (r.declared) {
+    return el(
+      "div",
+      { class: "limit-note reset-note" },
+      `counters reset ${formatRelative(r.declared.at)} · the window starts there`,
+    );
+  }
+  return null;
+}
+
+/**
+ * Declare the reset the card suggested (`resetNotice`). The instant is sent
+ * EXPLICITLY — the one the button's title showed — rather than left for the
+ * server to re-derive: a second drop landing between render and click would
+ * otherwise be confirmed under the first one's wording. The response is GET's
+ * whole limits payload — same as a calibration — and the weekly series is
+ * refetched because its window start has just moved. Simpler than
+ * `submitCalibration` on purpose: there is no draft to carry, and a second
+ * click while one is in flight is refused by the disabled button.
+ */
+async function submitReset(at: string): Promise<void> {
+  const r = await fetch("/api/limits/reset", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ at }),
+  });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((body as any)?.error ?? `HTTP ${r.status}`);
+  limits = body as Limits;
+  const wk = await getJSON<RecentModelSeries>(WEEKLY_SERIES_URL).catch(() => null);
+  if (wk) weeklySeries = wk;
+  void renderRoute();
+}
+
 async function submitCalibration(pct: number, submitId: number): Promise<void> {
   const r = await fetch("/api/limits/calibrate", {
     method: "POST",
@@ -1603,6 +1685,8 @@ export function renderLimits(
     weeklyChart?.node ?? null,
     weeklyChart ? whenLegend(weeklyChart.marks) : null,
   );
+  const reset = resetNotice(l);
+  if (reset) weeklyCard.append(reset);
   cards.append(
     windowCard(
       LIMIT_CARD_LABELS[0],

@@ -86,6 +86,7 @@ describe("backupStateFiles", () => {
   test("copies the irrecoverable JSON siblings INTO the backup dir, stamped", () => {
     writeFileSync(join(dir, "weekly-gauge.json"), '{"weeks":[]}');
     writeFileSync(join(dir, "fable-calibration.json"), '{"weeks":[1]}');
+    writeFileSync(join(dir, "weekly-reset.json"), '{"resets":[]}');
     const { written, failed } = backupStateFiles(db, dest, "2026-08-03-0905");
     expect(failed).toBe(0);
     // Full paths, not basenames: writing these next to the LIVE db instead of
@@ -93,6 +94,7 @@ describe("backupStateFiles", () => {
     expect(written).toEqual([
       join(outDir, "fable-calibration-2026-08-03-0905.json"),
       join(outDir, "weekly-gauge-2026-08-03-0905.json"),
+      join(outDir, "weekly-reset-2026-08-03-0905.json"),
     ]);
     expect(readFileSync(written[1]!, "utf8")).toBe('{"weeks":[]}');
     expect(existsSync(join(dir, "weekly-gauge-2026-08-03-0905.json"))).toBe(false);

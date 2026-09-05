@@ -245,9 +245,20 @@ export interface Limits {
     fiveHour: LimitWindow | null;
     sevenDay: LimitWindow | null;
   } | null;
+  /**
+   * Out-of-band weekly counter resets (`weeklyreset.ts`): the one declared for
+   * this window, and a drop the gauge record has seen that nobody has
+   * confirmed. Absent on a payload from an older server.
+   */
+  weeklyReset?: {
+    declared: { at: string; declaredAt: string } | null;
+    suggested: { at: string; seenAt: string; fromPct: number | null; toPct: number } | null;
+  };
   fable: {
     windowStart: string;
     alignedToLimit: boolean;
+    /** True when the window start is clamped past `resetsAt - 7d` by a declared reset. */
+    windowStartOverridden?: boolean;
     totalTokens: number;
     totalCostUSD: number;
     fableTokens: number;

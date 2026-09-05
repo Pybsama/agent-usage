@@ -9,7 +9,10 @@ import {
   bestSnapshots,
   frozenByAnchorWindow,
   predatesCurrentFiveHour,
+  FIVE_HOUR_SPAN_SECONDS,
+  SEVEN_DAY_SPAN_SECONDS,
 } from "../src/ratelimits";
+import { FIVE_HOUR_SECONDS, SEVEN_DAY_SECONDS } from "../src/limits";
 
 const SNAP = {
   ts: 1783260000,
@@ -466,6 +469,116 @@ describe("the selection steps are individually load-bearing", () => {
 // `compareWithin` is a total PREORDER, so payloads identical on every ordering
 // key tie and the first one seen wins. The winner supplies `host`,
 // `capturedAt`, `stale` and the model to the card.
+describe("step 3b (RESET PROVENANCE): a declared mid-window counter reset", () => {
+  // The 2026-09-05 shape, as measured on the production files: the counters
+  // restarted ~19:50Z the evening before; the mini rendered a live 10% inside
+  // a five-hour window that opened after the reset, while an idle macpro
+  // session kept re-rendering the pre-reset 48% — no five_hour (UNKNOWN), a
+  // fresh ts — for eleven hours. Same weekly resets_at on both.
+  const weekReset = 1_788_861_600; // 2026-09-08T10:00Z
+  const resetAt = "2026-09-04T19:49:48Z"; // 1_788_551_388
+  const now = 1_788_593_848; // 2026-09-05T07:37Z
+  const mk = (o: {
+    host: string;
+    t: number;
+    five?: { pct: number; resets: number };
+    week: { pct: number; resets?: number };
+  }) =>
+    parseSnapshot(
+      JSON.stringify({
+        ts: o.t,
+        host: o.host,
+        five_hour: o.five ? { used_percentage: o.five.pct, resets_at: o.five.resets } : undefined,
+        seven_day: { used_percentage: o.week.pct, resets_at: o.week.resets ?? weekReset },
+      }),
+    )!;
+  const mk5 = (o: { host: string; t: number; five: { pct: number; resets: number } }) =>
+    parseSnapshot(
+      JSON.stringify({
+        ts: o.t,
+        host: o.host,
+        five_hour: { used_percentage: o.five.pct, resets_at: o.five.resets },
+      }),
+    )!;
+  const mini = mk({ host: "mini", t: now - 60, five: { pct: 34, resets: 1_788_595_200 }, week: { pct: 10 } });
+  const macpro = mk({ host: "macpro", t: now - 30, week: { pct: 48 } });
+
+  test("without a declared reset the pre-reset 48% wins on advancement (the bug)", () => {
+    expect(bestSnapshotFor([mini, macpro], now, "sevenDay")!.host).toBe("macpro");
+  });
+
+  test("with it, a payload that provably postdates the reset beats one that cannot", () => {
+    expect(bestSnapshotFor([mini, macpro], now, "sevenDay", resetAt)!.host).toBe("mini");
+    expect(bestSnapshotFor([macpro, mini], now, "sevenDay", resetAt)!.host).toBe("mini");
+    // The reading itself, not just the host: the card shows the post-reset number.
+    expect(bestSnapshotFor([mini, macpro], now, "sevenDay", resetAt)!.sevenDay!.usedPercentage).toBe(10);
+  });
+
+  test("the proof is the five-hour window, and it must have OPENED after the reset", () => {
+    // Two hours after the reset, two live five-hour windows: one that opened
+    // an hour BEFORE the reset (a pre-reset render — 58% — still inside its
+    // window, so CURRENT and not touched by step 3) and one that opened after
+    // it. Only the second proves anything.
+    const r = Date.parse(resetAt) / 1000;
+    const now2 = r + 2 * 3600;
+    const straddling = mk({ host: "mini-old", t: now2 - 40, five: { pct: 90, resets: r + 4 * 3600 }, week: { pct: 58 } });
+    const proven = mk({ host: "mini-new", t: now2 - 50, five: { pct: 3, resets: r + 5 * 3600 + 900 }, week: { pct: 10 } });
+    expect(bestSnapshotFor([straddling, proven], now2, "sevenDay", resetAt)!.host).toBe("mini-new");
+    expect(bestSnapshotFor([proven, straddling], now2, "sevenDay", resetAt)!.host).toBe("mini-new");
+    // The grid grace is the boundary: 899 s short of it the window is not
+    // proof, and the pre-reset percentage wins on advancement as before.
+    const shy = mk({ host: "mini-shy", t: now2 - 50, five: { pct: 3, resets: r + 5 * 3600 + 899 }, week: { pct: 10 } });
+    expect(bestSnapshotFor([straddling, shy], now2, "sevenDay", resetAt)!.host).toBe("mini-old");
+  });
+
+  test("the step is NOT bounded in time: the fossil outlives any horizon", () => {
+    // Fix round 1 bounded the step at 24 h; the verify pass executed the
+    // measured shape past it and watched the fossil win again, the record take
+    // its 48, and the next live reading open a second false drop-run. Nothing
+    // reaps the fossil and its ts refreshes while idle, so the filter holds for
+    // as long as the reset sits inside the window.
+    const r = Date.parse(resetAt) / 1000;
+    for (const hours of [11, 25, 60]) {
+      const t = r + hours * 3600;
+      const fossil = mk({ host: "macpro", t: t - 30, week: { pct: 48 } });
+      // Below the fossil's 48% in every arm, or advancement alone would decide.
+      const live = mk({ host: "mini", t: t - 60, five: { pct: 3, resets: t + 3600 }, week: { pct: Math.min(5 + hours, 40) } });
+      expect(bestSnapshotFor([fossil, live], t, "sevenDay", resetAt)!.host).toBe("mini");
+    }
+  });
+
+  test("the five-hour window never reads the reset, even beside a weekly-less blob", () => {
+    const fiveOnly = mk5({ host: "five-only", t: now - 10, five: { pct: 60, resets: 1_788_595_200 } });
+    expect(bestSnapshotFor([mini, fiveOnly, macpro], now, "fiveHour", resetAt)!.host).toBe("five-only");
+  });
+
+  test("with no proof in the pool, nothing is dropped", () => {
+    const other = mk({ host: "other", t: now - 10, week: { pct: 12 } });
+    expect(bestSnapshotFor([other, macpro], now, "sevenDay", resetAt)!.host).toBe("macpro");
+  });
+
+  test("a reset outside this weekly window is not this window's business", () => {
+    // The July clamp still in the config: long before resets_at - 7d.
+    expect(bestSnapshotFor([mini, macpro], now, "sevenDay", "2026-07-15T14:40:00Z")!.host).toBe(
+      "macpro",
+    );
+    // ...and the five-hour window never reads it.
+    expect(bestSnapshotFor([mini, macpro], now, "fiveHour", resetAt)!.host).toBe("mini");
+  });
+
+  test("bestSnapshots threads it to the weekly window only", () => {
+    const both = bestSnapshots([mini, macpro], now, resetAt);
+    expect(both.sevenDay!.host).toBe("mini");
+    expect(both.fiveHour!.host).toBe("mini");
+    expect(bestSnapshots([mini, macpro], now).sevenDay!.host).toBe("macpro");
+  });
+
+  test("the spans are limits.ts's, spelled locally to avoid the import cycle", () => {
+    expect(SEVEN_DAY_SPAN_SECONDS).toBe(SEVEN_DAY_SECONDS);
+    expect(FIVE_HOUR_SPAN_SECONDS).toBe(FIVE_HOUR_SECONDS);
+  });
+});
+
 describe("the read is deterministic, so a tie cannot depend on directory layout", () => {
   test("two payloads alike but for their model resolve the same way", () => {
     const dir = mkdtempSync(join(tmpdir(), "claude-usage-tie-"));

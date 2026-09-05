@@ -102,13 +102,35 @@ export function emptyGaugeRecord(): WeeklyGaugeRecord {
  * forever, so every subsequent tick saw a drop and opened yet another run —
  * 1 440 a day at the deployed tick, in the one file nothing can rebuild.
  */
-function latestRun(weeks: WeeklyGaugeWeek[], windowStartISO: string): WeeklyGaugeWeek | null {
+export function latestRun(
+  weeks: readonly WeeklyGaugeWeek[],
+  windowStartISO: string,
+): WeeklyGaugeWeek | null {
   const target = Date.parse(windowStartISO) / 1000;
   let best: WeeklyGaugeWeek | null = null;
   let bestAt = "";
   for (const w of weeks) {
     const start = Date.parse(w.windowStart) / 1000;
-    if (Math.abs(start - target) > WINDOW_MATCH_TOLERANCE_SECONDS) continue;
+    // A run opened by a counter drop is based at the drop, not at the window
+    // start it nominally belongs to. Once that drop is DECLARED (weeklyreset.ts)
+    // the window start moves to the reset instant — days from the run's own
+    // key — so matching the key alone orphaned the run and opened a duplicate
+    // beside it on the next tick (measured: three runs for one window, the
+    // third with the orphan's spendBasis). The basis is the run's other name —
+    // but only INSIDE the run's own window: a drop within six hours of the
+    // rollover would otherwise answer to the NEXT window's start too, and that
+    // window's first run would be based hours before it began (fix round 1 of
+    // #190 shipped exactly that; caught by the verify pass).
+    const basis = Date.parse(w.spendBasis) / 1000;
+    // A hand-written run may carry no resetsAt (`recordGaugePoint` fills it
+    // in on the next append); its window still ends a week after it starts.
+    const resetsAt = w.resetsAt ? Date.parse(w.resetsAt) / 1000 : start + 7 * 86400;
+    const byKey = Math.abs(start - target) <= WINDOW_MATCH_TOLERANCE_SECONDS;
+    const byBasis =
+      Math.abs(basis - target) <= WINDOW_MATCH_TOLERANCE_SECONDS &&
+      target >= start &&
+      target < resetsAt;
+    if (!byKey && !byBasis) continue;
     // An empty run has no reading to be recent; it loses to any run that has
     // one, and to a later empty run only by position.
     const at = w.points.length ? w.points[w.points.length - 1]!.at : "";
@@ -417,7 +439,7 @@ export function sampleWeeklyGauge(
   // The WEEKLY-bearing selection, the same one `/api/limits` reads for that
   // card: the record and the gauge on screen must not disagree about the
   // account's percentage.
-  const snap = bestSnapshotFor(readSnapshotsFrom(dirs), nowSec, "sevenDay");
+  const snap = bestSnapshotFor(readSnapshotsFrom(dirs), nowSec, "sevenDay", weeklyWindowStartISO);
   if (!snap?.sevenDay) return null;
   if (snap.sevenDay.resetsAt <= nowSec) return null;
   // ...and not a payload `frozenByAnchorWindow` refuses. That is the rule this

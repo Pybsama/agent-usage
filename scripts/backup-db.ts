@@ -40,6 +40,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DEFAULT_CALIBRATION_PATH, DEFAULT_WEEKLY_GAUGE_PATH } from "../src/limits";
+import { DEFAULT_WEEKLY_RESET_PATH } from "../src/weeklyreset";
 import { Database } from "bun:sqlite";
 import { absPath, flagValue } from "./argv";
 
@@ -128,8 +129,9 @@ export function backupDb(db: string, dest: string): BackupResult {
 /**
  * The small JSON state files that live beside the DB. Neither can be rebuilt
  * from the transcripts the way `usage.db` can: `fable-calibration.json` holds
- * Desktop readings taken by hand, and `weekly-gauge.json` holds percentages the
- * status line reported once and overwrote (see `src/weeklygauge.ts`). The DB is
+ * Desktop readings taken by hand, `weekly-gauge.json` holds percentages the
+ * status line reported once and overwrote (see `src/weeklygauge.ts`), and
+ * `weekly-reset.json` holds counter resets an operator declared. The DB is
  * the thing this script exists for and the only thing that needs `VACUUM INTO`;
  * these ride along because a snapshot that captures only the REPRODUCIBLE half
  * of `data/` is a strange definition of backup.
@@ -138,7 +140,11 @@ export function backupDb(db: string, dest: string): BackupResult {
  * in one place and silently dropping it from every future backup in the other
  * is not a failure anyone would notice until they needed the backup.
  */
-const STATE_FILES = [DEFAULT_CALIBRATION_PATH, DEFAULT_WEEKLY_GAUGE_PATH].map((p) => basename(p));
+const STATE_FILES = [
+  DEFAULT_CALIBRATION_PATH,
+  DEFAULT_WEEKLY_GAUGE_PATH,
+  DEFAULT_WEEKLY_RESET_PATH,
+].map((p) => basename(p));
 
 /**
  * Copy each present state file next to `dest`, sharing its timestamp stamp:

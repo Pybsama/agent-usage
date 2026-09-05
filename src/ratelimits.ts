@@ -194,6 +194,55 @@ function hasCurrentFiveHour(s: RateLimitSnapshot, nowSec: number): boolean {
 }
 
 /**
+ * Window spans, spelled here rather than imported from `limits.ts` because that
+ * module imports THIS one; `test/ratelimits.test.ts` pins them equal.
+ */
+export const SEVEN_DAY_SPAN_SECONDS = 7 * 24 * 3600;
+export const FIVE_HOUR_SPAN_SECONDS = 5 * 3600;
+
+/** True when a declared reset falls inside this weekly window's span. */
+function resetInsideWindow(w: RateWindow, resetSec: number): boolean {
+  return w.resetsAt - SEVEN_DAY_SPAN_SECONDS < resetSec && resetSec < w.resetsAt;
+}
+
+/**
+ * True when the payload was provably produced AFTER `resetSec`: it carries a
+ * five-hour window, and that window began after the reset. The same tell
+ * `predatesCurrentFiveHour` reads, pointed the other way — the five_hour is the
+ * one part of a payload the API dates, so a window that opened after the reset
+ * proves the weekly reading beside it is a post-reset one. The grace absorbs
+ * the 5/10-minute grid `resets_at` is rounded onto (see docs/rate-limits.md),
+ * which can put the nominal start a few minutes after the true one.
+ *
+ * An absent five_hour is NOT neutral here, unlike in `predatesCurrentFiveHour`:
+ * it cannot prove, so while a peer proves, the payload is dropped — for as
+ * long as the declared reset sits inside the window. That is the point: both
+ * fossils on record (2026-09-01's 82%, 2026-09-05's 48%) were idle sessions
+ * re-rendering a cached reading with no five_hour — measured: the 82% blob is
+ * in docs/frozen-ratelimit-blobs.md; the 48% one was read off the macpro's
+ * live file on 2026-09-05 and is recorded only as prose in docs/rate-limits.md
+ * ("Out-of-band resets"), the file having since been overwritten. WHY they carried
+ * none is inferred, not measured: the status line reports the windows of the
+ * session's last API turn, so a session idle since its five-hour window rolled
+ * would have none to report, and the live macpro blob does carry one while
+ * that machine is in use. What the rule costs is a host that is genuinely
+ * ahead while reporting no five_hour; on the evidence above that host is not
+ * active, and an active one carries the window its last request was made in.
+ * If a live host is ever seen reporting none, this is the assumption to
+ * revisit. A time bound
+ * was tried instead (24 h, fix round 1 of #190) and refuted by execution: the
+ * fossil outlives any bound — nothing reaps it and its ts refreshes while
+ * idle — so at the bound the card jumped back to the pre-reset percentage and
+ * the gauge tick opened a second false drop-run.
+ */
+function producedAfter(s: RateLimitSnapshot, resetSec: number): boolean {
+  return (
+    !!s.fiveHour &&
+    s.fiveHour.resetsAt - FIVE_HOUR_SPAN_SECONDS - FROZEN_BLOB_GRACE_SECONDS >= resetSec
+  );
+}
+
+/**
  * THE PRE-PER-WINDOW FROZEN RULE, HELD DELIBERATELY UNCHANGED for the two
  * callers that still want a whole-payload judgement rather than a per-window
  * one: the weekly-gauge record's gate, and the badge's `stale` flag.
@@ -279,6 +328,11 @@ export interface WindowSnapshots {
  *      is no such evidence and nothing is dropped — which is the 2026-09-01
  *      incident: the true 95% was OLD and the 82% fossil was UNKNOWN, and
  *      demoting OLD there is precisely the bug round 2 shipped.
+ *   3b. RESET PROVENANCE (weekly only, with a declared reset in hand) — the
+ *      same shape again: if any candidate's five_hour window opened after the
+ *      declared reset, drop those whose did not, because after a reset the
+ *      highest weekly percentage is the pre-reset one. See `producedAfter` for
+ *      why an absent five_hour counts against a payload here and nowhere else.
  *   4. ADVANCEMENT — a later `resets_at` (a newer window) and then a higher
  *      percentage within the same window order two readings by when the API
  *      produced them, regardless of the ts stamped on the file. Capture ts and
@@ -290,6 +344,11 @@ export function bestSnapshotFor(
   snaps: RateLimitSnapshot[],
   nowSec: number,
   window: LimitWindowName,
+  /**
+   * A declared out-of-band counter reset (`weeklyreset.ts`, or the config's
+   * `weeklyWindowStartISO`): step 3b below. Read only for the weekly window.
+   */
+  resetAtISO?: string,
 ): RateLimitSnapshot | null {
   const bearing = snaps.filter((s) => s[window]);
   if (!bearing.length) return null;
@@ -299,9 +358,24 @@ export function bestSnapshotFor(
   const anyCurrent = pool.some((s) => hasCurrentFiveHour(s, nowSec));
   // Non-empty by construction: anything that set `anyCurrent` has
   // `resetsAt > nowSec` and so is never `predatesCurrentFiveHour`.
-  const candidates = anyCurrent
+  let candidates = anyCurrent
     ? pool.filter((s) => !predatesCurrentFiveHour(s, nowSec))
     : pool;
+  // 3b. RESET PROVENANCE — after a declared mid-window counter reset the
+  // advancement ordering below is exactly backwards for a while: the highest
+  // weekly percentage on disk is the PRE-reset number, and a payload carrying
+  // it is not necessarily OLD. Measured 2026-09-05: an idle macpro session kept
+  // re-rendering 48% (no five_hour, so UNKNOWN) with a fresh ts for eleven
+  // hours after the drop, and beat the mini's live 10% on advancement. Same
+  // filter shape as step 3: if any candidate provably postdates the reset,
+  // drop those that do not; with no such proof nothing is dropped.
+  const resetSec = window === "sevenDay" && resetAtISO ? Date.parse(resetAtISO) / 1000 : NaN;
+  if (Number.isFinite(resetSec)) {
+    const proven = candidates.filter(
+      (s) => !resetInsideWindow(s.sevenDay!, resetSec) || producedAfter(s, resetSec),
+    );
+    if (proven.length) candidates = proven;
+  }
   let best: RateLimitSnapshot | null = null;
   for (const s of candidates) {
     if (!best || compareWithin(window, s, best) > 0) best = s;
@@ -359,9 +433,11 @@ function compareWithin(
 export function bestSnapshots(
   snaps: RateLimitSnapshot[],
   nowSec: number,
+  /** See `bestSnapshotFor`; applies to the weekly window only. */
+  resetAtISO?: string,
 ): WindowSnapshots {
   return {
     fiveHour: bestSnapshotFor(snaps, nowSec, "fiveHour"),
-    sevenDay: bestSnapshotFor(snaps, nowSec, "sevenDay"),
+    sevenDay: bestSnapshotFor(snaps, nowSec, "sevenDay", resetAtISO),
   };
 }

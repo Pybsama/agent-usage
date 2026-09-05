@@ -1001,7 +1001,7 @@ worth stating together:
   it names the reset the reader is pacing against, and for that subscription the
   reset is the 1st of the month. Nothing on this page reads it.
 
-## Out-of-band resets (`weeklyWindowStartISO`)
+## Out-of-band resets (declared from the card, or `weeklyWindowStartISO`)
 
 Anthropic sometimes resets the account's usage counters **mid-window** — the
 percentages drop back toward 0 while `seven_day.resets_at` stays put. The weekly
@@ -1011,17 +1011,84 @@ weekly figure (the all-models total, its estimate, and the Fable gauge) reads
 high — potentially by a lot.
 
 The tell is a percentage that went **down** under an unchanged `resets_at`, which
-is otherwise impossible: within a window the meters only climb. Confirm against
-Desktop, then set the reset instant:
+is otherwise impossible: within a window the meters only climb. The gauge record
+(`src/weeklygauge.ts`) already treats that drop as a reset — it opens a fresh
+run based at the last pre-drop capture — and `src/weeklyreset.ts` reads that run
+back as a **suggestion**: the *Weekly · all models* card shows `counter dropped
+58% → 1% 2h ago — a mid-window reset?` with a **Mark reset** button. Confirm
+against Desktop, click, and the reset is **declared**: appended to
+`data/weekly-reset.json` (`{ "resets": [{ "at", "declaredAt", "resetsAt" }] }`)
+and applied on the next request, no restart. `POST /api/limits/reset` is the
+same action for scripts — an empty body declares the suggested instant, `{ "at":
+"<ISO, with a zone>" }` an explicit one after the derived window start (see [the
+JSON API](./api.md)). The button sends the instant it showed, not an empty
+body, so a second drop landing between render and click cannot be confirmed
+under the first one's wording. The most recently *declared* entry binds, so a
+correction is simply a newer declaration of the right instant. The instant declared is the run's `spendBasis` — the last
+capture before the drop — because that is what the record already measures the
+post-reset spend from, so declaring it makes the record's pairs and the window's
+spend agree on one origin.
+
+The declared instant and the config's `weeklyWindowStartISO` are ONE clamp
+(`effectiveWindowStartISO`: whichever is later binds), read by every weekly
+figure — the all-models total and estimate, the Fable gauge, the calibration
+window, the gauge record's tick, the hourly warm-up, the by-model series — so
+nothing downstream learns a second mechanism. Two consequences of the key
+moving: the gauge record's drop-run is found by its `spendBasis` as well as its
+`windowStart` (`latestRun`), so the tick keeps appending to it rather than
+opening a duplicate; and the window's **calibration points are not** — they are
+keyed by window start alone (±6 h, `findWeek`), and their `spentUSD` was
+measured from the old start, so a declaration more than six hours into the
+window starts a fresh calibration window (`fable.calibration` null, estimate on
+the config budget) until the first post-reset Desktop reading — while a reset
+inside those six hours keeps matching the old points, old basis and all. The
+config form is still there for a hand-set instant:
 
 ```json
 { "weeklyWindowStartISO": "2026-07-15T14:40:00Z" }
 ```
 
-It only ever moves the start **later** (`max(derived, override)`), so it can
-never widen the window and **self-expires**: once the next real rollover carries
-`resets_at − 7d` past it, it's a no-op and can be deleted. `/api/limits` reports
-`fable.windowStartOverridden` while it's actually clamping.
+Either form only ever moves the start **later** (`max(derived, override)`), so
+it can never widen the window and **self-expires**: once the next real rollover
+carries `resets_at − 7d` past it, it's a no-op (the file entry is kept as
+history; the config line can be deleted). `/api/limits` reports
+`fable.windowStartOverridden` while it's actually clamping, and
+`weeklyReset.declared` / `weeklyReset.suggested` say what is declared for this
+window and what the record has seen that nobody has confirmed.
+
+**The declared reset also steers the snapshot selector** (`bestSnapshotFor`
+step 3b, `src/ratelimits.ts`). After a reset the advancement ordering — a higher
+percentage within the same `resets_at` is the newer reading — is backwards for a
+while: the highest weekly figure on disk is the *pre-reset* one, and the host
+holding it is not necessarily OLD. Measured 2026-09-05: an idle macpro session
+kept re-rendering the pre-reset 48% with a fresh `ts` and no `five_hour` for
+eleven hours after the drop, and beat the mini's live 10% on advancement — so the
+card read 48%, and the gauge record's post-reset run took a 48 as its ninth
+point. With a reset in hand the selector applies the same filter shape as its
+provenance step: if any candidate's five-hour window provably **opened after**
+the reset (`resets_at − 5h − 15min ≥ reset`, the grace absorbing the 5/10-minute
+grid `resets_at` is rounded onto), candidates that cannot prove it are dropped;
+with no proof in the pool nothing is dropped. **A payload with no `five_hour`
+can never prove**, so while a peer proves it loses — for as long as the
+declared reset sits inside the window, which is the rest of it. That cost is
+taken on one measured fact and one inference. Measured: both fossils on record
+(2026-09-01's 82 % — the blob is in `frozen-ratelimit-blobs.md` — and
+2026-09-05's 48 %, read off the macpro's live file that morning: `ts`
+1788592312, no `five_hour`, `seven_day` 48 % against the 09-08 reset) were idle
+sessions re-rendering a cached reading with no `five_hour`. Inferred: that a
+session which has not spoken since its five-hour window rolled has no
+five-hour window to report, while an active one carries the window its last
+request was made in — consistent with the macpro's file carrying one whenever
+that machine is in use, and the assumption to revisit if a live host is ever
+seen reporting none. A 24 h bound was tried instead and refuted by execution:
+nothing reaps the fossil and its `ts` refreshes while idle, so at the bound the
+card jumped back to the pre-reset percentage, the gauge tick ingested it and
+the next live reading opened a second false drop-run. The reset instant the
+selector reads is the *effective* clamp — the config `weeklyWindowStartISO` or
+the declared reset, whichever is later. This is also why the reset is declared
+rather than auto-applied from the drop: the selector, the record and the
+window all move on it together, and a false drop (a selector flip onto a
+fossil — the 2026-09-01 shape) would move all three.
 
 > **Don't fix a post-reset gauge by bending the calibration.** Recalibrating
 > `fableWeeklyBudgetUSD` off a post-reset Desktop reading absorbs a *windowing*
@@ -1029,7 +1096,11 @@ never widen the window and **self-expires**: once the next real rollover carries
 > is badly wrong from the next rollover on. Same for `fableWeeklyOffsetUSD`,
 > which superficially appears to work: it models the origin of the `$`/`%` line,
 > not a counter reset. If the budget was calibrated correctly before the reset,
-> it is still correct after it — only the window moved.
+> it is still correct after it — only the window moved. (Measured 2026-09-05:
+> with no point yet in the window the calibration route refuses a reading under
+> 10 %, so that path failed closed; with an earlier point in the same window a
+> low post-reset reading IS accepted and bends the fit — declare the reset
+> first.)
 
 
 ## The per-week gauge record (`data/weekly-gauge.json`)

@@ -1254,6 +1254,12 @@ export const stylesheet = `
      on EVERY open — measured: .limit-top 23 -> 27, cards 313 -> 317. */
   .cal-err:empty { display: none; }
   .cal-err { flex-basis: 100%; text-align: right; }
+  /* The weekly card's counter-reset line (webclient.ts resetNotice): a note
+     with a confirm button in it, sized to the note's 11px rather than the
+     corner form's. No rule for the .cal-err beside it: the global .cal-err
+     declarations (flex-basis, text-align) are both inert on an inline span
+     inside a block .limit-note, so there is nothing to override. */
+  .reset-note .cal-btn { font-size: 11px; padding: 1px 6px; }
   /* The badge IS the opener on the estimate card (see fableCard), so it needs
      to answer a hover like one. The dashed border it already carries is what
      says "estimated"; brightening the text is the whole hover state. */
@@ -1703,7 +1709,7 @@ export const stylesheet = `
        :has() rather than a class on the note, because paceNotes builds that
        line in two different shapes and the pill is what both of them carry. */
     .limits-panel .limit-card:not([data-open]) .recent-legend,
-    .limits-panel .limit-card:not([data-open]) .limit-note:not(:has(.pace-pill))
+    .limits-panel .limit-card:not([data-open]) .limit-note:not(:has(.pace-pill)):not(.reset-note)
       { display: none; }
     /* The spark. .when carries its own height attribute and draws with
        preserveAspectRatio:none, so a CSS height just squashes the curve — which

@@ -153,6 +153,14 @@ describe("the phone layout (portrait, <= 560px)", () => {
     expect(missing).toEqual([]);
   });
 
+  test("the collapsed phone card keeps its counter-reset line", () => {
+    // The collapsed state hides every note but the verdict; the reset line is
+    // the other thing a reader must not have to open the card to see (the
+    // prompt to confirm a drop, and the reason the week looks short).
+    const body = phoneBlocks.join("\n");
+    expect(body).toMatch(/\.limit-note:not\(:has\(\.pace-pill\)\):not\(\.reset-note\)\s*\{\s*display:\s*none/);
+  });
+
   test("no nested @media widens the block back out", () => {
     // NOT a general "nothing escapes to desktop" check, which this cannot be:
     // a rule moved from inside the block to just after its closing brace is

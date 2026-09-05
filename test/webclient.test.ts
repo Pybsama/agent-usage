@@ -7392,6 +7392,53 @@ describe("quiet hours reach the charts from the payload", () => {
     ).length;
   const bands = (node: HTMLElement) => node.querySelectorAll(".series-dark").length;
 
+  test("the weekly card's counter-reset line: suggested, declared, absent", async () => {
+    const note = (l: Limits) =>
+      (client.renderLimits(l, series()) as HTMLElement).querySelector<HTMLElement>(".reset-note");
+    // An older server ships no block: no line at all.
+    expect(note(gatedLimits())).toBeNull();
+    const at = new Date(NOW - 12 * HOUR_).toISOString();
+    const seenAt = new Date(NOW - 11 * HOUR_).toISOString();
+    const suggested = gatedLimits();
+    suggested.weeklyReset = { declared: null, suggested: { at, seenAt, fromPct: 57.99, toPct: 1 } };
+    const s = note(suggested)!;
+    expect(s.textContent).toContain("counter dropped 58% → 1%");
+    expect(s.textContent).toContain("a mid-window reset?");
+    const btn = s.querySelector<HTMLButtonElement>("button.cal-btn")!;
+    expect(btn.textContent).toBe("Mark reset");
+    expect(btn.title).toContain(new Date(at).toLocaleString());
+    // Without a predecessor run the drop has no "from".
+    const orphan = gatedLimits();
+    orphan.weeklyReset = { declared: null, suggested: { at, seenAt, fromPct: null, toPct: 1 } };
+    expect(note(orphan)!.textContent).toContain("counter dropped to 1%");
+    // The click sends the instant the button showed, not an empty body: a
+    // second drop landing between render and click must not be confirmed
+    // under this one's wording.
+    const realFetch = globalThis.fetch;
+    const bodies: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/api/limits/reset")) {
+        bodies.push(String(init?.body));
+        return new Response(JSON.stringify(suggested), { status: 200 });
+      }
+      return realFetch(input, init);
+    }) as typeof globalThis.fetch;
+    try {
+      btn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(bodies).toEqual([JSON.stringify({ at })]);
+    // Declared: the line says so and carries no control.
+    const declared = gatedLimits();
+    declared.weeklyReset = { declared: { at, declaredAt: at }, suggested: null };
+    const dn = note(declared)!;
+    expect(dn.textContent).toContain("counters reset");
+    expect(dn.textContent).toContain("the window starts there");
+    expect(dn.querySelector("button")).toBeNull();
+  });
+
   test("the weekly card shades a gated window from `quietHours`", () => {
     const withRanges = client.renderLimits(gatedLimits([NIGHT]), series()) as HTMLElement;
     // The control is the SAME payload minus the field — which is what the card

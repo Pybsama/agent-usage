@@ -17,6 +17,7 @@ import {
   loadWeeklyGaugeRecord,
   parseWeeklyGaugeRecord,
   interpolateGaugePct,
+  latestRun,
   recordGaugePoint,
   sampleWeeklyGauge,
   saveWeeklyGaugeRecord,
@@ -319,6 +320,123 @@ function rig(tag: string, sevenDay: unknown, snapTsOffset = -60): Rig {
 }
 
 describe("sampleWeeklyGauge", () => {
+  test("declaring the drop keeps writing to the run that recorded it — no third run", () => {
+    // The 2026-09-05 shape: a run from the window start to 58%, then the run
+    // the drop opened, based at the last pre-drop capture. Declaring that
+    // instant moves the window start onto the basis; the tick must find the
+    // drop-run there and append, not open a duplicate beside it.
+    const resetsAtSec = Math.floor(Date.now() / 1000) + 86400;
+    const { store, snapDir, path, nowSec } = rig("wg-declare", {
+      used_percentage: 12,
+      resets_at: resetsAtSec,
+    });
+    const iso = (s: number) => new Date(s * 1000).toISOString();
+    const windowStart = iso(resetsAtSec - 7 * 86400);
+    const basis = iso(nowSec - 7200);
+    saveWeeklyGaugeRecord(path, {
+      weeks: [
+        { windowStart, resetsAt: iso(resetsAtSec), spendBasis: windowStart, points: [pt(basis, 58, 900)] },
+        { windowStart, resetsAt: iso(resetsAtSec), spendBasis: basis, points: [pt(iso(nowSec - 3600), 8, 40)] },
+      ],
+    });
+    store.upsert(row("m1", 1000, new Date((nowSec - 600) * 1000).toISOString()));
+    const held = loadWeeklyGaugeRecord(path);
+    const point = sampleWeeklyGauge(store, [snapDir], new Date(), held, path, basis);
+    expect(point!.pct).toBe(12);
+    const rec = loadWeeklyGaugeRecord(path);
+    expect(rec.weeks).toHaveLength(2);
+    expect(rec.weeks[1]!.points.map((p) => p.pct)).toEqual([8, 12]);
+    // ...and the one-decimal reading survives the key change for the same reason.
+    expect(interpolateGaugePct(rec, basis, 12, () => point!.spentUSD)).toBe(12);
+    store.close();
+  });
+
+  test("the basis match stays inside the run's own window across a rollover", () => {
+    // A drop 3 h before the weekly rollover: the drop-run's basis is within the
+    // ±6 h tolerance of the NEXT window's start. The new window's first run
+    // must still be based at its own start, not at a capture in the old one
+    // (fix round 1 of #190 shipped that; the verify pass caught it).
+    const nowSec = Math.floor(Date.now() / 1000);
+    const newStart = nowSec - 600;
+    const oldStart = newStart - 7 * 86400;
+    const iso = (s: number) => new Date(s * 1000).toISOString();
+    const rec: WeeklyGaugeRecord = {
+      weeks: [
+        { windowStart: iso(oldStart), resetsAt: iso(newStart), spendBasis: iso(oldStart), points: [pt(iso(newStart - 3 * 3600), 58, 900)] },
+        { windowStart: iso(oldStart), resetsAt: iso(newStart), spendBasis: iso(newStart - 3 * 3600), points: [pt(iso(newStart - 3600), 2, 30)] },
+      ],
+    };
+    // Inside its own window the basis names the drop-run...
+    expect(latestRun(rec.weeks, iso(newStart - 3 * 3600))!.spendBasis).toBe(iso(newStart - 3 * 3600));
+    // ...and across the rollover it does not.
+    const bases: string[] = [];
+    const point = recordGaugePoint(rec, iso(newStart), iso(newStart + 7 * 86400), { at: iso(nowSec), pct: 1 }, (b) => {
+      bases.push(b);
+      return 5;
+    });
+    expect(point).not.toBeNull();
+    expect(bases).toEqual([iso(newStart)]);
+    expect(rec.weeks).toHaveLength(3);
+    expect(rec.weeks[2]!.spendBasis).toBe(iso(newStart));
+  });
+
+  test("the basis match needs the run's own window: below its start, and a week long when resetsAt is unknown", () => {
+    const iso = (s: number) => new Date(s * 1000).toISOString();
+    const start = 1_788_000_000;
+    // A hand-edited run based well BEFORE its own window start (outside the
+    // key tolerance too): the basis must not answer to a target sitting there.
+    const early: WeeklyGaugeWeek = { windowStart: iso(start), resetsAt: iso(start + 7 * 86400), spendBasis: iso(start - 8 * 3600), points: [pt(iso(start + 60), 1, 0)] };
+    expect(latestRun([early], iso(start - 7 * 3600))).toBeNull();
+    // ...and with no resetsAt on file the window still ends a week after it
+    // starts, so a drop 3 h before the rollover does not reach the next window.
+    const drop: WeeklyGaugeWeek = { windowStart: iso(start), resetsAt: null, spendBasis: iso(start + 7 * 86400 - 3 * 3600), points: [pt(iso(start + 7 * 86400 - 3600), 2, 0)] };
+    expect(latestRun([drop], iso(start + 7 * 86400))).toBeNull();
+    expect(latestRun([drop], iso(start + 7 * 86400 - 3 * 3600))).toBe(drop);
+  });
+
+  test("a declared reset steers the tick to the host that provably postdates it", () => {
+    // The 2026-09-05 pair: the live mini (five-hour window opened after the
+    // reset, weekly 10%) beside an idle macpro re-rendering the pre-reset 48%
+    // with no five_hour. Without the override the tick records 48 — into the
+    // post-reset run, which is exactly how the production record was
+    // corrupted; with it, the 10.
+    const { store, snapDir, path, nowSec } = rig("wg-reset", {
+      used_percentage: 10,
+      resets_at: Math.floor(Date.now() / 1000) + 86400,
+    });
+    writeFileSync(
+      join(snapDir, "t.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "mini",
+        five_hour: { used_percentage: 3, resets_at: nowSec + 5 * 3600 },
+        seven_day: { used_percentage: 10, resets_at: nowSec + 86400 },
+      }),
+    );
+    writeFileSync(
+      join(snapDir, "idle.json"),
+      JSON.stringify({
+        ts: nowSec - 30,
+        host: "macpro",
+        seven_day: { used_percentage: 48, resets_at: nowSec + 86400 },
+      }),
+    );
+    store.upsert(row("m1", 1000, new Date((nowSec - 600) * 1000).toISOString()));
+    const resetAt = new Date((nowSec - 3600) * 1000).toISOString();
+    const point = sampleWeeklyGauge(store, [snapDir], new Date(), emptyGaugeRecord(), path, resetAt);
+    expect(point!.pct).toBe(10);
+    const run = loadWeeklyGaugeRecord(path).weeks[0]!;
+    expect(run.windowStart).toBe(resetAt);
+    expect(run.spendBasis).toBe(resetAt);
+    // The same pool with no reset declared records the 48 — the bug, pinned
+    // so the override's effect above is not mistaken for file order.
+    const bare = tmp("wg-reset-bare");
+    expect(
+      sampleWeeklyGauge(store, [snapDir], new Date(), emptyGaugeRecord(), join(bare, "w.json"))!.pct,
+    ).toBe(48);
+    store.close();
+  });
+
   test("records the reported pct against spend measured to the CAPTURE", () => {
     const { store, snapDir, path, nowSec } = rig("wg-sample", {
       used_percentage: 40,

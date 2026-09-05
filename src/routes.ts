@@ -155,6 +155,12 @@ import {
   saveCalibrationHistory,
 } from "./calibrate";
 import { interpolateGaugePct, type WeeklyGaugeRecord } from "./weeklygauge";
+import {
+  detectCounterReset,
+  latestDeclaredReset,
+  loadWeeklyResetHistory,
+  saveWeeklyResetHistory,
+} from "./weeklyreset";
 import { MERGE_CONFIRM_STALE_CAVEAT } from "./merge-confirm";
 import {
   buildPipelineLedger,
@@ -196,6 +202,19 @@ const METRICS_CACHE_MS = 60_000;
  * at it. Local-GUI-only, unlike the live ingresses, but the same door.
  */
 const CALIBRATE_MAX_BYTES = 1024;
+
+/**
+ * An ISO 8601 instant WITH a zone designator, as epoch seconds; null for
+ * anything else. `Date.parse` accepts a zone-less string and reads it as local
+ * time, which silently moves an instant by the host's offset; every reset
+ * instant the route accepts — from a client body or from the gauge record —
+ * goes through this and nothing else.
+ */
+export function parseZonedInstant(raw: unknown): number | null {
+  if (typeof raw !== "string" || !/(Z|[+-]\d\d:?\d\d)$/.test(raw)) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms / 1000 : null;
+}
 /**
  * Cap for `said.text` on `/api/live` — the main loop's own last line, which
  * replaces the tool tail as that row's narration.
@@ -436,7 +455,14 @@ export interface ServerContext {
   readonly opencodeDbPath?: string | null;
   readonly fableWeeklyBudgetUSD?: number;
   readonly fableWeeklyOffsetUSD?: number;
-  readonly weeklyWindowStartISO?: string;
+  /**
+   * The weekly window-start clamp: the config's `weeklyWindowStartISO` or a
+   * reset declared from the GUI, whichever is later (`effectiveWindowStartISO`).
+   * A thunk, like `calibration`, so a declaration lands without a restart.
+   */
+  readonly weeklyWindowStart: () => string | undefined;
+  /** Where declared resets persist (`weeklyreset.ts`); absent in most tests. */
+  readonly weeklyResetPath?: string;
   readonly calibrationPath?: string;
   /** The calibration history, re-read per hit so an rsynced copy lands without a restart. */
   calibration: () => CalibrationHistory | null;
@@ -624,7 +650,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     opencodeDbPath,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
-    weeklyWindowStartISO,
+    weeklyWindowStart,
+    weeklyResetPath,
     calibrationPath,
     calibration,
     weeklyGauge,
@@ -2168,24 +2195,108 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       return json(filterPlansSince(ctx.planRollup.payload(), sinceIso));
     },
   });
+  /**
+   * The weekly counter-reset block `/api/limits` and its two POSTs carry:
+   * what has been declared for this window, and what the gauge record has
+   * seen but nobody has confirmed (`detectCounterReset`). Null-null in the
+   * ordinary week. Read against the window the card is showing, so a
+   * declaration that has already moved the window start reports as declared
+   * and not as a suggestion.
+   */
+  const weeklyResetBlock = (nowSec: number) => {
+    const history = weeklyResetPath ? loadWeeklyResetHistory(weeklyResetPath) : null;
+    const declared = latestDeclaredReset(history, nowSec);
+    const override = weeklyWindowStart();
+    const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "sevenDay", override);
+    const w = weeklyWindowFor(snap, nowSec, override);
+    const inWindow = declared && Date.parse(declared.at) / 1000 > w.derivedStartSec ? declared : null;
+    return {
+      declared: inWindow ? { at: inWindow.at, declaredAt: inWindow.declaredAt } : null,
+      suggested: snap?.sevenDay ? detectCounterReset(weeklyGauge, w.weeklyStartIso, declared) : null,
+    };
+  };
+  const limitsPayload = (now: Date) => ({
+    ...buildLimits(
+      store,
+      rateLimitsDirs,
+      now,
+      fableWeeklyBudgetUSD,
+      fableWeeklyOffsetUSD,
+      weeklyWindowStart(),
+      calibration(),
+      finePct,
+    ),
+    codex: readCodexWeeklyUsage(codexSessionsDir, now),
+    weeklyReset: weeklyResetBlock(Math.floor(now.getTime() / 1000)),
+  });
   table.set("/api/limits", {
-    GET: async (req, q) => {
+    GET: async (req, q) => json(limitsPayload(new Date())),
+  });
+  table.set("/api/limits/reset", {
+    POST: async (req, q) => {
+      // Declare an out-of-band weekly counter reset: from here on the weekly
+      // window starts at `at`, for every figure that reads it (the all-models
+      // estimate, the Fable gauge, the calibration window, the gauge record,
+      // the snapshot selector). The runtime form of the config's
+      // `weeklyWindowStartISO` — see `weeklyreset.ts`.
+      if (!weeklyResetPath) {
+        return json({ error: "weekly-reset persistence is not configured" }, 400);
+      }
+      const read = await readBoundedJson(req, CALIBRATE_MAX_BYTES);
+      if (!read.ok) return read.res;
+      const body = (read.value ?? {}) as Record<string, unknown>;
       const now = new Date();
-      return json(
-        {
-          ...buildLimits(
-            store,
-            rateLimitsDirs,
-            now,
-            fableWeeklyBudgetUSD,
-            fableWeeklyOffsetUSD,
-            weeklyWindowStartISO,
-            calibration(),
-            finePct,
-          ),
-          codex: readCodexWeeklyUsage(codexSessionsDir, now),
-        },
-      );
+      const nowSec = Math.floor(now.getTime() / 1000);
+      const block = weeklyResetBlock(nowSec);
+      // The instant defaults to the record's own detection, so the card's
+      // one-click confirm sends an empty body and cannot mistype a date.
+      const explicit = body.at !== undefined;
+      const atRaw = explicit ? body.at : block.suggested?.at;
+      if (!explicit && atRaw === undefined) {
+        return json(
+          { error: "no counter drop has been recorded for this window — pass an explicit `at`" },
+          409,
+        );
+      }
+      // ONE contract for both sources. The instant must carry its zone:
+      // `Date.parse` reads a bare `2026-09-05T07:05:55` as LOCAL time, which on
+      // this host is two hours off — and moving the weekly window by two hours
+      // with a 200 is exactly the silent kind of wrong. Fix round 2 of #190
+      // exempted the record's own instant from this and shipped precisely that
+      // shift over a hand-edited zone-less `spendBasis`; the record's instant
+      // is a string from a file, and gets the same check as one from a client.
+      const atSec = parseZonedInstant(atRaw);
+      if (atSec === null) {
+        return json(
+          {
+            error: explicit
+              ? "at must be an ISO 8601 instant with a zone (Z or ±hh:mm)"
+              : "the recorded drop's instant has no zone — pass an explicit `at`",
+          },
+          explicit ? 400 : 409,
+        );
+      }
+      const override = weeklyWindowStart();
+      const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "sevenDay", override);
+      const w = weeklyWindowFor(snap, nowSec, override);
+      if (atSec > nowSec) return json({ error: "a reset cannot be in the future" }, 400);
+      // Only the lower bound: the window's reset is always ahead of `nowSec`
+      // (`currentResetAt` rolls an expired one forward), so the future check
+      // above already covers the upper one.
+      if (atSec <= w.derivedStartSec) {
+        return json(
+          { error: "the reset instant must fall inside the current weekly window" },
+          409,
+        );
+      }
+      const history = loadWeeklyResetHistory(weeklyResetPath);
+      history.resets.push({
+        at: new Date(atSec * 1000).toISOString(),
+        declaredAt: now.toISOString(),
+        resetsAt: w.weeklyResetSec ? new Date(w.weeklyResetSec * 1000).toISOString() : null,
+      });
+      saveWeeklyResetHistory(weeklyResetPath, history);
+      return json(limitsPayload(now));
     },
   });
   table.set("/api/limits/calibrate", {
@@ -2210,8 +2321,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const nowSec = Math.floor(now.getTime() / 1000);
       // The WEEKLY-bearing selection: a calibration point has to land in the
       // same window the gauge reads, and that window is `weeklyWindowFor`'s.
-      const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "sevenDay");
-      const w = weeklyWindowFor(snap, nowSec, weeklyWindowStartISO);
+      const override = weeklyWindowStart();
+      const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "sevenDay", override);
+      const w = weeklyWindowFor(snap, nowSec, override);
       const spentUSD = store.usageSince(w.weeklyStartIso, FABLE_MODEL_LIKE).costUSD;
       if (!(spentUSD > 0)) {
         return json(
@@ -2251,23 +2363,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         fableWeeklyOffsetUSD ?? 0,
       );
       saveCalibrationHistory(calibrationPath, history);
-      return json(
-        {
-          ...buildLimits(
-            store,
-            rateLimitsDirs,
-            now,
-            fableWeeklyBudgetUSD,
-            fableWeeklyOffsetUSD,
-            weeklyWindowStartISO,
-            history,
-            finePct,
-          ),
-          // A calibration response replaces the client's complete limits
-          // payload, so preserve the optional Codex card just like GET does.
-          codex: readCodexWeeklyUsage(codexSessionsDir, now),
-        },
-      );
+      // A calibration response replaces the client's complete limits payload,
+      // so it is GET's payload exactly (Codex card, reset block and all).
+      return json(limitsPayload(now));
     },
   });
   table.set("/api/limits/calibration", {
@@ -3541,7 +3639,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         q.get("window"),
         now,
         rateLimitsDirs,
-        weeklyWindowStartISO,
+        weeklyWindowStart(),
         provider,
       );
       return json(
@@ -3570,7 +3668,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         q.get("window"),
         now,
         rateLimitsDirs,
-        weeklyWindowStartISO,
+        weeklyWindowStart(),
         provider,
       );
       const rows = store.delegationByModel(sinceIso, now.toISOString(), provider);
@@ -3702,7 +3800,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         q.get("window"),
         now,
         rateLimitsDirs,
-        weeklyWindowStartISO,
+        weeklyWindowStart(),
         provider,
       );
       const windowMinutes = Math.round(
@@ -3824,7 +3922,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         q.get("window"),
         now,
         rateLimitsDirs,
-        weeklyWindowStartISO,
+        weeklyWindowStart(),
         provider,
       );
       const sinceMs = Date.parse(sinceIso);

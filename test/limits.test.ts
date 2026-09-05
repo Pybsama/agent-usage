@@ -1,5 +1,5 @@
 import { expect, test, describe, beforeAll, afterAll } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
@@ -2516,5 +2516,253 @@ describe("/metrics emits nothing rather than a bare stale sample", () => {
     expect(text).toMatch(/^claudeusage_ratelimit_stale 0$/m);
     r.stop();
     rmSync(d, { recursive: true, force: true });
+  });
+});
+
+describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
+  // The window the shared harness snapshot describes: resets_at = now + 1d,
+  // so the derived start is six days ago. The gauge record below holds the
+  // 2026-09-04 shape inside it — one run from the start up to 58%, then a run
+  // opened by a drop to 1% an hour ago, based at the last pre-drop capture.
+  const resetsAtSec = nowSec + 86400;
+  const windowStartSec = resetsAtSec - SEVEN_DAY_SECONDS;
+  const basisSec = nowSec - 3600;
+  const iso = (sec: number) => new Date(sec * 1000).toISOString();
+  const record = {
+    weeks: [
+      {
+        windowStart: iso(windowStartSec),
+        resetsAt: iso(resetsAtSec),
+        spendBasis: iso(windowStartSec),
+        points: [
+          { at: iso(windowStartSec + 7200), pct: 1, spentUSD: 0.01 },
+          { at: iso(basisSec), pct: 58, spentUSD: 0.04 },
+        ],
+      },
+      {
+        windowStart: iso(windowStartSec),
+        resetsAt: iso(resetsAtSec),
+        spendBasis: iso(basisSec),
+        points: [{ at: iso(basisSec + 600), pct: 1, spentUSD: 0.001 }],
+      },
+    ],
+  };
+
+  async function serverWithRecord(opts: { resetPath?: string; record?: unknown }) {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-reset-"));
+    const gaugePath = join(d, "weekly-gauge.json");
+    writeFileSync(gaugePath, JSON.stringify(opts.record ?? record));
+    // The production pair (2026-09-05): a live host whose five-hour window
+    // opened after the drop and reads the post-reset 10%, beside an idle host
+    // re-rendering the pre-reset 48% with no five_hour. Until the reset is
+    // declared the 48% wins on advancement — that is the bug.
+    const snapDir = join(d, "ratelimits");
+    mkdirSync(snapDir);
+    writeFileSync(
+      join(snapDir, "live.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "mini",
+        five_hour: { used_percentage: 34, resets_at: nowSec + 5 * 3600 },
+        seven_day: { used_percentage: 10, resets_at: resetsAtSec },
+      }),
+    );
+    writeFileSync(
+      join(snapDir, "idle.json"),
+      JSON.stringify({
+        ts: nowSec - 30,
+        host: "macpro",
+        seven_day: { used_percentage: 48, resets_at: resetsAtSec },
+      }),
+    );
+    const r = await startServer({
+      heartbeatPath: null,
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: snapDir,
+      fableWeeklyBudgetUSD: 0.1,
+      weeklyGaugePath: gaugePath,
+      ...(opts.resetPath ? { weeklyResetPath: opts.resetPath } : {}),
+    });
+    return { d, r, b: `http://127.0.0.1:${r.port}` };
+  }
+
+  test("GET suggests the recorded drop; POST declares it and every weekly figure follows", async () => {
+    const resetPath = join(mkdtempSync(join(tmpdir(), "claude-usage-reset-file-")), "weekly-reset.json");
+    const { d, r, b } = await serverWithRecord({ resetPath });
+    try {
+      let body = await (await fetch(b + "/api/limits")).json();
+      expect(body.weeklyReset).toEqual({
+        declared: null,
+        suggested: { at: iso(basisSec), seenAt: iso(basisSec + 600), fromPct: 58, toPct: 1 },
+      });
+      expect(body.fable.windowStartOverridden).toBe(false);
+      expect(body.snapshot.sevenDay.windowStartSec).toBe(windowStartSec);
+      expect(body.snapshot.sevenDay.usedPercentage).toBe(48);
+      // The five-hour window still comes from the live host: "mini + macpro".
+      expect(body.snapshot.host).toContain("macpro");
+
+      const post = await fetch(b + "/api/limits/reset", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(post.status).toBe(200);
+      body = await post.json();
+      expect(body.weeklyReset.suggested).toBeNull();
+      expect(body.weeklyReset.declared.at).toBe(iso(basisSec));
+      // The declared instant IS the window start now, on both cards' windows.
+      expect(body.fable.windowStart).toBe(iso(basisSec));
+      expect(body.fable.windowStartOverridden).toBe(true);
+      expect(body.snapshot.sevenDay.windowStartSec).toBe(basisSec);
+      // ...and the card reads the live host's post-reset percentage, not the
+      // idle host's pre-reset one (`bestSnapshotFor` step 3b).
+      expect(body.snapshot.sevenDay.usedPercentage).toBe(10);
+      expect(body.snapshot.host).toBe("mini");
+      // ...and it is on disk, so a restart and the tick see the same window.
+      expect(JSON.parse(readFileSync(resetPath, "utf8")).resets[0].at).toBe(iso(basisSec));
+      const again = await (await fetch(b + "/api/limits")).json();
+      expect(again.fable.windowStart).toBe(iso(basisSec));
+
+      // Declared once, the record has nothing new to suggest: an empty body
+      // has no instant to declare.
+      const repeat = await fetch(b + "/api/limits/reset", { method: "POST", body: "{}" });
+      expect(repeat.status).toBe(409);
+      // An explicit instant is validated against the window and the clock.
+      const future = await fetch(b + "/api/limits/reset", {
+        method: "POST",
+        body: JSON.stringify({ at: iso(nowSec + 3600) }),
+      });
+      expect(future.status).toBe(400);
+      const before = await fetch(b + "/api/limits/reset", {
+        method: "POST",
+        body: JSON.stringify({ at: iso(windowStartSec - 60) }),
+      });
+      expect(before.status).toBe(409);
+      const junk = await fetch(b + "/api/limits/reset", {
+        method: "POST",
+        body: JSON.stringify({ at: "yesterday-ish" }),
+      });
+      expect(junk.status).toBe(400);
+      // A bare ISO string with no zone parses as LOCAL time and would move the
+      // window by the host's offset with a 200; it is refused instead.
+      const local = await fetch(b + "/api/limits/reset", {
+        method: "POST",
+        body: JSON.stringify({ at: iso(basisSec).replace(/Z$/, "") }),
+      });
+      expect(local.status).toBe(400);
+      // A correction — an EARLIER instant, declared later — binds: the newest
+      // declaration wins, not the latest instant.
+      const earlier = await fetch(b + "/api/limits/reset", {
+        method: "POST",
+        body: JSON.stringify({ at: iso(basisSec - 1800) }),
+      });
+      expect(earlier.status).toBe(200);
+      expect((await earlier.json()).fable.windowStart).toBe(iso(basisSec - 1800));
+    } finally {
+      r.stop();
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("a declaration from a PAST window is history, not this window's clamp", async () => {
+    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-reset-stale-"));
+    const resetPath = join(d0, "weekly-reset.json");
+    writeFileSync(
+      resetPath,
+      JSON.stringify({
+        resets: [{ at: iso(windowStartSec - 3 * 86400), declaredAt: iso(windowStartSec - 3 * 86400), resetsAt: null }],
+      }),
+    );
+    const { d, r, b } = await serverWithRecord({ resetPath });
+    try {
+      const body = await (await fetch(b + "/api/limits")).json();
+      expect(body.weeklyReset.declared).toBeNull();
+      expect(body.fable.windowStartOverridden).toBe(false);
+      expect(body.snapshot.sevenDay.windowStartSec).toBe(windowStartSec);
+      // ...and the drop the record holds is still on offer.
+      expect(body.weeklyReset.suggested.at).toBe(iso(basisSec));
+    } finally {
+      r.stop();
+      rmSync(d, { recursive: true, force: true });
+      rmSync(d0, { recursive: true, force: true });
+    }
+  });
+
+  test("a recorded drop whose instant has no zone is refused, not read as local time", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-reset-nozone-"));
+    const gaugePath = join(d, "weekly-gauge.json");
+    const zoneless = {
+      weeks: record.weeks.map((w) => ({
+        ...w,
+        spendBasis: w.spendBasis.replace(/Z$/, ""),
+        points: w.points.map((p) => ({ ...p, at: p.at.replace(/Z$/, "") })),
+      })),
+    };
+    rmSync(d, { recursive: true, force: true });
+    const resetPath = join(mkdtempSync(join(tmpdir(), "claude-usage-reset-nozone-file-")), "weekly-reset.json");
+    // The same live/idle snapshot pair as the siblings, so the check is made
+    // on the production shape and not on the no-snapshot trailing window.
+    const { d: d2, r, b } = await serverWithRecord({ resetPath, record: zoneless });
+    try {
+      const post = await fetch(b + "/api/limits/reset", { method: "POST", body: "{}" });
+      expect(post.status).toBe(409);
+      expect((await post.json()).error).toContain("no zone");
+      expect(existsSync(resetPath)).toBe(false);
+    } finally {
+      r.stop();
+      rmSync(d2, { recursive: true, force: true });
+    }
+  });
+
+  test("with no weekly snapshot there is no window to suggest a reset in", async () => {
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-reset-nosnap-"));
+    const gaugePath = join(d, "weekly-gauge.json");
+    // The record's window is keyed where a TRAILING seven days would land, so
+    // the window-key match alone would find the drop-run; only the "no
+    // snapshot, no window" gate keeps it off the payload.
+    const trailing = iso(nowSec - SEVEN_DAY_SECONDS);
+    const rekeyed = {
+      weeks: record.weeks.map((w) => ({
+        ...w,
+        windowStart: trailing,
+        spendBasis: w.spendBasis === iso(windowStartSec) ? trailing : w.spendBasis,
+      })),
+    };
+    writeFileSync(gaugePath, JSON.stringify(rekeyed));
+    const r = await startServer({
+      heartbeatPath: null,
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(d, "no-such-dir"),
+      weeklyGaugePath: gaugePath,
+      weeklyResetPath: join(d, "weekly-reset.json"),
+    });
+    try {
+      const body = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
+      expect(body.weeklyReset).toEqual({ declared: null, suggested: null });
+    } finally {
+      r.stop();
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("without a reset path the route refuses and GET carries no suggestion", async () => {
+    const { d, r, b } = await serverWithRecord({});
+    try {
+      const body = await (await fetch(b + "/api/limits")).json();
+      // The drop is still detectable from the record; only the declaration
+      // has nowhere to live.
+      expect(body.weeklyReset.suggested.at).toBe(iso(basisSec));
+      const post = await fetch(b + "/api/limits/reset", { method: "POST", body: "{}" });
+      expect(post.status).toBe(400);
+    } finally {
+      r.stop();
+      rmSync(d, { recursive: true, force: true });
+    }
   });
 });

@@ -65,6 +65,7 @@ import {
 } from "./livestate";
 import { Notifier, startedEvents } from "./notify";
 import { loadCalibrationHistory, type CalibrationHistory } from "./calibrate";
+import { effectiveWindowStartISO, loadWeeklyResetHistory } from "./weeklyreset";
 import {
   emptyGaugeRecord,
   loadWeeklyGaugeRecord,
@@ -90,6 +91,7 @@ export {
   DEFAULT_WEEKLY_GAUGE_PATH,
   SYNCED_RATELIMITS_SUBDIR,
 } from "./limits";
+export { DEFAULT_WEEKLY_RESET_PATH } from "./weeklyreset";
 export {
   bucketPromptCosts,
   collectAgentDescriptions,
@@ -220,6 +222,12 @@ export interface StartServerOptions {
    * reported percentage steps up. Omit (tests) to record nothing.
    */
   weeklyGaugePath?: string;
+  /**
+   * Where GUI-declared weekly counter resets persist (`weeklyreset.ts`).
+   * Passed by `main.ts`, not defaulted here, for the same reason as
+   * `weeklyGaugePath`: no test server should write the production record.
+   */
+  weeklyResetPath?: string;
   /**
    * Raw `hostname -s` → dashboard host label, for the live heartbeat layer (see
    * `SyncConfig.hostAliases`). Omitted/empty makes every sender fall back to the
@@ -553,7 +561,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const intervalMinutes = opts.intervalMinutes ?? 5;
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
   const fableWeeklyOffsetUSD = opts.fableWeeklyOffsetUSD;
-  const weeklyWindowStartISO = opts.weeklyWindowStartISO;
+  const weeklyResetPath = opts.weeklyResetPath;
+  // The clamp every weekly figure reads: the config's `weeklyWindowStartISO`
+  // or a counter reset declared from the GUI, whichever is later. Re-read per
+  // call (a tiny file, like the calibration history) so a declaration lands
+  // without a restart and an rsynced copy is picked up.
+  const weeklyWindowStart = (): string | undefined =>
+    effectiveWindowStartISO(
+      opts.weeklyWindowStartISO,
+      weeklyResetPath ? loadWeeklyResetHistory(weeklyResetPath) : null,
+      Math.floor(Date.now() / 1000),
+    );
   const codexSessionsDir = opts.codexSessionsDir;
   const opencodeDbPath = opts.opencodeDbPath;
   const opencodeHost = opts.opencodeHost;
@@ -1006,7 +1024,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     opencodeDbPath,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
-    weeklyWindowStartISO,
+    weeklyWindowStart,
+    weeklyResetPath,
     calibrationPath,
     calibration,
     weeklyGauge,
@@ -1150,7 +1169,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // OUTSIDE the `roots.length` guard above: a pure remote receiver ingests
     // nothing itself, which makes it the host most dependent on the sync job's
     // out-of-process writes — exactly the case that most needs a re-warm.
-    warmWindowHourly(store, rateLimitsDirs, new Date(), weeklyWindowStartISO);
+    warmWindowHourly(store, rateLimitsDirs, new Date(), weeklyWindowStart());
     // ...and the plan join the live strip reads, on the same argument, in the
     // same place and OUTSIDE the roots guard for the same reason: the corpus
     // attribution costs ~90 ms (measured 2026-08-14 — one number, quoted the
@@ -1186,7 +1205,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           new Date(),
           weeklyGauge,
           weeklyGaugePath,
-          weeklyWindowStartISO,
+          weeklyWindowStart(),
         );
       } catch (err) {
         // A full disk or an unwritable path must not take the ingest loop down
